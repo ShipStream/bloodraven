@@ -3972,9 +3972,11 @@ type CloneUnsealRollState struct {
 	// Unsealed for a clone (UnsealReason=Clone), and its Deployment does
 	// not render the writable keyring yet.
 	AwaitingRoll bool
-	// PodServing is true when a pod of the site's Deployment is Ready
-	// now, so the site's Services route to it. Set only with AwaitingRoll.
-	PodServing bool
+	// MySQLRunning names the pods of the site whose mysql container the
+	// kubelet reports running (terminating pods included), each a mysqld
+	// that may accept connections. Empty means no mysqld of the site is
+	// running. Set only with AwaitingRoll.
+	MySQLRunning []string
 }
 
 // cloneUnsealIntent is a clone deferred until its recipient's pod rolls
@@ -4552,7 +4554,7 @@ func (tm *TopologyManager) cloneUnsealIntentLiveLocked(active string, fresh bool
 // (whatever poll last repeated it: the update holds the sites, so the clone
 // does not get to repeat it) and the gate still reports the site Unsealed
 // for the clone with a Deployment that has not rolled. It also reports
-// whether a pod of the site is serving.
+// which pods of the site run a mysqld.
 func (tm *TopologyManager) cloneRecipientWriteCheck(site, active string) func(context.Context) (CloneUnsealRollState, error) {
 	return func(ctx context.Context) (CloneUnsealRollState, error) {
 		tm.mu.Lock()

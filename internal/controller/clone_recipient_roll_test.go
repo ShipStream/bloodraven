@@ -131,6 +131,7 @@ func newCloneRollFixture(t *testing.T) *cloneRollFixture {
 
 	h := newStallHarness(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate})
 	f.h = h
+	h.tm.sites[1].mysql = newCloneTestMySQL(h.tm.sites[1].mysql.(*mockMySQL), "uuid-follower-a")
 	f.follower().replicaStatusVal = &mysql.ReplicaStatus{}
 	h.tm.sites[1].replicating = false
 	h.tm.sites[1].sourceHost = ""
@@ -158,8 +159,10 @@ func newCloneRollFixture(t *testing.T) *cloneRollFixture {
 	return f
 }
 
-func (f *cloneRollFixture) follower() *mockMySQL { return f.h.tm.sites[1].mysql.(*mockMySQL) }
-func (f *cloneRollFixture) primary() *mockMySQL  { return f.h.tm.sites[0].mysql.(*mockMySQL) }
+func (f *cloneRollFixture) follower() *mockMySQL {
+	return f.h.tm.sites[1].mysql.(*cloneTestMySQL).mockMySQL
+}
+func (f *cloneRollFixture) primary() *mockMySQL { return f.h.tm.sites[0].mysql.(*mockMySQL) }
 
 // kubelet replaces site's pod once its Deployment has a generation the
 // Deployment controller has not observed, and completes the rollout.
@@ -293,14 +296,15 @@ func TestOrderedUpdate_DonorLossDuringCloneRecipientRolloutReleasesTheClaim(t *t
 type fakeCloneGate struct {
 	mu       sync.Mutex
 	awaiting map[string]bool
-	serving  map[string]bool
+	running  map[string]bool
 	err      error
 }
 
 func newFakeCloneGate(sites ...string) *fakeCloneGate {
-	g := &fakeCloneGate{awaiting: map[string]bool{}, serving: map[string]bool{}}
+	g := &fakeCloneGate{awaiting: map[string]bool{}, running: map[string]bool{}}
 	for _, s := range sites {
 		g.awaiting[s] = true
+		g.running[s] = true
 	}
 	return g
 }
@@ -319,7 +323,11 @@ func (g *fakeCloneGate) CloneUnsealRollState(_ context.Context, _ types.Namespac
 	if g.err != nil {
 		return CloneUnsealRollState{}, g.err
 	}
-	return CloneUnsealRollState{AwaitingRoll: g.awaiting[site], PodServing: g.awaiting[site] && g.serving[site]}, nil
+	st := CloneUnsealRollState{AwaitingRoll: g.awaiting[site]}
+	if st.AwaitingRoll && g.running[site] {
+		st.MySQLRunning = []string{"mysql-fg-" + site + "-1"}
+	}
+	return st, nil
 }
 
 func (g *fakeCloneGate) set(fn func(g *fakeCloneGate)) {
@@ -328,12 +336,18 @@ func (g *fakeCloneGate) set(fn func(g *fakeCloneGate)) {
 	fn(g)
 }
 
-// scriptedReadOnly answers CheckReadOnly from a script, then as its
-// mockMySQL does.
-type scriptedReadOnly struct {
+// cloneTestMySQL is a mockMySQL with a server identity, whose pinned
+// session is itself, and whose CheckReadOnly and @@server_uuid answers can
+// be scripted. onFence runs when super_read_only is set; with fenceNoop
+// set, setting it changes nothing.
+type cloneTestMySQL struct {
 	*mockMySQL
-	smu    sync.Mutex
-	script []readOnlyAnswer
+	smu       sync.Mutex
+	uuid      string
+	script    []readOnlyAnswer
+	uuids     []string
+	onFence   func()
+	fenceNoop bool
 }
 
 type readOnlyAnswer struct {
@@ -341,7 +355,11 @@ type readOnlyAnswer struct {
 	err      error
 }
 
-func (s *scriptedReadOnly) CheckReadOnly(ctx context.Context) (bool, error) {
+func newCloneTestMySQL(m *mockMySQL, uuid string) *cloneTestMySQL {
+	return &cloneTestMySQL{mockMySQL: m, uuid: uuid}
+}
+
+func (s *cloneTestMySQL) CheckReadOnly(ctx context.Context) (bool, error) {
 	s.smu.Lock()
 	if len(s.script) > 0 {
 		a := s.script[0]
@@ -353,15 +371,55 @@ func (s *scriptedReadOnly) CheckReadOnly(ctx context.Context) (bool, error) {
 	return s.mockMySQL.CheckReadOnly(ctx)
 }
 
+func (s *cloneTestMySQL) ReadGTIDSnapshot(context.Context) (mysql.GTIDSnapshot, error) {
+	s.mockMySQL.mu.Lock()
+	err := s.mockMySQL.err
+	s.mockMySQL.mu.Unlock()
+	if err != nil {
+		return mysql.GTIDSnapshot{}, err
+	}
+	s.smu.Lock()
+	defer s.smu.Unlock()
+	uuid := s.uuid
+	if len(s.uuids) > 0 {
+		uuid, s.uuids = s.uuids[0], s.uuids[1:]
+	}
+	return mysql.GTIDSnapshot{ServerUUID: uuid}, nil
+}
+
+func (s *cloneTestMySQL) SetSuperReadOnly(ctx context.Context, on bool) error {
+	s.smu.Lock()
+	hook, noop := s.onFence, s.fenceNoop
+	s.smu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if noop {
+		return nil
+	}
+	return s.mockMySQL.SetSuperReadOnly(ctx, on)
+}
+
+func (s *cloneTestMySQL) PinSession(context.Context) (mysql.Session, error) {
+	s.mockMySQL.mu.Lock()
+	err := s.mockMySQL.err
+	s.mockMySQL.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return mysql.CheckerSession(s), nil
+}
+
 var errProbeTimeout = context.DeadlineExceeded
 
 // cloneRollHarness is a stall harness whose follower-a is a divergent site
 // (fenced, no replication) with spec drift, under a fake clone gate that
 // reports it Unsealed for a clone and waiting for its roll.
-func cloneRollHarness(t *testing.T) (*stallHarness, *mockMySQL, *fakeCloneGate) {
+func cloneRollHarness(t *testing.T) (*stallHarness, *cloneTestMySQL, *fakeCloneGate) {
 	t.Helper()
 	h := newStallHarness(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate})
-	follower := h.tm.sites[1].mysql.(*mockMySQL)
+	follower := newCloneTestMySQL(h.tm.sites[1].mysql.(*mockMySQL), "uuid-follower-a")
+	h.tm.sites[1].mysql = follower
 	follower.replicaStatusVal = &mysql.ReplicaStatus{}
 	h.tm.sites[1].replicating = false
 	h.tm.sites[1].sourceHost = ""
@@ -505,10 +563,9 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 	})
 
 	t.Run("writable, then a probe timeout, is not rolled", func(t *testing.T) {
-		h, follower, _ := cloneRollHarness(t)
-		h.tm.sites[1].mysql = &scriptedReadOnly{mockMySQL: follower, script: []readOnlyAnswer{
-			{readOnly: false}, {err: errProbeTimeout}, {err: errProbeTimeout}, {err: errProbeTimeout},
-		}}
+		h, follower, gate := cloneRollHarness(t)
+		gate.set(func(g *fakeCloneGate) { g.running["follower-a"] = false })
+		follower.script = []readOnlyAnswer{{readOnly: false}, {err: errProbeTimeout}, {err: errProbeTimeout}, {err: errProbeTimeout}}
 		deferClone(t, h, "reclone")
 		h.attempt(t)
 		if got := h.appliedSites(); got != "" {
@@ -518,9 +575,7 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 
 	t.Run("read-only when planned, writable at the write", func(t *testing.T) {
 		h, follower, _ := cloneRollHarness(t)
-		h.tm.sites[1].mysql = &scriptedReadOnly{mockMySQL: follower, script: []readOnlyAnswer{
-			{readOnly: true}, {readOnly: false},
-		}}
+		follower.script = []readOnlyAnswer{{readOnly: true}, {readOnly: false}}
 		deferClone(t, h, "reclone")
 		h.attempt(t)
 		if got := h.appliedSites(); got != "" {
@@ -528,8 +583,41 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 		}
 	})
 
-	t.Run("unreachable and not serving is rolled", func(t *testing.T) {
+	t.Run("the reclone is withdrawn while the recipient is fenced", func(t *testing.T) {
 		h, follower, _ := cloneRollHarness(t)
+		follower.onFence = func() { h.tm.cancelPendingReclone("follower-a") }
+		deferClone(t, h, "reclone")
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q after the reclone was withdrawn during the fence", got)
+		}
+	})
+
+	t.Run("super_read_only that does not take is no fence", func(t *testing.T) {
+		// read_only=ON alone, as a pod that booted with --read-only=ON
+		// reads, is not the fence.
+		h, follower, _ := cloneRollHarness(t)
+		follower.fenceNoop = true
+		deferClone(t, h, "reclone")
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q with super_read_only OFF", got)
+		}
+	})
+
+	t.Run("the fence is read back from another server", func(t *testing.T) {
+		h, follower, _ := cloneRollHarness(t)
+		follower.uuids = []string{"uuid-follower-a", "uuid-replacement"}
+		deferClone(t, h, "reclone")
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q although the fence was confirmed on another server", got)
+		}
+	})
+
+	t.Run("unreachable with no mysqld running is rolled", func(t *testing.T) {
+		h, follower, gate := cloneRollHarness(t)
+		gate.set(func(g *fakeCloneGate) { g.running["follower-a"] = false })
 		follower.mu.Lock()
 		follower.err = errors.New("connection refused")
 		follower.mu.Unlock()
@@ -544,20 +632,21 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 		}
 		deferClone(t, h, "reclone")
 		if !h.attempt(t) || h.appliedSites() != "follower-a" {
-			t.Fatalf("applied %q, want the crash-looping recipient rolled", h.appliedSites())
+			t.Fatalf("applied %q, want the recipient without a running mysqld rolled", h.appliedSites())
 		}
 	})
 
-	t.Run("unreachable while a pod of it is Ready is not rolled", func(t *testing.T) {
-		h, follower, gate := cloneRollHarness(t)
+	t.Run("unreachable while its mysqld runs is not rolled", func(t *testing.T) {
+		// Its pod need not be Ready to take connections: the -internal
+		// Service publishes not-ready addresses.
+		h, follower, _ := cloneRollHarness(t)
 		follower.mu.Lock()
 		follower.err = errors.New("connection refused")
 		follower.mu.Unlock()
-		gate.set(func(g *fakeCloneGate) { g.serving["follower-a"] = true })
 		deferClone(t, h, "reclone")
 		h.attempt(t)
 		if got := h.appliedSites(); got != "" {
-			t.Fatalf("applied %q to an unreachable site that may be serving", got)
+			t.Fatalf("applied %q to an unreachable site whose mysqld runs", got)
 		}
 	})
 
@@ -637,5 +726,122 @@ func TestExecuteTargets_PrimaryLossEndsAFollowerRolloutWait(t *testing.T) {
 	}
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("took %s", took)
+	}
+}
+
+// The active primary fences itself (it answers read_only=ON) while the
+// clone recipient's rollout waits for a pod that never becomes Ready. It
+// still answers every probe, but it is no longer the primary, and the
+// update holds off the re-assert and failover that would restore one.
+func TestOrderedUpdate_ReadOnlyDonorDuringCloneRecipientRolloutReleasesTheClaim(t *testing.T) {
+	f := newCloneRollFixture(t)
+	f.h.tm.updater.primaryLossWindow = 50 * time.Millisecond
+	f.mu.Lock()
+	f.kubeletDown = true
+	f.onApply = func(string) {
+		p := f.primary()
+		p.mu.Lock()
+		p.readOnly = true
+		p.mu.Unlock()
+	}
+	f.mu.Unlock()
+
+	f.h.tm.SetRecloneSite("follower-a")
+	start := time.Now()
+	f.poll()
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("the update held the sites for %s after the primary fenced itself", took)
+	}
+	if got := f.h.appliedSites(); got != "follower-a" {
+		t.Fatalf("applied %q, want follower-a", got)
+	}
+	if f.h.tm.isUpdating() {
+		t.Fatal("the ordered update still holds the sites")
+	}
+}
+
+// blackholedMySQL is a mockMySQL whose CheckReadOnly, once blackholed, does
+// not answer until its context ends, as a probe through a dropped flow.
+type blackholedMySQL struct {
+	*mockMySQL
+	bmu        sync.Mutex
+	blackholed bool
+}
+
+func (b *blackholedMySQL) blackhole() {
+	b.bmu.Lock()
+	b.blackholed = true
+	b.bmu.Unlock()
+}
+
+func (b *blackholedMySQL) CheckReadOnly(ctx context.Context) (bool, error) {
+	b.bmu.Lock()
+	hole := b.blackholed
+	b.bmu.Unlock()
+	if hole {
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+	return b.mockMySQL.CheckReadOnly(ctx)
+}
+
+// Probes that each run out their full timeout (5s in production, longer
+// than the window) do not stretch the loss window: the update ends once
+// the window has passed without the primary confirmed writable.
+func TestExecuteTargets_BlackholedPrimaryProbesEndTheUpdateWithinTheWindow(t *testing.T) {
+	u := NewUpdateController(NewFailoverController(testLogger()), testLogger())
+	u.tickInterval = 50 * time.Millisecond
+	u.primaryLossWindow = 300 * time.Millisecond
+	primary := &blackholedMySQL{mockMySQL: &mockMySQL{readOnly: false}}
+	follower := &mockMySQL{readOnly: true, replicaStatusVal: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: stallPrimaryHost}}
+	var start time.Time
+	_, err := u.ExecuteTargets(context.Background(),
+		UpdateTarget{Name: "primary", Host: stallPrimaryHost, Checker: primary, Promotable: true},
+		[]UpdateTarget{{Name: "follower-a", Checker: follower, Drifted: true, ExpectedSource: stallPrimaryHost}},
+		func(ctx context.Context, _ string) error {
+			start = time.Now()
+			primary.blackhole()
+			<-ctx.Done()
+			return &RolloutIncompleteError{Site: "follower-a", Err: ctx.Err()}
+		}, nil)
+	if !errors.Is(err, errActivePrimaryLost) {
+		t.Fatalf("err = %v, want errActivePrimaryLost", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the update ended %s after the primary was blackholed, want about the 300ms window", took)
+	}
+}
+
+// One watch spans the rollout and the catch-up wait after it: a primary
+// that turned read-only during the rollout is lost one window after that,
+// not one window after the wait began.
+func TestExecuteTargets_PrimaryLossWindowSpansRolloutAndCatchUp(t *testing.T) {
+	u := NewUpdateController(NewFailoverController(testLogger()), testLogger())
+	u.tickInterval = 10 * time.Millisecond
+	u.primaryLossWindow = time.Second
+	u.rolledSiteTimeout = time.Minute
+	primary := &mockMySQL{readOnly: false}
+	follower := &mockMySQL{readOnly: true, replicaStatusVal: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: stallPrimaryHost}}
+	var start time.Time
+	_, err := u.ExecuteTargets(context.Background(),
+		UpdateTarget{Name: "primary", Host: stallPrimaryHost, Checker: primary, Promotable: true},
+		[]UpdateTarget{{Name: "follower-a", Checker: follower, Drifted: true, ExpectedSource: stallPrimaryHost}},
+		func(context.Context, string) error {
+			start = time.Now()
+			primary.mu.Lock()
+			primary.readOnly = true
+			primary.mu.Unlock()
+			follower.mu.Lock()
+			follower.replicaStatusVal = &mysql.ReplicaStatus{SourceHost: stallPrimaryHost} // threads down
+			follower.startReplicaErr = errors.New("source unreachable")
+			follower.mu.Unlock()
+			time.Sleep(700 * time.Millisecond) // the rollout
+			return nil
+		}, nil)
+	if !errors.Is(err, errActivePrimaryLost) {
+		t.Fatalf("err = %v, want errActivePrimaryLost", err)
+	}
+	if took := time.Since(start); took >= 1600*time.Millisecond {
+		t.Fatalf("the update ended %s after the primary turned read-only; the window restarted at the catch-up wait", took)
 	}
 }

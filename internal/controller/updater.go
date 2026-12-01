@@ -184,7 +184,7 @@ type UpdateTarget struct {
 	// the site's Deployment is written. It refuses when the clone that
 	// waits for the roll was withdrawn or superseded, the active site
 	// moved, or the site no longer waits for a roll, and otherwise reports
-	// whether a pod of the site is serving. Nil refuses every roll that
+	// which pods of the site run a mysqld. Nil refuses every roll that
 	// rests on CloneRecipient.
 	CloneRecipientValid func(context.Context) (CloneUnsealRollState, error)
 }
@@ -476,7 +476,11 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 			u.setPhase(v1beta1.UpdatePhaseUpdateReplica)
 			u.logger.Info("ordered update: updating follower", "site", follower.Name)
 		}
-		if err := u.applyWatchingPrimary(ctx, follower.Name, active.Checker, applyUpdate); err != nil {
+		// One watch of the primary's writability spans the rollout and the
+		// wait that follows, so its loss window does not restart between
+		// them.
+		watch := u.newPrimaryWatch(active.Checker)
+		if err := u.applyWatchingPrimary(ctx, follower.Name, watch, applyUpdate); err != nil {
 			if errors.Is(err, errActivePrimaryLost) {
 				return processed, fmt.Errorf("update follower %s: %w", follower.Name, err)
 			}
@@ -484,10 +488,10 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		}
 		u.setPhase(v1beta1.UpdatePhaseWaitReplica)
 		if direct != nil {
-			if err := u.waitForRolledCloneRecipient(ctx, follower, active.Checker, u.rolledSiteTimeout); err != nil {
+			if err := u.waitForRolledCloneRecipient(ctx, follower, watch, u.rolledSiteTimeout); err != nil {
 				return processed, fmt.Errorf("wait for clone recipient %s: %w", follower.Name, err)
 			}
-		} else if err := u.waitForRolledSite(ctx, follower, follower.ExpectedSource, active.Checker, u.rolledSiteTimeout); err != nil {
+		} else if err := u.waitForRolledSiteWatched(ctx, follower, follower.ExpectedSource, active.Checker, watch, u.rolledSiteTimeout); err != nil {
 			return processed, fmt.Errorf("wait for follower %s: %w", follower.Name, err)
 		}
 		processed = append(processed, follower.Name)
@@ -637,7 +641,8 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		return processed, fmt.Errorf("updated standby %s was not confirmed writable after handoff", handoff.Name)
 	}
 	u.setPhase(v1beta1.UpdatePhaseUpdateOldPrimary)
-	if err := u.applyWatchingPrimary(ctx, active.Name, handoff.Checker, applyUpdate); err != nil {
+	newPrimary := u.newPrimaryWatch(handoff.Checker)
+	if err := u.applyWatchingPrimary(ctx, active.Name, newPrimary, applyUpdate); err != nil {
 		if errors.Is(err, errActivePrimaryLost) {
 			return processed, fmt.Errorf("update old active %s: %w", active.Name, err)
 		}
@@ -660,7 +665,7 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 	// The new primary is the source now. If it dies while the old active
 	// catches up, end the update so emergency failover is not held off for
 	// the full wait.
-	if err := u.waitForRolledSite(ctx, active, handoff.Host, handoff.Checker, u.rolledSiteTimeout); err != nil {
+	if err := u.waitForRolledSiteWatched(ctx, active, handoff.Host, handoff.Checker, newPrimary, u.rolledSiteTimeout); err != nil {
 		return processed, fmt.Errorf("wait for old active %s to replicate from %s: %w", active.Name, handoff.Name, err)
 	}
 	processed = append(processed, active.Name)
@@ -771,60 +776,111 @@ var errFollowerWritable = errors.New("follower is writable")
 // cloneRecipientWriteGate decides, right before the ordered update writes
 // its Deployment, whether a clone recipient that is not a direct replica
 // (UpdateTarget.CloneRecipient) may be rolled, and returns how it was
-// fenced: "super_read_only" or "pod not serving".
+// fenced: "super_read_only" or "mysqld not running". The caller writes the
+// Deployment as soon as it returns.
 //
-// The clone that waits for the roll must still stand
-// (UpdateTarget.CloneRecipientValid). Then the site is fenced here, as
-// close to the write as the update can: super_read_only=ON is set and read
-// back. A site that answers writable, at any read here, is refused, as is
-// one whose fence cannot be confirmed while its MySQL answers. When its
-// MySQL does not answer at all, nothing can fence the running mysqld
-// before the pod replacement stops it, so the site is rolled only while
-// none of its pods is Ready: a pod that is not Ready is not an endpoint of
-// any of its Services, so no application reaches it, and the replacement
-// boots with read_only and stays fenced until the operator names it the
-// active site. A site whose MySQL does not answer the operator while one of
-// its pods is Ready may be serving through a path the operator cannot see,
-// and is refused.
+// A recipient whose MySQL answers is fenced on one pinned session, so every
+// statement reaches the same server: its @@server_uuid is read, a
+// writable answer refuses, super_read_only=ON is set and @@super_read_only
+// read back. The clone that waits for the roll is then confirmed to still
+// stand (UpdateTarget.CloneRecipientValid), and last, on the same session,
+// @@super_read_only and @@server_uuid are read again: the fence must still
+// hold on the server that was fenced. Any failure on the session after it
+// answered refuses.
+//
+// A recipient whose MySQL does not answer cannot be fenced, and an
+// unready pod is no proof it serves no one (its -internal Service
+// publishes not-ready addresses). It is rolled only when no mysqld of the
+// site runs at all: the kubelet reports no pod of the Deployment, of any
+// ReplicaSet and terminating ones included, with its mysql container
+// running (a crash loop's back-off, a pod that is not scheduled or still
+// initializing). That is read in the same check that confirms the clone
+// still stands, the last thing before the write. Otherwise the roll waits:
+// a partitioned old primary may still be serving.
 func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target UpdateTarget) (string, error) {
 	if target.CloneRecipientValid == nil {
 		return "", fmt.Errorf("clone recipient %s: nothing confirms the clone still waits for this roll", target.Name)
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, keyringRollProbeTimeout)
-	_, err := target.CloneRecipientValid(checkCtx)
-	cancel()
-	if err != nil {
-		return "", err
+	stillStands := func() (CloneUnsealRollState, error) {
+		checkCtx, cancel := context.WithTimeout(ctx, keyringRollProbeTimeout)
+		defer cancel()
+		return target.CloneRecipientValid(checkCtx)
 	}
 	writable := fmt.Errorf("precondition: clone recipient %s is writable: %w", target.Name, errFollowerWritable)
-	ro, err := withMySQLSafetyTimeoutValue(ctx, target.Checker.CheckReadOnly)
-	switch {
-	case err == nil && !ro:
+
+	var sess mysql.Session
+	identity, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (string, error) {
+		var perr error
+		sess, perr = target.Checker.PinSession(c)
+		if perr != nil {
+			return "", perr
+		}
+		snap, perr := sess.ReadGTIDSnapshot(c)
+		return snap.ServerUUID, perr
+	})
+	if sess != nil {
+		defer func() { _ = sess.Close() }()
+	}
+	if err != nil && !errors.Is(err, mysql.ErrSessionUnsupported) {
+		// Unreachable: decided on the state read last, right before the
+		// write.
+		st, verr := stillStands()
+		if verr != nil {
+			return "", verr
+		}
+		if len(st.MySQLRunning) > 0 {
+			return "", fmt.Errorf("clone recipient %s does not answer (%v), and the mysql container of %s is running, so it may still be serving; not rolling it until it answers or stops",
+				target.Name, err, strings.Join(st.MySQLRunning, ", "))
+		}
+		return "mysqld not running", nil
+	}
+	if err != nil || identity == "" {
+		return "", fmt.Errorf("clone recipient %s answers but its server cannot be identified (@@server_uuid: %v)", target.Name, err)
+	}
+	onSession := func(read func(context.Context) error) error {
+		return withMySQLSafetyTimeout(ctx, read)
+	}
+	var ro bool
+	if err := onSession(func(c context.Context) error { var e error; ro, e = sess.CheckReadOnly(c); return e }); err != nil {
+		return "", fmt.Errorf("clone recipient %s answers but its read_only could not be read: %w", target.Name, err)
+	}
+	if !ro {
 		return "", writable
-	case err == nil:
-		if ferr := withMySQLSafetyTimeout(ctx, func(c context.Context) error { return target.Checker.SetSuperReadOnly(c, true) }); ferr != nil {
-			return "", fmt.Errorf("clone recipient %s answers but could not be fenced: %w", target.Name, ferr)
-		}
-		ro, err = withMySQLSafetyTimeoutValue(ctx, target.Checker.CheckReadOnly)
-		if err != nil {
-			return "", fmt.Errorf("clone recipient %s answers but its fence could not be confirmed: %w", target.Name, err)
-		}
-		if !ro {
-			return "", writable
-		}
-		return "super_read_only", nil
 	}
-	// Unreachable: decided on the state read last, right before the write.
-	checkCtx, cancel = context.WithTimeout(ctx, keyringRollProbeTimeout)
-	st, verr := target.CloneRecipientValid(checkCtx)
-	cancel()
-	if verr != nil {
-		return "", verr
+	if err := onSession(func(c context.Context) error { return sess.SetSuperReadOnly(c, true) }); err != nil {
+		return "", fmt.Errorf("clone recipient %s answers but could not be fenced: %w", target.Name, err)
 	}
-	if st.PodServing {
-		return "", fmt.Errorf("clone recipient %s does not answer (%v) but a pod of it is Ready, so it may be serving; not rolling it", target.Name, err)
+	confirm := func(when string) error {
+		var sro bool
+		var snap mysql.GTIDSnapshot
+		if err := onSession(func(c context.Context) error {
+			var e error
+			if sro, e = sess.CheckSuperReadOnly(c); e != nil {
+				return e
+			}
+			snap, e = sess.ReadGTIDSnapshot(c)
+			return e
+		}); err != nil {
+			return fmt.Errorf("clone recipient %s: its fence could not be confirmed %s: %w", target.Name, when, err)
+		}
+		if !sro {
+			return fmt.Errorf("clone recipient %s: super_read_only reads OFF %s", target.Name, when)
+		}
+		if snap.ServerUUID != identity {
+			return fmt.Errorf("clone recipient %s: the server answering is %q, not the %q that was fenced", target.Name, snap.ServerUUID, identity)
+		}
+		return nil
 	}
-	return "pod not serving", nil
+	if err := confirm("after it was set"); err != nil {
+		return "", err
+	}
+	if _, err := stillStands(); err != nil {
+		return "", err
+	}
+	if err := confirm("before the write"); err != nil {
+		return "", err
+	}
+	return "super_read_only", nil
 }
 
 // withMySQLSafetyTimeoutValue is withMySQLSafetyTimeout for a read.
@@ -838,80 +894,172 @@ func withMySQLSafetyTimeoutValue[T any](ctx context.Context, read func(context.C
 	return v, err
 }
 
-// applyWatchingPrimary runs applyUpdate for site, which in production
-// writes the site's Deployment and waits up to 5 minutes for its rollout,
-// while it probes primary every tick. If primary stays unreachable for the
-// primary loss window, the apply's context is cancelled and the result is
-// errActivePrimaryLost, so the update ends and releases its claim on the
-// sites, which holds off emergency failover, instead of sitting out the
-// rollout of a pod that may never become Ready. A nil primary runs the
-// apply unwatched.
-func (u *UpdateController) applyWatchingPrimary(ctx context.Context, site string, primary mysql.Checker,
-	applyUpdate func(context.Context, string) error) error {
+// primaryWatch tracks whether the primary a rolled site depends on is still
+// the primary: writable, confirmed by a probe that answered read_only=OFF.
+// The ordered update holds the sites while it runs, which holds off
+// emergency failover and the re-assert of a fenced primary, so it must end
+// once the primary has not been confirmed writable for primaryLossWindow,
+// measured in elapsed time across a site's rollout and the wait that
+// follows it (one watch spans both). A primary that answers read-only (it
+// fenced itself, or was fenced) is not writable, and a probe that does not
+// answer counts for no more than the time it took: each is bounded by the
+// time left in the window.
+type primaryWatch struct {
+	primary mysql.Checker
+	window  time.Duration
+
+	mu         sync.Mutex
+	writableAt time.Time
+	last       string
+}
+
+// newPrimaryWatch starts a watch of primary, taken as writable now; nil
+// for a nil primary (nothing is watched).
+func (u *UpdateController) newPrimaryWatch(primary mysql.Checker) *primaryWatch {
 	if primary == nil {
-		return applyUpdate(ctx, site)
+		return nil
 	}
-	applyCtx, cancel := context.WithCancel(ctx)
+	window := u.primaryLossWindow
+	if window <= 0 {
+		window = defaultActivePrimaryLossWindow
+	}
+	return &primaryWatch{primary: primary, window: window, writableAt: time.Now(), last: "not probed yet"}
+}
+
+// remaining is the time left before the primary counts as lost.
+func (w *primaryWatch) remaining() time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return time.Until(w.writableAt.Add(w.window))
+}
+
+func (w *primaryWatch) lostErr() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return fmt.Errorf("%w: not confirmed writable for %s (last probe: %s)", errActivePrimaryLost, w.window, w.last)
+}
+
+// check probes the primary once and returns errActivePrimaryLost once it
+// has not been confirmed writable for the window, or ctx's error when ctx
+// ends first. The probe is abandoned when the window closes, even if the
+// driver has not returned yet.
+func (w *primaryWatch) check(ctx context.Context) error {
+	left := w.remaining()
+	if left <= 0 {
+		return w.lostErr()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, min(mysqlSafetyProbeTimeout, left))
+	defer cancel()
+	start := time.Now()
+	type answer struct {
+		readOnly bool
+		err      error
+	}
+	answers := make(chan answer, 1)
+	go func() {
+		ro, err := w.primary.CheckReadOnly(probeCtx)
+		answers <- answer{ro, err}
+	}()
+	var a answer
+	select {
+	case a = <-answers:
+	case <-probeCtx.Done():
+		a = answer{err: probeCtx.Err()}
+	}
+	if ctx.Err() != nil {
+		// A cancelled update (shutdown, lost leadership) is not evidence
+		// about the primary.
+		return ctx.Err()
+	}
+	w.mu.Lock()
+	switch {
+	case a.err == nil && !a.readOnly:
+		w.writableAt, w.last = start, "writable"
+	case a.err == nil:
+		w.last = "read_only=ON"
+	default:
+		w.last = a.err.Error()
+	}
+	w.mu.Unlock()
+	if w.remaining() <= 0 {
+		return w.lostErr()
+	}
+	return nil
+}
+
+// sleep waits for the next probe: a tick, or less when the window closes
+// sooner. It returns ctx's error when ctx ends first.
+func (w *primaryWatch) sleep(ctx context.Context, tick time.Duration) error {
+	d := tick
+	if left := w.remaining(); left < d {
+		d = max(left, 0)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
+
+// whileWatching runs fn while it watches the primary. If the primary is
+// lost (primaryWatch.check), fn's context is cancelled and the result is
+// errActivePrimaryLost, whatever fn returned. A nil watch runs fn as is.
+func (u *UpdateController) whileWatching(ctx context.Context, watch *primaryWatch, fn func(context.Context) error) error {
+	if watch == nil {
+		return fn(ctx)
+	}
+	fnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	lost := make(chan error, 1)
 	done := make(chan struct{})
 	watched := make(chan struct{})
 	go func() {
 		defer close(watched)
-		threshold := u.primaryLossThreshold()
-		failures := 0
 		for {
+			if err := watch.sleep(fnCtx, u.tickInterval); err != nil {
+				return
+			}
 			select {
 			case <-done:
 				return
-			case <-applyCtx.Done():
-				return
-			case <-time.After(u.tickInterval):
-			}
-			perr := withMySQLSafetyTimeout(applyCtx, func(c context.Context) error {
-				_, err := primary.CheckReadOnly(c)
-				return err
-			})
-			switch {
-			case perr == nil:
-				failures = 0
-			case applyCtx.Err() != nil:
-				return
 			default:
-				failures++
-				if failures >= threshold {
-					lost <- perr
+			}
+			if err := watch.check(fnCtx); err != nil {
+				if errors.Is(err, errActivePrimaryLost) {
+					lost <- err
 					cancel()
-					return
 				}
+				return
 			}
 		}
 	}()
-	err := applyUpdate(applyCtx, site)
+	err := fn(fnCtx)
 	close(done)
+	cancel()
 	<-watched
 	select {
-	case perr := <-lost:
-		u.logger.Warn("ordered update: active primary lost while rolling a site; ending the update",
-			"site", site, "error", perr)
-		return fmt.Errorf("%w: %v", errActivePrimaryLost, perr)
+	case lerr := <-lost:
+		return lerr
 	default:
 	}
 	return err
 }
 
-// primaryLossThreshold is how many consecutive failed probes of the
-// primary, one per tick, span the primary loss window. N probes span N-1
-// ticks: the first failure opens the window rather than consuming part of
-// it.
-func (u *UpdateController) primaryLossThreshold() int {
-	threshold := 2
-	if u.tickInterval > 0 {
-		if n := int((u.primaryLossWindow+u.tickInterval-1)/u.tickInterval) + 1; n > threshold {
-			threshold = n
-		}
+// applyWatchingPrimary runs applyUpdate for site, which in production
+// writes the site's Deployment and waits up to 5 minutes for its rollout,
+// under watch: a primary not confirmed writable for the loss window ends
+// the apply with errActivePrimaryLost, so the update releases its claim on
+// the sites, which holds off emergency failover, instead of sitting out the
+// rollout of a pod that may never become Ready.
+func (u *UpdateController) applyWatchingPrimary(ctx context.Context, site string, watch *primaryWatch,
+	applyUpdate func(context.Context, string) error) error {
+	err := u.whileWatching(ctx, watch, func(c context.Context) error { return applyUpdate(c, site) })
+	if errors.Is(err, errActivePrimaryLost) {
+		u.logger.Warn("ordered update: active primary lost while rolling a site; ending the update",
+			"site", site, "error", err)
 	}
-	return threshold
+	return err
 }
 
 func (u *UpdateController) requireDirectReplica(ctx context.Context, target UpdateTarget) error {
@@ -974,8 +1122,17 @@ func (u *UpdateController) waitForReplicaReadyWatching(ctx context.Context, chec
 // out returns a *PodNotReadyError carrying the last probe's reason,
 // whatever MySQL reported.
 func (u *UpdateController) waitForRolledSite(ctx context.Context, target UpdateTarget, expected string, primary mysql.Checker, timeout time.Duration) error {
-	return u.waitForRolled(ctx, target, primary, timeout, "direct replication", func() bool {
-		return directReplicaReady(ctx, target.Checker, expected, func() error { return u.startReplica(ctx, target, primary) })
+	return u.waitForRolledSiteWatched(ctx, target, expected, primary, u.newPrimaryWatch(primary), timeout)
+}
+
+// waitForRolledSiteWatched is waitForRolledSite under an existing watch of
+// the primary, which started with the site's rollout.
+func (u *UpdateController) waitForRolledSiteWatched(ctx context.Context, target UpdateTarget, expected string, primary mysql.Checker,
+	watch *primaryWatch, timeout time.Duration) error {
+	return u.whileWatching(ctx, watch, func(c context.Context) error {
+		return u.waitForRolled(c, target, timeout, "direct replication", func() bool {
+			return directReplicaReady(c, target.Checker, expected, func() error { return u.startReplica(c, target, primary) })
+		})
 	})
 }
 
@@ -984,20 +1141,20 @@ func (u *UpdateController) waitForRolledSite(ctx context.Context, target UpdateT
 // once its new pod is Ready and its MySQL answers read-only. Replication is
 // not started: the site may hold transactions the primary lacks, and the
 // clone that follows replaces its data and sets up its replication.
-func (u *UpdateController) waitForRolledCloneRecipient(ctx context.Context, target UpdateTarget, primary mysql.Checker, timeout time.Duration) error {
-	return u.waitForRolled(ctx, target, primary, timeout, "a read-only clone recipient", func() bool {
-		return fencedSiteReady(ctx, target.Checker)
+func (u *UpdateController) waitForRolledCloneRecipient(ctx context.Context, target UpdateTarget, watch *primaryWatch, timeout time.Duration) error {
+	return u.whileWatching(ctx, watch, func(c context.Context) error {
+		return u.waitForRolled(c, target, timeout, "a read-only clone recipient", func() bool {
+			return fencedSiteReady(c, target.Checker)
+		})
 	})
 }
 
 // waitForRolled waits until mysqlReady reports the rolled site's MySQL
-// ready and its pod probe (when set) reports it Ready, watching primary
-// (when set) for loss. want names what mysqlReady waits for, for the
-// timeout error.
-func (u *UpdateController) waitForRolled(ctx context.Context, target UpdateTarget, primary mysql.Checker, timeout time.Duration,
+// ready and its pod probe (when set) reports it Ready. want names what
+// mysqlReady waits for, for the timeout error. The primary is watched by
+// the caller (whileWatching).
+func (u *UpdateController) waitForRolled(ctx context.Context, target UpdateTarget, timeout time.Duration,
 	want string, mysqlReady func() bool) error {
-	lossThreshold := u.primaryLossThreshold()
-	lost := 0
 	var pod PodReadiness
 	var podErr error
 	deadline := time.Now().Add(timeout)
@@ -1011,24 +1168,8 @@ func (u *UpdateController) waitForRolled(ctx context.Context, target UpdateTarge
 		if ready && podReady {
 			return nil
 		}
-		if primary != nil {
-			perr := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
-				_, err := primary.CheckReadOnly(probeCtx)
-				return err
-			})
-			switch {
-			case perr == nil:
-				lost = 0
-			case ctx.Err() != nil:
-				// A cancelled update (shutdown, lost leadership) is not
-				// evidence about the primary; do not report it as lost.
-				return ctx.Err()
-			default:
-				lost++
-				if lost >= lossThreshold {
-					return fmt.Errorf("%w: %v", errActivePrimaryLost, perr)
-				}
-			}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if time.Now().After(deadline) {
 			if !podReady {

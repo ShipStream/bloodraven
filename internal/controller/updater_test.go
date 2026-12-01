@@ -1240,25 +1240,44 @@ func TestWaitForReplicaReadyWatchingNilPrimaryKeepsOldBehavior(t *testing.T) {
 	}
 }
 
-// The first failed probe opens the loss window; it must not be counted as
-// part of it. With a 10 tick window the abort needs 11 consecutive failures
-// (10 intervals between the first and the last), not 10.
-func TestWaitForReplicaReadyWatchingLossWindowSpansConfiguredInterval(t *testing.T) {
+// The loss window is elapsed time since the primary was last confirmed
+// writable: a primary that never answers is lost no sooner than the window
+// after the wait began, after more than one probe.
+func TestWaitForReplicaReadyWatchingLossWindowIsElapsedTime(t *testing.T) {
 	logger := testutil.TestLogger()
 	uc := NewUpdateController(NewFailoverController(logger), logger)
 	uc.tickInterval = time.Millisecond
-	uc.primaryLossWindow = 10 * time.Millisecond
+	uc.primaryLossWindow = 50 * time.Millisecond
 	primary := &flakyReadOnlyChecker{FakeMySQL: &testutil.FakeMySQL{ReadOnlyVal: false}, failFor: -1}
 	follower := &testutil.FakeMySQL{ReadOnlyVal: true, ReplicaStatusVal: &mysql.ReplicaStatus{SourceHost: "primary-internal"}}
+	start := time.Now()
 	err := uc.waitForReplicaReadyWatching(context.Background(), follower, "primary-internal", primary, 30*time.Second)
 	if !errors.Is(err, errActivePrimaryLost) {
 		t.Fatalf("error = %v, want errActivePrimaryLost", err)
 	}
+	if took := time.Since(start); took < 50*time.Millisecond {
+		t.Fatalf("lost after %s, before the 50ms window", took)
+	}
 	primary.mu.Lock()
 	calls := primary.calls
 	primary.mu.Unlock()
-	if calls != 11 {
-		t.Fatalf("primary probed %d times before aborting, want 11 (window of 10 intervals plus the opening failure)", calls)
+	if calls < 2 {
+		t.Fatalf("primary probed %d times before it was declared lost", calls)
+	}
+}
+
+// A primary that answers read_only=ON is not the primary: answering does
+// not keep the update going.
+func TestWaitForReplicaReadyWatchingReadOnlyPrimaryIsLost(t *testing.T) {
+	logger := testutil.TestLogger()
+	uc := NewUpdateController(NewFailoverController(logger), logger)
+	uc.tickInterval = time.Millisecond
+	uc.primaryLossWindow = 20 * time.Millisecond
+	primary := &testutil.FakeMySQL{ReadOnlyVal: true}
+	follower := &testutil.FakeMySQL{ReadOnlyVal: true, ReplicaStatusVal: &mysql.ReplicaStatus{SourceHost: "primary-internal"}}
+	err := uc.waitForReplicaReadyWatching(context.Background(), follower, "primary-internal", primary, 30*time.Second)
+	if !errors.Is(err, errActivePrimaryLost) || !strings.Contains(err.Error(), "read_only=ON") {
+		t.Fatalf("error = %v, want errActivePrimaryLost naming read_only=ON", err)
 	}
 }
 
@@ -1305,20 +1324,18 @@ func TestExecuteTargetsAbortsOldActiveWaitWhenNewPrimaryIsLost(t *testing.T) {
 	}
 }
 
-// cancelOnCallChecker cancels the context during its at-th CheckReadOnly call
-// and fails every call, like a primary probe racing a shutdown.
+// cancelOnCallChecker cancels the context during its first CheckReadOnly
+// call and then does not answer until the loss window has passed, like a
+// primary probe racing a shutdown.
 type cancelOnCallChecker struct {
 	*testutil.FakeMySQL
 	cancel context.CancelFunc
-	at     int
-	calls  int
+	hold   time.Duration
 }
 
 func (c *cancelOnCallChecker) CheckReadOnly(context.Context) (bool, error) {
-	c.calls++
-	if c.calls == c.at {
-		c.cancel()
-	}
+	c.cancel()
+	time.Sleep(c.hold)
 	return false, errors.New("dial tcp: connection refused")
 }
 
@@ -1326,12 +1343,11 @@ func TestWaitForReplicaReadyWatchingReportsCancellationNotPrimaryLoss(t *testing
 	logger := testutil.TestLogger()
 	uc := NewUpdateController(NewFailoverController(logger), logger)
 	uc.tickInterval = time.Millisecond
-	uc.primaryLossWindow = 10 * time.Millisecond // 11 consecutive failures
+	uc.primaryLossWindow = 10 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// The cancellation lands on the probe that would otherwise be the one
-	// that trips the loss threshold.
-	primary := &cancelOnCallChecker{FakeMySQL: &testutil.FakeMySQL{}, cancel: cancel, at: 11}
+	// The cancellation lands on a probe that outlives the loss window.
+	primary := &cancelOnCallChecker{FakeMySQL: &testutil.FakeMySQL{}, cancel: cancel, hold: 30 * time.Millisecond}
 	follower := &testutil.FakeMySQL{ReadOnlyVal: true, ReplicaStatusVal: &mysql.ReplicaStatus{SourceHost: "primary-internal"}}
 	err := uc.waitForReplicaReadyWatching(ctx, follower, "primary-internal", primary, 5*time.Second)
 	if !errors.Is(err, context.Canceled) || errors.Is(err, errActivePrimaryLost) {
