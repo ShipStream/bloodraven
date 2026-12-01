@@ -183,6 +183,16 @@ type UpdateTarget struct {
 	// CloneRecipientHeld reports that the site's roll waits because its
 	// MySQL does not answer. Nil reports nothing beyond the log.
 	CloneRecipientHeld func(ctx context.Context, st CloneUnsealRollState, why string)
+	// Reseal is true when the site is escrowed after an abandoned clone
+	// hold and its pod still runs the writable keyring
+	// (UnsealReason=CloneAbandoned): its seal roll is due, and like a
+	// clone recipient it is rolled, after the same fence, also when it is
+	// not a direct replica, which a divergent recipient never is. The
+	// keyring roll check applies as for any site (the running keyring is
+	// the escrow it seals against), replication is not started on it, and
+	// a site that is not a direct replica is never the handoff target.
+	// CloneRecipientValid is then the reseal's check.
+	Reseal bool
 	// CloneRecipientValid, set with CloneRecipient, is asked right before
 	// the site's Deployment is written. It refuses when the clone that
 	// waits for the roll was withdrawn or superseded, the active site
@@ -455,7 +465,7 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		if direct != nil {
 			// A follower seen writable is never rolled as a clone
 			// recipient, whatever a later probe says.
-			if !follower.CloneRecipient || errors.Is(direct, errFollowerWritable) {
+			if !(follower.CloneRecipient || follower.Reseal) || errors.Is(direct, errFollowerWritable) {
 				u.logger.Warn("ordered update: retaining unsafe follower drift", "site", follower.Name, "error", direct)
 				continue
 			}
@@ -478,8 +488,13 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 				continue
 			}
 			u.setPhase(v1beta1.UpdatePhaseUpdateReplica)
-			u.logger.Info("ordered update: updating clone recipient that is not a direct replica",
-				"site", follower.Name, "reason", direct.Error(), "fence", fence)
+			if follower.Reseal {
+				u.logger.Info("ordered update: resealing a site whose clone did not complete; it is not a direct replica",
+					"site", follower.Name, "reason", direct.Error(), "fence", fence)
+			} else {
+				u.logger.Info("ordered update: updating clone recipient that is not a direct replica",
+					"site", follower.Name, "reason", direct.Error(), "fence", fence)
+			}
 		} else {
 			u.setPhase(v1beta1.UpdatePhaseUpdateReplica)
 			u.logger.Info("ordered update: updating follower", "site", follower.Name)
@@ -849,15 +864,19 @@ func heldError(keyring *KeyringRollHeldError, clone *CloneRecipientHeldError) er
 // update reports it (CloneRecipientHeld) and retries; the roll goes ahead
 // once the site answers.
 func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target UpdateTarget) (string, error) {
+	kind := "clone recipient"
+	if target.Reseal {
+		kind = "resealing site"
+	}
 	if target.CloneRecipientValid == nil {
-		return "", fmt.Errorf("clone recipient %s: nothing confirms the clone still waits for this roll", target.Name)
+		return "", fmt.Errorf("%s %s: nothing confirms it still waits for this roll", kind, target.Name)
 	}
 	stillStands := func() (CloneUnsealRollState, error) {
 		checkCtx, cancel := context.WithTimeout(ctx, keyringRollProbeTimeout)
 		defer cancel()
 		return target.CloneRecipientValid(checkCtx)
 	}
-	writable := fmt.Errorf("precondition: clone recipient %s is writable: %w", target.Name, errFollowerWritable)
+	writable := fmt.Errorf("precondition: %s %s is writable: %w", kind, target.Name, errFollowerWritable)
 
 	var sess mysql.Session
 	identity, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (string, error) {
@@ -876,20 +895,20 @@ func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target U
 		return u.unreachableCloneRecipient(target, err, stillStands)
 	}
 	if err != nil || identity == "" {
-		return "", fmt.Errorf("clone recipient %s answers but its server cannot be identified (@@server_uuid: %v)", target.Name, err)
+		return "", fmt.Errorf("%s %s answers but its server cannot be identified (@@server_uuid: %v)", kind, target.Name, err)
 	}
 	onSession := func(read func(context.Context) error) error {
 		return withMySQLSafetyTimeout(ctx, read)
 	}
 	var ro bool
 	if err := onSession(func(c context.Context) error { var e error; ro, e = sess.CheckReadOnly(c); return e }); err != nil {
-		return "", fmt.Errorf("clone recipient %s answers but its read_only could not be read: %w", target.Name, err)
+		return "", fmt.Errorf("%s %s answers but its read_only could not be read: %w", kind, target.Name, err)
 	}
 	if !ro {
 		return "", writable
 	}
 	if err := onSession(func(c context.Context) error { return sess.SetSuperReadOnly(c, true) }); err != nil {
-		return "", fmt.Errorf("clone recipient %s answers but could not be fenced: %w", target.Name, err)
+		return "", fmt.Errorf("%s %s answers but could not be fenced: %w", kind, target.Name, err)
 	}
 	confirm := func(when string) error {
 		var sro bool
@@ -902,13 +921,13 @@ func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target U
 			snap, e = sess.ReadGTIDSnapshot(c)
 			return e
 		}); err != nil {
-			return fmt.Errorf("clone recipient %s: its fence could not be confirmed %s: %w", target.Name, when, err)
+			return fmt.Errorf("%s %s: its fence could not be confirmed %s: %w", kind, target.Name, when, err)
 		}
 		if !sro {
-			return fmt.Errorf("clone recipient %s: super_read_only reads OFF %s", target.Name, when)
+			return fmt.Errorf("%s %s: super_read_only reads OFF %s", kind, target.Name, when)
 		}
 		if snap.ServerUUID != identity {
-			return fmt.Errorf("clone recipient %s: the server answering is %q, not the %q that was fenced", target.Name, snap.ServerUUID, identity)
+			return fmt.Errorf("%s %s: the server answering is %q, not the %q that was fenced", kind, target.Name, snap.ServerUUID, identity)
 		}
 		return nil
 	}
@@ -933,12 +952,21 @@ func (u *UpdateController) unreachableCloneRecipient(target UpdateTarget, probeE
 		return "", err
 	}
 	why := fmt.Sprintf("its MySQL does not answer (%v)", probeErr)
-	u.logger.Warn("ordered update: holding clone recipient; its MySQL does not answer",
-		"site", target.Name, "reason", why, "pods", strings.Join(st.Diagnostics, "; "))
+	if target.Reseal {
+		u.logger.Warn("ordered update: holding the reseal of a site whose clone did not complete; its MySQL does not answer",
+			"site", target.Name, "reason", why)
+	} else {
+		u.logger.Warn("ordered update: holding clone recipient; its MySQL does not answer",
+			"site", target.Name, "reason", why, "pods", strings.Join(st.Diagnostics, "; "))
+	}
 	if target.CloneRecipientHeld != nil {
 		target.CloneRecipientHeld(context.WithoutCancel(context.Background()), st, why)
 	}
-	return "", fmt.Errorf("clone recipient %s: %s: %w", target.Name, why, errCloneRecipientUnreachable)
+	kind := "clone recipient"
+	if target.Reseal {
+		kind = "resealing site"
+	}
+	return "", fmt.Errorf("%s %s: %s: %w", kind, target.Name, why, errCloneRecipientUnreachable)
 }
 
 // withMySQLSafetyTimeoutValue is withMySQLSafetyTimeout for a read.

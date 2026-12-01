@@ -403,7 +403,8 @@ func (tm *TopologyManager) handOverCloneHoldRelease(site string) bool {
 	if tm.cloneHoldReleaseSite != "" && tm.cloneHoldReleaseSite != site {
 		return false
 	}
-	tm.cloneHoldReleaseSite = site
+	// A clone settled by a later look never had its bootstrap complete.
+	tm.cloneHoldReleaseSite, tm.cloneHoldReleaseCompleted = site, false
 	return true
 }
 

@@ -7594,6 +7594,7 @@ spec:
                           - Bootstrap
                           - Clone
                           - Rotation
+                          - CloneAbandoned
                           type: string
                         unsealTime:
                           description: |-
@@ -17410,6 +17411,7 @@ spec:
                           - Bootstrap
                           - Clone
                           - Rotation
+                          - CloneAbandoned
                           type: string
                         unsealTime:
                           description: |-

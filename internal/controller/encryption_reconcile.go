@@ -802,11 +802,17 @@ func (r *MysqlFailoverGroupReconciler) rotationAllowed(fg *v1beta1.MysqlFailover
 // must retry after the pod has rolled. A first stamp of UnsealReason=Clone
 // always returns false so the encryption reconciler observes the hold
 // before the clone starts.
+//
+// The group is read uncached, and a true answer is a hold this clone
+// acquired (acquireCloneHold): the informer cache can still show a Clone
+// hold that a release has already turned into CloneAbandoned, and a clone
+// started on such a hold would run while the encryption reconciler escrows
+// and reseals the site.
 func (r *MysqlFailoverGroupReconciler) RequestKeyringUnseal(
 	ctx context.Context, nn types.NamespacedName, site string,
 ) (bool, error) {
 	var fg v1beta1.MysqlFailoverGroup
-	if err := r.Get(ctx, nn, &fg); err != nil {
+	if err := r.authorityReader().Get(ctx, nn, &fg); err != nil {
 		return false, fmt.Errorf("get failover group for keyring unseal: %w", err)
 	}
 	if !fg.Spec.EncryptionEnabled() {
@@ -825,7 +831,11 @@ func (r *MysqlFailoverGroupReconciler) RequestKeyringUnseal(
 	switch s.Phase {
 	case v1beta1.KeyringPhaseUnsealed, v1beta1.KeyringPhasePending:
 		if s.UnsealReason == v1beta1.UnsealReasonClone {
-			return r.deploymentReadyWithUnsealedKeyring(ctx, &fg, site)
+			ready, err := r.deploymentReadyWithUnsealedKeyring(ctx, &fg, site)
+			if err != nil || !ready {
+				return false, err
+			}
+			return r.acquireCloneHold(ctx, &fg, site)
 		}
 		if err := r.stampCloneUnseal(ctx, nn, site); err != nil {
 			return false, err
@@ -839,6 +849,34 @@ func (r *MysqlFailoverGroupReconciler) RequestKeyringUnseal(
 	r.Recorder.Eventf(&fg, corev1.EventTypeNormal, v1beta1.EventKeyringUnsealed,
 		"site %s unsealed for clone", site)
 	return false, nil
+}
+
+// cloneHoldAcquiredMessage is the site message a clone writes when it
+// acquires the site's Clone hold (acquireCloneHold).
+const cloneHoldAcquiredMessage = "unsealed for the clone that is starting; CLONE INSTANCE rewraps tablespace keys under a new master key"
+
+// acquireCloneHold re-establishes site's Clone hold for the clone about to
+// start, with a status write of fg (read uncached, held for a clone)
+// guarded by fg's resourceVersion. A write to the group
+// since that read (a release of the hold, a reseal step) makes it a
+// conflict: it reports false, and the next admission decides again from a
+// fresh read. Once it succeeds, the hold this clone starts on is the one
+// the API server holds: a release must read it after this write, and
+// every release checks first that no clone is being admitted or in flight.
+func (r *MysqlFailoverGroupReconciler) acquireCloneHold(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string) (bool, error) {
+	latest := fg.DeepCopy()
+	s := latest.Status.EncryptionAtRest.SiteEncryptionStatusByName(site)
+	if s == nil || s.UnsealReason != v1beta1.UnsealReasonClone {
+		return false, nil
+	}
+	s.Message = cloneHoldAcquiredMessage
+	if err := r.updateEncryptionStatus(ctx, latest); err != nil {
+		if apierrors.IsConflict(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("acquire the clone keyring hold of %s: %w", site, err)
+	}
+	return true, nil
 }
 
 // NotifyCloneComplete releases a Clone hold so the encryption reconciler
@@ -938,17 +976,24 @@ func (r *MysqlFailoverGroupReconciler) mutateSiteEncryption(
 		if err != nil || !write {
 			return err
 		}
-		if latest.Status.EncryptionAtRest != nil {
-			// This writer keeps the archive note as it finds it: the
-			// reconcile pass adds it, with its Event.
-			note := ""
-			if encryptionConditionNotesPlainArchive(&latest) {
-				note = pitrArchivePlainNote(&latest)
-			}
-			setEncryptionCondition(&latest, note)
-		}
-		return r.Status().Update(ctx, &latest)
+		return r.updateEncryptionStatus(ctx, &latest)
 	})
+}
+
+// updateEncryptionStatus writes fg's status, guarded by its
+// resourceVersion, with the encryption condition recomputed from its
+// sites.
+func (r *MysqlFailoverGroupReconciler) updateEncryptionStatus(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) error {
+	if fg.Status.EncryptionAtRest != nil {
+		// This writer keeps the archive note as it finds it: the
+		// reconcile pass adds it, with its Event.
+		note := ""
+		if encryptionConditionNotesPlainArchive(fg) {
+			note = pitrArchivePlainNote(fg)
+		}
+		setEncryptionCondition(fg, note)
+	}
+	return r.Status().Update(ctx, fg)
 }
 
 func (r *MysqlFailoverGroupReconciler) deploymentReadyWithUnsealedKeyring(

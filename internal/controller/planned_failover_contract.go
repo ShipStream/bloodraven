@@ -883,6 +883,9 @@ type ManagerWiring struct {
 	HoldFrom               *PlannedHold                   // nil = no hold
 	PendingRotations       []string
 	RetiringUpdateInFlight bool
+	// RetiringCloneHoldSweep: a retiring manager's clone-hold sweep is
+	// still running (TopologyManager.predecessorCloneHoldSweep).
+	RetiringCloneHoldSweep bool
 	RetiringBusy           func() bool // nil when no retiring manager
 	// Predecessors are the group's retiring managers. Their in-memory
 	// failover records (an ordered-update handoff recorded on a manager

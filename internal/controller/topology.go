@@ -958,10 +958,50 @@ type TopologyManager struct {
 	recloneCompletedSite  string
 	recloneCompletedOwner string
 
-	// cloneHoldReleaseSite retries NotifyCloneComplete after a finished
-	// bootstrap whose release write failed. Poll retries only the
-	// release — it must not start another CLONE INSTANCE.
-	cloneHoldReleaseSite string
+	// cloneHoldReleaseSite retries the release of a Clone keyring hold
+	// after a finished bootstrap whose release write failed, or that a
+	// clone's settlement handed over. Poll retries only the release — it
+	// must not start another CLONE INSTANCE. cloneHoldReleaseCompleted is
+	// true when the bootstrap completed (releaseCloneHoldOf).
+	cloneHoldReleaseSite      string
+	cloneHoldReleaseCompleted bool
+
+	// cloneHeldSites are the sites the group's status shows held
+	// Unsealed for a clone (UnsealReason=Clone), as the runner last read
+	// them, and cloneHoldUnclaimed counts, per held site, the polls in a
+	// row in which nothing wanted that hold. releaseAbandonedCloneHolds
+	// releases a hold nothing has wanted for long enough. Both come from
+	// durable state (the status and the requests the runner reads from
+	// the group), so an operator restart loses nothing. Protected by mu.
+	cloneHeldSites     []string
+	cloneHoldUnclaimed map[string]int
+	// cloneHoldWanted records, per site, the last poll in which a clone of
+	// it was asked for (noteCloneHoldWantedLocked). Protected by mu.
+	cloneHoldWanted map[string]uint64
+	// cloneHoldSweeping is set while a sweep runs (sweepCloneHolds), and
+	// cloneHoldReleasing names the site whose hold it is releasing:
+	// startBootstrapFor admits no clone into it meanwhile. Protected by
+	// mu. cloneHoldSweeps counts running sweeps.
+	cloneHoldSweeping  bool
+	cloneHoldReleasing string
+	cloneHoldSweeps    sync.WaitGroup
+	// predecessorCloneHoldSweep is set while a manager this one replaced
+	// may still be inside a clone-hold sweep: its release guard
+	// (cloneHoldReleasing) is its own, so this manager admits no clone
+	// until the runner has joined that sweep (retireManagerLocked).
+	// Protected by mu.
+	predecessorCloneHoldSweep bool
+	// cloneHoldKept names held sites whose release was refused because
+	// they cannot be sealed again (errAbandonedCloneHoldKept); they are
+	// not tried again while they stay held. Protected by mu.
+	cloneHoldKept map[string]bool
+
+	// resealSites are the sites the group's status shows escrowed after
+	// an abandoned clone hold, waiting for their seal roll
+	// (UnsealReason=CloneAbandoned, Phase=Escrowed), as the runner last
+	// read them. The ordered update reseals them even when they are not
+	// direct replicas (UpdateTarget.Reseal). Protected by mu.
+	resealSites []string
 
 	// StatusCallback is invoked after each poll cycle that produces a state change.
 	// The runner sets this to push status updates to the CR.
@@ -4001,6 +4041,21 @@ type CloneUnsealRollState struct {
 	// pods (node, mysql container state), for the administrator. They are
 	// never taken as proof that a mysqld stopped.
 	Diagnostics []string
+	// Held is true when the site is Unsealed for a clone
+	// (UnsealReason=Clone), read uncached.
+	Held bool
+	// Rolling is true when the site's Deployment is rolling out a new
+	// template or its new pods are not yet available: the controller has
+	// not observed its generation, it has fewer updated or more total
+	// replicas than desired, or its Progressing condition does not report
+	// NewReplicaSetAvailable (a stalled rollout, ProgressDeadlineExceeded,
+	// is not rolling). A Deployment without that condition counts as
+	// rolling while it has fewer Ready replicas than desired.
+	Rolling bool
+	// ResealDue is true when the site is Escrowed after an abandoned clone
+	// hold (UnsealReason=CloneAbandoned) and its Deployment still renders
+	// the writable keyring: its seal roll is due (UpdateTarget.Reseal).
+	ResealDue bool
 }
 
 // cloneUnsealIntent is a clone deferred until its recipient's pod rolls
@@ -4203,12 +4258,12 @@ func (tm *TopologyManager) crossSiteRetryReady() bool {
 // its keyring unseal (cloneRecipient, "" for none) is rolled whatever its
 // replication: its data is about to be replaced, and it is usually being
 // recloned because it does not replicate (UpdateTarget.CloneRecipient).
-func (tm *TopologyManager) hasUpdatableFollower(activeName, activeHost string, drifted map[string]bool, cloneRecipient string) bool {
+func (tm *TopologyManager) hasUpdatableFollower(activeName, activeHost string, drifted map[string]bool, cloneRecipient string, reseal map[string]bool) bool {
 	for i := range tm.sites {
 		if tm.sites[i].name == activeName || !drifted[tm.sites[i].name] {
 			continue
 		}
-		if tm.sites[i].name == cloneRecipient {
+		if tm.sites[i].name == cloneRecipient || reseal[tm.sites[i].name] {
 			return true
 		}
 		if tm.sites[i].isHealthyReplica() &&
@@ -4278,6 +4333,12 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			cloneRecipient = in.site
 		}
 	}
+	reseal := map[string]bool{}
+	for _, site := range tm.resealSites {
+		if site != activeName && site != cloneRecipient {
+			reseal[site] = true
+		}
+	}
 	tm.mu.Unlock()
 	if activeName == "" {
 		return false
@@ -4319,13 +4380,22 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			HandoffBlocked:     tm.liveHandoffRefusal(site.name),
 			KeyringRollBlocked: tm.keyringRollProbe(site.name),
 			CloneRecipient:     site.name == cloneRecipient,
+			Reseal:             reseal[site.name],
 			CloneRecipientValid: func() func(context.Context) (CloneUnsealRollState, error) {
+				switch {
+				case site.name == cloneRecipient:
+					return tm.cloneRecipientWriteCheck(site.name, activeName)
+				case reseal[site.name]:
+					return tm.resealWriteCheck(site.name, activeName)
+				}
+				return nil
+			}(),
+			CloneRecipientHeld: func() func(context.Context, CloneUnsealRollState, string) {
 				if site.name != cloneRecipient {
 					return nil
 				}
-				return tm.cloneRecipientWriteCheck(site.name, activeName)
+				return tm.cloneRecipientHeldHook(site.name)
 			}(),
-			CloneRecipientHeld: tm.cloneRecipientHeldHook(site.name),
 		})
 	}
 	if drifted[activeName] {
@@ -4362,7 +4432,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			// unreachable, threads down) will fail requireDirectReplica and
 			// must not keep restarting the plan every poll. Only a replica
 			// that can actually be rolled unblocks this path.
-			if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted, cloneRecipient) {
+			if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted, cloneRecipient, reseal) {
 				tm.logger.Info("ordered update: deferring active-site update; no healthy promotable standby",
 					"active", activeName, "driftSites", driftSites)
 				return false
@@ -4370,7 +4440,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			tm.logger.Info("ordered update: updating drifted followers; active site has no healthy promotable standby",
 				"active", activeName, "driftSites", driftSites)
 		}
-	} else if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted, cloneRecipient) {
+	} else if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted, cloneRecipient, reseal) {
 		// Follower-only drift on sites that are not healthy direct replicas
 		// would be retained as unsafe by every attempt. Restarting such an
 		// attempt every poll would also keep old-primary recovery, which is
@@ -4511,6 +4581,28 @@ const orderedUpdateStallRetry = 30 * time.Second
 // sites for their keyring before it tries again.
 const keyringRollHoldRetry = 10 * time.Second
 
+// keyringGateTimeoutMax caps keyringGateTimeout.
+const keyringGateTimeoutMax = 3 * time.Second
+
+// keyringGateTimeout bounds the keyring gate's work for one clone
+// admission (its reads, and its status writes), which runs on the poll
+// loop: the poll interval, at least a second and at most
+// keyringGateTimeoutMax. A gate that does not answer in time delays the
+// next probe of each site by at most about one poll interval (3s at most;
+// failure detection takes failureThreshold probes), and the clone waits
+// for a later poll. A healthy API server answers the gate's few requests
+// in well under a second.
+func (tm *TopologyManager) keyringGateTimeout() time.Duration {
+	d := tm.cfg.PollIntervalDuration()
+	if d < time.Second {
+		d = time.Second
+	}
+	if d > keyringGateTimeoutMax {
+		d = keyringGateTimeoutMax
+	}
+	return d
+}
+
 // noteCloneUnsealWait records that the clone of recipient from donor
 // (source as in startBootstrapByName) waits for the recipient's pod to roll
 // onto the writable keyring, when the gate confirms that this is what it
@@ -4609,6 +4701,35 @@ func (tm *TopologyManager) cloneRecipientWriteCheck(site, active string) func(co
 		}
 		if !st.AwaitingRoll {
 			return st, fmt.Errorf("%s is no longer Unsealed for a clone with a Deployment that has not rolled", site)
+		}
+		return st, nil
+	}
+}
+
+// resealWriteCheck returns the UpdateTarget.CloneRecipientValid check for
+// a reseal target (UpdateTarget.Reseal): asked right before the ordered
+// update writes the site's Deployment, it refuses unless the active site
+// is still the one the update was planned with and the gate still reports
+// the site Escrowed after an abandoned clone hold with its seal roll due.
+func (tm *TopologyManager) resealWriteCheck(site, active string) func(context.Context) (CloneUnsealRollState, error) {
+	return func(ctx context.Context) (CloneUnsealRollState, error) {
+		tm.mu.RLock()
+		current := tm.activeSiteLocked()
+		tm.mu.RUnlock()
+		if current != active || site == active {
+			return CloneUnsealRollState{}, fmt.Errorf("the active site moved from %s to %q", active, current)
+		}
+		inspector, ok := tm.getKeyringGate().(CloneUnsealInspector)
+		if !ok {
+			return CloneUnsealRollState{}, fmt.Errorf("no clone gate can confirm that %s waits for its seal roll", site)
+		}
+		nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+		st, err := inspector.CloneUnsealRollState(ctx, nn, site)
+		if err != nil {
+			return st, fmt.Errorf("cannot confirm that %s waits for its seal roll: %w", site, err)
+		}
+		if !st.ResealDue {
+			return st, fmt.Errorf("%s is no longer escrowed after an abandoned clone with its seal roll due", site)
 		}
 		return st, nil
 	}
@@ -5344,6 +5465,33 @@ func (tm *TopologyManager) setReclonePendingLocked(site, owner string) {
 	tm.recloneRequestSeq++
 }
 
+// cloneInFlightLocked reports whether a bootstrap into site has been
+// committed and has not ended. Must hold tm.mu.
+func (tm *TopologyManager) cloneInFlightLocked(site string) bool {
+	switch tm.bootstrapPhase {
+	case BootstrapPhaseCloning, BootstrapPhaseRestarting, BootstrapPhaseSetupRepl:
+		return tm.bootstrapRecipient == site
+	}
+	return false
+}
+
+// SetCloneHeldSites replaces the sites the group's status shows held
+// Unsealed for a clone. The runner calls it on every sync, after it has
+// handed the group's reclone request to the manager.
+func (tm *TopologyManager) SetCloneHeldSites(sites []string) {
+	tm.mu.Lock()
+	tm.cloneHeldSites = append([]string(nil), sites...)
+	tm.mu.Unlock()
+}
+
+// SetResealSites replaces the sites the group's status shows escrowed
+// after an abandoned clone hold and waiting for their seal roll.
+func (tm *TopologyManager) SetResealSites(sites []string) {
+	tm.mu.Lock()
+	tm.resealSites = append([]string(nil), sites...)
+	tm.mu.Unlock()
+}
+
 // pendingRecloneRequest returns the identity of the pending reclone of
 // site, or 0 when none is pending for it.
 func (tm *TopologyManager) pendingRecloneRequest(site string) uint64 {
@@ -5383,7 +5531,13 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 	// same lock, so a clone can never start after a restore has frozen the
 	// topology or queued the recipient.
 	tm.mu.Lock()
-	if refused := tm.bootstrapAdmissionRefusedLocked(recipient); refused || tm.bootstrapAdmitting != "" {
+	if source != "reclone" || (request != 0 && tm.reclonePendingSite == recipient && tm.recloneRequestSeq == request) {
+		// Asked for, even if it cannot be admitted now: its keyring hold
+		// is wanted (releaseAbandonedCloneHolds).
+		tm.noteCloneHoldWantedLocked(recipient)
+	}
+	if refused := tm.bootstrapAdmissionRefusedLocked(recipient); refused || tm.bootstrapAdmitting != "" ||
+		tm.cloneHoldReleasing == recipient || tm.predecessorCloneHoldSweep {
 		tm.mu.Unlock()
 		if refused {
 			tm.noteBootstrapRefused(recipient, source)
@@ -5434,14 +5588,26 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 	// and the next poll cycle picks the bootstrap back up.
 	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
 	if gate := tm.getKeyringGate(); gate != nil {
-		ready, err := gate.RequestKeyringUnseal(ctx, nn, recipient)
+		// The gate reads the group uncached and may write its status (the
+		// hold's stamp or acquisition) on the poll loop: one deadline
+		// bounds all of it, so a slow API server defers the clone instead
+		// of the next probe of the primary.
+		timeout := tm.keyringGateTimeout()
+		gateCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		ready, err := gate.RequestKeyringUnseal(gateCtx, nn, recipient)
 		if err != nil {
+			if gateCtx.Err() != nil && ctx.Err() == nil {
+				tm.logger.Warn("bootstrap deferred: the keyring gate did not answer in time",
+					"recipient", recipient, "source", source, "timeout", timeout, "error", err)
+				return false
+			}
 			tm.logger.Error("bootstrap deferred: keyring unseal request failed",
 				"recipient", recipient, "error", err)
 			return false
 		}
 		if !ready {
-			tm.noteCloneUnsealWait(ctx, gate, nn, donor, recipient, source)
+			tm.noteCloneUnsealWait(gateCtx, gate, nn, donor, recipient, source)
 			tm.logger.Info("bootstrap deferred: waiting for the recipient keyring to be unsealed",
 				"recipient", recipient, "source", source)
 			return false
@@ -5505,14 +5671,15 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 			tm.logger.Info("clone restart not confirmed; keeping the recipient's keyring hold",
 				"recipient", recipient, "source", source)
 		} else {
+			completed := err == nil && !withdrawn
 			notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			notifyErr := gate.NotifyCloneComplete(notifyCtx, nn, recipient)
+			notifyErr := tm.releaseCloneHoldOf(notifyCtx, gate, nn, recipient, completed)
 			cancel()
 			if notifyErr != nil {
 				tm.logger.Error("could not release clone keyring hold",
 					"recipient", recipient, "error", notifyErr)
 				tm.mu.Lock()
-				tm.cloneHoldReleaseSite = recipient
+				tm.cloneHoldReleaseSite, tm.cloneHoldReleaseCompleted = recipient, completed
 				tm.mu.Unlock()
 			}
 		}
@@ -6952,8 +7119,9 @@ func (tm *TopologyManager) noteBootstrapRefused(recipient, source string) {
 // releaseCloneHold retries NotifyCloneComplete after a bootstrap whose
 // release write failed. It never starts a clone.
 func (tm *TopologyManager) releaseCloneHold(ctx context.Context) {
+	tm.releaseAbandonedCloneHolds(ctx)
 	tm.mu.RLock()
-	site := tm.cloneHoldReleaseSite
+	site, completed := tm.cloneHoldReleaseSite, tm.cloneHoldReleaseCompleted
 	tm.mu.RUnlock()
 	if site == "" {
 		return
@@ -6977,7 +7145,7 @@ func (tm *TopologyManager) releaseCloneHold(ctx context.Context) {
 	}
 	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
 	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	err := gate.NotifyCloneComplete(notifyCtx, nn, site)
+	err := tm.releaseCloneHoldOf(notifyCtx, gate, nn, site, completed)
 	cancel()
 	if err != nil {
 		tm.logger.Error("retrying clone keyring hold release", "site", site, "error", err)
@@ -6987,6 +7155,305 @@ func (tm *TopologyManager) releaseCloneHold(ctx context.Context) {
 	if tm.cloneHoldReleaseSite == site {
 		tm.cloneHoldReleaseSite = ""
 	}
+	tm.mu.Unlock()
+}
+
+// CloneHoldAbandoner is implemented by a KeyringGate that can release a
+// Clone keyring hold whose bootstrap did not complete (the reconciler).
+// Unlike NotifyCloneComplete, which follows a completed clone, it puts a
+// site whose pod never rolled straight back to Sealed against the escrow
+// it was sealed against (nothing was written to its keyring), and marks a
+// site whose pod rolled UnsealReason=CloneAbandoned, which lets the
+// ordered update reseal it although it is not a direct replica
+// (UpdateTarget.Reseal).
+type CloneHoldAbandoner interface {
+	ReleaseAbandonedCloneHold(ctx context.Context, nn types.NamespacedName, site string) error
+}
+
+// releaseCloneHoldOf releases site's Clone keyring hold at the end of its
+// bootstrap, or for a clone a later look settled. completed is true only
+// for a bootstrap that completed: the recipient is a fresh clone of the
+// donor that replicates from it, and resealing it is the ordered update's
+// normal seal roll (NotifyCloneComplete). Any other end (the clone failed,
+// was withdrawn before it ran, or was settled by a later look) may leave a
+// site that does not replicate, which only the reseal of an abandoned hold
+// can roll back to the sealed rendering. A hold that cannot be released
+// that way (no usable escrow, pod never rolled) is kept, as
+// releaseAbandonedCloneHolds would keep it.
+func (tm *TopologyManager) releaseCloneHoldOf(ctx context.Context, gate KeyringGate, nn types.NamespacedName, site string, completed bool) error {
+	if !completed {
+		if abandoner, ok := gate.(CloneHoldAbandoner); ok {
+			err := abandoner.ReleaseAbandonedCloneHold(ctx, nn, site)
+			if errors.Is(err, errAbandonedCloneHoldKept) {
+				tm.logger.Warn("abandoned clone keyring hold kept", "site", site, "reason", err.Error())
+				return nil
+			}
+			return err
+		}
+	}
+	return gate.NotifyCloneComplete(ctx, nn, site)
+}
+
+// cloneHoldUnclaimedPolls is how many polls in a row nothing may have
+// wanted a Clone keyring hold before releaseAbandonedCloneHolds releases
+// it, and cloneHoldReleaseGracePolls how many polls a manager runs before
+// it releases any: the requests that want a hold (a reclone annotation, the
+// restore queue, the operator's own reclone, an auto-clone) are read again
+// from durable state in the first polls after a start.
+// cloneHoldSweepBudget bounds one sweep's API work as a whole.
+const (
+	cloneHoldUnclaimedPolls    = 2
+	cloneHoldReleaseGracePolls = 3
+	cloneHoldSweepBudget       = 30 * time.Second
+)
+
+// cloneHoldClaimedLocked reports whether something wants site's Clone
+// keyring hold now: a reclone of it pending (also one being admitted), a
+// clone of it asked for (noteCloneHoldWantedLocked) or deferred for its
+// keyring this poll or the last, or a clone into it being admitted or in
+// flight. Must hold tm.mu.
+func (tm *TopologyManager) cloneHoldClaimedLocked(site string) bool {
+	if seen, ok := tm.cloneHoldWanted[site]; ok && seen+1 >= tm.pollSeq {
+		return true
+	}
+	return tm.reclonePendingSite == site ||
+		(tm.cloneUnseal != nil && tm.cloneUnseal.site == site && tm.cloneUnseal.poll+1 >= tm.pollSeq) ||
+		tm.bootstrapAdmitting == site || tm.cloneInFlightLocked(site)
+}
+
+// noteCloneHoldWantedLocked records that a clone of site was asked for in
+// this poll (startBootstrapFor), whether or not it could be admitted. It is
+// the hold's ownership, kept apart from the ordered update's eligibility
+// (cloneUnseal), which a clone loses while another actor holds the sites.
+// Must hold tm.mu for writing.
+func (tm *TopologyManager) noteCloneHoldWantedLocked(site string) {
+	if tm.cloneHoldWanted == nil {
+		tm.cloneHoldWanted = map[string]uint64{}
+	}
+	tm.cloneHoldWanted[site] = tm.pollSeq
+}
+
+// cloneHoldUndecidableLocked reports whether this poll cannot tell that a
+// hold is unwanted: the actors whose clone would claim it cannot ask now.
+// An ordered update is pending or running (it may be rolling a recipient,
+// or waiting for its pod to become Ready), a bootstrap is being admitted or
+// is in flight, the topology is frozen for an in-place restore, or the
+// auto-clone is suppressed. Such a poll restarts the count. Must hold
+// tm.mu.
+func (tm *TopologyManager) cloneHoldUndecidableLocked() bool {
+	return tm.deploymentUpdatePending || tm.deploymentUpdateRunning || tm.predecessorUpdateInFlight || tm.predecessorCloneHoldSweep ||
+		tm.bootstrapAdmitting != "" || !bootstrapIdlePhase(tm.bootstrapPhase) ||
+		tm.topologyFrozen || tm.autoBootstrapSuppressed
+}
+
+// releaseAbandonedCloneHolds releases a Clone keyring hold that no clone
+// will use (#322). The keyring gate holds a recipient Unsealed for its
+// clone when the clone is first deferred, before admission, and only a
+// bootstrap released it: a reclone dropped before its clone started
+// (withdrawn, cancelled by the restore queue, replaced, refused at
+// admission) left the site Unsealed, EncryptionAtRestReady degraded, for
+// good.
+//
+// It works from durable state, not from the events that dropped a request,
+// so it also cleans up after an operator restart: the held sites come from
+// the group's status (SetCloneHeldSites), and whether something wants a
+// hold from the requests the manager rebuilds from the group
+// (cloneHoldClaimedLocked). A manager's first cloneHoldReleaseGracePolls
+// polls do not count; after them a hold is released once nothing has
+// wanted it for cloneHoldUnclaimedPolls polls in a row in which that could
+// be told (cloneHoldUndecidableLocked) and the site's Deployment was not
+// rolling or waiting for its pod to become Ready
+// (CloneUnsealRollState.Rolling): a clone whose recipient is being rolled
+// for it cannot ask for it meanwhile. It is kept while the recorded clone
+// identities cannot be read, or while an earlier clone into the site has
+// no outcome: that clone's settlement releases it.
+//
+// The poll loop only starts a sweep (sweepCloneHolds), at most one at a
+// time; the sweep's API reads and writes run off the loop, so a slow API
+// server never delays the next probe of the primary. While the sweep
+// releases a site's hold, startBootstrapFor admits no clone into that site
+// (cloneHoldReleasing), and the sweep checks the claims again, under the
+// same lock, right before. A request that arrives after a release has the
+// gate hold the site again.
+func (tm *TopologyManager) releaseAbandonedCloneHolds(ctx context.Context) {
+	abandoner, ok := tm.getKeyringGate().(CloneHoldAbandoner)
+	if !ok {
+		return
+	}
+	inspector, ok := abandoner.(CloneUnsealInspector)
+	if !ok {
+		return
+	}
+	tm.mu.Lock()
+	if tm.cloneHoldSweeping || tm.retired {
+		// A sweep that has not finished leaves this poll uncounted.
+		tm.mu.Unlock()
+		return
+	}
+	if tm.cloneHoldUnclaimed == nil {
+		tm.cloneHoldUnclaimed = map[string]int{}
+	}
+	held := map[string]bool{}
+	undecidable := tm.cloneHoldUndecidableLocked()
+	var candidates []string
+	for _, site := range tm.cloneHeldSites {
+		held[site] = true
+		if undecidable || tm.cloneHoldClaimedLocked(site) {
+			tm.cloneHoldUnclaimed[site] = 0
+			continue
+		}
+		if tm.pollSeq <= cloneHoldReleaseGracePolls || tm.cloneHoldKept[site] {
+			continue
+		}
+		candidates = append(candidates, site)
+	}
+	for site := range tm.cloneHoldUnclaimed {
+		if !held[site] {
+			delete(tm.cloneHoldUnclaimed, site)
+		}
+	}
+	for site := range tm.cloneHoldKept {
+		if !held[site] {
+			delete(tm.cloneHoldKept, site)
+		}
+	}
+	for site, seen := range tm.cloneHoldWanted {
+		if !held[site] && seen+1 < tm.pollSeq {
+			delete(tm.cloneHoldWanted, site)
+		}
+	}
+	if len(candidates) == 0 {
+		tm.mu.Unlock()
+		return
+	}
+	tm.cloneHoldSweeping = true
+	tm.cloneHoldSweeps.Add(1)
+	tm.mu.Unlock()
+	slices.Sort(candidates)
+	go tm.sweepCloneHolds(ctx, abandoner, inspector, candidates)
+}
+
+// sweepCloneHolds is the off-loop part of releaseAbandonedCloneHolds: one
+// pass over the held sites nothing claimed at the poll that started it,
+// bounded as a whole by cloneHoldSweepBudget.
+func (tm *TopologyManager) sweepCloneHolds(ctx context.Context, abandoner CloneHoldAbandoner, inspector CloneUnsealInspector, candidates []string) {
+	defer func() {
+		tm.mu.Lock()
+		tm.cloneHoldSweeping = false
+		tm.mu.Unlock()
+		tm.cloneHoldSweeps.Done()
+	}()
+	deadline := time.Now().Add(cloneHoldSweepBudget)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+	// stillUnwanted re-checks, under tm.mu, what the poll checked.
+	stillUnwanted := func(site string) bool {
+		return !tm.retired && !tm.cloneHoldUndecidableLocked() && !tm.cloneHoldClaimedLocked(site)
+	}
+	for _, site := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
+		st, err := inspector.CloneUnsealRollState(ctx, nn, site)
+		if err != nil {
+			tm.logger.Debug("could not read whether an abandoned clone hold's site is rolling", "site", site, "error", err)
+			continue
+		}
+		tm.mu.Lock()
+		if !st.Held {
+			tm.mu.Unlock()
+			continue
+		}
+		if st.Rolling || !stillUnwanted(site) {
+			tm.cloneHoldUnclaimed[site] = 0
+			tm.mu.Unlock()
+			continue
+		}
+		tm.cloneHoldUnclaimed[site]++
+		due := tm.cloneHoldUnclaimed[site] >= cloneHoldUnclaimedPolls
+		tm.mu.Unlock()
+		if !due {
+			continue
+		}
+		if _, err := tm.loadCloneIdentities(ctx); err != nil {
+			tm.logger.Warn("abandoned clone keyring hold kept: the recorded clone identities cannot be read", "site", site, "error", err)
+			continue
+		}
+		if p, ok := tm.pendingCloneIdentity(site); ok && !p.decided && !p.restarted {
+			// A clone issued into the site earlier has no outcome yet;
+			// its settlement (settlePendingCloneIdentities) releases the
+			// hold.
+			continue
+		}
+		tm.mu.Lock()
+		if !stillUnwanted(site) || tm.cloneHoldReleasing != "" {
+			tm.cloneHoldUnclaimed[site] = 0
+			tm.mu.Unlock()
+			continue
+		}
+		tm.cloneHoldReleasing = site
+		tm.mu.Unlock()
+		// Not cut short when the manager stops: the runner joins this
+		// sweep before a replacement admits clones, and the join must
+		// mean no write is in flight. The budget still bounds it.
+		writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), time.Until(deadline))
+		err = abandoner.ReleaseAbandonedCloneHold(writeCtx, nn, site)
+		cancelWrite()
+		tm.mu.Lock()
+		tm.cloneHoldReleasing = ""
+		tm.mu.Unlock()
+		if errors.Is(err, errAbandonedCloneHoldKept) {
+			tm.logger.Warn("abandoned clone keyring hold kept", "site", site, "reason", err.Error())
+			tm.mu.Lock()
+			if tm.cloneHoldKept == nil {
+				tm.cloneHoldKept = map[string]bool{}
+			}
+			tm.cloneHoldKept[site] = true
+			tm.mu.Unlock()
+			continue
+		}
+		if err != nil {
+			tm.logger.Error("retrying the release of an abandoned clone keyring hold", "site", site, "error", err)
+			continue
+		}
+		tm.logger.Info("released the keyring hold of a clone that never started", "site", site)
+		tm.dropCloneHeld(site)
+	}
+}
+
+// waitCloneHoldSweeps blocks until no clone-hold sweep is running. On a
+// retired manager, which starts no further sweep, it is a join: once it
+// returns, no write of its sweeps is in flight.
+func (tm *TopologyManager) waitCloneHoldSweeps() {
+	tm.cloneHoldSweeps.Wait()
+}
+
+// cloneHoldSweepRunning reports whether a clone-hold sweep is running.
+func (tm *TopologyManager) cloneHoldSweepRunning() bool {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.cloneHoldSweeping
+}
+
+// setPredecessorCloneHoldSweep sets or clears the guard that keeps this
+// manager from admitting clones while a predecessor's sweep may still
+// write.
+func (tm *TopologyManager) setPredecessorCloneHoldSweep(v bool) {
+	tm.mu.Lock()
+	was := tm.predecessorCloneHoldSweep
+	tm.predecessorCloneHoldSweep = v
+	tm.mu.Unlock()
+	if was && !v {
+		tm.logger.Info("a replaced topology manager's clone-hold sweep ended; clones may be admitted")
+	}
+}
+
+// dropCloneHeld forgets site's hold until the runner reads it again.
+func (tm *TopologyManager) dropCloneHeld(site string) {
+	tm.mu.Lock()
+	tm.cloneHeldSites = slices.DeleteFunc(tm.cloneHeldSites, func(s string) bool { return s == site })
+	delete(tm.cloneHoldUnclaimed, site)
 	tm.mu.Unlock()
 }
 
