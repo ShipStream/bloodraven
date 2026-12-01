@@ -1036,12 +1036,14 @@ type SiteStatus struct {
 	// +optional
 	DivergenceComparedTo string `json:"divergenceComparedTo,omitempty"`
 
-	// SourceHost is the replication source reported by MySQL.
+	// SourceHost is the replication source reported by MySQL. Empty on the
+	// active site.
 	// +optional
 	SourceHost string `json:"sourceHost,omitempty"`
 
 	// SourceConvergenceState reports whether this follower directly follows
-	// the confirmed active primary.
+	// the confirmed active primary. Empty on the active site, which has no
+	// source: it is cleared when a site becomes the active site.
 	// +optional
 	SourceConvergenceState SourceConvergenceState `json:"sourceConvergenceState,omitempty"`
 

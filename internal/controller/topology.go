@@ -2505,6 +2505,9 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 	if tm.deploymentChanging == 0 && !tm.deploymentAwaitingObservation {
 		tm.deploymentAuthorityLocked(tm.desiredDNSSiteLocked())
 	}
+	// A snapshot published outside Poll (a promotion's own status write)
+	// must not carry the new active site's follower-era source record.
+	tm.clearActiveSourceConvergenceLocked()
 
 	sites := make([]SiteSnapshot, len(tm.sites))
 	for i := range tm.sites {

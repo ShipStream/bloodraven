@@ -157,3 +157,90 @@ func TestSourceConvergence_MutationFailuresAndSuppression(t *testing.T) {
 		})
 	}
 }
+
+// TestSourceConvergence_ClearsActiveSiteRecord pins #319: a follower whose
+// last convergence attempt failed keeps Pending/MutationFailed and its old
+// sourceHost when it is promoted, and the follower loop never looks at the
+// active site again. The record is cleared on the next poll whether or not
+// the active site is confirmed writable this poll, also when it was
+// restored from status after an operator restart, and only once.
+func TestSourceConvergence_ClearsActiveSiteRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		unconfirmed bool
+	}{
+		{name: "confirmed active"},
+		{name: "active failed its probe this poll", unconfirmed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lag := int64(0)
+			primary := &mockMySQL{gtidExecuted: convergenceTestGTID}
+			follower := &mockMySQL{readOnly: true, gtidExecuted: convergenceTestGTID, replicaStatusVal: &mysql.ReplicaStatus{
+				IORunning: true, SQLRunning: true, SourceHost: "mysql-primary-internal.ns.svc.cluster.local", SecondsBehindSource: &lag}}
+			tm := newConvergenceManager(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate}, primary, follower)
+			// The promoted site's follower-era record, as the runner
+			// restores it from status.
+			tm.SetSourceConvergence("primary", "mysql-follower-a-internal.ns.svc.cluster.local", sourceConvergencePending, sourceReasonMutationFailed)
+			tm.sites[0].probeFailed = tc.unconfirmed
+
+			_, changed := tm.checkSourceConvergence(context.Background(), []*mysql.ReplicaStatus{nil, follower.replicaStatusVal})
+			if !changed {
+				t.Fatal("clearing the active site's record was not reported as a status change")
+			}
+			if s := tm.sites[0]; s.sourceHost != "" || s.sourceConvergenceState != "" || s.sourceConvergenceReason != "" {
+				t.Fatalf("active site source record = %q %s/%s, want empty", s.sourceHost, s.sourceConvergenceState, s.sourceConvergenceReason)
+			}
+			for _, entry := range tm.Status().Sites {
+				if entry.Name == "primary" && (entry.SourceHost != "" || entry.SourceConvergenceState != "" || entry.SourceConvergenceReason != "") {
+					t.Fatalf("status reports the active site's follower-era record: %+v", entry)
+				}
+			}
+			if !tc.unconfirmed && tm.sites[1].sourceConvergenceState != sourceConvergenceConverged {
+				t.Fatalf("follower source state = %s, want Converged", tm.sites[1].sourceConvergenceState)
+			}
+			if _, changed := tm.checkSourceConvergence(context.Background(), []*mysql.ReplicaStatus{nil, follower.replicaStatusVal}); changed {
+				t.Fatal("second poll reported a change with nothing left to clear")
+			}
+		})
+	}
+}
+
+// TestSourceConvergence_SnapshotClearsActiveSiteRecord covers a snapshot
+// published outside Poll (a promotion's own status write): it never
+// carries the active site's follower-era record either.
+func TestSourceConvergence_SnapshotClearsActiveSiteRecord(t *testing.T) {
+	primary := &mockMySQL{gtidExecuted: convergenceTestGTID}
+	follower := &mockMySQL{readOnly: true, gtidExecuted: convergenceTestGTID}
+	tm := newConvergenceManager(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate}, primary, follower)
+	tm.SetSourceConvergence("primary", "mysql-follower-a-internal.ns.svc.cluster.local", sourceConvergencePending, sourceReasonMutationFailed)
+	tm.SetSourceConvergence("follower-a", "old-hop", sourceConvergencePending, sourceReasonSourceMismatch)
+
+	snap := tm.buildSnapshot(nil)
+	if snap.ActiveSite != "primary" {
+		t.Fatalf("snapshot active site = %q, want primary", snap.ActiveSite)
+	}
+	if s := snap.Sites[0]; s.SourceHost != "" || s.SourceConvergenceState != "" || s.SourceConvergenceReason != "" {
+		t.Fatalf("snapshot carries the active site's record: %q %s/%s", s.SourceHost, s.SourceConvergenceState, s.SourceConvergenceReason)
+	}
+	if s := snap.Sites[1]; s.SourceConvergenceState != sourceConvergencePending || s.SourceConvergenceReason != sourceReasonSourceMismatch {
+		t.Fatalf("follower record = %s/%s, want it kept", s.SourceConvergenceState, s.SourceConvergenceReason)
+	}
+}
+
+// TestSourceConvergence_KeepsRecordsWithoutUniqueActive: with two writable
+// sites there is no active site, so no record is cleared.
+func TestSourceConvergence_KeepsRecordsWithoutUniqueActive(t *testing.T) {
+	primary := &mockMySQL{gtidExecuted: convergenceTestGTID}
+	other := &mockMySQL{gtidExecuted: convergenceTestGTID}
+	tm := newConvergenceManager(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate}, primary, other)
+	tm.sites[1].state = state.StateWritable
+	tm.SetSourceConvergence("primary", "old-hop", sourceConvergencePending, sourceReasonMutationFailed)
+	tm.SetSourceConvergence("follower-a", "old-hop", sourceConvergenceBlocked, sourceReasonGTIDDiverged)
+
+	if _, changed := tm.checkSourceConvergence(context.Background(), []*mysql.ReplicaStatus{nil, nil}); changed {
+		t.Fatal("a record changed without a unique active site")
+	}
+	if tm.sites[0].sourceConvergenceState != sourceConvergencePending || tm.sites[1].sourceConvergenceState != sourceConvergenceBlocked {
+		t.Fatalf("records = %s, %s; want kept", tm.sites[0].sourceConvergenceState, tm.sites[1].sourceConvergenceState)
+	}
+}
