@@ -89,18 +89,26 @@ func (s *keyringPodSim) crashes() string {
 // template, and completes the Deployment's rollout status.
 func (s *keyringPodSim) startPod(site string) {
 	s.t.Helper()
+	if err := s.startPodE(site); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// startPodE is startPod returning its failure, for a caller that is not
+// the test's goroutine.
+func (s *keyringPodSim) startPodE(site string) error {
 	ctx := context.Background()
 	var d appsv1.Deployment
 	if err := s.c.Get(ctx, types.NamespacedName{Namespace: s.fg.Namespace, Name: resourceName(s.fg.Name, site)}, &d); err != nil {
-		s.t.Fatalf("get deployment %s: %v", site, err)
+		return fmt.Errorf("get deployment %s: %v", site, err)
 	}
 	var pods corev1.PodList
 	if err := s.c.List(ctx, &pods, client.InNamespace(s.fg.Namespace), client.MatchingLabels(d.Spec.Selector.MatchLabels)); err != nil {
-		s.t.Fatalf("list pods of %s: %v", site, err)
+		return fmt.Errorf("list pods of %s: %v", site, err)
 	}
 	for i := range pods.Items {
 		if err := s.c.Delete(ctx, &pods.Items[i]); err != nil {
-			s.t.Fatalf("delete pod %s: %v", pods.Items[i].Name, err)
+			return fmt.Errorf("delete pod %s: %v", pods.Items[i].Name, err)
 		}
 	}
 	s.mu.Lock()
@@ -116,23 +124,26 @@ func (s *keyringPodSim) startPod(site string) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: fmt.Sprintf("%s-%s-x", d.Name, hash), Namespace: d.Namespace, Labels: labels,
+			UID: types.UID(fmt.Sprintf("uid-%s-%s", d.Name, hash)),
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: d.Name + "-" + hash, UID: types.UID("rs-" + hash), Controller: &controller}},
 		},
 		Spec: *d.Spec.Template.Spec.DeepCopy(),
 	}
 	if err := s.c.Create(ctx, pod); err != nil {
-		s.t.Fatalf("create pod for %s: %v", site, err)
+		return fmt.Errorf("create pod for %s: %v", site, err)
 	}
-	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{
+		Type: corev1.PodReady, Status: corev1.ConditionTrue,
+	}}, ContainerStatuses: []corev1.ContainerStatus{{
 		Name: "mysql", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 	}}}
 	if err := s.c.Status().Update(ctx, pod); err != nil {
-		s.t.Fatalf("pod status for %s: %v", site, err)
+		return fmt.Errorf("pod status for %s: %v", site, err)
 	}
 	d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}
 	if err := s.c.Status().Update(ctx, &d); err != nil {
-		s.t.Fatalf("deployment status for %s: %v", site, err)
+		return fmt.Errorf("deployment status for %s: %v", site, err)
 	}
 
 	// The keyring the new pod's mysqld opens.
@@ -140,7 +151,7 @@ func (s *keyringPodSim) startPod(site string) {
 	if secret := podKeyringSecret(&pod.Spec); secret != "" {
 		var sec corev1.Secret
 		if err := s.c.Get(ctx, types.NamespacedName{Namespace: s.fg.Namespace, Name: secret}, &sec); err != nil {
-			s.t.Fatalf("keyring Secret %s of the new %s pod: %v", secret, site, err)
+			return fmt.Errorf("keyring Secret %s of the new %s pod: %v", secret, site, err)
 		}
 		raw = sec.Data[v1beta1.KeyringDataFileName]
 	}
@@ -150,6 +161,7 @@ func (s *keyringPodSim) startPod(site string) {
 		s.crashed[site] = "[MY-013279] Can't find key from keyring (pod " + pod.Name + ")"
 	}
 	s.mu.Unlock()
+	return nil
 }
 
 // podKeyringSecret is the escrow Secret a pod spec takes its keyring from:

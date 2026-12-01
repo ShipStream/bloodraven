@@ -222,10 +222,17 @@ func (tm *TopologyManager) plannedClaimBlockerLocked() string {
 // reports it with noteBootstrapRefused.
 const bootstrapRefusedRestoreHold = "the recipient is held by an in-place restore"
 
+// bootstrapRefusedRequestGone is claimBootstrap's reason when the reclone
+// request a reclone was admitted for is no longer the pending one.
+const bootstrapRefusedRequestGone = "the reclone request was withdrawn or replaced"
+
 // claimBootstrap starts a bootstrap of recipient unless another actor
 // holds the sites; it returns why not, or "", and the owner of a pending
-// reclone of recipient.
-func (tm *TopologyManager) claimBootstrap(recipient, source string) (recloneOwner, why string) {
+// reclone of recipient. A reclone (source "reclone") commits only while
+// the pending request is still request (recloneRequestSeq), checked under
+// the lock that commits Cloning: one withdrawn while its admission waited
+// (the donor check, the keyring gate) is not cloned.
+func (tm *TopologyManager) claimBootstrap(recipient, source string, request uint64) (recloneOwner, why string) {
 	if tm.predecessorMutating() {
 		return "", "a replaced topology manager is still changing the sites"
 	}
@@ -240,7 +247,10 @@ func (tm *TopologyManager) claimBootstrap(recipient, source string) (recloneOwne
 	if why := tm.bootstrapClaimRefusedLocked(); why != "" {
 		return "", why
 	}
-	if source == "reclone" && tm.reclonePendingSite == recipient {
+	if source == "reclone" {
+		if request == 0 || tm.reclonePendingSite != recipient || tm.recloneRequestSeq != request {
+			return "", bootstrapRefusedRequestGone
+		}
 		recloneOwner = tm.reclonePendingOwner
 	}
 	tm.bootstrapAdmitting = ""

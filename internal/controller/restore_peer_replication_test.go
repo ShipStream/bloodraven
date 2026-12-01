@@ -522,6 +522,7 @@ func TestStartBootstrap_RefusesArmedOrHeldRecipient(t *testing.T) {
 	tm.SetTopologyFrozen(false)
 	tm.SetRestoreReclonePending([]string{"dc2"})
 	tm.SetRestorePeerHold([]string{"dc2"}, nil, true)
+	tm.SetRecloneSite("dc2") // a reclone is admitted for its pending request
 	if !tm.startBootstrapByName(context.Background(), "dc1", "dc2", "reclone") {
 		t.Fatal("the reclone of a Draining site must be admitted")
 	}

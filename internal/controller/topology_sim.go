@@ -302,7 +302,7 @@ func (tm *TopologyManager) finishRecloneForSim(donor string, recipient *siteTrac
 	}
 	tm.mu.Lock()
 	if tm.reclonePendingSite == recipient.name {
-		tm.reclonePendingSite, tm.reclonePendingOwner = "", ""
+		tm.setReclonePendingLocked("", "")
 	}
 	recipient.sourceHost = ""
 	recipient.sourceConvergenceState = ""

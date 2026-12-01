@@ -1519,7 +1519,7 @@ func (tm *TopologyManager) requestOwnLossReclone() {
 	if site := tm.reclonePendingSite; site != "" && tm.reclonePendingOwner == recloneOwnerOwnLoss {
 		started := tm.bootstrapAdmitting == site || (tm.bootstrapRecipient == site && !bootstrapIdlePhase(tm.bootstrapPhase))
 		if !started {
-			tm.reclonePendingSite, tm.reclonePendingOwner = "", ""
+			tm.setReclonePendingLocked("", "")
 			withdrawn = site
 		}
 	}
@@ -1621,7 +1621,7 @@ func (tm *TopologyManager) requestOwnLossReclone() {
 			setWaiting(rec, fmt.Sprintf("%s; the next one is requested at %s",
 				ownLossRecloneFailuresText(rec.recloneFailures), rec.recloneRetryAfter.UTC().Format(time.RFC3339)))
 		default:
-			tm.reclonePendingSite, tm.reclonePendingOwner = name, recloneOwnerOwnLoss
+			tm.setReclonePendingLocked(name, recloneOwnerOwnLoss)
 			// A refusal by the check before the clone stays visible until
 			// that check passes.
 			setWaiting(rec, rec.recloneRefusal)
@@ -1758,7 +1758,7 @@ func (tm *TopologyManager) verifyOwnLossReclone(ctx context.Context, donor, reci
 		tm.mu.Lock()
 		running := tm.bootstrapRecipient == site && !bootstrapIdlePhase(tm.bootstrapPhase)
 		if tm.reclonePendingSite == site && tm.reclonePendingOwner == recloneOwnerOwnLoss && !running {
-			tm.reclonePendingSite, tm.reclonePendingOwner = "", ""
+			tm.setReclonePendingLocked("", "")
 		}
 		rec := tm.ownLoss[site]
 		first, changed := rec == nil, false

@@ -651,6 +651,16 @@ const (
 	// mid-keyring-rotation. The group stays without a writable primary
 	// until the site is `Sealed`.
 	EventKeyringPromotionRefused = "KeyringPromotionRefused"
+	// A clone into a site waits for its pod to roll onto the writable
+	// keyring, and the ordered update did not roll it: the site's MySQL
+	// does not answer, so it cannot be fenced, and an unreachable
+	// recipient is never rolled automatically (an isolated host can keep
+	// serving). The message lists the site's pods with their UIDs, nodes
+	// and last reported mysql container state, as diagnostics only. The
+	// roll goes ahead once the site answers; the update retries every 30
+	// seconds. See [Clone
+	// recipients](/docs/operations/failover#clone-recipients).
+	EventCloneRecipientRollHeld = "CloneRecipientRollHeld"
 )
 
 // Events: Restore. On: MysqlFailoverGroup.

@@ -205,7 +205,7 @@ func TestBootstrapFailure_ResolutionLatches(t *testing.T) {
 	}
 
 	// A new bootstrap and its failure start over.
-	if _, why := tm.claimBootstrap("dc2", "reclone"); why != "" {
+	if _, why := claimRecloneForTest(tm, "dc2"); why != "" {
 		t.Fatalf("setup: %s", why)
 	}
 	tm.mu.Lock()

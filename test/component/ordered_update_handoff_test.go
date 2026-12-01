@@ -274,11 +274,16 @@ func TestOrderedUpdate_RecoveryLeavesOldActiveToTheUpdater(t *testing.T) {
 	tm, uc, pdx, iad, clk := newHandoffPair(t)
 	var mu sync.Mutex
 	var applied []string
+	// The polls below stand in for the manager's poll loop, which never
+	// runs two polls at once: they wait for the poll that started the
+	// update to return.
+	outerPollDone := make(chan struct{})
 	tm.ApplyUpdate = func(ctx context.Context, site string) error {
 		mu.Lock()
 		applied = append(applied, site)
 		mu.Unlock()
 		if site == "pdx" {
+			<-outerPollDone
 			for i := 0; i < 6; i++ {
 				clk.Advance(2 * time.Second)
 				tm.Poll(ctx)
@@ -288,6 +293,7 @@ func TestOrderedUpdate_RecoveryLeavesOldActiveToTheUpdater(t *testing.T) {
 	}
 	tm.SetSpecDriftSites([]string{"pdx"})
 	tm.Poll(context.Background())
+	close(outerPollDone)
 	waitUpdateIdle(t, uc, func() bool {
 		mu.Lock()
 		defer mu.Unlock()

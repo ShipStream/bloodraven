@@ -183,13 +183,43 @@ func (tm *TopologyManager) recloneInProgress(site string) bool {
 		(tm.bootstrapPhase == BootstrapPhaseCloning || tm.bootstrapPhase == BootstrapPhaseRestarting || tm.bootstrapPhase == BootstrapPhaseSetupRepl)
 }
 
+// annotationReclonePending returns the site of a pending reclone that
+// came from the reclone annotation (not the operator's own reclone of a
+// site that lost its transactions) and has not started.
+func (tm *TopologyManager) annotationReclonePending() (string, bool) {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	site := tm.reclonePendingSite
+	if site == "" || tm.reclonePendingOwner == recloneOwnerOwnLoss || tm.recloneCompletedSite == site {
+		return "", false
+	}
+	running := tm.bootstrapRecipient == site &&
+		(tm.bootstrapPhase == BootstrapPhaseCloning || tm.bootstrapPhase == BootstrapPhaseRestarting || tm.bootstrapPhase == BootstrapPhaseSetupRepl)
+	return site, !running
+}
+
+// withdrawAnnotationReclone cancels the pending annotation reclone of site
+// (annotationReclonePending) and reports whether it did.
+func (tm *TopologyManager) withdrawAnnotationReclone(site string) bool {
+	if pending, ok := tm.annotationReclonePending(); !ok || pending != site {
+		return false
+	}
+	tm.cancelPendingReclone(site)
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.reclonePendingSite != site
+}
+
 func (tm *TopologyManager) cancelPendingReclone(site string) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	running := tm.bootstrapRecipient == site &&
 		(tm.bootstrapPhase == BootstrapPhaseCloning || tm.bootstrapPhase == BootstrapPhaseRestarting || tm.bootstrapPhase == BootstrapPhaseSetupRepl)
 	if tm.reclonePendingSite == site && !running {
-		tm.reclonePendingSite, tm.reclonePendingOwner = "", ""
+		tm.setReclonePendingLocked("", "")
+		// The withdrawn clone no longer lets the ordered update roll
+		// the site (cloneUnsealIntentLiveLocked checks the request too).
+		tm.clearCloneUnsealWaitLocked(site)
 		// A withdrawn request did not fail: a site that lacks its own
 		// transactions is asked for again as soon as nothing forbids it.
 		if rec := tm.ownLoss[site]; rec != nil {

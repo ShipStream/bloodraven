@@ -672,6 +672,24 @@ type TopologyManager struct {
 	// Protected by mu.
 	keyringRollRetryAt time.Time
 
+	// cloneRecipientRetryAt is when checkUpdate may start another attempt
+	// after one held an unreachable clone recipient
+	// (CloneRecipientHeldError). Protected by mu.
+	cloneRecipientRetryAt time.Time
+
+	// cloneUnseal is the clone whose start was last deferred until its
+	// recipient's pod runs the writable keyring (startBootstrapByName), or
+	// nil. Under OrderedUpdate that roll is a Deployment change only the
+	// ordered update applies, and a recipient is rarely a healthy direct
+	// replica (it is being recloned because it is not), so the update
+	// rolls it on this record instead (cloneUnsealIntentLiveLocked,
+	// UpdateTarget.CloneRecipient). Protected by mu.
+	cloneUnseal *cloneUnsealIntent
+
+	// pollSeq counts polls; a clone deferral is recorded with the poll
+	// that made it. Protected by mu.
+	pollSeq uint64
+
 	// updateStall is why the ordered update last stopped on a pod that is
 	// not Ready, empty when it is not stalled, and updateStallSite the site
 	// it stopped on. updateStallRetryAt is when checkUpdate may try again.
@@ -709,6 +727,15 @@ type TopologyManager struct {
 	// RecloneCompleteCallback. Protected by mu.
 	reclonePendingSite  string
 	reclonePendingOwner string
+	// recloneRequestSeq identifies the pending reclone request: it moves
+	// whenever reclonePendingSite is set or cleared
+	// (setReclonePendingLocked), and not when the request only changes
+	// owner. A reclone's admission carries the value it started with, and
+	// claimBootstrap commits the clone only while it is unchanged, so a
+	// request withdrawn (or replaced) while admission waited on the donor
+	// check or the keyring gate never becomes a CLONE INSTANCE. Protected
+	// by mu.
+	recloneRequestSeq uint64
 
 	// keyringGate, when set, is consulted before every clone into a
 	// site. Encryption-at-rest sites normally run with a read-only
@@ -1676,9 +1703,10 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 		deferred bool
 	}
 
-	tm.mu.RLock()
+	tm.mu.Lock()
+	tm.pollSeq++
 	pollAuthorityEpoch := tm.authorityEpoch
-	tm.mu.RUnlock()
+	tm.mu.Unlock()
 	pauseBefore := tm.sampleOwnWritePause()
 
 	// The sites' recorded server_uuids are loaded when the manager starts;
@@ -3946,6 +3974,47 @@ type KeyringGate interface {
 	NotifyCloneComplete(ctx context.Context, nn types.NamespacedName, site string) error
 }
 
+// CloneUnsealInspector is implemented by a KeyringGate that can tell,
+// without changing anything, whether a clone into a site waits for the
+// site's pod to roll onto the writable keyring (the reconciler). The
+// ordered update rolls such a site even when it is not a direct replica
+// (UpdateTarget.CloneRecipient), and asks again right before it writes the
+// site's Deployment. A gate without it never makes a site eligible.
+type CloneUnsealInspector interface {
+	CloneUnsealRollState(ctx context.Context, nn types.NamespacedName, site string) (CloneUnsealRollState, error)
+	// ReportCloneRecipientHeld records (a Warning Event) that the roll of
+	// site waits because its MySQL does not answer.
+	ReportCloneRecipientHeld(ctx context.Context, nn types.NamespacedName, site string, st CloneUnsealRollState, why string)
+}
+
+// CloneUnsealRollState is what CloneUnsealInspector reports about a site.
+type CloneUnsealRollState struct {
+	// AwaitingRoll is true when encryption at rest is on, the site is
+	// Unsealed for a clone (UnsealReason=Clone), and its Deployment does
+	// not render the writable keyring yet. The fields below are set only
+	// with it.
+	AwaitingRoll bool
+	// PodUIDs are the UIDs of the site's pods that may hold a mysqld
+	// (every pod of its Deployment that has not Succeeded or Failed).
+	PodUIDs []string
+	// Diagnostics describe what Kubernetes reports about each of those
+	// pods (node, mysql container state), for the administrator. They are
+	// never taken as proof that a mysqld stopped.
+	Diagnostics []string
+}
+
+// cloneUnsealIntent is a clone deferred until its recipient's pod rolls
+// onto the writable keyring (startBootstrapByName). It is bound to the
+// clone that recorded it: the recipient, the donor (the active site), the
+// clone's source, and for a reclone the pending request. It lets the
+// ordered update roll that recipient only while all of them still hold
+// (cloneUnsealIntentLiveLocked).
+type cloneUnsealIntent struct {
+	site, donor, source string
+	// poll is the poll (TopologyManager.pollSeq) that recorded it.
+	poll uint64
+}
+
 // SetKeyringGate wires the encryption-at-rest clone gate. Safe to call
 // with nil to disable gating.
 func (tm *TopologyManager) SetKeyringGate(g KeyringGate) {
@@ -3994,8 +4063,7 @@ func (tm *TopologyManager) SetRecloneSiteFor(site, owner string) bool {
 		}
 		return false
 	}
-	tm.reclonePendingSite = site
-	tm.reclonePendingOwner = owner
+	tm.setReclonePendingLocked(site, owner)
 	return true
 }
 
@@ -4131,11 +4199,17 @@ func (tm *TopologyManager) crossSiteRetryReady() bool {
 // hasUpdatableFollower reports whether a drifted non-active site can be
 // rolled now. It matches requireDirectReplica: threads up and pointed at
 // the current primary. A wrong-source replica is "healthy" in the debounce
-// sense but is retained as unsafe.
-func (tm *TopologyManager) hasUpdatableFollower(activeName, activeHost string, drifted map[string]bool) bool {
+// sense but is retained as unsafe. The recipient of a clone that waits for
+// its keyring unseal (cloneRecipient, "" for none) is rolled whatever its
+// replication: its data is about to be replaced, and it is usually being
+// recloned because it does not replicate (UpdateTarget.CloneRecipient).
+func (tm *TopologyManager) hasUpdatableFollower(activeName, activeHost string, drifted map[string]bool, cloneRecipient string) bool {
 	for i := range tm.sites {
 		if tm.sites[i].name == activeName || !drifted[tm.sites[i].name] {
 			continue
+		}
+		if tm.sites[i].name == cloneRecipient {
+			return true
 		}
 		if tm.sites[i].isHealthyReplica() &&
 			canonicalSourceHost(tm.sites[i].sourceHost) == canonicalSourceHost(activeHost) {
@@ -4190,21 +4264,28 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 		return false
 	}
 
-	tm.mu.RLock()
+	tm.mu.Lock()
 	activeName := tm.activeSiteLocked()
 	updateAuthorityEpoch := tm.authorityEpoch
 	driftSites := append([]string(nil), tm.specDriftSites...)
 	refusedSites := append([]string(nil), tm.specRefusedSites...)
 	stallRetryAt := tm.updateStallRetryAt
 	keyringRetryAt := tm.keyringRollRetryAt
-	tm.mu.RUnlock()
+	cloneRetryAt := tm.cloneRecipientRetryAt
+	cloneRecipient := ""
+	if activeName != "" {
+		if in := tm.cloneUnsealIntentLiveLocked(activeName, true); in != nil {
+			cloneRecipient = in.site
+		}
+	}
+	tm.mu.Unlock()
 	if activeName == "" {
 		return false
 	}
 	if len(driftSites) == 0 {
 		return false
 	}
-	if tm.clock.Now().Before(stallRetryAt) || tm.clock.Now().Before(keyringRetryAt) {
+	if tm.clock.Now().Before(stallRetryAt) || tm.clock.Now().Before(keyringRetryAt) || tm.clock.Now().Before(cloneRetryAt) {
 		return false
 	}
 	drifted := make(map[string]bool, len(driftSites))
@@ -4237,6 +4318,14 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			PodReady:           tm.podReadyProbe(site.name),
 			HandoffBlocked:     tm.liveHandoffRefusal(site.name),
 			KeyringRollBlocked: tm.keyringRollProbe(site.name),
+			CloneRecipient:     site.name == cloneRecipient,
+			CloneRecipientValid: func() func(context.Context) (CloneUnsealRollState, error) {
+				if site.name != cloneRecipient {
+					return nil
+				}
+				return tm.cloneRecipientWriteCheck(site.name, activeName)
+			}(),
+			CloneRecipientHeld: tm.cloneRecipientHeldHook(site.name),
 		})
 	}
 	if drifted[activeName] {
@@ -4255,7 +4344,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			tm.mu.RLock()
 			block := tm.handoffBlockLocked(tm.sites[i].name)
 			tm.mu.RUnlock()
-			if block.rotation || block.reclonePending {
+			if block.rotation || block.reclonePending || tm.sites[i].name == cloneRecipient {
 				continue
 			}
 			if target := followerTarget(followers, tm.sites[i].name); target != nil && target.DivergenceBlocked {
@@ -4273,7 +4362,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			// unreachable, threads down) will fail requireDirectReplica and
 			// must not keep restarting the plan every poll. Only a replica
 			// that can actually be rolled unblocks this path.
-			if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted) {
+			if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted, cloneRecipient) {
 				tm.logger.Info("ordered update: deferring active-site update; no healthy promotable standby",
 					"active", activeName, "driftSites", driftSites)
 				return false
@@ -4281,7 +4370,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			tm.logger.Info("ordered update: updating drifted followers; active site has no healthy promotable standby",
 				"active", activeName, "driftSites", driftSites)
 		}
-	} else if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted) {
+	} else if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted, cloneRecipient) {
 		// Follower-only drift on sites that are not healthy direct replicas
 		// would be retained as unsafe by every attempt. Restarting such an
 		// attempt every poll would also keep old-primary recovery, which is
@@ -4348,11 +4437,17 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			tm.recordHandoffPromotion(ctx, activeName, target, promotionGTID)
 		})
 		var keyringHeld *KeyringRollHeldError
+		var cloneHeld *CloneRecipientHeldError
 		if errors.As(err, &keyringHeld) {
 			// Logged per site by the updater. The escrow that ends the
 			// hold takes seconds, so retry soon, not at poll frequency.
 			tm.mu.Lock()
 			tm.keyringRollRetryAt = tm.clock.Now().Add(keyringRollHoldRetry)
+			tm.mu.Unlock()
+		} else if errors.As(err, &cloneHeld) {
+			// Logged and reported (an Event) per site by the updater.
+			tm.mu.Lock()
+			tm.cloneRecipientRetryAt = tm.clock.Now().Add(cloneRecipientHoldRetry)
 			tm.mu.Unlock()
 		} else if err != nil {
 			tm.logger.Error("ordered update failed", "error", err)
@@ -4415,6 +4510,127 @@ const orderedUpdateStallRetry = 30 * time.Second
 // keyringRollHoldRetry is how long checkUpdate waits after an attempt held
 // sites for their keyring before it tries again.
 const keyringRollHoldRetry = 10 * time.Second
+
+// noteCloneUnsealWait records that the clone of recipient from donor
+// (source as in startBootstrapByName) waits for the recipient's pod to roll
+// onto the writable keyring, when the gate confirms that this is what it
+// waits for: the site is Unsealed for the clone and its Deployment does not
+// render the writable keyring yet. A deferral for anything else (a
+// rotation, a missing encryption status, a pod that has rolled and is not
+// Ready yet) drops any record for recipient instead.
+func (tm *TopologyManager) noteCloneUnsealWait(ctx context.Context, gate KeyringGate, nn types.NamespacedName, donor, recipient, source string) {
+	awaiting := false
+	if inspector, ok := gate.(CloneUnsealInspector); ok {
+		st, err := inspector.CloneUnsealRollState(ctx, nn, recipient)
+		if err != nil {
+			tm.logger.Warn("could not read whether the clone recipient's pod must roll", "recipient", recipient, "error", err)
+		}
+		awaiting = err == nil && st.AwaitingRoll
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if !awaiting {
+		if tm.cloneUnseal != nil && tm.cloneUnseal.site == recipient {
+			tm.cloneUnseal = nil
+		}
+		return
+	}
+	tm.cloneUnseal = &cloneUnsealIntent{site: recipient, donor: donor, source: source, poll: tm.pollSeq}
+}
+
+// clearCloneUnsealWait drops the record of recipient: its keyring is
+// ready, or the request for its clone was withdrawn.
+func (tm *TopologyManager) clearCloneUnsealWait(recipient string) {
+	tm.mu.Lock()
+	tm.clearCloneUnsealWaitLocked(recipient)
+	tm.mu.Unlock()
+}
+
+func (tm *TopologyManager) clearCloneUnsealWaitLocked(recipient string) {
+	if tm.cloneUnseal != nil && tm.cloneUnseal.site == recipient {
+		tm.cloneUnseal = nil
+	}
+}
+
+// cloneUnsealIntentLiveLocked returns the recorded clone deferral when it
+// still stands for an update whose active site is active: the recipient is
+// not the active site and the donor is; the clone is still admissible (no
+// in-place restore holds the recipient); a reclone's request is still
+// pending; and, when fresh is set, the deferral was recorded by this poll
+// or the one before (every poll repeats it while the clone waits, before
+// or after the update check depending on the clone's source). A record
+// that no longer stands is dropped. Must hold tm.mu for writing.
+func (tm *TopologyManager) cloneUnsealIntentLiveLocked(active string, fresh bool) *cloneUnsealIntent {
+	in := tm.cloneUnseal
+	if in == nil {
+		return nil
+	}
+	live := in.site != active && in.donor == active &&
+		!tm.bootstrapAdmissionRefusedLocked(in.site) &&
+		(in.source != "reclone" || tm.reclonePendingSite == in.site)
+	if !live {
+		tm.cloneUnseal = nil
+		return nil
+	}
+	if fresh && in.poll+1 < tm.pollSeq {
+		return nil
+	}
+	return in
+}
+
+// cloneRecipientWriteCheck returns the UpdateTarget.CloneRecipientValid
+// check for site: asked right before the ordered update writes the site's
+// Deployment, it refuses unless the clone deferral that made the site
+// eligible still stands for the active site the update was planned with
+// (whatever poll last repeated it: the update holds the sites, so the clone
+// does not get to repeat it) and the gate still reports the site Unsealed
+// for the clone with a Deployment that has not rolled. It also reports
+// which pods of the site run a mysqld.
+func (tm *TopologyManager) cloneRecipientWriteCheck(site, active string) func(context.Context) (CloneUnsealRollState, error) {
+	return func(ctx context.Context) (CloneUnsealRollState, error) {
+		tm.mu.Lock()
+		in := tm.cloneUnsealIntentLiveLocked(active, false)
+		current := tm.activeSiteLocked()
+		tm.mu.Unlock()
+		if in == nil || in.site != site {
+			return CloneUnsealRollState{}, fmt.Errorf("the clone into %s that waited for this roll was withdrawn, started or superseded", site)
+		}
+		if current != active {
+			return CloneUnsealRollState{}, fmt.Errorf("the active site moved from %s to %q", active, current)
+		}
+		inspector, ok := tm.getKeyringGate().(CloneUnsealInspector)
+		if !ok {
+			return CloneUnsealRollState{}, fmt.Errorf("no clone gate can confirm that %s waits for a roll", site)
+		}
+		nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+		st, err := inspector.CloneUnsealRollState(ctx, nn, site)
+		if err != nil {
+			return st, fmt.Errorf("cannot confirm that %s waits for a roll: %w", site, err)
+		}
+		if !st.AwaitingRoll {
+			return st, fmt.Errorf("%s is no longer Unsealed for a clone with a Deployment that has not rolled", site)
+		}
+		return st, nil
+	}
+}
+
+// cloneRecipientHeldHook returns the UpdateTarget.CloneRecipientHeld
+// callback for site, or nil when the gate cannot report.
+func (tm *TopologyManager) cloneRecipientHeldHook(site string) func(context.Context, CloneUnsealRollState, string) {
+	inspector, ok := tm.getKeyringGate().(CloneUnsealInspector)
+	if !ok {
+		return nil
+	}
+	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+	return func(ctx context.Context, st CloneUnsealRollState, why string) {
+		inspector.ReportCloneRecipientHeld(ctx, nn, site, st, why)
+	}
+}
+
+// cloneRecipientHoldRetry is how long checkUpdate waits after an attempt
+// held an unreachable clone recipient (CloneRecipientHeldError) before it
+// tries again: the hold ends only when the recipient answers.
+const cloneRecipientHoldRetry = 30 * time.Second
 
 // keyringRollProbe returns the UpdateTarget.KeyringRollBlocked check for
 // site, or nil when the runner wired none.
@@ -5121,9 +5337,39 @@ func (tm *TopologyManager) seedFreshDeploy(ctx context.Context) string {
 	return seed
 }
 
+// setReclonePendingLocked sets (site "" clears) the pending reclone
+// request and moves its identity (recloneRequestSeq). Must hold tm.mu.
+func (tm *TopologyManager) setReclonePendingLocked(site, owner string) {
+	tm.reclonePendingSite, tm.reclonePendingOwner = site, owner
+	tm.recloneRequestSeq++
+}
+
+// pendingRecloneRequest returns the identity of the pending reclone of
+// site, or 0 when none is pending for it.
+func (tm *TopologyManager) pendingRecloneRequest(site string) uint64 {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	if site == "" || tm.reclonePendingSite != site {
+		return 0
+	}
+	return tm.recloneRequestSeq
+}
+
 // startBootstrapByName kicks off the async bootstrap goroutine for the
-// named donor/recipient pair. Caller must hold no locks.
+// named donor/recipient pair. Caller must hold no locks. A reclone is
+// admitted for the request pending for recipient now; checkReclone passes
+// the one it read instead (startBootstrapFor).
 func (tm *TopologyManager) startBootstrapByName(ctx context.Context, donor, recipient, source string) bool {
+	var request uint64
+	if source == "reclone" {
+		request = tm.pendingRecloneRequest(recipient)
+	}
+	return tm.startBootstrapFor(ctx, donor, recipient, source, request)
+}
+
+// startBootstrapFor is startBootstrapByName for a reclone admitted for the
+// pending request request (recloneRequestSeq; ignored for other sources).
+func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipient, source string, request uint64) bool {
 	donorSite := tm.getSite(donor)
 	recipientSite := tm.getSite(recipient)
 	if donorSite == nil || recipientSite == nil {
@@ -5195,14 +5441,21 @@ func (tm *TopologyManager) startBootstrapByName(ctx context.Context, donor, reci
 			return false
 		}
 		if !ready {
+			tm.noteCloneUnsealWait(ctx, gate, nn, donor, recipient, source)
 			tm.logger.Info("bootstrap deferred: waiting for the recipient keyring to be unsealed",
 				"recipient", recipient, "source", source)
 			return false
 		}
 	}
-	recloneOwner, why := tm.claimBootstrap(recipient, source)
+	tm.clearCloneUnsealWait(recipient)
+	recloneOwner, why := tm.claimBootstrap(recipient, source, request)
 	if why == bootstrapRefusedRestoreHold {
 		tm.noteBootstrapRefused(recipient, source)
+		return false
+	}
+	if why == bootstrapRefusedRequestGone {
+		tm.logger.Info("bootstrap not started: the reclone request was withdrawn or replaced during admission",
+			"recipient", recipient, "source", source)
 		return false
 	}
 	if why != "" {
@@ -5274,7 +5527,7 @@ func (tm *TopologyManager) startBootstrapByName(ctx context.Context, donor, reci
 		}
 		tm.mu.Lock()
 		if source == "reclone" && tm.reclonePendingSite == recipient {
-			tm.reclonePendingSite = ""
+			tm.setReclonePendingLocked("", "")
 		}
 		if source == "reclone" && err == nil && recloneCallbackErr != nil {
 			tm.recloneCompletedSite = recipient
@@ -6752,6 +7005,7 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 	tm.mu.RLock()
 	site := tm.reclonePendingSite
 	owner := tm.reclonePendingOwner
+	request := tm.recloneRequestSeq
 	completedSite := tm.recloneCompletedSite
 	completedOwner := tm.recloneCompletedOwner
 	tm.mu.RUnlock()
@@ -6795,7 +7049,7 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 		tm.logger.Warn("reclone request dropped: the site awaits its post-restore reclone and its queue clones nothing now", "site", site)
 		tm.mu.Lock()
 		if tm.reclonePendingSite == site {
-			tm.reclonePendingSite, tm.reclonePendingOwner = "", ""
+			tm.setReclonePendingLocked("", "")
 		}
 		tm.mu.Unlock()
 		return false
@@ -6804,7 +7058,7 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 	if tm.bootstrap == nil || tm.bootstrapCfg.ReplUser == "" {
 		tm.logger.Error("reclone requested but bootstrap is not configured (missing replication credentials)")
 		tm.mu.Lock()
-		tm.reclonePendingSite = ""
+		tm.setReclonePendingLocked("", "")
 		tm.mu.Unlock()
 		return false
 	}
@@ -6813,7 +7067,7 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 	if recipient == nil {
 		tm.logger.Error("reclone requested for unknown site", "site", site)
 		tm.mu.Lock()
-		tm.reclonePendingSite = ""
+		tm.setReclonePendingLocked("", "")
 		tm.mu.Unlock()
 		return false
 	}
@@ -6826,7 +7080,7 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 	if donor.name == recipient.name {
 		tm.logger.Error("cannot reclone the active primary", "site", site)
 		tm.mu.Lock()
-		tm.reclonePendingSite = ""
+		tm.setReclonePendingLocked("", "")
 		tm.mu.Unlock()
 		return false
 	}
@@ -6864,7 +7118,10 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 		// production path.
 		return tm.finishRecloneForSim(donor.name, recipient)
 	}
-	if !tm.startBootstrapByName(ctx, donor.name, recipient.name, "reclone") {
+	// Admitted for the request read above: one withdrawn or replaced
+	// since (the archive tail wait, the donor check and the keyring gate
+	// all take time) is not cloned (claimBootstrap).
+	if !tm.startBootstrapFor(ctx, donor.name, recipient.name, "reclone", request) {
 		return false
 	}
 	tm.clearRecloneArchiveTail()
