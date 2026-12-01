@@ -963,6 +963,13 @@ type TopologyManager struct {
 	// release — it must not start another CLONE INSTANCE.
 	cloneHoldReleaseSite string
 
+	// abandonedCloneHolds names sites whose reclone request was dropped
+	// before its clone started (withdrawn, replaced, refused at the claim):
+	// the keyring gate may have held them Unsealed for the clone, and no
+	// bootstrap will release that hold. releaseAbandonedCloneHolds does,
+	// unless something still needs it. Protected by mu.
+	abandonedCloneHolds map[string]struct{}
+
 	// StatusCallback is invoked after each poll cycle that produces a state change.
 	// The runner sets this to push status updates to the CR.
 	StatusCallback func(TopologySnapshot)
@@ -5340,8 +5347,31 @@ func (tm *TopologyManager) seedFreshDeploy(ctx context.Context) string {
 // setReclonePendingLocked sets (site "" clears) the pending reclone
 // request and moves its identity (recloneRequestSeq). Must hold tm.mu.
 func (tm *TopologyManager) setReclonePendingLocked(site, owner string) {
+	if prev := tm.reclonePendingSite; prev != "" && prev != site && !tm.cloneInFlightLocked(prev) {
+		// Dropped before its clone started: a Clone keyring hold the gate
+		// stamped for it is now nobody's (a clone in flight releases its
+		// own when it ends).
+		tm.noteAbandonedCloneHoldLocked(prev)
+	}
 	tm.reclonePendingSite, tm.reclonePendingOwner = site, owner
 	tm.recloneRequestSeq++
+}
+
+// cloneInFlightLocked reports whether a bootstrap into site has been
+// committed and has not ended. Must hold tm.mu.
+func (tm *TopologyManager) cloneInFlightLocked(site string) bool {
+	switch tm.bootstrapPhase {
+	case BootstrapPhaseCloning, BootstrapPhaseRestarting, BootstrapPhaseSetupRepl:
+		return tm.bootstrapRecipient == site
+	}
+	return false
+}
+
+func (tm *TopologyManager) noteAbandonedCloneHoldLocked(site string) {
+	if tm.abandonedCloneHolds == nil {
+		tm.abandonedCloneHolds = map[string]struct{}{}
+	}
+	tm.abandonedCloneHolds[site] = struct{}{}
 }
 
 // pendingRecloneRequest returns the identity of the pending reclone of
@@ -5456,6 +5486,11 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 	if why == bootstrapRefusedRequestGone {
 		tm.logger.Info("bootstrap not started: the reclone request was withdrawn or replaced during admission",
 			"recipient", recipient, "source", source)
+		// The keyring gate above may just have held the recipient for
+		// this clone.
+		tm.mu.Lock()
+		tm.noteAbandonedCloneHoldLocked(recipient)
+		tm.mu.Unlock()
 		return false
 	}
 	if why != "" {
@@ -6952,6 +6987,7 @@ func (tm *TopologyManager) noteBootstrapRefused(recipient, source string) {
 // releaseCloneHold retries NotifyCloneComplete after a bootstrap whose
 // release write failed. It never starts a clone.
 func (tm *TopologyManager) releaseCloneHold(ctx context.Context) {
+	tm.releaseAbandonedCloneHolds(ctx)
 	tm.mu.RLock()
 	site := tm.cloneHoldReleaseSite
 	tm.mu.RUnlock()
@@ -6988,6 +7024,100 @@ func (tm *TopologyManager) releaseCloneHold(ctx context.Context) {
 		tm.cloneHoldReleaseSite = ""
 	}
 	tm.mu.Unlock()
+}
+
+// CloneHoldAbandoner is implemented by a KeyringGate that can release a
+// Clone keyring hold whose clone never started (the reconciler). Unlike
+// NotifyCloneComplete, which follows a clone and sends the site through
+// escrow, it puts a site whose pod never rolled straight back to Sealed
+// against the escrow it was sealed against: nothing was written to its
+// keyring.
+type CloneHoldAbandoner interface {
+	ReleaseAbandonedCloneHold(ctx context.Context, nn types.NamespacedName, site string) error
+}
+
+// releaseAbandonedCloneHolds releases the Clone keyring hold of each site
+// whose reclone was dropped before its clone started
+// (abandonedCloneHolds), so the site seals again instead of staying
+// Unsealed for a clone that will never come. A site keeps its hold, and
+// its entry is dropped, when something still needs the hold: a reclone of
+// it is pending again (a replacement request, whose admission uses the
+// hold) or a clone into it waits for its keyring (an auto-clone or
+// fresh-deploy deferral this poll or the last). A site keeps its entry,
+// and is looked at again on a later poll, while a clone into it is being
+// admitted or is in flight, while the recorded clone identities cannot be
+// read, or while a clone issued into it earlier has no outcome
+// (cloneRestartUnconfirmed: that clone's end releases the hold). It runs
+// on the poll loop, which is also where every clone is admitted, so no
+// admission starts while it decides.
+func (tm *TopologyManager) releaseAbandonedCloneHolds(ctx context.Context) {
+	tm.mu.Lock()
+	sites := make([]string, 0, len(tm.abandonedCloneHolds))
+	for site := range tm.abandonedCloneHolds {
+		sites = append(sites, site)
+	}
+	tm.mu.Unlock()
+	if len(sites) == 0 {
+		return
+	}
+	slices.Sort(sites)
+	abandoner, ok := tm.getKeyringGate().(CloneHoldAbandoner)
+	if !ok {
+		tm.mu.Lock()
+		tm.abandonedCloneHolds = nil
+		tm.mu.Unlock()
+		return
+	}
+	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+	for _, site := range sites {
+		recipient := tm.getSite(site)
+		tm.mu.Lock()
+		keep, retry := "", false
+		switch {
+		case recipient == nil:
+			keep = "the site is gone"
+		case tm.reclonePendingSite == site:
+			keep = "a reclone of the site is pending again"
+		case tm.cloneUnseal != nil && tm.cloneUnseal.site == site && tm.cloneUnseal.poll+1 >= tm.pollSeq:
+			keep = "a clone into the site waits for its keyring"
+		case tm.bootstrapAdmitting == site || tm.cloneInFlightLocked(site):
+			retry = true
+		}
+		if keep != "" {
+			delete(tm.abandonedCloneHolds, site)
+		}
+		tm.mu.Unlock()
+		if keep != "" || retry {
+			continue
+		}
+		if _, err := tm.loadCloneIdentities(ctx); err != nil {
+			tm.logger.Warn("abandoned clone keyring hold kept: the recorded clone identities cannot be read", "site", site, "error", err)
+			continue
+		}
+		if tm.cloneRestartUnconfirmed(ctx, recipient.mysql, site) {
+			// An earlier clone into the site has no outcome yet; its
+			// settlement releases the hold.
+			continue
+		}
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		err := abandoner.ReleaseAbandonedCloneHold(releaseCtx, nn, site)
+		cancel()
+		if errors.Is(err, errAbandonedCloneHoldKept) {
+			tm.logger.Warn("abandoned clone keyring hold kept", "site", site, "reason", err.Error())
+			tm.mu.Lock()
+			delete(tm.abandonedCloneHolds, site)
+			tm.mu.Unlock()
+			continue
+		}
+		if err != nil {
+			tm.logger.Error("retrying the release of an abandoned clone keyring hold", "site", site, "error", err)
+			continue
+		}
+		tm.logger.Info("released the keyring hold of a clone that never started", "site", site)
+		tm.mu.Lock()
+		delete(tm.abandonedCloneHolds, site)
+		tm.mu.Unlock()
+	}
 }
 
 // checkReclone processes a pending reclone annotation. If a reclone was
