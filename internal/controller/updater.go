@@ -176,10 +176,17 @@ type UpdateTarget struct {
 	// direct replica of the active site, as a divergent, broken or empty
 	// site being recloned never is: the clone replaces its data, so the
 	// roll waits for its pod and a fenced MySQL, not for replication, and
-	// never starts replication on it. A reachable site that is writable is
-	// still not rolled. The keyring roll check applies as for any site,
-	// and the site is never the handoff target.
+	// never starts replication on it. The keyring roll check applies as
+	// for any site, and the site is never the handoff target. See
+	// cloneRecipientWriteGate for what is checked at the write.
 	CloneRecipient bool
+	// CloneRecipientValid, set with CloneRecipient, is asked right before
+	// the site's Deployment is written. It refuses when the clone that
+	// waits for the roll was withdrawn or superseded, the active site
+	// moved, or the site no longer waits for a roll, and otherwise reports
+	// whether a pod of the site is serving. Nil refuses every roll that
+	// rests on CloneRecipient.
+	CloneRecipientValid func(context.Context) (CloneUnsealRollState, error)
 }
 
 // keyringRollProbeTimeout bounds one KeyringRollBlocked check: uncached
@@ -442,12 +449,10 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		}
 		direct := u.requireDirectReplica(ctx, follower)
 		if direct != nil {
-			if !follower.CloneRecipient {
+			// A follower seen writable is never rolled as a clone
+			// recipient, whatever a later probe says.
+			if !follower.CloneRecipient || errors.Is(direct, errFollowerWritable) {
 				u.logger.Warn("ordered update: retaining unsafe follower drift", "site", follower.Name, "error", direct)
-				continue
-			}
-			if err := u.requireCloneRecipientFenced(ctx, follower); err != nil {
-				u.logger.Warn("ordered update: retaining clone recipient drift", "site", follower.Name, "error", err)
 				continue
 			}
 		}
@@ -458,14 +463,23 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		if err := u.requirePodsReady(ctx, onTemplate, "updating follower "+follower.Name); err != nil {
 			return processed, err
 		}
-		u.setPhase(v1beta1.UpdatePhaseUpdateReplica)
 		if direct != nil {
+			fence, err := u.cloneRecipientWriteGate(ctx, follower)
+			if err != nil {
+				u.logger.Warn("ordered update: retaining clone recipient drift", "site", follower.Name, "error", err)
+				continue
+			}
+			u.setPhase(v1beta1.UpdatePhaseUpdateReplica)
 			u.logger.Info("ordered update: updating clone recipient that is not a direct replica",
-				"site", follower.Name, "reason", direct.Error())
+				"site", follower.Name, "reason", direct.Error(), "fence", fence)
 		} else {
+			u.setPhase(v1beta1.UpdatePhaseUpdateReplica)
 			u.logger.Info("ordered update: updating follower", "site", follower.Name)
 		}
-		if err := applyUpdate(ctx, follower.Name); err != nil {
+		if err := u.applyWatchingPrimary(ctx, follower.Name, active.Checker, applyUpdate); err != nil {
+			if errors.Is(err, errActivePrimaryLost) {
+				return processed, fmt.Errorf("update follower %s: %w", follower.Name, err)
+			}
 			return processed, fmt.Errorf("update follower %s: %w", follower.Name, u.rolloutError(ctx, follower, err))
 		}
 		u.setPhase(v1beta1.UpdatePhaseWaitReplica)
@@ -623,7 +637,10 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		return processed, fmt.Errorf("updated standby %s was not confirmed writable after handoff", handoff.Name)
 	}
 	u.setPhase(v1beta1.UpdatePhaseUpdateOldPrimary)
-	if err := applyUpdate(ctx, active.Name); err != nil {
+	if err := u.applyWatchingPrimary(ctx, active.Name, handoff.Checker, applyUpdate); err != nil {
+		if errors.Is(err, errActivePrimaryLost) {
+			return processed, fmt.Errorf("update old active %s: %w", active.Name, err)
+		}
 		return processed, fmt.Errorf("update old active %s: %w", active.Name, u.rolloutError(ctx, active, err))
 	}
 	if err := u.requireOldActiveContained(ctx, active, *handoff); err != nil {
@@ -747,21 +764,154 @@ func (u *UpdateController) handoffOptions() HandoffOptions {
 	return opts
 }
 
-// requireCloneRecipientFenced is the precondition for rolling a clone
-// recipient that is not a direct replica (UpdateTarget.CloneRecipient). It
-// need not replicate, but a recipient whose MySQL answers writable is not
-// rolled: two writable sites is a split brain the topology manager
-// resolves, not an update. A recipient whose MySQL does not answer is
-// rolled: a pod whose mysqld cannot start is often why the site is being
-// recloned, and the replacement boots with read_only (mysqlLauncher).
-func (u *UpdateController) requireCloneRecipientFenced(ctx context.Context, target UpdateTarget) error {
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	ro, err := target.Checker.CheckReadOnly(probeCtx)
-	if err == nil && !ro {
-		return fmt.Errorf("precondition: clone recipient %s is writable", target.Name)
+// errFollowerWritable is the requireDirectReplica refusal of a follower
+// that answered writable.
+var errFollowerWritable = errors.New("follower is writable")
+
+// cloneRecipientWriteGate decides, right before the ordered update writes
+// its Deployment, whether a clone recipient that is not a direct replica
+// (UpdateTarget.CloneRecipient) may be rolled, and returns how it was
+// fenced: "super_read_only" or "pod not serving".
+//
+// The clone that waits for the roll must still stand
+// (UpdateTarget.CloneRecipientValid). Then the site is fenced here, as
+// close to the write as the update can: super_read_only=ON is set and read
+// back. A site that answers writable, at any read here, is refused, as is
+// one whose fence cannot be confirmed while its MySQL answers. When its
+// MySQL does not answer at all, nothing can fence the running mysqld
+// before the pod replacement stops it, so the site is rolled only while
+// none of its pods is Ready: a pod that is not Ready is not an endpoint of
+// any of its Services, so no application reaches it, and the replacement
+// boots with read_only and stays fenced until the operator names it the
+// active site. A site whose MySQL does not answer the operator while one of
+// its pods is Ready may be serving through a path the operator cannot see,
+// and is refused.
+func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target UpdateTarget) (string, error) {
+	if target.CloneRecipientValid == nil {
+		return "", fmt.Errorf("clone recipient %s: nothing confirms the clone still waits for this roll", target.Name)
 	}
-	return nil
+	checkCtx, cancel := context.WithTimeout(ctx, keyringRollProbeTimeout)
+	_, err := target.CloneRecipientValid(checkCtx)
+	cancel()
+	if err != nil {
+		return "", err
+	}
+	writable := fmt.Errorf("precondition: clone recipient %s is writable: %w", target.Name, errFollowerWritable)
+	ro, err := withMySQLSafetyTimeoutValue(ctx, target.Checker.CheckReadOnly)
+	switch {
+	case err == nil && !ro:
+		return "", writable
+	case err == nil:
+		if ferr := withMySQLSafetyTimeout(ctx, func(c context.Context) error { return target.Checker.SetSuperReadOnly(c, true) }); ferr != nil {
+			return "", fmt.Errorf("clone recipient %s answers but could not be fenced: %w", target.Name, ferr)
+		}
+		ro, err = withMySQLSafetyTimeoutValue(ctx, target.Checker.CheckReadOnly)
+		if err != nil {
+			return "", fmt.Errorf("clone recipient %s answers but its fence could not be confirmed: %w", target.Name, err)
+		}
+		if !ro {
+			return "", writable
+		}
+		return "super_read_only", nil
+	}
+	// Unreachable: decided on the state read last, right before the write.
+	checkCtx, cancel = context.WithTimeout(ctx, keyringRollProbeTimeout)
+	st, verr := target.CloneRecipientValid(checkCtx)
+	cancel()
+	if verr != nil {
+		return "", verr
+	}
+	if st.PodServing {
+		return "", fmt.Errorf("clone recipient %s does not answer (%v) but a pod of it is Ready, so it may be serving; not rolling it", target.Name, err)
+	}
+	return "pod not serving", nil
+}
+
+// withMySQLSafetyTimeoutValue is withMySQLSafetyTimeout for a read.
+func withMySQLSafetyTimeoutValue[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
+	var v T
+	err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
+		var err error
+		v, err = read(c)
+		return err
+	})
+	return v, err
+}
+
+// applyWatchingPrimary runs applyUpdate for site, which in production
+// writes the site's Deployment and waits up to 5 minutes for its rollout,
+// while it probes primary every tick. If primary stays unreachable for the
+// primary loss window, the apply's context is cancelled and the result is
+// errActivePrimaryLost, so the update ends and releases its claim on the
+// sites, which holds off emergency failover, instead of sitting out the
+// rollout of a pod that may never become Ready. A nil primary runs the
+// apply unwatched.
+func (u *UpdateController) applyWatchingPrimary(ctx context.Context, site string, primary mysql.Checker,
+	applyUpdate func(context.Context, string) error) error {
+	if primary == nil {
+		return applyUpdate(ctx, site)
+	}
+	applyCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lost := make(chan error, 1)
+	done := make(chan struct{})
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		threshold := u.primaryLossThreshold()
+		failures := 0
+		for {
+			select {
+			case <-done:
+				return
+			case <-applyCtx.Done():
+				return
+			case <-time.After(u.tickInterval):
+			}
+			perr := withMySQLSafetyTimeout(applyCtx, func(c context.Context) error {
+				_, err := primary.CheckReadOnly(c)
+				return err
+			})
+			switch {
+			case perr == nil:
+				failures = 0
+			case applyCtx.Err() != nil:
+				return
+			default:
+				failures++
+				if failures >= threshold {
+					lost <- perr
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	err := applyUpdate(applyCtx, site)
+	close(done)
+	<-watched
+	select {
+	case perr := <-lost:
+		u.logger.Warn("ordered update: active primary lost while rolling a site; ending the update",
+			"site", site, "error", perr)
+		return fmt.Errorf("%w: %v", errActivePrimaryLost, perr)
+	default:
+	}
+	return err
+}
+
+// primaryLossThreshold is how many consecutive failed probes of the
+// primary, one per tick, span the primary loss window. N probes span N-1
+// ticks: the first failure opens the window rather than consuming part of
+// it.
+func (u *UpdateController) primaryLossThreshold() int {
+	threshold := 2
+	if u.tickInterval > 0 {
+		if n := int((u.primaryLossWindow+u.tickInterval-1)/u.tickInterval) + 1; n > threshold {
+			threshold = n
+		}
+	}
+	return threshold
 }
 
 func (u *UpdateController) requireDirectReplica(ctx context.Context, target UpdateTarget) error {
@@ -772,7 +922,7 @@ func (u *UpdateController) requireDirectReplica(ctx context.Context, target Upda
 		return fmt.Errorf("precondition: follower %s probe failed: %w", target.Name, err)
 	}
 	if !ro {
-		return fmt.Errorf("precondition: follower %s is writable", target.Name)
+		return fmt.Errorf("precondition: follower %s is writable: %w", target.Name, errFollowerWritable)
 	}
 	rs, err := target.Checker.ShowReplicaStatus(probeCtx)
 	if err != nil || rs == nil || !rs.IORunning || !rs.SQLRunning || canonicalSourceHost(rs.SourceHost) != canonicalSourceHost(target.ExpectedSource) {
@@ -846,15 +996,7 @@ func (u *UpdateController) waitForRolledCloneRecipient(ctx context.Context, targ
 // timeout error.
 func (u *UpdateController) waitForRolled(ctx context.Context, target UpdateTarget, primary mysql.Checker, timeout time.Duration,
 	want string, mysqlReady func() bool) error {
-	// N consecutive failed probes, one per tick, span (N-1) ticks between
-	// the first and last: the first failure opens the window rather than
-	// consuming part of it.
-	lossThreshold := 2
-	if u.tickInterval > 0 {
-		if n := int((u.primaryLossWindow+u.tickInterval-1)/u.tickInterval) + 1; n > lossThreshold {
-			lossThreshold = n
-		}
-	}
+	lossThreshold := u.primaryLossThreshold()
 	lost := 0
 	var pod PodReadiness
 	var podErr error

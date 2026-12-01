@@ -190,6 +190,9 @@ func (tm *TopologyManager) cancelPendingReclone(site string) {
 		(tm.bootstrapPhase == BootstrapPhaseCloning || tm.bootstrapPhase == BootstrapPhaseRestarting || tm.bootstrapPhase == BootstrapPhaseSetupRepl)
 	if tm.reclonePendingSite == site && !running {
 		tm.reclonePendingSite, tm.reclonePendingOwner = "", ""
+		// The withdrawn clone no longer lets the ordered update roll
+		// the site (cloneUnsealIntentLiveLocked checks the request too).
+		tm.clearCloneUnsealWaitLocked(site)
 		// A withdrawn request did not fail: a site that lacks its own
 		// transactions is asked for again as soon as nothing forbids it.
 		if rec := tm.ownLoss[site]; rec != nil {

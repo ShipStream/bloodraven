@@ -841,6 +841,66 @@ func (r *MysqlFailoverGroupReconciler) RequestKeyringUnseal(
 	return false, nil
 }
 
+// CloneUnsealRollState reads, without changing anything, whether site's
+// pod must still roll before a clone into it can start, and whether a pod
+// of the site is serving now. See CloneUnsealInspector. Reads are
+// uncached.
+func (r *MysqlFailoverGroupReconciler) CloneUnsealRollState(
+	ctx context.Context, nn types.NamespacedName, site string,
+) (CloneUnsealRollState, error) {
+	var st CloneUnsealRollState
+	reader := r.authorityReader()
+	var fg v1beta1.MysqlFailoverGroup
+	if err := reader.Get(ctx, nn, &fg); err != nil {
+		return st, fmt.Errorf("get failover group: %w", err)
+	}
+	if !fg.Spec.EncryptionEnabled() || fg.Status.EncryptionAtRest == nil {
+		return st, nil
+	}
+	s := fg.Status.EncryptionAtRest.SiteEncryptionStatusByName(site)
+	if s == nil || s.Phase != v1beta1.KeyringPhaseUnsealed || s.UnsealReason != v1beta1.UnsealReasonClone {
+		return st, nil
+	}
+	var deploy appsv1.Deployment
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: nn.Namespace, Name: resourceName(nn.Name, site)}, &deploy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return st, nil
+		}
+		return st, fmt.Errorf("get deployment of %s: %w", site, err)
+	}
+	if deploymentRendersUnsealedKeyring(&deploy) {
+		return st, nil
+	}
+	st.AwaitingRoll = true
+	serving, err := deploymentPodServing(ctx, reader, &deploy)
+	if err != nil {
+		return st, err
+	}
+	st.PodServing = serving
+	return st, nil
+}
+
+// deploymentPodServing reports whether a pod of deploy is Ready now, of any
+// ReplicaSet and not terminating: the endpoints of the site's Services and
+// of the primary and replica Services are its Ready pods.
+func deploymentPodServing(ctx context.Context, reader client.Reader, deploy *appsv1.Deployment) (bool, error) {
+	selector, err := metav1.LabelSelectorAsSelector(deploy.Spec.Selector)
+	if err != nil {
+		return false, fmt.Errorf("deployment %s selector: %w", deploy.Name, err)
+	}
+	var pods corev1.PodList
+	if err := reader.List(ctx, &pods, client.InNamespace(deploy.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return false, fmt.Errorf("list pods of deployment %s: %w", deploy.Name, err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning && podReady(pod) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // NotifyCloneComplete releases a Clone hold so the encryption reconciler
 // can escrow and reseal. Idempotent when encryption is off or the site
 // is not held for clone. Forces Phase=Unsealed so a Failed/Clone site

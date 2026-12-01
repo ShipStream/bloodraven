@@ -672,16 +672,18 @@ type TopologyManager struct {
 	// Protected by mu.
 	keyringRollRetryAt time.Time
 
-	// cloneUnsealSite is the recipient of a clone whose start was last
-	// deferred for its keyring unseal (startBootstrapByName), and
-	// cloneUnsealAt when. Under OrderedUpdate the unseal is a Deployment
-	// change only the ordered update applies, and a recipient is rarely a
-	// healthy direct replica (it is being recloned because it is not), so
-	// the update rolls it on this record instead
-	// (cloneUnsealRecipientLocked, UpdateTarget.CloneRecipient).
-	// Protected by mu.
-	cloneUnsealSite string
-	cloneUnsealAt   time.Time
+	// cloneUnseal is the clone whose start was last deferred until its
+	// recipient's pod runs the writable keyring (startBootstrapByName), or
+	// nil. Under OrderedUpdate that roll is a Deployment change only the
+	// ordered update applies, and a recipient is rarely a healthy direct
+	// replica (it is being recloned because it is not), so the update
+	// rolls it on this record instead (cloneUnsealIntentLiveLocked,
+	// UpdateTarget.CloneRecipient). Protected by mu.
+	cloneUnseal *cloneUnsealIntent
+
+	// pollSeq counts polls; a clone deferral is recorded with the poll
+	// that made it. Protected by mu.
+	pollSeq uint64
 
 	// updateStall is why the ordered update last stopped on a pod that is
 	// not Ready, empty when it is not stalled, and updateStallSite the site
@@ -1682,9 +1684,10 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 		deferred bool
 	}
 
-	tm.mu.RLock()
+	tm.mu.Lock()
+	tm.pollSeq++
 	pollAuthorityEpoch := tm.authorityEpoch
-	tm.mu.RUnlock()
+	tm.mu.Unlock()
 	pauseBefore := tm.sampleOwnWritePause()
 
 	// The sites' recorded server_uuids are loaded when the manager starts;
@@ -3953,6 +3956,39 @@ type KeyringGate interface {
 	NotifyCloneComplete(ctx context.Context, nn types.NamespacedName, site string) error
 }
 
+// CloneUnsealInspector is implemented by a KeyringGate that can tell,
+// without changing anything, whether a clone into a site waits for the
+// site's pod to roll onto the writable keyring (the reconciler). The
+// ordered update rolls such a site even when it is not a direct replica
+// (UpdateTarget.CloneRecipient), and asks again right before it writes the
+// site's Deployment. A gate without it never makes a site eligible.
+type CloneUnsealInspector interface {
+	CloneUnsealRollState(ctx context.Context, nn types.NamespacedName, site string) (CloneUnsealRollState, error)
+}
+
+// CloneUnsealRollState is what CloneUnsealInspector reports about a site.
+type CloneUnsealRollState struct {
+	// AwaitingRoll is true when encryption at rest is on, the site is
+	// Unsealed for a clone (UnsealReason=Clone), and its Deployment does
+	// not render the writable keyring yet.
+	AwaitingRoll bool
+	// PodServing is true when a pod of the site's Deployment is Ready
+	// now, so the site's Services route to it. Set only with AwaitingRoll.
+	PodServing bool
+}
+
+// cloneUnsealIntent is a clone deferred until its recipient's pod rolls
+// onto the writable keyring (startBootstrapByName). It is bound to the
+// clone that recorded it: the recipient, the donor (the active site), the
+// clone's source, and for a reclone the pending request. It lets the
+// ordered update roll that recipient only while all of them still hold
+// (cloneUnsealIntentLiveLocked).
+type cloneUnsealIntent struct {
+	site, donor, source string
+	// poll is the poll (TopologyManager.pollSeq) that recorded it.
+	poll uint64
+}
+
 // SetKeyringGate wires the encryption-at-rest clone gate. Safe to call
 // with nil to disable gating.
 func (tm *TopologyManager) SetKeyringGate(g KeyringGate) {
@@ -4203,15 +4239,20 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 		return false
 	}
 
-	tm.mu.RLock()
+	tm.mu.Lock()
 	activeName := tm.activeSiteLocked()
 	updateAuthorityEpoch := tm.authorityEpoch
 	driftSites := append([]string(nil), tm.specDriftSites...)
 	refusedSites := append([]string(nil), tm.specRefusedSites...)
 	stallRetryAt := tm.updateStallRetryAt
 	keyringRetryAt := tm.keyringRollRetryAt
-	cloneRecipient := tm.cloneUnsealRecipientLocked(activeName)
-	tm.mu.RUnlock()
+	cloneRecipient := ""
+	if activeName != "" {
+		if in := tm.cloneUnsealIntentLiveLocked(activeName, true); in != nil {
+			cloneRecipient = in.site
+		}
+	}
+	tm.mu.Unlock()
 	if activeName == "" {
 		return false
 	}
@@ -4252,6 +4293,12 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			HandoffBlocked:     tm.liveHandoffRefusal(site.name),
 			KeyringRollBlocked: tm.keyringRollProbe(site.name),
 			CloneRecipient:     site.name == cloneRecipient,
+			CloneRecipientValid: func() func(context.Context) (CloneUnsealRollState, error) {
+				if site.name != cloneRecipient {
+					return nil
+				}
+				return tm.cloneRecipientWriteCheck(site.name, activeName)
+			}(),
 		})
 	}
 	if drifted[activeName] {
@@ -4431,41 +4478,107 @@ const orderedUpdateStallRetry = 30 * time.Second
 // sites for their keyring before it tries again.
 const keyringRollHoldRetry = 10 * time.Second
 
-// cloneUnsealWaitTTL is how long a deferred clone's record keeps its
-// recipient eligible for the clone-recipient roll. The deferral repeats on
-// every poll while the clone waits, so the record lapses soon after the
-// request is withdrawn, dropped or started.
-const cloneUnsealWaitTTL = 30 * time.Second
-
-// noteCloneUnsealWait records that a clone into recipient waits for its
-// keyring to be unsealed: for its Deployment to roll onto the writable
-// keyring rendering.
-func (tm *TopologyManager) noteCloneUnsealWait(recipient string) {
+// noteCloneUnsealWait records that the clone of recipient from donor
+// (source as in startBootstrapByName) waits for the recipient's pod to roll
+// onto the writable keyring, when the gate confirms that this is what it
+// waits for: the site is Unsealed for the clone and its Deployment does not
+// render the writable keyring yet. A deferral for anything else (a
+// rotation, a missing encryption status, a pod that has rolled and is not
+// Ready yet) drops any record for recipient instead.
+func (tm *TopologyManager) noteCloneUnsealWait(ctx context.Context, gate KeyringGate, nn types.NamespacedName, donor, recipient, source string) {
+	awaiting := false
+	if inspector, ok := gate.(CloneUnsealInspector); ok {
+		st, err := inspector.CloneUnsealRollState(ctx, nn, recipient)
+		if err != nil {
+			tm.logger.Warn("could not read whether the clone recipient's pod must roll", "recipient", recipient, "error", err)
+		}
+		awaiting = err == nil && st.AwaitingRoll
+	}
 	tm.mu.Lock()
-	tm.cloneUnsealSite = recipient
-	tm.cloneUnsealAt = tm.clock.Now()
-	tm.mu.Unlock()
+	defer tm.mu.Unlock()
+	if !awaiting {
+		if tm.cloneUnseal != nil && tm.cloneUnseal.site == recipient {
+			tm.cloneUnseal = nil
+		}
+		return
+	}
+	tm.cloneUnseal = &cloneUnsealIntent{site: recipient, donor: donor, source: source, poll: tm.pollSeq}
 }
 
-// clearCloneUnsealWait drops the record of recipient: its keyring is ready.
+// clearCloneUnsealWait drops the record of recipient: its keyring is
+// ready, or the request for its clone was withdrawn.
 func (tm *TopologyManager) clearCloneUnsealWait(recipient string) {
 	tm.mu.Lock()
-	if tm.cloneUnsealSite == recipient {
-		tm.cloneUnsealSite, tm.cloneUnsealAt = "", time.Time{}
-	}
+	tm.clearCloneUnsealWaitLocked(recipient)
 	tm.mu.Unlock()
 }
 
-// cloneUnsealRecipientLocked returns the site a clone is waiting on to roll
-// onto its writable keyring, or "" when there is none, the record has
-// lapsed, or the site is active: the ordered update never rolls the active
-// site outside its handoff. Must hold tm.mu.
-func (tm *TopologyManager) cloneUnsealRecipientLocked(active string) string {
-	site := tm.cloneUnsealSite
-	if site == "" || site == active || tm.clock.Since(tm.cloneUnsealAt) > cloneUnsealWaitTTL {
-		return ""
+func (tm *TopologyManager) clearCloneUnsealWaitLocked(recipient string) {
+	if tm.cloneUnseal != nil && tm.cloneUnseal.site == recipient {
+		tm.cloneUnseal = nil
 	}
-	return site
+}
+
+// cloneUnsealIntentLiveLocked returns the recorded clone deferral when it
+// still stands for an update whose active site is active: the recipient is
+// not the active site and the donor is; the clone is still admissible (no
+// in-place restore holds the recipient); a reclone's request is still
+// pending; and, when fresh is set, the deferral was recorded by this poll
+// or the one before (every poll repeats it while the clone waits, before
+// or after the update check depending on the clone's source). A record
+// that no longer stands is dropped. Must hold tm.mu for writing.
+func (tm *TopologyManager) cloneUnsealIntentLiveLocked(active string, fresh bool) *cloneUnsealIntent {
+	in := tm.cloneUnseal
+	if in == nil {
+		return nil
+	}
+	live := in.site != active && in.donor == active &&
+		!tm.bootstrapAdmissionRefusedLocked(in.site) &&
+		(in.source != "reclone" || tm.reclonePendingSite == in.site)
+	if !live {
+		tm.cloneUnseal = nil
+		return nil
+	}
+	if fresh && in.poll+1 < tm.pollSeq {
+		return nil
+	}
+	return in
+}
+
+// cloneRecipientWriteCheck returns the UpdateTarget.CloneRecipientValid
+// check for site: asked right before the ordered update writes the site's
+// Deployment, it refuses unless the clone deferral that made the site
+// eligible still stands for the active site the update was planned with
+// (whatever poll last repeated it: the update holds the sites, so the clone
+// does not get to repeat it) and the gate still reports the site Unsealed
+// for the clone with a Deployment that has not rolled. It also reports
+// whether a pod of the site is serving.
+func (tm *TopologyManager) cloneRecipientWriteCheck(site, active string) func(context.Context) (CloneUnsealRollState, error) {
+	return func(ctx context.Context) (CloneUnsealRollState, error) {
+		tm.mu.Lock()
+		in := tm.cloneUnsealIntentLiveLocked(active, false)
+		current := tm.activeSiteLocked()
+		tm.mu.Unlock()
+		if in == nil || in.site != site {
+			return CloneUnsealRollState{}, fmt.Errorf("the clone into %s that waited for this roll was withdrawn, started or superseded", site)
+		}
+		if current != active {
+			return CloneUnsealRollState{}, fmt.Errorf("the active site moved from %s to %q", active, current)
+		}
+		inspector, ok := tm.getKeyringGate().(CloneUnsealInspector)
+		if !ok {
+			return CloneUnsealRollState{}, fmt.Errorf("no clone gate can confirm that %s waits for a roll", site)
+		}
+		nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+		st, err := inspector.CloneUnsealRollState(ctx, nn, site)
+		if err != nil {
+			return st, fmt.Errorf("cannot confirm that %s waits for a roll: %w", site, err)
+		}
+		if !st.AwaitingRoll {
+			return st, fmt.Errorf("%s is no longer Unsealed for a clone with a Deployment that has not rolled", site)
+		}
+		return st, nil
+	}
 }
 
 // keyringRollProbe returns the UpdateTarget.KeyringRollBlocked check for
@@ -5247,7 +5360,7 @@ func (tm *TopologyManager) startBootstrapByName(ctx context.Context, donor, reci
 			return false
 		}
 		if !ready {
-			tm.noteCloneUnsealWait(recipient)
+			tm.noteCloneUnsealWait(ctx, gate, nn, donor, recipient, source)
 			tm.logger.Info("bootstrap deferred: waiting for the recipient keyring to be unsealed",
 				"recipient", recipient, "source", source)
 			return false

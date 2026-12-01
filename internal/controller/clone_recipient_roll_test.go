@@ -4,12 +4,17 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/mysql"
@@ -32,6 +37,161 @@ func (g reconcilerKeyringGate) NotifyCloneComplete(ctx context.Context, _ types.
 	return g.r.NotifyCloneComplete(ctx, g.nn, site)
 }
 
+func (g reconcilerKeyringGate) CloneUnsealRollState(ctx context.Context, _ types.NamespacedName, site string) (CloneUnsealRollState, error) {
+	return g.r.CloneUnsealRollState(ctx, g.nn, site)
+}
+
+// beginPoll stands in for the start of a Poll, which counts it.
+func (h *stallHarness) beginPoll() {
+	h.tm.mu.Lock()
+	h.tm.pollSeq++
+	h.tm.mu.Unlock()
+}
+
+func (h *stallHarness) attempt(t *testing.T) bool {
+	t.Helper()
+	started := h.tm.checkUpdate(context.Background())
+	h.waitIdle(t)
+	h.observed()
+	return started
+}
+
+// cloneRollFixture is a two-site encrypted group (primary active and
+// sealed, follower-a the divergent old primary, sealed, fenced, without
+// replication) under the real reconciler, clone gate, drift check, ordered
+// updater, keyring roll check and production rollout wait
+// (ReconcileSiteDeployment). The fake API server bumps a Deployment's
+// generation when its pod template changes, and a fake kubelet replaces the
+// pod and completes the rollout, unless it is stopped.
+type cloneRollFixture struct {
+	t      *testing.T
+	fg     *v1beta1.MysqlFailoverGroup
+	nn     types.NamespacedName
+	r      *MysqlFailoverGroupReconciler
+	c      client.Client
+	sim    *keyringPodSim
+	h      *stallHarness
+	runner *TopologyManagerRunner
+
+	mu          sync.Mutex
+	kubeletDown bool
+	onApply     func(site string)
+}
+
+func newCloneRollFixture(t *testing.T) *cloneRollFixture {
+	t.Helper()
+	ctx := context.Background()
+	fg := encTestFG()
+	fg.Spec.Sites[0].Name, fg.Spec.Sites[1].Name = "primary", "follower-a"
+	fg.Status.ActiveSite = "primary"
+	primaryKeys := []byte(`{"version":"1.0","elements":[{"id":"primary-master"}]}`)
+	followerKeys := []byte(`{"version":"1.0","elements":[{"id":"follower-master"}]}`)
+	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{
+		{Name: "primary", Phase: v1beta1.KeyringPhaseSealed, KeyringSecret: v1beta1.KeyringSecretName(fg.Name, "primary", 1),
+			KeyringVersion: 1, KeyringDigest: keyringDigest(primaryKeys)},
+		{Name: "follower-a", Phase: v1beta1.KeyringPhaseSealed, KeyringSecret: v1beta1.KeyringSecretName(fg.Name, "follower-a", 1),
+			KeyringVersion: 1, KeyringDigest: keyringDigest(followerKeys)},
+	}}
+
+	scheme := testScheme()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1beta1.MysqlFailoverGroup{}).
+		WithObjects(withTestPassphraseSecrets(append([]client.Object{newTestSecret()}, fg))...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			// The API server: a new pod template is a new generation,
+			// which the Deployment controller has not observed yet.
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if d, ok := obj.(*appsv1.Deployment); ok {
+					var cur appsv1.Deployment
+					if err := cl.Get(ctx, client.ObjectKeyFromObject(d), &cur); err == nil &&
+						!equality.Semantic.DeepEqual(cur.Spec.Template, d.Spec.Template) {
+						d.Generation = cur.Generation + 1
+					}
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &MysqlFailoverGroupReconciler{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(1000),
+		rolloutPollInterval: time.Millisecond}
+	f := &cloneRollFixture{t: t, fg: fg, nn: client.ObjectKeyFromObject(fg), r: r, c: c}
+	f.sim = newKeyringPodSim(t, c, fg)
+	r.keyringStatus = f.sim.fetch
+	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+	for site, keys := range map[string][]byte{"primary": primaryKeys, "follower-a": followerKeys} {
+		if _, err := store.put(ctx, fg, site, keys); err != nil {
+			t.Fatalf("escrow %s: %v", site, err)
+		}
+		f.sim.setLive(site, keys, true)
+	}
+	reconcileOnce(t, r)
+	f.sim.startPod("primary")
+	f.sim.startPod("follower-a")
+	if !deploymentRendersSealedKeyring(siteDeployment(t, c, fg, "follower-a")) {
+		t.Fatal("follower-a does not start sealed")
+	}
+
+	h := newStallHarness(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate})
+	f.h = h
+	f.follower().replicaStatusVal = &mysql.ReplicaStatus{}
+	h.tm.sites[1].replicating = false
+	h.tm.sites[1].sourceHost = ""
+	h.tm.bootstrap = NewBootstrapController(testLogger())
+	h.tm.SetKeyringGate(reconcilerKeyringGate{r: r, nn: f.nn})
+	h.tm.ApplyUpdate = func(ctx context.Context, site string) error {
+		h.mu.Lock()
+		h.applied = append(h.applied, site)
+		h.mu.Unlock()
+		f.mu.Lock()
+		hook, down := f.onApply, f.kubeletDown
+		f.mu.Unlock()
+		if hook != nil {
+			hook(site)
+		}
+		if !down {
+			go f.kubelet(ctx, site)
+		}
+		return r.ReconcileSiteDeployment(ctx, f.nn, site)
+	}
+	h.tm.KeyringRollRefusal = func(ctx context.Context, site string) error {
+		return r.SiteKeyringRollRefusal(ctx, f.nn, site)
+	}
+	f.runner = NewTopologyManagerRunner(c, nil, nil, record.NewFakeRecorder(100), testutil.TestLogger())
+	return f
+}
+
+func (f *cloneRollFixture) follower() *mockMySQL { return f.h.tm.sites[1].mysql.(*mockMySQL) }
+func (f *cloneRollFixture) primary() *mockMySQL  { return f.h.tm.sites[0].mysql.(*mockMySQL) }
+
+// kubelet replaces site's pod once its Deployment has a generation the
+// Deployment controller has not observed, and completes the rollout.
+func (f *cloneRollFixture) kubelet(ctx context.Context, site string) {
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		var d appsv1.Deployment
+		if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: f.fg.Namespace, Name: resourceName(f.fg.Name, site)}, &d); err == nil &&
+			d.Generation > d.Status.ObservedGeneration {
+			if err := f.sim.startPodE(site); err != nil {
+				f.t.Errorf("kubelet: %v", err)
+			}
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// poll is the part of a Poll this deadlock lives in, in Poll's order: the
+// reclone request, then the ordered update (with the runner's drift check
+// before it).
+func (f *cloneRollFixture) poll() {
+	f.t.Helper()
+	ctx := context.Background()
+	f.h.beginPoll()
+	f.h.tm.checkReclone(ctx)
+	f.runner.checkSpecDrift(ctx, freshGroup(f.t, f.c, f.fg), f.h.tm)
+	f.h.tm.checkUpdate(ctx)
+	f.h.waitIdle(f.t)
+	f.h.observed()
+}
+
 // A lab running v1.8.2 (encryption at rest, OrderedUpdate, two sites): the
 // active site was isolated, fenced itself, the other site was promoted, and
 // the old active kept transactions the new primary lacks. The confirmed
@@ -43,213 +203,333 @@ func (g reconcilerKeyringGate) NotifyCloneComplete(ctx context.Context, _ types.
 // to be unsealed") and the update for the site to replicate ("no drifted
 // follower is a healthy direct replica"), for ever.
 //
-// With the real reconciler, clone gate, drift check and ordered updater:
-// the deferred clone makes its recipient eligible for a roll that does not
-// wait for replication, the active site is not touched, replication is not
-// started on the divergent site, and the gate then reports the recipient
-// ready for CLONE INSTANCE.
+// In Poll's order, with the production rollout wait: the poll that defers
+// the clone rolls the recipient onto the writable keyring, fences it
+// first, does not touch the active site, does not start replication on the
+// recipient, and the gate then reports it ready for CLONE INSTANCE.
 func TestOrderedUpdate_RollsDivergentCloneRecipientOntoWritableKeyring(t *testing.T) {
 	ctx := context.Background()
-	fg := encTestFG()
-	fg.Spec.Sites[0].Name, fg.Spec.Sites[1].Name = "primary", "follower-a"
-	fg.Status.ActiveSite = "primary"
-	nn := client.ObjectKeyFromObject(fg)
-
-	primaryKeys := []byte(`{"version":"1.0","elements":[{"id":"primary-master"}]}`)
-	followerKeys := []byte(`{"version":"1.0","elements":[{"id":"follower-master"}]}`)
-	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{
-		{Name: "primary", Phase: v1beta1.KeyringPhaseSealed, KeyringSecret: v1beta1.KeyringSecretName(fg.Name, "primary", 1),
-			KeyringVersion: 1, KeyringDigest: keyringDigest(primaryKeys)},
-		{Name: "follower-a", Phase: v1beta1.KeyringPhaseSealed, KeyringSecret: v1beta1.KeyringSecretName(fg.Name, "follower-a", 1),
-			KeyringVersion: 1, KeyringDigest: keyringDigest(followerKeys)},
-	}}
-	r, c := newReconciler(fg)
-	sim := newKeyringPodSim(t, c, fg)
-	r.keyringStatus = sim.fetch
-	r.Recorder = record.NewFakeRecorder(1000)
-	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
-	for site, keys := range map[string][]byte{"primary": primaryKeys, "follower-a": followerKeys} {
-		if _, err := store.put(ctx, fg, site, keys); err != nil {
-			t.Fatalf("escrow %s: %v", site, err)
-		}
-		sim.setLive(site, keys, true)
-	}
-	reconcileOnce(t, r)
-	sim.startPod("primary")
-	sim.startPod("follower-a")
-	if !deploymentRendersSealedKeyring(siteDeployment(t, c, fg, "follower-a")) {
-		t.Fatal("follower-a does not start sealed")
-	}
-
-	// follower-a is the divergent old active: fenced, no replication.
-	h := newStallHarness(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate})
-	divergent := h.tm.sites[1].mysql.(*mockMySQL)
-	divergent.replicaStatusVal = &mysql.ReplicaStatus{}
-	h.tm.sites[1].replicating = false
-	h.tm.sites[1].sourceHost = ""
-	h.tm.SetKeyringGate(reconcilerKeyringGate{r: r, nn: nn})
-	h.tm.ApplyUpdate = func(ctx context.Context, site string) error {
-		h.mu.Lock()
-		h.applied = append(h.applied, site)
-		h.mu.Unlock()
-		if err := r.applySiteDeployment(ctx, nn, site); err != nil {
-			return err
-		}
-		sim.startPod(site)
-		return nil
-	}
-	h.tm.KeyringRollRefusal = func(ctx context.Context, site string) error {
-		return r.SiteKeyringRollRefusal(ctx, nn, site)
-	}
-	runner := NewTopologyManagerRunner(c, nil, nil, record.NewFakeRecorder(100), testutil.TestLogger())
-	pass := func() {
-		t.Helper()
-		runner.checkSpecDrift(ctx, freshGroup(t, c, fg), h.tm)
-		h.tm.checkUpdate(ctx)
-		h.waitIdle(t)
-		h.observed()
-	}
+	f := newCloneRollFixture(t)
 
 	// Nothing drifts, and a divergent follower is not rolled on its own.
-	pass()
-	if got := h.appliedSites(); got != "" {
+	f.poll()
+	if got := f.h.appliedSites(); got != "" {
 		t.Fatalf("applied %q before any reclone was requested", got)
 	}
 
-	// The reclone: the gate unseals follower-a for the clone and the
-	// clone waits for its pod to roll.
-	if h.tm.startBootstrapByName(ctx, "primary", "follower-a", "reclone") {
-		t.Fatal("the clone started on a sealed recipient")
-	}
-	if s := siteStatus(freshGroup(t, c, fg), "follower-a"); s.Phase != v1beta1.KeyringPhaseUnsealed || s.UnsealReason != v1beta1.UnsealReasonClone {
+	f.h.tm.SetRecloneSite("follower-a")
+	f.poll()
+	if s := siteStatus(freshGroup(t, f.c, f.fg), "follower-a"); s.Phase != v1beta1.KeyringPhaseUnsealed || s.UnsealReason != v1beta1.UnsealReasonClone {
 		t.Fatalf("follower-a = %s/%s (%s), want Unsealed for Clone", s.Phase, s.UnsealReason, s.Message)
 	}
-	if ready, err := r.RequestKeyringUnseal(ctx, nn, "follower-a"); err != nil || ready {
-		t.Fatalf("RequestKeyringUnseal before the roll = %v, %v; want false", ready, err)
-	}
-
-	pass()
-	if got := h.appliedSites(); got != "follower-a" {
+	if got := f.h.appliedSites(); got != "follower-a" {
 		t.Fatalf("applied %q, want the clone recipient rolled onto its writable keyring (the v1.8.2 deadlock)", got)
 	}
-	if got := sim.crashes(); got != "" {
+	if got := f.sim.crashes(); got != "" {
 		t.Fatalf("the clone recipient's roll lost keys: %s", got)
 	}
-	if !deploymentRendersUnsealedKeyring(siteDeployment(t, c, fg, "follower-a")) {
+	if !deploymentRendersUnsealedKeyring(siteDeployment(t, f.c, f.fg, "follower-a")) {
 		t.Fatal("follower-a's Deployment does not render the writable keyring")
 	}
-	if !deploymentRendersSealedKeyring(siteDeployment(t, c, fg, "primary")) {
+	if !deploymentRendersSealedKeyring(siteDeployment(t, f.c, f.fg, "primary")) {
 		t.Fatal("the active site's Deployment changed")
 	}
-	divergent.mu.Lock()
-	starts := divergent.startReplicaCalls
-	divergent.mu.Unlock()
+	follower := f.follower()
+	follower.mu.Lock()
+	starts, fenced := follower.startReplicaCalls, follower.superReadOnly
+	follower.mu.Unlock()
 	if starts != 0 {
 		t.Fatalf("replication was started %d times on the divergent clone recipient", starts)
 	}
-	if d := h.drift(); len(d) != 0 {
+	if !fenced {
+		t.Fatal("the clone recipient was not fenced with super_read_only before its roll")
+	}
+	if d := f.h.drift(); len(d) != 0 {
 		t.Fatalf("drift after the roll = %v, want none", d)
 	}
-	if ready, err := r.RequestKeyringUnseal(ctx, nn, "follower-a"); err != nil || !ready {
+	if ready, err := f.r.RequestKeyringUnseal(ctx, f.nn, "follower-a"); err != nil || !ready {
 		t.Fatalf("RequestKeyringUnseal after the roll = %v, %v; want the recipient ready for CLONE INSTANCE", ready, err)
-	}
-
-	// Idempotent: the next pass finds nothing to roll.
-	pass()
-	if got := h.appliedSites(); got != "follower-a" {
-		t.Fatalf("applied %q, want follower-a rolled once", got)
 	}
 }
 
+// The active primary dies while the clone recipient's rollout waits for a
+// pod that never becomes Ready. The update holds the sites, and emergency
+// failover with them, so it must end within the primary loss window, not
+// after the production rollout wait's 5 minutes.
+func TestOrderedUpdate_DonorLossDuringCloneRecipientRolloutReleasesTheClaim(t *testing.T) {
+	f := newCloneRollFixture(t)
+	f.h.tm.updater.primaryLossWindow = 20 * time.Millisecond
+	f.mu.Lock()
+	f.kubeletDown = true
+	f.onApply = func(string) {
+		p := f.primary()
+		p.mu.Lock()
+		p.err = errors.New("dial tcp: i/o timeout")
+		p.mu.Unlock()
+	}
+	f.mu.Unlock()
+
+	f.h.tm.SetRecloneSite("follower-a")
+	start := time.Now()
+	f.poll()
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("the update held the sites for %s after the primary was lost", took)
+	}
+	if got := f.h.appliedSites(); got != "follower-a" {
+		t.Fatalf("applied %q, want follower-a", got)
+	}
+	f.h.tm.mu.RLock()
+	running, refused := f.h.tm.deploymentUpdateRunning, f.h.tm.bootstrapClaimRefusedLocked()
+	f.h.tm.mu.RUnlock()
+	if running || f.h.tm.isUpdating() {
+		t.Fatal("the ordered update still holds the sites")
+	}
+	if refused != "" {
+		t.Fatalf("topology changes are still refused: %s", refused)
+	}
+}
+
+// fakeCloneGate is a clone gate whose answers the test sets.
+type fakeCloneGate struct {
+	mu       sync.Mutex
+	awaiting map[string]bool
+	serving  map[string]bool
+	err      error
+}
+
+func newFakeCloneGate(sites ...string) *fakeCloneGate {
+	g := &fakeCloneGate{awaiting: map[string]bool{}, serving: map[string]bool{}}
+	for _, s := range sites {
+		g.awaiting[s] = true
+	}
+	return g
+}
+
+func (g *fakeCloneGate) RequestKeyringUnseal(context.Context, types.NamespacedName, string) (bool, error) {
+	return false, nil
+}
+
+func (g *fakeCloneGate) NotifyCloneComplete(context.Context, types.NamespacedName, string) error {
+	return nil
+}
+
+func (g *fakeCloneGate) CloneUnsealRollState(_ context.Context, _ types.NamespacedName, site string) (CloneUnsealRollState, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.err != nil {
+		return CloneUnsealRollState{}, g.err
+	}
+	return CloneUnsealRollState{AwaitingRoll: g.awaiting[site], PodServing: g.awaiting[site] && g.serving[site]}, nil
+}
+
+func (g *fakeCloneGate) set(fn func(g *fakeCloneGate)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	fn(g)
+}
+
+// scriptedReadOnly answers CheckReadOnly from a script, then as its
+// mockMySQL does.
+type scriptedReadOnly struct {
+	*mockMySQL
+	smu    sync.Mutex
+	script []readOnlyAnswer
+}
+
+type readOnlyAnswer struct {
+	readOnly bool
+	err      error
+}
+
+func (s *scriptedReadOnly) CheckReadOnly(ctx context.Context) (bool, error) {
+	s.smu.Lock()
+	if len(s.script) > 0 {
+		a := s.script[0]
+		s.script = s.script[1:]
+		s.smu.Unlock()
+		return a.readOnly, a.err
+	}
+	s.smu.Unlock()
+	return s.mockMySQL.CheckReadOnly(ctx)
+}
+
+var errProbeTimeout = context.DeadlineExceeded
+
 // cloneRollHarness is a stall harness whose follower-a is a divergent site
-// (fenced, no replication) with spec drift.
-func cloneRollHarness(t *testing.T) (*stallHarness, *mockMySQL) {
+// (fenced, no replication) with spec drift, under a fake clone gate that
+// reports it Unsealed for a clone and waiting for its roll.
+func cloneRollHarness(t *testing.T) (*stallHarness, *mockMySQL, *fakeCloneGate) {
 	t.Helper()
 	h := newStallHarness(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate})
 	follower := h.tm.sites[1].mysql.(*mockMySQL)
 	follower.replicaStatusVal = &mysql.ReplicaStatus{}
 	h.tm.sites[1].replicating = false
 	h.tm.sites[1].sourceHost = ""
+	gate := newFakeCloneGate("follower-a")
+	h.tm.SetKeyringGate(gate)
 	h.tm.SetSpecDriftSites([]string{"follower-a"})
-	return h, follower
+	return h, follower, gate
 }
 
-func (h *stallHarness) attempt(t *testing.T) bool {
+// deferClone is a clone of follower-a from primary deferred for its
+// keyring, as startBootstrapByName records it.
+func deferClone(t *testing.T, h *stallHarness, source string) {
 	t.Helper()
-	started := h.tm.checkUpdate(context.Background())
-	h.waitIdle(t)
-	h.observed()
-	return started
+	if source == "reclone" {
+		h.tm.SetRecloneSite("follower-a")
+	}
+	if h.tm.startBootstrapByName(context.Background(), "primary", "follower-a", source) {
+		t.Fatal("the clone started")
+	}
 }
 
 func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 	t.Run("no deferred clone: a divergent follower is not rolled", func(t *testing.T) {
-		h, _ := cloneRollHarness(t)
+		h, _, _ := cloneRollHarness(t)
 		if h.attempt(t) || h.appliedSites() != "" {
 			t.Fatalf("applied %q without a clone waiting for the site", h.appliedSites())
 		}
 	})
 
-	t.Run("deferred clone: rolled without replication", func(t *testing.T) {
-		h, follower := cloneRollHarness(t)
-		h.tm.noteCloneUnsealWait("follower-a")
+	t.Run("deferred reclone: fenced and rolled without replication", func(t *testing.T) {
+		h, follower, _ := cloneRollHarness(t)
+		deferClone(t, h, "reclone")
 		if !h.attempt(t) || h.appliedSites() != "follower-a" {
 			t.Fatalf("applied %q, want follower-a", h.appliedSites())
 		}
 		follower.mu.Lock()
 		defer follower.mu.Unlock()
-		if follower.startReplicaCalls != 0 {
-			t.Fatal("replication started on the clone recipient")
-		}
-		if len(h.drift()) != 0 {
-			t.Fatalf("drift = %v, want none", h.drift())
+		if follower.startReplicaCalls != 0 || !follower.superReadOnly {
+			t.Fatalf("startReplica calls = %d, super_read_only = %v; want 0 and fenced", follower.startReplicaCalls, follower.superReadOnly)
 		}
 	})
 
-	t.Run("the record lapses", func(t *testing.T) {
-		h, _ := cloneRollHarness(t)
-		h.tm.noteCloneUnsealWait("follower-a")
-		h.clk.Advance(cloneUnsealWaitTTL + time.Second)
+	t.Run("a deferral for anything but the clone's roll records nothing", func(t *testing.T) {
+		// A rotation, a missing encryption status, a pod that rolled and
+		// is not Ready yet: the gate says not ready, but not because the
+		// site waits for a roll.
+		h, _, gate := cloneRollHarness(t)
+		gate.set(func(g *fakeCloneGate) { g.awaiting["follower-a"] = false })
+		deferClone(t, h, "reclone")
 		if h.attempt(t) || h.appliedSites() != "" {
-			t.Fatalf("applied %q on a lapsed record", h.appliedSites())
+			t.Fatalf("applied %q on a deferral that was not for the clone's roll", h.appliedSites())
 		}
 	})
 
-	t.Run("cleared once the keyring is ready", func(t *testing.T) {
-		h, _ := cloneRollHarness(t)
-		h.tm.noteCloneUnsealWait("follower-a")
-		h.tm.clearCloneUnsealWait("follower-a")
+	t.Run("auto-clone with a poll interval longer than any timer", func(t *testing.T) {
+		// Poll runs the update check before the auto-clone, so the
+		// deferral is always one poll old when the update sees it.
+		h, _, _ := cloneRollHarness(t)
+		h.beginPoll()
+		if h.attempt(t) {
+			t.Fatal("an update started before any clone was deferred")
+		}
+		deferClone(t, h, "auto-clone")
+		h.clk.Advance(5 * time.Minute)
+		h.beginPoll()
+		if !h.attempt(t) || h.appliedSites() != "follower-a" {
+			t.Fatalf("applied %q, want the auto-clone recipient rolled on the next poll", h.appliedSites())
+		}
+	})
+
+	t.Run("a deferral no poll repeated lapses", func(t *testing.T) {
+		h, _, _ := cloneRollHarness(t)
+		deferClone(t, h, "auto-clone")
+		h.beginPoll()
+		h.beginPoll()
 		if h.attempt(t) || h.appliedSites() != "" {
-			t.Fatalf("applied %q after the record was cleared", h.appliedSites())
+			t.Fatalf("applied %q on a deferral two polls old", h.appliedSites())
 		}
 	})
 
-	t.Run("never the active site", func(t *testing.T) {
-		h, _ := cloneRollHarness(t)
-		h.tm.SetSpecDriftSites([]string{"primary"})
-		h.tm.noteCloneUnsealWait("primary")
+	t.Run("a withdrawn reclone is not eligible", func(t *testing.T) {
+		h, _, _ := cloneRollHarness(t)
+		deferClone(t, h, "reclone")
+		h.tm.cancelPendingReclone("follower-a")
 		if h.attempt(t) || h.appliedSites() != "" {
-			t.Fatalf("applied %q: the active site was rolled as a clone recipient", h.appliedSites())
+			t.Fatalf("applied %q for a withdrawn reclone", h.appliedSites())
 		}
 	})
 
-	t.Run("a writable recipient is not rolled", func(t *testing.T) {
-		h, follower := cloneRollHarness(t)
-		follower.mu.Lock()
-		follower.readOnly = false
-		follower.mu.Unlock()
-		h.tm.noteCloneUnsealWait("follower-a")
+	t.Run("restore cancellation after planning", func(t *testing.T) {
+		// The update was planned with the clone standing; the restore
+		// queue withdraws the request before the Deployment is written.
+		h, _, _ := cloneRollHarness(t)
+		deferClone(t, h, "reclone")
+		h.tm.KeyringRollRefusal = func(_ context.Context, site string) error {
+			h.tm.cancelPendingReclone(site)
+			return nil
+		}
 		h.attempt(t)
-		if h.appliedSites() != "" {
-			t.Fatalf("applied %q to a writable site", h.appliedSites())
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q after the reclone was withdrawn", got)
 		}
 		if d := h.drift(); len(d) != 1 || d[0] != "follower-a" {
 			t.Fatalf("drift = %v, want follower-a kept", d)
 		}
 	})
 
-	t.Run("an unreachable recipient is rolled", func(t *testing.T) {
-		h, follower := cloneRollHarness(t)
+	t.Run("the clone hold ends after planning", func(t *testing.T) {
+		h, _, gate := cloneRollHarness(t)
+		deferClone(t, h, "reclone")
+		h.tm.KeyringRollRefusal = func(context.Context, string) error {
+			gate.set(func(g *fakeCloneGate) { g.awaiting["follower-a"] = false })
+			return nil
+		}
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q after the site stopped waiting for a roll", got)
+		}
+	})
+
+	t.Run("the donor is no longer active", func(t *testing.T) {
+		h, _, _ := cloneRollHarness(t)
+		deferClone(t, h, "reclone")
+		h.tm.mu.Lock()
+		h.tm.cloneUnseal.donor = "follower-b"
+		h.tm.mu.Unlock()
+		if h.attempt(t) || h.appliedSites() != "" {
+			t.Fatalf("applied %q for a clone from another donor", h.appliedSites())
+		}
+	})
+
+	t.Run("never the active site", func(t *testing.T) {
+		h, _, _ := cloneRollHarness(t)
+		h.tm.SetSpecDriftSites([]string{"primary"})
+		h.tm.mu.Lock()
+		h.tm.cloneUnseal = &cloneUnsealIntent{site: "primary", donor: "primary", source: "auto-clone"}
+		h.tm.mu.Unlock()
+		if h.attempt(t) || h.appliedSites() != "" {
+			t.Fatalf("applied %q: the active site was rolled as a clone recipient", h.appliedSites())
+		}
+	})
+
+	t.Run("writable, then a probe timeout, is not rolled", func(t *testing.T) {
+		h, follower, _ := cloneRollHarness(t)
+		h.tm.sites[1].mysql = &scriptedReadOnly{mockMySQL: follower, script: []readOnlyAnswer{
+			{readOnly: false}, {err: errProbeTimeout}, {err: errProbeTimeout}, {err: errProbeTimeout},
+		}}
+		deferClone(t, h, "reclone")
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q to a site seen writable", got)
+		}
+	})
+
+	t.Run("read-only when planned, writable at the write", func(t *testing.T) {
+		h, follower, _ := cloneRollHarness(t)
+		h.tm.sites[1].mysql = &scriptedReadOnly{mockMySQL: follower, script: []readOnlyAnswer{
+			{readOnly: true}, {readOnly: false},
+		}}
+		deferClone(t, h, "reclone")
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q to a site writable at the write", got)
+		}
+	})
+
+	t.Run("unreachable and not serving is rolled", func(t *testing.T) {
+		h, follower, _ := cloneRollHarness(t)
 		follower.mu.Lock()
 		follower.err = errors.New("connection refused")
 		follower.mu.Unlock()
@@ -262,18 +542,41 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 			follower.mu.Unlock()
 			return nil
 		}
-		h.tm.noteCloneUnsealWait("follower-a")
+		deferClone(t, h, "reclone")
 		if !h.attempt(t) || h.appliedSites() != "follower-a" {
 			t.Fatalf("applied %q, want the crash-looping recipient rolled", h.appliedSites())
 		}
 	})
 
+	t.Run("unreachable while a pod of it is Ready is not rolled", func(t *testing.T) {
+		h, follower, gate := cloneRollHarness(t)
+		follower.mu.Lock()
+		follower.err = errors.New("connection refused")
+		follower.mu.Unlock()
+		gate.set(func(g *fakeCloneGate) { g.serving["follower-a"] = true })
+		deferClone(t, h, "reclone")
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q to an unreachable site that may be serving", got)
+		}
+	})
+
+	t.Run("a gate that cannot confirm refuses", func(t *testing.T) {
+		h, _, gate := cloneRollHarness(t)
+		deferClone(t, h, "reclone")
+		gate.set(func(g *fakeCloneGate) { g.err = errors.New("apiserver unavailable") })
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q without the gate's confirmation", got)
+		}
+	})
+
 	t.Run("the keyring roll check still holds it", func(t *testing.T) {
-		h, _ := cloneRollHarness(t)
+		h, _, _ := cloneRollHarness(t)
 		h.tm.KeyringRollRefusal = func(_ context.Context, site string) error {
 			return &KeyringRollRefusedError{Site: site, Reason: "keys only its pod has"}
 		}
-		h.tm.noteCloneUnsealWait("follower-a")
+		deferClone(t, h, "reclone")
 		h.attempt(t)
 		if h.appliedSites() != "" {
 			t.Fatalf("applied %q past a keyring roll refusal", h.appliedSites())
@@ -307,5 +610,32 @@ func TestExecuteTargets_CloneRecipientIsNotTheHandoffTarget(t *testing.T) {
 	}
 	if primary.promoted || standby.promoted {
 		t.Fatal("authority moved")
+	}
+}
+
+// A follower roll whose rollout never completes ends once the primary is
+// lost, for every follower, not only clone recipients.
+func TestExecuteTargets_PrimaryLossEndsAFollowerRolloutWait(t *testing.T) {
+	u := NewUpdateController(NewFailoverController(testLogger()), testLogger())
+	u.tickInterval = time.Millisecond
+	u.primaryLossWindow = 10 * time.Millisecond
+	primary := &mockMySQL{readOnly: false}
+	follower := &mockMySQL{readOnly: true, replicaStatusVal: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: stallPrimaryHost}}
+	start := time.Now()
+	_, err := u.ExecuteTargets(context.Background(),
+		UpdateTarget{Name: "primary", Host: stallPrimaryHost, Checker: primary, Promotable: true},
+		[]UpdateTarget{{Name: "follower-a", Checker: follower, Drifted: true, ExpectedSource: stallPrimaryHost}},
+		func(ctx context.Context, _ string) error {
+			primary.mu.Lock()
+			primary.err = errors.New("connection refused")
+			primary.mu.Unlock()
+			<-ctx.Done() // the rollout wait of a pod that never becomes Ready
+			return &RolloutIncompleteError{Site: "follower-a", Err: ctx.Err()}
+		}, nil)
+	if !errors.Is(err, errActivePrimaryLost) {
+		t.Fatalf("err = %v, want errActivePrimaryLost", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("took %s", took)
 	}
 }
