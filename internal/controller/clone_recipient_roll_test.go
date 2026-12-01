@@ -223,6 +223,7 @@ func (f *cloneRollFixture) poll() {
 	f.h.tm.SetResealSites(resealSites(fresh))
 	f.h.beginPoll()
 	f.h.tm.releaseCloneHold(ctx)
+	f.h.tm.waitCloneHoldSweeps()
 	f.h.tm.checkReclone(ctx)
 	f.runner.checkSpecDrift(ctx, freshGroup(f.t, f.c, f.fg), f.h.tm)
 	f.h.tm.checkUpdate(ctx)
@@ -1469,12 +1470,56 @@ func TestAbandonedCloneHold_SurvivesAnOperatorRestart(t *testing.T) {
 }
 
 // countingAbandoner is a clone gate that records abandoned-hold releases.
+// It reports the sites newFakeCloneGate named as held, and rolling while
+// rolling is set. While slow is non-nil its reads wait for it to close (an
+// API server that does not answer); reads counts them.
 type countingAbandoner struct {
 	fakeCloneGate
 	released []string
+	rolling  bool
+	slow     chan struct{}
+	reads    int
+	// While releaseEntered is non-nil, a release signals it and waits for
+	// releaseBlock to close.
+	releaseEntered, releaseBlock chan struct{}
+	unsealRequests               int
+}
+
+func (g *countingAbandoner) RequestKeyringUnseal(context.Context, types.NamespacedName, string) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.unsealRequests++
+	return false, nil
+}
+
+func (g *countingAbandoner) CloneUnsealRollState(ctx context.Context, nn types.NamespacedName, site string) (CloneUnsealRollState, error) {
+	g.mu.Lock()
+	slow := g.slow
+	g.reads++
+	g.mu.Unlock()
+	if slow != nil {
+		select {
+		case <-slow:
+		case <-ctx.Done():
+			return CloneUnsealRollState{}, ctx.Err()
+		}
+	}
+	st, err := g.fakeCloneGate.CloneUnsealRollState(ctx, nn, site)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st.Held = g.awaiting[site]
+	st.Rolling = g.rolling
+	return st, err
 }
 
 func (g *countingAbandoner) ReleaseAbandonedCloneHold(_ context.Context, _ types.NamespacedName, site string) error {
+	g.mu.Lock()
+	entered, block := g.releaseEntered, g.releaseBlock
+	g.mu.Unlock()
+	if entered != nil {
+		close(entered)
+		<-block
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.released = append(g.released, site)
@@ -1503,6 +1548,7 @@ func TestReleaseAbandonedCloneHolds_Guards(t *testing.T) {
 		for i := 0; i < n; i++ {
 			h.beginPoll()
 			h.tm.releaseCloneHold(ctx)
+			h.tm.waitCloneHoldSweeps()
 		}
 	}
 	t.Run("released once, after the grace and a second unclaimed poll", func(t *testing.T) {
@@ -1536,9 +1582,62 @@ func TestReleaseAbandonedCloneHolds_Guards(t *testing.T) {
 			h.tm.cloneUnseal = &cloneUnsealIntent{site: "follower-a", donor: "primary", source: "auto-clone", poll: h.tm.pollSeq}
 			h.tm.mu.Unlock()
 			h.tm.releaseCloneHold(ctx)
+			h.tm.waitCloneHoldSweeps()
 		}
 		if got := g.releases(); len(got) != 0 {
 			t.Fatalf("released %v while an auto-clone waits for the hold", got)
+		}
+	})
+	t.Run("an auto-clone asking while it cannot be admitted claims it", func(t *testing.T) {
+		h, g := setup(t)
+		for i := 0; i < pollsToRelease+2; i++ {
+			h.beginPoll()
+			h.tm.releaseCloneHold(ctx)
+			h.tm.waitCloneHoldSweeps()
+			// Admission is refused (another actor holds the sites), but
+			// the auto-clone still asks.
+			h.tm.mu.Lock()
+			h.tm.noteCloneHoldWantedLocked("follower-a")
+			h.tm.mu.Unlock()
+		}
+		if got := g.releases(); len(got) != 0 {
+			t.Fatalf("released %v while an auto-clone still asks for the site", got)
+		}
+	})
+	t.Run("a poll that cannot tell restarts the count", func(t *testing.T) {
+		h, g := setup(t)
+		poll(h, pollsToRelease-1)
+		h.tm.mu.Lock()
+		h.tm.deploymentUpdateRunning = true
+		h.tm.mu.Unlock()
+		poll(h, pollsToRelease)
+		h.tm.mu.Lock()
+		h.tm.deploymentUpdateRunning = false
+		h.tm.mu.Unlock()
+		poll(h, cloneHoldUnclaimedPolls-1)
+		if got := g.releases(); len(got) != 0 {
+			t.Fatalf("released %v: an ordered update was running", got)
+		}
+		poll(h, 1)
+		if got := g.releases(); len(got) != 1 {
+			t.Fatalf("released %v, want it released two clean polls after the update", got)
+		}
+	})
+	t.Run("a rolling Deployment restarts the count", func(t *testing.T) {
+		h, g := setup(t)
+		g.mu.Lock()
+		g.rolling = true
+		g.mu.Unlock()
+		poll(h, pollsToRelease+2)
+		if got := g.releases(); len(got) != 0 {
+			t.Fatalf("released %v while the site's Deployment rolls", got)
+		}
+		g.mu.Lock()
+		g.rolling = false
+		g.mu.Unlock()
+		poll(h, cloneHoldUnclaimedPolls)
+		if got := g.releases(); len(got) != 1 {
+			t.Fatalf("released %v, want it released once the rollout ended", got)
 		}
 	})
 	t.Run("a clone being admitted or in flight claims it", func(t *testing.T) {
@@ -1563,6 +1662,40 @@ func TestReleaseAbandonedCloneHolds_Guards(t *testing.T) {
 			t.Fatalf("released %v, want it released once nothing wants the hold", got)
 		}
 	})
+	t.Run("no clone is admitted into a site while its hold is being released", func(t *testing.T) {
+		h, g := setup(t)
+		g.releaseEntered, g.releaseBlock = make(chan struct{}), make(chan struct{})
+		for i := 0; i < pollsToRelease-1; i++ {
+			h.beginPoll()
+			h.tm.releaseCloneHold(ctx)
+			h.tm.waitCloneHoldSweeps()
+		}
+		h.beginPoll()
+		h.tm.releaseCloneHold(ctx)
+		select {
+		case <-g.releaseEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the release did not start")
+		}
+		if h.tm.startBootstrapByName(ctx, "primary", "follower-a", "auto-clone") {
+			t.Fatal("a clone was admitted while its hold was being released")
+		}
+		g.mu.Lock()
+		asked := g.unsealRequests
+		g.mu.Unlock()
+		if asked != 0 {
+			t.Fatal("the admission asked the keyring gate while the hold was being released")
+		}
+		close(g.releaseBlock)
+		h.tm.waitCloneHoldSweeps()
+		h.tm.startBootstrapByName(ctx, "primary", "follower-a", "auto-clone")
+		g.mu.Lock()
+		asked = g.unsealRequests
+		g.mu.Unlock()
+		if asked != 1 {
+			t.Fatalf("keyring gate asked %d times after the release, want the admission to proceed", asked)
+		}
+	})
 	t.Run("a site no longer held is forgotten", func(t *testing.T) {
 		h, g := setup(t)
 		poll(h, pollsToRelease-1)
@@ -1574,6 +1707,158 @@ func TestReleaseAbandonedCloneHolds_Guards(t *testing.T) {
 			t.Fatalf("released %v: the count did not start over", got)
 		}
 	})
+}
+
+// An auto-clone's hold is kept through its recipient's rollout and the
+// wait for its new pod: ordinary polls run all along, the ordered update
+// holds the sites (so the auto-clone's admission is refused, and its
+// deferral, the update's eligibility record, lapses), and the recipient's
+// MySQL does not answer while its pod is replaced, so nothing re-asks for
+// the clone. The hold was released as abandoned, and the site resealed,
+// before the auto-clone could retry its admission.
+func TestAutoCloneHold_KeptThroughItsRolloutAndReadinessWait(t *testing.T) {
+	ctx := context.Background()
+	f := newCloneRollFixture(t)
+	follower := f.follower()
+	answers := func(ok bool) {
+		follower.mu.Lock()
+		defer follower.mu.Unlock()
+		if ok {
+			follower.err = nil
+		} else {
+			follower.err = errors.New("dial tcp: connect: connection refused")
+		}
+	}
+	// An ordinary poll, in Poll's order, without waiting for the ordered
+	// update: the auto-clone asks only while its recipient answers, as
+	// detectEmptySite sees an empty site only then.
+	poll := func() {
+		t.Helper()
+		fresh := freshGroup(t, f.c, f.fg)
+		f.h.tm.SetCloneHeldSites(cloneHeldSites(fresh))
+		f.h.tm.SetResealSites(resealSites(fresh))
+		f.h.beginPoll()
+		f.h.tm.releaseCloneHold(ctx)
+		f.h.tm.waitCloneHoldSweeps()
+		f.h.tm.checkReclone(ctx)
+		f.runner.checkSpecDrift(ctx, freshGroup(t, f.c, f.fg), f.h.tm)
+		f.h.tm.checkUpdate(ctx)
+		follower.mu.Lock()
+		up := follower.err == nil
+		follower.mu.Unlock()
+		if up && !f.h.tm.isBootstrapping() {
+			f.h.tm.startBootstrapByName(ctx, "primary", "follower-a", "auto-clone")
+		}
+		f.h.observed()
+		if s := f.keyring("follower-a"); s.UnsealReason != v1beta1.UnsealReasonClone {
+			t.Fatalf("poll %d: follower-a keyring %s/%s (%s): the auto-clone's hold was released", f.h.tm.pollSeq, s.Phase, s.UnsealReason, s.Message)
+		}
+	}
+	f.mu.Lock()
+	f.kubeletDown = true
+	f.onApply = func(site string) {
+		if site == "follower-a" {
+			answers(false) // its pod is being replaced
+		}
+	}
+	f.mu.Unlock()
+
+	// Past the start-up polls, the auto-clone asks; the gate holds the
+	// site and defers the clone.
+	for i := 0; i < cloneHoldReleaseGracePolls; i++ {
+		f.h.beginPoll()
+	}
+	poll()
+	// The ordered update rolls the recipient; its rollout does not end.
+	poll()
+	deadline := time.Now().Add(5 * time.Second)
+	for !deploymentRendersUnsealedKeyring(siteDeployment(t, f.c, f.fg, "follower-a")) {
+		if time.Now().After(deadline) {
+			t.Fatal("the ordered update did not roll the auto-clone's recipient")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for i := 0; i < 3*pollsToRelease; i++ {
+		f.h.clk.Advance(2 * time.Second)
+		poll()
+	}
+	if !f.h.tm.isUpdating() {
+		t.Fatal("the rollout ended early; the test no longer covers it")
+	}
+
+	// The rollout completes, and the update ends with it.
+	f.kubelet(ctx, "follower-a")
+	answers(true)
+	f.h.waitIdle(t)
+	answers(false)
+	// The new pod is not Ready yet: the Deployment's new ReplicaSet is not
+	// available.
+	d := siteDeployment(t, f.c, f.fg, "follower-a")
+	d.Status.ReadyReplicas, d.Status.AvailableReplicas = 0, 0
+	d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "ReplicaSetUpdated"}}
+	if err := f.c.Status().Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3*pollsToRelease; i++ {
+		f.h.clk.Advance(2 * time.Second)
+		poll()
+	}
+
+	// Ready: the auto-clone asks again and its clone starts.
+	d = siteDeployment(t, f.c, f.fg, "follower-a")
+	d.Status.ReadyReplicas, d.Status.AvailableReplicas = 1, 1
+	d.Status.Conditions[0].Reason = "NewReplicaSetAvailable"
+	if err := f.c.Status().Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	answers(true)
+	poll()
+	waitBootstrapIdle(t, f.h.tm)
+	follower.mu.Lock()
+	clones := follower.cloneCalls
+	follower.mu.Unlock()
+	if clones == 0 {
+		t.Fatal("the auto-clone did not start once its recipient was Ready")
+	}
+}
+
+// The release's API work runs off the poll loop: an API server that does
+// not answer delays no poll, so the next probe of the primary (which
+// emergency failover waits for) is not postponed, and one sweep runs at a
+// time.
+func TestAbandonedCloneHoldSweep_SlowAPIDoesNotDelayThePoll(t *testing.T) {
+	ctx := context.Background()
+	h, _, _ := cloneRollHarness(t)
+	g := &countingAbandoner{fakeCloneGate: *newFakeCloneGate("follower-a"), slow: make(chan struct{})}
+	h.tm.SetKeyringGate(g)
+	h.tm.SetCloneHeldSites([]string{"follower-a"})
+	primary := h.tm.sites[0].mysql.(*mockMySQL)
+	probes := func() int {
+		primary.mu.Lock()
+		defer primary.mu.Unlock()
+		return primary.checkReadOnlyCalls
+	}
+	const budget = time.Second
+	for i := 0; i < pollsToRelease+3; i++ {
+		before := probes()
+		start := time.Now()
+		h.clk.Advance(2 * time.Second)
+		h.tm.Poll(ctx)
+		if took := time.Since(start); took > budget {
+			t.Fatalf("poll %d took %s with a slow API server", i+1, took)
+		}
+		if probes() == before {
+			t.Fatalf("poll %d did not probe the primary", i+1)
+		}
+	}
+	g.mu.Lock()
+	reads := g.reads
+	g.mu.Unlock()
+	if reads != 1 {
+		t.Fatalf("%d sweeps read the API at once, want one at a time", reads)
+	}
+	close(g.slow)
+	h.tm.waitCloneHoldSweeps()
 }
 
 // pausingRealGate is the reconciler's clone gate, stopped after it has

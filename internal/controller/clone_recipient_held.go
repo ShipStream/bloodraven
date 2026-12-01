@@ -51,6 +51,7 @@ func (r *MysqlFailoverGroupReconciler) CloneUnsealRollState(
 	if !cloneHeld && !resealing {
 		return st, nil
 	}
+	st.Held = cloneHeld
 	var deploy appsv1.Deployment
 	if err := reader.Get(ctx, types.NamespacedName{Namespace: nn.Namespace, Name: resourceName(nn.Name, site)}, &deploy); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -58,6 +59,7 @@ func (r *MysqlFailoverGroupReconciler) CloneUnsealRollState(
 		}
 		return st, fmt.Errorf("get deployment of %s: %w", site, err)
 	}
+	st.Rolling = deploymentRolling(&deploy)
 	if resealing {
 		// Escrowed after an abandoned clone hold, its pod still on the
 		// writable keyring: the seal roll is due.
@@ -274,6 +276,24 @@ var (
 	_ CloneUnsealInspector = (*MysqlFailoverGroupReconciler)(nil)
 	_ CloneHoldAbandoner   = (*MysqlFailoverGroupReconciler)(nil)
 )
+
+// deploymentRolling reports CloneUnsealRollState.Rolling for d.
+func deploymentRolling(d *appsv1.Deployment) bool {
+	want := int32(1)
+	if d.Spec.Replicas != nil {
+		want = *d.Spec.Replicas
+	}
+	s := d.Status
+	if s.ObservedGeneration < d.Generation || s.UpdatedReplicas < want || s.Replicas > want {
+		return true
+	}
+	for _, c := range s.Conditions {
+		if c.Type == appsv1.DeploymentProgressing {
+			return c.Reason != "NewReplicaSetAvailable" && c.Reason != "ProgressDeadlineExceeded"
+		}
+	}
+	return s.ReadyReplicas < want
+}
 
 // cloneHeldSites returns the sites fg's status shows held Unsealed for a
 // clone (UnsealReason=Clone), for TopologyManager.SetCloneHeldSites.
