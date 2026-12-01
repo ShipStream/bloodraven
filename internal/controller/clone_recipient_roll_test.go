@@ -325,7 +325,7 @@ func (g *fakeCloneGate) CloneUnsealRollState(_ context.Context, _ types.Namespac
 	}
 	st := CloneUnsealRollState{AwaitingRoll: g.awaiting[site]}
 	if st.AwaitingRoll && g.running[site] {
-		st.MySQLRunning = []string{"mysql-fg-" + site + "-1"}
+		st.MySQLMayRun = []string{"mysql-fg-" + site + "-1 (its mysql container is running)"}
 	}
 	return st, nil
 }
@@ -843,5 +843,49 @@ func TestExecuteTargets_PrimaryLossWindowSpansRolloutAndCatchUp(t *testing.T) {
 	}
 	if took := time.Since(start); took >= 1600*time.Millisecond {
 		t.Fatalf("the update ended %s after the primary turned read-only; the window restarted at the catch-up wait", took)
+	}
+}
+
+// slowMySQL answers CheckReadOnly after latency.
+type slowMySQL struct {
+	*mockMySQL
+	latency time.Duration
+}
+
+func (s *slowMySQL) CheckReadOnly(ctx context.Context) (bool, error) {
+	select {
+	case <-time.After(s.latency):
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	return s.mockMySQL.CheckReadOnly(ctx)
+}
+
+// A writable primary whose probes take a while is not lost: a probe
+// confirms it when the answer arrives, and the next probe starts a tick
+// after the previous one started, not a tick after it answered. Timestamped
+// at its start and followed by a full tick after it answered, every probe
+// after the first would get only window-(latency+tick) and be cut off.
+func TestWhileWatching_SlowProbesOfAWritablePrimaryDoNotLoseIt(t *testing.T) {
+	u := NewUpdateController(NewFailoverController(testLogger()), testLogger())
+	u.tickInterval = 50 * time.Millisecond
+	u.primaryLossWindow = 90 * time.Millisecond
+	primary := &slowMySQL{mockMySQL: &mockMySQL{readOnly: false}, latency: 30 * time.Millisecond}
+	err := u.whileWatching(context.Background(), u.newPrimaryWatch(primary), func(ctx context.Context) error {
+		select {
+		case <-time.After(600 * time.Millisecond):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatalf("a writable primary answering in 30ms was lost: %v", err)
+	}
+	primary.mu.Lock()
+	probes := primary.checkReadOnlyCalls
+	primary.mu.Unlock()
+	if probes < 8 {
+		t.Fatalf("primary probed %d times in 600ms at a 50ms cadence, want at least 8", probes)
 	}
 }

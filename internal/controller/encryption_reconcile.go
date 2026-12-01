@@ -842,8 +842,8 @@ func (r *MysqlFailoverGroupReconciler) RequestKeyringUnseal(
 }
 
 // CloneUnsealRollState reads, without changing anything, whether site's
-// pod must still roll before a clone into it can start, and whether a
-// mysqld of the site may be running. See CloneUnsealInspector. Reads are
+// pod must still roll before a clone into it can start, and which pods of
+// the site may run a mysqld (deploymentMySQLMayRun). See CloneUnsealInspector. Reads are
 // uncached.
 func (r *MysqlFailoverGroupReconciler) CloneUnsealRollState(
 	ctx context.Context, nn types.NamespacedName, site string,
@@ -872,44 +872,12 @@ func (r *MysqlFailoverGroupReconciler) CloneUnsealRollState(
 		return st, nil
 	}
 	st.AwaitingRoll = true
-	running, err := deploymentMySQLRunning(ctx, reader, &deploy)
+	mayRun, err := deploymentMySQLMayRun(ctx, reader, &deploy)
 	if err != nil {
 		return st, err
 	}
-	st.MySQLRunning = running
+	st.MySQLMayRun = mayRun
 	return st, nil
-}
-
-// deploymentMySQLRunning returns the pods of deploy whose mysql container
-// the kubelet reports running, terminating pods included: each may hold a
-// mysqld that accepts connections, through the site's -internal Service
-// (which publishes not-ready addresses) as well as directly. A pod whose
-// mysql container is waiting (a crash loop's back-off, an init container
-// still running) or terminated has no mysqld. The answer is the kubelet's
-// last report: a pod on a node that stopped reporting keeps its last state,
-// which for a running mysqld means running.
-func deploymentMySQLRunning(ctx context.Context, reader client.Reader, deploy *appsv1.Deployment) ([]string, error) {
-	selector, err := metav1.LabelSelectorAsSelector(deploy.Spec.Selector)
-	if err != nil {
-		return nil, fmt.Errorf("deployment %s selector: %w", deploy.Name, err)
-	}
-	var pods corev1.PodList
-	if err := reader.List(ctx, &pods, client.InNamespace(deploy.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return nil, fmt.Errorf("list pods of deployment %s: %w", deploy.Name, err)
-	}
-	var running []string
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		for _, cs := range pod.Status.ContainerStatuses {
-			if cs.Name == "mysql" && cs.State.Running != nil {
-				running = append(running, pod.Name)
-			}
-		}
-	}
-	return running, nil
 }
 
 // NotifyCloneComplete releases a Clone hold so the encryption reconciler

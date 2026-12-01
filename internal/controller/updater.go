@@ -790,13 +790,14 @@ var errFollowerWritable = errors.New("follower is writable")
 //
 // A recipient whose MySQL does not answer cannot be fenced, and an
 // unready pod is no proof it serves no one (its -internal Service
-// publishes not-ready addresses). It is rolled only when no mysqld of the
-// site runs at all: the kubelet reports no pod of the Deployment, of any
-// ReplicaSet and terminating ones included, with its mysql container
-// running (a crash loop's back-off, a pod that is not scheduled or still
-// initializing). That is read in the same check that confirms the clone
-// still stands, the last thing before the write. Otherwise the roll waits:
-// a partitioned old primary may still be serving.
+// publishes not-ready addresses). It is rolled only on positive evidence
+// that no mysqld of the site runs, for every pod of its Deployment
+// (deploymentMySQLMayRun: unbound, on a deleted node, or reported stopped
+// by a kubelet that has kept renewing its heartbeat since); a last report
+// that may be stale counts as running. That is read in the same check that
+// confirms the clone still stands, the last thing before the write.
+// Otherwise the roll waits: a partitioned old primary may still be
+// serving.
 func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target UpdateTarget) (string, error) {
 	if target.CloneRecipientValid == nil {
 		return "", fmt.Errorf("clone recipient %s: nothing confirms the clone still waits for this roll", target.Name)
@@ -828,9 +829,9 @@ func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target U
 		if verr != nil {
 			return "", verr
 		}
-		if len(st.MySQLRunning) > 0 {
-			return "", fmt.Errorf("clone recipient %s does not answer (%v), and the mysql container of %s is running, so it may still be serving; not rolling it until it answers or stops",
-				target.Name, err, strings.Join(st.MySQLRunning, ", "))
+		if len(st.MySQLMayRun) > 0 {
+			return "", fmt.Errorf("clone recipient %s does not answer (%v), and nothing proves that no mysqld runs in %s, so it may still be serving; not rolling it until it answers or is proven stopped",
+				target.Name, err, strings.Join(st.MySQLMayRun, "; "))
 		}
 		return "mysqld not running", nil
 	}
@@ -903,7 +904,8 @@ func withMySQLSafetyTimeoutValue[T any](ctx context.Context, read func(context.C
 // follows it (one watch spans both). A primary that answers read-only (it
 // fenced itself, or was fenced) is not writable, and a probe that does not
 // answer counts for no more than the time it took: each is bounded by the
-// time left in the window.
+// time left in the window. A probe that finds the primary writable confirms
+// it as of its answer, and probes start on a fixed cadence (whileWatching).
 type primaryWatch struct {
 	primary mysql.Checker
 	window  time.Duration
@@ -950,7 +952,6 @@ func (w *primaryWatch) check(ctx context.Context) error {
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, min(mysqlSafetyProbeTimeout, left))
 	defer cancel()
-	start := time.Now()
 	type answer struct {
 		readOnly bool
 		err      error
@@ -974,7 +975,9 @@ func (w *primaryWatch) check(ctx context.Context) error {
 	w.mu.Lock()
 	switch {
 	case a.err == nil && !a.readOnly:
-		w.writableAt, w.last = start, "writable"
+		// Confirmed when the answer arrives: a slow probe does not use up
+		// the window it confirms.
+		w.writableAt, w.last = time.Now(), "writable"
 	case a.err == nil:
 		w.last = "read_only=ON"
 	default:
@@ -987,17 +990,22 @@ func (w *primaryWatch) check(ctx context.Context) error {
 	return nil
 }
 
-// sleep waits for the next probe: a tick, or less when the window closes
-// sooner. It returns ctx's error when ctx ends first.
-func (w *primaryWatch) sleep(ctx context.Context, tick time.Duration) error {
-	d := tick
+// waitUntil waits until next, or until the window closes when that is
+// sooner, and returns ctx's error when ctx ends first.
+func (w *primaryWatch) waitUntil(ctx context.Context, next time.Time) error {
+	d := time.Until(next)
 	if left := w.remaining(); left < d {
-		d = max(left, 0)
+		d = left
 	}
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(d):
+	case <-t.C:
 		return nil
 	}
 }
@@ -1016,8 +1024,12 @@ func (u *UpdateController) whileWatching(ctx context.Context, watch *primaryWatc
 	watched := make(chan struct{})
 	go func() {
 		defer close(watched)
+		// Probes start on a fixed cadence, one tick after the previous
+		// one started, not a tick after it answered: a slow probe does
+		// not delay the next.
+		next := time.Now().Add(u.tickInterval)
 		for {
-			if err := watch.sleep(fnCtx, u.tickInterval); err != nil {
+			if err := watch.waitUntil(fnCtx, next); err != nil {
 				return
 			}
 			select {
@@ -1025,6 +1037,7 @@ func (u *UpdateController) whileWatching(ctx context.Context, watch *primaryWatc
 				return
 			default:
 			}
+			next = time.Now().Add(u.tickInterval)
 			if err := watch.check(fnCtx); err != nil {
 				if errors.Is(err, errActivePrimaryLost) {
 					lost <- err

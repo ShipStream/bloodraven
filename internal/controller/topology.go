@@ -3972,11 +3972,12 @@ type CloneUnsealRollState struct {
 	// Unsealed for a clone (UnsealReason=Clone), and its Deployment does
 	// not render the writable keyring yet.
 	AwaitingRoll bool
-	// MySQLRunning names the pods of the site whose mysql container the
-	// kubelet reports running (terminating pods included), each a mysqld
-	// that may accept connections. Empty means no mysqld of the site is
-	// running. Set only with AwaitingRoll.
-	MySQLRunning []string
+	// MySQLMayRun names, each with why, the pods of the site for which
+	// there is no positive evidence that no mysqld runs in them
+	// (deploymentMySQLMayRun): unknown or possibly stale runtime state
+	// counts as running. Empty means no mysqld of the site runs. Set only
+	// with AwaitingRoll.
+	MySQLMayRun []string
 }
 
 // cloneUnsealIntent is a clone deferred until its recipient's pod rolls
