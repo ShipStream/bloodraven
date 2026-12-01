@@ -1912,3 +1912,29 @@ An unsealed site (bootstrap, a clone, a rotation) runs its keyring in a memory-b
 - Do not delete or restart the pod of a held site you mean to keep, and never the active primary's: that is what discards the keys the hold protects.
 - Do not patch `status.encryptionAtRest` by hand to end a hold. Pointing `keyringSecret` at a version that lacks the running keys is the failure itself; the operator records the right version on its own.
 - Do not edit or copy keyring files into the pod.
+
+## 55. A reclone of an encrypted site never starts (`bootstrap deferred: waiting for the recipient keyring to be unsealed`)
+
+### Symptoms
+- A reclone was requested (`bloodraven.shipstream.io/reclone-site`, often the one `RecoveryPending=True/DivergentTransactions` advises for a divergent old primary), or the operator's own reclone, a post-restore reclone or an auto-clone is due, and `Bootstrapping` never turns `True`.
+- Operator INFO `bootstrap deferred: waiting for the recipient keyring to be unsealed` (`recipient`, `source`) on every poll.
+- `status.encryptionAtRest.sites[<recipient>]`: `phase: Unsealed`, `unsealReason: Clone`, message `waiting for the Deployment to roll onto the writable keyring rendering`; `EncryptionAtRestReady=False/KeyringNotSealed`.
+- With `updateStrategy: OrderedUpdate` on v1.8.2 or older, also INFO `ordered update: deferring follower update; no drifted follower is a healthy direct replica` with `driftSites` naming the recipient, every 30s.
+
+### Cause
+A clone recipient needs a writable keyring, so the clone gate unseals it, which changes its pod template. Under `OrderedUpdate` only the ordered update applies that change, and up to v1.8.2 it rolled only drifted followers that replicate directly from the active site. A site being recloned rarely does (it is divergent, broken or empty), so the update waited for it to replicate and the clone waited for the roll, for ever. Fixed releases roll the site a clone waits for whatever its replication (operator INFO `ordered update: updating clone recipient that is not a direct replica`), and the clone starts on the next poll. They still refuse a recipient whose MySQL answers writable, and still hold a roll that would lose keyring keys (playbook 54).
+
+### Diagnostic steps
+1. The recipient's keyring state: `kubectl get mfg <group> -n <ns> -o jsonpath='{range .status.encryptionAtRest.sites[*]}{.name} phase={.phase} reason={.unsealReason} msg={.message}{"\n"}{end}'`.
+2. Which sites have spec drift: the `driftSites` field of the operator's `ordered update: …` lines. Note whether the active site is in it.
+3. Whether the Deployment renders the writable keyring yet: `kubectl get deploy mysql-<group>-<site> -n <ns> -o jsonpath='{range .spec.template.spec.volumes[?(@.name=="keyring")]}{.secret.secretName}{.emptyDir}{end}{"\n"}'` (a Secret name: still sealed; `{}`/`{"medium":"Memory"}`: writable).
+4. On a fixed release, if the roll does not happen: look for WARN `ordered update: retaining clone recipient drift` (the recipient answers writable: a split brain, see playbook 1 and the split-brain runbook), INFO `ordered update: holding site; …` (playbook 54) or `ordered update: stalled; site pod not Ready`.
+
+### Safe remediation
+- Upgrade the operator to a release with the fix. Nothing else is needed: the reclone request stays and proceeds.
+- On v1.8.2 or older, when you cannot upgrade yet and **only the recipient** is in `driftSites`: set `spec.updateStrategy.type: Recreate` on the group. The reconciler then applies the recipient's Deployment directly (still under the keyring roll check), the clone starts, and once `Bootstrapping` has returned to `False/NotBootstrapping` and the site replicates, set `OrderedUpdate` back. `Recreate` writes every site Deployment that differs from its render at once, so if the active site is also in `driftSites` this restarts the primary: do not use it then; upgrade instead.
+
+### What NOT to do
+- Do not remove the reclone annotation or patch `status.encryptionAtRest` to "unstick" it: the hold is correct, only the roll is missing.
+- Do not delete the recipient's pod by hand to force the roll; a new pod of the same (sealed) template changes nothing.
+- Do not start replication on a divergent recipient to make it a "healthy direct replica": it keeps its extra transactions and replicates on top of them.

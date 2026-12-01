@@ -169,6 +169,17 @@ type UpdateTarget struct {
 	// active site is never fenced. Production always sets it; nil skips
 	// the check (the Deployment write refuses on its own as well).
 	KeyringRollBlocked func(context.Context) error
+	// CloneRecipient is true when a clone into the site waits for this
+	// roll: its keyring must be unsealed (the writable rendering) before
+	// CLONE INSTANCE can run, and under OrderedUpdate only this update
+	// applies that change. Such a site is rolled even when it is not a
+	// direct replica of the active site, as a divergent, broken or empty
+	// site being recloned never is: the clone replaces its data, so the
+	// roll waits for its pod and a fenced MySQL, not for replication, and
+	// never starts replication on it. A reachable site that is writable is
+	// still not rolled. The keyring roll check applies as for any site,
+	// and the site is never the handoff target.
+	CloneRecipient bool
 }
 
 // keyringRollProbeTimeout bounds one KeyringRollBlocked check: uncached
@@ -429,9 +440,16 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		if !follower.Drifted {
 			continue
 		}
-		if err := u.requireDirectReplica(ctx, follower); err != nil {
-			u.logger.Warn("ordered update: retaining unsafe follower drift", "site", follower.Name, "error", err)
-			continue
+		direct := u.requireDirectReplica(ctx, follower)
+		if direct != nil {
+			if !follower.CloneRecipient {
+				u.logger.Warn("ordered update: retaining unsafe follower drift", "site", follower.Name, "error", direct)
+				continue
+			}
+			if err := u.requireCloneRecipientFenced(ctx, follower); err != nil {
+				u.logger.Warn("ordered update: retaining clone recipient drift", "site", follower.Name, "error", err)
+				continue
+			}
 		}
 		if err := u.keyringRollBlocked(ctx, follower); err != nil {
 			held.add(follower.Name, err)
@@ -441,12 +459,21 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 			return processed, err
 		}
 		u.setPhase(v1beta1.UpdatePhaseUpdateReplica)
-		u.logger.Info("ordered update: updating follower", "site", follower.Name)
+		if direct != nil {
+			u.logger.Info("ordered update: updating clone recipient that is not a direct replica",
+				"site", follower.Name, "reason", direct.Error())
+		} else {
+			u.logger.Info("ordered update: updating follower", "site", follower.Name)
+		}
 		if err := applyUpdate(ctx, follower.Name); err != nil {
 			return processed, fmt.Errorf("update follower %s: %w", follower.Name, u.rolloutError(ctx, follower, err))
 		}
 		u.setPhase(v1beta1.UpdatePhaseWaitReplica)
-		if err := u.waitForRolledSite(ctx, follower, follower.ExpectedSource, active.Checker, u.rolledSiteTimeout); err != nil {
+		if direct != nil {
+			if err := u.waitForRolledCloneRecipient(ctx, follower, active.Checker, u.rolledSiteTimeout); err != nil {
+				return processed, fmt.Errorf("wait for clone recipient %s: %w", follower.Name, err)
+			}
+		} else if err := u.waitForRolledSite(ctx, follower, follower.ExpectedSource, active.Checker, u.rolledSiteTimeout); err != nil {
 			return processed, fmt.Errorf("wait for follower %s: %w", follower.Name, err)
 		}
 		processed = append(processed, follower.Name)
@@ -477,9 +504,13 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		processedFollowers[name] = struct{}{}
 	}
 	var handoff *UpdateTarget
-	var rotatingStandby, pendingStandby, divergentStandby, liveBlocked, refusedStandby []string
+	var rotatingStandby, pendingStandby, divergentStandby, liveBlocked, refusedStandby, cloneStandby []string
 	for i := range followers {
 		if !followers[i].Promotable {
+			continue
+		}
+		if followers[i].CloneRecipient {
+			cloneStandby = append(cloneStandby, followers[i].Name)
 			continue
 		}
 		if followers[i].SelectorRefused {
@@ -534,6 +565,9 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		}
 		if len(refusedStandby) > 0 {
 			return processed, fmt.Errorf("no healthy promotable standby available for active-site update: the Deployment of %s is refused for its selector (WorkloadSelectorMismatch); delete it and the operator re-creates it", strings.Join(refusedStandby, ", "))
+		}
+		if len(cloneStandby) > 0 {
+			return processed, fmt.Errorf("no healthy promotable standby available for active-site update: %s waits to be recloned; the active site is updated after the clone", strings.Join(cloneStandby, ", "))
 		}
 		return processed, fmt.Errorf("no healthy promotable standby available for active-site update")
 	}
@@ -713,6 +747,23 @@ func (u *UpdateController) handoffOptions() HandoffOptions {
 	return opts
 }
 
+// requireCloneRecipientFenced is the precondition for rolling a clone
+// recipient that is not a direct replica (UpdateTarget.CloneRecipient). It
+// need not replicate, but a recipient whose MySQL answers writable is not
+// rolled: two writable sites is a split brain the topology manager
+// resolves, not an update. A recipient whose MySQL does not answer is
+// rolled: a pod whose mysqld cannot start is often why the site is being
+// recloned, and the replacement boots with read_only (mysqlLauncher).
+func (u *UpdateController) requireCloneRecipientFenced(ctx context.Context, target UpdateTarget) error {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ro, err := target.Checker.CheckReadOnly(probeCtx)
+	if err == nil && !ro {
+		return fmt.Errorf("precondition: clone recipient %s is writable", target.Name)
+	}
+	return nil
+}
+
 func (u *UpdateController) requireDirectReplica(ctx context.Context, target UpdateTarget) error {
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -773,6 +824,28 @@ func (u *UpdateController) waitForReplicaReadyWatching(ctx context.Context, chec
 // out returns a *PodNotReadyError carrying the last probe's reason,
 // whatever MySQL reported.
 func (u *UpdateController) waitForRolledSite(ctx context.Context, target UpdateTarget, expected string, primary mysql.Checker, timeout time.Duration) error {
+	return u.waitForRolled(ctx, target, primary, timeout, "direct replication", func() bool {
+		return directReplicaReady(ctx, target.Checker, expected, func() error { return u.startReplica(ctx, target, primary) })
+	})
+}
+
+// waitForRolledCloneRecipient is waitForRolledSite for a clone recipient
+// that was not a direct replica (UpdateTarget.CloneRecipient): it is ready
+// once its new pod is Ready and its MySQL answers read-only. Replication is
+// not started: the site may hold transactions the primary lacks, and the
+// clone that follows replaces its data and sets up its replication.
+func (u *UpdateController) waitForRolledCloneRecipient(ctx context.Context, target UpdateTarget, primary mysql.Checker, timeout time.Duration) error {
+	return u.waitForRolled(ctx, target, primary, timeout, "a read-only clone recipient", func() bool {
+		return fencedSiteReady(ctx, target.Checker)
+	})
+}
+
+// waitForRolled waits until mysqlReady reports the rolled site's MySQL
+// ready and its pod probe (when set) reports it Ready, watching primary
+// (when set) for loss. want names what mysqlReady waits for, for the
+// timeout error.
+func (u *UpdateController) waitForRolled(ctx context.Context, target UpdateTarget, primary mysql.Checker, timeout time.Duration,
+	want string, mysqlReady func() bool) error {
 	// N consecutive failed probes, one per tick, span (N-1) ticks between
 	// the first and last: the first failure opens the window rather than
 	// consuming part of it.
@@ -787,13 +860,13 @@ func (u *UpdateController) waitForRolledSite(ctx context.Context, target UpdateT
 	var podErr error
 	deadline := time.Now().Add(timeout)
 	for {
-		replicating := directReplicaReady(ctx, target.Checker, expected, func() error { return u.startReplica(ctx, target, primary) })
+		ready := mysqlReady()
 		podReady := true
 		if target.PodReady != nil {
 			pod, podErr = u.probePod(ctx, target)
 			podReady = podErr == nil && pod.Ready
 		}
-		if replicating && podReady {
+		if ready && podReady {
 			return nil
 		}
 		if primary != nil {
@@ -820,7 +893,7 @@ func (u *UpdateController) waitForRolledSite(ctx context.Context, target UpdateT
 				return &PodNotReadyError{Site: target.Name, Pod: pod.Pod, Reason: podVerdictReason(pod, podErr),
 					Rolled: true, Waited: timeout, Err: podErr}
 			}
-			return fmt.Errorf("timeout waiting for direct replication")
+			return fmt.Errorf("timeout waiting for %s", want)
 		}
 		select {
 		case <-ctx.Done():
@@ -854,6 +927,24 @@ func directReplicaReady(ctx context.Context, checker mysql.Checker, expected str
 		_ = startReplica()
 	}
 	return rs.IORunning && rs.SQLRunning && canonicalSourceHost(rs.SourceHost) == canonicalSourceHost(expected)
+}
+
+// fencedSiteReady reports whether checker answers read-only, re-fencing a
+// site whose pod replacement left it writable, as directReplicaReady does.
+func fencedSiteReady(ctx context.Context, checker mysql.Checker) bool {
+	readOnly, err := checker.CheckReadOnly(ctx)
+	if err != nil {
+		return false
+	}
+	if !readOnly {
+		if err := checker.SetSuperReadOnly(ctx, true); err != nil {
+			return false
+		}
+		if err := checker.SetReadOnly(ctx, true); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // podVerdictReason is the stall reason for a probe that did not report the

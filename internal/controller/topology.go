@@ -672,6 +672,17 @@ type TopologyManager struct {
 	// Protected by mu.
 	keyringRollRetryAt time.Time
 
+	// cloneUnsealSite is the recipient of a clone whose start was last
+	// deferred for its keyring unseal (startBootstrapByName), and
+	// cloneUnsealAt when. Under OrderedUpdate the unseal is a Deployment
+	// change only the ordered update applies, and a recipient is rarely a
+	// healthy direct replica (it is being recloned because it is not), so
+	// the update rolls it on this record instead
+	// (cloneUnsealRecipientLocked, UpdateTarget.CloneRecipient).
+	// Protected by mu.
+	cloneUnsealSite string
+	cloneUnsealAt   time.Time
+
 	// updateStall is why the ordered update last stopped on a pod that is
 	// not Ready, empty when it is not stalled, and updateStallSite the site
 	// it stopped on. updateStallRetryAt is when checkUpdate may try again.
@@ -4127,11 +4138,17 @@ func (tm *TopologyManager) crossSiteRetryReady() bool {
 // hasUpdatableFollower reports whether a drifted non-active site can be
 // rolled now. It matches requireDirectReplica: threads up and pointed at
 // the current primary. A wrong-source replica is "healthy" in the debounce
-// sense but is retained as unsafe.
-func (tm *TopologyManager) hasUpdatableFollower(activeName, activeHost string, drifted map[string]bool) bool {
+// sense but is retained as unsafe. The recipient of a clone that waits for
+// its keyring unseal (cloneRecipient, "" for none) is rolled whatever its
+// replication: its data is about to be replaced, and it is usually being
+// recloned because it does not replicate (UpdateTarget.CloneRecipient).
+func (tm *TopologyManager) hasUpdatableFollower(activeName, activeHost string, drifted map[string]bool, cloneRecipient string) bool {
 	for i := range tm.sites {
 		if tm.sites[i].name == activeName || !drifted[tm.sites[i].name] {
 			continue
+		}
+		if tm.sites[i].name == cloneRecipient {
+			return true
 		}
 		if tm.sites[i].isHealthyReplica() &&
 			canonicalSourceHost(tm.sites[i].sourceHost) == canonicalSourceHost(activeHost) {
@@ -4193,6 +4210,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	refusedSites := append([]string(nil), tm.specRefusedSites...)
 	stallRetryAt := tm.updateStallRetryAt
 	keyringRetryAt := tm.keyringRollRetryAt
+	cloneRecipient := tm.cloneUnsealRecipientLocked(activeName)
 	tm.mu.RUnlock()
 	if activeName == "" {
 		return false
@@ -4233,6 +4251,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			PodReady:           tm.podReadyProbe(site.name),
 			HandoffBlocked:     tm.liveHandoffRefusal(site.name),
 			KeyringRollBlocked: tm.keyringRollProbe(site.name),
+			CloneRecipient:     site.name == cloneRecipient,
 		})
 	}
 	if drifted[activeName] {
@@ -4251,7 +4270,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			tm.mu.RLock()
 			block := tm.handoffBlockLocked(tm.sites[i].name)
 			tm.mu.RUnlock()
-			if block.rotation || block.reclonePending {
+			if block.rotation || block.reclonePending || tm.sites[i].name == cloneRecipient {
 				continue
 			}
 			if target := followerTarget(followers, tm.sites[i].name); target != nil && target.DivergenceBlocked {
@@ -4269,7 +4288,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			// unreachable, threads down) will fail requireDirectReplica and
 			// must not keep restarting the plan every poll. Only a replica
 			// that can actually be rolled unblocks this path.
-			if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted) {
+			if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted, cloneRecipient) {
 				tm.logger.Info("ordered update: deferring active-site update; no healthy promotable standby",
 					"active", activeName, "driftSites", driftSites)
 				return false
@@ -4277,7 +4296,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			tm.logger.Info("ordered update: updating drifted followers; active site has no healthy promotable standby",
 				"active", activeName, "driftSites", driftSites)
 		}
-	} else if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted) {
+	} else if !tm.hasUpdatableFollower(activeName, activeSite.host, drifted, cloneRecipient) {
 		// Follower-only drift on sites that are not healthy direct replicas
 		// would be retained as unsafe by every attempt. Restarting such an
 		// attempt every poll would also keep old-primary recovery, which is
@@ -4411,6 +4430,43 @@ const orderedUpdateStallRetry = 30 * time.Second
 // keyringRollHoldRetry is how long checkUpdate waits after an attempt held
 // sites for their keyring before it tries again.
 const keyringRollHoldRetry = 10 * time.Second
+
+// cloneUnsealWaitTTL is how long a deferred clone's record keeps its
+// recipient eligible for the clone-recipient roll. The deferral repeats on
+// every poll while the clone waits, so the record lapses soon after the
+// request is withdrawn, dropped or started.
+const cloneUnsealWaitTTL = 30 * time.Second
+
+// noteCloneUnsealWait records that a clone into recipient waits for its
+// keyring to be unsealed: for its Deployment to roll onto the writable
+// keyring rendering.
+func (tm *TopologyManager) noteCloneUnsealWait(recipient string) {
+	tm.mu.Lock()
+	tm.cloneUnsealSite = recipient
+	tm.cloneUnsealAt = tm.clock.Now()
+	tm.mu.Unlock()
+}
+
+// clearCloneUnsealWait drops the record of recipient: its keyring is ready.
+func (tm *TopologyManager) clearCloneUnsealWait(recipient string) {
+	tm.mu.Lock()
+	if tm.cloneUnsealSite == recipient {
+		tm.cloneUnsealSite, tm.cloneUnsealAt = "", time.Time{}
+	}
+	tm.mu.Unlock()
+}
+
+// cloneUnsealRecipientLocked returns the site a clone is waiting on to roll
+// onto its writable keyring, or "" when there is none, the record has
+// lapsed, or the site is active: the ordered update never rolls the active
+// site outside its handoff. Must hold tm.mu.
+func (tm *TopologyManager) cloneUnsealRecipientLocked(active string) string {
+	site := tm.cloneUnsealSite
+	if site == "" || site == active || tm.clock.Since(tm.cloneUnsealAt) > cloneUnsealWaitTTL {
+		return ""
+	}
+	return site
+}
 
 // keyringRollProbe returns the UpdateTarget.KeyringRollBlocked check for
 // site, or nil when the runner wired none.
@@ -5191,11 +5247,13 @@ func (tm *TopologyManager) startBootstrapByName(ctx context.Context, donor, reci
 			return false
 		}
 		if !ready {
+			tm.noteCloneUnsealWait(recipient)
 			tm.logger.Info("bootstrap deferred: waiting for the recipient keyring to be unsealed",
 				"recipient", recipient, "source", source)
 			return false
 		}
 	}
+	tm.clearCloneUnsealWait(recipient)
 	recloneOwner, why := tm.claimBootstrap(recipient, source)
 	if why == bootstrapRefusedRestoreHold {
 		tm.noteBootstrapRefused(recipient, source)
