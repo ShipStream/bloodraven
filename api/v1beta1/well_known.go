@@ -127,15 +127,19 @@ const (
 	// pod to roll onto the writable keyring, and the operator never rolls
 	// an unreachable recipient on its own, because nothing it can see
 	// proves an isolated host stopped serving. The annotation lets the
-	// roll go ahead once, when it lists every pod the site's Deployment
-	// has. The operator removes it when it uses it, and removes it
-	// without using it when it does not parse, names a site no clone
-	// waits for, misses a pod, or the site's MySQL answers. Set it only
-	// after verifying the host outside Kubernetes.
+	// roll go ahead once, when it names the clone request waiting now (the
+	// CloneRecipientRollHeld Event gives it; it changes when the request
+	// is withdrawn or finishes, the operator restarts, or the site answers
+	// a MySQL probe) and exactly the pods the site's Deployment has, at
+	// least one. The operator removes it when it uses it, and removes it
+	// without using it when it does not parse, names another request or
+	// a site no clone waits for, does not list exactly the site's pods, or
+	// the site's MySQL answers. Set it only after verifying the host
+	// outside Kubernetes.
 	//
 	// On: MysqlFailoverGroup.
 	// Writer: administrator; the operator removes it.
-	// Value: `<site>:uid=<pod UID>[,<pod UID>...]`.
+	// Value: `<site>:request=<request>:uid=<pod UID>[,<pod UID>...]`.
 	// Stability: Public.
 	ConfirmRecipientStoppedAnnotation = "bloodraven.shipstream.io/confirm-recipient-stopped"
 

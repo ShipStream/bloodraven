@@ -186,6 +186,10 @@ type UpdateTarget struct {
 	// used or as rejected for why (CloneUnsealInspector). Nil means no
 	// confirmation can be used.
 	CloneRecipientConfirmation func(ctx context.Context, value string, used bool, why string) error
+	// CloneRecipientAnswered records that the site answered a MySQL probe,
+	// which voids any stop confirmation given for the clone waiting for
+	// it. Nil records nothing.
+	CloneRecipientAnswered func()
 	// CloneRecipientHeld reports that the site's roll waits because its
 	// MySQL does not answer. Nil reports nothing beyond the log.
 	CloneRecipientHeld func(ctx context.Context, st CloneUnsealRollState, why string)
@@ -458,6 +462,11 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 			continue
 		}
 		direct := u.requireDirectReplica(ctx, follower)
+		if follower.CloneRecipient && !errors.Is(direct, errFollowerProbeFailed) {
+			// It answered: it is running, so no stop confirmation given
+			// for it may stand, even if it stops answering again.
+			u.cloneRecipientAnswered(ctx, follower, "the site's MySQL answered, so it is not stopped")
+		}
 		if direct != nil {
 			// A follower seen writable is never rolled as a clone
 			// recipient, whatever a later probe says.
@@ -792,6 +801,10 @@ func (u *UpdateController) handoffOptions() HandoffOptions {
 // that answered writable.
 var errFollowerWritable = errors.New("follower is writable")
 
+// errFollowerProbeFailed is the requireDirectReplica refusal of a follower
+// whose MySQL did not answer; every other refusal followed an answer.
+var errFollowerProbeFailed = errors.New("no answer")
+
 // CloneRecipientHeldError reports that the ordered update did not roll
 // clone recipients because their MySQL does not answer and no
 // administrator has confirmed them stopped (cloneRecipientWriteGate).
@@ -896,12 +909,7 @@ func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target U
 	if err != nil && !errors.Is(err, mysql.ErrSessionUnsupported) {
 		return u.unreachableCloneRecipient(target, err, stillStands, resolve)
 	}
-	if st, verr := stillStands(); verr == nil && st.StopConfirmation != "" {
-		if rerr := resolve(st.StopConfirmation, false, "the site's MySQL answers, so it is not stopped"); rerr != nil {
-			u.logger.Warn("ordered update: could not remove a confirm-recipient-stopped annotation for a recipient that answers",
-				"site", target.Name, "error", rerr)
-		}
-	}
+	u.cloneRecipientAnswered(ctx, target, "the site's MySQL answers, so it is not stopped")
 	if err != nil || identity == "" {
 		return "", fmt.Errorf("clone recipient %s answers but its server cannot be identified (@@server_uuid: %v)", target.Name, err)
 	}
@@ -986,11 +994,43 @@ func (u *UpdateController) unreachableCloneRecipient(target UpdateTarget, probeE
 	if err != nil {
 		return "", err
 	}
-	if !slices.Equal(after.PodUIDs, st.PodUIDs) {
+	if len(after.PodUIDs) == 0 || !sameUIDSet(after.PodUIDs, st.StopConfirmationUIDs) {
 		return "", fmt.Errorf("clone recipient %s: its pods changed (%s, now %s) after the stop confirmation was taken; confirm them again",
-			target.Name, strings.Join(st.PodUIDs, ","), strings.Join(after.PodUIDs, ","))
+			target.Name, strings.Join(st.StopConfirmationUIDs, ","), strings.Join(after.PodUIDs, ","))
 	}
 	return "administrator confirmed stopped (" + st.StopConfirmation + ")", nil
+}
+
+// sameUIDSet reports whether a and b hold the same UIDs.
+func sameUIDSet(a, b []string) bool {
+	x, y := slices.Clone(a), slices.Clone(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	return slices.Equal(slices.Compact(x), slices.Compact(y))
+}
+
+// cloneRecipientAnswered records that the clone recipient target answered
+// a MySQL probe: the clone's request is replaced
+// (UpdateTarget.CloneRecipientAnswered), so no stop confirmation given
+// before can be used, and one on the group is removed now as rejected for
+// why.
+func (u *UpdateController) cloneRecipientAnswered(ctx context.Context, target UpdateTarget, why string) {
+	if target.CloneRecipientAnswered != nil {
+		target.CloneRecipientAnswered()
+	}
+	if target.CloneRecipientValid == nil || target.CloneRecipientConfirmation == nil {
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, keyringRollProbeTimeout)
+	defer cancel()
+	st, err := target.CloneRecipientValid(checkCtx)
+	if err != nil || st.StopConfirmation == "" {
+		return
+	}
+	if err := target.CloneRecipientConfirmation(checkCtx, st.StopConfirmation, false, why); err != nil {
+		u.logger.Warn("ordered update: could not remove a confirm-recipient-stopped annotation for a recipient that answers",
+			"site", target.Name, "error", err)
+	}
 }
 
 // withMySQLSafetyTimeoutValue is withMySQLSafetyTimeout for a read.
@@ -1189,7 +1229,7 @@ func (u *UpdateController) requireDirectReplica(ctx context.Context, target Upda
 	defer cancel()
 	ro, err := target.Checker.CheckReadOnly(probeCtx)
 	if err != nil {
-		return fmt.Errorf("precondition: follower %s probe failed: %w", target.Name, err)
+		return fmt.Errorf("precondition: follower %s probe failed: %w: %w", target.Name, errFollowerProbeFailed, err)
 	}
 	if !ro {
 		return fmt.Errorf("precondition: follower %s is writable: %w", target.Name, errFollowerWritable)

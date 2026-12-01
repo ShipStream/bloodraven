@@ -25,22 +25,34 @@ import (
 // ordered update therefore never rolls such a recipient on its own. An
 // administrator who has verified, outside Kubernetes, that the host is
 // powered off or fenced says so with ConfirmRecipientStoppedAnnotation,
-// naming the site's pods by UID; the update rolls the site once on it and
-// removes it (cloneRecipientWriteGate).
+// naming the clone request waiting now and the site's pods by UID; the
+// update rolls the site once on it and removes it
+// (cloneRecipientWriteGate, judgeStopConfirmation).
 
 // errRecipientStoppedConfirmationChanged reports that the annotation no
 // longer holds the value the update was about to use.
 var errRecipientStoppedConfirmationChanged = errors.New("the confirm-recipient-stopped annotation changed")
 
-// parseRecipientStoppedConfirmation parses `<site>:uid=<uid>[,<uid>...]`.
-func parseRecipientStoppedConfirmation(v string) (site string, uids []string, err error) {
-	site, rest, ok := strings.Cut(strings.TrimSpace(v), ":")
-	if !ok || site == "" {
-		return "", nil, fmt.Errorf("%q is not <site>:uid=<pod UID>[,<pod UID>...]", v)
+// recipientStoppedConfirmationFormat is the annotation's value format.
+const recipientStoppedConfirmationFormat = "<site>:request=<request>:uid=<pod UID>[,<pod UID>...]"
+
+// parseRecipientStoppedConfirmation parses
+// `<site>:request=<request>:uid=<uid>[,<uid>...]`. site is returned
+// whenever the value has one, also with an error.
+func parseRecipientStoppedConfirmation(v string) (site, request string, uids []string, err error) {
+	parts := strings.Split(strings.TrimSpace(v), ":")
+	site = parts[0]
+	bad := fmt.Errorf("%q is not %s", v, recipientStoppedConfirmationFormat)
+	if site == "" || len(parts) != 3 {
+		return site, "", nil, bad
 	}
-	list, ok := strings.CutPrefix(rest, "uid=")
+	request, ok := strings.CutPrefix(parts[1], "request=")
+	if !ok || request == "" {
+		return site, "", nil, bad
+	}
+	list, ok := strings.CutPrefix(parts[2], "uid=")
 	if !ok {
-		return site, nil, fmt.Errorf("%q is not <site>:uid=<pod UID>[,<pod UID>...]", v)
+		return site, "", nil, bad
 	}
 	for _, u := range strings.Split(list, ",") {
 		if u = strings.TrimSpace(u); u != "" && !slices.Contains(uids, u) {
@@ -48,9 +60,9 @@ func parseRecipientStoppedConfirmation(v string) (site string, uids []string, er
 		}
 	}
 	if len(uids) == 0 {
-		return site, nil, fmt.Errorf("%q names no pod UID", v)
+		return site, "", nil, fmt.Errorf("%q names no pod UID", v)
 	}
-	return site, uids, nil
+	return site, request, uids, nil
 }
 
 // CloneUnsealRollState reads, without changing anything, whether site's pod
@@ -96,23 +108,19 @@ func (r *MysqlFailoverGroupReconciler) CloneUnsealRollState(
 	if value == "" {
 		return st, nil
 	}
-	named, uids, perr := parseRecipientStoppedConfirmation(value)
+	named, request, uids, perr := parseRecipientStoppedConfirmation(value)
 	if named != site {
 		return st, nil
 	}
 	st.StopConfirmation = value
-	switch {
-	case perr != nil:
+	if perr != nil {
 		st.StopConfirmationProblem = perr.Error()
-	default:
-		for i, uid := range st.PodUIDs {
-			if !slices.Contains(uids, uid) {
-				st.StopConfirmationProblem = fmt.Sprintf("it does not list pod %s (uid %s), which has not been confirmed stopped", pods[i].Name, uid)
-				break
-			}
-		}
+		return st, nil
 	}
-	st.StopConfirmed = st.StopConfirmationProblem == ""
+	// Whether it applies (the request waiting now, exactly these pods) is
+	// the topology manager's to judge: only it knows the request
+	// (judgeStopConfirmation).
+	st.StopConfirmationRequest, st.StopConfirmationUIDs = request, uids
 	return st, nil
 }
 
@@ -257,15 +265,16 @@ func cloneRecipientHeldMessage(fg *v1beta1.MysqlFailoverGroup, site string, st C
 	if len(st.Diagnostics) > 0 {
 		pods = strings.Join(st.Diagnostics, "; ")
 	}
-	uids := "<pod UID>"
-	if len(st.PodUIDs) > 0 {
-		uids = strings.Join(st.PodUIDs, ",")
+	msg := fmt.Sprintf("site %s: the clone into it waits for its pod to roll onto the writable keyring, and the roll is held: %s. "+
+		"A recipient whose MySQL does not answer cannot be fenced and is never rolled automatically. Pods: %s.",
+		site, why, pods)
+	if len(st.PodUIDs) == 0 || st.RequestID == "" {
+		return msg + " The site has no pod yet: wait for its Deployment to create one; this Event then names it."
 	}
-	return fmt.Sprintf("site %s: the clone into it waits for its pod to roll onto the writable keyring, and the roll is held: %s. "+
-		"A recipient whose MySQL does not answer cannot be fenced and is never rolled automatically. Pods: %s. "+
-		"Only after verifying that the host is powered off or fenced at the infrastructure level: "+
-		"kubectl annotate mfg %s -n %s %s=%s:uid=%s",
-		site, why, pods, fg.Name, fg.Namespace, v1beta1.ConfirmRecipientStoppedAnnotation, site, uids)
+	return msg + fmt.Sprintf(" Only after verifying that the host is powered off or fenced at the infrastructure level: "+
+		"kubectl annotate mfg %s -n %s %s=%s:request=%s:uid=%s "+
+		"(request %s is this clone's wait; it changes when the request is withdrawn or finishes, the operator restarts, or the site answers)",
+		fg.Name, fg.Namespace, v1beta1.ConfirmRecipientStoppedAnnotation, site, st.RequestID, strings.Join(st.PodUIDs, ","), st.RequestID)
 }
 
 // sweepRecipientStoppedConfirmation removes a confirm-recipient-stopped
@@ -278,7 +287,7 @@ func (r *MysqlFailoverGroupReconciler) sweepRecipientStoppedConfirmation(ctx con
 	if value == "" {
 		return nil
 	}
-	site, _, err := parseRecipientStoppedConfirmation(value)
+	site, _, _, err := parseRecipientStoppedConfirmation(value)
 	why := ""
 	switch {
 	case err != nil:

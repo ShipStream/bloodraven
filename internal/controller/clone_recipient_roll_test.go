@@ -354,21 +354,36 @@ func (g *fakeCloneGate) CloneUnsealRollState(_ context.Context, _ types.Namespac
 	for _, u := range st.PodUIDs {
 		st.Diagnostics = append(st.Diagnostics, "pod with uid="+u+": mysql container last reported running")
 	}
-	named, uids, perr := parseRecipientStoppedConfirmation(g.confirmation)
+	named, request, uids, perr := parseRecipientStoppedConfirmation(g.confirmation)
 	if g.confirmation == "" || named != site {
 		return st, nil
 	}
 	st.StopConfirmation = g.confirmation
 	if perr != nil {
 		st.StopConfirmationProblem = perr.Error()
+		return st, nil
 	}
-	for _, u := range st.PodUIDs {
-		if st.StopConfirmationProblem == "" && !slices.Contains(uids, u) {
-			st.StopConfirmationProblem = "it does not list pod uid " + u
-		}
-	}
-	st.StopConfirmed = st.StopConfirmationProblem == ""
+	st.StopConfirmationRequest, st.StopConfirmationUIDs = request, uids
 	return st, nil
+}
+
+// requestOf is the request of the clone waiting in h, which a
+// confirmation must name.
+func requestOf(t *testing.T, h *stallHarness) string {
+	t.Helper()
+	h.tm.mu.RLock()
+	defer h.tm.mu.RUnlock()
+	if h.tm.cloneUnseal == nil {
+		t.Fatal("no clone waits")
+	}
+	return h.tm.cloneUnseal.request
+}
+
+// confirmFor is a confirm-recipient-stopped value for follower-a naming
+// the clone waiting in h now.
+func confirmFor(t *testing.T, h *stallHarness, uids ...string) string {
+	t.Helper()
+	return "follower-a:request=" + requestOf(t, h) + ":uid=" + strings.Join(uids, ",")
 }
 
 func (g *fakeCloneGate) ResolveRecipientStoppedConfirmation(_ context.Context, _ types.NamespacedName, _, value string, used bool, why string) error {
@@ -641,9 +656,10 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 
 	t.Run("writable, then a probe timeout, is not rolled", func(t *testing.T) {
 		h, follower, gate := cloneRollHarness(t)
-		gate.set(func(g *fakeCloneGate) { g.confirmation = "follower-a:uid=uid-follower-a-1" })
-		follower.script = []readOnlyAnswer{{readOnly: false}, {err: errProbeTimeout}, {err: errProbeTimeout}, {err: errProbeTimeout}}
 		deferClone(t, h, "reclone")
+		v := confirmFor(t, h, "uid-follower-a-1")
+		gate.set(func(g *fakeCloneGate) { g.confirmation = v })
+		follower.script = []readOnlyAnswer{{readOnly: false}, {err: errProbeTimeout}, {err: errProbeTimeout}, {err: errProbeTimeout}}
 		h.attempt(t)
 		if got := h.appliedSites(); got != "" {
 			t.Fatalf("applied %q to a site seen writable", got)
@@ -737,21 +753,23 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 
 	t.Run("a confirmation listing every pod rolls it, once", func(t *testing.T) {
 		h, _, gate := unreachable(t)
-		gate.set(func(g *fakeCloneGate) { g.confirmation = "follower-a:uid=uid-follower-a-1" })
+		v := confirmFor(t, h, "uid-follower-a-1")
+		gate.set(func(g *fakeCloneGate) { g.confirmation = v })
 		if !h.attempt(t) || h.appliedSites() != "follower-a" {
 			t.Fatalf("applied %q, want the confirmed recipient rolled", h.appliedSites())
 		}
 		confirmation, resolved, _ := gate.snapshot()
-		if confirmation != "" || len(resolved) != 1 || resolved[0] != "used:follower-a:uid=uid-follower-a-1" {
+		if confirmation != "" || len(resolved) != 1 || resolved[0] != "used:"+v {
 			t.Fatalf("annotation = %q, resolved = %v; want it consumed as used", confirmation, resolved)
 		}
 	})
 
 	t.Run("a confirmation that misses a pod is removed, not used", func(t *testing.T) {
 		h, _, gate := unreachable(t)
+		v := confirmFor(t, h, "uid-follower-a-1")
 		gate.set(func(g *fakeCloneGate) {
 			g.uids["follower-a"] = []string{"uid-follower-a-1", "uid-follower-a-2"}
-			g.confirmation = "follower-a:uid=uid-follower-a-1"
+			g.confirmation = v
 		})
 		h.attempt(t)
 		if got := h.appliedSites(); got != "" {
@@ -768,7 +786,8 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 
 	t.Run("a stale confirmation for another pod is removed, not used", func(t *testing.T) {
 		h, _, gate := unreachable(t)
-		gate.set(func(g *fakeCloneGate) { g.confirmation = "follower-a:uid=uid-of-a-replaced-pod" })
+		v := confirmFor(t, h, "uid-of-a-replaced-pod")
+		gate.set(func(g *fakeCloneGate) { g.confirmation = v })
 		h.attempt(t)
 		if got := h.appliedSites(); got != "" {
 			t.Fatalf("applied %q on a confirmation for another pod", got)
@@ -780,12 +799,13 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 
 	t.Run("a confirmation changed before it is used is not used", func(t *testing.T) {
 		h, _, gate := unreachable(t)
+		v := confirmFor(t, h, "uid-follower-a-1")
 		gate.set(func(g *fakeCloneGate) {
-			g.confirmation = "follower-a:uid=uid-follower-a-1"
+			g.confirmation = v
 			// The administrator rewrites it between the read and the use.
 			g.onResolve = func() {
 				g.mu.Lock()
-				g.confirmation = "follower-a:uid=uid-follower-a-1,uid-other"
+				g.confirmation = v + ",uid-other"
 				g.mu.Unlock()
 			}
 		})
@@ -798,8 +818,9 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 	t.Run("pods that change after the confirmation is taken are not rolled", func(t *testing.T) {
 		h, _, gate := unreachable(t)
 		calls := 0
+		v := confirmFor(t, h, "uid-follower-a-1")
 		gate.set(func(g *fakeCloneGate) {
-			g.confirmation = "follower-a:uid=uid-follower-a-1"
+			g.confirmation = v
 			g.onState = func() {
 				g.mu.Lock()
 				defer g.mu.Unlock()
@@ -818,14 +839,135 @@ func TestCheckUpdate_CloneRecipientRoll(t *testing.T) {
 		}
 	})
 
+	t.Run("a confirmation for a withdrawn request is not used by the next one", func(t *testing.T) {
+		h, follower, gate := cloneRollHarness(t)
+		follower.mu.Lock()
+		follower.err = errors.New("connection refused")
+		follower.mu.Unlock()
+		deferClone(t, h, "reclone")
+		old := confirmFor(t, h, "uid-follower-a-1")
+		h.tm.cancelPendingReclone("follower-a")
+		// A later reclone of the same site, its pod still unreachable.
+		deferClone(t, h, "reclone")
+		if confirmFor(t, h, "uid-follower-a-1") == old {
+			t.Fatal("the new clone wait kept the withdrawn one's request")
+		}
+		gate.set(func(g *fakeCloneGate) { g.confirmation = old })
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q on a confirmation given for a withdrawn request", got)
+		}
+		if confirmation, resolved, _ := gate.snapshot(); confirmation != "" || len(resolved) != 1 || !strings.Contains(resolved[0], "not the one waiting now") {
+			t.Fatalf("annotation = %q, resolved = %v; want it removed for naming another request", confirmation, resolved)
+		}
+	})
+
+	t.Run("a writable answer voids the confirmation, even if the site stops answering again", func(t *testing.T) {
+		h, follower, gate := cloneRollHarness(t)
+		deferClone(t, h, "reclone")
+		v := confirmFor(t, h, "uid-follower-a-1")
+		gate.set(func(g *fakeCloneGate) { g.confirmation = v })
+		follower.script = []readOnlyAnswer{{readOnly: false}}
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q to a site seen writable", got)
+		}
+		if confirmation, _, _ := gate.snapshot(); confirmation != "" {
+			t.Fatalf("the confirmation %q was left on a site that answered writable", confirmation)
+		}
+		// The administrator puts the same value back; the site drops off.
+		gate.set(func(g *fakeCloneGate) { g.confirmation = v })
+		follower.mu.Lock()
+		follower.err = errors.New("connection refused")
+		follower.mu.Unlock()
+		deferClone(t, h, "reclone")
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q on a confirmation given before the site answered", got)
+		}
+	})
+
+	t.Run("a poll the site answers voids the confirmation", func(t *testing.T) {
+		h, follower, gate := cloneRollHarness(t)
+		h.tm.bootstrap = NewBootstrapController(testLogger())
+		deferClone(t, h, "reclone")
+		v := confirmFor(t, h, "uid-follower-a-1")
+		h.tm.SetSpecDriftSites(nil)     // no update during the poll
+		h.tm.Poll(context.Background()) // the site answers its probe
+		h.waitIdle(t)
+		h.observed()
+		h.tm.SetSpecDriftSites([]string{"follower-a"})
+		if got := confirmFor(t, h, "uid-follower-a-1"); got == v {
+			t.Fatal("the clone kept its request although the site answered a poll")
+		}
+		gate.set(func(g *fakeCloneGate) { g.confirmation = v })
+		follower.mu.Lock()
+		follower.err = errors.New("connection refused")
+		follower.mu.Unlock()
+		deferClone(t, h, "reclone")
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q on a confirmation given before the site answered a poll", got)
+		}
+	})
+
+	t.Run("a confirmation listing a UID that is not a pod is not used", func(t *testing.T) {
+		h, _, gate := unreachable(t)
+		v := confirmFor(t, h, "uid-follower-a-1", "uid-somewhere-else")
+		gate.set(func(g *fakeCloneGate) { g.confirmation = v })
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q on a confirmation that is not the site's exact pod set", got)
+		}
+		if _, resolved, _ := gate.snapshot(); len(resolved) != 1 || !strings.Contains(resolved[0], "uid-somewhere-else") {
+			t.Fatalf("resolved = %v, want it removed for the extra UID", resolved)
+		}
+	})
+
+	t.Run("a site with no pod needs one before it can be confirmed", func(t *testing.T) {
+		h, _, gate := unreachable(t)
+		v := confirmFor(t, h, "uid-follower-a-1")
+		gate.set(func(g *fakeCloneGate) {
+			g.uids["follower-a"] = nil
+			g.confirmation = v
+		})
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q to a site with no pod", got)
+		}
+		if _, resolved, _ := gate.snapshot(); len(resolved) != 1 || !strings.Contains(resolved[0], "no pod yet") {
+			t.Fatalf("resolved = %v, want it removed because the site has no pod", resolved)
+		}
+	})
+
+	t.Run("pods that disappear after the confirmation is taken are not rolled", func(t *testing.T) {
+		h, _, gate := unreachable(t)
+		v := confirmFor(t, h, "uid-follower-a-1")
+		gate.set(func(g *fakeCloneGate) {
+			g.confirmation = v
+			g.onState = func() {
+				g.mu.Lock()
+				defer g.mu.Unlock()
+				if g.confirmation == "" { // consumed: the pod is gone
+					g.uids["follower-a"] = nil
+				}
+			}
+		})
+		h.attempt(t)
+		if got := h.appliedSites(); got != "" {
+			t.Fatalf("applied %q although the site's pods are gone", got)
+		}
+	})
+
 	t.Run("a confirmation for a recipient that answers is removed", func(t *testing.T) {
 		h, _, gate := cloneRollHarness(t)
-		gate.set(func(g *fakeCloneGate) { g.confirmation = "follower-a:uid=uid-follower-a-1" })
 		deferClone(t, h, "reclone")
+		v := confirmFor(t, h, "uid-follower-a-1")
+		gate.set(func(g *fakeCloneGate) { g.confirmation = v })
 		if !h.attempt(t) || h.appliedSites() != "follower-a" {
 			t.Fatalf("applied %q, want the reachable recipient fenced and rolled", h.appliedSites())
 		}
-		if confirmation, resolved, _ := gate.snapshot(); confirmation != "" || len(resolved) != 1 || !strings.Contains(resolved[0], "answers") {
+		if confirmation, resolved, _ := gate.snapshot(); confirmation != "" || len(resolved) != 1 || !strings.Contains(resolved[0], "answer") {
 			t.Fatalf("annotation = %q, resolved = %v; want it removed because the site answers", confirmation, resolved)
 		}
 	})
@@ -1150,13 +1292,14 @@ func TestOrderedUpdate_UnreachableCloneRecipientWaitsForAnAdministratorsConfirma
 		t.Fatalf("applied %q to an unreachable recipient nobody confirmed stopped", got)
 	}
 	held := eventsWith(drainEventsOf(rec), v1beta1.EventCloneRecipientRollHeld)
-	want := v1beta1.ConfirmRecipientStoppedAnnotation + "=follower-a:uid=" + podUID
+	request := requestOf(t, f.h)
+	want := v1beta1.ConfirmRecipientStoppedAnnotation + "=follower-a:request=" + request + ":uid=" + podUID
 	if len(held) != 1 || !strings.Contains(held[0], want) || !strings.Contains(held[0], "does not answer") {
 		t.Fatalf("CloneRecipientRollHeld = %v, want one naming %q", held, want)
 	}
 
 	// A confirmation for another pod (one that was replaced, say).
-	f.annotate("follower-a:uid=uid-of-a-replaced-pod")
+	f.annotate("follower-a:request=" + request + ":uid=uid-of-a-replaced-pod")
 	f.h.clk.Advance(cloneRecipientHoldRetry)
 	f.poll()
 	if got := f.h.appliedSites(); got != "" {
@@ -1170,7 +1313,7 @@ func TestOrderedUpdate_UnreachableCloneRecipientWaitsForAnAdministratorsConfirma
 	}
 
 	// The administrator verified the host and confirms its pod.
-	f.annotate("follower-a:uid=" + podUID)
+	f.annotate("follower-a:request=" + requestOf(t, f.h) + ":uid=" + podUID)
 	f.h.clk.Advance(cloneRecipientHoldRetry)
 	f.poll()
 	if got := f.h.appliedSites(); got != "follower-a" {
@@ -1192,23 +1335,60 @@ func TestOrderedUpdate_UnreachableCloneRecipientWaitsForAnAdministratorsConfirma
 
 func TestParseRecipientStoppedConfirmation(t *testing.T) {
 	for _, tc := range []struct {
-		in   string
-		site string
-		uids []string
-		bad  bool
+		in      string
+		site    string
+		request string
+		uids    []string
+		bad     bool
 	}{
-		{in: "dc2:uid=a", site: "dc2", uids: []string{"a"}},
-		{in: " dc2:uid=a, b,a ", site: "dc2", uids: []string{"a", "b"}},
-		{in: "dc2", bad: true},
-		{in: ":uid=a", bad: true},
-		{in: "dc2:a", site: "dc2", bad: true},
-		{in: "dc2:uid=", site: "dc2", bad: true},
-		{in: "dc2:uid=,", site: "dc2", bad: true},
+		{in: "dc2:request=r1:uid=a", site: "dc2", request: "r1", uids: []string{"a"}},
+		{in: " dc2:request=r1:uid=a, b,a ", site: "dc2", request: "r1", uids: []string{"a", "b"}},
+		{in: "dc2", site: "dc2", bad: true},
+		{in: "dc2:uid=a", site: "dc2", bad: true},
+		{in: ":request=r1:uid=a", bad: true},
+		{in: "dc2:request=:uid=a", site: "dc2", bad: true},
+		{in: "dc2:request=r1:a", site: "dc2", bad: true},
+		{in: "dc2:request=r1:uid=", site: "dc2", bad: true},
+		{in: "dc2:request=r1:uid=,", site: "dc2", bad: true},
+		{in: "dc2:request=r1:uid=a:extra", site: "dc2", bad: true},
 	} {
-		site, uids, err := parseRecipientStoppedConfirmation(tc.in)
-		if (err != nil) != tc.bad || site != tc.site || !slices.Equal(uids, tc.uids) {
-			t.Errorf("parse(%q) = %q, %v, %v", tc.in, site, uids, err)
+		site, request, uids, err := parseRecipientStoppedConfirmation(tc.in)
+		if (err != nil) != tc.bad || site != tc.site || (!tc.bad && (request != tc.request || !slices.Equal(uids, tc.uids))) {
+			t.Errorf("parse(%q) = %q, %q, %v, %v", tc.in, site, request, uids, err)
 		}
+	}
+}
+
+func TestJudgeStopConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		st      CloneUnsealRollState
+		ok      bool
+		problem string
+	}{
+		{name: "exact", st: CloneUnsealRollState{RequestID: "r", PodUIDs: []string{"a", "b"},
+			StopConfirmation: "x", StopConfirmationRequest: "r", StopConfirmationUIDs: []string{"b", "a"}}, ok: true},
+		{name: "another request", st: CloneUnsealRollState{RequestID: "r2", PodUIDs: []string{"a"},
+			StopConfirmation: "x", StopConfirmationRequest: "r", StopConfirmationUIDs: []string{"a"}}, problem: "not the one waiting now"},
+		{name: "no request waiting", st: CloneUnsealRollState{PodUIDs: []string{"a"},
+			StopConfirmation: "x", StopConfirmationRequest: "r", StopConfirmationUIDs: []string{"a"}}, problem: "not the one waiting now"},
+		{name: "a pod missing", st: CloneUnsealRollState{RequestID: "r", PodUIDs: []string{"a", "b"},
+			StopConfirmation: "x", StopConfirmationRequest: "r", StopConfirmationUIDs: []string{"a"}}, problem: "does not list pod uid b"},
+		{name: "an extra UID", st: CloneUnsealRollState{RequestID: "r", PodUIDs: []string{"a"},
+			StopConfirmation: "x", StopConfirmationRequest: "r", StopConfirmationUIDs: []string{"a", "z"}}, problem: "lists uid z"},
+		{name: "no pod", st: CloneUnsealRollState{RequestID: "r",
+			StopConfirmation: "x", StopConfirmationRequest: "r", StopConfirmationUIDs: []string{"a"}}, problem: "no pod yet"},
+		{name: "none given", st: CloneUnsealRollState{RequestID: "r", PodUIDs: []string{"a"}}},
+		{name: "does not parse", st: CloneUnsealRollState{RequestID: "r", PodUIDs: []string{"a"},
+			StopConfirmation: "x", StopConfirmationProblem: "bad"}, problem: "bad"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := tc.st
+			judgeStopConfirmation(&st)
+			if st.StopConfirmed != tc.ok || !strings.Contains(st.StopConfirmationProblem, tc.problem) {
+				t.Fatalf("confirmed = %v, problem = %q; want %v, %q", st.StopConfirmed, st.StopConfirmationProblem, tc.ok, tc.problem)
+			}
+		})
 	}
 }
 
@@ -1216,7 +1396,7 @@ func TestParseRecipientStoppedConfirmation(t *testing.T) {
 // was given for: the reconcile removes one that does not parse or names a
 // site no clone waits for.
 func TestReconcile_SweepsAConfirmationNoCloneWaitsFor(t *testing.T) {
-	for _, value := range []string{"dc2:uid=abc", "dc2", "nowhere:uid=abc"} {
+	for _, value := range []string{"dc2:request=r1:uid=abc", "dc2:uid=abc", "nowhere:request=r1:uid=abc"} {
 		t.Run(value, func(t *testing.T) {
 			fg := encTestFG()
 			fg.Annotations = map[string]string{v1beta1.ConfirmRecipientStoppedAnnotation: value}
@@ -1234,13 +1414,13 @@ func TestReconcile_SweepsAConfirmationNoCloneWaitsFor(t *testing.T) {
 	}
 	// One for a site a clone waits for stays.
 	fg := encTestFG()
-	fg.Annotations = map[string]string{v1beta1.ConfirmRecipientStoppedAnnotation: "dc2:uid=abc"}
+	fg.Annotations = map[string]string{v1beta1.ConfirmRecipientStoppedAnnotation: "dc2:request=r1:uid=abc"}
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{
 		{Name: "dc2", Phase: v1beta1.KeyringPhaseUnsealed, UnsealReason: v1beta1.UnsealReasonClone},
 	}}
 	r, c := newReconciler(fg)
 	reconcileOnce(t, r)
-	if got := freshGroup(t, c, fg).Annotations[v1beta1.ConfirmRecipientStoppedAnnotation]; got != "dc2:uid=abc" {
+	if got := freshGroup(t, c, fg).Annotations[v1beta1.ConfirmRecipientStoppedAnnotation]; got != "dc2:request=r1:uid=abc" {
 		t.Fatalf("the confirmation for a waiting clone recipient was removed (now %q)", got)
 	}
 }
