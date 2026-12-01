@@ -42,6 +42,10 @@ func (g reconcilerKeyringGate) CloneUnsealRollState(ctx context.Context, _ types
 	return g.r.CloneUnsealRollState(ctx, g.nn, site)
 }
 
+func (g reconcilerKeyringGate) ReleaseAbandonedCloneHold(ctx context.Context, _ types.NamespacedName, site string) error {
+	return g.r.ReleaseAbandonedCloneHold(ctx, g.nn, site)
+}
+
 func (g reconcilerKeyringGate) ReportCloneRecipientHeld(ctx context.Context, _ types.NamespacedName, site string, st CloneUnsealRollState, why string) {
 	g.r.ReportCloneRecipientHeld(ctx, g.nn, site, st, why)
 }
@@ -134,10 +138,32 @@ func newCloneRollFixture(t *testing.T) *cloneRollFixture {
 		t.Fatal("follower-a does not start sealed")
 	}
 
+	f.startManager()
+	f.runner = NewTopologyManagerRunner(c, nil, nil, record.NewFakeRecorder(100), testutil.TestLogger())
+	return f
+}
+
+// startManager starts the group's topology manager: at creation, and
+// again for an operator restart, which keeps the MySQL servers and the
+// group and loses everything the old manager held in memory.
+func (f *cloneRollFixture) startManager() {
+	t, r := f.t, f.r
+	var servers []mysql.Checker
+	if f.h != nil {
+		for i := range f.h.tm.sites {
+			servers = append(servers, f.h.tm.sites[i].mysql)
+		}
+	}
 	h := newStallHarness(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate})
 	f.h = h
-	h.tm.sites[1].mysql = newCloneTestMySQL(h.tm.sites[1].mysql.(*mockMySQL), "uuid-follower-a")
-	f.follower().replicaStatusVal = &mysql.ReplicaStatus{}
+	if servers != nil {
+		for i := range h.tm.sites {
+			h.tm.sites[i].mysql = servers[i]
+		}
+	} else {
+		h.tm.sites[1].mysql = newCloneTestMySQL(h.tm.sites[1].mysql.(*mockMySQL), "uuid-follower-a")
+		f.follower().replicaStatusVal = &mysql.ReplicaStatus{}
+	}
 	h.tm.sites[1].replicating = false
 	h.tm.sites[1].sourceHost = ""
 	h.tm.bootstrap = NewBootstrapController(testLogger())
@@ -160,8 +186,6 @@ func newCloneRollFixture(t *testing.T) *cloneRollFixture {
 	h.tm.KeyringRollRefusal = func(ctx context.Context, site string) error {
 		return r.SiteKeyringRollRefusal(ctx, f.nn, site)
 	}
-	f.runner = NewTopologyManagerRunner(c, nil, nil, record.NewFakeRecorder(100), testutil.TestLogger())
-	return f
 }
 
 func (f *cloneRollFixture) follower() *mockMySQL {
@@ -187,12 +211,18 @@ func (f *cloneRollFixture) kubelet(ctx context.Context, site string) {
 }
 
 // poll is the part of a Poll this deadlock lives in, in Poll's order: the
-// reclone request, then the ordered update (with the runner's drift check
-// before it).
+// clone-hold releases, the reclone request, then the ordered update (with
+// the runner's drift check before it).
 func (f *cloneRollFixture) poll() {
 	f.t.Helper()
 	ctx := context.Background()
+	// The runner's sync hands the manager the held and resealing sites
+	// from the group's status.
+	fresh := freshGroup(f.t, f.c, f.fg)
+	f.h.tm.SetCloneHeldSites(cloneHeldSites(fresh))
+	f.h.tm.SetResealSites(resealSites(fresh))
 	f.h.beginPoll()
+	f.h.tm.releaseCloneHold(ctx)
 	f.h.tm.checkReclone(ctx)
 	f.runner.checkSpecDrift(ctx, freshGroup(f.t, f.c, f.fg), f.h.tm)
 	f.h.tm.checkUpdate(ctx)
@@ -1160,4 +1190,403 @@ func TestCheckReclone_WithdrawnDuringAdmissionIsNotCloned(t *testing.T) {
 			}
 		})
 	}
+}
+
+// withdrawReclone is the runner's sync finding the group's reclone
+// annotation gone.
+func (f *cloneRollFixture) withdrawReclone() {
+	f.t.Helper()
+	f.runner.handleRecloneAnnotation(context.Background(), freshGroup(f.t, f.c, f.fg), f.nn, f.h.tm)
+	if f.h.tm.pendingRecloneRequest("follower-a") != 0 {
+		f.t.Fatal("the runner did not withdraw the reclone")
+	}
+}
+
+func (f *cloneRollFixture) keyring(site string) *v1beta1.SiteEncryptionStatus {
+	return siteStatus(freshGroup(f.t, f.c, f.fg), site)
+}
+
+// pollsToRelease is how many polls of a manager, nothing wanting the hold,
+// it takes to release an abandoned Clone keyring hold.
+const pollsToRelease = cloneHoldReleaseGracePolls + cloneHoldUnclaimedPolls
+
+func (f *cloneRollFixture) pollN(n int) {
+	f.t.Helper()
+	for i := 0; i < n; i++ {
+		f.poll()
+	}
+}
+
+func (f *cloneRollFixture) unreachable(down bool) {
+	follower := f.follower()
+	follower.mu.Lock()
+	defer follower.mu.Unlock()
+	if down {
+		follower.err = errors.New("dial tcp: i/o timeout")
+	} else {
+		follower.err = nil
+	}
+}
+
+func (f *cloneRollFixture) wantKeyring(site string, phase v1beta1.SiteKeyringPhase, reason v1beta1.KeyringUnsealReason) {
+	f.t.Helper()
+	if s := f.keyring(site); s.Phase != phase || s.UnsealReason != reason {
+		f.t.Fatalf("%s keyring = %s/%s (%s), want %s/%s", site, s.Phase, s.UnsealReason, s.Message, phase, reason)
+	}
+}
+
+// A reclone withdrawn after the keyring gate held its recipient Unsealed
+// for the clone releases that hold, and the site seals again (#322). Its
+// clone never starts, so nothing else would: the hold is sticky, and the
+// site stayed Unsealed, EncryptionAtRestReady degraded, for good.
+func TestWithdrawnReclone_ReleasesItsKeyringHoldAndTheSiteSealsAgain(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("its pod never rolled: back to Sealed against its escrow", func(t *testing.T) {
+		f := newCloneRollFixture(t)
+		f.unreachable(true) // held: no roll
+		f.h.tm.SetRecloneSite("follower-a")
+		f.poll()
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonClone)
+		if !deploymentRendersSealedKeyring(siteDeployment(t, f.c, f.fg, "follower-a")) {
+			t.Fatal("the held recipient rolled")
+		}
+
+		f.withdrawReclone()
+		f.pollN(pollsToRelease)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseSealed, "")
+		if got := f.keyring("follower-a").KeyringSecret; got != v1beta1.KeyringSecretName(f.fg.Name, "follower-a", 1) {
+			t.Fatalf("sealed against %q, want its escrow v1", got)
+		}
+		reconcileOnce(t, f.r) // confirmed against MySQL
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseSealed, "")
+		if got := f.h.appliedSites(); got != "" {
+			t.Fatalf("applied %q", got)
+		}
+		if f.follower().cloneCalls != 0 {
+			t.Fatal("a withdrawn reclone cloned")
+		}
+	})
+
+	t.Run("its pod rolled and it is divergent: escrowed and resealed without replicating", func(t *testing.T) {
+		f := newCloneRollFixture(t)
+		f.h.tm.SetRecloneSite("follower-a")
+		f.poll() // held for the clone, fenced and rolled onto the writable keyring
+		if !deploymentRendersUnsealedKeyring(siteDeployment(t, f.c, f.fg, "follower-a")) {
+			t.Fatal("follower-a did not roll onto the writable keyring")
+		}
+
+		f.withdrawReclone()
+		f.pollN(pollsToRelease)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonCloneAbandoned)
+		reconcileOnce(t, f.r) // the running keyring is escrowed and recorded
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseEscrowed, v1beta1.UnsealReasonCloneAbandoned)
+
+		// Still divergent (no replication): the ordered update reseals it
+		// anyway, fenced, without starting replication or a handoff.
+		f.h.clk.Advance(cloneRecipientHoldRetry)
+		f.poll()
+		if !deploymentRendersSealedKeyring(siteDeployment(t, f.c, f.fg, "follower-a")) {
+			t.Fatal("follower-a was not rolled back onto the sealed rendering")
+		}
+		reconcileOnce(t, f.r)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseSealed, "")
+		follower := f.follower()
+		follower.mu.Lock()
+		starts, fenced := follower.startReplicaCalls, follower.superReadOnly
+		follower.mu.Unlock()
+		if starts != 0 || !fenced {
+			t.Fatalf("startReplica calls = %d, fenced = %v; want none and fenced", starts, fenced)
+		}
+		if got := f.sim.crashes(); got != "" {
+			t.Fatalf("a roll lost keys: %s", got)
+		}
+		if f.primary().promoted || f.follower().promoted {
+			t.Fatal("authority moved")
+		}
+		if !deploymentRendersSealedKeyring(siteDeployment(t, f.c, f.fg, "primary")) {
+			t.Fatal("the active site's Deployment changed")
+		}
+	})
+
+	t.Run("its clone failed: the rolled divergent recipient is resealed the same way", func(t *testing.T) {
+		f := newCloneRollFixture(t)
+		f.h.tm.SetRecloneSite("follower-a")
+		f.poll() // held for the clone, fenced and rolled onto the writable keyring
+		follower := f.follower()
+		follower.mu.Lock()
+		follower.cloneErr = errors.New("ERROR 3862 (HY000): Clone Donor Error")
+		follower.cloneStatusVal = &mysql.CloneStatus{State: mysql.CloneStateFailed, ErrorNo: 3862, BeginTime: "clone-1"}
+		follower.mu.Unlock()
+		f.poll() // the clone runs and fails
+		follower.mu.Lock()
+		clones := follower.cloneCalls
+		follower.mu.Unlock()
+		if clones == 0 {
+			t.Fatal("the clone did not run")
+		}
+		f.pollN(pollsToRelease)
+		reconcileOnce(t, f.r)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseEscrowed, v1beta1.UnsealReasonCloneAbandoned)
+		f.h.clk.Advance(cloneRecipientHoldRetry)
+		f.poll()
+		reconcileOnce(t, f.r)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseSealed, "")
+		if !deploymentRendersSealedKeyring(siteDeployment(t, f.c, f.fg, "follower-a")) {
+			t.Fatal("follower-a was not rolled back onto the sealed rendering")
+		}
+		if got := f.sim.crashes(); got != "" {
+			t.Fatalf("a roll lost keys: %s", got)
+		}
+	})
+
+	t.Run("a resealing site whose MySQL does not answer is not rolled", func(t *testing.T) {
+		f := newCloneRollFixture(t)
+		f.h.tm.SetRecloneSite("follower-a")
+		f.poll()
+		f.withdrawReclone()
+		f.pollN(pollsToRelease)
+		reconcileOnce(t, f.r)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseEscrowed, v1beta1.UnsealReasonCloneAbandoned)
+		applied := f.h.appliedSites()
+		f.unreachable(true)
+		f.h.clk.Advance(cloneRecipientHoldRetry)
+		f.poll()
+		if got := f.h.appliedSites(); got != applied {
+			t.Fatalf("applied %q, want nothing more for an unreachable site", got)
+		}
+		if !deploymentRendersUnsealedKeyring(siteDeployment(t, f.c, f.fg, "follower-a")) {
+			t.Fatal("the unreachable site was rolled")
+		}
+	})
+
+	t.Run("withdrawn while its admission waits at the keyring gate", func(t *testing.T) {
+		f := newCloneRollFixture(t)
+		f.h.tm.SetRecloneSite("follower-a")
+		f.poll() // held for the clone, fenced and rolled onto the writable keyring
+		pausing := &pausingRealGate{reconcilerKeyringGate: reconcilerKeyringGate{r: f.r, nn: f.nn},
+			entered: make(chan struct{}), release: make(chan struct{})}
+		f.h.tm.SetKeyringGate(pausing)
+		started := make(chan bool, 1)
+		go func() { started <- f.h.tm.checkReclone(ctx) }()
+		select {
+		case <-pausing.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("admission did not reach the keyring gate")
+		}
+		f.withdrawReclone()
+		close(pausing.release)
+		if <-started {
+			t.Fatal("the withdrawn reclone was admitted")
+		}
+		f.h.tm.SetKeyringGate(reconcilerKeyringGate{r: f.r, nn: f.nn})
+		f.pollN(pollsToRelease)
+		reconcileOnce(t, f.r)
+		f.h.clk.Advance(cloneRecipientHoldRetry)
+		f.poll()
+		reconcileOnce(t, f.r)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseSealed, "")
+		if f.follower().cloneCalls != 0 {
+			t.Fatal("CLONE INSTANCE ran for a withdrawn reclone")
+		}
+	})
+
+	t.Run("a replacement request keeps the hold", func(t *testing.T) {
+		f := newCloneRollFixture(t)
+		f.unreachable(true)
+		f.h.tm.SetRecloneSite("follower-a")
+		f.poll()
+		f.withdrawReclone()
+		f.h.tm.SetRecloneSite("follower-a") // requested again
+		f.pollN(pollsToRelease + 2)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonClone)
+	})
+}
+
+// The cleanup works from durable state: an operator restart after the
+// withdrawal (the new manager has no memory of it) still releases the
+// hold, a restart while the request still stands does not, and a clone
+// issued into the site earlier that has no outcome keeps the hold for its
+// own settlement.
+func TestAbandonedCloneHold_SurvivesAnOperatorRestart(t *testing.T) {
+	ctx := context.Background()
+	annotated := func(f *cloneRollFixture) *v1beta1.MysqlFailoverGroup {
+		f.t.Helper()
+		fresh := freshGroup(f.t, f.c, f.fg)
+		base := fresh.DeepCopy()
+		if fresh.Annotations == nil {
+			fresh.Annotations = map[string]string{}
+		}
+		fresh.Annotations[v1beta1.RecloneAnnotation] = "follower-a:confirm=" + fresh.Name + ":uid=" + string(fresh.UID)
+		if err := f.c.Patch(ctx, fresh, client.MergeFrom(base)); err != nil {
+			f.t.Fatal(err)
+		}
+		return fresh
+	}
+
+	t.Run("withdrawn, then the operator restarts", func(t *testing.T) {
+		f := newCloneRollFixture(t)
+		f.unreachable(true)
+		f.h.tm.SetRecloneSite("follower-a")
+		f.poll()
+		f.withdrawReclone()
+		f.startManager() // restart: the withdrawal is forgotten
+		f.unreachable(true)
+		f.pollN(pollsToRelease)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseSealed, "")
+	})
+
+	t.Run("the request still stands across the restart", func(t *testing.T) {
+		f := newCloneRollFixture(t)
+		f.unreachable(true)
+		fg := annotated(f)
+		f.runner.handleRecloneAnnotation(ctx, fg, f.nn, f.h.tm)
+		f.poll()
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonClone)
+		f.startManager()
+		f.unreachable(true)
+		// The runner's first sync hands the new manager the request.
+		f.runner.handleRecloneAnnotation(ctx, freshGroup(t, f.c, f.fg), f.nn, f.h.tm)
+		f.pollN(pollsToRelease + 2)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonClone)
+	})
+
+	t.Run("an earlier clone without an outcome keeps the hold", func(t *testing.T) {
+		f := newCloneRollFixture(t)
+		f.unreachable(true)
+		f.h.tm.SetRecloneSite("follower-a")
+		f.poll()
+		f.withdrawReclone()
+		f.startManager()
+		f.unreachable(true)
+		begin := ""
+		store := newMemCloneIdentityStore()
+		store.records["follower-a"] = CloneIdentity{ServerUUID: "uuid-follower-a", PreviousCloneBegin: &begin}
+		f.h.tm.SetCloneIdentityStore(store)
+		f.pollN(pollsToRelease + 2)
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonClone)
+	})
+}
+
+// countingAbandoner is a clone gate that records abandoned-hold releases.
+type countingAbandoner struct {
+	fakeCloneGate
+	released []string
+}
+
+func (g *countingAbandoner) ReleaseAbandonedCloneHold(_ context.Context, _ types.NamespacedName, site string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.released = append(g.released, site)
+	return nil
+}
+
+func (g *countingAbandoner) releases() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.released...)
+}
+
+// The release never takes a hold something still wants, waits out the
+// manager's first polls and a second unclaimed poll, and releases once.
+func TestReleaseAbandonedCloneHolds_Guards(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*stallHarness, *countingAbandoner) {
+		t.Helper()
+		h, _, _ := cloneRollHarness(t)
+		g := &countingAbandoner{fakeCloneGate: *newFakeCloneGate("follower-a")}
+		h.tm.SetKeyringGate(g)
+		h.tm.SetCloneHeldSites([]string{"follower-a"})
+		return h, g
+	}
+	poll := func(h *stallHarness, n int) {
+		for i := 0; i < n; i++ {
+			h.beginPoll()
+			h.tm.releaseCloneHold(ctx)
+		}
+	}
+	t.Run("released once, after the grace and a second unclaimed poll", func(t *testing.T) {
+		h, g := setup(t)
+		poll(h, pollsToRelease-1)
+		if got := g.releases(); len(got) != 0 {
+			t.Fatalf("released %v too early", got)
+		}
+		poll(h, 1)
+		if got := g.releases(); len(got) != 1 || got[0] != "follower-a" {
+			t.Fatalf("released %v, want follower-a", got)
+		}
+		poll(h, 3)
+		if got := g.releases(); len(got) != 1 {
+			t.Fatalf("released %v, want it once", got)
+		}
+	})
+	t.Run("a pending reclone claims it", func(t *testing.T) {
+		h, g := setup(t)
+		h.tm.SetRecloneSite("follower-a")
+		poll(h, pollsToRelease+2)
+		if got := g.releases(); len(got) != 0 {
+			t.Fatalf("released %v under a pending reclone", got)
+		}
+	})
+	t.Run("a clone deferral claims it", func(t *testing.T) {
+		h, g := setup(t)
+		for i := 0; i < pollsToRelease+2; i++ {
+			h.beginPoll()
+			h.tm.mu.Lock()
+			h.tm.cloneUnseal = &cloneUnsealIntent{site: "follower-a", donor: "primary", source: "auto-clone", poll: h.tm.pollSeq}
+			h.tm.mu.Unlock()
+			h.tm.releaseCloneHold(ctx)
+		}
+		if got := g.releases(); len(got) != 0 {
+			t.Fatalf("released %v while an auto-clone waits for the hold", got)
+		}
+	})
+	t.Run("a clone being admitted or in flight claims it", func(t *testing.T) {
+		h, g := setup(t)
+		h.tm.mu.Lock()
+		h.tm.bootstrapAdmitting = "follower-a"
+		h.tm.mu.Unlock()
+		poll(h, pollsToRelease+1)
+		h.tm.mu.Lock()
+		h.tm.bootstrapAdmitting = ""
+		h.tm.bootstrapPhase, h.tm.bootstrapRecipient = BootstrapPhaseCloning, "follower-a"
+		h.tm.mu.Unlock()
+		poll(h, pollsToRelease+1)
+		if got := g.releases(); len(got) != 0 {
+			t.Fatalf("released %v while a clone into the site was admitted or in flight", got)
+		}
+		h.tm.mu.Lock()
+		h.tm.bootstrapPhase, h.tm.bootstrapRecipient = BootstrapPhaseNone, ""
+		h.tm.mu.Unlock()
+		poll(h, cloneHoldUnclaimedPolls)
+		if got := g.releases(); len(got) != 1 {
+			t.Fatalf("released %v, want it released once nothing wants the hold", got)
+		}
+	})
+	t.Run("a site no longer held is forgotten", func(t *testing.T) {
+		h, g := setup(t)
+		poll(h, pollsToRelease-1)
+		h.tm.SetCloneHeldSites(nil)
+		poll(h, 1)
+		h.tm.SetCloneHeldSites([]string{"follower-a"})
+		poll(h, 1)
+		if got := g.releases(); len(got) != 0 {
+			t.Fatalf("released %v: the count did not start over", got)
+		}
+	})
+}
+
+// pausingRealGate is the reconciler's clone gate, stopped after it has
+// answered until the test releases it.
+type pausingRealGate struct {
+	reconcilerKeyringGate
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *pausingRealGate) RequestKeyringUnseal(ctx context.Context, nn types.NamespacedName, site string) (bool, error) {
+	ready, err := g.reconcilerKeyringGate.RequestKeyringUnseal(ctx, nn, site)
+	close(g.entered)
+	<-g.release
+	return ready, err
 }

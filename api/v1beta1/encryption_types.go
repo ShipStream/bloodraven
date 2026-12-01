@@ -241,10 +241,11 @@ const (
 )
 
 // KeyringUnsealReason records why a site is currently unsealed. Absent
-// when the site is sealed, or when a clone hold has been released and
-// reseal is in progress. Clone is a control signal: the operator must
-// not advance that site to Escrowed until the clone bootstrap finishes.
-// +kubebuilder:validation:Enum=Bootstrap;Clone;Rotation
+// when the site is sealed, or when a clone hold has been released after
+// its clone and reseal is in progress. Clone is a control signal: the
+// operator must not advance that site to Escrowed until the clone
+// bootstrap finishes.
+// +kubebuilder:validation:Enum=Bootstrap;Clone;Rotation;CloneAbandoned
 type KeyringUnsealReason string
 
 const (
@@ -259,6 +260,14 @@ const (
 
 	// UnsealReasonRotation is an admin-triggered master-key rotation.
 	UnsealReasonRotation KeyringUnsealReason = "Rotation"
+
+	// UnsealReasonCloneAbandoned is a site whose pod had rolled onto the
+	// writable keyring for a clone whose bootstrap did not complete (the
+	// request was withdrawn or dropped, or the clone failed), now being
+	// escrowed and sealed again. It lets the ordered update reseal the
+	// site even when it is not a direct replica, after fencing it.
+	// Cleared when the site is Sealed.
+	UnsealReasonCloneAbandoned KeyringUnsealReason = "CloneAbandoned"
 )
 
 // EncryptionAtRestStatus is the observed state of the encryption

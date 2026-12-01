@@ -663,6 +663,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			existing.tm.SetCloneTimeout(cloneTimeoutFromSpec(fg))
 			r.syncDragonflyUpgradePause(ctx, nn, existing.dragonfly, upgradePaused)
 			r.handleRecloneAnnotation(ctx, fg, nn, existing.tm)
+			// After the reclone request: a hold it wants is claimed.
+			existing.tm.SetCloneHeldSites(cloneHeldSites(fg))
+			existing.tm.SetResealSites(resealSites(fg))
 			// Detect spec drift for ordered rolling updates.
 			r.checkSpecDrift(ctx, fg, existing.tm)
 			// The running manager is now current for this generation: an
@@ -729,6 +732,8 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			_ = r.applyRestoreProtection(ctx, mt.tm, fg, false)
 			r.syncDragonflyUpgradePause(ctx, nn, mt.dragonfly, upgradePaused)
 			r.handleRecloneAnnotation(ctx, fg, nn, mt.tm)
+			mt.tm.SetCloneHeldSites(cloneHeldSites(fg))
+			mt.tm.SetResealSites(resealSites(fg))
 		}
 	}
 
