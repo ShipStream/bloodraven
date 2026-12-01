@@ -569,7 +569,10 @@ func DeploymentUnstableReason(fg *v1beta1.MysqlFailoverGroup) string {
 		if s.RecoveryState != "" && !(s.RecoveryState == v1beta1.RecoveryStateBlocked && s.DivergenceDetectedBy == divergenceDetectedByAudit) {
 			return string(s.RecoveryState)
 		}
-		if reason, ok := sourceConvergenceUnstableReasons[s.SourceConvergenceState]; ok {
+		// Only a follower has a source. The active site's fields are
+		// cleared when it becomes active; a status written by an older
+		// operator can still carry its follower-era Pending (#319).
+		if reason, ok := sourceConvergenceUnstableReasons[s.SourceConvergenceState]; ok && s.Name != fg.Status.ActiveSite {
 			return reason
 		}
 		if s.Name != fg.Status.ActiveSite && !s.Replication.Running() {

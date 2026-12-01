@@ -833,3 +833,42 @@ func TestDeployGroupResponseReplicationRunning(t *testing.T) {
 		t.Error("replicationRunning with a spec site that has no status entry")
 	}
 }
+
+// TestDeployAPIIgnoresActiveSiteSourceConvergence pins #319 over the HTTP
+// path: a follower-era Pending/MutationFailed left on the active site (a
+// status an older operator wrote after promoting that follower) neither
+// makes the group unstable nor sets health.recoveryPending, and leases are
+// granted. The same state on a follower still gates.
+func TestDeployAPIIgnoresActiveSiteSourceConvergence(t *testing.T) {
+	f := newDeployAPIFixture(t)
+	f.group.Status.Sites[0].SourceHost = "mysql-orders-pdx-internal.database-ns.svc.cluster.local"
+	f.group.Status.Sites[0].SourceConvergenceState = v1beta1.SourceConvergencePending
+	f.group.Status.Sites[0].SourceConvergenceReason = v1beta1.SourceReasonMutationFailed
+	f.group.Status.Sites[1].SourceConvergenceState = v1beta1.SourceConvergenceConverged
+	f.group.Status.Sites[1].SourceConvergenceReason = v1beta1.SourceReasonDirectSource
+	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	response := f.request(t, "GET", deployTestPath, "", "", 200)
+	if response["stable"] != true || response["unstableReason"] != "" {
+		t.Fatalf("active site's source convergence gated the group: %v", response)
+	}
+	if health := response["health"].(map[string]any); health["recoveryPending"] != false {
+		t.Fatalf("active site's source convergence set recoveryPending: %v", health)
+	}
+	f.grant(t, "migration", "op1", "tenant", 30, 201)
+
+	f.group.Status.Sites[1].SourceConvergenceState = v1beta1.SourceConvergencePending
+	f.group.Status.Sites[1].SourceConvergenceReason = v1beta1.SourceReasonMutationFailed
+	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	response = f.request(t, "GET", deployTestPath, "", "", 200)
+	if response["stable"] != false || response["unstableReason"] != v1beta1.UnstableReasonSourceConvergencePending {
+		t.Fatalf("follower's Pending did not gate: %v", response)
+	}
+	if health := response["health"].(map[string]any); health["recoveryPending"] != true {
+		t.Fatalf("follower's Pending did not set recoveryPending: %v", health)
+	}
+	f.grant(t, "migration", "op2", "tenant", 30, 423)
+}

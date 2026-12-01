@@ -2074,8 +2074,9 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 		// failed probe leaves Replication nil while the convergence state is
 		// Pending/ProbeFailed, and skipping here would suppress the Degraded
 		// condition. Only read-only followers carry convergence state — the
-		// writable primary is excluded.
-		if reason == v1beta1.ReasonHealthy && s.State == state.StateReadOnly && s.SourceConvergenceState != sourceConvergenceConverged {
+		// writable primary is excluded, and so is a promoted site status
+		// already names active before a poll has seen it writable.
+		if reason == v1beta1.ReasonHealthy && s.State == state.StateReadOnly && s.Name != freshFG.Status.ActiveSite && s.SourceConvergenceState != sourceConvergenceConverged {
 			setCondition(&freshFG.Status.Conditions, metav1.Condition{
 				Type: v1beta1.ConditionDegraded, Status: metav1.ConditionTrue,
 				ObservedGeneration: gen, LastTransitionTime: now,
@@ -2571,6 +2572,7 @@ func MergeTopologySnapshotStatus(st *v1beta1.MysqlFailoverGroupStatus, snap Topo
 	}
 
 	st.UpdatePhase = snap.UpdatePhase
+	stripActiveSiteSourceStatus(st)
 	return true
 }
 
@@ -2615,6 +2617,7 @@ func MergePlannedAuthority(st *v1beta1.MysqlFailoverGroupStatus, a PlannedAuthor
 		st.ActiveSite = a.DeploymentActiveSite
 	}
 	st.TopologyGeneration = a.TopologyGeneration
+	stripActiveSiteSourceStatus(st)
 	return true
 }
 
