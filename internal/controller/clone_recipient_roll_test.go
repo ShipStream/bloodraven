@@ -11,6 +11,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1512,13 +1513,17 @@ func (g *countingAbandoner) CloneUnsealRollState(ctx context.Context, nn types.N
 	return st, err
 }
 
-func (g *countingAbandoner) ReleaseAbandonedCloneHold(_ context.Context, _ types.NamespacedName, site string) error {
+func (g *countingAbandoner) ReleaseAbandonedCloneHold(ctx context.Context, _ types.NamespacedName, site string) error {
 	g.mu.Lock()
 	entered, block := g.releaseEntered, g.releaseBlock
 	g.mu.Unlock()
 	if entered != nil {
 		close(entered)
-		<-block
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1859,6 +1864,139 @@ func TestAbandonedCloneHoldSweep_SlowAPIDoesNotDelayThePoll(t *testing.T) {
 	}
 	close(g.slow)
 	h.tm.waitCloneHoldSweeps()
+}
+
+// A manager replaced while its sweep writes a release leaves the guard
+// against admitting a clone into that site behind: it is the old manager's.
+// The replacement admits no clone until the runner has joined the old
+// sweep, and the old manager's stop does not cut the write short (the join
+// must mean it is no longer in flight).
+func TestRunner_ReplacementAdmitsNoCloneUntilThePredecessorsSweepIsJoined(t *testing.T) {
+	r := &TopologyManagerRunner{logger: testLogger(), managers: make(map[types.NamespacedName]*managedTopology)}
+	nn := types.NamespacedName{Namespace: "shared-lion", Name: "lion"}
+
+	old, _, _ := cloneRollHarness(t)
+	oldGate := &countingAbandoner{fakeCloneGate: *newFakeCloneGate("follower-a"),
+		releaseEntered: make(chan struct{}), releaseBlock: make(chan struct{})}
+	old.tm.SetKeyringGate(oldGate)
+	old.tm.SetCloneHeldSites([]string{"follower-a"})
+	r.registerManager(nn, &managedTopology{tm: old.tm})
+	runCtx, stop := context.WithCancel(context.Background())
+	for i := 0; i < pollsToRelease; i++ {
+		old.beginPoll()
+		old.tm.releaseCloneHold(runCtx)
+		if i < pollsToRelease-1 {
+			old.tm.waitCloneHoldSweeps()
+		}
+	}
+	select {
+	case <-oldGate.releaseEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the old manager's release did not start")
+	}
+
+	// Replaced mid-write; the old manager's Run stops.
+	r.mu.Lock()
+	r.retireManagerLocked(nn, r.managers[nn])
+	r.mu.Unlock()
+	stop()
+	replacement, _, _ := cloneRollHarness(t)
+	newGate := &countingAbandoner{fakeCloneGate: *newFakeCloneGate("follower-a")}
+	replacement.tm.SetKeyringGate(newGate)
+	r.registerManager(nn, &managedTopology{tm: replacement.tm})
+
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		replacement.beginPoll()
+		if replacement.tm.startBootstrapByName(ctx, "primary", "follower-a", "auto-clone") {
+			t.Fatal("the replacement admitted a clone while its predecessor's release was in flight")
+		}
+	}
+	newGate.mu.Lock()
+	asked := newGate.unsealRequests
+	newGate.mu.Unlock()
+	if asked != 0 {
+		t.Fatal("the replacement asked the keyring gate for a clone while its predecessor's release was in flight")
+	}
+
+	close(oldGate.releaseBlock)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		replacement.tm.mu.RLock()
+		waiting := replacement.tm.predecessorCloneHoldSweep
+		replacement.tm.mu.RUnlock()
+		if !waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the replacement still waits after its predecessor's sweep ended")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := oldGate.releases(); len(got) != 1 {
+		t.Fatalf("the old manager's release = %v: its stop cut the write short", got)
+	}
+	replacement.tm.startBootstrapByName(ctx, "primary", "follower-a", "auto-clone")
+	newGate.mu.Lock()
+	asked = newGate.unsealRequests
+	newGate.mu.Unlock()
+	if asked != 1 {
+		t.Fatalf("keyring gate asked %d times once the sweep was joined, want the admission to proceed", asked)
+	}
+	// A replacement registered after the join is not held back.
+	r.mu.Lock()
+	r.retireManagerLocked(nn, r.managers[nn])
+	r.mu.Unlock()
+	third, _, _ := cloneRollHarness(t)
+	r.registerManager(nn, &managedTopology{tm: third.tm})
+	third.tm.mu.RLock()
+	held := third.tm.predecessorCloneHoldSweep
+	third.tm.mu.RUnlock()
+	if held {
+		t.Fatal("a replacement registered after the sweep ended is held back")
+	}
+}
+
+// A rollout of the observed generation that has passed its progress
+// deadline is stalled, not rolling, even with too few updated replicas or
+// old replicas lingering.
+func TestDeploymentRolling(t *testing.T) {
+	two := int32(2)
+	cond := func(reason string) []appsv1.DeploymentCondition {
+		return []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing, Reason: reason}}
+	}
+	for _, tc := range []struct {
+		name string
+		d    appsv1.Deployment
+		want bool
+	}{
+		{"generation not observed", appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 3},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1}}, true},
+		{"deadline exceeded is not rolling, though stale", appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 2},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 0, Conditions: cond("ProgressDeadlineExceeded")}}, false},
+		{"deadline of an older generation does not count", appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 3},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1, Conditions: cond("ProgressDeadlineExceeded")}}, true},
+		{"too few updated replicas", appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 2},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 0, Conditions: cond("ReplicaSetUpdated")}}, true},
+		{"old replicas linger", appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 2},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 1, ReadyReplicas: 1, Conditions: cond("NewReplicaSetAvailable")}}, true},
+		{"new replica set not available yet", appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 2},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1, Conditions: cond("ReplicaSetUpdated")}}, true},
+		{"complete", appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 2},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, Conditions: cond("NewReplicaSetAvailable")}}, false},
+		{"complete pod later unready", appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 2},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1, Conditions: cond("NewReplicaSetAvailable")}}, false},
+		{"no condition, not ready", appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 2},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1}}, true},
+		{"two replicas, one updated", appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Generation: 2}, Spec: appsv1.DeploymentSpec{Replicas: &two},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 2, UpdatedReplicas: 1, Conditions: cond("ReplicaSetUpdated")}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := deploymentRolling(&tc.d); got != tc.want {
+				t.Fatalf("deploymentRolling = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 // pausingRealGate is the reconciler's clone gate, stopped after it has

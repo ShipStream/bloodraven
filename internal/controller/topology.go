@@ -985,6 +985,12 @@ type TopologyManager struct {
 	cloneHoldSweeping  bool
 	cloneHoldReleasing string
 	cloneHoldSweeps    sync.WaitGroup
+	// predecessorCloneHoldSweep is set while a manager this one replaced
+	// may still be inside a clone-hold sweep: its release guard
+	// (cloneHoldReleasing) is its own, so this manager admits no clone
+	// until the runner has joined that sweep (retireManagerLocked).
+	// Protected by mu.
+	predecessorCloneHoldSweep bool
 	// cloneHoldKept names held sites whose release was refused because
 	// they cannot be sealed again (errAbandonedCloneHoldKept); they are
 	// not tried again while they stay held. Protected by mu.
@@ -5508,7 +5514,8 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 		// is wanted (releaseAbandonedCloneHolds).
 		tm.noteCloneHoldWantedLocked(recipient)
 	}
-	if refused := tm.bootstrapAdmissionRefusedLocked(recipient); refused || tm.bootstrapAdmitting != "" || tm.cloneHoldReleasing == recipient {
+	if refused := tm.bootstrapAdmissionRefusedLocked(recipient); refused || tm.bootstrapAdmitting != "" ||
+		tm.cloneHoldReleasing == recipient || tm.predecessorCloneHoldSweep {
 		tm.mu.Unlock()
 		if refused {
 			tm.noteBootstrapRefused(recipient, source)
@@ -7200,7 +7207,7 @@ func (tm *TopologyManager) noteCloneHoldWantedLocked(site string) {
 // auto-clone is suppressed. Such a poll restarts the count. Must hold
 // tm.mu.
 func (tm *TopologyManager) cloneHoldUndecidableLocked() bool {
-	return tm.deploymentUpdatePending || tm.deploymentUpdateRunning || tm.predecessorUpdateInFlight ||
+	return tm.deploymentUpdatePending || tm.deploymentUpdateRunning || tm.predecessorUpdateInFlight || tm.predecessorCloneHoldSweep ||
 		tm.bootstrapAdmitting != "" || !bootstrapIdlePhase(tm.bootstrapPhase) ||
 		tm.topologyFrozen || tm.autoBootstrapSuppressed
 }
@@ -7302,7 +7309,8 @@ func (tm *TopologyManager) sweepCloneHolds(ctx context.Context, abandoner CloneH
 		tm.mu.Unlock()
 		tm.cloneHoldSweeps.Done()
 	}()
-	ctx, cancel := context.WithTimeout(ctx, cloneHoldSweepBudget)
+	deadline := time.Now().Add(cloneHoldSweepBudget)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
 	// stillUnwanted re-checks, under tm.mu, what the poll checked.
@@ -7352,7 +7360,12 @@ func (tm *TopologyManager) sweepCloneHolds(ctx context.Context, abandoner CloneH
 		}
 		tm.cloneHoldReleasing = site
 		tm.mu.Unlock()
-		err = abandoner.ReleaseAbandonedCloneHold(ctx, nn, site)
+		// Not cut short when the manager stops: the runner joins this
+		// sweep before a replacement admits clones, and the join must
+		// mean no write is in flight. The budget still bounds it.
+		writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), time.Until(deadline))
+		err = abandoner.ReleaseAbandonedCloneHold(writeCtx, nn, site)
+		cancelWrite()
 		tm.mu.Lock()
 		tm.cloneHoldReleasing = ""
 		tm.mu.Unlock()
@@ -7375,9 +7388,31 @@ func (tm *TopologyManager) sweepCloneHolds(ctx context.Context, abandoner CloneH
 	}
 }
 
-// waitCloneHoldSweeps blocks until no clone-hold sweep is running.
+// waitCloneHoldSweeps blocks until no clone-hold sweep is running. On a
+// retired manager, which starts no further sweep, it is a join: once it
+// returns, no write of its sweeps is in flight.
 func (tm *TopologyManager) waitCloneHoldSweeps() {
 	tm.cloneHoldSweeps.Wait()
+}
+
+// cloneHoldSweepRunning reports whether a clone-hold sweep is running.
+func (tm *TopologyManager) cloneHoldSweepRunning() bool {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.cloneHoldSweeping
+}
+
+// setPredecessorCloneHoldSweep sets or clears the guard that keeps this
+// manager from admitting clones while a predecessor's sweep may still
+// write.
+func (tm *TopologyManager) setPredecessorCloneHoldSweep(v bool) {
+	tm.mu.Lock()
+	was := tm.predecessorCloneHoldSweep
+	tm.predecessorCloneHoldSweep = v
+	tm.mu.Unlock()
+	if was && !v {
+		tm.logger.Info("a replaced topology manager's clone-hold sweep ended; clones may be admitted")
+	}
 }
 
 // dropCloneHeld forgets site's hold until the runner reads it again.

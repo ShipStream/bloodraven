@@ -277,20 +277,34 @@ var (
 	_ CloneHoldAbandoner   = (*MysqlFailoverGroupReconciler)(nil)
 )
 
-// deploymentRolling reports CloneUnsealRollState.Rolling for d.
+// deploymentRolling reports CloneUnsealRollState.Rolling for d. A rollout
+// of the observed generation that has passed its progress deadline
+// (Progressing=False, ProgressDeadlineExceeded) is stalled, not rolling,
+// whatever its replica counts: its new pods never became available and
+// the old ones may linger.
 func deploymentRolling(d *appsv1.Deployment) bool {
+	s := d.Status
+	if s.ObservedGeneration < d.Generation {
+		return true
+	}
+	var progressing *appsv1.DeploymentCondition
+	for i := range s.Conditions {
+		if s.Conditions[i].Type == appsv1.DeploymentProgressing {
+			progressing = &s.Conditions[i]
+		}
+	}
+	if progressing != nil && progressing.Reason == "ProgressDeadlineExceeded" {
+		return false
+	}
 	want := int32(1)
 	if d.Spec.Replicas != nil {
 		want = *d.Spec.Replicas
 	}
-	s := d.Status
-	if s.ObservedGeneration < d.Generation || s.UpdatedReplicas < want || s.Replicas > want {
+	if s.UpdatedReplicas < want || s.Replicas > want {
 		return true
 	}
-	for _, c := range s.Conditions {
-		if c.Type == appsv1.DeploymentProgressing {
-			return c.Reason != "NewReplicaSetAvailable" && c.Reason != "ProgressDeadlineExceeded"
-		}
+	if progressing != nil {
+		return progressing.Reason != "NewReplicaSetAvailable"
 	}
 	return s.ReadyReplicas < want
 }

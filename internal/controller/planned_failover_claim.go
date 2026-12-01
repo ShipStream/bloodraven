@@ -539,6 +539,9 @@ func fillWireRegisteredManager(tm *TopologyManager, w ManagerWiring) {
 	if w.RetiringUpdateInFlight {
 		tm.setPredecessorUpdateInFlight(true)
 	}
+	if w.RetiringCloneHoldSweep {
+		tm.setPredecessorCloneHoldSweep(true)
+	}
 	// DST-1: a record a predecessor of this process made (and may not have
 	// made durable) reaches the new manager before its first poll. No lock
 	// of tm is held here: each carry takes the predecessor's lock, then

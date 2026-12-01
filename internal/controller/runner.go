@@ -1705,11 +1705,27 @@ func (r *TopologyManagerRunner) retireManagerLocked(nn types.NamespacedName, mt 
 	}
 	r.retiring[nn] = append(r.retiring[nn], mt)
 	r.stashRetiredFailoverLocked(nn, mt)
+	// A clone-hold sweep that was releasing a site when the manager
+	// retired may still be writing that site's keyring status; its guard
+	// against admitting a clone into the site is this manager's only.
+	// The replacement admits no clone until the sweep is joined (a retired
+	// manager starts none, and the sweep's budget bounds it); the entry
+	// stays in retiring until then, so a replacement registered meanwhile
+	// is wired with the guard (RetiringCloneHoldSweep).
+	go func() {
+		mt.tm.waitCloneHoldSweeps()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if cur := r.managers[nn]; cur != nil && !r.retiringCloneHoldSweepLocked(nn) {
+			cur.tm.setPredecessorCloneHoldSweep(false)
+		}
+	}()
 	// A retired manager adds no update worker, so the first wait ends when
 	// the last one exits, whether or not its Run has returned; that
 	// releases the replacement's predecessor guard. The entry itself stays
 	// until Run has returned too, so rotation admission still sees a
-	// promotion the old Run may be finishing (mutationInFlight).
+	// promotion the old Run may be finishing (mutationInFlight), and until
+	// its clone-hold sweep is joined (see below).
 	//
 	// An ordered update that finished on the retired manager recorded its
 	// handoff there only; the current manager receives that record after
@@ -1730,6 +1746,7 @@ func (r *TopologyManagerRunner) retireManagerLocked(nn types.NamespacedName, mt 
 		if mt.done != nil {
 			<-mt.done
 		}
+		mt.tm.waitCloneHoldSweeps()
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.stashRetiredFailoverLocked(nn, mt)
@@ -1778,6 +1795,7 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 		Slot:                   r.slotLocked(nn),
 		PendingRotations:       pending,
 		RetiringUpdateInFlight: r.retiringUpdateInFlightLocked(nn),
+		RetiringCloneHoldSweep: r.retiringCloneHoldSweepLocked(nn),
 	}
 	if len(r.retiring[nn]) > 0 {
 		w.RetiringBusy = func() bool { return r.retiringChangingSites(nn) }
@@ -1864,6 +1882,17 @@ func (r *TopologyManagerRunner) retiringChangingSites(nn types.NamespacedName) b
 	r.mu.RUnlock()
 	for _, mt := range retiring {
 		if mt.tm.changingSites() {
+			return true
+		}
+	}
+	return false
+}
+
+// retiringCloneHoldSweepLocked reports whether a retiring manager of nn
+// may still be inside a clone-hold sweep. Caller holds r.mu.
+func (r *TopologyManagerRunner) retiringCloneHoldSweepLocked(nn types.NamespacedName) bool {
+	for _, mt := range r.retiring[nn] {
+		if mt.tm.cloneHoldSweepRunning() {
 			return true
 		}
 	}
