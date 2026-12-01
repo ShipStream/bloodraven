@@ -423,6 +423,12 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconcile encryption at rest: %w", err)
 	}
+	// An administrator's confirmation that a clone recipient is stopped
+	// applies only while a clone waits for that site; it is not left to
+	// outlive the outage it was given for.
+	if err := r.sweepRecipientStoppedConfirmation(ctx, &fg); err != nil {
+		logger.Error(err, "could not remove a confirm-recipient-stopped annotation that does not apply; will retry")
+	}
 
 	// PITR archive bindings (#203) settle before anything renders: the
 	// render below reads status.pitrArchiveBindings, which this pass fills

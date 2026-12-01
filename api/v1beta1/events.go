@@ -651,6 +651,29 @@ const (
 	// mid-keyring-rotation. The group stays without a writable primary
 	// until the site is `Sealed`.
 	EventKeyringPromotionRefused = "KeyringPromotionRefused"
+	// A clone into a site waits for its pod to roll onto the writable
+	// keyring, and the ordered update did not roll it: the site's MySQL
+	// does not answer, so it cannot be fenced, and an unreachable
+	// recipient is never rolled automatically (an isolated host can keep
+	// serving). The message lists the site's pods with their UIDs, nodes
+	// and mysql container state, and the
+	// `bloodraven.shipstream.io/confirm-recipient-stopped` value that lets
+	// the roll go ahead once an administrator has verified that the
+	// host(s) are powered off or fenced at the infrastructure level. The
+	// update retries every 30 seconds. See [Clone
+	// recipients](/docs/operations/failover#clone-recipients).
+	EventCloneRecipientRollHeld = "CloneRecipientRollHeld"
+	// The ordered update rolled an unreachable clone recipient on an
+	// administrator's `bloodraven.shipstream.io/confirm-recipient-stopped`
+	// annotation, which it removed as it used it. The message names the
+	// site and the pod UIDs it was confirmed for.
+	EventRecipientStoppedConfirmationUsed = "RecipientStoppedConfirmationUsed"
+	// A `bloodraven.shipstream.io/confirm-recipient-stopped` annotation
+	// was removed without being used. The message says why: it does not
+	// parse, it names a site no clone waits for, it does not list a pod
+	// the site now has (a new pod has not been verified), or the site's
+	// MySQL answers (it is not stopped).
+	EventRecipientStoppedConfirmationRejected = "RecipientStoppedConfirmationRejected"
 )
 
 // Events: Restore. On: MysqlFailoverGroup.

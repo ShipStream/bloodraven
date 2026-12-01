@@ -1271,8 +1271,10 @@ func TestWaitForReplicaReadyWatchingLossWindowIsElapsedTime(t *testing.T) {
 func TestWaitForReplicaReadyWatchingReadOnlyPrimaryIsLost(t *testing.T) {
 	logger := testutil.TestLogger()
 	uc := NewUpdateController(NewFailoverController(logger), logger)
-	uc.tickInterval = time.Millisecond
-	uc.primaryLossWindow = 20 * time.Millisecond
+	// Long enough that a probe answers inside it under the race detector,
+	// so the last probe it reports is the read-only answer.
+	uc.tickInterval = 10 * time.Millisecond
+	uc.primaryLossWindow = 300 * time.Millisecond
 	primary := &testutil.FakeMySQL{ReadOnlyVal: true}
 	follower := &testutil.FakeMySQL{ReadOnlyVal: true, ReplicaStatusVal: &mysql.ReplicaStatus{SourceHost: "primary-internal"}}
 	err := uc.waitForReplicaReadyWatching(context.Background(), follower, "primary-internal", primary, 30*time.Second)

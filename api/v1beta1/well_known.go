@@ -120,6 +120,25 @@ const (
 	// Stability: Public.
 	RecloneAnnotation = "bloodraven.shipstream.io/reclone-site"
 
+	// ConfirmRecipientStoppedAnnotation is an administrator's statement
+	// that the pods of a clone recipient whose MySQL does not answer are
+	// stopped: their host is powered off or fenced at the infrastructure
+	// level. With encryption at rest a clone waits for its recipient's
+	// pod to roll onto the writable keyring, and the operator never rolls
+	// an unreachable recipient on its own, because nothing it can see
+	// proves an isolated host stopped serving. The annotation lets the
+	// roll go ahead once, when it lists every pod the site's Deployment
+	// has. The operator removes it when it uses it, and removes it
+	// without using it when it does not parse, names a site no clone
+	// waits for, misses a pod, or the site's MySQL answers. Set it only
+	// after verifying the host outside Kubernetes.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: administrator; the operator removes it.
+	// Value: `<site>:uid=<pod UID>[,<pod UID>...]`.
+	// Stability: Public.
+	ConfirmRecipientStoppedAnnotation = "bloodraven.shipstream.io/confirm-recipient-stopped"
+
 	// RevokeDeploymentLeasesAnnotation revokes every deployment lease the
 	// group holds. Lease admission stays closed while it is set; the
 	// operator removes it once every revocation has persisted, and a value

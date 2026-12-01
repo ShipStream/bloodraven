@@ -124,6 +124,7 @@ func (s *keyringPodSim) startPodE(site string) error {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: fmt.Sprintf("%s-%s-x", d.Name, hash), Namespace: d.Namespace, Labels: labels,
+			UID: types.UID(fmt.Sprintf("uid-%s-%s", d.Name, hash)),
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: d.Name + "-" + hash, UID: types.UID("rs-" + hash), Controller: &controller}},
 		},

@@ -672,6 +672,11 @@ type TopologyManager struct {
 	// Protected by mu.
 	keyringRollRetryAt time.Time
 
+	// cloneRecipientRetryAt is when checkUpdate may start another attempt
+	// after one held an unreachable clone recipient
+	// (CloneRecipientHeldError). Protected by mu.
+	cloneRecipientRetryAt time.Time
+
 	// cloneUnseal is the clone whose start was last deferred until its
 	// recipient's pod runs the writable keyring (startBootstrapByName), or
 	// nil. Under OrderedUpdate that roll is a Deployment change only the
@@ -3964,20 +3969,38 @@ type KeyringGate interface {
 // site's Deployment. A gate without it never makes a site eligible.
 type CloneUnsealInspector interface {
 	CloneUnsealRollState(ctx context.Context, nn types.NamespacedName, site string) (CloneUnsealRollState, error)
+	// ResolveRecipientStoppedConfirmation removes the administrator's
+	// confirm-recipient-stopped annotation if it still reads value,
+	// recording it as used or as rejected for why. Using a value that is
+	// no longer there fails.
+	ResolveRecipientStoppedConfirmation(ctx context.Context, nn types.NamespacedName, site, value string, used bool, why string) error
+	// ReportCloneRecipientHeld records (a Warning Event) that the roll of
+	// site waits because its MySQL does not answer.
+	ReportCloneRecipientHeld(ctx context.Context, nn types.NamespacedName, site string, st CloneUnsealRollState, why string)
 }
 
 // CloneUnsealRollState is what CloneUnsealInspector reports about a site.
 type CloneUnsealRollState struct {
 	// AwaitingRoll is true when encryption at rest is on, the site is
 	// Unsealed for a clone (UnsealReason=Clone), and its Deployment does
-	// not render the writable keyring yet.
+	// not render the writable keyring yet. The fields below are set only
+	// with it.
 	AwaitingRoll bool
-	// MySQLMayRun names, each with why, the pods of the site for which
-	// there is no positive evidence that no mysqld runs in them
-	// (deploymentMySQLMayRun): unknown or possibly stale runtime state
-	// counts as running. Empty means no mysqld of the site runs. Set only
-	// with AwaitingRoll.
-	MySQLMayRun []string
+	// PodUIDs are the UIDs of the site's pods that may hold a mysqld
+	// (every pod of its Deployment that has not Succeeded or Failed).
+	PodUIDs []string
+	// Diagnostics describe what Kubernetes reports about each of those
+	// pods (node, mysql container state), for the administrator. They are
+	// never taken as proof that a mysqld stopped.
+	Diagnostics []string
+	// StopConfirmation is the group's confirm-recipient-stopped annotation
+	// when it names this site, else "".
+	StopConfirmation string
+	// StopConfirmed is true when StopConfirmation parses, lists at least
+	// one pod UID, and lists every one of PodUIDs.
+	StopConfirmed bool
+	// StopConfirmationProblem says why a StopConfirmation does not apply.
+	StopConfirmationProblem string
 }
 
 // cloneUnsealIntent is a clone deferred until its recipient's pod rolls
@@ -4249,6 +4272,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	refusedSites := append([]string(nil), tm.specRefusedSites...)
 	stallRetryAt := tm.updateStallRetryAt
 	keyringRetryAt := tm.keyringRollRetryAt
+	cloneRetryAt := tm.cloneRecipientRetryAt
 	cloneRecipient := ""
 	if activeName != "" {
 		if in := tm.cloneUnsealIntentLiveLocked(activeName, true); in != nil {
@@ -4262,7 +4286,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	if len(driftSites) == 0 {
 		return false
 	}
-	if tm.clock.Now().Before(stallRetryAt) || tm.clock.Now().Before(keyringRetryAt) {
+	if tm.clock.Now().Before(stallRetryAt) || tm.clock.Now().Before(keyringRetryAt) || tm.clock.Now().Before(cloneRetryAt) {
 		return false
 	}
 	drifted := make(map[string]bool, len(driftSites))
@@ -4302,6 +4326,8 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 				}
 				return tm.cloneRecipientWriteCheck(site.name, activeName)
 			}(),
+			CloneRecipientConfirmation: tm.cloneRecipientConfirmationHook(site.name),
+			CloneRecipientHeld:         tm.cloneRecipientHeldHook(site.name),
 		})
 	}
 	if drifted[activeName] {
@@ -4413,11 +4439,17 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			tm.recordHandoffPromotion(ctx, activeName, target, promotionGTID)
 		})
 		var keyringHeld *KeyringRollHeldError
+		var cloneHeld *CloneRecipientHeldError
 		if errors.As(err, &keyringHeld) {
 			// Logged per site by the updater. The escrow that ends the
 			// hold takes seconds, so retry soon, not at poll frequency.
 			tm.mu.Lock()
 			tm.keyringRollRetryAt = tm.clock.Now().Add(keyringRollHoldRetry)
+			tm.mu.Unlock()
+		} else if errors.As(err, &cloneHeld) {
+			// Logged and reported (an Event) per site by the updater.
+			tm.mu.Lock()
+			tm.cloneRecipientRetryAt = tm.clock.Now().Add(cloneRecipientHoldRetry)
 			tm.mu.Unlock()
 		} else if err != nil {
 			tm.logger.Error("ordered update failed", "error", err)
@@ -4583,6 +4615,39 @@ func (tm *TopologyManager) cloneRecipientWriteCheck(site, active string) func(co
 		return st, nil
 	}
 }
+
+// cloneRecipientConfirmationHook returns the
+// UpdateTarget.CloneRecipientConfirmation callback for site, or nil when
+// the gate cannot resolve confirmations.
+func (tm *TopologyManager) cloneRecipientConfirmationHook(site string) func(context.Context, string, bool, string) error {
+	inspector, ok := tm.getKeyringGate().(CloneUnsealInspector)
+	if !ok {
+		return nil
+	}
+	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+	return func(ctx context.Context, value string, used bool, why string) error {
+		return inspector.ResolveRecipientStoppedConfirmation(ctx, nn, site, value, used, why)
+	}
+}
+
+// cloneRecipientHeldHook returns the UpdateTarget.CloneRecipientHeld
+// callback for site, or nil when the gate cannot report.
+func (tm *TopologyManager) cloneRecipientHeldHook(site string) func(context.Context, CloneUnsealRollState, string) {
+	inspector, ok := tm.getKeyringGate().(CloneUnsealInspector)
+	if !ok {
+		return nil
+	}
+	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+	return func(ctx context.Context, st CloneUnsealRollState, why string) {
+		inspector.ReportCloneRecipientHeld(ctx, nn, site, st, why)
+	}
+}
+
+// cloneRecipientHoldRetry is how long checkUpdate waits after an attempt
+// held an unreachable clone recipient (CloneRecipientHeldError) before it
+// tries again: the hold ends only when the recipient answers or an
+// administrator confirms it stopped.
+const cloneRecipientHoldRetry = 30 * time.Second
 
 // keyringRollProbe returns the UpdateTarget.KeyringRollBlocked check for
 // site, or nil when the runner wired none.
