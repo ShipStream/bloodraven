@@ -813,6 +813,7 @@ func initRestoreReadyStale(fg *v1beta1.MysqlFailoverGroup) bool {
 func (r *TopologyManagerRunner) handleRecloneAnnotation(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, tm *TopologyManager) {
 	raw := fg.GetAnnotations()[v1beta1.RecloneAnnotation]
 	if raw == "" {
+		r.withdrawRemovedReclone(ctx, nn, tm)
 		return
 	}
 	req := parseRecloneAnnotation(raw)
@@ -856,6 +857,39 @@ func (r *TopologyManagerRunner) handleRecloneAnnotation(ctx context.Context, fg 
 			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventRecloneRequested,
 				"admin requested CLONE INSTANCE of site %q", req.Site)
 		}
+	}
+}
+
+// withdrawRemovedReclone cancels a reclone queued from the reclone
+// annotation (an administrator's, or the in-place restore queue's) once
+// the annotation is gone before the clone started: removing it is how a
+// request is withdrawn. Without this the queued request outlived the
+// annotation, and the clone (and, with encryption at rest, the roll of
+// the recipient that waits for it) still ran. The annotation is removed by
+// the operator only when the clone has finished or the request is
+// rejected, both of which settle the request themselves. The operator's
+// own reclone of a site that lost its transactions has no annotation and
+// is not touched. A cached copy without the annotation may lag a write
+// that added it, so its absence is confirmed with an uncached read first.
+func (r *TopologyManagerRunner) withdrawRemovedReclone(ctx context.Context, nn types.NamespacedName, tm *TopologyManager) {
+	site, ok := tm.annotationReclonePending()
+	if !ok {
+		return
+	}
+	reader := client.Reader(r.client)
+	if r.apiReader != nil {
+		reader = r.apiReader
+	}
+	var fresh v1beta1.MysqlFailoverGroup
+	if err := reader.Get(ctx, nn, &fresh); err != nil {
+		r.logger.Warn("could not confirm that the reclone annotation was removed; keeping the queued reclone", "fg", nn, "site", site, "error", err)
+		return
+	}
+	if fresh.GetAnnotations()[v1beta1.RecloneAnnotation] != "" {
+		return
+	}
+	if tm.withdrawAnnotationReclone(site) {
+		r.logger.Info("reclone withdrawn: its annotation was removed before the clone started", "fg", nn, "site", site)
 	}
 }
 

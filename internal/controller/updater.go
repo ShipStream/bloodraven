@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -181,15 +180,6 @@ type UpdateTarget struct {
 	// for any site, and the site is never the handoff target. See
 	// cloneRecipientWriteGate for what is checked at the write.
 	CloneRecipient bool
-	// CloneRecipientConfirmation removes the administrator's
-	// confirm-recipient-stopped annotation if it still reads value, as
-	// used or as rejected for why (CloneUnsealInspector). Nil means no
-	// confirmation can be used.
-	CloneRecipientConfirmation func(ctx context.Context, value string, used bool, why string) error
-	// CloneRecipientAnswered records that the site answered a MySQL probe,
-	// which voids any stop confirmation given for the clone waiting for
-	// it. Nil records nothing.
-	CloneRecipientAnswered func()
 	// CloneRecipientHeld reports that the site's roll waits because its
 	// MySQL does not answer. Nil reports nothing beyond the log.
 	CloneRecipientHeld func(ctx context.Context, st CloneUnsealRollState, why string)
@@ -462,11 +452,6 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 			continue
 		}
 		direct := u.requireDirectReplica(ctx, follower)
-		if follower.CloneRecipient && !errors.Is(direct, errFollowerProbeFailed) {
-			// It answered: it is running, so no stop confirmation given
-			// for it may stand, even if it stops answering again.
-			u.cloneRecipientAnswered(ctx, follower, "the site's MySQL answered, so it is not stopped")
-		}
 		if direct != nil {
 			// A follower seen writable is never rolled as a clone
 			// recipient, whatever a later probe says.
@@ -801,13 +786,9 @@ func (u *UpdateController) handoffOptions() HandoffOptions {
 // that answered writable.
 var errFollowerWritable = errors.New("follower is writable")
 
-// errFollowerProbeFailed is the requireDirectReplica refusal of a follower
-// whose MySQL did not answer; every other refusal followed an answer.
-var errFollowerProbeFailed = errors.New("no answer")
-
 // CloneRecipientHeldError reports that the ordered update did not roll
-// clone recipients because their MySQL does not answer and no
-// administrator has confirmed them stopped (cloneRecipientWriteGate).
+// clone recipients because their MySQL does not answer
+// (cloneRecipientWriteGate).
 // Nothing was changed on them; their drift stays queued and the update
 // retries after cloneRecipientHoldRetry.
 type CloneRecipientHeldError struct {
@@ -832,9 +813,8 @@ func (e *CloneRecipientHeldError) orNil() error {
 }
 
 // errCloneRecipientUnreachable marks a cloneRecipientWriteGate refusal of a
-// recipient whose MySQL does not answer and that no administrator has
-// confirmed stopped.
-var errCloneRecipientUnreachable = errors.New("clone recipient does not answer and is not confirmed stopped")
+// recipient whose MySQL does not answer.
+var errCloneRecipientUnreachable = errors.New("clone recipient does not answer")
 
 // heldError is the hold an attempt that rolled what it could reports:
 // keyring holds first (they end within seconds), then clone recipients.
@@ -847,9 +827,9 @@ func heldError(keyring *KeyringRollHeldError, clone *CloneRecipientHeldError) er
 
 // cloneRecipientWriteGate decides, right before the ordered update writes
 // its Deployment, whether a clone recipient that is not a direct replica
-// (UpdateTarget.CloneRecipient) may be rolled, and returns on what:
-// "super_read_only" or "administrator confirmed stopped". The caller writes
-// the Deployment as soon as it returns.
+// (UpdateTarget.CloneRecipient) may be rolled, and returns how it was
+// fenced ("super_read_only"). The caller writes the Deployment as soon as
+// it returns.
 //
 // A recipient whose MySQL answers is fenced on one pinned session, so every
 // statement reaches the same server: its @@server_uuid is read, a
@@ -858,22 +838,16 @@ func heldError(keyring *KeyringRollHeldError, clone *CloneRecipientHeldError) er
 // stand (UpdateTarget.CloneRecipientValid), and last, on the same session,
 // @@super_read_only and @@server_uuid are read again: the fence must still
 // hold on the server that was fenced. Any failure on the session after it
-// answered refuses. A confirm-recipient-stopped annotation for a recipient
-// that answers is removed: it is not stopped.
+// answered refuses.
 //
 // A recipient whose MySQL does not answer cannot be fenced, and nothing the
 // operator can read proves its mysqld stopped: an unready pod still takes
 // connections through the -internal Service, which publishes not-ready
 // addresses, pod and node status are reports an isolated host can outlive,
 // and a host can keep serving after its Node object is deleted. It is
-// never rolled automatically: the refusal wraps errCloneRecipientUnreachable
-// and the update reports it (CloneRecipientHeld) and retries. The one
-// exception is an administrator's confirm-recipient-stopped annotation
-// that names the site and lists every pod it has: the annotation is
-// removed (used once; the removal fails if it changed meanwhile), the
-// site's pods are read again and must be the ones it listed, and the roll
-// goes ahead. An annotation that does not list a pod the site has is
-// removed without being used.
+// never rolled: the refusal wraps errCloneRecipientUnreachable, and the
+// update reports it (CloneRecipientHeld) and retries; the roll goes ahead
+// once the site answers.
 func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target UpdateTarget) (string, error) {
 	if target.CloneRecipientValid == nil {
 		return "", fmt.Errorf("clone recipient %s: nothing confirms the clone still waits for this roll", target.Name)
@@ -882,14 +856,6 @@ func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target U
 		checkCtx, cancel := context.WithTimeout(ctx, keyringRollProbeTimeout)
 		defer cancel()
 		return target.CloneRecipientValid(checkCtx)
-	}
-	resolve := func(value string, used bool, why string) error {
-		if target.CloneRecipientConfirmation == nil {
-			return fmt.Errorf("clone recipient %s: the confirmation cannot be resolved", target.Name)
-		}
-		checkCtx, cancel := context.WithTimeout(ctx, keyringRollProbeTimeout)
-		defer cancel()
-		return target.CloneRecipientConfirmation(checkCtx, value, used, why)
 	}
 	writable := fmt.Errorf("precondition: clone recipient %s is writable: %w", target.Name, errFollowerWritable)
 
@@ -907,9 +873,8 @@ func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target U
 		defer func() { _ = sess.Close() }()
 	}
 	if err != nil && !errors.Is(err, mysql.ErrSessionUnsupported) {
-		return u.unreachableCloneRecipient(target, err, stillStands, resolve)
+		return u.unreachableCloneRecipient(target, err, stillStands)
 	}
-	u.cloneRecipientAnswered(ctx, target, "the site's MySQL answers, so it is not stopped")
 	if err != nil || identity == "" {
 		return "", fmt.Errorf("clone recipient %s answers but its server cannot be identified (@@server_uuid: %v)", target.Name, err)
 	}
@@ -960,77 +925,20 @@ func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target U
 }
 
 // unreachableCloneRecipient is cloneRecipientWriteGate for a recipient
-// whose MySQL did not answer (probeErr): held unless an administrator
-// confirmed every one of its pods stopped.
+// whose MySQL did not answer (probeErr): held, reported, never rolled.
 func (u *UpdateController) unreachableCloneRecipient(target UpdateTarget, probeErr error,
-	stillStands func() (CloneUnsealRollState, error), resolve func(string, bool, string) error) (string, error) {
+	stillStands func() (CloneUnsealRollState, error)) (string, error) {
 	st, err := stillStands()
 	if err != nil {
 		return "", err
 	}
-	held := func(why string) (string, error) {
-		u.logger.Warn("ordered update: holding clone recipient; its MySQL does not answer and it is not confirmed stopped",
-			"site", target.Name, "reason", why, "pods", strings.Join(st.Diagnostics, "; "))
-		if target.CloneRecipientHeld != nil {
-			target.CloneRecipientHeld(context.WithoutCancel(context.Background()), st, why)
-		}
-		return "", fmt.Errorf("clone recipient %s: %s: %w", target.Name, why, errCloneRecipientUnreachable)
-	}
 	why := fmt.Sprintf("its MySQL does not answer (%v)", probeErr)
-	switch {
-	case st.StopConfirmation == "":
-		return held(why)
-	case !st.StopConfirmed:
-		if rerr := resolve(st.StopConfirmation, false, st.StopConfirmationProblem); rerr != nil {
-			u.logger.Warn("ordered update: could not remove a confirm-recipient-stopped annotation that does not apply",
-				"site", target.Name, "error", rerr)
-		}
-		return held(why + "; the confirmation given was removed without being used: " + st.StopConfirmationProblem)
+	u.logger.Warn("ordered update: holding clone recipient; its MySQL does not answer",
+		"site", target.Name, "reason", why, "pods", strings.Join(st.Diagnostics, "; "))
+	if target.CloneRecipientHeld != nil {
+		target.CloneRecipientHeld(context.WithoutCancel(context.Background()), st, why)
 	}
-	if err := resolve(st.StopConfirmation, true, ""); err != nil {
-		return "", fmt.Errorf("clone recipient %s: the stop confirmation could not be used: %w", target.Name, err)
-	}
-	after, err := stillStands()
-	if err != nil {
-		return "", err
-	}
-	if len(after.PodUIDs) == 0 || !sameUIDSet(after.PodUIDs, st.StopConfirmationUIDs) {
-		return "", fmt.Errorf("clone recipient %s: its pods changed (%s, now %s) after the stop confirmation was taken; confirm them again",
-			target.Name, strings.Join(st.StopConfirmationUIDs, ","), strings.Join(after.PodUIDs, ","))
-	}
-	return "administrator confirmed stopped (" + st.StopConfirmation + ")", nil
-}
-
-// sameUIDSet reports whether a and b hold the same UIDs.
-func sameUIDSet(a, b []string) bool {
-	x, y := slices.Clone(a), slices.Clone(b)
-	slices.Sort(x)
-	slices.Sort(y)
-	return slices.Equal(slices.Compact(x), slices.Compact(y))
-}
-
-// cloneRecipientAnswered records that the clone recipient target answered
-// a MySQL probe: the clone's request is replaced
-// (UpdateTarget.CloneRecipientAnswered), so no stop confirmation given
-// before can be used, and one on the group is removed now as rejected for
-// why.
-func (u *UpdateController) cloneRecipientAnswered(ctx context.Context, target UpdateTarget, why string) {
-	if target.CloneRecipientAnswered != nil {
-		target.CloneRecipientAnswered()
-	}
-	if target.CloneRecipientValid == nil || target.CloneRecipientConfirmation == nil {
-		return
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, keyringRollProbeTimeout)
-	defer cancel()
-	st, err := target.CloneRecipientValid(checkCtx)
-	if err != nil || st.StopConfirmation == "" {
-		return
-	}
-	if err := target.CloneRecipientConfirmation(checkCtx, st.StopConfirmation, false, why); err != nil {
-		u.logger.Warn("ordered update: could not remove a confirm-recipient-stopped annotation for a recipient that answers",
-			"site", target.Name, "error", err)
-	}
+	return "", fmt.Errorf("clone recipient %s: %s: %w", target.Name, why, errCloneRecipientUnreachable)
 }
 
 // withMySQLSafetyTimeoutValue is withMySQLSafetyTimeout for a read.
@@ -1229,7 +1137,7 @@ func (u *UpdateController) requireDirectReplica(ctx context.Context, target Upda
 	defer cancel()
 	ro, err := target.Checker.CheckReadOnly(probeCtx)
 	if err != nil {
-		return fmt.Errorf("precondition: follower %s probe failed: %w: %w", target.Name, errFollowerProbeFailed, err)
+		return fmt.Errorf("precondition: follower %s probe failed: %w", target.Name, err)
 	}
 	if !ro {
 		return fmt.Errorf("precondition: follower %s is writable: %w", target.Name, errFollowerWritable)

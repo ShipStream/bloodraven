@@ -2,8 +2,6 @@ package controller
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1764,13 +1762,6 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	}
 	if tm.deploymentChanging == 0 {
 		tm.deploymentAwaitingObservation = false
-	}
-	// A site that answered is running: no stop confirmation given for a
-	// clone waiting for it may stand.
-	for i := range tm.sites {
-		if !results[i].deferred && results[i].err == nil {
-			tm.voidCloneRecipientConfirmationLocked(tm.sites[i].name)
-		}
 	}
 	// The first poll after a maintenance handoff takes the fenced source as
 	// read-only when it did not answer (recordHandoffPromotion).
@@ -3978,11 +3969,6 @@ type KeyringGate interface {
 // site's Deployment. A gate without it never makes a site eligible.
 type CloneUnsealInspector interface {
 	CloneUnsealRollState(ctx context.Context, nn types.NamespacedName, site string) (CloneUnsealRollState, error)
-	// ResolveRecipientStoppedConfirmation removes the administrator's
-	// confirm-recipient-stopped annotation if it still reads value,
-	// recording it as used or as rejected for why. Using a value that is
-	// no longer there fails.
-	ResolveRecipientStoppedConfirmation(ctx context.Context, nn types.NamespacedName, site, value string, used bool, why string) error
 	// ReportCloneRecipientHeld records (a Warning Event) that the roll of
 	// site waits because its MySQL does not answer.
 	ReportCloneRecipientHeld(ctx context.Context, nn types.NamespacedName, site string, st CloneUnsealRollState, why string)
@@ -4002,20 +3988,6 @@ type CloneUnsealRollState struct {
 	// pods (node, mysql container state), for the administrator. They are
 	// never taken as proof that a mysqld stopped.
 	Diagnostics []string
-	// StopConfirmation is the group's confirm-recipient-stopped annotation
-	// when it names this site, else "", and StopConfirmationRequest and
-	// StopConfirmationUIDs the request and pod UIDs it names.
-	StopConfirmation        string
-	StopConfirmationRequest string
-	StopConfirmationUIDs    []string
-	// RequestID is the request of the clone waiting for the site now
-	// (cloneUnsealIntent.request), set by the topology manager's check.
-	RequestID string
-	// StopConfirmed is true when StopConfirmation names RequestID and
-	// exactly PodUIDs, at least one (judgeStopConfirmation).
-	StopConfirmed bool
-	// StopConfirmationProblem says why a StopConfirmation does not apply.
-	StopConfirmationProblem string
 }
 
 // cloneUnsealIntent is a clone deferred until its recipient's pod rolls
@@ -4028,23 +4000,6 @@ type cloneUnsealIntent struct {
 	site, donor, source string
 	// poll is the poll (TopologyManager.pollSeq) that recorded it.
 	poll uint64
-	// request identifies this clone's wait for an administrator's
-	// confirm-recipient-stopped annotation, which must name it. It is new
-	// for every clone wait, and replaced whenever the site answers a
-	// MySQL probe (voidCloneRecipientConfirmation), so a confirmation
-	// given for one outage or one request is never used for another.
-	// It lives in this manager's memory: a restarted manager starts a new
-	// one.
-	request string
-}
-
-// newCloneRequestID returns a fresh cloneUnsealIntent.request.
-func newCloneRequestID() string {
-	var b [6]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("t%x", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b[:])
 }
 
 // SetKeyringGate wires the encryption-at-rest clone gate. Safe to call
@@ -4358,11 +4313,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 				}
 				return tm.cloneRecipientWriteCheck(site.name, activeName)
 			}(),
-			CloneRecipientConfirmation: tm.cloneRecipientConfirmationHook(site.name),
-			CloneRecipientHeld:         tm.cloneRecipientHeldHook(site.name),
-			CloneRecipientAnswered: func(name string) func() {
-				return func() { tm.voidCloneRecipientConfirmation(name) }
-			}(site.name),
+			CloneRecipientHeld: tm.cloneRecipientHeldHook(site.name),
 		})
 	}
 	if drifted[activeName] {
@@ -4572,30 +4523,7 @@ func (tm *TopologyManager) noteCloneUnsealWait(ctx context.Context, gate Keyring
 		}
 		return
 	}
-	if in := tm.cloneUnseal; in != nil && in.site == recipient && in.donor == donor && in.source == source {
-		// The same clone still waiting: it keeps its request.
-		in.poll = tm.pollSeq
-		return
-	}
-	tm.cloneUnseal = &cloneUnsealIntent{site: recipient, donor: donor, source: source, poll: tm.pollSeq, request: newCloneRequestID()}
-}
-
-// voidCloneRecipientConfirmation replaces the request of the clone waiting
-// for site, if any, because site answered a MySQL probe: it is running,
-// so a confirm-recipient-stopped annotation given before cannot stand,
-// even if the site stops answering again. The annotation itself is left to
-// be removed where it is read (cloneRecipientWriteGate) or by the
-// reconcile's sweep.
-func (tm *TopologyManager) voidCloneRecipientConfirmation(site string) {
-	tm.mu.Lock()
-	tm.voidCloneRecipientConfirmationLocked(site)
-	tm.mu.Unlock()
-}
-
-func (tm *TopologyManager) voidCloneRecipientConfirmationLocked(site string) {
-	if in := tm.cloneUnseal; in != nil && in.site == site {
-		in.request = newCloneRequestID()
-	}
+	tm.cloneUnseal = &cloneUnsealIntent{site: recipient, donor: donor, source: source, poll: tm.pollSeq}
 }
 
 // clearCloneUnsealWait drops the record of recipient: its keyring is
@@ -4633,9 +4561,6 @@ func (tm *TopologyManager) cloneUnsealIntentLiveLocked(active string, fresh bool
 		return nil
 	}
 	if fresh && in.poll+1 < tm.pollSeq {
-		// No poll has repeated it: the clone stopped waiting (or was
-		// held off). Its request ends with it.
-		tm.cloneUnseal = nil
 		return nil
 	}
 	return in
@@ -4673,61 +4598,7 @@ func (tm *TopologyManager) cloneRecipientWriteCheck(site, active string) func(co
 		if !st.AwaitingRoll {
 			return st, fmt.Errorf("%s is no longer Unsealed for a clone with a Deployment that has not rolled", site)
 		}
-		tm.mu.Lock()
-		if tm.cloneUnseal == in {
-			st.RequestID = in.request
-		}
-		tm.mu.Unlock()
-		judgeStopConfirmation(&st)
 		return st, nil
-	}
-}
-
-// judgeStopConfirmation decides whether st's confirm-recipient-stopped
-// annotation confirms the clone recipient stopped: it must parse, name
-// st.RequestID (the clone waiting now), and list exactly the site's pods,
-// at least one. A site with no pod has nothing an administrator could
-// have verified; the Deployment creates one, whose UID the confirmation
-// must then name.
-func judgeStopConfirmation(st *CloneUnsealRollState) {
-	st.StopConfirmed = false
-	if st.StopConfirmation == "" || st.StopConfirmationProblem != "" {
-		return
-	}
-	switch {
-	case st.RequestID == "" || st.StopConfirmationRequest != st.RequestID:
-		st.StopConfirmationProblem = fmt.Sprintf("it names clone request %q, not the one waiting now (%q): the request it was given for was withdrawn or finished, or the site has answered since",
-			st.StopConfirmationRequest, st.RequestID)
-	case len(st.PodUIDs) == 0:
-		st.StopConfirmationProblem = "the site has no pod yet; wait for its Deployment to create one, verify its host, and confirm its UID"
-	default:
-		for _, uid := range st.PodUIDs {
-			if !slices.Contains(st.StopConfirmationUIDs, uid) {
-				st.StopConfirmationProblem = fmt.Sprintf("it does not list pod uid %s, which has not been confirmed stopped", uid)
-				return
-			}
-		}
-		for _, uid := range st.StopConfirmationUIDs {
-			if !slices.Contains(st.PodUIDs, uid) {
-				st.StopConfirmationProblem = fmt.Sprintf("it lists uid %s, which is not a pod of the site", uid)
-				return
-			}
-		}
-		st.StopConfirmed = true
-	}
-}
-
-// cloneRecipientConfirmationHook returns the
-// UpdateTarget.CloneRecipientConfirmation callback for site, or nil when
-// the gate cannot resolve confirmations.
-func (tm *TopologyManager) cloneRecipientConfirmationHook(site string) func(context.Context, string, bool, string) error {
-	inspector, ok := tm.getKeyringGate().(CloneUnsealInspector)
-	if !ok {
-		return nil
-	}
-	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
-	return func(ctx context.Context, value string, used bool, why string) error {
-		return inspector.ResolveRecipientStoppedConfirmation(ctx, nn, site, value, used, why)
 	}
 }
 
@@ -4746,8 +4617,7 @@ func (tm *TopologyManager) cloneRecipientHeldHook(site string) func(context.Cont
 
 // cloneRecipientHoldRetry is how long checkUpdate waits after an attempt
 // held an unreachable clone recipient (CloneRecipientHeldError) before it
-// tries again: the hold ends only when the recipient answers or an
-// administrator confirms it stopped.
+// tries again: the hold ends only when the recipient answers.
 const cloneRecipientHoldRetry = 30 * time.Second
 
 // keyringRollProbe returns the UpdateTarget.KeyringRollBlocked check for
