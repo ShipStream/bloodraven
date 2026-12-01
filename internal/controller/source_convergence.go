@@ -317,8 +317,14 @@ func (tm *TopologyManager) setSourceConvergence(site *siteTracker, repl *mysql.R
 // again (#319). Every promotion path (emergency and planned failover,
 // handoff, bootstrap, restore) and a record restored from status after an
 // operator restart end with the site observed as the unique writable
-// primary-candidate, so clearing here, on each poll and each snapshot,
-// covers them all. A site demoted later is evaluated afresh as a follower.
+// primary-candidate, so clearing here on each poll covers them all. A site
+// demoted later is evaluated afresh as a follower.
+//
+// Status can name a promoted site as active before a poll observes it
+// writable (the recorded authority, a pending promotion), so what is
+// published is projected as well: see stripActiveSiteSourceStatus and
+// Status.
+//
 // It reports whether anything changed. Must be called with tm.mu held.
 func (tm *TopologyManager) clearActiveSourceConvergenceLocked() bool {
 	site := tm.getSite(tm.activeSiteLocked())
@@ -332,6 +338,30 @@ func (tm *TopologyManager) clearActiveSourceConvergenceLocked() bool {
 	site.sourceConvergenceState = ""
 	site.sourceConvergenceReason = ""
 	return true
+}
+
+// stripActiveSiteSourceStatus empties sourceHost, sourceConvergenceState
+// and sourceConvergenceReason on the status.sites[] entry of
+// status.activeSite. Both status merges (MergeTopologySnapshotStatus and
+// MergePlannedAuthority) call it once they have resolved the active site,
+// because the authority they publish can name a promoted site before the
+// manager has observed it writable and cleared its tracker: the first
+// status write after an emergency promotion (the recorded authority), a
+// replayed status retry, and a planned failover's terminal write. Only the
+// published entry changes; the manager's record stays until a poll sees
+// the site as the active writer, so a promotion that does not hold
+// reports the site's follower state again on the next write.
+func stripActiveSiteSourceStatus(st *v1beta1.MysqlFailoverGroupStatus) {
+	if st.ActiveSite == "" {
+		return
+	}
+	for i := range st.Sites {
+		if st.Sites[i].Name == st.ActiveSite {
+			st.Sites[i].SourceHost = ""
+			st.Sites[i].SourceConvergenceState = ""
+			st.Sites[i].SourceConvergenceReason = ""
+		}
+	}
 }
 
 func (tm *TopologyManager) markSourceProbeFailed(site *siteTracker) bool {

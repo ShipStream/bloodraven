@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
 	"github.com/shipstream/bloodraven/internal/state"
@@ -205,25 +206,102 @@ func TestSourceConvergence_ClearsActiveSiteRecord(t *testing.T) {
 	}
 }
 
-// TestSourceConvergence_SnapshotClearsActiveSiteRecord covers a snapshot
-// published outside Poll (a promotion's own status write): it never
-// carries the active site's follower-era record either.
-func TestSourceConvergence_SnapshotClearsActiveSiteRecord(t *testing.T) {
+// staleFollowerSnapshot is the first status write after an emergency
+// promotion of dc2, before any poll has observed it writable: the manager
+// observes no writer (dc1 unreachable, dc2 still tracked read-only with
+// its follower-era Pending record), and the recorded authority names dc2
+// at a new topology generation.
+func staleFollowerSnapshot() TopologySnapshot {
+	return TopologySnapshot{
+		TopologyGeneration: 8, DeploymentActiveSite: "dc2",
+		Sites: []SiteSnapshot{
+			{Name: "dc1", Role: state.SiteRolePrimaryCandidate, State: state.StateUnreachable},
+			{Name: "dc2", Role: state.SiteRolePrimaryCandidate, State: state.StateReadOnly,
+				SourceHost: "mysql-dc1-internal", SourceConvergenceState: sourceConvergencePending, SourceConvergenceReason: sourceReasonMutationFailed},
+		},
+	}
+}
+
+// TestMergeTopologySnapshotStatus_StripsActiveSiteSource pins the status
+// projection of #319: whatever site the merge publishes as
+// status.activeSite carries no source record, also when that is the
+// recorded authority rather than an observed writer, while a follower's
+// record is published as observed.
+func TestMergeTopologySnapshotStatus_StripsActiveSiteSource(t *testing.T) {
+	st := v1beta1.MysqlFailoverGroupStatus{ActiveSite: "dc1", TopologyGeneration: 7}
+	snap := staleFollowerSnapshot()
+	if !MergeTopologySnapshotStatus(&st, snap) {
+		t.Fatal("merge refused")
+	}
+	if st.ActiveSite != "dc2" {
+		t.Fatalf("activeSite = %q, want the recorded authority dc2", st.ActiveSite)
+	}
+	if s := st.Sites[1]; s.SourceHost != "" || s.SourceConvergenceState != "" || s.SourceConvergenceReason != "" {
+		t.Fatalf("active dc2 published with source=%q %s/%s", s.SourceHost, s.SourceConvergenceState, s.SourceConvergenceReason)
+	}
+	if snap.Sites[1].SourceConvergenceState != sourceConvergencePending {
+		t.Fatal("the merge changed the manager's snapshot")
+	}
+	if got := DeploymentUnstableReason(&v1beta1.MysqlFailoverGroup{Status: st}); got == v1beta1.UnstableReasonSourceConvergencePending {
+		t.Fatal("the deployment gate reads the projected active site's source convergence")
+	}
+
+	// Same generation, dc1 observed writable: dc2 is a follower and its
+	// record is published.
+	st = v1beta1.MysqlFailoverGroupStatus{ActiveSite: "dc1", TopologyGeneration: 8}
+	snap.ActiveSite, snap.DeploymentActiveSite = "dc1", "dc1"
+	snap.Sites[0].State = state.StateWritable
+	MergeTopologySnapshotStatus(&st, snap)
+	if s := st.Sites[1]; s.SourceConvergenceState != v1beta1.SourceConvergencePending || s.SourceHost != "mysql-dc1-internal" {
+		t.Fatalf("follower dc2 published as %q %s, want its Pending record", s.SourceHost, s.SourceConvergenceState)
+	}
+}
+
+// TestMergePlannedAuthority_StripsActiveSiteSource: a planned failover's
+// terminal write moves status.activeSite without new site observations;
+// the entry it names active loses its follower-era record. An older
+// authority touches nothing.
+func TestMergePlannedAuthority_StripsActiveSiteSource(t *testing.T) {
+	stored := func() v1beta1.MysqlFailoverGroupStatus {
+		return v1beta1.MysqlFailoverGroupStatus{ActiveSite: "dc1", TopologyGeneration: 7, Sites: []v1beta1.SiteStatus{
+			{Name: "dc1", State: v1beta1.SiteStateWritable},
+			{Name: "dc2", State: v1beta1.SiteStateReadOnly, SourceHost: "mysql-dc1-internal",
+				SourceConvergenceState: v1beta1.SourceConvergencePending, SourceConvergenceReason: v1beta1.SourceReasonMutationFailed},
+		}}
+	}
+	st := stored()
+	if !MergePlannedAuthority(&st, PlannedAuthority{ActiveSite: "dc1", DeploymentActiveSite: "dc2", TopologyGeneration: 8}) {
+		t.Fatal("merge refused")
+	}
+	if s := st.Sites[1]; st.ActiveSite != "dc2" || s.SourceHost != "" || s.SourceConvergenceState != "" || s.SourceConvergenceReason != "" {
+		t.Fatalf("activeSite %q, dc2 source=%q %s/%s; want dc2 without a source record", st.ActiveSite, s.SourceHost, s.SourceConvergenceState, s.SourceConvergenceReason)
+	}
+	st = stored()
+	if MergePlannedAuthority(&st, PlannedAuthority{ActiveSite: "dc2", TopologyGeneration: 6}) || st.Sites[1].SourceConvergenceState != v1beta1.SourceConvergencePending {
+		t.Fatal("an older authority changed status")
+	}
+}
+
+// TestStatus_PendingPromotionHasNoSourceRecord: the topology /status
+// response projects the same way over its effective active site, a
+// pending promotion that no poll has observed yet included.
+func TestStatus_PendingPromotionHasNoSourceRecord(t *testing.T) {
 	primary := &mockMySQL{gtidExecuted: convergenceTestGTID}
 	follower := &mockMySQL{readOnly: true, gtidExecuted: convergenceTestGTID}
 	tm := newConvergenceManager(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate}, primary, follower)
-	tm.SetSourceConvergence("primary", "mysql-follower-a-internal.ns.svc.cluster.local", sourceConvergencePending, sourceReasonMutationFailed)
-	tm.SetSourceConvergence("follower-a", "old-hop", sourceConvergencePending, sourceReasonSourceMismatch)
+	tm.sites[0].state = state.StateUnreachable
+	tm.SetSourceConvergence("follower-a", "mysql-primary-internal.ns.svc.cluster.local", sourceConvergencePending, sourceReasonMutationFailed)
+	tm.promotedSite, tm.promotedAt = "follower-a", tm.clock.Now()
 
-	snap := tm.buildSnapshot(nil)
-	if snap.ActiveSite != "primary" {
-		t.Fatalf("snapshot active site = %q, want primary", snap.ActiveSite)
+	status := tm.Status()
+	if status.ActiveSite != "follower-a" {
+		t.Fatalf("/status activeSite = %q, want the pending promotion follower-a", status.ActiveSite)
 	}
-	if s := snap.Sites[0]; s.SourceHost != "" || s.SourceConvergenceState != "" || s.SourceConvergenceReason != "" {
-		t.Fatalf("snapshot carries the active site's record: %q %s/%s", s.SourceHost, s.SourceConvergenceState, s.SourceConvergenceReason)
+	if s := status.Sites[1]; s.SourceHost != "" || s.SourceConvergenceState != "" || s.SourceConvergenceReason != "" {
+		t.Fatalf("/status publishes the promoted site's record: %q %s/%s", s.SourceHost, s.SourceConvergenceState, s.SourceConvergenceReason)
 	}
-	if s := snap.Sites[1]; s.SourceConvergenceState != sourceConvergencePending || s.SourceConvergenceReason != sourceReasonSourceMismatch {
-		t.Fatalf("follower record = %s/%s, want it kept", s.SourceConvergenceState, s.SourceConvergenceReason)
+	if tm.sites[1].sourceConvergenceState != sourceConvergencePending {
+		t.Fatal("/status changed the manager's record")
 	}
 }
 
