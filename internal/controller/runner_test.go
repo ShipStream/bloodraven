@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -524,6 +525,55 @@ func TestUpdateCRStatus_ConvergencePendingWithNilReplicationIsDegraded(t *testin
 		}
 	}
 	t.Fatal("ReplicationSourceMismatch Degraded condition not found for probe-failed follower")
+}
+
+// TestUpdateCRStatus_PromotedSiteBeforeObservation pins #319 on the
+// runner's write: a promotion recorded before a poll has observed the
+// target writable publishes the target as status.activeSite while the
+// snapshot still tracks it read-only with its follower-era Pending record.
+// The written entry has no source record and the target raises no
+// ReplicationSourceMismatch.
+func TestUpdateCRStatus_PromotedSiteBeforeObservation(t *testing.T) {
+	fg := newTestFG()
+	scheme := testScheme()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1beta1.MysqlFailoverGroup{}).
+		WithObjects(fg).Build()
+	runner := &TopologyManagerRunner{client: c, logger: testLogger(), managers: make(map[types.NamespacedName]*managedTopology)}
+	nn := types.NamespacedName{Name: fg.Name, Namespace: fg.Namespace}
+
+	lag := int64(0)
+	repl := &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SecondsBehindSource: &lag}
+	if err := runner.updateCRStatus(context.Background(), nn, TopologySnapshot{
+		TopologyGeneration: fg.Status.TopologyGeneration + 1, DeploymentActiveSite: "dc2",
+		Sites: []SiteSnapshot{
+			{Name: "dc1", Role: state.SiteRolePrimaryCandidate, State: state.StateReadOnly, Replication: repl,
+				ReplicationHealthy: true, SourceConvergenceState: sourceConvergenceConverged},
+			{Name: "dc2", Role: state.SiteRolePrimaryCandidate, State: state.StateReadOnly, Replication: repl,
+				SourceHost: "mysql-dc1-internal", SourceConvergenceState: sourceConvergencePending, SourceConvergenceReason: sourceReasonMutationFailed},
+		},
+		DegradedReason: "Healthy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var updated v1beta1.MysqlFailoverGroup
+	if err := c.Get(context.Background(), nn, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.Status.ActiveSite != "dc2" {
+		t.Fatalf("activeSite = %q, want the recorded authority dc2", updated.Status.ActiveSite)
+	}
+	for _, s := range updated.Status.Sites {
+		if s.Name == "dc2" && (s.SourceHost != "" || s.SourceConvergenceState != "" || s.SourceConvergenceReason != "") {
+			t.Fatalf("active dc2 written with source=%q %s/%s", s.SourceHost, s.SourceConvergenceState, s.SourceConvergenceReason)
+		}
+	}
+	for _, condition := range updated.Status.Conditions {
+		if condition.Type == v1beta1.ConditionDegraded && condition.Reason == v1beta1.ReasonReplicationSourceMismatch {
+			t.Fatalf("the promoted site raised %+v", condition)
+		}
+	}
 }
 
 func TestUpdateOnlyStatusCallbackPreservesNoPrimaryCondition(t *testing.T) {

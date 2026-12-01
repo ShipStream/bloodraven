@@ -346,8 +346,10 @@ func deployGroupResponse(fg *v1beta1.MysqlFailoverGroup, leases []controller.Dep
 			if s.SecondsBehindSource != nil {
 				lag = max(lag, *s.SecondsBehindSource)
 			}
+			// Only a follower has a source; see DeploymentUnstableReason.
+			recovery = recovery || s.SourceConvergenceState == v1beta1.SourceConvergencePending || s.SourceConvergenceState == v1beta1.SourceConvergenceBlocked
 		}
-		recovery = recovery || s.RecoveryState != "" || s.SourceConvergenceState == v1beta1.SourceConvergencePending || s.SourceConvergenceState == v1beta1.SourceConvergenceBlocked
+		recovery = recovery || s.RecoveryState != ""
 	}
 	for _, site := range fg.Spec.Sites {
 		if site.Name == fg.Status.ActiveSite {

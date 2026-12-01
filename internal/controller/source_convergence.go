@@ -64,12 +64,14 @@ func (tm *TopologyManager) sourceConvergenceSuppressed() bool {
 // remain the responsibility of bootstrap/old-primary recovery.
 func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl []*mysql.ReplicaStatus) (map[string]struct{}, bool) {
 	handled := make(map[string]struct{})
+	tm.mu.Lock()
+	changed := tm.clearActiveSourceConvergenceLocked()
+	tm.mu.Unlock()
 	active, err := tm.confirmedActivePrimary(ctx)
 	if err != nil {
-		return handled, false
+		return handled, changed
 	}
 	suppressed := tm.sourceConvergenceSuppressed()
-	changed := false
 
 	for i := range tm.sites {
 		site := &tm.sites[i]
@@ -305,6 +307,61 @@ func (tm *TopologyManager) setSourceConvergence(site *siteTracker, repl *mysql.R
 	site.sourceConvergenceReason = reason
 	site.servingHealthy = serving
 	return changed
+}
+
+// clearActiveSourceConvergenceLocked drops the source record (sourceHost,
+// state, reason) of the active site, which has no source. The loop in
+// checkSourceConvergence only evaluates followers, so a follower promoted
+// while its last attempt was Pending or Blocked kept that state, and status
+// reported it, gating every deployment lease, until the site was demoted
+// again (#319). Every promotion path (emergency and planned failover,
+// handoff, bootstrap, restore) and a record restored from status after an
+// operator restart end with the site observed as the unique writable
+// primary-candidate, so clearing here on each poll covers them all. A site
+// demoted later is evaluated afresh as a follower.
+//
+// Status can name a promoted site as active before a poll observes it
+// writable (the recorded authority, a pending promotion), so what is
+// published is projected as well: see stripActiveSiteSourceStatus and
+// Status.
+//
+// It reports whether anything changed. Must be called with tm.mu held.
+func (tm *TopologyManager) clearActiveSourceConvergenceLocked() bool {
+	site := tm.getSite(tm.activeSiteLocked())
+	if site == nil || (site.sourceHost == "" && site.sourceConvergenceState == "" && site.sourceConvergenceReason == "") {
+		return false
+	}
+	tm.logger.Info("source convergence cleared on the active site",
+		"site", site.name, "previousState", string(site.sourceConvergenceState),
+		"previousReason", string(site.sourceConvergenceReason), "previousSource", site.sourceHost, "fg", tm.cfg.Name)
+	site.sourceHost = ""
+	site.sourceConvergenceState = ""
+	site.sourceConvergenceReason = ""
+	return true
+}
+
+// stripActiveSiteSourceStatus empties sourceHost, sourceConvergenceState
+// and sourceConvergenceReason on the status.sites[] entry of
+// status.activeSite. Both status merges (MergeTopologySnapshotStatus and
+// MergePlannedAuthority) call it once they have resolved the active site,
+// because the authority they publish can name a promoted site before the
+// manager has observed it writable and cleared its tracker: the first
+// status write after an emergency promotion (the recorded authority), a
+// replayed status retry, and a planned failover's terminal write. Only the
+// published entry changes; the manager's record stays until a poll sees
+// the site as the active writer, so a promotion that does not hold
+// reports the site's follower state again on the next write.
+func stripActiveSiteSourceStatus(st *v1beta1.MysqlFailoverGroupStatus) {
+	if st.ActiveSite == "" {
+		return
+	}
+	for i := range st.Sites {
+		if st.Sites[i].Name == st.ActiveSite {
+			st.Sites[i].SourceHost = ""
+			st.Sites[i].SourceConvergenceState = ""
+			st.Sites[i].SourceConvergenceReason = ""
+		}
+	}
 }
 
 func (tm *TopologyManager) markSourceProbeFailed(site *siteTracker) bool {

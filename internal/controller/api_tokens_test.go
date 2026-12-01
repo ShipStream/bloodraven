@@ -57,6 +57,31 @@ func TestDeploymentUnstableReason_SourceConvergence(t *testing.T) {
 	}
 }
 
+// TestDeploymentUnstableReason_IgnoresActiveSiteSourceConvergence pins
+// #319: an active site has no source, so a convergence state left on it
+// (the follower-era record of a promoted site, as an older operator
+// persisted it) never gates. Only followers' states do.
+func TestDeploymentUnstableReason_IgnoresActiveSiteSourceConvergence(t *testing.T) {
+	for _, st := range []v1beta1.SourceConvergenceState{v1beta1.SourceConvergencePending, v1beta1.SourceConvergenceBlocked} {
+		fg := stableDeploymentGroup()
+		active := &fg.Status.Sites[0]
+		active.SourceHost = "mysql-pdx-internal.ns.svc.cluster.local"
+		active.SourceConvergenceState = st
+		active.SourceConvergenceReason = v1beta1.SourceReasonMutationFailed
+		if got := DeploymentUnstableReason(fg); got != "" {
+			t.Errorf("active site %s: unstableReason %q, want stable", st, got)
+		}
+		// The same group after a failover to pdx: iad is now the
+		// follower and its state gates again.
+		fg.Status.ActiveSite = "pdx"
+		fg.Status.Sites[0].State, fg.Status.Sites[0].Replication = v1beta1.SiteStateReadOnly, v1beta1.SiteReplicationHealthy
+		fg.Status.Sites[1].State, fg.Status.Sites[1].Replication = v1beta1.SiteStateWritable, v1beta1.SiteReplicationNotApplicable
+		if got, want := DeploymentUnstableReason(fg), "SourceConvergence"+string(st); got != want {
+			t.Errorf("follower %s: unstableReason %q, want %q", st, got, want)
+		}
+	}
+}
+
 // stableDeploymentGroup is a two-site group the deployment API reports
 // stable.
 func stableDeploymentGroup() *v1beta1.MysqlFailoverGroup {

@@ -81,10 +81,11 @@ func monotonicFailoverTriple(merged, stored *v1beta1.MysqlFailoverGroupStatus, s
 	}
 }
 
-// MergeTopologySnapshotStatus is the legacy inline merge plus the
-// monotonic failover triple: for every pairing of stored status and
-// snapshot it produces exactly what updateCRStatus's inline merge did with
-// that one change, and leaves every other field alone.
+// MergeTopologySnapshotStatus is the legacy inline merge plus two
+// intended changes, the monotonic failover triple and the active site's
+// entry published without a source record (#319): for every pairing of
+// stored status and snapshot it produces exactly what updateCRStatus's
+// inline merge did with those changes, and leaves every other field alone.
 func TestMergeTopologySnapshotStatus_EqualsLegacy(t *testing.T) {
 	t0 := time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC)
 	earlier := metav1.NewTime(t0.Add(-time.Hour))
@@ -148,6 +149,7 @@ func TestMergeTopologySnapshotStatus_EqualsLegacy(t *testing.T) {
 			wantOK := legacyMergeTopologySnapshotStatus(want, snap)
 			if wantOK {
 				monotonicFailoverTriple(want, &base, snap)
+				stripActiveSiteSourceStatus(want)
 			}
 			if gotOK != wantOK {
 				t.Errorf("%s / %s: merged = %v, legacy = %v", sn, nn, gotOK, wantOK)

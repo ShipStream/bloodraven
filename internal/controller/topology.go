@@ -1458,16 +1458,21 @@ func (tm *TopologyManager) activeSiteLocked() string {
 func (tm *TopologyManager) Status() StatusResponse {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
+	active := tm.effectiveActiveSiteLocked()
 	sites := make([]SiteStatusEntry, len(tm.sites))
 	for i := range tm.sites {
 		sites[i] = SiteStatusEntry{
-			Name:                    tm.sites[i].name,
-			Role:                    APISiteRole(tm.sites[i].role),
-			State:                   apiSiteState(tm.sites[i].state),
-			SourceHost:              tm.sites[i].sourceHost,
-			SourceConvergenceState:  tm.sites[i].sourceConvergenceState,
-			SourceConvergenceReason: tm.sites[i].sourceConvergenceReason,
-			ServingHealthy:          tm.sites[i].servingHealthy,
+			Name:           tm.sites[i].name,
+			Role:           APISiteRole(tm.sites[i].role),
+			State:          apiSiteState(tm.sites[i].state),
+			ServingHealthy: tm.sites[i].servingHealthy,
+		}
+		// The active site has no source, also while a pending promotion
+		// names it before a poll has seen it writable (stripActiveSiteSourceStatus).
+		if tm.sites[i].name != active {
+			sites[i].SourceHost = tm.sites[i].sourceHost
+			sites[i].SourceConvergenceState = tm.sites[i].sourceConvergenceState
+			sites[i].SourceConvergenceReason = tm.sites[i].sourceConvergenceReason
 		}
 		if rec := tm.recovery[tm.sites[i].name]; rec != nil {
 			sites[i].RecoveryState = rec.state
@@ -1494,7 +1499,7 @@ func (tm *TopologyManager) Status() StatusResponse {
 		}
 	}
 	return StatusResponse{
-		ActiveSite:   tm.effectiveActiveSiteLocked(),
+		ActiveSite:   active,
 		Sites:        sites,
 		PollTime:     tm.lastPollTime.Format(time.RFC3339),
 		LastFailover: tm.failoverRecordLocked(),
@@ -2533,7 +2538,6 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 	if tm.deploymentChanging == 0 && !tm.deploymentAwaitingObservation {
 		tm.deploymentAuthorityLocked(tm.desiredDNSSiteLocked())
 	}
-
 	sites := make([]SiteSnapshot, len(tm.sites))
 	for i := range tm.sites {
 		var repl *mysql.ReplicaStatus
