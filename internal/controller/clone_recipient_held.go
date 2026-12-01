@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -167,97 +166,10 @@ func cloneRecipientHeldMessage(site string, st CloneUnsealRollState, why string)
 		site, why, pods)
 }
 
-// errAbandonedCloneHoldKept reports that ReleaseAbandonedCloneHold left the
-// hold in place on purpose: the site cannot be sealed again from what it
-// has.
-var errAbandonedCloneHoldKept = errors.New("clone keyring hold kept")
-
-// ReleaseAbandonedCloneHold releases the Clone keyring hold of site, whose
-// clone was dropped before it started (CloneHoldAbandoner). A site that is
-// not held for a clone is left alone.
-//
-// A site whose Deployment does not render the writable keyring never rolled
-// for the clone: its pod still runs the sealed rendering, projected
-// read-only from the escrow the status records, and nothing was written to
-// its keyring. It goes straight back to Sealed against that escrow, once
-// the escrow Secret is confirmed to hold the recorded digest; the sealed
-// drift check then confirms it against MySQL. One whose escrow is missing
-// or changed (a reclone asked for after the keyring was lost) cannot be
-// sealed again, and keeps its hold (errAbandonedCloneHoldKept).
-//
-// A site whose pod did roll onto the writable, memory-backed keyring goes
-// back to Unsealed with no reason, as after a finished clone: its running
-// keyring is escrowed and recorded, and the seal roll follows through the
-// ordered update as for any escrowed site.
-func (r *MysqlFailoverGroupReconciler) ReleaseAbandonedCloneHold(ctx context.Context, nn types.NamespacedName, site string) error {
-	reader := r.authorityReader()
-	var kept error
-	var from, to v1beta1.SiteKeyringPhase
-	var fgSeen *v1beta1.MysqlFailoverGroup
-	err := r.mutateSiteEncryption(ctx, nn, site, func(fg *v1beta1.MysqlFailoverGroup, s *v1beta1.SiteEncryptionStatus) (bool, error) {
-		kept, fgSeen = nil, fg
-		if !fg.Spec.EncryptionEnabled() || s == nil || s.UnsealReason != v1beta1.UnsealReasonClone {
-			return false, nil
-		}
-		var deploy appsv1.Deployment
-		rolled := false
-		switch err := reader.Get(ctx, types.NamespacedName{Namespace: nn.Namespace, Name: resourceName(nn.Name, site)}, &deploy); {
-		case apierrors.IsNotFound(err):
-		case err != nil:
-			return false, fmt.Errorf("get deployment of %s: %w", site, err)
-		default:
-			rolled = deploymentRendersUnsealedKeyring(&deploy)
-		}
-		from = s.Phase
-		now := metav1.Now()
-		if rolled {
-			s.Phase = v1beta1.KeyringPhaseUnsealed
-			s.UnsealReason = ""
-			s.UnsealTime = &now
-			s.Message = "the clone that unsealed it was abandoned before it started; escrowing the running keyring to seal again"
-			to = s.Phase
-			return true, nil
-		}
-		if s.KeyringSecret == "" || s.KeyringDigest == "" {
-			kept = fmt.Errorf("%w: site %s has no recorded escrow to seal against", errAbandonedCloneHoldKept, site)
-			return false, nil
-		}
-		got, err := keyringSourceDigest(ctx, reader, nn.Namespace, s.KeyringSecret)
-		switch {
-		case apierrors.IsNotFound(err):
-			kept = fmt.Errorf("%w: escrow Secret %s of site %s is missing", errAbandonedCloneHoldKept, s.KeyringSecret, site)
-			return false, nil
-		case err != nil:
-			return false, fmt.Errorf("read escrow Secret %s of %s: %w", s.KeyringSecret, site, err)
-		case got != s.KeyringDigest:
-			kept = fmt.Errorf("%w: escrow Secret %s of site %s no longer matches its recorded digest", errAbandonedCloneHoldKept, s.KeyringSecret, site)
-			return false, nil
-		}
-		s.Phase = v1beta1.KeyringPhaseSealed
-		s.UnsealReason = ""
-		s.UnsealTime = nil
-		s.Message = fmt.Sprintf("the clone that unsealed it was abandoned before its pod rolled; sealed against %s", s.KeyringSecret)
-		to = s.Phase
-		return true, nil
-	})
-	if err != nil {
-		return err
-	}
-	if kept != nil {
-		return kept
-	}
-	if to != "" && to != from && r.Recorder != nil && fgSeen != nil {
-		r.Recorder.Eventf(fgSeen, corev1.EventTypeNormal, v1beta1.EventKeyringPhaseChanged,
-			"site %s keyring %s -> %s (the clone that unsealed it was abandoned before it started)", site, from, to)
-	}
-	return nil
-}
-
 // The reconciler is the topology manager's clone gate; a missing method
 // would silently turn the clone-recipient roll off (the runner finds the
 // interfaces by type assertion).
 var (
 	_ KeyringGate          = (*MysqlFailoverGroupReconciler)(nil)
 	_ CloneUnsealInspector = (*MysqlFailoverGroupReconciler)(nil)
-	_ CloneHoldAbandoner   = (*MysqlFailoverGroupReconciler)(nil)
 )
