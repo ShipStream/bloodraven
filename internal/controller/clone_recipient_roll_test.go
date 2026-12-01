@@ -1999,6 +1999,121 @@ func TestDeploymentRolling(t *testing.T) {
 	}
 }
 
+// A clone is admitted only on a Clone hold it acquired against the API
+// server. The informer cache can still show the hold after a release has
+// committed CloneAbandoned (a replaced manager's sweep, joined just
+// before, or this manager's own), and the encryption reconciler then
+// escrows and reseals the site under a running clone. RequestKeyringUnseal
+// reads the group uncached and acquires the hold with a write guarded by
+// that read's resourceVersion.
+func TestCloneAdmission_StaleCacheOrARacingReleaseStartsNoClone(t *testing.T) {
+	ctx := context.Background()
+	rolled := func(t *testing.T) *cloneRollFixture {
+		t.Helper()
+		f := newCloneRollFixture(t)
+		f.h.tm.SetRecloneSite("follower-a")
+		f.poll() // held for the clone, fenced and rolled onto the writable keyring
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonClone)
+		if ready, err := f.r.deploymentReadyWithUnsealedKeyring(ctx, freshGroup(t, f.c, f.fg), "follower-a"); err != nil || !ready {
+			t.Fatalf("follower-a is not ready on the writable keyring: %v", err)
+		}
+		return f
+	}
+	clones := func(f *cloneRollFixture) int {
+		follower := f.follower()
+		follower.mu.Lock()
+		defer follower.mu.Unlock()
+		return follower.cloneCalls
+	}
+
+	t.Run("the cache still shows Clone after the release committed CloneAbandoned", func(t *testing.T) {
+		f := rolled(t)
+		stale := freshGroup(t, f.c, f.fg)
+		if err := f.r.ReleaseAbandonedCloneHold(ctx, f.nn, "follower-a"); err != nil {
+			t.Fatal(err)
+		}
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonCloneAbandoned)
+
+		// The reconciler's cached client still serves the group from
+		// before the release; the API reader sees the release.
+		cached := f.r.Client
+		f.r.APIReader = f.c
+		f.r.Client = interceptor.NewClient(f.c.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if fg, ok := obj.(*v1beta1.MysqlFailoverGroup); ok && key == f.nn {
+					stale.DeepCopyInto(fg)
+					return nil
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		})
+		if f.h.tm.checkReclone(ctx) {
+			t.Fatal("a clone was admitted on a hold the cache shows and the API server no longer holds")
+		}
+		if got := clones(f); got != 0 {
+			t.Fatalf("CLONE INSTANCE ran %d times on a released hold", got)
+		}
+
+		// Once the cache catches up, the gate holds the site for the clone
+		// again and the clone starts on that hold.
+		f.r.Client = cached
+		for i := 0; i < 5 && clones(f) == 0; i++ {
+			f.poll()
+			waitBootstrapIdle(t, f.h.tm)
+		}
+		if clones(f) == 0 {
+			t.Fatal("the reclone did not start once the hold was taken again")
+		}
+	})
+
+	t.Run("a release written between the read and the acquisition refuses it", func(t *testing.T) {
+		f := rolled(t)
+		raced := false
+		f.r.APIReader = f.c
+		f.r.Client = interceptor.NewClient(f.c.(client.WithWatch), interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if _, ok := obj.(*v1beta1.MysqlFailoverGroup); ok && !raced {
+					raced = true
+					// A release commits first.
+					var cur v1beta1.MysqlFailoverGroup
+					if err := cl.Get(ctx, f.nn, &cur); err != nil {
+						return err
+					}
+					site := cur.Status.EncryptionAtRest.SiteEncryptionStatusByName("follower-a")
+					site.UnsealReason = v1beta1.UnsealReasonCloneAbandoned
+					if err := cl.Status().Update(ctx, &cur); err != nil {
+						return err
+					}
+				}
+				return cl.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		})
+		ready, err := f.r.RequestKeyringUnseal(ctx, f.nn, "follower-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ready {
+			t.Fatal("the clone hold was acquired over a release written after the read")
+		}
+		if !raced {
+			t.Fatal("the acquisition wrote nothing for the release to race")
+		}
+		f.wantKeyring("follower-a", v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonCloneAbandoned)
+	})
+
+	t.Run("an uncontended acquisition admits the clone", func(t *testing.T) {
+		f := rolled(t)
+		f.r.APIReader = f.c
+		ready, err := f.r.RequestKeyringUnseal(ctx, f.nn, "follower-a")
+		if err != nil || !ready {
+			t.Fatalf("RequestKeyringUnseal = %v, %v; want the hold acquired", ready, err)
+		}
+		if got := f.keyring("follower-a").Message; got != cloneHoldAcquiredMessage {
+			t.Fatalf("site message %q, want the acquired hold's", got)
+		}
+	})
+}
+
 // pausingRealGate is the reconciler's clone gate, stopped after it has
 // answered until the test releases it.
 type pausingRealGate struct {
