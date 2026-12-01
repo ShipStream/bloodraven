@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2112,6 +2113,83 @@ func TestCloneAdmission_StaleCacheOrARacingReleaseStartsNoClone(t *testing.T) {
 			t.Fatalf("site message %q, want the acquired hold's", got)
 		}
 	})
+}
+
+// The keyring gate runs on the poll loop, and a clone's admission now
+// writes the group's status (acquireCloneHold). An API server that does
+// not answer that write delays the poll by keyringGateTimeout at most: the
+// clone is deferred, the poll returns, and the next one probes the primary.
+func TestCloneAdmission_BlockedStatusWriteDoesNotStallThePoll(t *testing.T) {
+	ctx := context.Background()
+	f := newCloneRollFixture(t)
+	f.h.tm.SetRecloneSite("follower-a")
+	f.poll() // held for the clone, fenced and rolled onto the writable keyring
+	f.wantKeyring("follower-a", v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonClone)
+
+	var blocked atomic.Bool
+	blocked.Store(true)
+	var writes atomic.Int32
+	f.r.APIReader = f.c
+	f.r.Client = interceptor.NewClient(f.c.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if _, ok := obj.(*v1beta1.MysqlFailoverGroup); ok && blocked.Load() {
+				writes.Add(1)
+				select { // the API server does not answer
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Second):
+					return errors.New("the test's API server gave up")
+				}
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	primary := f.primary()
+	probes := func() int {
+		primary.mu.Lock()
+		defer primary.mu.Unlock()
+		return primary.checkReadOnlyCalls
+	}
+	bound := f.h.tm.keyringGateTimeout() + time.Second
+	for i := 0; i < 2; i++ {
+		before := probes()
+		start := time.Now()
+		f.h.clk.Advance(2 * time.Second)
+		f.h.tm.Poll(ctx)
+		if took := time.Since(start); took > bound {
+			t.Fatalf("poll %d took %s with the status write blocked; want at most %s", i+1, took, bound)
+		}
+		if probes() == before {
+			t.Fatalf("poll %d did not probe the primary", i+1)
+		}
+	}
+	if writes.Load() == 0 {
+		t.Fatal("no admission reached the acquisition write; the test no longer covers it")
+	}
+	follower := f.follower()
+	follower.mu.Lock()
+	clones := follower.cloneCalls
+	follower.mu.Unlock()
+	if clones != 0 {
+		t.Fatal("a clone started without its hold acquired")
+	}
+
+	// The API server answers again: the clone is admitted.
+	blocked.Store(false)
+	for i := 0; i < 5; i++ {
+		f.h.clk.Advance(2 * time.Second)
+		f.h.tm.Poll(ctx)
+		waitBootstrapIdle(t, f.h.tm)
+		follower.mu.Lock()
+		clones = follower.cloneCalls
+		follower.mu.Unlock()
+		if clones > 0 {
+			break
+		}
+	}
+	if clones == 0 {
+		t.Fatal("the reclone did not start once the API server answered")
+	}
 }
 
 // pausingRealGate is the reconciler's clone gate, stopped after it has

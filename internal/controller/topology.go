@@ -4581,6 +4581,28 @@ const orderedUpdateStallRetry = 30 * time.Second
 // sites for their keyring before it tries again.
 const keyringRollHoldRetry = 10 * time.Second
 
+// keyringGateTimeoutMax caps keyringGateTimeout.
+const keyringGateTimeoutMax = 3 * time.Second
+
+// keyringGateTimeout bounds the keyring gate's work for one clone
+// admission (its reads, and its status writes), which runs on the poll
+// loop: the poll interval, at least a second and at most
+// keyringGateTimeoutMax. A gate that does not answer in time delays the
+// next probe of each site by at most about one poll interval (3s at most;
+// failure detection takes failureThreshold probes), and the clone waits
+// for a later poll. A healthy API server answers the gate's few requests
+// in well under a second.
+func (tm *TopologyManager) keyringGateTimeout() time.Duration {
+	d := tm.cfg.PollIntervalDuration()
+	if d < time.Second {
+		d = time.Second
+	}
+	if d > keyringGateTimeoutMax {
+		d = keyringGateTimeoutMax
+	}
+	return d
+}
+
 // noteCloneUnsealWait records that the clone of recipient from donor
 // (source as in startBootstrapByName) waits for the recipient's pod to roll
 // onto the writable keyring, when the gate confirms that this is what it
@@ -5566,14 +5588,26 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 	// and the next poll cycle picks the bootstrap back up.
 	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
 	if gate := tm.getKeyringGate(); gate != nil {
-		ready, err := gate.RequestKeyringUnseal(ctx, nn, recipient)
+		// The gate reads the group uncached and may write its status (the
+		// hold's stamp or acquisition) on the poll loop: one deadline
+		// bounds all of it, so a slow API server defers the clone instead
+		// of the next probe of the primary.
+		timeout := tm.keyringGateTimeout()
+		gateCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		ready, err := gate.RequestKeyringUnseal(gateCtx, nn, recipient)
 		if err != nil {
+			if gateCtx.Err() != nil && ctx.Err() == nil {
+				tm.logger.Warn("bootstrap deferred: the keyring gate did not answer in time",
+					"recipient", recipient, "source", source, "timeout", timeout, "error", err)
+				return false
+			}
 			tm.logger.Error("bootstrap deferred: keyring unseal request failed",
 				"recipient", recipient, "error", err)
 			return false
 		}
 		if !ready {
-			tm.noteCloneUnsealWait(ctx, gate, nn, donor, recipient, source)
+			tm.noteCloneUnsealWait(gateCtx, gate, nn, donor, recipient, source)
 			tm.logger.Info("bootstrap deferred: waiting for the recipient keyring to be unsealed",
 				"recipient", recipient, "source", source)
 			return false
