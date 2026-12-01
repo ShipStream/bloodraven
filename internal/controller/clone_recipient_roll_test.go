@@ -1083,3 +1083,81 @@ func TestRunner_RemovedRecloneAnnotationWithdrawsTheQueuedReclone(t *testing.T) 
 		}
 	})
 }
+
+// pausingGate is a clone gate whose RequestKeyringUnseal stops until the
+// test releases it, then reports the recipient ready.
+type pausingGate struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *pausingGate) RequestKeyringUnseal(context.Context, types.NamespacedName, string) (bool, error) {
+	close(g.entered)
+	<-g.release
+	return true, nil
+}
+
+func (g *pausingGate) NotifyCloneComplete(context.Context, types.NamespacedName, string) error {
+	return nil
+}
+
+// A reclone withdrawn while its admission waits at the keyring gate (or
+// on the donor check) is not cloned when admission resumes: the clone is
+// committed only while the request it was admitted for is still the
+// pending one. Before, admission entered Cloning on whatever was pending,
+// or on nothing, and a withdrawal that had succeeded still became a
+// CLONE INSTANCE.
+func TestCheckReclone_WithdrawnDuringAdmissionIsNotCloned(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		replace bool // a new request for the same site replaces the withdrawn one
+	}{
+		{name: "withdrawn"},
+		{name: "withdrawn and requested again", replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, follower, _ := cloneRollHarness(t)
+			h.tm.bootstrap = NewBootstrapController(testLogger())
+			gate := &pausingGate{entered: make(chan struct{}), release: make(chan struct{})}
+			h.tm.SetKeyringGate(gate)
+			fg := newTestFG()
+			_, c := newReconciler(fg) // the group, its reclone annotation already removed
+			runner := NewTopologyManagerRunner(c, nil, nil, record.NewFakeRecorder(100), testutil.TestLogger())
+			h.tm.SetRecloneSite("follower-a")
+
+			started := make(chan bool, 1)
+			go func() { started <- h.tm.checkReclone(ctx) }()
+			select {
+			case <-gate.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("admission did not reach the keyring gate")
+			}
+			// Withdrawn through the runner while admission waits.
+			runner.handleRecloneAnnotation(ctx, fg, client.ObjectKeyFromObject(fg), h.tm)
+			if h.tm.pendingRecloneRequest("follower-a") != 0 {
+				t.Fatal("the runner did not withdraw the reclone")
+			}
+			if tc.replace {
+				h.tm.SetRecloneSite("follower-a")
+			}
+			close(gate.release)
+			if <-started {
+				t.Fatal("checkReclone reports a clone started for a withdrawn request")
+			}
+			h.tm.mu.RLock()
+			phase, recipient := h.tm.bootstrapPhase, h.tm.bootstrapRecipient
+			h.tm.mu.RUnlock()
+			if phase == BootstrapPhaseCloning || phase == BootstrapPhaseRestarting || phase == BootstrapPhaseSetupRepl || recipient == "follower-a" {
+				t.Fatalf("bootstrap phase %q for %q: the withdrawn reclone was admitted", phase, recipient)
+			}
+			h.tm.WaitOrderedUpdateIdleForSim()
+			follower.mu.Lock()
+			clones := follower.cloneCalls
+			follower.mu.Unlock()
+			if clones != 0 {
+				t.Fatalf("CLONE INSTANCE ran %d times on the recipient of a withdrawn reclone", clones)
+			}
+		})
+	}
+}

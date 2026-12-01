@@ -216,7 +216,7 @@ func (tm *TopologyManager) cancelPendingReclone(site string) {
 	running := tm.bootstrapRecipient == site &&
 		(tm.bootstrapPhase == BootstrapPhaseCloning || tm.bootstrapPhase == BootstrapPhaseRestarting || tm.bootstrapPhase == BootstrapPhaseSetupRepl)
 	if tm.reclonePendingSite == site && !running {
-		tm.reclonePendingSite, tm.reclonePendingOwner = "", ""
+		tm.setReclonePendingLocked("", "")
 		// The withdrawn clone no longer lets the ordered update roll
 		// the site (cloneUnsealIntentLiveLocked checks the request too).
 		tm.clearCloneUnsealWaitLocked(site)

@@ -131,7 +131,7 @@ var claimants = []struct {
 		return claimAllowed
 	}},
 	{"Boot", func(t *testing.T, f *claimFixture) claimOutcome {
-		if _, why := f.tm.claimBootstrap("dc2", "auto-clone"); why == "" {
+		if _, why := f.tm.claimBootstrap("dc2", "auto-clone", 0); why == "" {
 			return claimAllowed
 		}
 		return claimRefused
@@ -216,7 +216,7 @@ func TestTopologyClaimMatrix(t *testing.T) {
 			t.Cleanup(release)
 		}},
 		{"bootstrap into a promotable site", "RRARRW", func(t *testing.T, f *claimFixture) {
-			if _, why := f.tm.claimBootstrap("dc2", "reclone"); why != "" {
+			if _, why := claimRecloneForTest(f.tm, "dc2"); why != "" {
 				t.Fatalf("setup: %s", why)
 			}
 		}},
@@ -282,7 +282,7 @@ func TestAutoPromotion_ClaimBetweenEligibilityAndClaimStopsIt(t *testing.T) {
 			tm.SetTopologyFrozen(true)
 		}},
 		{"bootstrap", func(t *testing.T, _ *TopologyManagerRunner, _ types.NamespacedName, tm *TopologyManager) {
-			if _, why := tm.claimBootstrap("dc2", "reclone"); why != "" {
+			if _, why := claimRecloneForTest(tm, "dc2"); why != "" {
 				t.Fatalf("bootstrap claim refused in the window: %s", why)
 			}
 		}},
@@ -407,7 +407,7 @@ func TestTopologyClaimMatrix_ReaderBootstrap(t *testing.T) {
 			tm.SetReadyForSim()
 			f.tm = tm
 			f.r.registerManager(f.nn, &managedTopology{tm: tm})
-			if _, why := tm.claimBootstrap("dc3", "auto-clone"); why != "" {
+			if _, why := tm.claimBootstrap("dc3", "auto-clone", 0); why != "" {
 				t.Fatalf("setup: %s", why)
 			}
 			if got := col.claim(t, f); got != claimOutcome(want[i]) {
@@ -415,4 +415,11 @@ func TestTopologyClaimMatrix_ReaderBootstrap(t *testing.T) {
 			}
 		})
 	}
+}
+
+// claimRecloneForTest queues a reclone of site and claims its bootstrap,
+// as an admitted reclone does.
+func claimRecloneForTest(tm *TopologyManager, site string) (string, string) {
+	tm.SetRecloneSite(site)
+	return tm.claimBootstrap(site, "reclone", tm.pendingRecloneRequest(site))
 }

@@ -727,6 +727,15 @@ type TopologyManager struct {
 	// RecloneCompleteCallback. Protected by mu.
 	reclonePendingSite  string
 	reclonePendingOwner string
+	// recloneRequestSeq identifies the pending reclone request: it moves
+	// whenever reclonePendingSite is set or cleared
+	// (setReclonePendingLocked), and not when the request only changes
+	// owner. A reclone's admission carries the value it started with, and
+	// claimBootstrap commits the clone only while it is unchanged, so a
+	// request withdrawn (or replaced) while admission waited on the donor
+	// check or the keyring gate never becomes a CLONE INSTANCE. Protected
+	// by mu.
+	recloneRequestSeq uint64
 
 	// keyringGate, when set, is consulted before every clone into a
 	// site. Encryption-at-rest sites normally run with a read-only
@@ -4050,8 +4059,7 @@ func (tm *TopologyManager) SetRecloneSiteFor(site, owner string) bool {
 		}
 		return false
 	}
-	tm.reclonePendingSite = site
-	tm.reclonePendingOwner = owner
+	tm.setReclonePendingLocked(site, owner)
 	return true
 }
 
@@ -5325,9 +5333,39 @@ func (tm *TopologyManager) seedFreshDeploy(ctx context.Context) string {
 	return seed
 }
 
+// setReclonePendingLocked sets (site "" clears) the pending reclone
+// request and moves its identity (recloneRequestSeq). Must hold tm.mu.
+func (tm *TopologyManager) setReclonePendingLocked(site, owner string) {
+	tm.reclonePendingSite, tm.reclonePendingOwner = site, owner
+	tm.recloneRequestSeq++
+}
+
+// pendingRecloneRequest returns the identity of the pending reclone of
+// site, or 0 when none is pending for it.
+func (tm *TopologyManager) pendingRecloneRequest(site string) uint64 {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	if site == "" || tm.reclonePendingSite != site {
+		return 0
+	}
+	return tm.recloneRequestSeq
+}
+
 // startBootstrapByName kicks off the async bootstrap goroutine for the
-// named donor/recipient pair. Caller must hold no locks.
+// named donor/recipient pair. Caller must hold no locks. A reclone is
+// admitted for the request pending for recipient now; checkReclone passes
+// the one it read instead (startBootstrapFor).
 func (tm *TopologyManager) startBootstrapByName(ctx context.Context, donor, recipient, source string) bool {
+	var request uint64
+	if source == "reclone" {
+		request = tm.pendingRecloneRequest(recipient)
+	}
+	return tm.startBootstrapFor(ctx, donor, recipient, source, request)
+}
+
+// startBootstrapFor is startBootstrapByName for a reclone admitted for the
+// pending request request (recloneRequestSeq; ignored for other sources).
+func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipient, source string, request uint64) bool {
 	donorSite := tm.getSite(donor)
 	recipientSite := tm.getSite(recipient)
 	if donorSite == nil || recipientSite == nil {
@@ -5406,9 +5444,14 @@ func (tm *TopologyManager) startBootstrapByName(ctx context.Context, donor, reci
 		}
 	}
 	tm.clearCloneUnsealWait(recipient)
-	recloneOwner, why := tm.claimBootstrap(recipient, source)
+	recloneOwner, why := tm.claimBootstrap(recipient, source, request)
 	if why == bootstrapRefusedRestoreHold {
 		tm.noteBootstrapRefused(recipient, source)
+		return false
+	}
+	if why == bootstrapRefusedRequestGone {
+		tm.logger.Info("bootstrap not started: the reclone request was withdrawn or replaced during admission",
+			"recipient", recipient, "source", source)
 		return false
 	}
 	if why != "" {
@@ -5480,7 +5523,7 @@ func (tm *TopologyManager) startBootstrapByName(ctx context.Context, donor, reci
 		}
 		tm.mu.Lock()
 		if source == "reclone" && tm.reclonePendingSite == recipient {
-			tm.reclonePendingSite = ""
+			tm.setReclonePendingLocked("", "")
 		}
 		if source == "reclone" && err == nil && recloneCallbackErr != nil {
 			tm.recloneCompletedSite = recipient
@@ -6958,6 +7001,7 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 	tm.mu.RLock()
 	site := tm.reclonePendingSite
 	owner := tm.reclonePendingOwner
+	request := tm.recloneRequestSeq
 	completedSite := tm.recloneCompletedSite
 	completedOwner := tm.recloneCompletedOwner
 	tm.mu.RUnlock()
@@ -7001,7 +7045,7 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 		tm.logger.Warn("reclone request dropped: the site awaits its post-restore reclone and its queue clones nothing now", "site", site)
 		tm.mu.Lock()
 		if tm.reclonePendingSite == site {
-			tm.reclonePendingSite, tm.reclonePendingOwner = "", ""
+			tm.setReclonePendingLocked("", "")
 		}
 		tm.mu.Unlock()
 		return false
@@ -7010,7 +7054,7 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 	if tm.bootstrap == nil || tm.bootstrapCfg.ReplUser == "" {
 		tm.logger.Error("reclone requested but bootstrap is not configured (missing replication credentials)")
 		tm.mu.Lock()
-		tm.reclonePendingSite = ""
+		tm.setReclonePendingLocked("", "")
 		tm.mu.Unlock()
 		return false
 	}
@@ -7019,7 +7063,7 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 	if recipient == nil {
 		tm.logger.Error("reclone requested for unknown site", "site", site)
 		tm.mu.Lock()
-		tm.reclonePendingSite = ""
+		tm.setReclonePendingLocked("", "")
 		tm.mu.Unlock()
 		return false
 	}
@@ -7032,7 +7076,7 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 	if donor.name == recipient.name {
 		tm.logger.Error("cannot reclone the active primary", "site", site)
 		tm.mu.Lock()
-		tm.reclonePendingSite = ""
+		tm.setReclonePendingLocked("", "")
 		tm.mu.Unlock()
 		return false
 	}
@@ -7070,7 +7114,10 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 		// production path.
 		return tm.finishRecloneForSim(donor.name, recipient)
 	}
-	if !tm.startBootstrapByName(ctx, donor.name, recipient.name, "reclone") {
+	// Admitted for the request read above: one withdrawn or replaced
+	// since (the archive tail wait, the donor check and the keyring gate
+	// all take time) is not cloned (claimBootstrap).
+	if !tm.startBootstrapFor(ctx, donor.name, recipient.name, "reclone", request) {
 		return false
 	}
 	tm.clearRecloneArchiveTail()
