@@ -231,3 +231,40 @@ func TestPlaintextDownloadWithoutManifest(t *testing.T) {
 		t.Fatal("an empty prefix was downloaded as a dump")
 	}
 }
+
+func TestStorageConfigFromEnv_AzureBlob(t *testing.T) {
+	t.Setenv("BLOODRAVEN_AZURE_ACCOUNT", "lionbackups")
+	t.Setenv("BLOODRAVEN_AZURE_CONTAINER", "mysql")
+	t.Setenv("BLOODRAVEN_AZURE_CREDS_DIR", "/run/bloodraven/azure-creds")
+	cfg, prefix, display, err := storageConfigFromEnv("AzureBlob", "prod/lion-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Azure == nil || cfg.Azure.Account != "lionbackups" || cfg.Azure.Container != "mysql" || cfg.Azure.CredsDir != "/run/bloodraven/azure-creds" {
+		t.Fatalf("cfg %+v", cfg.Azure)
+	}
+	if prefix != "prod/lion-1" || display != "azblob://lionbackups/mysql/prod/lion-1/" {
+		t.Fatalf("prefix %q display %q", prefix, display)
+	}
+	t.Setenv("BLOODRAVEN_AZURE_CONTAINER", "")
+	if _, _, _, err := storageConfigFromEnv("AzureBlob", "prod/lion-1"); err == nil {
+		t.Fatal("an Azure Blob config without a container was accepted")
+	}
+}
+
+func TestCleanupAzurePrefix(t *testing.T) {
+	if got, cerr := cleanupAzurePrefix("azblob://acct/c/prod/lion-1/", "acct", "c", "lion-1"); cerr != nil || got != "prod/lion-1/" {
+		t.Fatalf("cleanupAzurePrefix = %q, %v", got, cerr)
+	}
+	for _, c := range []struct{ loc, account, container, name string }{
+		{"azblob://other/c/prod/lion-1/", "acct", "c", "lion-1"}, // another account
+		{"azblob://acct/d/prod/lion-1/", "acct", "c", "lion-1"},  // another container
+		{"gs://c/prod/lion-1/", "acct", "c", "lion-1"},           // not azblob
+		{"azblob://acct/c/prod/lion-10/", "acct", "c", "lion-1"}, // another backup
+		{"azblob://acct/c/lion-1/", "", "c", "lion-1"},           // no account
+	} {
+		if _, cerr := cleanupAzurePrefix(c.loc, c.account, c.container, c.name); cerr == nil {
+			t.Errorf("cleanupAzurePrefix(%+v) accepted", c)
+		}
+	}
+}

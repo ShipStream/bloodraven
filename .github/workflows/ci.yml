@@ -254,8 +254,8 @@ jobs:
         run: go test ./internal/dragonfly ./internal/controller -run 'TestDragonflyNative' -v -timeout 10m
 
   # The native object store backends against their emulators
-  # (fake-gcs-server), when a path matched by the `objectstore` rule of
-  # classify-changes.sh changes.
+  # (fake-gcs-server, Azurite), when a path matched by the `objectstore` rule
+  # of classify-changes.sh changes.
   test-objectstore-native:
     needs: changes
     if: needs.changes.outputs.objectstore == 'true'
@@ -275,7 +275,7 @@ jobs:
         with:
           flavor: plain
       - name: Run the object store emulator tests
-        run: go test ./internal/sidecar ./cmd/bloodraven -run 'TestGCS.*Native' -v -timeout 10m
+        run: go test ./internal/sidecar ./cmd/bloodraven -run 'Test(GCS|AzureBlob).*Native' -v -timeout 10m
 
   test-mysql-workload:
     needs: changes

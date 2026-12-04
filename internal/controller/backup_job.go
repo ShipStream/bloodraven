@@ -341,10 +341,11 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 
 	// --- Direct / staged split ----------------------------------------
 	//
-	// A GCS profile is always staged: mysqlsh cannot write to GCS, so it
-	// dumps to the staging volume and the operator image uploads, with
-	// encryption only when the profile asks for it.
-	staged := encrypted || in.Profile.Storage.Type == v1beta1.BackupStorageGCS
+	// A GCS or Azure Blob profile is always staged: mysqlsh cannot write
+	// there with workload identity, so it dumps to the staging volume and
+	// the operator image uploads, with encryption only when the profile
+	// asks for it.
+	staged := encrypted || nativeObjectStore(in.Profile.Storage.Type)
 
 	var initContainers []corev1.Container
 	var mainContainer corev1.Container
@@ -614,12 +615,12 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 			},
 		},
 	}
-	if in.Profile.Storage.Type == v1beta1.BackupStorageGCS {
-		access, err := gcsAccessForProfile(&in.Profile)
+	if nativeObjectStore(in.Profile.Storage.Type) {
+		access, _, err := objectAccessForProfile(&in.Profile)
 		if err != nil {
 			return nil, err
 		}
-		access.applyIdentity(&job.Spec.Template.Spec)
+		access.applyIdentity(&job.Spec.Template)
 	}
 
 	return job, nil
@@ -842,14 +843,15 @@ func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.Backup
 		}
 		return outputURL, env, nil, nil, nil
 
-	case v1beta1.BackupStorageGCS:
-		access, err := gcsAccessForProfile(&profile)
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		access, prefix, err := objectAccessForProfile(&profile)
 		if err != nil {
 			return "", nil, nil, nil, err
 		}
 		// The bucket-relative key prefix, normalized as for S3; the
-		// uploader records gs://<bucket>/<key>/.
-		prefix := strings.Trim(profile.Storage.GCS.Prefix, "/")
+		// uploader records gs://<bucket>/<key>/ or
+		// azblob://<account>/<container>/<key>/.
+		prefix = strings.Trim(prefix, "/")
 		if prefix != "" {
 			prefix += "/"
 		}

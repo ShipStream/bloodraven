@@ -55,7 +55,7 @@ func activePITRProfile(fg *v1beta1.MysqlFailoverGroup) (*v1beta1.BackupProfile, 
 		return nil, pitrarchive.Destination{}, false
 	}
 	switch profile.Storage.Type {
-	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC, v1beta1.BackupStorageGCS:
+	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC, v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
 	default:
 		return nil, pitrarchive.Destination{}, false
 	}
@@ -89,13 +89,14 @@ func pitrProfileRender(fg *v1beta1.MysqlFailoverGroup, profile *v1beta1.BackupPr
 		if pvc := profile.Storage.PVC; pvc != nil {
 			in.SubPath = pvc.SubPath
 		}
-	case pitrarchive.DestinationGCS:
+	case pitrarchive.DestinationGCS, pitrarchive.DestinationAzureBlob:
+		// The Azure storage account is part of the destination.
 		in.Bucket = dest.Bucket
-		if g := profile.Storage.GCS; g != nil {
-			in.EndpointURL = g.EndpointURL
-			in.CredentialsSecret = g.CredentialsSecretName
-			if g.CredentialsSecretName == "" {
-				in.ServiceAccountName = g.ServiceAccountName
+		if a, _, err := objectAccessForProfile(profile); err == nil {
+			in.EndpointURL = a.EndpointURL
+			in.CredentialsSecret = a.CredentialsSecret
+			if a.workloadIdentity() {
+				in.ServiceAccountName = a.ServiceAccountName
 			}
 		}
 	}

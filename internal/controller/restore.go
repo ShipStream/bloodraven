@@ -24,7 +24,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
-	"github.com/shipstream/bloodraven/internal/backupmeta"
 	bmetrics "github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
 )
@@ -1138,14 +1137,16 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 		decryptAWSCredsSecret     string
 		decryptPVCClaim           string
 		decryptPVCPrefix          string
-		// decryptGCS is the access to a GCS source. mysqlsh cannot read
-		// GCS, so a GCS dump always goes through the download step, which
-		// decrypts only when passphraseRef is set.
-		decryptGCS       *gcsAccess
-		decryptGCSPrefix string
-		// decryptGCSDirect marks a direct source.gcs, which may hold a
-		// dump Bloodraven did not upload (no upload manifest).
-		decryptGCSDirect bool
+		// decryptObject is the access to a GCS or Azure Blob source.
+		// mysqlsh cannot read these stores, so such a dump always goes
+		// through the download step, which decrypts only when
+		// passphraseRef is set.
+		decryptObject       *objectAccess
+		decryptObjectPrefix string
+		// decryptObjectDirect marks a direct source.gcs or
+		// source.azureBlob, which may hold a dump Bloodraven did not
+		// upload (no upload manifest).
+		decryptObjectDirect bool
 		// identity is the ServiceAccount the pod's GCS steps need.
 		identity podIdentity
 		// Resolved passphrase Secret reference for the source (may
@@ -1220,19 +1221,15 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 			s3Storage, s3Creds = storage, profile.Storage.S3.CredentialsSecretName
 		case v1beta1.BackupStoragePVC:
 			pvcClaim = storage.ClaimName
-		case v1beta1.BackupStorageGCS:
-			access, err := gcsAccessForArtifact(storage, profile)
+		case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+			access, key, err := objectAccessForArtifact(storage, profile)
 			if err != nil {
-				return nil, fmt.Errorf("%s.source.backupRef=%q resolves to a GCS location (%q): %v; either restore the profile's GCS storage or %s",
-					fp, ref.Name, storage.Location, err, restoreSpecFix(fp, "source.backupRef"))
+				return nil, fmt.Errorf("%s.source.backupRef=%q resolves to a %s location (%q): %v; either restore the profile's %s storage or %s",
+					fp, ref.Name, storage.Type, storage.Location, err, storage.Type, restoreSpecFix(fp, "source.backupRef"))
 			}
-			_, key, ok := backupmeta.SplitGCSLocation(storage.Location)
-			if !ok {
-				return nil, fmt.Errorf("%s.source.backupRef=%q records GCS location %q, not gs://<bucket>/<key>/", fp, ref.Name, storage.Location)
-			}
-			decryptGCS, decryptGCSPrefix = &access, strings.Trim(key, "/")
-			decryptSourceKind = string(v1beta1.BackupStorageGCS)
-			if err := identity.need(decryptGCS, fmt.Sprintf("the dump of backup %q", ref.Name)); err != nil {
+			decryptObject, decryptObjectPrefix = &access, key
+			decryptSourceKind = string(storage.Type)
+			if err := identity.need(decryptObject, fmt.Sprintf("the dump of backup %q", ref.Name)); err != nil {
 				return nil, fmt.Errorf("%s: %w", fp, err)
 			}
 		}
@@ -1402,18 +1399,21 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 			dumpSrc = &pitrDumpSource{StorageType: v1beta1.BackupStoragePVC, Prefix: strings.Trim(sub, "/"), PVCClaim: claim, Passphrase: passphraseRef}
 		}
 
-	case src.GCS != nil:
+	case src.GCS != nil || src.AzureBlob != nil:
 		// One spelling of the prefix for downloading and dump-meta, as for
 		// S3 (F036).
-		access := gcsAccess{Bucket: src.GCS.Bucket, EndpointURL: src.GCS.EndpointURL,
-			CredentialsSecret: src.GCS.CredentialsSecretName, ServiceAccountName: src.GCS.ServiceAccountName}
-		decryptGCS, decryptGCSPrefix = &access, strings.Trim(src.GCS.Prefix, "/")
-		decryptGCSDirect = true
-		decryptSourceKind = string(v1beta1.BackupStorageGCS)
-		if decryptGCSPrefix == "" {
-			return nil, fmt.Errorf("%s.source.gcs.prefix must name the dump's directory; %s", fp, restoreSpecFix(fp, "source.gcs.prefix"))
+		access, prefix := objectAccessFor(src.GCS, src.AzureBlob)
+		block := "gcs"
+		if src.AzureBlob != nil {
+			block = "azureBlob"
 		}
-		if err := identity.need(decryptGCS, "the dump"); err != nil {
+		decryptObject, decryptObjectPrefix = &access, strings.Trim(prefix, "/")
+		decryptObjectDirect = true
+		decryptSourceKind = string(access.Type)
+		if decryptObjectPrefix == "" {
+			return nil, fmt.Errorf("%s.source.%s.prefix must name the dump's directory; %s", fp, block, restoreSpecFix(fp, "source."+block+".prefix"))
+		}
+		if err := identity.need(decryptObject, "the dump"); err != nil {
 			return nil, fmt.Errorf("%s: %w", fp, err)
 		}
 		if in.Decryption != nil && in.Decryption.PassphraseSecretKeyRef.Name != "" {
@@ -1421,11 +1421,11 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 			passphraseRef = &ref
 		}
 		if pitrReq != nil {
-			dumpSrc = &pitrDumpSource{StorageType: v1beta1.BackupStorageGCS, Prefix: decryptGCSPrefix, GCS: decryptGCS, Passphrase: passphraseRef}
+			dumpSrc = &pitrDumpSource{StorageType: access.Type, Prefix: decryptObjectPrefix, Object: decryptObject, Passphrase: passphraseRef}
 		}
 
 	default:
-		return nil, fmt.Errorf("%s.source must set backupRef, s3, pvc, or gcs", fp)
+		return nil, fmt.Errorf("%s.source must set backupRef, s3, pvc, gcs, or azureBlob", fp)
 	}
 
 	loadOptsJSON, err := restoreLoadOptionsJSON(fp, in)
@@ -1607,7 +1607,7 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 	if pitrFrags.InitContainer != nil {
 		initContainers = append(initContainers, *pitrFrags.InitContainer)
 	}
-	if err := identity.need(pitrFrags.GCSIdentity, "the PITR archive"); err != nil {
+	if err := identity.need(pitrFrags.ObjectIdentity, "the PITR archive"); err != nil {
 		return nil, fmt.Errorf("%s.pointInTime: %w", fp, err)
 	}
 
@@ -1620,9 +1620,9 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 	// loadDump against that local path instead of hitting storage
 	// itself. This keeps the passphrase off the mysqlsh side and lets
 	// mysqlsh's loadDump stay completely unaware of encryption.
-	if passphraseRef != nil || decryptGCS != nil {
+	if passphraseRef != nil || decryptObject != nil {
 		if operatorImageFromEnv == "" {
-			return nil, fmt.Errorf("%s: operator image is not configured (SetOperatorImageDefaults); required for encrypted or GCS restore", fp)
+			return nil, fmt.Errorf("%s: operator image is not configured (SetOperatorImageDefaults); required for encrypted, GCS or Azure Blob restore", fp)
 		}
 		const decryptDir = "/restore-decrypted"
 		decryptVolume := corev1.Volume{
@@ -1661,18 +1661,18 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 		decMounts = append(decMounts, corev1.VolumeMount{Name: "tmp", MountPath: tmpMountPath})
 
 		switch decryptSourceKind {
-		case string(v1beta1.BackupStorageGCS):
-			if decryptGCSDirect {
-				decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_SOURCE_PREFIX", Value: decryptGCSPrefix})
+		case string(v1beta1.BackupStorageGCS), string(v1beta1.BackupStorageAzureBlob):
+			if decryptObjectDirect {
+				decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_SOURCE_PREFIX", Value: decryptObjectPrefix})
 				if passphraseRef == nil {
 					decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_DOWNLOAD_MANIFEST_OPTIONAL", Value: "1"})
 				}
 			} else {
-				decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_SOURCE_PREFIX", Value: literalArtifactEnvValue(decryptGCSPrefix)})
+				decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_SOURCE_PREFIX", Value: literalArtifactEnvValue(decryptObjectPrefix)})
 			}
-			decEnv = append(decEnv, decryptGCS.jobEnv()...)
-			volumes = append(volumes, decryptGCS.jobVolumes()...)
-			decMounts = append(decMounts, decryptGCS.jobMounts()...)
+			decEnv = append(decEnv, decryptObject.jobEnv()...)
+			volumes = append(volumes, decryptObject.jobVolumes()...)
+			decMounts = append(decMounts, decryptObject.jobMounts()...)
 		case "S3":
 			decEnv = append(decEnv,
 				corev1.EnvVar{Name: "BLOODRAVEN_SOURCE_PREFIX", Value: literalArtifactEnvValue(decryptS3Prefix)},
@@ -1843,7 +1843,7 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 			},
 		},
 	}
-	identity.apply(&job.Spec.Template.Spec)
+	identity.apply(&job.Spec.Template)
 	if sourceBackupUID != "" {
 		// The Job is created only once the restore holds exactly this
 		// backup (holdRestoreBackup).

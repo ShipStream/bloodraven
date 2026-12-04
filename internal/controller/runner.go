@@ -3654,7 +3654,7 @@ func conditionBool(v bool) metav1.ConditionStatus {
 // copy, which would undo a concurrent reconciler write.
 // AutomaticFailoverHeld is the planned-failover automation hold: a runner
 // status write must never drop it.
-var reconcilerOwnedConditions = []string{v1beta1.ConditionEncryptionAtRestReady, v1beta1.ConditionS3CredentialsReady, v1beta1.ConditionGCSCredentialsReady, v1beta1.ConditionPITRMysqlConfAccepted, v1beta1.ConditionPITRArchiveBindingReady, v1beta1.ConditionAutomaticFailoverHeld}
+var reconcilerOwnedConditions = []string{v1beta1.ConditionEncryptionAtRestReady, v1beta1.ConditionS3CredentialsReady, v1beta1.ConditionGCSCredentialsReady, v1beta1.ConditionAzureBlobCredentialsReady, v1beta1.ConditionPITRMysqlConfAccepted, v1beta1.ConditionPITRArchiveBindingReady, v1beta1.ConditionAutomaticFailoverHeld}
 
 // setCondition sets or updates a condition in the slice, preserving LastTransitionTime
 // if the status has not changed.
