@@ -29,12 +29,15 @@ case "$expr" in
   '{.status.plannedFailover.phase}') st phase ;;
   '{.status.plannedFailover.runID}') st pfrun ;;
   '{.status.plannedFailover.result.outcome}') st outcome ;;
+  *'containerStatuses[?(@.name=="mysql")]'*) st mysqlexits ;;
 esac
 exit 0
 `
 
 type triageCase struct {
 	marker, cond, holdRun, phase, pfRun, outcome string
+	// mysqlExits is what the pods' mysql container exit query prints.
+	mysqlExits string
 }
 
 func runTriage(t *testing.T, c triageCase, withJQ bool) string {
@@ -51,7 +54,7 @@ func runTriage(t *testing.T, c triageCase, withJQ bool) string {
 		t.Fatal(err)
 	}
 	for name, v := range map[string]string{"marker": c.marker, "cond": c.cond, "holdrun": c.holdRun,
-		"phase": c.phase, "pfrun": c.pfRun, "outcome": c.outcome} {
+		"phase": c.phase, "pfrun": c.pfRun, "outcome": c.outcome, "mysqlexits": c.mysqlExits} {
 		if v == "" {
 			continue
 		}
@@ -292,6 +295,58 @@ func TestTriageReportsPacedRollout(t *testing.T) {
 				}
 			}
 			for _, w := range c.absent {
+				if strings.Contains(out, w) {
+					t.Errorf("triage output contains %q:\n%s", w, out)
+				}
+			}
+		})
+	}
+}
+
+// TestTriageReportsSealedFirstBootRefusal pins that triage.sh shows the
+// mysql container's exit and flags the launcher's sealed first-boot
+// refusals (exit 78) with playbook 58, telling the recoverable reason from
+// the one that needs the claim replaced.
+func TestTriageReportsSealedFirstBootRefusal(t *testing.T) {
+	const pod = "mysql-lion-dc2-abc"
+	for _, tc := range []struct {
+		name          string
+		exits         string
+		want, notWant []string
+	}{
+		{
+			name:    "empty data directory",
+			exits:   pod + " mysql exit: \n" + pod + " mysql last exit: 78 sealed-keyring-uninitialized-datadir: the data directory /var/lib/mysql is empty\n\n",
+			want:    []string{pod + " mysql last exit: 78 sealed-keyring-uninitialized-datadir:", "🟢 Exit 78 sealed-keyring-uninitialized-datadir", "playbook 58"},
+			notWant: []string{"🟠 Exit 78"},
+		},
+		{
+			name:    "residue",
+			exits:   pod + " mysql exit: 78 sealed-keyring-unusable-datadir: the data directory /var/lib/mysql has no mysql directory\n\n" + pod + " mysql last exit: \n",
+			want:    []string{"🟠 Exit 78 sealed-keyring-unusable-datadir", "replace its claim"},
+			notWant: []string{"🟢 Exit 78"},
+		},
+		{
+			name:    "another exit",
+			exits:   pod + " mysql exit: \n" + pod + " mysql last exit: 137 \n",
+			want:    []string{pod + " mysql last exit: 137"},
+			notWant: []string{"Exit 78", "playbook 58"},
+		},
+		{
+			name:    "no exits",
+			exits:   pod + " mysql exit: \n" + pod + " mysql last exit: \n",
+			notWant: []string{"mysql container last exits"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exits := strings.ReplaceAll(tc.exits, `\n`, "\n")
+			out := runTriage(t, triageCase{mysqlExits: exits}, false)
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("triage output lacks %q:\n%s", w, out)
+				}
+			}
+			for _, w := range tc.notWant {
 				if strings.Contains(out, w) {
 					t.Errorf("triage output contains %q:\n%s", w, out)
 				}

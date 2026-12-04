@@ -654,13 +654,16 @@ const (
 	// A clone into a site waits for its pod to roll onto the writable
 	// keyring, and the ordered update did not roll it: the site's MySQL
 	// does not answer, so it cannot be fenced, and an unreachable
-	// recipient is never rolled automatically (an isolated host can keep
+	// recipient is not rolled (an isolated host can keep
 	// serving). The message lists the site's pods with their UIDs, nodes
 	// and last reported mysql container state, as diagnostics only. The
 	// roll goes ahead once the site answers; the update retries every 30
 	// seconds. A site whose every pod refused to initialize an empty data
 	// directory on its sealed keyring (a sealed site that lost its PVC) is
-	// not held: it is rolled without a fence. See [Clone
+	// not held: it is rolled without a fence, unless its MySQL answered in
+	// the same attempt. A hold of such a site that clears on the next
+	// attempt is expected: a crash-looping pod briefly reports its mysql
+	// container running. See [Clone
 	// recipients](/docs/operations/failover#clone-recipients).
 	EventCloneRecipientRollHeld = "CloneRecipientRollHeld"
 )

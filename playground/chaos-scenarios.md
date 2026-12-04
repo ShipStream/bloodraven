@@ -1920,7 +1920,7 @@ Every run skipped REPLTAKEOVER. The picker's log line showed the tagged set pars
 ### 82. Encrypted Site Data Loss {#82-encrypted-site-data-loss}
 **Category**: Encryption at rest, storage (#334) | **Risk**: High | **Automated**: `82-encrypted-site-data-loss` (quarantined from every profile; the encryption jobs in `e2e.yml` and `release.yml` run it last)
 
-**Hypothesis**: A `Sealed` primary candidate that is not the active site loses its data PVC. Its replacement pod refuses to initialize the empty data directory on the read-only keyring, the operator rolls it onto the writable keyring without a fence, auto-clones it from the unchanged active site, and the site replicates and seals again on a newer escrow version. `CloneRecipientRollHeld` is never raised for it.
+**Hypothesis**: A `Sealed` primary candidate that is not the active site loses its data PVC. Its replacement pod refuses to initialize the empty data directory on the read-only keyring, the operator rolls it onto the writable keyring without a fence, auto-clones it from the unchanged active site, and the site replicates and seals again on a newer escrow version.
 
 **Setup**: The encryption baseline (`BLOODRAVEN_SETUP_TLS=1 ./playground/setup.sh`, then `./playground/enable-encryption.sh`), every site `Sealed`.
 
@@ -1930,10 +1930,10 @@ Every run skipped REPLTAKEOVER. The picker's log line showed the tagged set pars
 
 - The operator logs `ordered update: clone recipient never initialized its data directory on the sealed keyring; rolling it without a fence` for the replica, then `starting bootstrap` with `source=auto-clone`, the active site as donor and the replica as recipient.
 - The active site does not change. The replica's replication is `Healthy` and its keyring `Sealed` on a version above the one recorded before the loss; the marker row is on it.
-- No `CloneRecipientRollHeld` Event names the replica after the scenario started.
+- A `CloneRecipientRollHeld` Event for the replica is recorded in the capture, not failed on: a crash-looping pod briefly reports its mysql container running on each restart, and a write gate that reads it then holds once, correctly, before the next attempt rolls.
 
 **Before the fix**: The first `mysqld --initialize` aborted on the read-only keyring (`InnoDB Database creation was aborted with error Generic error`) and left `ibdata1`, `auto.cnf` and the redo files without a `mysql` directory, and every later start aborted with `data directory has files in it`. The site stayed `Unreachable`: auto-clone only takes a site that answers, and a cold reclone was held by `CloneRecipientRollHeld`.
 
 **Expected duration**: about 2 minutes on kind.
 
-**Cleanup**: None beyond the executor's: the wipe's reverter scales the site back to one pod. The wipe removes the `db-readonly` taints, as for scenario 40.
+**Cleanup**: None: the injection scales the site back to one pod itself (it reverts the wipe right away), and the executor's revert of anything left is the fallback. The wipe removes the `db-readonly` taints, as for scenario 40.

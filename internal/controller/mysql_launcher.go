@@ -11,6 +11,8 @@ const (
 	// mysqlDataDir is where the data volume is mounted in the mysql
 	// container. --log-bin and the relay log flags name the same path.
 	mysqlDataDir = "/var/lib/mysql"
+	// mysqlDataVolumeName is the pod volume of the site's data PVC.
+	mysqlDataVolumeName = "data"
 
 	// The files MySQL keeps in <datadir>/#clone while an in-place CLONE
 	// INSTANCE is staged. They are MySQL-internal names (InnoDB's clone
@@ -46,6 +48,11 @@ const (
 	// from the pod's status (podRefusedSealedFirstBoot).
 	mysqlSealedUninitializedExitCode = 78
 	mysqlSealedUninitializedReason   = "sealed-keyring-uninitialized-datadir"
+	// mysqlSealedUnusableReason starts the termination message of a mysql
+	// container that refused a sealed start on a data directory with no
+	// mysql directory that is not empty, or cannot be listed. It exits
+	// with mysqlSealedUninitializedExitCode too, and is never proof.
+	mysqlSealedUnusableReason = "sealed-keyring-unusable-datadir"
 
 	// mysqlTerminationLogPath is the default terminationMessagePath, which
 	// the operator does not override for the mysql container.
@@ -116,10 +123,11 @@ func mysqlServerArgs(serverID uint32, tls bool) []string {
 //  1. Server identity (serverUUIDRotationScript): on the start that
 //     installs a finished CLONE, remove auto.cnf so mysqld generates a new
 //     server_uuid.
-//  2. With spec.encryptionAtRest: the refusal to initialize an empty data
-//     directory on a sealed keyring (sealedFirstBootGuardScript), then the
-//     keyring component files and the private mysqld copy
-//     (encryptionMysqlLauncher).
+//  2. With spec.encryptionAtRest: the keyring component files and the
+//     private mysqld copy (encryptionMysqlLauncher), then the refusal to
+//     initialize a data directory on a sealed keyring
+//     (sealedFirstBootGuardScript), which runs that mysqld to find the
+//     datadir.
 //  3. The handoff to the image entrypoint.
 //
 // Part 1 runs first and cannot fail the container; a failure in part 2
@@ -134,9 +142,8 @@ func mysqlLauncher(fg *v1beta1.MysqlFailoverGroup, mysqlArgs []string) (command,
 	script := "set -euo pipefail\n" + serverUUIDRotationScript(mysqlDataDir, keyringFile, binlogEncrypted)
 	args = []string{"mysqld"}
 	if fg.Spec.EncryptionEnabled() {
-		script += sealedFirstBootGuardScript(mysqlDataDir, keyringFile, mysqlTerminationLogPath)
 		steps, prefix := encryptionMysqlLauncher(fg)
-		script += steps
+		script += steps + sealedFirstBootGuardScript(keyringFile, mysqlTerminationLogPath)
 		args = append(args, prefix...)
 	}
 	script += mysqlEntrypointHandoffScript()
@@ -261,45 +268,90 @@ fi
 // sealedFirstBootGuardScript is the launcher step that keeps a sealed site
 // from initializing an empty data directory (issue #334).
 //
-// A data directory without the mysql schema directory is one the image
-// entrypoint initializes (`mysqld --initialize`, the same test the Docker
-// Official Image applies): a replaced or wiped PVC. A new data directory
-// needs a new InnoDB master key, and on a sealed site the keyring is a
-// read-only projection of the escrow Secret, so InnoDB aborts the
-// initialization ("InnoDB Database creation was aborted with error Generic
-// error"). That attempt leaves ibdata1, auto.cnf and the redo files behind
-// without the mysql directory, and every later start aborts with "the data
-// directory has files in it": the volume is unusable whatever keyring the
-// pod gets afterwards.
+// The image entrypoint initializes a data directory that has no mysql
+// schema directory (`mysqld --initialize`): a replaced or wiped PVC. A new
+// data directory needs a new InnoDB master key, and on a sealed site the
+// keyring is a read-only projection of the escrow Secret, so InnoDB aborts
+// the initialization ("InnoDB Database creation was aborted with error
+// Generic error"). That attempt leaves ibdata1, auto.cnf and the redo files
+// behind without the mysql directory, and every later start aborts with
+// "the data directory has files in it": the volume is unusable whatever
+// keyring the pod gets afterwards.
 //
-// So the step does not start the entrypoint then. It logs why, writes the
-// reason to the termination log and exits with
-// mysqlSealedUninitializedExitCode, leaving the data directory empty. The
-// operator reads the reason from the pod's status: a pod of the sealed
-// rendering whose mysql container ended this way can never serve, since
-// every start of it refuses the same way and nothing else writes a data
-// directory into the volume (podRefusedSealedFirstBoot). It then clones
-// into the site, which first rolls it onto the writable keyring; that pod
-// initializes the directory and answers.
+// So, while the keyring is not writable, the step does not start the
+// entrypoint on a data directory it would initialize. It finds that
+// directory the way the entrypoint does (mysqld's own datadir, from
+// `mysqld --verbose --help` with the container's flags, so a datadir set in
+// spec.mysqlConf or in the image's my.cnf is the one checked), and then:
 //
-// An initialized data directory, or a writable keyring (an unsealed site),
-// passes the step untouched. datadir, keyringFile and terminationLog are
-// written into the script as single-quoted words.
-func sealedFirstBootGuardScript(datadir, keyringFile, terminationLog string) string {
-	return fmt.Sprintf(`guard_datadir=%[1]s
-guard_keyring=%[2]s
-if [ ! -d "$guard_datadir/mysql" ] && [ ! -w "$guard_keyring" ]; then
-  reason="%[3]s: the data directory $guard_datadir is not initialized and the keyring $guard_keyring is read-only (the site is sealed); not starting mysqld, whose --initialize would abort there and leave the data directory unusable. The operator rolls the site onto a writable keyring and clones into it"
-  log "$reason"
-  ( printf '%%s\n' "$reason" > %[4]s ) 2>/dev/null || true
-  exit %[5]d
+//   - with a mysql directory: passes, untouched.
+//   - proven never written by a mysqld: the directory lists nothing but
+//     lost+found (which mkfs creates), or it does not exist and its parent
+//     lists without it. The step logs why, writes the reason, starting with
+//     mysqlSealedUninitializedReason, to the termination log and exits with
+//     mysqlSealedUninitializedExitCode, leaving the volume as it found it.
+//     The operator reads both from the pod's status: a pod of the sealed
+//     rendering whose mysql container ended this way never ran a mysqld
+//     (podRefusedSealedFirstBoot). It then clones into the site, which
+//     first rolls it onto the writable keyring; that pod initializes the
+//     directory and answers.
+//   - anything else (files without a mysql directory, as an aborted
+//     initialization leaves them, or a directory that cannot be listed):
+//     refuses too, with mysqlSealedUnusableReason, which the operator never
+//     takes as proof. Only an administrator recovers such a site
+//     (replacing its claim, doctor playbook 58).
+//
+// A writable keyring (an unsealed site) passes the step untouched, and so
+// does a datadir that cannot be resolved: the entrypoint, which resolves
+// it the same way, then fails as well, before it initializes anything.
+// keyringFile and terminationLog are written into the script as
+// single-quoted words.
+func sealedFirstBootGuardScript(keyringFile, terminationLog string) string {
+	return fmt.Sprintf(`guard_keyring=%[1]s
+guard_refuse() {
+  log "$1"
+  ( printf '%%s\n' "$1" > %[2]s ) 2>/dev/null || true
+  exit %[3]d
+}
+if [ ! -w "$guard_keyring" ]; then
+  guard_datadir=
+  if guard_help=$("$0" "$@" --verbose --help --log-bin-index="$(mktemp -u)" 2>/dev/null); then
+    guard_datadir=$(printf '%%s\n' "$guard_help" | awk '$1 == "datadir" && /^[^ \t]/ { sub(/^[^ \t]+[ \t]+/, ""); print; exit }')
+  fi
+  while [ "${#guard_datadir}" -gt 1 ] && [ "${guard_datadir%%/}" != "$guard_datadir" ]; do
+    guard_datadir=${guard_datadir%%/}
+  done
+  if [ -z "$guard_datadir" ]; then
+    log "WARNING: could not read mysqld's datadir; not checking whether this sealed start would initialize it (the entrypoint reads it the same way)"
+  elif [ ! -d "$guard_datadir/mysql" ]; then
+    guard_state=unusable
+    if [ -d "$guard_datadir" ]; then
+      if guard_list=$(ls -A -- "$guard_datadir" 2>/dev/null); then
+        guard_state=empty
+        while IFS= read -r guard_entry; do
+          case "$guard_entry" in ''|lost+found) ;; *) guard_state=unusable ;; esac
+        done <<<"$guard_list"
+      fi
+    elif [ ! -e "$guard_datadir" ] && [ ! -L "$guard_datadir" ] &&
+      guard_list=$(ls -A -- "$(dirname -- "$guard_datadir")" 2>/dev/null); then
+      guard_state=empty
+      guard_base=$(basename -- "$guard_datadir")
+      while IFS= read -r guard_entry; do
+        if [ "$guard_entry" = "$guard_base" ]; then guard_state=unusable; fi
+      done <<<"$guard_list"
+    fi
+    if [ "$guard_state" = empty ]; then
+      guard_refuse "%[4]s: the data directory $guard_datadir is empty and the keyring $guard_keyring is read-only (the site is sealed); not starting mysqld, whose --initialize would abort there and leave the data directory unusable. The operator rolls the site onto a writable keyring and clones into it"
+    fi
+    guard_refuse "%[5]s: the data directory $guard_datadir has no mysql directory but is not empty, or cannot be listed, and the keyring $guard_keyring is read-only (the site is sealed); not starting mysqld. The operator does not recover this site by itself: replace its data volume (doctor playbook 58)"
+  fi
 fi
 `,
-		shellSingleQuote(datadir),
 		shellSingleQuote(keyringFile),
-		mysqlSealedUninitializedReason,
 		shellSingleQuote(terminationLog),
 		mysqlSealedUninitializedExitCode,
+		mysqlSealedUninitializedReason,
+		mysqlSealedUnusableReason,
 	)
 }
 

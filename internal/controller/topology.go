@@ -4057,11 +4057,12 @@ type CloneUnsealRollState struct {
 	// the writable keyring: its seal roll is due (UpdateTarget.Reseal).
 	ResealDue bool
 	// NeverInitialized is true, with AwaitingRoll, when the site has at
-	// least one pod and every one of them proves it never ran a mysqld
-	// and never will: a sealed pod whose mysql container refused to
-	// initialize an empty data directory (podRefusedSealedFirstBoot). Such
-	// a recipient has nothing to fence, and the ordered update rolls it
-	// although its MySQL does not answer.
+	// least one pod and every one of them is a sealed pod whose mysql
+	// container last refused to initialize a data directory it proved
+	// empty (podRefusedSealedFirstBoot, which says what that proves and
+	// what it assumes). Such a recipient has no mysqld to fence, and the
+	// ordered update rolls it although its MySQL does not answer, unless
+	// it answered in the same attempt.
 	NeverInitialized bool
 }
 
@@ -4766,7 +4767,8 @@ func (tm *TopologyManager) cloneRecipientHeldHook(site string) func(context.Cont
 
 // cloneRecipientHoldRetry is how long checkUpdate waits after an attempt
 // held an unreachable clone recipient (CloneRecipientHeldError) before it
-// tries again: the hold ends only when the recipient answers.
+// tries again: the hold ends when the recipient answers, or when every pod
+// of it shows the sealed first-boot refusal (podRefusedSealedFirstBoot).
 const cloneRecipientHoldRetry = 30 * time.Second
 
 // keyringRollProbe returns the UpdateTarget.KeyringRollBlocked check for
@@ -5168,7 +5170,11 @@ type userSchemaChecker interface {
 // that share the cluster's GTID UUIDs and must not be cloned over. Schema
 // absence is consulted only when the site's GTIDs share no UUID with the
 // donor. Works for any number of sites; the donor is the writable site, and
-// the recipient is any reachable empty site. When multiple sites are empty
+// the recipient is any reachable empty site, or an unreachable one whose
+// every pod refused to initialize its empty data directory on the sealed
+// keyring (sealedNeverInitializedSites: a sealed site that lost its data
+// volume, which is never cloned into on that shortcut once its pod has
+// rolled; see SealedSiteNeverInitialized). When multiple sites are empty
 // the operator clones one per poll cycle. Returns ("", "") when no eligible
 // pair exists.
 func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty string) {

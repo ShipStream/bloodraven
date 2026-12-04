@@ -888,6 +888,34 @@ func (e *launcherNativeEnv) runSealedVolumeLoss(donor, recipient *launcherNative
 		}
 	}
 
+	// What an aborted initialization leaves (files, no mysql directory) is
+	// refused too, but with the reason the operator never takes as proof.
+	onVolume := func(script string) {
+		if out, err := exec.Command(docker, "run", "--rm", "--network", "none", "-v", recipient.volume+":/d",
+			"--entrypoint", "/bin/bash", e.image, "-c", script).CombinedOutput(); err != nil {
+			t.Fatalf("%s on the data volume: %v %s", script, err, out)
+		}
+	}
+	onVolume("touch /d/ibdata1 /d/auto.cnf")
+	if out, err := exec.Command(docker, "start", recipient.name).CombinedOutput(); err != nil {
+		t.Fatalf("start %s on residue: %v %s", recipient.name, err, out)
+	}
+	recipient.waitExited()
+	if out, err := exec.Command(docker, "inspect", "-f", "{{.State.ExitCode}}", recipient.name).CombinedOutput(); err != nil ||
+		strings.TrimSpace(string(out)) != fmt.Sprint(mysqlSealedUninitializedExitCode) {
+		t.Fatalf("a sealed start on residue exited %s (%v), want %d\n%s", out, err, mysqlSealedUninitializedExitCode, tailLines(recipient.logs(), 40))
+	}
+	if n := recipient.launcherLineCount(mysqlSealedUnusableReason + ": "); n != 1 {
+		t.Fatalf("refusal lines for residue = %d: %q", n, recipient.launcherLines())
+	}
+	if n := recipient.launcherLineCount(mysqlSealedUninitializedReason + ": "); n != 2 {
+		t.Fatalf("residue was refused as an empty data directory: %q", recipient.launcherLines())
+	}
+	if files := dataFiles(); files != "auto.cnf\nibdata1" {
+		t.Fatalf("the refused start changed the residue: %q", files)
+	}
+	onVolume("rm -f /d/ibdata1 /d/auto.cnf")
+
 	// The roll onto the writable keyring (seeded with the escrowed keys):
 	// the entrypoint initializes the volume, and the server takes a clone.
 	recipient.recreate(false)

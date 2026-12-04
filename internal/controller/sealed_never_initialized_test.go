@@ -2,6 +2,9 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -22,7 +25,7 @@ func refusedTermination() *corev1.ContainerStateTerminated {
 	return &corev1.ContainerStateTerminated{
 		ExitCode: mysqlSealedUninitializedExitCode,
 		Reason:   "Error",
-		Message: mysqlSealedUninitializedReason + ": the data directory /var/lib/mysql is not initialized and the keyring " +
+		Message: mysqlSealedUninitializedReason + ": the data directory /var/lib/mysql is empty and the keyring " +
 			"/run/mysql-keyring/keyring is read-only (the site is sealed); not starting mysqld\n",
 	}
 }
@@ -177,6 +180,31 @@ func TestSealedSiteThatLostItsVolume_NoProofNoRoll(t *testing.T) {
 				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: mysqlSealedUninitializedExitCode}},
 			})
 		}},
+		{name: "refused a data directory that is not empty", setup: func(f *cloneRollFixture) {
+			f.setMySQLContainer("follower-a", corev1.ContainerStatus{
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: mysqlSealedUninitializedExitCode,
+					Message:  mysqlSealedUnusableReason + ": the data directory /var/lib/mysql has no mysql directory but is not empty\n"}},
+			})
+		}},
+		{name: "no pods", setup: func(f *cloneRollFixture) {
+			for _, pod := range f.sitePods("follower-a") {
+				if err := f.c.Delete(context.Background(), &pod); err != nil {
+					f.t.Fatal(err)
+				}
+			}
+		}},
+		{name: "an extra container mounts the data volume", setup: func(f *cloneRollFixture) {
+			f.loseVolumeWhileSealed()
+			for _, pod := range f.sitePods("follower-a") {
+				pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "backup-agent",
+					VolumeMounts: []corev1.VolumeMount{{Name: mysqlDataVolumeName, MountPath: "/data"}}})
+				if err := f.c.Update(context.Background(), &pod); err != nil {
+					f.t.Fatal(err)
+				}
+			}
+		}},
 		{name: "a second pod of the site is running", setup: func(f *cloneRollFixture) {
 			f.loseVolumeWhileSealed()
 			pod := f.sitePods("follower-a")[0]
@@ -233,6 +261,26 @@ func TestPodRefusedSealedFirstBoot(t *testing.T) {
 		Containers: []corev1.Container{{Name: "mysql", VolumeMounts: []corev1.VolumeMount{
 			{Name: keyringVolumeName, MountPath: "/run/mysql-keyring"}}}},
 	}
+	// withData adds containers that mount the data volume: a plain name is
+	// a container ("init" is the operator's init container), "init:<name>"
+	// an init container and "ephemeral:<name>" an ephemeral container.
+	withData := func(spec corev1.PodSpec, names ...string) corev1.PodSpec {
+		mounts := []corev1.VolumeMount{{Name: mysqlDataVolumeName, MountPath: "/var/lib/mysql"}}
+		for _, n := range names {
+			switch {
+			case n == "init":
+				spec.InitContainers = append(spec.InitContainers, corev1.Container{Name: n, VolumeMounts: mounts})
+			case strings.HasPrefix(n, "init:"):
+				spec.InitContainers = append(spec.InitContainers, corev1.Container{Name: strings.TrimPrefix(n, "init:"), VolumeMounts: mounts})
+			case strings.HasPrefix(n, "ephemeral:"):
+				spec.EphemeralContainers = append(spec.EphemeralContainers, corev1.EphemeralContainer{EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+					Name: strings.TrimPrefix(n, "ephemeral:"), VolumeMounts: mounts}})
+			default:
+				spec.Containers = append(spec.Containers, corev1.Container{Name: n, VolumeMounts: mounts})
+			}
+		}
+		return spec
+	}
 	waiting := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
 	refused := corev1.ContainerState{Terminated: refusedTermination()}
 	for _, tc := range []struct {
@@ -251,6 +299,14 @@ func TestPodRefusedSealedFirstBoot(t *testing.T) {
 		{name: "keyring Secret mounted writable", spec: sealedSpec(false), cs: &corev1.ContainerStatus{State: waiting, LastTerminationState: refused}},
 		{name: "unsealed rendering", spec: unsealedSpec, cs: &corev1.ContainerStatus{State: waiting, LastTerminationState: refused}},
 		{name: "no encryption", spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "mysql"}}}, cs: &corev1.ContainerStatus{State: waiting, LastTerminationState: refused}},
+		{name: "sealed, refused a directory that is not empty", spec: sealedSpec(true), cs: &corev1.ContainerStatus{State: waiting, LastTerminationState: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{ExitCode: mysqlSealedUninitializedExitCode, Message: mysqlSealedUnusableReason + ": the data directory has files"}}}},
+		{name: "sealed, the reason only quoted in the message", spec: sealedSpec(true), cs: &corev1.ContainerStatus{State: waiting, LastTerminationState: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{ExitCode: mysqlSealedUninitializedExitCode, Message: "error: " + refusedTermination().Message}}}},
+		{name: "sealed, the sidecar and init container mount the data volume", spec: withData(sealedSpec(true), "sidecar", "init"), cs: &corev1.ContainerStatus{State: waiting, LastTerminationState: refused}, want: true},
+		{name: "sealed, an extra container mounts the data volume", spec: withData(sealedSpec(true), "backup-agent"), cs: &corev1.ContainerStatus{State: waiting, LastTerminationState: refused}},
+		{name: "sealed, an extra init container mounts the data volume", spec: withData(sealedSpec(true), "init:seed"), cs: &corev1.ContainerStatus{State: waiting, LastTerminationState: refused}},
+		{name: "sealed, an ephemeral container mounts the data volume", spec: withData(sealedSpec(true), "ephemeral:debugger"), cs: &corev1.ContainerStatus{State: waiting, LastTerminationState: refused}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := &corev1.Pod{Spec: tc.spec}
@@ -292,5 +348,98 @@ func TestPodRefusedSealedFirstBoot_RenderedPods(t *testing.T) {
 	}
 	if podRefusedSealedFirstBoot(podOf(d)) {
 		t.Fatal("a pod of the writable rendering is accepted")
+	}
+}
+
+// The refusal alone does not make the site an auto-clone recipient when
+// the clone could not be trusted to it: a site whose keyring is Failed
+// (its escrow would seed the writable pod), a group that updates with
+// Recreate (no write gate re-proves the pods), or a gate that cannot read
+// the site. None of them is unsealed; an administrator's reclone remains.
+func TestSealedSiteThatLostItsVolume_NotAutoCloned(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(f *cloneRollFixture)
+	}{
+		{name: "keyring Failed", setup: func(f *cloneRollFixture) {
+			fg := freshGroup(f.t, f.c, f.fg)
+			fg.Status.EncryptionAtRest.SiteEncryptionStatusByName("follower-a").Phase = v1beta1.KeyringPhaseFailed
+			if err := f.c.Status().Update(context.Background(), fg); err != nil {
+				f.t.Fatal(err)
+			}
+		}},
+		{name: "Recreate updates", setup: func(f *cloneRollFixture) {
+			fg := freshGroup(f.t, f.c, f.fg)
+			fg.Spec.UpdateStrategy.Type = v1beta1.UpdateStrategyRecreate
+			if err := f.c.Update(context.Background(), fg); err != nil {
+				f.t.Fatal(err)
+			}
+		}},
+		{name: "the gate cannot read the site", setup: func(f *cloneRollFixture) {
+			f.h.tm.SetKeyringGate(unreadableNeverInitializedGate{reconcilerKeyringGate{r: f.r, nn: f.nn}})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newCloneRollFixture(t)
+			f.loseVolumeWhileSealed()
+			tc.setup(f)
+			before := f.keyring("follower-a")
+			f.h.beginPoll()
+			if donor, recipient, _ := f.autoClonePoll(); donor != "" || recipient != "" {
+				t.Fatalf("detectEmptySite = %q -> %q, want no auto-clone", donor, recipient)
+			}
+			if after := f.keyring("follower-a"); after.Phase != before.Phase || after.UnsealReason != before.UnsealReason {
+				t.Fatalf("follower-a keyring %s/%s, was %s/%s: it was unsealed", after.Phase, after.UnsealReason, before.Phase, before.UnsealReason)
+			}
+		})
+	}
+}
+
+// unreadableNeverInitializedGate is the reconciler's gate whose
+// never-initialized read fails.
+type unreadableNeverInitializedGate struct{ reconcilerKeyringGate }
+
+func (unreadableNeverInitializedGate) SealedSiteNeverInitialized(context.Context, types.NamespacedName, string) (bool, error) {
+	return false, errors.New("apiserver unavailable")
+}
+
+// Once the site's Deployment renders the writable keyring, the cached pod
+// of the sealed rendering no longer vouches for the site: the rolled pod is
+// cloned into only once it answers and is found empty.
+func TestSealedSiteNeverInitialized_FalseOnceRolled(t *testing.T) {
+	f := newCloneRollFixture(t)
+	f.loseVolumeWhileSealed()
+	ctx := context.Background()
+	if never, err := f.r.SealedSiteNeverInitialized(ctx, f.nn, "follower-a"); err != nil || !never {
+		t.Fatalf("SealedSiteNeverInitialized = %v, %v; want true for the refusing sealed site", never, err)
+	}
+	d := siteDeployment(t, f.c, f.fg, "follower-a")
+	for i := range d.Spec.Template.Spec.Volumes {
+		if d.Spec.Template.Spec.Volumes[i].Name == keyringVolumeName {
+			d.Spec.Template.Spec.Volumes[i].VolumeSource = corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}
+		}
+	}
+	if err := f.c.Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if never, err := f.r.SealedSiteNeverInitialized(ctx, f.nn, "follower-a"); err != nil || never {
+		t.Fatalf("SealedSiteNeverInitialized = %v, %v; want false once the Deployment renders the writable keyring", never, err)
+	}
+}
+
+// A recipient whose MySQL gave an SQL answer in this attempt ran a mysqld,
+// so it is held like any recipient that does not answer, even when every
+// pod reports the refusal: the reports are older than the answer.
+func TestUnreachableCloneRecipient_AnsweredIsNeverRolledUnfenced(t *testing.T) {
+	u := NewUpdateController(nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	st := CloneUnsealRollState{Held: true, AwaitingRoll: true, NeverInitialized: true}
+	stillStands := func() (CloneUnsealRollState, error) { return st, nil }
+	target := UpdateTarget{Name: "follower-a", CloneRecipient: true}
+	probeErr := errors.New("connection refused")
+	if fence, err := u.unreachableCloneRecipient(target, probeErr, stillStands, false); err != nil || fence == "" {
+		t.Fatalf("no answer: fence %q, %v; want the unfenced roll", fence, err)
+	}
+	if fence, err := u.unreachableCloneRecipient(target, probeErr, stillStands, true); !errors.Is(err, errCloneRecipientUnreachable) || fence != "" {
+		t.Fatalf("answered: fence %q, %v; want the roll held", fence, err)
 	}
 }

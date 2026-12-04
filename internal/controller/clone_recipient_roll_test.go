@@ -1760,7 +1760,12 @@ func TestAutoCloneHold_KeptThroughItsRolloutAndReadinessWait(t *testing.T) {
 			f.h.tm.startBootstrapByName(ctx, "primary", "follower-a", "auto-clone")
 		}
 		f.h.observed()
-		if s := f.keyring("follower-a"); s.UnsealReason != v1beta1.UnsealReasonClone {
+		// Once the clone has run, its bootstrap releases the hold itself,
+		// possibly before this read.
+		follower.mu.Lock()
+		cloned := follower.cloneCalls > 0
+		follower.mu.Unlock()
+		if s := f.keyring("follower-a"); !cloned && s.UnsealReason != v1beta1.UnsealReasonClone {
 			t.Fatalf("poll %d: follower-a keyring %s/%s (%s): the auto-clone's hold was released", f.h.tm.pollSeq, s.Phase, s.UnsealReason, s.Message)
 		}
 	}
