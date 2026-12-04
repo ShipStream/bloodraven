@@ -52,6 +52,10 @@ func (g reconcilerKeyringGate) ReportCloneRecipientHeld(ctx context.Context, _ t
 	g.r.ReportCloneRecipientHeld(ctx, g.nn, site, st, why)
 }
 
+func (g reconcilerKeyringGate) SealedSiteNeverInitialized(ctx context.Context, _ types.NamespacedName, site string) (bool, error) {
+	return g.r.SealedSiteNeverInitialized(ctx, g.nn, site)
+}
+
 // beginPoll stands in for the start of a Poll, which counts it.
 func (h *stallHarness) beginPoll() {
 	h.tm.mu.Lock()

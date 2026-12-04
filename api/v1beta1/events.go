@@ -658,7 +658,9 @@ const (
 	// serving). The message lists the site's pods with their UIDs, nodes
 	// and last reported mysql container state, as diagnostics only. The
 	// roll goes ahead once the site answers; the update retries every 30
-	// seconds. See [Clone
+	// seconds. A site whose every pod refused to initialize an empty data
+	// directory on its sealed keyring (a sealed site that lost its PVC) is
+	// not held: it is rolled without a fence. See [Clone
 	// recipients](/docs/operations/failover#clone-recipients).
 	EventCloneRecipientRollHeld = "CloneRecipientRollHeld"
 )

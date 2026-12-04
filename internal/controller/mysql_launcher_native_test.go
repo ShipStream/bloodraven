@@ -718,6 +718,7 @@ func (e *launcherNativeEnv) run() {
 
 	if encrypted {
 		e.runSealed(donor, recipient)
+		e.runSealedVolumeLoss(donor, recipient)
 	}
 
 	// A donor is never rotated: it served every clone above and restarts
@@ -830,6 +831,79 @@ func (e *launcherNativeEnv) runSealed(donor, recipient *launcherNativeServer) {
 	}
 	if st := recipient.sql("SELECT STATE FROM performance_schema.clone_status"); st != "Completed" {
 		t.Fatalf("clone_status = %q after the clone installed under a sealed keyring, want Completed", st)
+	}
+}
+
+// runSealedVolumeLoss is a sealed site that loses its data volume (#334).
+// Without the launcher's guard the image entrypoint runs mysqld
+// --initialize on the read-only keyring, which aborts ("InnoDB Database
+// creation was aborted with error Generic error") and leaves ibdata1,
+// auto.cnf and the redo files without the mysql directory, so every later
+// start aborts with "the data directory has files in it". With it the
+// container exits with the refusal and leaves the volume empty, and the
+// same volume then initializes on the writable keyring and takes a clone.
+func (e *launcherNativeEnv) runSealedVolumeLoss(donor, recipient *launcherNativeServer) {
+	t := e.t
+	docker := e.docker
+	if out, err := exec.Command(docker, "rm", "-f", recipient.name).CombinedOutput(); err != nil {
+		t.Fatalf("remove %s: %v %s", recipient.name, err, out)
+	}
+	for _, args := range [][]string{{"volume", "rm", recipient.volume}, {"volume", "create", recipient.volume}} {
+		if out, err := exec.Command(docker, args...).CombinedOutput(); err != nil {
+			t.Fatalf("docker %v: %v %s", args, err, out)
+		}
+	}
+	dataFiles := func() string {
+		out, err := exec.Command(docker, "run", "--rm", "--network", "none", "-v", recipient.volume+":/d:ro",
+			"--entrypoint", "/bin/bash", e.image, "-c", "ls -A /d").CombinedOutput()
+		if err != nil {
+			t.Fatalf("list the data volume: %v %s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// Sealed, on the empty volume: refused, twice (a container restart
+	// finds the volume as empty as the first start left it).
+	recipient.runContainer(true)
+	for start := 1; start <= 2; start++ {
+		recipient.waitExited()
+		out, err := exec.Command(docker, "inspect", "-f", "{{.State.ExitCode}}", recipient.name).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != fmt.Sprint(mysqlSealedUninitializedExitCode) {
+			t.Fatalf("start %d of a sealed pod on an empty volume exited %s (%v), want %d\n%s", start, out, err,
+				mysqlSealedUninitializedExitCode, tailLines(recipient.logs(), 40))
+		}
+		if n := recipient.launcherLineCount(mysqlSealedUninitializedReason + ": "); n != start {
+			t.Fatalf("refusal lines after start %d = %d: %q", start, n, recipient.launcherLines())
+		}
+		if strings.Contains(recipient.logs(), "Initializing database files") || strings.Contains(recipient.logs(), "MY-013169") {
+			t.Fatalf("mysqld --initialize ran on the sealed keyring:\n%s", tailLines(recipient.logs(), 40))
+		}
+		if files := dataFiles(); files != "" {
+			t.Fatalf("the refused start left files in the data volume: %q", files)
+		}
+		if start == 1 {
+			if out, err := exec.Command(docker, "start", recipient.name).CombinedOutput(); err != nil {
+				t.Fatalf("start %s again: %v %s", recipient.name, err, out)
+			}
+		}
+	}
+
+	// The roll onto the writable keyring (seeded with the escrowed keys):
+	// the entrypoint initializes the volume, and the server takes a clone.
+	recipient.recreate(false)
+	if ro := recipient.sql("SELECT @@global.read_only"); ro != "1" {
+		t.Fatalf("read_only = %s after the first boot on the writable keyring, want 1", ro)
+	}
+	if n := recipient.launcherLineCount(mysqlSealedUninitializedReason); n != 0 {
+		t.Fatalf("the guard fired on the writable keyring: %q", recipient.launcherLines())
+	}
+	recipient.clone(donor)
+	recipient.startAgain()
+	if got, want := recipient.gtidExecuted(), donor.gtidExecuted(); got != want {
+		t.Fatalf("gtid_executed after the clone into the replaced volume = %s, want the donor's %s", got, want)
+	}
+	if got := recipient.sql("SELECT GROUP_CONCAT(id ORDER BY id) FROM app.t"); got != "1,2,3,4" {
+		t.Fatalf("app.t after the clone into the replaced volume = %q, want 1,2,3,4", got)
 	}
 }
 

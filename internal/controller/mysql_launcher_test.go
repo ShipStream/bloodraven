@@ -85,6 +85,18 @@ fi
 exec "$entrypoint" "$0" "$@"
 `
 
+// mysqlLauncherSealedGuardGolden is the refusal to initialize an empty data
+// directory on a sealed keyring, for the default keyring path (#334).
+const mysqlLauncherSealedGuardGolden = `guard_datadir='/var/lib/mysql'
+guard_keyring='/run/mysql-keyring/keyring'
+if [ ! -d "$guard_datadir/mysql" ] && [ ! -w "$guard_keyring" ]; then
+  reason="sealed-keyring-uninitialized-datadir: the data directory $guard_datadir is not initialized and the keyring $guard_keyring is read-only (the site is sealed); not starting mysqld, whose --initialize would abort there and leave the data directory unusable. The operator rolls the site onto a writable keyring and clones into it"
+  log "$reason"
+  ( printf '%s\n' "$reason" > '/dev/termination-log' ) 2>/dev/null || true
+  exit 78
+fi
+`
+
 // mysqlLauncherEncryptionGolden is the encryption-at-rest part for the
 // default keyring paths.
 const mysqlLauncherEncryptionGolden = `src="/run/bloodraven/keyring-component-src"
@@ -126,7 +138,7 @@ func TestMySQLLauncherRendering(t *testing.T) {
 		command, args := mysqlLauncher(encTestFG(), flags)
 		// The identity step comes first: it cannot fail the container,
 		// and a failing keyring step must not skip it on a later start.
-		want := "set -euo pipefail\n" + fmt.Sprintf(mysqlLauncherRotationGolden, "/run/mysql-keyring/keyring", 1) + mysqlLauncherEncryptionGolden + mysqlLauncherHandoffGolden
+		want := "set -euo pipefail\n" + fmt.Sprintf(mysqlLauncherRotationGolden, "/run/mysql-keyring/keyring", 1) + mysqlLauncherSealedGuardGolden + mysqlLauncherEncryptionGolden + mysqlLauncherHandoffGolden
 		if len(command) != 3 || command[0] != "/bin/bash" || command[1] != "-ec" {
 			t.Fatalf("command = %q, want /bin/bash -ec <script>", command)
 		}
@@ -146,7 +158,7 @@ func TestMySQLLauncherRendering(t *testing.T) {
 		off := false
 		fg.Spec.EncryptionAtRest.Coverage = &v1beta1.EncryptionCoverageSpec{BinaryLog: &off}
 		command, _ := mysqlLauncher(fg, flags)
-		want := "set -euo pipefail\n" + fmt.Sprintf(mysqlLauncherRotationGolden, "/run/mysql-keyring/keyring", 0) + mysqlLauncherEncryptionGolden + mysqlLauncherHandoffGolden
+		want := "set -euo pipefail\n" + fmt.Sprintf(mysqlLauncherRotationGolden, "/run/mysql-keyring/keyring", 0) + mysqlLauncherSealedGuardGolden + mysqlLauncherEncryptionGolden + mysqlLauncherHandoffGolden
 		if command[2] != want {
 			t.Fatalf("launcher script\n got:\n%s\nwant:\n%s", command[2], want)
 		}
@@ -433,6 +445,99 @@ func TestServerUUIDRotationScript_PathsAreNotShell(t *testing.T) {
 	}
 	if got, want := shellSingleQuote("a'b"), `'a'\''b'`; got != want {
 		t.Fatalf("shellSingleQuote = %s, want %s", got, want)
+	}
+}
+
+// TestSealedFirstBootGuardScript runs the rendered refusal (#334) against
+// scratch data directories: an empty one on a read-only or missing keyring
+// stops the container with the exit code and termination message the
+// operator reads and leaves the directory empty; an initialized one, or a
+// writable keyring, reaches the handoff; an unwritable termination log
+// changes nothing but the message. Paths are data, never shell.
+func TestSealedFirstBootGuardScript(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("file permissions do not stop root; the pod's read-only mount does (TestMySQLLauncherNative)")
+	}
+	const prelude = `log() { echo "bloodraven-launcher: $*" >&2; }` + "\n"
+	for _, tc := range []struct {
+		name        string
+		initialized bool
+		// keyring is the keyring file's mode; 0 means no file.
+		keyring    os.FileMode
+		badTermLog bool
+		wantRefuse bool
+	}{
+		{name: "empty datadir, sealed keyring", keyring: 0o444, wantRefuse: true},
+		{name: "empty datadir, no keyring file", wantRefuse: true},
+		{name: "empty datadir, sealed keyring, termination log not writable", keyring: 0o444, badTermLog: true, wantRefuse: true},
+		{name: "empty datadir, writable keyring (unsealed)", keyring: 0o600},
+		{name: "initialized datadir, sealed keyring", initialized: true, keyring: 0o444},
+		{name: "initialized datadir, writable keyring", initialized: true, keyring: 0o600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := t.TempDir()
+			datadir := filepath.Join(work, "data $(touch injected)")
+			if err := os.Mkdir(datadir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if tc.initialized {
+				if err := os.Mkdir(filepath.Join(datadir, "mysql"), 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			keyring := filepath.Join(work, "keyring `touch injected`")
+			if tc.keyring != 0 {
+				if err := os.WriteFile(keyring, []byte("{}\n"), tc.keyring); err != nil {
+					t.Fatal(err)
+				}
+			}
+			termLog := filepath.Join(work, "termination-log")
+			if tc.badTermLog {
+				termLog = filepath.Join(work, "missing", "termination-log")
+			}
+			cmd := exec.Command("bash", "-ec", "set -euo pipefail\n"+prelude+sealedFirstBootGuardScript(datadir, keyring, termLog)+"echo handoff\n", "mysqld")
+			cmd.Dir = work
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			code := 0
+			if exit, ok := err.(*exec.ExitError); ok {
+				code = exit.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(work, "injected")); err == nil {
+				t.Fatalf("a path was executed as shell")
+			}
+			if !tc.wantRefuse {
+				if code != 0 || stdout.String() != "handoff\n" || stderr.Len() != 0 {
+					t.Fatalf("exit %d, stdout %q, stderr %q; want the handoff and no log", code, stdout.String(), stderr.String())
+				}
+				return
+			}
+			if code != mysqlSealedUninitializedExitCode || stdout.Len() != 0 {
+				t.Fatalf("exit %d, stdout %q; want exit %d before the handoff", code, stdout.String(), mysqlSealedUninitializedExitCode)
+			}
+			lines := strings.Split(strings.TrimRight(stderr.String(), "\n"), "\n")
+			if len(lines) != 1 || !strings.HasPrefix(lines[0], mysqlLauncherLogPrefix+" "+mysqlSealedUninitializedReason+": ") ||
+				!strings.Contains(lines[0], datadir) || !strings.Contains(lines[0], keyring) {
+				t.Fatalf("stderr = %q, want one launcher line naming the reason, the data directory and the keyring", stderr.String())
+			}
+			entries, err := os.ReadDir(datadir)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("the data directory was touched: %v, %v", entries, err)
+			}
+			msg, err := os.ReadFile(termLog)
+			if tc.badTermLog {
+				if err == nil {
+					t.Fatalf("termination log written at %s", termLog)
+				}
+				return
+			}
+			if err != nil || !strings.HasPrefix(string(msg), mysqlSealedUninitializedReason+": ") {
+				t.Fatalf("termination log = %q, %v; want the reason", msg, err)
+			}
+		})
 	}
 }
 

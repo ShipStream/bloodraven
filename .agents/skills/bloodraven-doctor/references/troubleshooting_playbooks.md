@@ -1922,7 +1922,7 @@ An unsealed site (bootstrap, a clone, a rotation) runs its keyring in a memory-b
 - With `updateStrategy: OrderedUpdate` on v1.8.2 or older, also INFO `ordered update: deferring follower update; no drifted follower is a healthy direct replica` with `driftSites` naming the recipient, every 30s.
 
 ### Cause
-A clone recipient needs a writable keyring, so the clone gate unseals it, which changes its pod template. Under `OrderedUpdate` only the ordered update applies that change, and up to v1.8.2 it rolled only drifted followers that replicate directly from the active site. A site being recloned rarely does (it is divergent, broken or empty), so the update waited for it to replicate and the clone waited for the roll, for ever. Fixed releases roll the site a clone waits for whatever its replication (operator INFO `ordered update: updating clone recipient that is not a direct replica`), and the clone starts on the next poll. The roll is bound to the clone (its request, its donor, the site's `Unsealed`/`Clone` state, checked again right before the write) and fenced: `super_read_only=ON` is set and `@@super_read_only` read back on one pinned connection to the same server (`@@server_uuid`) right before the write. That is the only way the operator rolls such a site. A recipient whose MySQL does not answer is **never rolled automatically**: nothing Kubernetes reports proves an isolated host stopped serving. Its roll waits (WARN `ordered update: holding clone recipient; its MySQL does not answer`, Warning Event `CloneRecipientRollHeld`, retried every 30s) until it answers. A recipient seen writable is never rolled this way, and a roll that would lose keyring keys is still held (playbook 54). If the active primary is not confirmed writable (it does not answer, or answers `read_only=ON`) for about 10s during the rollout and the wait after it, the update ends so emergency failover or the re-assert can act.
+A clone recipient needs a writable keyring, so the clone gate unseals it, which changes its pod template. Under `OrderedUpdate` only the ordered update applies that change, and up to v1.8.2 it rolled only drifted followers that replicate directly from the active site. A site being recloned rarely does (it is divergent, broken or empty), so the update waited for it to replicate and the clone waited for the roll, for ever. Fixed releases roll the site a clone waits for whatever its replication (operator INFO `ordered update: updating clone recipient that is not a direct replica`), and the clone starts on the next poll. The roll is bound to the clone (its request, its donor, the site's `Unsealed`/`Clone` state, checked again right before the write) and fenced: `super_read_only=ON` is set and `@@super_read_only` read back on one pinned connection to the same server (`@@server_uuid`) right before the write. That is the only way the operator rolls such a site. A recipient whose MySQL does not answer is **never rolled automatically**: nothing Kubernetes reports proves an isolated host stopped serving. Its roll waits (WARN `ordered update: holding clone recipient; its MySQL does not answer`, Warning Event `CloneRecipientRollHeld`, retried every 30s) until it answers. The one exception is a sealed recipient that lost its data volume: every pod of it refused to initialize the empty data directory on the read-only keyring (exit code 78, `sealed-keyring-uninitialized-datadir`), so it has no mysqld, and it is rolled without a fence (playbook 56). A recipient seen writable is never rolled this way, and a roll that would lose keyring keys is still held (playbook 54). If the active primary is not confirmed writable (it does not answer, or answers `read_only=ON`) for about 10s during the rollout and the wait after it, the update ends so emergency failover or the re-assert can act.
 
 ### Diagnostic steps
 1. The recipient's keyring state: `kubectl get mfg <group> -n <ns> -o jsonpath='{range .status.encryptionAtRest.sites[*]}{.name} phase={.phase} reason={.unsealReason} msg={.message}{"\n"}{end}'`.
@@ -1946,3 +1946,46 @@ A clone recipient needs a writable keyring, so the clone gate unseals it, which 
 - Do not delete the recipient's pod by hand to force the roll; a new pod of the same (sealed) template changes nothing.
 - Do not use `Recreate` for a recipient that does not answer and whose host you have not verified outside Kubernetes, and do not force-delete the pod or delete its Node to get past `CloneRecipientRollHeld`: none of these stops an isolated mysqld, which can keep accepting writes that the clone then discards.
 - Do not start replication on a divergent recipient to make it a "healthy direct replica": it keeps its extra transactions and replicates on top of them.
+
+## 56. An encrypted site does not come back after losing its data PVC
+
+### Symptoms
+- Encryption at rest is on, and a site that was `Sealed` got a new, empty data PVC: the claim was deleted, the volume was lost, or the data directory was wiped.
+- The site is `Unreachable`, and its `mysql` container crash-loops. There are two variants:
+  - **Fixed releases (after v1.8.3), normal and temporary:** the container exits with code 78 and logs `bloodraven-launcher: sealed-keyring-uninitialized-datadir: the data directory /var/lib/mysql is not initialized and the keyring … is read-only (the site is sealed); not starting mysqld …`. The same reason is in its termination message (`kubectl get pod <pod> -n <ns> -o jsonpath='{.status.containerStatuses[?(@.name=="mysql")].lastState.terminated}'`).
+  - **v1.8.3 or older (#334), permanent:** the first start logged `InnoDB Database creation was aborted with error Generic error` during `Initializing database files`. Every later start logs `--initialize specified but the data directory has files in it. Aborting.` A cold reclone of the site is held by `CloneRecipientRollHeld` (playbook 55).
+
+### Cause
+A new data directory needs a new InnoDB master key, and a binary log key for its new `server_uuid`. A sealed site's keyring is the read-only projection of its escrow Secret and cannot store them. Up to v1.8.3 the image entrypoint ran `mysqld --initialize` there anyway. That aborted and left `ibdata1`, `auto.cnf`, the redo and doublewrite files and `mysql-bin.index` without a `mysql` directory, so the volume was unusable on every later start, whatever keyring the pod got. Auto-clone only takes a site that answers, and the ordered update never rolls a clone recipient whose MySQL does not answer, so the site never came back.
+
+Fixed releases do not start mysqld on a sealed keyring over an uninitialized data directory, and they leave the volume empty. The operator treats a site as empty only when **every** pod of the site meets two conditions:
+- The pod renders the sealed keyring: a Secret volume, mounted read-only.
+- Its `mysql` container is not running and last ended with that refusal (exit code 78 and the termination message).
+
+Such a pod has no mysqld and never will. Its keyring mount cannot change, so every start refuses again, and only a mysqld can initialize the directory. For that reason an old report of the refusal is still proof. A report that a container stopped is not, because an isolated host can outlive it.
+
+The operator then auto-clones the site from the active site. It unseals the site, and the ordered update rolls it onto the writable keyring without a fence (INFO `ordered update: clone recipient never initialized its data directory on the sealed keyring; rolling it without a fence`, then `ordered update: updating clone recipient that is not a direct replica` with `fence=none (…)`). The new pod initializes the directory, the clone runs (`starting bootstrap` with `source=auto-clone`), and the site seals again on a new escrow version. A lost active site fails over first.
+
+### Diagnostic steps
+1. Find out which variant you have from the `mysql` container's current and previous logs: `kubectl logs <pod> -n <ns> -c mysql` and `kubectl logs <pod> -n <ns> -c mysql --previous`.
+2. Check the site's keyring state and the operator's progress:
+   - Keyring state: `kubectl get mfg <group> -n <ns> -o jsonpath='{range .status.encryptionAtRest.sites[*]}{.name} phase={.phase} reason={.unsealReason} v={.keyringVersion}{"\n"}{end}'`.
+   - Operator progress: operator logs with `bootstrap deferred: waiting for the recipient keyring to be unsealed`, `never initialized its data directory`, `starting bootstrap`.
+3. On a fixed release, if nothing progresses after a few minutes:
+   - The PVC may be `Pending`. On local-path storage the provisioner's helper must be able to run on the node; a `db-readonly` taint can block it (PVC loss runbook, step 2).
+   - The site may have a pod that did not refuse, for example one still running or one that ended another way. The roll then stays held (`CloneRecipientRollHeld`), on purpose.
+   - `RecoveryState` may be `Blocked` or `InProgress`. Auto-clone never takes a site under old-primary recovery; use a cold reclone (`kubectl bloodraven reclone <group> <site> --cold`).
+
+### Safe remediation
+- **Fixed release, code 78:** nothing to do. Wait for the auto-clone, which takes about 2 minutes on a small dataset plus the clone time.
+- **Broken by v1.8.3 or older:** the volume is unusable and the pod still runs the old launcher until it rolls. The operator holds that roll, so recover the site by hand:
+  1. Upgrade the operator. Wait for the ordered update to roll the other sites, so that the broken site is the only one in `driftSites`.
+  2. Confirm from step 1 of the diagnostics that every start of the site's `mysql` container ended in the init abort or in `data directory has files in it`. A mysqld that never initialized its directory never served.
+  3. Set `spec.updateStrategy.type: Recreate`. The site's Deployment is rewritten with the new launcher, and with the writable keyring if a reclone holds the site `Unsealed`/`Clone`.
+  4. Replace the claim. Under `Recreate` the operator restores the replica count, so delete the claim without waiting, then the pod: `kubectl delete pvc mysql-<group>-<site>-data -n <ns> --wait=false`, then `kubectl delete pod <pod> -n <ns>`. The operator creates an empty claim, and the site is cloned as above.
+  5. Once the site replicates and its keyring is `Sealed`, set `OrderedUpdate` back.
+
+### What NOT to do
+- Do not copy files into the data directory, or delete some of them, to get past `data directory has files in it`. Replace the claim.
+- Do not patch `status.encryptionAtRest` to unseal the site. The clone's own unseal is what makes the roll safe and binds it to the clone.
+- Do not use `Recreate` while another site with a running mysqld is in `driftSites`: it restarts that site too, the active one included.

@@ -862,7 +862,11 @@ func heldError(keyring *KeyringRollHeldError, clone *CloneRecipientHeldError) er
 // and a host can keep serving after its Node object is deleted. It is
 // never rolled: the refusal wraps errCloneRecipientUnreachable, and the
 // update reports it (CloneRecipientHeld) and retries; the roll goes ahead
-// once the site answers.
+// once the site answers. The exception is a recipient that has no server
+// to fence: every pod of it is sealed and refused to initialize its empty
+// data directory (CloneUnsealRollState.NeverInitialized, read uncached
+// right before the write), which no isolated host can turn into a serving
+// mysqld (podRefusedSealedFirstBoot). It is rolled unfenced.
 func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target UpdateTarget) (string, error) {
 	kind := "clone recipient"
 	if target.Reseal {
@@ -950,6 +954,13 @@ func (u *UpdateController) unreachableCloneRecipient(target UpdateTarget, probeE
 	st, err := stillStands()
 	if err != nil {
 		return "", err
+	}
+	if !target.Reseal && st.NeverInitialized {
+		// Every pod of the site proves it never ran a mysqld and never
+		// will (podRefusedSealedFirstBoot): there is no server to fence.
+		u.logger.Info("ordered update: clone recipient never initialized its data directory on the sealed keyring; rolling it without a fence",
+			"site", target.Name, "reason", fmt.Sprintf("its MySQL does not answer (%v)", probeErr), "pods", strings.Join(st.Diagnostics, "; "))
+		return "none (no mysqld: data directory never initialized)", nil
 	}
 	why := fmt.Sprintf("its MySQL does not answer (%v)", probeErr)
 	if target.Reseal {
