@@ -1,0 +1,39 @@
+# arm64 E2E — the smoke profile on GitHub's hosted arm64 runner
+# (ubuntu-24.04-arm), with arm64-native images on an arm64 kind node.
+#
+# Runs only for releases: release.yml calls it as a pre-publish gate, and it
+# can be dispatched by hand. It is deliberately not triggered by pull
+# requests, pushes or the nightly schedule (TestArm64E2EOnlyOnReleases pins
+# this): the amd64 E2E covers the logic, this covers the published arm64
+# images end to end, which only changes meaning when a release is cut.
+#
+# Smoke only, on purpose: the release profile's backup and PITR scenarios
+# use the default backup image (Oracle's community-server:9.7), which is
+# published for amd64 only, so they cannot pass on arm64 yet.
+name: E2E arm64
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  images:
+    name: E2E images (arm64)
+    uses: ./.github/workflows/_e2e-images.yml
+    with:
+      arch: arm64
+      # Its own name: in a release run the amd64 images are uploaded as
+      # e2e-images by the same run.
+      artifact: e2e-images-arm64
+
+  e2e:
+    name: E2E (arm64)
+    needs: images
+    uses: ./.github/workflows/_e2e.yml
+    with:
+      arch: arm64
+      profile: smoke
+      images-artifact: e2e-images-arm64

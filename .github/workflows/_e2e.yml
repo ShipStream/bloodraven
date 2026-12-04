@@ -4,6 +4,7 @@
 # Called by:
 #   .github/workflows/e2e.yml (nightly, manual, PR label)
 #   .github/workflows/release.yml (release gate)
+#   .github/workflows/e2e-arm64.yml (arm64 release gate, manual)
 # Images can come from .github/workflows/_e2e-images.yml or a local build.
 name: E2E (reusable)
 
@@ -73,6 +74,17 @@ on:
         required: false
         default: ".github/kind/e2e-calico.yaml"
         type: string
+      arch:
+        description: >-
+          CPU architecture to run on (amd64|arm64). arm64 runs on GitHub's
+          hosted ubuntu-24.04-arm runner, with a kind node, Calico and
+          playground images of that architecture; `images-artifact` must then
+          name an artifact _e2e-images.yml built with the same `arch`. Job,
+          artifact and concurrency names gain an arm64 suffix; amd64 keeps
+          the names it always had.
+        required: false
+        default: amd64
+        type: string
 
 permissions:
   contents: read
@@ -83,24 +95,32 @@ env:
 
 concurrency:
   # The shard is part of the group: the shards of one profile run side by
-  # side and must not cancel each other.
-  group: e2e-${{ github.workflow }}-${{ github.ref }}-${{ inputs.scenario != '' && inputs.scenario || inputs.profile }}-${{ inputs.shard }}
+  # side and must not cancel each other. So is a non-amd64 architecture:
+  # the release runs the smoke profile on amd64 and arm64 side by side.
+  group: e2e-${{ github.workflow }}-${{ github.ref }}-${{ inputs.scenario != '' && inputs.scenario || inputs.profile }}-${{ inputs.shard }}${{ inputs.arch != 'amd64' && format('-{0}', inputs.arch) || '' }}
   cancel-in-progress: true
 
 jobs:
   e2e:
-    name: Real-cluster E2E (${{ inputs.scenario != '' && inputs.scenario || inputs.profile }}${{ inputs.scenario == '' && inputs.shard != 0 && format(' {0}/{1}', inputs.shard, inputs.shards) || '' }})
-    runs-on: ubuntu-latest
+    name: Real-cluster E2E (${{ inputs.scenario != '' && inputs.scenario || inputs.profile }}${{ inputs.scenario == '' && inputs.shard != 0 && format(' {0}/{1}', inputs.shard, inputs.shards) || '' }}${{ inputs.arch != 'amd64' && format(', {0}', inputs.arch) || '' }})
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
       # What this job runs, for artifact and report names: the caller's
       # label, else the scenario list, else the profile, with the shard
-      # appended so the shards of one profile upload distinct artifacts.
-      E2E_LABEL: ${{ inputs.label != '' && inputs.label || (inputs.scenario != '' && inputs.scenario || (inputs.shard != 0 && format('{0}-shard-{1}-of-{2}', inputs.profile, inputs.shard, inputs.shards) || inputs.profile)) }}
+      # appended so the shards of one profile upload distinct artifacts,
+      # and a non-amd64 architecture appended so an arm64 run in the same
+      # workflow run does not overwrite the amd64 run's artifacts.
+      E2E_LABEL: ${{ inputs.label != '' && inputs.label || (inputs.scenario != '' && inputs.scenario || (inputs.shard != 0 && format('{0}-shard-{1}-of-{2}', inputs.profile, inputs.shard, inputs.shards) || inputs.profile)) }}${{ inputs.arch != 'amd64' && format('-{0}', inputs.arch) || '' }}
       E2E_JUNIT_OUT: playground/chaos-results/e2e-${{ inputs.scenario != '' && 'scenarios' || (inputs.shard != 0 && format('{0}-shard-{1}-of-{2}', inputs.profile, inputs.shard, inputs.shards) || inputs.profile) }}-junit.xml
       E2E_SHARD: ${{ inputs.scenario == '' && inputs.shard != 0 && format('{0}/{1}', inputs.shard, inputs.shards) || '' }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Check the runner architecture
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: ./.github/scripts/e2e-check-arch.sh runner "$ARCH"
 
       - uses: actions/setup-go@v7
         with:
@@ -122,7 +142,13 @@ jobs:
         id: load
         if: steps.dl.outcome == 'success'
         continue-on-error: true
-        run: docker load -i "$RUNNER_TEMP/e2e-images/e2e-images.tar"
+        env:
+          ARCH: ${{ inputs.arch }}
+        # An artifact of another architecture counts as unloadable, so the
+        # job rebuilds natively instead of running images it cannot exec.
+        run: |
+          docker load -i "$RUNNER_TEMP/e2e-images/e2e-images.tar"
+          ./.github/scripts/e2e-check-arch.sh images "$ARCH"
       - name: Build Docker images
         # Rebuild if no artifact was requested, or downloading/loading it failed.
         if: steps.load.outcome != 'success'
@@ -131,6 +157,14 @@ jobs:
         run: |
           [ -z "$REQUESTED" ] || echo "::warning::prebuilt images artifact '$REQUESTED' unavailable; building locally"
           make e2e-images
+      - name: Check the image architecture
+        # The kind node, Calico and the playground's public images are
+        # multi-arch and pulled for the runner's architecture; the images
+        # under test come from the artifact or the build above.
+        if: steps.load.outcome != 'success'
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: ./.github/scripts/e2e-check-arch.sh images "$ARCH"
 
       - name: Create kind cluster
         uses: helm/kind-action@v1.15.1

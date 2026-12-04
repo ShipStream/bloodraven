@@ -48,10 +48,12 @@ while IFS= read -r f || [ -n "$f" ]; do
     site/public/courses/*) site=true; course=true ;;
     site/*) site=true ;;
     course/*) course=true ;;
-    # Go tests pin these two workflows: the full profile's shard matrix and
-    # job timeout (TestFullProfileShardsFitCIJob) and the pitr job's
-    # scenario list (TestPITRScenariosInPITRE2EJob).
-    .github/workflows/e2e.yml|.github/workflows/_e2e.yml) go=true ;;
+    # Go tests pin these workflows: the full profile's shard matrix and
+    # job timeout (TestFullProfileShardsFitCIJob), the pitr job's
+    # scenario list (TestPITRScenariosInPITRE2EJob), and where the arm64
+    # E2E may run (TestArm64E2EOnlyOnReleases reads every workflow; these
+    # are the ones that wire E2E jobs).
+    .github/workflows/e2e.yml|.github/workflows/_e2e.yml|.github/workflows/_e2e-images.yml|.github/workflows/e2e-arm64.yml|.github/workflows/release.yml) go=true ;;
     .github/*|proposals/*|skills/*|.agents/*|.claude/*|.thespider/*) ;;
     api/*|cmd/*|internal/*|test/*|config/*|charts/*|playground/*|examples/*|hack/*) go=true ;;
     go.mod|go.sum|tools.go|.golangci.yml|Dockerfile|.dockerignore) go=true ;;
