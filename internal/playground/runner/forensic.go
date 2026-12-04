@@ -74,7 +74,7 @@ func (c *Capture) WriteFile(name string, body []byte) error {
 // Persist gathers cluster state into the capture dir. Best-effort:
 // errors fetching individual artifacts are recorded in scenario.log
 // rather than aborting capture.
-func (c *Capture) Persist(ctx context.Context, k *pgkube.Client, namespace, fg string, scraper *pgmetrics.Scraper, tailers map[string]*pglogs.Tailer, failure string) error {
+func (c *Capture) Persist(ctx context.Context, k *pgkube.Client, namespace, operatorNamespace, fg string, scraper *pgmetrics.Scraper, tailers map[string]*pglogs.Tailer, failure string) error {
 	c.mu.Lock()
 	if c.persisted {
 		c.mu.Unlock()
@@ -111,6 +111,25 @@ func (c *Capture) Persist(ctx context.Context, k *pgkube.Client, namespace, fg s
 		}
 	} else {
 		c.Note("failed to list events: " + err.Error())
+	}
+
+	// A production-shaped install runs the operator in its own namespace;
+	// its pods and events (a crash loop, an eviction) are part of the story.
+	if operatorNamespace != "" && operatorNamespace != namespace {
+		if pods, err := k.Kubernetes.CoreV1().Pods(operatorNamespace).List(ctx, listOpts()); err == nil {
+			if data, err := yaml.Marshal(pods); err == nil {
+				_ = c.WriteFile("operator-pods.yaml", data)
+			}
+		} else {
+			c.Note("failed to list operator pods: " + err.Error())
+		}
+		if events, err := k.RecentEvents(ctx, operatorNamespace, 200); err == nil {
+			if data, err := yaml.Marshal(events); err == nil {
+				_ = c.WriteFile("operator-events.yaml", data)
+			}
+		} else {
+			c.Note("failed to list operator events: " + err.Error())
+		}
 	}
 
 	if scraper != nil {

@@ -27,7 +27,7 @@ func TestLoadPassword(t *testing.T) {
 				},
 			},
 		)
-		got, err := LoadPassword(ctx, k, ns)
+		got, err := LoadPassword(ctx, k, ns, pgkube.FailoverGroupName)
 		if err != nil {
 			t.Fatalf("LoadPassword: %v", err)
 		}
@@ -52,7 +52,7 @@ func TestLoadPassword(t *testing.T) {
 				Data:       map[string][]byte{"pw": []byte("secret")},
 			},
 		)
-		got, err := LoadPassword(ctx, k, ns)
+		got, err := LoadPassword(ctx, k, ns, pgkube.FailoverGroupName)
 		if err != nil {
 			t.Fatalf("LoadPassword: %v", err)
 		}
@@ -77,7 +77,7 @@ func TestLoadPassword(t *testing.T) {
 				Data:       map[string][]byte{"password": []byte("default-secret")},
 			},
 		)
-		got, err := LoadPassword(ctx, k, ns)
+		got, err := LoadPassword(ctx, k, ns, pgkube.FailoverGroupName)
 		if err != nil {
 			t.Fatalf("LoadPassword: %v", err)
 		}

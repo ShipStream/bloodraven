@@ -1700,7 +1700,7 @@ func s69WaitOperatorGone(ctx context.Context, env *runner.Env) error {
 	waitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	for {
-		n, err := env.Kube.PodCount(waitCtx, env.Namespace, pgmetrics.OperatorPodSelector)
+		n, err := env.Kube.PodCount(waitCtx, env.OperatorNS(), pgmetrics.OperatorPodSelector)
 		if err == nil && n == 0 {
 			return nil
 		}
@@ -1783,7 +1783,7 @@ func s69WaitRecoveryLog(ctx context.Context, env *runner.Env, want map[string]st
 	defer cancel()
 	var last string
 	for {
-		pod, err := env.Kube.FindPodWithLabel(waitCtx, env.Namespace, pgmetrics.OperatorPodSelector)
+		pod, err := env.Kube.FindPodWithLabel(waitCtx, env.OperatorNS(), pgmetrics.OperatorPodSelector)
 		if err == nil && pod.CreationTimestamp.Time.Before(since.Add(-2*time.Second)) {
 			err = fmt.Errorf("operator pod %s predates the wipe", pod.Name)
 		}

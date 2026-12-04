@@ -45,13 +45,17 @@ def main(argv):
     except (OSError, ET.ParseError) as err:
         print(f"### {title}\n\nNo JUnit report ({err}).\n")
 
-    rows, seen, passed, failed = [], set(), 0, 0
+    rows, seen, passed, failed, skipped = [], set(), 0, 0, 0
     for case in cases:
         name = case.get("name", "")
         seen.add(name)
         failure = case.find("failure")
+        skip = case.find("skipped")
         took = duration(float(case.get("time") or 0))
-        if failure is None:
+        if failure is None and skip is not None:
+            skipped += 1
+            rows.append(f"| `{name}` | skipped | {took} | {cell(skip.get('message', ''))} |")
+        elif failure is None:
             passed += 1
             rows.append(f"| `{name}` | pass | {took} | |")
         else:
@@ -66,11 +70,13 @@ def main(argv):
     if cases:
         print(f"### {title}\n")
     counts = f"{passed} passed, {failed} failed"
+    if skipped:
+        counts += f", {skipped} skipped"
     if missing:
         counts += f", {len(missing)} not run"
     print(counts + "\n")
     if rows:
-        print("| Scenario | Result | Duration | Failure |")
+        print("| Scenario | Result | Duration | Failure or skip reason |")
         print("| --- | --- | --- | --- |")
         print("\n".join(rows))
         print()

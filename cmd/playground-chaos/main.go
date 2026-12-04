@@ -36,6 +36,7 @@ const (
 func main() {
 	rootFlags := flag.NewFlagSet("playground-chaos", flag.ContinueOnError)
 	namespace := rootFlags.String("namespace", pgkube.PlaygroundNamespace, "playground namespace")
+	operatorNamespace := rootFlags.String("operator-namespace", "", "namespace of the operator Deployment (default: --namespace, the playground layout)")
 	fg := rootFlags.String("fg", pgkube.FailoverGroupName, "MysqlFailoverGroup name")
 	resultsDir := rootFlags.String("results-dir", "./playground/chaos-results", "directory to write forensic captures into on failure")
 	timeout := rootFlags.Duration("timeout", 0, "override per-scenario timeout (default: scenario-defined or 5m)")
@@ -99,14 +100,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, "usage: playground-chaos run <scenario-id>")
 			os.Exit(exitFlagParse)
 		}
-		os.Exit(runOne(*kubeconfig, *kctx, *namespace, *fg, *resultsDir, *timeout, runBaselineWait(rootFlags, *baselineWait), *noCleanup, *force, *autoReset, subArgs[0], logger))
+		os.Exit(runOne(*kubeconfig, *kctx, *namespace, *operatorNamespace, *fg, *resultsDir, *timeout, runBaselineWait(rootFlags, *baselineWait), *noCleanup, *force, *autoReset, subArgs[0], logger))
 	case "run-all":
 		p := runner.Profile(*profile)
 		if !p.IsValid() {
 			fmt.Fprintf(os.Stderr, "invalid profile %q; valid: smoke, release, full\n", p)
 			os.Exit(exitFlagParse)
 		}
-		os.Exit(runAll(*kubeconfig, *kctx, *namespace, *fg, *resultsDir, *timeout, *baselineWait, *noCleanup, *force, *autoReset, *continueOnFailure, *junitOut, p, *scenarioList, *shardFlag, logger))
+		os.Exit(runAll(*kubeconfig, *kctx, *namespace, *operatorNamespace, *fg, *resultsDir, *timeout, *baselineWait, *noCleanup, *force, *autoReset, *continueOnFailure, *junitOut, p, *scenarioList, *shardFlag, logger))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", subcmd)
 		usage()
@@ -124,6 +125,7 @@ func usage() {
 
 Flags:
   --namespace            playground namespace (default: bloodraven-playground)
+  --operator-namespace   namespace of the operator Deployment (default: --namespace)
   --fg                   MysqlFailoverGroup name (default: playground)
   --results-dir          forensic capture root (default: ./playground/chaos-results)
   --timeout              override per-scenario timeout (default: scenario-defined or 5m)
@@ -288,7 +290,7 @@ func runBaselineWait(fs *flag.FlagSet, wait time.Duration) time.Duration {
 	return wait
 }
 
-func runOne(kubeconfig, kctx, namespace, fg, resultsDir string, timeout, baselineWait time.Duration, noCleanup, force, autoReset bool, id string, logger *slog.Logger) int {
+func runOne(kubeconfig, kctx, namespace, operatorNamespace, fg, resultsDir string, timeout, baselineWait time.Duration, noCleanup, force, autoReset bool, id string, logger *slog.Logger) int {
 	scen, ok := runner.DefaultRegistry.Get(id)
 	if !ok {
 		fmt.Fprintf(os.Stderr, "unknown scenario: %s — try `playground-chaos list`\n", id)
@@ -314,7 +316,7 @@ func runOne(kubeconfig, kctx, namespace, fg, resultsDir string, timeout, baselin
 	if baselineWait > 0 && !suiteEntryBaseline(ctx, k, namespace, fg, baselineWait, "run", logger) {
 		return exitEnvironment
 	}
-	res := runScenarioWithAutoReset(ctx, k, kubeconfig, kctx, scen, namespace, fg, resultsDir, noCleanup, force, autoReset, logger)
+	res := runScenarioWithAutoReset(ctx, k, kubeconfig, kctx, scen, namespace, operatorNamespace, fg, resultsDir, noCleanup, force, autoReset, logger)
 	printResult(res)
 	if !res.Passed {
 		return exitFailure
@@ -326,16 +328,17 @@ func runOne(kubeconfig, kctx, namespace, fg, resultsDir string, timeout, baselin
 // failure with --auto-reset set, shells out to this binary's reset
 // subcommand and retries once. The retry has --auto-reset disabled so
 // we can never reset more than once per scenario invocation.
-func runScenarioWithAutoReset(ctx context.Context, k *pgkube.Client, kubeconfig, kctx string, scen runner.Scenario, namespace, fg, resultsDir string, noCleanup, force, autoReset bool, logger *slog.Logger) runner.Result {
+func runScenarioWithAutoReset(ctx context.Context, k *pgkube.Client, kubeconfig, kctx string, scen runner.Scenario, namespace, operatorNamespace, fg, resultsDir string, noCleanup, force, autoReset bool, logger *slog.Logger) runner.Result {
 	executor := &runner.Executor{
 		K: k,
 		Cfg: runner.ExecutorConfig{
-			Namespace:  namespace,
-			FG:         fg,
-			ResultsDir: resultsDir,
-			NoCleanup:  noCleanup,
-			Force:      force,
-			Logger:     logger,
+			Namespace:         namespace,
+			OperatorNamespace: operatorNamespace,
+			FG:                fg,
+			ResultsDir:        resultsDir,
+			NoCleanup:         noCleanup,
+			Force:             force,
+			Logger:            logger,
 		},
 	}
 	res := executor.Run(ctx, scen)
@@ -514,7 +517,7 @@ func selectRunAllScenarios(registered []runner.Scenario, profile runner.Profile,
 	return runner.SelectShard(scens, shard)
 }
 
-func runAll(kubeconfig, kctx, namespace, fg, resultsDir string, timeout, baselineWait time.Duration, noCleanup, force, autoReset, continueOnFailure bool, junitOut string, profile runner.Profile, scenarioList, shardSpec string, logger *slog.Logger) int {
+func runAll(kubeconfig, kctx, namespace, operatorNamespace, fg, resultsDir string, timeout, baselineWait time.Duration, noCleanup, force, autoReset, continueOnFailure bool, junitOut string, profile runner.Profile, scenarioList, shardSpec string, logger *slog.Logger) int {
 	registered := runner.DefaultRegistry.List()
 	shard, err := runner.ParseShard(shardSpec)
 	if err != nil {
@@ -642,7 +645,7 @@ func runAll(kubeconfig, kctx, namespace, fg, resultsDir string, timeout, baselin
 				continue
 			}
 		}
-		res := runScenarioWithAutoReset(ctx, k, kubeconfig, kctx, s, namespace, fg, resultsDir, noCleanup, force, autoReset, logger)
+		res := runScenarioWithAutoReset(ctx, k, kubeconfig, kctx, s, namespace, operatorNamespace, fg, resultsDir, noCleanup, force, autoReset, logger)
 		results = append(results, res)
 		printResult(res)
 		writeJUnit(results, false)
@@ -666,10 +669,16 @@ func printResult(r runner.Result) {
 // shows them), and the failure and cleanup details.
 func writeResult(w io.Writer, r runner.Result) {
 	status := "PASS"
-	if !r.Passed {
+	switch {
+	case !r.Passed:
 		status = "FAIL"
+	case r.Skipped:
+		status = "SKIP"
 	}
 	fmt.Fprintf(w, "%s  %s  (%s)  duration=%s\n", status, r.ID, r.Title, r.Duration.Round(time.Millisecond))
+	if r.Skipped {
+		fmt.Fprintf(w, "       skipped: %s\n", r.SkipReason)
+	}
 	for _, m := range r.Measurements {
 		fmt.Fprintf(w, "       measured: %s\n", m)
 	}
