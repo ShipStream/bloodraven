@@ -96,7 +96,7 @@ guard_refuse() {
 if [ ! -w "$guard_keyring" ]; then
   guard_datadir=
   if guard_help=$("$0" "$@" --verbose --help --log-bin-index="$(mktemp -u)" 2>/dev/null); then
-    guard_datadir=$(printf '%s\n' "$guard_help" | awk '$1 == "datadir" && /^[^ \t]/ { sub(/^[^ \t]+[ \t]+/, ""); print; exit }')
+    guard_datadir=$(awk '$1 == "datadir" && /^[^ \t]/ { sub(/^[^ \t]+[ \t]+/, ""); print; exit }' <<<"$guard_help")
   fi
   while [ "${#guard_datadir}" -gt 1 ] && [ "${guard_datadir%/}" != "$guard_datadir" ]; do
     guard_datadir=${guard_datadir%/}
@@ -578,8 +578,12 @@ func TestSealedFirstBootGuardScript(t *testing.T) {
 			if tc.noDatadir {
 				report = "exit 1\n"
 			}
+			// Like the real one, the help text runs on well past a pipe
+			// buffer after the datadir line (#336: awk's early exit then
+			// cut off a piped writer under pipefail).
 			fake := "#!/bin/bash\n[ \"$1\" = --server-id=1 ] && [ \"$2\" = --verbose ] && [ \"$3\" = --help ] || exit 2\n" +
-				"echo 'mysqld  Ver 9.7.4'\n" + report + "echo 'tmpdir                                       /tmp'\n"
+				"echo 'mysqld  Ver 9.7.4'\n" + report +
+				"for i in $(seq 1 20000); do echo \"option-$i                                       value-$i\"; done\n"
 			if err := os.WriteFile(filepath.Join(bin, "mysqld"), []byte(fake), 0o755); err != nil {
 				t.Fatal(err)
 			}

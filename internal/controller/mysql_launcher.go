@@ -305,7 +305,10 @@ fi
 // does a datadir that cannot be resolved: the entrypoint, which resolves
 // it the same way, then fails as well, before it initializes anything.
 // keyringFile and terminationLog are written into the script as
-// single-quoted words.
+// single-quoted words. awk reads the help text from a here-string, not a
+// pipe: under pipefail, a writer cut off by awk's early exit (SIGPIPE, the
+// help text is larger than a pipe buffer) would fail the assignment and
+// end the launcher silently.
 func sealedFirstBootGuardScript(keyringFile, terminationLog string) string {
 	return fmt.Sprintf(`guard_keyring=%[1]s
 guard_refuse() {
@@ -316,7 +319,7 @@ guard_refuse() {
 if [ ! -w "$guard_keyring" ]; then
   guard_datadir=
   if guard_help=$("$0" "$@" --verbose --help --log-bin-index="$(mktemp -u)" 2>/dev/null); then
-    guard_datadir=$(printf '%%s\n' "$guard_help" | awk '$1 == "datadir" && /^[^ \t]/ { sub(/^[^ \t]+[ \t]+/, ""); print; exit }')
+    guard_datadir=$(awk '$1 == "datadir" && /^[^ \t]/ { sub(/^[^ \t]+[ \t]+/, ""); print; exit }' <<<"$guard_help")
   fi
   while [ "${#guard_datadir}" -gt 1 ] && [ "${guard_datadir%%/}" != "$guard_datadir" ]; do
     guard_datadir=${guard_datadir%%/}
