@@ -57,6 +57,14 @@ podAnnotations: {}
 # -- Pod-level labels (merged with standard labels)
 podLabels: {}
 
+# -- Who chooses the operator pod's uid, gid and fsGroup. Operator renders
+# podSecurityContext as it is. Platform leaves out its runAsUser, runAsGroup
+# and fsGroup so the platform assigns them: set it on OpenShift, whose
+# restricted-v2 SCC rejects a pod that asks for 65532. This covers the
+# operator's own pod only; set spec.idAssignment: Platform on each
+# MysqlFailoverGroup for the pods the operator creates.
+idAssignment: Operator
+
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
