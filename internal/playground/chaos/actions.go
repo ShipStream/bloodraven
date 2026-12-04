@@ -25,6 +25,9 @@ type Actions struct {
 	K         *pgkube.Client
 	Namespace string
 	FG        string
+	// OperatorNamespace is where the operator Deployment runs. Empty means
+	// Namespace (the playground layout).
+	OperatorNamespace string
 
 	mu       sync.Mutex
 	revStack []reverter
@@ -44,6 +47,14 @@ func New(k *pgkube.Client, namespace, fg string) *Actions {
 		fg = pgkube.FailoverGroupName
 	}
 	return &Actions{K: k, Namespace: namespace, FG: fg}
+}
+
+// operatorNamespace is OperatorNamespace, or Namespace when unset.
+func (a *Actions) operatorNamespace() string {
+	if a.OperatorNamespace != "" {
+		return a.OperatorNamespace
+	}
+	return a.Namespace
 }
 
 func (a *Actions) push(what string, fn func(context.Context) error) {
@@ -124,11 +135,12 @@ func (a *Actions) DeleteSitePod(ctx context.Context, site string) error {
 // installed under a non-default release name, this needs updating.
 func (a *Actions) ScaleOperatorToZero(ctx context.Context) error {
 	const dep = "bloodraven"
-	if err := a.K.ScaleDeployment(ctx, a.Namespace, dep, 0); err != nil {
+	ns := a.operatorNamespace()
+	if err := a.K.ScaleDeployment(ctx, ns, dep, 0); err != nil {
 		return fmt.Errorf("scale %s to 0: %w", dep, err)
 	}
 	a.push(fmt.Sprintf("scale %s back to 1", dep), func(ctx context.Context) error {
-		return a.K.ScaleDeployment(ctx, a.Namespace, dep, 1)
+		return a.K.ScaleDeployment(ctx, ns, dep, 1)
 	})
 	return nil
 }
@@ -152,14 +164,14 @@ func (a *Actions) WaitForOperatorAvailable(ctx context.Context) error {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
-		ready, err := a.K.DeploymentHasAvailableReplica(ctx, a.Namespace, dep)
+		ready, err := a.K.DeploymentHasAvailableReplica(ctx, a.operatorNamespace(), dep)
 		if err == nil && ready {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("operator deployment %s/%s did not report an available replica: %w (last poll err=%v)",
-				a.Namespace, dep, ctx.Err(), err)
+				a.operatorNamespace(), dep, ctx.Err(), err)
 		case <-tick.C:
 		}
 	}
@@ -170,7 +182,8 @@ func (a *Actions) WaitForOperatorAvailable(ctx context.Context) error {
 // on its own, so no reverter is pushed — the cluster recovers without
 // operator intervention. Mirrors `chaos.sh kill-operator`.
 func (a *Actions) KillOperator(ctx context.Context) error {
-	pods, err := a.K.Kubernetes.CoreV1().Pods(a.Namespace).List(ctx, metav1.ListOptions{
+	ns := a.operatorNamespace()
+	pods, err := a.K.Kubernetes.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
 		LabelSelector: pgmetrics.OperatorPodSelector,
 	})
 	if err != nil {
@@ -182,7 +195,7 @@ func (a *Actions) KillOperator(ctx context.Context) error {
 	zero := int64(0)
 	for i := range pods.Items {
 		name := pods.Items[i].Name
-		if err := a.K.Kubernetes.CoreV1().Pods(a.Namespace).Delete(ctx, name, metav1.DeleteOptions{
+		if err := a.K.Kubernetes.CoreV1().Pods(ns).Delete(ctx, name, metav1.DeleteOptions{
 			GracePeriodSeconds: &zero,
 		}); err != nil {
 			return fmt.Errorf("delete operator pod %s: %w", name, err)
@@ -916,6 +929,11 @@ func (a *Actions) GlobalRecover(ctx context.Context) error {
 	// reverter would otherwise break every backup/restore scenario after it.
 	if err := a.RecoverRustFS(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("recover rustfs: %w", err))
+	}
+	// A node a drain scenario cordoned and never uncordoned would hold its
+	// site's pods Pending for every scenario after it.
+	if err := a.UncordonChaosNodes(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("uncordon chaos-drained nodes: %w", err))
 	}
 	mfg, err := a.K.GetMFGNamed(ctx, a.Namespace, a.FG)
 	if err == nil {

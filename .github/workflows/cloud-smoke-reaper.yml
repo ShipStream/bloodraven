@@ -1,0 +1,143 @@
+# Deletes managed-cloud smoke resources a run left behind: clusters, their
+# VPC stacks and operator roles (ROSA), resource groups (AKS) and unattached
+# disks. This is the one scheduled cloud-smoke workflow: a leaked cluster
+# costs money every hour.
+#
+# It deletes only what carries owner=bloodraven-ci, whose name starts with
+# br-smoke-, and whose created-at tag is older than its ttl-hours tag
+# (hack/cloud-smoke/lib.sh: owned, expired). A cloud whose variables are
+# missing is skipped with a notice.
+name: Cloud smoke reaper
+
+on:
+  schedule:
+    - cron: "41 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: "List what would be deleted, delete nothing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-smoke-reaper
+  cancel-in-progress: false
+
+env:
+  EKSCTL_VERSION: v0.233.0
+  EKSCTL_SHA256: 0ee41167c9fd47b038ee9f35edda4cd5a653317d9580e819d8acd7ac101ef1fa
+  ROSA_VERSION: 1.2.68
+  ROSA_SHA256: 4de2140c94cb1528ae6d62728f66ad86f4bbc64267c814f796997fc6d8b60a85
+  CLOUD_SMOKE_REAP_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run && '1' || '0' }}
+
+jobs:
+  aws:
+    name: Reap AWS (EKS, ROSA)
+    runs-on: ubuntu-latest
+    environment: cloud-smoke
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 120
+    env:
+      CLOUD_SMOKE_AWS_REGION: ${{ vars.CLOUD_SMOKE_AWS_REGION }}
+      CLOUD_SMOKE_ROSA_TOKEN: ${{ secrets.CLOUD_SMOKE_ROSA_TOKEN }}
+      HAS_EKS: ${{ vars.CLOUD_SMOKE_AWS_ROLE_ARN != '' }}
+      HAS_ROSA: ${{ vars.CLOUD_SMOKE_ROSA_AWS_ROLE_ARN != '' && secrets.CLOUD_SMOKE_ROSA_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Skip notice
+        if: env.HAS_EKS != 'true' || env.HAS_ROSA != 'true'
+        run: |
+          [[ "$HAS_EKS" == true ]] || echo "::notice title=Reaper::EKS not configured (CLOUD_SMOKE_AWS_ROLE_ARN); skipped"
+          [[ "$HAS_ROSA" == true ]] || echo "::notice title=Reaper::ROSA not configured (CLOUD_SMOKE_ROSA_AWS_ROLE_ARN, CLOUD_SMOKE_ROSA_TOKEN); skipped"
+      - name: Install eksctl and rosa
+        if: env.HAS_EKS == 'true' || env.HAS_ROSA == 'true'
+        run: |
+          curl -fsSL -o /tmp/eksctl.tgz "https://github.com/eksctl-io/eksctl/releases/download/${EKSCTL_VERSION}/eksctl_Linux_amd64.tar.gz"
+          echo "${EKSCTL_SHA256}  /tmp/eksctl.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/eksctl.tgz -C /usr/local/bin eksctl
+          curl -fsSL -o /tmp/rosa.tgz "https://github.com/openshift/rosa/releases/download/v${ROSA_VERSION}/rosa-linux.tar.gz"
+          echo "${ROSA_SHA256}  /tmp/rosa.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/rosa.tgz -C /usr/local/bin rosa
+      - name: EKS credentials
+        if: env.HAS_EKS == 'true'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.CLOUD_SMOKE_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.CLOUD_SMOKE_AWS_REGION || 'us-east-2' }}
+          role-duration-seconds: 7200
+      - name: Reap EKS
+        if: env.HAS_EKS == 'true'
+        run: hack/cloud-smoke/eks.sh reap
+      - name: ROSA credentials
+        if: env.HAS_ROSA == 'true'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.CLOUD_SMOKE_ROSA_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.CLOUD_SMOKE_AWS_REGION || 'us-east-2' }}
+          role-duration-seconds: 7200
+      - name: Reap ROSA
+        if: env.HAS_ROSA == 'true'
+        run: hack/cloud-smoke/openshift.sh reap
+
+  gcp:
+    name: Reap GCP (GKE)
+    runs-on: ubuntu-latest
+    environment: cloud-smoke
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 60
+    env:
+      CLOUD_SMOKE_GCP_PROJECT: ${{ vars.CLOUD_SMOKE_GCP_PROJECT }}
+      HAS_GCP: ${{ vars.CLOUD_SMOKE_GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.CLOUD_SMOKE_GCP_SERVICE_ACCOUNT != '' && vars.CLOUD_SMOKE_GCP_PROJECT != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Skip notice
+        if: env.HAS_GCP != 'true'
+        run: echo "::notice title=Reaper::GKE not configured (CLOUD_SMOKE_GCP_*); skipped"
+      - name: Google Cloud credentials
+        if: env.HAS_GCP == 'true'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.CLOUD_SMOKE_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.CLOUD_SMOKE_GCP_SERVICE_ACCOUNT }}
+      - name: Install gcloud
+        if: env.HAS_GCP == 'true'
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.CLOUD_SMOKE_GCP_PROJECT }}
+      - name: Reap GKE
+        if: env.HAS_GCP == 'true'
+        run: hack/cloud-smoke/gke.sh reap
+
+  azure:
+    name: Reap Azure (AKS)
+    runs-on: ubuntu-latest
+    environment: cloud-smoke
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 30
+    env:
+      HAS_AZURE: ${{ vars.CLOUD_SMOKE_AZURE_CLIENT_ID != '' && vars.CLOUD_SMOKE_AZURE_TENANT_ID != '' && vars.CLOUD_SMOKE_AZURE_SUBSCRIPTION_ID != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Skip notice
+        if: env.HAS_AZURE != 'true'
+        run: echo "::notice title=Reaper::AKS not configured (CLOUD_SMOKE_AZURE_*); skipped"
+      - name: Azure credentials
+        if: env.HAS_AZURE == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.CLOUD_SMOKE_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.CLOUD_SMOKE_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.CLOUD_SMOKE_AZURE_SUBSCRIPTION_ID }}
+      - name: Reap AKS
+        if: env.HAS_AZURE == 'true'
+        run: hack/cloud-smoke/aks.sh reap

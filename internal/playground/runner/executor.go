@@ -26,11 +26,15 @@ import (
 
 // ExecutorConfig captures CLI-level knobs the executor honors.
 type ExecutorConfig struct {
-	Namespace  string
-	FG         string
-	ResultsDir string
-	NoCleanup  bool
-	Logger     *slog.Logger
+	Namespace string
+	// OperatorNamespace is where the operator Deployment runs. Empty means
+	// Namespace, the playground layout; a production install keeps the
+	// operator in its own namespace.
+	OperatorNamespace string
+	FG                string
+	ResultsDir        string
+	NoCleanup         bool
+	Logger            *slog.Logger
 
 	// Force, when true, deletes any existing chaos in-progress marker
 	// before preflight runs. Surfaces a "stomping prior run" banner.
@@ -51,9 +55,13 @@ type Executor struct {
 
 // Result describes how a scenario run ended.
 type Result struct {
-	ID          string
-	Title       string
-	Passed      bool
+	ID     string
+	Title  string
+	Passed bool
+	// Skipped is set, with Passed, when the scenario returned a SkipError;
+	// SkipReason says why. A skip is not a failure.
+	Skipped     bool
+	SkipReason  string
 	Failure     string
 	Phase       Phase
 	StepName    string
@@ -120,7 +128,7 @@ func (e *Executor) Run(ctx context.Context, s Scenario) Result {
 		// best-effort but still happens.
 		forensicsCtx, forensicsCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer forensicsCancel()
-		_ = cap.Persist(forensicsCtx, e.K, e.Cfg.Namespace, e.Cfg.FG, env.Metrics, e.tailers, failureBlock)
+		_ = cap.Persist(forensicsCtx, e.K, e.Cfg.Namespace, e.operatorNamespace(), e.Cfg.FG, env.Metrics, e.tailers, failureBlock)
 		if !e.Cfg.NoCleanup {
 			res.CleanupErr = e.cleanup(env, s)
 		}
@@ -137,8 +145,33 @@ func (e *Executor) Run(ctx context.Context, s Scenario) Result {
 		return fail(PhasePrecheck, "Preflight", err.Error())
 	}
 
+	// skip ends the run as skipped. A skip from the Precheck changed
+	// nothing; one from a step runs the cleanup like a pass.
+	skip := func(reason string, cleanup bool) Result {
+		res.Passed = true
+		res.Skipped = true
+		res.SkipReason = reason
+		res.Duration = time.Since(res.StartTime)
+		res.Measurements = cap.Measurements()
+		cap.Note("scenario " + s.ID + " skipped: " + reason)
+		if cleanup && !e.Cfg.NoCleanup {
+			if err := e.cleanup(env, s); err != nil {
+				res.CleanupErr = err
+				res.Passed = false
+				res.Skipped = false
+				res.Phase = PhaseCleanup
+				res.StepName = "Cleanup"
+				res.Failure = "cleanup failed after skip (" + reason + "): " + err.Error()
+			}
+		}
+		return res
+	}
+
 	if s.Precheck != nil {
 		if err := e.runWithLog(scenarioCtx, env, PhasePrecheck, "Precheck", s.Precheck); err != nil {
+			if reason, ok := skipReason(err); ok {
+				return skip(reason, false)
+			}
 			return fail(PhasePrecheck, "Precheck", err.Error())
 		}
 	}
@@ -158,6 +191,9 @@ func (e *Executor) Run(ctx context.Context, s Scenario) Result {
 
 	for _, step := range s.Steps {
 		if err := e.runWithLog(scenarioCtx, env, step.Phase, step.Name, step.Do); err != nil {
+			if reason, ok := skipReason(err); ok {
+				return skip(reason, true)
+			}
 			return fail(step.Phase, step.Name, err.Error())
 		}
 	}
@@ -189,10 +225,28 @@ func (e *Executor) Run(ctx context.Context, s Scenario) Result {
 			)
 			forensicsCtx, forensicsCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer forensicsCancel()
-			_ = cap.Persist(forensicsCtx, e.K, e.Cfg.Namespace, e.Cfg.FG, env.Metrics, e.tailers, failureBlock)
+			_ = cap.Persist(forensicsCtx, e.K, e.Cfg.Namespace, e.operatorNamespace(), e.Cfg.FG, env.Metrics, e.tailers, failureBlock)
 		}
 	}
 	return res
+}
+
+// skipReason reports whether err is (or wraps) a SkipError, and its reason.
+func skipReason(err error) (string, bool) {
+	var skip *SkipError
+	if errors.As(err, &skip) {
+		return skip.Reason, true
+	}
+	return "", false
+}
+
+// operatorNamespace is ExecutorConfig.OperatorNamespace, or Namespace when
+// it is unset.
+func (e *Executor) operatorNamespace() string {
+	if e.Cfg.OperatorNamespace != "" {
+		return e.Cfg.OperatorNamespace
+	}
+	return e.Cfg.Namespace
 }
 
 func (e *Executor) runWithLog(ctx context.Context, env *Env, phase Phase, name string, fn func(context.Context, *Env) error) error {
@@ -510,15 +564,16 @@ func logComponent(component, fg string) (container, selector, site string, err e
 }
 
 func (e *Executor) buildEnv(ctx context.Context, logger *slog.Logger, cap *Capture, startTime time.Time) (*Env, func(), error) {
-	creds, err := pgmysql.LoadCredentials(ctx, e.K, e.Cfg.Namespace)
+	creds, err := pgmysql.LoadCredentials(ctx, e.K, e.Cfg.Namespace, e.Cfg.FG)
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("load credentials: %w", err)
 	}
-	scraper, err := pgmetrics.NewScraper(ctx, e.K, e.Cfg.Namespace)
+	operatorNamespace := e.operatorNamespace()
+	scraper, err := pgmetrics.NewScraper(ctx, e.K, operatorNamespace)
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("metrics scraper: %w", err)
 	}
-	dragonflyPassword, err := pgdragonfly.LoadPassword(ctx, e.K, e.Cfg.Namespace)
+	dragonflyPassword, err := pgdragonfly.LoadPassword(ctx, e.K, e.Cfg.Namespace, e.Cfg.FG)
 	if err != nil {
 		scraper.Close()
 		return nil, func() {}, fmt.Errorf("load dragonfly password: %w", err)
@@ -590,15 +645,19 @@ func (e *Executor) buildEnv(ctx context.Context, logger *slog.Logger, cap *Captu
 				return nil, fmt.Errorf("log component %q: the group has no site %q", component, site)
 			}
 		}
+		namespace := e.Cfg.Namespace
+		if site == "" {
+			namespace = operatorNamespace
+		}
 		// The tailer follows the component, not a pod: after an operator
 		// kill or a site roll the assertions on its log (no TOTAL LOSS, a
 		// documented line) must read the replacement.
 		t := pglogs.New(pglogs.Source{
-			Namespace: e.Cfg.Namespace,
+			Namespace: namespace,
 			Container: container,
 			SinceTime: startTime,
 			Resolve: func(ctx context.Context) (string, error) {
-				return e.K.NewestLivePod(ctx, e.Cfg.Namespace, selector)
+				return e.K.NewestLivePod(ctx, namespace, selector)
 			},
 		}, 4096)
 		t.Start(tailerCtx, e.K)
@@ -627,7 +686,7 @@ func (e *Executor) buildEnv(ctx context.Context, logger *slog.Logger, cap *Captu
 
 	var env *Env
 	refreshMetrics := func(ctx context.Context) error {
-		fresh, err := pgmetrics.NewScraper(ctx, e.K, e.Cfg.Namespace)
+		fresh, err := pgmetrics.NewScraper(ctx, e.K, operatorNamespace)
 		if err != nil {
 			return fmt.Errorf("refresh metrics scraper: %w", err)
 		}
@@ -641,22 +700,25 @@ func (e *Executor) buildEnv(ctx context.Context, logger *slog.Logger, cap *Captu
 		return nil
 	}
 
+	chaosActions := pgchaos.New(e.K, e.Cfg.Namespace, e.Cfg.FG)
+	chaosActions.OperatorNamespace = operatorNamespace
 	env = &Env{
-		Namespace:      e.Cfg.Namespace,
-		FG:             e.Cfg.FG,
-		StartTime:      startTime,
-		Kube:           e.K,
-		Chaos:          pgchaos.New(e.K, e.Cfg.Namespace, e.Cfg.FG),
-		Wait:           pgwait.NewHelperForFG(e.K, logger, e.Cfg.FG),
-		Metrics:        scraper,
-		RefreshMetrics: refreshMetrics,
-		Logger:         logger,
-		Capture:        cap,
-		Creds:          creds,
-		MySQL:          openMySQL,
-		Sidecar:        openSidecar,
-		Logs:           openLogs,
-		Dragonfly:      openDragonfly,
+		Namespace:         e.Cfg.Namespace,
+		OperatorNamespace: operatorNamespace,
+		FG:                e.Cfg.FG,
+		StartTime:         startTime,
+		Kube:              e.K,
+		Chaos:             chaosActions,
+		Wait:              pgwait.NewHelperForFG(e.K, logger, e.Cfg.FG),
+		Metrics:           scraper,
+		RefreshMetrics:    refreshMetrics,
+		Logger:            logger,
+		Capture:           cap,
+		Creds:             creds,
+		MySQL:             openMySQL,
+		Sidecar:           openSidecar,
+		Logs:              openLogs,
+		Dragonfly:         openDragonfly,
 	}
 	e.tailers = tailerMap
 

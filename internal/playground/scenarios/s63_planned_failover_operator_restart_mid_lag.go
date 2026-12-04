@@ -793,7 +793,7 @@ func plannedRunSummary(pf *v1beta1.PlannedFailoverStatus) string {
 
 // operatorPodNames lists the operator pods currently in the namespace.
 func operatorPodNames(ctx context.Context, env *runner.Env) ([]string, error) {
-	pods, err := env.Kube.Kubernetes.CoreV1().Pods(env.Namespace).List(ctx, metav1.ListOptions{LabelSelector: pgmetrics.OperatorPodSelector})
+	pods, err := env.Kube.Kubernetes.CoreV1().Pods(env.OperatorNS()).List(ctx, metav1.ListOptions{LabelSelector: pgmetrics.OperatorPodSelector})
 	if err != nil {
 		return nil, fmt.Errorf("list operator pods: %w", err)
 	}
@@ -812,7 +812,7 @@ func waitReplacementOperatorPod(ctx context.Context, env *runner.Env, killed []s
 		return "", err
 	}
 	for {
-		pods, err := env.Kube.Kubernetes.CoreV1().Pods(env.Namespace).List(ctx, metav1.ListOptions{LabelSelector: pgmetrics.OperatorPodSelector})
+		pods, err := env.Kube.Kubernetes.CoreV1().Pods(env.OperatorNS()).List(ctx, metav1.ListOptions{LabelSelector: pgmetrics.OperatorPodSelector})
 		if err == nil {
 			if name := replacementPod(pods.Items, killed); name != "" {
 				return name, nil

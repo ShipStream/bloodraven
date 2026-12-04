@@ -14,6 +14,7 @@ type JUnitTestSuite struct {
 	Name     string          `xml:"name,attr"`
 	Tests    int             `xml:"tests,attr"`
 	Failures int             `xml:"failures,attr"`
+	Skipped  int             `xml:"skipped,attr"`
 	Errors   int             `xml:"errors,attr"`
 	Time     float64         `xml:"time,attr"`
 	Cases    []JUnitTestCase `xml:"testcase"`
@@ -26,9 +27,14 @@ type JUnitTestCase struct {
 	Classname string        `xml:"classname,attr"`
 	Time      float64       `xml:"time,attr"`
 	Failure   *junitFailure `xml:"failure,omitempty"`
+	Skipped   *junitSkipped `xml:"skipped,omitempty"`
 	// SystemOut carries the scenario's measurements (Result.Measurements),
 	// one per line; absent when it recorded none.
 	SystemOut string `xml:"system-out,omitempty"`
+}
+
+type junitSkipped struct {
+	Message string `xml:"message,attr"`
 }
 
 type junitFailure struct {
@@ -51,6 +57,10 @@ func WriteJUnit(path string, results []Result) error {
 			Classname: "playground-chaos",
 			Time:      r.Duration.Seconds(),
 			SystemOut: strings.Join(r.Measurements, "\n"),
+		}
+		if r.Skipped {
+			suite.Skipped++
+			tc.Skipped = &junitSkipped{Message: r.SkipReason}
 		}
 		if !r.Passed {
 			suite.Failures++

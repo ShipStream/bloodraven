@@ -1,0 +1,24 @@
+# Custom role for the GKE smoke test's CI service account.
+#   gcloud iam roles create bloodravenCloudSmoke --project PROJECT_ID --file ci-role.yaml
+# Bind it, plus roles/container.clusterAdmin for the Kubernetes API inside
+# the clusters the account creates (see README.md), at project level.
+title: Bloodraven cloud smoke
+description: Create, use and delete GKE smoke clusters; delete their leftover disks.
+stage: GA
+includedPermissions:
+  - container.clusters.create
+  - container.clusters.delete
+  - container.clusters.get
+  - container.clusters.list
+  - container.clusters.getCredentials
+  - container.clusters.update
+  - container.operations.get
+  - container.operations.list
+  - compute.zones.list
+  - compute.regions.get
+  - compute.regions.list
+  - compute.disks.list
+  - compute.disks.get
+  - compute.disks.delete
+  - resourcemanager.projects.get
+  - serviceusage.services.use

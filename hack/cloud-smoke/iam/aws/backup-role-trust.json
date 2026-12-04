@@ -1,0 +1,16 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CloudSmokeCiRoles",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": [
+          "arn:aws:iam::ACCOUNT_ID:role/bloodraven-cloud-smoke-eks",
+          "arn:aws:iam::ACCOUNT_ID:role/bloodraven-cloud-smoke-rosa"
+        ]
+      },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}

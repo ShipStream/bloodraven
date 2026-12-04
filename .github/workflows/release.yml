@@ -310,3 +310,23 @@ jobs:
       # (37, 68, 70), which budget 60-75m each.
       timeout-minutes: 300
       images-artifact: e2e-images
+
+  # Post-release managed-cloud smoke: the published chart and images
+  # installed the production way on fresh EKS (amd64 and Graviton), GKE, AKS
+  # and ROSA clusters, then emergency and planned failover, operator
+  # restart, reader stall, a drain of the primary's node and a backup to the
+  # cloud's object store. Every release runs it, -rc included. Like e2e-full
+  # it cannot block publishing; a failure opens or updates a `cloud-smoke`
+  # issue. A release published with GITHUB_TOKEN fires no `release` event,
+  # so it is called here rather than triggered.
+  cloud-smoke:
+    name: Post-release cloud smoke
+    needs: [publish-release]
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    uses: ./.github/workflows/_cloud-smoke.yml
+    with:
+      version: ${{ github.ref_name }}
+    secrets: inherit

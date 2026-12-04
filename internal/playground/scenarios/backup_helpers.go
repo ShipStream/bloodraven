@@ -376,6 +376,12 @@ func createMysqlBackupForProfile(ctx context.Context, env *runner.Env, name, sce
 }
 
 func createMysqlBackupVerification(ctx context.Context, env *runner.Env, name, backupName, scenarioID string, pit *v1beta1.PointInTimeVerificationSpec, query string, minResult int64) error {
+	return createMysqlBackupVerificationForProfile(ctx, env, name, backupName, scenarioID, backupE2EProfile, pit, query, minResult)
+}
+
+// createMysqlBackupVerificationForProfile creates a MysqlBackupVerification
+// of profile pinned to backupName.
+func createMysqlBackupVerificationForProfile(ctx context.Context, env *runner.Env, name, backupName, scenarioID, profile string, pit *v1beta1.PointInTimeVerificationSpec, query string, minResult int64) error {
 	keep := true
 	v := &v1beta1.MysqlBackupVerification{
 		ObjectMeta: metav1.ObjectMeta{
@@ -383,7 +389,7 @@ func createMysqlBackupVerification(ctx context.Context, env *runner.Env, name, b
 			Namespace: env.Namespace,
 			Labels: map[string]string{
 				v1beta1.FailoverGroupLabel:                           env.FG,
-				v1beta1.BackupProfileLabel:                           backupE2EProfile,
+				v1beta1.BackupProfileLabel:                           profile,
 				"playground.bloodraven.shipstream.io/scenario":       scenarioID,
 				"playground.bloodraven.shipstream.io/created-by-e2e": "true",
 			},
@@ -391,7 +397,7 @@ func createMysqlBackupVerification(ctx context.Context, env *runner.Env, name, b
 		},
 		Spec: v1beta1.MysqlBackupVerificationSpec{
 			FailoverGroupRef:        v1beta1.LocalFailoverGroupRef{Name: env.FG},
-			ProfileName:             backupE2EProfile,
+			ProfileName:             profile,
 			BackupRef:               &v1beta1.LocalMysqlBackupRef{Name: backupName},
 			KeepOnFailure:           &keep,
 			TTLSecondsAfterFinished: new(int32(0)),

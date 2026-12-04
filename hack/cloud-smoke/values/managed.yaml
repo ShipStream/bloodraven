@@ -1,0 +1,14 @@
+# Helm values the smoke test installs the released chart with. Everything
+# else is the chart's default, as a production install starts from.
+
+# Managed Kubernetes (EKS, GKE, AKS, OpenShift with hosted control planes)
+# has no control-plane nodes the cluster can schedule on, so the chart's
+# default nodeSelector (node-role.kubernetes.io/control-plane) would leave
+# the operator Pending. null removes the default; an empty map would not,
+# because Helm merges maps.
+nodeSelector: null
+tolerations: []
+
+# A CI run is not an install: keep it out of the usage report.
+telemetry:
+  enabled: false

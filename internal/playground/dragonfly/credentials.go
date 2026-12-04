@@ -10,12 +10,12 @@ import (
 )
 
 // LoadPassword returns the Dragonfly AUTH password configured on the
-// playground MFG. Empty string means AUTH is not configured.
-func LoadPassword(ctx context.Context, k *pgkube.Client, namespace string) (string, error) {
+// group. Empty string means AUTH is not configured.
+func LoadPassword(ctx context.Context, k *pgkube.Client, namespace, fg string) (string, error) {
 	if namespace == "" {
 		namespace = pgkube.PlaygroundNamespace
 	}
-	mfg, err := k.GetMFG(ctx, namespace)
+	mfg, err := k.GetMFGNamed(ctx, namespace, fg)
 	if err != nil {
 		return "", err
 	}

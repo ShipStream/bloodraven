@@ -1,0 +1,125 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  VPC for one Bloodraven smoke-test ROSA HCP cluster: a public and a private
+  subnet in each of three availability zones, an internet gateway and one
+  NAT gateway (one, not one per zone: the cluster lives for an hour).
+  Created and deleted by hack/cloud-smoke/openshift.sh; the stack's tags
+  propagate to every resource.
+Parameters:
+  ClusterName:
+    Type: String
+  AvailabilityZones:
+    Type: List<AWS::EC2::AvailabilityZone::Name>
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{Key: Name, Value: !Ref ClusterName}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  NatAddress:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatAddress.AllocationId
+      SubnetId: !Ref Public0
+  PrivateRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+  Public0:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/20
+      AvailabilityZone: !Select [0, !Ref AvailabilityZones]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: kubernetes.io/role/elb, Value: "1"}]
+  Public1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.16.0/20
+      AvailabilityZone: !Select [1, !Ref AvailabilityZones]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: kubernetes.io/role/elb, Value: "1"}]
+  Public2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.32.0/20
+      AvailabilityZone: !Select [2, !Ref AvailabilityZones]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: kubernetes.io/role/elb, Value: "1"}]
+  Private0:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.128.0/20
+      AvailabilityZone: !Select [0, !Ref AvailabilityZones]
+      Tags: [{Key: kubernetes.io/role/internal-elb, Value: "1"}]
+  Private1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.144.0/20
+      AvailabilityZone: !Select [1, !Ref AvailabilityZones]
+      Tags: [{Key: kubernetes.io/role/internal-elb, Value: "1"}]
+  Private2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.160.0/20
+      AvailabilityZone: !Select [2, !Ref AvailabilityZones]
+      Tags: [{Key: kubernetes.io/role/internal-elb, Value: "1"}]
+  Public0Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Public0, RouteTableId: !Ref PublicRoutes}
+  Public1Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Public1, RouteTableId: !Ref PublicRoutes}
+  Public2Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Public2, RouteTableId: !Ref PublicRoutes}
+  Private0Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Private0, RouteTableId: !Ref PrivateRoutes}
+  Private1Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Private1, RouteTableId: !Ref PrivateRoutes}
+  Private2Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref Private2, RouteTableId: !Ref PrivateRoutes}
+Outputs:
+  SubnetIds:
+    Description: Private then public subnet IDs, as rosa create cluster --subnet-ids takes them
+    Value: !Join [",", [!Ref Private0, !Ref Private1, !Ref Private2, !Ref Public0, !Ref Public1, !Ref Public2]]
