@@ -779,6 +779,82 @@ spec:
                         storage:
                           description: Storage selects and configures the backup destination.
                           properties:
+                            azureBlob:
+                              description: |-
+                                AzureBlob configures an Azure Blob Storage container, reached with
+                                Azure Workload Identity, the account key or a SAS token.
+                              properties:
+                                container:
+                                  description: Container is the blob container name.
+                                  maxLength: 63
+                                  minLength: 3
+                                  pattern: ^[a-z0-9](-?[a-z0-9])+$
+                                  type: string
+                                credentialsSecretName:
+                                  description: |-
+                                    CredentialsSecretName names a Secret with exactly one of the keys
+                                    AZURE_STORAGE_KEY (the account key) or AZURE_STORAGE_SAS_TOKEN (a
+                                    SAS token for the container). Omit it to use Workload Identity
+                                    (serviceAccountName).
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                                  type: string
+                                endpointURL:
+                                  description: |-
+                                    EndpointURL overrides the blob service URL, for a sovereign cloud
+                                    (https://<account>.blob.core.chinacloudapi.cn), a private endpoint or
+                                    an emulator (http://azurite:10000/<account>). Empty uses
+                                    https://<storageAccount>.blob.core.windows.net. An absolute http:// or
+                                    https:// URL without credentials, a query or a fragment.
+                                  maxLength: 512
+                                  pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: endpointURL must be at most 512 bytes
+                                      (UTF-8)
+                                    rule: bytes(self).size() <= 512
+                                prefix:
+                                  description: |-
+                                    Prefix is the blob-name prefix inside the container. Each backup
+                                    lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                                    "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                                    segments ("a//b") and "." or ".." segments are refused.
+                                  maxLength: 512
+                                  pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: prefix must be at most 512 bytes (UTF-8)
+                                    rule: bytes(self).size() <= 512
+                                serviceAccountName:
+                                  description: |-
+                                    ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                                    restore, verification and cleanup Jobs of this profile run as, and
+                                    the MySQL pods too when this profile holds the PITR archive. Annotate
+                                    it with azure.workload.identity/client-id for an identity federated
+                                    with it that may read and write the container. Empty uses the
+                                    namespace's default ServiceAccount. Changing it on the PITR archive
+                                    profile rolls the MySQL pods.
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                                  type: string
+                                storageAccount:
+                                  description: StorageAccount is the storage account
+                                    name.
+                                  maxLength: 24
+                                  minLength: 3
+                                  pattern: ^[a-z0-9]{3,24}$
+                                  type: string
+                              required:
+                              - container
+                              - storageAccount
+                              type: object
+                              x-kubernetes-validations:
+                              - message: set at most one of credentialsSecretName
+                                  (an account key or SAS token) and serviceAccountName
+                                  (Workload Identity)
+                                rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                             gcs:
                               description: |-
                                 GCS configures a Google Cloud Storage bucket, reached through the
@@ -970,16 +1046,17 @@ spec:
                               - S3
                               - PVC
                               - GCS
+                              - AzureBlob
                               type: string
                           required:
                           - type
                           type: object
                           x-kubernetes-validations:
-                          - message: exactly one of s3, pvc or gcs must be set and
-                              must match type
+                          - message: exactly one of s3, pvc, gcs or azureBlob must
+                              be set and must match type
                             rule: (self.type == 'S3') == has(self.s3) && (self.type
                               == 'PVC') == has(self.pvc) && (self.type == 'GCS') ==
-                              has(self.gcs)
+                              has(self.gcs) && (self.type == 'AzureBlob') == has(self.azureBlob)
                           - message: 'pvc.provisioned is immutable and cannot be added
                               or removed, also by changing storage.type: the operator
                               applies it only when it creates the claim; add a profile
@@ -5968,6 +6045,80 @@ spec:
                   source:
                     description: Source is a tagged reference to the artifact to restore.
                     properties:
+                      azureBlob:
+                        description: |-
+                          AzureBlob restores directly from an Azure Blob prefix: prefix names
+                          the dump's directory. As for gcs, the dump is downloaded to staging
+                          and checked against its upload manifest when it has one.
+                        properties:
+                          container:
+                            description: Container is the blob container name.
+                            maxLength: 63
+                            minLength: 3
+                            pattern: ^[a-z0-9](-?[a-z0-9])+$
+                            type: string
+                          credentialsSecretName:
+                            description: |-
+                              CredentialsSecretName names a Secret with exactly one of the keys
+                              AZURE_STORAGE_KEY (the account key) or AZURE_STORAGE_SAS_TOKEN (a
+                              SAS token for the container). Omit it to use Workload Identity
+                              (serviceAccountName).
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          endpointURL:
+                            description: |-
+                              EndpointURL overrides the blob service URL, for a sovereign cloud
+                              (https://<account>.blob.core.chinacloudapi.cn), a private endpoint or
+                              an emulator (http://azurite:10000/<account>). Empty uses
+                              https://<storageAccount>.blob.core.windows.net. An absolute http:// or
+                              https:// URL without credentials, a query or a fragment.
+                            maxLength: 512
+                            pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: endpointURL must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          prefix:
+                            description: |-
+                              Prefix is the blob-name prefix inside the container. Each backup
+                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              segments ("a//b") and "." or ".." segments are refused.
+                            maxLength: 512
+                            pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: prefix must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          serviceAccountName:
+                            description: |-
+                              ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                              restore, verification and cleanup Jobs of this profile run as, and
+                              the MySQL pods too when this profile holds the PITR archive. Annotate
+                              it with azure.workload.identity/client-id for an identity federated
+                              with it that may read and write the container. Empty uses the
+                              namespace's default ServiceAccount. Changing it on the PITR archive
+                              profile rolls the MySQL pods.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          storageAccount:
+                            description: StorageAccount is the storage account name.
+                            maxLength: 24
+                            minLength: 3
+                            pattern: ^[a-z0-9]{3,24}$
+                            type: string
+                        required:
+                        - container
+                        - storageAccount
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at most one of credentialsSecretName (an account
+                            key or SAS token) and serviceAccountName (Workload Identity)
+                          rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                       backupRef:
                         description: |-
                           BackupRef restores from a previously-completed MysqlBackup in
@@ -6132,9 +6283,11 @@ spec:
                         type: object
                     type: object
                     x-kubernetes-validations:
-                    - message: exactly one of backupRef, s3, pvc, or gcs must be set
+                    - message: exactly one of backupRef, s3, pvc, gcs, or azureBlob
+                        must be set
                       rule: '(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0)
-                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) == 1'
+                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) + (has(self.azureBlob)
+                        ? 1 : 0) == 1'
                 required:
                 - source
                 type: object
@@ -6642,6 +6795,80 @@ spec:
                   source:
                     description: Source is a tagged reference to the artifact to restore.
                     properties:
+                      azureBlob:
+                        description: |-
+                          AzureBlob restores directly from an Azure Blob prefix: prefix names
+                          the dump's directory. As for gcs, the dump is downloaded to staging
+                          and checked against its upload manifest when it has one.
+                        properties:
+                          container:
+                            description: Container is the blob container name.
+                            maxLength: 63
+                            minLength: 3
+                            pattern: ^[a-z0-9](-?[a-z0-9])+$
+                            type: string
+                          credentialsSecretName:
+                            description: |-
+                              CredentialsSecretName names a Secret with exactly one of the keys
+                              AZURE_STORAGE_KEY (the account key) or AZURE_STORAGE_SAS_TOKEN (a
+                              SAS token for the container). Omit it to use Workload Identity
+                              (serviceAccountName).
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          endpointURL:
+                            description: |-
+                              EndpointURL overrides the blob service URL, for a sovereign cloud
+                              (https://<account>.blob.core.chinacloudapi.cn), a private endpoint or
+                              an emulator (http://azurite:10000/<account>). Empty uses
+                              https://<storageAccount>.blob.core.windows.net. An absolute http:// or
+                              https:// URL without credentials, a query or a fragment.
+                            maxLength: 512
+                            pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: endpointURL must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          prefix:
+                            description: |-
+                              Prefix is the blob-name prefix inside the container. Each backup
+                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              segments ("a//b") and "." or ".." segments are refused.
+                            maxLength: 512
+                            pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: prefix must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          serviceAccountName:
+                            description: |-
+                              ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                              restore, verification and cleanup Jobs of this profile run as, and
+                              the MySQL pods too when this profile holds the PITR archive. Annotate
+                              it with azure.workload.identity/client-id for an identity federated
+                              with it that may read and write the container. Empty uses the
+                              namespace's default ServiceAccount. Changing it on the PITR archive
+                              profile rolls the MySQL pods.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          storageAccount:
+                            description: StorageAccount is the storage account name.
+                            maxLength: 24
+                            minLength: 3
+                            pattern: ^[a-z0-9]{3,24}$
+                            type: string
+                        required:
+                        - container
+                        - storageAccount
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at most one of credentialsSecretName (an account
+                            key or SAS token) and serviceAccountName (Workload Identity)
+                          rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                       backupRef:
                         description: |-
                           BackupRef restores from a previously-completed MysqlBackup in
@@ -6806,9 +7033,11 @@ spec:
                         type: object
                     type: object
                     x-kubernetes-validations:
-                    - message: exactly one of backupRef, s3, pvc, or gcs must be set
+                    - message: exactly one of backupRef, s3, pvc, gcs, or azureBlob
+                        must be set
                       rule: '(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0)
-                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) == 1'
+                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) + (has(self.azureBlob)
+                        ? 1 : 0) == 1'
                 required:
                 - confirm
                 - source
@@ -9961,6 +10190,22 @@ spec:
             : '''') && (has(self.spec.initFromBackup.source.gcs.serviceAccountName)
             ? self.spec.initFromBackup.source.gcs.serviceAccountName : '''') == (has(oldSelf.spec.initFromBackup.source.gcs.serviceAccountName)
             ? oldSelf.spec.initFromBackup.source.gcs.serviceAccountName : ''''))))
+            && (has(self.spec.initFromBackup.source.azureBlob) == has(oldSelf.spec.initFromBackup.source.azureBlob)
+            && (!has(self.spec.initFromBackup.source.azureBlob) || (self.spec.initFromBackup.source.azureBlob.storageAccount
+            == oldSelf.spec.initFromBackup.source.azureBlob.storageAccount && self.spec.initFromBackup.source.azureBlob.container
+            == oldSelf.spec.initFromBackup.source.azureBlob.container && (has(self.spec.initFromBackup.source.azureBlob.prefix)
+            ? self.spec.initFromBackup.source.azureBlob.prefix : '''') == (has(oldSelf.spec.initFromBackup.source.azureBlob.prefix)
+            ? oldSelf.spec.initFromBackup.source.azureBlob.prefix : '''') && (has(self.spec.initFromBackup.source.azureBlob.endpointURL)
+            ? self.spec.initFromBackup.source.azureBlob.endpointURL : '''') == (has(oldSelf.spec.initFromBackup.source.azureBlob.endpointURL)
+            ? oldSelf.spec.initFromBackup.source.azureBlob.endpointURL : '''') &&
+            (has(self.spec.initFromBackup.source.azureBlob.credentialsSecretName)
+            ? self.spec.initFromBackup.source.azureBlob.credentialsSecretName : '''')
+            == (has(oldSelf.spec.initFromBackup.source.azureBlob.credentialsSecretName)
+            ? oldSelf.spec.initFromBackup.source.azureBlob.credentialsSecretName :
+            '''') && (has(self.spec.initFromBackup.source.azureBlob.serviceAccountName)
+            ? self.spec.initFromBackup.source.azureBlob.serviceAccountName : '''')
+            == (has(oldSelf.spec.initFromBackup.source.azureBlob.serviceAccountName)
+            ? oldSelf.spec.initFromBackup.source.azureBlob.serviceAccountName : ''''))))
             && (has(self.spec.initFromBackup.decryption) == has(oldSelf.spec.initFromBackup.decryption)
             && (!has(self.spec.initFromBackup.decryption) || (self.spec.initFromBackup.decryption.passphraseSecretKeyRef.name
             == oldSelf.spec.initFromBackup.decryption.passphraseSecretKeyRef.name
@@ -10808,6 +11053,82 @@ spec:
                         storage:
                           description: Storage selects and configures the backup destination.
                           properties:
+                            azureBlob:
+                              description: |-
+                                AzureBlob configures an Azure Blob Storage container, reached with
+                                Azure Workload Identity, the account key or a SAS token.
+                              properties:
+                                container:
+                                  description: Container is the blob container name.
+                                  maxLength: 63
+                                  minLength: 3
+                                  pattern: ^[a-z0-9](-?[a-z0-9])+$
+                                  type: string
+                                credentialsSecretName:
+                                  description: |-
+                                    CredentialsSecretName names a Secret with exactly one of the keys
+                                    AZURE_STORAGE_KEY (the account key) or AZURE_STORAGE_SAS_TOKEN (a
+                                    SAS token for the container). Omit it to use Workload Identity
+                                    (serviceAccountName).
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                                  type: string
+                                endpointURL:
+                                  description: |-
+                                    EndpointURL overrides the blob service URL, for a sovereign cloud
+                                    (https://<account>.blob.core.chinacloudapi.cn), a private endpoint or
+                                    an emulator (http://azurite:10000/<account>). Empty uses
+                                    https://<storageAccount>.blob.core.windows.net. An absolute http:// or
+                                    https:// URL without credentials, a query or a fragment.
+                                  maxLength: 512
+                                  pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: endpointURL must be at most 512 bytes
+                                      (UTF-8)
+                                    rule: bytes(self).size() <= 512
+                                prefix:
+                                  description: |-
+                                    Prefix is the blob-name prefix inside the container. Each backup
+                                    lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                                    "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                                    segments ("a//b") and "." or ".." segments are refused.
+                                  maxLength: 512
+                                  pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: prefix must be at most 512 bytes (UTF-8)
+                                    rule: bytes(self).size() <= 512
+                                serviceAccountName:
+                                  description: |-
+                                    ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                                    restore, verification and cleanup Jobs of this profile run as, and
+                                    the MySQL pods too when this profile holds the PITR archive. Annotate
+                                    it with azure.workload.identity/client-id for an identity federated
+                                    with it that may read and write the container. Empty uses the
+                                    namespace's default ServiceAccount. Changing it on the PITR archive
+                                    profile rolls the MySQL pods.
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                                  type: string
+                                storageAccount:
+                                  description: StorageAccount is the storage account
+                                    name.
+                                  maxLength: 24
+                                  minLength: 3
+                                  pattern: ^[a-z0-9]{3,24}$
+                                  type: string
+                              required:
+                              - container
+                              - storageAccount
+                              type: object
+                              x-kubernetes-validations:
+                              - message: set at most one of credentialsSecretName
+                                  (an account key or SAS token) and serviceAccountName
+                                  (Workload Identity)
+                                rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                             gcs:
                               description: |-
                                 GCS configures a Google Cloud Storage bucket, reached through the
@@ -10999,16 +11320,17 @@ spec:
                               - S3
                               - PVC
                               - GCS
+                              - AzureBlob
                               type: string
                           required:
                           - type
                           type: object
                           x-kubernetes-validations:
-                          - message: exactly one of s3, pvc or gcs must be set and
-                              must match type
+                          - message: exactly one of s3, pvc, gcs or azureBlob must
+                              be set and must match type
                             rule: (self.type == 'S3') == has(self.s3) && (self.type
                               == 'PVC') == has(self.pvc) && (self.type == 'GCS') ==
-                              has(self.gcs)
+                              has(self.gcs) && (self.type == 'AzureBlob') == has(self.azureBlob)
                           - message: 'pvc.provisioned is immutable and cannot be added
                               or removed, also by changing storage.type: the operator
                               applies it only when it creates the claim; add a profile
@@ -15997,6 +16319,80 @@ spec:
                   source:
                     description: Source is a tagged reference to the artifact to restore.
                     properties:
+                      azureBlob:
+                        description: |-
+                          AzureBlob restores directly from an Azure Blob prefix: prefix names
+                          the dump's directory. As for gcs, the dump is downloaded to staging
+                          and checked against its upload manifest when it has one.
+                        properties:
+                          container:
+                            description: Container is the blob container name.
+                            maxLength: 63
+                            minLength: 3
+                            pattern: ^[a-z0-9](-?[a-z0-9])+$
+                            type: string
+                          credentialsSecretName:
+                            description: |-
+                              CredentialsSecretName names a Secret with exactly one of the keys
+                              AZURE_STORAGE_KEY (the account key) or AZURE_STORAGE_SAS_TOKEN (a
+                              SAS token for the container). Omit it to use Workload Identity
+                              (serviceAccountName).
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          endpointURL:
+                            description: |-
+                              EndpointURL overrides the blob service URL, for a sovereign cloud
+                              (https://<account>.blob.core.chinacloudapi.cn), a private endpoint or
+                              an emulator (http://azurite:10000/<account>). Empty uses
+                              https://<storageAccount>.blob.core.windows.net. An absolute http:// or
+                              https:// URL without credentials, a query or a fragment.
+                            maxLength: 512
+                            pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: endpointURL must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          prefix:
+                            description: |-
+                              Prefix is the blob-name prefix inside the container. Each backup
+                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              segments ("a//b") and "." or ".." segments are refused.
+                            maxLength: 512
+                            pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: prefix must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          serviceAccountName:
+                            description: |-
+                              ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                              restore, verification and cleanup Jobs of this profile run as, and
+                              the MySQL pods too when this profile holds the PITR archive. Annotate
+                              it with azure.workload.identity/client-id for an identity federated
+                              with it that may read and write the container. Empty uses the
+                              namespace's default ServiceAccount. Changing it on the PITR archive
+                              profile rolls the MySQL pods.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          storageAccount:
+                            description: StorageAccount is the storage account name.
+                            maxLength: 24
+                            minLength: 3
+                            pattern: ^[a-z0-9]{3,24}$
+                            type: string
+                        required:
+                        - container
+                        - storageAccount
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at most one of credentialsSecretName (an account
+                            key or SAS token) and serviceAccountName (Workload Identity)
+                          rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                       backupRef:
                         description: |-
                           BackupRef restores from a previously-completed MysqlBackup in
@@ -16161,9 +16557,11 @@ spec:
                         type: object
                     type: object
                     x-kubernetes-validations:
-                    - message: exactly one of backupRef, s3, pvc, or gcs must be set
+                    - message: exactly one of backupRef, s3, pvc, gcs, or azureBlob
+                        must be set
                       rule: '(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0)
-                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) == 1'
+                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) + (has(self.azureBlob)
+                        ? 1 : 0) == 1'
                 required:
                 - source
                 type: object
@@ -16671,6 +17069,80 @@ spec:
                   source:
                     description: Source is a tagged reference to the artifact to restore.
                     properties:
+                      azureBlob:
+                        description: |-
+                          AzureBlob restores directly from an Azure Blob prefix: prefix names
+                          the dump's directory. As for gcs, the dump is downloaded to staging
+                          and checked against its upload manifest when it has one.
+                        properties:
+                          container:
+                            description: Container is the blob container name.
+                            maxLength: 63
+                            minLength: 3
+                            pattern: ^[a-z0-9](-?[a-z0-9])+$
+                            type: string
+                          credentialsSecretName:
+                            description: |-
+                              CredentialsSecretName names a Secret with exactly one of the keys
+                              AZURE_STORAGE_KEY (the account key) or AZURE_STORAGE_SAS_TOKEN (a
+                              SAS token for the container). Omit it to use Workload Identity
+                              (serviceAccountName).
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          endpointURL:
+                            description: |-
+                              EndpointURL overrides the blob service URL, for a sovereign cloud
+                              (https://<account>.blob.core.chinacloudapi.cn), a private endpoint or
+                              an emulator (http://azurite:10000/<account>). Empty uses
+                              https://<storageAccount>.blob.core.windows.net. An absolute http:// or
+                              https:// URL without credentials, a query or a fragment.
+                            maxLength: 512
+                            pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: endpointURL must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          prefix:
+                            description: |-
+                              Prefix is the blob-name prefix inside the container. Each backup
+                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              segments ("a//b") and "." or ".." segments are refused.
+                            maxLength: 512
+                            pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: prefix must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          serviceAccountName:
+                            description: |-
+                              ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                              restore, verification and cleanup Jobs of this profile run as, and
+                              the MySQL pods too when this profile holds the PITR archive. Annotate
+                              it with azure.workload.identity/client-id for an identity federated
+                              with it that may read and write the container. Empty uses the
+                              namespace's default ServiceAccount. Changing it on the PITR archive
+                              profile rolls the MySQL pods.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          storageAccount:
+                            description: StorageAccount is the storage account name.
+                            maxLength: 24
+                            minLength: 3
+                            pattern: ^[a-z0-9]{3,24}$
+                            type: string
+                        required:
+                        - container
+                        - storageAccount
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at most one of credentialsSecretName (an account
+                            key or SAS token) and serviceAccountName (Workload Identity)
+                          rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                       backupRef:
                         description: |-
                           BackupRef restores from a previously-completed MysqlBackup in
@@ -16835,9 +17307,11 @@ spec:
                         type: object
                     type: object
                     x-kubernetes-validations:
-                    - message: exactly one of backupRef, s3, pvc, or gcs must be set
+                    - message: exactly one of backupRef, s3, pvc, gcs, or azureBlob
+                        must be set
                       rule: '(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0)
-                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) == 1'
+                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) + (has(self.azureBlob)
+                        ? 1 : 0) == 1'
                 required:
                 - confirm
                 - source
@@ -19990,6 +20464,22 @@ spec:
             : '''') && (has(self.spec.initFromBackup.source.gcs.serviceAccountName)
             ? self.spec.initFromBackup.source.gcs.serviceAccountName : '''') == (has(oldSelf.spec.initFromBackup.source.gcs.serviceAccountName)
             ? oldSelf.spec.initFromBackup.source.gcs.serviceAccountName : ''''))))
+            && (has(self.spec.initFromBackup.source.azureBlob) == has(oldSelf.spec.initFromBackup.source.azureBlob)
+            && (!has(self.spec.initFromBackup.source.azureBlob) || (self.spec.initFromBackup.source.azureBlob.storageAccount
+            == oldSelf.spec.initFromBackup.source.azureBlob.storageAccount && self.spec.initFromBackup.source.azureBlob.container
+            == oldSelf.spec.initFromBackup.source.azureBlob.container && (has(self.spec.initFromBackup.source.azureBlob.prefix)
+            ? self.spec.initFromBackup.source.azureBlob.prefix : '''') == (has(oldSelf.spec.initFromBackup.source.azureBlob.prefix)
+            ? oldSelf.spec.initFromBackup.source.azureBlob.prefix : '''') && (has(self.spec.initFromBackup.source.azureBlob.endpointURL)
+            ? self.spec.initFromBackup.source.azureBlob.endpointURL : '''') == (has(oldSelf.spec.initFromBackup.source.azureBlob.endpointURL)
+            ? oldSelf.spec.initFromBackup.source.azureBlob.endpointURL : '''') &&
+            (has(self.spec.initFromBackup.source.azureBlob.credentialsSecretName)
+            ? self.spec.initFromBackup.source.azureBlob.credentialsSecretName : '''')
+            == (has(oldSelf.spec.initFromBackup.source.azureBlob.credentialsSecretName)
+            ? oldSelf.spec.initFromBackup.source.azureBlob.credentialsSecretName :
+            '''') && (has(self.spec.initFromBackup.source.azureBlob.serviceAccountName)
+            ? self.spec.initFromBackup.source.azureBlob.serviceAccountName : '''')
+            == (has(oldSelf.spec.initFromBackup.source.azureBlob.serviceAccountName)
+            ? oldSelf.spec.initFromBackup.source.azureBlob.serviceAccountName : ''''))))
             && (has(self.spec.initFromBackup.decryption) == has(oldSelf.spec.initFromBackup.decryption)
             && (!has(self.spec.initFromBackup.decryption) || (self.spec.initFromBackup.decryption.passphraseSecretKeyRef.name
             == oldSelf.spec.initFromBackup.decryption.passphraseSecretKeyRef.name

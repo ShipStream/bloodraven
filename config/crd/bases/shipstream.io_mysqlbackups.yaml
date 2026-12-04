@@ -157,8 +157,9 @@ spec:
                   where the artifact is and which key encrypted it.
                 properties:
                   bucket:
-                    description: Bucket is the S3 or GCS bucket the artifact was written
-                      to.
+                    description: |-
+                      Bucket is the S3 or GCS bucket, or the Azure Blob container, the
+                      artifact was written to.
                     type: string
                   claimName:
                     description: ClaimName is the PersistentVolumeClaim the artifact
@@ -166,14 +167,16 @@ spec:
                     type: string
                   endpointURL:
                     description: |-
-                      EndpointURL is the S3 or GCS endpoint override in effect for the
-                      producing Job, empty for the provider's default endpoint.
+                      EndpointURL is the S3, GCS or Azure Blob endpoint override in effect
+                      for the producing Job, empty for the provider's default endpoint.
                     type: string
                   location:
                     description: |-
                       Location is the artifact location the producing Job wrote, e.g.
-                      "s3://bucket/prefix/backup-name/", "gs://bucket/prefix/backup-name/"
-                      or "/backups/subpath/backup-name".
+                      "s3://bucket/prefix/backup-name/", "gs://bucket/prefix/backup-name/",
+                      "azblob://account/container/prefix/backup-name/" or
+                      "/backups/subpath/backup-name". An Azure Blob location names the
+                      storage account.
                     type: string
                   passphraseSecretKeyRef:
                     description: |-
@@ -213,6 +216,7 @@ spec:
                     - S3
                     - PVC
                     - GCS
+                    - AzureBlob
                     type: string
                 required:
                 - type
@@ -584,8 +588,9 @@ spec:
                   where the artifact is and which key encrypted it.
                 properties:
                   bucket:
-                    description: Bucket is the S3 or GCS bucket the artifact was written
-                      to.
+                    description: |-
+                      Bucket is the S3 or GCS bucket, or the Azure Blob container, the
+                      artifact was written to.
                     type: string
                   claimName:
                     description: ClaimName is the PersistentVolumeClaim the artifact
@@ -593,14 +598,16 @@ spec:
                     type: string
                   endpointURL:
                     description: |-
-                      EndpointURL is the S3 or GCS endpoint override in effect for the
-                      producing Job, empty for the provider's default endpoint.
+                      EndpointURL is the S3, GCS or Azure Blob endpoint override in effect
+                      for the producing Job, empty for the provider's default endpoint.
                     type: string
                   location:
                     description: |-
                       Location is the artifact location the producing Job wrote, e.g.
-                      "s3://bucket/prefix/backup-name/", "gs://bucket/prefix/backup-name/"
-                      or "/backups/subpath/backup-name".
+                      "s3://bucket/prefix/backup-name/", "gs://bucket/prefix/backup-name/",
+                      "azblob://account/container/prefix/backup-name/" or
+                      "/backups/subpath/backup-name". An Azure Blob location names the
+                      storage account.
                     type: string
                   passphraseSecretKeyRef:
                     description: |-
@@ -640,6 +647,7 @@ spec:
                     - S3
                     - PVC
                     - GCS
+                    - AzureBlob
                     type: string
                 required:
                 - type

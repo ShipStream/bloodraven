@@ -1106,6 +1106,15 @@ const (
 	// replaced by Workload Identity. Add the service account key to the
 	// Secret, or remove `credentialsSecretName` to use Workload Identity.
 	EventGCSCredentialsIncomplete = "GCSCredentialsIncomplete"
+	// A `credentialsSecretName` an Azure Blob backup profile or restore
+	// source names is missing, or has neither or both of a non-empty
+	// `AZURE_STORAGE_KEY` and `AZURE_STORAGE_SAS_TOKEN`; the message names
+	// each Secret. `AzureBlobCredentialsReady` is `False`, and that
+	// profile's Jobs fail (and its PITR archiver, when it holds the
+	// archive, stops archiving) because a Secret is never replaced by
+	// Workload Identity. Keep exactly one of the two keys, or remove
+	// `credentialsSecretName` to use Workload Identity.
+	EventAzureBlobCredentialsIncomplete = "AzureBlobCredentialsIncomplete"
 )
 
 // Events: Operator lifecycle and license. On: MysqlFailoverGroup.

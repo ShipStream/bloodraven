@@ -49,14 +49,18 @@ import (
 //
 //	BLOODRAVEN_BACKUP_NAME             logical backup name (for logs)
 //	BLOODRAVEN_SOURCE_DIR              local staging directory
-//	BLOODRAVEN_STORAGE_TYPE            S3 | PVC | GCS
-//	BLOODRAVEN_OUTPUT_URL              S3 or GCS key prefix, or PVC mount-relative path
+//	BLOODRAVEN_STORAGE_TYPE            S3 | PVC | GCS | AzureBlob
+//	BLOODRAVEN_OUTPUT_URL              S3, GCS or Azure Blob key prefix, or PVC mount-relative path
 //	BLOODRAVEN_ENCRYPTION_ALGORITHM    algorithm identifier (AES-256-GCM)
 //	BLOODRAVEN_BACKUP_PASSPHRASE_FILE  path to a file containing the passphrase
 //	BLOODRAVEN_UPLOAD_PLAINTEXT        "1" instead of a passphrase: upload unencrypted
 //	BLOODRAVEN_GCS_BUCKET              GCS bucket (GCS storage only)
 //	BLOODRAVEN_GCS_ENDPOINT_URL        GCS endpoint override (optional)
 //	BLOODRAVEN_GCS_CREDS_DIR           mounted credentials Secret (GCS, optional)
+//	BLOODRAVEN_AZURE_ACCOUNT           storage account (Azure Blob only)
+//	BLOODRAVEN_AZURE_CONTAINER         container (Azure Blob only)
+//	BLOODRAVEN_AZURE_ENDPOINT_URL      blob service URL override (optional)
+//	BLOODRAVEN_AZURE_CREDS_DIR         mounted key or SAS Secret (Azure Blob, optional)
 //	BLOODRAVEN_S3_BUCKET               S3 bucket name (S3 storage only)
 //	BLOODRAVEN_S3_ENDPOINT_OVERRIDE    S3 endpoint override (optional)
 //	BLOODRAVEN_AWS_CREDS_DIR           directory with AWS_* files (S3 storage only)
@@ -373,6 +377,20 @@ func storageConfigFromEnv(storageType, outputURL string) (*sidecar.PITRConfig, s
 		prefix := strings.Trim(outputURL, "/")
 		display, err := backupmeta.DisplayLocation(storageType, bucket, outputURL, true)
 		return cfg, prefix, display, err
+	case "AzureBlob":
+		account, container := os.Getenv("BLOODRAVEN_AZURE_ACCOUNT"), os.Getenv("BLOODRAVEN_AZURE_CONTAINER")
+		if account == "" || container == "" {
+			return nil, "", "", fmt.Errorf("BLOODRAVEN_AZURE_ACCOUNT and BLOODRAVEN_AZURE_CONTAINER are required for Azure Blob storage")
+		}
+		cfg.Azure = &sidecar.PITRAzureConfig{
+			Account:     account,
+			Container:   container,
+			EndpointURL: os.Getenv("BLOODRAVEN_AZURE_ENDPOINT_URL"),
+			CredsDir:    os.Getenv("BLOODRAVEN_AZURE_CREDS_DIR"),
+		}
+		prefix := strings.Trim(outputURL, "/")
+		display, err := backupmeta.DisplayLocation(storageType, account+"/"+container, outputURL, true)
+		return cfg, prefix, display, err
 	case "PVC":
 		mount := os.Getenv("BLOODRAVEN_PVC_MOUNT_PATH")
 		if mount == "" {
@@ -549,12 +567,12 @@ func encryptOneAndUpload(ctx context.Context, store sidecar.ArchiveStore, key, s
 // Env contract (inputs):
 //
 //	BLOODRAVEN_TARGET_DIR              local directory to drop plaintext into
-//	BLOODRAVEN_STORAGE_TYPE            S3 | PVC | GCS
-//	BLOODRAVEN_SOURCE_PREFIX           S3 or GCS key prefix, or PVC-relative path to source objects
+//	BLOODRAVEN_STORAGE_TYPE            S3 | PVC | GCS | AzureBlob
+//	BLOODRAVEN_SOURCE_PREFIX           S3, GCS or Azure Blob key prefix, or PVC-relative path to source objects
 //	BLOODRAVEN_BACKUP_PASSPHRASE_FILE  path to a file containing the passphrase
 //	BLOODRAVEN_UPLOAD_PLAINTEXT        "1" instead of a passphrase: a plaintext upload
 //	                                   (downloadPlaintext)
-//	BLOODRAVEN_GCS_*                   as for encrypt-upload (GCS only)
+//	BLOODRAVEN_GCS_*, BLOODRAVEN_AZURE_* as for encrypt-upload
 //	BLOODRAVEN_S3_BUCKET               S3 bucket (S3 only)
 //	BLOODRAVEN_S3_ENDPOINT_OVERRIDE    S3 endpoint override (optional)
 //	BLOODRAVEN_AWS_CREDS_DIR           AWS_* directory (S3 only)
