@@ -1947,7 +1947,7 @@ A clone recipient needs a writable keyring, so the clone gate unseals it, which 
 - Do not use `Recreate` for a recipient that does not answer and whose host you have not verified outside Kubernetes, and do not force-delete the pod or delete its Node to get past `CloneRecipientRollHeld`: none of these stops an isolated mysqld, which can keep accepting writes that the clone then discards.
 - Do not start replication on a divergent recipient to make it a "healthy direct replica": it keeps its extra transactions and replicates on top of them.
 
-## 56. Pods are not created on OpenShift (`unable to validate against any security context constraint`)
+## 57. Pods are not created on OpenShift (`unable to validate against any security context constraint`)
 
 ### Symptoms
 - A site Deployment, a Dragonfly StatefulSet, or a backup, restore, verification, cleanup or `pitr-archive-check` Job has no pod. Its ReplicaSet, StatefulSet or Job has `FailedCreate` Events with `unable to validate against any security context constraint`; the `restricted-v2` part names `runAsUser` `999` or `27` (`must be in the ranges`) or the fsGroup `27`.

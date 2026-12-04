@@ -323,7 +323,7 @@ The administrator's controls are the annotations `bloodraven.shipstream.io/rollo
 - **Symptom**: a site Deployment, Dragonfly StatefulSet or backup, restore, verification or cleanup Job has no pod; its ReplicaSet, StatefulSet or Job reports `FailedCreate` with `unable to validate against any security context constraint`, and the `restricted-v2` part names `runAsUser` `999` or `27` (`must be in the ranges`) or the fsGroup `27`.
 - **Cause**: the group renders the operator's fixed IDs (`spec.idAssignment` unset or `Operator`): the sidecar as uid/gid 999 with PITR or encryption at rest, and Jobs as uid/gid/fsGroup 27. `restricted-v2` accepts only the namespace's range. The operator's own pod is refused the same way (`65532`) when the chart's `idAssignment` is not `Platform`.
 - **Probe** (read-only): `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.idAssignment}'`; `kubectl get events -n <ns> --field-selector reason=FailedCreate`; `kubectl api-resources --api-group=security.openshift.io` (non-empty on OpenShift).
-- **Action**: see [playbook 56](./references/troubleshooting_playbooks.md#56-pods-are-not-created-on-openshift-unable-to-validate-against-any-security-context-constraint). Do not grant `anyuid` or `privileged` to the namespace's ServiceAccounts as a fix.
+- **Action**: see [playbook 57](./references/troubleshooting_playbooks.md#57-pods-are-not-created-on-openshift-unable-to-validate-against-any-security-context-constraint). Do not grant `anyuid` or `privileged` to the namespace's ServiceAccounts as a fix.
 
 ## Phase 4: Standard Diagnostic Report Format
 

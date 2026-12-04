@@ -313,7 +313,7 @@ Deployment/other: some unrelated FailedCreate
 `
 	for _, withJQ := range []bool{false, true} {
 		out := runTriage(t, triageCase{}, withJQ)
-		if !strings.Contains(out, "ID assignment:       Operator (unset)") || strings.Contains(out, "playbook 56") {
+		if !strings.Contains(out, "ID assignment:       Operator (unset)") || strings.Contains(out, "playbook 57") {
 			t.Fatalf("unset idAssignment, no refusals:\n%s", out)
 		}
 		out = runTriage(t, triageCase{idAssignment: "Platform"}, withJQ)
@@ -321,7 +321,7 @@ Deployment/other: some unrelated FailedCreate
 			t.Fatalf("idAssignment Platform not reported:\n%s", out)
 		}
 		out = runTriage(t, triageCase{failedCreate: sccRefusal}, withJQ)
-		if !strings.Contains(out, "refused by SecurityContextConstraints") || !strings.Contains(out, "playbook 56") ||
+		if !strings.Contains(out, "refused by SecurityContextConstraints") || !strings.Contains(out, "playbook 57") ||
 			!strings.Contains(out, "  ReplicaSet/mysql-lion-iad-6d9f: ") || strings.Contains(out, "Deployment/other") {
 			t.Fatalf("SCC refusal not reported as expected:\n%s", out)
 		}
