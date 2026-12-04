@@ -1098,6 +1098,14 @@ const (
 	// `initFromBackup.source.s3` Secret is checked only until the
 	// bootstrap restore succeeds; after that it can be deleted.
 	EventS3CredentialsIncomplete = "S3CredentialsIncomplete"
+	// A `credentialsSecretName` a GCS backup profile names is missing, or
+	// lacks a non-empty `credentials.json`; the message names each Secret.
+	// `GCSCredentialsReady` is `False`, and that profile's backup, restore,
+	// verification and cleanup Jobs fail (and its PITR archiver, when it
+	// holds the archive, stops archiving) because a Secret is never
+	// replaced by Workload Identity. Add the service account key to the
+	// Secret, or remove `credentialsSecretName` to use Workload Identity.
+	EventGCSCredentialsIncomplete = "GCSCredentialsIncomplete"
 )
 
 // Events: Operator lifecycle and license. On: MysqlFailoverGroup.

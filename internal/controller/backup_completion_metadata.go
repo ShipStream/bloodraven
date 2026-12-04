@@ -34,7 +34,7 @@ var (
 func backupJobMainContainer(job *batchv1.Job) *corev1.Container {
 	for i := range job.Spec.Template.Spec.Containers {
 		c := &job.Spec.Template.Spec.Containers[i]
-		if c.Name == backupEncryptUploadContainerName {
+		if c.Name == backupEncryptUploadContainerName || c.Name == backupUploadContainerName {
 			return c
 		}
 	}

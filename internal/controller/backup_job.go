@@ -51,6 +51,12 @@ const (
 	// when encryption is enabled. When encryption is off, the main
 	// container keeps the legacy "mysqlsh" name.
 	backupEncryptUploadContainerName = "backup-encrypt-upload"
+	// backupUploadContainerName is the main container of a staged backup
+	// Job that uploads without encryption: an unencrypted GCS profile,
+	// which mysqlsh cannot write to. Its name differs from the encrypted
+	// uploader's because the container name is how a Job is recognized
+	// as encrypted (backupJobEncryptionChoice).
+	backupUploadContainerName = "backup-upload"
 
 	// backupStampInitContainerName writes the dump's identity stamp before
 	// the dump starts (design D-8). It is the first init container of
@@ -333,13 +339,18 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		})
 	}
 
-	// --- Plain / encrypted split ---------------------------------------
+	// --- Direct / staged split ----------------------------------------
+	//
+	// A GCS profile is always staged: mysqlsh cannot write to GCS, so it
+	// dumps to the staging volume and the operator image uploads, with
+	// encryption only when the profile asks for it.
+	staged := encrypted || in.Profile.Storage.Type == v1beta1.BackupStorageGCS
 
 	var initContainers []corev1.Container
 	var mainContainer corev1.Container
 	var volumes []corev1.Volume
 
-	if !encrypted {
+	if !staged {
 		// Legacy single-container layout. mysqlsh dumps directly to
 		// the final storage target; status.artifactStorage.location reflects that
 		// target verbatim.
@@ -406,18 +417,18 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 			SecurityContext: containerSC,
 		}
 	} else {
-		// Encrypted layout. The passphrase Secret is mounted on the
-		// uploader only; the mysqlsh dump container never sees it
-		// (defense-in-depth: a mysqlsh exploit that read files in its
-		// pod wouldn't surface the passphrase).
-		if encryption.PassphraseSecretKeyRef.Name == "" {
+		// Staged layout. The passphrase Secret of an encrypted profile is
+		// mounted on the uploader only; the mysqlsh dump container never
+		// sees it (defense-in-depth: a mysqlsh exploit that read files in
+		// its pod wouldn't surface the passphrase).
+		if encrypted && encryption.PassphraseSecretKeyRef.Name == "" {
 			return nil, fmt.Errorf("backup job: profile %q encryption requires passphraseSecretKeyRef.name", in.Profile.Name)
 		}
-		if in.DumpKeySecretName == "" {
+		if encrypted && in.DumpKeySecretName == "" {
 			return nil, fmt.Errorf("backup job: profile %q is encrypted but no dump-key snapshot was given", in.Profile.Name)
 		}
 		if operatorImageFromEnv == "" {
-			return nil, fmt.Errorf("backup job: operator image is not configured (SetOperatorImageDefaults); required for encrypted profile %q", in.Profile.Name)
+			return nil, fmt.Errorf("backup job: operator image is not configured (SetOperatorImageDefaults); required for the upload step of profile %q", in.Profile.Name)
 		}
 
 		// -------- Init container: mysqlsh → /staging -------------------
@@ -466,66 +477,72 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		})
 
 		// -------- Main container: bloodraven encrypt-upload -----------
-		passphraseVolume := corev1.Volume{
-			Name: "backup-passphrase",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName:  in.DumpKeySecretName,
-					DefaultMode: ptr32(0o400),
-					Items: []corev1.KeyToPath{
-						{
-							Key:  pitrKeySnapshotDataKey,
-							Path: backupPassphraseFileName,
-						},
-					},
-				},
-			},
-		}
-		passphraseMount := corev1.VolumeMount{
-			Name:      "backup-passphrase",
-			MountPath: backupPassphraseMountPath,
-			ReadOnly:  true,
-		}
-
 		uploadEnv := []corev1.EnvVar{
 			{Name: "BLOODRAVEN_BACKUP_NAME", Value: backup.Name},
 			{Name: "BLOODRAVEN_SOURCE_DIR", Value: backupStagingMountPath + "/" + backup.Name},
 			{Name: "BLOODRAVEN_STORAGE_TYPE", Value: string(in.Profile.Storage.Type)},
 			{Name: "BLOODRAVEN_OUTPUT_URL", Value: outputURL},
-			{
-				Name:  "BLOODRAVEN_ENCRYPTION_ALGORITHM",
-				Value: string(encryption.AlgorithmOrDefault()),
-			},
-			{
+		}
+		uploadMounts := []corev1.VolumeMount{
+			{Name: "staging", MountPath: backupStagingMountPath, ReadOnly: true},
+			{Name: "tmp", MountPath: tmpMountPath},
+		}
+		var passphraseVolume *corev1.Volume
+		uploadName := backupUploadContainerName
+		if encrypted {
+			uploadName = backupEncryptUploadContainerName
+			passphraseVolume = &corev1.Volume{
+				Name: "backup-passphrase",
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName:  in.DumpKeySecretName,
+						DefaultMode: ptr32(0o400),
+						Items: []corev1.KeyToPath{
+							{
+								Key:  pitrKeySnapshotDataKey,
+								Path: backupPassphraseFileName,
+							},
+						},
+					},
+				},
+			}
+			passphraseMount := corev1.VolumeMount{
+				Name:      "backup-passphrase",
+				MountPath: backupPassphraseMountPath,
+				ReadOnly:  true,
+			}
+			uploadEnv = append(uploadEnv,
+				corev1.EnvVar{
+					Name:  "BLOODRAVEN_ENCRYPTION_ALGORITHM",
+					Value: string(encryption.AlgorithmOrDefault()),
+				},
+				corev1.EnvVar{
+					Name:  "BLOODRAVEN_BACKUP_PASSPHRASE_FILE",
+					Value: backupPassphraseMountPath + "/" + backupPassphraseFileName,
+				},
+			)
+			uploadMounts = append(uploadMounts, passphraseMount)
+			// The stamp is BRV1-encrypted with the dump's passphrase, so the
+			// stamp init container mounts it too; mysqlsh still never sees it.
+			stampContainer.Env = append(stampContainer.Env, corev1.EnvVar{
 				Name:  "BLOODRAVEN_BACKUP_PASSPHRASE_FILE",
 				Value: backupPassphraseMountPath + "/" + backupPassphraseFileName,
-			},
+			})
+			stampContainer.VolumeMounts = append(stampContainer.VolumeMounts, passphraseMount)
+		} else {
+			uploadEnv = append(uploadEnv, corev1.EnvVar{Name: "BLOODRAVEN_UPLOAD_PLAINTEXT", Value: "1"})
 		}
+		initContainers[0] = stampContainer
 		uploadEnv = append(uploadEnv, storageEnv...)
 		if awsCredsMount != nil {
 			uploadEnv = append(uploadEnv, corev1.EnvVar{
 				Name: "BLOODRAVEN_AWS_CREDS_DIR", Value: backupAWSCredsMountPath,
 			})
 		}
-		// The uploader is the encrypted Job's final step: it adds
+		// The uploader is the staged Job's final step: it adds
 		// serverClock.end to the stamp once the upload succeeded.
 		uploadEnv = append(uploadEnv, stampEnv)
 
-		// The stamp is BRV1-encrypted with the dump's passphrase, so the
-		// stamp init container mounts it too; mysqlsh still never sees it.
-		passphraseEnv := corev1.EnvVar{
-			Name:  "BLOODRAVEN_BACKUP_PASSPHRASE_FILE",
-			Value: backupPassphraseMountPath + "/" + backupPassphraseFileName,
-		}
-		stampContainer.Env = append(stampContainer.Env, passphraseEnv)
-		stampContainer.VolumeMounts = append(stampContainer.VolumeMounts, passphraseMount)
-		initContainers[0] = stampContainer
-
-		uploadMounts := []corev1.VolumeMount{
-			{Name: "staging", MountPath: backupStagingMountPath, ReadOnly: true},
-			{Name: "tmp", MountPath: tmpMountPath},
-			passphraseMount,
-		}
 		if awsCredsMount != nil {
 			uploadMounts = append(uploadMounts, *awsCredsMount)
 		}
@@ -535,7 +552,10 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		if awsCredsVolume != nil {
 			volumes = append(volumes, *awsCredsVolume)
 		}
-		volumes = append(volumes, scriptsVolume, mysqlshHomeVolume, tmpVolume, stagingVolume, passphraseVolume)
+		volumes = append(volumes, scriptsVolume, mysqlshHomeVolume, tmpVolume, stagingVolume)
+		if passphraseVolume != nil {
+			volumes = append(volumes, *passphraseVolume)
+		}
 		volumes = append(volumes, storageVolumes...)
 		if fg.Spec.TLS != nil {
 			volumes = append(volumes, corev1.Volume{
@@ -547,7 +567,7 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		}
 
 		mainContainer = corev1.Container{
-			Name:            backupEncryptUploadContainerName,
+			Name:            uploadName,
 			Image:           operatorImageFromEnv,
 			Command:         operatorCommand("encrypt-upload"),
 			Env:             uploadEnv,
@@ -593,6 +613,13 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 				},
 			},
 		},
+	}
+	if in.Profile.Storage.Type == v1beta1.BackupStorageGCS {
+		access, err := gcsAccessForProfile(&in.Profile)
+		if err != nil {
+			return nil, err
+		}
+		access.applyIdentity(&job.Spec.Template.Spec)
 	}
 
 	return job, nil
@@ -814,6 +841,19 @@ func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.Backup
 			env = append(env, corev1.EnvVar{Name: "AWS_REGION", Value: s3.Region})
 		}
 		return outputURL, env, nil, nil, nil
+
+	case v1beta1.BackupStorageGCS:
+		access, err := gcsAccessForProfile(&profile)
+		if err != nil {
+			return "", nil, nil, nil, err
+		}
+		// The bucket-relative key prefix, normalized as for S3; the
+		// uploader records gs://<bucket>/<key>/.
+		prefix := strings.Trim(profile.Storage.GCS.Prefix, "/")
+		if prefix != "" {
+			prefix += "/"
+		}
+		return prefix + backupName, access.jobEnv(), access.jobVolumes(), access.jobMounts(), nil
 
 	case v1beta1.BackupStoragePVC:
 		pvc := profile.Storage.PVC

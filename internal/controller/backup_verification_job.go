@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/backupmeta"
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
 	"github.com/shipstream/bloodraven/internal/pitrplan"
 )
@@ -250,7 +251,24 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 	// Job mounts them. PVC-hosted backups need the backup PVC mounted
 	// read-only so mysqlsh util.loadDump() can read the on-disk dump.
 	awsCredsSecret := ""
+	var (
+		gcsSource *gcsAccess
+		identity  podIdentity
+	)
 	switch storage.Type {
+	case v1beta1.BackupStorageGCS:
+		// mysqlsh cannot read GCS: the dump is downloaded to staging by
+		// the decrypt-download step below, in plaintext mode unless the
+		// backup is encrypted.
+		profile := in.Profile
+		access, err := gcsAccessForArtifact(storage, &profile)
+		if err != nil {
+			return nil, fmt.Errorf("verification job: backup %q: %w", backup.Name, err)
+		}
+		gcsSource = &access
+		if err := identity.need(gcsSource, fmt.Sprintf("the dump of backup %q", backup.Name)); err != nil {
+			return nil, fmt.Errorf("verification job: %w", err)
+		}
 	case v1beta1.BackupStorageS3:
 		if in.Profile.Storage.S3 == nil {
 			return nil, fmt.Errorf("verification job: backup %q is on S3 but profile %q has no s3 config",
@@ -316,6 +334,9 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 	if pitrFrags.InitContainer != nil {
 		initContainers = append(initContainers, *pitrFrags.InitContainer)
 	}
+	if err := identity.need(pitrFrags.GCSIdentity, "the PITR archive"); err != nil {
+		return nil, fmt.Errorf("verification job: %w", err)
+	}
 
 	// -------- Decryption wiring -------------------------------------
 	//
@@ -327,9 +348,9 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 	// Never fall back to the profile's live encryption.passphraseSecretKeyRef:
 	// it may hold other bytes since the backup ran, and an encrypted
 	// backup that recorded no key is refused (PITRBackupDumpKeyMissing).
-	if dumpKey != nil {
+	if dumpKey != nil || gcsSource != nil {
 		if operatorImageFromEnv == "" {
-			return nil, fmt.Errorf("verification job: operator image is not configured (SetOperatorImageDefaults); required for encrypted verification")
+			return nil, fmt.Errorf("verification job: operator image is not configured (SetOperatorImageDefaults); required for encrypted or GCS verification")
 		}
 
 		const decryptDir = "/restore-decrypted"
@@ -339,35 +360,53 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 			Name:         "restore-decrypted",
 			VolumeSource: corev1.VolumeSource{EmptyDir: stagingEmptyDirSource(fg.Spec.Backup)},
 		})
-		passRef := *dumpKey
-		volumes = append(volumes, corev1.Volume{
-			Name: "backup-passphrase",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName:  passRef.Name,
-					DefaultMode: ptr32(0o400),
-					Items: []corev1.KeyToPath{
-						{
-							Key:  passRef.PassphraseSecretKeyOrDefault(),
-							Path: backupPassphraseFileName,
-						},
-					},
-				},
-			},
-		})
-
 		decEnv := []corev1.EnvVar{
 			{Name: "BLOODRAVEN_TARGET_DIR", Value: decryptDir},
 			{Name: "BLOODRAVEN_STORAGE_TYPE", Value: string(storage.Type)},
-			{Name: "BLOODRAVEN_BACKUP_PASSPHRASE_FILE", Value: backupPassphraseMountPath + "/" + backupPassphraseFileName},
 		}
 		decMounts := []corev1.VolumeMount{
 			{Name: "restore-decrypted", MountPath: decryptDir},
-			{Name: "backup-passphrase", MountPath: backupPassphraseMountPath, ReadOnly: true},
-			{Name: "tmp", MountPath: tmpMountPath},
 		}
+		if dumpKey != nil {
+			passRef := *dumpKey
+			volumes = append(volumes, corev1.Volume{
+				Name: "backup-passphrase",
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName:  passRef.Name,
+						DefaultMode: ptr32(0o400),
+						Items: []corev1.KeyToPath{
+							{
+								Key:  passRef.PassphraseSecretKeyOrDefault(),
+								Path: backupPassphraseFileName,
+							},
+						},
+					},
+				},
+			})
+			decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_BACKUP_PASSPHRASE_FILE", Value: backupPassphraseMountPath + "/" + backupPassphraseFileName})
+			decMounts = append(decMounts, corev1.VolumeMount{Name: "backup-passphrase", MountPath: backupPassphraseMountPath, ReadOnly: true})
+		} else {
+			decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_UPLOAD_PLAINTEXT", Value: "1"})
+		}
+		decMounts = append(decMounts, corev1.VolumeMount{Name: "tmp", MountPath: tmpMountPath})
 
 		switch storage.Type {
+		case v1beta1.BackupStorageGCS:
+			_, key, ok := backupmeta.SplitGCSLocation(storage.Location)
+			if !ok {
+				return nil, fmt.Errorf("verification job: backup %q records GCS location %q, not gs://<bucket>/<key>/", backup.Name, storage.Location)
+			}
+			decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_SOURCE_PREFIX", Value: literalArtifactEnvValue(strings.Trim(key, "/"))})
+			decEnv = append(decEnv, gcsSource.jobEnv()...)
+			volumes = append(volumes, gcsSource.jobVolumes()...)
+			decMounts = append(decMounts, gcsSource.jobMounts()...)
+			for i, e := range env {
+				if e.Name == "BLOODRAVEN_INPUT_URL" {
+					env[i].Value = decryptDir
+					break
+				}
+			}
 		case v1beta1.BackupStorageS3:
 			_, prefix := splitS3Location(storage.Location)
 			decEnv = append(decEnv,
@@ -545,6 +584,7 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 			},
 		},
 	}
+	identity.apply(&job.Spec.Template.Spec)
 	setTerminationMessageLimit(&job.Spec.Template.Spec)
 	return job, nil
 }
