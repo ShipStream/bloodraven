@@ -1916,3 +1916,27 @@ Every run skipped REPLTAKEOVER. The picker's log line showed the tagged set pars
 - The operator pod and container are the same before and after.
 
 **Cleanup**: Deletes the fixture ConfigMap in the foreground, which removes the group and its claims. A run whose process has no record of the fixture deletes every labelled one, so a killed run's group does not linger.
+
+### 80. Node Drain of the Primary {#80-node-drain-of-the-primary}
+**Category**: Infrastructure maintenance (managed-cloud smoke) | **Risk**: Medium | **Automated**: `80-node-drain-primary-failover` (full profile, cloud smoke)
+
+**Hypothesis**: Draining the node that runs the primary, as a node-pool upgrade or `kubectl drain --ignore-daemonsets --delete-emptydir-data --force` does, leaves the primary's pod Pending when that node is the only schedulable node of the site's zone (its volume is zonal and its pod is pinned to the zone). The group fails over to the peer like scenario 01, under the same write load and RTO budget. The operator's own pod may be on the drained node; the failover then also waits for its replacement.
+
+**Precheck**: the shared baseline, and the primary's node is the one schedulable node labelled with the site's `topology.kubernetes.io/zone` (with a second node the outcome would depend on timing; the precheck fails and names the nodes).
+
+**Injection**: the write load and probe of scenario 01, then cordon the node (stamped with `playground.bloodraven.shipstream.io/cordoned-by-chaos`) and evict every pod on it except DaemonSet pods and static-pod mirrors through the Eviction API, retrying while a PodDisruptionBudget refuses, and wait until they are gone (3-minute bound). The site must have no running pod afterwards.
+
+**Verify**: as scenario 01: `activeSite` flips to the peer with exactly one writable site, `bloodraven_failovers_total{target_site=<peer>}` increments, `failover complete` is logged, and the new primary acknowledges its first write within the failover budget of the drain's start. A drain that evicted the operator is recorded as a measurement.
+
+**Cleanup**: the revert uncordons the node (only a node the scenario cordoned; the global recover uncordons any node carrying the annotation), then as scenario 01: wait for the old primary to rejoin as a replica, reclone it if the load left it diverged, drop the schema.
+
+### 81. Backup Verification Against the Install's Object Store {#81-backup-verification-against-the-installs-object-store}
+**Category**: Backup (managed-cloud smoke) | **Risk**: Low | **Automated**: `81-backup-verification-object-store` (full profile, cloud smoke)
+
+**Hypothesis**: A `MysqlBackup` of the install's object-store profile (S3 on EKS and ROSA; GCS or Azure Blob where a release supports them) succeeds with its artifact in that store, a pinned `MysqlBackupVerification` restores it and finds the marker rows, and deleting the backup removes the artifact. Unlike scenario 30 it brings no store of its own and does not patch the group: the profile is part of the install.
+
+**Precheck**: the profile named by `BLOODRAVEN_CHAOS_BACKUP_PROFILE` (default `object-store`) exists and is not a PVC profile, and a replica replicates. Without the profile the scenario is **skipped**, with `BLOODRAVEN_CHAOS_BACKUP_SKIP_REASON` when the install gave one ("GCS backup storage is not yet supported by Bloodraven X"). The playground has no such profile, so the full profile reports it skipped.
+
+**Verify**: the backup reaches `Succeeded` with `artifactStorage.type` equal to the profile's storage type and a location that names the backup; the verification reaches `Succeeded` pinned to that backup (name and UID) with the sanity check `Passed` at 2 rows and `Verified=True`.
+
+**Cleanup**: delete the verification, then the backup, waiting for the operator's artifact-cleanup Job (a store the operator can write but not delete from fails here); drop the marker schema.

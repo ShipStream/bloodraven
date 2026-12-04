@@ -1,0 +1,34 @@
+# Manual re-run of the managed-cloud smoke test against a version that is
+# already published (release.yml runs it after every release on its own).
+#
+#   gh workflow run cloud-smoke.yml -f version=1.9.0-rc.1 -f platforms=eks,gke
+name: Cloud smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published release to test (1.9.0, v1.9.0-rc.1)"
+        required: true
+        type: string
+      platforms:
+        description: "Comma-separated: eks, eks-arm64, gke, aks, openshift"
+        required: false
+        default: "eks,eks-arm64,gke,aks,openshift"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  cloud-smoke:
+    name: Cloud smoke
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    uses: ./.github/workflows/_cloud-smoke.yml
+    with:
+      version: ${{ inputs.version }}
+      platforms: ${{ inputs.platforms }}
+    secrets: inherit

@@ -1,0 +1,11 @@
+{
+  "Rules": [
+    {
+      "ID": "expire-cloud-smoke-backups",
+      "Status": "Enabled",
+      "Filter": {"Prefix": "cloud-smoke/"},
+      "Expiration": {"Days": 7},
+      "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}
+    }
+  ]
+}

@@ -93,6 +93,7 @@ Steps:
 4. **Cosign image signing** — Keyless OIDC signing via Sigstore (no secrets required).
 5. **Helm chart** — Updates `Chart.yaml` `version`/`appVersion` from the tag, packages the chart, then publishes it to both GitHub Pages and GHCR OCI. The chart is not signed; only the images are.
 6. **Publish release** — After Docker and Helm jobs both succeed, the draft release is published. If either fails, the release remains in draft state.
+7. **Post-release checks** — After publishing, and unable to block it: `e2e-full` (the release E2E profile on kind) and `cloud-smoke` (the published chart and images on EKS, EKS Graviton, GKE, AKS and ROSA; see below). Both run for prereleases too.
 
 Release output locations:
 
@@ -165,7 +166,7 @@ Profiles:
 |---|---|---|
 | `smoke` | 4 (~5 min) | PR label gate, release gate, fast feedback |
 | `release` | 28, one job | Nightly and post-release |
-| `full` | All registered except quarantined (63), four shard jobs | Full regression (manual dispatch only) |
+| `full` | All registered except quarantined, four shard jobs | Full regression (manual dispatch only) |
 
 **Full profile shards.** One job cannot finish the full profile inside its timeout (#236), so `e2e.yml` runs it in a job of its own, `e2e-full`: a matrix of four jobs named `e2e-full (N) / Real-cluster E2E (full N/4)`. The `e2e` job (smoke, release) is skipped for `profile=full`. Each creates its own kind cluster and runs `playground-chaos run-all --profile=full --shard=N/4`. The runner assigns the scenarios (`runner.SelectShard`): the parts are disjoint, their union is the profile, and they are balanced by each scenario's `Timeout` plus a reset allowance (the runner keeps no measured durations). `./bin/playground-chaos list --profile=full --shard=N/4` prints a part. Go tests pin the layout: `TestProfileShardsCoverProfile` (no scenario can fall out of every shard) and `TestFullProfileShardsFitCIJob` (each shard's budget fits the 300-minute job timeout; when it fails, add a shard to the matrix list and raise `shards` in `e2e.yml`). A failed shard fails the run; the other shards still finish (`fail-fast: false`). Artifacts are per shard: `e2e-full-shard-N-of-4-junit`, `-forensics`, `-kind-logs`, `-setup-logs`.
 
@@ -174,6 +175,27 @@ Every E2E job writes a per-scenario table (pass, fail, not run) to its job summa
 The release workflow (`.github/workflows/release.yml`) blocks publishing on both the smoke failover gate and the dedicated encryption adoption/rotation gate. The broader release profile still runs after publishing for extended validation.
 
 **Permissions:** `contents: read` (default)
+
+---
+
+### `cloud-smoke.yml` / `_cloud-smoke.yml` / `cloud-smoke-reaper.yml` — Managed-Cloud Smoke
+
+**Triggers:** `_cloud-smoke.yml` is called by `release.yml` after every published release (`-rc` included) and by `cloud-smoke.yml`, a manual dispatch with `version` (a published release) and `platforms` (comma-separated `eks`, `eks-arm64`, `gke`, `aks`, `openshift`). Never on pull requests, pushes or a schedule. `cloud-smoke-reaper.yml` is scheduled every 6 hours and can be dispatched (dry run by default when dispatched).
+
+**Permissions:** `contents: read`; `id-token: write` for the cloud OIDC logins; `issues: write` for the report job.
+
+Jobs of `_cloud-smoke.yml`:
+
+| Job | Description |
+|---|---|
+| `plan` | Picks the requested platforms whose credentials are configured; each missing one gets a notice and a "skipped" row in the report |
+| `smoke` | One job per platform: create a cluster, install the release the production way (`hack/cloud-smoke/install.sh`), run the scenarios, collect diagnostics on failure, tear down (`if: always()`), upload `cloud-smoke-<platform>` (JUnit, forensics, facts, diagnostics) |
+| `teardown` | Tears each platform down again, also when the smoke job was cancelled or timed out; a no-op when nothing is left |
+| `report` | Job summary table per platform (Kubernetes version, node arch, passed/failed/skipped, durations); on any failure opens, or comments on, the issue `Cloud smoke failed for v<version>` labelled `cloud-smoke` |
+
+A failure does not block or roll back the release. The reaper deletes only resources tagged `owner=bloodraven-ci` whose names start with `br-smoke-` and whose `created-at` tag is older than their `ttl-hours` tag (6 h).
+
+Credentials live in the `cloud-smoke` environment: OIDC roles for AWS, GCP and Azure, and one secret, `CLOUD_SMOKE_ROSA_TOKEN`, for ROSA. The variable list, least-privilege policies (`hack/cloud-smoke/iam/`), cost per run and how to run one platform from a workstation are in [`hack/cloud-smoke/README.md`](../../hack/cloud-smoke/README.md).
 
 ---
 
@@ -206,4 +228,5 @@ Weekly automated dependency updates for:
 | Name | Required by | Description |
 |---|---|---|
 | `GITHUB_TOKEN` | All workflows | Automatically provided by GitHub Actions |
+| `CLOUD_SMOKE_*` variables, secret `CLOUD_SMOKE_ROSA_TOKEN` | `_cloud-smoke.yml`, `cloud-smoke-reaper.yml` | In the `cloud-smoke` environment; optional per platform (see `hack/cloud-smoke/README.md`) |
 Cosign signing uses keyless OIDC and relies only on `id-token: write` permission.
