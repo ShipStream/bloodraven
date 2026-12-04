@@ -24,7 +24,7 @@ useSeoMeta({
     + 'failover, fencing, multi-site, backups, security, observability and failure testing.',
 })
 
-const asOf = '4 November 2026'
+const asOf = '3 December 2026'
 
 type Tone = 'g' | 'p' | 'b' | 'n'
 interface Operator { id: string, name: string, meta: string, href: string }
@@ -32,17 +32,17 @@ interface Row { label: string, cells: string[] }
 interface Section { title: string, rows: Row[] }
 
 const operators: Operator[] = [
-  { id: 'bloodraven', name: 'Bloodraven', meta: 'ShipStream · v1.6.0', href: 'https://github.com/ShipStream/bloodraven' },
-  { id: 'oracle', name: 'Oracle MySQL Operator', meta: 'InnoDBCluster · 26.10.0-2.3.1', href: 'https://github.com/mysql/mysql-operator' },
+  { id: 'bloodraven', name: 'Bloodraven', meta: 'ShipStream · v1.8.3', href: 'https://github.com/ShipStream/bloodraven' },
+  { id: 'oracle', name: 'Oracle MySQL Operator', meta: 'InnoDBCluster · 26.10.0.1-2.3.2', href: 'https://github.com/mysql/mysql-operator' },
   { id: 'pxc', name: 'Percona PXC', meta: 'XtraDB Cluster · v1.20.0', href: 'https://github.com/percona/percona-xtradb-cluster-operator' },
   { id: 'ps', name: 'Percona PS', meta: 'Percona Server · v1.3.0', href: 'https://github.com/percona/percona-server-mysql-operator' },
   { id: 'moco', name: 'MOCO', meta: 'Cybozu · v0.38.0', href: 'https://github.com/cybozu-go/moco' },
-  { id: 'vitess', name: 'Vitess Operator', meta: 'PlanetScale · v2.17.1', href: 'https://github.com/planetscale/vitess-operator' },
+  { id: 'vitess', name: 'Vitess Operator', meta: 'PlanetScale · v2.17.2', href: 'https://github.com/planetscale/vitess-operator' },
   { id: 'mariadb', name: 'mariadb-operator', meta: 'Community · 26.10.2', href: 'https://github.com/mariadb-operator/mariadb-operator' },
   { id: 'kubeblocks', name: 'KubeBlocks MySQL', meta: 'ApeCloud · v1.0.2', href: 'https://github.com/apecloud/kubeblocks-addons' },
-  { id: 'kubedb', name: 'KubeDB MySQL', meta: 'AppsCode · v2026.10.12', href: 'https://kubedb.com/kubernetes/databases/run-and-manage-mysql-on-kubernetes/' },
-  { id: 'charmed', name: 'Charmed MySQL K8s', meta: 'Canonical · rev457', href: 'https://github.com/canonical/mysql-operators' },
-  { id: 'tungsten', name: 'Tungsten Operator', meta: 'Continuent · commercial', href: 'https://docs.continuent.com/operator/' },
+  { id: 'kubedb', name: 'KubeDB MySQL', meta: 'AppsCode · v2026.11.15', href: 'https://kubedb.com/kubernetes/databases/run-and-manage-mysql-on-kubernetes/' },
+  { id: 'charmed', name: 'Charmed MySQL K8s', meta: 'Canonical · 8.4 rev470', href: 'https://github.com/canonical/mysql-operators' },
+  { id: 'tungsten', name: 'Tungsten Operator', meta: 'Continuent · 8.0.0, commercial', href: 'https://docs.continuent.com/operator/' },
 ]
 
 const gh = (repo: string, n: number) =>
@@ -78,12 +78,12 @@ const sections: Section[] = [
         'g|Yes; turnkey multi-cluster is commercial',
         'p|Yes; MaxScale 25.x and the Enterprise operator are commercial',
         'p|Yes, under AGPL; an Enterprise edition exists',
-        'b|No. The free community licence ended in 2024; trials are 30 days',
+        'b|No. The free community licence ended in 2024; free only for dev and test databases that live under 30 days',
         'g|Yes',
         'b|No',
       ] },
       { label: 'Features behind a paid tier', cells: [
-        'g|None. No licence server or activation',
+        'g|None. No licence server or activation. An anonymous daily usage report is on by default and can be turned off. <a href="/docs/configuration/usage-reporting">Usage reporting</a>',
         'b|Physical and incremental backup (MEB), PITR, ClusterSet, Vault/KMIP/OCI keyrings, audit log',
         'g|None',
         'g|None',
@@ -105,7 +105,7 @@ const sections: Section[] = [
         'n|MariaDB Enterprise, not published',
         'n|Enterprise, not published',
         'n|Per GB of database memory, 100 GB minimum',
-        'n|Ubuntu Pro support from $500 per node per year',
+        'n|Ubuntu Pro from $500 per machine per year; 24/7 support $3,400',
         'n|Up to $8,400 per node per year, plus support',
       ] },
     ],
@@ -123,31 +123,31 @@ const sections: Section[] = [
         'g|2022',
         'p|2022; the project still labels itself alpha',
         'g|2018',
-        'g|2021',
+        'g|First stable 2023',
         'p|GA May 2025',
       ] },
       { label: 'Releases in the last 12 months', cells: [
-        'g|27',
-        'g|About 8, quarterly',
+        'g|30',
+        'g|9, on 5 dates',
         'p|3',
-        'g|4',
+        'p|3',
         'g|8',
         'p|3',
         'g|7',
-        'p|1 GA, 70 alpha and beta',
-        'g|Frequent',
-        'p|About 4',
-        'n|Not published',
+        'p|1 GA, 66 alpha and beta',
+        'g|7 GA, 10 release candidates',
+        'g|6',
+        'b|None since 8.0.0 (May 2025)',
       ] },
       { label: 'GitHub stars / contributors', cells: [
         'b|New project; one primary maintainer',
-        'p|947 / 16',
+        'p|948 / 16',
         'p|625 / about 88',
-        'p|234 / about 34',
-        'p|385 / about 47',
-        'p|374 / about 71 (Vitess: 21k stars)',
-        'g|1,033 / about 96',
-        'g|3,162 / about 108',
+        'p|235 / about 34',
+        'p|386 / about 47',
+        'p|375 / about 73 (Vitess: 21k stars)',
+        'g|1,044 / about 96',
+        'g|3,179 / about 108',
         'n|Source is private',
         'p|New monorepo / 31',
         'n|Closed source',
@@ -159,11 +159,11 @@ const sections: Section[] = [
         'p|v1; async mode in tech preview',
         'p|v1beta2',
         'p|v2',
-        'g|Stable',
+        'p|v1alpha1',
         'p|v1 with addon churn',
         'g|v1',
         'n|Juju charm',
-        'n|Not published',
+        'p|v1alpha1',
       ] },
     ],
   },
@@ -180,13 +180,13 @@ const sections: Section[] = [
         'n|MariaDB 10.6 and later only',
         'p|MySQL 5.7, 8.0, 8.4',
         'g|MySQL 5.7 to 9.7',
-        'p|8.0 stable; 8.4 in candidate',
+        'p|MySQL 8.0, 8.4',
         'n|MySQL, Percona, MariaDB',
       ] },
       { label: 'Platforms in CI', cells: [
         'p|kind (Kubernetes 1.35) in public CI; managed clouds not tested',
-        'p|minikube, k3d, kind, OKE, OpenShift in internal CI',
-        'g|GKE, EKS, AKS, OpenShift, DOKS, Minikube',
+        'p|minikube, k3d, kind in internal CI',
+        'g|GKE, EKS, AKS, OpenShift, Minikube',
         'g|GKE, EKS, DOKS, OpenShift, Rancher, Minikube',
         'p|kind, Kubernetes 1.34 to 1.36',
         'p|kind',
@@ -200,7 +200,7 @@ const sections: Section[] = [
         'p|Multi-arch images; not tested in end-to-end CI',
         'p|Multi-arch images',
         'g|Yes',
-        'b|Not documented',
+        'g|Yes, certified ARM64 images',
         'g|Yes',
         'p|Vitess images',
         'g|Yes',
@@ -231,7 +231,7 @@ const sections: Section[] = [
         'g|2 sites',
         'p|3',
         'p|3',
-        'p|3 (Group Replication), 2 (async)',
+        'p|3 (Group Replication); async: 2 MySQL plus 3 Orchestrator',
         'p|3',
         'p|2 or more per shard',
         'p|2 (async), 3 (Galera)',
@@ -266,8 +266,8 @@ const sections: Section[] = [
         'g|Yes',
         'n|Not documented',
         'g|Yes',
-        'p|Through ClusterSet',
-        'g|Yes, including other databases',
+        'b|No; migrate with a dump or backup restore',
+        'p|Tungsten Replicator can; not documented for the operator',
       ] },
     ],
   },
@@ -288,9 +288,9 @@ const sections: Section[] = [
         'n|Tungsten Manager, by quorum',
       ] },
       { label: 'Documented failover time', cells: [
-        'g|About 6 s to detect plus up to 30 s relay-log drain. <a href="/docs/operations/failure-mode-matrix">Failure-mode matrix</a>',
+        'g|About 6 s to detect plus up to 30 s for the replica to catch up. <a href="/docs/operations/failure-mode-matrix">Failure-mode matrix</a>',
         `b|Not documented. Open reports describe a 2-minute failover and a 22-minute write outage (${gh(ORA, 69)})`,
-        'g|About 5 s for Galera, then 10 to 30 s for HAProxy',
+        'g|About 5 s for Galera, then 10 to 20 s for HAProxy',
         'p|Group Replication: seconds. Async: waits to recover the old primary\'s binlogs, up to a 1 h default timeout',
         'b|Not documented',
         'p|Seconds; no figure published',
@@ -301,7 +301,7 @@ const sections: Section[] = [
         'b|Not published',
       ] },
       { label: 'Data loss on unplanned failover', cells: [
-        'p|Possible, bounded by replica lag. The lost transactions are recorded in status. <a href="/docs/architecture/durability-and-rpo">Durability and RPO</a>',
+        'p|None while the old primary still answers: it is fenced and the replica must catch up before it is promoted. Possible when the primary is gone, bounded by replica lag; the lost transactions are recorded in status. <a href="/docs/architecture/durability-and-rpo">Durability and RPO</a>',
         'g|None inside one cluster; possible on a forced cross-cluster failover',
         'g|None inside one cluster; possible across sites',
         'g|None with Group Replication. Async: none if the old pod is still reachable, otherwise wait or force with loss',
@@ -333,8 +333,8 @@ const sections: Section[] = [
         'p|Quorum with Group Replication; async relies on <code>read_only</code> and refuses a forced promotion while the old primary is writable',
         'g|Stops replication on every replica so the old primary cannot get acknowledgements',
         'p|Semi-sync acknowledgements; no STONITH',
-        'b|<code>read_only</code> on demotion only',
-        `b|Open report: pods start writable (${gh('apecloud/kubeblocks-addons', 3103)})`,
+        'b|<code>read_only</code> on demotion; read-only boot is opt-in and off by default',
+        `p|Followers set read-only before readiness; open report of a writable window before the first election (${gh('apecloud/kubeblocks-addons', 3103)})`,
         'p|Quorum with Group Replication',
         'p|Quorum; docs acknowledge split-brain after a partition',
         'p|Quorum',
@@ -346,7 +346,7 @@ const sections: Section[] = [
         'b|Not documented',
         'p|Detected and excluded; recloning is manual',
         'p|Excluded from promotion; no automatic reclone',
-        `b|Optional reseed on one error code; open report of forked GTID history (${gh(MDB, 2013)})`,
+        `b|Optional reseed on error 1236 or a replication error lasting 5 min; open report of forked GTID history (${gh(MDB, 2013)})`,
         'b|Not documented',
         'g|Repaired by pseudo-transaction or clone',
         'n|Handled by Group Replication',
@@ -450,7 +450,7 @@ const sections: Section[] = [
         'g|XtraBackup, VolumeSnapshot or mydumper',
         'g|XtraBackup, logical or VolumeSnapshot',
         'g|XtraBackup',
-        'p|Vendor tool',
+        'g|XtraBackup or mysqldump',
       ] },
       { label: 'Storage targets', cells: [
         'p|S3 and S3-compatible, PVC',
@@ -475,7 +475,7 @@ const sections: Section[] = [
         'p|Replication topology only, with open bug reports',
         'g|Yes',
         'g|Yes',
-        'b|Disabled on 8.4',
+        'p|8.0 only; dropped from 8.4',
         'n|Not documented',
       ] },
       { label: 'Automated restore testing', cells: [
@@ -521,7 +521,7 @@ const sections: Section[] = [
         'p|New cluster only',
         'g|Same or different database',
         'p|In place',
-        'p|In place, with manual steps',
+        'p|New cluster, or reset one node, with manual steps',
       ] },
     ],
   },
@@ -530,12 +530,12 @@ const sections: Section[] = [
     rows: [
       { label: 'Rolling MySQL upgrade', cells: [
         'g|Standby first, then a no-loss handoff; writes pause for up to about 30 s',
-        'g|Yes', 'g|Yes, with automatic minor upgrades', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes',
+        'g|Yes', 'g|Yes, with automatic minor upgrades', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'n|Not documented',
       ] },
       { label: 'Configuration changes on a live cluster', cells: [
         'g|Reconciled',
         `b|Open reports: ignored (${gh(ORA, 63)}, ${gh(ORA, 56)})`,
-        'g|Yes', 'g|Yes, without restart where possible', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes',
+        'g|Yes', 'g|Yes, without restart where possible', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'g|Yes', 'n|Not documented',
       ] },
       { label: 'Command-line tool', cells: [
         'g|<code>kubectl bloodraven</code> for status, promote, reclone, backup, verify and storage migration. <a href="/docs/operations/kubectl-plugin">kubectl plugin</a>',
@@ -554,7 +554,7 @@ const sections: Section[] = [
         'g|MysqlDatabase: database, owner, users, grants, limits',
         'b|No',
         'p|Users in the cluster resource',
-        'p|Users in the cluster resource',
+        'p|Users and grants in the cluster resource; no database resource',
         'b|No',
         'p|Keyspaces',
         'g|Database, User and Grant resources',
@@ -578,7 +578,7 @@ const sections: Section[] = [
         'g|cert-manager, automatic rotation',
         'g|cert-manager, rotation without restart',
         'p|cert-manager for the agent; operator-to-MySQL traffic is not encrypted',
-        `b|No mTLS (${gh('planetscale/vitess-operator', 718)})`,
+        `b|No mTLS in a release; a fix is merged to main (${gh('planetscale/vitess-operator', 718)})`,
         'g|Built-in CA or cert-manager',
         'g|Yes',
         'g|cert-manager',
@@ -609,7 +609,7 @@ const sections: Section[] = [
     title: 'Observability and documentation',
     rows: [
       { label: 'Metrics', cells: [
-        'g|About 57 operator metrics with a ServiceMonitor',
+        'g|About 69 operator and sidecar metrics with a ServiceMonitor',
         `b|Bring your own exporter, with an open report it breaks on recent versions (${gh(ORA, 61)}); no operator metrics`,
         'g|PMM',
         'g|PMM',
@@ -619,7 +619,7 @@ const sections: Section[] = [
         'g|Exporter',
         'g|Exporter',
         'g|Prometheus, Loki, Tempo',
-        'n|Not documented',
+        'g|Prometheus exporters (opt-in)',
       ] },
       { label: 'Dashboards and alerts shipped', cells: [
         'p|6 Grafana dashboards; alert rules as an example file. <a href="/docs/observability/alert-runbook-map">Alert runbook map</a>',
@@ -630,7 +630,7 @@ const sections: Section[] = [
         'b|None',
         'b|None',
         'g|Dashboard and alert rules',
-        'p|Dashboards, no alerts',
+        'p|Dashboards; alert rules in a separate AppsCode chart',
         'g|Dashboards and tested alert rules',
         'p|Vendor dashboard',
       ] },
@@ -658,11 +658,11 @@ const sections: Section[] = [
         'g|70 suites',
         'g|65 suites',
         'p|16 suites',
-        'b|8 for the operator; Vitess itself has about 80 failover tests outside Kubernetes',
+        'b|8 for the operator; Vitess itself has about 90 failover tests outside Kubernetes',
         'g|About 117 specs',
         'n|Test code is private',
         'n|Test code is private',
-        'g|126 tests',
+        'g|129 tests',
         'n|Test code is private',
       ] },
       { label: '…that inject a failure', cells: [
@@ -670,17 +670,17 @@ const sections: Section[] = [
         'b|About 13: process kills and pod deletes',
         'p|About 9',
         'p|About 9',
-        'p|4',
+        'p|6',
         'b|1',
         'b|About 8: pod and volume deletes',
         'p|15 fault types, from public CI logs',
         'n|Not verifiable',
-        'p|About 10',
+        'p|About 11',
         'n|Not verifiable',
       ] },
       { label: 'Network-partition tests', cells: [
         'g|Several partition shapes, including partitioning only the operator',
-        'b|No', 'p|One pod', 'p|Yes', 'b|No', 'p|Upstream only', 'b|No', 'g|Yes', 'n|Not verifiable', 'g|Yes', 'n|Not verifiable',
+        'b|No', 'p|One pod', 'p|Yes', 'b|No', 'p|Upstream only', 'b|No', 'g|Yes', 'n|Not verifiable', 'p|One pod', 'n|Not verifiable',
       ] },
       { label: 'Deterministic simulation', cells: [
         'g|Seeded fault schedules run against the real control loop on every CI run',
@@ -689,14 +689,14 @@ const sections: Section[] = [
       { label: 'Where the tests run', cells: [
         'p|Public GitHub Actions on kind: a smoke set gates every release, 29 scenarios nightly, the full set on demand',
         'b|Internal CI, results not public',
-        'g|GKE on every PR; failure tests at release on six platforms',
+        'g|GKE on every PR with some failure tests; chaos suites at release on five platforms',
         'g|GKE on every PR, failure tests included; six platforms at release',
         'g|Public CI across Kubernetes and MySQL versions',
         'p|kind',
         'g|Public CI on kind',
         'b|Manually triggered on EKS and AKS',
         'b|Private',
-        'p|Nightly',
+        'g|Every PR and nightly, amd64 and arm64',
         'b|Private',
       ] },
     ],
@@ -886,15 +886,15 @@ function cell(raw: string | undefined): { tone: Tone, html: string } {
           count.
         </p>
         <ul class="method">
-          <li><strong>Bloodraven:</strong> 74 registered scenarios. Five need the encryption setup and two an installed previous release; those run in their own CI jobs. Two are open known failures, kept quarantined. Every PR runs 320 component tests, 171 envtest tests and a 400-seed deterministic simulation sweep.</li>
-          <li><strong>Oracle:</strong> 51 end-to-end files, of which about 13 tests crash a process or delete a pod. No partition or node-loss tests. CI is internal.</li>
-          <li><strong>Percona PXC:</strong> 70 end-to-end tests; 3 chaos-mesh suites plus 6 with kill or delete steps. Chaos suites run at release time.</li>
-          <li><strong>Percona PS:</strong> 65 kuttl suites, including Group Replication self-healing and async failover with a killed primary; these run on every PR.</li>
-          <li><strong>MOCO:</strong> 16 suites with 74 specs; 4 kill or delete during writes.</li>
-          <li><strong>Vitess:</strong> the operator has 8 end-to-end scripts. Vitess itself has 49 reparent and 33 VTOrc end-to-end tests that run as local processes.</li>
+          <li><strong>Bloodraven:</strong> 74 registered scenarios. Five need the encryption setup and two an installed previous release; those run in their own CI jobs. Two are open known failures, kept quarantined. Every PR runs 328 component tests, 171 envtest tests and a 400-seed deterministic simulation sweep.</li>
+          <li><strong>Oracle:</strong> 51 end-to-end files, three of them empty placeholders (the network one among them); about 13 tests crash a process or delete a pod. No partition or node-loss tests. CI is internal.</li>
+          <li><strong>Percona PXC:</strong> 70 end-to-end tests; 4 chaos-mesh suites plus 5 with kill or delete steps. Some run on every PR on GKE; the three self-healing chaos suites run at release time.</li>
+          <li><strong>Percona PS:</strong> 65 kuttl suites, including Group Replication self-healing and async failover with a killed primary; 63 of them run on every PR.</li>
+          <li><strong>MOCO:</strong> 16 suites with 73 specs; 6 kill or delete a pod, mysqld or volume, one of them during writes.</li>
+          <li><strong>Vitess:</strong> the operator has 8 end-to-end scripts. Vitess itself has 55 reparent and 35 VTOrc end-to-end tests that run as local processes.</li>
           <li><strong>mariadb-operator:</strong> about 117 specs on kind; about 8 delete a pod or volume. Multi-cluster specs cover the success path.</li>
-          <li><strong>Charmed MySQL:</strong> 126 integration tests; about 10 inject faults with chaos-mesh, drains, freezes and kills.</li>
-          <li><strong>KubeBlocks, KubeDB and Tungsten</strong> keep their test code private. KubeBlocks publishes CI logs showing 15 fault types.</li>
+          <li><strong>Charmed MySQL:</strong> 129 integration tests in 41 files, each opening with a deploy step; about 11 inject faults: a chaos-mesh network cut, a node drain with volume deletion, freezes, kills and pod deletes. They run on every PR and nightly, on amd64 and arm64.</li>
+          <li><strong>KubeBlocks, KubeDB and Tungsten</strong> keep their test code private. KubeBlocks publishes CI logs showing 15 fault types (EKS, semi-sync, November 2026).</li>
         </ul>
       </div>
     </section>
