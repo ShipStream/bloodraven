@@ -12,9 +12,9 @@ import (
 	"github.com/shipstream/bloodraven/internal/playground/runner"
 )
 
-const s80MarkerTable = "bloodraven_encrypted_loss_e2e.marker"
+const s82MarkerTable = "bloodraven_encrypted_loss_e2e.marker"
 
-type s80RunState struct {
+type s82RunState struct {
 	active  string
 	replica string
 	marker  string
@@ -26,10 +26,10 @@ type s80RunState struct {
 }
 
 func init() {
-	runner.Register(scenario80EncryptedSiteDataLoss())
+	runner.Register(scenario82EncryptedSiteDataLoss())
 }
 
-// scenario80EncryptedSiteDataLoss covers #334: a Sealed site of an
+// scenario82EncryptedSiteDataLoss covers #334: a Sealed site of an
 // encrypted group loses its data volume. Before the fix the replacement
 // pod ran mysqld --initialize on the read-only keyring, which aborted and
 // left the volume unusable, and the site never came back: auto-clone only
@@ -43,25 +43,25 @@ func init() {
 //
 // Quarantined like the other encryption scenarios: it needs the TLS +
 // spec.encryptionAtRest baseline of ./playground/enable-encryption.sh.
-func scenario80EncryptedSiteDataLoss() runner.Scenario {
-	state := &s80RunState{}
+func scenario82EncryptedSiteDataLoss() runner.Scenario {
+	state := &s82RunState{}
 	return runner.Scenario{
-		ID:    "80-encrypted-site-data-loss",
+		ID:    "82-encrypted-site-data-loss",
 		Title: "A sealed replica that loses its data volume is auto-cloned and sealed again",
 		Hypothesis: "Replacing the PVC of a Sealed, non-active primary candidate leaves its pod refusing to initialize the empty " +
 			"data directory on the read-only keyring; the operator rolls it onto the writable keyring without a fence, " +
 			"auto-clones it from the unchanged active site, never reports CloneRecipientRollHeld for it, and the site " +
 			"replicates and seals again on a newer escrow version.",
 		Risk:    "high",
-		DocLink: "playground/chaos-scenarios.md#80-encrypted-site-data-loss",
+		DocLink: "playground/chaos-scenarios.md#82-encrypted-site-data-loss",
 		Timeout: 15 * time.Minute,
 		Quarantine: "requires the dedicated TLS + spec.encryptionAtRest baseline; " +
 			"CI and local encryption jobs run this scenario explicitly",
-		Precheck: s80Precheck(state),
+		Precheck: s82Precheck(state),
 		Steps: []runner.Step{
-			s80SeedMarker(state),
-			s80LoseReplicaVolume(state),
-			s80VerifyRecovered(state),
+			s82SeedMarker(state),
+			s82LoseReplicaVolume(state),
+			s82VerifyRecovered(state),
 		},
 		// The wipe's reverter (scale the site back to 1) is run by the
 		// executor; nothing else outlives the scenario.
@@ -69,9 +69,9 @@ func scenario80EncryptedSiteDataLoss() runner.Scenario {
 	}
 }
 
-func s80Precheck(state *s80RunState) func(context.Context, *runner.Env) error {
+func s82Precheck(state *s82RunState) func(context.Context, *runner.Env) error {
 	return func(ctx context.Context, env *runner.Env) error {
-		*state = s80RunState{}
+		*state = s82RunState{}
 		if err := AssertHealthyBaseline(ctx, env); err != nil {
 			return err
 		}
@@ -95,21 +95,21 @@ func s80Precheck(state *s80RunState) func(context.Context, *runner.Env) error {
 	}
 }
 
-func s80SeedMarker(state *s80RunState) runner.Step {
+func s82SeedMarker(state *s82RunState) runner.Step {
 	return runner.Step{
 		Phase: runner.PhasePrecheck,
 		Name:  "write a marker on the active primary and confirm it reaches the replica",
 		Do: func(ctx context.Context, env *runner.Env) error {
 			state.marker = fmt.Sprintf("encrypted-loss-%d", time.Now().UnixNano())
-			if err := seedMarkerRow(ctx, env, state.active, s80MarkerTable, state.marker); err != nil {
+			if err := seedMarkerRow(ctx, env, state.active, s82MarkerTable, state.marker); err != nil {
 				return err
 			}
-			return waitForMarkerOnSite(ctx, env, state.replica, s80MarkerTable, state.marker, 60*time.Second)
+			return waitForMarkerOnSite(ctx, env, state.replica, s82MarkerTable, state.marker, 60*time.Second)
 		},
 	}
 }
 
-func s80LoseReplicaVolume(state *s80RunState) runner.Step {
+func s82LoseReplicaVolume(state *s82RunState) runner.Step {
 	return runner.Step{
 		Phase: runner.PhaseInject,
 		Name:  "replace the sealed replica's PVC; the operator rolls it unfenced and auto-clones it",
@@ -150,7 +150,7 @@ func s80LoseReplicaVolume(state *s80RunState) runner.Step {
 	}
 }
 
-func s80VerifyRecovered(state *s80RunState) runner.Step {
+func s82VerifyRecovered(state *s82RunState) runner.Step {
 	return runner.Step{
 		Phase: runner.PhaseVerify,
 		Name:  "the replica replicates, holds the marker and seals again on a newer escrow; its roll was never held",
@@ -179,7 +179,7 @@ func s80VerifyRecovered(state *s80RunState) runner.Step {
 			if err != nil {
 				return err
 			}
-			if err := waitForMarkerOnSite(ctx, env, state.replica, s80MarkerTable, state.marker, 90*time.Second); err != nil {
+			if err := waitForMarkerOnSite(ctx, env, state.replica, s82MarkerTable, state.marker, 90*time.Second); err != nil {
 				return err
 			}
 			events, err := env.Kube.RecentEvents(ctx, env.Namespace, 0)

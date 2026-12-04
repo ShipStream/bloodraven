@@ -1917,8 +1917,8 @@ Every run skipped REPLTAKEOVER. The picker's log line showed the tagged set pars
 
 **Cleanup**: Deletes the fixture ConfigMap in the foreground, which removes the group and its claims. A run whose process has no record of the fixture deletes every labelled one, so a killed run's group does not linger.
 
-### 80. Encrypted Site Data Loss {#80-encrypted-site-data-loss}
-**Category**: Encryption at rest, storage (#334) | **Risk**: High | **Automated**: `80-encrypted-site-data-loss` (quarantined from every profile; the encryption jobs in `e2e.yml` and `release.yml` run it last)
+### 82. Encrypted Site Data Loss {#82-encrypted-site-data-loss}
+**Category**: Encryption at rest, storage (#334) | **Risk**: High | **Automated**: `82-encrypted-site-data-loss` (quarantined from every profile; the encryption jobs in `e2e.yml` and `release.yml` run it last)
 
 **Hypothesis**: A `Sealed` primary candidate that is not the active site loses its data PVC. Its replacement pod refuses to initialize the empty data directory on the read-only keyring, the operator rolls it onto the writable keyring without a fence, auto-clones it from the unchanged active site, and the site replicates and seals again on a newer escrow version. `CloneRecipientRollHeld` is never raised for it.
 

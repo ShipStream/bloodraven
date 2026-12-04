@@ -17,7 +17,7 @@ var encryptionScenarioIDs = []string{
 	"50-encrypted-pod-replace",
 	"51-encrypted-reclone",
 	"52-rotation-promotion-refused",
-	"80-encrypted-site-data-loss",
+	"82-encrypted-site-data-loss",
 }
 
 func TestEncryptionScenariosRegisteredAndQuarantined(t *testing.T) {
@@ -58,7 +58,7 @@ func TestEncryptionScenariosCoverTheChaosPlanMinimum(t *testing.T) {
 		"50-encrypted-pod-replace":      "EXP-12/EXP-04: sealed pod replace re-projects the escrow and the data decrypts",
 		"51-encrypted-reclone":          "EXP-06: clone recipient unseals before CLONE INSTANCE, then re-seals on an escrow no older than the pre-clone version",
 		"52-rotation-promotion-refused": "EXP-01/EXP-16 inverse: planned and emergency promotion of UnsealReason=Rotation is refused",
-		"80-encrypted-site-data-loss":   "#334: a sealed site that loses its data volume is rolled unfenced, auto-cloned and sealed again",
+		"82-encrypted-site-data-loss":   "#334: a sealed site that loses its data volume is rolled unfenced, auto-cloned and sealed again",
 	}
 	for id, why := range required {
 		if _, ok := runner.DefaultRegistry.Get(id); !ok {

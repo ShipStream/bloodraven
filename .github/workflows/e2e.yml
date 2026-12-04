@@ -100,7 +100,7 @@ jobs:
       # replica datadir, 80 replaces the replica's PVC (#334). Together
       # they are the minimum set from .tmp/chaos-plan-v1.0.md plus the
       # #160 and #334 regressions.
-      scenario: 48-keyring-seal-and-rotation,50-encrypted-pod-replace,72-pitr-encrypted-binlog,52-rotation-promotion-refused,51-encrypted-reclone,80-encrypted-site-data-loss
+      scenario: 48-keyring-seal-and-rotation,50-encrypted-pod-replace,72-pitr-encrypted-binlog,52-rotation-promotion-refused,51-encrypted-reclone,82-encrypted-site-data-loss
       enable-encryption: true
       # Six scenarios on one cluster; 51 and 52 each budget 20m, 72 24m,
       # 80 15m (about 2m on kind).
