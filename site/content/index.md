@@ -469,7 +469,7 @@ chaos-description: >-
   70+ scripted chaos scenarios, including operator crashes mid-failover, rolling updates,
   release upgrades, Dragonfly failover, and backup and PITR verification. Each one states a hypothesis,
   injects a real fault, asserts on operator behaviour and captures full forensics when it
-  fails. A smoke subset gates every release before artifacts are published.
+  fails. A smoke subset gates every release on amd64 and arm64 before artifacts are published.
 chaos-commands:
   - make chaos-run SCENARIO=06-self-fence-isolated-primary
   - make chaos-run-all-profile PROFILE=smoke
