@@ -575,6 +575,8 @@ func TestOperatorLogMirrors(t *testing.T) {
 type fakeBinlogHeaders struct {
 	files    []string
 	prev     map[string]string
+	purged   string
+	purgeErr error
 	listErr  error
 	readErr  map[string]error
 	readLog  []string
@@ -584,6 +586,10 @@ type fakeBinlogHeaders struct {
 func (f *fakeBinlogHeaders) BinlogFiles(context.Context) ([]string, error) {
 	f.listings++
 	return f.files, f.listErr
+}
+
+func (f *fakeBinlogHeaders) GtidPurged(context.Context) (string, error) {
+	return f.purged, f.purgeErr
 }
 
 func (f *fakeBinlogHeaders) PreviousGtids(_ context.Context, file string) (string, error) {
@@ -642,6 +648,27 @@ func TestCheckPromotionBinlogFile(t *testing.T) {
 			name: "no file was opened at the promotion", recorded: recorded,
 			h:       &fakeBinlogHeaders{files: []string{"binlog.000006"}, prev: map[string]string{"binlog.000006": a + ":1-40"}},
 			verdict: promotionFileMismatch, file: "binlog.000006", detail: "and no later file exists",
+		},
+		{
+			// A clone recipient: the donor's transactions are only in
+			// mysql.gtid_executed and gtid_purged, and MySQL leaves them
+			// out of every Previous_gtids header.
+			name: "clone-received transactions are not in the headers", recorded: a + ":1-178," + b + ":1-68",
+			h: &fakeBinlogHeaders{files: []string{"binlog.000004", "binlog.000005"}, purged: a + ":1-13",
+				prev: map[string]string{"binlog.000004": a + ":14-100", "binlog.000005": a + ":14-178," + b + ":1-68"}},
+			verdict: promotionFileVerified, file: "binlog.000005",
+			detail: "binlog.000005 starts at the recorded promotion GTID set (less 13 transaction(s) the server never logged, in gtid_purged: " + a + ":1-13)",
+		},
+		{
+			name: "gtid_purged does not hide a write after the rotation", recorded: recorded,
+			h: &fakeBinlogHeaders{files: []string{"binlog.000006"}, purged: a + ":1-13",
+				prev: map[string]string{"binlog.000006": a + ":14-40"}},
+			verdict: promotionFileMismatch, file: "binlog.000006", detail: "starts 60 transaction(s) before it (" + a + ":41-100)",
+		},
+		{
+			name: "gtid_purged cannot be read", recorded: recorded,
+			h:       &fakeBinlogHeaders{files: []string{"binlog.000007"}, purgeErr: errors.New("i/o timeout")},
+			verdict: promotionFileNotChecked, detail: "read gtid_purged: i/o timeout",
 		},
 		{
 			name: "an empty record", recorded: " ",
@@ -756,6 +783,17 @@ func TestRealMySQL_PromotionBinlogFile(t *testing.T) {
 		}
 	})
 	exec("SET GLOBAL read_only = OFF")
+	// Transactions the server holds without having logged them, as a
+	// clone recipient does: MySQL leaves them out of every Previous_gtids
+	// header, and the check must still verify the file.
+	const cloned = "cccccccc-cccc-cccc-cccc-cccccccccccc:1-13"
+	var hasCloned int
+	if err := db.QueryRowContext(ctx, "SELECT GTID_SUBSET(?, @@GLOBAL.gtid_executed)", cloned).Scan(&hasCloned); err != nil {
+		t.Fatal(err)
+	}
+	if hasCloned == 0 {
+		exec("SET GLOBAL gtid_purged = '+" + cloned + "'")
+	}
 	exec("CREATE DATABASE IF NOT EXISTS br_s01_file_test")
 	exec("CREATE TABLE IF NOT EXISTS br_s01_file_test.t (id INT PRIMARY KEY AUTO_INCREMENT, v INT)")
 	exec("INSERT INTO br_s01_file_test.t (v) VALUES (1)")
@@ -773,6 +811,9 @@ func TestRealMySQL_PromotionBinlogFile(t *testing.T) {
 	got := checkPromotionBinlogFile(ctx, h, recorded)
 	if got.Verdict != promotionFileVerified || got.File != files[len(files)-1] {
 		t.Fatalf("after a promotion-shaped rotation: %+v; want %s verified", got, files[len(files)-1])
+	}
+	if !strings.Contains(got.Detail, "less 13 transaction(s)") {
+		t.Errorf("verified detail %q does not count the transactions in gtid_purged", got.Detail)
 	}
 	t.Logf("verified: %s", got.Detail)
 	// The new primary writes and rotates again: the file is still found.

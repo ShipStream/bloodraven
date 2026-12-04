@@ -81,7 +81,7 @@ repository secrets.
 
 **Permissions:** `contents: read` by default. Write scopes are granted per job: `contents: write` for the draft/publish release jobs and the Helm job (`gh-pages` push), `packages: write` for the image and Helm OCI pushes, and `id-token: write` only for the image job (cosign OIDC signing).
 
-CI and the shared E2E image build start in parallel. Both E2E gates consume those images, and the draft release waits for all three gates to pass.
+CI, the shared E2E image build and the arm64 E2E gate start in parallel. The two amd64 E2E gates consume the shared images; the arm64 gate builds its own on an arm64 runner (`e2e-arm64.yml`, below). The draft release waits for all four gates to pass: CI, smoke (amd64), smoke (arm64), and encryption.
 
 Steps:
 
@@ -163,7 +163,7 @@ The reusable image producer (`_e2e-images.yml`) builds the five playground image
 Profiles:
 | Profile | Scenarios | Use case |
 |---|---|---|
-| `smoke` | 4 (~5 min) | PR label gate, release gate, fast feedback |
+| `smoke` | 4 (~5 min) | PR label gate, release gates (amd64 and arm64), fast feedback |
 | `release` | 28, one job | Nightly and post-release |
 | `full` | All registered except quarantined (63), four shard jobs | Full regression (manual dispatch only) |
 
@@ -171,7 +171,26 @@ Profiles:
 
 Every E2E job writes a per-scenario table (pass, fail, not run) to its job summary. `run-all` rewrites the JUnit report after each scenario, so a job that is cancelled at its timeout still uploads the results so far and its forensics, and the summary lists the scenarios that never ran.
 
-The release workflow (`.github/workflows/release.yml`) blocks publishing on both the smoke failover gate and the dedicated encryption adoption/rotation gate. The broader release profile still runs after publishing for extended validation.
+The release workflow (`.github/workflows/release.yml`) blocks publishing on the smoke failover gate (amd64), the same gate on arm64 (`e2e-arm64.yml`) and the dedicated encryption adoption/rotation gate. The broader release profile still runs after publishing for extended validation, on amd64.
+
+**Permissions:** `contents: read` (default)
+
+---
+
+### `e2e-arm64.yml` — arm64 Release E2E
+
+**Triggers:** Called by `release.yml` as the `E2E gate (smoke profile, arm64)` pre-publish gate, and manual dispatch (`gh workflow run e2e-arm64.yml --ref <branch>`). Never on pull requests, pushes or the nightly schedule: `TestArm64E2EOnlyOnReleases` (`internal/playground/runner`) fails if any other workflow calls it or passes `arch: arm64` to the reusable E2E workflows, or if `draft-release` stops needing it.
+
+It runs the smoke profile on GitHub's hosted arm64 runner (`ubuntu-24.04-arm`, free for public repositories):
+
+1. `_e2e-images.yml` with `arch: arm64` builds the five playground images natively on the arm64 runner (no QEMU, no cross-compile) and uploads them as `e2e-images-arm64`.
+2. `_e2e.yml` with `arch: arm64` loads them into an arm64 kind cluster (`kindest/node:v1.35.0`, Calico v3.28.0) and runs `playground-chaos run-all --profile=smoke`.
+
+Every external image the playground and the smoke scenarios pull publishes an arm64 variant (checked with `docker buildx imagetools inspect`): `mysql:9.7`, `kindest/node:v1.35.0`, the Calico v3.28.0 images, `registry.k8s.io/external-dns/external-dns:v0.15.1`, `docker.dragonflydb.io/dragonflydb/dragonfly:v1.38.0`, `rustfs/rustfs:1.0.4`, `busybox:1.36`, `gcr.io/distroless/static-debian12:nonroot` and `golang:1.27-alpine`. The one that does not is the default backup image, `container-registry.oracle.com/mysql/community-server:9.7` (Oracle publishes arm64 under a separate `-aarch64` tag), which is why this workflow runs the smoke profile only: the release profile's backup and PITR scenarios would start their Jobs from it.
+
+`.github/scripts/e2e-check-arch.sh` fails the job when the runner, or any image under test, is not the requested architecture. An image of the wrong architecture loads into kind without complaint and only fails as `exec format error` in a crash-looping pod, and a gate that silently ran amd64 images would pass without testing arm64. A prebuilt artifact of the wrong architecture is treated like an unloadable one: the job warns and rebuilds natively.
+
+In `_e2e.yml`, a non-amd64 `arch` appends to the job name (`Real-cluster E2E (smoke, arm64)`), the artifact names (`e2e-smoke-arm64-junit`, `-forensics`, `-kind-logs`, `-setup-logs`) and the concurrency group, so the amd64 and arm64 smoke gates of one release neither cancel nor overwrite each other. With the default `arch: amd64` every name is what it was before.
 
 **Permissions:** `contents: read` (default)
 

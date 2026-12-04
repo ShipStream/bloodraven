@@ -23,7 +23,7 @@ check root-doc 'README.md'                            false false false false fa
 check playground-doc 'playground/chaos-scenarios.md'  true  false false false false
 check makefile 'Makefile'                             true  true  true  true  true true true
 check ci-workflow '.github/workflows/ci.yml'          true  true  true  true  true true true
-check release-workflow '.github/workflows/release.yml' false false false false false
+check release-workflow '.github/workflows/release.yml' true false false false false
 check module 'go.sum'                                 true  false false true  true true
 check mixed $'internal/x.go\nsite/a.ts\n'             true  true  false false false
 check empty ''                                        true  true  true  true  true true true
@@ -67,9 +67,13 @@ check mysql-launcher-native-test 'internal/controller/mysql_launcher_native_test
 check encryption-launcher-steps 'internal/controller/encryption.go' true false false true false
 check controller-reconciler 'internal/controller/reconciler.go' true false false false false true
 # Go tests read the E2E workflows (shard matrix, job timeouts, scenario
-# lists), so editing one runs the Go jobs; other workflows do not.
+# lists, where arm64 runs), so editing one runs the Go jobs; other
+# workflows do not.
 check e2e-workflow '.github/workflows/e2e.yml'        true  false false false false
 check e2e-reusable-workflow '.github/workflows/_e2e.yml' true false false false false
+check e2e-images-workflow '.github/workflows/_e2e-images.yml' true false false false false
+check e2e-arm64-workflow '.github/workflows/e2e-arm64.yml' true false false false false
+check other-workflow '.github/workflows/scan.yml'      false false false false false
 # The Dragonfly rule: the client, the controller's Dragonfly files, the
 # image pins. None of them starts the PITR job.
 check dragonfly-client 'internal/dragonfly/position.go' true false false false true

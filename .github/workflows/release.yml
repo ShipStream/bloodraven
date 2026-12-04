@@ -56,7 +56,7 @@ jobs:
   # single broad-scenario flake stalling every release. The full
   # release-profile suite runs as a post-publish stage (e2e-full below)
   # and nightly (.github/workflows/e2e.yml).
-  # Both E2E gates run in parallel with CI; draft-release requires all three gates.
+  # The E2E gates run in parallel with CI; draft-release requires every gate.
   e2e-gate:
     name: E2E gate (smoke profile)
     needs: e2e-images
@@ -65,6 +65,16 @@ jobs:
       profile: smoke
       images-artifact: e2e-images
 
+  # The same smoke profile on arm64: GitHub's hosted ubuntu-24.04-arm
+  # runner, an arm64 kind node, and operator, sidecar and playground images
+  # built natively for arm64 (e2e-arm64.yml, which can also be dispatched
+  # by hand). The published images are multi-arch; this is what proves the
+  # arm64 half fails over end to end before the release is drafted. It
+  # builds its own images (the amd64 artifact cannot run there), so it
+  # does not wait for e2e-images.
+  e2e-arm64-gate:
+    name: E2E gate (smoke profile, arm64)
+    uses: ./.github/workflows/e2e-arm64.yml
 
   e2e-encryption-gate:
     name: E2E gate (encryption adoption and rotation)
@@ -85,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    needs: [ci-gate, e2e-gate, e2e-encryption-gate]
+    needs: [ci-gate, e2e-gate, e2e-arm64-gate, e2e-encryption-gate]
     steps:
       - uses: actions/checkout@v7
         with:

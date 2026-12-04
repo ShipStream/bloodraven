@@ -184,7 +184,7 @@ const sections: Section[] = [
         'n|MySQL, Percona, MariaDB',
       ] },
       { label: 'Platforms in CI', cells: [
-        'p|kind (Kubernetes 1.35) in public CI; managed clouds not tested',
+        'p|kind (Kubernetes 1.35), amd64 and arm64, in public CI; managed clouds not tested',
         'p|minikube, k3d, kind in internal CI',
         'g|GKE, EKS, AKS, OpenShift, Minikube',
         'g|GKE, EKS, DOKS, OpenShift, Rancher, Minikube',
@@ -197,7 +197,7 @@ const sections: Section[] = [
         'n|Not published',
       ] },
       { label: 'arm64', cells: [
-        'p|Multi-arch images; not tested in end-to-end CI',
+        'g|Multi-arch images, the default backup image included; the smoke failover suite runs on arm64 before every release',
         'p|Multi-arch images',
         'g|Yes',
         'g|Yes, certified ARM64 images',
@@ -687,7 +687,7 @@ const sections: Section[] = [
         'b|No', 'b|No', 'b|No', 'b|No', 'b|No', 'b|No', 'b|No', 'b|No', 'b|No', 'b|No',
       ] },
       { label: 'Where the tests run', cells: [
-        'p|Public GitHub Actions on kind: a smoke set gates every release, 29 scenarios nightly, the full set on demand',
+        'p|Public GitHub Actions on kind: a smoke set gates every release on amd64 and arm64, 29 scenarios nightly, the full set on demand',
         'b|Internal CI, results not public',
         'g|GKE on every PR with some failure tests; chaos suites at release on five platforms',
         'g|GKE on every PR, failure tests included; six platforms at release',
