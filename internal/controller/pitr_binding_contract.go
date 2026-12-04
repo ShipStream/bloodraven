@@ -306,7 +306,17 @@ type pitrRenderInputs struct {
 	EndpointURL       string `json:"endpointURL"`
 	CredentialsSecret string `json:"credentialsSecret"`
 	PollInterval      string `json:"pollInterval"`
+	// ServiceAccountName is the ServiceAccount the MySQL pods run as so
+	// the archiver gets Workload Identity credentials (a GCS profile's
+	// serviceAccountName without a credentials Secret). It is the one
+	// optional key (pitrRenderOptionalKeys): omitted when empty, so the
+	// canonical form, and with it the spec hash, of every render without
+	// one is the one earlier releases wrote, and adding it rolled no pod.
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 }
+
+// pitrRenderOptionalKeys are the annotation keys present only when set.
+var pitrRenderOptionalKeys = []string{"serviceAccountName"}
 
 // pitrRenderDisabled is the render of a group that archives nothing (§4.6
 // row 1).
@@ -346,12 +356,13 @@ func (p pitrRenderInputs) Canonical() string {
 }
 
 // Identity returns p with the access fields (Region, EndpointURL,
-// CredentialsSecret, PollInterval) zeroed.
+// CredentialsSecret, PollInterval, ServiceAccountName) zeroed.
 func (p pitrRenderInputs) Identity() pitrRenderInputs {
 	p.Region = ""
 	p.EndpointURL = ""
 	p.CredentialsSecret = ""
 	p.PollInterval = ""
+	p.ServiceAccountName = ""
 	return p
 }
 
@@ -403,8 +414,21 @@ func (p pitrRenderInputs) validate() error {
 		if p.Claim != d.Claim || p.Bucket != "" || p.Region != "" || p.EndpointURL != "" || p.CredentialsSecret != "" {
 			return errors.New("claim or S3 fields disagree with the destination")
 		}
+	case pitrarchive.DestinationGCS:
+		if p.StorageType != string(v1beta1.BackupStorageGCS) {
+			return fmt.Errorf("storageType %q for a gs destination", p.StorageType)
+		}
+		if p.Bucket != d.Bucket || p.Claim != "" || p.SubPath != "" || p.Region != "" {
+			return errors.New("bucket, claim, subPath or region disagree with the destination")
+		}
+		if p.CredentialsSecret != "" && p.ServiceAccountName != "" {
+			return errors.New("both credentialsSecret and serviceAccountName")
+		}
 	default:
 		return fmt.Errorf("destination kind %q", d.Kind)
+	}
+	if d.Kind != pitrarchive.DestinationGCS && p.ServiceAccountName != "" {
+		return fmt.Errorf("serviceAccountName for a %s destination", d.Kind)
 	}
 	if p.KeyPrefix != d.KeyPrefix {
 		return fmt.Errorf("keyPrefix %q, destination's is %q", p.KeyPrefix, d.KeyPrefix)
@@ -460,12 +484,18 @@ func parsePITRRender(annotation string) (pitrRenderInputs, error) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	if !slices.Equal(keys, pitrRenderKeys) {
+	required := slices.DeleteFunc(slices.Clone(keys), func(k string) bool { return slices.Contains(pitrRenderOptionalKeys, k) })
+	if !slices.Equal(required, pitrRenderKeys) {
 		return pitrRenderInputs{}, fmt.Errorf("pitr-render annotation keys %v, want %v", keys, pitrRenderKeys)
 	}
 	var p pitrRenderInputs
 	if err := strictJSONUnmarshal([]byte(annotation), &p); err != nil {
 		return pitrRenderInputs{}, fmt.Errorf("malformed pitr-render annotation: %w", err)
+	}
+	// An optional key is written only when set, so present-but-empty is
+	// not a canonical render.
+	if _, ok := m["serviceAccountName"]; ok && p.ServiceAccountName == "" {
+		return pitrRenderInputs{}, errors.New("malformed pitr-render annotation: empty serviceAccountName")
 	}
 	if err := p.validate(); err != nil {
 		return pitrRenderInputs{}, fmt.Errorf("invalid pitr-render annotation: %w", err)

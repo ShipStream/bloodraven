@@ -29,6 +29,7 @@ const (
 var (
 	errOperatorImageUnset          = errors.New("operator image is not configured (SetOperatorImageDefaults); artifact cleanup runs it")
 	errCleanupCredentialsMissing   = errors.New("profile has no S3 credentialsSecretName for the artifact's storage")
+	errCleanupGCSIdentityMissing   = errors.New("profile no longer supplies the GCS identity for the artifact's storage")
 	errCleanupDestinationNotStored = errors.New("artifact has no recorded storage destination")
 )
 
@@ -110,6 +111,7 @@ func buildCleanupJob(in cleanupJobInputs) (*batchv1.Job, error) {
 	var (
 		volumes      []corev1.Volume
 		volumeMounts []corev1.VolumeMount
+		gcsIdentity  *gcsAccess
 	)
 	if in.Abandoned {
 		envVars = append(envVars,
@@ -153,6 +155,16 @@ func buildCleanupJob(in cleanupJobInputs) (*batchv1.Job, error) {
 			MountPath: backupAWSCredsMountPath,
 			ReadOnly:  true,
 		})
+
+	case v1beta1.BackupStorageGCS:
+		access, err := gcsAccessForArtifact(storage, profile)
+		if err != nil {
+			return nil, fmt.Errorf("cleanup job: %w: %v", errCleanupGCSIdentityMissing, err)
+		}
+		envVars = append(envVars, access.jobEnv()...)
+		volumes = append(volumes, access.jobVolumes()...)
+		volumeMounts = append(volumeMounts, access.jobMounts()...)
+		gcsIdentity = &access
 
 	case v1beta1.BackupStoragePVC:
 		if storage.ClaimName == "" {
@@ -264,6 +276,9 @@ func buildCleanupJob(in cleanupJobInputs) (*batchv1.Job, error) {
 			},
 		},
 	}
+	if gcsIdentity != nil {
+		gcsIdentity.applyIdentity(&job.Spec.Template.Spec)
+	}
 	return job, nil
 }
 
@@ -317,6 +332,17 @@ func artifactStorageFromJob(job *batchv1.Job) (*v1beta1.BackupArtifactStorage, e
 		if storage.Region, err = value("AWS_REGION", false); err != nil {
 			return nil, err
 		}
+	case v1beta1.BackupStorageGCS:
+		var err error
+		if storage.Bucket, err = value("BLOODRAVEN_GCS_BUCKET", true); err != nil {
+			return nil, err
+		}
+		if storage.Bucket == "" {
+			return nil, fmt.Errorf("backup Job has an empty BLOODRAVEN_GCS_BUCKET")
+		}
+		if storage.EndpointURL, err = value("BLOODRAVEN_GCS_ENDPOINT_URL", false); err != nil {
+			return nil, err
+		}
 	case v1beta1.BackupStoragePVC:
 		for _, vol := range job.Spec.Template.Spec.Volumes {
 			if vol.Name == "backups" && vol.PersistentVolumeClaim != nil {
@@ -365,6 +391,14 @@ func artifactIdentityProblem(backup *v1beta1.MysqlBackup, storage *v1beta1.Backu
 	switch storage.Type {
 	case v1beta1.BackupStorageS3:
 		if bucket, _, inBucket := backupmeta.SplitS3Location(location); inBucket && bucket != storage.Bucket {
+			return fmt.Sprintf("location bucket %q differs from the recorded bucket %q", bucket, storage.Bucket)
+		}
+	case v1beta1.BackupStorageGCS:
+		bucket, _, ok := backupmeta.SplitGCSLocation(location)
+		if !ok {
+			return fmt.Sprintf("location %q is not a gs:// URL", location)
+		}
+		if bucket != storage.Bucket {
 			return fmt.Sprintf("location bucket %q differs from the recorded bucket %q", bucket, storage.Bucket)
 		}
 	case v1beta1.BackupStoragePVC:
@@ -503,7 +537,7 @@ func recordedArtifactStorage(backup *v1beta1.MysqlBackup) (*v1beta1.BackupArtifa
 		return nil, fmt.Errorf("backup %q records no artifact destination (status.artifactStorage.location)", backup.Name)
 	}
 	switch storage.Type {
-	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC:
+	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC, v1beta1.BackupStorageGCS:
 		return storage, nil
 	default:
 		return nil, fmt.Errorf("backup %q records an unknown storage type %q", backup.Name, storage.Type)

@@ -17,6 +17,8 @@ var goldenArchiveIDsV1 = []string{
 	"ar1-qs5h75hi62icu5sakrst4pv4fl",
 	"ar1-bvcbct46elyh34l5g6kopdrrsk",
 	"ar1-vxee5y3gb36wdt6m5kjxp4o5w2",
+	"ar1-knrmim3wnenrmuveeyjbh7l2qy",
+	"ar1-x5vzhsk7wz7atefwmzve5rutve",
 }
 
 func TestArchiveIDV1Golden(t *testing.T) {

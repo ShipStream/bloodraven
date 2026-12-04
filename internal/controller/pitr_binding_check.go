@@ -260,8 +260,21 @@ func buildPITRArchiveCheckJob(fg *v1beta1.MysqlFailoverGroup, entry *v1beta1.PIT
 	var (
 		volumes []corev1.Volume
 		mounts  []corev1.VolumeMount
+		gcs     *gcsAccess
 	)
 	switch dest.Kind {
+	case pitrarchive.DestinationGCS:
+		if profile.Storage.Type != v1beta1.BackupStorageGCS || profile.Storage.GCS == nil {
+			return nil, fmt.Errorf("check job: profile %q does not describe the GCS destination %s", profile.Name, dest)
+		}
+		access, _ := gcsAccessForProfile(profile)
+		access.Bucket = literalArtifactEnvValue(dest.Bucket)
+		access.EndpointURL = literalArtifactEnvValue(access.EndpointURL)
+		env = append(env, corev1.EnvVar{Name: "BLOODRAVEN_PITR_STORAGE_TYPE", Value: string(v1beta1.BackupStorageGCS)})
+		env = append(env, access.pitrEnv()...)
+		volumes = append(volumes, access.pitrVolumes()...)
+		mounts = append(mounts, access.pitrMounts()...)
+		gcs = &access
 	case pitrarchive.DestinationS3:
 		s3 := profile.Storage.S3
 		if profile.Storage.Type != v1beta1.BackupStorageS3 || s3 == nil {
@@ -328,7 +341,7 @@ func buildPITRArchiveCheckJob(fg *v1beta1.MysqlFailoverGroup, entry *v1beta1.PIT
 	podSC, containerSC := mergeSecurityContexts(podSCSrc, containerSCSrc)
 	deadline := pitrCheckJobActiveDeadlineSeconds
 	backoff := int32(0)
-	return &batchv1.Job{
+	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            pitrCheckJobName(fg.Name, entry.ID, candidate),
 			Namespace:       fg.Namespace,
@@ -362,7 +375,11 @@ func buildPITRArchiveCheckJob(fg *v1beta1.MysqlFailoverGroup, entry *v1beta1.PIT
 				},
 			},
 		},
-	}, nil
+	}
+	if gcs != nil {
+		gcs.applyIdentity(&job.Spec.Template.Spec)
+	}
+	return job, nil
 }
 
 // pitrCheckRetryGate holds, per group and binding, when a check Job that

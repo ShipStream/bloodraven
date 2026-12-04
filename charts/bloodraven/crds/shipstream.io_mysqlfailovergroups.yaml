@@ -779,6 +779,72 @@ spec:
                         storage:
                           description: Storage selects and configures the backup destination.
                           properties:
+                            gcs:
+                              description: |-
+                                GCS configures a Google Cloud Storage bucket, reached through the
+                                GCS JSON API with Workload Identity or a service account key.
+                              properties:
+                                bucket:
+                                  description: Bucket is the GCS bucket name.
+                                  maxLength: 63
+                                  minLength: 3
+                                  pattern: ^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$
+                                  type: string
+                                credentialsSecretName:
+                                  description: |-
+                                    CredentialsSecretName names a Secret whose key "credentials.json"
+                                    holds a Google service account key (JSON). Only that credential type
+                                    is accepted. Omit it to use Workload Identity (serviceAccountName).
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                                  type: string
+                                endpointURL:
+                                  description: |-
+                                    EndpointURL overrides the GCS service root, for a Private Service
+                                    Connect endpoint (https://storage-<name>.p.googleapis.com) or an
+                                    emulator. Empty uses https://storage.googleapis.com. An absolute
+                                    http:// or https:// URL without credentials, a query or a fragment.
+                                  maxLength: 512
+                                  pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: endpointURL must be at most 512 bytes
+                                      (UTF-8)
+                                    rule: bytes(self).size() <= 512
+                                prefix:
+                                  description: |-
+                                    Prefix is the object-name prefix inside the bucket. Each backup
+                                    lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                                    "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                                    segments ("a//b") and "." or ".." segments are refused.
+                                  maxLength: 512
+                                  pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: prefix must be at most 512 bytes (UTF-8)
+                                    rule: bytes(self).size() <= 512
+                                serviceAccountName:
+                                  description: |-
+                                    ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                                    restore, verification and cleanup Jobs of this profile run as, and
+                                    the MySQL pods too when this profile holds the PITR archive. Bind it
+                                    to a Google service account (GKE Workload Identity) that may read
+                                    and write the bucket. Empty uses the namespace's default
+                                    ServiceAccount. Changing it on the PITR archive profile rolls the
+                                    MySQL pods.
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                                  type: string
+                              required:
+                              - bucket
+                              type: object
+                              x-kubernetes-validations:
+                              - message: set at most one of credentialsSecretName
+                                  (a service account key) and serviceAccountName (Workload
+                                  Identity)
+                                rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                             pvc:
                               description: PVC configures a local PVC destination.
                               properties:
@@ -903,15 +969,17 @@ spec:
                               enum:
                               - S3
                               - PVC
+                              - GCS
                               type: string
                           required:
                           - type
                           type: object
                           x-kubernetes-validations:
-                          - message: exactly one of s3 or pvc must be set and must
-                              match type
-                            rule: (self.type == 'S3' && has(self.s3) && !has(self.pvc))
-                              || (self.type == 'PVC' && has(self.pvc) && !has(self.s3))
+                          - message: exactly one of s3, pvc or gcs must be set and
+                              must match type
+                            rule: (self.type == 'S3') == has(self.s3) && (self.type
+                              == 'PVC') == has(self.pvc) && (self.type == 'GCS') ==
+                              has(self.gcs)
                           - message: 'pvc.provisioned is immutable and cannot be added
                               or removed, also by changing storage.type: the operator
                               applies it only when it creates the claim; add a profile
@@ -5915,6 +5983,72 @@ spec:
                         required:
                         - name
                         type: object
+                      gcs:
+                        description: |-
+                          GCS restores directly from a GCS prefix: prefix names the dump's
+                          directory. The dump is downloaded to the Job's staging volume before
+                          mysqlsh loads it; a dump Bloodraven uploaded is checked against its
+                          upload manifest. Credentials as on a GCS profile.
+                        properties:
+                          bucket:
+                            description: Bucket is the GCS bucket name.
+                            maxLength: 63
+                            minLength: 3
+                            pattern: ^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$
+                            type: string
+                          credentialsSecretName:
+                            description: |-
+                              CredentialsSecretName names a Secret whose key "credentials.json"
+                              holds a Google service account key (JSON). Only that credential type
+                              is accepted. Omit it to use Workload Identity (serviceAccountName).
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          endpointURL:
+                            description: |-
+                              EndpointURL overrides the GCS service root, for a Private Service
+                              Connect endpoint (https://storage-<name>.p.googleapis.com) or an
+                              emulator. Empty uses https://storage.googleapis.com. An absolute
+                              http:// or https:// URL without credentials, a query or a fragment.
+                            maxLength: 512
+                            pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: endpointURL must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          prefix:
+                            description: |-
+                              Prefix is the object-name prefix inside the bucket. Each backup
+                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              segments ("a//b") and "." or ".." segments are refused.
+                            maxLength: 512
+                            pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: prefix must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          serviceAccountName:
+                            description: |-
+                              ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                              restore, verification and cleanup Jobs of this profile run as, and
+                              the MySQL pods too when this profile holds the PITR archive. Bind it
+                              to a Google service account (GKE Workload Identity) that may read
+                              and write the bucket. Empty uses the namespace's default
+                              ServiceAccount. Changing it on the PITR archive profile rolls the
+                              MySQL pods.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                        required:
+                        - bucket
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at most one of credentialsSecretName (a service
+                            account key) and serviceAccountName (Workload Identity)
+                          rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                       pvc:
                         description: |-
                           PVC restores from an existing PVC. Restore only supports referencing
@@ -5998,9 +6132,9 @@ spec:
                         type: object
                     type: object
                     x-kubernetes-validations:
-                    - message: exactly one of backupRef, s3, or pvc must be set
+                    - message: exactly one of backupRef, s3, pvc, or gcs must be set
                       rule: '(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0)
-                        + (has(self.pvc) ? 1 : 0) == 1'
+                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) == 1'
                 required:
                 - source
                 type: object
@@ -6523,6 +6657,72 @@ spec:
                         required:
                         - name
                         type: object
+                      gcs:
+                        description: |-
+                          GCS restores directly from a GCS prefix: prefix names the dump's
+                          directory. The dump is downloaded to the Job's staging volume before
+                          mysqlsh loads it; a dump Bloodraven uploaded is checked against its
+                          upload manifest. Credentials as on a GCS profile.
+                        properties:
+                          bucket:
+                            description: Bucket is the GCS bucket name.
+                            maxLength: 63
+                            minLength: 3
+                            pattern: ^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$
+                            type: string
+                          credentialsSecretName:
+                            description: |-
+                              CredentialsSecretName names a Secret whose key "credentials.json"
+                              holds a Google service account key (JSON). Only that credential type
+                              is accepted. Omit it to use Workload Identity (serviceAccountName).
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          endpointURL:
+                            description: |-
+                              EndpointURL overrides the GCS service root, for a Private Service
+                              Connect endpoint (https://storage-<name>.p.googleapis.com) or an
+                              emulator. Empty uses https://storage.googleapis.com. An absolute
+                              http:// or https:// URL without credentials, a query or a fragment.
+                            maxLength: 512
+                            pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: endpointURL must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          prefix:
+                            description: |-
+                              Prefix is the object-name prefix inside the bucket. Each backup
+                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              segments ("a//b") and "." or ".." segments are refused.
+                            maxLength: 512
+                            pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: prefix must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          serviceAccountName:
+                            description: |-
+                              ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                              restore, verification and cleanup Jobs of this profile run as, and
+                              the MySQL pods too when this profile holds the PITR archive. Bind it
+                              to a Google service account (GKE Workload Identity) that may read
+                              and write the bucket. Empty uses the namespace's default
+                              ServiceAccount. Changing it on the PITR archive profile rolls the
+                              MySQL pods.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                        required:
+                        - bucket
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at most one of credentialsSecretName (a service
+                            account key) and serviceAccountName (Workload Identity)
+                          rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                       pvc:
                         description: |-
                           PVC restores from an existing PVC. Restore only supports referencing
@@ -6606,9 +6806,9 @@ spec:
                         type: object
                     type: object
                     x-kubernetes-validations:
-                    - message: exactly one of backupRef, s3, or pvc must be set
+                    - message: exactly one of backupRef, s3, pvc, or gcs must be set
                       rule: '(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0)
-                        + (has(self.pvc) ? 1 : 0) == 1'
+                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) == 1'
                 required:
                 - confirm
                 - source
@@ -9749,7 +9949,19 @@ spec:
             || (self.spec.initFromBackup.source.pvc.claimName == oldSelf.spec.initFromBackup.source.pvc.claimName
             && (has(self.spec.initFromBackup.source.pvc.subPath) ? self.spec.initFromBackup.source.pvc.subPath
             : '''') == (has(oldSelf.spec.initFromBackup.source.pvc.subPath) ? oldSelf.spec.initFromBackup.source.pvc.subPath
-            : '''')))) && (has(self.spec.initFromBackup.decryption) == has(oldSelf.spec.initFromBackup.decryption)
+            : '''')))) && (has(self.spec.initFromBackup.source.gcs) == has(oldSelf.spec.initFromBackup.source.gcs)
+            && (!has(self.spec.initFromBackup.source.gcs) || (self.spec.initFromBackup.source.gcs.bucket
+            == oldSelf.spec.initFromBackup.source.gcs.bucket && (has(self.spec.initFromBackup.source.gcs.prefix)
+            ? self.spec.initFromBackup.source.gcs.prefix : '''') == (has(oldSelf.spec.initFromBackup.source.gcs.prefix)
+            ? oldSelf.spec.initFromBackup.source.gcs.prefix : '''') && (has(self.spec.initFromBackup.source.gcs.endpointURL)
+            ? self.spec.initFromBackup.source.gcs.endpointURL : '''') == (has(oldSelf.spec.initFromBackup.source.gcs.endpointURL)
+            ? oldSelf.spec.initFromBackup.source.gcs.endpointURL : '''') && (has(self.spec.initFromBackup.source.gcs.credentialsSecretName)
+            ? self.spec.initFromBackup.source.gcs.credentialsSecretName : '''') ==
+            (has(oldSelf.spec.initFromBackup.source.gcs.credentialsSecretName) ? oldSelf.spec.initFromBackup.source.gcs.credentialsSecretName
+            : '''') && (has(self.spec.initFromBackup.source.gcs.serviceAccountName)
+            ? self.spec.initFromBackup.source.gcs.serviceAccountName : '''') == (has(oldSelf.spec.initFromBackup.source.gcs.serviceAccountName)
+            ? oldSelf.spec.initFromBackup.source.gcs.serviceAccountName : ''''))))
+            && (has(self.spec.initFromBackup.decryption) == has(oldSelf.spec.initFromBackup.decryption)
             && (!has(self.spec.initFromBackup.decryption) || (self.spec.initFromBackup.decryption.passphraseSecretKeyRef.name
             == oldSelf.spec.initFromBackup.decryption.passphraseSecretKeyRef.name
             && (has(self.spec.initFromBackup.decryption.passphraseSecretKeyRef.key)
@@ -10596,6 +10808,72 @@ spec:
                         storage:
                           description: Storage selects and configures the backup destination.
                           properties:
+                            gcs:
+                              description: |-
+                                GCS configures a Google Cloud Storage bucket, reached through the
+                                GCS JSON API with Workload Identity or a service account key.
+                              properties:
+                                bucket:
+                                  description: Bucket is the GCS bucket name.
+                                  maxLength: 63
+                                  minLength: 3
+                                  pattern: ^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$
+                                  type: string
+                                credentialsSecretName:
+                                  description: |-
+                                    CredentialsSecretName names a Secret whose key "credentials.json"
+                                    holds a Google service account key (JSON). Only that credential type
+                                    is accepted. Omit it to use Workload Identity (serviceAccountName).
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                                  type: string
+                                endpointURL:
+                                  description: |-
+                                    EndpointURL overrides the GCS service root, for a Private Service
+                                    Connect endpoint (https://storage-<name>.p.googleapis.com) or an
+                                    emulator. Empty uses https://storage.googleapis.com. An absolute
+                                    http:// or https:// URL without credentials, a query or a fragment.
+                                  maxLength: 512
+                                  pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: endpointURL must be at most 512 bytes
+                                      (UTF-8)
+                                    rule: bytes(self).size() <= 512
+                                prefix:
+                                  description: |-
+                                    Prefix is the object-name prefix inside the bucket. Each backup
+                                    lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                                    "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                                    segments ("a//b") and "." or ".." segments are refused.
+                                  maxLength: 512
+                                  pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                                  type: string
+                                  x-kubernetes-validations:
+                                  - message: prefix must be at most 512 bytes (UTF-8)
+                                    rule: bytes(self).size() <= 512
+                                serviceAccountName:
+                                  description: |-
+                                    ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                                    restore, verification and cleanup Jobs of this profile run as, and
+                                    the MySQL pods too when this profile holds the PITR archive. Bind it
+                                    to a Google service account (GKE Workload Identity) that may read
+                                    and write the bucket. Empty uses the namespace's default
+                                    ServiceAccount. Changing it on the PITR archive profile rolls the
+                                    MySQL pods.
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                                  type: string
+                              required:
+                              - bucket
+                              type: object
+                              x-kubernetes-validations:
+                              - message: set at most one of credentialsSecretName
+                                  (a service account key) and serviceAccountName (Workload
+                                  Identity)
+                                rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                             pvc:
                               description: PVC configures a local PVC destination.
                               properties:
@@ -10720,15 +10998,17 @@ spec:
                               enum:
                               - S3
                               - PVC
+                              - GCS
                               type: string
                           required:
                           - type
                           type: object
                           x-kubernetes-validations:
-                          - message: exactly one of s3 or pvc must be set and must
-                              match type
-                            rule: (self.type == 'S3' && has(self.s3) && !has(self.pvc))
-                              || (self.type == 'PVC' && has(self.pvc) && !has(self.s3))
+                          - message: exactly one of s3, pvc or gcs must be set and
+                              must match type
+                            rule: (self.type == 'S3') == has(self.s3) && (self.type
+                              == 'PVC') == has(self.pvc) && (self.type == 'GCS') ==
+                              has(self.gcs)
                           - message: 'pvc.provisioned is immutable and cannot be added
                               or removed, also by changing storage.type: the operator
                               applies it only when it creates the claim; add a profile
@@ -15732,6 +16012,72 @@ spec:
                         required:
                         - name
                         type: object
+                      gcs:
+                        description: |-
+                          GCS restores directly from a GCS prefix: prefix names the dump's
+                          directory. The dump is downloaded to the Job's staging volume before
+                          mysqlsh loads it; a dump Bloodraven uploaded is checked against its
+                          upload manifest. Credentials as on a GCS profile.
+                        properties:
+                          bucket:
+                            description: Bucket is the GCS bucket name.
+                            maxLength: 63
+                            minLength: 3
+                            pattern: ^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$
+                            type: string
+                          credentialsSecretName:
+                            description: |-
+                              CredentialsSecretName names a Secret whose key "credentials.json"
+                              holds a Google service account key (JSON). Only that credential type
+                              is accepted. Omit it to use Workload Identity (serviceAccountName).
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          endpointURL:
+                            description: |-
+                              EndpointURL overrides the GCS service root, for a Private Service
+                              Connect endpoint (https://storage-<name>.p.googleapis.com) or an
+                              emulator. Empty uses https://storage.googleapis.com. An absolute
+                              http:// or https:// URL without credentials, a query or a fragment.
+                            maxLength: 512
+                            pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: endpointURL must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          prefix:
+                            description: |-
+                              Prefix is the object-name prefix inside the bucket. Each backup
+                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              segments ("a//b") and "." or ".." segments are refused.
+                            maxLength: 512
+                            pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: prefix must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          serviceAccountName:
+                            description: |-
+                              ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                              restore, verification and cleanup Jobs of this profile run as, and
+                              the MySQL pods too when this profile holds the PITR archive. Bind it
+                              to a Google service account (GKE Workload Identity) that may read
+                              and write the bucket. Empty uses the namespace's default
+                              ServiceAccount. Changing it on the PITR archive profile rolls the
+                              MySQL pods.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                        required:
+                        - bucket
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at most one of credentialsSecretName (a service
+                            account key) and serviceAccountName (Workload Identity)
+                          rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                       pvc:
                         description: |-
                           PVC restores from an existing PVC. Restore only supports referencing
@@ -15815,9 +16161,9 @@ spec:
                         type: object
                     type: object
                     x-kubernetes-validations:
-                    - message: exactly one of backupRef, s3, or pvc must be set
+                    - message: exactly one of backupRef, s3, pvc, or gcs must be set
                       rule: '(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0)
-                        + (has(self.pvc) ? 1 : 0) == 1'
+                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) == 1'
                 required:
                 - source
                 type: object
@@ -16340,6 +16686,72 @@ spec:
                         required:
                         - name
                         type: object
+                      gcs:
+                        description: |-
+                          GCS restores directly from a GCS prefix: prefix names the dump's
+                          directory. The dump is downloaded to the Job's staging volume before
+                          mysqlsh loads it; a dump Bloodraven uploaded is checked against its
+                          upload manifest. Credentials as on a GCS profile.
+                        properties:
+                          bucket:
+                            description: Bucket is the GCS bucket name.
+                            maxLength: 63
+                            minLength: 3
+                            pattern: ^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$
+                            type: string
+                          credentialsSecretName:
+                            description: |-
+                              CredentialsSecretName names a Secret whose key "credentials.json"
+                              holds a Google service account key (JSON). Only that credential type
+                              is accepted. Omit it to use Workload Identity (serviceAccountName).
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                          endpointURL:
+                            description: |-
+                              EndpointURL overrides the GCS service root, for a Private Service
+                              Connect endpoint (https://storage-<name>.p.googleapis.com) or an
+                              emulator. Empty uses https://storage.googleapis.com. An absolute
+                              http:// or https:// URL without credentials, a query or a fragment.
+                            maxLength: 512
+                            pattern: ^https?://[^\s/?#@]+(/[^\s?#]*)?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: endpointURL must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          prefix:
+                            description: |-
+                              Prefix is the object-name prefix inside the bucket. Each backup
+                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
+                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              segments ("a//b") and "." or ".." segments are refused.
+                            maxLength: 512
+                            pattern: ^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: prefix must be at most 512 bytes (UTF-8)
+                              rule: bytes(self).size() <= 512
+                          serviceAccountName:
+                            description: |-
+                              ServiceAccountName is the Kubernetes ServiceAccount the backup,
+                              restore, verification and cleanup Jobs of this profile run as, and
+                              the MySQL pods too when this profile holds the PITR archive. Bind it
+                              to a Google service account (GKE Workload Identity) that may read
+                              and write the bucket. Empty uses the namespace's default
+                              ServiceAccount. Changing it on the PITR archive profile rolls the
+                              MySQL pods.
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$
+                            type: string
+                        required:
+                        - bucket
+                        type: object
+                        x-kubernetes-validations:
+                        - message: set at most one of credentialsSecretName (a service
+                            account key) and serviceAccountName (Workload Identity)
+                          rule: '!has(self.credentialsSecretName) || !has(self.serviceAccountName)'
                       pvc:
                         description: |-
                           PVC restores from an existing PVC. Restore only supports referencing
@@ -16423,9 +16835,9 @@ spec:
                         type: object
                     type: object
                     x-kubernetes-validations:
-                    - message: exactly one of backupRef, s3, or pvc must be set
+                    - message: exactly one of backupRef, s3, pvc, or gcs must be set
                       rule: '(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0)
-                        + (has(self.pvc) ? 1 : 0) == 1'
+                        + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) == 1'
                 required:
                 - confirm
                 - source
@@ -19566,7 +19978,19 @@ spec:
             || (self.spec.initFromBackup.source.pvc.claimName == oldSelf.spec.initFromBackup.source.pvc.claimName
             && (has(self.spec.initFromBackup.source.pvc.subPath) ? self.spec.initFromBackup.source.pvc.subPath
             : '''') == (has(oldSelf.spec.initFromBackup.source.pvc.subPath) ? oldSelf.spec.initFromBackup.source.pvc.subPath
-            : '''')))) && (has(self.spec.initFromBackup.decryption) == has(oldSelf.spec.initFromBackup.decryption)
+            : '''')))) && (has(self.spec.initFromBackup.source.gcs) == has(oldSelf.spec.initFromBackup.source.gcs)
+            && (!has(self.spec.initFromBackup.source.gcs) || (self.spec.initFromBackup.source.gcs.bucket
+            == oldSelf.spec.initFromBackup.source.gcs.bucket && (has(self.spec.initFromBackup.source.gcs.prefix)
+            ? self.spec.initFromBackup.source.gcs.prefix : '''') == (has(oldSelf.spec.initFromBackup.source.gcs.prefix)
+            ? oldSelf.spec.initFromBackup.source.gcs.prefix : '''') && (has(self.spec.initFromBackup.source.gcs.endpointURL)
+            ? self.spec.initFromBackup.source.gcs.endpointURL : '''') == (has(oldSelf.spec.initFromBackup.source.gcs.endpointURL)
+            ? oldSelf.spec.initFromBackup.source.gcs.endpointURL : '''') && (has(self.spec.initFromBackup.source.gcs.credentialsSecretName)
+            ? self.spec.initFromBackup.source.gcs.credentialsSecretName : '''') ==
+            (has(oldSelf.spec.initFromBackup.source.gcs.credentialsSecretName) ? oldSelf.spec.initFromBackup.source.gcs.credentialsSecretName
+            : '''') && (has(self.spec.initFromBackup.source.gcs.serviceAccountName)
+            ? self.spec.initFromBackup.source.gcs.serviceAccountName : '''') == (has(oldSelf.spec.initFromBackup.source.gcs.serviceAccountName)
+            ? oldSelf.spec.initFromBackup.source.gcs.serviceAccountName : ''''))))
+            && (has(self.spec.initFromBackup.decryption) == has(oldSelf.spec.initFromBackup.decryption)
             && (!has(self.spec.initFromBackup.decryption) || (self.spec.initFromBackup.decryption.passphraseSecretKeyRef.name
             == oldSelf.spec.initFromBackup.decryption.passphraseSecretKeyRef.name
             && (has(self.spec.initFromBackup.decryption.passphraseSecretKeyRef.key)

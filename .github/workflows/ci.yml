@@ -28,6 +28,7 @@ jobs:
       dragonfly: ${{ steps.classify.outputs.dragonfly }}
       workload: ${{ steps.classify.outputs.workload }}
       telemetry: ${{ steps.classify.outputs.telemetry }}
+      objectstore: ${{ steps.classify.outputs.objectstore }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,7 +40,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          all() { printf 'go=true\nsite=true\ncourse=true\npitr=true\ndragonfly=true\nworkload=true\ntelemetry=true\n' | tee -a "$GITHUB_OUTPUT"; }
+          all() { printf 'go=true\nsite=true\ncourse=true\npitr=true\ndragonfly=true\nworkload=true\ntelemetry=true\nobjectstore=true\n' | tee -a "$GITHUB_OUTPUT"; }
           # Release calls inherit the caller's push event; every non-PR runs all jobs.
           if [ "$EVENT_NAME" != pull_request ]; then echo "non-PR event: full run"; all; exit 0; fi
           # HEAD^1 is the PR merge commit's base; include old paths when files move.
@@ -251,6 +252,30 @@ jobs:
           flavor: plain
       - name: Run native Dragonfly tests
         run: go test ./internal/dragonfly ./internal/controller -run 'TestDragonflyNative' -v -timeout 10m
+
+  # The native object store backends against their emulators
+  # (fake-gcs-server), when a path matched by the `objectstore` rule of
+  # classify-changes.sh changes.
+  test-objectstore-native:
+    needs: changes
+    if: needs.changes.outputs.objectstore == 'true'
+    name: Test / Object store native
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOFLAGS: -count=1
+      BLOODRAVEN_OBJECTSTORE_NATIVE_TEST: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: ./.github/actions/go-cache
+        with:
+          flavor: plain
+      - name: Run the object store emulator tests
+        run: go test ./internal/sidecar ./cmd/bloodraven -run 'TestGCS.*Native' -v -timeout 10m
 
   test-mysql-workload:
     needs: changes
@@ -490,7 +515,7 @@ jobs:
   all-checks:
     name: All Checks
     runs-on: ubuntu-latest
-    needs: [changes, lint, build, test-unit, test-component, test-pitr-native, test-dragonfly-native, test-mysql-workload, test-envtest, generate-check, license-roundtrip, docs-build, course-check, telemetry-server]
+    needs: [changes, lint, build, test-unit, test-component, test-pitr-native, test-dragonfly-native, test-objectstore-native, test-mysql-workload, test-envtest, generate-check, license-roundtrip, docs-build, course-check, telemetry-server]
     if: always()
     steps:
       - name: Check all jobs passed
