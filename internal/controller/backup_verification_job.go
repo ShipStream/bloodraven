@@ -456,7 +456,7 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 			Name: "restore-decrypted", MountPath: decryptDir, ReadOnly: true,
 		})
 
-		_, initSC := mergeSecurityContexts(nil, nil)
+		_, initSC := mergeSecurityContexts(false, nil, nil)
 		// Use spec.backup.resources when set; otherwise the helper
 		// returns the 100m/128Mi default so the init container clears
 		// LimitRange admission.
@@ -492,7 +492,7 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 		userPod = fg.Spec.Backup.PodSecurityContext
 		userCont = fg.Spec.Backup.ContainerSecurityContext
 	}
-	podSC, containerSC := mergeSecurityContexts(userPod, userCont)
+	podSC, containerSC := mergeSecurityContexts(fg.Spec.PlatformAssignsIDs(), userPod, userCont)
 
 	sourceSnapshot, err := encodeVerificationSource(verificationBackupSnapshot(backup))
 	if err != nil {

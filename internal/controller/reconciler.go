@@ -1784,8 +1784,10 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// The keyring file is mode 0600 owned by mysqld's uid so it is
 		// not world-readable inside the pod; the escrow agent has to run
 		// as that same uid to read it. Same defaulting rule as PITR:
-		// only fill in what the user left unset.
-		if pitr.inputs.Enabled || fg.Spec.EncryptionEnabled() {
+		// only fill in what the user left unset. With spec.idAssignment:
+		// Platform the platform runs every container of the pod as the
+		// same uid it picks, and rejects a pod that asks for 999.
+		if sidecarDefaultsMySQLIDs(fg, pitr.inputs.Enabled) {
 			if sidecarSecurityContext == nil {
 				sidecarSecurityContext = &corev1.SecurityContext{}
 			}
@@ -2041,6 +2043,15 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 	}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, deploy, mutate)
 	return err
+}
+
+// sidecarDefaultsMySQLIDs reports whether the sidecar's unset runAsUser
+// and runAsGroup default to the MySQL image's mysql uid/gid: it reads
+// files mysqld writes with no world access (the binary logs PITR
+// archives, the keyring it escrows). Not with spec.idAssignment:
+// Platform, where the platform picks one uid for every container.
+func sidecarDefaultsMySQLIDs(fg *v1beta1.MysqlFailoverGroup, pitrEnabled bool) bool {
+	return (pitrEnabled || fg.Spec.EncryptionEnabled()) && !fg.Spec.PlatformAssignsIDs()
 }
 
 // mysqlPodAutomountToken keeps the namespace's default ServiceAccount
@@ -2603,6 +2614,13 @@ func ComputeSpecHash(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec, secr
 	// already relies on for resources/sidecarResources.
 	fmt.Fprintf(h, "podSC=%v\n", fg.Spec.PodSecurityContext)
 	fmt.Fprintf(h, "containerSC=%v\n", fg.Spec.ContainerSecurityContext)
+	// spec.idAssignment enters only where it changes the pod (the
+	// sidecar's IDs, and with encryption the launcher, which is hashed
+	// above, and its volume), so setting it on a group where it changes
+	// nothing rolls nothing, and an unset field hashes as before.
+	if fg.Spec.PlatformAssignsIDs() && (pitr.Enabled || fg.Spec.EncryptionEnabled()) {
+		fmt.Fprintf(h, "idAssignment=%s\n", fg.Spec.IDAssignment)
+	}
 	fmt.Fprintf(h, "configMapRenderVersion=%s\n", configMapRenderVersion)
 	fmt.Fprintf(h, "configMapName=%s\n", desiredSiteConfigMapName(fg, site, pitr))
 	fmt.Fprintf(h, "effectiveMyCnf=%s\n", generateMyCnf(fg, pitr.Enabled, site))

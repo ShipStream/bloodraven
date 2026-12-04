@@ -325,7 +325,7 @@ func buildPITRArchiveCheckJob(fg *v1beta1.MysqlFailoverGroup, entry *v1beta1.PIT
 		podSCSrc, containerSCSrc, pullSecrets = bspec.PodSecurityContext, bspec.ContainerSecurityContext, bspec.ImagePullSecrets
 		resources = effectiveBackupResources(&backupResourcesSource{Resources: bspec.Resources}, defaultRestoreResources())
 	}
-	podSC, containerSC := mergeSecurityContexts(podSCSrc, containerSCSrc)
+	podSC, containerSC := mergeSecurityContexts(fg.Spec.PlatformAssignsIDs(), podSCSrc, containerSCSrc)
 	deadline := pitrCheckJobActiveDeadlineSeconds
 	backoff := int32(0)
 	return &batchv1.Job{

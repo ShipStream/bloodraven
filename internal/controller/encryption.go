@@ -54,6 +54,12 @@ const (
 	// binary from this Bloodraven-owned path avoids that host-only profile.
 	mysqlRuntimeBinDir = "/opt/bloodraven/mysql/bin"
 
+	// With spec.idAssignment: Platform the mysql container cannot write
+	// to /opt in the image, so mysqlRuntimeBinDir and the plugin directory
+	// next to it live on this emptyDir (encryptionMysqlLauncherPlatformIDs).
+	mysqlRuntimeVolumeName = "mysql-runtime"
+	mysqlRuntimeMountPath  = "/opt/bloodraven"
+
 	// keyringVolumeSizeLimit caps the memory-backed keyring emptyDir.
 	// A file keyring holding a handful of master keys is well under 1
 	// KiB; 16 MiB is generous headroom that still bounds the blast
@@ -281,6 +287,20 @@ func buildEncryptionFragments(
 		})
 	}
 
+	if fg.Spec.PlatformAssignsIDs() {
+		// encryptionMysqlLauncherPlatformIDs writes here instead of into
+		// the image. Disk-backed: it holds a copy of mysqld, which a
+		// memory-backed volume would charge to the pod's memory.
+		out.PodVolumes = append(out.PodVolumes, corev1.Volume{
+			Name:         mysqlRuntimeVolumeName,
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+		})
+		out.MysqlVolumeMounts = append(out.MysqlVolumeMounts, corev1.VolumeMount{
+			Name:      mysqlRuntimeVolumeName,
+			MountPath: mysqlRuntimeMountPath,
+		})
+	}
+
 	if sealed {
 		out.PodVolumes = append(out.PodVolumes, corev1.Volume{
 			Name: keyringVolumeName,
@@ -405,6 +425,9 @@ func buildEncryptionFragments(
 // MySQL/AppArmor quirks (private mysqld copy, component manifest, private
 // plugin directory); apply a change to one in the other.
 func encryptionMysqlLauncher(fg *v1beta1.MysqlFailoverGroup) (steps string, argPrefix []string) {
+	if fg.Spec.PlatformAssignsIDs() {
+		return encryptionMysqlLauncherPlatformIDs(fg)
+	}
 	kr := fg.Spec.EffectiveKeyring()
 	mysqlImageBasedir := path.Dir(kr.MysqldDir)
 	mysqlImageBinary := path.Join(kr.MysqldDir, "mysqld")
@@ -457,6 +480,74 @@ export PATH=%q:"$PATH"
 	return steps, []string{
 		"--basedir=" + mysqlImageBasedir,
 		"--plugin-dir=" + kr.PluginDir,
+	}
+}
+
+// encryptionMysqlLauncherPlatformIDs is encryptionMysqlLauncher for
+// spec.idAssignment: Platform, where the container runs as a uid the
+// platform picks and cannot write to the image: not /opt, and not the
+// image's plugin directory, which is where component_keyring_file reads
+// its configuration (plugin_dir). The private mysqld copy and its
+// manifest go on the mysqlRuntimeVolumeName emptyDir mounted at
+// mysqlRuntimeMountPath instead, and plugin_dir moves to a directory on
+// it that links every file of the image's plugin directory and holds the
+// component configuration as a real file. The backup verification Job's
+// launcher (verify_script.sh) builds its plugin directory the same way.
+//
+// The Operator rendering keeps encryptionMysqlLauncher's text unchanged:
+// that text is hashed into every encrypted site's spec hash, and
+// changing it would roll every such site.
+func encryptionMysqlLauncherPlatformIDs(fg *v1beta1.MysqlFailoverGroup) (steps string, argPrefix []string) {
+	kr := fg.Spec.EffectiveKeyring()
+	mysqlImageBasedir := path.Dir(kr.MysqldDir)
+	mysqlImageBinary := path.Join(kr.MysqldDir, "mysqld")
+	mysqlRuntimeBinary := path.Join(mysqlRuntimeBinDir, "mysqld")
+	mysqlRuntimeBasedir := path.Dir(mysqlRuntimeBinDir)
+	pluginRelative := strings.TrimPrefix(strings.TrimPrefix(kr.PluginDir, mysqlImageBasedir), "/")
+	mysqlRuntimePluginDir := path.Join(mysqlRuntimeBasedir, pluginRelative)
+	manifestDst := mysqlRuntimeBinary + ".my"
+	componentDst := path.Join(mysqlRuntimePluginDir, "component_keyring_file.cnf")
+	steps = fmt.Sprintf(`src=%q
+image_plugins=%q
+runtime_plugins=%q
+mkdir -p %q
+mkdir -p "$runtime_plugins"
+ln -sfn %q %q
+for plugin in "$image_plugins"/*; do
+  name=${plugin##*/}
+  [ "$name" = component_keyring_file.cnf ] && continue
+  ln -sfn "$plugin" "$runtime_plugins/$name"
+done
+cp %q %q
+cp "$src/%s" %q
+rm -f %q
+cp "$src/%s" %q
+chmod 755 %q
+chmod 644 %q %q
+test -x %q
+test -r %q
+test -r %q
+test -x "$runtime_plugins/component_keyring_file.so"
+export PATH=%q:"$PATH"
+`,
+		keyringComponentSrcMount,
+		kr.PluginDir,
+		mysqlRuntimePluginDir,
+		mysqlRuntimeBinDir,
+		path.Join(mysqlImageBasedir, "share"), path.Join(mysqlRuntimeBasedir, "share"),
+		mysqlImageBinary, mysqlRuntimeBinary,
+		keyringManifestKey, manifestDst,
+		componentDst,
+		keyringComponentKey, componentDst,
+		mysqlRuntimeBinary,
+		manifestDst, componentDst,
+		mysqlRuntimeBinary,
+		manifestDst, componentDst,
+		mysqlRuntimeBinDir,
+	)
+	return steps, []string{
+		"--basedir=" + mysqlImageBasedir,
+		"--plugin-dir=" + mysqlRuntimePluginDir,
 	}
 }
 

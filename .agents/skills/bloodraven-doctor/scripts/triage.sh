@@ -99,6 +99,15 @@ echo "Spec generation:     ${SPEC_GENERATION:-unavailable} (applied by the topol
 if [[ "$SPEC_GENERATION" =~ ^[0-9]+$ && "${OBSERVED_GENERATION:-0}" =~ ^[0-9]+$ && "${OBSERVED_GENERATION:-0}" -lt "$SPEC_GENERATION" ]]; then
     echo "  The topology manager has not applied the latest spec yet; Ready, Degraded, Bootstrapping and Updating describe generation ${OBSERVED_GENERATION:-<none>}. Re-run in a few seconds; a gap that stays usually means no topology manager runs for this group (playbook 24)."
 fi
+# Who picks the pods' uid, gid and fsGroup. OpenShift's restricted-v2 SCC
+# refuses the fixed IDs that Operator renders (playbook 57).
+ID_ASSIGNMENT=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.spec.idAssignment}' 2>/dev/null || true)
+echo "ID assignment:       ${ID_ASSIGNMENT:-Operator (unset)}"
+SCC_REFUSALS=$(kubectl get events -n "$NAMESPACE" --field-selector reason=FailedCreate -o jsonpath='{range .items[*]}{.involvedObject.kind}{"/"}{.involvedObject.name}{": "}{.message}{"\n"}{end}' 2>/dev/null | grep 'security context constraint' | tail -n 5 || true)
+if [[ -n "$SCC_REFUSALS" ]]; then
+    echo "Pods refused by SecurityContextConstraints in $NAMESPACE (playbook 57; idAssignment: Platform leaves the IDs to the platform):"
+    printf '%s\n' "$SCC_REFUSALS" | sed 's/^/  /'
+fi
 SITE_STORAGE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{range .status.storage.sites[*]}{.name}{" "}{.phase}{" desired="}{.desiredSize}{" requested="}{.requestedSize}{" capacity="}{.capacity}{" "}{.message}{"\n"}{end}' 2>/dev/null || true)
 if [[ -n "$SITE_STORAGE" ]]; then
     printf 'Site storage:\n%s\n' "$SITE_STORAGE"

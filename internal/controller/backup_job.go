@@ -276,7 +276,7 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		backoffLimit = *bspec.BackoffLimit
 	}
 
-	podSC, containerSC := mergeSecurityContexts(bspec.PodSecurityContext, bspec.ContainerSecurityContext)
+	podSC, containerSC := mergeSecurityContexts(fg.Spec.PlatformAssignsIDs(), bspec.PodSecurityContext, bspec.ContainerSecurityContext)
 
 	// --- Backup stamp (D-8) --------------------------------------------
 	//
@@ -670,7 +670,12 @@ func backupJobIdentity(job *batchv1.Job) (types.UID, string) {
 //
 // The `27` UID matches the stock MySQL image and keeps the dump Job
 // compatible with PVC volumes written by the main MySQL Deployment.
-func mergeSecurityContexts(userPod *corev1.PodSecurityContext, userContainer *corev1.SecurityContext) (*corev1.PodSecurityContext, *corev1.SecurityContext) {
+//
+// platformIDs (spec.idAssignment: Platform) drops the three ID defaults:
+// the platform assigns them and rejects a pod that asks for 27. The
+// container's image then has to run as a non-root uid by itself, or the
+// platform has to assign one, for RunAsNonRoot to admit it.
+func mergeSecurityContexts(platformIDs bool, userPod *corev1.PodSecurityContext, userContainer *corev1.SecurityContext) (*corev1.PodSecurityContext, *corev1.SecurityContext) {
 	t := true
 	f := false
 	mysqlUID := int64(27)
@@ -684,6 +689,9 @@ func mergeSecurityContexts(userPod *corev1.PodSecurityContext, userContainer *co
 		SeccompProfile: &corev1.SeccompProfile{
 			Type: corev1.SeccompProfileTypeRuntimeDefault,
 		},
+	}
+	if platformIDs {
+		pod.RunAsUser, pod.RunAsGroup, pod.FSGroup = nil, nil, nil
 	}
 	if userPod != nil {
 		if userPod.RunAsNonRoot != nil {

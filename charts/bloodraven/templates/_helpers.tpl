@@ -152,6 +152,18 @@ true
 {{- end -}}
 
 {{/*
+"Operator" or "Platform": the idAssignment value. A missing key (`helm upgrade
+--reuse-values` from a release before it) is Operator; anything else fails.
+*/}}
+{{- define "bloodraven.idAssignment" -}}
+{{- $v := .Values.idAssignment | default "Operator" -}}
+{{- if not (has $v (list "Operator" "Platform")) -}}
+{{- fail (printf "idAssignment must be Operator or Platform, got %v" $v) -}}
+{{- end -}}
+{{- $v -}}
+{{- end -}}
+
+{{/*
 The usage report endpoint override, empty for the default. It must be an
 http(s) URL: the operator turns the report off for anything else.
 */}}

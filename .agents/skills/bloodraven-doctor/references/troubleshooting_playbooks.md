@@ -1946,3 +1946,28 @@ A clone recipient needs a writable keyring, so the clone gate unseals it, which 
 - Do not delete the recipient's pod by hand to force the roll; a new pod of the same (sealed) template changes nothing.
 - Do not use `Recreate` for a recipient that does not answer and whose host you have not verified outside Kubernetes, and do not force-delete the pod or delete its Node to get past `CloneRecipientRollHeld`: none of these stops an isolated mysqld, which can keep accepting writes that the clone then discards.
 - Do not start replication on a divergent recipient to make it a "healthy direct replica": it keeps its extra transactions and replicates on top of them.
+
+## 57. Pods are not created on OpenShift (`unable to validate against any security context constraint`)
+
+### Symptoms
+- A site Deployment, a Dragonfly StatefulSet, or a backup, restore, verification, cleanup or `pitr-archive-check` Job has no pod. Its ReplicaSet, StatefulSet or Job has `FailedCreate` Events with `unable to validate against any security context constraint`; the `restricted-v2` part names `runAsUser` `999` or `27` (`must be in the ranges`) or the fsGroup `27`.
+- The group then reports the site unreachable, or the backup never leaves `Running`/`Pending`.
+- The operator's own Deployment shows the same with `65532`.
+
+### Cause
+OpenShift's default `restricted-v2` SCC assigns each pod a uid and fsGroup from the namespace's range and refuses a pod that asks for any other. With `spec.idAssignment` unset or `Operator` the operator asks for fixed IDs: uid/gid 999 for the sidecar when PITR or encryption at rest is on, and uid/gid/fsGroup 27 for Jobs. The chart asks for 65532 for the operator unless its `idAssignment` value is `Platform`. Groups without PITR or encryption at rest render no IDs in their MySQL pods, so only their Jobs are refused.
+
+### Diagnostic steps
+1. Confirm the platform: `kubectl api-resources --api-group=security.openshift.io` lists `securitycontextconstraints`.
+2. The group's mode: `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.idAssignment}{"\n"}'` (empty means `Operator`).
+3. The refusal: `kubectl get events -n <ns> --field-selector reason=FailedCreate -o custom-columns=OBJECT:.involvedObject.name,MESSAGE:.message`.
+4. IDs that the user set: `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.podSecurityContext}{"\n"}{.spec.containerSecurityContext}{"\n"}{.spec.backup.podSecurityContext}{"\n"}'`. Any uid or fsGroup there must be in the namespace's range (`kubectl get ns <ns> -o jsonpath='{.metadata.annotations.openshift\.io/sa\.scc\.uid-range}'`).
+
+### Safe remediation
+- Operator pod: set the chart value `idAssignment: Platform` (`helm upgrade --reuse-values --set idAssignment=Platform`).
+- A group that has not stored data yet, or has no PITR and no encryption at rest: set `spec.idAssignment: Platform` (JSON patch: `kubectl patch mfg <group> -n <ns> --type json -p '[{"op":"add","path":"/spec/idAssignment","value":"Platform"}]'`). Without PITR and encryption the MySQL pods do not change; only the Jobs created afterwards do. Remove pinned IDs outside the namespace's range from the security context fields of step 4.
+- A group with PITR or encryption at rest that already holds data under another uid (it ran under `anyuid`, for example): switching the mode rolls its MySQL pods onto a uid that does not own the data directory. Restore a backup into a new group created with `spec.idAssignment: Platform` instead (see the OpenShift section of the production install guide).
+
+### What NOT to do
+- Do not grant `anyuid` or `privileged` to the namespace's ServiceAccounts to get the pods admitted. It widens what every pod in the namespace may do, and a later move to `restricted-v2` leaves data owned by a uid the platform will not assign.
+- Do not edit the rendered Deployments or Jobs: the operator writes them back.

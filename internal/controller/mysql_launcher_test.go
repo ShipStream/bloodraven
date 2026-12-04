@@ -104,6 +104,33 @@ test -x "/usr/lib64/mysql/plugin/component_keyring_file.so"
 export PATH="/opt/bloodraven/mysql/bin":"$PATH"
 `
 
+// mysqlLauncherEncryptionPlatformIDsGolden is the encryption-at-rest part
+// with spec.idAssignment: Platform, for the default keyring paths. It is
+// hashed into those groups' spec hashes only.
+const mysqlLauncherEncryptionPlatformIDsGolden = `src="/run/bloodraven/keyring-component-src"
+image_plugins="/usr/lib64/mysql/plugin"
+runtime_plugins="/opt/bloodraven/mysql/lib64/mysql/plugin"
+mkdir -p "/opt/bloodraven/mysql/bin"
+mkdir -p "$runtime_plugins"
+ln -sfn "/usr/share" "/opt/bloodraven/mysql/share"
+for plugin in "$image_plugins"/*; do
+  name=${plugin##*/}
+  [ "$name" = component_keyring_file.cnf ] && continue
+  ln -sfn "$plugin" "$runtime_plugins/$name"
+done
+cp "/usr/sbin/mysqld" "/opt/bloodraven/mysql/bin/mysqld"
+cp "$src/keyring-manifest.json" "/opt/bloodraven/mysql/bin/mysqld.my"
+rm -f "/opt/bloodraven/mysql/lib64/mysql/plugin/component_keyring_file.cnf"
+cp "$src/keyring-component.json" "/opt/bloodraven/mysql/lib64/mysql/plugin/component_keyring_file.cnf"
+chmod 755 "/opt/bloodraven/mysql/bin/mysqld"
+chmod 644 "/opt/bloodraven/mysql/bin/mysqld.my" "/opt/bloodraven/mysql/lib64/mysql/plugin/component_keyring_file.cnf"
+test -x "/opt/bloodraven/mysql/bin/mysqld"
+test -r "/opt/bloodraven/mysql/bin/mysqld.my"
+test -r "/opt/bloodraven/mysql/lib64/mysql/plugin/component_keyring_file.cnf"
+test -x "$runtime_plugins/component_keyring_file.so"
+export PATH="/opt/bloodraven/mysql/bin":"$PATH"
+`
+
 func TestMySQLLauncherRendering(t *testing.T) {
 	flags := []string{"--server-id=7", "--gtid-mode=ON"}
 
@@ -149,6 +176,33 @@ func TestMySQLLauncherRendering(t *testing.T) {
 		want := "set -euo pipefail\n" + fmt.Sprintf(mysqlLauncherRotationGolden, "/run/mysql-keyring/keyring", 0) + mysqlLauncherEncryptionGolden + mysqlLauncherHandoffGolden
 		if command[2] != want {
 			t.Fatalf("launcher script\n got:\n%s\nwant:\n%s", command[2], want)
+		}
+	})
+
+	// spec.idAssignment: Platform renders its own encryption steps; the
+	// rotation and handoff steps, and the launcher of a group without
+	// encryption, stay those of every other group.
+	t.Run("platform-assigned IDs", func(t *testing.T) {
+		fg := newTestFG()
+		fg.Spec.IDAssignment = v1beta1.IDAssignmentPlatform
+		command, args := mysqlLauncher(fg, flags)
+		if want := "set -euo pipefail\n" + fmt.Sprintf(mysqlLauncherRotationGolden, "", 0) + mysqlLauncherHandoffGolden; command[2] != want {
+			t.Fatalf("launcher script without encryption\n got:\n%s\nwant:\n%s", command[2], want)
+		}
+		if wantArgs := []string{"mysqld", "--server-id=7", "--gtid-mode=ON"}; !reflect.DeepEqual(args, wantArgs) {
+			t.Fatalf("args = %q, want %q", args, wantArgs)
+		}
+
+		fg = encTestFG()
+		fg.Spec.IDAssignment = v1beta1.IDAssignmentPlatform
+		command, args = mysqlLauncher(fg, flags)
+		want := "set -euo pipefail\n" + fmt.Sprintf(mysqlLauncherRotationGolden, "/run/mysql-keyring/keyring", 1) + mysqlLauncherEncryptionPlatformIDsGolden + mysqlLauncherHandoffGolden
+		if command[2] != want {
+			t.Fatalf("launcher script\n got:\n%s\nwant:\n%s", command[2], want)
+		}
+		wantArgs := []string{"mysqld", "--basedir=/usr", "--plugin-dir=/opt/bloodraven/mysql/lib64/mysql/plugin", "--server-id=7", "--gtid-mode=ON"}
+		if !reflect.DeepEqual(args, wantArgs) {
+			t.Fatalf("args = %q, want %q", args, wantArgs)
 		}
 	})
 
