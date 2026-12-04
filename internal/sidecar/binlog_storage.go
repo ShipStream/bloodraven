@@ -23,11 +23,12 @@ import (
 	"github.com/shipstream/bloodraven/internal/backupcrypto"
 )
 
-// ArchiveStore abstracts the two storage backends (S3 and local PVC)
-// behind a tiny upload/download/delete/list interface. The archiver
-// (sidecar goroutine), the retention sweeper, and the restore-side
-// pitr-download subcommand all program against this — so adding a
-// third backend (GCS, Azure) later is localized to this file.
+// ArchiveStore abstracts the storage backends (S3, local PVC and Google
+// Cloud Storage) behind a tiny upload/download/delete/list interface. The
+// archiver (sidecar goroutine), the retention sweeper, the backup and
+// restore Job steps and the restore-side pitr-download subcommand all
+// program against this, so a backend is added by implementing it (with
+// AtomicCreator, limitedGetter and ListPages) and wiring NewArchiveStore.
 type ArchiveStore interface {
 	// Open returns a streaming reader; callers must read to EOF for integrity and close it.
 	Open(ctx context.Context, key string) (io.ReadCloser, error)
@@ -105,6 +106,15 @@ func NewArchiveStore(ctx context.Context, cfg *PITRConfig) (ArchiveStore, error)
 			return nil, fmt.Errorf("archive store: S3 config is nil")
 		}
 		s, err := newS3Store(ctx, cfg.S3)
+		if err != nil {
+			return nil, err
+		}
+		base = s
+	case "GCS":
+		if cfg.GCS == nil {
+			return nil, fmt.Errorf("archive store: GCS config is nil")
+		}
+		s, err := newGCSStore(ctx, cfg.GCS)
 		if err != nil {
 			return nil, err
 		}

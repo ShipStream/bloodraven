@@ -88,6 +88,11 @@ var goldenDestinations = []struct {
 		"s3://b/a%3Fb%23c%25d/e/binlogs?endpoint=http%3A%2F%2Fh%3A9000%2Fpath"},
 	{"s3 utf-8", func() (Destination, error) { return NewS3Destination("b", "ünï", "") },
 		"s3://b/%C3%BCn%C3%AF/binlogs?endpoint=aws"},
+	{"gcs google no prefix", func() (Destination, error) { return NewGCSDestination("backups", "", "") },
+		"gs://backups/binlogs?endpoint=google"},
+	{"gcs emulator endpoint, messy prefix", func() (Destination, error) {
+		return NewGCSDestination("my-bucket", "/team a//prod/", "HTTP://Fake-GCS:4443/storage/v1/")
+	}, "gs://my-bucket/team%20a/prod/binlogs?endpoint=http%3A%2F%2Ffake-gcs%3A4443%2Fstorage%2Fv1"},
 }
 
 func TestDestinationStringGolden(t *testing.T) {
@@ -129,6 +134,9 @@ func TestDestinationStringInjective(t *testing.T) {
 		func() (Destination, error) { return NewPVCDestination("ns", "c", "x") },
 		func() (Destination, error) { return NewPVCDestination("ns", "c-x", "") },
 		func() (Destination, error) { return NewPVCDestination("ns-c", "x", "") },
+		func() (Destination, error) { return NewGCSDestination("a", "x", "") },
+		func() (Destination, error) { return NewGCSDestination("a", "x", "https://h") },
+		func() (Destination, error) { return NewGCSDestination("a", "x", "https://google") },
 	}
 	seen := map[string]int{}
 	for i, f := range mk {
@@ -167,7 +175,11 @@ func TestParseDestinationRefusesNonCanonical(t *testing.T) {
 		"pvc://ns/c/x",                                  // prefix does not end in binlogs
 		"pvc://ns/c/../binlogs",                         // dot-dot
 		"pvc://ns/c/binlogs?endpoint=aws",               // pvc with query
-		"s3://" + strings.Repeat("b", 64) + "/binlogs?endpoint=aws", // bucket bound
+		"s3://" + strings.Repeat("b", 64) + "/binlogs?endpoint=aws",    // bucket bound
+		"gs://b/binlogs?endpoint=aws",                                  // aws is no gcs endpoint
+		"s3://b/binlogs?endpoint=google",                               // google is no s3 endpoint
+		"gs://b/binlogs?endpoint=",                                     // empty endpoint
+		"gs://" + strings.Repeat("b", 64) + "/binlogs?endpoint=google", // bucket bound
 	} {
 		if d, err := ParseDestination(s); err == nil {
 			t.Errorf("ParseDestination(%q) = %+v, want error", s, d)
@@ -227,7 +239,12 @@ func TestMaxDestinationLenWorstCase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []Destination{s3, pvc} {
+	gcs, err := NewGCSDestination(pct(MaxBucketLen), pct(MaxKeyPrefixLen),
+		"https://h/"+strings.Repeat("!", MaxEndpointURLLen-len("https://h/")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []Destination{s3, pvc, gcs} {
 		n := len(d.String())
 		if n > 3300 || n > MaxDestinationLen {
 			t.Errorf("%s destination worst case is %d bytes, want <= 3300 (MaxDestinationLen %d)", d.Kind, n, MaxDestinationLen)

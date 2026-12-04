@@ -14,6 +14,7 @@ type DestinationKind string
 const (
 	DestinationS3  DestinationKind = "s3"
 	DestinationPVC DestinationKind = "pvc"
+	DestinationGCS DestinationKind = "gs"
 )
 
 // BinlogSubprefix is the directory under a profile's prefix (S3) or subPath
@@ -23,6 +24,10 @@ const BinlogSubprefix = "binlogs"
 // AWSEndpoint is the normalized endpoint of an S3 profile with no
 // endpointURL.
 const AWSEndpoint = "aws"
+
+// GoogleEndpoint is the normalized endpoint of a GCS profile with no
+// endpointURL: the public JSON API.
+const GoogleEndpoint = "google"
 
 // Input bounds (D-18). They are derived from each other so that the worst
 // case Destination.String(), with every byte %XX-escaped, fits
@@ -45,8 +50,8 @@ var ErrInvalidDestination = errors.New("pitrarchive: invalid destination")
 // Build it with NewS3Destination, NewPVCDestination, ParseDestination or
 // pitrprofile.DestinationFor; never fill the fields by hand.
 //
-// For S3, Endpoint, Bucket and KeyPrefix are set. For PVC, Namespace, Claim
-// and KeyPrefix are set. KeyPrefix is the store-relative manifest prefix
+// For S3 and GCS, Endpoint, Bucket and KeyPrefix are set. For PVC,
+// Namespace, Claim and KeyPrefix are set. KeyPrefix is the store-relative manifest prefix
 // (NormalizeKeyPrefix), for both kinds.
 type Destination struct {
 	Kind      DestinationKind
@@ -135,6 +140,30 @@ func NewS3Destination(bucket, prefix, endpointURL string) (Destination, error) {
 	return roundTrip(Destination{Kind: DestinationS3, Endpoint: ep, Bucket: bucket, KeyPrefix: NormalizeKeyPrefix(prefix)})
 }
 
+// NewGCSDestination builds a normalized GCS destination from a profile's
+// bucket, prefix and endpointURL, enforcing the D-18 bounds. An empty
+// endpointURL normalizes to GoogleEndpoint.
+func NewGCSDestination(bucket, prefix, endpointURL string) (Destination, error) {
+	switch {
+	case bucket == "":
+		return Destination{}, fmt.Errorf("%w: gcs bucket is empty", ErrInvalidDestination)
+	case len(bucket) > MaxBucketLen:
+		return Destination{}, fmt.Errorf("%w: gcs bucket is %d bytes, max %d", ErrInvalidDestination, len(bucket), MaxBucketLen)
+	case len(prefix) > MaxKeyPrefixLen:
+		return Destination{}, fmt.Errorf("%w: gcs prefix is %d bytes, max %d", ErrInvalidDestination, len(prefix), MaxKeyPrefixLen)
+	case len(endpointURL) > MaxEndpointURLLen:
+		return Destination{}, fmt.Errorf("%w: gcs endpointURL is %d bytes, max %d", ErrInvalidDestination, len(endpointURL), MaxEndpointURLLen)
+	}
+	ep := GoogleEndpoint
+	if endpointURL != "" {
+		var err error
+		if ep, err = NormalizeEndpoint(endpointURL); err != nil {
+			return Destination{}, err
+		}
+	}
+	return roundTrip(Destination{Kind: DestinationGCS, Endpoint: ep, Bucket: bucket, KeyPrefix: NormalizeKeyPrefix(prefix)})
+}
+
 // NewPVCDestination builds a normalized PVC destination from the group's
 // namespace, the effective claim name (an explicit claimName, or the
 // operator-owned PVC's name) and the profile's subPath, enforcing the D-18
@@ -196,6 +225,7 @@ func (d Destination) checkLen() error {
 //
 //	s3://<PathEscape(bucket)>/<PathEscape per keyPrefix segment>?endpoint=<QueryEscape(endpoint)>
 //	pvc://<PathEscape(namespace)>/<PathEscape(claim)>/<PathEscape per keyPrefix segment>
+//	gs://<PathEscape(bucket)>/<PathEscape per keyPrefix segment>?endpoint=<QueryEscape(endpoint)>
 //
 // url.PathEscape escapes '/', '?', '%' and '#', so no two destinations
 // render alike. This string is the input to the archive ID derivation, so
@@ -207,6 +237,8 @@ func (d Destination) String() string {
 		return "s3://" + url.PathEscape(d.Bucket) + "/" + escapeSegments(d.KeyPrefix) + "?endpoint=" + url.QueryEscape(d.Endpoint)
 	case DestinationPVC:
 		return "pvc://" + url.PathEscape(d.Namespace) + "/" + url.PathEscape(d.Claim) + "/" + escapeSegments(d.KeyPrefix)
+	case DestinationGCS:
+		return "gs://" + url.PathEscape(d.Bucket) + "/" + escapeSegments(d.KeyPrefix) + "?endpoint=" + url.QueryEscape(d.Endpoint)
 	default:
 		return ""
 	}
@@ -218,8 +250,12 @@ func (d Destination) String() string {
 func ParseDestination(s string) (Destination, error) {
 	var d Destination
 	switch {
-	case strings.HasPrefix(s, "s3://"):
-		rest := strings.TrimPrefix(s, "s3://")
+	case strings.HasPrefix(s, "s3://"), strings.HasPrefix(s, "gs://"):
+		kind := DestinationS3
+		if strings.HasPrefix(s, "gs://") {
+			kind = DestinationGCS
+		}
+		rest := s[len(kind)+len("://"):]
 		p, q, ok := strings.Cut(rest, "?")
 		if !ok || !strings.HasPrefix(q, "endpoint=") {
 			return Destination{}, fmt.Errorf("%w: %q has no endpoint", ErrInvalidDestination, s)
@@ -230,9 +266,9 @@ func ParseDestination(s string) (Destination, error) {
 		}
 		segs, err := unescapeSegments(p)
 		if err != nil || len(segs) < 2 {
-			return Destination{}, fmt.Errorf("%w: %q: want s3://<bucket>/<keyPrefix>", ErrInvalidDestination, s)
+			return Destination{}, fmt.Errorf("%w: %q: want %s://<bucket>/<keyPrefix>", ErrInvalidDestination, s, kind)
 		}
-		d = Destination{Kind: DestinationS3, Endpoint: ep, Bucket: segs[0], KeyPrefix: strings.Join(segs[1:], "/")}
+		d = Destination{Kind: kind, Endpoint: ep, Bucket: segs[0], KeyPrefix: strings.Join(segs[1:], "/")}
 	case strings.HasPrefix(s, "pvc://"):
 		segs, err := unescapeSegments(strings.TrimPrefix(s, "pvc://"))
 		if err != nil || len(segs) < 3 {
@@ -257,9 +293,9 @@ func ParseDestination(s string) (Destination, error) {
 func (d Destination) checkFieldBounds() error {
 	maxPrefix := MaxKeyPrefixLen + len("/"+BinlogSubprefix)
 	switch d.Kind {
-	case DestinationS3:
+	case DestinationS3, DestinationGCS:
 		if len(d.Bucket) > MaxBucketLen || len(d.Endpoint) > MaxEndpointURLLen || len(d.KeyPrefix) > maxPrefix {
-			return fmt.Errorf("%w: %q exceeds the s3 field bounds", ErrInvalidDestination, d.String())
+			return fmt.Errorf("%w: %q exceeds the %s field bounds", ErrInvalidDestination, d.String(), d.Kind)
 		}
 	case DestinationPVC:
 		if len(d.Namespace) > MaxNamespaceLen || len(d.Claim) > MaxClaimNameLen || len(d.KeyPrefix) > MaxSubPathLen+len("/"+BinlogSubprefix) {
@@ -284,10 +320,12 @@ func canonicalKeyPrefix(p string) bool {
 }
 
 func canonicalEndpoint(d Destination) bool {
-	if d.Kind != DestinationS3 {
+	switch {
+	case d.Kind == DestinationS3 && d.Endpoint == AWSEndpoint:
 		return true
-	}
-	if d.Endpoint == AWSEndpoint {
+	case d.Kind == DestinationGCS && d.Endpoint == GoogleEndpoint:
+		return true
+	case d.Kind != DestinationS3 && d.Kind != DestinationGCS:
 		return true
 	}
 	n, err := NormalizeEndpoint(d.Endpoint)

@@ -36,6 +36,16 @@ func DestinationFor(fg *v1beta1.MysqlFailoverGroup, p *v1beta1.BackupProfile) (p
 			return pitrarchive.Destination{}, fmt.Errorf("profile %q: %w", p.Name, err)
 		}
 		return d, nil
+	case v1beta1.BackupStorageGCS:
+		g := p.Storage.GCS
+		if g == nil {
+			return pitrarchive.Destination{}, fmt.Errorf("%w: profile %q type=GCS but storage.gcs is nil", pitrarchive.ErrInvalidDestination, p.Name)
+		}
+		d, err := pitrarchive.NewGCSDestination(g.Bucket, g.Prefix, g.EndpointURL)
+		if err != nil {
+			return pitrarchive.Destination{}, fmt.Errorf("profile %q: %w", p.Name, err)
+		}
+		return d, nil
 	case v1beta1.BackupStoragePVC:
 		pvc := p.Storage.PVC
 		if pvc == nil {
