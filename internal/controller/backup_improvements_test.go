@@ -85,15 +85,6 @@ func succeededBackup(name string, ns string, fgName, profile string, completed m
 	}
 }
 
-// --- DefaultBackupImage -----------------------------------------------------
-
-func TestDefaultBackupImage_IsPinnedCommunityServer(t *testing.T) {
-	want := "container-registry.oracle.com/mysql/community-server:9.7"
-	if v1beta1.DefaultBackupImage != want {
-		t.Errorf("DefaultBackupImage drifted: got %q, want %q", v1beta1.DefaultBackupImage, want)
-	}
-}
-
 // --- parseDumpCompleteLine --------------------------------------------------
 
 func TestParseDumpCompleteLine_AllFields(t *testing.T) {

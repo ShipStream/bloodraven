@@ -1946,3 +1946,26 @@ A clone recipient needs a writable keyring, so the clone gate unseals it, which 
 - Do not delete the recipient's pod by hand to force the roll; a new pod of the same (sealed) template changes nothing.
 - Do not use `Recreate` for a recipient that does not answer and whose host you have not verified outside Kubernetes, and do not force-delete the pod or delete its Node to get past `CloneRecipientRollHeld`: none of these stops an isolated mysqld, which can keep accepting writes that the clone then discards.
 - Do not start replication on a divergent recipient to make it a "healthy direct replica": it keeps its extra transactions and replicates on top of them.
+
+---
+
+## 56. Backup, restore or verification Job fails at start (`exec format error`, or mysqlsh connects to a local socket)
+
+### Symptoms
+
+- A backup, restore or verification pod's `mysqlsh` (or `verify`) container exits at once and its log is `exec /usr/bin/mysqlsh: exec format error` (or `/bin/bash: exec format error`).
+- Or the log is `MySQL Error 2002 (HY000): Can't connect to local MySQL server through socket '/var/run/mysqld/mysqld.sock'` and no `BLOODRAVEN_DUMP_START` / `BLOODRAVEN_LOAD_START` line follows.
+
+### Diagnostic steps
+
+1. Read the group's backup image and the failed pod's node architecture (read-only):
+   `kubectl get mysqlfailovergroup <name> -n <ns> -o jsonpath='{.spec.backup.image}{"\n"}'` and
+   `kubectl get node "$(kubectl get pod <pod> -n <ns> -o jsonpath='{.spec.nodeName}')" -o jsonpath='{.status.nodeInfo.architecture}{"\n"}'`.
+2. `exec format error` on an `arm64` node with `container-registry.oracle.com/mysql/community-server:9.7` (or any amd64-only image) is the cause: that tag is amd64-only. Groups created before issue #327 stored it as the default, and an operator upgrade does not change a stored value. Check an image's platforms with `docker buildx imagetools inspect <image>`.
+3. The socket error means an operator older than the #327 fix runs `mysqlsh` from an image whose `/etc/my.cnf` has a `[client]` socket (the Docker Official Image `mysql:8.4` or `mysql:9.7`): mysqlsh reads that group and connects at start. Fixed operators run `mysqlsh --no-defaults`; check the container `command` and the `verify.sh` in the backup scripts ConfigMap.
+
+### Safe remediation
+
+1. Changing `spec.backup.image` is a change and needs the user's approval. Propose `kubectl patch mysqlfailovergroup <name> -n <ns> --type merge -p '{"spec":{"backup":{"image":"mysql:9.7"}}}'` (multi-arch, the sites' default image). It affects only Jobs started afterwards; MySQL site pods are not restarted. A user who pins an image should pin the multi-arch index digest, not one platform's manifest.
+2. For the socket error, upgrade the operator, or until then set `spec.backup.image` to an image without a `[client]` socket in its option files (Oracle's `community-server` image on amd64 nodes).
+3. Then retry: `kubectl bloodraven backup <group> -n <ns>` for a backup; a new `MysqlBackupVerification` for a verification; follow the restore runbook for a restore.

@@ -8,18 +8,22 @@ import (
 )
 
 // DefaultBackupImage is the default image that runs mysqlsh inside backup,
-// restore, and cleanup Jobs. We deliberately pin a full version here
+// restore, and verification Jobs. We deliberately pin a full version here
 // (major.minor) rather than a floating tag.
 //
-// A common mistake is to reach for "container-registry.oracle.com/mysql/
-// community-shell:8.0" — that repository does not exist in the Oracle
-// registry. The shipped mysqlsh binary is bundled with the community-server
-// image, which is what we default to here.
+// It is the Docker Official Image, the same image the MySQL sites default
+// to (spec.image), so a verification's ephemeral mysqld is the sites'
+// server version. It is a multi-arch index (amd64 and arm64) and ships
+// mysqlsh, the mysql client, mysqladmin and, under
+// /usr/libexec/mysqlsh, the mysqlbinlog the PITR replay runs. Oracle's
+// container-registry.oracle.com/mysql/community-server:9.7, the default
+// before issue #327, is an amd64-only manifest (arm64 is a separate
+// "-aarch64" tag), so its Jobs could not start on arm64 nodes.
 //
 // Production deployments should always pin this explicitly via
 // spec.backup.image; never rely on ":9" or ":latest" because cross-version
 // mysqlsh dump/load compatibility is not guaranteed.
-const DefaultBackupImage = "container-registry.oracle.com/mysql/community-server:9.7"
+const DefaultBackupImage = "mysql:9.7"
 
 // BackupSpec is the top-level backup configuration embedded in
 // MysqlFailoverGroupSpec as spec.backup. All fields are optional; omitting
@@ -32,8 +36,9 @@ type BackupSpec struct {
 	// util.dumpInstance() and util.loadDump() with native S3 support
 	// (mysqlsh 8.0.32+). Defaults to DefaultBackupImage; production
 	// deployments should always pin a full major.minor tag here and
-	// avoid floating tags.
-	// +kubebuilder:default="container-registry.oracle.com/mysql/community-server:9.7"
+	// avoid floating tags. The image must run on the architecture of the
+	// nodes the Jobs land on; the default is multi-arch.
+	// +kubebuilder:default="mysql:9.7"
 	// +optional
 	Image string `json:"image,omitempty"`
 

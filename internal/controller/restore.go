@@ -1761,7 +1761,7 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 							// other failures fall back to the log tail.
 							TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 							Image:                    image,
-							Command:                  []string{"mysqlsh", "--no-wizard", "--py", "-f", backupScriptsMountPath + "/restore.py"},
+							Command:                  mysqlshScriptCommand("restore.py"),
 							Env:                      env,
 							Resources:                mainResources,
 							VolumeMounts:             mounts,
