@@ -274,6 +274,37 @@ type MysqlFailoverGroupSpec struct {
 	// +optional
 	ContainerSecurityContext *corev1.SecurityContext `json:"containerSecurityContext,omitempty"`
 
+	// IDAssignment selects who chooses the user, group and fsGroup IDs of
+	// the pods the operator creates for this group.
+	//
+	// Operator (the default, also when unset) keeps the IDs the operator
+	// fills in where its pods need one: the sidecar runs as uid/gid 999
+	// (the MySQL image's mysql user) when PITR or encryption at rest is
+	// on, and backup, restore, verification and cleanup Jobs run as
+	// uid/gid/fsGroup 27.
+	//
+	// Platform sets none of those IDs: the platform assigns them, as
+	// OpenShift's restricted-v2 SecurityContextConstraints do (an
+	// arbitrary uid from the namespace's range, group 0, the namespace's
+	// fsGroup), and rejects a pod that asks for any other. Every
+	// container of a MySQL pod must then run with the same uid, which
+	// OpenShift does; on other platforms set
+	// spec.podSecurityContext.runAsUser. With encryption at rest the
+	// mysql container also gets a memory-backed emptyDir at
+	// /opt/bloodraven for its private mysqld copy and keyring component
+	// files, which a non-root process cannot write into the image.
+	// IDs set in spec.podSecurityContext, spec.containerSecurityContext
+	// or spec.backup.{pod,container}SecurityContext still apply in both
+	// modes.
+	//
+	// Choose it when the group is created. Changing it on a running group
+	// rolls its MySQL pods when PITR or encryption at rest is on, and the
+	// new pods run as a different uid than the one that owns the data
+	// directory. See https://bloodraven.dev/docs/get-started/install-production#openshift.
+	// +kubebuilder:validation:Enum=Operator;Platform
+	// +optional
+	IDAssignment IDAssignment `json:"idAssignment,omitempty"`
+
 	// EncryptionAtRest configures MySQL InnoDB data-at-rest encryption
 	// using the GPL component_keyring_file keyring component, with the
 	// live keyring projected from a per-site Kubernetes Secret so no key

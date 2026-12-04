@@ -196,7 +196,7 @@ func buildCleanupJob(in cleanupJobInputs) (*batchv1.Job, error) {
 		podSCSrc = bspec.PodSecurityContext
 		containerSCSrc = bspec.ContainerSecurityContext
 	}
-	podSC, containerSC := mergeSecurityContexts(podSCSrc, containerSCSrc)
+	podSC, containerSC := mergeSecurityContexts(fg.Spec.PlatformAssignsIDs(), podSCSrc, containerSCSrc)
 
 	activeDeadline := int64(600)
 	backoff := int32(2)

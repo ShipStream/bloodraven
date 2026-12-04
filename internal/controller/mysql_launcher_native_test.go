@@ -51,7 +51,11 @@ import (
 // finds staged, where the launcher must not rotate. A fourth rendering is
 // encryption at rest with coverage.binaryLog off: there a new server_uuid
 // needs no new key, so the sealed pod does rotate, unless a persisted
-// binlog_encryption says the binary log is encrypted after all.
+// binlog_encryption says the binary log is encrypted after all. The last two
+// renderings are spec.idAssignment: Platform, without and with encryption at
+// rest, run as OpenShift's restricted-v2 SCC runs them: a uid the image does
+// not know, group 0, no capabilities, so the launcher cannot write into the
+// image and uses its emptyDir (encryptionMysqlLauncherPlatformIDs).
 func TestMySQLLauncherNative(t *testing.T) {
 	if os.Getenv("BLOODRAVEN_MYSQL_NATIVE_TEST") != "1" {
 		t.Skip("opt-in native MySQL launcher test (BLOODRAVEN_MYSQL_NATIVE_TEST=1, docker)")
@@ -79,6 +83,11 @@ func TestMySQLLauncherNative(t *testing.T) {
 		{name: "runAsUser mysql", user: fmt.Sprintf("%d:%d", mysqlDataUID, mysqlDataGID), fg: newTestFG()},
 		{name: "encryption at rest", fg: encrypted},
 		{name: "encryption at rest, binary log not encrypted", fg: encryptedNoBinlog},
+		// spec.idAssignment: Platform as OpenShift's restricted-v2 SCC
+		// runs it: a uid from the namespace's range that the image does
+		// not know, group 0, every capability dropped.
+		{name: "platform-assigned uid", user: launcherNativePlatformUser, fg: platformAssignsIDs(newTestFG())},
+		{name: "platform-assigned uid, encryption at rest", user: launcherNativePlatformUser, fg: platformAssignsIDs(encrypted.DeepCopy())},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -91,7 +100,15 @@ func TestMySQLLauncherNative(t *testing.T) {
 const (
 	launcherNativeRootPassword = "launcher-native-root"
 	launcherNativeReplPassword = "launcher-native-repl"
+	// launcherNativePlatformUser is a uid of the kind OpenShift assigns
+	// (the start of a namespace's range), with group 0.
+	launcherNativePlatformUser = "1000680000:0"
 )
+
+func platformAssignsIDs(fg *v1beta1.MysqlFailoverGroup) *v1beta1.MysqlFailoverGroup {
+	fg.Spec.IDAssignment = v1beta1.IDAssignmentPlatform
+	return fg
+}
 
 type launcherNativeEnv struct {
 	t       *testing.T
@@ -109,7 +126,10 @@ type launcherNativeServer struct {
 	serverID uint32
 	// Encryption only: the keyring volume, and the host directories
 	// mounted as conf.d and as the launcher's keyring component source.
+	// runtimeVolume is the mysqlRuntimeVolumeName emptyDir of
+	// spec.idAssignment: Platform.
 	keyringVolume string
+	runtimeVolume string
 	conf          string
 	keyringSrc    string
 }
@@ -153,10 +173,30 @@ func (e *launcherNativeEnv) start(role string, serverID uint32) *launcherNativeS
 			}
 		}
 		s.writeMounted(s.conf, "bloodraven.cnf", generateMyCnf(e.fg, false, e.fg.Spec.Sites[0]))
+		emptyDirs := []string{s.keyringVolume}
+		if e.fg.Spec.PlatformAssignsIDs() {
+			s.runtimeVolume = s.volume + "-runtime"
+			volumes = append(volumes, s.runtimeVolume)
+			emptyDirs = append(emptyDirs, s.runtimeVolume)
+		}
+		if e.user != "" {
+			// A Docker volume over a path the image lacks is created
+			// root-owned 0755; the kubelet creates an emptyDir 0777.
+			for _, v := range emptyDirs {
+				if out, err := exec.Command(e.docker, "run", "--rm", "--network", "none", "-v", v+":/emptydir",
+					"--entrypoint", "chmod", e.image, "0777", "/emptydir").CombinedOutput(); err != nil {
+					e.t.Fatalf("prepare %s as an emptyDir: %v %s", v, err, out)
+				}
+			}
+		}
 		// keyring-init, as the init container runs it for an unsealed
-		// site with no escrowed keyring yet.
-		if out, err := exec.Command(e.docker, "run", "--rm", "--network", "none", "-v", s.keyringVolume+":"+kr.DataFileDir,
-			"--entrypoint", "sh", e.image, "-c", keyringInitScript(false), "keyring-init", e.fg.Spec.KeyringDataFilePath(), kr.DataFileDir, "/nonexistent").CombinedOutput(); err != nil {
+		// site with no escrowed keyring yet: with the pod's user.
+		initRun := []string{"run", "--rm", "--network", "none", "-v", s.keyringVolume + ":" + kr.DataFileDir}
+		if e.user != "" {
+			initRun = append(initRun, "--user", e.user, "--cap-drop", "ALL", "--security-opt", "no-new-privileges")
+		}
+		initRun = append(initRun, "--entrypoint", "sh", e.image, "-c", keyringInitScript(false), "keyring-init", e.fg.Spec.KeyringDataFilePath(), kr.DataFileDir, "/nonexistent")
+		if out, err := exec.Command(e.docker, initRun...).CombinedOutput(); err != nil {
 			e.t.Fatalf("keyring-init for %s: %v %s", s.name, err, out)
 		}
 	}
@@ -221,6 +261,9 @@ func (s *launcherNativeServer) runContainerKeyring(configReadOnly, mountReadOnly
 			"-v", s.conf+":/etc/mysql/conf.d:ro",
 			"-v", s.keyringSrc+":"+keyringComponentSrcMount+":ro",
 			"-v", keyringMount)
+		if s.runtimeVolume != "" {
+			run = append(run, "-v", s.runtimeVolume+":"+mysqlRuntimeMountPath)
+		}
 	}
 	run = append(run, "--entrypoint", command[0], e.image)
 	run = append(run, command[1:]...)
