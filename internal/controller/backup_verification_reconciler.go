@@ -62,6 +62,10 @@ type MysqlBackupVerificationReconciler struct {
 	// graceClock says when a terminal verification's
 	// terminalRetentionGrace starts.
 	graceClock retentionGraceClock
+
+	// ownerRefs rewrites owner references that name the verification
+	// through shipstream.io/v1alpha1 (owner_refs.go).
+	ownerRefs ownerRefRewriter
 }
 
 // +kubebuilder:rbac:groups=shipstream.io,resources=mysqlbackupverifications,verbs=get;list;watch;create;update;patch;delete
@@ -85,6 +89,7 @@ func (r *MysqlBackupVerificationReconciler) Reconcile(ctx context.Context, req c
 		}
 		return ctrl.Result{}, err
 	}
+	r.ownerRefs.run(ctx, r.Client, r.APIReader, &v, verificationOwnerRefSources)
 
 	// Deletion path: clean up artifacts, wait for the verification's
 	// pods to stop reading the backup, release the hold, then drop the

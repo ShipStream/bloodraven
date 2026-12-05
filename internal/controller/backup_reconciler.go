@@ -69,6 +69,10 @@ type MysqlBackupReconciler struct {
 
 	// graceClock says when a Failed backup's terminalRetentionGrace starts.
 	graceClock retentionGraceClock
+
+	// ownerRefs rewrites owner references that name the backup through
+	// shipstream.io/v1alpha1 (owner_refs.go).
+	ownerRefs ownerRefRewriter
 }
 
 func (r *MysqlBackupReconciler) clock() time.Time {
@@ -100,6 +104,7 @@ func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 		return ctrl.Result{}, err
 	}
+	r.ownerRefs.run(ctx, r.Client, r.APIReader, &backup, backupOwnerRefSources)
 
 	// Handle deletion with finalizer. See finalize for the contract.
 	if !backup.DeletionTimestamp.IsZero() {

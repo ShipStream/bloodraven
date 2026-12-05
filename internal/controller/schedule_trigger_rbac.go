@@ -13,8 +13,10 @@ import (
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 )
 
-// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;create;update;patch
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;create;update;patch
+// list: the owner reference rewrite (owner_refs.go) reads them in the
+// group's namespace.
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;create;update;patch
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;create;update;patch
 
 // scheduleTriggerName names the per-group ServiceAccount, Role and
 // RoleBinding that the backup and verification schedule CronJob pods run

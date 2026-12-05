@@ -13,10 +13,12 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	metadatafake "k8s.io/client-go/metadata/fake"
 	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -24,13 +26,14 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/shipstream/bloodraven/internal/crdcompat"
+	"github.com/shipstream/bloodraven/internal/ownerrefs"
 )
 
 // fakeCluster is this build's CRDs with storedVersions [v1alpha1 v1beta1]
 // (a cluster upgraded from v1.7.0), an account that may do everything, and
 // the objects of test/fixtures/v1alpha1 as the API server would return
 // them at v1beta1.
-func fakeCluster(t *testing.T) (client.Client, *dynamicfake.FakeDynamicClient) {
+func fakeCluster(t *testing.T, dependents ...runtime.Object) (client.Client, *dynamicfake.FakeDynamicClient, *metadatafake.FakeMetadataClient) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{apiextensionsv1.AddToScheme, authorizationv1.AddToScheme} {
@@ -80,7 +83,18 @@ func fakeCluster(t *testing.T) (client.Client, *dynamicfake.FakeDynamicClient) {
 		obj.SetNamespace("orders")
 		objects = append(objects, obj)
 	}
-	return c, dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, objects...)
+	return c, dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, objects...), fakeMetadata(dependents...)
+}
+
+// fakeMetadata serves the metadata of the operator's dependents.
+func fakeMetadata(objs ...runtime.Object) *metadatafake.FakeMetadataClient {
+	scheme := metadatafake.NewTestScheme()
+	for _, r := range ownerrefs.Dependents {
+		gvk := r.GVK()
+		scheme.AddKnownTypeWithName(gvk, &metav1.PartialObjectMetadata{})
+		scheme.AddKnownTypeWithName(gvk.GroupVersion().WithKind(gvk.Kind+"List"), &metav1.PartialObjectMetadataList{})
+	}
+	return metadatafake.NewSimpleMetadataClient(scheme, objs...)
 }
 
 func storedVersions(t *testing.T, c client.Client, name string) string {
@@ -93,9 +107,9 @@ func storedVersions(t *testing.T, c client.Client, name string) string {
 }
 
 func TestRun_MigratesEveryKind(t *testing.T) {
-	c, dyn := fakeCluster(t)
+	c, dyn, md := fakeCluster(t)
 	var out bytes.Buffer
-	if err := Run(context.Background(), Options{Client: c, Dynamic: dyn, Out: &out}); err != nil {
+	if err := Run(context.Background(), Options{Client: c, Dynamic: dyn, Metadata: md, Out: &out}); err != nil {
 		t.Fatalf("Run: %v\n%s", err, out.String())
 	}
 	for _, r := range crdcompat.Resources {
@@ -121,7 +135,7 @@ func TestRun_MigratesEveryKind(t *testing.T) {
 // problem. It is reported as such, the kind's storedVersions stays as it
 // was, and the kinds that did finish are trimmed.
 func TestRun_PersistentConflictIsTransient(t *testing.T) {
-	c, dyn := fakeCluster(t)
+	c, dyn, md := fakeCluster(t)
 	busy := crdcompat.Resources[0]
 	attempts := 0
 	dyn.PrependReactor("patch", busy.Plural, func(clienttesting.Action) (bool, runtime.Object, error) {
@@ -129,7 +143,7 @@ func TestRun_PersistentConflictIsTransient(t *testing.T) {
 		return true, nil, apierrors.NewConflict(schema.GroupResource{Group: crdcompat.Group, Resource: busy.Plural}, "playground", errors.New("the object has been modified"))
 	})
 	var out bytes.Buffer
-	err := Run(context.Background(), Options{Client: c, Dynamic: dyn, Out: &out, conflictRetries: 3, conflictBackoff: time.Millisecond})
+	err := Run(context.Background(), Options{Client: c, Dynamic: dyn, Metadata: md, Out: &out, conflictRetries: 3, conflictBackoff: time.Millisecond})
 	var refusal *Refusal
 	if !errors.As(err, &refusal) {
 		t.Fatalf("Run = %v, want a refusal\n%s", err, out.String())
@@ -163,13 +177,13 @@ func TestRun_PersistentConflictIsTransient(t *testing.T) {
 // A write the API server refuses for another reason is reported with the
 // server's message, and nothing is trimmed for that kind.
 func TestRun_RefusedWriteKeepsStoredVersions(t *testing.T) {
-	c, dyn := fakeCluster(t)
+	c, dyn, md := fakeCluster(t)
 	kind := crdcompat.Resources[1]
 	dyn.PrependReactor("patch", kind.Plural, func(clienttesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: crdcompat.Group, Resource: kind.Plural}, "upgrade-e2e", errors.New("denied by a policy"))
 	})
 	var out bytes.Buffer
-	err := Run(context.Background(), Options{Client: c, Dynamic: dyn, Out: &out})
+	err := Run(context.Background(), Options{Client: c, Dynamic: dyn, Metadata: md, Out: &out})
 	var refusal *Refusal
 	if !errors.As(err, &refusal) || !strings.Contains(out.String(), "the API server refused the write") || !strings.Contains(out.String(), "denied by a policy") {
 		t.Fatalf("Run = %v, want the refused write reported:\n%s", err, out.String())
@@ -182,7 +196,7 @@ func TestRun_RefusedWriteKeepsStoredVersions(t *testing.T) {
 // A CRD that does not store the version this command migrates to refuses
 // the whole run: the release's CRDs come first.
 func TestRun_RefusesCRDsThatDoNotStoreTheTargetVersion(t *testing.T) {
-	c, dyn := fakeCluster(t)
+	c, dyn, md := fakeCluster(t)
 	crd := &apiextensionsv1.CustomResourceDefinition{}
 	name := crdcompat.Resources[2].CRDName()
 	if err := c.Get(context.Background(), client.ObjectKey{Name: name}, crd); err != nil {
@@ -195,7 +209,7 @@ func TestRun_RefusesCRDsThatDoNotStoreTheTargetVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	err := Run(context.Background(), Options{Client: c, Dynamic: dyn, Out: &out})
+	err := Run(context.Background(), Options{Client: c, Dynamic: dyn, Metadata: md, Out: &out})
 	var refusal *Refusal
 	if !errors.As(err, &refusal) || !strings.Contains(out.String(), name+" stores objects as v1alpha1, and this command migrates to v1beta1") ||
 		!strings.Contains(out.String(), "Nothing was changed") {

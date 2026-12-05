@@ -1753,6 +1753,7 @@ Before the archiver could decrypt, this stopped at the archiver's readiness: not
 - A group without an admission runs the pods and site Deployments it had before the upgrade.
 - A group's pods changed only in samples where every group admitted before it shows `completedTime`; each group's `admittedTime` is not before its predecessor's `completedTime`; the order the samples saw the admissions in is the order of `admittedTime`.
 - At the end every site Deployment of the three groups carries one `rendered-by` value and a new spec hash, on a new Ready pod, and every group passes the shared baseline.
+- No object in the namespace names its owner through `shipstream.io/v1alpha1` (#300): the upgraded operator rewrote the owner references v1.7.0 wrote, also on the objects it only creates (PVCs, finished Jobs, Secrets, Dragonfly StatefulSets, a group's `MysqlBackup` objects and their Jobs). This runs before scenario 78, so it proves the operator's rewrite, not `migrate-storage`'s.
 - The job then runs `01-clean-primary-kill`: one failover works on the upgraded build.
 
 **Cleanup**: Deletes the auxiliary groups and the spare node's zone label. The upgrade is not undone.

@@ -160,6 +160,7 @@ func main() {
 		logger.Error("refusing to start", "error", err.Error())
 		os.Exit(1)
 	}
+	runOwnerRefCheck(signalCtx, restConfig, logger)
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,

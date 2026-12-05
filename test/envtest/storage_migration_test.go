@@ -436,6 +436,10 @@ func TestMigrateStorage_FromV170(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Objects v1.7.0 created for the group name it through v1alpha1
+	// (#300). The example ClusterRole is enough to rewrite them.
+	dependents := v170Dependents(e, ns)
+
 	// A dry run reports and writes nothing.
 	out, err = e.migrate(user.Config(), true)
 	if err != nil || !strings.Contains(out, "5 object(s) checked against the installed schema: all conform") || !strings.Contains(out, "Dry run:") {
@@ -446,13 +450,15 @@ func TestMigrateStorage_FromV170(t *testing.T) {
 			t.Fatalf("%s was written by a dry run", key)
 		}
 	}
+	assertOwnerRefsAt(t, e.admin, dependents, v1beta1.DeprecatedGroupVersion.String())
 
 	// The migration.
 	out, err = e.migrate(user.Config(), false)
 	if err != nil {
 		t.Fatalf("migrate-storage: %v\n%s", err, out)
 	}
-	for _, want := range []string{"MysqlFailoverGroup", "1 written back", "Done. Every Bloodraven object is stored as shipstream.io/v1beta1."} {
+	for _, want := range []string{"MysqlFailoverGroup", "1 written back", "1 rewritten to shipstream.io/v1beta1",
+		"Done. Every Bloodraven object is stored as shipstream.io/v1beta1."} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("the report lacks %q:\n%s", want, out)
 		}
@@ -462,6 +468,7 @@ func TestMigrateStorage_FromV170(t *testing.T) {
 			t.Fatalf("%s storedVersions = %v after the migration, want [v1beta1]", name, versions)
 		}
 	}
+	assertOwnerRefsRewritten(t, e.admin, dependents)
 	after := e.allObjects()
 	for key, was := range before {
 		now, ok := after[key]

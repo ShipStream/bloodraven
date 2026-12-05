@@ -11,7 +11,8 @@
 #   kubectl delete clusterrolebinding bloodraven-storage-migrator
 #
 # The command reads and rewrites every object of the five kinds in every
-# namespace, so the rules cannot be narrowed to one namespace.
+# namespace, and the owner references of the objects the operator owns, so
+# the rules cannot be narrowed to one namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -46,3 +47,34 @@ rules:
       - mysqlbackupverifications.shipstream.io
       - mysqlstandbyclusters.shipstream.io
     verbs: [update]
+  # Rewrite owner references that name a Bloodraven object through an old
+  # version. Only the objects' metadata is read, and only the apiVersion of
+  # such a reference is changed. On a cluster with the
+  # OwnerReferencesPermissionEnforcement admission plugin (OpenShift), a
+  # change of an owner reference also needs delete on the object.
+  - apiGroups: [""]
+    resources:
+      - services
+      - configmaps
+      - secrets
+      - persistentvolumeclaims
+      - serviceaccounts
+    verbs: [list, patch]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [list, patch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [list, patch]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [list, patch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [list, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [list, patch]
+  - apiGroups: [externaldns.k8s.io]
+    resources: [dnsendpoints]
+    verbs: [list, patch]

@@ -11,7 +11,10 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/client-go/metadata"
+
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/ownerrefs"
 	"github.com/shipstream/bloodraven/internal/playground/runner"
 )
 
@@ -79,7 +82,8 @@ func scenario74UpgradePacedRollout() runner.Scenario {
 		ID:    s74ID,
 		Title: "Upgrade from the previous release: every group rolls, one at a time",
 		Hypothesis: "Upgrading the operator from v1.7.0 changes the pod template of every failover group. The groups are rolled one at a time: no two groups hold an unfinished admission in any sample, " +
-			"a group keeps its pods until every group admitted before it has a completedTime, the admission order matches admittedTime, and at the end every site Deployment carries the new rendered-by value and a new spec hash, on new pods, with every group Ready.",
+			"a group keeps its pods until every group admitted before it has a completedTime, the admission order matches admittedTime, and at the end every site Deployment carries the new rendered-by value and a new spec hash, on new pods, with every group Ready. " +
+			"The upgraded operator rewrites the owner references v1.7.0 wrote through shipstream.io/v1alpha1 on every object it owns, the ones it only creates included (#300).",
 		Risk:    "medium",
 		DocLink: "playground/chaos-scenarios.md#74-upgrade-paced-rollout",
 		Quarantine: "requires a cluster installed at the previous release with a spare node (./playground/upgrade-e2e.sh install); " +
@@ -92,6 +96,7 @@ func scenario74UpgradePacedRollout() runner.Scenario {
 			s74Step(runner.PhaseInject, "upgrade the operator to the build under test (CRDs first, then the chart)", s74Upgrade),
 			s74Step(runner.PhaseObserve, "every group completes its paced roll", s74ObserveAllComplete),
 			s74Step(runner.PhaseVerify, "one group at a time in every sample, in admittedTime order; every pod rolled; every group Ready", s74VerifyFinal),
+			s74Step(runner.PhaseVerify, "no object in the namespace names its owner through shipstream.io/v1alpha1", s74VerifyOwnerRefs),
 		},
 		Cleanup: s74Cleanup,
 	}
@@ -322,6 +327,57 @@ func s74VerifyFinal(ctx context.Context, env *runner.Env, run *s74Run) error {
 			len(run.groups), v1beta1.RenderedByAnnotation, r, len(samples), time.Since(run.upgradeAt).Round(time.Second)))
 	}
 	return nil
+}
+
+// s74VerifyOwnerRefs checks that the upgraded operator rewrote every owner
+// reference v1.7.0 wrote through shipstream.io/v1alpha1 (#300): on the
+// objects it updates, and on those it only creates (PVCs, finished Jobs,
+// Secrets, Dragonfly StatefulSets, a group's MysqlBackups and their Jobs).
+// It runs before migrate-storage (scenario 78), so the operator alone must
+// have done it. A reference left behind would keep the garbage collector
+// from resolving its owner once a release stops serving v1alpha1.
+func s74VerifyOwnerRefs(ctx context.Context, env *runner.Env, _ *s74Run) error {
+	mc, err := metadata.NewForConfig(env.Kube.Config)
+	if err != nil {
+		return err
+	}
+	// The operator rewrites them on the first reconcile of each owner after
+	// its start, which is long past; the wait covers a reconcile that
+	// retries one rewrite.
+	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	var last ownerrefs.Scan
+	for {
+		scan, err := ownerrefs.Find(waitCtx, mc, env.Namespace)
+		if err == nil && len(scan.Unchecked) > 0 {
+			err = fmt.Errorf("kinds not checked: %v", scan.Unchecked)
+		}
+		if err == nil {
+			last = scan
+			if len(scan.Stale) == 0 {
+				checked := 0
+				for _, n := range scan.Checked {
+					checked += n
+				}
+				env.Capture.Measure(fmt.Sprintf("%d objects of the operator's dependent kinds in %s; none names its owner through %s",
+					checked, env.Namespace, v1beta1.DeprecatedGroupVersion))
+				return nil
+			}
+		}
+		select {
+		case <-waitCtx.Done():
+			if err != nil {
+				return fmt.Errorf("owner references could not be checked: %w", err)
+			}
+			var stale []string
+			for _, d := range last.Stale {
+				stale = append(stale, d.String())
+			}
+			return fmt.Errorf("%d object(s) still name their owner through an old version after the upgrade (%s): %s",
+				len(last.Stale), ownerrefs.ByKind(last.Stale), strings.Join(stale, "; "))
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 func s74Cleanup(ctx context.Context, env *runner.Env) error {
