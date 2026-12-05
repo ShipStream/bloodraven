@@ -60,7 +60,7 @@ func scenario77PITRArchiveStoreInitFailure() runner.Scenario {
 		Title: "PITR archive storage down at sidecar start: degraded start, then recovery without a restart",
 		Hypothesis: "With RustFS scaled to 0, enabling an encrypted PITR profile still completes the ordered update: every MySQL " +
 			"pod becomes Ready with both containers, no emergency failover runs, the group stays Ready with a writable " +
-			"primary, every sidecar reports enabled, storeReady=false and an 'archive store init: ' error that it retries, " +
+			"primary, every sidecar reports enabled, storeReady=false and an 'archive store init: ' error that it retries and logs, " +
 			"and the group reports PITRArchiveReady=False/ArchiveStoreInitFailed with one Warning PITRArchiveNotReady. " +
 			"When RustFS returns, the same pods create the archive (binding Bound, PITRArchiveReady=True, Normal " +
 			"PITRArchiveRecovered), and a forced FLUSH BINARY LOGS archives the sealed binlog as a BRV1 object that " +
@@ -240,6 +240,13 @@ func s77AssertInitFailureReported() runner.Step {
 					return err
 				}
 			}
+			// The archive session's failure is logged at WARN (#293): the
+			// first one at once, then at most once a minute.
+			for _, site := range candidates {
+				if err := s77WaitSidecarLog(ctx, env, site, enabledAt, "failed to init archive store", map[string]string{"level": "WARN", "stage": "open"}); err != nil {
+					return err
+				}
+			}
 			return nil
 		},
 	}
@@ -355,6 +362,16 @@ func s77AssertRecoveredInPlace() runner.Step {
 				}
 				env.Capture.Note(fmt.Sprintf("%s archiver recovered: %s archive=%+v", site, archiverSummary(st), *st.Archive))
 			}
+			backAt, err := time.Parse(time.RFC3339Nano, ctxFetch(env, "storageBackAt"))
+			if err != nil {
+				return fmt.Errorf("parse storageBackAt: %w", err)
+			}
+			// The scan that verified the archive logged the recovery.
+			for _, site := range s77Sites(mfg) {
+				if err := s77WaitSidecarLog(ctx, env, site, backAt, "archive store initialized after retries", map[string]string{"level": "INFO", "stage": "open"}); err != nil {
+					return err
+				}
+			}
 			if _, err := env.Wait.UntilCR(waitCtx, env.Namespace, "PITRArchiveReady=True/Archiving", func(mfg *v1beta1.MysqlFailoverGroup) (bool, string, error) {
 				c := findCondition(mfg.Status.Conditions, v1beta1.ConditionPITRArchiveReady)
 				if c == nil {
@@ -363,10 +380,6 @@ func s77AssertRecoveredInPlace() runner.Step {
 				return c.Status == metav1.ConditionTrue && c.Reason == v1beta1.ReasonArchiving, fmt.Sprintf("%s/%s %q", c.Status, c.Reason, c.Message), nil
 			}); err != nil {
 				return err
-			}
-			backAt, err := time.Parse(time.RFC3339Nano, ctxFetch(env, "storageBackAt"))
-			if err != nil {
-				return fmt.Errorf("parse storageBackAt: %w", err)
 			}
 			ev, err := waitForMFGEvent(waitCtx, env, backAt, v1beta1.EventPITRArchiveRecovered, "")
 			if err != nil {
@@ -684,6 +697,24 @@ func s77AssertNoEmergencyFailover(env *runner.Env) error {
 	if hit, line := firstMatchSince(tail, env.StartTime, pglogs.Substring("initiating failover")); hit {
 		return fmt.Errorf("the operator ran an emergency failover: %s", line)
 	}
+	return nil
+}
+
+// s77WaitSidecarLog waits for a structured line with msg and fields in
+// site's sidecar log since since. It allows two minutes: the failure line
+// repeats at most once a minute.
+func s77WaitSidecarLog(ctx context.Context, env *runner.Env, site string, since time.Time, msg string, fields map[string]string) error {
+	tail, err := env.Logs("sidecar:" + site)
+	if err != nil {
+		return fmt.Errorf("open sidecar %s tailer: %w", site, err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	m, err := env.Wait.UntilLog(waitCtx, tail, since, fmt.Sprintf("sidecar %s logs %q", site, msg), pglogs.Structured(msg, fields))
+	if err != nil {
+		return err
+	}
+	env.Capture.Note(fmt.Sprintf("%s sidecar: %s", site, m.Line))
 	return nil
 }
 
