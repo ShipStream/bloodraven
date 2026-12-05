@@ -276,6 +276,8 @@ func (s reconcilerPlannedSink) RunTerminal(_ types.NamespacedName, pf *v1beta1.P
 	}
 	if pf.Result != nil {
 		metrics.PlannedFailoversTotal.WithLabelValues(pf.TargetSite, labels.PlannedFailoverResult(pf.Result.Outcome)).Inc()
+		metrics.PlannedFailoverOutcomesTotal.WithLabelValues(labels.PlannedFailoverOutcome(pf.Result.Outcome),
+			plannedReasonLabel(pf.Result.Reason)).Inc()
 	}
 	if !pf.StartTime.IsZero() && pf.Result != nil {
 		if d := pf.Result.CompletionTime.Sub(pf.StartTime.Time); d > 0 {
@@ -290,6 +292,51 @@ func (s reconcilerPlannedSink) LagWaitObserved(_ types.NamespacedName, target st
 
 func (s reconcilerPlannedSink) Deferred(nn types.NamespacedName, reason v1beta1.PlannedFailoverDeferReason) {
 	metrics.PlannedFailoversDeferredTotal.WithLabelValues(nn.Name, string(reason)).Inc()
+}
+
+func (s reconcilerPlannedSink) AdmissionGranted(_ types.NamespacedName, target string, wait time.Duration) {
+	metrics.PlannedFailoverAdmissionWaitSeconds.WithLabelValues(target).Observe(wait.Seconds())
+}
+
+func (s reconcilerPlannedSink) WritePauseObserved(_ types.NamespacedName, target string, outcome v1beta1.PlannedFailoverOutcome, d time.Duration) {
+	metrics.PlannedFailoverWritePauseSeconds.WithLabelValues(target, labels.PlannedFailoverOutcome(outcome)).Observe(d.Seconds())
+}
+
+func (s reconcilerPlannedSink) WatermarkMismatch(nn types.NamespacedName) {
+	metrics.PlannedFailoverWatermarkMismatchTotal.WithLabelValues(nn.Namespace, nn.Name).Inc()
+}
+
+// plannedReasonLabel is the reason label of
+// bloodraven_planned_failover_outcomes_total: r as the API spells it, or ""
+// for no reason and for a value outside the enum, so the label stays
+// bounded by the enum.
+func plannedReasonLabel(r v1beta1.PlannedFailoverReason) string {
+	for _, c := range plannedFailoverReasons {
+		if c == r {
+			return string(c)
+		}
+	}
+	return ""
+}
+
+// syncAutomaticFailoverHeldMetric exports the group's automation hold, read
+// from fg as the reconcile loaded it: one series while a hold stands (any
+// durable form PlannedHoldFrom reads), none otherwise. Every status write
+// requeues the group, so the series follows the hold's record and its
+// acknowledgement; a deleted group's series is removed by
+// forgetPlannedFailoverMetrics.
+func syncAutomaticFailoverHeldMetric(fg *v1beta1.MysqlFailoverGroup) {
+	if PlannedHoldFrom(fg) != nil {
+		metrics.SetAutomaticFailoverHeld(fg.Namespace, fg.Name)
+		return
+	}
+	metrics.DeleteAutomaticFailoverHeld(fg.Namespace, fg.Name)
+}
+
+// forgetPlannedFailoverMetrics removes the group-scoped planned-failover
+// series of a deleted group.
+func forgetPlannedFailoverMetrics(nn types.NamespacedName) {
+	metrics.DeletePlannedFailoverGroup(nn.Namespace, nn.Name)
 }
 
 // productionPlannedTopology is the facade the reconciler's engine uses
