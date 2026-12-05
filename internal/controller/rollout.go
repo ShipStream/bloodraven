@@ -82,10 +82,16 @@ func rendererIdentity() string {
 	fmt.Fprintf(h, "configMapRenderVersion=%s\n", configMapRenderVersion)
 	fmt.Fprintf(h, "pitrPodRenderVersion=%s\n", pitrPodRenderVersion)
 	fmt.Fprintf(h, "encryptionPodRenderVersion=%s\n", encryptionPodRenderVersion)
-	probe := &v1beta1.MysqlFailoverGroup{}
+	// The launcher of an encrypted group has steps of its own (the keyring
+	// files, the sealed first-boot guard), so a change to them moves the
+	// identity as well.
+	encrypted := &v1beta1.MysqlFailoverGroup{Spec: v1beta1.MysqlFailoverGroupSpec{
+		EncryptionAtRest: &v1beta1.EncryptionAtRestSpec{Enabled: true}}}
 	for _, tls := range []bool{false, true} {
-		command, args := mysqlLauncher(probe, mysqlServerArgs(0, tls))
+		command, args := mysqlLauncher(&v1beta1.MysqlFailoverGroup{}, mysqlServerArgs(0, tls))
 		fmt.Fprintf(h, "launcher[tls=%t]=%q %q\n", tls, command, args)
+		command, args = mysqlLauncher(encrypted, mysqlServerArgs(0, tls))
+		fmt.Fprintf(h, "launcher[encrypted,tls=%t]=%q %q\n", tls, command, args)
 	}
 	rendererIdentityKey = key
 	rendererIdentityValue = hex.EncodeToString(h.Sum(nil))[:16]

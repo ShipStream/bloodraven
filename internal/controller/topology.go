@@ -4056,6 +4056,23 @@ type CloneUnsealRollState struct {
 	// hold (UnsealReason=CloneAbandoned) and its Deployment still renders
 	// the writable keyring: its seal roll is due (UpdateTarget.Reseal).
 	ResealDue bool
+	// NeverInitialized is true, with AwaitingRoll, when the site has at
+	// least one pod and every one of them is a sealed pod whose mysql
+	// container last refused to initialize a data directory it proved
+	// empty (podRefusedSealedFirstBoot, which says what that proves and
+	// what it assumes). Such a recipient has no mysqld to fence, and the
+	// ordered update rolls it although its MySQL does not answer, unless
+	// it answered in the same attempt.
+	NeverInitialized bool
+}
+
+// NeverInitializedSiteInspector is implemented by a KeyringGate that can
+// tell that a site lost its data volume while sealed: every pod of the
+// site refused to initialize the empty data directory on the read-only
+// keyring, so its MySQL will never answer until the site is cloned into on
+// a writable keyring. detectEmptySite takes such a site as an empty one.
+type NeverInitializedSiteInspector interface {
+	SealedSiteNeverInitialized(ctx context.Context, nn types.NamespacedName, site string) (bool, error)
 }
 
 // cloneUnsealIntent is a clone deferred until its recipient's pod rolls
@@ -4750,7 +4767,8 @@ func (tm *TopologyManager) cloneRecipientHeldHook(site string) func(context.Cont
 
 // cloneRecipientHoldRetry is how long checkUpdate waits after an attempt
 // held an unreachable clone recipient (CloneRecipientHeldError) before it
-// tries again: the hold ends only when the recipient answers.
+// tries again: the hold ends when the recipient answers, or when every pod
+// of it shows the sealed first-boot refusal (podRefusedSealedFirstBoot).
 const cloneRecipientHoldRetry = 30 * time.Second
 
 // keyringRollProbe returns the UpdateTarget.KeyringRollBlocked check for
@@ -5152,7 +5170,11 @@ type userSchemaChecker interface {
 // that share the cluster's GTID UUIDs and must not be cloned over. Schema
 // absence is consulted only when the site's GTIDs share no UUID with the
 // donor. Works for any number of sites; the donor is the writable site, and
-// the recipient is any reachable empty site. When multiple sites are empty
+// the recipient is any reachable empty site, or an unreachable one whose
+// every pod refused to initialize its empty data directory on the sealed
+// keyring (sealedNeverInitializedSites: a sealed site that lost its data
+// volume, which is never cloned into on that shortcut once its pod has
+// rolled; see SealedSiteNeverInitialized). When multiple sites are empty
 // the operator clones one per poll cycle. Returns ("", "") when no eligible
 // pair exists.
 func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty string) {
@@ -5164,10 +5186,16 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 		return tm.detectAndFenceEmptyWritableSite(ctx)
 	}
 
+	// An encrypted site that lost its data volume while sealed never
+	// answers: its pods refuse to initialize the empty data directory on
+	// the read-only keyring. It is empty, and the clone into it is what
+	// rolls it onto a writable keyring.
+	neverInitialized := tm.sealedNeverInitializedSites(ctx, active.name)
+
 	// Preserve the core-site reachability guard, but a missing reader must not
 	// block recovery of a promotable or dr-only site.
 	for i := range tm.sites {
-		if tm.sites[i].role == state.SiteRoleReadOnly {
+		if tm.sites[i].role == state.SiteRoleReadOnly || neverInitialized[tm.sites[i].name] {
 			continue
 		}
 		switch tm.sites[i].state {
@@ -5180,8 +5208,10 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 	for _, role := range []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRoleDROnly, state.SiteRoleReadOnly} {
 		for i := range tm.sites {
 			site := &tm.sites[i]
-			if site.name == active.name || site.role != role ||
-				(site.state != state.StateWritable && site.state != state.StateReadOnly) {
+			if site.name == active.name || site.role != role {
+				continue
+			}
+			if !neverInitialized[site.name] && site.state != state.StateWritable && site.state != state.StateReadOnly {
 				continue
 			}
 			// A site already under recovery must never be auto-cloned: the
@@ -5193,7 +5223,13 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 			inRecovery := rec != nil && (rec.state == v1beta1.RecoveryStateBlocked || rec.state == v1beta1.RecoveryStateInProgress)
 			probeFailed := site.probeFailed
 			tm.mu.RUnlock()
-			if inRecovery || probeFailed {
+			if inRecovery {
+				continue
+			}
+			if neverInitialized[site.name] {
+				return active.name, site.name
+			}
+			if probeFailed {
 				continue
 			}
 			var rs *mysql.ReplicaStatus
@@ -5242,6 +5278,43 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 		}
 	}
 	return "", ""
+}
+
+// sealedNeverInitializedSites returns the sites other than active whose
+// MySQL does not answer and whose pods all refused to initialize an empty
+// data directory on a sealed keyring (NeverInitializedSiteInspector). It
+// asks the gate only about sites that do not answer, within the keyring
+// gate's bound; a gate that does not answer in time names none.
+func (tm *TopologyManager) sealedNeverInitializedSites(ctx context.Context, active string) map[string]bool {
+	inspector, ok := tm.getKeyringGate().(NeverInitializedSiteInspector)
+	if !ok {
+		return nil
+	}
+	var out map[string]bool
+	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+	for i := range tm.sites {
+		site := &tm.sites[i]
+		tm.mu.RLock()
+		probeFailed := site.probeFailed
+		tm.mu.RUnlock()
+		if site.name == active || (!probeFailed && site.state != state.StateUnreachable && site.state != state.StateUnknown) {
+			continue
+		}
+		gateCtx, cancel := context.WithTimeout(ctx, tm.keyringGateTimeout())
+		never, err := inspector.SealedSiteNeverInitialized(gateCtx, nn, site.name)
+		cancel()
+		if err != nil {
+			tm.logger.Warn("could not read whether an unreachable site lost its data volume while sealed", "site", site.name, "error", err)
+			continue
+		}
+		if never {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[site.name] = true
+		}
+	}
+	return out
 }
 
 func (tm *TopologyManager) detectAndFenceEmptyWritableSite(ctx context.Context) (string, string) {

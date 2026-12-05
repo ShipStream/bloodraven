@@ -340,6 +340,22 @@ fi
 echo ""
 echo "--- 5. Pod Health & Restarts ---"
 kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" -o wide 2>/dev/null || echo "No pods found."
+# The mysql container's last exit, with its termination message: a
+# CrashLoopBackOff alone does not say why. Exit code 78 with a
+# sealed-keyring-* reason is the launcher refusing a sealed first boot.
+MYSQL_EXITS=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" mysql exit: "}{range .status.containerStatuses[?(@.name=="mysql")]}{.state.terminated.exitCode}{" "}{.state.terminated.message}{end}{"\n"}{.metadata.name}{" mysql last exit: "}{range .status.containerStatuses[?(@.name=="mysql")]}{.lastState.terminated.exitCode}{" "}{.lastState.terminated.message}{end}{"\n"}{end}' 2>/dev/null \
+    | grep -E ' mysql (last )?exit: [0-9]' | awk '{ print substr($0, 1, 400) }' || true)
+if [[ -n "$MYSQL_EXITS" ]]; then
+    echo "mysql container last exits:"
+    echo "$MYSQL_EXITS" | sed 's/^/  /'
+    if grep -q 'exit: 78 sealed-keyring-uninitialized-datadir:' <<<"$MYSQL_EXITS"; then
+        echo "  🟢 Exit 78 sealed-keyring-uninitialized-datadir: a sealed site lost its data volume and its pod refuses to initialize it on the read-only keyring. The operator normally auto-clones it within minutes; if it does not, see playbook 58."
+    fi
+    if grep -q 'exit: 78 sealed-keyring-unusable-datadir:' <<<"$MYSQL_EXITS"; then
+        echo "  🟠 Exit 78 sealed-keyring-unusable-datadir: a sealed site's data directory holds files but no mysql directory (or cannot be listed). The operator does not recover it by itself: replace its claim, see playbook 58."
+    fi
+fi
 
 echo ""
 echo "--- 6. Recent Anomalous Events (Last 10) ---"

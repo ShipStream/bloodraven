@@ -24,7 +24,11 @@ import (
 // ordered update therefore never rolls such a recipient: it holds the roll
 // and reports it with what Kubernetes says about the site's pods, for an
 // administrator to act on outside the operator (cloneRecipientWriteGate,
-// doctor playbook 55).
+// doctor playbook 55). The one exception is a recipient whose every pod
+// proves that its last start found no data a mysqld wrote and ran no
+// mysqld (podRefusedSealedFirstBoot), and whose MySQL gave no answer in
+// the attempt: a sealed site that lost its data volume. Those pods are read
+// uncached right before the write.
 
 // CloneUnsealRollState reads, without changing anything, whether site's pod
 // must still roll before a clone into it can start, and the site's pods,
@@ -74,11 +78,167 @@ func (r *MysqlFailoverGroupReconciler) CloneUnsealRollState(
 	if err != nil {
 		return st, err
 	}
+	st.NeverInitialized = len(pods) > 0
 	for i := range pods {
 		st.PodUIDs = append(st.PodUIDs, string(pods[i].UID))
 		st.Diagnostics = append(st.Diagnostics, recipientPodDiagnostic(ctx, reader, &pods[i]))
+		if !podRefusedSealedFirstBoot(&pods[i]) {
+			st.NeverInitialized = false
+		}
 	}
 	return st, nil
+}
+
+// SealedSiteNeverInitialized reports whether site lost its data volume
+// while sealed and waits to be cloned into: its keyring is not Failed, its
+// Deployment still renders the sealed keyring, and every pod of it (at
+// least one) is a sealed pod whose mysql container refused to initialize
+// an empty data directory (podRefusedSealedFirstBoot).
+//
+// It only selects the site for the clone that unseals it. The ordered
+// update proves the pods again, uncached, before it rolls the site
+// (CloneUnsealRollState.NeverInitialized). Once the Deployment renders the
+// writable keyring it reports false, read uncached, so a stale cached pod
+// never vouches for the rolled one: the rolled pod is cloned into only
+// once it answers and detectEmptySite finds it empty.
+//
+// A site whose keyring is Failed is not taken: its escrow is missing or
+// does not match its record, and the writable pod would be seeded from it.
+// Nor is a site of a group that updates with Recreate: the ordered update's
+// write gate, which proves the pods again right before the write, does not
+// run there, and the reconciler would apply the unseal on this read alone.
+// Both need an administrator's reclone (doctor playbook 58).
+func (r *MysqlFailoverGroupReconciler) SealedSiteNeverInitialized(ctx context.Context, nn types.NamespacedName, site string) (bool, error) {
+	reader := r.authorityReader()
+	var fg v1beta1.MysqlFailoverGroup
+	if err := reader.Get(ctx, nn, &fg); err != nil {
+		return false, fmt.Errorf("get failover group: %w", err)
+	}
+	if !fg.Spec.EncryptionEnabled() || fg.Spec.UpdateStrategy.EffectiveType() == v1beta1.UpdateStrategyRecreate {
+		return false, nil
+	}
+	if fg.Status.EncryptionAtRest != nil {
+		if s := fg.Status.EncryptionAtRest.SiteEncryptionStatusByName(site); s != nil && s.Phase == v1beta1.KeyringPhaseFailed {
+			return false, nil
+		}
+	}
+	var deploy appsv1.Deployment
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: nn.Namespace, Name: resourceName(nn.Name, site)}, &deploy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get deployment of %s: %w", site, err)
+	}
+	if deploymentRendersUnsealedKeyring(&deploy) {
+		return false, nil
+	}
+	pods, err := recipientPods(ctx, r.Client, &deploy)
+	if err != nil || len(pods) == 0 {
+		return false, err
+	}
+	for i := range pods {
+		if !podRefusedSealedFirstBoot(&pods[i]) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// podRefusedSealedFirstBoot reports whether pod proves that it never ran a
+// mysqld: it renders the sealed keyring (a Secret volume, mounted
+// read-only into the mysql container), its mysql container is not running
+// and last ended with the launcher's refusal to initialize a data
+// directory it proved empty on that keyring (sealedFirstBootGuardScript:
+// exit code and the termination message's reason), and no container but
+// the operator's own mounts the data volume.
+//
+// What it proves is that start: the launcher found mysqld's datadir with
+// nothing a mysqld writes in it. A pod's volumes cannot change, so every
+// later start of the same pod finds the keyring read-only and refuses
+// again, until something other than a mysqld writes into the volume, which
+// the operator's containers never do on an uninitialized directory (the
+// config init container writes there only into an initialized one). A
+// container of spec.extraContainers or spec.extraInitContainers, or an
+// ephemeral container, could, so a pod with one that mounts the data
+// volume is never taken. The rest is assumed of the volume: that it does
+// not change under the pod by other means (another pod sharing it is
+// covered, since every pod of the site must pass). A container caught
+// running is not taken, even though it can only be on its way to refusing
+// again.
+func podRefusedSealedFirstBoot(pod *corev1.Pod) bool {
+	sealed := false
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == keyringVolumeName {
+			sealed = v.Secret != nil
+		}
+	}
+	if !sealed {
+		return false
+	}
+	mounted := false
+	for _, c := range pod.Spec.Containers {
+		if c.Name != "mysql" {
+			continue
+		}
+		for _, m := range c.VolumeMounts {
+			if m.Name == keyringVolumeName {
+				if !m.ReadOnly {
+					return false
+				}
+				mounted = true
+			}
+		}
+	}
+	if !mounted || foreignDataVolumeMount(pod) {
+		return false
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name != "mysql" {
+			continue
+		}
+		if cs.State.Running != nil {
+			return false
+		}
+		last := cs.State.Terminated
+		if last == nil {
+			last = cs.LastTerminationState.Terminated
+		}
+		return last != nil && last.ExitCode == mysqlSealedUninitializedExitCode &&
+			strings.HasPrefix(last.Message, mysqlSealedUninitializedReason+":")
+	}
+	return false
+}
+
+// operatorDataVolumeContainers are the containers of a site's pod that the
+// operator renders with the data volume mounted: mysql, the sidecar, and
+// the config init container.
+var operatorDataVolumeContainers = map[string]bool{"mysql": true, "sidecar": true, "init": true}
+
+// foreignDataVolumeMount reports whether a container the operator does not
+// render (an extra, extra init or ephemeral container) mounts pod's data
+// volume.
+func foreignDataVolumeMount(pod *corev1.Pod) bool {
+	mountsData := func(mounts []corev1.VolumeMount) bool {
+		for _, m := range mounts {
+			if m.Name == mysqlDataVolumeName {
+				return true
+			}
+		}
+		return false
+	}
+	for _, list := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for _, c := range list {
+			if !operatorDataVolumeContainers[c.Name] && mountsData(c.VolumeMounts) {
+				return true
+			}
+		}
+	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		if mountsData(c.VolumeMounts) {
+			return true
+		}
+	}
+	return false
 }
 
 // recipientPods returns the pods of deploy that may hold a mysqld: every
@@ -136,6 +296,9 @@ func recipientPodDiagnostic(ctx context.Context, reader client.Reader, pod *core
 			node = "node " + pod.Spec.NodeName + " (not Ready)"
 		}
 	}
+	if podRefusedSealedFirstBoot(pod) {
+		state += ", after refusing to initialize an empty data directory on the sealed keyring"
+	}
 	terminating := ""
 	if pod.DeletionTimestamp != nil {
 		terminating = ", terminating"
@@ -176,9 +339,10 @@ func cloneRecipientHeldMessage(site string, st CloneUnsealRollState, why string)
 		pods = strings.Join(st.Diagnostics, "; ")
 	}
 	return fmt.Sprintf("site %s: the clone into it waits for its pod to roll onto the writable keyring, and the roll is held: %s. "+
-		"A recipient whose MySQL does not answer cannot be fenced and is never rolled automatically; the roll goes ahead once it answers. "+
+		"A recipient whose MySQL does not answer cannot be fenced and is not rolled; the roll goes ahead once it answers, "+
+		"or once every pod of it shows the sealed first-boot refusal (exit code 78, %s: a sealed site that lost its data volume, see doctor playbook 58). "+
 		"Pods (as Kubernetes last reported them, not proof that mysqld stopped): %s. See doctor playbook 55.",
-		site, why, pods)
+		site, why, mysqlSealedUninitializedReason, pods)
 }
 
 // errAbandonedCloneHoldKept reports that ReleaseAbandonedCloneHold left the
@@ -272,9 +436,10 @@ func (r *MysqlFailoverGroupReconciler) ReleaseAbandonedCloneHold(ctx context.Con
 // would silently turn the clone-recipient roll off (the runner finds the
 // interfaces by type assertion).
 var (
-	_ KeyringGate          = (*MysqlFailoverGroupReconciler)(nil)
-	_ CloneUnsealInspector = (*MysqlFailoverGroupReconciler)(nil)
-	_ CloneHoldAbandoner   = (*MysqlFailoverGroupReconciler)(nil)
+	_ KeyringGate                   = (*MysqlFailoverGroupReconciler)(nil)
+	_ CloneUnsealInspector          = (*MysqlFailoverGroupReconciler)(nil)
+	_ CloneHoldAbandoner            = (*MysqlFailoverGroupReconciler)(nil)
+	_ NeverInitializedSiteInspector = (*MysqlFailoverGroupReconciler)(nil)
 )
 
 // deploymentRolling reports CloneUnsealRollState.Rolling for d. A rollout
