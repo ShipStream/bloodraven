@@ -68,10 +68,21 @@ type archiverPoller struct {
 	// statusWrittenAt is when the poller's status writer last wrote, for
 	// rate-limiting message-only changes.
 	statusWrittenAt time.Time
-	// rolloutRenders records whether the current PITR spec renders an
-	// enabled archiver; only then can a disabled sidecar be awaiting its
-	// rollout. Refreshed from every object a status writer fetches.
-	rolloutRenders bool
+	// archivingRendered records whether the render the group's writers
+	// run enables an archiver (ArchivingEnabled). rolloutRenders records
+	// whether the render a pending ordered update delivers does; only then
+	// can a disabled sidecar be awaiting its rollout. disabledDetail is
+	// why a disabled sidecar outside a pending rollout is disabled. All
+	// three are refreshed from every object a status writer fetches
+	// (pitrArchiveRenderView).
+	archivingRendered bool
+	rolloutRenders    bool
+	disabledDetail    string
+	// unrolled is pitrArchiveRenderView.unrolled.
+	unrolled []string
+	// refreshRenderView, when set, refreshes the render view at the start
+	// of every round, so a round never decides on a view one round old.
+	refreshRenderView func(ctx context.Context)
 	// anchorReadFailing is set while uncached reads for anchoring fail,
 	// so the failure is logged once per episode. Set before Run, then
 	// used only by the poller's goroutine.
@@ -141,11 +152,21 @@ func (p *archiverPoller) scan(ctx context.Context) bool {
 	// Stamp the round with the tick time, not the time the last poll
 	// returned, so a slow first poll does not shorten an unreachable span.
 	at := p.now()
+	if p.refreshRenderView != nil {
+		p.refreshRenderView(ctx)
+	}
 	awaiting := map[string]bool{}
 	p.mu.RLock()
-	renders := p.rolloutRenders
+	renders, disabledDetail, unrolled := p.rolloutRenders, p.disabledDetail, p.unrolled
 	p.mu.RUnlock()
 	if renders {
+		// A site counts as awaiting its rollout when either source says
+		// so: the Deployments (a render or pod not rolled yet, seen at
+		// once) or the topology manager's pending list (which also holds
+		// paced-rollout sites).
+		for _, site := range unrolled {
+			awaiting[site] = true
+		}
 		if p.rolloutKnown != nil && !p.rolloutKnown() {
 			// Drift not computed yet: any site may still be rolling.
 			for _, c := range p.clients {
@@ -177,11 +198,11 @@ func (p *archiverPoller) scan(ctx context.Context) bool {
 			// alert rules can use absent()/up() semantics during
 			// sidecar outages.
 			p.clearSiteMetrics(pair.name)
-			results = append(results, archiverPollResult{site: pair.name, err: err, awaitingRollout: awaiting[pair.name]})
+			results = append(results, archiverPollResult{site: pair.name, err: err, awaitingRollout: awaiting[pair.name], disabledDetail: disabledDetail})
 			continue
 		}
 		p.emitMetrics(pair.name, status)
-		results = append(results, archiverPollResult{site: pair.name, status: status, awaitingRollout: awaiting[pair.name]})
+		results = append(results, archiverPollResult{site: pair.name, status: status, awaitingRollout: awaiting[pair.name], disabledDetail: disabledDetail})
 	}
 	if ctx.Err() != nil {
 		return false
@@ -216,13 +237,13 @@ func (p *archiverPoller) record(at time.Time, results []archiverPollResult) {
 	p.tracker.observe(at, results)
 }
 
-// ArchivingEnabled reports whether the group's current PITR spec renders an
-// enabled archiver; the pre-reclone archive-tail wait is skipped when it
+// ArchivingEnabled reports whether the render the group's writers run
+// enables an archiver; the pre-reclone archive-tail wait is skipped when it
 // does not (ArchiveTailSource). It reads memory only.
 func (p *archiverPoller) ArchivingEnabled() bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.rolloutRenders
+	return p.archivingRendered
 }
 
 // TailStatus reads site's archiver status now, outside the poll rounds, for
@@ -281,15 +302,25 @@ func (p *archiverPoller) anchor(persisted *metav1.Condition) {
 }
 
 // observeSpec refreshes what the poller takes from the group: the archiver
-// scan interval behind the stuck-error bound, and whether the group's
-// rendered PITR inputs (Δ14) enable an archiver.
-func (p *archiverPoller) observeSpec(fg *v1beta1.MysqlFailoverGroup, renders bool) {
+// scan interval behind the stuck-error bound, and its view of the group's
+// PITR render.
+func (p *archiverPoller) observeSpec(fg *v1beta1.MysqlFailoverGroup, view pitrArchiveRenderView) {
+	p.setRenderView(view)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.rolloutRenders = renders
 	if p.tracker != nil {
 		p.tracker.scanInterval = pitrArchiveScanInterval(fg)
 	}
+}
+
+// setRenderView records the poller's view of the group's PITR render.
+func (p *archiverPoller) setRenderView(view pitrArchiveRenderView) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.archivingRendered = pitrRendersArchiver(view.rendered)
+	p.rolloutRenders = view.rolloutRenders
+	p.disabledDetail = view.disabledDetail
+	p.unrolled = view.unrolled
 }
 
 func (p *archiverPoller) lastStatusWrite() time.Time {

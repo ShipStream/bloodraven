@@ -1494,7 +1494,18 @@ func (r *TopologyManagerRunner) newPITRArchiverPoller(ctx context.Context, fg *v
 		r.notePITRArchiveReadFailed(nn, p, readErr)
 	}
 	p.uid = fg.UID
-	p.rolloutRenders = pitrRendersArchiver(r.renderedPITR(ctx, fg))
+	p.setRenderView(r.pitrRenderView(ctx, fg))
+	p.refreshRenderView = func(ctx context.Context) {
+		if r.client == nil {
+			return
+		}
+		var cur v1beta1.MysqlFailoverGroup
+		if err := r.client.Get(ctx, nn, &cur); err != nil || (p.uid != "" && cur.UID != p.uid) {
+			// Keep the last view; the status writer refreshes it too.
+			return
+		}
+		p.setRenderView(r.pitrRenderView(ctx, &cur))
+	}
 	for site, st := range lastGood {
 		p.lastGood[site] = st
 	}
@@ -2728,7 +2739,7 @@ func validSnapshotActiveSite(snap TopologySnapshot) string {
 // disabled flip doesn't keep showing bounds from a previous
 // configuration. Before the first poll round the field is left alone.
 func (r *TopologyManagerRunner) populatePITRStatus(ctx context.Context, nn types.NamespacedName, fg *v1beta1.MysqlFailoverGroup) {
-	r.populatePITRStatusFor(nn, fg, r.renderedPITR(ctx, fg))
+	r.populatePITRStatusFor(nn, fg, r.pitrRenderView(ctx, fg).rendered)
 }
 
 // populatePITRStatusFor is populatePITRStatus with the group's rendered PITR

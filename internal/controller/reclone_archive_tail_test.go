@@ -1065,7 +1065,7 @@ func TestArchiverPollerTailStatus(t *testing.T) {
 	if p.ArchivingEnabled() || requests != 0 {
 		t.Fatalf("PITR not rendered: ArchivingEnabled = true after %d requests; want disabled and no request", requests)
 	}
-	p.rolloutRenders = true
+	p.archivingRendered = true
 	if !p.ArchivingEnabled() || requests != 0 {
 		t.Fatalf("PITR rendered: ArchivingEnabled = %v after %d requests; want enabled and no request", p.ArchivingEnabled(), requests)
 	}
