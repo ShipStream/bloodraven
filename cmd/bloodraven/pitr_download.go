@@ -1098,7 +1098,7 @@ func planAndStage(ctx context.Context, store sidecar.ArchiveStore, req pitrDownl
 			// failed.
 			err = fmt.Errorf("pitr plan: %w", err)
 		}
-		if r, ok := pitrplan.RefusalOf(err); ok && r.Token == pitrarchive.TokenArchiveDivergentHistory && plan != nil && !plan.Divergent.IsEmpty() {
+		if r, ok := pitrplan.RefusalOf(err); ok && (r.Token == pitrarchive.TokenArchiveDivergentHistory || r.Token == pitrarchive.TokenArchiveSplitBrain) && plan != nil && !plan.Divergent.IsEmpty() {
 			fmt.Printf("BLOODRAVEN_PITR_DIVERGENT_SET gtids=%s\n", boundedText(plan.Divergent.Subtract(plan.Excluded).String(), 64<<10))
 		}
 		c := cov

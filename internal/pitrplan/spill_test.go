@@ -806,6 +806,7 @@ var oracleSuites = map[string]func(*testing.T){
 	"TestLatestOnlyMarkedSites":                            TestLatestOnlyMarkedSites,
 	"TestLatestOwnerExclusion":                             TestLatestOwnerExclusion,
 	"TestLatestRecordsNeverProveLaterCommitsLost":          TestLatestRecordsNeverProveLaterCommitsLost,
+	"TestLatestSplitBrainNamesALostTail":                   TestLatestSplitBrainNamesALostTail,
 	"TestLossEvidenceHonorsCancellation":                   TestLossEvidenceHonorsCancellation,
 	"TestMaximalHeads":                                     TestMaximalHeads,
 	"TestWitnessAnchorAcrossRoleChange":                    TestWitnessAnchorAcrossRoleChange,

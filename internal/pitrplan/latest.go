@@ -70,20 +70,7 @@ func (p *planner) latest(outcome Outcome) error {
 		}
 	}
 	if star == nil {
-		var parts []string
-		for i, h := range heads {
-			only := h.exec
-			for j, o := range heads {
-				if i != j {
-					only = only.Subtract(o.exec)
-				}
-			}
-			parts = append(parts, fmt.Sprintf("%s holds %s", h.row.Label(), only.Subtract(p.X).bounded(256)))
-			if len(parts) == 8 {
-				break
-			}
-		}
-		return refuse(pitrarchive.TokenArchiveSplitBrain, "no archived head covers the others modulo excludeGtids: %s; exclude one branch's transactions, or restore to a timestamp", strings.Join(parts, "; "))
+		return p.splitBrain(heads)
 	}
 	ref := star.row.ref()
 	pl.Head = &ref
@@ -120,6 +107,90 @@ func (p *planner) latest(outcome Outcome) error {
 type head struct {
 	row  *Row
 	exec Set
+}
+
+// splitBrain refuses PITRArchiveSplitBrain: no head covers the others
+// modulo X. The message lists each head's exclusive set. When the heads
+// hold transactions that latest mode's loss evidence flags (lossEvidence's
+// rule and the divergence audit, over the heads' union), the refusal also
+// names them, as a PITRArchiveDivergentHistory refusal does, and keeps the
+// set in plan.Divergent and plan.Lost: a lost tail is one of the branches,
+// and excluding the other one instead would only lead to that refusal.
+// Every successful plan must exclude them, whichever head it restores (a
+// head that lacks one is chosen only by excluding the branches that hold
+// it), so naming them is never wrong; excluding them may still leave two
+// heads when two writers were concurrently writable.
+//
+// The flagged copies are those in active rows of unmarked sites, the rows
+// a head can come from, dated as lossReport dates them, so the set does not
+// depend on which files were downloaded. The reason stays
+// PITRArchiveSplitBrain: alerts and runbooks key on it.
+func (p *planner) splitBrain(heads []*head) error {
+	pl := p.plan
+	var parts []string
+	for i, h := range heads {
+		only := h.exec
+		for j, o := range heads {
+			if i != j {
+				only = only.Subtract(o.exec)
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s holds %s", h.row.Label(), only.Subtract(p.X).bounded(256)))
+		if len(parts) == 8 {
+			break
+		}
+	}
+	branches := strings.Join(parts, "; ")
+	tmp := charges{b: p.budget}
+	defer tmp.release()
+	union := Set{}
+	for _, h := range heads {
+		union = union.Union(h.exec)
+	}
+	if err := tmp.chargeSet(union, "archive heads"); err != nil {
+		return err
+	}
+	points, err := p.lossPoints(func(pr *promoRef) Set { return union.Subtract(pr.set) })
+	if err != nil {
+		return err
+	}
+	for _, pt := range points {
+		if err := tmp.chargeSet(pt.want, "archive heads"); err != nil {
+			return err
+		}
+	}
+	lost, first, err := p.lostScan(points, func(r *Row) bool { return r.State == RowActive && !p.isMarked(r.Site) }, Set{}, p.X)
+	if err != nil {
+		return err
+	}
+	goal := union.Subtract(p.X)
+	audit := Set{}
+	var auditRows []string
+	for _, r := range p.rows {
+		if r.Divergent != nil && r.Divergent.Overlaps(goal) {
+			audit = audit.Union(r.Divergent.Intersect(goal))
+			auditRows = append(auditRows, r.Label())
+		}
+	}
+	flagged := lost.Subtract(p.X)
+	if flagged.IsEmpty() && audit.IsEmpty() {
+		return refuse(pitrarchive.TokenArchiveSplitBrain, "no archived head covers the others modulo excludeGtids: %s; exclude one branch's transactions, or restore to a timestamp", branches)
+	}
+	pl.Lost = lost
+	pl.Divergent = flagged.Union(audit)
+	sort.Strings(auditRows)
+	var msg string
+	if !flagged.IsEmpty() {
+		at := points[first].pr
+		msg = fmt.Sprintf("The heads include %s, committed before %s was promoted at %s without them; they were lost at that failover",
+			flagged.bounded(1024), at.site, at.rec.ObservedAt.UTC().Format(microLayout))
+		if !audit.IsEmpty() {
+			msg += fmt.Sprintf("; the divergence audit also found %s missing from the history (rows %s)", audit.bounded(512), strings.Join(auditRows, ", "))
+		}
+	} else {
+		msg = fmt.Sprintf("The divergence audit found %s, which the heads include, missing from the history (rows %s)", audit.bounded(1024), strings.Join(auditRows, ", "))
+	}
+	return refuse(pitrarchive.TokenArchiveSplitBrain, "no archived head covers the others modulo excludeGtids: %s. %s. Add them to excludeGtids to restore what the cluster kept; if two heads remain, exclude one branch's transactions, or restore to a timestamp", branches, msg)
 }
 
 // maximalHeads returns the rows whose exec no other candidate's strictly
@@ -334,55 +405,99 @@ func (p *planner) lossReport() error {
 	if excluded.IsEmpty() {
 		return nil
 	}
-	lost := p.plan.Lost.Clone()
-	type point struct {
-		bound int64
-		want  Set
+	points, err := p.lossPoints(func(pr *promoRef) Set { return excluded.Subtract(pr.set) })
+	if err != nil {
+		return err
 	}
-	var points []point
+	lost, _, err := p.lostScan(points, func(*Row) bool { return true }, p.plan.Lost.Clone(), nil)
+	if err != nil {
+		return err
+	}
+	p.plan.Lost = lost
+	return nil
+}
+
+// lossPoint is a promotion record, its bound (observedAt − δ) and the
+// transactions whose loss it is asked about.
+type lossPoint struct {
+	pr    *promoRef
+	bound int64
+	want  Set
+}
+
+// lossPoints returns a point for every promotion record whose want is not
+// empty, in record order.
+func (p *planner) lossPoints(want func(*promoRef) Set) ([]lossPoint, error) {
+	var points []lossPoint
+	for i := range p.promos {
+		if err := p.ctx.Err(); err != nil {
+			return nil, err
+		}
+		pr := &p.promos[i]
+		if w := want(pr); !w.IsEmpty() {
+			points = append(points, lossPoint{pr: pr, bound: pr.rec.ObservedAt.UnixMicro() - p.delta, want: w})
+		}
+	}
+	return points, nil
+}
+
+// lostScan adds to lost every member of a point's want that has a copy
+// committed before the point's bound, in a row that rows accepts and that
+// is not of the point's record's own site: lossEvidence's rule, over the
+// listed rows rather than the downloaded files, as lossReport describes.
+// It also returns the index of the first point that flagged a member
+// outside notIn (−1 if none; with a nil notIn, any member), which names
+// the failover in a message.
+func (p *planner) lostScan(points []lossPoint, rows func(*Row) bool, lost Set, notIn Set) (Set, int, error) {
+	first := -1
+	flag := func(k int, s Set) {
+		if s.IsEmpty() {
+			return
+		}
+		if (first < 0 || k < first) && (notIn == nil || !notIn.Contains(s)) {
+			first = k
+		}
+		lost = lost.Union(s)
+	}
 	// undated are the rows that some point cannot decide from their hints;
 	// needs are the points that need a row's commit times.
 	var undated []*Row
 	needs := map[*Row][]int{}
-	for i := range p.promos {
+	for k := range points {
 		if err := p.ctx.Err(); err != nil {
-			return err
+			return nil, -1, err
 		}
-		pr := &p.promos[i]
-		want := excluded.Subtract(pr.set)
-		if want.IsEmpty() {
-			continue
-		}
-		pt := point{bound: pr.rec.ObservedAt.UnixMicro() - p.delta, want: want}
-		points = append(points, pt)
+		pt := &points[k]
 		for _, r := range p.rows {
-			if r.Site == pr.site {
+			if r.Site == pt.pr.site || !rows(r) {
 				continue
 			}
 			if f := p.files[r]; f != nil {
-				if f.idx.CommitMin >= pt.bound || !f.idx.GTIDs.Overlaps(want) {
+				if f.idx.CommitMin >= pt.bound || !f.idx.GTIDs.Overlaps(pt.want) {
 					continue
 				}
+				found := Set{}
 				for j, t := range f.idx.Txns {
 					if t.OCT < pt.bound {
-						if g := f.gtid(j); want.Has(g) {
-							lost.add(g)
+						if g := f.gtid(j); pt.want.Has(g) {
+							found.add(g)
 						}
 					}
 				}
+				flag(k, found)
 				continue
 			}
-			if r.Hints.lo() >= pt.bound || !r.Hints.mayMeet(want) {
+			if r.Hints.lo() >= pt.bound || !r.Hints.mayMeet(pt.want) {
 				continue
 			}
 			if r.Hints.Known && r.Hints.hi() < pt.bound {
-				lost = lost.Union(r.Hints.GTIDs.Intersect(want))
+				flag(k, r.Hints.GTIDs.Intersect(pt.want))
 				continue
 			}
 			if needs[r] == nil {
 				undated = append(undated, r)
 			}
-			needs[r] = append(needs[r], len(points)-1)
+			needs[r] = append(needs[r], k)
 		}
 	}
 	p.sortRows(undated)
@@ -414,25 +529,26 @@ func (p *planner) lossReport() error {
 		transient, err := p.reportRead(r, func(idx *FileIndex) {
 			for _, k := range needs[r] {
 				pt := &points[k]
+				found := Set{}
 				for j, t := range idx.Txns {
 					if t.OCT < pt.bound {
 						if g := idx.GTID(j); pt.want.Has(g) {
-							lost.add(g)
+							found.add(g)
 						}
 					}
 				}
+				flag(k, found)
 			}
 		})
 		if err != nil {
 			if cerr := p.ctx.Err(); cerr != nil {
-				return cerr
+				return nil, -1, cerr
 			}
 			storeFailed = transient
 			p.plan.LostUnread = append(p.plan.LostUnread, LostUnread{Row: r.ref(), Reason: err.Error()})
 		}
 	}
-	p.plan.Lost = lost
-	return nil
+	return lost, first, nil
 }
 
 // reportRead downloads and indexes r for a report and hands the index to

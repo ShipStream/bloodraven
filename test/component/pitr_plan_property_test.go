@@ -623,6 +623,8 @@ type propStats struct {
 	errantPromoted bool
 	errantLatest   int
 	behindLatest   int
+	// splitLost: split-brain refusals that name a lost set.
+	splitLost int
 }
 
 // runPropTrial runs one trial. containment says whether the planner's
@@ -749,6 +751,9 @@ func runPropTrial(t *testing.T, seed int64, containment, errant bool) (st propSt
 	for _, r := range res {
 		if r.err != nil {
 			st.refused++
+			if ref, ok := pitrplan.RefusalOf(r.err); ok && ref.Token == pitrarchive.TokenArchiveSplitBrain && r.plan != nil && !r.plan.Divergent.IsEmpty() {
+				st.splitLost++
+			}
 			continue
 		}
 		st.planned++
@@ -1496,6 +1501,16 @@ func (o *propOracle) checkTimestamp(what string, T time.Time, X pitrplan.Set, pl
 
 func (o *propOracle) checkLatest(what string, X pitrplan.Set, plan *pitrplan.Plan, err error) {
 	t, p := o.t, o.p
+	if ref, ok := pitrplan.RefusalOf(err); ok && ref.Token == pitrarchive.TokenArchiveSplitBrain && plan != nil {
+		// A split-brain refusal names the heads' transactions that the
+		// loss evidence flags (#284): it must name only transactions the
+		// trial lost (at a failover, or as an old primary's tail), and ask
+		// to exclude every flagged one that is not excluded.
+		lost := p.dead.Union(p.lostTail)
+		if !lost.Contains(plan.Lost) || !lost.Subtract(X).Contains(plan.Divergent) || !plan.Divergent.Contains(plan.Lost.Subtract(X)) {
+			t.Fatalf("%s: split-brain refusal names lost %s, divergent %s; the trial lost %s: %v", what, plan.Lost, plan.Divergent, lost, err)
+		}
+	}
 	if p.crashed {
 		o.checkCrashed(what, pitrplan.ModeLatest, time.Time{}, X, plan, err)
 		return
@@ -1705,7 +1720,7 @@ func propSweep(t *testing.T, containment bool, defaultSeeds int64, seedsEnv stri
 	}
 	planned, refused, contained := 0, 0, 0
 	crashed, reissued, crashedPlanned := 0, 0, 0
-	errantPromoted, errantLatest, behindLatest := 0, 0, 0
+	errantPromoted, errantLatest, behindLatest, splitLost := 0, 0, 0, 0
 	for _, tr := range trials {
 		name := strconv.FormatInt(tr.seed, 10)
 		if tr.errant {
@@ -1728,10 +1743,11 @@ func propSweep(t *testing.T, containment bool, defaultSeeds int64, seedsEnv stri
 			}
 			errantLatest += st.errantLatest
 			behindLatest += st.behindLatest
+			splitLost += st.splitLost
 		})
 	}
-	t.Logf("containment anchors on: %v. %d certified plans (%d through a containment anchor), %d refusals over %d trials; an old primary lost its tail and rejoined in %d trials (%d certified plans), and issued a lost GTID again in %d; a site was promoted with a transaction it originated as a replica in %d trials (%d certified latest plans hold one, %d of them after the site wrote it while behind)",
-		containment, planned, contained, refused, len(trials), crashed, crashedPlanned, reissued, errantPromoted, errantLatest, behindLatest)
+	t.Logf("containment anchors on: %v. %d certified plans (%d through a containment anchor), %d refusals over %d trials; an old primary lost its tail and rejoined in %d trials (%d certified plans), and issued a lost GTID again in %d; a site was promoted with a transaction it originated as a replica in %d trials (%d certified latest plans hold one, %d of them after the site wrote it while behind); %d split-brain refusals named a lost set",
+		containment, planned, contained, refused, len(trials), crashed, crashedPlanned, reissued, errantPromoted, errantLatest, behindLatest, splitLost)
 	if len(seeds) > 1 && planned < len(seeds) {
 		t.Errorf("the sweep certified only %d plans; the generator is not exercising the planner", planned)
 	}
@@ -1740,6 +1756,9 @@ func propSweep(t *testing.T, containment bool, defaultSeeds int64, seedsEnv stri
 	}
 	if len(seeds) >= 30 && (reissued == 0 || crashedPlanned == 0) {
 		t.Errorf("an old primary lost its tail in %d trials and issued a lost GTID again in %d, with %d certified plans; the generator is not exercising a rejoin after a loss", crashed, reissued, crashedPlanned)
+	}
+	if len(seeds) >= 30 && splitLost == 0 {
+		t.Errorf("no split-brain refusal named a lost set; the generator is not exercising a lost tail that is archived")
 	}
 	if len(seeds) >= 30 && (errantPromoted == 0 || errantLatest == 0 || behindLatest == 0) {
 		t.Errorf("a site was promoted with a transaction it originated as a replica in %d trials, and %d certified latest plans hold one (%d written while the site was behind); the generator is not exercising errant transactions", errantPromoted, errantLatest, behindLatest)

@@ -37,6 +37,93 @@ func TestTailerWaitMatchesAfterInjection(t *testing.T) {
 	}
 }
 
+// A full ring keeps its length while it takes new lines, so a Wait that
+// kept its place by index never saw them (#284). Lines appended after the
+// ring wrapped, before and while the Wait runs, must be seen.
+func TestTailerWaitSeesLinesAfterTheRingIsFull(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		before int // lines appended before Wait starts
+	}{
+		{"ring not yet full", 2},
+		{"ring exactly full", 4},
+		{"ring wrapped", 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tail := New(Source{Pod: "p"}, 4)
+			for i := 0; i < tc.before; i++ {
+				tail.append(Match{Time: time.Now(), Line: "filler"})
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			got := make(chan Match, 1)
+			errc := make(chan error, 1)
+			// The predicate runs under the tailer's lock: once it has seen
+			// every line the ring held, Wait parks before append can take
+			// the lock, so the lines below arrive while it waits.
+			held := min(tc.before, 4)
+			scanned := make(chan struct{})
+			seen := 0
+			pred := func(line string) bool {
+				if seen++; seen == held {
+					close(scanned)
+				}
+				return strings.Contains(line, "wanted")
+			}
+			go func() {
+				m, err := tail.Wait(ctx, time.Time{}, pred)
+				if err != nil {
+					errc <- err
+					return
+				}
+				got <- m
+			}()
+			<-scanned
+			// Wrap the ring several times under the parked Wait, then send
+			// the line it waits for.
+			for i := 0; i < 9; i++ {
+				tail.append(Match{Time: time.Now(), Line: "filler"})
+			}
+			tail.append(Match{Time: time.Now(), Line: "wanted line"})
+			select {
+			case m := <-got:
+				if m.Line != "wanted line" {
+					t.Fatalf("matched %q", m.Line)
+				}
+			case err := <-errc:
+				t.Fatalf("Wait: %v", err)
+			}
+		})
+	}
+}
+
+// Once the ring wraps, a new Wait scans the lines it still holds, oldest
+// first, and Snapshot returns them in append order.
+func TestTailerRingOrderAfterWrap(t *testing.T) {
+	tail := New(Source{Pod: "p"}, 3)
+	for _, l := range []string{"a 1", "b 2", "c 3", "d 4", "e 5"} {
+		tail.append(Match{Line: l})
+	}
+	var lines []string
+	for _, m := range tail.Snapshot() {
+		lines = append(lines, m.Line)
+	}
+	if strings.Join(lines, ",") != "c 3,d 4,e 5" {
+		t.Fatalf("snapshot %v", lines)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	for want, pred := range map[string]Predicate{"c 3": Substring(" "), "e 5": Substring("e")} {
+		m, err := tail.Wait(ctx, time.Time{}, pred)
+		if err != nil || m.Line != want {
+			t.Fatalf("Wait = %q, %v; want %q", m.Line, err, want)
+		}
+	}
+	if _, err := tail.Wait(ctx, time.Time{}, Substring("a 1")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a dropped line matched: %v", err)
+	}
+}
+
 func TestTailerWaitTimeoutReturnsCtxErr(t *testing.T) {
 	tail := New(Source{Pod: "p"}, 16)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
