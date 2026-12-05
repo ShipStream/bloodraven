@@ -51,6 +51,7 @@ type TopologySite struct {
 	Replication               string `json:"replication"`
 	SecondsBehindSource       *int64 `json:"secondsBehindSource,omitempty"`
 	GtidExecuted              string `json:"gtidExecuted,omitempty"`
+	ServerUUID                string `json:"serverUUID,omitempty"`
 	RecoveryState             string `json:"recoveryState,omitempty"`
 	DivergentGtid             string `json:"divergentGtid,omitempty"`
 	DivergentTransactionCount *int64 `json:"divergentTransactionCount,omitempty"`

@@ -16,6 +16,10 @@ echo "--- Deployment topology and planned operations ---"
 kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o json | jq '{
     group: .metadata.name, namespace: .metadata.namespace,
     activeSite: .status.activeSite, topologyGeneration: .status.topologyGeneration,
+    # The active site's identity as status last recorded it; the deployment
+    # API's activeSiteObservation carries the per-poll value.
+    activeSiteIdentity: (.status.activeSite as $active |
+        [.status.sites[]? | select(.name == $active) | {serverUUID, gtidExecuted, lastSeenTime}] | first),
     plannedFailover: (.status.plannedFailover // null | if . == null then null else {
         runID, phase, sourceSite, targetSite,
         outcome: .result.outcome, reason: .result.reason, warnings: .result.warnings,

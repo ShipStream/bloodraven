@@ -441,6 +441,16 @@ func (m *checker) ReadGTIDSnapshot(ctx context.Context) (GTIDSnapshot, error) {
 	return readGTIDSnapshot(ctx, m.db)
 }
 
+// ReadIdentitySample is ReadGTIDSnapshot for the topology poll's
+// observational sample (status.sites[].serverUUID and gtidExecuted, the
+// deployment API's activeSiteObservation). It is a method of its own so
+// that no decision path takes this read for one of its own: fakes that
+// count or stall the decision reads are not affected by the sample, and
+// a fake opts in to being sampled by implementing it.
+func (m *checker) ReadIdentitySample(ctx context.Context) (GTIDSnapshot, error) {
+	return readGTIDSnapshot(ctx, m.db)
+}
+
 // GTIDSnapshot is one server's identity and executed GTID set, read
 // together.
 type GTIDSnapshot struct {
