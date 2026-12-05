@@ -130,6 +130,10 @@ type MysqlFailoverGroupReconciler struct {
 	rolloutTemplatePendingMu sync.Mutex
 	rolloutTemplatePending   map[string]bool
 
+	// ownerRefs rewrites owner references that name the group through
+	// shipstream.io/v1alpha1 (owner_refs.go).
+	ownerRefs ownerRefRewriter
+
 	// storageClasses caches StorageClass expansion verdicts and records a
 	// CRD that prunes status.storage (storage_growth.go).
 	storageClasses storageClassVerdicts
@@ -318,6 +322,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 		}
 		return ctrl.Result{}, err
 	}
+	r.ownerRefs.run(ctx, r.Client, r.APIReader, &fg, groupOwnerRefSources)
 
 	// Handle deletion with finalizer
 	if !fg.DeletionTimestamp.IsZero() {

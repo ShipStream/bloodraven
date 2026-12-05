@@ -1801,6 +1801,7 @@ Do not:
 - `kubectl get` on a Bloodraven kind prints `Warning: shipstream.io/v1alpha1 … is deprecated`.
 - A CRD update is refused with `status.storedVersions[…]: Invalid value: "v1alpha1": must appear in spec.versions`.
 - Groups carry a `NewerCRDDetected` Warning Event.
+- The operator logs WARN `CRD check: owner references name an old API version` at start.
 
 ### Cause
 From v1.8.0 on every Bloodraven CRD serves `shipstream.io/v1beta1` (stored) and the deprecated `v1alpha1`, with one schema. Before it starts any controller, the operator compares the installed CRDs with the ones it was built with and validates every object of the five kinds against the installed schema:
@@ -1812,6 +1813,8 @@ From v1.8.0 on every Bloodraven CRD serves `shipstream.io/v1beta1` (stored) and 
 During a chart upgrade the previous operator pod keeps running and keeps the leader lease while the new pod refuses (the Deployment is a rolling update with `maxUnavailable: 0`), so failover stays automatic: `kubectl get pods` shows one Running pod and one in `CrashLoopBackOff`, and `kubectl get lease bloodraven.shipstream.io` names the Running one. No operator runs, and nothing fails over automatically, when no previous pod is left: the only pod restarted for another reason, or `leaderElection.enabled: false` (`Recreate`).
 
 Separately, objects created before the upgrade to v1.8.0 stay encoded as `v1alpha1` until `kubectl bloodraven migrate-storage` rewrites them, and `status.storedVersions` of each CRD lists both versions until then.
+
+The objects the operator created before v1.8.0 (site Deployments, PVCs, Services, ConfigMaps, Secrets, Jobs, CronJobs, Dragonfly StatefulSets, Leases, a group's `MysqlBackup` objects, the Jobs and Secrets of a backup or verification) also name their owner as `shipstream.io/v1alpha1` in `metadata.ownerReferences`. The operator rewrites them to `v1beta1` on the first reconcile of each owner after it starts, and `migrate-storage` rewrites them in every namespace. The warning at start lists the ones that remain. They are harmless while `v1alpha1` is served; once a release stops serving it, the garbage collector cannot resolve their owner, and deleting a group leaves them behind.
 
 ### Diagnostic steps
 1. Read what the check found. Each problem is one line:
@@ -1825,6 +1828,11 @@ Separately, objects created before the upgrade to v1.8.0 stay encoded as `v1alph
    ```
    No `v1beta1` under `VERSIONS` with a v1.8.0 operator: the CRDs are v1.7.0's. `STORED` with both versions: the storage migration has not run.
 3. For a refused object, do **not** read it for old field names: the API server no longer shows them. The check's `detail` names the paths that are missing or of the wrong type.
+4. List the objects whose owner reference still names `v1alpha1` (read-only):
+   ```bash
+   kubectl get deploy,sts,svc,cm,secret,pvc,sa,pdb,job,cronjob,lease,role,rolebinding,mysqlbackups.shipstream.io,mysqlbackupverifications.shipstream.io -A -o json \
+     | jq -r '.items[] | select(any(.metadata.ownerReferences[]?; .apiVersion == "shipstream.io/v1alpha1")) | "\(.kind) \(.metadata.namespace)/\(.metadata.name)"'
+   ```
 
 ### Safe remediation
 - **CRD older than the operator**: apply the CRDs of the release the operator runs, with server-side apply. The operator starts at its next restart. If the CRDs cannot be applied now, roll the chart back; the previous operator starts again.
@@ -1832,11 +1840,13 @@ Separately, objects created before the upgrade to v1.8.0 stay encoded as `v1alph
 - **`NewerCRDDetected`**: finish the upgrade (upgrade the chart), or roll forward again after a rollback. The operator runs meanwhile, without the fields it does not know.
 - **`storedVersions` lists `v1alpha1`**: run `kubectl bloodraven migrate-storage --dry-run`, then without `--dry-run`, with an account bound to `examples/storage-migrator-clusterrole.yaml`. It lists objects that do not conform and missing permissions before it writes anything, and it can be run again.
 - **Deprecation warnings**: change `apiVersion` to `shipstream.io/v1beta1` in the manifests and scripts that still say `v1alpha1`. Nothing else changes.
+- **Owner references name `v1alpha1`**: run `kubectl bloodraven migrate-storage` (its step 6 rewrites them; `--dry-run` lists them). It changes only the `apiVersion` of such a reference. A reference that stays after a run, on a dependent whose owner exists, means the operator is not reconciling that owner: read its log for `owner references not rewritten`. On a cluster with the `OwnerReferencesPermissionEnforcement` admission plugin (OpenShift), the account also needs `delete` on the object to change its owner reference.
 
 Do not:
 - Set `crdCheck: warn` to get past an older CRD or a refused object. It makes the operator run against a schema that drops what it writes, or against objects it cannot decode.
 - Re-apply the previous release's CRDs. Once `status.storedVersions` lists `v1beta1` the API server refuses them.
 - Edit `status.storedVersions` by hand, or delete and recreate an object to "migrate" it: a `MysqlFailoverGroup` owns its data volumes.
+- Remove an owner reference to get rid of the warning: the object then outlives its owner.
 
 ## 52. Site storage growth
 

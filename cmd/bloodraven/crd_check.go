@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -12,10 +13,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/shipstream/bloodraven/internal/crdcompat"
+	"github.com/shipstream/bloodraven/internal/ownerrefs"
 )
 
 // The operator's check at start (C-14 of proposals/20-api-v1beta1.md).
@@ -39,6 +42,15 @@ import (
 //
 // The check writes nothing. A refusal names every problem and points at the
 // upgrade docs.
+//
+// After it, runOwnerRefCheck looks for objects whose owner references still
+// name a Bloodraven object through another version than the one this build
+// talks (issue #300): objects the operator created before v1.8.0. It only
+// warns. The version they name is still served, the operator rewrites them
+// as it reconciles their owners, and `kubectl bloodraven migrate-storage`
+// rewrites them in every namespace; they must be gone before a release
+// stops serving that version, or the garbage collector cannot resolve their
+// owner.
 
 const (
 	crdCheckEnforce = "enforce"
@@ -53,6 +65,15 @@ const (
 	msgCRDCheckPassed        = "CRD check passed"
 	msgCRDCheckOverridden    = "CRD check failed; starting anyway because of --crd-check=warn"
 	msgCRDCheckRetry         = "CRD check could not be made; retrying"
+	msgCRDCheckOwnerRefs     = "CRD check: owner references name an old API version"
+	msgCRDCheckOwnerRefsSkip = "CRD check: owner references could not be checked"
+
+	crdCheckOwnerRefDocs = "https://bloodraven.dev/docs/configuration/crd-versioning#owner-references"
+	// ownerRefCheckTimeout bounds the owner reference scan. It lists the
+	// metadata of every object of the dependent kinds in the cluster.
+	ownerRefCheckTimeout = time.Minute
+	// ownerRefCheckExamples is how many dependents the warning names.
+	ownerRefCheckExamples = 5
 
 	crdCheckAttempts = 6
 	crdCheckBackoff  = 5 * time.Second
@@ -162,4 +183,46 @@ func reportCRDCheck(report crdcompat.StartupReport, mode string, logger *slog.Lo
 	}
 	return "", fmt.Errorf("%d problem(s) with the installed CRDs or the stored objects, the first: %s. See %s",
 		len(report.Refusals), report.Refusals[0], crdCheckDocs)
+}
+
+// runOwnerRefCheck warns about the objects whose owner references name a
+// Bloodraven object through an old API version. It never stops the start.
+func runOwnerRefCheck(ctx context.Context, cfg *rest.Config, logger *slog.Logger) {
+	mc, err := metadata.NewForConfig(cfg)
+	if err != nil {
+		logger.Warn(msgCRDCheckOwnerRefsSkip, "error", err.Error())
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, ownerRefCheckTimeout)
+	defer cancel()
+	scan, err := ownerrefs.Find(checkCtx, mc, "")
+	reportOwnerRefCheck(scan, err, logger)
+}
+
+// reportOwnerRefCheck logs the result of the owner reference scan.
+func reportOwnerRefCheck(scan ownerrefs.Scan, err error, logger *slog.Logger) {
+	if err != nil {
+		logger.Warn(msgCRDCheckOwnerRefsSkip, "error", err.Error())
+		return
+	}
+	kinds := make([]string, 0, len(scan.Unchecked))
+	for kind := range scan.Unchecked {
+		kinds = append(kinds, kind)
+	}
+	sort.Strings(kinds)
+	for _, kind := range kinds {
+		logger.Warn(msgCRDCheckOwnerRefsSkip, "kind", kind, "error", scan.Unchecked[kind].Error())
+	}
+	if len(scan.Stale) == 0 {
+		return
+	}
+	examples := make([]string, 0, ownerRefCheckExamples)
+	for i, d := range scan.Stale {
+		if i == ownerRefCheckExamples {
+			break
+		}
+		examples = append(examples, d.String())
+	}
+	logger.Warn(msgCRDCheckOwnerRefs, "dependents", len(scan.Stale), "byKind", ownerrefs.ByKind(scan.Stale),
+		"examples", strings.Join(examples, "; "), "apiVersion", ownerrefs.Target, "docs", crdCheckOwnerRefDocs)
 }

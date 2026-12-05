@@ -25,6 +25,14 @@
 //     only after every object of its kind was rewritten. From the moment
 //     the CRDs were applied the API server writes that version only, so an
 //     object created or changed while this command runs needs no rewrite.
+//  6. Owner references. Objects the operator created before the upgrade
+//     (Deployments, PVCs, Jobs, Secrets, MysqlBackups of a group, ...) name
+//     their owner through the old version. Their apiVersion is rewritten
+//     to the storage version (internal/ownerrefs), because the garbage
+//     collector cannot resolve an owner through a version the CRDs no
+//     longer serve. The operator does the same for each owner it
+//     reconciles; this step covers every namespace at once. It runs even
+//     when every object is already stored at the storage version.
 //
 // The command can be run again at any time: a kind that is already
 // migrated is skipped.
@@ -47,9 +55,11 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/metadata"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/shipstream/bloodraven/internal/crdcompat"
+	"github.com/shipstream/bloodraven/internal/ownerrefs"
 )
 
 // DocsURL is where a refusal sends the reader.
@@ -64,6 +74,9 @@ type Options struct {
 	// Dynamic reads and rewrites the objects. The typed client is not
 	// used: it cannot decode an object that does not fit the schema.
 	Dynamic dynamic.Interface
+	// Metadata reads and rewrites the owner references of the objects the
+	// operator owns (step 6). Only their metadata is read.
+	Metadata metadata.Interface
 	// DryRun makes every check and reports what would be done, and writes
 	// nothing.
 	DryRun bool
@@ -88,7 +101,11 @@ func (p Permission) String() string {
 	if p.Subresource != "" {
 		resource += "/" + p.Subresource
 	}
-	out := fmt.Sprintf("%s %s in %s", p.Verb, resource, p.Group)
+	group := p.Group
+	if group == "" {
+		group = "the core group"
+	}
+	out := fmt.Sprintf("%s %s in %s", p.Verb, resource, group)
 	if p.Name != "" {
 		out += " (" + p.Name + ")"
 	}
@@ -109,6 +126,18 @@ func RequiredPermissions() []Permission {
 		out = append(out,
 			Permission{Group: apiextensionsv1.GroupName, Resource: "customresourcedefinitions", Name: r.CRDName(), Verb: "get"},
 			Permission{Group: apiextensionsv1.GroupName, Resource: "customresourcedefinitions", Subresource: "status", Name: r.CRDName(), Verb: "update", Write: true},
+		)
+	}
+	// Step 6 lists the metadata of the operator's dependents and patches
+	// their owner references. The Bloodraven kinds among them are covered
+	// above.
+	for _, r := range ownerrefs.Dependents {
+		if r.Group == crdcompat.Group {
+			continue
+		}
+		out = append(out,
+			Permission{Group: r.Group, Resource: r.Resource, Verb: "list"},
+			Permission{Group: r.Group, Resource: r.Resource, Verb: "patch", Write: true},
 		)
 	}
 	return out
@@ -193,8 +222,9 @@ func Run(ctx context.Context, o Options) error {
 		return refuse("%d CustomResourceDefinition(s) are not ready for the migration", len(crdProblems))
 	}
 	if len(pending) == 0 {
-		say("Every Bloodraven object is already stored as %s/%s. Nothing to do.", crdcompat.Group, target)
-		return nil
+		say("Every Bloodraven object is already stored as %s/%s.", crdcompat.Group, target)
+		say("")
+		return ownerReferences(ctx, o, nil, true)
 	}
 
 	// 3. Objects, before any write.
@@ -220,8 +250,9 @@ func Run(ctx context.Context, o Options) error {
 	say("")
 
 	if o.DryRun {
-		say("Dry run: would rewrite the objects of %s and set their storedVersions to %s. Nothing was changed.", strings.Join(sortedKeys(pending), ", "), target)
-		return nil
+		say("Dry run: would rewrite the objects of %s and set their storedVersions to %s.", strings.Join(sortedKeys(pending), ", "), target)
+		say("")
+		return ownerReferences(ctx, o, nil, false)
 	}
 
 	// 4. Rewrite.
@@ -265,17 +296,153 @@ func Run(ctx context.Context, o Options) error {
 	}
 	_ = tw.Flush()
 	say("")
+	return ownerReferences(ctx, o, failures, false)
+}
+
+// ownerReferences is step 6: it rewrites the owner references that name a
+// Bloodraven object through another version than the storage version, and
+// ends the report. failures are those of the earlier steps; migrated says
+// that every object was already stored at the storage version.
+func ownerReferences(ctx context.Context, o Options, failures []string, migrated bool) error {
+	target := crdcompat.StorageVersion
+	say := func(format string, args ...any) { fmt.Fprintf(o.Out, format+"\n", args...) }
+
+	scan, err := ownerrefs.Find(ctx, o.Metadata, "")
+	if err != nil {
+		return err
+	}
+	say("Owner references to Bloodraven objects:")
+	tw := tabwriter.NewWriter(o.Out, 0, 4, 2, ' ', 0)
+	stale := map[string][]ownerrefs.Dependent{}
+	for _, d := range scan.Stale {
+		stale[d.Resource.Kind] = append(stale[d.Resource.Kind], d)
+	}
+	var rewriteFailures []string
+	for _, r := range ownerrefs.Dependents {
+		if err, ok := scan.Unchecked[r.Kind]; ok {
+			failures = append(failures, fmt.Sprintf("%s: could not be listed: %v", r.Kind, err))
+			fmt.Fprintf(tw, "  %s\tnot checked\t\n", r.Kind)
+			continue
+		}
+		if _, ok := scan.Checked[r.Kind]; !ok {
+			fmt.Fprintf(tw, "  %s\tnot served by this cluster\t\n", r.Kind)
+			continue
+		}
+		deps := stale[r.Kind]
+		if len(deps) == 0 {
+			fmt.Fprintf(tw, "  %s\t%d checked\tall name %s\n", r.Kind, scan.Checked[r.Kind], ownerrefs.Target)
+			continue
+		}
+		if o.DryRun {
+			fmt.Fprintf(tw, "  %s\t%d checked\t%d would be rewritten\n", r.Kind, scan.Checked[r.Kind], len(deps))
+			continue
+		}
+		rewritten := 0
+		for _, d := range deps {
+			if err := rewriteOwnerReferences(ctx, o, d); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					_ = tw.Flush()
+					return err
+				}
+				rewriteFailures = append(rewriteFailures, fmt.Sprintf("%s: %v", d, err))
+				continue
+			}
+			rewritten++
+		}
+		fmt.Fprintf(tw, "  %s\t%d checked\t%d rewritten to %s\t%d failed\n", r.Kind, scan.Checked[r.Kind], rewritten, ownerrefs.Target, len(deps)-rewritten)
+	}
+	_ = tw.Flush()
+	say("")
+	failures = append(failures, rewriteFailures...)
+
+	if o.DryRun {
+		for _, d := range scan.Stale {
+			say("  would rewrite: %s", d)
+		}
+		if len(scan.Stale) > 0 {
+			say("")
+		}
+		if len(failures) > 0 {
+			say("Not checked:")
+			for _, f := range failures {
+				say("  %s", f)
+			}
+			say("")
+		}
+		say("Dry run: nothing was changed.")
+		return nil
+	}
 	if len(failures) > 0 {
 		say("Not finished:")
 		for _, f := range failures {
 			say("  %s", f)
 		}
 		say("")
-		say("The objects that were rewritten stay rewritten, and status.storedVersions was left alone for every kind with a failure. Run the command again.")
-		return refuse("%d object(s) or CustomResourceDefinition(s) were not migrated", len(failures))
+		say("The objects that were rewritten stay rewritten, and status.storedVersions was left alone for every kind with a failure. An owner reference that was not rewritten keeps its old version. Run the command again.")
+		return refuse("%d object(s), owner reference(s) or CustomResourceDefinition(s) were not migrated", len(failures))
 	}
+	if migrated && len(scan.Stale) == 0 {
+		say("Every owner reference to a Bloodraven object already names %s. Nothing to do.", ownerrefs.Target)
+		return nil
+	}
+	say("Every owner reference to a Bloodraven object names %s.", ownerrefs.Target)
 	say("Done. Every Bloodraven object is stored as %s/%s.", crdcompat.Group, target)
 	return nil
+}
+
+// rewriteOwnerReferences rewrites the stale references of d, reading the
+// object again when its references moved since the scan (the patch's test
+// operations then fail without writing).
+func rewriteOwnerReferences(ctx context.Context, o Options, d ownerrefs.Dependent) error {
+	for attempt := 0; ; attempt++ {
+		err := ownerrefs.Rewrite(ctx, o.Metadata, d)
+		if err == nil || attempt >= o.conflictRetries || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		// A list by name needs only the list permission the scan uses.
+		fresh, gerr := o.Metadata.Resource(d.Resource.GVR()).Namespace(d.Namespace).List(ctx,
+			metav1.ListOptions{FieldSelector: "metadata.name=" + d.Name})
+		if gerr != nil {
+			return err
+		}
+		var current *metav1.PartialObjectMetadata
+		for i := range fresh.Items {
+			if fresh.Items[i].Name == d.Name {
+				current = &fresh.Items[i]
+			}
+		}
+		if current == nil {
+			return nil
+		}
+		refs := current.GetOwnerReferences()
+		stale := ownerrefs.Stale(refs, "")
+		if len(stale) == 0 {
+			return nil
+		}
+		if equalRefs(refs, d.Refs) {
+			// The references did not move: the API server refused the
+			// patch for another reason.
+			return err
+		}
+		d.Refs, d.Stale = refs, stale
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(o.conflictBackoff):
+		}
+	}
+}
+
+func equalRefs(a, b []metav1.OwnerReference) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].UID != b[i].UID || a[i].APIVersion != b[i].APIVersion {
+			return false
+		}
+	}
+	return true
 }
 
 func sortedKeys(m map[string]bool) []string {

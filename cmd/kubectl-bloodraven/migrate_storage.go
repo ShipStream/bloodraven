@@ -13,6 +13,7 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/metadata"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/shipstream/bloodraven/internal/storagemigration"
@@ -35,16 +36,22 @@ new operator running. It works on every namespace:
      schema, and lists each one that does not conform;
   4. writes each object back unchanged, which makes the API server store it
      at the new version;
-  5. sets status.storedVersions of each CRD to the new version.
+  5. sets status.storedVersions of each CRD to the new version;
+  6. rewrites the owner references that still name a Bloodraven object
+     through the old version (on the Deployments, PVCs, Jobs, Secrets and
+     other objects the operator created before the upgrade) to the new
+     version. The garbage collector cannot resolve an owner through a
+     version the CRDs no longer serve.
 
 Nothing is written unless steps 1 to 3 pass for the whole cluster. Objects
 are never deleted or recreated, and MySQL is not touched. Running it again
 is safe: a kind that is already migrated is skipped.
 
 The account needs get, list and patch on the five kinds in every
-namespace, get on their CustomResourceDefinitions and update on
-customresourcedefinitions/status. examples/storage-migrator-clusterrole.yaml
-is a ClusterRole with exactly that.
+namespace, get on their CustomResourceDefinitions, update on
+customresourcedefinitions/status, and list and patch on the kinds the
+operator owns. examples/storage-migrator-clusterrole.yaml is a ClusterRole
+with exactly that.
 
 Flags:
   --dry-run              make every check, report what would be done, write nothing
@@ -85,10 +92,14 @@ func runMigrateStorage(args []string, stdout, stderr *os.File) error {
 	if err != nil {
 		return fmt.Errorf("build client: %w", err)
 	}
+	meta, err := metadata.NewForConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("build client: %w", err)
+	}
 
 	// An interrupt stops between two objects. What was rewritten stays
 	// rewritten, and status.storedVersions is only changed at the end.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return storagemigration.Run(ctx, storagemigration.Options{Client: cl, Dynamic: dyn, DryRun: dryRun, Out: stdout})
+	return storagemigration.Run(ctx, storagemigration.Options{Client: cl, Dynamic: dyn, Metadata: meta, DryRun: dryRun, Out: stdout})
 }
