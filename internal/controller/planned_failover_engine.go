@@ -1933,23 +1933,9 @@ func (e *PlannedFailoverEngine) lagStep(ctx context.Context, fg *v1beta1.MysqlFa
 			"runId", pf.RunID, "error", perr.Error())
 		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonInvalidGTID)
 	}
-	probe, err := e.topo.ProbeLag(ctx, ref, plannedFenceSet(pf))
-	if d, ferr, handled := e.facadeErr(ctx, fg, pf, err); handled {
-		return d, ferr
-	}
-	if err != nil {
-		log.FromContext(ctx).Info("planned failover: lag probe failed; counting the target as unreachable", "fg", nn.String(),
-			"runId", pf.RunID, "error", err.Error())
-		probe = LagProbe{SourceReachable: true}
-	}
-	if e.lossWindow(&m.sourceLossSince, probe.SourceReachable) {
-		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonSourceLost)
-	}
-	if e.lossWindow(&m.targetLossSince, probe.TargetReachable) {
-		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonTargetLost)
-	}
-	if probe.Divergent {
-		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonDivergentTarget)
+	probe, d, err, done := e.lossCheck(ctx, fg, pf, ref)
+	if done {
+		return d, err
 	}
 	start := e.clk.Now()
 	if pf.LagWait != nil {
@@ -1999,6 +1985,38 @@ func (e *PlannedFailoverEngine) lagStep(ctx context.Context, fg *v1beta1.MysqlFa
 		return d, err
 	}
 	return plannedRequeuePoll, nil
+}
+
+// lossCheck probes the target against the fenced set and applies what the
+// waits after the fence share (WaitingForLag and the Dragonfly phases,
+// §6.2): a probe error counts the target as unreachable, the source- and
+// target-loss windows, and a divergent target. done=true: the run moved on
+// (d and err are the pass's result); otherwise probe is the observation.
+func (e *PlannedFailoverEngine) lossCheck(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus,
+	ref PlannedRunRef) (probe LagProbe, d time.Duration, err error, done bool) {
+	m := e.runMemo(pf.RunID)
+	probe, perr := e.topo.ProbeLag(ctx, ref, plannedFenceSet(pf))
+	if d, ferr, handled := e.facadeErr(ctx, fg, pf, perr); handled {
+		return probe, d, ferr, true
+	}
+	if perr != nil {
+		log.FromContext(ctx).Info("planned failover: lag probe failed; counting the target as unreachable", "fg", ref.Group.String(),
+			"runId", pf.RunID, "error", perr.Error())
+		probe = LagProbe{SourceReachable: true}
+	}
+	var reason v1beta1.PlannedFailoverReason
+	switch {
+	case e.lossWindow(&m.sourceLossSince, probe.SourceReachable):
+		reason = v1beta1.PlannedFailoverReasonSourceLost
+	case e.lossWindow(&m.targetLossSince, probe.TargetReachable):
+		reason = v1beta1.PlannedFailoverReasonTargetLost
+	case probe.Divergent:
+		reason = v1beta1.PlannedFailoverReasonDivergentTarget
+	default:
+		return probe, 0, nil, false
+	}
+	d, err = e.toRollingBack(ctx, fg, pf, reason)
+	return probe, d, err, true
 }
 
 func plannedLagCaughtUp(lw *v1beta1.PlannedFailoverLagWaitRecord, now metav1.Time) *v1beta1.PlannedFailoverLagWaitRecord {
