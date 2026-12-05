@@ -3,10 +3,13 @@
 package envtest
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -15,8 +18,11 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/controller"
@@ -709,4 +715,134 @@ func TestMysqlDatabase_EnvtestOwnerSecretIsNeverEchoed(t *testing.T) {
 	if strings.Contains(rendered, password) {
 		t.Fatalf("status leaked the owner password: %s", rendered)
 	}
+}
+
+// The reconciler's own status writes must not wake it. An unreachable
+// primary parks the CR in Pending with a message that carries the dial
+// error, which differs on every attempt here as a real network error can;
+// a controller that reacts to its own status write dials the primary as fast
+// as the write lands instead of waiting out the Pending requeue. A spec or
+// annotation change still wakes it at once.
+func TestMysqlDatabase_StatusWritesDoNotWakeTheReconciler(t *testing.T) {
+	ns := createNamespace(t, "mydb-wake")
+	for _, s := range []*corev1.Secret{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "acme-mysql-owner", Namespace: ns},
+			Data:       map[string][]byte{"username": []byte("acme_app"), "password": []byte("pw")},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "mysql-operator", Namespace: ns},
+			Data:       map[string][]byte{"username": []byte("operator"), "password": []byte("op-pw")},
+		},
+	} {
+		if err := k8sClient.Create(ctx, s); err != nil {
+			t.Fatalf("create secret %s: %v", s.Name, err)
+		}
+	}
+	fg := &v1beta1.MysqlFailoverGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "main", Namespace: ns},
+		Spec: v1beta1.MysqlFailoverGroupSpec{
+			Image:       "mysql:9.7",
+			Credentials: v1beta1.CredentialsSpec{OperatorSecretName: "mysql-operator"},
+			Sites: []v1beta1.SiteSpec{
+				{Name: "dc1", ServerID: 101, Zone: "main-dc1", LoadBalancerIP: "203.0.113.1",
+					TaintNodeSelector: map[string]string{"bloodraven.shipstream.io/site.main": "dc1"},
+					Storage:           v1beta1.StorageSpec{StorageClassName: "standard", Size: "10Gi"}},
+				{Name: "dc2", ServerID: 102, Zone: "main-dc2", LoadBalancerIP: "203.0.113.2",
+					TaintNodeSelector: map[string]string{"bloodraven.shipstream.io/site.main": "dc2"},
+					Storage:           v1beta1.StorageSpec{StorageClassName: "standard", Size: "10Gi"}},
+			},
+			DNS: v1beta1.DNSSpec{Hostname: "main.az.example.com", TTLSeconds: 60},
+		},
+	}
+	if err := k8sClient.Create(ctx, fg); err != nil {
+		t.Fatalf("create group: %v", err)
+	}
+	fg.Status.ActiveSite = "dc1"
+	if err := k8sClient.Status().Update(ctx, fg); err != nil {
+		t.Fatalf("update group status: %v", err)
+	}
+
+	cr := newMysqlDatabaseCR(ns, "tenant-acme")
+	if err := k8sClient.Create(ctx, cr); err != nil {
+		t.Fatalf("create MysqlDatabase: %v", err)
+	}
+	nn := types.NamespacedName{Namespace: ns, Name: cr.Name}
+	drain := newMysqlDatabaseReconciler(t)
+	t.Cleanup(func() { deleteAndDrainFinalizer(t, drain, nn) })
+
+	skip := true
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             ctrlconfig.Controller{SkipNameValidation: &skip},
+		Cache:                  cache.Options{DefaultNamespaces: map[string]cache.Config{ns: {}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dials atomic.Int64
+	r := &controller.MysqlDatabaseReconciler{
+		Client:   mgr.GetClient(),
+		Scheme:   scheme,
+		Recorder: record.NewFakeRecorder(1024),
+		OpenDB: func(user, password, addr, tlsConfigName string) (*sql.DB, error) {
+			return nil, fmt.Errorf("dial tcp %s: connection refused (attempt %d)", addr, dials.Add(1))
+		},
+	}
+	if err := r.SetupWithManager(mgr); err != nil {
+		t.Fatal(err)
+	}
+	mgrCtx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(mgrCtx) }()
+	t.Cleanup(func() {
+		stop()
+		<-done
+	})
+
+	waitForDial := func(after int64, why string) {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for dials.Load() <= after {
+			if time.Now().After(deadline) {
+				t.Fatalf("the MysqlDatabase was not reconciled %s", why)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	waitForDial(0, "after create")
+	// Each attempt wrote a new Pending message. Give a loop time to show.
+	time.Sleep(3 * time.Second)
+	if n := dials.Load(); n > 1 {
+		t.Fatalf("the primary was dialled %d times within 3s of one create: the reconciler reacts to its own status writes", n)
+	}
+	var got v1beta1.MysqlDatabase
+	if err := k8sClient.Get(ctx, nn, &got); err != nil {
+		t.Fatal(err)
+	}
+	if c := mysqlDatabaseReadyCondition(&got); c == nil || c.Reason != v1beta1.ReasonPrimaryUnavailable ||
+		!strings.Contains(c.Message, "attempt 1") {
+		t.Fatalf("Ready = %+v, want PrimaryUnavailable from the first dial", c)
+	}
+
+	// A spec change still wakes it at once.
+	before := dials.Load()
+	got.Spec.Grants = []v1beta1.MysqlDatabaseGrant{{Username: "maester", Privileges: []v1beta1.MysqlPrivilege{"SELECT"}}}
+	if err := k8sClient.Update(ctx, &got); err != nil {
+		t.Fatal(err)
+	}
+	waitForDial(before, "after a spec change")
+
+	// So does an annotation, the usual manual poke.
+	before = dials.Load()
+	if err := k8sClient.Get(ctx, nn, &got); err != nil {
+		t.Fatal(err)
+	}
+	got.Annotations = map[string]string{"example.com/poke": "1"}
+	if err := k8sClient.Update(ctx, &got); err != nil {
+		t.Fatal(err)
+	}
+	waitForDial(before, "after an annotation change")
 }
