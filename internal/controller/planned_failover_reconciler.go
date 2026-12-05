@@ -169,8 +169,9 @@ func plannedFailoverPassDue(fg *v1beta1.MysqlFailoverGroup) bool {
 }
 
 // plannedFailoverInFlightDue is plannedFailoverPassDue without a new
-// request: an acknowledgement, a non-terminal block, a terminal marker, a
-// durable deadline annotation, or an automation hold.
+// request: an acknowledgement, a non-terminal block, a terminal block whose
+// decided request is not settled yet, a terminal marker, a durable deadline
+// annotation, or an automation hold.
 func plannedFailoverInFlightDue(fg *v1beta1.MysqlFailoverGroup) bool {
 	a := fg.GetAnnotations()
 	for _, k := range []string{v1beta1.AcknowledgePlannedFailoverHoldAnnotation, v1beta1.PlannedFailoverTerminalAnnotation,
@@ -179,7 +180,7 @@ func plannedFailoverInFlightDue(fg *v1beta1.MysqlFailoverGroup) bool {
 			return true
 		}
 	}
-	if pf := fg.Status.PlannedFailover; pf != nil && !plannedFailoverTerminal(pf) {
+	if pf := fg.Status.PlannedFailover; pf != nil && (!plannedFailoverTerminal(pf) || pf.DecidedRequestDigest != "") {
 		return true
 	}
 	return PlannedHoldFrom(fg) != nil

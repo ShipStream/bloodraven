@@ -81,6 +81,9 @@ type simPlannedStore struct {
 	// metaScript scripts the outcome of the next engine metadata writes
 	// (MetaFaults).
 	metaScript []metaFault
+	// consumeDenied forbids this many request removals (ConsumeRequest),
+	// leaving every other metadata write alone (DenyRequestRemovals).
+	consumeDenied int
 
 	// onCommit observes every committed change (kind names the writer)
 	// with the object before and after; invariants hang off it.
@@ -216,6 +219,14 @@ func (s *simPlannedStore) MetaFaults(n, k int) {
 	}
 }
 
+// DenyRequestRemovals forbids the next n removals of the request
+// annotation (ConsumeRequest) with a 403; other metadata writes work.
+func (s *simPlannedStore) DenyRequestRemovals(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.consumeDenied = n
+}
+
 // DenyStatusLong is DenyStatus for an outage that outlives heal-all.
 func (s *simPlannedStore) DenyStatusLong(n int) {
 	s.mu.Lock()
@@ -239,6 +250,7 @@ func (s *simPlannedStore) ClearFaults() {
 	defer s.mu.Unlock()
 	s.script = nil
 	s.metaScript = nil
+	s.consumeDenied = 0
 	s.statusDenied = s.statusDeniedLong
 	s.readOutage = 0
 }
@@ -588,6 +600,14 @@ func (s *simPlannedStore) ClearTerminalMarker(_ context.Context, base *v1beta1.M
 
 // ConsumeRequest removes the request annotation.
 func (s *simPlannedStore) ConsumeRequest(_ context.Context, base *v1beta1.MysqlFailoverGroup) (controller.WriteOutcome, error) {
+	s.mu.Lock()
+	if s.consumeDenied > 0 {
+		s.consumeDenied--
+		s.logLocked("consumeRequest", "forbidden (injected)")
+		s.mu.Unlock()
+		return controller.WriteNotCommitted, errStoreForbidden
+	}
+	s.mu.Unlock()
 	return s.metadataWrite("consumeRequest", base, func(a map[string]string) map[string]string {
 		if _, ok := a[v1beta1.PlannedFailoverAnnotation]; !ok {
 			return nil

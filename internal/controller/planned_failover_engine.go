@@ -22,6 +22,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -232,6 +234,11 @@ type plannedRunMemo struct {
 	writtenPhase    v1beta1.PlannedFailoverPhase          // the last phase this process committed
 	cannotWriteAt   time.Time
 	holdAcked       bool
+	// decidedRemoved: this process removed the request the run's terminal
+	// record keeps a digest of (DecidedRequestDigest), so an annotation
+	// with that value is a new request even while the digest is not
+	// cleared yet.
+	decidedRemoved bool
 }
 
 // plannedUnsettledWrite identifies a status write that returned Unknown.
@@ -411,6 +418,9 @@ func (e *PlannedFailoverEngine) pass(ctx context.Context, fg *v1beta1.MysqlFailo
 	}
 	if pf == nil || plannedFailoverTerminal(pf) {
 		fg = e.clearStaleRunAnnotations(ctx, fg)
+		if d, done := e.settleDecidedRequest(ctx, fg, pf, hold == nil); done {
+			return d, nil
+		}
 	}
 	if hold != nil {
 		return e.holdPass(ctx, fg, pf, hold)
@@ -559,6 +569,9 @@ func (e *PlannedFailoverEngine) commit(ctx context.Context, fg *v1beta1.MysqlFai
 			// The run continues: a terminal record an earlier pass computed
 			// but did not see commit no longer describes it (K034).
 			e.dropPendingTerminal(next.RunID)
+		}
+		if plannedFailoverTerminal(next) {
+			stampDecidedRequest(base, next)
 		}
 		last = next
 		// written captures the status this write commits, so a committed
@@ -1017,7 +1030,7 @@ func (e *PlannedFailoverEngine) consumeRequest(ctx context.Context, fg *v1beta1.
 	}
 	if cur, ok := fresh.GetAnnotations()[v1beta1.PlannedFailoverAnnotation]; !ok || cur != raw {
 		if !ok {
-			return 0
+			return e.afterRequestRemoved(ctx, fresh, raw)
 		}
 		log.FromContext(ctx).Info("planned failover: the request annotation changed since this pass read it; left for the next pass",
 			"fg", fg.Namespace+"/"+fg.Name, "why", why)
@@ -1028,7 +1041,25 @@ func (e *PlannedFailoverEngine) consumeRequest(ctx context.Context, fg *v1beta1.
 			"fg", fg.Namespace+"/"+fg.Name, "why", why, "outcome", out.String(), "error", errString(err))
 		return plannedRequeuePoll
 	}
-	return 0
+	return e.afterRequestRemoved(ctx, fresh, raw)
+}
+
+// afterRequestRemoved runs once the request annotation raw is gone from
+// fg (the object read before the removal). When the group's terminal
+// record keeps raw's digest (stampDecidedRequest), the digest is cleared
+// in the same pass: until then the same request annotated again would be
+// taken for the leftover. It returns consumeRequest's requeue.
+func (e *PlannedFailoverEngine) afterRequestRemoved(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, raw string) time.Duration {
+	pf := fg.Status.PlannedFailover
+	if pf == nil || !plannedFailoverTerminal(pf) || pf.DecidedRequestDigest == "" || pf.DecidedRequestDigest != plannedRequestDigest(raw) {
+		return 0
+	}
+	e.runMemo(pf.RunID).decidedRemoved = true
+	after := e.reload(ctx, fg)
+	if after == nil {
+		return plannedRequeuePoll
+	}
+	return e.clearDecidedRequest(ctx, after, pf.RunID)
 }
 
 // plannedRequestIsRuns reports whether req is the request pf was built
@@ -1057,6 +1088,103 @@ func (e *PlannedFailoverEngine) consumeStaleRequest(ctx context.Context, fg *v1b
 			fmt.Sprintf("planned-failover annotation ignored: a previous planned failover is still running (phase=%q)", pf.Phase))
 	}
 	e.consumeRequest(ctx, fg, "stale")
+}
+
+// plannedRequestDigest is the SHA-256 (hex) of a request annotation's value.
+func plannedRequestDigest(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// stampDecidedRequest records on next, a terminal record about to be
+// written against base, the request annotation base carries. Such a
+// request was made while the run was live, so the run's rules refuse it
+// (consumeStaleRequest, or the record itself rejects it); its removal is a
+// separate metadata write that can fail in the very pass that ends the
+// run, and the digest lets the next pass recognise the leftover instead of
+// admitting it (settleDecidedRequest). The write is conditioned on base, so
+// the digest is of exactly what the object carried when the run ended. A
+// rewrite of a record that is already terminal keeps its digest.
+func stampDecidedRequest(base *v1beta1.MysqlFailoverGroup, next *v1beta1.PlannedFailoverStatus) {
+	if cur := base.Status.PlannedFailover; cur != nil && cur.RunID == next.RunID && plannedFailoverTerminal(cur) {
+		return
+	}
+	next.DecidedRequestDigest = ""
+	if raw, ok := base.GetAnnotations()[v1beta1.PlannedFailoverAnnotation]; ok {
+		next.DecidedRequestDigest = plannedRequestDigest(raw)
+	}
+}
+
+// settleDecidedRequest handles the request a terminal record says its run
+// decided on (stampDecidedRequest). While the group still carries that
+// annotation it is removed and not admitted; remove=false leaves it to a
+// standing hold, which refuses it itself. Once the annotation is gone or
+// replaced the digest is cleared, so a later request with the same value is
+// admitted as usual. done=true: the pass ends with the returned requeue.
+func (e *PlannedFailoverEngine) settleDecidedRequest(ctx context.Context, fg *v1beta1.MysqlFailoverGroup,
+	pf *v1beta1.PlannedFailoverStatus, remove bool) (time.Duration, bool) {
+	if pf == nil || !plannedFailoverTerminal(pf) || pf.DecidedRequestDigest == "" {
+		return 0, false
+	}
+	m := e.runMemo(pf.RunID)
+	raw, ok := fg.GetAnnotations()[v1beta1.PlannedFailoverAnnotation]
+	if !ok || m.decidedRemoved || plannedRequestDigest(raw) != pf.DecidedRequestDigest {
+		d := e.clearDecidedRequest(ctx, fg, pf.RunID)
+		if d == 0 && !remove {
+			d = plannedRequeueNext // the standing hold's pass
+		}
+		return d, true
+	}
+	if !remove {
+		return 0, false
+	}
+	d := e.consumeRequest(ctx, fg, "decided")
+	if m.decidedRemoved {
+		why := fmt.Sprintf("it was set while planned failover %s was running", pf.RunID)
+		if req, perr := parsePlannedFailoverAnnotation(raw); perr == nil && plannedRequestIsRuns(req, pf) {
+			why = fmt.Sprintf("it is the request of planned failover %s", pf.RunID)
+		}
+		ended := string(pf.Phase)
+		if pf.Result != nil {
+			ended = string(pf.Result.Outcome)
+		}
+		log.FromContext(ctx).Info("planned failover: removed a request the ended run had already decided on", "fg",
+			fg.Namespace+"/"+fg.Name, "runId", pf.RunID)
+		e.sink.Event(fg, corev1.EventTypeWarning, v1beta1.EventPlannedFailoverRejected,
+			fmt.Sprintf("planned-failover annotation removed, not admitted: %s, which has ended (%s); "+
+				"annotate again to request a new planned failover", why, ended))
+	}
+	return d, true
+}
+
+// clearDecidedRequest clears the digest of runID's terminal record. Callers
+// have seen the decided annotation gone or replaced, so an annotation the
+// object carries now is a new request. It returns the pass's requeue.
+func (e *PlannedFailoverEngine) clearDecidedRequest(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, runID string) time.Duration {
+	out, _, err := e.commit(ctx, fg, false, func(base *v1beta1.MysqlFailoverGroup) (*v1beta1.PlannedFailoverStatus,
+		func(*v1beta1.MysqlFailoverGroupStatus), bool) {
+		cur, marked := plannedFailoverRun(base)
+		if cur == nil || marked || cur.RunID != runID || !plannedFailoverTerminal(cur) || cur.DecidedRequestDigest == "" {
+			return nil, nil, false
+		}
+		next := cur.DeepCopy()
+		next.Revision = cur.Revision + 1
+		next.DecidedRequestDigest = ""
+		return next, nil, true
+	})
+	switch {
+	case errors.Is(err, errPlannedBlockMoved):
+		return plannedRequeueNext
+	case out != WriteCommitted:
+		log.FromContext(ctx).Info("planned failover: could not clear the ended run's decided request; retrying",
+			"fg", fg.Namespace+"/"+fg.Name, "runId", runID, "outcome", out.String(), "error", errString(err))
+		return requeueFor(out)
+	}
+	if _, ok := fg.GetAnnotations()[v1beta1.PlannedFailoverAnnotation]; ok {
+		// A new request: the next pass evaluates it on the object as written.
+		return plannedRequeueNext
+	}
+	return 0
 }
 
 // ownRequestPresent reports whether fg still carries pf's own request.
@@ -1933,23 +2061,9 @@ func (e *PlannedFailoverEngine) lagStep(ctx context.Context, fg *v1beta1.MysqlFa
 			"runId", pf.RunID, "error", perr.Error())
 		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonInvalidGTID)
 	}
-	probe, err := e.topo.ProbeLag(ctx, ref, plannedFenceSet(pf))
-	if d, ferr, handled := e.facadeErr(ctx, fg, pf, err); handled {
-		return d, ferr
-	}
-	if err != nil {
-		log.FromContext(ctx).Info("planned failover: lag probe failed; counting the target as unreachable", "fg", nn.String(),
-			"runId", pf.RunID, "error", err.Error())
-		probe = LagProbe{SourceReachable: true}
-	}
-	if e.lossWindow(&m.sourceLossSince, probe.SourceReachable) {
-		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonSourceLost)
-	}
-	if e.lossWindow(&m.targetLossSince, probe.TargetReachable) {
-		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonTargetLost)
-	}
-	if probe.Divergent {
-		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonDivergentTarget)
+	probe, d, err, done := e.lossCheck(ctx, fg, pf, ref)
+	if done {
+		return d, err
 	}
 	start := e.clk.Now()
 	if pf.LagWait != nil {
@@ -1999,6 +2113,38 @@ func (e *PlannedFailoverEngine) lagStep(ctx context.Context, fg *v1beta1.MysqlFa
 		return d, err
 	}
 	return plannedRequeuePoll, nil
+}
+
+// lossCheck probes the target against the fenced set and applies what the
+// waits after the fence share (WaitingForLag and the Dragonfly phases,
+// §6.2): a probe error counts the target as unreachable, the source- and
+// target-loss windows, and a divergent target. done=true: the run moved on
+// (d and err are the pass's result); otherwise probe is the observation.
+func (e *PlannedFailoverEngine) lossCheck(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus,
+	ref PlannedRunRef) (probe LagProbe, d time.Duration, err error, done bool) {
+	m := e.runMemo(pf.RunID)
+	probe, perr := e.topo.ProbeLag(ctx, ref, plannedFenceSet(pf))
+	if d, ferr, handled := e.facadeErr(ctx, fg, pf, perr); handled {
+		return probe, d, ferr, true
+	}
+	if perr != nil {
+		log.FromContext(ctx).Info("planned failover: lag probe failed; counting the target as unreachable", "fg", ref.Group.String(),
+			"runId", pf.RunID, "error", perr.Error())
+		probe = LagProbe{SourceReachable: true}
+	}
+	var reason v1beta1.PlannedFailoverReason
+	switch {
+	case e.lossWindow(&m.sourceLossSince, probe.SourceReachable):
+		reason = v1beta1.PlannedFailoverReasonSourceLost
+	case e.lossWindow(&m.targetLossSince, probe.TargetReachable):
+		reason = v1beta1.PlannedFailoverReasonTargetLost
+	case probe.Divergent:
+		reason = v1beta1.PlannedFailoverReasonDivergentTarget
+	default:
+		return probe, 0, nil, false
+	}
+	d, err = e.toRollingBack(ctx, fg, pf, reason)
+	return probe, d, err, true
 }
 
 func plannedLagCaughtUp(lw *v1beta1.PlannedFailoverLagWaitRecord, now metav1.Time) *v1beta1.PlannedFailoverLagWaitRecord {
