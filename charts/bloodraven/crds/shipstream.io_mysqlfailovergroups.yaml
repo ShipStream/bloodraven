@@ -9453,8 +9453,15 @@ spec:
                       format: int64
                       type: integer
                     gtidExecuted:
-                      description: GtidExecuted is the GTID executed set (populated
-                        when replication status is enriched).
+                      description: |-
+                        GtidExecuted is the site's executed GTID set, sampled at the poll
+                        that last set lastSeenTime: Executed_Gtid_Set from SHOW REPLICA
+                        STATUS on a follower, @@global.gtid_executed on a site without a
+                        replication channel (the active site included). It is written with
+                        the other topology fields, when the topology changes, not on every
+                        poll, so it can be older than the site's current set. Every
+                        transaction the site had committed before lastSeenTime is in it.
+                        Empty when the site could not be read at that poll.
                       type: string
                     lastSeenTime:
                       description: LastSeenTime is the last time this site was successfully
@@ -9539,6 +9546,14 @@ spec:
                         (populated when replication status is enriched).
                       format: int64
                       type: integer
+                    serverUUID:
+                      description: |-
+                        ServerUUID is the @@server_uuid the site last reported to the
+                        operator's poll. A clone gives the site a new one; it is kept
+                        while the site cannot be read. Empty until the operator has read
+                        the site.
+                      maxLength: 64
+                      type: string
                     sourceConvergenceReason:
                       description: |-
                         SourceConvergenceReason is a stable machine-readable explanation of
@@ -19271,8 +19286,15 @@ spec:
                       format: int64
                       type: integer
                     gtidExecuted:
-                      description: GtidExecuted is the GTID executed set (populated
-                        when replication status is enriched).
+                      description: |-
+                        GtidExecuted is the site's executed GTID set, sampled at the poll
+                        that last set lastSeenTime: Executed_Gtid_Set from SHOW REPLICA
+                        STATUS on a follower, @@global.gtid_executed on a site without a
+                        replication channel (the active site included). It is written with
+                        the other topology fields, when the topology changes, not on every
+                        poll, so it can be older than the site's current set. Every
+                        transaction the site had committed before lastSeenTime is in it.
+                        Empty when the site could not be read at that poll.
                       type: string
                     lastSeenTime:
                       description: LastSeenTime is the last time this site was successfully
@@ -19357,6 +19379,14 @@ spec:
                         (populated when replication status is enriched).
                       format: int64
                       type: integer
+                    serverUUID:
+                      description: |-
+                        ServerUUID is the @@server_uuid the site last reported to the
+                        operator's poll. A clone gives the site a new one; it is kept
+                        while the site cannot be read. Empty until the operator has read
+                        the site.
+                      maxLength: 64
+                      type: string
                     sourceConvergenceReason:
                       description: |-
                         SourceConvergenceReason is a stable machine-readable explanation of

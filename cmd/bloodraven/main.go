@@ -407,6 +407,7 @@ func main() {
 		escrowMux := newEscrowMux(mgr.GetClient(), logger)
 		if deployEnabled {
 			deployHandler := newDeployAPI(mgr.GetAPIReader(), clientset.AuthenticationV1().TokenReviews(), deploymentLeases, runner.IsLeader, logger, strings.TrimSpace(os.Getenv("BLOODRAVEN_DEPLOY_API_AUDIENCE")))
+			deployHandler.activeSample = runner.ActiveSiteSample
 			escrowMux.Handle("/deploy/v1/", deployHandler)
 			escrowMux.Handle("/deploy/v1", deployHandler)
 		}

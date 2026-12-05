@@ -29,6 +29,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	kubetesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -871,4 +872,67 @@ func TestDeployAPIIgnoresActiveSiteSourceConvergence(t *testing.T) {
 		t.Fatalf("follower's Pending did not set recoveryPending: %v", health)
 	}
 	f.grant(t, "migration", "op2", "tenant", 30, 423)
+}
+
+// TestDeployAPIActiveSiteObservation pins #324: the group GET reports the
+// active site's server_uuid and executed set, from the topology manager's
+// latest poll when it names the same site as status.activeSite and from
+// status.sites[] otherwise, never another site's.
+func TestDeployAPIActiveSiteObservation(t *testing.T) {
+	f := newDeployAPIFixture(t)
+	seen := metav1.NewTime(time.Date(2026, 9, 9, 11, 59, 58, 0, time.UTC))
+	f.group.Status.Sites[0].ServerUUID = "uuid-iad"
+	f.group.Status.Sites[0].GtidExecuted = "uuid-iad:1-10"
+	f.group.Status.Sites[0].LastSeenTime = &seen
+	f.group.Status.Sites[1].ServerUUID = "uuid-pdx"
+	f.group.Status.Sites[1].GtidExecuted = "uuid-iad:1-9"
+	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	observation := func() map[string]any {
+		t.Helper()
+		return f.request(t, "GET", deployTestPath, "", "", 200)["activeSiteObservation"].(map[string]any)
+	}
+	want := func(got map[string]any, uuid, gtid, at string) {
+		t.Helper()
+		if got["serverUUID"] != uuid || got["gtidExecuted"] != gtid || got["observedAt"] != at || len(got) != 3 {
+			t.Fatalf("activeSiteObservation = %v, want serverUUID %q gtidExecuted %q observedAt %q", got, uuid, gtid, at)
+		}
+	}
+
+	// No topology manager: status.sites[], at its lastSeenTime.
+	want(observation(), "uuid-iad", "uuid-iad:1-10", "2026-09-09T11:59:58Z")
+
+	sampledAt := time.Date(2026, 9, 9, 11, 59, 59, 500_000_000, time.UTC)
+	live := controller.ActiveSiteSample{Site: "iad", ServerUUID: "uuid-iad", GtidExecuted: "uuid-iad:1-12", ObservedAt: sampledAt}
+	var gotKey types.NamespacedName
+	f.api.activeSample = func(nn types.NamespacedName) (controller.ActiveSiteSample, bool) {
+		gotKey = nn
+		return live, true
+	}
+	want(observation(), "uuid-iad", "uuid-iad:1-12", "2026-09-09T11:59:59.5Z")
+	if gotKey != (types.NamespacedName{Namespace: "database-ns", Name: "orders"}) {
+		t.Fatalf("sample asked for %v", gotKey)
+	}
+
+	// The manager names another site than status: status wins.
+	live.Site = "pdx"
+	want(observation(), "uuid-iad", "uuid-iad:1-10", "2026-09-09T11:59:58Z")
+
+	// No set in status: no set and no time, the server_uuid stays.
+	f.api.activeSample = nil
+	f.group.Status.Sites[0].GtidExecuted = ""
+	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	want(observation(), "uuid-iad", "", "")
+}
+
+func TestActiveSiteObservationWithoutActiveSite(t *testing.T) {
+	fg := &v1beta1.MysqlFailoverGroup{}
+	fg.Status.Sites = []v1beta1.SiteStatus{{Name: "iad", ServerUUID: "u", GtidExecuted: "u:1"}}
+	got := activeSiteObservation(fg, &controller.ActiveSiteSample{Site: "iad", ServerUUID: "u", GtidExecuted: "u:1-2", ObservedAt: time.Now()})
+	if got["serverUUID"] != "" || got["gtidExecuted"] != "" || got["observedAt"] != "" {
+		t.Fatalf("activeSiteObservation without an active site = %v", got)
+	}
 }

@@ -41,6 +41,10 @@ type deployAPI struct {
 	now      func() time.Time
 	mu       sync.Mutex
 	tokens   map[[32]byte]deployIdentity
+	// activeSample returns the topology manager's latest sample of the
+	// group's active site (TopologyManagerRunner.ActiveSiteSample). Nil
+	// serves the sample in status.sites[] only.
+	activeSample func(types.NamespacedName) (controller.ActiveSiteSample, bool)
 }
 
 func newDeployAPI(reader client.Reader, reviews authclient.TokenReviewInterface, leases *controller.DeploymentLeaseManager, leader func() bool, logger *slog.Logger, audience string) *deployAPI {
@@ -282,7 +286,15 @@ func (h *deployAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deployError(w, err)
 			return
 		}
-		deployJSON(w, 200, deployGroupResponse(fresh, leases, h.leases.UnstableReason(fresh)))
+		response := deployGroupResponse(fresh, leases, h.leases.UnstableReason(fresh))
+		var live *controller.ActiveSiteSample
+		if h.activeSample != nil {
+			if s, ok := h.activeSample(client.ObjectKeyFromObject(fresh)); ok {
+				live = &s
+			}
+		}
+		response["activeSiteObservation"] = activeSiteObservation(fresh, live)
+		deployJSON(w, 200, response)
 	case "grant":
 		result, err := h.leases.Grant(ctx, fg, kind, operationID, instance, identity.namespace, identity.serviceAccount, req.TTLSeconds)
 		if err != nil {
@@ -368,6 +380,38 @@ func deployGroupResponse(fg *v1beta1.MysqlFailoverGroup, leases []controller.Dep
 		dragonfly = string(d.Upgrade.Phase)
 	}
 	return map[string]any{"group": fg.Name, "namespace": fg.Namespace, "activeSite": fg.Status.ActiveSite, "topologyGeneration": fg.Status.TopologyGeneration, "health": map[string]any{"ready": ready, "degradedReason": degraded, "replicationRunning": replicating, "replicationLagSeconds": lag, "recoveryPending": recovery}, "operations": map[string]any{"plannedFailover": planned, "updatePhase": fg.Status.UpdatePhase, "restoreInPlace": restore, "dragonflyUpgrade": dragonfly}, "stable": reason == "", "unstableReason": reason, "leases": leases}
+}
+
+// activeSiteObservation is the active site's server_uuid and executed
+// GTID set, with observedAt, the time before which every transaction the
+// site had committed is in the set. live is the topology manager's latest
+// poll; it is used only when it names the same site as
+// status.activeSite, so the fields never describe another site than
+// activeSite. Otherwise the values come from status.sites[], written when
+// the topology last changed, with observedAt from its lastSeenTime. Every
+// field is empty when there is no active site or nothing was read.
+func activeSiteObservation(fg *v1beta1.MysqlFailoverGroup, live *controller.ActiveSiteSample) map[string]string {
+	out := map[string]string{"serverUUID": "", "gtidExecuted": "", "observedAt": ""}
+	active := fg.Status.ActiveSite
+	if active == "" {
+		return out
+	}
+	if live != nil && live.Site == active {
+		out["serverUUID"], out["gtidExecuted"] = live.ServerUUID, live.GtidExecuted
+		out["observedAt"] = live.ObservedAt.UTC().Format(time.RFC3339Nano)
+		return out
+	}
+	for _, s := range fg.Status.Sites {
+		if s.Name != active {
+			continue
+		}
+		out["serverUUID"] = s.ServerUUID
+		if s.GtidExecuted != "" && s.LastSeenTime != nil {
+			out["gtidExecuted"] = s.GtidExecuted
+			out["observedAt"] = s.LastSeenTime.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	return out
 }
 
 // plannedFailoverOperation is operations.plannedFailover: the latest run's
