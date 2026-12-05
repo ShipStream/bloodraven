@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	brcontroller "github.com/shipstream/bloodraven/internal/controller"
 )
 
 const promoteUsage = `Trigger a planned (graceful) failover via annotation.
@@ -48,7 +49,10 @@ Flags:
                        Deferred run, which resumes for this site); a run
                        for another site is never this request's result. A
                        refusal without a run is reported from its
-                       PlannedFailoverRejected Event
+                       PlannedFailoverRejected Event. The wait prints each
+                       admission wait reason, and on failure the outcome's
+                       warnings, next step and, while an automation hold
+                       stands, the command that acknowledges it
   --timeout DURATION   timeout for --wait (default: 10m)
   --kubeconfig string  path to kubeconfig
   --context string     kubeconfig context
@@ -104,17 +108,39 @@ func runPromote(args []string, stdout, stderr *os.File) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	baseline, err := annotatePlannedFailover(ctx, cl, ns, group, site, value, wait)
+	baseline, fg, err := annotatePlannedFailover(ctx, cl, ns, group, site, value, wait)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "Annotated %s/%s with %s=%s\n", ns, group, v1beta1.PlannedFailoverAnnotation, value)
+	warnPlannedHold(stderr, fg)
 
 	if !wait {
 		fmt.Fprintln(stdout, "Watch progress with: kubectl bloodraven status", group, "-n", ns)
 		return nil
 	}
 	return waitForPlannedFailover(stdout, stderr, cl, ns, group, timeout, baseline)
+}
+
+// warnPlannedHold warns, after the request is written, that a standing
+// automation hold makes the operator refuse it (NotStarted with
+// ManualRecoveryPending), and says how to clear the hold. The request is
+// written anyway: the operator, not this read, decides, and the hold may
+// have been acknowledged since.
+func warnPlannedHold(out io.Writer, fg *v1beta1.MysqlFailoverGroup) {
+	hold := brcontroller.PlannedHoldFrom(fg)
+	if hold == nil {
+		return
+	}
+	run := "a run the AutomaticFailoverHeld condition does not name"
+	if hold.RunID != "" {
+		run = "planned failover " + hold.RunID
+	}
+	fmt.Fprintf(out, "warning: an automation hold stands after %s; the operator refuses this request (%s) until the hold is cleared.\n",
+		run, v1beta1.PlannedFailoverReasonManualRecoveryPending)
+	for _, line := range plannedHoldHint(fg, hold) {
+		fmt.Fprintf(out, "  %s\n", line)
+	}
 }
 
 // promoteConflictRetries bounds how often annotatePlannedFailover re-reads
@@ -127,17 +153,18 @@ const promoteConflictRetries = 5
 // run was admitted for another request, so the read, the validation and
 // the baseline are redone: the baseline then describes exactly the state the
 // request was written over.
-func annotatePlannedFailover(ctx context.Context, cl client.Client, ns, group, site, value string, wait bool) (plannedWaitBaseline, error) {
+// It also returns the group as read for the write that succeeded.
+func annotatePlannedFailover(ctx context.Context, cl client.Client, ns, group, site, value string, wait bool) (plannedWaitBaseline, *v1beta1.MysqlFailoverGroup, error) {
 	for attempt := 1; ; attempt++ {
 		var fg v1beta1.MysqlFailoverGroup
 		if err := cl.Get(ctx, client.ObjectKey{Namespace: ns, Name: group}, &fg); err != nil {
 			if apierrors.IsNotFound(err) {
-				return plannedWaitBaseline{}, fmt.Errorf("MysqlFailoverGroup %s/%s not found", ns, group)
+				return plannedWaitBaseline{}, nil, fmt.Errorf("MysqlFailoverGroup %s/%s not found", ns, group)
 			}
-			return plannedWaitBaseline{}, fmt.Errorf("get failover group: %w", err)
+			return plannedWaitBaseline{}, nil, fmt.Errorf("get failover group: %w", err)
 		}
 		if !groupHasSite(&fg, site) {
-			return plannedWaitBaseline{}, fmt.Errorf("site %q is not defined in spec.sites of %s/%s", site, ns, group)
+			return plannedWaitBaseline{}, nil, fmt.Errorf("site %q is not defined in spec.sites of %s/%s", site, ns, group)
 		}
 		// Recorded before the patch, so --wait never reports the previous
 		// run's outcome as this request's result.
@@ -153,11 +180,11 @@ func annotatePlannedFailover(ctx context.Context, cl client.Client, ns, group, s
 		err := cl.Patch(ctx, patched, client.MergeFromWithOptions(&fg, client.MergeFromWithOptimisticLock{}))
 		switch {
 		case err == nil:
-			return baseline, nil
+			return baseline, &fg, nil
 		case apierrors.IsConflict(err) && attempt < promoteConflictRetries:
 			continue
 		}
-		return plannedWaitBaseline{}, fmt.Errorf("annotate failover group: %w", err)
+		return plannedWaitBaseline{}, nil, fmt.Errorf("annotate failover group: %w", err)
 	}
 }
 
@@ -362,6 +389,7 @@ func waitForPlannedFailover(stdout, stderr io.Writer, cl client.Client, ns, grou
 	defer cancel()
 
 	lastPhase := v1beta1.PlannedFailoverPhase("")
+	var lastWait v1beta1.PlannedFailoverWaitReason
 	tick := time.NewTicker(plannedWaitPoll)
 	defer tick.Stop()
 	startedAt := time.Now()
@@ -469,6 +497,14 @@ func waitForPlannedFailover(stdout, stderr io.Writer, cl client.Client, ns, grou
 			}
 			lastPhase = phase
 		}
+		var waitReason v1beta1.PlannedFailoverWaitReason
+		if pf.Admission != nil && !marked && (phase == v1beta1.PlannedFailoverPhaseAdmitting || phase == v1beta1.PlannedFailoverPhaseDeferred) {
+			waitReason = pf.Admission.WaitReason
+		}
+		if waitReason != lastWait && waitReason != "" {
+			fmt.Fprintf(stdout, "[%s] waiting for: %s\n", time.Since(startedAt).Round(time.Second), describe(waitReason, plannedWaitReasonText))
+		}
+		lastWait = waitReason
 		if outcome, reason, ok := plannedTerminalMarker(&fg); ok {
 			// The terminal marker ended the run while status writes were
 			// failing: status may still show a non-terminal phase.
@@ -481,6 +517,7 @@ func waitForPlannedFailover(stdout, stderr io.Writer, cl client.Client, ns, grou
 				return nil
 			}
 			fmt.Fprintf(stderr, "Planned failover ended by the terminal marker after status writes stalled: outcome=%s reason=%s\n", outcome, reason)
+			printPlannedFailureAdvice(stderr, &fg, outcome, reason, nil)
 			return fmt.Errorf("planned failover failed: %s", plannedOutcomeReason(outcome, reason))
 		}
 		switch phase {
@@ -491,20 +528,23 @@ func waitForPlannedFailover(stdout, stderr io.Writer, cl client.Client, ns, grou
 					ws[i] = string(w)
 				}
 				fmt.Fprintf(stdout, "Planned failover succeeded (warnings: %s).\n", strings.Join(ws, ", "))
+				printPlannedWarnings(stdout, "  ", pf.Result.Warnings)
 				return nil
 			}
 			fmt.Fprintln(stdout, "Planned failover succeeded.")
 			return nil
 		case v1beta1.PlannedFailoverPhaseFailed:
 			outcome, reason := "", ""
+			var warnings []v1beta1.PlannedFailoverWarning
 			if pf.Result != nil {
-				outcome, reason = string(pf.Result.Outcome), string(pf.Result.Reason)
+				outcome, reason, warnings = string(pf.Result.Outcome), string(pf.Result.Reason), pf.Result.Warnings
 				if plannedAlreadyActive(pf.Result.Outcome, pf.Result.Reason) {
 					fmt.Fprintf(stdout, "Planned failover skipped: site %q became the active primary before the run started.\n", baseline.site)
 					return nil
 				}
 			}
 			fmt.Fprintf(stderr, "Planned failover failed: outcome=%s reason=%s message=%s\n", outcome, reason, pf.Message)
+			printPlannedFailureAdvice(stderr, &fg, v1beta1.PlannedFailoverOutcome(outcome), v1beta1.PlannedFailoverReason(reason), warnings)
 			if legacy {
 				return fmt.Errorf("planned failover failed: %s", pf.Message)
 			}
@@ -521,6 +561,22 @@ func waitForPlannedFailover(stdout, stderr io.Writer, cl client.Client, ns, grou
 		case <-ctx.Done():
 			return fmt.Errorf("timed out after %s waiting for planned failover to complete (last phase: %s)", timeout, lastPhase)
 		case <-tick.C:
+		}
+	}
+}
+
+// printPlannedFailureAdvice prints a failed run's warnings, the next step
+// for its outcome and, while an automation hold stands, how to clear it.
+func printPlannedFailureAdvice(out io.Writer, fg *v1beta1.MysqlFailoverGroup, outcome v1beta1.PlannedFailoverOutcome,
+	reason v1beta1.PlannedFailoverReason, warnings []v1beta1.PlannedFailoverWarning) {
+	printPlannedWarnings(out, "", warnings)
+	hold := brcontroller.PlannedHoldFrom(fg)
+	if next := plannedOutcomeNextStep(outcome, reason, hold != nil); next != "" {
+		fmt.Fprintf(out, "Next step: %s\n", next)
+	}
+	if hold != nil {
+		for _, line := range plannedHoldHint(fg, hold) {
+			fmt.Fprintln(out, line)
 		}
 	}
 }

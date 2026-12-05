@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -98,5 +99,67 @@ func TestPlannedFailoverOutput_WarningsAndMarker(t *testing.T) {
 	printPlannedFailover(&detail, waitFixture(`{"schemaVersion":1,"runID":"run-1","outcome":"SourceLeftFenced","reason":"StatusStalled"}`, v1beta1.PlannedFailoverPhaseDraining))
 	if !strings.Contains(detail.String(), "Ended by terminal marker: SourceLeftFenced:StatusStalled") {
 		t.Fatalf("status detail = %q", detail.String())
+	}
+}
+
+// --wait reports each admission wait reason as it changes and, when the run
+// ends ManualRecoveryRequired, its next step and the command that clears
+// the hold.
+func TestWaitForPlannedFailover_WaitReasonsAndHoldHint(t *testing.T) {
+	fastPlannedWait(t)
+	fg := waitFixture("", v1beta1.PlannedFailoverPhaseAdmitting)
+	fg.Status.PlannedFailover.SourceSite = ""
+	fg.Status.PlannedFailover.Admission = &v1beta1.PlannedFailoverAdmission{WaitReason: v1beta1.PlannedFailoverWaitPeerUnreadable}
+	cl := waitClient(t, fg).Build()
+	update := func(mutate func(*v1beta1.MysqlFailoverGroup)) {
+		var cur v1beta1.MysqlFailoverGroup
+		if err := cl.Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: "lion"}, &cur); err != nil {
+			t.Error(err)
+			return
+		}
+		mutate(&cur)
+		if err := cl.Status().Update(context.Background(), &cur); err != nil {
+			t.Error(err)
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(100 * time.Millisecond)
+		update(func(g *v1beta1.MysqlFailoverGroup) {
+			g.Status.PlannedFailover.Admission.WaitReason = v1beta1.PlannedFailoverWaitTargetNotReady
+		})
+		time.Sleep(100 * time.Millisecond)
+		update(func(g *v1beta1.MysqlFailoverGroup) {
+			pf := g.Status.PlannedFailover
+			pf.Phase, pf.SourceSite = v1beta1.PlannedFailoverPhaseFailed, "iad"
+			pf.Result = &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeManualRecoveryRequired,
+				Reason: v1beta1.PlannedFailoverReasonForeignWritable, CompletionTime: metav1.Now(),
+				Warnings: []v1beta1.PlannedFailoverWarning{v1beta1.PlannedFailoverWarningUnreachablePeers}}
+			g.Status.PlannedFailoverHold = &v1beta1.PlannedFailoverHold{RunID: "run-1", Reason: v1beta1.PlannedFailoverReasonForeignWritable,
+				SourceSite: "iad", TargetSite: "pdx", HoldTime: metav1.Now()}
+		})
+	}()
+	var out, errOut bytes.Buffer
+	err := waitForPlannedFailover(&out, &errOut, cl, "ns", "lion", 5*time.Second, plannedWaitBaseline{site: "pdx"})
+	<-done
+	if err == nil || !strings.Contains(err.Error(), "ForeignWritable") {
+		t.Fatalf("err = %v", err)
+	}
+	stdout := out.String()
+	first := strings.Index(stdout, "waiting for: PeerUnreadable: the source or a PrimaryCandidate or DisasterRecovery site did not answer\n")
+	second := strings.Index(stdout, "waiting for: TargetNotReady: the target is not a healthy replica of the source\n")
+	if first < 0 || second < first || strings.Count(stdout, "waiting for: PeerUnreadable") != 1 {
+		t.Fatalf("stdout = %q; want each wait reason once, in order", stdout)
+	}
+	wantErr := `Planned failover failed: outcome=ManualRecoveryRequired reason=ForeignWritable message=
+Warnings:
+  UnreachablePeers: a peer did not answer at a step where that is allowed
+Next step: automatic failover is held; resolve the split brain by hand, then acknowledge the hold
+Automatic failover is held. Resolve the split brain by hand (https://bloodraven.dev/docs/operations/runbooks#planned-failover-automation-hold),
+then acknowledge the hold: kubectl bloodraven ack-planned-failover-hold lion -n ns
+`
+	if errOut.String() != wantErr {
+		t.Fatalf("stderr:\n%s\nwant:\n%s", errOut.String(), wantErr)
 	}
 }

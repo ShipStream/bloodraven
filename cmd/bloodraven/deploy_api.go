@@ -379,11 +379,21 @@ func deployGroupResponse(fg *v1beta1.MysqlFailoverGroup, leases []controller.Dep
 // a terminal run reports its result reason (empty when it has none, never an
 // earlier admission reason), Admitting its latest wait reason, Deferred its
 // defer reason, and any other live phase no reason.
+//
+// runID and waitReason are optional keys, present only when set: runID
+// names the run (a block from an operator older than the run claim has
+// none), and waitReason is admission.waitReason while the run waits for
+// admission (Admitting, or Deferred while the deployment admission
+// reservation is refused), always of type PlannedFailoverWaitReason, unlike
+// reason, whose type depends on the phase.
 func plannedFailoverOperation(fg *v1beta1.MysqlFailoverGroup) map[string]string {
 	out := map[string]string{"phase": "", "outcome": "", "reason": ""}
 	p := fg.Status.PlannedFailover
 	if p == nil {
 		return out
+	}
+	if p.RunID != "" {
+		out["runID"] = p.RunID
 	}
 	if m, ok := controller.ParseTerminalMarker(fg.GetAnnotations()[v1beta1.PlannedFailoverTerminalAnnotation]); ok && p.RunID != "" && m.RunID == p.RunID {
 		out["phase"] = string(v1beta1.PlannedFailoverPhaseFailed)
@@ -407,6 +417,10 @@ func plannedFailoverOperation(fg *v1beta1.MysqlFailoverGroup) map[string]string 
 		if p.Admission != nil {
 			out["reason"] = string(p.Admission.DeferReason)
 		}
+	}
+	if a := p.Admission; a != nil && a.WaitReason != "" &&
+		(p.Phase == v1beta1.PlannedFailoverPhaseAdmitting || p.Phase == v1beta1.PlannedFailoverPhaseDeferred) {
+		out["waitReason"] = string(a.WaitReason)
 	}
 	return out
 }

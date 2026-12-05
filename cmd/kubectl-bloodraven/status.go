@@ -25,7 +25,9 @@ Usage:
   kubectl bloodraven status [group] [flags]
 
 When a group name is given, prints a multi-line report; otherwise prints
-a table of every MysqlFailoverGroup in the namespace.
+a table of every MysqlFailoverGroup in the namespace. The report describes
+the latest planned failover (what it waits for, its outcome, warnings and
+next step) and a standing automation hold with the command that clears it.
 
 Flags:
   --kubeconfig string   Path to kubeconfig
@@ -204,6 +206,10 @@ func printGroupStatus(out io.Writer, fg *v1beta1.MysqlFailoverGroup, format stri
 		fmt.Fprintln(out)
 		printPlannedFailover(out, fg)
 	}
+	if brcontroller.PlannedHoldFrom(fg) != nil {
+		fmt.Fprintln(out)
+		printPlannedHold(out, fg)
+	}
 	if fg.Status.Restore != nil {
 		fmt.Fprintln(out)
 		printRestore(out, fg.Status.Restore)
@@ -302,35 +308,47 @@ func printPlannedFailover(out io.Writer, fg *v1beta1.MysqlFailoverGroup) {
 	if pf.RunID != "" {
 		fmt.Fprintf(out, "  Run: %s (revision %d)\n", pf.RunID, pf.Revision)
 	}
-	if outcome, reason, ok := plannedTerminalMarker(fg); ok {
-		fmt.Fprintf(out, "  Ended by terminal marker: %s (status writes stalled)\n", plannedOutcomeReason(outcome, reason))
+	markerOutcome, markerReason, marked := plannedTerminalMarker(fg)
+	if marked {
+		fmt.Fprintf(out, "  Ended by terminal marker: %s (status writes stalled)\n", plannedOutcomeReason(markerOutcome, markerReason))
 	}
 	if pf.SourceSite != "" || pf.TargetSite != "" {
 		fmt.Fprintf(out, "  Source -> Target: %s -> %s\n", emptyDash(pf.SourceSite), emptyDash(pf.TargetSite))
 	}
+	outcome, reason := markerOutcome, markerReason
 	if r := pf.Result; r != nil {
 		fmt.Fprintf(out, "  Outcome: %s\n", r.Outcome)
 		if r.Reason != "" {
 			fmt.Fprintf(out, "  Reason: %s\n", r.Reason)
 		}
-		if len(r.Warnings) > 0 {
-			ws := make([]string, len(r.Warnings))
-			for i, w := range r.Warnings {
-				ws[i] = string(w)
-			}
-			fmt.Fprintf(out, "  Warnings: %s\n", strings.Join(ws, ", "))
+		printPlannedWarnings(out, "  ", r.Warnings)
+		if !marked {
+			outcome, reason = r.Outcome, r.Reason
 		}
 	}
-	if a := pf.Admission; a != nil {
-		if a.WaitReason != "" {
-			fmt.Fprintf(out, "  Waiting for: %s\n", a.WaitReason)
-		}
-		if a.DeferReason != "" {
-			fmt.Fprintf(out, "  Deferred: %s\n", a.DeferReason)
+	// An admission reason describes only the phase it was written in: a run
+	// past admission keeps its block, but no longer waits for it.
+	if a := pf.Admission; a != nil && !marked {
+		switch {
+		case pf.Phase == v1beta1.PlannedFailoverPhaseAdmitting && a.WaitReason != "":
+			fmt.Fprintf(out, "  Waiting for: %s\n", describe(a.WaitReason, plannedWaitReasonText))
+			if a.DeadlineTime != nil {
+				fmt.Fprintf(out, "  Admission deadline: %s (ends NotStarted:AdmissionTimeout)\n", a.DeadlineTime.Time.UTC().Format(time.RFC3339))
+			}
+		case pf.Phase == v1beta1.PlannedFailoverPhaseDeferred:
+			if a.DeferReason != "" {
+				fmt.Fprintf(out, "  Deferred: %s\n", describe(a.DeferReason, plannedDeferReasonText))
+			}
+			if a.WaitReason != "" {
+				fmt.Fprintf(out, "  Waiting for: %s\n", describe(a.WaitReason, plannedWaitReasonText))
+			}
 		}
 	}
 	if pf.Message != "" {
 		fmt.Fprintf(out, "  Message: %s\n", pf.Message)
+	}
+	if next := plannedOutcomeNextStep(outcome, reason, brcontroller.PlannedHoldFrom(fg) != nil); next != "" {
+		fmt.Fprintf(out, "  Next step: %s\n", next)
 	}
 	if !pf.StartTime.IsZero() {
 		fmt.Fprintf(out, "  Started: %s ago\n", age(pf.StartTime.Time))
@@ -343,7 +361,7 @@ func printPlannedFailover(out io.Writer, fg *v1beta1.MysqlFailoverGroup) {
 			}
 		}
 	}
-	if a := pf.Admission; a != nil && a.RetryTime != nil {
+	if a := pf.Admission; a != nil && a.RetryTime != nil && pf.Phase == v1beta1.PlannedFailoverPhaseDeferred && !marked {
 		fmt.Fprintf(out, "  Retry after: %s\n", a.RetryTime.Time.UTC().Format(time.RFC3339))
 	}
 }
