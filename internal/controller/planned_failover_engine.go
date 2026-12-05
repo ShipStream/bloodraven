@@ -172,6 +172,9 @@ type pfFenceMemo struct {
 	// super_read_only=ON was sent for the run, so the source's fence is the
 	// run's own even when no readback proved it applied.
 	setSent bool
+	// sentAt is when this process first sent the fence: the start of the
+	// write pause it reports.
+	sentAt time.Time
 }
 
 // pfPromoteMemo is what this process knows about its own promotion
@@ -222,6 +225,11 @@ type plannedRunMemo struct {
 
 	recordWaitLogged bool // "failover record is not durable yet" logged
 	oversizedLogged  bool // "fenced set is too large" logged
+
+	// grantedAt is when this process granted the run's claim; the
+	// admission wait is reported once the grant's Fencing write commits.
+	grantedAt         time.Time
+	watermarkMismatch bool // WatermarkMismatch was reported for the run
 
 	// unsettled is the last status write of the run that returned
 	// Unknown (it may still commit), until a later write of the run
@@ -288,6 +296,16 @@ func (e *PlannedFailoverEngine) runMemo(runID string) *plannedRunMemo {
 		e.runs[runID] = m
 	}
 	return m
+}
+
+// peekRunMemo returns the run's memo without creating one.
+func (e *PlannedFailoverEngine) peekRunMemo(runID string) *plannedRunMemo {
+	if runID == "" {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.runs[runID]
 }
 
 func (e *PlannedFailoverEngine) groupMemo(nn types.NamespacedName) *plannedGroupMemo {
@@ -1433,6 +1451,7 @@ func (e *PlannedFailoverEngine) admittingPass(ctx context.Context, fg *v1beta1.M
 	m.granted = true
 	m.fence = pfFenceMemo{}
 	claimedAt := metav1.NewTime(e.clk.Now())
+	m.grantedAt = claimedAt.Time
 	out, _ := e.advance(ctx, fg, pf, func(next *v1beta1.PlannedFailoverStatus) {
 		next.Phase = v1beta1.PlannedFailoverPhaseFencing
 		next.SourceSite = dec.Source
@@ -1459,6 +1478,7 @@ func (e *PlannedFailoverEngine) admittingPass(ctx context.Context, fg *v1beta1.M
 	}
 	log.FromContext(ctx).Info("planned failover: claim granted", "fg", nn.String(), "runId", pf.RunID,
 		"source", dec.Source, "target", pf.TargetSite)
+	e.reportAdmissionWait(nn, pf, claimedAt.Time)
 	e.sink.Event(fg, corev1.EventTypeNormal, v1beta1.EventPlannedFailoverClaimGranted,
 		fmt.Sprintf("planned failover %s claimed %q → %q", pf.RunID, dec.Source, pf.TargetSite))
 	return plannedRequeueNext, nil
@@ -1480,6 +1500,9 @@ func (e *PlannedFailoverEngine) settleProvisionalGrant(ctx context.Context, fg *
 			// The block moved on (this pass read it before the write
 			// landed): the next pass drives the Fencing run.
 			m.unsettled = nil
+			if !m.grantedAt.IsZero() {
+				e.reportAdmissionWait(nn, pf, m.grantedAt)
+			}
 			return plannedRequeueNext, true
 		case WriteNotCommitted, WriteGone:
 		default:
@@ -1498,6 +1521,19 @@ func (e *PlannedFailoverEngine) settleProvisionalGrant(ctx context.Context, fg *
 	e.release(ctx, nn, pf.RunID, ReleaseNotCommitted, "")
 	m.granted = false
 	return 0, false
+}
+
+// reportAdmissionWait reports the time from pf's acceptance to the grant at
+// grantedAt, once per run: the caller has just seen the grant's Fencing
+// write commit (its write returned Committed, a settlement found it
+// committed, or the block reads Fencing).
+func (e *PlannedFailoverEngine) reportAdmissionWait(nn types.NamespacedName, pf *v1beta1.PlannedFailoverStatus, grantedAt time.Time) {
+	m := e.runMemo(pf.RunID)
+	m.grantedAt = time.Time{}
+	if pf.StartTime.IsZero() {
+		return
+	}
+	e.sink.AdmissionGranted(nn, pf.TargetSite, max(grantedAt.Sub(pf.StartTime.Time), 0))
 }
 
 // noteWait records an admission wait reason when it changes, with a
@@ -1710,6 +1746,9 @@ func (e *PlannedFailoverEngine) reprove(ctx context.Context, fg *v1beta1.MysqlFa
 	if !res.SourceUnreachable {
 		m.sourceLossSince = time.Time{}
 	}
+	if res.Hold != nil || res.RollBack != nil {
+		e.noteWatermarkMismatch(ctx, fg, pf)
+	}
 	switch {
 	case res.SourceUnreachable:
 		if e.lossWindow(&m.sourceLossSince, false) {
@@ -1732,6 +1771,11 @@ func (e *PlannedFailoverEngine) reprove(ctx context.Context, fg *v1beta1.MysqlFa
 func (e *PlannedFailoverEngine) fencingStep(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus,
 	ref PlannedRunRef) (time.Duration, error) {
 	m := e.runMemo(pf.RunID)
+	if !m.grantedAt.IsZero() {
+		// This process's grant committed although its write returned
+		// Unknown: the block reads Fencing.
+		e.reportAdmissionWait(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, pf, m.grantedAt)
+	}
 	if pf.Fence == nil {
 		return e.endWithoutMySQL(ctx, fg, pf, v1beta1.PlannedFailoverReasonInternalError, "Fencing record has no fence intent", ReleaseTerminal)
 	}
@@ -1751,6 +1795,9 @@ func (e *PlannedFailoverEngine) fencingStep(ctx context.Context, fg *v1beta1.Mys
 	}
 	if proof.Sent {
 		m.fence.setSent = true
+		if m.fence.sentAt.IsZero() {
+			m.fence.sentAt = e.clk.Now()
+		}
 	}
 	if proof.Kind == FenceRetry && proof.SourceWritable {
 		// ProveFence found the source writable: the SET did not land, so the
@@ -2165,6 +2212,7 @@ func (e *PlannedFailoverEngine) confirmedTail(ctx context.Context, fg *v1beta1.M
 		// claim; a changed record means a second writer, so the run never
 		// records over it.
 		if !plannedRecordUnchanged(fg, pf, e.clk.Now()) {
+			e.noteWatermarkMismatch(ctx, fg, pf)
 			return e.endManualRecovery(ctx, fg, pf, v1beta1.PlannedFailoverReasonAuthorityChanged,
 				"a failover was recorded during the run, so its confirmed promotion is not recorded over it")
 		}
@@ -2280,6 +2328,27 @@ func (e *PlannedFailoverEngine) writePublishing(ctx context.Context, fg *v1beta1
 		return e.afterAdvance(ctx, fg, pf, out, err)
 	}
 	return plannedRequeueNext, nil
+}
+
+// noteWatermarkMismatch reports, once per run, that fg's durable failover
+// record names the run's promotion with another watermark
+// (plannedRecordWatermarkMismatch). Callers have just found the record not
+// to be the run's; this says whether the watermark is why.
+func (e *PlannedFailoverEngine) noteWatermarkMismatch(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus) {
+	if fg == nil || pf == nil || !plannedRecordWatermarkMismatch(fg, pf, e.clk.Now()) {
+		return
+	}
+	m := e.runMemo(pf.RunID)
+	if m.watermarkMismatch {
+		return
+	}
+	m.watermarkMismatch = true
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	rec, _, _ := EffectiveFailoverRecord(fg, e.clk.Now())
+	log.FromContext(ctx).Info("planned failover: the durable failover record names the run's promotion with another watermark",
+		"fg", nn.String(), "runId", pf.RunID, "target", pf.TargetSite, "recordTime", rec.LastFailover,
+		"recordWatermark", truncateGtidHint(recordWatermark(fg, rec)), "fencedSet", truncateGtidHint(plannedFenceSet(pf)))
+	e.sink.WatermarkMismatch(nn)
 }
 
 // plannedRecordUnchanged is §4.4 check 1 on fg: the durable failover
@@ -2476,6 +2545,7 @@ func (e *PlannedFailoverEngine) managerAbsent(ctx context.Context, fg *v1beta1.M
 		// manager restores it, after the same §4.4 check 1 the confirmed
 		// tail runs.
 		if !plannedRecordUnchanged(fg, pf, e.clk.Now()) {
+			e.noteWatermarkMismatch(ctx, fg, pf)
 			return e.endManualRecovery(ctx, fg, pf, v1beta1.PlannedFailoverReasonAuthorityChanged,
 				"a failover was recorded during the run, so its confirmed promotion is not recorded over it")
 		}
@@ -2791,6 +2861,7 @@ func (e *PlannedFailoverEngine) nameForOutcome(ctx context.Context, fg *v1beta1.
 		// confirmed promotion: a name over a failover recorded during the
 		// run (another actor's) would replace that authority (K071).
 		if fresh := e.reload(ctx, fg); fresh == nil || !plannedRecordUnchanged(fresh, pf, e.clk.Now()) {
+			e.noteWatermarkMismatch(ctx, fresh, pf)
 			log.FromContext(ctx).Info("planned failover: a failover was recorded during the run; the unconfirmed target is not named",
 				"fg", nn.String(), "runId", pf.RunID, "target", pf.TargetSite)
 			return
@@ -2875,6 +2946,13 @@ var plannedRunAnnotationKinds = []DeadlineKind{DeadlineManagerAbsent, DeadlineSt
 func (e *PlannedFailoverEngine) reportTerminal(nn types.NamespacedName, fg *v1beta1.MysqlFailoverGroup,
 	final *v1beta1.PlannedFailoverStatus, failedReason string) {
 	e.sink.RunTerminal(nn, final)
+	var fenceSentAt, confirmedAt time.Time
+	if m := e.peekRunMemo(final.RunID); m != nil {
+		fenceSentAt, confirmedAt = m.fence.sentAt, m.promote.confirmedAt
+	}
+	if d, ok := plannedWritePause(final, fenceSentAt, confirmedAt); ok {
+		e.sink.WritePauseObserved(nn, final.TargetSite, final.Result.Outcome, d)
+	}
 	r := final.Result
 	switch {
 	case r.Outcome == v1beta1.PlannedFailoverOutcomeSucceeded:
@@ -2895,6 +2973,41 @@ func (e *PlannedFailoverEngine) reportTerminal(nn types.NamespacedName, fg *v1be
 		e.sink.Event(fg, corev1.EventTypeWarning, reason,
 			fmt.Sprintf("planned failover %s (%s): %s", r.Outcome, r.Reason, final.Message))
 	}
+}
+
+// plannedWritePause is how long the terminal run final kept writes paused:
+// from its fence on the source to the confirmed promotion (Succeeded) or to
+// the end of the rollback that unfenced the source (RolledBack). Other
+// outcomes did not resume writes, or cannot say when, and have none.
+// fenceSentAt and confirmedAt are this process's own times (zero when
+// another process sent the fence or confirmed the promotion); the durable
+// records, at second precision, stand in for them.
+func plannedWritePause(final *v1beta1.PlannedFailoverStatus, fenceSentAt, confirmedAt time.Time) (time.Duration, bool) {
+	if final == nil || final.Result == nil || final.Fence == nil {
+		return 0, false
+	}
+	start := fenceSentAt
+	if start.IsZero() {
+		if final.Fence.State != v1beta1.PlannedFailoverFenceApplied {
+			// No proof the fence was ever sent: there was no pause to time.
+			return 0, false
+		}
+		start = final.Fence.IntentTime.Time
+	}
+	var end time.Time
+	switch final.Result.Outcome {
+	case v1beta1.PlannedFailoverOutcomeSucceeded:
+		end = confirmedAt
+		if end.IsZero() && final.Promotion != nil && final.Promotion.ConfirmationTime != nil {
+			end = final.Promotion.ConfirmationTime.Time
+		}
+	case v1beta1.PlannedFailoverOutcomeRolledBack:
+		end = final.Result.CompletionTime.Time
+	}
+	if start.IsZero() || end.IsZero() {
+		return 0, false
+	}
+	return max(end.Sub(start), 0), true
 }
 
 func plannedWarningList(ws []v1beta1.PlannedFailoverWarning) string {
@@ -3014,6 +3127,7 @@ func (e *PlannedFailoverEngine) maybeStallFinish(ctx context.Context, fg *v1beta
 		// it again, so status writes simply keep retrying.
 		check := e.reload(sctx, fresh)
 		if check == nil || !runRecordDurable(check, cur, end.confirmedAt, e.clk.Now()) {
+			e.noteWatermarkMismatch(ctx, check, cur)
 			if !m.recordWaitLogged {
 				m.recordWaitLogged = true
 				log.FromContext(ctx).Info("planned failover: status stalled, but the promotion's failover record is not durable yet; retrying",

@@ -147,3 +147,84 @@ spec:
               is rolled to the release's pod template. Apply the CRDs of the running
               operator release.
             runbook_url: https://bloodraven.dev/docs/operations/runbooks#rollout-record-not-stored
+        # --- planned failover ------------------------------------------
+        # The hold gauge is written by the operator pod that holds the
+        # leader lease, hence max().
+        - alert: BloodravenAutomaticFailoverHeld
+          # A planned failover may have written to its target and ended
+          # ManualRecoveryRequired. Emergency failover, split-brain
+          # resolution, the re-assert, ordered updates, rotations,
+          # recovery and DNS reconciliation stay held for the group until
+          # a human resolves the sites and acknowledges the hold. It never
+          # ends by itself; for: 1m only rides out a scrape gap.
+          expr: max by (namespace, group, reason) (bloodraven_automatic_failover_held) == 1
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: Automatic failover is held for {{ $labels.namespace }}/{{ $labels.group }} ({{ $labels.reason }})
+            description: >-
+              A planned failover of {{ $labels.namespace }}/{{ $labels.group }} ended
+              ManualRecoveryRequired. Automatic failover and the other cross-site actions
+              stay held until the hold is acknowledged; writes continue on the writable
+              site. Read status.plannedFailoverHold, resolve the split brain by hand, then
+              run kubectl bloodraven ack-planned-failover-hold.
+            runbook_url: https://bloodraven.dev/docs/operations/runbooks#planned-failover-automation-hold
+        - alert: BloodravenPlannedFailoverLeftSourceFenced
+          # The run wrote nothing to its target and left the source
+          # read-only: the group takes no writes until the source is
+          # unfenced (the operator re-asserts an attributable fence on its
+          # own; some causes are manual).
+          expr: sum by (reason) (increase(bloodraven_planned_failover_outcomes_total{outcome="source-left-fenced"}[15m])) > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: A planned failover left its source fenced ({{ $labels.reason }})
+            description: >-
+              A planned failover ended SourceLeftFenced: nothing was written to the target
+              and the source stays read-only. Check bloodraven_site_state for a writable
+              site and read status.plannedFailover.message.
+            runbook_url: https://bloodraven.dev/docs/operations/runbooks#planned-failover-left-the-source-fenced
+        - alert: BloodravenPlannedFailoverPromotedUnconfirmed
+          # super_read_only=OFF may have been sent to the target and the
+          # promotion could not be confirmed. No cooldown is recorded.
+          expr: sum by (reason) (increase(bloodraven_planned_failover_outcomes_total{outcome="promoted-unconfirmed"}[15m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: A planned failover could not confirm its promotion ({{ $labels.reason }})
+            description: >-
+              The target may be writable. The operator names it as the last failover
+              target without a cooldown; check which site is writable and DNS.
+            runbook_url: https://bloodraven.dev/docs/operations/planned-failover#promoted-but-unconfirmed
+        - alert: BloodravenPlannedFailoverStatusUnsettled
+          # An ambiguous planned-failover status write could not be
+          # settled: the API server did not answer the settlement's reads
+          # or its fence. The run keeps its claim and retries, and ends
+          # with a terminal marker after the status stall deadline.
+          expr: increase(bloodraven_planned_failover_status_settlements_total{outcome="unknown"}[15m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Planned-failover status writes cannot be settled
+            description: >-
+              The operator could not decide whether a planned-failover status write
+              committed. Check API server health, admission webhooks and the operator's
+              RBAC on mysqlfailovergroups/status.
+            runbook_url: https://bloodraven.dev/docs/operations/planned-failover#status-stalls-and-the-terminal-marker
+        - alert: BloodravenPlannedFailoverWatermarkMismatch
+          # A run found its own promotion recorded with a promotion
+          # watermark other than its fenced GTID set. Unexpected: another
+          # writer recorded over the run's failover record. The run ends
+          # ManualRecoveryRequired or rolls back, so the hold alert may
+          # fire with it.
+          expr: increase(bloodraven_planned_failover_watermark_mismatch_total[15m]) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Planned failover of {{ $labels.namespace }}/{{ $labels.group }} found its failover record with another watermark
+            description: >-
+              status.lastFailover.promotionGtidExecuted (or the out-of-band record) names
+              the run's promotion with a GTID set other than the run's fenced set. Compare
+              them with status.plannedFailover.fence.gtidSet before any further failover.
+            runbook_url: https://bloodraven.dev/docs/operations/planned-failover#metrics
