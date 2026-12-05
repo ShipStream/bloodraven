@@ -905,12 +905,13 @@ const (
 //     reattaches.
 //   - A new group's pods, or a bootstrapped site, take more than 5 minutes to
 //     start answering (`SidecarUnreachable`).
-//   - PITR is enabled with `updateStrategy.type: Recreate`, or a pod does not roll
-//     onto the PITR configuration through the ordered update (`ArchiverDisabled`).
-//     With the default ordered update, sites waiting for it report
-//     `Unknown`/`AwaitingRollout` with no Event, for up to 30 minutes; a rollout
-//     still pending after that is `ArchiverDisabled`, as is a PITR spec whose
-//     `profileName` renders no archiver.
+//   - A pod keeps running without the PITR configuration after its Deployment
+//     rolled, or an ordered update is still pending 30 minutes after a site
+//     first reported archiving disabled (`ArchiverDisabled`). While PITR is
+//     being enabled, a site whose ordered update is pending, whose Deployment
+//     does not carry the render yet, or whose old pod is still being replaced
+//     reports `Unknown`/`AwaitingRollout` with no Event, the old primary too
+//     while it waits for its turn after the handoff.
 //   - MySQL takes more than about a minute to accept connections after a pod
 //     start, for example during a long InnoDB crash recovery (`ArchiverError`,
 //     `role check: ...`).
@@ -1071,7 +1072,8 @@ const (
 	// `spec.backup.pitr.enabled` is `true` but
 	// `spec.backup.pitr.profileName` is empty or names no entry in
 	// `spec.backup.profiles`. Binlog archiving stays disabled and
-	// `PITRArchiveReady` reports `ArchiverDisabled`; set `profileName` to
+	// `PITRArchiveReady` reports `ArchiverDisabled` with a detail naming
+	// `profileName`; set `profileName` to
 	// an existing profile. Admission refuses both, so only an object
 	// stored before that rule reaches it.
 	EventBackupPITRInvalid = "BackupPITRInvalid"

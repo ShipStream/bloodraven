@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -56,7 +57,10 @@ const (
 
 	pitrArchiveAwaitingFirstPollText  = "Waiting for the first archiver status poll from every site"
 	pitrArchiveArchivingText          = "Every site reports a running archiver with a ready store and no error"
-	pitrArchiveDisabledOnSidecarText  = "sidecar reports PITR archiving disabled although spec.backup.pitr.enabled is true; check that spec.backup.pitr.profileName names an existing profile"
+	pitrArchiveDisabledOnSidecarText  = "sidecar reports PITR archiving disabled although spec.backup.pitr.enabled is true"
+	pitrArchiveDisabledProfileText    = "sidecar reports PITR archiving disabled: spec.backup.pitr.profileName names no profile the group can archive to; set it to an existing S3 or PVC profile"
+	pitrArchiveDisabledRenderText     = "sidecar reports PITR archiving disabled: the group renders no archiver yet; see the PITRArchiveBindingReady condition"
+	pitrArchiveDisabledPodText        = "sidecar reports PITR archiving disabled although its Deployment renders an enabled archiver; the pod does not run the Deployment's current template (check the site's pod and its rollout)"
 	pitrArchiveAwaitingRolloutText    = "ordered update pending; the pod does not run the PITR configuration yet"
 	pitrArchiveRolloutStalledText     = "ordered update still pending after 30m; the pod does not run the PITR configuration (check status.updatePhase and \"ordered update: deferring\" operator logs)"
 	pitrArchiveUnreachableDetailTempl = "archiver status unreachable since %s: %s"
@@ -191,12 +195,15 @@ func pitrArchiveObservation(rendered pitrRenderInputs, sites []string, snaps, la
 
 // archiverPollResult is one site's outcome in one poll round. status is
 // nil exactly when err is set. awaitingRollout is set when the site's
-// ordered update is still pending.
+// ordered update is still pending and will deliver an enabled archiver.
+// disabledDetail says why a disabled archiver outside a pending rollout is
+// disabled (pitrArchiveDisabledDetail); empty means the generic text.
 type archiverPollResult struct {
 	site            string
 	status          *internalmysql.ArchiverStatus
 	err             error
 	awaitingRollout bool
+	disabledDetail  string
 }
 
 // pitrArchiveVerdict is the PITRArchiveReady condition the poller's
@@ -260,10 +267,12 @@ func (h *pitrSiteHistory) resetError() {
 // Rules:
 //   - Any site with storeReady=false and an error is False at once; it is
 //     sticky on the sidecar, so it cannot flap. enabled=false is False on
-//     the second consecutive poll, unless the PITR spec renders an
-//     archiver and the site's ordered update is still pending (or its
-//     drift is not computed yet), which is Unknown/AwaitingRollout for
-//     at most pitrArchiveRolloutBound.
+//     the second consecutive poll, unless the render the group's ordered
+//     update delivers enables an archiver and the site's update is still
+//     pending (or its drift is not computed yet), which is
+//     Unknown/AwaitingRollout for at most pitrArchiveRolloutBound. The
+//     render the running writers carry does not decide this: during a PITR
+//     enable it is the old primary's, which rolls last.
 //   - A ready store with a lastError is False once two consecutive
 //     archiver scans failed (consecutiveFailedScans >= 2, or a later
 //     lastScanAt still erroring from an older sidecar, or two polls from a
@@ -502,7 +511,10 @@ func (h *pitrSiteHistory) classify(now time.Time, r archiverPollResult, errorStu
 		// pending rollout yet (it checks drift every 30s) is not reported
 		// as ArchiverDisabled first.
 		h.disabledPolls++
-		h.detail = pitrArchiveDisabledOnSidecarText
+		h.detail = r.disabledDetail
+		if h.detail == "" {
+			h.detail = pitrArchiveDisabledOnSidecarText
+		}
 		if h.disabledPolls < pitrArchiveDisabledPolls {
 			h.health = pitrSitePending
 			return
@@ -725,15 +737,15 @@ func (r *TopologyManagerRunner) applyPITRArchiveStatus(ctx context.Context, nn t
 		removeCondition(&fg.Status.Conditions, v1beta1.ConditionPITRArchiveReady)
 		return
 	}
-	rendered := r.renderedPITR(ctx, fg)
-	r.populatePITRStatusFor(nn, fg, rendered)
+	view := r.pitrRenderView(ctx, fg)
+	r.populatePITRStatusFor(nn, fg, view.rendered)
 	r.mu.RLock()
 	mt, ok := r.managers[nn]
 	r.mu.RUnlock()
 	if !ok || mt.archiver == nil {
 		return
 	}
-	mt.archiver.observeSpec(fg, pitrRendersArchiver(rendered))
+	mt.archiver.observeSpec(fg, view)
 	v, anchored := mt.archiver.archiveCondition()
 	if !anchored {
 		return
@@ -885,21 +897,108 @@ func (r *TopologyManagerRunner) updatePITRArchiveStatus(ctx context.Context, nn 
 	return nil
 }
 
-// renderedPITR is the PITR render fg's writers run (renderedPITRInputs),
-// from the site Deployments in the runner's cached client. Without a client,
-// or when the list fails, it falls back to the render the group would
-// create now: the observation is a label for sidecar reports, never an
-// authority.
-func (r *TopologyManagerRunner) renderedPITR(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) pitrRenderInputs {
-	if r.client == nil {
-		return renderedPITRInputs(fg, nil)
+// pitrArchiveRenderView is what the archiver poller takes from the group's
+// PITR render, read from one list of its site Deployments.
+type pitrArchiveRenderView struct {
+	// rendered is the render fg's writers run (renderedPITRInputs): the
+	// label for sidecar reports, and whether archiving is enabled for the
+	// pre-reclone archive-tail wait.
+	rendered pitrRenderInputs
+	// rolloutRenders reports whether the render the reconciler writes now
+	// (resolvePITRRender), which is what a site's pending ordered update
+	// delivers, enables an archiver. Only then can a disabled sidecar be
+	// awaiting its rollout.
+	rolloutRenders bool
+	// disabledDetail says why a sidecar outside a pending rollout reports
+	// archiving disabled (pitrArchiveDisabledDetail).
+	disabledDetail string
+	// unrolled lists, while rolloutRenders, the sites whose pods may not
+	// run that render yet (pitrUnrolledSites), read from the Deployments
+	// themselves. The poller adds the topology manager's pending list
+	// (SitesAwaitingRollout), which follows the runner's drift check.
+	unrolled []string
+}
+
+// pitrRenderView reads fg's site Deployments from the runner's cached
+// client and returns the poller's view of the render. Without a client,
+// or when the list fails, the rendered half falls back to the render the
+// group would create now: the observation is a label for sidecar reports,
+// never an authority.
+func (r *TopologyManagerRunner) pitrRenderView(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) pitrArchiveRenderView {
+	var deploys []appsv1.Deployment
+	if r.client != nil {
+		list, err := listPITRSiteDeployments(ctx, r.client, fg)
+		if err != nil {
+			r.logger.Debug("list site deployments for the PITR render failed; using the desired render", "fg", fg.Name, "error", err)
+		} else {
+			deploys = list
+		}
 	}
-	deploys, err := listPITRSiteDeployments(ctx, r.client, fg)
-	if err != nil {
-		r.logger.Debug("list site deployments for the PITR render failed; using the desired render", "fg", fg.Name, "error", err)
-		return renderedPITRInputs(fg, nil)
+	desired, _ := resolvePITRRender(fg, deploys)
+	view := pitrArchiveRenderView{
+		rendered:       renderedPITRInputs(fg, deploys),
+		rolloutRenders: pitrRendersArchiver(desired),
+		disabledDetail: pitrArchiveDisabledDetail(fg, desired),
 	}
-	return renderedPITRInputs(fg, deploys)
+	if view.rolloutRenders {
+		view.unrolled = pitrUnrolledSites(fg, deploys, desired)
+	}
+	return view
+}
+
+// pitrUnrolledSites returns the spec sites whose Deployment among deploys
+// carries a decodable PITR render other than desired (the ordered update
+// has not reached it), or still runs a pod of an older template (it has
+// written the Deployment and the pod is being replaced). A Deployment
+// without a decodable annotation is left to the drift check: what its
+// writer runs cannot be told.
+func pitrUnrolledSites(fg *v1beta1.MysqlFailoverGroup, deploys []appsv1.Deployment, desired pitrRenderInputs) []string {
+	inSpec := make(map[string]bool, len(fg.Spec.Sites))
+	for _, s := range fg.Spec.Sites {
+		inSpec[s.Name] = true
+	}
+	byName := make(map[string]*appsv1.Deployment, len(deploys))
+	for i := range deploys {
+		byName[deploys[i].Name] = &deploys[i]
+	}
+	canonical := desired.Canonical()
+	var out []string
+	for _, sr := range sitePITRRenders(fg, deploys) {
+		if !inSpec[sr.Site] || sr.Err != nil || slices.Contains(out, sr.Site) {
+			continue
+		}
+		d := byName[sr.Deployment]
+		if d.Annotations[v1beta1.PITRRenderAnnotation] != canonical || deploymentRunsOlderTemplate(d) {
+			out = append(out, sr.Site)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// deploymentRunsOlderTemplate reports whether d may still run a pod of a
+// template older than its own: the Deployment controller has not observed
+// the latest write, or counts pods outside the current ReplicaSet.
+func deploymentRunsOlderTemplate(d *appsv1.Deployment) bool {
+	return d.Status.ObservedGeneration < d.Generation || d.Status.Replicas > d.Status.UpdatedReplicas
+}
+
+// pitrArchiveDisabledDetail is the detail of a site whose sidecar reports
+// archiving disabled while spec.backup.pitr.enabled is true and no rollout
+// is pending for it, by the cause: spec.backup.pitr.profileName resolves to
+// no profile PITR can archive to; the group's render is disabled for a
+// binding reason (an encrypted profile without a key snapshot yet, no
+// binding slot, a writer that is not eligible), which
+// PITRArchiveBindingReady reports; or the render enables an archiver and
+// the pod does not run it.
+func pitrArchiveDisabledDetail(fg *v1beta1.MysqlFailoverGroup, desired pitrRenderInputs) string {
+	if _, _, ok := activePITRProfile(fg); !ok {
+		return pitrArchiveDisabledProfileText
+	}
+	if !pitrRendersArchiver(desired) {
+		return pitrArchiveDisabledRenderText
+	}
+	return pitrArchiveDisabledPodText
 }
 
 // anchorPITRArchiveTracker anchors an unanchored tracker on the group's
