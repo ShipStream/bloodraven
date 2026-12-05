@@ -74,6 +74,11 @@
       "front": "An operator upgrade against an old CRD, with paced rollouts",
       "back": "The API server drops `status.rollout`, no admission can be stored, and **no group is rolled at all**. Nothing restarts. The signs are a `RolloutRecordNotStored` Warning Event and `bloodraven_rollout_record_not_stored` above zero. Apply the release's CRDs; the rollout starts within seconds.",
       "orderIndex": 14
+    },
+    {
+      "front": "The v1.7.0 → v1.8.0 upgrade, in order",
+      "back": "Confirm v1.7.0 (v1.6.0 cannot take this path); apply the v1.8.0 CRDs server-side, which cannot be undone and which the v1.7.0 operator keeps running against; `helm upgrade` the chart; wait for every `status.rollout.phase` to read `Complete` (every MySQL pod rolls once); run `kubectl bloodraven migrate-storage`, which rewrites every object at `v1beta1` and sets `status.storedVersions` to `[\"v1beta1\"]`; change `apiVersion` to `shipstream.io/v1beta1`. Skip `migrate-storage` and nothing breaks until the release that removes `v1alpha1`, which cannot be installed.",
+      "orderIndex": 15
     }
   ],
   "quiz": [

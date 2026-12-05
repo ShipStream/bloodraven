@@ -7,7 +7,7 @@ Restoring `playground` proved you can get the data back. Your security review as
 `spec.encryptionAtRest.enabled` is a boolean. What it starts is not. Each site in `playground` — `iad`, `pdx` and the `reader` — walks its own keyring through a phase machine, and the CRD enum names **five** values (objective 7):
 
 ```go
-// +kubebuilder:validation:Enum="";Pending;Unsealed;Escrowed;Sealed;Failed
+// +kubebuilder:validation:Enum=Pending;Unsealed;Escrowed;Sealed;Failed
 type SiteKeyringPhase string
 ```
 
@@ -55,7 +55,7 @@ type SiteKeyringPhase string
 Rotation is what makes the phase unreadable on its own. Rotation re-enters `Unsealed` **from** `Sealed`:
 
 ```go
-if site.Phase == v1alpha1.KeyringPhaseSealed && rotateTarget == site.Name {
+if site.Phase == v1beta1.KeyringPhaseSealed && rotateTarget == site.Name {
 ```
 
 One string, two meanings: a site that has never been protected, and a protected site opened deliberately to mint a new master key. Read `phase` beside `unsealReason` and the rotation target — never alone.
