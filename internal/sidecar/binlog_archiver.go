@@ -105,6 +105,9 @@ type BinlogArchiver struct {
 	// is no state directory); a failed write is retried every scan.
 	pendingMarkerSaved bool
 	unsafeLogged       bool
+	// sessionInit rate-limits the log of an archive session that cannot
+	// reach the store (archive_session_log.go).
+	sessionInit sessionInitLog
 
 	// mu guards lastError, lastScanAt, filesArchiv, lastRetentionRun,
 	// uploadFailures, lastUploadAt, backlogFiles, tailStatus,
@@ -476,7 +479,9 @@ func (a *BinlogArchiver) scanAndArchive(ctx context.Context) {
 	// the session awaits the descriptor, is refused or is failing.
 	verifiedBefore := a.session != nil && a.session.Verified()
 	integrityErr := a.checkHistoryIntegrity(ctx)
-	if err := a.ensureSession(ctx, writable); err != nil {
+	sessionErr := a.ensureSession(ctx, writable)
+	a.logSessionInit(sessionErr)
+	if err := sessionErr; err != nil {
 		a.incUploadFailures()
 		if integrityErr != nil {
 			err = joinKeepToken(integrityErr, err)
@@ -962,12 +967,8 @@ func (a *BinlogArchiver) Snapshot(ctx context.Context) Status {
 	if a.session != nil {
 		st := a.session.Status()
 		archive = &st
-		// An identity that cannot create the descriptor is unusable like
-		// one rejected at construction (StoreReady=false, F194).
-		if st.State != pitrarchive.StateVerified && (a.session.transientFailure() || errors.Is(a.session.Err(), errArchiveIdentityConfig)) {
-			storeReady = new(bool)
-		}
-	} else {
+	}
+	if a.storeNotReady() {
 		storeReady = new(bool)
 	}
 	a.mu.Lock()
