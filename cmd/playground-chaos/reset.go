@@ -317,20 +317,43 @@ func (r *resetter) nodeIsLocalContainer(ctx context.Context, node string) bool {
 	return exec.CommandContext(ctx, r.runtime, "container", "inspect", node).Run() == nil
 }
 
+// restartLocalPathProvisioner makes the local-path helper pod tolerate the
+// operator's db-readonly taints (as setup.sh does, for a cluster set up
+// before it did) and restarts the provisioner, which reads helperPod.yaml at
+// start and resets its failure count.
 func (r *resetter) restartLocalPathProvisioner(ctx context.Context, _ []v1beta1.SiteSpec) error {
-	dep, err := r.k.Kubernetes.AppsV1().Deployments("kube-system").Get(ctx, "local-path-provisioner", metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		r.warn("local-path-provisioner not found; skipping")
-		return nil
-	}
+	namespaces, err := r.k.LocalPathProvisionerNamespaces(ctx)
 	if err != nil {
 		return err
 	}
-	patch := []byte(fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":%q}}}}}`, time.Now().UTC().Format(time.RFC3339Nano)))
-	if _, err := r.k.Kubernetes.AppsV1().Deployments("kube-system").Patch(ctx, dep.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
-		return err
+	if len(namespaces) == 0 {
+		r.warn("%s not found; skipping", pgkube.LocalPathConfigMap)
+		return nil
 	}
-	return r.waitDeploymentAvailable(ctx, "kube-system", dep.Name, 60*time.Second)
+	for _, ns := range namespaces {
+		changed, err := r.k.EnsureLocalPathHelperToleratesTaints(ctx, ns)
+		if err != nil {
+			return err
+		}
+		if changed {
+			r.info("local-path helper pod in %s now tolerates every taint", ns)
+		}
+		deps := r.k.Kubernetes.AppsV1().Deployments(ns)
+		if _, err := deps.Get(ctx, pgkube.LocalPathProvisionerDeployment, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			r.warn("%s/%s not found; skipping restart", ns, pgkube.LocalPathProvisionerDeployment)
+			continue
+		} else if err != nil {
+			return err
+		}
+		patch := []byte(fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":%q}}}}}`, time.Now().UTC().Format(time.RFC3339Nano)))
+		if _, err := deps.Patch(ctx, pgkube.LocalPathProvisionerDeployment, types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			return err
+		}
+		if err := r.waitDeploymentAvailable(ctx, ns, pgkube.LocalPathProvisionerDeployment, 60*time.Second); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *resetter) reapplyMysqlSecret(ctx context.Context, _ []v1beta1.SiteSpec) error {

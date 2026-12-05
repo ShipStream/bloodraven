@@ -231,6 +231,68 @@ Three alerts cover this: `BloodravenRolloutStalled` (a group stalled — the hal
 `BloodravenRolloutRecordNotStored` (the CRD). `rollout.pacing=false` in the chart turns pacing off and
 rolls every group at once; leave it on.
 
+## v1.7.0 to v1.8.0: the API version moves
+
+v1.8.0 is the upgrade where "CRDs first, then the chart" stops being advice and becomes the only order
+that works. It promotes the API to `shipstream.io/v1beta1`. The schema is v1.7.0's plus additions, so
+the upgrade is in place: your objects stay where they are and nothing is restored from a backup. The
+CRDs serve both versions with one schema. `v1beta1` is the one stored; `v1alpha1` still answers, with
+a deprecation warning on every request, and is removed in the next minor release.
+
+The order has one step more than the general routine, and it comes last:
+
+```widget
+{
+  "type": "order",
+  "title": "v1.7.0 to v1.8.0, in order",
+  "items": [
+    "1. Confirm every cluster runs v1.7.0. A cluster on v1.6.0 or older cannot take this path; it upgrades to v1.7.0 first, by its own procedure.",
+    "2. Apply the v1.8.0 CRDs, server-side. The v1.7.0 operator keeps running against them, because it talks v1alpha1 and v1alpha1 is still served.",
+    "3. helm upgrade the chart. The new operator checks the installed CRDs and every stored object before it starts a controller, then begins the paced rollout.",
+    "4. Wait until every group's status.rollout.phase reads Complete. v1.8.0 starts mysqld through a new launcher, so every MySQL pod of every group rolls once.",
+    "5. Run kubectl bloodraven migrate-storage: --dry-run first, then for real. It rewrites every object at v1beta1.",
+    "6. Change apiVersion to shipstream.io/v1beta1 in your manifests, pipelines and scripts. Nothing else in them changes."
+  ]
+}
+```
+
+Step 2 is a one-way door of its own. From the moment the v1.8.0 CRDs are applied, the API server
+refuses any CRD that lacks `v1beta1`, and v1.7.0's lacks it. The operator alone can still go back to
+v1.7.0, before or after `migrate-storage`, because v1.7.0 talks `v1alpha1` and the new CRDs still
+serve it. Know what that rollback costs before you need it: v1.7.0 has no pacing, so it rolls every
+group v1.8.0 had rolled back to its own pod template **at the same time**.
+
+Getting step 2 and step 3 the wrong way round no longer fails silently. A v1.8.0 operator that finds
+older CRDs logs `CRD check: the operator must not start` and exits. During a chart upgrade that is
+survivable: the Deployment keeps the previous operator until the new pod is `Ready`, which a refusing
+pod never is, so the old operator keeps the leader lease and failover stays automatic. You notice
+because `helm upgrade --wait` fails. Apply the CRDs and the new pod starts on its next restart.
+
+Step 5 is the one people skip, because nothing breaks without it. Each CRD records the versions that
+may still be in storage, and after the upgrade that is both:
+
+```bash
+kubectl get crd mysqlfailovergroups.shipstream.io \
+  -o jsonpath='{.status.storedVersions}{"\n"}'
+# ["v1alpha1","v1beta1"]
+```
+
+The API server will not accept a CRD that drops a version listed there. The release that removes
+`v1alpha1` therefore cannot be installed until `migrate-storage` has rewritten every object and set the
+list to `["v1beta1"]`. Run it now, while it is a routine step, rather than on the day it blocks an
+upgrade. It needs permissions the operator does not hold; the repository ships them as
+`examples/storage-migrator-clusterrole.yaml`. A finished run ends with
+`Done. Every Bloodraven object is stored as shipstream.io/v1beta1.`
+
+Until step 6 is done, every `kubectl` command through the old version prints the warning:
+
+```text
+Warning: shipstream.io/v1alpha1 MysqlFailoverGroup is deprecated; use shipstream.io/v1beta1 MysqlFailoverGroup, which has the same schema
+```
+
+That warning is the list of what still has to change. The API server also counts those requests in
+`apiserver_requested_deprecated_apis`, which finds the pipeline nobody runs by hand.
+
 ## The one-way doors
 
 Three things you cannot undo, collected in one place because each is discovered late.
@@ -256,6 +318,8 @@ You can roll a MySQL image change and name the phase you are in from `status.upd
 why the standby goes first, what the updater refuses to start on, and which mid-rollout shape makes it
 abort early rather than wait. You can predict the alert your dashboards will show and tell it apart
 from a real failover. You can upgrade the operator without letting Helm leave your CRDs behind, and
-read from `status.rollout` which group the operator is rolling and why the others are waiting.
+read from `status.rollout` which group the operator is rolling and why the others are waiting. And you
+can take a cluster from v1.7.0 to v1.8.0 in the one order that works, finishing with
+`migrate-storage` so that the release after it can be installed at all.
 
 That is day 2 complete. What is left is the part you take away from the screen.
