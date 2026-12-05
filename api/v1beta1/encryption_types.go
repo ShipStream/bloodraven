@@ -137,6 +137,7 @@ type EncryptionCoverageSpec struct {
 	// this false leaves table and column names in plaintext on disk.
 	// Default true. The statement reuses the existing master key, so it
 	// is safe to run against a sealed (read-only) keyring.
+	// A change rolls every site, as the sidecar reads it at start.
 	// +kubebuilder:default=true
 	// +optional
 	SystemTablespace *bool `json:"systemTablespace,omitempty"`
