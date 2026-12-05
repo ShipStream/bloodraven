@@ -228,7 +228,9 @@ const (
 	// The pre-clone server_uuid and the clone are written by the same
 	// write as the clone identity record, before the clone is issued.
 	// Removing the annotation narrows both checks to the site's current
-	// server_uuid until the operator has seen the others again.
+	// server_uuid until the operator has seen the others again. Do not
+	// parse it for a site's current server_uuid: read
+	// `status.sites[].serverUUID`.
 	//
 	// On: MysqlFailoverGroup.
 	// Writer: operator.
