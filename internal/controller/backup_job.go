@@ -399,7 +399,7 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		mainContainer = corev1.Container{
 			Name:            backupJobContainerName,
 			Image:           mysqlshImage,
-			Command:         []string{"mysqlsh", "--no-wizard", "--py", "-f", backupScriptsMountPath + "/dump.py"},
+			Command:         mysqlshScriptCommand("dump.py"),
 			Env:             envVars,
 			Resources:       bspec.Resources,
 			VolumeMounts:    mounts,
@@ -458,7 +458,7 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		initContainers = append(initContainers, corev1.Container{
 			Name:            backupDumpInitContainerName,
 			Image:           mysqlshImage,
-			Command:         []string{"mysqlsh", "--no-wizard", "--py", "-f", backupScriptsMountPath + "/dump.py"},
+			Command:         mysqlshScriptCommand("dump.py"),
 			Env:             dumpEnv,
 			Resources:       bspec.Resources,
 			VolumeMounts:    dumpMounts,

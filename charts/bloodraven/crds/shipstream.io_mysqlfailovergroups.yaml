@@ -274,13 +274,14 @@ spec:
                         type: object
                     type: object
                   image:
-                    default: container-registry.oracle.com/mysql/community-server:9.7
+                    default: mysql:9.7
                     description: |-
                       Image is the container image containing mysqlsh. It must include
                       util.dumpInstance() and util.loadDump() with native S3 support
                       (mysqlsh 8.0.32+). Defaults to DefaultBackupImage; production
                       deployments should always pin a full major.minor tag here and
-                      avoid floating tags.
+                      avoid floating tags. The image must run on the architecture of the
+                      nodes the Jobs land on; the default is multi-arch.
                     type: string
                   imagePullSecrets:
                     description: ImagePullSecrets for the backup image. Keyed by name.
@@ -10091,13 +10092,14 @@ spec:
                         type: object
                     type: object
                   image:
-                    default: container-registry.oracle.com/mysql/community-server:9.7
+                    default: mysql:9.7
                     description: |-
                       Image is the container image containing mysqlsh. It must include
                       util.dumpInstance() and util.loadDump() with native S3 support
                       (mysqlsh 8.0.32+). Defaults to DefaultBackupImage; production
                       deployments should always pin a full major.minor tag here and
-                      avoid floating tags.
+                      avoid floating tags. The image must run on the architecture of the
+                      nodes the Jobs land on; the default is multi-arch.
                     type: string
                   imagePullSecrets:
                     description: ImagePullSecrets for the backup image. Keyed by name.
