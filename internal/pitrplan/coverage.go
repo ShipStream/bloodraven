@@ -103,14 +103,17 @@ type Coverage struct {
 	// A successful plan proved D ⊆ X. On a PITRArchiveDivergentHistory
 	// refusal it is the complete set the message asks to exclude (in
 	// latest mode, the unexcluded loss evidence and audit findings), which
-	// is not ⊆ X.
+	// is not ⊆ X; so it is on a latest-mode PITRArchiveSplitBrain refusal
+	// that names the heads' lost transactions (empty when it names none).
 	Divergent string `json:"divergent"`
 	// OnHistoryExclusions is the D-48 set: X ∩ Λ members that precede a
 	// replayed transaction.
 	OnHistoryExclusions string `json:"onHistoryExclusions"`
 	// Lost is latest mode's loss evidence (D-37): on success, the flagged
 	// transactions X excludes; on a PITRArchiveDivergentHistory refusal,
-	// every flagged transaction.
+	// every flagged transaction; on a PITRArchiveSplitBrain refusal, every
+	// flagged transaction of the heads, from copies in active rows of
+	// unmarked sites (splitBrain), whichever files were downloaded.
 	//
 	// The excluded transactions in the list do not depend on which files
 	// the plan downloaded: a copy in any listed row counts (active or
