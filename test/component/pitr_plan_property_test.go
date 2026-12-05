@@ -284,6 +284,51 @@ type propPromoted struct {
 	rotate bool
 	// set is what the server had executed when it became writable.
 	set pitrplan.Set
+	// files are the server's binlogs right after the promotion, oldest
+	// first: the last one is the file the rotation opened.
+	files []propFile
+}
+
+// propFile is one binlog of a server: its Previous_gtids and the GTIDs it
+// logged, in order.
+type propFile struct {
+	previous pitrplan.Set
+	gtids    []pitrplan.GTID
+}
+
+// files are site's binlogs now, oldest first.
+func (p *propTrial) files(site string) []propFile {
+	s := p.srv[site]
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]propFile, 0, len(s.files))
+	for _, f := range s.files {
+		pf := propFile{previous: pitrplan.MustParseSet(f.Previous)}
+		for _, txn := range f.Txns {
+			pf.gtids = append(pf.gtids, pitrplan.GTID{SID: txn.SID, GNO: txn.GNO})
+		}
+		out = append(out, pf)
+	}
+	return out
+}
+
+// rotationSet is the promotion set a record of a promotion with the
+// rotation carries, given the read-only observation gro it was derived
+// from. The rotation opened a file whose Previous_gtids are pr.set. That
+// file is the boundary unless the server logged a transaction under its
+// own uuid that gro lacks before it: one it originated as a replica after
+// its sidecar's last read-only probe, which the sidecar cannot tell from
+// one of the episode. The boundary is then the file that holds the first
+// such transaction, and the set that file's Previous_gtids with gro.
+func (pr propPromoted) rotationSet(uuid string, gro pitrplan.Set) pitrplan.Set {
+	for _, f := range pr.files[:len(pr.files)-1] {
+		for _, g := range f.gtids {
+			if g.SID == uuid && !gro.Has(g) {
+				return gro.Union(f.previous)
+			}
+		}
+	}
+	return gro.Union(pr.set)
 }
 
 // newPropTrial starts a writable a and a replicating b, each with a real
@@ -584,6 +629,7 @@ func (p *propTrial) failover(primary, replica string, drop int, archiveTail bool
 		}
 		return early
 	})
+	p.promoted[len(p.promoted)-1].files = p.files(replica)
 	for _, txn := range own {
 		p.targets = append(p.targets, txn.Commit.Add(-time.Microsecond))
 	}
@@ -1105,7 +1151,9 @@ func (o *propOracle) byContainment(plan *pitrplan.Plan) bool {
 // uuid outside that observation: the episode's first own transaction. A
 // promotion the model made after a read-only period has one (unless it is
 // empty), and with the rotation it is exactly what the server had executed
-// when it became writable. A confirmation was observed no earlier than the delay after the
+// when it became writable, unless the server originated a transaction as a
+// replica after its sidecar's last read-only probe (rotationSet). A
+// confirmation was observed no earlier than the delay after the
 // record, adds nothing the record holds, and holds only what the server
 // executed.
 func (o *propOracle) checkRecords(label string) {
@@ -1165,8 +1213,13 @@ func (o *propOracle) checkRecords(label string) {
 		if rec.PromotionGTIDExecuted == "" && ((pr.rotate && !pr.set.IsEmpty()) || rec.ReadOnlyGTIDExecuted != "") {
 			t.Fatalf("%s: %s#%d, a promotion after a read-only period, carries no promotion set: %+v", label, pr.site, at[pr.record], rec)
 		}
-		if got := pitrplan.MustParseSet(rec.PromotionGTIDExecuted); pr.rotate && !got.Equal(pr.set) {
-			t.Fatalf("%s: %s#%d was promoted with the rotation at %s, its promotion set is %s", label, pr.site, at[pr.record], pr.set, got)
+		if !pr.rotate {
+			continue
+		}
+		gro := pitrplan.MustParseSet(rec.ReadOnlyGTIDExecuted)
+		if got, want := pitrplan.MustParseSet(rec.PromotionGTIDExecuted), pr.rotationSet(p.uuid[pr.site], gro); !got.Equal(want) {
+			t.Fatalf("%s: %s#%d was promoted with the rotation at %s after a read-only observation of %s, its promotion set is %s, want %s",
+				label, pr.site, at[pr.record], pr.set, gro, got, want)
 		}
 	}
 }

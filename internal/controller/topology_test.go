@@ -368,7 +368,18 @@ func (m *mockMySQL) ShowReplicaStatus(_ context.Context) (*mysql.ReplicaStatus, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.replicaStatusCalls++
-	return m.replicaStatusVal, m.replicaStatusErr
+	if m.replicaStatusVal == nil {
+		return nil, m.replicaStatusErr
+	}
+	// A copy, as the real client returns a fresh struct per call: the poll
+	// reads the result after the lock is released while a bootstrap
+	// goroutine's StartReplica or ChangeReplicationSource updates the mock.
+	rs := *m.replicaStatusVal
+	if rs.SecondsBehindSource != nil {
+		lag := *rs.SecondsBehindSource
+		rs.SecondsBehindSource = &lag
+	}
+	return &rs, m.replicaStatusErr
 }
 func (m *mockMySQL) ChangeReplicationSource(_ context.Context, opts mysql.ReplicationSourceOpts) error {
 	m.mu.Lock()

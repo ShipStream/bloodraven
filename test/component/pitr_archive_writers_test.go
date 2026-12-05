@@ -1812,6 +1812,13 @@ func newEpisodeLayout(t *testing.T, o episodeOptions) *episodeLayout {
 	w.waitTailDrained(a, "mysql-bin.000003")
 	srvB.promote(true, nil, nil)
 	w.waitRecords("b", 1)
+	// The file the promotion sealed holds only copies of a's transactions.
+	// When b's own file is never sealed (bGone), only a writable scan
+	// archives it: a read-only drain stops at the newest sealed file that
+	// holds one of b's own transactions, and there is none. Wait for that
+	// scan. A demotion that ends it first leaves the file out, which no
+	// layout here is about.
+	w.eventually("b's promotion-time file archived", func() bool { return len(w.manifest("b").Files) == 1 })
 	l.era2 = liveTxns(B, 102, 1, 3)
 	srvB.apply(l.era2...)
 	reached := l.era2
