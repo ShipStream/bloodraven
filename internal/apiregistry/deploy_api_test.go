@@ -30,7 +30,7 @@ var deployResponseFuncs = map[string]string{
 
 // deployIdentityFields are the string fields of the body that carry names,
 // not tokens.
-var deployIdentityFields = map[string]bool{"group": true, "namespace": true, "activeSite": true}
+var deployIdentityFields = map[string]bool{"group": true, "namespace": true, "activeSite": true, "operations.plannedFailover.runID": true}
 
 // deployTokenFields are the token fields of the body.
 var deployTokenFields = []string{
@@ -39,6 +39,7 @@ var deployTokenFields = []string{
 	"operations.plannedFailover.outcome",
 	"operations.plannedFailover.phase",
 	"operations.plannedFailover.reason",
+	"operations.plannedFailover.waitReason",
 	"operations.restoreInPlace",
 	"operations.updatePhase",
 	"unstableReason",

@@ -119,7 +119,7 @@ func TestAnnotatePlannedFailover_ConflictRebaselines(t *testing.T) {
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
-	b, err := annotatePlannedFailover(ctx, cl, "ns", "lion", "pdx", "pdx", true)
+	b, _, err := annotatePlannedFailover(ctx, cl, "ns", "lion", "pdx", "pdx", true)
 	if err != nil {
 		t.Fatal(err)
 	}

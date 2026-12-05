@@ -551,7 +551,7 @@ func TestDeployAPIUnstableAndFreshSnapshot(t *testing.T) {
 		t.Fatalf("stale snapshot returned: %v", response)
 	}
 	wantHealth := map[string]any{"ready": false, "degradedReason": "ReplicaDown", "replicationRunning": false, "replicationLagSeconds": float64(9), "recoveryPending": true}
-	wantOperations := map[string]any{"plannedFailover": map[string]any{"phase": string(v1beta1.PlannedFailoverPhaseDeferred), "outcome": "", "reason": "DeploymentHold"}, "updatePhase": "UpdatingReplicas", "restoreInPlace": string(v1beta1.RestoreInPlaceSucceeded), "dragonflyUpgrade": string(v1beta1.DragonflyUpgradePhaseSucceeded)}
+	wantOperations := map[string]any{"plannedFailover": map[string]any{"runID": "run-1", "phase": string(v1beta1.PlannedFailoverPhaseDeferred), "outcome": "", "reason": "DeploymentHold"}, "updatePhase": "UpdatingReplicas", "restoreInPlace": string(v1beta1.RestoreInPlaceSucceeded), "dragonflyUpgrade": string(v1beta1.DragonflyUpgradePhaseSucceeded)}
 	if !reflect.DeepEqual(response["health"], wantHealth) || !reflect.DeepEqual(response["operations"], wantOperations) {
 		t.Fatalf("persisted fields missing: %v", response)
 	}
@@ -562,7 +562,8 @@ func TestDeployAPIUnstableAndFreshSnapshot(t *testing.T) {
 // a reason belongs to the run's current phase (an admission reason is not
 // reported after admission), a terminal run reports its result (even an
 // empty reason), and a terminal marker naming the run wins over a stale
-// live phase.
+// live phase. runID and waitReason are optional keys, present only when
+// set; waitReason is reported only while the run waits for admission.
 func TestPlannedFailoverOperationProjection(t *testing.T) {
 	marker := func(runID string, outcome v1beta1.PlannedFailoverOutcome, reason v1beta1.PlannedFailoverReason) map[string]string {
 		return map[string]string{v1beta1.PlannedFailoverTerminalAnnotation: controller.TerminalMarker{RunID: runID, Outcome: outcome, Reason: reason}.String()}
@@ -576,41 +577,54 @@ func TestPlannedFailoverOperationProjection(t *testing.T) {
 		"no run": {want: map[string]string{"phase": "", "outcome": "", "reason": ""}},
 		"admitting reports its wait reason": {
 			pf:   &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseAdmitting, Admission: waited},
-			want: map[string]string{"phase": "Admitting", "outcome": "", "reason": "PeerUnreadable"},
+			want: map[string]string{"runID": "r1", "phase": "Admitting", "outcome": "", "reason": "PeerUnreadable", "waitReason": "PeerUnreadable"},
+		},
+		"admitting before a wait is recorded": {
+			pf:   &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseAdmitting, Admission: &v1beta1.PlannedFailoverAdmission{}},
+			want: map[string]string{"runID": "r1", "phase": "Admitting", "outcome": "", "reason": ""},
 		},
 		"deferred reports its defer reason": {
 			pf: &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseDeferred,
 				Admission: &v1beta1.PlannedFailoverAdmission{DeferReason: v1beta1.PlannedFailoverDeferCooldownActive}},
-			want: map[string]string{"phase": "Deferred", "outcome": "", "reason": "CooldownActive"},
+			want: map[string]string{"runID": "r1", "phase": "Deferred", "outcome": "", "reason": "CooldownActive"},
+		},
+		"deferred with a refused admission reservation reports both": {
+			pf: &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseDeferred,
+				Admission: &v1beta1.PlannedFailoverAdmission{DeferReason: v1beta1.PlannedFailoverDeferDeploymentHold, WaitReason: v1beta1.PlannedFailoverWaitUpdateInFlight}},
+			want: map[string]string{"runID": "r1", "phase": "Deferred", "outcome": "", "reason": "DeploymentHold", "waitReason": "UpdateInFlight"},
 		},
 		"a live phase drops the admission reason": {
 			pf:   &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseWaitingForLag, Admission: waited},
-			want: map[string]string{"phase": "WaitingForLag", "outcome": "", "reason": ""},
+			want: map[string]string{"runID": "r1", "phase": "WaitingForLag", "outcome": "", "reason": ""},
 		},
 		"succeeded with an empty reason is not the admission reason": {
 			pf: &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseSucceeded, Admission: waited,
 				Result: &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeSucceeded}},
-			want: map[string]string{"phase": "Succeeded", "outcome": "Succeeded", "reason": ""},
+			want: map[string]string{"runID": "r1", "phase": "Succeeded", "outcome": "Succeeded", "reason": ""},
 		},
 		"failed reports its result reason": {
 			pf: &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseFailed, Admission: waited,
 				Result: &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeRolledBack, Reason: v1beta1.PlannedFailoverReasonLagTimeout}},
-			want: map[string]string{"phase": "Failed", "outcome": "RolledBack", "reason": "LagTimeout"},
+			want: map[string]string{"runID": "r1", "phase": "Failed", "outcome": "RolledBack", "reason": "LagTimeout"},
 		},
 		"a matching marker ends a live-looking run": {
-			pf:          &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseWaitingForLag},
-			annotations: marker("r1", v1beta1.PlannedFailoverOutcomeRolledBack, v1beta1.PlannedFailoverReasonLagTimeout),
-			want:        map[string]string{"phase": "Failed", "outcome": "RolledBack", "reason": "LagTimeout"},
+			pf:          &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseAdmitting, Admission: waited},
+			annotations: marker("r1", v1beta1.PlannedFailoverOutcomeNotStarted, v1beta1.PlannedFailoverReasonStatusStalled),
+			want:        map[string]string{"runID": "r1", "phase": "Failed", "outcome": "NotStarted", "reason": "StatusStalled"},
 		},
 		"a matching success marker": {
 			pf:          &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhasePublishing},
 			annotations: marker("r1", v1beta1.PlannedFailoverOutcomeSucceeded, ""),
-			want:        map[string]string{"phase": "Succeeded", "outcome": "Succeeded", "reason": ""},
+			want:        map[string]string{"runID": "r1", "phase": "Succeeded", "outcome": "Succeeded", "reason": ""},
 		},
 		"another run's marker is ignored": {
 			pf:          &v1beta1.PlannedFailoverStatus{RunID: "r2", Phase: v1beta1.PlannedFailoverPhaseWaitingForLag},
 			annotations: marker("r1", v1beta1.PlannedFailoverOutcomeRolledBack, v1beta1.PlannedFailoverReasonLagTimeout),
-			want:        map[string]string{"phase": "WaitingForLag", "outcome": "", "reason": ""},
+			want:        map[string]string{"runID": "r2", "phase": "WaitingForLag", "outcome": "", "reason": ""},
+		},
+		"a block without a runID has no runID key": {
+			pf:   &v1beta1.PlannedFailoverStatus{Phase: v1beta1.PlannedFailoverPhaseFailed},
+			want: map[string]string{"phase": "Failed", "outcome": "", "reason": ""},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -619,6 +633,40 @@ func TestPlannedFailoverOperationProjection(t *testing.T) {
 			fg.Status.PlannedFailover = tc.pf
 			if got := plannedFailoverOperation(fg); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("plannedFailoverOperation = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPlannedFailoverOperationJSON pins the wire shape of
+// operations.plannedFailover: phase, outcome and reason are always present,
+// runID and waitReason only when set.
+func TestPlannedFailoverOperationJSON(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pf   *v1beta1.PlannedFailoverStatus
+		want string
+	}{
+		"no run": {want: `{"outcome":"","phase":"","reason":""}`},
+		"admitting": {
+			pf: &v1beta1.PlannedFailoverStatus{RunID: "6f1c2a4e", Phase: v1beta1.PlannedFailoverPhaseAdmitting,
+				Admission: &v1beta1.PlannedFailoverAdmission{WaitReason: v1beta1.PlannedFailoverWaitTargetNotReady}},
+			want: `{"outcome":"","phase":"Admitting","reason":"TargetNotReady","runID":"6f1c2a4e","waitReason":"TargetNotReady"}`,
+		},
+		"failed": {
+			pf: &v1beta1.PlannedFailoverStatus{RunID: "6f1c2a4e", Phase: v1beta1.PlannedFailoverPhaseFailed,
+				Result: &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeManualRecoveryRequired, Reason: v1beta1.PlannedFailoverReasonForeignWritable}},
+			want: `{"outcome":"ManualRecoveryRequired","phase":"Failed","reason":"ForeignWritable","runID":"6f1c2a4e"}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fg := &v1beta1.MysqlFailoverGroup{}
+			fg.Status.PlannedFailover = tc.pf
+			got, err := json.Marshal(plannedFailoverOperation(fg))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("operations.plannedFailover = %s; want %s", got, tc.want)
 			}
 		})
 	}
