@@ -95,6 +95,68 @@ func TestReconcilePlannedFailover_NoopTerminalStatusWithoutAnnotation(t *testing
 	}
 }
 
+// A terminal block that still keeps the digest of a decided request makes
+// a pass due without a request annotation; the pass clears the digest (the
+// leftover is gone) and then nothing is due.
+func TestReconcilePlannedFailover_DecidedRequestDigestCleared(t *testing.T) {
+	fg := plannedFailoverFG("")
+	now := metav1.Now()
+	fg.Status.PlannedFailover = &v1beta1.PlannedFailoverStatus{RunID: "run-0", Revision: 3, Phase: v1beta1.PlannedFailoverPhaseSucceeded,
+		TargetSite: "pdx", StartTime: now, Result: &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeSucceeded, CompletionTime: now},
+		DecidedRequestDigest: plannedRequestDigest("iad")}
+	r, _ := pfReconciler(t, fg)
+	if !plannedFailoverInFlightDue(fg) {
+		t.Fatal("a terminal block keeping a decided request's digest needs a pass")
+	}
+	if _, err := r.reconcilePlannedFailover(context.Background(), fg); err != nil {
+		t.Fatal(err)
+	}
+	got := fetchFG(t, r, fgNN(fg))
+	if pf := got.Status.PlannedFailover; pf.DecidedRequestDigest != "" || pf.Revision != 4 || pf.Phase != v1beta1.PlannedFailoverPhaseSucceeded {
+		t.Fatalf("block after the pass = %+v, want the digest cleared and nothing else changed", pf)
+	}
+	if plannedFailoverPassDue(got) {
+		t.Fatal("a pass is still due after the digest was cleared")
+	}
+}
+
+// stampDecidedRequest records the request annotation the object carries
+// on a terminal record that ends a run, and nothing on a rewrite of a
+// record that is already terminal.
+func TestStampDecidedRequest(t *testing.T) {
+	terminal := &v1beta1.PlannedFailoverStatus{RunID: "run-1", Phase: v1beta1.PlannedFailoverPhaseFailed,
+		Result: &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeRolledBack}}
+	live := &v1beta1.PlannedFailoverStatus{RunID: "run-1", Phase: v1beta1.PlannedFailoverPhaseRollingBack}
+	for _, tc := range []struct {
+		name    string
+		request *string
+		cur     *v1beta1.PlannedFailoverStatus
+		kept    string
+		want    string
+	}{
+		{name: "ends a run with a request present", request: new("pdx"), cur: live, want: plannedRequestDigest("pdx")},
+		{name: "ends a run with no request", cur: live, kept: "stale", want: ""},
+		{name: "a new run's first record", request: new("pdx"), cur: nil, want: plannedRequestDigest("pdx")},
+		{name: "replaces another run's terminal record", request: new("pdx"),
+			cur: &v1beta1.PlannedFailoverStatus{RunID: "run-0", Phase: v1beta1.PlannedFailoverPhaseSucceeded}, want: plannedRequestDigest("pdx")},
+		{name: "rewrites its own terminal record", request: new("pdx"), cur: terminal, kept: "", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &v1beta1.MysqlFailoverGroup{}
+			if tc.request != nil {
+				base.Annotations = map[string]string{v1beta1.PlannedFailoverAnnotation: *tc.request}
+			}
+			base.Status.PlannedFailover = tc.cur
+			next := terminal.DeepCopy()
+			next.DecidedRequestDigest = tc.kept
+			stampDecidedRequest(base, next)
+			if next.DecidedRequestDigest != tc.want {
+				t.Fatalf("digest = %q, want %q", next.DecidedRequestDigest, tc.want)
+			}
+		})
+	}
+}
+
 // Accept → Admitting with the run's settings snapshotted, the annotation
 // removed and a PlannedFailoverStarted Event.
 func TestReconcilePlannedFailover_AcceptStampsAdmitting(t *testing.T) {

@@ -196,6 +196,7 @@ func (e *PlannedFailoverEngine) ackPass(ctx context.Context, fg *v1beta1.MysqlFa
 			final = final.DeepCopy()
 		}
 		final.Revision = pf.Revision + 1
+		stampDecidedRequest(fg, final)
 	}
 	if final != nil || hold.FromStatus {
 		out, err := e.store.ClearHold(ctx, fg, hold.RunID, final)
