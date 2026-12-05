@@ -376,6 +376,48 @@ else
   warn "No default StorageClass found — applying storageclass.yaml as-is (rancher.io/local-path)"
   kubectl apply -f "$SCRIPT_DIR/manifests/storageclass.yaml"
 fi
+
+# The local-path provisioner (k3d, kind, minikube's storage-provisioner-rancher
+# addon) creates and deletes each volume's directory with a helper pod pinned
+# to the volume's node. The operator taints the nodes of read-only sites
+# (<namespace>.db-readonly.bloodraven.shipstream.io/<group>:NoExecute), so a
+# helper pod that does not tolerate it is evicted and a claim that binds after
+# the taint stays Pending (#294). The key names the group, and scenarios create
+# other groups, so the helper pod tolerates every taint: it is already pinned
+# to its node and lives seconds. The provisioner reads helperPod.yaml at start,
+# hence the restart when it changes. cmd/playground-chaos reset does the same.
+tolerate_taints_in_local_path_helper() {
+  local ns="$1" current normalized patched tmp
+  current=$(kubectl -n "$ns" get configmap local-path-config -o go-template='{{index .data "helperPod.yaml"}}')
+  if [[ -z "$current" || "$current" == "<no value>" ]]; then
+    warn "local-path-config in $ns has no helperPod.yaml; not changing it"
+    return 0
+  fi
+  tmp=$(mktemp)
+  printf '%s\n' "$current" >"$tmp"
+  normalized=$(kubectl patch --local -f "$tmp" --type=merge -p '{}' -o yaml)
+  patched=$(kubectl patch --local -f "$tmp" --type=merge \
+    -p '{"spec":{"tolerations":[{"operator":"Exists"}]}}' -o yaml)
+  if [[ "$patched" == "$normalized" ]]; then
+    rm -f "$tmp"
+    ok "local-path helper pod in $ns already tolerates every taint"
+    return 0
+  fi
+  printf '%s\n' "$patched" >"$tmp"
+  kubectl -n "$ns" patch configmap local-path-config --type=merge -p "{\"data\":$(
+    kubectl create configmap local-path-config --from-file=helperPod.yaml="$tmp" --dry-run=client -o jsonpath='{.data}'
+  )}"
+  rm -f "$tmp"
+  if kubectl -n "$ns" get deployment local-path-provisioner >/dev/null 2>&1; then
+    kubectl -n "$ns" rollout restart deployment/local-path-provisioner
+    kubectl -n "$ns" rollout status deployment/local-path-provisioner --timeout=120s
+  fi
+  ok "local-path helper pod in $ns tolerates every taint"
+}
+for ns in $(kubectl get configmap -A --field-selector metadata.name=local-path-config \
+  -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}'); do
+  tolerate_taints_in_local_path_helper "$ns"
+done
 sed "s|image: bloodraven-dns-webhook|image: ${IMG_PREFIX}bloodraven-dns-webhook|" \
   "$SCRIPT_DIR/manifests/external-dns.yaml" | kubectl apply -f -
 kubectl apply -f "$SCRIPT_DIR/manifests/dashboard-rbac.yaml"
@@ -449,8 +491,8 @@ sed "s|image: bloodraven-dashboard|image: ${IMG_PREFIX}bloodraven-dashboard|" \
 info "Waiting for MySQL PVCs to bind..."
 PVCS_BOUND=0
 for i in $(seq 1 180); do
-  # Clear taints each second: local-path helper pods do not tolerate the
-  # operator's readonly taint, and one eviction can stall provisioning.
+  # Clear taints each second. The local-path helper pod tolerates them now
+  # (above); this stays for provisioners whose helper pods do not.
   for node in $(kubectl get nodes -o name 2>/dev/null); do
     kubectl taint "$node" bloodraven-playground.db-readonly.bloodraven.shipstream.io/playground- 2>/dev/null || true
   done
