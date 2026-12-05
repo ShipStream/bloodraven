@@ -319,6 +319,105 @@ func TestRoleTimelineDropsStaleObservation(t *testing.T) {
 	}
 }
 
+// heldProber is stubRoleChecker whose next probe, once armed, reads the
+// server and then waits for release before it returns: a probe the
+// scheduler or the network delays after MySQL answered.
+type heldProber struct {
+	*stubRoleChecker
+	mu      sync.Mutex
+	armed   bool
+	read    chan struct{}
+	release chan struct{}
+}
+
+func (p *heldProber) ProbeRole(ctx context.Context) (RoleObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return RoleObservation{}, err
+	}
+	obs, err := p.stubRoleChecker.ProbeRole(ctx)
+	p.mu.Lock()
+	hold := p.armed
+	p.armed = false
+	p.mu.Unlock()
+	if hold {
+		close(p.read)
+		<-p.release
+	}
+	return obs, err
+}
+
+// Role probes from different goroutines are fed in the order they read
+// the server. A probe that read the server read-only and returned after a
+// later probe saw it writable once ended the episode that probe had begun:
+// the next writable observation then began another one, with a second
+// promotion record, and an older writable state fed after a newer one
+// passed for an incarnation change.
+func TestRoleProbesFeedInReadOrder(t *testing.T) {
+	ctx := context.Background()
+	role := &heldProber{stubRoleChecker: &stubRoleChecker{readOnly: true, serverUUID: hintSIDA, serverID: 102, gtidExecuted: hintSIDA + ":1-5"},
+		armed: true, read: make(chan struct{}), release: make(chan struct{})}
+	a := newTestArchiver(promotionFixture(t), "iad", role, newMemStore(), slog.Default())
+
+	older := make(chan struct{})
+	go func() { defer close(older); _, _, _ = a.sampleRole(ctx) }()
+	<-role.read // it read the server read-only
+	role.mu.Lock()
+	role.readOnly = false
+	role.mu.Unlock()
+	newer := make(chan struct{})
+	go func() { defer close(newer); _, _, _ = a.sampleRole(ctx) }()
+	// The newer probe waits for the older one to return. Without that it
+	// would be fed first; the wait only gives it the time to.
+	select {
+	case <-newer:
+		t.Error("a probe ran while another one had not returned")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(role.release)
+	<-older
+	<-newer
+	s := a.roles.snapshot()
+	if s.state != roleWritable || s.epoch != 1 || !s.readOnlyObserved || s.readOnlyBefore != hintSIDA+":1-5" {
+		t.Fatalf("timeline after a read-only and a later writable read: %+v, want writable in epoch 1 after the read-only observation", s)
+	}
+}
+
+// A probe that waits for the slot and whose context ends first feeds
+// nothing; a probe's own timeout starts once it holds the slot.
+func TestRoleProbeWaitsForTheSlot(t *testing.T) {
+	ctx := context.Background()
+	role := &heldProber{stubRoleChecker: &stubRoleChecker{readOnly: true, serverUUID: hintSIDA, serverID: 102, gtidExecuted: hintSIDA + ":1-5"},
+		armed: true, read: make(chan struct{}), release: make(chan struct{})}
+	a := newTestArchiver(promotionFixture(t), "iad", role, newMemStore(), slog.Default())
+	held := make(chan struct{})
+	go func() { defer close(held); _, _, _ = a.sampleRole(ctx) }()
+	<-role.read
+
+	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, _, err := a.sampleRole(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probe that never got the slot: %v, want its context's error", err)
+	}
+	if s := a.roles.snapshot(); s.state != roleUnknown {
+		t.Fatalf("a probe that did not run was fed: %+v", s)
+	}
+
+	timed := make(chan error, 1)
+	go func() {
+		_, _, err := a.sampleRoleWithin(ctx, 20*time.Millisecond)
+		timed <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // longer than its timeout, spent waiting
+	close(role.release)
+	<-held
+	if err := <-timed; err != nil {
+		t.Fatalf("probe that waited past its timeout for the slot: %v", err)
+	}
+	if s := a.roles.snapshot(); s.state != roleReadOnly {
+		t.Fatalf("timeline: %+v, want read-only", s)
+	}
+}
+
 // The record holds the gtid_executed of the read-only observation of the
 // same server directly before the episode (N5), and nothing otherwise.
 func TestPromotionRecordReadOnlyGTIDExecuted(t *testing.T) {
