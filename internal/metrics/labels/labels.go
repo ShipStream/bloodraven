@@ -71,50 +71,13 @@ func PlannedFailoverOutcome(o v1beta1.PlannedFailoverOutcome) string {
 	return kebab(string(o))
 }
 
-// PlannedFailoverReason is the reason label of
-// bloodraven_planned_failover_outcomes_total and
-// bloodraven_automatic_failover_held: the kebab-case of an API reason,
-// "none" for no reason, or "other" for a value outside the enum.
-func PlannedFailoverReason(r v1beta1.PlannedFailoverReason) string {
-	switch {
-	case r == "":
-		return LabelNone
-	case !slices.Contains(plannedFailoverReasons, r):
-		return LabelOther
-	}
-	return kebab(string(r))
-}
-
-// LabelNone and LabelOther are the planned-failover reason values for no
-// reason and for a value outside the API enum.
-const (
-	LabelNone  = "none"
-	LabelOther = "other"
-)
+// LabelOther is the outcome label value for a value outside the API enum.
+const LabelOther = "other"
 
 var plannedFailoverOutcomes = []v1beta1.PlannedFailoverOutcome{
 	v1beta1.PlannedFailoverOutcomeSucceeded, v1beta1.PlannedFailoverOutcomeNotStarted, v1beta1.PlannedFailoverOutcomeRolledBack,
 	v1beta1.PlannedFailoverOutcomeSourceLeftFenced, v1beta1.PlannedFailoverOutcomePromotedUnconfirmed,
 	v1beta1.PlannedFailoverOutcomeManualRecoveryRequired,
-}
-
-var plannedFailoverReasons = []v1beta1.PlannedFailoverReason{
-	v1beta1.PlannedFailoverReasonInvalidAnnotation, v1beta1.PlannedFailoverReasonUnknownSite,
-	v1beta1.PlannedFailoverReasonTargetNotPromotable, v1beta1.PlannedFailoverReasonAlreadyActive,
-	v1beta1.PlannedFailoverReasonTargetUnhealthy, v1beta1.PlannedFailoverReasonDivergentTarget,
-	v1beta1.PlannedFailoverReasonKeyringRotation, v1beta1.PlannedFailoverReasonCooldownActive,
-	v1beta1.PlannedFailoverReasonConcurrentOperation, v1beta1.PlannedFailoverReasonInvalidFailoverState,
-	v1beta1.PlannedFailoverReasonCanceled, v1beta1.PlannedFailoverReasonAdmissionTimeout,
-	v1beta1.PlannedFailoverReasonAuthorityChanged, v1beta1.PlannedFailoverReasonLegacyRunRefused,
-	v1beta1.PlannedFailoverReasonFenceFailed, v1beta1.PlannedFailoverReasonSourceLost,
-	v1beta1.PlannedFailoverReasonSourceUnfenced, v1beta1.PlannedFailoverReasonTargetLost,
-	v1beta1.PlannedFailoverReasonForeignWritable, v1beta1.PlannedFailoverReasonPeerUnreadable,
-	v1beta1.PlannedFailoverReasonLagTimeout, v1beta1.PlannedFailoverReasonInvalidGTID,
-	v1beta1.PlannedFailoverReasonDragonflySyncTimeout, v1beta1.PlannedFailoverReasonDragonflyPromotionFailed,
-	v1beta1.PlannedFailoverReasonTargetChanged, v1beta1.PlannedFailoverReasonPromotionAborted,
-	v1beta1.PlannedFailoverReasonPromotionUnconfirmed, v1beta1.PlannedFailoverReasonManagerUnavailable,
-	v1beta1.PlannedFailoverReasonStatusStalled, v1beta1.PlannedFailoverReasonManualRecoveryPending,
-	v1beta1.PlannedFailoverReasonExecuteFailed, v1beta1.PlannedFailoverReasonInternalError,
 }
 
 // SiteStates are the bloodraven_site_state label values, in the order the

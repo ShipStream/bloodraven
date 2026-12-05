@@ -157,12 +157,12 @@ spec:
           # recovery and DNS reconciliation stay held for the group until
           # a human resolves the sites and acknowledges the hold. It never
           # ends by itself; for: 1m only rides out a scrape gap.
-          expr: max by (namespace, group, reason) (bloodraven_automatic_failover_held) == 1
+          expr: max by (namespace, group) (bloodraven_automatic_failover_held) == 1
           for: 1m
           labels:
             severity: critical
           annotations:
-            summary: Automatic failover is held for {{ $labels.namespace }}/{{ $labels.group }} ({{ $labels.reason }})
+            summary: Automatic failover is held for {{ $labels.namespace }}/{{ $labels.group }}
             description: >-
               A planned failover of {{ $labels.namespace }}/{{ $labels.group }} ended
               ManualRecoveryRequired. Automatic failover and the other cross-site actions

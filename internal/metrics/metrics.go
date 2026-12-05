@@ -156,12 +156,15 @@ var (
 	// PlannedFailoversTotal, by outcome and reason
 	// (status.plannedFailover.result). It is a separate family so that the
 	// labels of bloodraven_planned_failovers_total, which dashboards and
-	// recording rules select on, stay as they are. Both labels are bounded:
-	// values outside the API enums are reported as "other", and a run with
-	// no reason (every Succeeded run) as "none".
+	// recording rules select on, stay as they are. outcome is the kebab-case
+	// of result.outcome ("other" outside the enum); reason is result.reason
+	// as the API spells it, like every reason label, and empty for a run
+	// without one (every Succeeded run). Both are bounded by the API enums:
+	// the CRD validates status, and a terminal marker keeps only enum
+	// reasons.
 	PlannedFailoverOutcomesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "bloodraven_planned_failover_outcomes_total",
-		Help: "Total admin-triggered planned failovers by the run's result.outcome and result.reason, in kebab-case.",
+		Help: "Total admin-triggered planned failovers by the run's result.outcome (kebab-case) and result.reason (empty for none).",
 	}, []string{"outcome", "reason"})
 
 	// PlannedFailoverAdmissionWaitSeconds is the time from a run's
@@ -211,11 +214,12 @@ var (
 	// AutomaticFailoverHeld is 1 while a planned-failover automation hold
 	// stands on a group (status.plannedFailoverHold, a True
 	// AutomaticFailoverHeld condition, or a ManualRecoveryRequired terminal
-	// marker). No series exists for a group without a hold.
+	// marker). No series exists for a group without a hold. The held run
+	// and its reason are in status.plannedFailoverHold.
 	AutomaticFailoverHeld = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "bloodraven_automatic_failover_held",
-		Help: "1 while a planned-failover automation hold (AutomaticFailoverHeld) stands on a failover group. reason is the held run's result.reason in kebab-case.",
-	}, []string{"namespace", "group", "reason"})
+		Help: "1 while a planned-failover automation hold (AutomaticFailoverHeld) stands on a failover group.",
+	}, []string{"namespace", "group"})
 
 	SplitBrainAutoResolveTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "bloodraven_split_brain_auto_resolve_total",
@@ -679,16 +683,15 @@ func Register(reg prometheus.Registerer) {
 		RolloutStallsTotal, RolloutCompletionsTotal, RolloutRecordNotStored)
 }
 
-// SetAutomaticFailoverHeld makes reason the group's only hold series.
-func SetAutomaticFailoverHeld(namespace, group, reason string) {
-	AutomaticFailoverHeld.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "group": group})
-	AutomaticFailoverHeld.WithLabelValues(namespace, group, reason).Set(1)
+// SetAutomaticFailoverHeld records a standing hold on the group.
+func SetAutomaticFailoverHeld(namespace, group string) {
+	AutomaticFailoverHeld.WithLabelValues(namespace, group).Set(1)
 }
 
 // DeleteAutomaticFailoverHeld removes the group's hold series: the hold
 // ended, or the group is gone.
 func DeleteAutomaticFailoverHeld(namespace, group string) {
-	AutomaticFailoverHeld.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "group": group})
+	AutomaticFailoverHeld.DeleteLabelValues(namespace, group)
 }
 
 // DeletePlannedFailoverGroup removes the group-scoped planned-failover

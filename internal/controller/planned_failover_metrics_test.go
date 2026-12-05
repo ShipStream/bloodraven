@@ -342,9 +342,9 @@ func TestSettlementOutcomeLabel(t *testing.T) {
 func TestReconcilerPlannedSinkMetrics(t *testing.T) {
 	sink := reconcilerPlannedSink{r: &MysqlFailoverGroupReconciler{}}
 	nn := types.NamespacedName{Namespace: "ns-sink", Name: "orders"}
-	outcomes := metrics.PlannedFailoverOutcomesTotal.WithLabelValues("rolled-back", "lag-timeout")
+	outcomes := metrics.PlannedFailoverOutcomesTotal.WithLabelValues("rolled-back", "LagTimeout")
 	results := metrics.PlannedFailoversTotal.WithLabelValues("pdx-sink", "rolled-back")
-	none := metrics.PlannedFailoverOutcomesTotal.WithLabelValues("succeeded", "none")
+	none := metrics.PlannedFailoverOutcomesTotal.WithLabelValues("succeeded", "")
 	o0, r0, n0 := testutil.ToFloat64(outcomes), testutil.ToFloat64(results), testutil.ToFloat64(none)
 
 	sink.RunTerminal(nn, &v1beta1.PlannedFailoverStatus{TargetSite: "pdx-sink", Result: &v1beta1.PlannedFailoverResult{
@@ -352,7 +352,7 @@ func TestReconcilerPlannedSinkMetrics(t *testing.T) {
 	sink.RunTerminal(nn, &v1beta1.PlannedFailoverStatus{TargetSite: "pdx-sink", Result: &v1beta1.PlannedFailoverResult{
 		Outcome: v1beta1.PlannedFailoverOutcomeSucceeded}})
 	if testutil.ToFloat64(outcomes)-o0 != 1 || testutil.ToFloat64(results)-r0 != 1 || testutil.ToFloat64(none)-n0 != 1 {
-		t.Fatalf("outcomes +%v, results +%v, succeeded/none +%v; want +1 each",
+		t.Fatalf("outcomes +%v, results +%v, succeeded with no reason +%v; want +1 each",
 			testutil.ToFloat64(outcomes)-o0, testutil.ToFloat64(results)-r0, testutil.ToFloat64(none)-n0)
 	}
 
@@ -399,7 +399,7 @@ func TestAutomaticFailoverHeldMetricSync(t *testing.T) {
 					l[p.GetName()] = p.GetValue()
 				}
 				if l["namespace"] == fg.Namespace && l["group"] == fg.Name {
-					out[l["reason"]] = m.GetGauge().GetValue()
+					out[l["group"]] = m.GetGauge().GetValue()
 				}
 			}
 		}
@@ -417,7 +417,7 @@ func TestAutomaticFailoverHeldMetricSync(t *testing.T) {
 	setPlannedHold(&fg.Status, v1beta1.PlannedFailoverHold{RunID: "run-1", Reason: v1beta1.PlannedFailoverReasonForeignWritable,
 		HoldTime: metav1.Now()}, 1)
 	syncAutomaticFailoverHeldMetric(fg)
-	if got := held(fg); len(got) != 1 || got["foreign-writable"] != 1 {
+	if got := held(fg); len(got) != 1 || got[fg.Name] != 1 {
 		t.Fatalf("series with a status hold = %v", got)
 	}
 
@@ -427,12 +427,11 @@ func TestAutomaticFailoverHeldMetricSync(t *testing.T) {
 		t.Fatalf("series after the acknowledgement = %v", got)
 	}
 
-	// A True condition without the hold record still holds (fail closed),
-	// with no reason to report.
+	// A True condition without the hold record still holds (fail closed).
 	apimeta.SetStatusCondition(&fg.Status.Conditions, metav1.Condition{Type: v1beta1.ConditionAutomaticFailoverHeld,
 		Status: metav1.ConditionTrue, Reason: v1beta1.ReasonPlannedFailoverManualRecoveryRequired})
 	syncAutomaticFailoverHeldMetric(fg)
-	if got := held(fg); len(got) != 1 || got["none"] != 1 {
+	if got := held(fg); len(got) != 1 || got[fg.Name] != 1 {
 		t.Fatalf("series with a bare condition = %v", got)
 	}
 
@@ -445,7 +444,7 @@ func TestAutomaticFailoverHeldMetricSync(t *testing.T) {
 // Reconciling a group that is gone removes its hold and watermark series.
 func TestReconcileForgetsPlannedFailoverMetricsOfDeletedGroup(t *testing.T) {
 	nn := types.NamespacedName{Namespace: "ns-gone", Name: "orders"}
-	metrics.SetAutomaticFailoverHeld(nn.Namespace, nn.Name, "execute-failed")
+	metrics.SetAutomaticFailoverHeld(nn.Namespace, nn.Name)
 	metrics.PlannedFailoverWatermarkMismatchTotal.WithLabelValues(nn.Namespace, nn.Name).Inc()
 	t.Cleanup(func() { forgetPlannedFailoverMetrics(nn) })
 	r := &MysqlFailoverGroupReconciler{Client: fake.NewClientBuilder().WithScheme(testScheme()).Build(), Scheme: testScheme()}
@@ -466,5 +465,21 @@ func TestReconcileForgetsPlannedFailoverMetricsOfDeletedGroup(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The outcome counter's reason label is the API reason itself, empty for
+// none, and empty for a value outside the enum, so it stays bounded.
+func TestPlannedReasonLabel(t *testing.T) {
+	for _, r := range plannedFailoverReasons {
+		if got := plannedReasonLabel(r); got != string(r) {
+			t.Errorf("%s -> %q", r, got)
+		}
+	}
+	if got := plannedReasonLabel(""); got != "" {
+		t.Errorf("no reason -> %q, want empty", got)
+	}
+	if got := plannedReasonLabel("SomethingNew"); got != "" {
+		t.Errorf("unknown reason -> %q, want empty", got)
 	}
 }

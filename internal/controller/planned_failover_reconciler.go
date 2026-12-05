@@ -277,7 +277,7 @@ func (s reconcilerPlannedSink) RunTerminal(_ types.NamespacedName, pf *v1beta1.P
 	if pf.Result != nil {
 		metrics.PlannedFailoversTotal.WithLabelValues(pf.TargetSite, labels.PlannedFailoverResult(pf.Result.Outcome)).Inc()
 		metrics.PlannedFailoverOutcomesTotal.WithLabelValues(labels.PlannedFailoverOutcome(pf.Result.Outcome),
-			labels.PlannedFailoverReason(pf.Result.Reason)).Inc()
+			plannedReasonLabel(pf.Result.Reason)).Inc()
 	}
 	if !pf.StartTime.IsZero() && pf.Result != nil {
 		if d := pf.Result.CompletionTime.Sub(pf.StartTime.Time); d > 0 {
@@ -306,6 +306,19 @@ func (s reconcilerPlannedSink) WatermarkMismatch(nn types.NamespacedName) {
 	metrics.PlannedFailoverWatermarkMismatchTotal.WithLabelValues(nn.Namespace, nn.Name).Inc()
 }
 
+// plannedReasonLabel is the reason label of
+// bloodraven_planned_failover_outcomes_total: r as the API spells it, or ""
+// for no reason and for a value outside the enum, so the label stays
+// bounded by the enum.
+func plannedReasonLabel(r v1beta1.PlannedFailoverReason) string {
+	for _, c := range plannedFailoverReasons {
+		if c == r {
+			return string(c)
+		}
+	}
+	return ""
+}
+
 // syncAutomaticFailoverHeldMetric exports the group's automation hold, read
 // from fg as the reconcile loaded it: one series while a hold stands (any
 // durable form PlannedHoldFrom reads), none otherwise. Every status write
@@ -313,8 +326,8 @@ func (s reconcilerPlannedSink) WatermarkMismatch(nn types.NamespacedName) {
 // acknowledgement; a deleted group's series is removed by
 // forgetPlannedFailoverMetrics.
 func syncAutomaticFailoverHeldMetric(fg *v1beta1.MysqlFailoverGroup) {
-	if hold := PlannedHoldFrom(fg); hold != nil {
-		metrics.SetAutomaticFailoverHeld(fg.Namespace, fg.Name, labels.PlannedFailoverReason(hold.Reason))
+	if PlannedHoldFrom(fg) != nil {
+		metrics.SetAutomaticFailoverHeld(fg.Namespace, fg.Name)
 		return
 	}
 	metrics.DeleteAutomaticFailoverHeld(fg.Namespace, fg.Name)

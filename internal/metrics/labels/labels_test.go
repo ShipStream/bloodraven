@@ -80,20 +80,6 @@ func TestEnumLabelValuesAreDocumented(t *testing.T) {
 		{"bloodraven_planned_failover_outcomes_total{outcome}", "PlannedFailoverOutcome", func(v string) string { return PlannedFailoverOutcome(v1beta1.PlannedFailoverOutcome(v)) },
 			map[string]string{"Succeeded": "succeeded", "NotStarted": "not-started", "RolledBack": "rolled-back", "SourceLeftFenced": "source-left-fenced",
 				"PromotedUnconfirmed": "promoted-unconfirmed", "ManualRecoveryRequired": "manual-recovery-required"}, nil},
-		{"bloodraven_planned_failover_outcomes_total{reason}, bloodraven_automatic_failover_held{reason}", "PlannedFailoverReason",
-			func(v string) string { return PlannedFailoverReason(v1beta1.PlannedFailoverReason(v)) },
-			map[string]string{"InvalidAnnotation": "invalid-annotation", "UnknownSite": "unknown-site", "TargetNotPromotable": "target-not-promotable",
-				"AlreadyActive": "already-active", "TargetUnhealthy": "target-unhealthy", "DivergentTarget": "divergent-target",
-				"KeyringRotation": "keyring-rotation", "CooldownActive": "cooldown-active", "ConcurrentOperation": "concurrent-operation",
-				"InvalidFailoverState": "invalid-failover-state", "Canceled": "canceled", "AdmissionTimeout": "admission-timeout",
-				"AuthorityChanged": "authority-changed", "LegacyRunRefused": "legacy-run-refused", "FenceFailed": "fence-failed",
-				"SourceLost": "source-lost", "SourceUnfenced": "source-unfenced", "TargetLost": "target-lost",
-				"ForeignWritable": "foreign-writable", "PeerUnreadable": "peer-unreadable", "LagTimeout": "lag-timeout",
-				"InvalidGTID": "invalid-gtid", "DragonflySyncTimeout": "dragonfly-sync-timeout",
-				"DragonflyPromotionFailed": "dragonfly-promotion-failed", "TargetChanged": "target-changed",
-				"PromotionAborted": "promotion-aborted", "PromotionUnconfirmed": "promotion-unconfirmed",
-				"ManagerUnavailable": "manager-unavailable", "StatusStalled": "status-stalled",
-				"ManualRecoveryPending": "manual-recovery-pending", "ExecuteFailed": "execute-failed", "InternalError": "internal-error"}, nil},
 	} {
 		enum := apiEnumValues(t, tc.apiType)
 		var mapped []string
@@ -125,13 +111,10 @@ func TestEnumLabelValuesAreDocumented(t *testing.T) {
 	}
 }
 
-// The planned-failover outcome and reason labels stay inside a bounded set:
-// no reason is "none", and a value outside the API enum (a hand-written
-// terminal marker) is "other", never a new label value.
-func TestPlannedFailoverLabelsBounded(t *testing.T) {
+// The planned-failover outcome label stays inside a bounded set: a value
+// outside the API enum is "other", never a new label value.
+func TestPlannedFailoverOutcomeLabelBounded(t *testing.T) {
 	for _, tc := range []struct{ name, got, want string }{
-		{"no reason", PlannedFailoverReason(""), "none"},
-		{"unknown reason", PlannedFailoverReason("SomethingNew"), "other"},
 		{"unknown outcome", PlannedFailoverOutcome("SomethingNew"), "other"},
 		{"empty outcome", PlannedFailoverOutcome(""), "other"},
 	} {

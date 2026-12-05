@@ -69,8 +69,8 @@ func TestPlannedFailoverMetricsContract(t *testing.T) {
 		labels   []string
 	}{
 		{"bloodraven_planned_failover_outcomes_total", dto.MetricType_COUNTER,
-			func() { PlannedFailoverOutcomesTotal.WithLabelValues("rolled-back", "lag-timeout").Inc() },
-			func() { PlannedFailoverOutcomesTotal.DeleteLabelValues("rolled-back", "lag-timeout") },
+			func() { PlannedFailoverOutcomesTotal.WithLabelValues("rolled-back", "LagTimeout").Inc() },
+			func() { PlannedFailoverOutcomesTotal.DeleteLabelValues("rolled-back", "LagTimeout") },
 			[]string{"outcome", "reason"}},
 		{"bloodraven_planned_failover_admission_wait_seconds", dto.MetricType_HISTOGRAM,
 			func() { PlannedFailoverAdmissionWaitSeconds.WithLabelValues("pdx").Observe(1) },
@@ -89,9 +89,9 @@ func TestPlannedFailoverMetricsContract(t *testing.T) {
 			func() { PlannedFailoverWatermarkMismatchTotal.DeleteLabelValues("ns", "g") },
 			[]string{"namespace", "group"}},
 		{"bloodraven_automatic_failover_held", dto.MetricType_GAUGE,
-			func() { SetAutomaticFailoverHeld("ns", "g", "foreign-writable") },
+			func() { SetAutomaticFailoverHeld("ns", "g") },
 			func() { DeleteAutomaticFailoverHeld("ns", "g") },
-			[]string{"namespace", "group", "reason"}},
+			[]string{"namespace", "group"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -114,32 +114,19 @@ func TestPlannedFailoverMetricsContract(t *testing.T) {
 	}
 }
 
-// A group has at most one hold series: a new reason replaces the old one,
-// and deleting the group's planned-failover series removes it and the
-// group's watermark counter, leaving other groups alone.
-func TestAutomaticFailoverHeldOneSeriesPerGroup(t *testing.T) {
+// Deleting a group's planned-failover series removes its hold and
+// watermark series and leaves other groups alone.
+func TestDeletePlannedFailoverGroup(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(AutomaticFailoverHeld, PlannedFailoverWatermarkMismatchTotal)
 	t.Cleanup(func() {
 		DeletePlannedFailoverGroup("ns", "a")
 		DeletePlannedFailoverGroup("ns", "b")
 	})
-	SetAutomaticFailoverHeld("ns", "a", "execute-failed")
-	SetAutomaticFailoverHeld("ns", "a", "foreign-writable")
-	SetAutomaticFailoverHeld("ns", "b", "none")
-	PlannedFailoverWatermarkMismatchTotal.WithLabelValues("ns", "a").Inc()
-	PlannedFailoverWatermarkMismatchTotal.WithLabelValues("ns", "b").Inc()
-
-	held := gatherOne(t, reg, "bloodraven_automatic_failover_held")
-	got := map[string]string{}
-	for _, m := range held.Metric {
-		l := labelMap(m)
-		got[l["group"]] = l["reason"]
+	for _, g := range []string{"a", "b"} {
+		SetAutomaticFailoverHeld("ns", g)
+		PlannedFailoverWatermarkMismatchTotal.WithLabelValues("ns", g).Inc()
 	}
-	if !reflect.DeepEqual(got, map[string]string{"a": "foreign-writable", "b": "none"}) {
-		t.Fatalf("hold series = %v, want one per group with the latest reason", got)
-	}
-
 	DeletePlannedFailoverGroup("ns", "a")
 	for _, family := range []string{"bloodraven_automatic_failover_held", "bloodraven_planned_failover_watermark_mismatch_total"} {
 		f := gatherOne(t, reg, family)
