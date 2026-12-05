@@ -701,6 +701,9 @@ type TopologyManager struct {
 	updateStallRetryAt  time.Time
 	updateStallGen      uint64
 	updateStallChecking bool
+	// stallRechecks tracks recheckUpdateStall's goroutine through its
+	// status emission, which runs after updateStallChecking is cleared.
+	stallRechecks sync.WaitGroup
 
 	// Bootstrap orchestration. When bootstrap is nil or bootstrapCfg.ReplUser is
 	// empty, auto-bootstrap is disabled. bootstrapPhase/bootstrapErr are protected by mu.
@@ -4851,7 +4854,9 @@ func (tm *TopologyManager) recheckUpdateStall(ctx context.Context) {
 		}
 		return
 	}
+	tm.stallRechecks.Add(1)
 	go func() {
+		defer tm.stallRechecks.Done()
 		ready := probe == nil
 		if probe != nil {
 			probeCtx, cancel := context.WithTimeout(ctx, podReadinessProbeTimeout)
