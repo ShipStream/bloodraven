@@ -1131,50 +1131,71 @@ type ownershipVerdict struct {
 	failReason, pendingReason, message string
 }
 
-// ownershipConflict reports whether a higher-ranked live MysqlDatabase on
-// the same group already claims this CR's database name or owner principal.
-// A peer's owner username is taken from its status when recorded and from
-// its Secret otherwise: status alone has a blind spot for peers that have
-// not reconciled yet, and arbitration must not depend on whether the other
-// CR happened to run first. When the peer's Secret cannot be read, the
-// verdict is pending — failing open here would let two CRs share one MySQL
-// account until the peer's first reconcile.
+// ownershipConflict reports whether a live MysqlDatabase on the same group
+// already claims this CR's database name or owner principal.
+//
+// A name a sibling has recorded in its status — as its owner, its pending
+// rotation target, or a users[] ledger entry — is a persisted claim, and the
+// first persisted claim wins whatever the two CRs' ages: until this CR has
+// recorded the owner name itself, any sibling's record of it is a conflict.
+// This is the users[] claim guard's rule applied to the owner. Without it a
+// sibling that stamped its write-ahead record and has not created the
+// account yet, or that is mid-rotation to the name, would see this CR create
+// the account, adopt it as its own, and the two would take turns resetting
+// its password.
+//
+// Between CRs that have not both recorded the name, age decides (the older
+// CR wins). A higher-ranked peer's owner username is taken from its status
+// when recorded and from its Secret otherwise: status alone has a blind spot
+// for peers that have not reconciled yet, and arbitration must not depend on
+// whether the other CR happened to run first. When the peer's Secret cannot
+// be read, the verdict is pending — failing open here would let two CRs
+// share one MySQL account until the peer's first reconcile. A peer's Secret
+// does not outrank a name this CR has already recorded: the peer would only
+// hit PreExistingOwnerUser on the account, and failing this CR over a
+// newcomer's intention would park a working tenant.
 func (r *MysqlDatabaseReconciler) ownershipConflict(ctx context.Context, mdb *v1beta1.MysqlDatabase, ownerUser string) (ownershipVerdict, error) {
 	var list v1beta1.MysqlDatabaseList
 	if err := r.List(ctx, &list, client.InNamespace(mdb.Namespace)); err != nil {
 		return ownershipVerdict{}, fmt.Errorf("list mysqldatabases for conflict check: %w", err)
 	}
+	selfRecorded := ownNameRecorded(&mdb.Status, ownerUser)
 	for i := range list.Items {
 		other := &list.Items[i]
 		if other.Name == mdb.Name || !other.DeletionTimestamp.IsZero() ||
 			other.Spec.FailoverGroupRef.Name != mdb.Spec.FailoverGroupRef.Name {
 			continue
 		}
-		if !mdbOutranks(other, mdb) {
-			continue // we outrank; the other CR reports the conflict
-		}
-		if other.Spec.DatabaseName == mdb.Spec.DatabaseName {
+		outranked := mdbOutranks(other, mdb)
+		if outranked && other.Spec.DatabaseName == mdb.Spec.DatabaseName {
 			return ownershipVerdict{failReason: v1beta1.ReasonDatabaseNameConflict, message: fmt.Sprintf(
 				"MysqlDatabase %q already declares database %q on group %q; two CRs must not manage one database (deletionPolicy: Delete on either would drop the other's data)",
 				other.Name, mdb.Spec.DatabaseName, mdb.Spec.FailoverGroupRef.Name)}, nil
 		}
-		if other.Spec.Owner.SecretName == mdb.Spec.Owner.SecretName {
+		if outranked && other.Spec.Owner.SecretName == mdb.Spec.Owner.SecretName {
 			return ownershipVerdict{failReason: v1beta1.ReasonOwnerConflict, message: fmt.Sprintf(
 				"MysqlDatabase %q already shares owner Secret %q on group %q; each MysqlDatabase must own a distinct user (deleting one CR would drop the other's credential)",
 				other.Name, mdb.Spec.Owner.SecretName, mdb.Spec.FailoverGroupRef.Name)}, nil
 		}
-		peerUser := other.Status.OwnerUser
-		if peerUser == "" {
-			var err error
-			peerUser, err = r.ownerUsernameFromSecret(ctx, other)
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					return ownershipVerdict{pendingReason: v1beta1.ReasonPeerOwnerSecretMissing, message: fmt.Sprintf(
-						"higher-ranked MysqlDatabase %q's owner Secret %q cannot be read; deferring until the ownership check against it can be complete",
-						other.Name, other.Spec.Owner.SecretName)}, nil
-				}
-				return ownershipVerdict{}, fmt.Errorf("read owner secret of MysqlDatabase %q: %w", other.Name, err)
+		if how, claimed := recordedPrincipalClaim(&other.Status, ownerUser); claimed && (!selfRecorded || outranked) {
+			return ownershipVerdict{failReason: v1beta1.ReasonOwnerConflict, message: fmt.Sprintf(
+				"MysqlDatabase %q already claims MySQL user %q (%s) on group %q; each MysqlDatabase must own a distinct user (deleting one CR would drop the other's credential)",
+				other.Name, ownerUser, how, mdb.Spec.FailoverGroupRef.Name)}, nil
+		}
+		if !outranked {
+			continue // we outrank; the other CR reports the conflict
+		}
+		if other.Status.OwnerUser != "" || selfRecorded {
+			continue // a recorded owner was compared above
+		}
+		peerUser, err := r.ownerUsernameFromSecret(ctx, other)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return ownershipVerdict{pendingReason: v1beta1.ReasonPeerOwnerSecretMissing, message: fmt.Sprintf(
+					"higher-ranked MysqlDatabase %q's owner Secret %q cannot be read; deferring until the ownership check against it can be complete",
+					other.Name, other.Spec.Owner.SecretName)}, nil
 			}
+			return ownershipVerdict{}, fmt.Errorf("read owner secret of MysqlDatabase %q: %w", other.Name, err)
 		}
 		if peerUser == ownerUser {
 			return ownershipVerdict{failReason: v1beta1.ReasonOwnerConflict, message: fmt.Sprintf(
@@ -1791,21 +1812,32 @@ func siblingPrincipalClaimIn(list *v1beta1.MysqlDatabaseList, selfName, groupNam
 			other.Spec.FailoverGroupRef.Name != groupName {
 			continue
 		}
-		if other.Status.OwnerUser == username || other.Status.PendingOwnerUser == username {
-			return other.Name, "owner", true
+		if how, ok := recordedPrincipalClaim(&other.Status, username); ok {
+			return other.Name, how, true
 		}
 		for _, g := range other.Spec.Grants {
 			if g.Username == username {
 				return other.Name, "spec.grants[]", true
 			}
 		}
-		for _, s := range other.Status.AppliedUsers {
-			if s.Username == username || s.PendingUsername == username {
-				return other.Name, "status.appliedUsers", true
-			}
-		}
 	}
 	return "", "", false
+}
+
+// recordedPrincipalClaim reports whether a CR's status records username as a
+// principal it manages: its owner or pending owner, or a users[] ledger
+// entry's current or pending name. These are the persisted claims; how names
+// the surface for events and messages.
+func recordedPrincipalClaim(st *v1beta1.MysqlDatabaseStatus, username string) (how string, claimed bool) {
+	if st.OwnerUser == username || st.PendingOwnerUser == username {
+		return "owner", true
+	}
+	for _, s := range st.AppliedUsers {
+		if s.Username == username || s.PendingUsername == username {
+			return "status.appliedUsers", true
+		}
+	}
+	return "", false
 }
 
 // preflightResult is what the adoption preflight observed.
@@ -2644,7 +2676,7 @@ func (r *MysqlDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: mysqlDatabaseMaxConcurrentReconciles}).
-		For(&v1beta1.MysqlDatabase{}).
+		For(&v1beta1.MysqlDatabase{}, builder.WithPredicates(mysqlDatabaseChangedPredicate())).
 		Watches(&v1beta1.MysqlFailoverGroup{},
 			handler.EnqueueRequestsFromMapFunc(r.mapGroupToDatabases),
 			builder.WithPredicates(groupActiveSiteChangedPredicate())).
@@ -2664,6 +2696,22 @@ const mdbSecretNamesIndex = ".mysqldatabase.secretNames"
 
 // mdbFailoverGroupRefIndex is the cache index key for spec.failoverGroupRef.name.
 const mdbFailoverGroupRefIndex = ".spec.failoverGroupRef.name"
+
+// mysqlDatabaseChangedPredicate drops the CR's own status-only updates. Every
+// status write the reconciler makes is an update event on the CR; without
+// this filter a failure whose status differs between attempts (a dial error,
+// or a write-ahead stamp to Applying followed by Failed) re-runs the
+// reconcile as soon as it is written, and the Pending and Failed requeue
+// intervals never apply. Spec edits and deletion move metadata.generation;
+// annotation and label edits pass too, so a manual poke still wakes the CR.
+// Creates and deletes always pass.
+func mysqlDatabaseChangedPredicate() predicate.Predicate {
+	return predicate.Or[client.Object](
+		predicate.GenerationChangedPredicate{},
+		predicate.AnnotationChangedPredicate{},
+		predicate.LabelChangedPredicate{},
+	)
+}
 
 // secretDataChangedPredicate drops Secret update events whose Data did not
 // change. ESO and friends re-apply Secrets on their refresh interval whether

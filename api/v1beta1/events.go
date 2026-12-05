@@ -1494,10 +1494,12 @@ const (
 	// this CR created it, so adoption is refused. The CR is `Failed` with
 	// `Ready=False/DatabasePreExists`; re-checked every minute.
 	EventDatabasePreExists = ReasonDatabasePreExists
-	// An older `MysqlDatabase` on the same group shares this CR's owner
-	// Secret or owner MySQL user. This CR is `Failed` with
-	// `Ready=False/OwnerConflict` before any SQL runs; give each
-	// `MysqlDatabase` a distinct owner.
+	// Another `MysqlDatabase` on the same group claims this CR's owner: an
+	// older one shares its owner Secret or owner MySQL user, or any one
+	// has already recorded the username in its status (as its owner,
+	// pending owner or `users[]` ledger entry) before this CR did. This CR
+	// is `Failed` with `Ready=False/OwnerConflict` before any SQL runs;
+	// give each `MysqlDatabase` a distinct owner.
 	EventOwnerConflict = ReasonOwnerConflict
 	// The owner Secret names a group-level principal (`root`,
 	// `replicator`, a MySQL system account or a `spec.credentials` user).
