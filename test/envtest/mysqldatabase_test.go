@@ -783,11 +783,13 @@ func TestMysqlDatabase_StatusWritesDoNotWakeTheReconciler(t *testing.T) {
 		t.Fatal(err)
 	}
 	var dials atomic.Int64
+	var firstDialAt atomic.Int64 // unix nanos
 	r := &controller.MysqlDatabaseReconciler{
 		Client:   mgr.GetClient(),
 		Scheme:   scheme,
 		Recorder: record.NewFakeRecorder(1024),
 		OpenDB: func(user, password, addr, tlsConfigName string) (*sql.DB, error) {
+			firstDialAt.CompareAndSwap(0, time.Now().UnixNano())
 			return nil, fmt.Errorf("dial tcp %s: connection refused (attempt %d)", addr, dials.Add(1))
 		},
 	}
@@ -802,47 +804,68 @@ func TestMysqlDatabase_StatusWritesDoNotWakeTheReconciler(t *testing.T) {
 		<-done
 	})
 
-	waitForDial := func(after int64, why string) {
+	// A Pending retry comes back no sooner than 15s after the attempt that
+	// scheduled it (pendingRequeueDelay: [15s, 45s)). Every wake below must
+	// land before the earliest retry the first attempt scheduled, or a
+	// broken watch would pass on the timer instead.
+	const minPendingRetry = 15 * time.Second
+	waitForDial := func(after int64, why string, byRetry bool) {
 		t.Helper()
 		deadline := time.Now().Add(30 * time.Second)
+		if byRetry {
+			deadline = time.Unix(0, firstDialAt.Load()).Add(minPendingRetry - 500*time.Millisecond)
+		}
 		for dials.Load() <= after {
 			if time.Now().After(deadline) {
-				t.Fatalf("the MysqlDatabase was not reconciled %s", why)
+				t.Fatalf("the MysqlDatabase was not reconciled %s before the earliest scheduled retry", why)
 			}
-			time.Sleep(50 * time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
 		}
 	}
-	waitForDial(0, "after create")
-	// Each attempt wrote a new Pending message. Give a loop time to show.
+	// waitForStatus waits until the attempt's Pending message is persisted,
+	// so the next edit does not race that status write.
+	waitForStatus := func(attempt int64) *v1beta1.MysqlDatabase {
+		t.Helper()
+		want := fmt.Sprintf("(attempt %d)", attempt)
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			var got v1beta1.MysqlDatabase
+			if err := k8sClient.Get(ctx, nn, &got); err != nil {
+				t.Fatal(err)
+			}
+			if c := mysqlDatabaseReadyCondition(&got); c != nil && c.Reason == v1beta1.ReasonPrimaryUnavailable &&
+				strings.Contains(c.Message, want) {
+				return &got
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("status never recorded %s: %+v", want, mysqlDatabaseReadyCondition(&got))
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
+	waitForDial(0, "after create", false)
+	// Each attempt writes a new Pending message. Give a loop time to show.
 	time.Sleep(3 * time.Second)
 	if n := dials.Load(); n > 1 {
 		t.Fatalf("the primary was dialled %d times within 3s of one create: the reconciler reacts to its own status writes", n)
 	}
-	var got v1beta1.MysqlDatabase
-	if err := k8sClient.Get(ctx, nn, &got); err != nil {
-		t.Fatal(err)
-	}
-	if c := mysqlDatabaseReadyCondition(&got); c == nil || c.Reason != v1beta1.ReasonPrimaryUnavailable ||
-		!strings.Contains(c.Message, "attempt 1") {
-		t.Fatalf("Ready = %+v, want PrimaryUnavailable from the first dial", c)
-	}
+	got := waitForStatus(1)
 
 	// A spec change still wakes it at once.
-	before := dials.Load()
+	base := got.DeepCopy()
 	got.Spec.Grants = []v1beta1.MysqlDatabaseGrant{{Username: "maester", Privileges: []v1beta1.MysqlPrivilege{"SELECT"}}}
-	if err := k8sClient.Update(ctx, &got); err != nil {
+	if err := k8sClient.Patch(ctx, got, client.MergeFrom(base)); err != nil {
 		t.Fatal(err)
 	}
-	waitForDial(before, "after a spec change")
+	waitForDial(1, "after a spec change", true)
+	got = waitForStatus(2)
 
 	// So does an annotation, the usual manual poke.
-	before = dials.Load()
-	if err := k8sClient.Get(ctx, nn, &got); err != nil {
-		t.Fatal(err)
-	}
+	base = got.DeepCopy()
 	got.Annotations = map[string]string{"example.com/poke": "1"}
-	if err := k8sClient.Update(ctx, &got); err != nil {
+	if err := k8sClient.Patch(ctx, got, client.MergeFrom(base)); err != nil {
 		t.Fatal(err)
 	}
-	waitForDial(before, "after an annotation change")
+	waitForDial(2, "after an annotation change", true)
 }
