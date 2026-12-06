@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/metadata"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -40,6 +41,9 @@ type s74Run struct {
 	observer  *pacedObserver
 	base      pacedSample
 	upgradeAt time.Time
+	// ownerRefs are the dependents that named their owner through
+	// shipstream.io/v1alpha1 before the upgrade (#300).
+	ownerRefs []ownerrefs.Dependent
 }
 
 var (
@@ -200,6 +204,20 @@ func s74Upgrade(ctx context.Context, env *runner.Env, run *s74Run) error {
 		}
 	}
 	run.base = base
+	// v1.7.0 named every owner through v1alpha1: without such references
+	// before the upgrade, s74VerifyOwnerRefs would prove nothing. A PVC is
+	// required among them, the kind the operator only creates.
+	stale, err := s74StaleOwnerRefs(ctx, env)
+	if err != nil {
+		return fmt.Errorf("read the owner references before the upgrade: %w", err)
+	}
+	if len(stale.Stale) == 0 || !strings.Contains(ownerrefs.ByKind(stale.Stale), "PersistentVolumeClaim=") {
+		return fmt.Errorf("before the upgrade, the dependents naming their owner through %s are [%s], want at least one PersistentVolumeClaim: this cluster does not run the previous release",
+			v1beta1.DeprecatedGroupVersion, ownerrefs.ByKind(stale.Stale))
+	}
+	run.ownerRefs = stale.Stale
+	env.Capture.Measure(fmt.Sprintf("before the upgrade, %d dependents name their owner through %s (%s)",
+		len(stale.Stale), v1beta1.DeprecatedGroupVersion, ownerrefs.ByKind(stale.Stale)))
 	run.observer = pacedStartObserver(env.Kube, env.Namespace, run.groups)
 	run.upgradeAt = time.Now()
 
@@ -329,6 +347,20 @@ func s74VerifyFinal(ctx context.Context, env *runner.Env, run *s74Run) error {
 	return nil
 }
 
+// s74StaleOwnerRefs scans the namespace for owner references through
+// shipstream.io/v1alpha1. A kind that could not be listed is an error.
+func s74StaleOwnerRefs(ctx context.Context, env *runner.Env) (ownerrefs.Scan, error) {
+	mc, err := metadata.NewForConfig(env.Kube.Config)
+	if err != nil {
+		return ownerrefs.Scan{}, err
+	}
+	scan, err := ownerrefs.Find(ctx, mc, env.Namespace)
+	if err == nil && len(scan.Unchecked) > 0 {
+		err = fmt.Errorf("kinds not checked: %v", scan.Unchecked)
+	}
+	return scan, err
+}
+
 // s74VerifyOwnerRefs checks that the upgraded operator rewrote every owner
 // reference v1.7.0 wrote through shipstream.io/v1alpha1 (#300): on the
 // objects it updates, and on those it only creates (PVCs, finished Jobs,
@@ -336,7 +368,12 @@ func s74VerifyFinal(ctx context.Context, env *runner.Env, run *s74Run) error {
 // It runs before migrate-storage (scenario 78), so the operator alone must
 // have done it. A reference left behind would keep the garbage collector
 // from resolving its owner once a release stops serving v1alpha1.
-func s74VerifyOwnerRefs(ctx context.Context, env *runner.Env, _ *s74Run) error {
+//
+// Each dependent recorded before the upgrade that still exists must be the
+// same object (its UID), and its references must differ only in the
+// apiVersion: an object replaced, or a reference dropped, does not pass as
+// rewritten. At least one PersistentVolumeClaim must be among them.
+func s74VerifyOwnerRefs(ctx context.Context, env *runner.Env, run *s74Run) error {
 	mc, err := metadata.NewForConfig(env.Kube.Config)
 	if err != nil {
 		return err
@@ -347,37 +384,96 @@ func s74VerifyOwnerRefs(ctx context.Context, env *runner.Env, _ *s74Run) error {
 	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	var last ownerrefs.Scan
+	var lastErr error
 	for {
-		scan, err := ownerrefs.Find(waitCtx, mc, env.Namespace)
-		if err == nil && len(scan.Unchecked) > 0 {
-			err = fmt.Errorf("kinds not checked: %v", scan.Unchecked)
-		}
+		scan, err := s74StaleOwnerRefs(waitCtx, env)
 		if err == nil {
 			last = scan
 			if len(scan.Stale) == 0 {
-				checked := 0
-				for _, n := range scan.Checked {
-					checked += n
-				}
-				env.Capture.Measure(fmt.Sprintf("%d objects of the operator's dependent kinds in %s; none names its owner through %s",
-					checked, env.Namespace, v1beta1.DeprecatedGroupVersion))
-				return nil
+				break
 			}
+		} else if waitCtx.Err() == nil {
+			lastErr = err
 		}
 		select {
 		case <-waitCtx.Done():
-			if err != nil {
-				return fmt.Errorf("owner references could not be checked: %w", err)
+			if len(last.Stale) > 0 {
+				var stale []string
+				for _, d := range last.Stale {
+					stale = append(stale, d.String())
+				}
+				return fmt.Errorf("%d object(s) still name their owner through %s after the upgrade (%s): %s",
+					len(last.Stale), v1beta1.DeprecatedGroupVersion, ownerrefs.ByKind(last.Stale), strings.Join(stale, "; "))
 			}
-			var stale []string
-			for _, d := range last.Stale {
-				stale = append(stale, d.String())
-			}
-			return fmt.Errorf("%d object(s) still name their owner through an old version after the upgrade (%s): %s",
-				len(last.Stale), ownerrefs.ByKind(last.Stale), strings.Join(stale, "; "))
+			return fmt.Errorf("owner references could not be checked: %v", lastErr)
 		case <-time.After(5 * time.Second):
 		}
 	}
+	checked := 0
+	for _, n := range last.Checked {
+		checked += n
+	}
+
+	kept, gone, pvcs := 0, 0, 0
+	var problems []string
+	for _, d := range run.ownerRefs {
+		list, err := mc.Resource(d.Resource.GVR()).Namespace(d.Namespace).List(ctx, metav1.ListOptions{FieldSelector: "metadata.name=" + d.Name})
+		if err != nil {
+			return fmt.Errorf("read %s %s/%s: %w", d.Resource.Kind, d.Namespace, d.Name, err)
+		}
+		if len(list.Items) == 0 {
+			gone++
+			continue
+		}
+		obj := list.Items[0]
+		if obj.UID != d.UID {
+			problems = append(problems, fmt.Sprintf("%s %s/%s was replaced (UID %s, was %s)", d.Resource.Kind, d.Namespace, d.Name, obj.UID, d.UID))
+			continue
+		}
+		if p := s74RewrittenOnly(d.Refs, obj.OwnerReferences); p != "" {
+			problems = append(problems, fmt.Sprintf("%s %s/%s: %s", d.Resource.Kind, d.Namespace, d.Name, p))
+			continue
+		}
+		kept++
+		if d.Resource.Kind == "PersistentVolumeClaim" {
+			pvcs++
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("%d dependent(s) recorded before the upgrade were not rewritten in place: %s", len(problems), strings.Join(problems, "; "))
+	}
+	if pvcs == 0 {
+		return fmt.Errorf("no PersistentVolumeClaim recorded before the upgrade is left to show its reference rewritten in place (%d kept, %d gone)", kept, gone)
+	}
+	env.Capture.Measure(fmt.Sprintf("%d objects of the operator's dependent kinds in %s; none names its owner through %s; %d of the %d recorded before the upgrade rewritten in place (%d PVCs), %d deleted since",
+		checked, env.Namespace, v1beta1.DeprecatedGroupVersion, kept, len(run.ownerRefs), pvcs, gone))
+	return nil
+}
+
+// s74RewrittenOnly says how after differs from before other than in the
+// apiVersion of the references to Bloodraven objects, or "" when it does
+// not.
+func s74RewrittenOnly(before, after []metav1.OwnerReference) string {
+	if len(before) != len(after) {
+		return fmt.Sprintf("%d owner references, were %d", len(after), len(before))
+	}
+	for i := range before {
+		want := before[i]
+		if ownerrefs.IsStale(want) {
+			want.APIVersion = ownerrefs.Target
+		}
+		got := after[i]
+		if got.APIVersion != want.APIVersion || got.Kind != want.Kind || got.Name != want.Name || got.UID != want.UID ||
+			!equalBoolPtr(got.Controller, want.Controller) || !equalBoolPtr(got.BlockOwnerDeletion, want.BlockOwnerDeletion) {
+			return fmt.Sprintf("owner reference %d is %s %s %s (%s), want %s %s %s (%s)", i, got.APIVersion, got.Kind, got.Name, got.UID,
+				want.APIVersion, want.Kind, want.Name, want.UID)
+		}
+	}
+	return ""
+}
+
+func equalBoolPtr(a, b *bool) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
 
 func s74Cleanup(ctx context.Context, env *runner.Env) error {

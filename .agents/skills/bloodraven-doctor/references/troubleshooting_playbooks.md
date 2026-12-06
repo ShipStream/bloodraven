@@ -1801,7 +1801,7 @@ Do not:
 - `kubectl get` on a Bloodraven kind prints `Warning: shipstream.io/v1alpha1 … is deprecated`.
 - A CRD update is refused with `status.storedVersions[…]: Invalid value: "v1alpha1": must appear in spec.versions`.
 - Groups carry a `NewerCRDDetected` Warning Event.
-- The operator logs WARN `CRD check: owner references name an old API version` at start.
+- The operator logs WARN `CRD check: owner references name an old API version` (the leader, shortly after it starts), or WARN `CRD check: owner references could not be checked`.
 
 ### Cause
 From v1.8.0 on every Bloodraven CRD serves `shipstream.io/v1beta1` (stored) and the deprecated `v1alpha1`, with one schema. Before it starts any controller, the operator compares the installed CRDs with the ones it was built with and validates every object of the five kinds against the installed schema:
@@ -1814,13 +1814,14 @@ During a chart upgrade the previous operator pod keeps running and keeps the lea
 
 Separately, objects created before the upgrade to v1.8.0 stay encoded as `v1alpha1` until `kubectl bloodraven migrate-storage` rewrites them, and `status.storedVersions` of each CRD lists both versions until then.
 
-The objects the operator created before v1.8.0 (site Deployments, PVCs, Services, ConfigMaps, Secrets, Jobs, CronJobs, Dragonfly StatefulSets, Leases, a group's `MysqlBackup` objects, the Jobs and Secrets of a backup or verification) also name their owner as `shipstream.io/v1alpha1` in `metadata.ownerReferences`. The operator rewrites them to `v1beta1` on the first reconcile of each owner after it starts, and `migrate-storage` rewrites them in every namespace. The warning at start lists the ones that remain. They are harmless while `v1alpha1` is served; once a release stops serving it, the garbage collector cannot resolve their owner, and deleting a group leaves them behind.
+The objects the operator created before v1.8.0 (site Deployments, StatefulSets, PVCs, Services, ConfigMaps, Secrets, Jobs, CronJobs, PodDisruptionBudgets, Leases, the schedule ServiceAccount, Role and RoleBinding, the DNSEndpoint, a group's `MysqlBackup` and `MysqlBackupVerification` objects, the Jobs and Secrets of a backup or verification) also name their owner as `shipstream.io/v1alpha1` in `metadata.ownerReferences`. The operator rewrites them to `v1beta1` on the first reconcile of each owner after it starts, retrying failures within minutes, and `migrate-storage` rewrites them in every namespace when the account also holds the owner reference ClusterRole. The leader's scan after start lists the ones that remain; with `partial=true` it could not read every kind. They are harmless while `v1alpha1` is served; once a release stops serving it, the garbage collector cannot resolve their owner, and deleting a group leaves them behind.
 
 ### Diagnostic steps
 1. Read what the check found. Each problem is one line:
    ```bash
    kubectl logs -n <operator-ns> deploy/bloodraven --previous | jq -c 'select(.msg | startswith("CRD check") or . == "refusing to start")'
    ```
+   `--previous` reads the pod that refused to start. The owner reference lines come from a running operator: read them without `--previous`.
    `subject` is a CRD name or `<Kind> <namespace>/<name>`; `detail` says what is missing or wrong.
 2. See what each CRD serves and stores:
    ```bash
@@ -1828,11 +1829,20 @@ The objects the operator created before v1.8.0 (site Deployments, PVCs, Services
    ```
    No `v1beta1` under `VERSIONS` with a v1.8.0 operator: the CRDs are v1.7.0's. `STORED` with both versions: the storage migration has not run.
 3. For a refused object, do **not** read it for old field names: the API server no longer shows them. The check's `detail` names the paths that are missing or of the wrong type.
-4. List the objects whose owner reference still names `v1alpha1` (read-only):
+4. List the objects whose owner reference still names `v1alpha1` (read-only). The preferred check is the command's own dry run, which reads metadata only, covers exactly the kinds the operator owns and reports a kind it could not read (it needs the owner reference ClusterRole's `list`):
    ```bash
-   kubectl get deploy,sts,svc,cm,secret,pvc,sa,pdb,job,cronjob,lease,role,rolebinding,mysqlbackups.shipstream.io,mysqlbackupverifications.shipstream.io -A -o json \
-     | jq -r '.items[] | select(any(.metadata.ownerReferences[]?; .apiVersion == "shipstream.io/v1alpha1")) | "\(.kind) \(.metadata.namespace)/\(.metadata.name)"'
+   kubectl bloodraven migrate-storage --dry-run
    ```
+   Without the plugin, per kind, metadata only (no Secret data is fetched). DNSEndpoint is listed only where external-dns is installed; a `kubectl` error on a kind means that kind was not checked:
+   ```bash
+   for r in deployments statefulsets services configmaps secrets persistentvolumeclaims serviceaccounts \
+       poddisruptionbudgets jobs cronjobs leases roles rolebindings mysqlbackups.shipstream.io \
+       mysqlbackupverifications.shipstream.io dnsendpoints.externaldns.k8s.io; do
+     kubectl get "$r" -A -o custom-columns='KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name,OWNERS:.metadata.ownerReferences[*].apiVersion,OWNERKINDS:.metadata.ownerReferences[*].kind' \
+       --no-headers 2>&1 | grep -E 'shipstream.io/v1alpha1|error|forbidden' || true
+   done
+   ```
+   Only a reference to `MysqlFailoverGroup`, `MysqlDatabase`, `MysqlBackup`, `MysqlBackupVerification` or `MysqlStandbyCluster` through `shipstream.io/v1alpha1` is Bloodraven's to rewrite.
 
 ### Safe remediation
 - **CRD older than the operator**: apply the CRDs of the release the operator runs, with server-side apply. The operator starts at its next restart. If the CRDs cannot be applied now, roll the chart back; the previous operator starts again.
@@ -1840,7 +1850,8 @@ The objects the operator created before v1.8.0 (site Deployments, PVCs, Services
 - **`NewerCRDDetected`**: finish the upgrade (upgrade the chart), or roll forward again after a rollback. The operator runs meanwhile, without the fields it does not know.
 - **`storedVersions` lists `v1alpha1`**: run `kubectl bloodraven migrate-storage --dry-run`, then without `--dry-run`, with an account bound to `examples/storage-migrator-clusterrole.yaml`. It lists objects that do not conform and missing permissions before it writes anything, and it can be run again.
 - **Deprecation warnings**: change `apiVersion` to `shipstream.io/v1beta1` in the manifests and scripts that still say `v1alpha1`. Nothing else changes.
-- **Owner references name `v1alpha1`**: run `kubectl bloodraven migrate-storage` (its step 6 rewrites them; `--dry-run` lists them). It changes only the `apiVersion` of such a reference. A reference that stays after a run, on a dependent whose owner exists, means the operator is not reconciling that owner: read its log for `owner references not rewritten`. On a cluster with the `OwnerReferencesPermissionEnforcement` admission plugin (OpenShift), the account also needs `delete` on the object to change its owner reference.
+- **Owner references name `v1alpha1`**: right after an upgrade, wait: the operator rewrites them for each owner it reconciles. If the warning stays after a restart, read the operator's log for `owner references not rewritten` (a refusal by RBAC or admission is retried hourly, any other failure within minutes). Then run `kubectl bloodraven migrate-storage` with an account bound to both `examples/storage-migrator-clusterrole.yaml` and `examples/owner-reference-migrator-clusterrole.yaml` (its step 6 rewrites them; `--dry-run` lists them). It changes only the `apiVersion` of such a reference. A reference that stays after that run is listed in its `Owner references not finished:` section with the reason, and the run exits non-zero; a reference that comes back after a clean run was written again by an older operator (a rollback) or a restore of objects. On a cluster with the `OwnerReferencesPermissionEnforcement` admission plugin (OpenShift), changing an owner reference also needs `delete` on the object: run the command as a cluster administrator, or add `delete` on the kinds the dry run lists.
+- **`CRD check: owner references could not be checked`**: with `kind`, the operator may not list that kind (RBAC maintained by hand: add the `list` rule from `config/rbac/role.yaml`); without it, the scan failed or timed out. Nothing is affected but the warning; `migrate-storage --dry-run` gives the same answer.
 
 Do not:
 - Set `crdCheck: warn` to get past an older CRD or a refused object. It makes the operator run against a schema that drops what it writes, or against objects it cannot decode.

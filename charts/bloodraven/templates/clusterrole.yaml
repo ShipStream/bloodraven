@@ -60,7 +60,9 @@ rules:
   # Per-group ServiceAccount, Role and RoleBinding for the backup and
   # verification schedule CronJob pods. The Role grants only verbs this
   # ClusterRole already holds (create mysqlbackups and
-  # mysqlbackupverifications, get mysqlfailovergroups).
+  # mysqlbackupverifications, get mysqlfailovergroups). list: the owner
+  # reference rewrite in each group's namespace and the leader's scan
+  # after start in every namespace (issue #300).
   - apiGroups: [""]
     resources: [serviceaccounts]
     verbs: [create, get, list, patch, update]

@@ -40,7 +40,7 @@ func podTemplate() corev1.PodTemplateSpec {
 	}
 }
 
-// dependentsOf returns one object of each kind the operator creates for a
+// groupDependents returns one object of each kind the operator creates for a
 // group, owned by owner through v1alpha1, not yet created.
 func groupDependents(ns string, owner client.Object) []client.Object {
 	ref := []metav1.OwnerReference{v1alpha1Ref(owner, "MysqlFailoverGroup")}
@@ -140,7 +140,9 @@ func v170Dependents(e *upgradeEnv, ns string) []client.Object {
 // reconciles, for every kind it owns, including the ones it only creates.
 // envtest runs no garbage collector, so what the rewrite is for (a delete of
 // the owner collecting its dependents once v1alpha1 is no longer served) is
-// proven by the upgrade E2E (scenario 74).
+// not proven here, nor by the upgrade E2E: scenario 74 proves only that
+// the references are rewritten in place before migrate-storage. The release
+// that removes v1alpha1 must prove the collection in a kind E2E.
 func TestEnvtest_OperatorRewritesOwnerReferences(t *testing.T) {
 	ns := "envtest-owner-refs"
 	ensureNamespace(t, ns)
