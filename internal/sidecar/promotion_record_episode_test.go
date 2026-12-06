@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
@@ -319,32 +320,72 @@ func TestRoleTimelineDropsStaleObservation(t *testing.T) {
 	}
 }
 
-// heldProber is stubRoleChecker whose next probe, once armed, reads the
-// server and then waits for release before it returns: a probe the
-// scheduler or the network delays after MySQL answered.
+// heldProber is stubRoleChecker whose next probe, once armed, either
+// reads the server and then waits for release before it returns (hold: a
+// probe the scheduler or the network delays after MySQL answered), or
+// never gets an answer and returns only when its context ends (hang: a
+// server that stops answering). Either closes read when it is under way.
 type heldProber struct {
 	*stubRoleChecker
-	mu      sync.Mutex
-	armed   bool
+	armMu   sync.Mutex
+	hold    bool
+	hang    bool
 	read    chan struct{}
 	release chan struct{}
+}
+
+func newHeldProber(readOnly bool) *heldProber {
+	return &heldProber{
+		stubRoleChecker: &stubRoleChecker{readOnly: readOnly, serverUUID: hintSIDA, serverID: 102, gtidExecuted: hintSIDA + ":1-5"},
+		read:            make(chan struct{}), release: make(chan struct{}),
+	}
+}
+
+func (p *heldProber) arm(hold, hang bool) {
+	p.armMu.Lock()
+	defer p.armMu.Unlock()
+	p.hold, p.hang = hold, hang
+}
+
+func (p *heldProber) setReadOnly(readOnly bool) {
+	p.stubRoleChecker.mu.Lock()
+	defer p.stubRoleChecker.mu.Unlock()
+	p.readOnly = readOnly
 }
 
 func (p *heldProber) ProbeRole(ctx context.Context) (RoleObservation, error) {
 	if err := ctx.Err(); err != nil {
 		return RoleObservation{}, err
 	}
+	p.armMu.Lock()
+	hold, hang := p.hold, p.hang
+	p.hold, p.hang = false, false
+	p.armMu.Unlock()
+	if hang {
+		close(p.read)
+		<-ctx.Done()
+		return RoleObservation{}, ctx.Err()
+	}
 	obs, err := p.stubRoleChecker.ProbeRole(ctx)
-	p.mu.Lock()
-	hold := p.armed
-	p.armed = false
-	p.mu.Unlock()
 	if hold {
 		close(p.read)
 		<-p.release
 	}
 	return obs, err
 }
+
+// probeAsync runs probe on a goroutine of its own and returns a channel
+// that yields its error once it returned.
+func probeAsync(probe func() error) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- probe() }()
+	return done
+}
+
+// The tests below run in a synctest bubble: synctest.Wait returns once
+// every other goroutine of the test is blocked, so "the second probe
+// waits for the slot" is established, not given time to happen, and the
+// probe timeouts run on the bubble's clock.
 
 // Role probes from different goroutines are fed in the order they read
 // the server. A probe that read the server read-only and returned after a
@@ -353,69 +394,155 @@ func (p *heldProber) ProbeRole(ctx context.Context) (RoleObservation, error) {
 // promotion record, and an older writable state fed after a newer one
 // passed for an incarnation change.
 func TestRoleProbesFeedInReadOrder(t *testing.T) {
-	ctx := context.Background()
-	role := &heldProber{stubRoleChecker: &stubRoleChecker{readOnly: true, serverUUID: hintSIDA, serverID: 102, gtidExecuted: hintSIDA + ":1-5"},
-		armed: true, read: make(chan struct{}), release: make(chan struct{})}
-	a := newTestArchiver(promotionFixture(t), "iad", role, newMemStore(), slog.Default())
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		role := newHeldProber(true)
+		role.arm(true, false)
+		a := newTestArchiver(promotionFixture(t), "iad", role, newMemStore(), slog.Default())
 
-	older := make(chan struct{})
-	go func() { defer close(older); _, _, _ = a.sampleRole(ctx) }()
-	<-role.read // it read the server read-only
-	role.mu.Lock()
-	role.readOnly = false
-	role.mu.Unlock()
-	newer := make(chan struct{})
-	go func() { defer close(newer); _, _, _ = a.sampleRole(ctx) }()
-	// The newer probe waits for the older one to return. Without that it
-	// would be fed first; the wait only gives it the time to.
-	select {
-	case <-newer:
-		t.Error("a probe ran while another one had not returned")
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(role.release)
-	<-older
-	<-newer
-	s := a.roles.snapshot()
-	if s.state != roleWritable || s.epoch != 1 || !s.readOnlyObserved || s.readOnlyBefore != hintSIDA+":1-5" {
-		t.Fatalf("timeline after a read-only and a later writable read: %+v, want writable in epoch 1 after the read-only observation", s)
-	}
+		older := probeAsync(func() error { _, _, err := a.sampleRole(ctx); return err })
+		<-role.read // it read the server read-only
+		role.setReadOnly(false)
+		newer := probeAsync(func() error { _, _, err := a.sampleRole(ctx); return err })
+		synctest.Wait()
+		select {
+		case <-newer:
+			close(role.release)
+			t.Fatal("a probe ran while another one had not returned")
+		default:
+		}
+		close(role.release)
+		if err := <-older; err != nil {
+			t.Fatalf("older probe: %v", err)
+		}
+		if err := <-newer; err != nil {
+			t.Fatalf("newer probe: %v", err)
+		}
+		s := a.roles.snapshot()
+		if s.state != roleWritable || s.epoch != 1 || !s.readOnlyObserved || s.readOnlyBefore != hintSIDA+":1-5" {
+			t.Fatalf("timeline after a read-only and a later writable read: %+v, want writable in epoch 1 after the read-only observation", s)
+		}
+	})
 }
 
 // A probe that waits for the slot and whose context ends first feeds
 // nothing; a probe's own timeout starts once it holds the slot.
 func TestRoleProbeWaitsForTheSlot(t *testing.T) {
-	ctx := context.Background()
-	role := &heldProber{stubRoleChecker: &stubRoleChecker{readOnly: true, serverUUID: hintSIDA, serverID: 102, gtidExecuted: hintSIDA + ":1-5"},
-		armed: true, read: make(chan struct{}), release: make(chan struct{})}
-	a := newTestArchiver(promotionFixture(t), "iad", role, newMemStore(), slog.Default())
-	held := make(chan struct{})
-	go func() { defer close(held); _, _, _ = a.sampleRole(ctx) }()
-	<-role.read
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		role := newHeldProber(true)
+		role.arm(true, false)
+		a := newTestArchiver(promotionFixture(t), "iad", role, newMemStore(), slog.Default())
+		held := probeAsync(func() error { _, _, err := a.sampleRole(ctx); return err })
+		<-role.read
+		released := false
+		defer func() {
+			if !released {
+				close(role.release)
+				<-held
+			}
+		}()
 
-	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	defer cancel()
-	if _, _, err := a.sampleRole(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("probe that never got the slot: %v, want its context's error", err)
-	}
-	if s := a.roles.snapshot(); s.state != roleUnknown {
-		t.Fatalf("a probe that did not run was fed: %+v", s)
-	}
+		waitCtx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		waiting := probeAsync(func() error { _, _, err := a.sampleRole(waitCtx); return err })
+		synctest.Wait() // it waits for the slot
+		time.Sleep(time.Second)
+		if err := <-waiting; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("probe that never got the slot: %v, want its context's error", err)
+		}
+		if s := a.roles.snapshot(); s.state != roleUnknown {
+			t.Fatalf("a probe that did not run was fed: %+v", s)
+		}
 
-	timed := make(chan error, 1)
-	go func() {
-		_, _, err := a.sampleRoleWithin(ctx, 20*time.Millisecond)
-		timed <- err
-	}()
-	time.Sleep(50 * time.Millisecond) // longer than its timeout, spent waiting
-	close(role.release)
-	<-held
-	if err := <-timed; err != nil {
-		t.Fatalf("probe that waited past its timeout for the slot: %v", err)
-	}
-	if s := a.roles.snapshot(); s.state != roleReadOnly {
-		t.Fatalf("timeline: %+v, want read-only", s)
-	}
+		timeout := time.Second
+		timed := probeAsync(func() error { _, _, err := a.sampleRoleWithin(ctx, 0, timeout); return err })
+		synctest.Wait()
+		time.Sleep(10 * timeout) // spent waiting for the slot
+		close(role.release)
+		released = true
+		if err := <-held; err != nil {
+			t.Fatalf("held probe: %v", err)
+		}
+		if err := <-timed; err != nil {
+			t.Fatalf("probe that waited past its timeout for the slot: %v", err)
+		}
+		if s := a.roles.snapshot(); s.state != roleReadOnly {
+			t.Fatalf("timeline: %+v, want read-only", s)
+		}
+	})
+}
+
+// Every probe that holds the slot is bounded, the scan's included (whose
+// context has no deadline): a server that stops answering the scan's
+// probe delays the sampler's by one probe interval, and the hung probe is
+// fed as a failure, which ends the episode, as when probes ran in
+// parallel.
+func TestHungRoleProbeReleasesTheSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		role := newHeldProber(false)
+		cfg := promotionFixture(t)
+		cfg.RoleProbeInterval = 5 * time.Second
+		a := newTestArchiver(cfg, "iad", role, newMemStore(), slog.Default())
+		if _, _, err := a.sampleRole(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if s := a.roles.snapshot(); s.state != roleWritable || s.epoch != 1 {
+			t.Fatalf("setup: %+v, want writable in epoch 1", s)
+		}
+
+		role.arm(false, true)
+		start := time.Now()
+		scan := probeAsync(func() error { _, _, err := a.sampleRole(ctx); return err }) // the scan's: no deadline
+		<-role.read
+		sampler := probeAsync(func() error { _, _, err := a.sampleRole(ctx); return err })
+		synctest.Wait()
+		if err := <-scan; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("hung probe: %v, want its timeout", err)
+		}
+		if took := time.Since(start); took != cfg.RoleProbeInterval {
+			t.Fatalf("hung probe held the slot for %s, want the probe interval %s", took, cfg.RoleProbeInterval)
+		}
+		if err := <-sampler; err != nil {
+			t.Fatalf("probe behind the hung one: %v", err)
+		}
+		if s := a.roles.snapshot(); s.state != roleWritable || s.epoch != 2 {
+			t.Fatalf("timeline after a hung probe and a writable one: %+v, want a new episode (epoch 2)", s)
+		}
+	})
+}
+
+// The promotion-set derivation's probe bounds its wait for the slot as
+// well: one that does not get it in time runs nothing, feeds nothing
+// (the episode goes on), and the record goes without a set instead of
+// waiting.
+func TestPromotionSetProbeBoundsItsWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		role := newHeldProber(false)
+		cfg := promotionFixture(t)
+		cfg.RoleProbeInterval = 10 * maxRoleProbeSpread
+		a := newTestArchiver(cfg, "iad", role, newMemStore(), slog.Default())
+		if _, _, err := a.sampleRole(ctx); err != nil {
+			t.Fatal(err)
+		}
+		role.arm(false, true)
+		hung := probeAsync(func() error { _, _, err := a.sampleRole(ctx); return err })
+		<-role.read
+		start := time.Now()
+		_, _, err := a.sampleRoleWithin(ctx, maxRoleProbeSpread, maxRoleProbeSpread)
+		if !errors.Is(err, errRoleProbeSlotBusy) {
+			t.Fatalf("derivation probe behind a hung one: %v, want %v", err, errRoleProbeSlotBusy)
+		}
+		if took := time.Since(start); took != maxRoleProbeSpread {
+			t.Fatalf("derivation probe waited %s, want %s", took, maxRoleProbeSpread)
+		}
+		if s := a.roles.snapshot(); s.state != roleWritable || s.epoch != 1 {
+			t.Fatalf("timeline after a probe that did not run: %+v, want the episode unchanged", s)
+		}
+		<-hung
+	})
 }
 
 // The record holds the gtid_executed of the read-only observation of the

@@ -89,7 +89,10 @@ const (
 // re-seed: a new incarnation). Each epoch is one writable episode with its
 // own promotion record. The sampler runs apart from the archive I/O, so an
 // episode boundary is seen, and the record's observation is timed, within
-// one probe interval even while a scan is busy.
+// one probe interval even while a scan is busy with archive I/O. Probes
+// run one at a time (sampleRoleWithin), each bounded by the probe
+// interval, so a scan's probe that hangs delays the sampler's by one
+// interval at most and is fed as a failure.
 type roleTimeline struct {
 	mu       sync.Mutex
 	epoch    uint64
@@ -177,9 +180,11 @@ type roleSnapshot struct {
 	confirm          *RoleObservation
 }
 
-// observe feeds one probe result. An observation that finished before the
-// latest one fed is stale and is dropped. Probes do not overlap
+// observe feeds one probe result. Probes do not overlap
 // (sampleRoleWithin), so the archiver feeds them in the order they read.
+// An observation that finished before the latest one fed is dropped as
+// stale: a defensive check (a clock stepped back, a direct feed), not the
+// ordering of probes.
 func (t *roleTimeline) observe(obs RoleObservation, complete bool, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -382,37 +387,58 @@ func (a *BinlogArchiver) probeRole(ctx context.Context) (obs RoleObservation, co
 	return obs, complete, err
 }
 
-// sampleRole probes the role and feeds the timeline. The role sampler
-// goroutine calls it every PEER_CHECK_INTERVAL; it touches no archive
-// state, so it never waits for archive I/O.
+// errRoleProbeSlotBusy: a probe with a bounded wait (sampleRoleWithin)
+// did not get the probe slot in time. It ran no probe and fed nothing.
+var errRoleProbeSlotBusy = errors.New("another role probe held the probe slot past this probe's wait bound")
+
+// sampleRole probes the role and feeds the timeline, the probe bounded by
+// PEER_CHECK_INTERVAL once it holds the probe slot. The role sampler
+// goroutine calls it every PEER_CHECK_INTERVAL and the scan before its
+// archive work; it touches no archive state, so it never waits for archive
+// I/O, only for another role probe (sampleRoleWithin).
 func (a *BinlogArchiver) sampleRole(ctx context.Context) (RoleObservation, bool, error) {
-	return a.sampleRoleWithin(ctx, 0)
+	return a.sampleRoleWithin(ctx, 0, 0)
 }
 
-// sampleRoleWithin is sampleRole with the probe bounded by timeout (0:
-// ctx alone). The sampler, the scan and the promotion-set derivation probe
-// from different goroutines, and one probe runs at a time, fed before the
-// next starts. The timeline orders observations by when their probe
-// returned, and the server read its state at some instant before that: two
-// probes that overlapped could return in the other order than they read,
-// and the older state, fed last, would pass for the newer one (an episode
-// ended or begun again, an incarnation change that never happened). The
+// sampleRoleWithin is sampleRole with the wait for the probe slot bounded
+// by wait (0: ctx alone) and the probe by timeout (0: PEER_CHECK_INTERVAL).
+// The sampler, the scan and the promotion-set derivation probe from
+// different goroutines, and one probe runs at a time, fed before the next
+// starts. The timeline orders observations by when their probe returned,
+// and the server read its state at some instant before that: two probes
+// that overlapped could return in the other order than they read, and the
+// older state, fed last, would pass for the newer one (an episode ended or
+// begun again, an incarnation change that never happened).
+//
+// Every probe is bounded once it holds the slot, so a server that stops
+// answering delays a waiting probe by at most the bound of the probes
+// ahead of it, and each of those feeds a failure that ends the episode,
+// as a timed-out probe of the sampler did when probes ran in parallel. The
 // timeout starts once this probe holds the slot, so waiting for another
-// probe never turns into a failed probe of this one.
-func (a *BinlogArchiver) sampleRoleWithin(ctx context.Context, timeout time.Duration) (RoleObservation, bool, error) {
+// probe never turns into a failed probe of this one: a probe whose
+// context ends, or whose wait bound passes, before it gets the slot runs
+// nothing and feeds nothing.
+func (a *BinlogArchiver) sampleRoleWithin(ctx context.Context, wait, timeout time.Duration) (RoleObservation, bool, error) {
 	slot := a.roles.probeSlot()
+	var waitExpired <-chan time.Time
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		waitExpired = timer.C
+	}
 	select {
 	case slot <- struct{}{}:
 	case <-ctx.Done():
-		// No probe ran: nothing to feed.
 		return RoleObservation{}, false, ctx.Err()
+	case <-waitExpired:
+		return RoleObservation{}, false, errRoleProbeSlotBusy
 	}
 	defer func() { <-slot }()
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
+	if timeout <= 0 {
+		timeout = roleProbeInterval(a.cfg)
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	obs, complete, err := a.probeRole(ctx)
 	a.roles.observe(obs, complete, err)
 	return obs, complete, err
@@ -420,15 +446,14 @@ func (a *BinlogArchiver) sampleRoleWithin(ctx context.Context, timeout time.Dura
 
 // runRoleSampler samples the role every PEER_CHECK_INTERVAL until ctx ends.
 func (a *BinlogArchiver) runRoleSampler(ctx context.Context) {
-	interval := roleProbeInterval(a.cfg)
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(roleProbeInterval(a.cfg))
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _, _ = a.sampleRoleWithin(ctx, interval)
+			_, _, _ = a.sampleRole(ctx)
 		}
 	}
 }
@@ -654,9 +679,14 @@ func (a *BinlogArchiver) promotionSet(ctx context.Context, snap roleSnapshot, fi
 	if !recorded.Contains(p) {
 		return "", "the binlog boundary holds transactions the record's gtid_executed lacks"
 	}
-	// The incarnation must be first's after the last file read.
-	obs, complete, err := a.sampleRoleWithin(ctx, maxRoleProbeSpread)
+	// The incarnation must be first's after the last file read. The wait
+	// for another probe is bounded as well as the probe, so the record
+	// never waits longer than that for its set: a wait past the bound
+	// feeds nothing and only leaves the set out.
+	obs, complete, err := a.sampleRoleWithin(ctx, maxRoleProbeSpread, maxRoleProbeSpread)
 	switch now := a.roles.snapshot(); {
+	case errors.Is(err, errRoleProbeSlotBusy):
+		return "", fmt.Sprintf("the role probe after the binlog headers were read could not start within %s: %v", maxRoleProbeSpread, err)
 	case err != nil:
 		return "", fmt.Sprintf("the role probe after the binlog headers were read failed: %v", err)
 	case !complete || obs.ReadOnly || !sameIncarnation(*first, obs) || now.state != roleWritable || now.epoch != snap.epoch:
