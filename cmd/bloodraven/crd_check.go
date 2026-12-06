@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/shipstream/bloodraven/internal/crdcompat"
 	"github.com/shipstream/bloodraven/internal/ownerrefs"
@@ -43,14 +44,16 @@ import (
 // The check writes nothing. A refusal names every problem and points at the
 // upgrade docs.
 //
-// After it, runOwnerRefCheck looks for objects whose owner references still
-// name a Bloodraven object through another version than the one this build
-// talks (issue #300): objects the operator created before v1.8.0. It only
-// warns. The version they name is still served, the operator rewrites them
-// as it reconciles their owners, and `kubectl bloodraven migrate-storage`
-// rewrites them in every namespace; they must be gone before a release
-// stops serving that version, or the garbage collector cannot resolve their
-// owner.
+// Once the manager runs, the leader runs runOwnerRefCheck: it looks for
+// objects whose owner references still name a Bloodraven object through
+// shipstream.io/v1alpha1 (issue #300), objects the operator created before
+// v1.8.0. It only warns, and runs beside the controllers, never before
+// them: a scan of every namespace must not hold the health endpoint, leader
+// election or failover automation. The version they name is still served,
+// the operator rewrites them as it reconciles their owners, and `kubectl
+// bloodraven migrate-storage` rewrites them in every namespace; they must
+// be gone before a release stops serving that version, or the garbage
+// collector cannot resolve their owner.
 
 const (
 	crdCheckEnforce = "enforce"
@@ -67,11 +70,13 @@ const (
 	msgCRDCheckRetry         = "CRD check could not be made; retrying"
 	msgCRDCheckOwnerRefs     = "CRD check: owner references name an old API version"
 	msgCRDCheckOwnerRefsSkip = "CRD check: owner references could not be checked"
+	msgCRDCheckOwnerRefsOK   = "CRD check: owner references checked"
 
 	crdCheckOwnerRefDocs = "https://bloodraven.dev/docs/configuration/crd-versioning#owner-references"
 	// ownerRefCheckTimeout bounds the owner reference scan. It lists the
-	// metadata of every object of the dependent kinds in the cluster.
-	ownerRefCheckTimeout = time.Minute
+	// metadata of every object of the dependent kinds in the cluster, beside
+	// the running controllers.
+	ownerRefCheckTimeout = 5 * time.Minute
 	// ownerRefCheckExamples is how many dependents the warning names.
 	ownerRefCheckExamples = 5
 
@@ -186,7 +191,9 @@ func reportCRDCheck(report crdcompat.StartupReport, mode string, logger *slog.Lo
 }
 
 // runOwnerRefCheck warns about the objects whose owner references name a
-// Bloodraven object through an old API version. It never stops the start.
+// Bloodraven object through shipstream.io/v1alpha1. It runs on the leader
+// once the manager has started (ownerRefCheckRunnable) and never stops
+// the operator.
 func runOwnerRefCheck(ctx context.Context, cfg *rest.Config, logger *slog.Logger) {
 	mc, err := metadata.NewForConfig(cfg)
 	if err != nil {
@@ -196,14 +203,30 @@ func runOwnerRefCheck(ctx context.Context, cfg *rest.Config, logger *slog.Logger
 	checkCtx, cancel := context.WithTimeout(ctx, ownerRefCheckTimeout)
 	defer cancel()
 	scan, err := ownerrefs.Find(checkCtx, mc, "")
+	if ctx.Err() != nil {
+		// The operator is stopping.
+		return
+	}
 	reportOwnerRefCheck(scan, err, logger)
 }
 
-// reportOwnerRefCheck logs the result of the owner reference scan.
+// ownerRefCheckRunnable runs runOwnerRefCheck once on the leader, after the
+// manager started. It is a leader election runnable (manager.RunnableFunc
+// does not opt out), so standby replicas do not scan the cluster.
+func ownerRefCheckRunnable(cfg *rest.Config, logger *slog.Logger) manager.RunnableFunc {
+	return func(ctx context.Context) error {
+		runOwnerRefCheck(ctx, cfg, logger)
+		return nil
+	}
+}
+
+// reportOwnerRefCheck logs the result of the owner reference scan. A scan
+// that could not read every kind still names what it found, marked
+// partial.
 func reportOwnerRefCheck(scan ownerrefs.Scan, err error, logger *slog.Logger) {
+	partial := err != nil || len(scan.Unchecked) > 0
 	if err != nil {
 		logger.Warn(msgCRDCheckOwnerRefsSkip, "error", err.Error())
-		return
 	}
 	kinds := make([]string, 0, len(scan.Unchecked))
 	for kind := range scan.Unchecked {
@@ -211,9 +234,19 @@ func reportOwnerRefCheck(scan ownerrefs.Scan, err error, logger *slog.Logger) {
 	}
 	sort.Strings(kinds)
 	for _, kind := range kinds {
+		if err != nil && errors.Is(scan.Unchecked[kind], err) {
+			continue
+		}
 		logger.Warn(msgCRDCheckOwnerRefsSkip, "kind", kind, "error", scan.Unchecked[kind].Error())
 	}
 	if len(scan.Stale) == 0 {
+		if !partial {
+			checked := 0
+			for _, n := range scan.Checked {
+				checked += n
+			}
+			logger.Info(msgCRDCheckOwnerRefsOK, "checked", checked, "apiVersion", ownerrefs.Target)
+		}
 		return
 	}
 	examples := make([]string, 0, ownerRefCheckExamples)
@@ -224,5 +257,5 @@ func reportOwnerRefCheck(scan ownerrefs.Scan, err error, logger *slog.Logger) {
 		examples = append(examples, d.String())
 	}
 	logger.Warn(msgCRDCheckOwnerRefs, "dependents", len(scan.Stale), "byKind", ownerrefs.ByKind(scan.Stale),
-		"examples", strings.Join(examples, "; "), "apiVersion", ownerrefs.Target, "docs", crdCheckOwnerRefDocs)
+		"examples", strings.Join(examples, "; "), "partial", partial, "apiVersion", ownerrefs.Target, "docs", crdCheckOwnerRefDocs)
 }

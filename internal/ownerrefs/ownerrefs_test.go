@@ -35,7 +35,12 @@ func TestStale(t *testing.T) {
 	}{
 		{name: "current", refs: []metav1.OwnerReference{ref(Target, "MysqlFailoverGroup", "a")}},
 		{name: "v1alpha1", refs: []metav1.OwnerReference{ref(old, "MysqlFailoverGroup", "a")}, want: []int{0}},
-		{name: "any other version of the group", refs: []metav1.OwnerReference{ref("shipstream.io/v2", "MysqlBackup", "a")}, want: []int{0}},
+		{name: "every Bloodraven kind", refs: []metav1.OwnerReference{ref(old, "MysqlFailoverGroup", "a"), ref(old, "MysqlDatabase", "b"),
+			ref(old, "MysqlBackup", "c"), ref(old, "MysqlBackupVerification", "d"), ref(old, "MysqlStandbyCluster", "e")}, want: []int{0, 1, 2, 3, 4}},
+		// Not Bloodraven's to rewrite: Target may not serve the kind, and a
+		// newer version must not be moved back.
+		{name: "a newer version", refs: []metav1.OwnerReference{ref("shipstream.io/v2", "MysqlBackup", "a"), ref("shipstream.io/v1", "MysqlFailoverGroup", "b")}},
+		{name: "another kind of the group", refs: []metav1.OwnerReference{ref(old, "Tenant", "a")}},
 		{name: "another group", refs: []metav1.OwnerReference{ref("apps/v1", "ReplicaSet", "a"), ref("example.com/v1alpha1", "Thing", "b")}},
 		{name: "core group", refs: []metav1.OwnerReference{ref("v1", "ConfigMap", "a")}},
 		{name: "unparsable", refs: []metav1.OwnerReference{ref("a/b/c", "X", "a")}},
@@ -215,5 +220,51 @@ func TestFindReportsKindsItCannotRead(t *testing.T) {
 	}
 	if len(scan.Stale) != 1 {
 		t.Errorf("Stale = %v", scan.Stale)
+	}
+}
+
+// The stale references read before a failure are returned: those of the
+// pages before a failed page, with the kind reported unchecked, and those
+// of the kinds before a cancellation, with the context's error.
+func TestFindKeepsWhatItReadBeforeAFailure(t *testing.T) {
+	cm := resourceOf(t, "ConfigMap")
+	mc := fakeMetadata(t, object(resourceOf(t, "Service").GVK(), "orders", "svc", ref(old, "MysqlFailoverGroup", "g")))
+	pages := 0
+	mc.PrependReactor("list", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
+		pages++
+		if pages == 1 {
+			// The fake metadata client takes a metav1.List from a reactor.
+			list := &metav1.List{Items: []runtime.RawExtension{{Object: object(cm.GVK(), "orders", "first", ref(old, "MysqlFailoverGroup", "g"))}}}
+			list.Continue = "next"
+			return true, list, nil
+		}
+		return true, nil, apierrors.NewResourceExpired("the continue token expired")
+	})
+	scan, err := Find(context.Background(), mc, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := scan.Unchecked["ConfigMap"]; !ok {
+		t.Errorf("Unchecked = %v, want ConfigMap", scan.Unchecked)
+	}
+	if got := ByKind(scan.Stale); got != "ConfigMap=1, Service=1" {
+		t.Errorf("Stale = %s, want the first page's ConfigMap and the Service", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	mc = fakeMetadata(t, object(resourceOf(t, "Service").GVK(), "orders", "svc", ref(old, "MysqlFailoverGroup", "g")))
+	mc.PrependReactor("list", "secrets", func(clienttesting.Action) (bool, runtime.Object, error) {
+		cancel()
+		return true, nil, context.Canceled
+	})
+	scan, err = Find(ctx, mc, "")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Find = %v, want the context's error", err)
+	}
+	if got := ByKind(scan.Stale); got != "Service=1" {
+		t.Errorf("Stale = %s, want the Service read before the cancellation", got)
+	}
+	if _, ok := scan.Unchecked["Secret"]; !ok {
+		t.Errorf("Unchecked = %v, want Secret", scan.Unchecked)
 	}
 }

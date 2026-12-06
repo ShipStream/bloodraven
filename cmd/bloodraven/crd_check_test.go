@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -104,14 +105,25 @@ func TestReportOwnerRefCheck(t *testing.T) {
 		wantLogs []string
 		noLogs   []string
 	}{
-		{name: "clean", scan: ownerrefs.Scan{Checked: map[string]int{"Job": 3}}, noLogs: []string{"level="}},
+		{name: "clean", scan: ownerrefs.Scan{Checked: map[string]int{"Job": 3, "Secret": 2}},
+			wantLogs: []string{"level=INFO", `msg="` + msgCRDCheckOwnerRefsOK + `"`, "checked=5"}, noLogs: []string{"level=WARN"}},
 		{name: "stale dependents warn with a few examples", scan: ownerrefs.Scan{Stale: many},
 			wantLogs: []string{"level=WARN", msgCRDCheckOwnerRefs, "dependents=7", `byKind="Job=7"`, "Job orders/job-4", crdCheckOwnerRefDocs},
 			noLogs:   []string{"job-5", "level=ERROR"}},
+		{name: "stale dependents from a complete scan", scan: ownerrefs.Scan{Stale: many[:1]},
+			wantLogs: []string{`msg="` + msgCRDCheckOwnerRefs + `"`, "partial=false"}, noLogs: []string{msgCRDCheckOwnerRefsSkip}},
 		{name: "a kind that cannot be listed", scan: ownerrefs.Scan{Unchecked: map[string]error{"Lease": errors.New("forbidden")}},
-			wantLogs: []string{msgCRDCheckOwnerRefsSkip, "kind=Lease", "forbidden"}, noLogs: []string{msgCRDCheckOwnerRefs + " "}},
+			wantLogs: []string{msgCRDCheckOwnerRefsSkip, "kind=Lease", "forbidden"}, noLogs: []string{`msg="` + msgCRDCheckOwnerRefs + `"`}},
 		{name: "a scan that failed", err: errors.New("context deadline exceeded"),
-			wantLogs: []string{msgCRDCheckOwnerRefsSkip, "deadline"}},
+			wantLogs: []string{msgCRDCheckOwnerRefsSkip, "deadline"}, noLogs: []string{`msg="` + msgCRDCheckOwnerRefs + `"`}},
+		// A scan cut short still names what it found before.
+		{name: "a scan that failed after finding stale dependents", scan: ownerrefs.Scan{Stale: many[:2],
+			Unchecked: map[string]error{"Secret": context.DeadlineExceeded}}, err: context.DeadlineExceeded,
+			wantLogs: []string{msgCRDCheckOwnerRefsSkip, "deadline", `msg="` + msgCRDCheckOwnerRefs + `"`, "dependents=2", "partial=true"},
+			noLogs:   []string{"kind=Secret"}},
+		{name: "stale dependents beside a kind that cannot be listed", scan: ownerrefs.Scan{Stale: many[:1],
+			Unchecked: map[string]error{"Lease": errors.New("forbidden")}},
+			wantLogs: []string{"kind=Lease", `msg="` + msgCRDCheckOwnerRefs + `"`, "partial=true"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer

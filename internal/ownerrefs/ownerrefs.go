@@ -1,6 +1,6 @@
 // Package ownerrefs finds and rewrites owner references that name a
-// Bloodraven object through an API version other than the one the operator
-// talks (issue #300).
+// Bloodraven object through the deprecated API version shipstream.io/v1alpha1
+// instead of the one the operator talks (issue #300).
 //
 // An owner reference records the apiVersion of its owner. Objects the
 // operator created before v1.8.0 name shipstream.io/v1alpha1. The garbage
@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/client-go/metadata"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/crdcompat"
 )
 
 // Target is the apiVersion a reference to a Bloodraven object must name.
@@ -41,6 +43,9 @@ var Target = v1beta1.GroupVersion.String()
 // reference to a Bloodraven object.
 type Resource struct {
 	Group, Version, Resource, Kind string
+	// Optional kinds are served only where an add-on is installed
+	// (external-dns's DNSEndpoint).
+	Optional bool
 }
 
 // GVR returns the resource's GroupVersionResource.
@@ -71,19 +76,29 @@ var Dependents = []Resource{
 	{Group: "coordination.k8s.io", Version: "v1", Resource: "leases", Kind: "Lease"},
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles", Kind: "Role"},
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings", Kind: "RoleBinding"},
-	{Group: "externaldns.k8s.io", Version: "v1alpha1", Resource: "dnsendpoints", Kind: "DNSEndpoint"},
+	{Group: "externaldns.k8s.io", Version: "v1alpha1", Resource: "dnsendpoints", Kind: "DNSEndpoint", Optional: true},
 	{Group: v1beta1.GroupVersion.Group, Version: v1beta1.GroupVersion.Version, Resource: "mysqlbackups", Kind: "MysqlBackup"},
 	{Group: v1beta1.GroupVersion.Group, Version: v1beta1.GroupVersion.Version, Resource: "mysqlbackupverifications", Kind: "MysqlBackupVerification"},
 }
 
-// IsStale reports whether ref names a Bloodraven object through another
-// version than Target.
+// Old is the apiVersion a stale reference names: the deprecated version the
+// CRDs serve beside Target.
+var Old = v1beta1.DeprecatedGroupVersion.String()
+
+// IsStale reports whether ref names one of the Bloodraven kinds through Old.
+// A reference to another kind of the shipstream.io group, or through any
+// other version, is not Bloodraven's to rewrite: Target may not serve that
+// kind, and a newer version must not be moved back.
 func IsStale(ref metav1.OwnerReference) bool {
-	gv, err := schema.ParseGroupVersion(ref.APIVersion)
-	if err != nil {
+	if ref.APIVersion != Old {
 		return false
 	}
-	return gv.Group == v1beta1.GroupVersion.Group && ref.APIVersion != Target
+	for _, r := range crdcompat.Resources {
+		if r.Kind == ref.Kind {
+			return true
+		}
+	}
+	return false
 }
 
 // Stale returns the indexes of the references in refs that are stale. A
@@ -137,6 +152,8 @@ type Dependent struct {
 	Resource  Resource
 	Namespace string
 	Name      string
+	// UID is the object's own UID.
+	UID types.UID
 	// Refs are the object's owner references as they were read.
 	Refs []metav1.OwnerReference
 	// Stale are the indexes in Refs to rewrite.
@@ -171,7 +188,10 @@ const listPageSize = 500
 // Find lists the metadata of every object of Dependents in namespace (all
 // namespaces when it is empty) and returns those with stale owner
 // references. A kind that cannot be listed is recorded in Unchecked and the
-// others are still read; only a cancelled context ends the scan early.
+// others are still read; only a cancelled context ends the scan early. The
+// stale references found before a failure are returned in either case: a
+// cancelled scan returns them with the context's error, and the kinds it
+// did not reach are in none of Checked, NotServed and Unchecked.
 func Find(ctx context.Context, mc metadata.Interface, namespace string) (Scan, error) {
 	scan := Scan{Checked: map[string]int{}, Unchecked: map[string]error{}}
 	for _, r := range Dependents {
@@ -191,11 +211,9 @@ func Find(ctx context.Context, mc metadata.Interface, namespace string) (Scan, e
 				break
 			}
 			for i := range list.Items {
-				item := &list.Items[i]
 				n++
-				refs := item.GetOwnerReferences()
-				if stale := Stale(refs, ""); len(stale) > 0 {
-					found = append(found, Dependent{Resource: r, Namespace: item.GetNamespace(), Name: item.GetName(), Refs: refs, Stale: stale})
+				if d, ok := Collect(r, &list.Items[i], ""); ok {
+					found = append(found, d)
 				}
 			}
 			if list.Continue == "" {
@@ -203,20 +221,42 @@ func Find(ctx context.Context, mc metadata.Interface, namespace string) (Scan, e
 			}
 			opts.Continue = list.Continue
 		}
+		// The pages read before a failed one hold stale references too:
+		// they are kept, and the kind is still reported as not checked.
+		scan.Stale = append(scan.Stale, found...)
 		switch {
 		case listErr == nil:
 			scan.Checked[r.Kind] = n
-			scan.Stale = append(scan.Stale, found...)
 		case ctx.Err() != nil:
+			scan.Unchecked[r.Kind] = ctx.Err()
+			sortDependents(scan.Stale)
 			return scan, ctx.Err()
-		case apierrors.IsNotFound(listErr):
+		case apierrors.IsNotFound(listErr) && n == 0:
 			scan.NotServed = append(scan.NotServed, r.Kind)
 		default:
 			scan.Unchecked[r.Kind] = listErr
 		}
 	}
-	sort.SliceStable(scan.Stale, func(i, j int) bool {
-		a, b := scan.Stale[i], scan.Stale[j]
+	sortDependents(scan.Stale)
+	return scan, nil
+}
+
+// Collect returns obj as a Dependent of kind r when it has stale
+// references, limited to those to owner when owner is not empty. The
+// references are copied, so obj may be an object of an informer cache.
+func Collect(r Resource, obj metav1.Object, owner types.UID) (Dependent, bool) {
+	refs := obj.GetOwnerReferences()
+	stale := Stale(refs, owner)
+	if len(stale) == 0 {
+		return Dependent{}, false
+	}
+	return Dependent{Resource: r, Namespace: obj.GetNamespace(), Name: obj.GetName(), UID: obj.GetUID(),
+		Refs: append([]metav1.OwnerReference(nil), refs...), Stale: stale}, true
+}
+
+func sortDependents(deps []Dependent) {
+	sort.SliceStable(deps, func(i, j int) bool {
+		a, b := deps[i], deps[j]
 		if a.Resource.Kind != b.Resource.Kind {
 			return a.Resource.Kind < b.Resource.Kind
 		}
@@ -225,7 +265,6 @@ func Find(ctx context.Context, mc metadata.Interface, namespace string) (Scan, e
 		}
 		return a.Name < b.Name
 	})
-	return scan, nil
 }
 
 // ByKind counts dependents by kind, as "Job=2, Secret=1".
@@ -244,6 +283,22 @@ func ByKind(deps []Dependent) string {
 		out = append(out, fmt.Sprintf("%s=%d", k, counts[k]))
 	}
 	return strings.Join(out, ", ")
+}
+
+// Retryable reports whether a failed list or patch may succeed when tried
+// again without a change to RBAC or admission: a conflict, throttling, a
+// timeout or an unavailable API server.
+func Retryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if apierrors.IsConflict(err) || apierrors.IsTooManyRequests(err) || apierrors.IsServerTimeout(err) ||
+		apierrors.IsTimeout(err) || apierrors.IsInternalError(err) || apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsUnexpectedServerError(err) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // Rewrite sets the stale references of d to Target with the patch of

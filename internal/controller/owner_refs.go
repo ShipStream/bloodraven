@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -31,14 +32,36 @@ import (
 // already watch, so the list costs no API request. The others are read
 // through the API server, which lists them in the owner's namespace only:
 // the operator does not watch them cluster-wide for a handful of objects
-// per group.
+// per group. A cached list reads the whole namespace of a kind and keeps
+// the owner's references: an owner-UID index would cost memory and work on
+// every informer event for the life of the operator, for a check that runs
+// once an hour per owner and finds something once.
 
 // ownerRefSweepInterval is how often the references to one owner are
-// checked again after a check that left none stale. Nothing the operator
-// writes names v1alpha1, so the second check finds something only when
-// another writer (a restore of the objects from a backup, an older operator
-// that ran in between) put a stale reference back.
+// checked again after a check that left none stale, or that the API server
+// refused for good. Nothing the operator writes names v1alpha1, so the
+// second check finds something only when another writer (a restore of the
+// objects from a backup, an older operator that ran in between) put a stale
+// reference back. It is not requeued for: the owner's next reconcile after
+// the interval checks again.
 const ownerRefSweepInterval = time.Hour
+
+// ownerRefRetryMin is the first wait after a failure that may heal (an
+// unavailable API server, a timeout, a conflict); each further failure
+// doubles it, up to ownerRefSweepInterval. The owner is requeued for it, so
+// a quiet owner (a finished backup) is retried too.
+const ownerRefRetryMin = 30 * time.Second
+
+// ownerRefSweepTimeout bounds one sweep. It runs inline in the reconcile,
+// so a slow API server or admission webhook must not hold the rest of the
+// reconcile; what is left is retried after the backoff.
+const ownerRefSweepTimeout = 20 * time.Second
+
+// ownerRefSettleDelay is the requeue after a sweep that patched something.
+// The patches moved the dependents' resourceVersion, and the rest of the
+// reconcile reads them from the cache: it runs once the cache has the
+// patched objects instead of failing their updates with a conflict.
+const ownerRefSettleDelay = time.Second
 
 // ownerRefSource is one kind of dependent and where it is listed from.
 type ownerRefSource struct {
@@ -48,13 +71,24 @@ type ownerRefSource struct {
 	cached bool
 }
 
-// uncachedOwnerRefKinds are the dependents the manager does not cache.
-var uncachedOwnerRefKinds = map[string]bool{
-	"ServiceAccount": true,
-	"Role":           true,
-	"RoleBinding":    true,
-	"Lease":          true,
-	"DNSEndpoint":    true,
+// cachedOwnerRefKinds are the dependents the manager already watches
+// (SetupWithManager of the group, backup and verification reconcilers),
+// listed from its cache. Any other kind is listed through the API server: a
+// list of an unwatched kind from the cache would start a cluster-wide
+// informer for it, so a new dependent kind is uncached unless it is added
+// here together with its watch.
+var cachedOwnerRefKinds = map[string]bool{
+	"Deployment":              true,
+	"StatefulSet":             true,
+	"Service":                 true,
+	"ConfigMap":               true,
+	"Secret":                  true,
+	"PersistentVolumeClaim":   true,
+	"PodDisruptionBudget":     true,
+	"Job":                     true,
+	"CronJob":                 true,
+	"MysqlBackup":             true,
+	"MysqlBackupVerification": true,
 }
 
 func ownerRefSources(kinds ...string) []ownerRefSource {
@@ -62,7 +96,7 @@ func ownerRefSources(kinds ...string) []ownerRefSource {
 	for _, r := range ownerrefs.Dependents {
 		for _, k := range kinds {
 			if r.Kind == k {
-				out = append(out, ownerRefSource{resource: r, cached: !uncachedOwnerRefKinds[r.Kind]})
+				out = append(out, ownerRefSource{resource: r, cached: cachedOwnerRefKinds[r.Kind]})
 			}
 		}
 	}
@@ -72,7 +106,7 @@ func ownerRefSources(kinds ...string) []ownerRefSource {
 func allOwnerRefSources() []ownerRefSource {
 	out := make([]ownerRefSource, 0, len(ownerrefs.Dependents))
 	for _, r := range ownerrefs.Dependents {
-		out = append(out, ownerRefSource{resource: r, cached: !uncachedOwnerRefKinds[r.Kind]})
+		out = append(out, ownerRefSource{resource: r, cached: cachedOwnerRefKinds[r.Kind]})
 	}
 	return out
 }
@@ -81,79 +115,139 @@ var (
 	// A group owns every kind of ownerrefs.Dependents.
 	groupOwnerRefSources = allOwnerRefSources()
 	// A MysqlBackup owns its Jobs (the dump and the artifact cleanup) and
-	// their Secrets; a MysqlBackupVerification its Jobs, Secrets and
-	// scratch claims.
-	backupOwnerRefSources       = ownerRefSources("Job", "Secret", "PersistentVolumeClaim")
+	// their Secrets.
+	backupOwnerRefSources = ownerRefSources("Job", "Secret")
+	// A MysqlBackupVerification owns its Jobs and Secrets, and before
+	// v0.5.2 its scratch claims, which a verification kept since then
+	// still owns.
 	verificationOwnerRefSources = ownerRefSources("Job", "Secret", "PersistentVolumeClaim")
 )
 
-// ownerRefRewriter remembers when the references to each owner were last
-// found clean. Its zero value is ready to use.
+// ownerRefState is when the references to one owner are next checked, and
+// how many checks in a row failed.
+type ownerRefState struct {
+	next     time.Time
+	failures int
+}
+
+// ownerRefRewriter remembers when the references to each owner are next
+// checked. Its zero value is ready to use.
 type ownerRefRewriter struct {
-	mu   sync.Mutex
-	last map[types.UID]time.Time
+	mu    sync.Mutex
+	state map[types.UID]ownerRefState
 }
 
 func (w *ownerRefRewriter) due(uid types.UID, now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	at, ok := w.last[uid]
-	return !ok || now.Sub(at) >= ownerRefSweepInterval
+	st, ok := w.state[uid]
+	return !ok || !now.Before(st.next)
 }
 
-func (w *ownerRefRewriter) markClean(uid types.UID, now time.Time) {
+// record stores the outcome of a check of uid at now: clean (or refused
+// for good) waits for ownerRefSweepInterval, a failure that may heal for a
+// backoff, which it returns.
+func (w *ownerRefRewriter) record(uid types.UID, now time.Time, retryable bool) time.Duration {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.last == nil {
-		w.last = map[types.UID]time.Time{}
+	if w.state == nil {
+		w.state = map[types.UID]ownerRefState{}
 	}
 	// Entries that are due again would be checked anyway; dropping them
 	// keeps owners that were deleted from piling up.
-	for k, at := range w.last {
-		if now.Sub(at) >= ownerRefSweepInterval {
-			delete(w.last, k)
+	for k, st := range w.state {
+		if !now.Before(st.next) {
+			delete(w.state, k)
 		}
 	}
-	w.last[uid] = now
+	if !retryable {
+		w.state[uid] = ownerRefState{next: now.Add(ownerRefSweepInterval)}
+		return 0
+	}
+	failures := w.state[uid].failures + 1
+	wait := ownerRefRetryMin
+	for i := 1; i < failures && wait < ownerRefSweepInterval; i++ {
+		wait *= 2
+	}
+	wait = min(wait, ownerRefSweepInterval)
+	w.state[uid] = ownerRefState{next: now.Add(wait), failures: failures}
+	return wait
+}
+
+// ownerRefSweep is the outcome of run for the reconcile that called it.
+type ownerRefSweep struct {
+	// patched says that a dependent was rewritten: the reconcile ends and
+	// is requeued after ownerRefSettleDelay.
+	patched bool
+	// retryAfter, when positive, is when the owner must be reconciled
+	// again for a failed rewrite to be retried.
+	retryAfter time.Duration
+}
+
+// result merges the sweep into the reconcile's result: a failure that may
+// heal makes sure the owner is reconciled again by then.
+func (s ownerRefSweep) result(res ctrl.Result, err error) ctrl.Result {
+	if s.retryAfter <= 0 || err != nil {
+		return res
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > s.retryAfter {
+		res.RequeueAfter = s.retryAfter
+	}
+	return res
 }
 
 // run rewrites the stale references to owner among the dependents of
-// sources, at most once per ownerRefSweepInterval once none is left. It
-// never fails the reconcile: a dependent it could not rewrite is logged and
-// tried again on the next reconcile of the owner.
-func (w *ownerRefRewriter) run(ctx context.Context, c client.Client, reader client.Reader, owner client.Object, sources []ownerRefSource) {
+// sources, unless the owner is not due: it is checked again
+// ownerRefSweepInterval after a clean check, and after a check every
+// failure of which the API server will repeat (Forbidden by RBAC or
+// OwnerReferencesPermissionEnforcement, a denial by admission), which
+// migrate-storage covers meanwhile. After any other failure it is retried
+// with a backoff that the returned retryAfter asks the reconcile to requeue
+// for. It never fails the reconcile, and is bounded by ownerRefSweepTimeout.
+func (w *ownerRefRewriter) run(ctx context.Context, c client.Client, reader client.Reader, owner client.Object, sources []ownerRefSource) ownerRefSweep {
 	now := time.Now()
 	if owner.GetUID() == "" || !w.due(owner.GetUID(), now) {
-		return
+		return ownerRefSweep{}
+	}
+	if ctx.Err() != nil {
+		return ownerRefSweep{}
 	}
 	logger := log.FromContext(ctx)
-	rewritten, errs := rewriteOwnerRefs(ctx, c, reader, owner, sources)
+	sweepCtx, cancel := context.WithTimeout(ctx, ownerRefSweepTimeout)
+	defer cancel()
+	rewritten, errs := rewriteOwnerRefs(sweepCtx, c, reader, owner, sources)
 	for _, d := range rewritten {
 		logger.Info("rewrote an owner reference to the API version the operator uses",
 			"dependent", d, "apiVersion", ownerrefs.Target)
 	}
+	sweep := ownerRefSweep{patched: len(rewritten) > 0}
 	if len(errs) == 0 {
-		w.markClean(owner.GetUID(), now)
-		return
+		w.record(owner.GetUID(), now, false)
+		return sweep
 	}
 	if ctx.Err() != nil {
-		return
+		// The reconcile itself was cancelled: nothing is recorded.
+		return sweep
 	}
-	// A refusal by RBAC or admission does not heal by retrying on every
-	// reconcile (RBAC maintained by hand without the list rule, or the
-	// OwnerReferencesPermissionEnforcement plugin on a kind the operator
-	// may not delete): it is tried again after the interval, and
-	// migrate-storage covers it meanwhile.
-	retryLater := true
+	refused := true
 	for _, err := range errs {
-		retryLater = retryLater && apierrors.IsForbidden(err)
+		refused = refused && ownerRefRefusal(err)
 	}
-	if retryLater {
-		logger.Info("owner references not rewritten: forbidden; retrying in an hour", "error", errors.Join(errs...).Error())
-		w.markClean(owner.GetUID(), now)
-		return
+	if refused {
+		w.record(owner.GetUID(), now, false)
+		logger.Info("owner references not rewritten: refused; retrying in an hour", "error", errors.Join(errs...).Error())
+		return sweep
 	}
-	logger.Info("owner references not rewritten; retrying on the next reconcile", "error", errors.Join(errs...).Error())
+	sweep.retryAfter = w.record(owner.GetUID(), now, true)
+	logger.Info("owner references not rewritten; retrying", "retryAfter", sweep.retryAfter.String(), "error", errors.Join(errs...).Error())
+	return sweep
+}
+
+// ownerRefRefusal reports whether err is an answer the API server repeats
+// until someone changes RBAC or an admission policy.
+func ownerRefRefusal(err error) bool {
+	return apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) || apierrors.IsInvalid(err) ||
+		apierrors.IsBadRequest(err) || apierrors.IsMethodNotSupported(err)
 }
 
 // rewriteOwnerRefs lists the dependents of sources in owner's namespace and
@@ -220,10 +314,8 @@ func listStaleDependents(ctx context.Context, c client.Client, reader client.Rea
 		if err != nil {
 			return err
 		}
-		refs := m.GetOwnerReferences()
-		if stale := ownerrefs.Stale(refs, owner.GetUID()); len(stale) > 0 {
-			out = append(out, ownerrefs.Dependent{Resource: src.resource, Namespace: m.GetNamespace(), Name: m.GetName(),
-				Refs: append([]metav1.OwnerReference(nil), refs...), Stale: stale})
+		if d, ok := ownerrefs.Collect(src.resource, m, owner.GetUID()); ok {
+			out = append(out, d)
 		}
 		return nil
 	})

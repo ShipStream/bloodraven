@@ -160,7 +160,6 @@ func main() {
 		logger.Error("refusing to start", "error", err.Error())
 		os.Exit(1)
 	}
-	runOwnerRefCheck(signalCtx, restConfig, logger)
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
@@ -334,6 +333,13 @@ func main() {
 
 	if err := mgr.Add(runner); err != nil {
 		logger.Error("unable to add topology manager runner", "error", err)
+		os.Exit(1)
+	}
+
+	// The owner reference check of issue #300 (crd_check.go), on the
+	// leader and beside the controllers: it only warns.
+	if err := mgr.Add(ownerRefCheckRunnable(restConfig, logger)); err != nil {
+		logger.Error("unable to add the owner reference check", "error", err)
 		os.Exit(1)
 	}
 

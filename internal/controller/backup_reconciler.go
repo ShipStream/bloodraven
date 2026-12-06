@@ -94,7 +94,7 @@ func (r *MysqlBackupReconciler) clock() time.Time {
 // +kubebuilder:rbac:groups=shipstream.io,resources=mysqlfailovergroups,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
 
-func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	logger := log.FromContext(ctx).WithValues("mysqlbackup", req.NamespacedName)
 
 	var backup v1beta1.MysqlBackup
@@ -104,7 +104,6 @@ func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 		return ctrl.Result{}, err
 	}
-	r.ownerRefs.run(ctx, r.Client, r.APIReader, &backup, backupOwnerRefSources)
 
 	// Handle deletion with finalizer. See finalize for the contract.
 	if !backup.DeletionTimestamp.IsZero() {
@@ -127,6 +126,15 @@ func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 		return ctrl.Result{}, nil
 	}
+
+	// Owner references that still name it through v1alpha1
+	// (owner_refs.go). Not on the deletion path above: the garbage
+	// collector still resolves v1alpha1, and finalizing must not wait.
+	sweep := r.ownerRefs.run(ctx, r.Client, r.APIReader, &backup, backupOwnerRefSources)
+	if sweep.patched {
+		return ctrl.Result{RequeueAfter: ownerRefSettleDelay}, nil
+	}
+	defer func() { result = sweep.result(result, retErr) }()
 
 	if !controllerutil.ContainsFinalizer(&backup, v1beta1.MysqlBackupFinalizer) {
 		base := backup.DeepCopy()
