@@ -247,24 +247,39 @@ if [[ -n "$PF_MARKER" ]]; then
     fi
     IFS='|' read -r MARKER_RUN MARKER_OUTCOME MARKER_REASON <<<"$MARKER_FIELDS" || true
 fi
+# A hold is read leniently, as the operator's parseHoldMarker does: any JSON
+# object with a non-blank string runID and outcome ManualRecoveryRequired
+# holds, whatever its schemaVersion (fail closed across operator versions).
+HOLD_MARKER_RUN=""
+HOLD_MARKER_REASON=""
+if [[ -n "$PF_MARKER" ]]; then
+    if command -v jq >/dev/null 2>&1; then
+        HOLD_MARKER_FIELDS=$(printf '%s' "$PF_MARKER" | jq -r 'select(type == "object" and (.runID | type) == "string" and (.runID | test("\\S")) and .outcome == "ManualRecoveryRequired") | [.runID, (if (.reason | type) == "string" then .reason else "" end)] | join("|")' 2>/dev/null || true)
+    elif [[ "$PF_MARKER" =~ \"outcome\":\"ManualRecoveryRequired\" ]]; then
+        HOLD_MARKER_FIELDS="$(printf '%s' "$PF_MARKER" | sed -n 's/.*"runID":"\([^"]*[^"[:space:]][^"]*\)".*/\1/p')|$(printf '%s' "$PF_MARKER" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')"
+    else
+        HOLD_MARKER_FIELDS=""
+    fi
+    IFS='|' read -r HOLD_MARKER_RUN HOLD_MARKER_REASON <<<"$HOLD_MARKER_FIELDS" || true
+fi
 HOLD=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{range .status.conditions[?(@.type=="AutomaticFailoverHeld")]}{.status}{" "}{.reason}{end}' 2>/dev/null || true)
 HOLD_RECORD=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.plannedFailoverHold.runID}{" reason="}{.status.plannedFailoverHold.reason}{" "}{.status.plannedFailoverHold.sourceSite}{"->"}{.status.plannedFailoverHold.targetSite}{" ambiguousSites="}{.status.plannedFailoverHold.ambiguousSites}' 2>/dev/null || true)
 HOLD_RUN=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.plannedFailoverHold.runID}' 2>/dev/null || true)
 HOLD_FROM_MARKER=""
-if [[ -n "$MARKER_RUN" && "$MARKER_OUTCOME" == "ManualRecoveryRequired" && -z "$HOLD_RUN" && "$HOLD" != True* ]]; then
-    HOLD_RUN="$MARKER_RUN"
-    HOLD_RECORD="$MARKER_RUN reason=$MARKER_REASON"
+if [[ -n "$HOLD_MARKER_RUN" && -z "$HOLD_RUN" && "$HOLD" != True* ]]; then
+    HOLD_RUN="$HOLD_MARKER_RUN"
+    HOLD_RECORD="$HOLD_MARKER_RUN reason=$HOLD_MARKER_REASON"
     HOLD_FROM_MARKER=1
 fi
 if [[ "$HOLD" == True* || -n "$HOLD_RUN" ]]; then
     if [[ -n "$HOLD_FROM_MARKER" ]]; then
-        echo "🔴 AutomaticFailoverHeld: held by the terminal marker only (status writes stalled, so no condition or status.plannedFailoverHold was written); run=$HOLD_RUN reason=${MARKER_REASON:-<none>}"
+        echo "🔴 AutomaticFailoverHeld: held by the terminal marker only (status writes stalled, so no condition or status.plannedFailoverHold was written); run=$HOLD_RUN reason=${HOLD_MARKER_REASON:-<none>}"
     else
         echo "🔴 AutomaticFailoverHeld: ${HOLD:-<no condition>}; plannedFailoverHold: run=${HOLD_RUN:-<none>}${HOLD_RUN:+ ${HOLD_RECORD#"$HOLD_RUN"}}"
     fi
     echo "  Emergency failover, split-brain resolution, the re-assert, ordered updates, rotations, recovery and DNS reconcile are held for this group."
     if [[ -n "$HOLD_RUN" ]]; then
-        echo "  Resolve the split brain by hand, then (with approval) kubectl bloodraven ack-planned-failover-hold $MFG_NAME -n $NAMESPACE, or annotate bloodraven.shipstream.io/acknowledge-planned-failover-hold=$HOLD_RUN: see playbook 38."
+        echo "  Resolve the split brain by hand, then (with approval) kubectl bloodraven ack-planned-failover-hold $MFG_NAME -n $NAMESPACE --run-id $HOLD_RUN, or annotate bloodraven.shipstream.io/acknowledge-planned-failover-hold=$HOLD_RUN: see playbook 38."
     else
         echo "  The condition names no run (no status.plannedFailoverHold): no acknowledgement can clear it; see playbook 38."
     fi
@@ -295,7 +310,8 @@ if [[ -n "$PF_PHASE" ]]; then
             echo "  The run may have written to the target and could not explain the result; automation is held: see playbook 38."
             echo "  With reason=SourceUnfenced the source restarted on older data and is writable: the message names the transactions it lost. Do not reclone a site that holds them (playbook 38, \"The source lost transactions\")." ;;
     esac
-    if [[ "$PF_PHASE" == "Admitting" && "$PF_WAIT" == "PeerUnreadable" ]]; then
+    # admission.waitReason is stale once a terminal marker has ended the run.
+    if [[ "$PF_PHASE" == "Admitting" && "$PF_WAIT" == "PeerUnreadable" && ! ( -n "$MARKER_RUN" && "$MARKER_RUN" == "$PF_RUN" ) ]]; then
         echo "  Waiting because a PrimaryCandidate or DisasterRecovery site does not answer. Planned failovers are strict: it ends NotStarted/AdmissionTimeout after 2 minutes unless the site answers."
     fi
 fi

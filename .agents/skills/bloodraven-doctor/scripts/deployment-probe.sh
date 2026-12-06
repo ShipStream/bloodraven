@@ -33,13 +33,16 @@ kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jso
     plannedHold: (
         ((.metadata.annotations // {})["bloodraven.shipstream.io/planned-failover-terminal"] // "" |
             (try fromjson catch null) |
-            if type == "object" and .schemaVersion == 1 and (.runID | type) == "string" and .runID != "" then . else null end) as $marker |
+            # Read leniently, as parseHoldMarker in the operator reads a hold:
+            # any object with a non-blank string runID and outcome
+            # ManualRecoveryRequired holds, whatever its schemaVersion.
+            if type == "object" and (.runID | type) == "string" and (.runID | test("\\S")) and .outcome == "ManualRecoveryRequired" then . else null end) as $marker |
         ([.status.conditions[]? | select(.type == "AutomaticFailoverHeld" and .status == "True")] | length > 0) as $condHeld |
         if .status.plannedFailoverHold != null then
             {runID: .status.plannedFailoverHold.runID, reason: .status.plannedFailoverHold.reason,
-             source: (if $marker != null and $marker.outcome == "ManualRecoveryRequired" and $marker.runID == .status.plannedFailoverHold.runID then "status+marker" else "status" end)}
+             source: (if $marker != null and $marker.runID == .status.plannedFailoverHold.runID then "status+marker" else "status" end)}
         elif $condHeld then {runID: "", reason: "", source: "condition"}
-        elif $marker != null and $marker.outcome == "ManualRecoveryRequired" then {runID: $marker.runID, reason: ($marker.reason // ""), source: "marker"}
+        elif $marker != null then {runID: $marker.runID, reason: (if ($marker.reason | type) == "string" then $marker.reason else "" end), source: "marker"}
         else null end),
     updatePhase: .status.updatePhase,
     restoreInPlace: .status.restoreInPlace, dragonflyUpgrade: .status.dragonfly.upgrade,
