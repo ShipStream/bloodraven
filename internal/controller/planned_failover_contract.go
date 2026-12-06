@@ -668,6 +668,9 @@ type FenceProof struct {
 	// engine treats it as its own fence.sent: the fence is attributable to
 	// the run, and the next attempt re-proves it rather than re-sending.
 	Sent bool
+	// SentAt is when the memo's SET was sent (zero when the facade does not
+	// know): the start of the write pause the engine reports.
+	SentAt time.Time
 }
 
 // LagProbe is one observation of the target catching up with the fenced set.
@@ -767,6 +770,11 @@ type RollbackResult struct {
 	// SourceLeftFenced{SourceLost} when the rollback deadline passes on
 	// such a pass.
 	SourceUnreachable bool
+	// Unfenced is set on a RolledBack result whose pass lifted the run's
+	// (attributed) fence from the source and read it back writable: proof
+	// that the fence was on the source, also when its Applied state was
+	// never recorded.
+	Unfenced bool
 }
 
 // PlannedFailoverTopology is the engine's only path to topology managers and

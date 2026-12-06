@@ -50,8 +50,12 @@ const (
 
 // fenceMemoEntry records that this process sent the run's fence to the
 // server with @@server_uuid uuid; an entry exists only once it was sent.
+// sentAt is when the last SET super_read_only=ON was sent: a SET is sent
+// again only to a source found writable, so the last one is the fence that
+// paused writes.
 type fenceMemoEntry struct {
-	uuid string
+	uuid   string
+	sentAt time.Time
 }
 
 // runnerPlannedTopology implements PlannedFailoverTopology over a
@@ -134,10 +138,10 @@ func (p *runnerPlannedTopology) fenceMemoFor(runID string) (fenceMemoEntry, bool
 	return e, ok
 }
 
-func (p *runnerPlannedTopology) noteFenceSent(runID, uuid string) {
+func (p *runnerPlannedTopology) noteFenceSent(runID, uuid string, at time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.fenceMemo[runID] = fenceMemoEntry{uuid: uuid}
+	p.fenceMemo[runID] = fenceMemoEntry{uuid: uuid, sentAt: at}
 }
 
 // forgetRun drops every in-process memo of runID. It is called when the
@@ -736,8 +740,8 @@ func (p pooledIdentity) ReadGTIDSnapshot(ctx context.Context) (mysql.GTIDSnapsho
 // that did not answer (the loss window), never "nothing was sent".
 func (p *runnerPlannedTopology) Fence(ctx context.Context, ref PlannedRunRef, sourceServerUUID string) (FenceProof, error) {
 	proof, err := p.fence(ctx, ref, sourceServerUUID)
-	if _, ok := p.fenceMemoFor(ref.RunID); ok {
-		proof.Sent = true
+	if m, ok := p.fenceMemoFor(ref.RunID); ok {
+		proof.Sent, proof.SentAt = true, m.sentAt
 	}
 	return proof, err
 }
@@ -844,7 +848,7 @@ func (p *runnerPlannedTopology) fence(ctx context.Context, ref PlannedRunRef, so
 	p.hooks.stmt(true, ref.Source, "super_read_only=ON")
 	// Recorded before the statement: a SET whose reply is lost may still
 	// have fenced the source.
-	p.noteFenceSent(ref.RunID, id.uuid)
+	p.noteFenceSent(ref.RunID, id.uuid, tm.clock.Now())
 	setErr := withMySQLSafetyTimeout(ctx, func(c context.Context) error { return sess.SetSuperReadOnly(c, true) })
 	p.hooks.stmt(false, ref.Source, "super_read_only=ON")
 	if setErr != nil {
@@ -970,8 +974,8 @@ func (p *runnerPlannedTopology) postFenceProof(ctx context.Context, tm *Topology
 // which re-proves authority first.
 func (p *runnerPlannedTopology) ProveFence(ctx context.Context, ref PlannedRunRef, fence v1beta1.PlannedFailoverFenceRecord) (FenceProof, error) {
 	proof, err := p.proveFence(ctx, ref, fence)
-	if _, ok := p.fenceMemoFor(ref.RunID); ok {
-		proof.Sent = true
+	if m, ok := p.fenceMemoFor(ref.RunID); ok {
+		proof.Sent, proof.SentAt = true, m.sentAt
 	}
 	return proof, err
 }
@@ -1343,12 +1347,18 @@ func recordWatermark(fg *v1beta1.MysqlFailoverGroup, rec FailoverRecord) string 
 // record names the run's promotion (recordNamesRunPromotion) but carries a
 // watermark other than the run's fenced set: ownFailoverRecord then refuses
 // it as another writer's. A record without a watermark is not a mismatch.
-func plannedRecordWatermarkMismatch(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus, now time.Time) bool {
+// recordedAt is the confirmation time this process recorded the run's
+// promotion with, or zero: a record later than it is a later failover, not
+// the run's event, whatever its target.
+func plannedRecordWatermarkMismatch(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus, recordedAt, now time.Time) bool {
 	if fg == nil || pf == nil {
 		return false
 	}
 	rec, _, err := EffectiveFailoverRecord(fg, now)
 	if (err != nil && rec.IsZero()) || !recordNamesRunPromotion(rec, pf) {
+		return false
+	}
+	if !recordedAt.IsZero() && rec.LastFailover.UTC().Truncate(time.Second).After(recordedAt.UTC().Truncate(time.Second)) {
 		return false
 	}
 	w := recordWatermark(fg, rec)
@@ -1841,7 +1851,7 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	}); err != nil || ro {
 		return res, nil
 	}
-	res.Outcome = v1beta1.PlannedFailoverOutcomeRolledBack
+	res.Outcome, res.Unfenced = v1beta1.PlannedFailoverOutcomeRolledBack, true
 	return res, nil
 }
 

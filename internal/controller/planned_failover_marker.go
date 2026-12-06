@@ -116,15 +116,12 @@ func (e *PlannedFailoverEngine) refuseHeldRequest(ctx context.Context, fg *v1bet
 	if !ok {
 		return 0
 	}
-	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
 	target := ""
 	if req, err := parsePlannedFailoverAnnotation(raw); err == nil {
 		target = req.Site
 	}
 	e.sink.Event(fg, corev1.EventTypeWarning, v1beta1.EventPlannedFailoverRejected, plannedHoldRefusal(hold))
-	e.sink.RunTerminal(nn, &v1beta1.PlannedFailoverStatus{TargetSite: target, Result: &v1beta1.PlannedFailoverResult{
-		Outcome: v1beta1.PlannedFailoverOutcomeNotStarted, Reason: v1beta1.PlannedFailoverReasonManualRecoveryPending}})
-	return e.consumeRequest(ctx, fg, "held")
+	return e.refuseRequest(ctx, fg, target, v1beta1.PlannedFailoverReasonManualRecoveryPending, "held")
 }
 
 // plannedFailoverPendingPhase: Admitting or Deferred.

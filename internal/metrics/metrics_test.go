@@ -92,6 +92,10 @@ func TestPlannedFailoverMetricsContract(t *testing.T) {
 			func() { SetAutomaticFailoverHeld("ns", "g") },
 			func() { DeleteAutomaticFailoverHeld("ns", "g") },
 			[]string{"namespace", "group"}},
+		{"bloodraven_planned_failover_source_left_fenced", dto.MetricType_GAUGE,
+			func() { SetPlannedFailoverSourceLeftFenced("ns", "g", true) },
+			func() { SetPlannedFailoverSourceLeftFenced("ns", "g", false) },
+			[]string{"namespace", "group"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -118,7 +122,7 @@ func TestPlannedFailoverMetricsContract(t *testing.T) {
 // watermark series and leaves other groups alone.
 func TestDeletePlannedFailoverGroup(t *testing.T) {
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(AutomaticFailoverHeld, PlannedFailoverWatermarkMismatchTotal)
+	reg.MustRegister(AutomaticFailoverHeld, PlannedFailoverWatermarkMismatchTotal, PlannedFailoverSourceLeftFenced)
 	t.Cleanup(func() {
 		DeletePlannedFailoverGroup("ns", "a")
 		DeletePlannedFailoverGroup("ns", "b")
@@ -126,9 +130,11 @@ func TestDeletePlannedFailoverGroup(t *testing.T) {
 	for _, g := range []string{"a", "b"} {
 		SetAutomaticFailoverHeld("ns", g)
 		PlannedFailoverWatermarkMismatchTotal.WithLabelValues("ns", g).Inc()
+		SetPlannedFailoverSourceLeftFenced("ns", g, true)
 	}
 	DeletePlannedFailoverGroup("ns", "a")
-	for _, family := range []string{"bloodraven_automatic_failover_held", "bloodraven_planned_failover_watermark_mismatch_total"} {
+	for _, family := range []string{"bloodraven_automatic_failover_held", "bloodraven_planned_failover_watermark_mismatch_total",
+		"bloodraven_planned_failover_source_left_fenced"} {
 		f := gatherOne(t, reg, family)
 		if len(f.Metric) != 1 || labelMap(f.Metric[0])["group"] != "b" {
 			t.Fatalf("%s after deleting group a = %v, want only group b", family, f.Metric)
@@ -486,4 +492,29 @@ func labelMap(m *dto.Metric) map[string]string {
 		out[l.GetName()] = l.GetValue()
 	}
 	return out
+}
+
+// The planned-failover histograms' top buckets reach the longest value the
+// API allows, or histogram_quantile caps every longer one at the top bucket:
+// the admission wait at the longest cooldown (failoverCooldown <= 24h), the
+// write pause at maxLagWait (<= 1h) plus drainTimeout (<= 10m) and the
+// fence, promotion and rollback deadlines.
+func TestPlannedFailoverHistogramsCoverTheAPIBounds(t *testing.T) {
+	top := func(h *prometheus.HistogramVec, labels ...string) float64 {
+		t.Helper()
+		var m dto.Metric
+		if err := h.WithLabelValues(labels...).(prometheus.Metric).Write(&m); err != nil {
+			t.Fatal(err)
+		}
+		b := m.GetHistogram().GetBucket()
+		return b[len(b)-1].GetUpperBound()
+	}
+	defer PlannedFailoverAdmissionWaitSeconds.DeleteLabelValues("bucket-test")
+	defer PlannedFailoverWritePauseSeconds.DeleteLabelValues("bucket-test", "succeeded")
+	if got := top(PlannedFailoverAdmissionWaitSeconds, "bucket-test"); got < 24*3600 {
+		t.Errorf("admission wait top bucket = %vs, want at least 24h", got)
+	}
+	if got := top(PlannedFailoverWritePauseSeconds, "bucket-test", "succeeded"); got < 3600+600+3*60 {
+		t.Errorf("write pause top bucket = %vs, want at least 1h13m", got)
+	}
 }

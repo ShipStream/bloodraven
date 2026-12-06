@@ -319,18 +319,80 @@ func plannedReasonLabel(r v1beta1.PlannedFailoverReason) string {
 	return ""
 }
 
-// syncAutomaticFailoverHeldMetric exports the group's automation hold, read
-// from fg as the reconcile loaded it: one series while a hold stands (any
-// durable form PlannedHoldFrom reads), none otherwise. Every status write
-// requeues the group, so the series follows the hold's record and its
-// acknowledgement; a deleted group's series is removed by
-// forgetPlannedFailoverMetrics.
-func syncAutomaticFailoverHeldMetric(fg *v1beta1.MysqlFailoverGroup) {
-	if PlannedHoldFrom(fg) != nil {
+// syncPlannedFailoverGroupMetrics exports the group's planned-failover
+// series, read from fg as the reconcile loaded it. The left-fenced source
+// is one series while plannedSourceLeftFencedStanding holds. The automation
+// hold is
+// one series while a hold stands, none otherwise: any durable form
+// PlannedHoldFrom reads, or a Hold-mode claim in the group's slot
+// (holdClaimed), which is what blocks emergency failover and outlives the
+// durable records by a pass at an acknowledgement (and stands alone when
+// both terminal writes failed). Every status write requeues the group, so
+// the series follows the hold and its acknowledgement. The
+// watermark-mismatch counter is created at zero, so the first mismatch of
+// the group is an increase an alert's increase() sees. A deleted group's
+// series are removed by forgetPlannedFailoverMetrics.
+func syncPlannedFailoverGroupMetrics(fg *v1beta1.MysqlFailoverGroup, holdClaimed bool) {
+	metrics.InitPlannedFailoverWatermarkMismatch(fg.Namespace, fg.Name)
+	metrics.SetPlannedFailoverSourceLeftFenced(fg.Namespace, fg.Name, plannedSourceLeftFencedStanding(fg, time.Now()))
+	if holdClaimed || PlannedHoldFrom(fg) != nil {
 		metrics.SetAutomaticFailoverHeld(fg.Namespace, fg.Name)
 		return
 	}
 	metrics.DeleteAutomaticFailoverHeld(fg.Namespace, fg.Name)
+}
+
+// plannedSourceLeftFencedStanding reports whether the group's latest
+// planned failover ended SourceLeftFenced (its terminal record, or the
+// terminal marker naming its run) and its source has not taken writes
+// since: the source is still in spec.sites, is not observed writable, and
+// no failover was recorded after the run started. It holds for an
+// attributable fence the topology manager will re-assert and for one a
+// human must lift; it ends when the source is writable again or a failover
+// moved authority elsewhere.
+func plannedSourceLeftFencedStanding(fg *v1beta1.MysqlFailoverGroup, now time.Time) bool {
+	pf, marked := plannedFailoverRun(fg)
+	if pf == nil || pf.SourceSite == "" {
+		return false
+	}
+	outcome := v1beta1.PlannedFailoverOutcome("")
+	switch {
+	case plannedFailoverTerminal(pf) && pf.Result != nil:
+		outcome = pf.Result.Outcome
+	case marked:
+		m, _ := ParseTerminalMarker(fg.GetAnnotations()[v1beta1.PlannedFailoverTerminalAnnotation])
+		outcome = m.Outcome
+	}
+	if outcome != v1beta1.PlannedFailoverOutcomeSourceLeftFenced || !failoverTargetInSpec(fg, pf.SourceSite) {
+		return false
+	}
+	rec, _, _ := EffectiveFailoverRecord(fg, now)
+	if rec.LastFailover.After(plannedRunStartTime(pf).UTC().Truncate(time.Second)) {
+		return false
+	}
+	for i := range fg.Status.Sites {
+		if fg.Status.Sites[i].Name == pf.SourceSite && fg.Status.Sites[i].State == v1beta1.SiteStateWritable {
+			return false
+		}
+	}
+	return true
+}
+
+// InitPlannedFailoverMetrics creates every series of the bounded
+// planned-failover counters at zero: each outcome with each reason the API
+// allows (and none), and each settlement result. A counter series that
+// first appears at 1 is no increase to Prometheus, so without these the
+// first left-fenced run after an operator start would not page.
+func InitPlannedFailoverMetrics() {
+	reasons := append([]v1beta1.PlannedFailoverReason{""}, plannedFailoverReasons...)
+	for _, o := range plannedFailoverOutcomes {
+		for _, r := range reasons {
+			metrics.PlannedFailoverOutcomesTotal.WithLabelValues(labels.PlannedFailoverOutcome(o), plannedReasonLabel(r))
+		}
+	}
+	for _, o := range []WriteOutcome{WriteCommitted, WriteNotCommitted, WriteGone, WriteUnknown} {
+		metrics.PlannedFailoverStatusSettlementsTotal.WithLabelValues(settlementOutcomeLabel(o))
+	}
 }
 
 // forgetPlannedFailoverMetrics removes the group-scoped planned-failover
