@@ -366,12 +366,6 @@ func s77AssertRecoveredInPlace() runner.Step {
 			if err != nil {
 				return fmt.Errorf("parse storageBackAt: %w", err)
 			}
-			// The scan that verified the archive logged the recovery.
-			for _, site := range s77Sites(mfg) {
-				if err := s77WaitSidecarLog(ctx, env, site, backAt, "archive store initialized after retries", map[string]string{"level": "INFO", "stage": "open"}); err != nil {
-					return err
-				}
-			}
 			if _, err := env.Wait.UntilCR(waitCtx, env.Namespace, "PITRArchiveReady=True/Archiving", func(mfg *v1beta1.MysqlFailoverGroup) (bool, string, error) {
 				c := findCondition(mfg.Status.Conditions, v1beta1.ConditionPITRArchiveReady)
 				if c == nil {
@@ -389,6 +383,15 @@ func s77AssertRecoveredInPlace() runner.Step {
 				return fmt.Errorf("event %s is %s, want Normal: %s", ev.Reason, ev.Type, ev.Message)
 			}
 			env.Capture.Note(fmt.Sprintf("binding %s Bound (archive %s, key snapshot %s); event: %s", binding.ID, binding.ArchiveID, binding.Encryption.KeySecretName, ev.Message))
+			// The first scan that reached the store again logged the
+			// recovery; on a reader that can precede its verification.
+			// Checked after the condition and Event, whose deadline this
+			// wait must not use up; the tailers kept the line.
+			for _, site := range s77Sites(mfg) {
+				if err := s77WaitSidecarLog(ctx, env, site, backAt, "archive store initialized after retries", map[string]string{"level": "INFO", "stage": "open"}); err != nil {
+					return err
+				}
+			}
 			stashSet(env, "archiveID", binding.ArchiveID)
 			return s77AssertPodsSinceDegraded(ctx, env)
 		},

@@ -37,6 +37,27 @@ func TestTailerWaitMatchesAfterInjection(t *testing.T) {
 	}
 }
 
+// Once the ring is full every append shifts it; a waiter that had read to
+// the end must still see the line appended while it waits.
+func TestTailerWaitMatchesAfterRingFills(t *testing.T) {
+	tail := New(Source{Pod: "p"}, 4)
+	since := time.Now()
+	for i := 0; i < 4; i++ {
+		tail.append(Match{Time: time.Now(), Line: `msg="noise"`})
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		tail.append(Match{Time: time.Now(), Line: `msg="noise"`})
+		time.Sleep(20 * time.Millisecond)
+		tail.append(Match{Time: time.Now(), Line: `msg="archive store initialized after retries"`})
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := tail.Wait(ctx, since, Substring("archive store initialized after retries")); err != nil {
+		t.Fatalf("Wait err: %v", err)
+	}
+}
+
 func TestTailerWaitTimeoutReturnsCtxErr(t *testing.T) {
 	tail := New(Source{Pod: "p"}, 16)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
