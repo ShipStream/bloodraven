@@ -1631,7 +1631,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		mysqlArgs := mysqlServerArgs(serverID, fg.Spec.TLS != nil)
 
 		mysqlContainer := corev1.Container{
-			Name:  "mysql",
+			Name:  mysqlContainerName,
 			Image: image,
 			Ports: []corev1.ContainerPort{
 				{
@@ -1790,7 +1790,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 			}
 		}
 		sidecarContainer := corev1.Container{
-			Name:  "sidecar",
+			Name:  sidecarContainerName,
 			Image: sidecarImage,
 			Ports: []corev1.ContainerPort{
 				{
@@ -1969,7 +1969,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 				// "Check keyring fail". encFrags.InitContainers is
 				// empty when encryption is off or the site is sealed.
 				InitContainers: append(append(append([]corev1.Container{}, encFrags.InitContainers...), corev1.Container{
-					Name:  "init",
+					Name:  configInitContainerName,
 					Image: image,
 					Command: []string{
 						"sh", "-c",

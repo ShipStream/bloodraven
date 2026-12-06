@@ -83,9 +83,11 @@ func TestComputeSpecHash_UnsetPodTemplateInputsKeepTheHash(t *testing.T) {
 	}
 }
 
-// #315: every spec field copied into the pod template moves the hash when
-// it changes, and the rendered template changes with it. Under
-// OrderedUpdate an existing Deployment is written only when the hash moves.
+// #315: each pod template input the hash gained moves the hash when it
+// changes, and the rendered template changes with it. Under OrderedUpdate
+// an existing Deployment is written only when the hash moves. The table
+// covers the #315 inputs; it does not prove that every input of the
+// template is hashed (crd-reference.md lists those that are not).
 func TestComputeSpecHash_CoversPodTemplateInputs(t *testing.T) {
 	sidecar := corev1.Container{Name: "log-shipper", Image: "example.com/shipper:1", Resources: corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")},

@@ -277,7 +277,7 @@ func buildEncryptionFragments(
 		// reuses the existing master key rather than creating one, so it
 		// does not need a writable keyring.
 		out.SidecarEnv = append(out.SidecarEnv, corev1.EnvVar{
-			Name: "BLOODRAVEN_KEYRING_ENCRYPT_SYSTEM_TABLESPACE", Value: "1",
+			Name: encryptSystemTablespaceEnv, Value: "1",
 		})
 	}
 
@@ -373,7 +373,7 @@ func buildEncryptionFragments(
 	}
 
 	out.InitContainers = append(out.InitContainers, corev1.Container{
-		Name:    "keyring-init",
+		Name:    keyringInitContainerName,
 		Image:   effectiveMySQLImage(fg),
 		Command: []string{"sh", "-c"},
 		Args: []string{
