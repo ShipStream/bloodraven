@@ -2,13 +2,19 @@ package kube
 
 import (
 	"context"
+	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/yaml"
 )
 
@@ -107,8 +113,8 @@ func TestTolerateAllTaintsInHelperPod(t *testing.T) {
 
 func TestTolerateAllTaintsInHelperPodRejectsInvalid(t *testing.T) {
 	for _, in := range []string{"", "apiVersion: v1\nkind: Pod\n", "spec: [\n"} {
-		if _, _, err := TolerateAllTaintsInHelperPod(in); err == nil {
-			t.Errorf("no error for %q", in)
+		if _, _, err := TolerateAllTaintsInHelperPod(in); !errors.Is(err, ErrHelperPodTemplateUnusable) {
+			t.Errorf("%q: err = %v, want ErrHelperPodTemplateUnusable", in, err)
 		}
 	}
 }
@@ -116,12 +122,12 @@ func TestTolerateAllTaintsInHelperPodRejectsInvalid(t *testing.T) {
 func TestEnsureLocalPathHelperToleratesTaints(t *testing.T) {
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: LocalPathConfigMap, Namespace: "local-path-storage"},
-		Data:       map[string]string{"config.json": "{}", localPathHelperPodKey: kindHelperPod},
+		Data:       map[string]string{"config.json": "{}", LocalPathHelperPodKey: kindHelperPod},
 	}
 	c := &Client{Kubernetes: fake.NewSimpleClientset(cm)}
 	ctx := context.Background()
 
-	changed, err := c.EnsureLocalPathHelperToleratesTaints(ctx, "local-path-storage")
+	digest, changed, err := c.EnsureLocalPathHelperToleratesTaints(ctx, "local-path-storage")
 	if err != nil || !changed {
 		t.Fatalf("first pass: changed=%v err=%v", changed, err)
 	}
@@ -133,19 +139,108 @@ func TestEnsureLocalPathHelperToleratesTaints(t *testing.T) {
 		t.Errorf("config.json changed: %q", got.Data["config.json"])
 	}
 	var pod corev1.Pod
-	if err := yaml.Unmarshal([]byte(got.Data[localPathHelperPodKey]), &pod); err != nil {
+	if err := yaml.Unmarshal([]byte(got.Data[LocalPathHelperPodKey]), &pod); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(pod.Spec.Tolerations, localPathHelperTolerations) {
 		t.Errorf("tolerations = %+v", pod.Spec.Tolerations)
 	}
-
-	changed, err = c.EnsureLocalPathHelperToleratesTaints(ctx, "local-path-storage")
-	if err != nil || changed {
-		t.Fatalf("second pass: changed=%v err=%v", changed, err)
+	if want := HelperPodDigest(got.Data[LocalPathHelperPodKey]); digest != want {
+		t.Errorf("digest = %s, want the digest of the stored template %s", digest, want)
 	}
 
-	if _, err := c.EnsureLocalPathHelperToleratesTaints(ctx, "kube-system"); err == nil || !strings.Contains(err.Error(), LocalPathConfigMap) {
+	again, changed, err := c.EnsureLocalPathHelperToleratesTaints(ctx, "local-path-storage")
+	if err != nil || changed || again != digest {
+		t.Fatalf("second pass: changed=%v digest=%s (want %s) err=%v", changed, again, digest, err)
+	}
+
+	if _, _, err := c.EnsureLocalPathHelperToleratesTaints(ctx, "kube-system"); err == nil || !strings.Contains(err.Error(), LocalPathConfigMap) || errors.Is(err, ErrHelperPodTemplateUnusable) {
 		t.Errorf("missing ConfigMap: err = %v", err)
+	}
+}
+
+func TestEnsureLocalPathHelperToleratesTaintsUnusableTemplate(t *testing.T) {
+	for name, data := range map[string]map[string]string{
+		"no helperPod.yaml": {"config.json": "{}"},
+		"not a pod":         {LocalPathHelperPodKey: "spec: [\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: LocalPathConfigMap, Namespace: "kube-system"}, Data: data}
+			c := &Client{Kubernetes: fake.NewSimpleClientset(cm)}
+			_, changed, err := c.EnsureLocalPathHelperToleratesTaints(context.Background(), "kube-system")
+			if !errors.Is(err, ErrHelperPodTemplateUnusable) || changed {
+				t.Fatalf("changed=%v err=%v, want ErrHelperPodTemplateUnusable", changed, err)
+			}
+			got, _ := c.Kubernetes.CoreV1().ConfigMaps("kube-system").Get(context.Background(), LocalPathConfigMap, metav1.GetOptions{})
+			if !reflect.DeepEqual(got.Data, data) {
+				t.Errorf("ConfigMap changed: %v", got.Data)
+			}
+		})
+	}
+}
+
+// A write that races another writer of the ConfigMap is retried on a fresh
+// read, so the other writer's change is kept.
+func TestEnsureLocalPathHelperToleratesTaintsRetriesConflict(t *testing.T) {
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: LocalPathConfigMap, Namespace: "local-path-storage"},
+		Data:       map[string]string{LocalPathHelperPodKey: kindHelperPod},
+	}
+	cs := fake.NewSimpleClientset(cm)
+	conflicts := 0
+	cs.PrependReactor("patch", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if conflicts > 0 {
+			return false, nil, nil
+		}
+		conflicts++
+		// Another writer changes the helper image first.
+		other := cm.DeepCopy()
+		other.Data[LocalPathHelperPodKey] = strings.Replace(kindHelperPod, "v20230510-486859a6", "v2", 1)
+		if err := cs.Tracker().Update(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, other, other.Namespace); err != nil {
+			t.Fatal(err)
+		}
+		return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, LocalPathConfigMap, errors.New("changed"))
+	})
+	c := &Client{Kubernetes: cs}
+	_, changed, err := c.EnsureLocalPathHelperToleratesTaints(context.Background(), "local-path-storage")
+	if err != nil || !changed || conflicts != 1 {
+		t.Fatalf("changed=%v conflicts=%d err=%v", changed, conflicts, err)
+	}
+	got, _ := cs.CoreV1().ConfigMaps("local-path-storage").Get(context.Background(), LocalPathConfigMap, metav1.GetOptions{})
+	var pod corev1.Pod
+	if err := yaml.Unmarshal([]byte(got.Data[LocalPathHelperPodKey]), &pod); err != nil {
+		t.Fatal(err)
+	}
+	if pod.Spec.Containers[0].Image != "docker.io/kindest/local-path-helper:v2" {
+		t.Errorf("the other writer's image was lost: %s", pod.Spec.Containers[0].Image)
+	}
+	if !reflect.DeepEqual(pod.Spec.Tolerations, localPathHelperTolerations) {
+		t.Errorf("tolerations = %+v", pod.Spec.Tolerations)
+	}
+}
+
+func TestLocalPathProvisionerNamespacesMatchesTheNameOnly(t *testing.T) {
+	cs := fake.NewSimpleClientset(
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: LocalPathConfigMap, Namespace: "kube-system"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: LocalPathConfigMap, Namespace: "local-path-storage"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "local-path-config-backup", Namespace: "default"}},
+	)
+	var selector string
+	cs.PrependReactor("list", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		selector = action.(k8stesting.ListAction).GetListRestrictions().Fields.String()
+		return false, nil, nil
+	})
+	c := &Client{Kubernetes: cs}
+	got, err := c.LocalPathProvisionerNamespaces(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(got)
+	if want := []string{"kube-system", "local-path-storage"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("namespaces = %v, want %v", got, want)
+	}
+	if selector != "metadata.name="+LocalPathConfigMap {
+		t.Errorf("field selector = %q", selector)
 	}
 }

@@ -384,10 +384,30 @@ fi
 # helper pod that does not tolerate it is evicted and a claim that binds after
 # the taint stays Pending (#294). The key names the group, and scenarios create
 # other groups, so the helper pod tolerates every taint: it is already pinned
-# to its node and lives seconds. The provisioner reads helperPod.yaml at start,
-# hence the restart when it changes. cmd/playground-chaos reset does the same.
+# to its node and lives seconds. This changes the cluster's provisioner for
+# every claim, not only the playground's, and teardown.sh leaves it so.
+#
+# The provisioner reads helperPod.yaml when it starts. The provisioner's pod
+# template carries the SHA-256 of the template it was started with
+# (playground.bloodraven.shipstream.io/helper-pod-sha256); when that differs
+# from the ConfigMap's, setting it rolls the provisioner. A run interrupted
+# between the ConfigMap change and the roll therefore still rolls it next time.
+# cmd/playground-chaos reset does the same (internal/playground/kube/localpath.go).
+LOCAL_PATH_DIGEST_ANNOTATION="playground.bloodraven.shipstream.io/helper-pod-sha256"
+sha256_hex() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  else
+    shasum -a 256 | cut -d' ' -f1
+  fi
+}
 tolerate_taints_in_local_path_helper() {
-  local ns="$1" current normalized patched tmp
+  local ns="$1" deployment current normalized patched tmp digest running
+  deployment=$(kubectl -n "$ns" get deployment local-path-provisioner --ignore-not-found -o name)
+  if [[ -z "$deployment" ]]; then
+    warn "local-path-config in $ns has no local-path-provisioner beside it; not changing it"
+    return 0
+  fi
   current=$(kubectl -n "$ns" get configmap local-path-config -o go-template='{{index .data "helperPod.yaml"}}')
   if [[ -z "$current" || "$current" == "<no value>" ]]; then
     warn "local-path-config in $ns has no helperPod.yaml; not changing it"
@@ -398,24 +418,29 @@ tolerate_taints_in_local_path_helper() {
   normalized=$(kubectl patch --local -f "$tmp" --type=merge -p '{}' -o yaml)
   patched=$(kubectl patch --local -f "$tmp" --type=merge \
     -p '{"spec":{"tolerations":[{"operator":"Exists"}]}}' -o yaml)
-  if [[ "$patched" == "$normalized" ]]; then
-    rm -f "$tmp"
-    ok "local-path helper pod in $ns already tolerates every taint"
-    return 0
+  if [[ "$patched" != "$normalized" ]]; then
+    printf '%s\n' "$patched" >"$tmp"
+    kubectl -n "$ns" patch configmap local-path-config --type=merge -p "{\"data\":$(
+      kubectl create configmap local-path-config --from-file=helperPod.yaml="$tmp" --dry-run=client -o jsonpath='{.data}'
+    )}"
   fi
-  printf '%s\n' "$patched" >"$tmp"
-  kubectl -n "$ns" patch configmap local-path-config --type=merge -p "{\"data\":$(
-    kubectl create configmap local-path-config --from-file=helperPod.yaml="$tmp" --dry-run=client -o jsonpath='{.data}'
-  )}"
   rm -f "$tmp"
-  if kubectl -n "$ns" get deployment local-path-provisioner >/dev/null 2>&1; then
-    kubectl -n "$ns" rollout restart deployment/local-path-provisioner
-    kubectl -n "$ns" rollout status deployment/local-path-provisioner --timeout=120s
+  digest=$(kubectl -n "$ns" get configmap local-path-config -o go-template='{{index .data "helperPod.yaml"}}' | sha256_hex)
+  running=$(kubectl -n "$ns" get deployment local-path-provisioner \
+    -o jsonpath="{.spec.template.metadata.annotations.${LOCAL_PATH_DIGEST_ANNOTATION//./\\.}}")
+  if [[ "$running" != "$digest" ]]; then
+    info "Restarting local-path-provisioner in $ns to load its helper pod template"
+    kubectl -n "$ns" patch deployment local-path-provisioner --type=strategic \
+      -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"$LOCAL_PATH_DIGEST_ANNOTATION\":\"$digest\"}}}}}"
   fi
+  kubectl -n "$ns" rollout status deployment/local-path-provisioner --timeout=120s
   ok "local-path helper pod in $ns tolerates every taint"
 }
-for ns in $(kubectl get configmap -A --field-selector metadata.name=local-path-config \
-  -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}'); do
+# Listed on its own line, so that a failed list stops setup (set -e does not
+# apply to a command substitution in a for loop's word list).
+LOCAL_PATH_NAMESPACES=$(kubectl get configmap -A --field-selector metadata.name=local-path-config \
+  -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}')
+for ns in $LOCAL_PATH_NAMESPACES; do
   tolerate_taints_in_local_path_helper "$ns"
 done
 sed "s|image: bloodraven-dns-webhook|image: ${IMG_PREFIX}bloodraven-dns-webhook|" \
