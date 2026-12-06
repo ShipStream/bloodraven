@@ -41,20 +41,26 @@ new operator running. It works on every namespace:
      through the old version (on the Deployments, PVCs, Jobs, Secrets and
      other objects the operator created before the upgrade) to the new
      version. The garbage collector cannot resolve an owner through a
-     version the CRDs no longer serve.
+     version the CRDs no longer serve. The operator does the same for each
+     owner it reconciles.
 
-Nothing is written unless steps 1 to 3 pass for the whole cluster. Objects
+When objects still have to be migrated, nothing is written unless steps 1
+to 3 pass for the whole cluster. When every object is already migrated,
+steps 3 to 5 have nothing to do and the command goes on to step 6. Objects
 are never deleted or recreated, and MySQL is not touched. Running it again
 is safe: a kind that is already migrated is skipped.
 
-The account needs get, list and patch on the five kinds in every
-namespace, get on their CustomResourceDefinitions, update on
-customresourcedefinitions/status, and list and patch on the kinds the
-operator owns. examples/storage-migrator-clusterrole.yaml is a ClusterRole
-with exactly that.
+Steps 1 to 5 need get, list and patch on the five kinds in every
+namespace, get on their CustomResourceDefinitions and update on
+customresourcedefinitions/status: examples/storage-migrator-clusterrole.yaml
+is a ClusterRole with exactly that. Step 6 needs list and patch on the
+kinds the operator owns, Secrets included:
+examples/owner-reference-migrator-clusterrole.yaml. Without those, step 6
+is skipped and the report says what is missing.
 
 Flags:
   --dry-run              make every check, report what would be done, write nothing
+                         (exits non-zero when a check could not be made)
   --kubeconfig string    path to kubeconfig
   --context string       kubeconfig context
 `
@@ -75,6 +81,9 @@ func runMigrateStorage(args []string, stdout, stderr *os.File) error {
 	}
 	if len(positional) > 0 {
 		return fmt.Errorf("migrate-storage takes no arguments (it works on every namespace); got %q", positional)
+	}
+	if cf.namespace != "" {
+		return fmt.Errorf("migrate-storage works on every namespace and cannot be narrowed to one; drop -n/--namespace %q", cf.namespace)
 	}
 
 	cfg, _, err := cf.resolve()

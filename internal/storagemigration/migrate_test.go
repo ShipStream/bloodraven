@@ -155,7 +155,7 @@ func TestRun_PersistentConflictIsTransient(t *testing.T) {
 	for _, want := range []string{
 		"MysqlFailoverGroup orders/playground: still changing after 4 attempts",
 		"this is not a schema problem, run the command again",
-		"Not finished:",
+		"Storage migration not finished:",
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("the report lacks %q:\n%s", want, report)
@@ -163,6 +163,9 @@ func TestRun_PersistentConflictIsTransient(t *testing.T) {
 	}
 	if strings.Contains(report, "do not conform") {
 		t.Errorf("a conflict is reported as an object that does not conform:\n%s", report)
+	}
+	if strings.Contains(report, "Done.") {
+		t.Errorf("a run whose storage migration failed says it is done:\n%s", report)
 	}
 	if got := storedVersions(t, c, busy.CRDName()); got != crdcompat.DeprecatedVersion+","+crdcompat.StorageVersion {
 		t.Errorf("%s storedVersions = [%s]: it was trimmed although an object was not rewritten", busy.CRDName(), got)

@@ -408,15 +408,7 @@ func TestMigrateStorage_FromV170(t *testing.T) {
 		t.Fatalf("%d missing permissions are listed, want all %d", got, len(storagemigration.RequiredPermissions()))
 	}
 
-	// The example ClusterRole, and nothing else, is enough.
-	role := &rbacv1.ClusterRole{}
-	raw, err := os.ReadFile(filepath.Join("..", "..", "examples", "storage-migrator-clusterrole.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := yaml.UnmarshalStrict(raw, role); err != nil {
-		t.Fatal(err)
-	}
+	// The example ClusterRoles, and nothing else, are enough.
 	rbacScheme := runtime.NewScheme()
 	if err := rbacv1.AddToScheme(rbacScheme); err != nil {
 		t.Fatal(err)
@@ -425,20 +417,43 @@ func TestMigrateStorage_FromV170(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := rbacClient.Create(ctx, role); err != nil {
-		t.Fatal(err)
+	bindExample := func(file string) {
+		t.Helper()
+		role := &rbacv1.ClusterRole{}
+		raw, err := os.ReadFile(filepath.Join("..", "..", "examples", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := yaml.UnmarshalStrict(raw, role); err != nil {
+			t.Fatal(err)
+		}
+		if err := rbacClient.Create(ctx, role); err != nil {
+			t.Fatal(err)
+		}
+		if err := rbacClient.Create(ctx, &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: role.Name},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role.Name},
+			Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: "Group", Name: "migrators"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := rbacClient.Create(ctx, &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "storage-migrator"},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role.Name},
-		Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: "Group", Name: "migrators"}},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	bindExample("storage-migrator-clusterrole.yaml")
 
 	// Objects v1.7.0 created for the group name it through v1alpha1
-	// (#300). The example ClusterRole is enough to rewrite them.
+	// (#300).
 	dependents := v170Dependents(e, ns)
+
+	// The storage role alone runs the storage migration's checks, and
+	// skips the owner references, saying what it lacks for them.
+	out, err = e.migrate(user.Config(), true)
+	if err != nil || !strings.Contains(out, "5 object(s) checked against the installed schema: all conform") ||
+		!strings.Contains(out, "Owner references to Bloodraven objects: not checked. The account lacks:") || !strings.Contains(out, "list secrets in the core group") {
+		t.Fatalf("dry run with the storage role alone = %v:\n%s", err, out)
+	}
+
+	// The owner reference role adds step 6.
+	bindExample("owner-reference-migrator-clusterrole.yaml")
 
 	// A dry run reports and writes nothing.
 	out, err = e.migrate(user.Config(), true)
