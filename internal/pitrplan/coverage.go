@@ -103,8 +103,12 @@ type Coverage struct {
 	// A successful plan proved D ⊆ X. On a PITRArchiveDivergentHistory
 	// refusal it is the complete set the message asks to exclude (in
 	// latest mode, the unexcluded loss evidence and audit findings), which
-	// is not ⊆ X; so it is on a latest-mode PITRArchiveSplitBrain refusal
-	// that names the heads' lost transactions (empty when it names none).
+	// is not ⊆ X; so it is on a PITRArchiveSplitBrain refusal (latest
+	// mode, or a partial timestamp run) whose message names the heads'
+	// transactions that the loss evidence or the divergence audit flags
+	// (empty when it names none). That set may meet the backup, which the
+	// message then says: it is what a backup taken before them must
+	// exclude.
 	Divergent string `json:"divergent"`
 	// OnHistoryExclusions is the D-48 set: X ∩ Λ members that precede a
 	// replayed transaction.
@@ -112,8 +116,9 @@ type Coverage struct {
 	// Lost is latest mode's loss evidence (D-37): on success, the flagged
 	// transactions X excludes; on a PITRArchiveDivergentHistory refusal,
 	// every flagged transaction; on a PITRArchiveSplitBrain refusal, every
-	// flagged transaction of the heads, from copies in active rows of
-	// unmarked sites (splitBrain), whichever files were downloaded.
+	// flagged transaction of the heads that not every head holds, excluded
+	// or not, from copies in active rows of unmarked sites (splitBrain),
+	// whichever files were downloaded.
 	//
 	// The excluded transactions in the list do not depend on which files
 	// the plan downloaded: a copy in any listed row counts (active or
@@ -122,9 +127,12 @@ type Coverage struct {
 	// times, else from a read of the file. A row that cannot be read (its
 	// object is missing or damaged, the store fails, or its index does not
 	// fit the planning memory) is left out, and pitr-download logs it
-	// ("pitr loss report incomplete"). The transactions that are not
-	// excluded (a refusal's) are those with a copy in a file the plan
-	// downloaded, as the refusal itself is decided.
+	// ("pitr loss report incomplete"). On a PITRArchiveDivergentHistory
+	// refusal the transactions that are not excluded are those with a copy
+	// in a file the plan downloaded, as the refusal itself is decided. On a
+	// PITRArchiveSplitBrain refusal they are found like the excluded ones,
+	// so a row that cannot be read may leave some out: the refusal message
+	// then says the evidence is incomplete.
 	Lost string `json:"lost"`
 
 	// Witness is set in timestamp mode with outcome TargetCovered.

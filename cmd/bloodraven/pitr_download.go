@@ -1152,9 +1152,11 @@ func planAndStage(ctx context.Context, store sidecar.ArchiveStore, req pitrDownl
 }
 
 // logLostUnread says which rows latest mode's loss report (coverage.json's
-// lost list) could not read. The plan, or the refusal, does not depend on
-// them: the list may lack excluded transactions whose only archived copies
-// are in those rows.
+// lost list), or a split-brain refusal's loss evidence, could not read. A
+// plan does not depend on them: the list may lack excluded transactions
+// whose only archived copies are in those rows. A PITRArchiveSplitBrain
+// refusal's named set may lack transactions only those rows date, and its
+// message says so.
 func logLostUnread(logger *slog.Logger, plan *pitrplan.Plan) {
 	if plan == nil || len(plan.LostUnread) == 0 {
 		return
