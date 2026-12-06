@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -97,6 +98,12 @@ type checker struct {
 	// closed (FlushBinaryLogs). It carries the primary pool's hard I/O
 	// deadlines, and shares nothing with db or cloneDB.
 	oneShot driver.Connector
+	// sampleDB is the single-connection pool of ReadIdentitySample, opened
+	// on oneShot at the first sample. It shares no connection with db, so
+	// a sample read that stalls can never hold a connection a probe, a
+	// pinned session or a mutation needs.
+	sampleOnce sync.Once
+	sampleDB   *sql.DB
 }
 
 // statusNetTimeout is the hard driver-level dial/read/write deadline applied to
@@ -447,8 +454,28 @@ func (m *checker) ReadGTIDSnapshot(ctx context.Context) (GTIDSnapshot, error) {
 // that no decision path takes this read for one of its own: fakes that
 // count or stall the decision reads are not affected by the sample, and
 // a fake opts in to being sampled by implementing it.
+//
+// It runs on a pool of its own (sampleDB: one connection, kept while it is
+// used, with the primary pool's I/O deadlines), not on db. db has two
+// connections, and a sample read in flight alongside a pinned session
+// would leave the poll's probe waiting for a connection. The cost is one
+// more connection to each site while it is sampled.
 func (m *checker) ReadIdentitySample(ctx context.Context) (GTIDSnapshot, error) {
-	return readGTIDSnapshot(ctx, m.db)
+	if m.oneShot == nil {
+		return GTIDSnapshot{}, fmt.Errorf("identity sample: no one-shot connector configured")
+	}
+	m.sampleOnce.Do(func() {
+		db := sql.OpenDB(m.oneShot)
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		db.SetConnMaxIdleTime(30 * time.Second)
+		db.SetConnMaxLifetime(connMaxLifetime)
+		m.sampleDB = db
+	})
+	if m.sampleDB == nil {
+		return GTIDSnapshot{}, fmt.Errorf("identity sample: checker closed")
+	}
+	return readGTIDSnapshot(ctx, m.sampleDB)
 }
 
 // GTIDSnapshot is one server's identity and executed GTID set, read
@@ -476,6 +503,14 @@ func (m *checker) Close() error {
 	err := m.db.Close()
 	if cerr := m.cloneDB.Close(); cerr != nil && err == nil {
 		err = cerr
+	}
+	// After Close no sample opens the pool: Close takes the Once if no
+	// sample has.
+	m.sampleOnce.Do(func() {})
+	if m.sampleDB != nil {
+		if cerr := m.sampleDB.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
 	}
 	return err
 }
