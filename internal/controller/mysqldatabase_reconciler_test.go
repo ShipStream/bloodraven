@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -636,6 +637,21 @@ func TestMysqlDatabaseChangedPredicate(t *testing.T) {
 		{"label", func(m *v1beta1.MysqlDatabase) {
 			m.Labels = map[string]string{"tenant": "acme"}
 		}, true},
+		{"periodic resync", func(m *v1beta1.MysqlDatabase) {
+			m.ResourceVersion = "1"
+		}, true},
+		{"finalizer stripped from a live CR", func(m *v1beta1.MysqlDatabase) {
+			m.Finalizers = nil
+		}, true},
+		{"status-only write on a live CR without the finalizer", func(m *v1beta1.MysqlDatabase) {
+			m.Finalizers = nil
+			m.Status.Message = "cannot reach the primary: attempt 3"
+		}, true},
+		{"finalizer released on a deleting CR", func(m *v1beta1.MysqlDatabase) {
+			now := metav1.Now()
+			m.DeletionTimestamp = &now
+			m.Finalizers = nil
+		}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -652,6 +668,52 @@ func TestMysqlDatabaseChangedPredicate(t *testing.T) {
 	}
 	if !p.Delete(event.DeleteEvent{Object: base}) {
 		t.Fatal("a deleted CR must be reconciled")
+	}
+}
+
+// TestMysqlDatabasePeerPredicate: a peer's recorded usernames decide its
+// siblings' arbitration whatever their ranks, so a status write that records
+// or releases one must wake them; its phase, message and condition churn and
+// its resyncs must not fan out to the group.
+func TestMysqlDatabasePeerPredicate(t *testing.T) {
+	p := mysqlDatabasePeerPredicate()
+	base := mdbTestCR(func(m *v1beta1.MysqlDatabase) {
+		m.ResourceVersion = "1"
+		m.Status.OwnerUser = "acme_app"
+		m.Status.AppliedUsers = []v1beta1.MysqlDatabaseUserState{ledgerState("support", "acme_support", "")}
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(*v1beta1.MysqlDatabase)
+		want   bool
+	}{
+		{"resync", func(m *v1beta1.MysqlDatabase) { m.ResourceVersion = "1" }, false},
+		{"phase and message", func(m *v1beta1.MysqlDatabase) {
+			m.Status.Phase = v1beta1.MysqlDatabasePhaseFailed
+			m.Status.Message = "MySQL error"
+		}, false},
+		{"spec edit", func(m *v1beta1.MysqlDatabase) { m.Generation++ }, true},
+		{"owner rotation stamped", func(m *v1beta1.MysqlDatabase) { m.Status.PendingOwnerUser = "acme_app_v2" }, true},
+		{"owner first recorded", func(m *v1beta1.MysqlDatabase) { m.Status.OwnerUser = "acme_app_v2" }, true},
+		{"ledger rotation stamped", func(m *v1beta1.MysqlDatabase) {
+			m.Status.AppliedUsers = []v1beta1.MysqlDatabaseUserState{ledgerState("support", "acme_support", "acme_support_v2")}
+		}, true},
+		{"ledger entry released", func(m *v1beta1.MysqlDatabase) { m.Status.AppliedUsers = nil }, true},
+		{"same names, hosts changed", func(m *v1beta1.MysqlDatabase) { m.Status.OwnerHosts = []string{"10.0.0.1"} }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			next := base.DeepCopy()
+			next.ResourceVersion = "2"
+			tc.mutate(next)
+			if got := p.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: next}); got != tc.want {
+				t.Fatalf("Update() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if !p.Create(event.CreateEvent{Object: base}) || !p.Delete(event.DeleteEvent{Object: base}) {
+		t.Fatal("a peer appearing or leaving must wake its siblings")
 	}
 }
 
@@ -1133,6 +1195,7 @@ func TestMysqlDatabaseOwnerConflictWithSiblingRecords(t *testing.T) {
 		siblingOwner string // username the sibling's owner Secret names
 		wantConflict bool
 		wantHow      string
+		wantMsg      string
 	}{
 		{
 			name: "older sibling rotating its owner to this name",
@@ -1140,6 +1203,28 @@ func TestMysqlDatabaseOwnerConflictWithSiblingRecords(t *testing.T) {
 				elder(m)
 				m.Status.OwnerUser = "sibling_app"
 				m.Status.PendingOwnerUser = "acme_app"
+			},
+			siblingOwner: "acme_app",
+			wantConflict: true,
+			wantHow:      "owner",
+			wantMsg:      "rotation in progress",
+		},
+		{
+			name: "recorded here, an older sibling now points at this CR's own Secret",
+			self: selfRecorded,
+			sibling: func(m *v1beta1.MysqlDatabase) {
+				elder(m)
+				m.Status.OwnerUser = "sibling_app"
+				m.Spec.Owner.SecretName = "acme-mysql-owner"
+			},
+			siblingOwner: "sibling_app",
+		},
+		{
+			name: "not recorded here, a younger sibling shares the Secret and recorded the name",
+			sibling: func(m *v1beta1.MysqlDatabase) {
+				younger(m)
+				m.Spec.Owner.SecretName = "acme-mysql-owner"
+				m.Status.OwnerUser = "acme_app"
 			},
 			siblingOwner: "acme_app",
 			wantConflict: true,
@@ -1176,6 +1261,7 @@ func TestMysqlDatabaseOwnerConflictWithSiblingRecords(t *testing.T) {
 			siblingOwner: "sibling_app",
 			wantConflict: true,
 			wantHow:      "status.appliedUsers",
+			wantMsg:      "rotation in progress",
 		},
 		{
 			name: "older sibling's users[] ledger",
@@ -1262,8 +1348,60 @@ func TestMysqlDatabaseOwnerConflictWithSiblingRecords(t *testing.T) {
 				!strings.Contains(cond.Message, `"tenant-sibling"`) || !strings.Contains(cond.Message, tc.wantHow) {
 				t.Fatalf("Ready condition = %+v, want OwnerConflict naming tenant-sibling and %q", cond, tc.wantHow)
 			}
+			if tc.wantMsg != "" && !strings.Contains(cond.Message, tc.wantMsg) {
+				t.Fatalf("Ready message = %q, want it to say %q", cond.Message, tc.wantMsg)
+			}
+			if tc.wantMsg == "" && strings.Contains(cond.Message, "rotation in progress") {
+				t.Fatalf("Ready message = %q calls a current record a rotation in progress", cond.Message)
+			}
 			if mdb.Status.DatabaseCreated {
 				t.Fatal("a conflicted CR must fail before the write-ahead stamp")
+			}
+		})
+	}
+}
+
+// TestMysqlDatabaseOwnerConflictIgnoresListOrder: a definite conflict (a
+// younger sibling's recorded claim) must win over a pending one (an older
+// sibling whose Secret is missing) whichever order the cache lists them in.
+// Otherwise the CR flips between Pending/PeerOwnerSecretMissing and
+// Failed/OwnerConflict from one reconcile to the next. The fake client lists
+// by name, so the two name assignments cover both orders.
+func TestMysqlDatabaseOwnerConflictIgnoresListOrder(t *testing.T) {
+	for _, names := range [][2]string{{"tenant-a-elder", "tenant-z-younger"}, {"tenant-z-elder", "tenant-a-younger"}} {
+		elderName, youngerName := names[0], names[1]
+		t.Run(elderName+" and "+youngerName, func(t *testing.T) {
+			self := mdbTestCR(func(m *v1beta1.MysqlDatabase) { m.CreationTimestamp = metav1.NewTime(metav1.Now().Add(-time.Hour)) })
+			elder := mdbTestCR(func(m *v1beta1.MysqlDatabase) {
+				m.Name = elderName
+				m.CreationTimestamp = metav1.NewTime(metav1.Now().Add(-2 * time.Hour))
+				m.Spec.DatabaseName = "elder_wms"
+				m.Spec.Owner.SecretName = "elder-owner-not-yet-rendered"
+			})
+			younger := mdbTestCR(func(m *v1beta1.MysqlDatabase) {
+				m.Name = youngerName
+				m.CreationTimestamp = metav1.Now()
+				m.Spec.DatabaseName = "younger_wms"
+				m.Spec.Owner.SecretName = "younger-owner"
+				m.Status.OwnerUser = "acme_app"
+			})
+			r, c, _ := newMdbReconciler(t, self, elder, younger,
+				mdbTestGroup(), mdbTestOwnerSecret(), mdbTestOperatorSecret())
+			r.OpenDB = func(user, password, addr, tlsConfigName string) (*sql.DB, error) {
+				t.Fatalf("a conflicted CR opened a MySQL connection (user=%q)", user)
+				return nil, errTestDialRefused
+			}
+
+			for range 3 {
+				if _, err := r.Reconcile(context.Background(), mdbRequest()); err != nil {
+					t.Fatalf("Reconcile() error = %v", err)
+				}
+				mdb := getMdb(t, c)
+				cond := readyCondition(mdb)
+				if mdb.Status.Phase != v1beta1.MysqlDatabasePhaseFailed || cond == nil ||
+					cond.Reason != v1beta1.ReasonOwnerConflict || !strings.Contains(cond.Message, strconv.Quote(youngerName)) {
+					t.Fatalf("phase %q, Ready = %+v; want Failed/OwnerConflict naming %q", mdb.Status.Phase, cond, youngerName)
+				}
 			}
 		})
 	}
@@ -1414,6 +1552,43 @@ func TestMysqlDatabaseDeleteScope(t *testing.T) {
 		}
 		assertEventContains(t, rec, "Warning "+v1beta1.EventOwnerUserDropSkipped+" ")
 	})
+
+	// A sibling whose owner Secret only names the account, without a record
+	// of it, cannot adopt it (PreExistingOwnerUser), so keeping the account
+	// would strand it and park the sibling. The deleting CR drops what it
+	// recorded, and the name is free for the sibling to create.
+	for _, tc := range []struct {
+		name    string
+		sibling func(*v1beta1.MysqlDatabase)
+	}{
+		{"sibling Secret resolving to the owner, no record", func(m *v1beta1.MysqlDatabase) {
+			m.Spec.Owner.SecretName = "sibling-owner"
+		}},
+		{"sibling sharing the owner Secret, no record", func(m *v1beta1.MysqlDatabase) {
+			m.Spec.Owner.SecretName = "acme-mysql-owner"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mdb := deleting()
+			sibling := mdbTestCR(func(m *v1beta1.MysqlDatabase) {
+				m.Name = "tenant-sibling"
+				m.Spec.DatabaseName = "sibling_wms"
+			}, tc.sibling)
+			siblingSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "sibling-owner", Namespace: mdbTestNamespace},
+				Data:       map[string][]byte{"username": []byte("acme_app"), "password": []byte("pw")},
+			}
+			r, _, _ := newMdbReconciler(t, mdb, sibling, siblingSecret, mdbTestOwnerSecret(), mdbTestGroup())
+
+			_, dropOwners, err := r.deleteScope(context.Background(), mdb, map[string]bool{})
+			if err != nil {
+				t.Fatalf("deleteScope() error = %v", err)
+			}
+			if len(dropOwners) != 1 || dropOwners[0].username != "acme_app" {
+				t.Fatalf("dropOwners = %v, want acme_app: a sibling's unrecorded Secret is not a claim", dropOwners)
+			}
+		})
+	}
 
 	t.Run("sibling users ledger claim survives deletion", func(t *testing.T) {
 		mdb := deleting(func(m *v1beta1.MysqlDatabase) {
