@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,7 +21,8 @@ type sampledMySQL struct {
 	uuid  string
 	gtid  string
 	err   error
-	block bool // block until the read's context ends
+	block bool          // block until the read's context ends
+	delay time.Duration // answer after delay
 	reads int
 }
 
@@ -39,11 +41,18 @@ func (m *sampledMySQL) readCount() int {
 func (m *sampledMySQL) ReadIdentitySample(ctx context.Context) (mysql.GTIDSnapshot, error) {
 	m.smu.Lock()
 	m.reads++
-	block, snap, err := m.block, mysql.GTIDSnapshot{ServerUUID: m.uuid, GtidExecuted: m.gtid}, m.err
+	block, delay, snap, err := m.block, m.delay, mysql.GTIDSnapshot{ServerUUID: m.uuid, GtidExecuted: m.gtid}, m.err
 	m.smu.Unlock()
 	if block {
 		<-ctx.Done()
 		return mysql.GTIDSnapshot{}, ctx.Err()
+	}
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return mysql.GTIDSnapshot{}, ctx.Err()
+		}
 	}
 	return snap, err
 }
@@ -126,13 +135,15 @@ func TestSiteSamples_PublishActiveSetAndServerUUIDs(t *testing.T) {
 		t.Fatalf("after a new server_uuid: %d callbacks (want %d), follower serverUUID %q", after, before+1, mergedSites(t, snap)[1].ServerUUID)
 	}
 
-	// A failed read drops the set, which belongs to one poll, and keeps
-	// the server_uuid.
+	// A failed read leaves status without a set, which belongs to the
+	// poll that set lastSeenTime, and keeps the server_uuid. The live
+	// sample stays the latest successful read, with its own time.
+	prev, _ := tm.ActiveSiteSample()
 	primary.set("", "", errors.New("read failed"))
 	tm.RequestStatusRefresh()
 	pollN(tm, 1)
-	if _, ok := tm.ActiveSiteSample(); ok {
-		t.Fatal("ActiveSiteSample reported a sample the latest poll did not read")
+	if got, ok := tm.ActiveSiteSample(); !ok || got != prev {
+		t.Fatalf("ActiveSiteSample after a failed read = %+v, %v, want the previous read %+v", got, ok, prev)
 	}
 	snap, _ = last()
 	sites = mergedSites(t, snap)
@@ -141,13 +152,18 @@ func TestSiteSamples_PublishActiveSetAndServerUUIDs(t *testing.T) {
 	}
 }
 
-// A sample read that stalls holds one poll for siteSampleWait, and the
-// site is not read again, nor waited for, until that read returns.
+// A sample read that stalls holds one poll for siteSampleWait. The site is
+// not read again while that read is in flight, and the polls after it do
+// not wait for the site.
 func TestSiteSamples_StalledReadIsWaitedForOnce(t *testing.T) {
 	tm, primary, _, _ := newSampledTopology(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	tm.Poll(ctx)
+	pollN(tm, 8)
+	first, ok := tm.ActiveSiteSample()
+	if !ok {
+		t.Fatal("no sample after the first poll")
+	}
 	primary.smu.Lock()
 	primary.block = true
 	primary.smu.Unlock()
@@ -166,8 +182,154 @@ func TestSiteSamples_StalledReadIsWaitedForOnce(t *testing.T) {
 	if got := primary.readCount(); got != reads {
 		t.Fatalf("site read again while a read was in flight: %d reads, want %d", got, reads)
 	}
-	if _, ok := tm.ActiveSiteSample(); ok {
-		t.Fatal("ActiveSiteSample reported a sample the latest poll did not read")
+	if got, ok := tm.ActiveSiteSample(); !ok || got != first {
+		t.Fatalf("ActiveSiteSample = %+v, %v, want the last read that answered %+v", got, ok, first)
+	}
+}
+
+// A read slower than siteSampleWait that answers before the next poll is
+// waited for once, then recorded without any poll waiting for it: the
+// polls after it are not slowed, and the site's samples still reach the
+// live sample (#349 review: before, every poll waited the full second and
+// dropped the result).
+func TestSiteSamples_SlowReadIsRecordedWithoutWaiting(t *testing.T) {
+	tm, primary, _, _ := newSampledTopology(t)
+	ctx := context.Background()
+	pollN(tm, 8)
+	primary.set("aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000001:1-150", nil)
+	primary.smu.Lock()
+	primary.delay = siteSampleWait + siteSampleWait/2
+	primary.smu.Unlock()
+
+	start := time.Now()
+	tm.Poll(ctx)
+	if d := time.Since(start); d < siteSampleWait {
+		t.Fatalf("first slow poll took %s, want it to wait %s for the slow read", d, siteSampleWait)
+	}
+	time.Sleep(siteSampleWait) // the read answers between polls
+	sample, ok := tm.ActiveSiteSample()
+	if !ok || sample.GtidExecuted != "aaaaaaaa-0000-0000-0000-000000000001:1-150" {
+		t.Fatalf("a read that answered after the poll's wait was not recorded: %+v, %v", sample, ok)
+	}
+	for i := 0; i < 3; i++ {
+		start = time.Now()
+		tm.Poll(ctx)
+		if d := time.Since(start); d > siteSampleWait/2 {
+			t.Fatalf("poll %d waited %s for a site whose reads are slow", i, d)
+		}
+		time.Sleep(siteSampleWait + siteSampleWait/2)
+	}
+	if got, _ := tm.ActiveSiteSample(); !got.ObservedAt.After(sample.ObservedAt) {
+		t.Fatalf("no later read recorded: %v, first %v", got.ObservedAt, sample.ObservedAt)
+	}
+
+	// A read that answers within siteSampleWait again makes the poll wait
+	// for the site again, and so publish its set in the same poll.
+	primary.smu.Lock()
+	primary.delay = 0
+	primary.smu.Unlock()
+	pollN(tm, 2)
+	tm.mu.RLock()
+	slow, set := tm.sites[0].sampleSlow, tm.sites[0].sampledSetForStatus()
+	tm.mu.RUnlock()
+	if slow || set == "" {
+		t.Fatalf("after fast reads: slow %v, status set %q", slow, set)
+	}
+}
+
+// Status publishes a set only beside the lastSeenTime of the poll that
+// read it. A snapshot built between a poll's probe and its sample (the
+// recovery callback, emitStatusSnapshot) must not pair the new
+// lastSeenTime with the previous poll's set: a transaction committed
+// between the two reads would be before lastSeenTime and missing.
+func TestSiteSamples_StatusSetBelongsToLastSeenPoll(t *testing.T) {
+	tm, _, _, _ := newSampledTopology(t)
+	pollN(tm, 3)
+	if got := tm.buildSnapshot(nil).Sites[0].GtidExecuted; got == "" {
+		t.Fatal("no set published after a poll that read the site")
+	}
+	// The next poll's probe moves lastSeen; its sample has not answered.
+	tm.mu.Lock()
+	tm.sites[0].lastSeen = tm.sites[0].gtidSampledAt.Add(time.Millisecond)
+	tm.mu.Unlock()
+	snap := tm.buildSnapshot(nil)
+	tm.mu.RLock()
+	msg := tm.topologyMessageLocked(nil, "")
+	tm.mu.RUnlock()
+	if got := snap.Sites[0].GtidExecuted; got != "" {
+		t.Fatalf("snapshot paired a later lastSeen with an earlier set %q", got)
+	}
+	if got := msg.Sites[0].GtidExecuted; got != "" {
+		t.Fatalf("/ws/status paired a later lastSeen with an earlier set %q", got)
+	}
+}
+
+// A server_uuid longer than the CRD's MaxLength is neither published nor
+// a status change: the API server would refuse every status write.
+func TestSiteSamples_OverlongServerUUIDIsNotPublished(t *testing.T) {
+	tm, _, replica, last := newSampledTopology(t)
+	pollN(tm, 8)
+	_, before := last()
+	replica.set(strings.Repeat("c", maxPublishedServerUUIDLen+1), "aaaaaaaa-0000-0000-0000-000000000001:1-91", nil)
+	pollN(tm, 2)
+	snap, after := last()
+	if after != before {
+		t.Fatalf("status callbacks %d -> %d for an overlong server_uuid", before, after)
+	}
+	if got := mergedSites(t, snap)[1].ServerUUID; got != "bbbbbbbb-0000-0000-0000-000000000002" {
+		t.Fatalf("follower serverUUID = %q, want the last valid one", got)
+	}
+	// The CRD's bound is the constant's.
+	if got := serverUUIDMaxLengthFromCRD(t); got != maxPublishedServerUUIDLen {
+		t.Fatalf("CRD maxLength of status.sites[].serverUUID = %d, maxPublishedServerUUIDLen = %d", got, maxPublishedServerUUIDLen)
+	}
+	replica.set(strings.Repeat("c", maxPublishedServerUUIDLen), "aaaaaaaa-0000-0000-0000-000000000001:1-91", nil)
+	pollN(tm, 1)
+	if _, after := last(); after != before+1 {
+		t.Fatalf("a %d-character server_uuid made %d status callbacks, want 1", maxPublishedServerUUIDLen, after-before)
+	}
+}
+
+// A non-empty set read from any site is evidence that the group holds
+// data, in memory as after a restart (restoreFailoverRecordFrom reads it
+// back from status.sites[]): the failover picker refuses an empty
+// candidate the same way before and after a restart.
+func TestSiteSamples_NonEmptySetMeansGroupHasData(t *testing.T) {
+	tm, primary, replica, _ := newSampledTopology(t)
+	replica.mockMySQL.replicaStatusVal.ExecutedGtidSet = ""
+	replica.set("bbbbbbbb-0000-0000-0000-000000000002", "", nil)
+	primary.set("aaaaaaaa-0000-0000-0000-000000000001", "", nil)
+	pollN(tm, 3)
+	tm.mu.RLock()
+	had := tm.groupHasData
+	tm.mu.RUnlock()
+	if had {
+		t.Fatal("groupHasData with every set empty")
+	}
+	primary.set("aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000001:1-3", nil)
+	pollN(tm, 1)
+	tm.mu.RLock()
+	had = tm.groupHasData
+	tm.mu.RUnlock()
+	if !had {
+		t.Fatal("groupHasData not set by the primary's non-empty set")
+	}
+}
+
+// The live sample is served only when it was read while the site was the
+// writable one: a set a site reported as a follower lacks transactions
+// the primary of that time had committed.
+func TestSiteSamples_FollowerSampleIsNotServedAsActive(t *testing.T) {
+	tm, _, _, _ := newSampledTopology(t)
+	pollN(tm, 3)
+	if _, ok := tm.ActiveSiteSample(); !ok {
+		t.Fatal("no live sample of the writable site")
+	}
+	tm.mu.Lock()
+	tm.sites[0].gtidSampledWritable = false
+	tm.mu.Unlock()
+	if s, ok := tm.ActiveSiteSample(); ok {
+		t.Fatalf("ActiveSiteSample served a sample read while the site was not writable: %+v", s)
 	}
 }
 
@@ -187,4 +349,22 @@ func TestMergeTopologySnapshotStatus_KeepsStoredServerUUID(t *testing.T) {
 	if st.Sites[0].ServerUUID != "new-1" || st.Sites[0].GtidExecuted != "u:1-5" || st.Sites[1].ServerUUID != "old-2" || st.Sites[1].GtidExecuted != "" {
 		t.Fatalf("merged sites = %+v", st.Sites)
 	}
+}
+
+// serverUUIDMaxLengthFromCRD is the maxLength of status.sites[].serverUUID
+// in the generated CRD (and its chart copy, which must agree).
+func serverUUIDMaxLengthFromCRD(t *testing.T) int {
+	t.Helper()
+	got := -1
+	for path, root := range apiCRDRoots(t, "shipstream.io_mysqlfailovergroups.yaml") {
+		s, ok := root.at([]string{"status", "sites", "[]", "serverUUID"})
+		if !ok || s.MaxLength == nil {
+			t.Fatalf("%s: status.sites[].serverUUID has no maxLength", path)
+		}
+		if got != -1 && int(*s.MaxLength) != got {
+			t.Fatalf("%s: serverUUID maxLength %d differs from the other CRD copy (%d)", path, *s.MaxLength, got)
+		}
+		got = int(*s.MaxLength)
+	}
+	return got
 }

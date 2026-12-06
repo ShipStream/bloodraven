@@ -955,7 +955,8 @@ type SiteStatus struct {
 	// the other topology fields, when the topology changes, not on every
 	// poll, so it can be older than the site's current set. Every
 	// transaction the site had committed before lastSeenTime is in it.
-	// Empty when the site could not be read at that poll.
+	// Empty when that poll's read of the site failed or had not answered
+	// when status was written.
 	// +optional
 	GtidExecuted string `json:"gtidExecuted,omitempty"`
 

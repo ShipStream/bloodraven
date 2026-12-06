@@ -915,6 +915,13 @@ func TestDeployAPIActiveSiteObservation(t *testing.T) {
 		t.Fatalf("sample asked for %v", gotKey)
 	}
 
+	// A read that found an empty set (no transaction yet) is a read: it
+	// has an observedAt. From status, an empty set cannot be told from a
+	// site that was not read, so it has none (below).
+	live.GtidExecuted = ""
+	want(observation(), "uuid-iad", "", "2026-09-09T11:59:59.5Z")
+	live.GtidExecuted = "uuid-iad:1-12"
+
 	// The manager names another site than status: status wins.
 	live.Site = "pdx"
 	want(observation(), "uuid-iad", "uuid-iad:1-10", "2026-09-09T11:59:58Z")

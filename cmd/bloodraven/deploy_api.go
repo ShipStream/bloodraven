@@ -389,7 +389,10 @@ func deployGroupResponse(fg *v1beta1.MysqlFailoverGroup, leases []controller.Dep
 // status.activeSite, so the fields never describe another site than
 // activeSite. Otherwise the values come from status.sites[], written when
 // the topology last changed, with observedAt from its lastSeenTime. Every
-// field is empty when there is no active site or nothing was read.
+// field is empty when there is no active site or nothing was read. A live
+// read that found an empty set keeps its observedAt; an empty set in
+// status has none, because status does not tell it from a site that was
+// not read.
 func activeSiteObservation(fg *v1beta1.MysqlFailoverGroup, live *controller.ActiveSiteSample) map[string]string {
 	out := map[string]string{"serverUUID": "", "gtidExecuted": "", "observedAt": ""}
 	active := fg.Status.ActiveSite
