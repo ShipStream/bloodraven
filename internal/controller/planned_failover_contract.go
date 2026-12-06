@@ -560,7 +560,8 @@ type PlannedFailoverStore interface {
 	Settle(ctx context.Context, nn types.NamespacedName, baseRV, runID string, revision int64) (WriteOutcome, error)
 
 	// Metadata writes: MergeFromWithOptimisticLock on base, never /status.
-	// WriteConflict means reload and retry.
+	// WriteConflict means reload and retry. WriteTerminalMarker also removes
+	// the request annotation base carries, in the same patch.
 	WriteTerminalMarker(ctx context.Context, base *v1beta1.MysqlFailoverGroup, m TerminalMarker) (WriteOutcome, error)
 	ClearTerminalMarker(ctx context.Context, base *v1beta1.MysqlFailoverGroup, runID string) (WriteOutcome, error) // only if it names runID
 	// ConsumeRequest removes the request annotation; only after Admitting committed.

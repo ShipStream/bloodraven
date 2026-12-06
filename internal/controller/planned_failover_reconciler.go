@@ -65,8 +65,9 @@ func plannedStepResult(ctx context.Context, nn types.NamespacedName) func(time.D
 
 // reconcilePlannedFailoverInFlight runs one engine pass for a reconcile
 // that returns before its regular planned-failover step: for a run already
-// in flight, a hold, a terminal marker, a durable deadline annotation, or a
-// held claim, never to admit a new request. ran reports whether a pass ran.
+// in flight, a terminal block whose decided request is not settled yet, a
+// hold, a terminal marker, a durable deadline annotation, or a held claim,
+// never to admit a new request. ran reports whether a pass ran.
 func (r *MysqlFailoverGroupReconciler) reconcilePlannedFailoverInFlight(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (time.Duration, bool, error) {
 	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
 	if !plannedFailoverInFlightDue(fg) && !r.plannedClaimHeld(nn) {
@@ -158,8 +159,9 @@ func (r *MysqlFailoverGroupReconciler) StepPlannedFailoverForTest(ctx context.Co
 
 // plannedFailoverPassDue reports, from the cached object, whether anything
 // planned-failover related is pending: a request or acknowledgement
-// annotation, a non-terminal block, a terminal marker, a durable deadline
-// annotation, or an automation hold. The engine re-reads uncached; the cache
+// annotation, a non-terminal block, a terminal block whose decided request
+// is not settled yet, a terminal marker, a durable deadline annotation, or
+// an automation hold. The engine re-reads uncached; the cache
 // only lets a quiet group skip the read.
 func plannedFailoverPassDue(fg *v1beta1.MysqlFailoverGroup) bool {
 	if _, ok := fg.GetAnnotations()[v1beta1.PlannedFailoverAnnotation]; ok {

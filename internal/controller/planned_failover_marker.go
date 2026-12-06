@@ -182,6 +182,17 @@ func (e *PlannedFailoverEngine) ackPass(ctx context.Context, fg *v1beta1.MysqlFa
 		log.FromContext(ctx).Info("planned failover: hold acknowledged", "fg", nn.String(), "runId", hold.RunID)
 	}
 
+	// A request on the group was made while the hold stood: refuse it
+	// before a durable hold record goes, whichever record carries the hold.
+	// The writes below are conditioned on this object, so a request made
+	// after this read makes them conflict, and the next pass refuses it too.
+	if _, ok := fg.GetAnnotations()[v1beta1.PlannedFailoverAnnotation]; ok {
+		if d := e.refuseHeldRequest(ctx, fg, hold); d > 0 {
+			return d, true
+		}
+		return plannedRequeueNext, true
+	}
+
 	// Step 2: the terminal record (when only the marker carries the hold)
 	// and the condition removal, in one conditioned status write.
 	pf := fg.Status.PlannedFailover
@@ -196,7 +207,9 @@ func (e *PlannedFailoverEngine) ackPass(ctx context.Context, fg *v1beta1.MysqlFa
 			final = final.DeepCopy()
 		}
 		final.Revision = pf.Revision + 1
-		stampDecidedRequest(fg, final)
+		// The marker's write removed any request the run had refused, so
+		// this record decides none (stampDecidedRequest).
+		final.DecidedRequestDigest = ""
 	}
 	if final != nil || hold.FromStatus {
 		out, err := e.store.ClearHold(ctx, fg, hold.RunID, final)

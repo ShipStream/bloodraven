@@ -220,7 +220,8 @@ func (s *simPlannedStore) MetaFaults(n, k int) {
 }
 
 // DenyRequestRemovals forbids the next n removals of the request
-// annotation (ConsumeRequest) with a 403; other metadata writes work.
+// annotation (ConsumeRequest) that reach the API with a 403; a no-op
+// removal does not count, and other metadata writes work.
 func (s *simPlannedStore) DenyRequestRemovals(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -583,7 +584,11 @@ func (s *simPlannedStore) settle(_ context.Context, base *v1beta1.MysqlFailoverG
 func (s *simPlannedStore) WriteTerminalMarker(_ context.Context, base *v1beta1.MysqlFailoverGroup,
 	m controller.TerminalMarker) (controller.WriteOutcome, error) {
 	return s.metadataWrite("terminalMarker", base, func(a map[string]string) map[string]string {
-		return map[string]string{v1beta1.PlannedFailoverTerminalAnnotation: m.String()}
+		kv := map[string]string{v1beta1.PlannedFailoverTerminalAnnotation: m.String()}
+		if _, ok := a[v1beta1.PlannedFailoverAnnotation]; ok {
+			kv[v1beta1.PlannedFailoverAnnotation] = ""
+		}
+		return kv
 	})
 }
 
@@ -600,14 +605,6 @@ func (s *simPlannedStore) ClearTerminalMarker(_ context.Context, base *v1beta1.M
 
 // ConsumeRequest removes the request annotation.
 func (s *simPlannedStore) ConsumeRequest(_ context.Context, base *v1beta1.MysqlFailoverGroup) (controller.WriteOutcome, error) {
-	s.mu.Lock()
-	if s.consumeDenied > 0 {
-		s.consumeDenied--
-		s.logLocked("consumeRequest", "forbidden (injected)")
-		s.mu.Unlock()
-		return controller.WriteNotCommitted, errStoreForbidden
-	}
-	s.mu.Unlock()
 	return s.metadataWrite("consumeRequest", base, func(a map[string]string) map[string]string {
 		if _, ok := a[v1beta1.PlannedFailoverAnnotation]; !ok {
 			return nil
@@ -717,6 +714,11 @@ func (s *simPlannedStore) metadataWrite(op string, base *v1beta1.MysqlFailoverGr
 	if s.obj == nil {
 		s.logLocked(op, "gone")
 		return controller.WriteGone, errStoreGone
+	}
+	if op == "consumeRequest" && s.consumeDenied > 0 {
+		s.consumeDenied--
+		s.logLocked(op, "forbidden (injected)")
+		return controller.WriteNotCommitted, errStoreForbidden
 	}
 	if len(s.metaScript) > 0 {
 		f := s.metaScript[0]

@@ -93,9 +93,10 @@ func TestPFDecidedRequest_NotAdmittedAfterTheRunEnds(t *testing.T) {
 	}
 }
 
-// The digest kept by a rejection whose removal succeeded is cleared in the
-// same pass, so the same request annotated again right away is evaluated
-// again rather than taken for a leftover.
+// A rejection's record keeps the digest of the request it removed until the
+// next pass clears it. The same request annotated again in between is
+// evaluated again rather than taken for a leftover: the pass that removed
+// it remembers that it is gone.
 func TestPFDecidedRequest_ReannotatedRightAfterARejection(t *testing.T) {
 	h := newPFHarness(t, pfOpts{})
 	h.request("nowhere")
@@ -104,13 +105,18 @@ func TestPFDecidedRequest_ReannotatedRightAfterARejection(t *testing.T) {
 	if first.Result == nil || first.Result.Reason != v1beta1.PlannedFailoverReasonUnknownSite {
 		t.Fatalf("setup: block %+v, want NotStarted{UnknownSite}", first)
 	}
-	if first.DecidedRequestDigest != "" {
-		t.Fatal("the digest of a request removed in the rejecting pass was kept")
-	}
 	h.request("nowhere")
 	h.pass()
-	if pf := h.pf(); pf.RunID == first.RunID {
-		t.Fatalf("the request annotated again was not evaluated: block %+v", pf)
+	second := h.pf()
+	if second.RunID == first.RunID {
+		t.Fatalf("the request annotated again was not evaluated: block %+v", second)
+	}
+	if h.sink.hasEvent("annotation removed, not admitted") {
+		t.Fatalf("the request annotated again was taken for a leftover; events %v", h.sink.events)
+	}
+	h.pass()
+	if pf := h.pf(); pf.RunID != second.RunID || pf.DecidedRequestDigest != "" {
+		t.Fatalf("block %+v; want the second rejection's record with the digest cleared", pf)
 	}
 }
 

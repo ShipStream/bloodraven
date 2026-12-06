@@ -399,9 +399,9 @@ type PlannedFailoverStatus struct {
 	Result *PlannedFailoverResult `json:"result,omitempty"`
 
 	// DecidedRequestDigest is the SHA-256 (hex) of the planned-failover
-	// request annotation the group carried when this terminal record was
-	// written: a request made while the run was live, which the run's
-	// rules refuse. A later pass removes an annotation with this digest
+	// request annotation this terminal record decided on: the run's own
+	// request, or one the run refused, still on the group when the record
+	// was written. A later pass removes an annotation with this digest
 	// instead of admitting it as a new request, and clears the field once
 	// the annotation is gone.
 	// +optional
