@@ -89,10 +89,10 @@
 
 **Front:** An operator upgrade against an old CRD, with paced rollouts
 
-**Back:** The API server drops `status.rollout`, no admission can be stored, and **no group is rolled at all**. Nothing restarts. The signs are a `RolloutRecordNotStored` Warning Event and `bloodraven_rollout_record_not_stored` above zero. Apply the release's CRDs; the rollout starts within seconds.
+**Back:** From v1.8.0 on, by default, the new operator **refuses to start**: it logs `CRD check: the operator must not start` and exits, and with leader election on the previous operator keeps running. With `crdCheck: warn` it starts, the API server drops `status.rollout`, no admission can be stored, and **no group is rolled at all**; the signs are a `RolloutRecordNotStored` Warning Event and `bloodraven_rollout_record_not_stored` above zero. Either way, apply the release's CRDs.
 
 ---
 
 **Front:** The v1.7.0 → v1.8.0 upgrade, in order
 
-**Back:** Confirm v1.7.0 (v1.6.0 cannot take this path); apply the v1.8.0 CRDs server-side, which cannot be undone and which the v1.7.0 operator keeps running against; `helm upgrade` the chart; wait for every `status.rollout.phase` to read `Complete` (every MySQL pod rolls once); run `kubectl bloodraven migrate-storage`, which rewrites every object at `v1beta1` and sets `status.storedVersions` to `["v1beta1"]`; change `apiVersion` to `shipstream.io/v1beta1`. Skip `migrate-storage` and nothing breaks until the release that removes `v1alpha1`, which cannot be installed.
+**Back:** Confirm v1.7.0 (v1.6.0 cannot be upgraded in place; it moves to a new cluster from a backup); run the launcher check against every custom `spec.image`, and grant `get` on the CRDs to an operator whose RBAC you maintain; apply the v1.8.0 CRDs server-side, which cannot be undone and which the v1.7.0 operator keeps running against; `helm upgrade` the chart; wait for the paced rollout to finish (every MySQL pod rolls once; each group's `status.rollout.phase` ends at `Complete`); with the v1.8.0 plugin, run `kubectl bloodraven migrate-storage`, which rewrites every object at `v1beta1` and sets `status.storedVersions` to `["v1beta1"]`; change `apiVersion` to `shipstream.io/v1beta1`. Skip `migrate-storage` and nothing breaks until the release that removes `v1alpha1`, which cannot be installed.

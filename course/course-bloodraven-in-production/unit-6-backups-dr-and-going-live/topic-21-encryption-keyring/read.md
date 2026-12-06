@@ -87,7 +87,7 @@ That is not defensive coding. Oracle's clone documentation states plainly that "
 
 Now the constraint objective 9 turns on: **the operator refuses to rotate the active primary.** The comment says why.
 
-> The operator refuses to rotate the active primary. Rotation necessarily runs with a writable keyring, and the only window in which a keyring can be lost is that one.
+> Rotation is the one operation that writes a new master key while real data already depends on it, so it is the one operation with a window where losing the pod before escrow completes would strand data. On a replica that window is harmless — the site is re-cloneable from the primary. On the primary it is not.
 
 Lose a replica's keyring in that window and you re-clone the site from a healthy peer. Lose the primary's and you have lost data. So the site you cannot rotate is not a fixed name — it is whichever site is currently active. On `playground` right now that is `iad`.
 

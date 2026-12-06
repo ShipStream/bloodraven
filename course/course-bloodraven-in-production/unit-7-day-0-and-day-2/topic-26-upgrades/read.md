@@ -148,10 +148,12 @@ The CRDs are the trap, and it is a Helm one rather than a Bloodraven one:
 > **Helm installs CRDs from a chart's `crds/` directory on first install, and never upgrades them.**
 
 So `helm upgrade` moves the operator binary and silently leaves the CRD schema at whatever version you
-first installed. A new operator against an old CRD is the worst shape available: the fields the new
-version wants are pruned by the API server exactly as `preferSite` was in Unit 5 — admitted, dropped,
-no error anywhere — and you get an operator behaving as though you never configured the thing you
-configured.
+first installed. From v1.8.0 on the operator compares the installed CRDs with its own when it starts
+and, by default, refuses to start against older ones; the v1.8.0 section below shows what that looks
+like during an upgrade. An operator that does not check — one before v1.8.0, or one started with the
+chart value `crdCheck: warn` — gets the worst shape available: the fields the new version wants are
+pruned by the API server exactly as `preferSite` was in Unit 5 — admitted, dropped, no error
+anywhere — and you get an operator behaving as though you never configured the thing you configured.
 
 Apply the CRDs explicitly, do it first, and do it server-side. The `MysqlFailoverGroup` CRD is larger
 than the 256 KiB `kubectl.kubernetes.io/last-applied-configuration` annotation that a plain
@@ -164,11 +166,11 @@ the same thing is its `ServerSideApply=true` sync option.
   "type": "order",
   "title": "Upgrading Bloodraven, in order",
   "items": [
-    "1. Read the release notes for CRD changes and for what the release rolls: a new sidecar image tag, or a change to the MySQL pod itself. These are the only things that can require action.",
-    "2. kubectl apply --server-side --force-conflicts -f the CRDs from config/crd/bases/ (or the chart's crds/ directory) — Helm will not do this for you, on upgrade or on rollback, and client-side apply cannot carry a CRD this large.",
-    "3. helm upgrade the operator chart. One Deployment, one replica; leader election means the new pod takes the lease when the old one releases it.",
-    "4. Let the pods follow, one group at a time. A group that leaves spec.sidecar.image unset runs the sidecar the new operator release ships with, so step 3 already changed its pod spec. Each group runs an ordered update when the operator admits it: it restarts pods, moves your primary, and increments the failover counter. Watch status.rollout.",
-    "5. Run a backup verification against the new version, because a restore path you have not exercised since the upgrade is an assumption again."
+    "Read the release notes for CRD changes and for what the release rolls: a new sidecar image tag, or a change to the MySQL pod itself. These are the only things that can require action.",
+    "kubectl apply --server-side --force-conflicts -f the CRDs from config/crd/bases/ (or the chart's crds/ directory) — Helm will not do this for you, on upgrade or on rollback, and client-side apply cannot carry a CRD this large.",
+    "helm upgrade the operator chart. One Deployment, one replica; leader election means the new pod takes the lease when the old one releases it.",
+    "Let the pods follow, one group at a time. A group that leaves spec.sidecar.image unset runs the sidecar the new operator release ships with, so step 3 already changed its pod spec. Each group runs an ordered update when the operator admits it: it restarts pods, moves your primary, and increments the failover counter. Watch status.rollout.",
+    "Run a backup verification against the new version, because a restore path you have not exercised since the upgrade is an assumption again."
   ]
 }
 ```
@@ -221,10 +223,12 @@ that group without waiting.
 restore, is passed over so that it cannot block the rest — and it stays on the old pods until it is
 stable or you admit it.
 
-**The CRD trap now has a second symptom.** `status.rollout` is a new field. Against an old CRD the API
-server prunes it, no admission can be stored, and *no group rolls at all*. Nothing breaks, nothing
-restarts, and the upgrade you thought you did has changed no pod. The operator says so with a
-`RolloutRecordNotStored` Warning Event, which is more than silent pruning usually gives you.
+**With the check turned off, the CRD trap has a second symptom.** `status.rollout` is a new field, and
+by default the operator refuses to start against a CRD without it. With `crdCheck: warn` it starts
+anyway, the API server prunes the field, no admission can be stored, and *no group rolls at all*.
+Nothing breaks, nothing restarts, and the upgrade you thought you did has changed no pod. The operator
+says so with a `RolloutRecordNotStored` Warning Event, which is more than silent pruning usually gives
+you.
 
 Three alerts cover this: `BloodravenRolloutStalled` (a group stalled — the halt),
 `BloodravenRolloutPendingTooLong` (groups wait and nothing rolls) and
@@ -239,36 +243,61 @@ the upgrade is in place: your objects stay where they are and nothing is restore
 CRDs serve both versions with one schema. `v1beta1` is the one stored; `v1alpha1` still answers, with
 a deprecation warning on every request, and is removed in the next minor release.
 
-The order has one step more than the general routine, and it comes last:
+The general routine above still holds: read the release notes first, verify a backup last. Between
+them v1.8.0 has its own order, with a check before anything is applied and two steps after the pods
+have rolled:
 
 ```widget
 {
   "type": "order",
   "title": "v1.7.0 to v1.8.0, in order",
   "items": [
-    "1. Confirm every cluster runs v1.7.0. A cluster on v1.6.0 or older cannot take this path; it upgrades to v1.7.0 first, by its own procedure.",
-    "2. Apply the v1.8.0 CRDs, server-side. The v1.7.0 operator keeps running against them, because it talks v1alpha1 and v1alpha1 is still served.",
-    "3. helm upgrade the chart. The new operator checks the installed CRDs and every stored object before it starts a controller, then begins the paced rollout.",
-    "4. Wait until every group's status.rollout.phase reads Complete. v1.8.0 starts mysqld through a new launcher, so every MySQL pod of every group rolls once.",
-    "5. Run kubectl bloodraven migrate-storage: --dry-run first, then for real. It rewrites every object at v1beta1.",
-    "6. Change apiVersion to shipstream.io/v1beta1 in your manifests, pipelines and scripts. Nothing else in them changes."
+    "Confirm every cluster runs v1.7.0. A cluster on v1.6.0 or older cannot be upgraded in place: never apply v1.7.0 or newer CRDs to it.",
+    "Check what the new operator will start: run the launcher check against every custom spec.image, and if you maintain the operator's RBAC yourself, let it get the five Bloodraven CRDs.",
+    "Apply the v1.8.0 CRDs, server-side. This cannot be undone. The v1.7.0 operator keeps running against them, because it talks v1alpha1 and v1alpha1 is still served.",
+    "helm upgrade the chart. The new operator checks the installed CRDs and every stored object before it starts a controller, then begins the paced rollout.",
+    "Wait for the rollout to finish. v1.8.0 starts mysqld through a new launcher, so every MySQL pod of every group rolls once, one group at a time, and each group's status.rollout.phase ends at Complete.",
+    "Install the v1.8.0 kubectl-bloodraven and run kubectl bloodraven migrate-storage: --dry-run first, then for real. It rewrites every object at v1beta1.",
+    "Change apiVersion to shipstream.io/v1beta1 in your manifests, pipelines and scripts. Nothing else in them changes."
   ]
 }
 ```
 
-Step 2 is a one-way door of its own. From the moment the v1.8.0 CRDs are applied, the API server
+Step 1 is not a formality. A cluster on v1.6.0 or older stores objects the newer schemas cannot
+decode, so the "CRDs first, then the chart" routine would leave a new operator managing none of its
+groups. It moves to a new group in a new cluster, restored from a backup the old one took, and that new
+group can start on v1.8.0 directly. The upgrade policy in the docs has the procedure.
+
+Step 2 is there because of what step 4 starts. The launcher runs under `/bin/bash` and looks for the
+image's entrypoint where the supported images keep it. A custom image without one or the other
+crash-loops (exit code 127) as soon as its pod rolls. With `OrderedUpdate` that stops at the first
+follower: the group reads `Stalled` and the rollout halts behind it. With `Recreate` every site of
+the group restarts at once, which is an outage of that group. The one-line
+check is under "Implementation prerequisites" in the upgrade policy. The RBAC half only matters when
+the chart does not manage the operator's ClusterRole: the check at start reads the CRDs, and an
+operator that may not read them exits.
+
+Step 3 is a one-way door of its own. From the moment the v1.8.0 CRDs are applied, the API server
 refuses any CRD that lacks `v1beta1`, and v1.7.0's lacks it. The operator alone can still go back to
 v1.7.0, before or after `migrate-storage`, because v1.7.0 talks `v1alpha1` and the new CRDs still
 serve it. Know what that rollback costs before you need it: v1.7.0 has no pacing, so it rolls every
 group v1.8.0 had rolled back to its own pod template **at the same time**.
 
-Getting step 2 and step 3 the wrong way round no longer fails silently. A v1.8.0 operator that finds
-older CRDs logs `CRD check: the operator must not start` and exits. During a chart upgrade that is
-survivable: the Deployment keeps the previous operator until the new pod is `Ready`, which a refusing
-pod never is, so the old operator keeps the leader lease and failover stays automatic. You notice
-because `helm upgrade --wait` fails. Apply the CRDs and the new pod starts on its next restart.
+Getting step 3 and step 4 the wrong way round no longer fails silently. A v1.8.0 operator that finds
+older CRDs logs `CRD check: the operator must not start` and exits. With leader election on, the
+chart's default, that is survivable: the Deployment keeps the previous operator until the new pod is
+`Ready`, which a refusing pod never is, so the old operator keeps the leader lease and failover stays
+automatic. You notice because `helm upgrade --wait` fails. Apply the CRDs and the new pod starts on
+its next restart. With `leaderElection.enabled: false` the chart uses the `Recreate` strategy, which
+removes the old pod first: a refusing pod then means **no operator runs** and no failover is automatic
+until you apply the CRDs or roll the chart back.
 
-Step 5 is the one people skip, because nothing breaks without it. Each CRD records the versions that
+Step 5 reads `status.rollout`, which only a paced rollout writes. With `rollout.pacing=false` there is
+no record: every group rolls at once, and you wait instead until every site Deployment has rolled out
+and every group is `Ready`. A group created after the new operator started has no record either,
+because there was nothing to roll.
+
+Step 6 is the one people skip, because nothing breaks without it. Each CRD records the versions that
 may still be in storage, and after the upgrade that is both:
 
 ```bash
@@ -280,11 +309,22 @@ kubectl get crd mysqlfailovergroups.shipstream.io \
 The API server will not accept a CRD that drops a version listed there. The release that removes
 `v1alpha1` therefore cannot be installed until `migrate-storage` has rewritten every object and set the
 list to `["v1beta1"]`. Run it now, while it is a routine step, rather than on the day it blocks an
-upgrade. It needs permissions the operator does not hold; the repository ships them as
-`examples/storage-migrator-clusterrole.yaml`. A finished run ends with
-`Done. Every Bloodraven object is stored as shipstream.io/v1beta1.`
+upgrade.
 
-Until step 6 is done, every `kubectl` command through the old version prints the warning:
+The plugin is a binary on your workstation, not part of the chart, so `helm upgrade` does not update
+it: a v1.7.0 plugin answers `unknown command "migrate-storage"`, and `kubectl bloodraven version` says
+which one you have. The run itself, as "CRD versioning and migration" in the docs lays it out:
+
+- Export the objects of the five kinds with `kubectl get -A -o yaml`. That is a copy of the Kubernetes
+  objects, not a MySQL backup.
+- Bind the account that runs the migration to the ClusterRole in
+  `examples/storage-migrator-clusterrole.yaml`. The operator does not hold these permissions.
+- `--dry-run`, then the run. A finished run ends with
+  `Done. Every Bloodraven object is stored as shipstream.io/v1beta1.`
+- Check that every `shipstream.io` CRD lists only `v1beta1` in `status.storedVersions`, then delete the
+  binding: that ClusterRole can patch every Bloodraven object in the cluster.
+
+Until step 7 is done, every `kubectl` command through the old version prints the warning:
 
 ```text
 Warning: shipstream.io/v1alpha1 MysqlFailoverGroup is deprecated; use shipstream.io/v1beta1 MysqlFailoverGroup, which has the same schema
@@ -295,7 +335,11 @@ That warning is the list of what still has to change. The API server also counts
 
 ## The one-way doors
 
-Three things you cannot undo, collected in one place because each is discovered late.
+Four things you cannot undo, collected in one place because each is discovered late.
+
+**The v1.8.0 CRDs cannot be taken back.** Once they are applied, the API server refuses any CRD that
+lacks `v1beta1`. The operator alone can go back to v1.7.0, at the cost of every group rolling at once;
+the CRDs stay.
 
 **MySQL does not support downgrade of data.** Once a datadir has been opened by a newer MySQL, an
 older mysqld may refuse it outright or corrupt it. `MysqlBackup.status.mysqlImage` records the image
@@ -319,7 +363,8 @@ why the standby goes first, what the updater refuses to start on, and which mid-
 abort early rather than wait. You can predict the alert your dashboards will show and tell it apart
 from a real failover. You can upgrade the operator without letting Helm leave your CRDs behind, and
 read from `status.rollout` which group the operator is rolling and why the others are waiting. And you
-can take a cluster from v1.7.0 to v1.8.0 in the one order that works, finishing with
-`migrate-storage` so that the release after it can be installed at all.
+can take a cluster from v1.7.0 to v1.8.0 in the one order that works, checking custom images before
+anything rolls and finishing with `migrate-storage` so that the release after it can be installed at
+all.
 
 That is day 2 complete. What is left is the part you take away from the screen.

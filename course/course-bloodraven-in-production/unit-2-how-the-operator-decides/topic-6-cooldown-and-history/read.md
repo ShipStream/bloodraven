@@ -50,10 +50,10 @@ call site, and none of them consults `tm.failoverCooldown`.
 | DNS reconcile | The `DNSEndpoint` is re-applied every poll regardless |
 
 Then the sharp edge. The **ordered-update handoff promotion is not cooldown-gated at all** — grep
-`updater.go` for `cooldown` and you get nothing. Yet its completion callback calls `recordFailover`
-and increments `bloodraven_failovers_total`. So during a rolling spec change your failover counter
-can move, your dashboards can page, and the cooldown was never consulted, never logged, never
-relevant. If you alert on that counter, alert on the ordered-update log lines too.
+`updater.go` for `cooldown` and you get nothing. Yet its completion callback calls `recordPromotion`,
+the handoff's form of `recordFailover`, and increments `bloodraven_failovers_total`. So during a
+rolling spec change your failover counter can move, your dashboards can page, and the cooldown was
+never consulted, never logged, never relevant. If you alert on that counter, alert on the ordered-update log lines too.
 
 ## The history, written twice
 
