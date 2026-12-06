@@ -83,7 +83,9 @@ func runAckPlannedFailoverHold(args []string, stdout, stderr *os.File) error {
 		return fmt.Errorf("annotate failover group: %w", err)
 	}
 	fmt.Fprintf(stdout, "Annotated %s/%s with %s=%s\n", ns, group, v1beta1.AcknowledgePlannedFailoverHoldAnnotation, value)
-	fmt.Fprintln(stdout, "Watch the AutomaticFailoverHeld condition turn False with: kubectl bloodraven status", group, "-n", ns)
+	// A hold only the terminal marker records has no condition to watch: the
+	// status report's hold section covers every form of the hold.
+	fmt.Fprintln(stdout, "The hold is cleared when the \"Automation hold\" section is gone from:", plannedCommand("status", patched, cf.clusterArgs()))
 	return nil
 }
 

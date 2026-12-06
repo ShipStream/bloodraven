@@ -91,9 +91,12 @@ func (e *PlannedFailoverEngine) holdPass(ctx context.Context, fg *v1beta1.MysqlF
 		g.holdPendingAt = now
 	} else if now.Sub(g.holdPendingAt) >= plannedFailoverHoldPendingInterval {
 		g.holdPendingAt = now
-		e.sink.Event(fg, corev1.EventTypeWarning, v1beta1.EventPlannedFailoverHoldPersisted,
-			fmt.Sprintf("automatic failover is still held by planned failover %s (%s); resolve the split brain by hand, then annotate %s=%s",
-				hold.RunID, hold.Reason, v1beta1.AcknowledgePlannedFailoverHoldAnnotation, hold.RunID))
+		msg := fmt.Sprintf("automatic failover is still held by planned failover %s (%s); resolve the split brain by hand, then annotate %s=%s",
+			hold.RunID, hold.Reason, v1beta1.AcknowledgePlannedFailoverHoldAnnotation, hold.RunID)
+		if hold.RunID == "" {
+			msg = "automatic failover is still held by a True AutomaticFailoverHeld condition that names no run; resolve the split brain by hand, then remove the condition"
+		}
+		e.sink.Event(fg, corev1.EventTypeWarning, v1beta1.EventPlannedFailoverHoldPersisted, msg)
 	}
 	next := max(time.Second, plannedFailoverHoldPendingInterval-now.Sub(g.holdPendingAt))
 	if retryConsume > 0 {
@@ -102,8 +105,13 @@ func (e *PlannedFailoverEngine) holdPass(ctx context.Context, fg *v1beta1.MysqlF
 	return next, nil
 }
 
-// plannedHoldRefusal is the message a request gets while hold stands.
+// plannedHoldRefusal is the message a request gets while hold stands. A
+// hold that names no run (a bare True condition) cannot be acknowledged:
+// only removing the condition clears it.
 func plannedHoldRefusal(hold *PlannedHold) string {
+	if hold.RunID == "" {
+		return "planned failover refused: automation is held by a True AutomaticFailoverHeld condition that names no run; resolve the split brain, then remove the condition"
+	}
 	return fmt.Sprintf("planned failover refused: automation is held by planned failover %s (%s); resolve it, then annotate %s=%s",
 		hold.RunID, hold.Reason, v1beta1.AcknowledgePlannedFailoverHoldAnnotation, hold.RunID)
 }

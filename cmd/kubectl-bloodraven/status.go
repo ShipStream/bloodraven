@@ -72,7 +72,7 @@ func runStatus(args []string, stdout, stderr *os.File) error {
 		if err := cl.Get(ctx, key, &fg); err != nil {
 			return fmt.Errorf("get failover group %s/%s: %w", ns, positional[0], err)
 		}
-		return printGroupStatus(stdout, &fg, cf.output)
+		return printGroupStatus(stdout, &fg, cf.output, cf.clusterArgs())
 	}
 
 	var list v1beta1.MysqlFailoverGroupList
@@ -145,7 +145,10 @@ func printGroupList(out io.Writer, items []v1beta1.MysqlFailoverGroup, format st
 
 // printGroupStatus renders the rich per-group report. JSON/YAML simply
 // emit the CR.
-func printGroupStatus(out io.Writer, fg *v1beta1.MysqlFailoverGroup, format string) error {
+//
+// cluster is the --kubeconfig and --context flags of the invoking command
+// (commonFlags.clusterArgs), carried into the commands it prints.
+func printGroupStatus(out io.Writer, fg *v1beta1.MysqlFailoverGroup, format, cluster string) error {
 	switch format {
 	case "json":
 		return encodeJSON(out, fg)
@@ -208,7 +211,7 @@ func printGroupStatus(out io.Writer, fg *v1beta1.MysqlFailoverGroup, format stri
 	}
 	if brcontroller.PlannedHoldFrom(fg) != nil {
 		fmt.Fprintln(out)
-		printPlannedHold(out, fg)
+		printPlannedHold(out, fg, cluster)
 	}
 	if fg.Status.Restore != nil {
 		fmt.Fprintln(out)
@@ -308,46 +311,59 @@ func printPlannedFailover(out io.Writer, fg *v1beta1.MysqlFailoverGroup) {
 	if pf.RunID != "" {
 		fmt.Fprintf(out, "  Run: %s (revision %d)\n", pf.RunID, pf.Revision)
 	}
-	markerOutcome, markerReason, marked := plannedTerminalMarker(fg)
+	marker, marked := plannedTerminalMarker(fg)
 	if marked {
-		fmt.Fprintf(out, "  Ended by terminal marker: %s (status writes stalled)\n", plannedOutcomeReason(markerOutcome, markerReason))
+		fmt.Fprintf(out, "  Ended by terminal marker: %s (status writes stalled)\n", plannedOutcomeReason(marker.Outcome, marker.Reason))
 	}
 	if pf.SourceSite != "" || pf.TargetSite != "" {
 		fmt.Fprintf(out, "  Source -> Target: %s -> %s\n", emptyDash(pf.SourceSite), emptyDash(pf.TargetSite))
 	}
-	outcome, reason := markerOutcome, markerReason
+	outcome, reason := marker.Outcome, marker.Reason
+	var warnings []v1beta1.PlannedFailoverWarning
 	if r := pf.Result; r != nil {
 		fmt.Fprintf(out, "  Outcome: %s\n", r.Outcome)
 		if r.Reason != "" {
 			fmt.Fprintf(out, "  Reason: %s\n", r.Reason)
 		}
-		printPlannedWarnings(out, "  ", r.Warnings)
+		warnings = r.Warnings
 		if !marked {
 			outcome, reason = r.Outcome, r.Reason
 		}
+	} else if marked {
+		// The marker carries the warnings of a run whose terminal status
+		// record has not landed.
+		warnings = plannedMarkerWarnings(marker)
 	}
+	printPlannedWarnings(out, "  ", warnings)
 	// An admission reason describes only the phase it was written in: a run
-	// past admission keeps its block, but no longer waits for it.
+	// past admission keeps its block, but no longer waits for it. It is the
+	// latest reason the operator recorded, not a live check, so it is shown
+	// as the last recorded wait.
 	if a := pf.Admission; a != nil && !marked {
-		switch {
-		case pf.Phase == v1beta1.PlannedFailoverPhaseAdmitting && a.WaitReason != "":
-			fmt.Fprintf(out, "  Waiting for: %s\n", describe(a.WaitReason, plannedWaitReasonText))
+		switch pf.Phase {
+		case v1beta1.PlannedFailoverPhaseAdmitting:
+			if a.WaitReason != "" {
+				fmt.Fprintf(out, "  Last recorded wait: %s\n", describe(a.WaitReason, plannedWaitReasonText))
+			}
 			if a.DeadlineTime != nil {
 				fmt.Fprintf(out, "  Admission deadline: %s (ends NotStarted:AdmissionTimeout)\n", a.DeadlineTime.Time.UTC().Format(time.RFC3339))
 			}
-		case pf.Phase == v1beta1.PlannedFailoverPhaseDeferred:
-			if a.DeferReason != "" {
-				fmt.Fprintf(out, "  Deferred: %s\n", describe(a.DeferReason, plannedDeferReasonText))
-			}
+		case v1beta1.PlannedFailoverPhaseDeferred:
+			// A Deferred run re-tries admission on every pass; a refused
+			// deployment admission reservation is recorded as a wait beside
+			// the reason the run was deferred for, which it keeps.
 			if a.WaitReason != "" {
-				fmt.Fprintf(out, "  Waiting for: %s\n", describe(a.WaitReason, plannedWaitReasonText))
+				fmt.Fprintf(out, "  Last recorded wait: %s\n", describe(a.WaitReason, plannedWaitReasonText))
+			}
+			if a.DeferReason != "" {
+				fmt.Fprintf(out, "  Deferred for: %s\n", describe(a.DeferReason, plannedDeferReasonText))
 			}
 		}
 	}
 	if pf.Message != "" {
 		fmt.Fprintf(out, "  Message: %s\n", pf.Message)
 	}
-	if next := plannedOutcomeNextStep(outcome, reason, brcontroller.PlannedHoldFrom(fg) != nil); next != "" {
+	if next := plannedOutcomeNextStep(outcome, reason, warnings, brcontroller.PlannedHoldFrom(fg)); next != "" {
 		fmt.Fprintf(out, "  Next step: %s\n", next)
 	}
 	if !pf.StartTime.IsZero() {
@@ -362,7 +378,11 @@ func printPlannedFailover(out io.Writer, fg *v1beta1.MysqlFailoverGroup) {
 		}
 	}
 	if a := pf.Admission; a != nil && a.RetryTime != nil && pf.Phase == v1beta1.PlannedFailoverPhaseDeferred && !marked {
-		fmt.Fprintf(out, "  Retry after: %s\n", a.RetryTime.Time.UTC().Format(time.RFC3339))
+		passed := ""
+		if !a.RetryTime.Time.After(time.Now()) {
+			passed = " (passed; the run re-tries admission on every pass)"
+		}
+		fmt.Fprintf(out, "  Retry after: %s%s\n", a.RetryTime.Time.UTC().Format(time.RFC3339), passed)
 	}
 }
 

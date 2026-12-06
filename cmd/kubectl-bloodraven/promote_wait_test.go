@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 )
@@ -77,7 +79,7 @@ func TestWaitForPlannedFailover_HonoursTerminalMarker(t *testing.T) {
 
 // A marker of an earlier run does not end the current one.
 func TestPlannedTerminalMarker_OtherRunIgnored(t *testing.T) {
-	if _, _, ok := plannedTerminalMarker(waitFixture(`{"schemaVersion":1,"runID":"run-0","outcome":"Succeeded"}`, v1beta1.PlannedFailoverPhasePromoting)); ok {
+	if _, ok := plannedTerminalMarker(waitFixture(`{"schemaVersion":1,"runID":"run-0","outcome":"Succeeded"}`, v1beta1.PlannedFailoverPhasePromoting)); ok {
 		t.Fatal("a marker naming another run ended the current one")
 	}
 }
@@ -102,64 +104,190 @@ func TestPlannedFailoverOutput_WarningsAndMarker(t *testing.T) {
 	}
 }
 
-// --wait reports each admission wait reason as it changes and, when the run
-// ends ManualRecoveryRequired, its next step and the command that clears
-// the hold.
-func TestWaitForPlannedFailover_WaitReasonsAndHoldHint(t *testing.T) {
-	fastPlannedWait(t)
+// scriptedWaitClient serves the group as each snapshot in turn, one per Get
+// (the last one from then on), so a test sees exactly the states the wait
+// reads, whatever the scheduling.
+func scriptedWaitClient(t *testing.T, snapshots ...*v1beta1.MysqlFailoverGroup) client.Client {
+	t.Helper()
+	n := 0
+	return interceptor.NewClient(waitClient(t, snapshots[0]).Build(), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			fg, ok := obj.(*v1beta1.MysqlFailoverGroup)
+			if !ok {
+				return c.Get(ctx, key, obj, opts...)
+			}
+			snapshots[min(n, len(snapshots)-1)].DeepCopyInto(fg)
+			n++
+			return nil
+		},
+	})
+}
+
+// admittingSnapshot is run-1 Admitting for pdx with the given recorded wait.
+func admittingSnapshot(reason v1beta1.PlannedFailoverWaitReason, detail string) *v1beta1.MysqlFailoverGroup {
 	fg := waitFixture("", v1beta1.PlannedFailoverPhaseAdmitting)
 	fg.Status.PlannedFailover.SourceSite = ""
-	fg.Status.PlannedFailover.Admission = &v1beta1.PlannedFailoverAdmission{WaitReason: v1beta1.PlannedFailoverWaitPeerUnreadable}
-	cl := waitClient(t, fg).Build()
-	update := func(mutate func(*v1beta1.MysqlFailoverGroup)) {
-		var cur v1beta1.MysqlFailoverGroup
-		if err := cl.Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: "lion"}, &cur); err != nil {
-			t.Error(err)
-			return
-		}
-		mutate(&cur)
-		if err := cl.Status().Update(context.Background(), &cur); err != nil {
-			t.Error(err)
-		}
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		time.Sleep(100 * time.Millisecond)
-		update(func(g *v1beta1.MysqlFailoverGroup) {
-			g.Status.PlannedFailover.Admission.WaitReason = v1beta1.PlannedFailoverWaitTargetNotReady
-		})
-		time.Sleep(100 * time.Millisecond)
-		update(func(g *v1beta1.MysqlFailoverGroup) {
-			pf := g.Status.PlannedFailover
-			pf.Phase, pf.SourceSite = v1beta1.PlannedFailoverPhaseFailed, "iad"
-			pf.Result = &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeManualRecoveryRequired,
-				Reason: v1beta1.PlannedFailoverReasonForeignWritable, CompletionTime: metav1.Now(),
-				Warnings: []v1beta1.PlannedFailoverWarning{v1beta1.PlannedFailoverWarningUnreachablePeers}}
-			g.Status.PlannedFailoverHold = &v1beta1.PlannedFailoverHold{RunID: "run-1", Reason: v1beta1.PlannedFailoverReasonForeignWritable,
-				SourceSite: "iad", TargetSite: "pdx", HoldTime: metav1.Now()}
-		})
-	}()
+	fg.Status.PlannedFailover.Admission = &v1beta1.PlannedFailoverAdmission{WaitReason: reason}
+	fg.Status.PlannedFailover.Message = fmt.Sprintf("waiting for admission (%s): %s", reason, detail)
+	return fg
+}
+
+// --wait reports each recorded admission wait as its reason or its detail
+// changes, once, and when the run ends ManualRecoveryRequired its warnings,
+// next step and the command that clears the hold, bound to the held run
+// and to the cluster the command was run against.
+func TestWaitForPlannedFailover_WaitReasonsAndHoldHint(t *testing.T) {
+	fastPlannedWait(t)
+	failed := waitFixture("", v1beta1.PlannedFailoverPhaseFailed)
+	failed.Status.PlannedFailover.Result = &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeManualRecoveryRequired,
+		Reason: v1beta1.PlannedFailoverReasonForeignWritable, CompletionTime: metav1.Now(),
+		Warnings: []v1beta1.PlannedFailoverWarning{v1beta1.PlannedFailoverWarningUnreachablePeers}}
+	failed.Status.PlannedFailoverHold = &v1beta1.PlannedFailoverHold{RunID: "run-1", Reason: v1beta1.PlannedFailoverReasonForeignWritable,
+		SourceSite: "iad", TargetSite: "pdx", HoldTime: metav1.Now()}
+	cl := scriptedWaitClient(t,
+		admittingSnapshot(v1beta1.PlannedFailoverWaitPeerUnreadable, `site "dr" did not answer`),
+		admittingSnapshot(v1beta1.PlannedFailoverWaitPeerUnreadable, `site "dr" did not answer`),
+		admittingSnapshot(v1beta1.PlannedFailoverWaitPeerUnreadable, `site "pdx" did not answer`),
+		admittingSnapshot(v1beta1.PlannedFailoverWaitTargetNotReady, "pdx replication is not running"),
+		failed)
 	var out, errOut bytes.Buffer
-	err := waitForPlannedFailover(&out, &errOut, cl, "ns", "lion", 5*time.Second, plannedWaitBaseline{site: "pdx"})
-	<-done
+	err := waitForPlannedFailover(&out, &errOut, cl, "ns", "lion", 5*time.Second, plannedWaitBaseline{site: "pdx", cluster: " --context prod"})
 	if err == nil || !strings.Contains(err.Error(), "ForeignWritable") {
 		t.Fatalf("err = %v", err)
 	}
-	stdout := out.String()
-	first := strings.Index(stdout, "waiting for: PeerUnreadable: the source or a PrimaryCandidate or DisasterRecovery site did not answer\n")
-	second := strings.Index(stdout, "waiting for: TargetNotReady: the target is not a healthy replica of the source\n")
-	if first < 0 || second < first || strings.Count(stdout, "waiting for: PeerUnreadable") != 1 {
-		t.Fatalf("stdout = %q; want each wait reason once, in order", stdout)
+	wantOut := `Request admitted as planned failover run-1.
+[0s] phase: Admitting
+[0s] last recorded wait: PeerUnreadable: the source or a PrimaryCandidate or DisasterRecovery site did not answer (site "dr" did not answer)
+[0s] last recorded wait: PeerUnreadable: the source or a PrimaryCandidate or DisasterRecovery site did not answer (site "pdx" did not answer)
+[0s] last recorded wait: TargetNotReady: the target is not a healthy replica of the source (pdx replication is not running)
+[0s] phase: Failed
+`
+	if out.String() != wantOut {
+		t.Fatalf("stdout:\n%s\nwant:\n%s", out.String(), wantOut)
 	}
 	wantErr := `Planned failover failed: outcome=ManualRecoveryRequired reason=ForeignWritable message=
 Warnings:
-  UnreachablePeers: a peer did not answer at a step where that is allowed
-Next step: automatic failover is held; resolve the split brain by hand, then acknowledge the hold
+  UnreachablePeers: one or more peers did not answer during the run; with FenceFailed or PeerUnreadable a required peer blocked it
+Next step: automatic failover is held; resolve the split brain by hand, then clear the hold as shown below
 Automatic failover is held. Resolve the split brain by hand (https://bloodraven.dev/docs/operations/runbooks#planned-failover-automation-hold),
-then acknowledge the hold: kubectl bloodraven ack-planned-failover-hold lion -n ns
+then acknowledge the hold: kubectl bloodraven ack-planned-failover-hold lion -n ns --run-id run-1 --context prod
 `
 	if errOut.String() != wantErr {
 		t.Fatalf("stderr:\n%s\nwant:\n%s", errOut.String(), wantErr)
 	}
+}
+
+// A run the terminal marker ended reports the marker's warnings: on
+// failure with the next step they call for and the hold the marker records,
+// on success after the success line.
+func TestWaitForPlannedFailover_MarkerWarnings(t *testing.T) {
+	t.Run("ManualRecoveryRequired", func(t *testing.T) {
+		cl := waitClient(t, waitFixture(`{"schemaVersion":1,"runID":"run-1","outcome":"ManualRecoveryRequired","reason":"SourceUnfenced","warnings":["StatusStalled","TargetReplicationNotRestored"]}`,
+			v1beta1.PlannedFailoverPhaseRollingBack)).Build()
+		var out, errOut bytes.Buffer
+		err := waitForPlannedFailover(&out, &errOut, cl, "ns", "lion", 5*time.Second, plannedWaitBaseline{site: "pdx"})
+		if err == nil || !strings.Contains(err.Error(), "ManualRecoveryRequired:SourceUnfenced") {
+			t.Fatalf("err = %v", err)
+		}
+		want := `Planned failover ended by the terminal marker after status writes stalled: outcome=ManualRecoveryRequired reason=SourceUnfenced
+Warnings:
+  StatusStalled: status writes stalled; the run ended with a terminal marker
+  TargetReplicationNotRestored: the run left the target without a running replication channel
+Next step: automatic failover is held; the source lost transactions the target holds: save them before any reclone or channel repair, resolve the sites by hand, then clear the hold as shown below
+Automatic failover is held. Resolve the split brain by hand (https://bloodraven.dev/docs/operations/runbooks#planned-failover-automation-hold),
+then acknowledge the hold: kubectl bloodraven ack-planned-failover-hold lion -n ns --run-id run-1
+`
+		if errOut.String() != want {
+			t.Fatalf("stderr:\n%s\nwant:\n%s", errOut.String(), want)
+		}
+	})
+	t.Run("Succeeded", func(t *testing.T) {
+		cl := waitClient(t, waitFixture(`{"schemaVersion":1,"runID":"run-1","outcome":"Succeeded","warnings":["DNSUpdateFailed","StatusStalled"]}`,
+			v1beta1.PlannedFailoverPhasePublishing)).Build()
+		var out, errOut bytes.Buffer
+		if err := waitForPlannedFailover(&out, &errOut, cl, "ns", "lion", 5*time.Second, plannedWaitBaseline{site: "pdx"}); err != nil {
+			t.Fatal(err)
+		}
+		want := "Planned failover succeeded (ended by the terminal marker after status writes stalled; warnings: DNSUpdateFailed, StatusStalled).\n" +
+			"  Warnings:\n" +
+			"    DNSUpdateFailed: the DNS update failed and the topology manager retries it; check the -primary Service's endpoints and the DNS record\n" +
+			"    StatusStalled: status writes stalled; the run ended with a terminal marker\n"
+		if !strings.HasSuffix(out.String(), want) {
+			t.Fatalf("stdout:\n%s\nwant suffix:\n%s", out.String(), want)
+		}
+	})
+}
+
+// A followed run that ends with the request still set and a new run for
+// the request that waits for the same reason: the new run's phase and wait
+// are reported again, they are not the followed run's.
+func TestWaitForPlannedFailover_NewRunReportsItsOwnWait(t *testing.T) {
+	fastPlannedWait(t)
+	followed := admittingSnapshot(v1beta1.PlannedFailoverWaitPeerUnreadable, `site "dr" did not answer`)
+	followed.Annotations = map[string]string{v1beta1.PlannedFailoverAnnotation: "pdx"}
+	ended := followed.DeepCopy()
+	ended.Status.PlannedFailover.Phase = v1beta1.PlannedFailoverPhaseFailed
+	ended.Status.PlannedFailover.Result = &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeNotStarted,
+		Reason: v1beta1.PlannedFailoverReasonAdmissionTimeout, CompletionTime: metav1.Now()}
+	next := admittingSnapshot(v1beta1.PlannedFailoverWaitPeerUnreadable, `site "dr" did not answer`)
+	next.Status.PlannedFailover.RunID = "run-2"
+	done := next.DeepCopy()
+	done.Status.PlannedFailover.Phase, done.Status.PlannedFailover.Message = v1beta1.PlannedFailoverPhaseSucceeded, ""
+	cl := scriptedWaitClient(t, followed, ended, next, done)
+	var out, errOut bytes.Buffer
+	b := plannedWaitBaseline{site: "pdx", runID: "run-1", follow: true}
+	if err := waitForPlannedFailover(&out, &errOut, cl, "ns", "lion", 5*time.Second, b); err != nil {
+		t.Fatalf("err = %v; stderr %q", err, errOut.String())
+	}
+	want := `The request joins pending planned failover run-1.
+[0s] phase: Admitting
+[0s] last recorded wait: PeerUnreadable: the source or a PrimaryCandidate or DisasterRecovery site did not answer (site "dr" did not answer)
+Request admitted as planned failover run-2.
+[0s] phase: Admitting
+[0s] last recorded wait: PeerUnreadable: the source or a PrimaryCandidate or DisasterRecovery site did not answer (site "dr" did not answer)
+[0s] phase: Succeeded
+Planned failover succeeded.
+`
+	if out.String() != want {
+		t.Fatalf("stdout:\n%s\nwant:\n%s", out.String(), want)
+	}
+}
+
+// A run admitted for this request that ends while the request is still set
+// is reported once the operator has removed the request; if it never does,
+// after refusalEventWait, with a warning.
+func TestWaitForPlannedFailover_NewRunEndedWithRequestSet(t *testing.T) {
+	fastPlannedWait(t)
+	ended := waitFixture("", v1beta1.PlannedFailoverPhaseFailed)
+	ended.Status.PlannedFailover.Result = &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeNotStarted,
+		Reason: v1beta1.PlannedFailoverReasonAdmissionTimeout, CompletionTime: metav1.Now()}
+	withRequest := ended.DeepCopy()
+	withRequest.Annotations = map[string]string{v1beta1.PlannedFailoverAnnotation: "pdx"}
+
+	t.Run("removed", func(t *testing.T) {
+		cl := scriptedWaitClient(t, withRequest, withRequest, ended)
+		var out, errOut bytes.Buffer
+		err := waitForPlannedFailover(&out, &errOut, cl, "ns", "lion", 5*time.Second, plannedWaitBaseline{site: "pdx"})
+		if err == nil || !strings.Contains(err.Error(), "AdmissionTimeout") {
+			t.Fatalf("err = %v", err)
+		}
+		if strings.Contains(errOut.String(), "still set") {
+			t.Fatalf("stderr = %q; the request was removed", errOut.String())
+		}
+	})
+	t.Run("never removed", func(t *testing.T) {
+		cl := scriptedWaitClient(t, withRequest)
+		var out, errOut bytes.Buffer
+		start := time.Now()
+		err := waitForPlannedFailover(&out, &errOut, cl, "ns", "lion", 5*time.Second, plannedWaitBaseline{site: "pdx"})
+		if err == nil || !strings.Contains(err.Error(), "AdmissionTimeout") {
+			t.Fatalf("err = %v", err)
+		}
+		if time.Since(start) < refusalEventWait {
+			t.Fatalf("reported after %s, before refusalEventWait", time.Since(start))
+		}
+		if !strings.Contains(errOut.String(), "warning: planned failover run-1 ended, but the request annotation is still set") {
+			t.Fatalf("stderr = %q", errOut.String())
+		}
+	})
 }

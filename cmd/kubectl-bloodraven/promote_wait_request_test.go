@@ -119,9 +119,14 @@ func TestAnnotatePlannedFailover_ConflictRebaselines(t *testing.T) {
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
-	b, _, err := annotatePlannedFailover(ctx, cl, "ns", "lion", "pdx", "pdx", true)
+	b, read, err := annotatePlannedFailover(ctx, cl, "ns", "lion", "pdx", "pdx", true)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The group returned is the one read for the write that succeeded: the
+	// hold warning is judged from what the request was written over.
+	if read == nil || read.Status.PlannedFailover == nil || read.Status.PlannedFailover.RunID != "run-1" {
+		t.Fatalf("returned group = %+v; want the re-read one with run-1", read)
 	}
 	if patches != 2 {
 		t.Fatalf("patches = %d; want a conflict and one retry", patches)
