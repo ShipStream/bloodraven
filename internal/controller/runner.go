@@ -1495,16 +1495,17 @@ func (r *TopologyManagerRunner) newPITRArchiverPoller(ctx context.Context, fg *v
 	}
 	p.uid = fg.UID
 	p.setRenderView(r.pitrRenderView(ctx, fg))
-	p.refreshRenderView = func(ctx context.Context) {
+	p.refreshRenderView = func(ctx context.Context) (pitrArchiveRenderView, bool) {
 		if r.client == nil {
-			return
+			return pitrArchiveRenderView{}, false
 		}
 		var cur v1beta1.MysqlFailoverGroup
 		if err := r.client.Get(ctx, nn, &cur); err != nil || (p.uid != "" && cur.UID != p.uid) {
 			// Keep the last view; the status writer refreshes it too.
-			return
+			return pitrArchiveRenderView{}, false
 		}
-		p.setRenderView(r.pitrRenderView(ctx, &cur))
+		view := r.pitrRenderView(ctx, &cur)
+		return view, view.listed
 	}
 	for site, st := range lastGood {
 		p.lastGood[site] = st

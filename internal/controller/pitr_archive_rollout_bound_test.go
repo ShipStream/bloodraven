@@ -141,7 +141,7 @@ func TestPITRArchiveBlockedRolloutBecomesDisabledAfterBound(t *testing.T) {
 		}
 	}
 	cond, _ := pitrCondition(t, c, nn)
-	if !strings.Contains(cond.Message, "ordered update still pending") {
+	if !strings.Contains(cond.Message, pitrArchiveRolloutStalledText) {
 		t.Fatalf("message = %q, want it to say the rollout has not delivered archiving", cond.Message)
 	}
 	if w, _ := countPITREvents(drainEventsPITR(rec)); w != 1 {
