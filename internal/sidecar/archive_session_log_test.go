@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/shipstream/bloodraven/internal/pitrarchive"
 )
 
 // storeInitLogRecorder is a slog.Handler that keeps the archive store init
@@ -155,8 +157,8 @@ func TestArchiveSessionInitFailureLog(t *testing.T) {
 					t.Fatalf("error = %q, want the session's store init error with %q", errText, cause)
 				}
 				if r.attrs["attempt"] != int64(attempt) || r.attrs["retryIn"] != 5*time.Second ||
-					r.attrs["stage"] != archiveStoreStageOpen || r.attrs["site"] != "iad" {
-					t.Fatalf("attrs = %v, want attempt=%d retryIn=5s stage=open site=iad", r.attrs, attempt)
+					r.attrs["stage"] != archiveStoreStageOpen || r.attrs["site"] != "iad" || r.attrs["component"] != "binlog-archiver" {
+					t.Fatalf("attrs = %v, want attempt=%d retryIn=5s stage=open site=iad component=binlog-archiver", r.attrs, attempt)
 				}
 			}
 
@@ -186,8 +188,8 @@ func TestArchiveSessionInitFailureLog(t *testing.T) {
 				t.Fatalf("records on recovery = %+v, want one INFO archive store initialized after retries", recs)
 			}
 			if r := recs[0]; r.attrs["attempts"] != int64(8) || r.attrs["failingFor"] != 90*time.Second ||
-				r.attrs["stage"] != archiveStoreStageOpen || r.attrs["site"] != "iad" {
-				t.Fatalf("recovery attrs = %v, want attempts=8 failingFor=1m30s stage=open site=iad", r.attrs)
+				r.attrs["stage"] != archiveStoreStageOpen || r.attrs["site"] != "iad" || r.attrs["component"] != "binlog-archiver" {
+				t.Fatalf("recovery attrs = %v, want attempts=8 failingFor=1m30s stage=open site=iad component=binlog-archiver", r.attrs)
 			}
 			if st := a.Snapshot(ctx); st.StoreReady != nil {
 				t.Fatalf("storeReady = %v after recovery, want absent (ready)", *st.StoreReady)
@@ -199,40 +201,158 @@ func TestArchiveSessionInitFailureLog(t *testing.T) {
 	}
 }
 
-// A new episode starts counting again and logs its first failure at once;
-// a session that is already verified does not reopen and logs nothing.
+// Episodes: a scan that answers ends one, and the next failure starts a
+// new episode counted from 1. The WARN rate limit outlives the episode, so
+// storage that flaps between failing and answering is still logged at most
+// once per archiveSessionLogEvery, and an episode that logged no WARN ends
+// without the recovery line. The read-only site with no descriptor never
+// verifies: its session is opened on every scan.
 func TestArchiveSessionInitFailureLogEpisodes(t *testing.T) {
 	ctx := context.Background()
 	store := &unreachableStore{ArchiveStore: newMemStore()}
 	store.cause.Store("connect: connection refused")
 	logs := newStoreInitLogRecorder()
-	cfg := withTestArchive(&PITRConfig{ManifestPrefix: "binlogs", BinlogDir: t.TempDir(), BinlogIndex: "mysql-bin.index", PollInterval: time.Minute}, store)
-	// Read-only with no descriptor: the session stays unverified and is
-	// opened on every scan.
+	cfg := withTestArchive(&PITRConfig{ManifestPrefix: "binlogs", BinlogDir: t.TempDir(), BinlogIndex: "mysql-bin.index", PollInterval: 5 * time.Second}, store)
 	a := NewBinlogArchiver(cfg, "pdx", &stubRoleChecker{readOnly: true}, store, slog.New(logs))
-	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
-	a.now = func() time.Time { return now }
+	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	scanAt := func(d time.Duration, down bool) []storeInitLogRecord {
+		t.Helper()
+		store.down.Store(down)
+		a.now = func() time.Time { return t0.Add(d) }
+		a.scanAndArchive(ctx)
+		return logs.take()
+	}
 
-	a.scanAndArchive(ctx)
-	if recs := logs.take(); len(recs) != 0 {
+	if recs := scanAt(0, false); len(recs) != 0 {
 		t.Fatalf("a reachable store logged %+v", recs)
 	}
-	for episode := 1; episode <= 2; episode++ {
-		store.down.Store(true)
-		now = now.Add(10 * time.Second)
+	if recs := scanAt(5*time.Second, true); len(recs) != 1 || recs[0].level != slog.LevelWarn || recs[0].attrs["attempt"] != int64(1) {
+		t.Fatalf("first failure: records = %+v, want WARN attempt=1 at once", recs)
+	}
+	recs := scanAt(15*time.Second, false)
+	if len(recs) != 1 || recs[0].msg != "archive store initialized after retries" || recs[0].attrs["attempts"] != int64(2) ||
+		recs[0].attrs["failingFor"] != 10*time.Second {
+		t.Fatalf("recovery: records = %+v, want INFO attempts=2 failingFor=10s", recs)
+	}
+	if st := a.Snapshot(ctx); st.Archive == nil || st.Archive.State != pitrarchive.StateAwaitingDescriptor || st.StoreReady != nil {
+		t.Fatalf("status after recovery = %+v, want a ready store awaiting the descriptor", st)
+	}
+	// Flapping inside the minute: the new episodes log nothing, neither
+	// their failure nor their end.
+	for _, d := range []time.Duration{20 * time.Second, 30 * time.Second, 50 * time.Second} {
+		if recs := scanAt(d, true); len(recs) != 0 {
+			t.Fatalf("failure at %s logged %+v within a minute of the last WARN", d, recs)
+		}
+		if recs := scanAt(d+5*time.Second, false); len(recs) != 0 {
+			t.Fatalf("recovery at %s logged %+v for an episode that logged no WARN", d+5*time.Second, recs)
+		}
+	}
+	// A minute after the last WARN a new episode logs at once again,
+	// counted from 1, and its end is logged.
+	if recs := scanAt(65*time.Second, true); len(recs) != 1 || recs[0].level != slog.LevelWarn || recs[0].attrs["attempt"] != int64(1) {
+		t.Fatalf("new episode: records = %+v, want WARN attempt=1", recs)
+	}
+	if recs := scanAt(70*time.Second, false); len(recs) != 1 || recs[0].msg != "archive store initialized after retries" {
+		t.Fatalf("new episode end: records = %+v, want the recovery line", recs)
+	}
+}
+
+// A store that answers but refuses the archive ends the episode: the store
+// works again, which the recovery line says, while the refusal is reported
+// in lastError and the archive block. Later refused scans log nothing.
+func TestArchiveSessionInitFailureLogRefusalEndsEpisode(t *testing.T) {
+	ctx := context.Background()
+	mem := newMemStore()
+	_ = mem.Put(ctx, "binlogs/iad/mysql-bin.000001", strings.NewReader("x"), 1)
+	store := &unreachableStore{ArchiveStore: mem}
+	store.cause.Store("connect: connection refused")
+	store.down.Store(true)
+	logs := newStoreInitLogRecorder()
+	cfg := withTestArchive(&PITRConfig{ManifestPrefix: "binlogs", BinlogDir: t.TempDir(), BinlogIndex: "mysql-bin.index", PollInterval: 5 * time.Second}, store)
+	a := NewBinlogArchiver(cfg, "iad", &stubRoleChecker{}, store, slog.New(logs))
+	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return t0 }
+	a.scanAndArchive(ctx)
+	if recs := logs.take(); len(recs) != 1 || recs[0].level != slog.LevelWarn {
+		t.Fatalf("records = %+v, want the failure WARN", recs)
+	}
+	legacyReason, _ := pitrarchive.TokenArchiveLegacy.Reason()
+	store.down.Store(false)
+	for i := 1; i <= 3; i++ {
+		a.now = func() time.Time { return t0.Add(time.Duration(i) * 5 * time.Second) }
 		a.scanAndArchive(ctx)
 		recs := logs.take()
-		if len(recs) != 1 || recs[0].level != slog.LevelWarn || recs[0].attrs["attempt"] != int64(1) {
-			t.Fatalf("episode %d: records = %+v, want WARN attempt=1 at once", episode, recs)
+		if i == 1 {
+			if len(recs) != 1 || recs[0].level != slog.LevelInfo || recs[0].msg != "archive store initialized after retries" || recs[0].attrs["stage"] != archiveStoreStageOpen {
+				t.Fatalf("records = %+v, want the recovery line once the store answers", recs)
+			}
+		} else if len(recs) != 0 {
+			t.Fatalf("refused scan %d logged %+v", i, recs)
 		}
-		store.down.Store(false)
-		now = now.Add(10 * time.Second)
-		a.scanAndArchive(ctx)
-		recs = logs.take()
-		if len(recs) != 1 || recs[0].msg != "archive store initialized after retries" || recs[0].attrs["attempts"] != int64(2) ||
-			recs[0].attrs["failingFor"] != 10*time.Second {
-			t.Fatalf("episode %d: records = %+v, want recovery attempts=2 failingFor=10s", episode, recs)
+		st := a.Snapshot(ctx)
+		if st.Archive == nil || st.Archive.State != pitrarchive.StateRefused || st.Archive.Reason != legacyReason || st.StoreReady != nil {
+			t.Fatalf("status = %+v, want a ready store and the archive refused as legacy", st)
 		}
+	}
+}
+
+// A scan whose role probe fails returns before ensureSession, but its
+// maintenance pass still opens the unverified session: that open is
+// logged like any other, so storeReady=false always has its WARN.
+func TestArchiveSessionInitFailureLogRoleProbeFailing(t *testing.T) {
+	ctx := context.Background()
+	store := &unreachableStore{ArchiveStore: newMemStore()}
+	store.cause.Store("connect: connection refused")
+	store.down.Store(true)
+	logs := newStoreInitLogRecorder()
+	cfg := withTestArchive(&PITRConfig{ManifestPrefix: "binlogs", BinlogDir: t.TempDir(), BinlogIndex: "mysql-bin.index", PollInterval: 5 * time.Second}, store)
+	a := NewBinlogArchiver(cfg, "iad", &stubRoleChecker{isReadOnlyErr: errors.New("dial tcp: connection refused")}, store, slog.New(logs))
+	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return t0 }
+	a.scanAndArchive(ctx)
+	recs := logs.take()
+	if len(recs) != 1 || recs[0].level != slog.LevelWarn || !strings.HasPrefix(fmt.Sprint(recs[0].attrs["error"]), "archive store init: ") {
+		t.Fatalf("records = %+v, want the failure WARN from the maintenance open", recs)
+	}
+	if st := a.Snapshot(ctx); st.StoreReady == nil || *st.StoreReady {
+		t.Fatalf("storeReady = %v, want false", st.StoreReady)
+	}
+	store.down.Store(false)
+	a.now = func() time.Time { return t0.Add(5 * time.Second) }
+	a.scanAndArchive(ctx)
+	if recs := logs.take(); len(recs) != 1 || recs[0].msg != "archive store initialized after retries" {
+		t.Fatalf("records = %+v, want the recovery line while the role probe still fails", recs)
+	}
+}
+
+// cancelStore blocks every read until its context is cancelled, as a
+// request in flight when the sidecar shuts down.
+type cancelStore struct {
+	ArchiveStore
+	cancel context.CancelFunc
+}
+
+func (s *cancelStore) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	s.cancel()
+	<-ctx.Done()
+	return nil, false, fmt.Errorf("get %s: %w", key, ctx.Err())
+}
+
+// A scan cut short by shutdown is not a store failure: the cancelled
+// request logs nothing and opens no episode.
+func TestArchiveSessionInitFailureLogShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &cancelStore{ArchiveStore: newMemStore(), cancel: cancel}
+	logs := newStoreInitLogRecorder()
+	cfg := withTestArchive(&PITRConfig{ManifestPrefix: "binlogs", BinlogDir: t.TempDir(), BinlogIndex: "mysql-bin.index", PollInterval: 5 * time.Second}, store)
+	a := NewBinlogArchiver(cfg, "iad", &stubRoleChecker{}, store, slog.New(logs))
+	a.scanAndArchive(ctx)
+	if recs := logs.take(); len(recs) != 0 {
+		t.Fatalf("a cancelled scan logged %+v", recs)
+	}
+	if a.sessionInit.failures != 0 {
+		t.Fatalf("a cancelled scan opened an episode: %+v", a.sessionInit)
 	}
 }
 
@@ -246,6 +366,43 @@ func TestArchiveSessionInitFailureLogUnusableIdentity(t *testing.T) {
 	recs := logs.take()
 	if len(recs) != 1 || recs[0].level != slog.LevelWarn || !strings.Contains(fmt.Sprint(recs[0].attrs["error"]), "archive identity") {
 		t.Fatalf("records = %+v, want one WARN naming the archive identity", recs)
+	}
+}
+
+// A writer whose identity cannot create the descriptor logs it; turning
+// read-only only waits for the writer, which fixes nothing, so the
+// episode ends without the recovery line, and the failure is logged
+// again (rate-limited) once the site is writable again.
+func TestArchiveSessionInitFailureLogIdentityRoleFlip(t *testing.T) {
+	ctx := context.Background()
+	store := newMemStore()
+	logs := newStoreInitLogRecorder()
+	cfg := withTestArchive(&PITRConfig{ManifestPrefix: "binlogs", BinlogDir: t.TempDir(), BinlogIndex: "mysql-bin.index", PollInterval: 5 * time.Second}, store)
+	cfg.Archive.Source.Name = ""
+	role := &stubRoleChecker{}
+	a := NewBinlogArchiver(cfg, "iad", role, store, slog.New(logs))
+	if a.session == nil {
+		t.Fatalf("identity rejected at construction: %v", a.identityErr)
+	}
+	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	scanAt := func(d time.Duration, readOnly bool) []storeInitLogRecord {
+		t.Helper()
+		role.mu.Lock()
+		role.readOnly = readOnly
+		role.mu.Unlock()
+		a.now = func() time.Time { return t0.Add(d) }
+		a.scanAndArchive(ctx)
+		return logs.take()
+	}
+	recs := scanAt(0, false)
+	if len(recs) != 1 || recs[0].level != slog.LevelWarn || !strings.Contains(fmt.Sprint(recs[0].attrs["error"]), "archive identity") {
+		t.Fatalf("records = %+v, want the identity WARN", recs)
+	}
+	if recs := scanAt(5*time.Second, true); len(recs) != 0 {
+		t.Fatalf("read-only scan logged %+v, want no recovery for an identity that was never fixed", recs)
+	}
+	if recs := scanAt(65*time.Second, false); len(recs) != 1 || recs[0].level != slog.LevelWarn || recs[0].attrs["attempt"] != int64(1) {
+		t.Fatalf("records = %+v, want the identity WARN again", recs)
 	}
 }
 

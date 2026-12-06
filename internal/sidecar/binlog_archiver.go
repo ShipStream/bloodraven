@@ -229,13 +229,7 @@ func (a *BinlogArchiver) ensureSession(ctx context.Context, writable bool) error
 	} else {
 		err = a.session.Open(ctx)
 	}
-	if errors.Is(err, ErrDescriptorAbsent) {
-		return nil
-	}
-	if err != nil && a.session.transientFailure() {
-		return fmt.Errorf("archive store init: %w", err)
-	}
-	return err
+	return a.storeInitErr(err)
 }
 
 // openSession opens an unverified session without establishing the
@@ -446,9 +440,13 @@ func (a *BinlogArchiver) runPollOnly(ctx context.Context) {
 // observability state (lastError/lastScanAt). The archival work itself
 // is serialized by the single goroutine that owns this archiver.
 func (a *BinlogArchiver) scanAndArchive(ctx context.Context) {
-	a.setScan(time.Now())
+	scanStart := time.Now()
+	a.setScan(scanStart)
 	// Registered first so it runs last, after maintainArchive.
 	defer a.finishScan()
+	// Logs the session's state once every open of the scan, the
+	// maintenance pass's included, has run (archive_session_log.go).
+	defer a.logSessionInit(ctx, scanStart)
 	a.historyScanBusy = false
 	defer a.maintainArchive(ctx)
 	// The tail block is published when the scan ends, before its
@@ -479,9 +477,7 @@ func (a *BinlogArchiver) scanAndArchive(ctx context.Context) {
 	// the session awaits the descriptor, is refused or is failing.
 	verifiedBefore := a.session != nil && a.session.Verified()
 	integrityErr := a.checkHistoryIntegrity(ctx)
-	sessionErr := a.ensureSession(ctx, writable)
-	a.logSessionInit(sessionErr)
-	if err := sessionErr; err != nil {
+	if err := a.ensureSession(ctx, writable); err != nil {
 		a.incUploadFailures()
 		if integrityErr != nil {
 			err = joinKeepToken(integrityErr, err)
