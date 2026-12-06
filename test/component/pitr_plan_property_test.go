@@ -1207,17 +1207,35 @@ func (o *propOracle) checkRecords(label string) {
 			t.Fatalf("%s: %s has %d promotion records, the model promoted it %d times", label, pr.site, len(recs), pr.record+1)
 		}
 		rec := recs[pr.record]
+		// The read-only observation is the answer the server gave the
+		// sidecar directly before the one that opened the episode, taken
+		// from the server, not from the record under test. When the
+		// record cannot be attributed to one such pair of answers (its
+		// first writable answer came later in the episode, or the same
+		// writable answer followed different read-only ones), the record's
+		// own observation stands in for it.
+		gro := pitrplan.MustParseSet(rec.ReadOnlyGTIDExecuted)
+		if served, ok := p.srv[pr.site].servedReadOnlyBefore(rec.GTIDExecuted); ok && !gro.Equal(served) {
+			t.Fatalf("%s: %s#%d holds the read-only observation %s; the server answered its sidecar read-only with %s directly before %s",
+				label, pr.site, at[pr.record], gro, served, rec.GTIDExecuted)
+		}
 		// An empty promotion set is recorded as none: without the
 		// rotation it is the read-only observation, which is empty for a
-		// server that had executed nothing when it was last probed.
-		if rec.PromotionGTIDExecuted == "" && ((pr.rotate && !pr.set.IsEmpty()) || rec.ReadOnlyGTIDExecuted != "") {
-			t.Fatalf("%s: %s#%d, a promotion after a read-only period, carries no promotion set: %+v", label, pr.site, at[pr.record], rec)
+		// server that had executed nothing when it was last probed; with
+		// it, the set is rotationSet's, which is empty when the server's
+		// first own transaction outside the observation is in its first
+		// file.
+		want := gro
+		if pr.rotate {
+			want = pr.rotationSet(p.uuid[pr.site], gro)
+		}
+		if rec.PromotionGTIDExecuted == "" && !want.IsEmpty() {
+			t.Fatalf("%s: %s#%d, a promotion after a read-only period, carries no promotion set, want %s: %+v", label, pr.site, at[pr.record], want, rec)
 		}
 		if !pr.rotate {
 			continue
 		}
-		gro := pitrplan.MustParseSet(rec.ReadOnlyGTIDExecuted)
-		if got, want := pitrplan.MustParseSet(rec.PromotionGTIDExecuted), pr.rotationSet(p.uuid[pr.site], gro); !got.Equal(want) {
+		if got := pitrplan.MustParseSet(rec.PromotionGTIDExecuted); !got.Equal(want) {
 			t.Fatalf("%s: %s#%d was promoted with the rotation at %s after a read-only observation of %s, its promotion set is %s, want %s",
 				label, pr.site, at[pr.record], pr.set, gro, got, want)
 		}
