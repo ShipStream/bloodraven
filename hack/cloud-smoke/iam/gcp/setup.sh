@@ -7,7 +7,7 @@ set -euo pipefail
 REPO="ShipStream/bloodraven"
 SA="bloodraven-cloud-smoke@$PROJECT_ID.iam.gserviceaccount.com"
 cat <<CMDS
-gcloud services enable container.googleapis.com iamcredentials.googleapis.com --project $PROJECT_ID
+gcloud services enable compute.googleapis.com container.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com --project $PROJECT_ID
 gcloud iam roles create bloodravenCloudSmoke --project $PROJECT_ID --file $(dirname "$0")/ci-role.yaml
 gcloud iam service-accounts create bloodraven-cloud-smoke --project $PROJECT_ID --display-name "Bloodraven cloud smoke (GitHub Actions)"
 gcloud projects add-iam-policy-binding $PROJECT_ID --member serviceAccount:$SA --role projects/$PROJECT_ID/roles/bloodravenCloudSmoke --condition None
