@@ -1494,12 +1494,17 @@ const (
 	// this CR created it, so adoption is refused. The CR is `Failed` with
 	// `Ready=False/DatabasePreExists`; re-checked every minute.
 	EventDatabasePreExists = ReasonDatabasePreExists
-	// Another `MysqlDatabase` on the same group claims this CR's owner: an
-	// older one shares its owner Secret or owner MySQL user, or any one
-	// has already recorded the username in its status (as its owner,
-	// pending owner or `users[]` ledger entry) before this CR did. This CR
-	// is `Failed` with `Ready=False/OwnerConflict` before any SQL runs;
-	// give each `MysqlDatabase` a distinct owner.
+	// Another `MysqlDatabase` on the same group claims this CR's owner
+	// username. A name another CR has recorded in its status (as its owner,
+	// pending owner or `users[]` ledger entry) wins whatever the two CRs'
+	// ages while this CR has not recorded it; when both have, the older CR
+	// wins. While neither has, the older CR wins when the two share an owner
+	// Secret or their Secrets name the same username; another CR's Secret
+	// never outranks a name this CR has recorded. This CR is `Failed` with
+	// `Ready=False/OwnerConflict` and runs no SQL for the contested name in
+	// that reconcile (it may still drop its own abandoned rotation target);
+	// point its owner Secret at a tenant-unique username rather than
+	// deleting either CR.
 	EventOwnerConflict = ReasonOwnerConflict
 	// The owner Secret names a group-level principal (`root`,
 	// `replicator`, a MySQL system account or a `spec.credentials` user).
@@ -1518,7 +1523,8 @@ const (
 	EventPreExistingUser = ReasonPreExistingUser
 	// A `spec.users[]` username is already claimed by another
 	// `MysqlDatabase` on the group (as its owner, in its `spec.grants[]`,
-	// or in its `users[]` ledger). The CR is `Failed` with
+	// or in its `users[]` ledger) and this CR has not recorded it, or both
+	// have recorded it and the other CR is older. The CR is `Failed` with
 	// `Ready=False/UserClaimedBySibling` before any SQL runs; share a
 	// group-level principal through `spec.grants[]` instead.
 	EventUserClaimedBySibling = ReasonUserClaimedBySibling
