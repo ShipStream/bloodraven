@@ -83,7 +83,9 @@ func TestPlannedFailoverDashboardPanels(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string][]string{
-		"Automatic failover held":                      {"bloodraven_automatic_failover_held"},
+		// The zero is gated on a series the operator always exports, so an
+		// unscraped operator reads No data rather than a green 0.
+		"Automatic failover held":                      {"bloodraven_automatic_failover_held", "bloodraven_planned_failover_status_settlements_total"},
 		"Planned failover outcomes by reason — 24h":    {"bloodraven_planned_failover_outcomes_total"},
 		"Planned failover status settlements per hour": {"bloodraven_planned_failover_status_settlements_total", "bloodraven_planned_failover_watermark_mismatch_total"},
 		"Planned failover admission wait — p50 / p95":  {"bloodraven_planned_failover_admission_wait_seconds_bucket"},
@@ -99,6 +101,9 @@ func TestPlannedFailoverDashboardPanels(t *testing.T) {
 			exprs = append(exprs, target.Expr)
 		}
 		joined := strings.Join(exprs, "\n")
+		if strings.Contains(joined, "vector(0)") {
+			t.Errorf("panel %q shows a constant zero when no data is scraped: %s", panel.Title, joined)
+		}
 		for _, m := range metrics {
 			if !strings.Contains(joined, m) {
 				t.Errorf("panel %q does not query %s: %s", panel.Title, m, joined)

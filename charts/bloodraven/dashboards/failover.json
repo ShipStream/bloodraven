@@ -227,10 +227,10 @@
       "id": 40,
       "type": "stat",
       "title": "Automatic failover held",
-      "description": "Groups with a planned-failover automation hold (AutomaticFailoverHeld). Automatic failover stays held until the hold is acknowledged. Runbook: /docs/operations/runbooks#planned-failover-automation-hold",
+      "description": "Groups with a planned-failover automation hold (AutomaticFailoverHeld). Automatic failover stays held until the hold is acknowledged. 0 only while an operator that exports the hold is scraped; No data means the hold state is unknown (the operator is not scraped, or predates the metric). Runbook: /docs/operations/runbooks#planned-failover-automation-hold",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {"h": 7, "w": 6, "x": 0, "y": 58},
-      "targets": [{"expr": "count(max by (namespace, group) (bloodraven_automatic_failover_held{namespace=~\"$ns\", group=~\"$group\"}) == 1) or vector(0)", "refId": "A"}],
+      "targets": [{"expr": "count(max by (namespace, group) (bloodraven_automatic_failover_held{namespace=~\"$ns\", group=~\"$group\"}) == 1) or (0 * max(bloodraven_planned_failover_status_settlements_total{outcome=\"unknown\"}))", "refId": "A"}],
       "options": {"colorMode": "background", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}},
       "fieldConfig": {"defaults": {"unit": "short", "thresholds": {"mode": "absolute", "steps": [
         {"color": "green", "value": null}, {"color": "red", "value": 1}

@@ -1,0 +1,150 @@
+# promtool rule unit tests for examples/prometheusrule.yaml, run by
+# TestExamplePrometheusRule. The operator creates the planned-failover
+# counter series at zero; the "cold" cases are an event counted before the
+# first scrape of a new operator pod, whose series first appears above zero.
+# YAML anchors (&name / *name) reuse an expected alert.
+rule_files:
+  - rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # A source left fenced pages per group after a minute, and keeps firing
+  # across a leader change; it resolves once the source takes writes.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_planned_failover_source_left_fenced{namespace="shop",group="orders",pod="op-a"}'
+        values: '_x2 1x8 stale'
+      - series: 'bloodraven_planned_failover_source_left_fenced{namespace="shop",group="orders",pod="op-b"}'
+        values: '_x13 1x5 stale'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: BloodravenPlannedFailoverLeftSourceFenced
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BloodravenPlannedFailoverLeftSourceFenced
+        exp_alerts: &leftFenced
+          - exp_labels: {severity: critical, namespace: shop, group: orders}
+            exp_annotations:
+              summary: A planned failover left the source of shop/orders fenced
+              description: "The latest planned failover of shop/orders ended SourceLeftFenced: nothing was written to the target, and its source (status.plannedFailover.sourceSite) has not taken writes since. Check bloodraven_site_state for a writable site and read status.plannedFailover.result and message."
+              runbook_url: https://bloodraven.dev/docs/operations/runbooks#planned-failover-left-the-source-fenced
+      - eval_time: 12m
+        alertname: BloodravenPlannedFailoverLeftSourceFenced
+        exp_alerts: *leftFenced
+      - eval_time: 30m
+        alertname: BloodravenPlannedFailoverLeftSourceFenced
+        exp_alerts: []
+
+  # A promoted-unconfirmed run on a series the operator created at zero.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_planned_failover_outcomes_total{outcome="promoted-unconfirmed",reason="TargetLost",pod="op-a"}'
+        values: '0x5 1x30'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BloodravenPlannedFailoverPromotedUnconfirmed
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BloodravenPlannedFailoverPromotedUnconfirmed
+        exp_alerts: &unconfirmed
+          - exp_labels: {severity: warning, reason: TargetLost}
+            exp_annotations:
+              summary: A planned failover could not confirm its promotion (TargetLost)
+              description: "The target may be writable. The operator may name it as the last failover target, without a cooldown, but not when a failover was recorded during the run or the topology manager was absent. Check which sites are writable, the failover record (status.lastFailover) and DNS before acting."
+              runbook_url: https://bloodraven.dev/docs/operations/planned-failover#promoted-but-unconfirmed
+      - eval_time: 30m
+        alertname: BloodravenPlannedFailoverPromotedUnconfirmed
+        exp_alerts: []
+
+  # Counted before the first scrape of a new operator pod: the series is new
+  # and already 1, which increase() cannot see.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_planned_failover_outcomes_total{outcome="promoted-unconfirmed",reason="TargetLost",pod="op-b"}'
+        values: '_x5 1x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BloodravenPlannedFailoverPromotedUnconfirmed
+        exp_alerts: *unconfirmed
+      - eval_time: 25m
+        alertname: BloodravenPlannedFailoverPromotedUnconfirmed
+        exp_alerts: []
+
+  # An operator restart: the old pod's series goes away, the new pod creates
+  # its series at zero. Nothing happened, so nothing fires.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_planned_failover_outcomes_total{outcome="promoted-unconfirmed",reason="TargetLost",pod="op-a"}'
+        values: '0 1x19 stale'
+      - series: 'bloodraven_planned_failover_outcomes_total{outcome="promoted-unconfirmed",reason="TargetLost",pod="op-c"}'
+        values: '_x21 0x20'
+      - series: 'bloodraven_planned_failover_status_settlements_total{outcome="unknown",pod="op-c"}'
+        values: '_x21 0x20'
+      - series: 'bloodraven_planned_failover_watermark_mismatch_total{namespace="shop",group="orders",pod="op-c"}'
+        values: '_x21 0x20'
+    alert_rule_test:
+      - eval_time: 38m
+        alertname: BloodravenPlannedFailoverPromotedUnconfirmed
+        exp_alerts: []
+      - eval_time: 38m
+        alertname: BloodravenPlannedFailoverStatusUnsettled
+        exp_alerts: []
+      - eval_time: 38m
+        alertname: BloodravenPlannedFailoverWatermarkMismatch
+        exp_alerts: []
+
+  # The watermark and settlement alerts on a cold series, aggregated over the
+  # scrape target: two operator pods give one alert.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_planned_failover_watermark_mismatch_total{namespace="shop",group="orders",pod="op-a"}'
+        values: '_x5 1x30'
+      - series: 'bloodraven_planned_failover_watermark_mismatch_total{namespace="shop",group="orders",pod="op-b"}'
+        values: '0x6 1x30'
+      - series: 'bloodraven_planned_failover_status_settlements_total{outcome="unknown",pod="op-a"}'
+        values: '_x5 1x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BloodravenPlannedFailoverWatermarkMismatch
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: shop, group: orders}
+            exp_annotations:
+              summary: Planned failover of shop/orders found its failover record with another watermark
+              description: "status.lastFailover.promotionGtidExecuted (or the out-of-band record) names the run's promotion with a GTID set other than the run's fenced set. Compare them with status.plannedFailover.fence.gtidSet before any further failover, and read the run's phase, outcome and any hold."
+              runbook_url: https://bloodraven.dev/docs/operations/planned-failover#metrics
+      - eval_time: 10m
+        alertname: BloodravenPlannedFailoverStatusUnsettled
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Planned-failover status writes cannot be settled
+              description: "The operator could not decide whether a planned-failover status write committed (a timeout or 5xx), and its settlement could not read the group or patch its metadata fence. Check API server health, admission webhooks and the operator's RBAC on mysqlfailovergroups (get, patch), and the operator log for \"status write ambiguous; settling\" and \"could not clear the hold condition; retrying\"."
+              runbook_url: https://bloodraven.dev/docs/operations/planned-failover#status-stalls-and-the-terminal-marker
+
+  # The hold pages after a minute and keeps firing across a leader change:
+  # the old leader's series goes stale before the new leader exports it.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_automatic_failover_held{namespace="shop",group="orders",pod="op-a"}'
+        values: '1x10 stale'
+      - series: 'bloodraven_automatic_failover_held{namespace="shop",group="orders",pod="op-b"}'
+        values: '_x13 1x20'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: BloodravenAutomaticFailoverHeld
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: BloodravenAutomaticFailoverHeld
+        exp_alerts: &held
+          - exp_labels: {severity: critical, namespace: shop, group: orders}
+            exp_annotations:
+              summary: Automatic failover is held for shop/orders
+              description: "Automatic failover and the other cross-site actions of shop/orders are held; writes continue on the writable site. If status.plannedFailoverHold names a run, a planned failover ended ManualRecoveryRequired: resolve the sites by hand, then run kubectl bloodraven ack-planned-failover-hold. If only the AutomaticFailoverHeld condition is True, no acknowledgement can clear it; follow the runbook."
+              runbook_url: https://bloodraven.dev/docs/operations/runbooks#planned-failover-automation-hold
+      - eval_time: 12m
+        alertname: BloodravenAutomaticFailoverHeld
+        exp_alerts: *held
+      - eval_time: 20m
+        alertname: BloodravenAutomaticFailoverHeld
+        exp_alerts: *held
