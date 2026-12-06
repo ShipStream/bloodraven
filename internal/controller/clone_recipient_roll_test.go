@@ -2128,10 +2128,12 @@ func TestCloneAdmission_StaleCacheOrARacingReleaseStartsNoClone(t *testing.T) {
 // writes the group's status (acquireCloneHold). An API server that does
 // not answer that write delays the poll by keyringGateTimeout at most: the
 // clone is deferred, the poll returns, and the next one probes the primary.
-// The write is bounded by the gate's deadline when it carries one no later
-// than keyringGateTimeout from the call and ends through it; a poll that
-// waited for the API server instead would only return once the server gave
-// up. Neither depends on how fast the host runs the poll.
+// The blocked writes of one poll are bounded together when they all carry
+// one deadline, no later than keyringGateTimeout from the first call, and
+// end through it: writes that each got a fresh deadline could add up to
+// several gate budgets, and a poll that waited for the API server instead
+// would only return once the server gave up. None of it depends on how
+// fast the host runs the poll.
 func TestCloneAdmission_BlockedStatusWriteDoesNotStallThePoll(t *testing.T) {
 	ctx := context.Background()
 	f := newCloneRollFixture(t)
@@ -2143,14 +2145,20 @@ func TestCloneAdmission_BlockedStatusWriteDoesNotStallThePoll(t *testing.T) {
 	blocked.Store(true)
 	var writes, unbounded, gaveUp atomic.Int32
 	gateTimeout := f.h.tm.keyringGateTimeout()
+	var deadlinesMu sync.Mutex
+	var deadlines []time.Time // of this poll's blocked writes
 	f.r.APIReader = f.c
 	f.r.Client = interceptor.NewClient(f.c.(client.WithWatch), interceptor.Funcs{
 		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 			if _, ok := obj.(*v1beta1.MysqlFailoverGroup); ok && blocked.Load() {
 				writes.Add(1)
-				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > gateTimeout {
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) > gateTimeout {
 					unbounded.Add(1)
 				}
+				deadlinesMu.Lock()
+				deadlines = append(deadlines, deadline)
+				deadlinesMu.Unlock()
 				select { // the API server does not answer
 				case <-ctx.Done():
 					return ctx.Err()
@@ -2170,11 +2178,22 @@ func TestCloneAdmission_BlockedStatusWriteDoesNotStallThePoll(t *testing.T) {
 	}
 	for i := 0; i < 2; i++ {
 		before := probes()
+		deadlinesMu.Lock()
+		deadlines = nil
+		deadlinesMu.Unlock()
 		f.h.clk.Advance(2 * time.Second)
 		f.h.tm.Poll(ctx)
 		if n := unbounded.Load(); n > 0 {
 			t.Fatalf("poll %d: %d blocked status writes carried no deadline within the gate's %s", i+1, n, gateTimeout)
 		}
+		deadlinesMu.Lock()
+		for _, d := range deadlines[min(1, len(deadlines)):] {
+			if !d.Equal(deadlines[0]) {
+				t.Errorf("poll %d: blocked status writes carried deadlines %v, want one deadline for the gate", i+1, deadlines)
+				break
+			}
+		}
+		deadlinesMu.Unlock()
 		if n := gaveUp.Load(); n > 0 {
 			t.Fatalf("poll %d waited for the blocked status write until the API server gave up", i+1)
 		}

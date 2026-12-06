@@ -99,7 +99,9 @@ func (h *stallHarness) drift() []string {
 	return append([]string(nil), h.tm.specDriftSites...)
 }
 
-// waitIdle waits for the update goroutine and any stall recheck to finish.
+// waitIdle waits for the update goroutine and any stall recheck to finish,
+// the recheck through its status emission: it clears updateStallChecking
+// before it emits, and lastStall reads the emitted snapshots.
 func (h *stallHarness) waitIdle(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -108,6 +110,7 @@ func (h *stallHarness) waitIdle(t *testing.T) {
 		busy := h.tm.deploymentUpdatePending || h.tm.deploymentUpdateRunning || h.tm.updateStallChecking
 		h.tm.mu.RUnlock()
 		if !busy && !h.tm.updater.IsUpdating() {
+			h.tm.stallRechecks.Wait()
 			return
 		}
 		if time.Now().After(deadline) {
