@@ -52,13 +52,17 @@ type Tailer struct {
 
 	mu   sync.Mutex
 	cond *sync.Cond
-	ring []Match
-	cap  int
-	// dropped counts the lines evicted from the front of a full ring, so
-	// a waiter's absolute position survives the shift.
-	dropped int
-	done    bool
-	err     error
+	// ring holds the newest cap lines; once full it is circular, with
+	// the oldest line at start. total counts every line ever appended,
+	// so line n (0-based, in append order) is in the ring while
+	// n >= total-len(ring): Wait keeps its place by that number, which
+	// does not shift when the ring drops its oldest line.
+	ring  []Match
+	start int
+	total uint64
+	cap   int
+	done  bool
+	err   error
 
 	// Owned by the run goroutine: the pod being followed, the newest
 	// line timestamp read from it and how many lines carried exactly that
@@ -84,9 +88,16 @@ func New(src Source, cap int) *Tailer {
 func (t *Tailer) Snapshot() []Match {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	out := make([]Match, len(t.ring))
-	copy(out, t.ring)
-	return out
+	out := make([]Match, 0, len(t.ring))
+	out = append(out, t.ring[t.start:]...)
+	return append(out, t.ring[:t.start]...)
+}
+
+// line returns line n by its append number; the caller holds t.mu and
+// checks that it is still in the ring.
+func (t *Tailer) line(n uint64) Match {
+	i := int(n - (t.total - uint64(len(t.ring))))
+	return t.ring[(t.start+i)%len(t.ring)]
 }
 
 // Start opens a streaming log read on the source pod and feeds lines
@@ -250,11 +261,11 @@ func (t *Tailer) append(m Match) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.ring) == t.cap {
-		copy(t.ring, t.ring[1:])
-		t.ring[len(t.ring)-1] = m
-		t.dropped++
+		t.ring[t.start] = m
+		t.start = (t.start + 1) % t.cap
 	} else {
 		t.ring = append(t.ring, m)
 	}
+	t.total++
 	t.cond.Broadcast()
 }

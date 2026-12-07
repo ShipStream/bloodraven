@@ -2076,6 +2076,11 @@ func (l *episodeLayout) targets() (names []string, at map[string]time.Time) {
 // verdict from both. The verdicts that matter are stated as well, so two
 // equal wrong answers do not pass.
 //
+// Where the episode starts without b's last transaction, latest mode
+// refuses both builds with two heads, and only the recorded episode's
+// refusal names B:3 as lost (episodeSplitUnrecorded): the same refusal,
+// with less detail without the record.
+//
 // One layout is left out, because its latest-mode verdicts do differ: b is
 // promoted again while it still holds B:3, which a never had.
 // TestKnownLimitationUnrecordedEpisodeInLatestMode pins it.
@@ -2084,38 +2089,42 @@ func TestArchiveWritersUnrecordedEpisodePlansAsRecorded(t *testing.T) {
 		name string
 		o    episodeOptions
 		// want are verdicts by "target" or "target excluding <set>", with
-		// the server_uuids written A, B and C.
-		want map[string]string
+		// the server_uuids written A, B and C. differ are the targets
+		// where the unrecorded layout's verdict differs, and that verdict.
+		want   map[string]string
+		differ map[string]string
 	}{
 		{"clean handoffs", episodeOptions{finish: "b"}, map[string]string{
 			"episode 3, before A:10":              "TargetCovered lineage=A:1-9,B:1-3 witness=A:10 (Origin) in a/mysql-bin.000004",
 			"episode 4, before its transaction 2": "TargetCovered lineage=A:1-11,B:1-4 witness=B:5 (Origin) in b/mysql-bin.000004",
 			"latest":                              "ArchiveHead lineage=A:1-11,B:1-6",
-		}},
+		}, nil},
 		{"the episode's last transaction is lost", episodeOptions{lostOut: true, finish: "b"}, map[string]string{
 			"episode 3, before A:11":                             "TargetCovered lineage=A:1-10,B:1-3 witness=A:11 (Origin) in a/mysql-bin.000004",
 			"episode 4, before its transaction 2":                "refused PITRArchiveDivergentHistory divergent=A:11",
 			"episode 4, before its transaction 2 excluding A:11": "TargetCovered lineage=A:1-10,B:1-4 witness=B:5 (Origin) in b/mysql-bin.000004",
-			"latest":                "refused PITRArchiveSplitBrain",
+			"latest":                "refused PITRArchiveSplitBrain divergent=A:11 lost=A:11",
 			"latest excluding A:11": "ArchiveHead lineage=A:1-10,B:1-6",
-		}},
+		}, nil},
 		{"the episode starts without b's last transaction, b is recloned", episodeOptions{lostIn: true, finish: "reclone"}, map[string]string{
 			"episode 3, before A:10":               "refused PITRArchiveDivergentHistory divergent=B:3",
 			"episode 3, before A:10 excluding B:3": "TargetCovered lineage=A:1-9,B:1-2 witness=A:10 (Origin) in a/mysql-bin.000004",
-			"latest":                               "refused PITRArchiveSplitBrain",
+			"latest":                               "refused PITRArchiveSplitBrain divergent=B:3 lost=B:3",
 			"latest excluding B:3":                 "ArchiveHead lineage=A:1-11,B:1-2,C:1-3",
-		}},
+			"latest excluding A:11":                "refused PITRArchiveSplitBrain divergent=B:3 lost=B:3",
+		}, episodeSplitUnrecorded},
 		{"the episode starts without b's last transaction, a is fenced", episodeOptions{lostIn: true, finish: "fenced"}, map[string]string{
 			"episode 3, before A:10":               "refused PITRArchiveDivergentHistory divergent=B:3",
 			"episode 3, before A:10 excluding B:3": "TargetCovered lineage=A:1-9,B:1-2 witness=A:10 (Origin) in a/mysql-bin.000004",
-			"latest":                               "refused PITRArchiveSplitBrain",
+			"latest":                               "refused PITRArchiveSplitBrain divergent=B:3 lost=B:3",
 			"latest excluding B:3":                 "ArchiveHead lineage=A:1-11,B:1-2",
-		}},
+			"latest excluding A:11":                "refused PITRArchiveSplitBrain divergent=B:3 lost=B:3",
+		}, episodeSplitUnrecorded},
 		{"b's last transaction arrives after the promotion, b never returns", episodeOptions{lagIn: true, bGone: true, finish: "fenced"}, map[string]string{
 			"episode 2, before B:3":  "TargetCovered lineage=A:1-8,B:1-2 witness=B:3 (Anchored) in a/mysql-bin.000004",
 			"episode 3, before A:10": "TargetCovered lineage=A:1-9,B:1-3 witness=A:10 (Origin) in a/mysql-bin.000004",
 			"latest":                 "ArchiveHead lineage=A:1-11,B:1-3",
-		}},
+		}, nil},
 		// b is demoted before a writable scan archived the file its
 		// promotion sealed: b archives no file, and its record alone
 		// anchors its episode.
@@ -2123,13 +2132,23 @@ func TestArchiveWritersUnrecordedEpisodePlansAsRecorded(t *testing.T) {
 			"episode 2, before B:3":  "TargetCovered lineage=A:1-8,B:1-2 witness=B:3 (Anchored) in a/mysql-bin.000004",
 			"episode 3, before A:10": "TargetCovered lineage=A:1-9,B:1-3 witness=A:10 (Origin) in a/mysql-bin.000004",
 			"latest":                 "ArchiveHead lineage=A:1-11,B:1-3",
-		}},
+		}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			compareEpisodeLayouts(t, tc.o, tc.want, nil)
+			compareEpisodeLayouts(t, tc.o, tc.want, tc.differ)
 		})
 	}
+}
+
+// episodeSplitUnrecorded are the latest-mode verdicts of the layouts in
+// which a's third episode starts without B:3, when that episode has no
+// record. Both layouts refuse with two heads; a's record is the evidence
+// that B:3 was lost at that promotion, so only the recorded layout's
+// refusal names B:3 as the set to exclude (#284).
+var episodeSplitUnrecorded = map[string]string{
+	"latest":                "refused PITRArchiveSplitBrain",
+	"latest excluding A:11": "refused PITRArchiveSplitBrain",
 }
 
 // compareEpisodeLayouts builds the layout o twice, with a's third episode

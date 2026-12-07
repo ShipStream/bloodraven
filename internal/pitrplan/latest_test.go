@@ -337,6 +337,214 @@ func TestLatestLostListsTransactionsOfFilesNotDownloaded(t *testing.T) {
 	}
 }
 
+// A lost tail that is archived is a second head (#284). The refusal stays
+// PITRArchiveSplitBrain, and names the branch the promotion record proves
+// lost, with the whole set in the plan (coverage.json, the
+// BLOODRAVEN_PITR_DIVERGENT_SET line), including the transactions of a
+// file the heads do not need: excluding b's branch instead would only lead
+// to the loss refusal.
+func TestLatestSplitBrainNamesALostTail(t *testing.T) {
+	s := newSynth(t)
+	s.promote("a", "A", 101, "", -100)
+	s.file("a", "a1", 101, "", "", run("A", 1, 95, 1, 101))
+	s.file("a", "a2", 101, "A:1-95", "", run("A", 96, 98, 96, 101))
+	s.file("a", "a3", 101, "A:1-98", "", run("A", 99, 100, 99, 101))
+	s.promote("b", "B", 102, "A:1-95", 200)
+	s.file("b", "b1", 102, "A:1-95", "", run("B", 1, 3, 300, 102))
+	s.backup("A:1-10", "a", 101, 10.5)
+	p, err := s.run(ModeLatest, 0, "", false)
+	wantToken(t, err, pitrarchive.TokenArchiveSplitBrain, "a/a3 holds A:96-100", "b/b1 holds B:1-3",
+		"The heads include A:96-100, committed before b was promoted at", "Add them to excludeGtids")
+	if !p.Divergent.Equal(MustParseSet("A:96-100")) || !p.Lost.Equal(MustParseSet("A:96-100")) {
+		t.Fatalf("divergent %s lost %s", p.Divergent, p.Lost)
+	}
+	if c := p.Coverage(CoverageArchive{}, CoverageDump{}, err.Error()); c.Divergent != "A:96-100" || c.Lost != "A:96-100" {
+		t.Fatalf("coverage.json divergent %q lost %q", c.Divergent, c.Lost)
+	}
+	// Part of the tail excluded: the rest is named, the excluded part is
+	// in the lost list.
+	p, err = s.run(ModeLatest, 0, "A:99-100", false)
+	wantToken(t, err, pitrarchive.TokenArchiveSplitBrain, "The heads include A:96-98,")
+	if !p.Divergent.Equal(MustParseSet("A:96-98")) || !p.Lost.Equal(MustParseSet("A:96-100")) {
+		t.Fatalf("partly excluded: divergent %s lost %s", p.Divergent, p.Lost)
+	}
+	// Excluding the named set restores b's head.
+	if p, err = s.run(ModeLatest, 0, "A:96-100", false); err != nil || p.Head.Site != "b" {
+		t.Fatalf("tail excluded: %+v %v", p, err)
+	}
+	// Without b's record nothing proves the tail lost: the refusal only
+	// lists the branches, as before.
+	s.sites["b"].Promotions = nil
+	p, err = s.run(ModeLatest, 0, "", false)
+	wantToken(t, err, pitrarchive.TokenArchiveSplitBrain, "a/a3 holds A:96-100", "; exclude one branch's transactions")
+	if strings.Contains(err.Error(), "The heads include") || !p.Divergent.IsEmpty() || !p.Lost.IsEmpty() {
+		t.Fatalf("no record: %v, divergent %s lost %s", err, p.Divergent, p.Lost)
+	}
+	// The divergence audit is evidence too.
+	s.sites["a"].Rows[2].Divergent = MustParseSet("A:99-100")
+	p, err = s.run(ModeLatest, 0, "", false)
+	wantToken(t, err, pitrarchive.TokenArchiveSplitBrain, "The divergence audit found A:99-100, which the heads include", "rows a/a3")
+	if !p.Divergent.Equal(MustParseSet("A:99-100")) {
+		t.Fatalf("audit: divergent %s", p.Divergent)
+	}
+}
+
+// A backup taken on the old primary during its lost tail holds part of
+// it, which excludeGtids cannot remove (PITRExcludeIntersectsBackup). The
+// refusal says so and asks for an older backup; the set to exclude stays
+// whole, since a backup without those transactions needs all of them
+// excluded.
+func TestLatestSplitBrainLostTailInTheBackup(t *testing.T) {
+	s := newSynth(t)
+	s.promote("a", "A", 101, "", -100)
+	s.file("a", "a1", 101, "", "", run("A", 1, 95, 1, 101))
+	s.file("a", "a2", 101, "A:1-95", "", run("A", 96, 98, 96, 101))
+	s.file("a", "a3", 101, "A:1-98", "", run("A", 99, 100, 99, 101))
+	s.promote("b", "B", 102, "A:1-95", 200)
+	s.file("b", "b1", 102, "A:1-95", "", run("B", 1, 3, 300, 102))
+	s.backup("A:1-97", "a", 101, 97.5)
+	p, err := s.run(ModeLatest, 0, "", false)
+	wantToken(t, err, pitrarchive.TokenArchiveSplitBrain, "The heads include A:96-100, committed before b was promoted at",
+		"The backup already holds A:96-97 of them", "use a backup taken before them with all of them in excludeGtids")
+	if strings.Contains(err.Error(), "Add them to excludeGtids") {
+		t.Fatalf("the refusal asks to exclude transactions the backup holds: %v", err)
+	}
+	if !p.Divergent.Equal(MustParseSet("A:96-100")) || !p.Lost.Equal(MustParseSet("A:96-100")) {
+		t.Fatalf("divergent %s lost %s", p.Divergent, p.Lost)
+	}
+}
+
+// threeBranches: a's tail A:96-100 is lost at b's promotion; b's B:3,
+// committed after b's promotion, is lost at c's. All three branches are
+// archived.
+func threeBranches(t *testing.T) *synth {
+	s := newSynth(t)
+	s.promote("a", "A", 101, "", -100)
+	s.file("a", "a1", 101, "", "", run("A", 1, 95, 1, 101))
+	s.file("a", "a2", 101, "A:1-95", "", run("A", 96, 100, 96, 101))
+	s.promote("b", "B", 102, "A:1-95", 200)
+	s.file("b", "b1", 102, "A:1-95", "", run("B", 1, 3, 300, 102))
+	s.promote("c", "C", 103, "A:1-95,B:1-2", 400)
+	s.file("c", "c1", 103, "A:1-95,B:1-2", "", run("C", 1, 2, 500, 103))
+	s.backup("A:1-10", "a", 101, 10.5)
+	return s
+}
+
+// Each transaction is attributed to a failover whose record proves it
+// lost: B:3 was committed after b's promotion, so it is never said to
+// have been lost there.
+func TestLatestSplitBrainAttributesEachLossToItsFailover(t *testing.T) {
+	s := threeBranches(t)
+	p, err := s.run(ModeLatest, 0, "", false)
+	wantToken(t, err, pitrarchive.TokenArchiveSplitBrain, "The heads include transactions lost at 2 failovers: A:96-100, committed before b was promoted at",
+		"; A:96-100,B:3, committed before c was promoted at")
+	if !p.Divergent.Equal(MustParseSet("A:96-100,B:3")) || !p.Lost.Equal(MustParseSet("A:96-100,B:3")) {
+		t.Fatalf("divergent %s lost %s", p.Divergent, p.Lost)
+	}
+	// With every flagged transaction excluded, a writer no record proves
+	// anything about leaves two heads. The refusal lists the branches
+	// only, and coverage.json still records what was lost.
+	s.sites["c"].Promotions = nil
+	p, err = s.run(ModeLatest, 0, "A:96-100", false)
+	wantToken(t, err, pitrarchive.TokenArchiveSplitBrain, "c/c1 holds C:1-2", "; exclude one branch's transactions")
+	if strings.Contains(err.Error(), "The heads include") || !p.Divergent.IsEmpty() || !p.Lost.Equal(MustParseSet("A:96-100")) {
+		t.Fatalf("all excluded: %v, divergent %s lost %s", err, p.Divergent, p.Lost)
+	}
+}
+
+// A split-brain refusal reads a row its hints cannot date, as the loss
+// report does, and attributes only what the row proves. When the row
+// cannot be read, the refusal says the evidence is incomplete instead of
+// presenting the branches as if nothing were lost.
+func TestLatestSplitBrainReadsARowItsHintsCannotDate(t *testing.T) {
+	build := func() (*synth, RowRef) {
+		s, ref := lostStraddle(t)
+		s.file("b", "b1", 102, "A:1-95", "", run("B", 1, 3, 300, 102))
+		return s, ref
+	}
+	s, _ := build()
+	p, err := s.run(ModeLatest, 0, "", false)
+	wantToken(t, err, pitrarchive.TokenArchiveSplitBrain, "The heads include A:96-98, committed before b was promoted at")
+	if !p.Divergent.Equal(MustParseSet("A:96-98")) || s.fetches["a/a2"] != 1 || len(p.LostUnread) != 0 {
+		t.Fatalf("divergent %s, fetches %v, unread %+v", p.Divergent, s.fetches, p.LostUnread)
+	}
+	for _, damage := range []string{"lost", "corrupt"} {
+		s, ref := build()
+		if damage == "lost" {
+			s.lost[ref] = true
+		} else {
+			s.corrupt[ref] = true
+		}
+		p, err := s.run(ModeLatest, 0, "", false)
+		wantToken(t, err, pitrarchive.TokenArchiveSplitBrain, "; exclude one branch's transactions",
+			"the loss evidence is incomplete: 1 rows could not be read")
+		if !p.Divergent.IsEmpty() || len(p.LostUnread) != 1 || p.LostUnread[0].Row.Name != "a2" {
+			t.Fatalf("%s a2: divergent %s, unread %+v", damage, p.Divergent, p.LostUnread)
+		}
+	}
+}
+
+// A demoted primary's binlog goes on taking the new primary's
+// transactions, so it straddles the promotion record. Those transactions
+// end up in every head: they are not asked about, and the row is not read
+// on a split-brain refusal (asking about every transaction a record lacks
+// would read such a row for every handoff in retention).
+func TestLatestSplitBrainAsksOnlyAboutContestedTransactions(t *testing.T) {
+	s := newSynth(t)
+	s.promote("a", "A", 101, "", -100)
+	s.file("a", "a0", 101, "", "", run("A", 1, 10, 1, 101))
+	s.file("a", "a1", 101, "A:1-10", "", run("A", 11, 50, 11, 101), run("B", 1, 40, 110, 102))
+	s.promote("b", "B", 102, "A:1-50", 100)
+	s.file("b", "b1", 102, "A:1-50", "", run("B", 1, 40, 110, 102))
+	s.promote("a", "A", 101, "A:1-50,B:1-40", 200)
+	s.file("a", "a2", 101, "A:1-50,B:1-40", "", run("A", 51, 60, 210, 101), run("A", 61, 65, 260, 101))
+	s.file("b", "b2", 102, "A:1-50,B:1-40", "", run("A", 51, 60, 210, 101))
+	s.promote("b", "B", 102, "A:1-60,B:1-40", 300)
+	s.file("b", "b3", 102, "A:1-60,B:1-40", "", run("B", 41, 43, 310, 102))
+	s.backup("A:1-10", "a", 101, 10.5)
+	p, err := s.run(ModeLatest, 0, "", false)
+	wantToken(t, err, pitrarchive.TokenArchiveSplitBrain, "The heads include A:61-65, committed before b was promoted at")
+	if !p.Divergent.Equal(MustParseSet("A:61-65")) || s.fetches["a/a1"] != 0 {
+		t.Fatalf("divergent %s, fetches %v", p.Divergent, s.fetches)
+	}
+}
+
+// The loss evidence is a diagnosis of a refusal already decided: a budget
+// it does not fit in leaves the refusal PITRArchiveSplitBrain, with the
+// branches and a note, never PITRPlanTooLarge. The fetcher of the last
+// head leaves only headroom bytes of the budget free.
+func TestLatestSplitBrainEvidenceOverBudget(t *testing.T) {
+	noted := 0
+	for headroom := int64(0); headroom <= 4096; headroom += 16 {
+		s := threeBranches(t)
+		b := NewBudget(64 << 20)
+		inner := s.fetcher()
+		fetch := FetchFunc(func(ctx context.Context, r RowRef) (*FileIndex, error) {
+			idx, err := inner.Fetch(ctx, r)
+			if err == nil && r.Name == "c1" {
+				if err := b.Charge(max(0, b.limit-b.used-headroom), "squeeze"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return idx, err
+		})
+		_, err := Run(context.Background(), Request{Mode: ModeLatest, Dump: s.dump, Budget: b}, s.archive(), fetch)
+		r, ok := RefusalOf(err)
+		if !ok {
+			t.Fatalf("headroom %d: %v", headroom, err)
+		}
+		if r.Token == pitrarchive.TokenPlanTooLarge && strings.Contains(r.Message, "split-brain loss evidence") {
+			t.Fatalf("headroom %d: the loss evidence ended the refusal: %v", headroom, err)
+		}
+		if r.Token == pitrarchive.TokenArchiveSplitBrain && strings.Contains(r.Message, "(the loss evidence was not evaluated: planning needs more than") {
+			noted++
+		}
+	}
+	if noted == 0 {
+		t.Fatal("no headroom left the heads in reach and the evidence out of it")
+	}
+}
+
 // lostStraddle builds a file the manifest cannot date: a2 holds A:96-98,
 // committed before b's promotion at 200 s, and A:99, committed after it.
 func lostStraddle(t *testing.T) (*synth, RowRef) {

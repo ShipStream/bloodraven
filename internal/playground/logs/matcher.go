@@ -193,10 +193,10 @@ func (t *Tailer) Wait(ctx context.Context, since time.Time, pred Predicate) (Mat
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	// next is the absolute position (lines appended since the tailer
-	// started) of the next line to examine. Once the ring is full every
-	// append shifts it, so an index into the ring would skip lines.
-	next := t.dropped
+	// next is the append number of the next line to look at. Lines
+	// the ring dropped before they were scanned are gone; the scan
+	// resumes at the oldest line still held.
+	next := t.total - uint64(len(t.ring))
 	// Watcher goroutine that wakes us when the context fires. The
 	// watcher must take t.mu before broadcasting: otherwise the
 	// broadcast could race the moment between this goroutine's
@@ -218,12 +218,11 @@ func (t *Tailer) Wait(ctx context.Context, since time.Time, pred Predicate) (Mat
 	}()
 
 	for {
-		// Lines evicted before they were examined are lost.
-		if next < t.dropped {
-			next = t.dropped
+		if oldest := t.total - uint64(len(t.ring)); next < oldest {
+			next = oldest
 		}
-		for ; next-t.dropped < len(t.ring); next++ {
-			m := t.ring[next-t.dropped]
+		for ; next < t.total; next++ {
+			m := t.line(next)
 			if !since.IsZero() && m.Time.Before(since) {
 				continue
 			}
