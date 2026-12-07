@@ -26,11 +26,15 @@ const (
 var deployResponseFuncs = map[string]string{
 	deployAPIPkg + ".deployGroupResponse":      "",
 	deployAPIPkg + ".plannedFailoverOperation": "operations.plannedFailover.",
+	deployAPIPkg + ".activeSiteObservation":    "activeSiteObservation.",
 }
 
-// deployIdentityFields are the string fields of the body that carry names,
-// not tokens.
-var deployIdentityFields = map[string]bool{"group": true, "namespace": true, "activeSite": true, "operations.plannedFailover.runID": true}
+// deployIdentityFields are the string fields of the body that carry names
+// or observed values (a server_uuid, a GTID set, a time), not tokens.
+var deployIdentityFields = map[string]bool{
+	"group": true, "namespace": true, "activeSite": true, "operations.plannedFailover.runID": true,
+	"activeSiteObservation.serverUUID": true, "activeSiteObservation.gtidExecuted": true, "activeSiteObservation.observedAt": true,
+}
 
 // deployTokenFields are the token fields of the body.
 var deployTokenFields = []string{

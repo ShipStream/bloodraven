@@ -154,6 +154,12 @@ type SiteSnapshot struct {
 	PendingWritable bool
 	// ClassificationOverdue mirrors state.SiteObservation.ClassificationOverdue.
 	ClassificationOverdue bool
+	// ServerUUID is the @@server_uuid the site last reported to a poll
+	// ("" before the first). GtidExecuted is @@global.gtid_executed read
+	// at the poll that set LastSeen, "" when that poll's read failed or
+	// has not answered yet (siteTracker.sampledSetForStatus).
+	ServerUUID   string
+	GtidExecuted string
 
 	// Per-site old-primary recovery state ("", RecoveryInProgress,
 	// RecoveryBlocked, or RecloneRequired) with the divergence report when
@@ -369,6 +375,21 @@ type siteTracker struct {
 	// would stretch every poll and multiply detection time. Protected by
 	// TopologyManager.mu.
 	probeFailed bool
+	// serverUUID is the @@server_uuid the site last reported to the
+	// poll's sample read (startSiteSamples); a failed read keeps it.
+	// gtidExecuted is @@global.gtid_executed from the latest successful
+	// read, gtidSampledAt is when that read was issued (every transaction
+	// the site had committed before then is in the set), and
+	// gtidSampledWritable whether the site was the writable one then.
+	// sampleInFlight is true while a sample read of the site runs, and
+	// sampleSlow while the poll does not wait for its reads (a read did
+	// not answer within siteSampleWait). Protected by TopologyManager.mu.
+	serverUUID          string
+	gtidExecuted        string
+	gtidSampledAt       time.Time
+	gtidSampledWritable bool
+	sampleInFlight      bool
+	sampleSlow          bool
 }
 
 // isHealthyReplica reports whether the site is a read-only replica with debounced
@@ -509,6 +530,10 @@ type TopologyManager struct {
 	// set. It lets the failover picker refuse a wiped (empty) candidate
 	// even when the group has never failed over. Protected by mu.
 	groupHasData bool
+	// siteIdentityChanged is set when a sample read records a new
+	// server_uuid for a site, and cleared by the poll that turns it into
+	// a status write (awaitSiteSamples). Protected by mu.
+	siteIdentityChanged bool
 
 	// authorityEpoch advances whenever a promotion completes outside or
 	// inside the poll goroutine. Poll captures it before probing MySQL and
@@ -1986,6 +2011,10 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 
 	metrics.WSClientCount.Set(float64(tm.hub.ClientCount()))
 
+	// Sample every site that answered: its server_uuid and executed set.
+	// The reads run alongside the rest of the poll.
+	awaitSiteSamples := tm.startSiteSamples(ctx)
+
 	// Emit site state metrics every poll cycle. Delete first so a role
 	// change cannot leave a stale one-hot set under the previous role.
 	if !tm.siteMetricsHalted() {
@@ -2189,6 +2218,9 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	// healthy, and each has to heal on its own cadence.
 	tm.flushFailoverState(ctx, false)
 
+	// A new server_uuid is a status change; a moving set is not.
+	identityChanged := awaitSiteSamples()
+
 	// Notify the status callback on any state change, recovery event, or
 	// update event — and additionally whenever a prior /status write was
 	// rejected, so a transiently-denied status update self-heals once the
@@ -2201,7 +2233,7 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 		tm.statusRefreshRequested = false
 	}
 	tm.mu.Unlock()
-	statusChanged := anyTransition || classificationLapsed || blockedSetChanged || fencedNonPromotable || fencedOldPrimary || replicationChanged || convergenceChanged || recoveryChanged || recloneStarted || autoCloneStarted || updateStarted || reasserted || refreshRequested
+	statusChanged := anyTransition || classificationLapsed || blockedSetChanged || fencedNonPromotable || fencedOldPrimary || replicationChanged || convergenceChanged || recoveryChanged || recloneStarted || autoCloneStarted || updateStarted || reasserted || refreshRequested || identityChanged
 	if (statusChanged || statusRetry) && tm.StatusCallback != nil {
 		var snapshot TopologySnapshot
 		haveSnapshot := false
@@ -2609,6 +2641,8 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 			PublishedReplication:    tm.sites[i].replicationState,
 			PendingWritable:         tm.sites[i].pendingWritable(),
 			ClassificationOverdue:   tm.classificationOverdueLocked(&tm.sites[i]),
+			ServerUUID:              tm.sites[i].serverUUID,
+			GtidExecuted:            tm.sites[i].sampledSetForStatus(),
 		}
 		if rec := tm.recovery[tm.sites[i].name]; rec != nil {
 			sites[i].RecoveryState = rec.state
@@ -2751,6 +2785,8 @@ func (tm *TopologyManager) topologyMessageLocked(siteRepl []*mysql.ReplicaStatus
 		if !tm.sites[i].lastSeen.IsZero() {
 			s.LastSeenTime = tm.sites[i].lastSeen.Format(time.RFC3339)
 		}
+		s.ServerUUID = tm.sites[i].serverUUID
+		s.GtidExecuted = tm.sites[i].sampledSetForStatus()
 		if repl != nil {
 			s.SecondsBehindSource = repl.SecondsBehindSource
 			s.GtidExecuted = repl.ExecutedGtidSet

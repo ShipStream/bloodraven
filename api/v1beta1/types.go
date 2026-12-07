@@ -964,9 +964,25 @@ type SiteStatus struct {
 	// +optional
 	LastSeenTime *metav1.Time `json:"lastSeenTime,omitempty"`
 
-	// GtidExecuted is the GTID executed set (populated when replication status is enriched).
+	// GtidExecuted is the site's executed GTID set, sampled at the poll
+	// that last set lastSeenTime: Executed_Gtid_Set from SHOW REPLICA
+	// STATUS on a follower, @@global.gtid_executed on a site without a
+	// replication channel (the active site included). It is written with
+	// the other topology fields, when the topology changes, not on every
+	// poll, so it can be older than the site's current set. Every
+	// transaction the site had committed before lastSeenTime is in it.
+	// Empty when that poll's read of the site failed or had not answered
+	// when status was written.
 	// +optional
 	GtidExecuted string `json:"gtidExecuted,omitempty"`
+
+	// ServerUUID is the @@server_uuid the site last reported to the
+	// operator's poll. A clone gives the site a new one; it is kept
+	// while the site cannot be read. Empty until the operator has read
+	// the site.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	ServerUUID string `json:"serverUUID,omitempty"`
 
 	// Replication is the site's replication state: NotApplicable on the
 	// writable primary; Healthy or Lagging once both replication threads

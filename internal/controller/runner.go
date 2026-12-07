@@ -238,6 +238,19 @@ func (r *TopologyManagerRunner) PlannedHoldHeld(nn types.NamespacedName) bool {
 	return held
 }
 
+// ActiveSiteSample returns nn's topology manager's latest sample of the
+// site it names active (TopologyManager.ActiveSiteSample), and false when
+// no manager runs for nn or it has none.
+func (r *TopologyManagerRunner) ActiveSiteSample(nn types.NamespacedName) (ActiveSiteSample, bool) {
+	r.mu.RLock()
+	mt := r.managers[nn]
+	r.mu.RUnlock()
+	if mt == nil || mt.tm == nil {
+		return ActiveSiteSample{}, false
+	}
+	return mt.tm.ActiveSiteSample()
+}
+
 // SetDragonflyUpgradePaused sets the Dragonfly manager's upgrade pause
 // source; false when no Dragonfly manager runs for nn.
 func (r *TopologyManagerRunner) SetDragonflyUpgradePaused(nn types.NamespacedName, paused bool) bool {
@@ -2614,12 +2627,21 @@ func MergeTopologySnapshotStatus(st *v1beta1.MysqlFailoverGroupStatus, snap Topo
 		st.ActiveSite = snap.DeploymentActiveSite
 	}
 	st.TopologyGeneration = snap.TopologyGeneration
+	// A manager that has not read a site yet (it started while the site
+	// was down) keeps the server_uuid the site last reported.
+	storedUUID := make(map[string]string, len(st.Sites))
+	for _, s := range st.Sites {
+		storedUUID[s.Name] = s.ServerUUID
+	}
 	// Ensure the Sites slice is allocated to match the number of sites.
 	if len(st.Sites) != len(snap.Sites) {
 		st.Sites = make([]v1beta1.SiteStatus, len(snap.Sites))
 	}
 	for i, s := range snap.Sites {
 		st.Sites[i] = siteStatusFromSnapshot(s, snap.MaxLagSeconds)
+		if st.Sites[i].ServerUUID == "" {
+			st.Sites[i].ServerUUID = storedUUID[s.Name]
+		}
 	}
 
 	mergeFailoverTriple(st, snap)
@@ -3650,6 +3672,8 @@ func siteStatusFromSnapshot(s SiteSnapshot, maxLagSeconds int64) v1beta1.SiteSta
 	status.Replication = lagHysteresis(s.PublishedReplication,
 		siteReplicationState(s.State, s.Replication, s.ReplicaStatusRead, s.ReplicationHealthy, maxLagSeconds),
 		s.Replication, maxLagSeconds)
+	status.ServerUUID = s.ServerUUID
+	status.GtidExecuted = s.GtidExecuted
 	if s.Replication != nil {
 		status.SecondsBehindSource = s.Replication.SecondsBehindSource
 		status.GtidExecuted = s.Replication.ExecutedGtidSet
