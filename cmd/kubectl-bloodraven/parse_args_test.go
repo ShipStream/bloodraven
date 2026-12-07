@@ -81,3 +81,19 @@ func TestMigrateStorageTakesNoArguments(t *testing.T) {
 		t.Fatalf("run = %v, want the argument refused", err)
 	}
 }
+
+// -n cannot narrow migrate-storage, which writes in every namespace: it is
+// refused before anything is read rather than ignored.
+func TestMigrateStorageRefusesANamespace(t *testing.T) {
+	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devnull.Close()
+	for _, flag := range []string{"-n", "--namespace"} {
+		err = run([]string{"migrate-storage", flag, "orders", "--kubeconfig", filepath.Join(t.TempDir(), "missing-kubeconfig")}, devnull, devnull)
+		if err == nil || !strings.Contains(err.Error(), "cannot be narrowed") {
+			t.Fatalf("run with %s = %v, want the namespace refused", flag, err)
+		}
+	}
+}

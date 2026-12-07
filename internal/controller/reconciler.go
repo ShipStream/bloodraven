@@ -130,6 +130,10 @@ type MysqlFailoverGroupReconciler struct {
 	rolloutTemplatePendingMu sync.Mutex
 	rolloutTemplatePending   map[string]bool
 
+	// ownerRefs rewrites owner references that name the group through
+	// shipstream.io/v1alpha1 (owner_refs.go).
+	ownerRefs ownerRefRewriter
+
 	// storageClasses caches StorageClass expansion verdicts and records a
 	// CRD that prunes status.storage (storage_growth.go).
 	storageClasses storageClassVerdicts
@@ -357,6 +361,15 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 			result, retErr = r.drivePlannedFailoverOnEarlyReturn(ctx, &fg, result, retErr)
 		}
 	}()
+
+	// Owner references that still name the group through v1alpha1
+	// (owner_refs.go). After the planned-failover defer, so the early
+	// return of a sweep that patched still drives an in-flight run.
+	sweep := r.ownerRefs.run(ctx, r.Client, r.APIReader, &fg, groupOwnerRefSources)
+	if sweep.patched {
+		return ctrl.Result{RequeueAfter: ownerRefSettleDelay}, nil
+	}
+	defer func() { result = sweep.result(result, retErr) }()
 
 	if m := r.deploymentLeaseManager(); m != nil {
 		if err := m.reconcileRevocation(ctx, &fg); err != nil {
