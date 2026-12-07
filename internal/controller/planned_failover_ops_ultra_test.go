@@ -492,7 +492,7 @@ func TestPFUltra_K088_ReleaseForgetsRunMemos(t *testing.T) {
 	for _, hold := range []bool{false, true} {
 		f := newOpsFixture(t, "")
 		f.hold(false)
-		f.topo.noteFenceSent(f.ref.RunID, opsUUIDA)
+		f.topo.noteFenceSent(f.ref.RunID, opsUUIDA, time.Time{})
 		f.topo.startPromoteMemo(f.ref.RunID)
 		why := ReleaseTerminal
 		if hold {

@@ -163,11 +163,13 @@ const s75BinderPod = "s75-backup-claim-binder"
 
 // s75BindBackupClaim binds the profile's claim on the active primary's
 // node. The playground's local-path provisioner creates a volume with a
-// helper pod that does not tolerate the operator's NoExecute db-readonly
-// taint, so a claim first consumed by a backup Job scheduled onto a
-// read-only site's node is never provisioned. The primary's node is not
-// tainted; once the claim is bound there, the backup and restore Jobs
-// follow the volume's node affinity.
+// helper pod. setup.sh and the reset make it tolerate the operator's
+// NoExecute db-readonly taint (#294), but a cluster set up before them, or
+// whose k3s restored its local-path-config, has a helper pod that is evicted
+// from a read-only site's node, and a claim first consumed by a backup Job
+// scheduled there is never provisioned. The primary's node is not tainted;
+// once the claim is bound there, the backup and restore Jobs follow the
+// volume's node affinity.
 func s75BindBackupClaim(ctx context.Context, env *runner.Env) error {
 	claim := s75PVCName(env)
 	pvcs := env.Kube.Kubernetes.CoreV1().PersistentVolumeClaims(env.Namespace)

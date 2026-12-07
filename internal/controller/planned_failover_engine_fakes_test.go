@@ -363,6 +363,16 @@ type pfFakeSink struct {
 	terminalTargets []string
 	deferred        []v1beta1.PlannedFailoverDeferReason
 	lagWaits        int
+	admissionWaits  []time.Duration
+	writePauses     []pfWritePause
+	watermarks      int
+}
+
+// pfWritePause is one WritePauseObserved call.
+type pfWritePause struct {
+	target  string
+	outcome v1beta1.PlannedFailoverOutcome
+	d       time.Duration
 }
 
 func (s *pfFakeSink) Event(_ *v1beta1.MysqlFailoverGroup, eventType, reason, message string) {
@@ -390,6 +400,24 @@ func (s *pfFakeSink) Deferred(_ types.NamespacedName, reason v1beta1.PlannedFail
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.deferred = append(s.deferred, reason)
+}
+
+func (s *pfFakeSink) AdmissionGranted(_ types.NamespacedName, _ string, wait time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.admissionWaits = append(s.admissionWaits, wait)
+}
+
+func (s *pfFakeSink) WritePauseObserved(_ types.NamespacedName, target string, outcome v1beta1.PlannedFailoverOutcome, d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writePauses = append(s.writePauses, pfWritePause{target: target, outcome: outcome, d: d})
+}
+
+func (s *pfFakeSink) WatermarkMismatch(types.NamespacedName) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.watermarks++
 }
 
 func (s *pfFakeSink) eventCount(reason string) int {

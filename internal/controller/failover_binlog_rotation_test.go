@@ -493,8 +493,10 @@ func TestPlannedFence_ClaimLostBeforeTheSeal(t *testing.T) {
 func TestPlannedFence_ResentFenceSealsOnce(t *testing.T) {
 	f := newOpsFixture(t, "")
 	f.hold(false)
-	if proof, err := f.topo.Fence(context.Background(), f.ref, opsUUIDA); err != nil || proof.Kind != FenceApplied {
-		t.Fatalf("Fence = %+v, %v", proof, err)
+	firstAt := f.clk.Now()
+	if proof, err := f.topo.Fence(context.Background(), f.ref, opsUUIDA); err != nil || proof.Kind != FenceApplied ||
+		!proof.Sent || !proof.SentAt.Equal(firstAt) {
+		t.Fatalf("Fence = %+v, %v; want applied, sent at %s", proof, err, firstAt)
 	}
 	if got := len(f.src.flushLog()); got != 1 {
 		t.Fatalf("source rotations after the first fence = %d, want 1", got)
@@ -503,9 +505,14 @@ func TestPlannedFence_ResentFenceSealsOnce(t *testing.T) {
 	f.src.mu.Lock()
 	f.src.ro, f.src.sro = false, false
 	f.src.mu.Unlock()
+	f.clk.Advance(3 * time.Second)
 	proof, err := f.topo.Fence(context.Background(), f.ref, opsUUIDA)
 	if err != nil || proof.Kind != FenceApplied || proof.Attribution != FenceByMemo {
 		t.Fatalf("second Fence = %+v, %v; want the fence sent again and applied", proof, err)
+	}
+	// The write pause starts at the SET that took, the second one.
+	if want := firstAt.Add(3 * time.Second); !proof.SentAt.Equal(want) {
+		t.Fatalf("second Fence SentAt = %s, want %s", proof.SentAt, want)
 	}
 	if got, want := f.src.statements(), []string{"sro=ON", "sro=ON"}; !slices.Equal(got, want) {
 		t.Fatalf("source statements = %v, want %v (the fence sent twice)", got, want)

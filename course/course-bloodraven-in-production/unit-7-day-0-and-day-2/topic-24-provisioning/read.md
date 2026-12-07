@@ -152,7 +152,7 @@ Here is a production-shaped group written from nothing. Every line is a decision
 course; the comments say which.
 
 ```yaml
-apiVersion: shipstream.io/v1alpha1
+apiVersion: shipstream.io/v1beta1
 kind: MysqlFailoverGroup
 metadata:
   name: ledger

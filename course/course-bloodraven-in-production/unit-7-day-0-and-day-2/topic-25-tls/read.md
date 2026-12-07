@@ -154,7 +154,7 @@ files by itself — but draw the consequences out:
 
 - **A renewal is a planned outage-shaped event you did not plan.** Under `OrderedUpdate` it is the
   next topic's sequence: standby first, then a failover, then the old active. Your primary moves.
-- **It records a failover.** The ordered-update handoff calls `recordFailover` and increments
+- **It records a failover.** The ordered-update handoff calls `recordPromotion` (the handoff's `recordFailover`) and increments
   `bloodraven_failovers_total`, exactly as Unit 2 warned. A `BloodravenFailoverOccurred` alert will
   fire on the day your certificate renews, and your on-call will go looking for a dead site that never
   existed.
@@ -182,11 +182,11 @@ Which makes the ordering for a new group explicit, and it is not the order most 
   "type": "order",
   "title": "Bringing up an encrypted group, in the only order that works",
   "items": [
-    "1. cert-manager Issuer or ClusterIssuer — exists before anything references it.",
-    "2. Certificate with every SAN — group endpoints, per-site Services, per-site internal Services. Wait for the Secret to appear.",
-    "3. MysqlFailoverGroup with spec.tls — admitted now; the pods come up with require_secure_transport=ON and the sidecars verify against their own site Service names.",
-    "4. Confirm all three sites Ready and one writable — a TLS mistake shows up here as a sidecar that runs but never turns ready (pods stuck at 1/2), and you want to meet it before encryption is in the picture.",
-    "5. spec.encryptionAtRest.enabled: true — the CEL rule now passes, and each site walks Pending -> Unsealed -> Escrowed -> Sealed."
+    "cert-manager Issuer or ClusterIssuer — exists before anything references it.",
+    "Certificate with every SAN — group endpoints, per-site Services, per-site internal Services. Wait for the Secret to appear.",
+    "MysqlFailoverGroup with spec.tls — admitted now; the pods come up with require_secure_transport=ON and the sidecars verify against their own site Service names.",
+    "Confirm all three sites Ready and one writable — a TLS mistake shows up here as a sidecar that runs but never turns ready (pods stuck at 1/2), and you want to meet it before encryption is in the picture.",
+    "spec.encryptionAtRest.enabled: true — the CEL rule now passes, and each site walks Pending -> Unsealed -> Escrowed -> Sealed."
   ]
 }
 ```

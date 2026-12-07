@@ -235,9 +235,10 @@ PF_MARKER=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMES
 MARKER_RUN=""
 MARKER_OUTCOME=""
 MARKER_REASON=""
+MARKER_LENIENT=""
 if [[ -n "$PF_MARKER" ]]; then
     # The marker is {"schemaVersion":1,"runID":...,"outcome":...,"reason":...}.
-    # A marker the operator cannot parse proves nothing, so neither do we.
+    # Only a marker the operator reads strictly proves a terminal outcome.
     if command -v jq >/dev/null 2>&1; then
         MARKER_FIELDS=$(printf '%s' "$PF_MARKER" | jq -r 'select(type == "object" and .schemaVersion == 1 and (.runID | type) == "string" and .runID != "") | [.runID, (.outcome // ""), (.reason // "")] | join("|")' 2>/dev/null || true)
     elif [[ "$PF_MARKER" =~ \"schemaVersion\":1[,}] ]]; then
@@ -246,34 +247,39 @@ if [[ -n "$PF_MARKER" ]]; then
         MARKER_FIELDS=""
     fi
     IFS='|' read -r MARKER_RUN MARKER_OUTCOME MARKER_REASON <<<"$MARKER_FIELDS" || true
-fi
-# A hold is read leniently, as the operator's parseHoldMarker does: any JSON
-# object with a non-blank string runID and outcome ManualRecoveryRequired
-# holds, whatever its schemaVersion (fail closed across operator versions).
-HOLD_MARKER_RUN=""
-HOLD_MARKER_REASON=""
-if [[ -n "$PF_MARKER" ]]; then
-    if command -v jq >/dev/null 2>&1; then
-        HOLD_MARKER_FIELDS=$(printf '%s' "$PF_MARKER" | jq -r 'select(type == "object" and (.runID | type) == "string" and (.runID | test("\\S")) and .outcome == "ManualRecoveryRequired") | [.runID, (if (.reason | type) == "string" then .reason else "" end)] | join("|")' 2>/dev/null || true)
-    elif [[ "$PF_MARKER" =~ \"outcome\":\"ManualRecoveryRequired\" ]]; then
-        HOLD_MARKER_FIELDS="$(printf '%s' "$PF_MARKER" | sed -n 's/.*"runID":"\([^"]*[^"[:space:]][^"]*\)".*/\1/p')|$(printf '%s' "$PF_MARKER" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')"
-    else
-        HOLD_MARKER_FIELDS=""
+    # A hold fails closed in the operator (parseHoldMarker): a marker the
+    # strict read above rejects (a newer schemaVersion, an edited one) still
+    # holds automation when it names a run with outcome
+    # ManualRecoveryRequired, and bloodraven_automatic_failover_held pages on
+    # it. It proves no terminal outcome, so only the hold reads it.
+    if [[ -z "$MARKER_RUN" ]]; then
+        if command -v jq >/dev/null 2>&1; then
+            LENIENT_RUN=$(printf '%s' "$PF_MARKER" | jq -r 'select(type == "object" and (.runID | type) == "string" and (.runID | test("\\S")) and .outcome == "ManualRecoveryRequired") | .runID' 2>/dev/null || true)
+        elif [[ "$PF_MARKER" =~ \"outcome\":\"ManualRecoveryRequired\" ]]; then
+            LENIENT_RUN=$(printf '%s' "$PF_MARKER" | sed -n 's/.*"runID":"\([^"]*[^"[:space:]][^"]*\)".*/\1/p')
+        else
+            LENIENT_RUN=""
+        fi
+        if [[ -n "$LENIENT_RUN" ]]; then
+            MARKER_RUN="$LENIENT_RUN"
+            MARKER_OUTCOME="ManualRecoveryRequired"
+            MARKER_REASON="<unreadable marker: not written by this operator release>"
+            MARKER_LENIENT=1
+        fi
     fi
-    IFS='|' read -r HOLD_MARKER_RUN HOLD_MARKER_REASON <<<"$HOLD_MARKER_FIELDS" || true
 fi
 HOLD=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{range .status.conditions[?(@.type=="AutomaticFailoverHeld")]}{.status}{" "}{.reason}{end}' 2>/dev/null || true)
 HOLD_RECORD=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.plannedFailoverHold.runID}{" reason="}{.status.plannedFailoverHold.reason}{" "}{.status.plannedFailoverHold.sourceSite}{"->"}{.status.plannedFailoverHold.targetSite}{" ambiguousSites="}{.status.plannedFailoverHold.ambiguousSites}' 2>/dev/null || true)
 HOLD_RUN=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.plannedFailoverHold.runID}' 2>/dev/null || true)
 HOLD_FROM_MARKER=""
-if [[ -n "$HOLD_MARKER_RUN" && -z "$HOLD_RUN" && "$HOLD" != True* ]]; then
-    HOLD_RUN="$HOLD_MARKER_RUN"
-    HOLD_RECORD="$HOLD_MARKER_RUN reason=$HOLD_MARKER_REASON"
+if [[ -n "$MARKER_RUN" && "$MARKER_OUTCOME" == "ManualRecoveryRequired" && -z "$HOLD_RUN" && "$HOLD" != True* ]]; then
+    HOLD_RUN="$MARKER_RUN"
+    HOLD_RECORD="$MARKER_RUN reason=$MARKER_REASON"
     HOLD_FROM_MARKER=1
 fi
 if [[ "$HOLD" == True* || -n "$HOLD_RUN" ]]; then
     if [[ -n "$HOLD_FROM_MARKER" ]]; then
-        echo "🔴 AutomaticFailoverHeld: held by the terminal marker only (status writes stalled, so no condition or status.plannedFailoverHold was written); run=$HOLD_RUN reason=${HOLD_MARKER_REASON:-<none>}"
+        echo "🔴 AutomaticFailoverHeld: held by the terminal marker only (status writes stalled, so no condition or status.plannedFailoverHold was written); run=$HOLD_RUN reason=${MARKER_REASON:-<none>}"
     else
         echo "🔴 AutomaticFailoverHeld: ${HOLD:-<no condition>}; plannedFailoverHold: run=${HOLD_RUN:-<none>}${HOLD_RUN:+ ${HOLD_RECORD#"$HOLD_RUN"}}"
     fi
@@ -298,7 +304,7 @@ if [[ -n "$PF_PHASE" ]]; then
     fi
     # The marker's outcome is the run's outcome when it names this run and
     # the status result has not been written yet.
-    if [[ -z "$PF_OUTCOME" && -n "$MARKER_RUN" && "$MARKER_RUN" == "$PF_RUN" ]]; then
+    if [[ -z "$PF_OUTCOME" && -z "${MARKER_LENIENT:-}" && -n "$MARKER_RUN" && "$MARKER_RUN" == "$PF_RUN" ]]; then
         PF_OUTCOME="$MARKER_OUTCOME"
     fi
     case "$PF_OUTCOME" in

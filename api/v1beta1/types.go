@@ -176,6 +176,8 @@ type MysqlFailoverGroupSpec struct {
 	UpdateStrategy UpdateStrategy `json:"updateStrategy,omitempty"`
 
 	// TerminationGracePeriodSeconds is the grace period for MySQL container shutdown. Default: 60
+	// A change rolls every site: an ordered update under OrderedUpdate, every
+	// site at once under Recreate.
 	// +kubebuilder:default=60
 	// +kubebuilder:validation:Minimum=1
 	// +optional
@@ -183,11 +185,15 @@ type MysqlFailoverGroupSpec struct {
 
 	// PodLabels are additional labels applied to every MySQL pod managed by this failover group.
 	// These are merged with the operator's required labels; operator labels take precedence on conflict.
+	// A change rolls every site: an ordered update under OrderedUpdate, every
+	// site at once under Recreate.
 	// +optional
 	PodLabels map[string]string `json:"podLabels,omitempty"`
 
 	// PodAnnotations are additional annotations applied to every MySQL pod managed by this failover group.
 	// These are merged with the operator's required annotations; operator annotations take precedence on conflict.
+	// A change rolls every site: an ordered update under OrderedUpdate, every
+	// site at once under Recreate.
 	// +optional
 	PodAnnotations map[string]string `json:"podAnnotations,omitempty"`
 
@@ -197,6 +203,8 @@ type MysqlFailoverGroupSpec struct {
 
 	// ExtraContainers are additional containers injected into every MySQL pod.
 	// Useful for exporters, log shippers, or other sidecars. Keyed by name.
+	// A change rolls every site: an ordered update under OrderedUpdate, every
+	// site at once under Recreate.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
@@ -205,6 +213,8 @@ type MysqlFailoverGroupSpec struct {
 
 	// ExtraInitContainers are additional init containers injected into every MySQL pod.
 	// These run after the operator's built-in init container. Keyed by name.
+	// A change rolls every site: an ordered update under OrderedUpdate, every
+	// site at once under Recreate.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
@@ -623,6 +633,8 @@ type SidecarSpec struct {
 
 	// LeaseTimeout is how long before a sidecar lease expires. Default: 20s.
 	// Bounds: 3s to 10m, and at least 3x PeerCheckInterval.
+	// A change rolls every site: an ordered update under OrderedUpdate, every
+	// site at once under Recreate.
 	// +kubebuilder:default="20s"
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:MaxLength=64
@@ -632,6 +644,8 @@ type SidecarSpec struct {
 
 	// PeerCheckInterval is how often the sidecar checks its peer. Default: 5s.
 	// Bounds: 1s to 1m.
+	// A change rolls every site: an ordered update under OrderedUpdate, every
+	// site at once under Recreate.
 	// +kubebuilder:default="5s"
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:MaxLength=64
@@ -643,6 +657,8 @@ type SidecarSpec struct {
 	// auxiliary endpoint, which the sidecar calls for its startup
 	// active-site check and the PITR retention cutoff. When empty, the
 	// operator uses its configured default auxiliary Service address.
+	// A change rolls every site: an ordered update under OrderedUpdate, every
+	// site at once under Recreate.
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9.-]+:[0-9]{1,5}$`
 	// +optional

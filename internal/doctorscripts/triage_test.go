@@ -137,15 +137,21 @@ func TestTriageReportsHolds(t *testing.T) {
 			notWant: []string{"acknowledge-planned-failover-hold=r1"},
 		},
 		{
-			// The operator holds on a ManualRecoveryRequired marker it cannot
-			// otherwise read (parseHoldMarker), so triage reports the hold.
-			name: "hold marker of another schemaVersion holds",
+			// The operator's hold fails closed (parseHoldMarker), and
+			// bloodraven_automatic_failover_held pages on such a marker.
+			name: "hold marker of a newer schemaVersion still holds",
 			c:    triageCase{marker: strings.Replace(mrr, `"schemaVersion":1`, `"schemaVersion":2`, 1), phase: "Promoting", pfRun: "r1"},
-			want: []string{"🔴 AutomaticFailoverHeld: held by the terminal marker only", "run=r1", "acknowledge-planned-failover-hold=r1"},
+			want: []string{"🔴 AutomaticFailoverHeld: held by the terminal marker only", "run=r1",
+				"unreadable marker", "acknowledge-planned-failover-hold=r1"},
+		},
+		{
+			name:    "non-hold marker of a newer schemaVersion proves nothing",
+			c:       triageCase{marker: strings.Replace(marker("r1", v1beta1.PlannedFailoverOutcomeSucceeded, ""), `"schemaVersion":1`, `"schemaVersion":2`, 1), phase: "Promoting", pfRun: "r1"},
+			notWant: []string{"🔴", "acknowledge-planned-failover-hold"},
 		},
 		{
 			name:    "malformed marker proves nothing",
-			c:       triageCase{marker: `{"runID":" ","outcome":"ManualRecoveryRequired"}`, phase: "Promoting", pfRun: "r1"},
+			c:       triageCase{marker: `{"schemaVersion":1,"runID":"","outcome":"ManualRecoveryRequired"}`, phase: "Promoting", pfRun: "r1"},
 			notWant: []string{"🔴", "acknowledge-planned-failover-hold"},
 		},
 		{
