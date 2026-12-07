@@ -285,7 +285,7 @@ if [[ "$HOLD" == True* || -n "$HOLD_RUN" ]]; then
     fi
     echo "  Emergency failover, split-brain resolution, the re-assert, ordered updates, rotations, recovery and DNS reconcile are held for this group."
     if [[ -n "$HOLD_RUN" ]]; then
-        echo "  Resolve the split brain by hand, then (with approval) kubectl bloodraven ack-planned-failover-hold $MFG_NAME -n $NAMESPACE, or annotate bloodraven.shipstream.io/acknowledge-planned-failover-hold=$HOLD_RUN: see playbook 38."
+        echo "  Resolve the split brain by hand, then (with approval) kubectl bloodraven ack-planned-failover-hold $MFG_NAME -n $NAMESPACE --run-id $HOLD_RUN, or annotate bloodraven.shipstream.io/acknowledge-planned-failover-hold=$HOLD_RUN: see playbook 38."
     else
         echo "  The condition names no run (no status.plannedFailoverHold): no acknowledgement can clear it; see playbook 38."
     fi
@@ -316,7 +316,8 @@ if [[ -n "$PF_PHASE" ]]; then
             echo "  The run may have written to the target and could not explain the result; automation is held: see playbook 38."
             echo "  With reason=SourceUnfenced the source restarted on older data and is writable: the message names the transactions it lost. Do not reclone a site that holds them (playbook 38, \"The source lost transactions\")." ;;
     esac
-    if [[ "$PF_PHASE" == "Admitting" && "$PF_WAIT" == "PeerUnreadable" ]]; then
+    # admission.waitReason is stale once a terminal marker has ended the run.
+    if [[ "$PF_PHASE" == "Admitting" && "$PF_WAIT" == "PeerUnreadable" && ! ( -n "$MARKER_RUN" && "$MARKER_RUN" == "$PF_RUN" ) ]]; then
         echo "  Waiting because a PrimaryCandidate or DisasterRecovery site does not answer. Planned failovers are strict: it ends NotStarted/AdmissionTimeout after 2 minutes unless the site answers."
     fi
 fi
