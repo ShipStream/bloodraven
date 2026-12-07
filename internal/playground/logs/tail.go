@@ -54,8 +54,11 @@ type Tailer struct {
 	cond *sync.Cond
 	ring []Match
 	cap  int
-	done bool
-	err  error
+	// dropped counts the lines evicted from the front of a full ring, so
+	// a waiter's absolute position survives the shift.
+	dropped int
+	done    bool
+	err     error
 
 	// Owned by the run goroutine: the pod being followed, the newest
 	// line timestamp read from it and how many lines carried exactly that
@@ -249,6 +252,7 @@ func (t *Tailer) append(m Match) {
 	if len(t.ring) == t.cap {
 		copy(t.ring, t.ring[1:])
 		t.ring[len(t.ring)-1] = m
+		t.dropped++
 	} else {
 		t.ring = append(t.ring, m)
 	}

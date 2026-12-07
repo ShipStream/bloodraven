@@ -1075,8 +1075,11 @@ func (r *TopologyManagerRunner) specDriftDetail(ctx context.Context, reader clie
 			r.logger.Warn("could not check storage restart request", "site", site.Name, "error", err)
 			return specDriftSnapshot{}, false
 		}
+		// A Deployment another renderer wrote may also carry a value of an
+		// input the hash only covers off its default (#315).
 		renderDrift := deploy.Annotations[v1beta1.SpecHashAnnotation] != ComputeSpecHash(fg, site, secretDigest, pitr) ||
-			deploy.Annotations[v1beta1.PITRRenderAnnotation] != pitr.Canonical()
+			deploy.Annotations[v1beta1.PITRRenderAnnotation] != pitr.Canonical() ||
+			(renderedByOther(deploy) && legacyPodTemplateDrift(fg, site, deploy) != "")
 		remount := restart != "" && restart != deploy.Spec.Template.Annotations[v1beta1.StorageRestartAnnotation]
 		if renderDrift || remount {
 			if rolloutHoldsSite(r.rolloutPacing, fg, site.Name, deploy) {

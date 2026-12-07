@@ -60,7 +60,7 @@ Fencing is also retried on **non**-transition polls, and the retry gate counts w
 
 ## The honest paragraph
 
-The project's own docs flag this with a danger admonition. Carry the sentence out of this topic: priority-based resolution *"makes split-brain resolution fast and deterministic at the cost of silently losing the loser's unreplicated writes. The loss is surfaced loudly but not prevented."*
+The project's own docs flag this with a caution admonition. Carry the sentence out of this topic: priority-based resolution *"makes split-brain resolution fast and deterministic by selecting one history branch. The loser's unreplicated writes are isolated and surfaced through the `RecoveryBlocked` condition and `bloodraven_divergent_transactions` gauge, but they are not merged into the winner."*
 
 `sitePriorities` does not prevent split brain, and merges nothing. It is a standing decision about **which writes you are willing to discard**, made in advance so the operator does not have to wake you. Policy, not safety.
 

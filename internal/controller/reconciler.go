@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"regexp"
@@ -129,6 +130,10 @@ type MysqlFailoverGroupReconciler struct {
 	// rolloutTemplatePending is noteRolloutTemplatePending's record.
 	rolloutTemplatePendingMu sync.Mutex
 	rolloutTemplatePending   map[string]bool
+
+	// ownerRefs rewrites owner references that name the group through
+	// shipstream.io/v1alpha1 (owner_refs.go).
+	ownerRefs ownerRefRewriter
 
 	// storageClasses caches StorageClass expansion verdicts and records a
 	// CRD that prunes status.storage (storage_growth.go).
@@ -357,6 +362,15 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 			result, retErr = r.drivePlannedFailoverOnEarlyReturn(ctx, &fg, result, retErr)
 		}
 	}()
+
+	// Owner references that still name the group through v1alpha1
+	// (owner_refs.go). After the planned-failover defer, so the early
+	// return of a sweep that patched still drives an in-flight run.
+	sweep := r.ownerRefs.run(ctx, r.Client, r.APIReader, &fg, groupOwnerRefSources)
+	if sweep.patched {
+		return ctrl.Result{RequeueAfter: ownerRefSettleDelay}, nil
+	}
+	defer func() { result = sweep.result(result, retErr) }()
 
 	if m := r.deploymentLeaseManager(); m != nil {
 		if err := m.reconcileRevocation(ctx, &fg); err != nil {
@@ -1580,10 +1594,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		}
 		deploy.Spec.Selector = mysqlDeploymentSelector(fg, site.Name)
 
-		podLabels := make(map[string]string)
-		for k, v := range fg.Spec.PodLabels {
-			podLabels[k] = v
-		}
+		podLabels := userPodLabels(fg, site.Name)
 		// Operator labels take precedence over user-supplied labels.
 		for k, v := range labels {
 			podLabels[k] = v
@@ -1603,15 +1614,8 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 
 		operatorEndpoint := defaultOperatorEndpoint(fg)
 
-		leaseTimeout := "20s"
-		if fg.Spec.Sidecar.LeaseTimeout != nil {
-			leaseTimeout = fg.Spec.Sidecar.LeaseTimeout.Duration.String()
-		}
-
-		peerCheckInterval := "5s"
-		if fg.Spec.Sidecar.PeerCheckInterval != nil {
-			peerCheckInterval = fg.Spec.Sidecar.PeerCheckInterval.Duration.String()
-		}
+		leaseTimeout := sidecarLeaseTimeout(fg)
+		peerCheckInterval := sidecarPeerCheckInterval(fg)
 
 		volumeMounts := []corev1.VolumeMount{
 			{Name: "data", MountPath: "/var/lib/mysql"},
@@ -1640,7 +1644,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		mysqlArgs := mysqlServerArgs(serverID, fg.Spec.TLS != nil)
 
 		mysqlContainer := corev1.Container{
-			Name:  "mysql",
+			Name:  mysqlContainerName,
 			Image: image,
 			Ports: []corev1.ContainerPort{
 				{
@@ -1799,7 +1803,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 			}
 		}
 		sidecarContainer := corev1.Container{
-			Name:  "sidecar",
+			Name:  sidecarContainerName,
 			Image: sidecarImage,
 			Ports: []corev1.ContainerPort{
 				{
@@ -1951,12 +1955,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// Encryption contributions (keyring volume, escrow token, seed).
 		volumes = append(volumes, encFrags.PodVolumes...)
 
-		podAnnotations := make(map[string]string)
-		for k, v := range fg.Spec.PodAnnotations {
-			if k != v1beta1.StorageRestartAnnotation {
-				podAnnotations[k] = v
-			}
-		}
+		podAnnotations := userPodAnnotations(fg)
 		// Operator annotations take precedence over user-supplied annotations.
 		if storageRestart != "" {
 			podAnnotations[v1beta1.StorageRestartAnnotation] = storageRestart
@@ -1983,7 +1982,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 				// "Check keyring fail". encFrags.InitContainers is
 				// empty when encryption is off or the site is sealed.
 				InitContainers: append(append(append([]corev1.Container{}, encFrags.InitContainers...), corev1.Container{
-					Name:  "init",
+					Name:  configInitContainerName,
 					Image: image,
 					Command: []string{
 						"sh", "-c",
@@ -2603,6 +2602,7 @@ func ComputeSpecHash(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec, secr
 	// already relies on for resources/sidecarResources.
 	fmt.Fprintf(h, "podSC=%v\n", fg.Spec.PodSecurityContext)
 	fmt.Fprintf(h, "containerSC=%v\n", fg.Spec.ContainerSecurityContext)
+	writeOptionalPodTemplateInputs(h, fg, site)
 	fmt.Fprintf(h, "configMapRenderVersion=%s\n", configMapRenderVersion)
 	fmt.Fprintf(h, "configMapName=%s\n", desiredSiteConfigMapName(fg, site, pitr))
 	fmt.Fprintf(h, "effectiveMyCnf=%s\n", generateMyCnf(fg, pitr.Enabled, site))
@@ -2643,6 +2643,13 @@ func ComputeSpecHash(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec, secr
 		fmt.Fprintf(h, "encryption.pluginDir=%s\n", kr.PluginDir)
 		fmt.Fprintf(h, "encryption.keyringConfig=%s\n",
 			keyringComponentConfigJSON(fg.Spec.KeyringDataFilePath(), sealed))
+		// coverage.systemTablespace reaches the pod only as a sidecar
+		// variable, rendered when it is on (the default). Like the inputs
+		// in writeOptionalPodTemplateInputs it enters the hash only off
+		// its default, so groups that keep it on hash as before.
+		if cov := fg.Spec.EffectiveEncryptionCoverage(); cov.SystemTablespace != nil && !*cov.SystemTablespace {
+			fmt.Fprintf(h, "encryption.systemTablespace=false\n")
+		}
 	}
 
 	// Secret contents (TLS material and every referenced credential
@@ -2651,6 +2658,106 @@ func ComputeSpecHash(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec, secr
 	// published hash cannot be used to check password guesses.
 	fmt.Fprintf(h, "secrets=%s\n", secretDigest)
 	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+const (
+	// The CRD defaults of the pod template inputs below.
+	defaultTerminationGracePeriodSeconds int64 = 60
+	defaultSidecarLeaseTimeout                 = 20 * time.Second
+	defaultSidecarPeerCheckInterval            = 5 * time.Second
+)
+
+// writeOptionalPodTemplateInputs hashes the spec fields that are copied
+// into the pod template and that the hash used to leave out (#315).
+// Under OrderedUpdate an existing Deployment is only written when the hash
+// moves, so a change to one of them never reached a running pod.
+//
+// Each enters the hash only when it is set to something other than its
+// default or empty value, so a group that leaves them alone hashes exactly
+// as before and does not roll on the upgrade that adds them. Maps are
+// written in sorted key order.
+func writeOptionalPodTemplateInputs(h io.Writer, fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec) {
+	writeSortedMap := func(name string, m map[string]string) {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(h, "%s[%q]=%q\n", name, k, m[k])
+		}
+	}
+	writeSortedMap("podLabels", userPodLabels(fg, site.Name))
+	writeSortedMap("podAnnotations", userPodAnnotations(fg))
+	if g := fg.Spec.TerminationGracePeriodSeconds; g != nil && *g != defaultTerminationGracePeriodSeconds {
+		fmt.Fprintf(h, "terminationGracePeriodSeconds=%d\n", *g)
+	}
+	// Containers are user-supplied structs with maps (resource lists) and
+	// pointers inside, so they are hashed as JSON, which sorts map keys.
+	if len(fg.Spec.ExtraContainers) > 0 {
+		b, _ := json.Marshal(fg.Spec.ExtraContainers)
+		fmt.Fprintf(h, "extraContainers=%s\n", b)
+	}
+	if len(fg.Spec.ExtraInitContainers) > 0 {
+		b, _ := json.Marshal(fg.Spec.ExtraInitContainers)
+		fmt.Fprintf(h, "extraInitContainers=%s\n", b)
+	}
+	if v := sidecarLeaseTimeout(fg); v != defaultSidecarLeaseTimeout.String() {
+		fmt.Fprintf(h, "sidecar.leaseTimeout=%s\n", v)
+	}
+	if v := sidecarPeerCheckInterval(fg); v != defaultSidecarPeerCheckInterval.String() {
+		fmt.Fprintf(h, "sidecar.peerCheckInterval=%s\n", v)
+	}
+	// Only the field: the operator-wide default (the chart's auxiliary
+	// Service) is set on every chart install, so hashing the effective
+	// value would roll every group.
+	if fg.Spec.Sidecar.OperatorEndpoint != "" {
+		fmt.Fprintf(h, "sidecar.operatorEndpoint=%s\n", fg.Spec.Sidecar.OperatorEndpoint)
+	}
+}
+
+// userPodLabels returns spec.podLabels as a site's pod template carries
+// them: without the keys the operator sets there itself, which win.
+func userPodLabels(fg *v1beta1.MysqlFailoverGroup, siteName string) map[string]string {
+	operator := commonLabels(fg.Name, siteName)
+	out := make(map[string]string, len(fg.Spec.PodLabels))
+	for k, v := range fg.Spec.PodLabels {
+		if _, ok := operator[k]; ok || k == v1beta1.RoleLabel || k == v1beta1.HealthyLabel {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// userPodAnnotations returns spec.podAnnotations as the pod template
+// carries them: without the annotations the operator sets there itself.
+func userPodAnnotations(fg *v1beta1.MysqlFailoverGroup) map[string]string {
+	out := make(map[string]string, len(fg.Spec.PodAnnotations))
+	for k, v := range fg.Spec.PodAnnotations {
+		if k == v1beta1.StorageRestartAnnotation || k == v1beta1.SpecHashAnnotation {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// sidecarLeaseTimeout is the LEASE_TIMEOUT the sidecar is rendered with.
+func sidecarLeaseTimeout(fg *v1beta1.MysqlFailoverGroup) string {
+	if fg.Spec.Sidecar.LeaseTimeout != nil {
+		return fg.Spec.Sidecar.LeaseTimeout.Duration.String()
+	}
+	return defaultSidecarLeaseTimeout.String()
+}
+
+// sidecarPeerCheckInterval is the PEER_CHECK_INTERVAL the sidecar is
+// rendered with.
+func sidecarPeerCheckInterval(fg *v1beta1.MysqlFailoverGroup) string {
+	if fg.Spec.Sidecar.PeerCheckInterval != nil {
+		return fg.Spec.Sidecar.PeerCheckInterval.Duration.String()
+	}
+	return defaultSidecarPeerCheckInterval.String()
 }
 
 func sitePeerAddresses(fg *v1beta1.MysqlFailoverGroup, siteName string) []string {

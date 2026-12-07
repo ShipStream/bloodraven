@@ -98,7 +98,7 @@ losing the ability to write while a cross-site link misbehaves is the worse outc
 Nothing has changed since you stood `playground` up. This is the shape, excerpted:
 
 ```yaml
-apiVersion: shipstream.io/v1alpha1
+apiVersion: shipstream.io/v1beta1
 kind: MysqlFailoverGroup
 metadata:
   name: playground
