@@ -60,6 +60,18 @@ type simServer struct {
 	// written counts the sealed files already on disk: like mysqld, the
 	// simulation writes a sealed file once and never touches it again.
 	written int
+	// instance numbers the sidecar processes started on this server;
+	// served is every role probe answered, in the order they read.
+	instance int
+	served   []servedProbe
+}
+
+// servedProbe is one role probe answer of a simServer and the sidecar
+// process it went to.
+type servedProbe struct {
+	instance     int
+	readOnly     bool
+	gtidExecuted string
 }
 
 func newSimServer(t *testing.T, uuid string, serverID uint32, readOnly bool) *simServer {
@@ -78,7 +90,41 @@ func (s *simServer) IsReadOnly(context.Context) (bool, error) {
 func (s *simServer) ProbeRole(context.Context) (sidecar.RoleObservation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return sidecar.RoleObservation{ReadOnly: s.readOnly, ServerUUID: s.uuid, ServerID: s.serverID, GTIDExecuted: s.executed.String()}, nil
+	obs := sidecar.RoleObservation{ReadOnly: s.readOnly, ServerUUID: s.uuid, ServerID: s.serverID, GTIDExecuted: s.executed.String()}
+	s.served = append(s.served, servedProbe{instance: s.instance, readOnly: obs.ReadOnly, gtidExecuted: obs.GTIDExecuted})
+	return obs, nil
+}
+
+// sidecarStarted notes that a new sidecar process probes this server.
+func (s *simServer) sidecarStarted() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.instance++
+}
+
+// servedReadOnlyBefore returns the gtid_executed of the read-only answer
+// that a sidecar process got directly before a writable answer of
+// gtidExecuted: what a promotion record opened by that writable answer
+// holds as its read-only observation, since a sidecar is fed its probes in
+// the order they read. ok is false when no such pair exists or the pairs
+// disagree.
+func (s *simServer) servedReadOnlyBefore(gtidExecuted string) (pitrplan.Set, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var found pitrplan.Set
+	ok := false
+	for i := 1; i < len(s.served); i++ {
+		prev, cur := s.served[i-1], s.served[i]
+		if cur.readOnly || cur.gtidExecuted != gtidExecuted || !prev.readOnly || prev.instance != cur.instance {
+			continue
+		}
+		set := pitrplan.MustParseSet(prev.gtidExecuted)
+		if ok && !found.Equal(set) {
+			return nil, false
+		}
+		found, ok = set, true
+	}
+	return found, ok
 }
 
 func (s *simServer) HistoryIntegrityViolation(context.Context) (pitrarchive.HistoryViolation, string, error) {
@@ -451,6 +497,7 @@ func (w *writerArchive) start(site string, srv *simServer, store sidecar.Archive
 		PollInterval: 10 * time.Millisecond, RoleProbeInterval: 10 * time.Millisecond, Archive: identity,
 		PromotionConfirmDelay: w.confirmDelay,
 	}
+	srv.sidecarStarted()
 	a := sidecar.NewBinlogArchiver(cfg, site, srv, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	w.wg.Add(1)
 	go func() { defer w.wg.Done(); a.Run(w.ctx) }()
@@ -944,6 +991,7 @@ func (w *writerArchive) startRestartableOn(site string, srv *simServer, store si
 		PollInterval: 10 * time.Millisecond, RoleProbeInterval: 10 * time.Millisecond, Archive: identity,
 		PromotionConfirmDelay: w.confirmDelay,
 	}
+	srv.sidecarStarted()
 	a := sidecar.NewBinlogArchiver(cfg, site, srv, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	done := make(chan struct{})
 	w.wg.Add(1)
@@ -1771,6 +1819,11 @@ type episodeOptions struct {
 	// applier). bGone: b fails for good at the end of its episode; its
 	// last file is never sealed or archived.
 	lagIn, bGone bool
+	// promotionFileOut: b's uploads fail through its episode, so the file
+	// its promotion sealed (copies of a's transactions only) is not
+	// archived before b is demoted; the read-only drain then leaves it
+	// out, as it holds none of b's own transactions.
+	promotionFileOut bool
 	// finish is how the layout ends after the third episode:
 	//   "b": b is promoted again as it is (after lostIn it still holds B:3,
 	//        which a never had: an errant transaction that returns);
@@ -1790,7 +1843,8 @@ func newEpisodeLayout(t *testing.T, o episodeOptions) *episodeLayout {
 	srvB := newSimServer(t, B, 102, true)
 	id := w.identity(writerGroup, w.dest)
 	a, stopA := w.startRestartable("a", srvA, id)
-	b := w.start("b", srvB, w.store, id)
+	bStore := &mutedStore{ArchiveStore: w.store, site: "b"}
+	b := w.start("b", srvB, bStore, id)
 
 	// Episode 1: a.
 	w.waitRecords("a", 1)
@@ -1810,8 +1864,18 @@ func newEpisodeLayout(t *testing.T, o episodeOptions) *episodeLayout {
 	w.waitDemoted(a)
 	srvA.rotate()
 	w.waitTailDrained(a, "mysql-bin.000003")
+	bStore.muted.Store(o.promotionFileOut)
 	srvB.promote(true, nil, nil)
 	w.waitRecords("b", 1)
+	// The file the promotion sealed holds only copies of a's transactions.
+	// When b's own file is never sealed (bGone), only a writable scan
+	// archives it: a read-only drain stops at the newest sealed file that
+	// holds one of b's own transactions, and there is none. Wait for that
+	// scan, unless the layout is the one where the demotion comes first
+	// (promotionFileOut).
+	if !o.promotionFileOut {
+		w.eventually("b's promotion-time file archived", func() bool { return len(w.manifest("b").Files) == 1 })
+	}
 	l.era2 = liveTxns(B, 102, 1, 3)
 	srvB.apply(l.era2...)
 	reached := l.era2
@@ -1827,6 +1891,7 @@ func newEpisodeLayout(t *testing.T, o episodeOptions) *episodeLayout {
 	}
 	srvB.setReadOnly(true)
 	w.waitDemoted(b)
+	bStore.muted.Store(false)
 	if !o.lostIn && !o.bGone {
 		srvB.rotate() // the handoff's flush; a failed b keeps its file open
 	}
@@ -1909,6 +1974,8 @@ func newEpisodeLayout(t *testing.T, o episodeOptions) *episodeLayout {
 	}
 	var wantB string
 	switch {
+	case o.bGone && o.promotionFileOut:
+		wantB = ""
 	case o.bGone:
 		wantB = A + ":1-8"
 	case o.finish == "fenced":
@@ -2045,6 +2112,14 @@ func TestArchiveWritersUnrecordedEpisodePlansAsRecorded(t *testing.T) {
 			"latest excluding B:3":                 "ArchiveHead lineage=A:1-11,B:1-2",
 		}},
 		{"b's last transaction arrives after the promotion, b never returns", episodeOptions{lagIn: true, bGone: true, finish: "fenced"}, map[string]string{
+			"episode 2, before B:3":  "TargetCovered lineage=A:1-8,B:1-2 witness=B:3 (Anchored) in a/mysql-bin.000004",
+			"episode 3, before A:10": "TargetCovered lineage=A:1-9,B:1-3 witness=A:10 (Origin) in a/mysql-bin.000004",
+			"latest":                 "ArchiveHead lineage=A:1-11,B:1-3",
+		}},
+		// b is demoted before a writable scan archived the file its
+		// promotion sealed: b archives no file, and its record alone
+		// anchors its episode.
+		{"b's last transaction arrives after the promotion, b never returns, b archived no file", episodeOptions{lagIn: true, bGone: true, promotionFileOut: true, finish: "fenced"}, map[string]string{
 			"episode 2, before B:3":  "TargetCovered lineage=A:1-8,B:1-2 witness=B:3 (Anchored) in a/mysql-bin.000004",
 			"episode 3, before A:10": "TargetCovered lineage=A:1-9,B:1-3 witness=A:10 (Origin) in a/mysql-bin.000004",
 			"latest":                 "ArchiveHead lineage=A:1-11,B:1-3",

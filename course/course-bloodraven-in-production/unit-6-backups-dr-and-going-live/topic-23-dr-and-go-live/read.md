@@ -139,11 +139,15 @@ CNAME or GSLB. A perfect restore behind a stale CNAME is still an outage.
 
 ## The day-2 surface you can hand to on-call
 
-`kubectl bloodraven` has exactly seven subcommands: `status`, `promote`, `reclone`, `backup`,
-`verify-backup`, `version`, `help`. Nothing else. The design property that makes it safe to put in
-a runbook is stated in the plugin's own header: it only writes resources the operator already
-reads — annotations on `MysqlFailoverGroup`, plus `MysqlBackup` and `MysqlBackupVerification`
-CRs — and **it never talks to MySQL directly**. There is no back door. `kubectl bloodraven promote`
+`kubectl bloodraven` has exactly nine subcommands: `status`, `promote`, `reclone`,
+`ack-planned-failover-hold`, `backup`, `verify-backup`, `migrate-storage`, `version`, `help`.
+Nothing else. The design property that makes it safe to put in a runbook is stated in the plugin's
+own header: it only writes resources the operator already reads — annotations on
+`MysqlFailoverGroup`, plus `MysqlBackup` and `MysqlBackupVerification` CRs — and **it never talks
+to MySQL directly**. The one subcommand that writes more is `migrate-storage`, which is an upgrade
+step and not an on-call tool (unit 7, topic 3): it rewrites every Bloodraven object, unchanged, at
+the CRDs' storage version, then updates each CRD's `status.storedVersions`, under a ClusterRole of
+its own. There is no back door. `kubectl bloodraven promote`
 behaves identically to the annotation, obeys the cooldown, the reader refusal, the lag gate, every
 gate you already know. An on-call engineer cannot use the plugin to do something the operator
 would have refused.

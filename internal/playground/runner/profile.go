@@ -37,15 +37,17 @@ const (
 // DefaultProfile is used when --profile is not supplied.
 const DefaultProfile Profile = ProfileFull
 
-// smokeScenarios is the hard-coded smoke subset. These four scenarios
+// smokeScenarios is the hard-coded smoke subset. These five scenarios
 // exercise the critical path — emergency failover, planned switchover,
-// operator restart, reader-stall isolation — and complete in roughly
-// 5-8 minutes on a warm playground cluster.
+// operator restart, reader-stall isolation — plus the playground's own
+// storage on a read-only site's node, and complete in roughly 6-9 minutes
+// on a warm playground cluster.
 var smokeScenarios = map[string]bool{
 	"01-clean-primary-kill":                true, // emergency failover, under write load with the RTO measured (#229)
 	"02-planned-switchover":                true, // planned switchover (includes reader repoint assertions)
 	"02-operator-kill-restart":             true, // operator restart durability
 	"42-reader-stall-no-group-degradation": true, // reader stall isolation (issue #115 R4; fast, no clone wait)
+	"83-claim-on-read-only-node":           true, // local-path helper pod tolerates the db-readonly taint (#294; about a minute)
 }
 
 // releaseScenarios is the hard-coded release/nightly subset. In addition
@@ -61,6 +63,7 @@ var releaseScenarios = map[string]bool{
 	"02-planned-switchover":                true,
 	"02-operator-kill-restart":             true,
 	"42-reader-stall-no-group-degradation": true,
+	"83-claim-on-read-only-node":           true,
 	// additional release scenarios
 	"04-data-integrity-on-failover":           true, // data plane correctness
 	"05-operator-kill-during-failover":        true, // operator resilience mid-failover

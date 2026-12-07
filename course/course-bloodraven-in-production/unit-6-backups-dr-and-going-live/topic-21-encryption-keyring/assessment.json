@@ -2,7 +2,7 @@
   "flashcards": [
     {
       "front": "The keyring phases a site of `playground` can be in",
-      "back": "Five: `Pending`, `Unsealed`, `Escrowed`, `Sealed`, `Failed` — the CRD enum is `\"\";Pending;Unsealed;Escrowed;Sealed;Failed`.",
+      "back": "Five: `Pending`, `Unsealed`, `Escrowed`, `Sealed`, `Failed` — the CRD enum is `Pending;Unsealed;Escrowed;Sealed;Failed`.",
       "orderIndex": 0
     },
     {

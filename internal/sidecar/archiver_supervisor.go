@@ -23,6 +23,12 @@ const (
 	// lets a fixed Secret projection recover without a restart.
 	archiveStoreRetryInitial = 5 * time.Second
 	archiveStoreRetryMax     = 5 * time.Minute
+
+	// The "stage" field of the archive store init log lines: building
+	// the store (the supervisor) or opening the archive through it (the
+	// archiver's session, archive_session_log.go).
+	archiveStoreStageBuild = "build"
+	archiveStoreStageOpen  = "open"
 )
 
 // ArchiverSupervisor owns the PITR archiver's lifecycle inside the
@@ -119,7 +125,7 @@ func (s *ArchiverSupervisor) Run(ctx context.Context) {
 			s.mu.Unlock()
 			if attempt > 1 {
 				s.logger.Info("archive store initialized after retries",
-					"attempts", attempt, "failingFor", time.Since(firstFailure).Round(time.Second))
+					"attempts", attempt, "failingFor", time.Since(firstFailure).Round(time.Second), "stage", archiveStoreStageBuild)
 			}
 			s.runArchiver(ctx, a)
 			return
@@ -141,7 +147,7 @@ func (s *ArchiverSupervisor) Run(ctx context.Context) {
 			lastLogged = err.Error()
 		}
 		s.logger.Log(ctx, level, "failed to init archive store",
-			"error", err, "attempt", attempt, "retryIn", retryIn)
+			"error", err, "attempt", attempt, "retryIn", retryIn, "stage", archiveStoreStageBuild)
 		if !s.wait(ctx, retryIn) {
 			return
 		}

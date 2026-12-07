@@ -50,8 +50,12 @@ const (
 
 // fenceMemoEntry records that this process sent the run's fence to the
 // server with @@server_uuid uuid; an entry exists only once it was sent.
+// sentAt is when the last SET super_read_only=ON was sent: a SET is sent
+// again only to a source found writable, so the last one is the fence that
+// paused writes.
 type fenceMemoEntry struct {
-	uuid string
+	uuid   string
+	sentAt time.Time
 }
 
 // runnerPlannedTopology implements PlannedFailoverTopology over a
@@ -134,10 +138,10 @@ func (p *runnerPlannedTopology) fenceMemoFor(runID string) (fenceMemoEntry, bool
 	return e, ok
 }
 
-func (p *runnerPlannedTopology) noteFenceSent(runID, uuid string) {
+func (p *runnerPlannedTopology) noteFenceSent(runID, uuid string, at time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.fenceMemo[runID] = fenceMemoEntry{uuid: uuid}
+	p.fenceMemo[runID] = fenceMemoEntry{uuid: uuid, sentAt: at}
 }
 
 // forgetRun drops every in-process memo of runID. It is called when the
@@ -736,8 +740,8 @@ func (p pooledIdentity) ReadGTIDSnapshot(ctx context.Context) (mysql.GTIDSnapsho
 // that did not answer (the loss window), never "nothing was sent".
 func (p *runnerPlannedTopology) Fence(ctx context.Context, ref PlannedRunRef, sourceServerUUID string) (FenceProof, error) {
 	proof, err := p.fence(ctx, ref, sourceServerUUID)
-	if _, ok := p.fenceMemoFor(ref.RunID); ok {
-		proof.Sent = true
+	if m, ok := p.fenceMemoFor(ref.RunID); ok {
+		proof.Sent, proof.SentAt = true, m.sentAt
 	}
 	return proof, err
 }
@@ -844,7 +848,7 @@ func (p *runnerPlannedTopology) fence(ctx context.Context, ref PlannedRunRef, so
 	p.hooks.stmt(true, ref.Source, "super_read_only=ON")
 	// Recorded before the statement: a SET whose reply is lost may still
 	// have fenced the source.
-	p.noteFenceSent(ref.RunID, id.uuid)
+	p.noteFenceSent(ref.RunID, id.uuid, tm.clock.Now())
 	setErr := withMySQLSafetyTimeout(ctx, func(c context.Context) error { return sess.SetSuperReadOnly(c, true) })
 	p.hooks.stmt(false, ref.Source, "super_read_only=ON")
 	if setErr != nil {
@@ -970,8 +974,8 @@ func (p *runnerPlannedTopology) postFenceProof(ctx context.Context, tm *Topology
 // which re-proves authority first.
 func (p *runnerPlannedTopology) ProveFence(ctx context.Context, ref PlannedRunRef, fence v1beta1.PlannedFailoverFenceRecord) (FenceProof, error) {
 	proof, err := p.proveFence(ctx, ref, fence)
-	if _, ok := p.fenceMemoFor(ref.RunID); ok {
-		proof.Sent = true
+	if m, ok := p.fenceMemoFor(ref.RunID); ok {
+		proof.Sent, proof.SentAt = true, m.sentAt
 	}
 	return proof, err
 }
@@ -1306,24 +1310,59 @@ func (p *runnerPlannedTopology) CheckRunClaim(ref PlannedRunRef) error {
 // only when the selected copy carries none is the other copy used, and
 // only if it describes the same event.
 func ownFailoverRecord(fg *v1beta1.MysqlFailoverGroup, rec FailoverRecord, pf *v1beta1.PlannedFailoverStatus) bool {
+	if !recordNamesRunPromotion(rec, pf) {
+		return false
+	}
+	return sameGTIDText(recordWatermark(fg, rec), *pf.Fence.GtidSet)
+}
+
+// recordNamesRunPromotion reports whether rec could be the run's own
+// failover record by time and target alone: the run's target, not before
+// its promotion intent. Its watermark decides whether it is.
+func recordNamesRunPromotion(rec FailoverRecord, pf *v1beta1.PlannedFailoverStatus) bool {
 	if pf.Promotion == nil || pf.Fence == nil || pf.Fence.GtidSet == nil || rec.LastFailoverTarget != pf.TargetSite {
 		return false
 	}
-	if rec.LastFailover.Before(pf.Promotion.IntentTime.UTC().Truncate(time.Second)) {
+	return !rec.LastFailover.Before(pf.Promotion.IntentTime.UTC().Truncate(time.Second))
+}
+
+// recordWatermark is the watermark of the selected record rec: its own, or,
+// when the selected copy carries none (the §5.3 size guard, or a status
+// write that tied with the annotation but predates its watermark), the
+// other copy's if that copy is the same event.
+func recordWatermark(fg *v1beta1.MysqlFailoverGroup, rec FailoverRecord) string {
+	if rec.PromotionGtidExecuted != "" {
+		return rec.PromotionGtidExecuted
+	}
+	if st := FailoverRecordFromStatus(fg); st.sameEvent(rec) && st.PromotionGtidExecuted != "" {
+		return st.PromotionGtidExecuted
+	}
+	if oob, err := FailoverRecordFromAnnotations(fg.GetAnnotations()); err == nil && oob.sameEvent(rec) {
+		return oob.PromotionGtidExecuted
+	}
+	return ""
+}
+
+// plannedRecordWatermarkMismatch reports whether fg's durable failover
+// record names the run's promotion (recordNamesRunPromotion) but carries a
+// watermark other than the run's fenced set: ownFailoverRecord then refuses
+// it as another writer's. A record without a watermark is not a mismatch.
+// recordedAt is the confirmation time this process recorded the run's
+// promotion with, or zero: a record later than it is a later failover, not
+// the run's event, whatever its target.
+func plannedRecordWatermarkMismatch(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus, recordedAt, now time.Time) bool {
+	if fg == nil || pf == nil {
 		return false
 	}
-	watermark := rec.PromotionGtidExecuted
-	if watermark == "" {
-		// The selected copy carries none (the §5.3 size guard, or a status
-		// write that tied with the annotation but predates its watermark):
-		// the other copy of the same event, if it is one, carries it.
-		if st := FailoverRecordFromStatus(fg); st.sameEvent(rec) && st.PromotionGtidExecuted != "" {
-			watermark = st.PromotionGtidExecuted
-		} else if oob, err := FailoverRecordFromAnnotations(fg.GetAnnotations()); err == nil && oob.sameEvent(rec) {
-			watermark = oob.PromotionGtidExecuted
-		}
+	rec, _, err := EffectiveFailoverRecord(fg, now)
+	if (err != nil && rec.IsZero()) || !recordNamesRunPromotion(rec, pf) {
+		return false
 	}
-	return sameGTIDText(watermark, *pf.Fence.GtidSet)
+	if !recordedAt.IsZero() && rec.LastFailover.UTC().Truncate(time.Second).After(recordedAt.UTC().Truncate(time.Second)) {
+		return false
+	}
+	w := recordWatermark(fg, rec)
+	return w != "" && !sameGTIDText(w, *pf.Fence.GtidSet)
 }
 
 // runRecordDurable reports whether the run's own failover record
@@ -1812,7 +1851,7 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	}); err != nil || ro {
 		return res, nil
 	}
-	res.Outcome = v1beta1.PlannedFailoverOutcomeRolledBack
+	res.Outcome, res.Unfenced = v1beta1.PlannedFailoverOutcomeRolledBack, true
 	return res, nil
 }
 

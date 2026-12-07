@@ -260,6 +260,10 @@ func (s *pfSink) RunTerminal(_ types.NamespacedName, pf *v1beta1.PlannedFailover
 
 func (s *pfSink) LagWaitObserved(types.NamespacedName, string, time.Duration)       {}
 func (s *pfSink) Deferred(types.NamespacedName, v1beta1.PlannedFailoverDeferReason) {}
+func (s *pfSink) AdmissionGranted(types.NamespacedName, string, time.Duration)      {}
+func (s *pfSink) WritePauseObserved(types.NamespacedName, string, v1beta1.PlannedFailoverOutcome, time.Duration) {
+}
+func (s *pfSink) WatermarkMismatch(types.NamespacedName) {}
 
 func (s *pfSink) reasons() []string {
 	s.mu.Lock()

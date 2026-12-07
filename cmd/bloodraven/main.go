@@ -336,6 +336,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The owner reference check of issue #300 (crd_check.go), on the
+	// leader and beside the controllers: it only warns.
+	if err := mgr.Add(ownerRefCheckRunnable(restConfig, logger)); err != nil {
+		logger.Error("unable to add the owner reference check", "error", err)
+		os.Exit(1)
+	}
+
 	// Add health/ready probes
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		logger.Error("unable to set up health check", "error", err)

@@ -67,6 +67,55 @@ func TestDeploymentDashboard(t *testing.T) {
 	}
 }
 
+// The planned-failover panels query the families the operator exports.
+func TestPlannedFailoverDashboardPanels(t *testing.T) {
+	raw, err := os.ReadFile("dashboards/failover.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dashboard struct {
+		Panels []struct {
+			Title   string
+			Targets []struct{ Expr string }
+		}
+	}
+	if err := json.Unmarshal(raw, &dashboard); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		// The zero is gated on a series the operator always exports, so an
+		// unscraped operator reads No data rather than a green 0.
+		"Automatic failover held":                      {"bloodraven_automatic_failover_held", "bloodraven_planned_failover_status_settlements_total"},
+		"Planned failover outcomes by reason — 24h":    {"bloodraven_planned_failover_outcomes_total"},
+		"Planned failover status settlements per hour": {"bloodraven_planned_failover_status_settlements_total", "bloodraven_planned_failover_watermark_mismatch_total"},
+		"Planned failover admission wait — p50 / p95":  {"bloodraven_planned_failover_admission_wait_seconds_bucket"},
+		"Planned failover write pause — p50 / p95":     {"bloodraven_planned_failover_write_pause_seconds_bucket"},
+	}
+	for _, panel := range dashboard.Panels {
+		metrics, ok := want[panel.Title]
+		if !ok {
+			continue
+		}
+		var exprs []string
+		for _, target := range panel.Targets {
+			exprs = append(exprs, target.Expr)
+		}
+		joined := strings.Join(exprs, "\n")
+		if strings.Contains(joined, "vector(0)") {
+			t.Errorf("panel %q shows a constant zero when no data is scraped: %s", panel.Title, joined)
+		}
+		for _, m := range metrics {
+			if !strings.Contains(joined, m) {
+				t.Errorf("panel %q does not query %s: %s", panel.Title, m, joined)
+			}
+		}
+		delete(want, panel.Title)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing planned-failover panels: %v", want)
+	}
+}
+
 func TestDeployAPIChart(t *testing.T) {
 	requireHelm(t)
 	for _, tt := range []struct {

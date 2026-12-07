@@ -34,7 +34,7 @@ It runs as given and reports twelve problems. Fix them in order.
 
 **TODO C — `pack/alerts.yml`.** Add `BloodravenKeyringNotSealed`. `Sealed` is the steady state; the metric is a one-hot gauge over the `phase` label, so alert when the sealed series reads `0`.
 
-**TODO D — `pack/runbooks.yml`.** Three alerts have no usable entry. Each needs an `anchor` of the form `runbook.md#<slug>` and a `firstCommand` starting with `kubectl`. The plugin has exactly seven subcommands — `status`, `promote`, `reclone`, `backup`, `verify-backup`, `version`, `help` — and it only writes resources the operator already reads, never talking to MySQL. `kubectl bloodraven status playground` is the sensible default.
+**TODO D — `pack/runbooks.yml`.** Three alerts have no usable entry. Each needs an `anchor` of the form `runbook.md#<slug>` and a `firstCommand` starting with `kubectl`. The plugin has exactly nine subcommands — `status`, `promote`, `reclone`, `ack-planned-failover-hold`, `backup`, `verify-backup`, `migrate-storage`, `version`, `help` — and apart from the upgrade step `migrate-storage` it only writes resources the operator already reads, never talking to MySQL. `kubectl bloodraven status playground` is the sensible default.
 
 **TODO E — `pack/drill.json`.** Fill `proved`, `assumed`, `applicationSideAlertOwner` and `handoverNote`. Use only these terms:
 

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -702,6 +703,12 @@ type TopologyManager struct {
 	// (CloneRecipientHeldError). Protected by mu.
 	cloneRecipientRetryAt time.Time
 
+	// deploymentRefusedRetryAt is when checkUpdate may start another
+	// attempt after the API server refused a site's Deployment as invalid
+	// (a spec value the group's schema accepts but a Deployment does not).
+	// Protected by mu.
+	deploymentRefusedRetryAt time.Time
+
 	// cloneUnseal is the clone whose start was last deferred until its
 	// recipient's pod runs the writable keyring (startBootstrapByName), or
 	// nil. Under OrderedUpdate that roll is a Deployment change only the
@@ -726,6 +733,9 @@ type TopologyManager struct {
 	updateStallRetryAt  time.Time
 	updateStallGen      uint64
 	updateStallChecking bool
+	// stallRechecks tracks recheckUpdateStall's goroutine through its
+	// status emission, which runs after updateStallChecking is cleared.
+	stallRechecks sync.WaitGroup
 
 	// Bootstrap orchestration. When bootstrap is nil or bootstrapCfg.ReplUser is
 	// empty, auto-bootstrap is disabled. bootstrapPhase/bootstrapErr are protected by mu.
@@ -4380,6 +4390,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	stallRetryAt := tm.updateStallRetryAt
 	keyringRetryAt := tm.keyringRollRetryAt
 	cloneRetryAt := tm.cloneRecipientRetryAt
+	refusedRetryAt := tm.deploymentRefusedRetryAt
 	cloneRecipient := ""
 	if activeName != "" {
 		if in := tm.cloneUnsealIntentLiveLocked(activeName, true); in != nil {
@@ -4399,7 +4410,8 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	if len(driftSites) == 0 {
 		return false
 	}
-	if tm.clock.Now().Before(stallRetryAt) || tm.clock.Now().Before(keyringRetryAt) || tm.clock.Now().Before(cloneRetryAt) {
+	if tm.clock.Now().Before(stallRetryAt) || tm.clock.Now().Before(keyringRetryAt) || tm.clock.Now().Before(cloneRetryAt) ||
+		tm.clock.Now().Before(refusedRetryAt) {
 		return false
 	}
 	drifted := make(map[string]bool, len(driftSites))
@@ -4572,6 +4584,16 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			tm.mu.Lock()
 			tm.cloneRecipientRetryAt = tm.clock.Now().Add(cloneRecipientHoldRetry)
 			tm.mu.Unlock()
+		} else if apierrors.IsInvalid(err) {
+			// The group's spec renders a Deployment the API server
+			// refuses. Every attempt would take the lease and the
+			// follower-mutation claim only to fail the same way, so wait
+			// before the next; the spec has to be fixed.
+			tm.logger.Error("ordered update: the API server refused a site's Deployment as invalid; fix the group spec",
+				"error", err, "retryIn", deploymentRefusedRetry.String())
+			tm.mu.Lock()
+			tm.deploymentRefusedRetryAt = tm.clock.Now().Add(deploymentRefusedRetry)
+			tm.mu.Unlock()
 		} else if err != nil {
 			tm.logger.Error("ordered update failed", "error", err)
 			// Only the audit records divergence; let it look at the
@@ -4629,6 +4651,10 @@ func followerTarget(followers []UpdateTarget, name string) *UpdateTarget {
 // orderedUpdateStallRetry is how long checkUpdate waits after the ordered
 // update stopped on a pod that is not Ready before it tries again.
 const orderedUpdateStallRetry = 30 * time.Second
+
+// deploymentRefusedRetry is how long checkUpdate waits after the API
+// server refused a site's Deployment as invalid before it tries again.
+const deploymentRefusedRetry = time.Minute
 
 // keyringRollHoldRetry is how long checkUpdate waits after an attempt held
 // sites for their keyring before it tries again.
@@ -4887,7 +4913,9 @@ func (tm *TopologyManager) recheckUpdateStall(ctx context.Context) {
 		}
 		return
 	}
+	tm.stallRechecks.Add(1)
 	go func() {
+		defer tm.stallRechecks.Done()
 		ready := probe == nil
 		if probe != nil {
 			probeCtx, cancel := context.WithTimeout(ctx, podReadinessProbeTimeout)

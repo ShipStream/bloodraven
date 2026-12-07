@@ -2438,6 +2438,7 @@ spec:
                           this false leaves table and column names in plaintext on disk.
                           Default true. The statement reuses the existing master key, so it
                           is safe to run against a sealed (read-only) keyring.
+                          A change rolls every site, as the sidecar reads it at start.
                         type: boolean
                       tables:
                         default: true
@@ -2553,6 +2554,8 @@ spec:
                 description: |-
                   ExtraContainers are additional containers injected into every MySQL pod.
                   Useful for exporters, log shippers, or other sidecars. Keyed by name.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -4140,6 +4143,8 @@ spec:
                 description: |-
                   ExtraInitContainers are additional init containers injected into every MySQL pod.
                   These run after the operator's built-in init container. Keyed by name.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -6099,6 +6104,8 @@ spec:
                 description: |-
                   PodAnnotations are additional annotations applied to every MySQL pod managed by this failover group.
                   These are merged with the operator's required annotations; operator annotations take precedence on conflict.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 type: object
               podLabels:
                 additionalProperties:
@@ -6106,6 +6113,8 @@ spec:
                 description: |-
                   PodLabels are additional labels applied to every MySQL pod managed by this failover group.
                   These are merged with the operator's required labels; operator labels take precedence on conflict.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 type: object
               podSecurityContext:
                 description: |-
@@ -6668,6 +6677,8 @@ spec:
                     description: |-
                       LeaseTimeout is how long before a sidecar lease expires. Default: 20s.
                       Bounds: 3s to 10m, and at least 3x PeerCheckInterval.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 64
                     type: string
                     x-kubernetes-validations:
@@ -6680,6 +6691,8 @@ spec:
                       auxiliary endpoint, which the sidecar calls for its startup
                       active-site check and the PITR retention cutoff. When empty, the
                       operator uses its configured default auxiliary Service address.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 253
                     pattern: ^[A-Za-z0-9.-]+:[0-9]{1,5}$
                     type: string
@@ -6688,6 +6701,8 @@ spec:
                     description: |-
                       PeerCheckInterval is how often the sidecar checks its peer. Default: 5s.
                       Bounds: 1s to 1m.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 64
                     type: string
                     x-kubernetes-validations:
@@ -7040,8 +7055,10 @@ spec:
                 type: object
               terminationGracePeriodSeconds:
                 default: 60
-                description: 'TerminationGracePeriodSeconds is the grace period for
-                  MySQL container shutdown. Default: 60'
+                description: |-
+                  TerminationGracePeriodSeconds is the grace period for MySQL container shutdown. Default: 60
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 format: int64
                 minimum: 1
                 type: integer
@@ -7987,6 +8004,16 @@ spec:
                   claimTime:
                     description: ClaimTime is when the claim was granted.
                     format: date-time
+                    type: string
+                  decidedRequestDigest:
+                    description: |-
+                      DecidedRequestDigest is the SHA-256 (hex) of the planned-failover
+                      request annotation this terminal record decided on: the run's own
+                      request, or one the run refused, still on the group when the record
+                      was written. A later pass removes an annotation with this digest
+                      instead of admitting it as a new request, and clears the field once
+                      the annotation is gone.
+                    maxLength: 64
                     type: string
                   dns:
                     description: DNS records publishing the promoted target.
@@ -12272,6 +12299,7 @@ spec:
                           this false leaves table and column names in plaintext on disk.
                           Default true. The statement reuses the existing master key, so it
                           is safe to run against a sealed (read-only) keyring.
+                          A change rolls every site, as the sidecar reads it at start.
                         type: boolean
                       tables:
                         default: true
@@ -12387,6 +12415,8 @@ spec:
                 description: |-
                   ExtraContainers are additional containers injected into every MySQL pod.
                   Useful for exporters, log shippers, or other sidecars. Keyed by name.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -13974,6 +14004,8 @@ spec:
                 description: |-
                   ExtraInitContainers are additional init containers injected into every MySQL pod.
                   These run after the operator's built-in init container. Keyed by name.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 items:
                   description: A single application container that you want to run
                     within a pod.
@@ -15933,6 +15965,8 @@ spec:
                 description: |-
                   PodAnnotations are additional annotations applied to every MySQL pod managed by this failover group.
                   These are merged with the operator's required annotations; operator annotations take precedence on conflict.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 type: object
               podLabels:
                 additionalProperties:
@@ -15940,6 +15974,8 @@ spec:
                 description: |-
                   PodLabels are additional labels applied to every MySQL pod managed by this failover group.
                   These are merged with the operator's required labels; operator labels take precedence on conflict.
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 type: object
               podSecurityContext:
                 description: |-
@@ -16502,6 +16538,8 @@ spec:
                     description: |-
                       LeaseTimeout is how long before a sidecar lease expires. Default: 20s.
                       Bounds: 3s to 10m, and at least 3x PeerCheckInterval.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 64
                     type: string
                     x-kubernetes-validations:
@@ -16514,6 +16552,8 @@ spec:
                       auxiliary endpoint, which the sidecar calls for its startup
                       active-site check and the PITR retention cutoff. When empty, the
                       operator uses its configured default auxiliary Service address.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 253
                     pattern: ^[A-Za-z0-9.-]+:[0-9]{1,5}$
                     type: string
@@ -16522,6 +16562,8 @@ spec:
                     description: |-
                       PeerCheckInterval is how often the sidecar checks its peer. Default: 5s.
                       Bounds: 1s to 1m.
+                      A change rolls every site: an ordered update under OrderedUpdate, every
+                      site at once under Recreate.
                     maxLength: 64
                     type: string
                     x-kubernetes-validations:
@@ -16874,8 +16916,10 @@ spec:
                 type: object
               terminationGracePeriodSeconds:
                 default: 60
-                description: 'TerminationGracePeriodSeconds is the grace period for
-                  MySQL container shutdown. Default: 60'
+                description: |-
+                  TerminationGracePeriodSeconds is the grace period for MySQL container shutdown. Default: 60
+                  A change rolls every site: an ordered update under OrderedUpdate, every
+                  site at once under Recreate.
                 format: int64
                 minimum: 1
                 type: integer
@@ -17821,6 +17865,16 @@ spec:
                   claimTime:
                     description: ClaimTime is when the claim was granted.
                     format: date-time
+                    type: string
+                  decidedRequestDigest:
+                    description: |-
+                      DecidedRequestDigest is the SHA-256 (hex) of the planned-failover
+                      request annotation this terminal record decided on: the run's own
+                      request, or one the run refused, still on the group when the record
+                      was written. A later pass removes an annotation with this digest
+                      instead of admitting it as a new request, and clears the field once
+                      the annotation is gone.
+                    maxLength: 64
                     type: string
                   dns:
                     description: DNS records publishing the promoted target.
