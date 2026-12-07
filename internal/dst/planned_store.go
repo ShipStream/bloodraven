@@ -81,6 +81,9 @@ type simPlannedStore struct {
 	// metaScript scripts the outcome of the next engine metadata writes
 	// (MetaFaults).
 	metaScript []metaFault
+	// consumeDenied forbids this many request removals (ConsumeRequest),
+	// leaving every other metadata write alone (DenyRequestRemovals).
+	consumeDenied int
 
 	// onCommit observes every committed change (kind names the writer)
 	// with the object before and after; invariants hang off it.
@@ -216,6 +219,15 @@ func (s *simPlannedStore) MetaFaults(n, k int) {
 	}
 }
 
+// DenyRequestRemovals forbids the next n removals of the request
+// annotation (ConsumeRequest) that reach the API with a 403; a no-op
+// removal does not count, and other metadata writes work.
+func (s *simPlannedStore) DenyRequestRemovals(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.consumeDenied = n
+}
+
 // DenyStatusLong is DenyStatus for an outage that outlives heal-all.
 func (s *simPlannedStore) DenyStatusLong(n int) {
 	s.mu.Lock()
@@ -239,6 +251,7 @@ func (s *simPlannedStore) ClearFaults() {
 	defer s.mu.Unlock()
 	s.script = nil
 	s.metaScript = nil
+	s.consumeDenied = 0
 	s.statusDenied = s.statusDeniedLong
 	s.readOutage = 0
 }
@@ -571,7 +584,11 @@ func (s *simPlannedStore) settle(_ context.Context, base *v1beta1.MysqlFailoverG
 func (s *simPlannedStore) WriteTerminalMarker(_ context.Context, base *v1beta1.MysqlFailoverGroup,
 	m controller.TerminalMarker) (controller.WriteOutcome, error) {
 	return s.metadataWrite("terminalMarker", base, func(a map[string]string) map[string]string {
-		return map[string]string{v1beta1.PlannedFailoverTerminalAnnotation: m.String()}
+		kv := map[string]string{v1beta1.PlannedFailoverTerminalAnnotation: m.String()}
+		if _, ok := a[v1beta1.PlannedFailoverAnnotation]; ok {
+			kv[v1beta1.PlannedFailoverAnnotation] = ""
+		}
+		return kv
 	})
 }
 
@@ -697,6 +714,11 @@ func (s *simPlannedStore) metadataWrite(op string, base *v1beta1.MysqlFailoverGr
 	if s.obj == nil {
 		s.logLocked(op, "gone")
 		return controller.WriteGone, errStoreGone
+	}
+	if op == "consumeRequest" && s.consumeDenied > 0 {
+		s.consumeDenied--
+		s.logLocked(op, "forbidden (injected)")
+		return controller.WriteNotCommitted, errStoreForbidden
 	}
 	if len(s.metaScript) > 0 {
 		f := s.metaScript[0]

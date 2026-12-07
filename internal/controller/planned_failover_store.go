@@ -270,20 +270,28 @@ func (s *apiPlannedFailoverStore) patchAnnotations(ctx context.Context, base *v1
 // another run's ManualRecoveryRequired marker.
 var errTerminalMarkerHeld = errors.New("planned failover: the terminal marker holds another run's ManualRecoveryRequired hold")
 
-// WriteTerminalMarker records m in the planned-failover-terminal annotation.
-// It never replaces another run's ManualRecoveryRequired marker, which may
-// be that hold's only durable evidence (K166): NotCommitted.
+// WriteTerminalMarker records m in the planned-failover-terminal annotation
+// and, in the same conditioned patch, removes the request annotation base
+// carries: a request made while the run was live, which its rules refuse,
+// so no request the run decided on outlives the run's end. It never
+// replaces another run's ManualRecoveryRequired marker, which may be that
+// hold's only durable evidence (K166): NotCommitted.
 func (s *apiPlannedFailoverStore) WriteTerminalMarker(ctx context.Context, base *v1beta1.MysqlFailoverGroup, m TerminalMarker) (WriteOutcome, error) {
 	if cur, ok := ParseTerminalMarker(base.GetAnnotations()[v1beta1.PlannedFailoverTerminalAnnotation]); ok && cur.RunID != m.RunID &&
 		cur.Outcome == v1beta1.PlannedFailoverOutcomeManualRecoveryRequired {
 		return WriteNotCommitted, errTerminalMarkerHeld
 	}
 	return s.patchAnnotations(ctx, base, func(a map[string]string) bool {
-		if a[v1beta1.PlannedFailoverTerminalAnnotation] == m.String() {
-			return false
+		changed := false
+		if a[v1beta1.PlannedFailoverTerminalAnnotation] != m.String() {
+			a[v1beta1.PlannedFailoverTerminalAnnotation] = m.String()
+			changed = true
 		}
-		a[v1beta1.PlannedFailoverTerminalAnnotation] = m.String()
-		return true
+		if _, ok := a[v1beta1.PlannedFailoverAnnotation]; ok {
+			delete(a, v1beta1.PlannedFailoverAnnotation)
+			changed = true
+		}
+		return changed
 	})
 }
 

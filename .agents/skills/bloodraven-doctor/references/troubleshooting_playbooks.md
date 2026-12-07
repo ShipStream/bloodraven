@@ -212,6 +212,8 @@ Before executing a planned failover with `kubectl bloodraven promote <group> <ta
 - [ ] DNS provider / `external-dns` is healthy.
 - [ ] No unexpired deployment `failover-hold` is active; otherwise expect `Deferred/DeploymentHold` and inspect the named operation, instance, and `admission.retryTime`.
 
+A request annotated while a run is live is refused and removed. If that annotation is still on the group when the run ends (its removal failed), the run's terminal record keeps its SHA-256 in `status.plannedFailover.decidedRequestDigest` and the next pass removes it with `PlannedFailoverRejected` (`planned-failover annotation removed, not admitted`) instead of starting a run. Annotate again to request a new planned failover. The digest is normally cleared by the pass after the annotation is gone. If it stays set with no annotation, look for the engine log `planned failover: could not clear the ended run's decided request; retrying`: its `outcome` and `error` name the failing status write (RBAC, validation, API server). Without that log, a pass is not reaching it: check for a pending `acknowledge-planned-failover-hold` annotation or a `planned-failover-terminal` marker the operator cannot delete. A request present when a hold is acknowledged is refused with the hold's reason (`NotStarted{ManualRecoveryPending}`): annotate it again after the acknowledgement completes.
+
 ## 6. Deployment lease lost or planned operation deferred
 
 ### Diagnostic steps
