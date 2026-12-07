@@ -2,6 +2,7 @@ package controller
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -133,5 +134,18 @@ func TestHoldAck_FailedMarkerDeleteThenRestart(t *testing.T) {
 	}
 	if h.topo.count("ensure") != 0 || h.topo.count("promote") != 0 {
 		t.Errorf("a held run was driven as a live run: %v", h.topo.calls)
+	}
+}
+
+// A hold that names no run cannot be acknowledged: the refusal says to
+// remove the condition, not to annotate an empty run id.
+func TestPlannedHoldRefusal_NamesTheWayToClearTheHold(t *testing.T) {
+	named := plannedHoldRefusal(&PlannedHold{RunID: "run-1", Reason: v1beta1.PlannedFailoverReasonForeignWritable})
+	if !strings.Contains(named, v1beta1.AcknowledgePlannedFailoverHoldAnnotation+"=run-1") {
+		t.Fatalf("named hold refusal = %q", named)
+	}
+	bare := plannedHoldRefusal(&PlannedHold{FromStatus: true})
+	if strings.Contains(bare, v1beta1.AcknowledgePlannedFailoverHoldAnnotation) || !strings.Contains(bare, "remove the condition") {
+		t.Fatalf("refusal for a condition naming no run = %q", bare)
 	}
 }

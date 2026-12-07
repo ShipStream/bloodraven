@@ -32,7 +32,7 @@ var deployResponseFuncs = map[string]string{
 // deployIdentityFields are the string fields of the body that carry names
 // or observed values (a server_uuid, a GTID set, a time), not tokens.
 var deployIdentityFields = map[string]bool{
-	"group": true, "namespace": true, "activeSite": true,
+	"group": true, "namespace": true, "activeSite": true, "operations.plannedFailover.runID": true,
 	"activeSiteObservation.serverUUID": true, "activeSiteObservation.gtidExecuted": true, "activeSiteObservation.observedAt": true,
 }
 
@@ -43,6 +43,7 @@ var deployTokenFields = []string{
 	"operations.plannedFailover.outcome",
 	"operations.plannedFailover.phase",
 	"operations.plannedFailover.reason",
+	"operations.plannedFailover.waitReason",
 	"operations.restoreInPlace",
 	"operations.updatePhase",
 	"unstableReason",

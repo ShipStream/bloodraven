@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/controller"
 )
@@ -29,13 +31,14 @@ case "$expr" in
   '{.status.plannedFailover.phase}') st phase ;;
   '{.status.plannedFailover.runID}') st pfrun ;;
   '{.status.plannedFailover.result.outcome}') st outcome ;;
+  '{.status.plannedFailover.admission.waitReason}') st wait ;;
   *'containerStatuses[?(@.name=="mysql")]'*) st mysqlexits ;;
 esac
 exit 0
 `
 
 type triageCase struct {
-	marker, cond, holdRun, phase, pfRun, outcome string
+	marker, cond, holdRun, phase, pfRun, outcome, wait string
 	// mysqlExits is what the pods' mysql container exit query prints.
 	mysqlExits string
 }
@@ -54,7 +57,7 @@ func runTriage(t *testing.T, c triageCase, withJQ bool) string {
 		t.Fatal(err)
 	}
 	for name, v := range map[string]string{"marker": c.marker, "cond": c.cond, "holdrun": c.holdRun,
-		"phase": c.phase, "pfrun": c.pfRun, "outcome": c.outcome, "mysqlexits": c.mysqlExits} {
+		"phase": c.phase, "pfrun": c.pfRun, "outcome": c.outcome, "wait": c.wait, "mysqlexits": c.mysqlExits} {
 		if v == "" {
 			continue
 		}
@@ -151,11 +154,36 @@ func TestTriageReportsHolds(t *testing.T) {
 			c:       triageCase{marker: `{"schemaVersion":1,"runID":"","outcome":"ManualRecoveryRequired"}`, phase: "Promoting", pfRun: "r1"},
 			notWant: []string{"🔴", "acknowledge-planned-failover-hold"},
 		},
+		{
+			name:    "a wait the marker ended is not diagnosed",
+			c:       triageCase{marker: marker("r1", v1beta1.PlannedFailoverOutcomeNotStarted, v1beta1.PlannedFailoverReasonStatusStalled), phase: "Admitting", pfRun: "r1", wait: "PeerUnreadable"},
+			notWant: []string{"Waiting because a PrimaryCandidate"},
+		},
+		{
+			name: "a live wait is diagnosed",
+			c:    triageCase{phase: "Admitting", pfRun: "r1", wait: "PeerUnreadable"},
+			want: []string{"Waiting because a PrimaryCandidate"},
+		},
 	} {
+		// Triage reports a hold exactly when the operator enforces one.
+		fg := &v1beta1.MysqlFailoverGroup{}
+		if tc.c.marker != "" {
+			fg.Annotations = map[string]string{v1beta1.PlannedFailoverTerminalAnnotation: tc.c.marker}
+		}
+		if tc.c.holdRun != "" {
+			fg.Status.PlannedFailoverHold = &v1beta1.PlannedFailoverHold{RunID: tc.c.holdRun}
+		}
+		if strings.HasPrefix(tc.c.cond, "True") {
+			fg.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionAutomaticFailoverHeld, Status: metav1.ConditionTrue}}
+		}
+		operatorHolds := controller.PlannedHoldFrom(fg) != nil
 		for _, withJQ := range []bool{true, false} {
 			name := tc.name + map[bool]string{true: " (jq)", false: " (sed)"}[withJQ]
 			t.Run(name, func(t *testing.T) {
 				out := runTriage(t, tc.c, withJQ)
+				if reported := strings.Contains(out, "🔴 AutomaticFailoverHeld"); reported != operatorHolds {
+					t.Errorf("triage reports a hold: %v; the operator holds: %v\n%s", reported, operatorHolds, out)
+				}
 				for _, w := range tc.want {
 					if !strings.Contains(out, w) {
 						t.Errorf("output lacks %q:\n%s", w, out)

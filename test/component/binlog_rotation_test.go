@@ -326,10 +326,13 @@ type sidecarTail struct {
 	probes       int
 }
 
-func (s *sidecarTail) ArchivingEnabled() bool {
+func (s *sidecarTail) ArchiveTailNeed(string) controller.ArchiveTailNeed {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.pitrOff
+	if s.pitrOff {
+		return controller.ArchiveTailNone
+	}
+	return controller.ArchiveTailRequired
 }
 
 func (s *sidecarTail) TailStatus(ctx context.Context, _ string) (*mysql.ArchiverStatus, error) {

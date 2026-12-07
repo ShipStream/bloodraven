@@ -5,12 +5,18 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
 	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/controller"
 )
 
 // leaseSchemaVersionLine is how deployment-probe.sh declares the Lease
@@ -54,32 +60,89 @@ func TestDeploymentProbeLeaseSchemaVersionMatchesOperator(t *testing.T) {
 	}
 }
 
-// TestDeploymentProbeRuns runs the whole probe against a fake kubectl, so a
-// change that breaks the script's quoting or a jq program fails here and
-// not in an incident (triage.sh and support-bundle.sh only report the probe
-// as unavailable).
-func TestDeploymentProbeRuns(t *testing.T) {
-	e := newRuleEnv(t)
-	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", `{
-  "metadata": {"name": "lion", "namespace": "orders"},
-  "status": {"activeSite": "dc1", "topologyGeneration": 4, "sites": [
-    {"name": "dc1", "serverUUID": "3e11fa47-71ca-11e1-9e33-c80aa9429562", "gtidExecuted": "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-7", "lastSeenTime": "2026-12-06T10:00:00Z"},
-    {"name": "dc2", "serverUUID": "4f22fb58-82db-22f2-af44-d91bb0530673"}]}
-}`, false)
-	e.rule(t, "get mysqldatabases.shipstream.io -n orders -o json", `{"items": []}`, false)
-	e.rule(t, "get leases.coordination.k8s.io -n orders -o json", `{"items": []}`, false)
-	out, err := e.run(t, scriptPath("deployment-probe.sh"), "orders", "lion")
-	if err != nil {
-		t.Fatalf("deployment-probe.sh: %v\n%s", err, out)
+// fakeProbeKubectl serves the group from $STATE/group.json and empty lists
+// for everything else deployment-probe.sh reads.
+const fakeProbeKubectl = `#!/usr/bin/env bash
+case "$*" in
+  *mysqlfailovergroups*) cat "$STATE/group.json" ;;
+  *) echo '{"items":[]}' ;;
+esac
+`
+
+// deployment-probe.sh reports plannedHold exactly when the operator holds
+// (controller.PlannedHoldFrom), including a ManualRecoveryRequired marker
+// the operator reads only leniently.
+func TestDeploymentProbePlannedHoldMatchesOperator(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not on PATH")
 	}
-	for _, want := range []string{
-		`"serverUUID": "3e11fa47-71ca-11e1-9e33-c80aa9429562"`,
-		`"gtidExecuted": "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-7"`,
-		"--- Durable deployment Lease records (not leader election) ---",
+	mrr := marker("r1", v1beta1.PlannedFailoverOutcomeManualRecoveryRequired, v1beta1.PlannedFailoverReasonExecuteFailed)
+	for name, tc := range map[string]struct {
+		marker  string
+		cond    bool
+		holdRun string
+		want    string // plannedHold.source, "" for null
+	}{
+		"no hold":                       {},
+		"marker":                        {marker: mrr, want: "marker"},
+		"marker of another version":     {marker: strings.Replace(mrr, `"schemaVersion":1`, `"schemaVersion":2`, 1), want: "marker"},
+		"blank run id":                  {marker: `{"schemaVersion":2,"runID":" ","outcome":"ManualRecoveryRequired"}`},
+		"non-hold marker":               {marker: marker("r1", v1beta1.PlannedFailoverOutcomeSucceeded, "")},
+		"status record and its marker":  {marker: mrr, cond: true, holdRun: "r1", want: "status+marker"},
+		"condition naming no run":       {cond: true, want: "condition"},
+		"status record, another marker": {marker: mrr, cond: true, holdRun: "r2", want: "status"},
 	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("deployment-probe.sh output lacks %q:\n%s", want, out)
-		}
+		t.Run(name, func(t *testing.T) {
+			fg := &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Name: "lion", Namespace: "orders"}}
+			if tc.marker != "" {
+				fg.Annotations = map[string]string{v1beta1.PlannedFailoverTerminalAnnotation: tc.marker}
+			}
+			if tc.holdRun != "" {
+				fg.Status.PlannedFailoverHold = &v1beta1.PlannedFailoverHold{RunID: tc.holdRun}
+			}
+			if tc.cond {
+				fg.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionAutomaticFailoverHeld, Status: metav1.ConditionTrue}}
+			}
+			if holds := controller.PlannedHoldFrom(fg) != nil; holds != (tc.want != "") {
+				t.Fatalf("the operator holds: %v; the case expects %q", holds, tc.want)
+			}
+			dir := t.TempDir()
+			raw, err := json.Marshal(fg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "group.json"), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "kubectl"), []byte(fakeProbeKubectl), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", scriptPath("deployment-probe.sh"), "orders", "lion")
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "STATE="+dir)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("deployment-probe.sh: %v\n%s", err, out)
+			}
+			// The first JSON document after the header is the group summary.
+			body := string(out)
+			start := strings.Index(body, "{")
+			dec := json.NewDecoder(strings.NewReader(body[start:]))
+			var got struct {
+				PlannedHold *struct {
+					RunID  string `json:"runID"`
+					Source string `json:"source"`
+				} `json:"plannedHold"`
+			}
+			if err := dec.Decode(&got); err != nil {
+				t.Fatalf("decode: %v\n%s", err, body)
+			}
+			switch {
+			case tc.want == "" && got.PlannedHold != nil:
+				t.Fatalf("plannedHold = %+v, want null", *got.PlannedHold)
+			case tc.want != "" && (got.PlannedHold == nil || got.PlannedHold.Source != tc.want):
+				t.Fatalf("plannedHold = %+v, want source %q", got.PlannedHold, tc.want)
+			}
+		})
 	}
 }
 
@@ -140,5 +203,34 @@ func TestDeploymentProbeReportsHolds(t *testing.T) {
 				t.Fatalf("plannedHold = %s, want %s", g, w)
 			}
 		})
+	}
+}
+
+// TestDeploymentProbeRuns runs the whole probe against a fake kubectl, so a
+// change that breaks the script's quoting or a jq program fails here and
+// not in an incident (triage.sh and support-bundle.sh only report the probe
+// as unavailable).
+func TestDeploymentProbeRuns(t *testing.T) {
+	e := newRuleEnv(t)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", `{
+  "metadata": {"name": "lion", "namespace": "orders"},
+  "status": {"activeSite": "dc1", "topologyGeneration": 4, "sites": [
+    {"name": "dc1", "serverUUID": "3e11fa47-71ca-11e1-9e33-c80aa9429562", "gtidExecuted": "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-7", "lastSeenTime": "2026-12-06T10:00:00Z"},
+    {"name": "dc2", "serverUUID": "4f22fb58-82db-22f2-af44-d91bb0530673"}]}
+}`, false)
+	e.rule(t, "get mysqldatabases.shipstream.io -n orders -o json", `{"items": []}`, false)
+	e.rule(t, "get leases.coordination.k8s.io -n orders -o json", `{"items": []}`, false)
+	out, err := e.run(t, scriptPath("deployment-probe.sh"), "orders", "lion")
+	if err != nil {
+		t.Fatalf("deployment-probe.sh: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		`"serverUUID": "3e11fa47-71ca-11e1-9e33-c80aa9429562"`,
+		`"gtidExecuted": "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-7"`,
+		"--- Durable deployment Lease records (not leader election) ---",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("deployment-probe.sh output lacks %q:\n%s", want, out)
+		}
 	}
 }

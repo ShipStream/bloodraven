@@ -28,16 +28,25 @@ import (
 type tailSourceScript struct {
 	mu      sync.Mutex
 	enabled bool
-	answer  func(call int) (*mysql.ArchiverStatus, error)
-	block   bool
-	calls   int
-	sites   []string
+	// probe makes a disabled source answer ArchiveTailProbe instead of
+	// ArchiveTailNone.
+	probe  bool
+	answer func(call int) (*mysql.ArchiverStatus, error)
+	block  bool
+	calls  int
+	sites  []string
 }
 
-func (s *tailSourceScript) ArchivingEnabled() bool {
+func (s *tailSourceScript) ArchiveTailNeed(string) ArchiveTailNeed {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.enabled
+	switch {
+	case s.enabled:
+		return ArchiveTailRequired
+	case s.probe:
+		return ArchiveTailProbe
+	}
+	return ArchiveTailNone
 }
 
 func (s *tailSourceScript) TailStatus(ctx context.Context, site string) (*mysql.ArchiverStatus, error) {
@@ -702,6 +711,41 @@ func TestRecloneTail_NoArchiverEndsAtOnce(t *testing.T) {
 	}
 }
 
+// TestRecloneTail_ProbeWithoutArchiverSkipsSilently: the group's writers
+// run no archiver but the recipient's Deployment may (ArchiveTailProbe).
+// Its sidecar answers with archiving disabled, so the tail belongs to no
+// archive: the wait ends at once with no Event and no rotation.
+func TestRecloneTail_ProbeWithoutArchiverSkipsSilently(t *testing.T) {
+	f := newRecloneTailFixture(t, func(int) (*mysql.ArchiverStatus, error) { return &mysql.ArchiverStatus{Enabled: false}, nil })
+	f.probe.enabled, f.probe.probe = false, true
+	if !f.step() {
+		t.Fatal("the reclone waited on a sidecar that runs no archiver")
+	}
+	if len(f.reported) != 0 || f.flushes() != 0 || f.probe.callCount() != 1 {
+		t.Fatalf("reported %v with %d rotations and %d reads; want one read, nothing announced or rotated", f.reported, f.flushes(), f.probe.callCount())
+	}
+	logLine(t, f.logs.String(), "pre-reclone archive tail wait skipped")
+}
+
+// TestRecloneTail_ProbeWithArchiverWaits: PITR is being disabled under
+// Recreate and the active site's Deployment already carries the disabled
+// render, so the group's writers run no archiver, while the recipient's
+// pod still archives (ArchiveTailProbe). Its tail is still waited for, and
+// announced when it is not archived in time.
+func TestRecloneTail_ProbeWithArchiverWaits(t *testing.T) {
+	stuck := func(int) (*mysql.ArchiverStatus, error) {
+		return tailStatus(mysql.ArchiverTailPending, "binlog.000007", 1, ""), nil
+	}
+	f := newRecloneTailFixture(t, stuck)
+	f.probe.enabled, f.probe.probe = false, true
+	if waited := f.runToEnd(t); waited < preRecloneArchiveTailTimeout {
+		t.Fatalf("the wait ended after %s, want at least %s", waited, preRecloneArchiveTailTimeout)
+	}
+	if len(f.reported) != 1 || f.flushes() != 1 {
+		t.Fatalf("reported %v with %d rotations; want the gap announced once after one rotation", f.reported, f.flushes())
+	}
+}
+
 // TestRecloneTail_RestartStartsOver: the wait lives in memory. A new
 // manager (an operator restart mid-wait; the reclone annotation is still
 // there) rotates again and waits its own full bound.
@@ -1062,12 +1106,19 @@ func TestArchiverPollerTailStatus(t *testing.T) {
 		[]*mysql.SidecarClient{nil, mysql.NewSidecarClient(srv.URL)}, nil, testLogger())
 	var _ ArchiveTailSource = p
 
-	if p.ArchivingEnabled() || requests != 0 {
-		t.Fatalf("PITR not rendered: ArchivingEnabled = true after %d requests; want disabled and no request", requests)
+	if got := p.ArchiveTailNeed("dc2"); got != ArchiveTailNone || requests != 0 {
+		t.Fatalf("PITR not rendered: ArchiveTailNeed = %v after %d requests; want none and no request", got, requests)
 	}
-	p.rolloutRenders = true
-	if !p.ArchivingEnabled() || requests != 0 {
-		t.Fatalf("PITR rendered: ArchivingEnabled = %v after %d requests; want enabled and no request", p.ArchivingEnabled(), requests)
+	p.setRenderView(pitrArchiveRenderView{listed: true, mayArchive: map[string]bool{"dc2": true}})
+	if got := p.ArchiveTailNeed("dc2"); got != ArchiveTailProbe || requests != 0 {
+		t.Fatalf("dc2's Deployment may archive: ArchiveTailNeed = %v after %d requests; want a probe and no request", got, requests)
+	}
+	if got := p.ArchiveTailNeed("dc1"); got != ArchiveTailNone {
+		t.Fatalf("dc1's Deployment runs no archiver: ArchiveTailNeed = %v, want none", got)
+	}
+	p.setRenderView(pitrArchiveRenderView{listed: true, rendered: pitrRenderInputs{Enabled: true}})
+	if got := p.ArchiveTailNeed("dc1"); got != ArchiveTailRequired || requests != 0 {
+		t.Fatalf("PITR rendered: ArchiveTailNeed = %v after %d requests; want required and no request", got, requests)
 	}
 	st, err := p.TailStatus(context.Background(), "dc2")
 	if err != nil || st == nil || st.Tail == nil {

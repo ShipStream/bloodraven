@@ -649,9 +649,13 @@ func (r *trialRunner) driveRecloneWait(p int) {
 // wait (controller.ArchiveTailSource).
 type simArchiveTail struct{ r *trialRunner }
 
-// ArchivingEnabled: PITR archiving is "on" while a reclone wait is
-// scripted.
-func (s simArchiveTail) ArchivingEnabled() bool { return s.r.recloneWait != nil }
+// ArchiveTailNeed: the wait is required while a reclone wait is scripted.
+func (s simArchiveTail) ArchiveTailNeed(string) controller.ArchiveTailNeed {
+	if s.r.recloneWait != nil {
+		return controller.ArchiveTailRequired
+	}
+	return controller.ArchiveTailNone
+}
 
 // TailStatus is the simulated sidecar's /archiver/status for the
 // pre-reclone wait. It never reports the tail archived (the wait must not
