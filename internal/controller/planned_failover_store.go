@@ -25,6 +25,7 @@ import (
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
+	"github.com/shipstream/bloodraven/internal/metrics"
 )
 
 const (
@@ -131,8 +132,31 @@ func (s *apiPlannedFailoverStore) Settle(ctx context.Context, nn types.Namespace
 // uncached; committed means the write landed; a moved resourceVersion
 // means the write (conditioned on baseRV) can never land; an unmoved one
 // is moved by a conditioned metadata fence. Each attempt is detached from
-// ctx's cancellation and bounded at 10s.
+// ctx's cancellation and bounded at 10s. Every settlement is counted in
+// bloodraven_planned_failover_status_settlements_total by its result.
 func (s *apiPlannedFailoverStore) settle(ctx context.Context, nn types.NamespacedName, baseRV string,
+	committed func(*v1beta1.MysqlFailoverGroup) bool) (WriteOutcome, error) {
+	outcome, err := s.settleAttempts(ctx, nn, baseRV, committed)
+	metrics.PlannedFailoverStatusSettlementsTotal.WithLabelValues(settlementOutcomeLabel(outcome)).Inc()
+	return outcome, err
+}
+
+// settlementOutcomeLabel is the outcome label of
+// bloodraven_planned_failover_status_settlements_total. Settlement decides
+// Committed, NotCommitted or Gone, or leaves the write Unknown.
+func settlementOutcomeLabel(o WriteOutcome) string {
+	switch o {
+	case WriteCommitted:
+		return "committed"
+	case WriteNotCommitted:
+		return "not-committed"
+	case WriteGone:
+		return "gone"
+	}
+	return "unknown"
+}
+
+func (s *apiPlannedFailoverStore) settleAttempts(ctx context.Context, nn types.NamespacedName, baseRV string,
 	committed func(*v1beta1.MysqlFailoverGroup) bool) (WriteOutcome, error) {
 	detached := context.WithoutCancel(ctx)
 	var lastErr error

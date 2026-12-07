@@ -319,6 +319,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 			r.forgetLicense(req.NamespacedName)
 			r.forgetGroupMemos(req.NamespacedName)
 			r.clearDragonflyUpgradeDeferral(req.NamespacedName)
+			forgetPlannedFailoverMetrics(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -329,6 +330,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 		r.forgetLicense(req.NamespacedName)
 		r.forgetGroupMemos(req.NamespacedName)
 		r.clearDragonflyUpgradeDeferral(req.NamespacedName)
+		forgetPlannedFailoverMetrics(req.NamespacedName)
 		if controllerutil.ContainsFinalizer(&fg, v1beta1.FailoverGroupFinalizer) {
 			logger.Info("CR being deleted, running finalizer cleanup", "name", fg.Name)
 
@@ -348,6 +350,9 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 		}
 		return ctrl.Result{}, nil
 	}
+
+	_, holdClaimed := r.plannedTopologyFacade().HeldHoldClaim(req.NamespacedName)
+	syncPlannedFailoverGroupMetrics(&fg, holdClaimed)
 
 	// The planned-failover engine is the only driver of an in-flight run's
 	// deadlines (fence, lag, promotion, rollback, the status stall, manager
@@ -815,6 +820,7 @@ func (r *MysqlFailoverGroupReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
 	}
+	InitPlannedFailoverMetrics()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1beta1.MysqlFailoverGroup{}).
 		Owns(&appsv1.Deployment{}).

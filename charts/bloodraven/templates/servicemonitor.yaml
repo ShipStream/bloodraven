@@ -15,6 +15,10 @@ spec:
       {{- include "bloodraven.selectorLabels" . | nindent 6 }}
   endpoints:
     - port: metrics
+      # The operator exports the failover group's namespace as `namespace`.
+      # Without honorLabels the scrape target's namespace (the operator's)
+      # would replace it and rename it to exported_namespace.
+      honorLabels: true
       interval: {{ .Values.metrics.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.metrics.serviceMonitor.scrapeTimeout }}
   namespaceSelector:

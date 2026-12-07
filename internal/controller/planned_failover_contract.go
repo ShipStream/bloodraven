@@ -668,6 +668,9 @@ type FenceProof struct {
 	// engine treats it as its own fence.sent: the fence is attributable to
 	// the run, and the next attempt re-proves it rather than re-sending.
 	Sent bool
+	// SentAt is when the memo's SET was sent (zero when the facade does not
+	// know): the start of the write pause the engine reports.
+	SentAt time.Time
 }
 
 // LagProbe is one observation of the target catching up with the fenced set.
@@ -767,6 +770,11 @@ type RollbackResult struct {
 	// SourceLeftFenced{SourceLost} when the rollback deadline passes on
 	// such a pass.
 	SourceUnreachable bool
+	// Unfenced is set on a RolledBack result whose pass lifted the run's
+	// (attributed) fence from the source and read it back writable: proof
+	// that the fence was on the source, also when its Applied state was
+	// never recorded.
+	Unfenced bool
 }
 
 // PlannedFailoverTopology is the engine's only path to topology managers and
@@ -858,10 +866,23 @@ type RegistrySnapshot struct {
 type PlannedFailoverSink interface {
 	Event(fg *v1beta1.MysqlFailoverGroup, eventType, reason, message string)
 	// RunTerminal records bloodraven_planned_failovers_total{target_site,
-	// result=labels.PlannedFailoverResult(pf.Result.Outcome)} and the duration histogram.
+	// result=labels.PlannedFailoverResult(pf.Result.Outcome)},
+	// bloodraven_planned_failover_outcomes_total{outcome, reason} and the
+	// duration histogram.
 	RunTerminal(nn types.NamespacedName, pf *v1beta1.PlannedFailoverStatus)
 	LagWaitObserved(nn types.NamespacedName, target string, d time.Duration)
 	Deferred(nn types.NamespacedName, reason v1beta1.PlannedFailoverDeferReason)
+	// AdmissionGranted reports the time from a run's acceptance to the
+	// grant of its claim, once per run, after its Fencing write committed.
+	AdmissionGranted(nn types.NamespacedName, target string, wait time.Duration)
+	// WritePauseObserved reports how long the run kept writes paused, once
+	// per run, for a terminal outcome that resumed them (Succeeded or
+	// RolledBack).
+	WritePauseObserved(nn types.NamespacedName, target string, outcome v1beta1.PlannedFailoverOutcome, d time.Duration)
+	// WatermarkMismatch reports, once per run, a durable failover record
+	// that names the run's promotion with a watermark other than its
+	// fenced set.
+	WatermarkMismatch(nn types.NamespacedName)
 }
 
 // SimHooks is nil-Yield in production.

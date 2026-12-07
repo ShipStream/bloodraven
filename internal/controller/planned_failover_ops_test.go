@@ -786,6 +786,11 @@ func TestRollbackPreconditions(t *testing.T) {
 			if gotUnfence != tc.unfenced {
 				t.Fatalf("source statements = %v; unfence sent = %v, want %v", f.src.statements(), gotUnfence, tc.unfenced)
 			}
+			// Unfenced is the engine's proof that the fence was on the
+			// source (the write pause): only a pass that lifted it says so.
+			if res.Unfenced != (tc.unfenced && res.Outcome == v1beta1.PlannedFailoverOutcomeRolledBack) {
+				t.Fatalf("Unfenced = %v, want %v", res.Unfenced, tc.unfenced)
+			}
 			if tc.unfenced && tc.warning == "" {
 				if got := f.tgt.statements(); !slices.Equal(got, []string{"change:mysql-dc1", "start"}) {
 					t.Fatalf("target channel restore = %v, want CHANGE then START", got)
