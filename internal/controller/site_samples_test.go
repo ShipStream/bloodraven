@@ -228,12 +228,39 @@ func TestSiteSamples_SlowReadIsRecordedWithoutWaiting(t *testing.T) {
 	primary.smu.Lock()
 	primary.delay = 0
 	primary.smu.Unlock()
-	pollN(tm, 2)
+	// The last slow read may still be in flight, and the first fast read
+	// is not waited for (the site is still marked slow): let each finish
+	// before the next poll, so the check below does not race them.
+	waitNoSampleInFlight(t, tm)
+	pollN(tm, 1)
+	waitNoSampleInFlight(t, tm)
+	pollN(tm, 1)
 	tm.mu.RLock()
 	slow, set := tm.sites[0].sampleSlow, tm.sites[0].sampledSetForStatus()
 	tm.mu.RUnlock()
 	if slow || set == "" {
 		t.Fatalf("after fast reads: slow %v, status set %q", slow, set)
+	}
+}
+
+// waitNoSampleInFlight waits until no site has a sample read in flight.
+func waitNoSampleInFlight(t *testing.T, tm *TopologyManager) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		tm.mu.RLock()
+		busy := false
+		for i := range tm.sites {
+			busy = busy || tm.sites[i].sampleInFlight
+		}
+		tm.mu.RUnlock()
+		if !busy {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a sample read is still in flight after 10s")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
