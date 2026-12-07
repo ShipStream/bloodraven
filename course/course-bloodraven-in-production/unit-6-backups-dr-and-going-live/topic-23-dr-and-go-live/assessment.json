@@ -31,8 +31,8 @@
       "orderIndex": 5
     },
     {
-      "front": "The seven `kubectl bloodraven` subcommands",
-      "back": "status, promote, reclone, backup, verify-backup, version, help.",
+      "front": "The nine `kubectl bloodraven` subcommands",
+      "back": "status, promote, reclone, ack-planned-failover-hold, backup, verify-backup, migrate-storage, version, help.",
       "orderIndex": 6
     },
     {
@@ -106,7 +106,7 @@
         "`verify-backup`"
       ],
       "correctOptionIndex": 2,
-      "explanation": "The surface is exactly seven: status, promote, reclone, backup, verify-backup, version, help. There is no `restore`, and the reason is structural rather than an oversight — restore is not a CR at all, it is two fields on the failover group's spec, and the plugin's design rule is that it only writes resources the operator already reads and never talks to MySQL directly. `promote` and `reclone` exist because both are annotation-driven on the group, so the plugin can write them and inherit every gate. `verify-backup` exists because a verification really is its own CR that the operator reconciles into a throwaway instance. A runbook step that says `kubectl bloodraven restore` will fail at 3am with `unknown command`. (objective 15)"
+      "explanation": "The surface is exactly nine: status, promote, reclone, ack-planned-failover-hold, backup, verify-backup, migrate-storage, version, help. There is no `restore`, and the reason is structural rather than an oversight — restore is not a CR at all, it is two fields on the failover group's spec, and the plugin's design rule is that it only writes resources the operator already reads and never talks to MySQL directly. `promote` and `reclone` exist because both are annotation-driven on the group, so the plugin can write them and inherit every gate. `verify-backup` exists because a verification really is its own CR that the operator reconciles into a throwaway instance. A runbook step that says `kubectl bloodraven restore` will fail at 3am with `unknown command`. (objective 15)"
     },
     {
       "question": "You are signing off `playground` for production tonight. Four findings are open: (a) nobody can say what `sync_binlog` is on the running instances; (b) `spec.replication.maxLagSeconds` is set and nobody has said what it gates; (c) the nightly S3 backup has never been verified; (d) the runbook quotes a 30-second anti-flap cooldown, taken from a playground run. Which do you block the launch on, and what do you attach to the ones you accept?",

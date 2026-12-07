@@ -14,8 +14,11 @@ func TestProfilesSelectRegisteredScenarios(t *testing.T) {
 	}
 
 	smoke := runner.SelectForProfile(all, runner.ProfileSmoke)
-	if len(smoke) != 4 {
-		t.Fatalf("smoke profile selected %d scenarios, want 4", len(smoke))
+	if len(smoke) != 5 {
+		t.Fatalf("smoke profile selected %d scenarios, want 5", len(smoke))
+	}
+	if !containsScenarioID(smoke, "83-claim-on-read-only-node") {
+		t.Error("smoke profile must include 83-claim-on-read-only-node (#294): nothing else provisions a claim on a tainted node")
 	}
 	if !containsScenarioID(smoke, "42-reader-stall-no-group-degradation") {
 		t.Error("smoke profile must include 42-reader-stall-no-group-degradation (issue #115 R4)")
@@ -28,10 +31,11 @@ func TestProfilesSelectRegisteredScenarios(t *testing.T) {
 	// The four chaos-round 2026-10-15 regressions bring it to 24, and the
 	// #235 planned-failover claim restart scenario (63) to 25, and the three
 	// #206 cross-site PITR histories (37, 68, 70) to 28, and the paced
-	// rollout halt (73, #244) to 29.
+	// rollout halt (73, #244) to 29, and the claim on a read-only site's
+	// node (83, #294), which is also in smoke, to 30.
 	release := runner.SelectForProfile(all, runner.ProfileRelease)
-	if len(release) != 29 {
-		t.Fatalf("release profile selected %d scenarios, want 29", len(release))
+	if len(release) != 30 {
+		t.Fatalf("release profile selected %d scenarios, want 30", len(release))
 	}
 	if !containsScenarioID(release, "73-paced-rollout-bad-build-halt") {
 		t.Error("release profile must include 73-paced-rollout-bad-build-halt (#244)")

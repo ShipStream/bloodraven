@@ -10,10 +10,13 @@ import (
 	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -326,4 +329,124 @@ func newStatusResetter(t *testing.T) (*resetter, *v1beta1.MysqlFailoverGroup) {
 	}
 	r := &resetter{k: k, namespace: mfg.Namespace, fg: mfg.Name, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	return r, mfg
+}
+
+func TestDeploymentRolledOut(t *testing.T) {
+	done := appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}
+	for _, tc := range []struct {
+		name   string
+		status func(*appsv1.DeploymentStatus)
+		want   bool
+	}{
+		{name: "rolled out", status: func(*appsv1.DeploymentStatus) {}, want: true},
+		// Right after the patch the controller has not seen the new
+		// generation, and the old pod still counts as available.
+		{name: "generation not observed", status: func(s *appsv1.DeploymentStatus) { s.ObservedGeneration = 2 }},
+		{name: "new pod not created", status: func(s *appsv1.DeploymentStatus) { s.UpdatedReplicas = 0 }},
+		{name: "old pod still running", status: func(s *appsv1.DeploymentStatus) { s.Replicas = 2 }},
+		{name: "new pod not available", status: func(s *appsv1.DeploymentStatus) { s.AvailableReplicas = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dep := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Replicas: ptr(int32(1))}, Status: done}
+			tc.status(&dep.Status)
+			if got := deploymentRolledOut(dep, 3); got != tc.want {
+				t.Fatalf("deploymentRolledOut() = %v, want %v (status %+v)", got, tc.want, dep.Status)
+			}
+		})
+	}
+}
+
+func TestResetLocalPathProvisionerPhases(t *testing.T) {
+	const k3sHelperPod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: helper-pod\nspec:\n  containers:\n  - name: helper-pod\n    image: busybox\n"
+	provisioner := func(ns string) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: pgkube.LocalPathProvisionerDeployment, Namespace: ns},
+			Spec:       appsv1.DeploymentSpec{Replicas: ptr(int32(1))},
+			Status:     appsv1.DeploymentStatus{Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1},
+		}
+	}
+	config := func(ns string, data map[string]string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: pgkube.LocalPathConfigMap, Namespace: ns}, Data: data}
+	}
+	cs := k8sfake.NewSimpleClientset(
+		config("kube-system", map[string]string{pgkube.LocalPathHelperPodKey: k3sHelperPod}), provisioner("kube-system"),
+		config("local-path-storage", map[string]string{pgkube.LocalPathHelperPodKey: k3sHelperPod}), provisioner("local-path-storage"),
+		// Same name, no provisioner beside it: not touched.
+		config("leftover", map[string]string{"config.json": "{}"}),
+		// A provisioner whose template the reset cannot change: warned
+		// about, restarted, never edited.
+		config("old-layout", map[string]string{"config.json": "{}"}), provisioner("old-layout"),
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "coredns", Namespace: "kube-system"}},
+	)
+	r := &resetter{k: &pgkube.Client{Kubernetes: cs}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	ctx := context.Background()
+	patched := func() []string {
+		var out []string
+		for _, a := range cs.Actions() {
+			if p, ok := a.(k8stesting.PatchAction); ok {
+				out = append(out, p.GetResource().Resource+"/"+p.GetNamespace())
+			}
+		}
+		cs.ClearActions()
+		return out
+	}
+
+	if err := r.tolerateTaintsInLocalPathHelper(ctx, nil); err != nil {
+		t.Fatalf("tolerate phase: %v", err)
+	}
+	got := patched()
+	slices.Sort(got)
+	want := []string{"configmaps/kube-system", "configmaps/local-path-storage", "deployments/kube-system", "deployments/local-path-storage"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("tolerate phase patched %v, want %v", got, want)
+	}
+	for _, ns := range []string{"kube-system", "local-path-storage"} {
+		cm, _ := cs.CoreV1().ConfigMaps(ns).Get(ctx, pgkube.LocalPathConfigMap, metav1.GetOptions{})
+		if !strings.Contains(cm.Data[pgkube.LocalPathHelperPodKey], "operator: Exists") {
+			t.Errorf("%s template not changed:\n%s", ns, cm.Data[pgkube.LocalPathHelperPodKey])
+		}
+		dep, _ := cs.AppsV1().Deployments(ns).Get(ctx, pgkube.LocalPathProvisionerDeployment, metav1.GetOptions{})
+		if got, want := dep.Spec.Template.Annotations[pgkube.LocalPathHelperDigestAnnotation], pgkube.HelperPodDigest(cm.Data[pgkube.LocalPathHelperPodKey]); got != want {
+			t.Errorf("%s digest annotation = %q, want %q", ns, got, want)
+		}
+	}
+
+	// A provisioner that already runs the template is left alone.
+	if err := r.tolerateTaintsInLocalPathHelper(ctx, nil); err != nil {
+		t.Fatalf("second tolerate phase: %v", err)
+	}
+	if got := patched(); len(got) != 0 {
+		t.Fatalf("second tolerate phase patched %v, want nothing", got)
+	}
+
+	if err := r.restartLocalPathProvisioner(ctx, nil); err != nil {
+		t.Fatalf("restart phase: %v", err)
+	}
+	got = patched()
+	slices.Sort(got)
+	if want := []string{"deployments/kube-system", "deployments/local-path-storage", "deployments/old-layout"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("restart phase patched %v, want %v", got, want)
+	}
+	cm, _ := cs.CoreV1().ConfigMaps("leftover").Get(ctx, pgkube.LocalPathConfigMap, metav1.GetOptions{})
+	if !reflect.DeepEqual(cm.Data, map[string]string{"config.json": "{}"}) {
+		t.Errorf("leftover ConfigMap changed: %v", cm.Data)
+	}
+}
+
+func TestResetLocalPathProvisionerPhasesWithoutLocalPath(t *testing.T) {
+	r := &resetter{k: &pgkube.Client{Kubernetes: k8sfake.NewSimpleClientset()}, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if err := r.tolerateTaintsInLocalPathHelper(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.restartLocalPathProvisioner(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResetToleratesLocalPathHelperBeforeTakingAnythingDown(t *testing.T) {
+	r := &resetter{}
+	phases := r.resetPhases()
+	if phases[0].name != "make local-path helper pod tolerate taints" {
+		t.Fatalf("first reset phase = %q, want the local-path helper change before anything is scaled down or deleted", phases[0].name)
+	}
 }

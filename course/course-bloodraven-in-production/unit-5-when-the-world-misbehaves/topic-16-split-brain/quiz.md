@@ -82,4 +82,4 @@ A strong answer covers: (1) the correction — policy, not safety; it chooses wh
 
 **Explanation:**
 
-The project's own docs carry a danger admonition on exactly this point: priority-based resolution "makes split-brain resolution fast and deterministic at the cost of silently losing the loser's unreplicated writes. The loss is surfaced loudly but not prevented." The recovery procedure is pick-fence-audit-reclone in that order, and the audit step is the one people skip — once the site is recloned, the divergent transactions are gone for good. (objectives 5, 6)
+The project's own docs carry a caution admonition on exactly this point: priority-based resolution "makes split-brain resolution fast and deterministic by selecting one history branch. The loser's unreplicated writes are isolated and surfaced through the `RecoveryBlocked` condition and `bloodraven_divergent_transactions` gauge, but they are not merged into the winner." The recovery procedure is pick-fence-audit-reclone in that order, and the audit step is the one people skip — once the site is recloned, the divergent transactions are gone for good. (objectives 5, 6)

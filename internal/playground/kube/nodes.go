@@ -75,9 +75,8 @@ func (c *Client) ListNodes(ctx context.Context) (*corev1.NodeList, error) {
 
 // RemoveNodeTaint removes every taint with the given key from a node.
 // Idempotent: returns nil if the node has no taint with that key. Used
-// by scenarios that need to scrub the operator-applied
-// `<namespace>.db-readonly.bloodraven.shipstream.io/<fg>` taint so a fresh PVC can be provisioned on a node
-// the local-path-provisioner helper pod doesn't tolerate.
+// by scenarios that scrub the operator-applied
+// `<namespace>.db-readonly.bloodraven.shipstream.io/<fg>` taint from a node.
 func (c *Client) RemoveNodeTaint(ctx context.Context, name, key string) error {
 	node, err := c.GetNode(ctx, name)
 	if err != nil {
