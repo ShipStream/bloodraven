@@ -9,7 +9,7 @@ when the primary moves that store must move with it or every logged-in user is b
 
 Dragonfly here is **cache and session state, never durable application data**. If losing it costs you
 a transaction, it was in the wrong place. The CRD says so itself: Dragonfly is "treated as non-durable
-cache/session state: emergency failover never blocks on it" (`api/v1alpha1/dragonfly_types.go`).
+cache/session state: emergency failover never blocks on it" (`api/v1beta1/dragonfly_types.go`).
 
 Hold that sentence; the rest of this topic is derived from it. It is why the emergency budget is small,
 why one promotion path may lose sessions outright, and why nothing Dragonfly does may ever affect MySQL

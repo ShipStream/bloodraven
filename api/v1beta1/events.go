@@ -271,8 +271,13 @@ const (
 	// the reason, for example `TargetUnhealthy`, `CooldownActive` or
 	// `AdmissionTimeout`), another run is still running, an automation
 	// hold stands, or an earlier run's fenced source has not healed.
-	// Nothing was fenced; fix the cause and re-annotate. See [Planned
-	// failover
+	// Nothing was fenced for that request; fix the cause and re-annotate.
+	// The same Event with `planned-failover annotation removed, not
+	// admitted: ...` removes a request left over from a run that has ended
+	// (one made while it was live, or its own): no new run starts, and that
+	// run's terminal record in `status.plannedFailover`, not this Event,
+	// says what the run did, including any switchover or fenced source. See
+	// [Planned failover
 	// outcomes](/docs/operations/planned-failover#outcomes-and-reasons).
 	EventPlannedFailoverRejected = "PlannedFailoverRejected"
 	// Planned switchover waits for cooldown or a deployment hold.

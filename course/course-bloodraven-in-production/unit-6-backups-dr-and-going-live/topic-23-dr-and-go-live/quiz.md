@@ -64,7 +64,7 @@ You are writing the on-call runbook for `playground` and want every step to be a
 
 **Explanation:**
 
-The surface is exactly seven: status, promote, reclone, backup, verify-backup, version, help. There is no `restore`, and the reason is structural rather than an oversight — restore is not a CR at all, it is two fields on the failover group's spec, and the plugin's design rule is that it only writes resources the operator already reads and never talks to MySQL directly. `promote` and `reclone` exist because both are annotation-driven on the group, so the plugin can write them and inherit every gate. `verify-backup` exists because a verification really is its own CR that the operator reconciles into a throwaway instance. A runbook step that says `kubectl bloodraven restore` will fail at 3am with `unknown command`. (objective 15)
+The surface is exactly nine: status, promote, reclone, ack-planned-failover-hold, backup, verify-backup, migrate-storage, version, help. There is no `restore`, and the reason is structural rather than an oversight — restore is not a CR at all, it is two fields on the failover group's spec, and the plugin's design rule is that it only writes resources the operator already reads and never talks to MySQL directly. `promote` and `reclone` exist because both are annotation-driven on the group, so the plugin can write them and inherit every gate. `verify-backup` exists because a verification really is its own CR that the operator reconciles into a throwaway instance. A runbook step that says `kubectl bloodraven restore` will fail at 3am with `unknown command`. (objective 15)
 
 ## Question 5
 

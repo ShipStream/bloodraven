@@ -116,15 +116,12 @@ func (e *PlannedFailoverEngine) refuseHeldRequest(ctx context.Context, fg *v1bet
 	if !ok {
 		return 0
 	}
-	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
 	target := ""
 	if req, err := parsePlannedFailoverAnnotation(raw); err == nil {
 		target = req.Site
 	}
 	e.sink.Event(fg, corev1.EventTypeWarning, v1beta1.EventPlannedFailoverRejected, plannedHoldRefusal(hold))
-	e.sink.RunTerminal(nn, &v1beta1.PlannedFailoverStatus{TargetSite: target, Result: &v1beta1.PlannedFailoverResult{
-		Outcome: v1beta1.PlannedFailoverOutcomeNotStarted, Reason: v1beta1.PlannedFailoverReasonManualRecoveryPending}})
-	return e.consumeRequest(ctx, fg, "held")
+	return e.refuseRequest(ctx, fg, target, v1beta1.PlannedFailoverReasonManualRecoveryPending, "held")
 }
 
 // plannedFailoverPendingPhase: Admitting or Deferred.
@@ -182,6 +179,17 @@ func (e *PlannedFailoverEngine) ackPass(ctx context.Context, fg *v1beta1.MysqlFa
 		log.FromContext(ctx).Info("planned failover: hold acknowledged", "fg", nn.String(), "runId", hold.RunID)
 	}
 
+	// A request on the group was made while the hold stood: refuse it
+	// before a durable hold record goes, whichever record carries the hold.
+	// The writes below are conditioned on this object, so a request made
+	// after this read makes them conflict, and the next pass refuses it too.
+	if _, ok := fg.GetAnnotations()[v1beta1.PlannedFailoverAnnotation]; ok {
+		if d := e.refuseHeldRequest(ctx, fg, hold); d > 0 {
+			return d, true
+		}
+		return plannedRequeueNext, true
+	}
+
 	// Step 2: the terminal record (when only the marker carries the hold)
 	// and the condition removal, in one conditioned status write.
 	pf := fg.Status.PlannedFailover
@@ -196,6 +204,9 @@ func (e *PlannedFailoverEngine) ackPass(ctx context.Context, fg *v1beta1.MysqlFa
 			final = final.DeepCopy()
 		}
 		final.Revision = pf.Revision + 1
+		// The marker's write removed any request the run had refused, so
+		// this record decides none (stampDecidedRequest).
+		final.DecidedRequestDigest = ""
 	}
 	if final != nil || hold.FromStatus {
 		out, err := e.store.ClearHold(ctx, fg, hold.RunID, final)

@@ -33,7 +33,12 @@ kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jso
     plannedHold: (
         ((.metadata.annotations // {})["bloodraven.shipstream.io/planned-failover-terminal"] // "" |
             (try fromjson catch null) |
-            if type == "object" and .schemaVersion == 1 and (.runID | type) == "string" and .runID != "" then . else null end) as $marker |
+            # A hold fails closed, as in the operator (parseHoldMarker): any
+            # schemaVersion, a run, outcome ManualRecoveryRequired. A reason
+            # is kept only from a marker this release reads strictly.
+            if type == "object" and (.runID | type) == "string" and (.runID | test("\\S")) then
+                (if .schemaVersion == 1 then . elif .outcome == "ManualRecoveryRequired" then {runID, outcome, reason: ""} else null end)
+            else null end) as $marker |
         ([.status.conditions[]? | select(.type == "AutomaticFailoverHeld" and .status == "True")] | length > 0) as $condHeld |
         if .status.plannedFailoverHold != null then
             {runID: .status.plannedFailoverHold.runID, reason: .status.plannedFailoverHold.reason,

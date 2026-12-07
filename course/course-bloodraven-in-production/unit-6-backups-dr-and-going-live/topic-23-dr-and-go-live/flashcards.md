@@ -39,9 +39,9 @@
 
 ---
 
-**Front:** The seven `kubectl bloodraven` subcommands
+**Front:** The nine `kubectl bloodraven` subcommands
 
-**Back:** status, promote, reclone, backup, verify-backup, version, help.
+**Back:** status, promote, reclone, ack-planned-failover-hold, backup, verify-backup, migrate-storage, version, help.
 
 ---
 

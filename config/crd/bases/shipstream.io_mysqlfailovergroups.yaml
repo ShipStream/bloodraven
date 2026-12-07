@@ -8005,6 +8005,16 @@ spec:
                     description: ClaimTime is when the claim was granted.
                     format: date-time
                     type: string
+                  decidedRequestDigest:
+                    description: |-
+                      DecidedRequestDigest is the SHA-256 (hex) of the planned-failover
+                      request annotation this terminal record decided on: the run's own
+                      request, or one the run refused, still on the group when the record
+                      was written. A later pass removes an annotation with this digest
+                      instead of admitting it as a new request, and clears the field once
+                      the annotation is gone.
+                    maxLength: 64
+                    type: string
                   dns:
                     description: DNS records publishing the promoted target.
                     properties:
@@ -17839,6 +17849,16 @@ spec:
                   claimTime:
                     description: ClaimTime is when the claim was granted.
                     format: date-time
+                    type: string
+                  decidedRequestDigest:
+                    description: |-
+                      DecidedRequestDigest is the SHA-256 (hex) of the planned-failover
+                      request annotation this terminal record decided on: the run's own
+                      request, or one the run refused, still on the group when the record
+                      was written. A later pass removes an annotation with this digest
+                      instead of admitting it as a new request, and clears the field once
+                      the annotation is gone.
+                    maxLength: 64
                     type: string
                   dns:
                     description: DNS records publishing the promoted target.

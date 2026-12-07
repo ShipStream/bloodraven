@@ -326,33 +326,6 @@ const plannedDragonflyGateWaitMessage = "waiting for an in-progress Dragonfly pr
 
 // ---------- engine steps ----------
 
-// dragonflyLossCheck applies the MySQL source- and target-loss windows in
-// the Dragonfly phases (§6.2). done=true: the run moved on.
-func (e *PlannedFailoverEngine) dragonflyLossCheck(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus,
-	ref PlannedRunRef) (time.Duration, error, bool) {
-	m := e.runMemo(pf.RunID)
-	probe, err := e.topo.ProbeLag(ctx, ref, plannedFenceSet(pf))
-	if d, ferr, handled := e.facadeErr(ctx, fg, pf, err); handled {
-		return d, ferr, true
-	}
-	if err != nil {
-		probe = LagProbe{SourceReachable: true}
-	}
-	if e.lossWindow(&m.sourceLossSince, probe.SourceReachable) {
-		d, err := e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonSourceLost)
-		return d, err, true
-	}
-	if e.lossWindow(&m.targetLossSince, probe.TargetReachable) {
-		d, err := e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonTargetLost)
-		return d, err, true
-	}
-	if probe.Divergent {
-		d, err := e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonDivergentTarget)
-		return d, err, true
-	}
-	return 0, nil, false
-}
-
 func plannedDragonflyBlock(next *v1beta1.PlannedFailoverStatus) *v1beta1.PlannedFailoverDragonflyStatus {
 	if next.Dragonfly == nil {
 		next.Dragonfly = &v1beta1.PlannedFailoverDragonflyStatus{}
@@ -386,7 +359,7 @@ func (e *PlannedFailoverEngine) skipDragonfly(ctx context.Context, fg *v1beta1.M
 // takeover when that does not happen within the budget.
 func (e *PlannedFailoverEngine) dragonflySyncStep(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus,
 	ref PlannedRunRef) (time.Duration, error) {
-	if d, err, done := e.dragonflyLossCheck(ctx, fg, pf, ref); done {
+	if _, d, err, done := e.lossCheck(ctx, fg, pf, ref); done {
 		return d, err
 	}
 	settings := plannedSettings(pf)
@@ -594,7 +567,7 @@ func (e *PlannedFailoverEngine) dragonflyTakeoverStep(ctx context.Context, fg *v
 		// the target's Dragonfly authority).
 		return e.recordTakeoverOutcome(ctx, fg, pf, *m.dragonfly.outcome)
 	}
-	if d, err, done := e.dragonflyLossCheck(ctx, fg, pf, ref); done {
+	if _, d, err, done := e.lossCheck(ctx, fg, pf, ref); done {
 		return d, err
 	}
 	if e.dragonfly == nil || plannedSettings(pf).Dragonfly == nil || !dragonflyEnabled(fg) {

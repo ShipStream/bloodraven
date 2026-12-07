@@ -11,6 +11,7 @@
 package labels
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 
@@ -57,6 +58,27 @@ func RestoreReclonePhase(p v1beta1.RestoreReclonesPhase) string { return kebab(s
 // PlannedFailoverResult is the result label of
 // bloodraven_planned_failovers_total: the run's outcome.
 func PlannedFailoverResult(o v1beta1.PlannedFailoverOutcome) string { return kebab(string(o)) }
+
+// PlannedFailoverOutcome is the outcome label of
+// bloodraven_planned_failover_outcomes_total and
+// bloodraven_planned_failover_write_pause_seconds: the kebab-case of an
+// API outcome, or "other" for a value outside the enum, so the label set
+// stays bounded whatever a terminal marker carried.
+func PlannedFailoverOutcome(o v1beta1.PlannedFailoverOutcome) string {
+	if !slices.Contains(plannedFailoverOutcomes, o) {
+		return LabelOther
+	}
+	return kebab(string(o))
+}
+
+// LabelOther is the outcome label value for a value outside the API enum.
+const LabelOther = "other"
+
+var plannedFailoverOutcomes = []v1beta1.PlannedFailoverOutcome{
+	v1beta1.PlannedFailoverOutcomeSucceeded, v1beta1.PlannedFailoverOutcomeNotStarted, v1beta1.PlannedFailoverOutcomeRolledBack,
+	v1beta1.PlannedFailoverOutcomeSourceLeftFenced, v1beta1.PlannedFailoverOutcomePromotedUnconfirmed,
+	v1beta1.PlannedFailoverOutcomeManualRecoveryRequired,
+}
 
 // SiteStates are the bloodraven_site_state label values, in the order the
 // state-set is emitted.

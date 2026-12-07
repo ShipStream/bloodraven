@@ -137,12 +137,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 # --- Grounded constants -----------------------------------------------------
-# Site roles: api/v1alpha1/types.go — enum PrimaryCandidate;DisasterRecovery;ReadOnly.
+# Site roles: api/v1beta1/types.go — enum PrimaryCandidate;DisasterRecovery;ReadOnly.
 ROLE_PRIMARY_CANDIDATE = &quot;PrimaryCandidate&quot;
 ROLE_DISASTER_RECOVERY = &quot;DisasterRecovery&quot;
 ROLE_READ_ONLY = &quot;ReadOnly&quot;
 
-# The four per-site states as status.sites[].state reports them: api/v1alpha1/types.go.
+# The four per-site states as status.sites[].state reports them: api/v1beta1/types.go.
 STATE_UNKNOWN = &quot;Unknown&quot;
 STATE_WRITABLE = &quot;Writable&quot;
 STATE_READ_ONLY = &quot;ReadOnly&quot;

@@ -21,7 +21,7 @@ No expression references a name outside `SHIPPED_METRICS` plus Prometheus' own `
 
 ## The runbook map gets on-call to a command in thirty seconds — 20
 
-Every alert in the rules file has an entry with a well-formed `runbook.md#<slug>` anchor and one `kubectl` command. The commands are real: they use the seven subcommands the plugin actually has, and where a generic `kubectl bloodraven status playground` is not the right first move the entry says what is. `check_runbook_coverage` flags a removed entry and an emptied `firstCommand` and reports each exactly once.
+Every alert in the rules file has an entry with a well-formed `runbook.md#<slug>` anchor and one `kubectl` command. The commands are real: they use the nine subcommands the plugin actually has, and where a generic `kubectl bloodraven status playground` is not the right first move the entry says what is. `check_runbook_coverage` flags a removed entry and an emptied `firstCommand` and reports each exactly once.
 
 ## The drill record separates what was proved from what was assumed — 15
 
