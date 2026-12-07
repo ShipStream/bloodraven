@@ -1753,6 +1753,8 @@ Before the archiver could decrypt, this stopped at the archiver's readiness: not
 - A group without an admission runs the pods and site Deployments it had before the upgrade.
 - A group's pods changed only in samples where every group admitted before it shows `completedTime`; each group's `admittedTime` is not before its predecessor's `completedTime`; the order the samples saw the admissions in is the order of `admittedTime`.
 - At the end every site Deployment of the three groups carries one `rendered-by` value and a new spec hash, on a new Ready pod, and every group passes the shared baseline.
+- Before the upgrade, objects in the namespace name their owner through `shipstream.io/v1alpha1`, at least one PVC among them; otherwise the scenario stops, because the check below would prove nothing.
+- After the upgrade no object in the namespace names its owner through `shipstream.io/v1alpha1` (#300): the upgraded operator rewrote the owner references v1.7.0 wrote, also on the objects it only creates (PVCs, finished Jobs, Secrets, Dragonfly StatefulSets, a group's `MysqlBackup` objects and their Jobs). Each object recorded before the upgrade that still exists is the same object (UID), with only the `apiVersion` of those references changed, and a PVC is among them. This runs before scenario 78, so it proves the operator's rewrite, not `migrate-storage`'s.
 - The job then runs `01-clean-primary-kill`: one failover works on the upgraded build.
 
 **Cleanup**: Deletes the auxiliary groups and the spare node's zone label. The upgrade is not undone.
@@ -1768,17 +1770,18 @@ Before the archiver could decrypt, this stopped at the archiver's readiness: not
 
 **Setup**: `./playground/upgrade-e2e.sh install` creates one object of every kind through `v1alpha1` while v1.7.0 runs: the playground group, a `MysqlDatabase`, a `MysqlBackup` that succeeds, a `MysqlBackupVerification` of it and a `MysqlStandbyCluster` (`playground/manifests/upgrade-e2e-objects.yaml`). Scenario 74 then upgrades the cluster.
 
-**Injection**: `go run ./cmd/kubectl-bloodraven migrate-storage --dry-run`, then without `--dry-run`, with the operator running and writing status.
+**Injection**: a ConfigMap `s78-owner-reference` owned by the `MysqlDatabase` `upgrade-e2e` through `shipstream.io/v1alpha1`, as v1.7.0 wrote owner references; the operator never rewrites references to a `MysqlDatabase`, so only the command's step 6 can. Then `go run ./cmd/kubectl-bloodraven migrate-storage --dry-run`, then without `--dry-run`, with the operator running and writing status.
 
 **Verify**:
 
 - The upgraded operator logged `CRD check passed` and no refusal: its check at start accepted the objects v1.7.0 stored.
-- The dry run reports that every object conforms and leaves `storedVersions` as it was.
+- The dry run reports that every object conforms, lists the ConfigMap as one it would rewrite, and leaves `storedVersions` and the ConfigMap as they were.
+- The real run rewrites the ConfigMap's owner reference: same object (`uid`), only its `apiVersion` changed to `shipstream.io/v1beta1`, and the report says every owner reference on the kinds the operator creates names `v1beta1`.
 - After the real run `storedVersions` is `[v1beta1]` on all five CRDs. Every object from before has the same `uid` and `generation` and a new `resourceVersion`, and an object of every kind is left.
 - A second run reports that nothing is left to do.
 - The group is `Ready` with an active site. The job then runs `01-clean-primary-kill`: a failover works on the migrated objects.
 
-**Cleanup**: None. The migration is one-way.
+**Cleanup**: Deletes the ConfigMap. The migration is one-way.
 
 ### 75. Full-Instance Restore: Sessions, Spec Removal, Reclones {#75-full-instance-restore-sessions-spec-removal}
 **Category**: Backup/restore | **Risk**: High | **Automated**: `75-full-restore-three-site-sessions-spec-removal` (full profile, `ResetBeforeRunAll`)

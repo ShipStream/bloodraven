@@ -37,19 +37,14 @@ func (u *UpdateController) SetRolledSiteTimeoutForTest(d time.Duration) { u.roll
 // WaitOrderedUpdateIdleForSim returns once tm runs no ordered update
 // attempt and no stall recheck: both run on goroutines of their own that a
 // Poll starts. A simulation calls it after each Poll, so that the attempt
-// has finished before the next actor moves and a trial replays exactly. The
-// caller must be the only one polling tm.
+// has finished before the next actor moves and a trial replays exactly. A
+// recheck counts until its status emission returned, not only until it
+// cleared updateStallChecking: the emission writes status, and one that
+// landed after the next actor moved changed the trial. The caller must be
+// the only one polling tm.
 func (tm *TopologyManager) WaitOrderedUpdateIdleForSim() {
 	tm.updateWorkers.Wait()
-	for {
-		tm.mu.RLock()
-		checking := tm.updateStallChecking
-		tm.mu.RUnlock()
-		if !checking {
-			return
-		}
-		time.Sleep(20 * time.Microsecond)
-	}
+	tm.stallRechecks.Wait()
 }
 
 // CheckUpdateForSim runs Poll's ordered-update step by itself: it starts an
