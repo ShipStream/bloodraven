@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/backupmeta"
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
@@ -383,14 +384,14 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 	if discovered.MetadataErr != nil {
 		logger.Error(discovered.MetadataErr, "dump @.json unreadable", "dump", discovered.dumpName())
 		r.Recorder.Eventf(&sc, corev1.EventTypeWarning, v1beta1.EventMetadataParseFailed,
-			"failed to parse @.json for dump %q: %v", discovered.dumpName(), discovered.MetadataErr)
+			"failed to parse the metadata (@.json, @.done.json) of dump %q at %q: %v", discovered.dumpName(), discovered.dumpLocation(), discovered.MetadataErr)
 		// Log a partial-scan line so operators can correlate.
 		logger.Info("partial scan completed",
 			"prefix", storePrefix,
 			"dumpName", discovered.dumpName(),
 			"manifestCount", discovered.manifestCount())
 		sourceReason := v1beta1.ReasonMetadataUnreadable
-		sourceMsg := fmt.Sprintf("dump %q found but @.json is unreadable: %v", discovered.dumpName(), discovered.MetadataErr)
+		sourceMsg := fmt.Sprintf("dump %q found at %q but its metadata is unreadable: %v", discovered.dumpName(), discovered.dumpLocation(), discovered.MetadataErr)
 		if refusal := discovered.ArchiveRefusal; refusal != nil {
 			// The archive refusal names the archive problem and, at a bound
 			// destination, the way out: it leads, with the dump's problem
@@ -763,6 +764,15 @@ func (s *standbyScanResult) dumpName() string {
 	return s.LatestDump.Name
 }
 
+// dumpLocation is the newest dump's directory key, "" without one. Its
+// namespace directory tells same-name dumps of two namespaces apart.
+func (s *standbyScanResult) dumpLocation() string {
+	if s.LatestDump == nil {
+		return ""
+	}
+	return s.LatestDump.Location
+}
+
 // manifestCount is the verified archive's manifest count, 0 without one.
 func (s *standbyScanResult) manifestCount() int32 {
 	if s.BinlogArchive == nil {
@@ -826,7 +836,9 @@ func (r *MysqlStandbyClusterReconciler) scanBucket(
 	// R-1: Find the newest dump directory by timestamp from @.json, not
 	// lexicographic order.
 	//
-	// Layout: <prefix>/<backupName>/@.json
+	// Layout: <prefix>/ns_<namespace>/<backupName>/@.json, or
+	// <prefix>/<backupName>/@.json for a dump written before the namespace
+	// directory (backupmeta.ParseDumpDir).
 	// Backup names come from GenerateName with random base36 suffixes —
 	// they do NOT sort by time. We:
 	//   1. Collect all @.json-bearing directories.
@@ -839,15 +851,16 @@ func (r *MysqlStandbyClusterReconciler) scanBucket(
 		if !strings.HasSuffix(key, "/"+standbyAtJSONSuffix) {
 			continue
 		}
-		// dir is "<prefix>/<backupName>".
+		// dir is "<prefix>/ns_<namespace>/<backupName>" or, legacy,
+		// "<prefix>/<backupName>".
 		dir := strings.TrimSuffix(key, "/"+standbyAtJSONSuffix)
 		rel, ok := standbyRelUnderPrefix(dir, prefix)
 		if !ok {
 			continue
 		}
-		// Reject nested directories: a valid backup dir is exactly one
-		// level deep under the prefix (no slash in rel).
-		if rel != "" && !strings.Contains(rel, "/") {
+		// Reject other nesting: a valid backup dir is a dump directory
+		// of one of the two layouts.
+		if _, _, isDump := backupmeta.ParseDumpDir(rel); isDump {
 			dumpDirs = append(dumpDirs, dir)
 		}
 	}
@@ -973,6 +986,7 @@ func (r *MysqlStandbyClusterReconciler) scanBucket(
 			if bestDir != lexNewest {
 				logger.Info("dump selection: timestamp-newest differs from lex-newest",
 					"selectedDump", result.LatestDump.Name,
+					"selectedLocation", result.LatestDump.Location,
 					"lexNewest", path.Base(lexNewest),
 					"selectedEndTime", bestEnd)
 			}
@@ -1211,7 +1225,9 @@ func standbyRelUnderPrefix(key, prefix string) (string, bool) {
 // mysqlshAtJSON is the raw JSON shape mysqlsh writes to the dump's @.json file.
 // Unknown fields are silently ignored; this is a subset of what mysqlsh writes.
 type mysqlshAtJSON struct {
-	// End is the dump completion timestamp in RFC3339 format.
+	// End is a completion timestamp in RFC3339 format. mysqlsh writes the
+	// completion time to @.done.json, not here; a value here is used only
+	// when the dump has no readable @.done.json end.
 	End string `json:"end"`
 	// GtidExecuted is the GTID set captured at dump time.
 	GtidExecuted string `json:"gtidExecuted"`
@@ -1229,8 +1245,34 @@ type standbyDumpMeta struct {
 	DumpSizeBytes      int64
 }
 
-// readDumpAtJSON fetches and parses the @.json file at key from the store.
-// A missing file returns an empty standbyDumpMeta (not an error).
+// standbyDoneJSONName is the file mysqlsh writes last, when the dump
+// finished; its "end" is the dump's completion time.
+const standbyDoneJSONName = "@.done.json"
+
+// mysqlshDoneJSON is the part of @.done.json the standby reads.
+type mysqlshDoneJSON struct {
+	End string `json:"end"`
+}
+
+// parseMysqlshTime parses a mysqlsh timestamp: "YYYY-MM-DD HH:MM:SS[.ffffff]"
+// in the dump container's zone, UTC (as dump-meta reads it), or RFC3339.
+func parseMysqlshTime(s string) (time.Time, bool) {
+	s = strings.TrimSpace(s)
+	for _, layout := range []string{"2006-01-02 15:04:05.999999", time.RFC3339Nano, "2006-01-02T15:04:05.999999"} {
+		if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// readDumpAtJSON fetches and parses the @.json file at key, and the dump's
+// @.done.json beside it, from the store. The completion time is
+// @.done.json's end: mysqlsh writes it there when the dump finishes, so a
+// dump without it (still running, or failed) has no completion time and
+// loses the newest-dump selection to every finished one, whatever its
+// directory's name or layout.
+// A missing @.json returns an empty standbyDumpMeta (not an error).
 // A malformed file returns the parse error — the caller must handle it (R-6).
 func (r *MysqlStandbyClusterReconciler) readDumpAtJSON(ctx context.Context, store sidecar.ArchiveStore, key string) (*standbyDumpMeta, error) {
 	data, ok, err := store.Get(ctx, key)
@@ -1253,11 +1295,24 @@ func (r *MysqlStandbyClusterReconciler) readDumpAtJSON(ctx context.Context, stor
 	} else if raw.TotalDataBytes > 0 {
 		out.DumpSizeBytes = raw.TotalDataBytes
 	}
-	if raw.End != "" {
-		if t, err := time.Parse(time.RFC3339, raw.End); err == nil {
-			mt := metav1.NewTime(t)
-			out.DumpCompletionTime = &mt
+	doneKey := strings.TrimSuffix(key, standbyAtJSONSuffix) + standbyDoneJSONName
+	doneData, doneFound, err := store.Get(ctx, doneKey)
+	if err != nil {
+		return nil, fmt.Errorf("get %s: %w", doneKey, err)
+	}
+	end := raw.End
+	if doneFound {
+		var done mysqlshDoneJSON
+		if err := json.Unmarshal(doneData, &done); err != nil {
+			return nil, fmt.Errorf("unmarshal %s: %w", doneKey, err)
 		}
+		if done.End != "" {
+			end = done.End
+		}
+	}
+	if t, ok := parseMysqlshTime(end); ok {
+		mt := metav1.NewTime(t)
+		out.DumpCompletionTime = &mt
 	}
 	return out, nil
 }
@@ -1286,10 +1341,11 @@ func (r *MysqlStandbyClusterReconciler) cachedDumpMeta(ctx context.Context, stor
 	if err != nil {
 		return nil, err
 	}
-	// A present, parseable @.json populates at least one field. An all-zero
-	// result means the object was missing (a list/delete race) or empty; leave
-	// it uncached so a later appearance is picked up.
-	if meta != nil && (meta.DumpCompletionTime != nil || meta.DumpGtidExecuted != "" || meta.DumpSizeBytes != 0) {
+	// Only a finished dump is cached: a dump without a completion time may
+	// still be running, and its @.done.json is picked up on a later scan.
+	// An all-zero result also means the object was missing (a list/delete
+	// race) or empty.
+	if meta != nil && meta.DumpCompletionTime != nil {
 		r.dumpMetaMu.Lock()
 		if r.dumpMetaCache == nil {
 			r.dumpMetaCache = make(map[string]standbyDumpMeta)
@@ -1302,9 +1358,9 @@ func (r *MysqlStandbyClusterReconciler) cachedDumpMeta(ctx context.Context, stor
 
 // pruneDumpMetaCache drops memoized entries for dumps no longer present under
 // scopePrefix. seen holds the @.json keys observed in the current scan. Only
-// keys with this scan's one-level-deep shape ("<scopePrefix><backupName>/@.json")
-// are eligible, so a standby watching a nested prefix never evicts another
-// standby's entries.
+// keys with this scan's dump-directory shape ("<scopePrefix><dir>/@.json",
+// dir a backupmeta.ParseDumpDir directory) are eligible, so a standby
+// watching a nested prefix never evicts another standby's entries.
 func (r *MysqlStandbyClusterReconciler) pruneDumpMetaCache(scopePrefix string, seen map[string]struct{}) {
 	if scopePrefix == "" {
 		// An empty prefix (bucket root) cannot be scoped against other
@@ -1324,7 +1380,8 @@ func (r *MysqlStandbyClusterReconciler) pruneDumpMetaCache(scopePrefix string, s
 		if rel == k {
 			continue // belongs to a different prefix
 		}
-		if strings.Count(rel, "/") == 1 && strings.HasSuffix(rel, "/"+standbyAtJSONSuffix) {
+		dir, isAtJSON := strings.CutSuffix(rel, "/"+standbyAtJSONSuffix)
+		if _, _, isDump := backupmeta.ParseDumpDir(dir); isAtJSON && isDump {
 			delete(r.dumpMetaCache, k)
 		}
 	}
@@ -1494,8 +1551,8 @@ func (r *MysqlStandbyClusterReconciler) stampConditionsAndRequeue(
 		// (the dump, the archive identity or its window changed), once
 		// the status that records it is written.
 		r.Recorder.Eventf(sc, corev1.EventTypeNormal, v1beta1.EventBucketScanned,
-			"scanned prefix: dump=%q manifests=%d binlogs=%d",
-			discovered.dumpName(), discovered.manifestCount(), discovered.fileCount())
+			"scanned prefix: dump=%q location=%q manifests=%d binlogs=%d",
+			discovered.dumpName(), discovered.dumpLocation(), discovered.manifestCount(), discovered.fileCount())
 	}
 	if bp != nil {
 		bp.emit(ctx, beforeBinding, bindingCond)

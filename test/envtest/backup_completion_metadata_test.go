@@ -74,7 +74,7 @@ func TestEnvtest_BackupCompletionMetadataRecoversAfterRestart(t *testing.T) {
 	if err := k8sClient.Status().Update(ctx, pod); err != nil {
 		t.Fatal(err)
 	}
-	location := "prod_backups/db dumps/" + backup.Name
+	location := backupmeta.DumpLocation("prod_backups/db dumps", ns, backup.Name)
 	var available atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if !available.Load() {
