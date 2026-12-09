@@ -179,8 +179,8 @@ func TestDeploymentAdmitDuringNonActiveRecoveryPersists(t *testing.T) {
 		{Type: v1beta1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonSiteUnhealthy, LastTransitionTime: metav1.Now()},
 	}
 	fg.Status.Sites = []v1beta1.SiteStatus{
-		{Name: "dc1", State: v1beta1.SiteStateWritable},
-		{Name: "dc2", State: v1beta1.SiteStateUnreachable, Replication: v1beta1.SiteReplicationUnknown},
+		{Name: "dc1", State: v1beta1.SiteStateWritable, LastProbeAnswer: v1beta1.SiteProbeAnswerWritable, ServerUUID: "11111111-1111-4111-8111-111111111111"},
+		{Name: "dc2", State: v1beta1.SiteStateUnreachable, Replication: v1beta1.SiteReplicationUnknown, LastProbeAnswer: v1beta1.SiteProbeAnswerReadOnly},
 	}
 	if err := k8sClient.Status().Update(ctx, fg); err != nil {
 		t.Fatal(err)
@@ -201,7 +201,7 @@ func TestDeploymentAdmitDuringNonActiveRecoveryPersists(t *testing.T) {
 	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(fg), stored); err != nil {
 		t.Fatal(err)
 	}
-	if !stored.Spec.AdmitsDuringNonActiveRecovery() {
+	if !stored.Spec.AdmitsDuringNonActiveRecovery() || stored.Status.Sites[1].LastProbeAnswer != v1beta1.SiteProbeAnswerReadOnly {
 		t.Fatalf("spec.deployment = %+v after the round trip, want admitDuringNonActiveRecovery: true", stored.Spec.Deployment)
 	}
 	reason, waived := m.AdmissionReason(stored)

@@ -17,6 +17,7 @@ import (
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/metrics"
+	"github.com/shipstream/bloodraven/internal/mysql"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -183,9 +184,9 @@ func (m *DeploymentLeaseManager) AdmissionReason(fg *v1beta1.MysqlFailoverGroup)
 	return "", waived
 }
 
-// unstableReason overlays reason, a DeploymentUnstableReason result, with
-// the planned-failover claim slot, the automation hold and a workload
-// refusal.
+// unstableReason overlays reason, a deploymentStability result with or
+// without the admission policy, with the planned-failover claim slot, the
+// automation hold and a workload refusal.
 func (m *DeploymentLeaseManager) unstableReason(fg *v1beta1.MysqlFailoverGroup, reason string) string {
 	switch reason {
 	case v1beta1.UnstableReasonDeploymentRevocationPending, v1beta1.UnstableReasonInitializing, v1beta1.UnstableReasonNoPrimary, v1beta1.UnstableReasonPlannedFailover:
@@ -219,16 +220,24 @@ func (m *DeploymentLeaseManager) workloadRefused(fg *v1beta1.MysqlFailoverGroup)
 }
 
 // refusalReason returns the Degraded reason of fg's group refusals, ranked
-// as refusalReasonRank ranks them, or "" when there is none or no runner
-// reports them. A refusal is a workload selector mismatch or an unreadable
-// payload; anything but the first is reported as the second.
+// as refusalReasonRank ranks them, from one read of the registry, or ""
+// when there is none or no runner reports them. A refusal keyed as a
+// workload's is a selector mismatch; any other key (an unreadable Lease
+// record or terminal marker, or one added later) is reported as an
+// unreadable payload, so an unrecognized refusal still refuses.
 func (m *DeploymentLeaseManager) refusalReason(fg *v1beta1.MysqlFailoverGroup) string {
 	report := m.refusals.Load()
-	if report == nil || (*report).keys == nil || len((*report).keys(client.ObjectKeyFromObject(fg), "")) == 0 {
+	if report == nil || (*report).keys == nil {
 		return ""
 	}
-	if m.workloadRefused(fg) {
-		return v1beta1.ReasonWorkloadSelectorMismatch
+	keys := (*report).keys(client.ObjectKeyFromObject(fg), "")
+	if len(keys) == 0 {
+		return ""
+	}
+	for _, k := range keys {
+		if strings.HasPrefix(k, workloadRefusalPrefix) {
+			return v1beta1.ReasonWorkloadSelectorMismatch
+		}
 	}
 	return v1beta1.ReasonMetadataVersionUnsupported
 }
@@ -524,8 +533,10 @@ func DeploymentUnstableReason(fg *v1beta1.MysqlFailoverGroup) string {
 }
 
 // NonActiveSiteRecovery is a site other than the active site whose recovery
-// spec.deployment.admitDuringNonActiveRecovery waived, with the reason that
-// would otherwise make the group unstable (an unstableReason value).
+// spec.deployment.admitDuringNonActiveRecovery waived, with the site's own
+// reason: the first default per-site check it fails, an unstableReason
+// value. It can differ from the unstableReason the group reports without
+// the policy, which can come from a condition or another site.
 type NonActiveSiteRecovery struct {
 	Site   string `json:"site"`
 	Reason string `json:"reason"`
@@ -533,15 +544,16 @@ type NonActiveSiteRecovery struct {
 
 // deploymentStability is DeploymentUnstableReason. With waive it applies
 // spec.deployment.admitDuringNonActiveRecovery: the recovery of sites other
-// than the active site (nonActiveRecoveryReason) no longer makes the group
+// than the active site (nonActiveRecoveries) no longer makes the group
 // unstable, and those sites are returned when nothing else does. A waiver
 // fails closed. Every check before the conditions is unchanged; a True
 // Degraded, RecoveryPending or Bootstrapping condition is waived only for a
 // reason the waived sites explain (conditionExplained); Ready=False only
-// for ReplicationUnhealthy that a waived core site explains; and every site
-// not waived passes the per-site checks as it does without the policy, so
-// only the active site is writable and no site is unclassified. That last
-// part is what makes the waiver safe: Degraded is last-writer-wins, and the
+// for ReplicationUnhealthy that a waived core site explains; and every
+// default per-site check runs on every site (siteChecks): a site is waived
+// only when each check it fails is one the policy waives, so only the
+// active site is writable and no site is unclassified. That last part is
+// what makes the waiver safe: Degraded is last-writer-wins, and the
 // per-site replication reasons overwrite a topology alert (SplitBrain,
 // NoPrimary, TotalLoss) that the per-site states rule out on their own.
 func deploymentStability(fg *v1beta1.MysqlFailoverGroup, waive bool) (string, []NonActiveSiteRecovery) {
@@ -590,7 +602,16 @@ func deploymentStability(fg *v1beta1.MysqlFailoverGroup, waive bool) (string, []
 	}
 	auditOnly := divergenceIsReplicaAuditOnly(fg)
 	for _, name := range []string{v1beta1.ConditionDegraded, v1beta1.ConditionRecoveryPending, v1beta1.ConditionBootstrapping} {
-		if c := apimeta.FindStatusCondition(fg.Status.Conditions, name); c != nil && c.Status == metav1.ConditionTrue {
+		c := apimeta.FindStatusCondition(fg.Status.Conditions, name)
+		if c != nil && c.Status != metav1.ConditionTrue && name == v1beta1.ConditionBootstrapping && c.Reason == v1beta1.ReasonBootstrapFailed && len(waived) > 0 {
+			// A failed clone is reported here first, before the status
+			// write that puts BootstrapFailed in Degraded (and after which
+			// Degraded no longer carries a replication reason it hid).
+			// Its target is not recorded in status, so the waiver cannot
+			// tell it from the recovery it waives.
+			return v1beta1.ReasonBootstrapFailed, nil
+		}
+		if c != nil && c.Status == metav1.ConditionTrue {
 			if name == v1beta1.ConditionDegraded && c.Reason == v1beta1.ReasonReplicationLagging {
 				continue
 			}
@@ -603,7 +624,7 @@ func deploymentStability(fg *v1beta1.MysqlFailoverGroup, waive bool) (string, []
 			if c.Reason == v1beta1.ReasonDivergentTransactions && (name == v1beta1.ConditionDegraded || auditOnly) {
 				continue
 			}
-			if conditionExplained(name, c.Reason, waived) {
+			if conditionExplained(fg, name, c.Reason, waived) {
 				continue
 			}
 			// RecoveryPending summarizes one site. When it names a
@@ -646,30 +667,13 @@ func deploymentStability(fg *v1beta1.MysqlFailoverGroup, waive bool) (string, []
 	}
 	for _, s := range fg.Status.Sites {
 		if isWaived(waived, s.Name) {
+			// Every check it fails is one the policy waives
+			// (nonActiveRecoveries), so the default checks below have
+			// already been run on it.
 			continue
 		}
-		if s.Name == fg.Status.ActiveSite && s.State != v1beta1.SiteStateWritable {
-			return v1beta1.UnstableReasonNoPrimary, nil
-		}
-		if s.Name != fg.Status.ActiveSite && s.State != v1beta1.SiteStateReadOnly {
-			return v1beta1.UnstableReasonSiteNotReady, nil
-		}
-		if s.Name != fg.Status.ActiveSite && restoreReclonePending(fg, s.Name) {
-			// Held out of failover and replication until its
-			// post-restore reclone.
-			return v1beta1.UnstableReasonRestoreReclonePending, nil
-		}
-		if s.RecoveryState != "" && !(s.RecoveryState == v1beta1.RecoveryStateBlocked && s.DivergenceDetectedBy == divergenceDetectedByAudit) {
-			return string(s.RecoveryState), nil
-		}
-		// Only a follower has a source. The active site's fields are
-		// cleared when it becomes active; a status written by an older
-		// operator can still carry its follower-era Pending (#319).
-		if reason, ok := sourceConvergenceUnstableReasons[s.SourceConvergenceState]; ok && s.Name != fg.Status.ActiveSite {
-			return reason, nil
-		}
-		if s.Name != fg.Status.ActiveSite && !s.Replication.Running() {
-			return v1beta1.UnstableReasonReplicationNotRunning, nil
+		if checks := siteChecks(fg, s, nil); len(checks) > 0 {
+			return checks[0].reason, nil
 		}
 		if readyWaived && s.Name != fg.Status.ActiveSite && !isReadOnlyReader(fg, s.Name) && s.SourceConvergenceState != v1beta1.SourceConvergenceConverged {
 			return v1beta1.UnstableReasonNotReady, nil
@@ -685,6 +689,85 @@ func deploymentStability(fg *v1beta1.MysqlFailoverGroup, waive bool) (string, []
 	return "", out
 }
 
+// siteCheck is one default per-site check a site fails: the
+// unstableReason it reports, and whether the admission policy may waive it
+// on a site other than the active one.
+type siteCheck struct {
+	reason   string
+	waivable bool
+}
+
+// siteChecks runs the default per-site stability checks on s and returns
+// every one it fails, in the order the default contract reports them (it
+// reports the first). waivable is evaluated against the group with the
+// active site's server_uuids in activeUUIDs (nil when no caller needs
+// it: then nothing is waivable).
+//
+// What the policy may waive, on a site other than the active one: being
+// unreachable; a recovery state (RecoveryInProgress; RecoveryBlocked, an
+// old primary's divergence, when divergenceOwn proves the set is not the
+// active site's own; RecloneRequired when ownLossAttributed proves the
+// loss against the active site); a source the operator could not correct
+// for a reason that is the follower's (Pending/ProbeFailed,
+// Pending/MutationFailed, Blocked/GTIDDiverged with divergenceOwn,
+// Blocked/OwnTransactionsLost with ownLossAttributed); and replication
+// that does not run. Never: the active site's checks, a writable or
+// unclassified site, a post-restore reclone, a source correction the
+// operator holds back itself (SourceMismatch, RestorePeerHold) or one that
+// failed on the active site (ActiveProbeFailed), and any reason added
+// later.
+func siteChecks(fg *v1beta1.MysqlFailoverGroup, s v1beta1.SiteStatus, activeUUIDs map[string]bool) []siteCheck {
+	active := s.Name == fg.Status.ActiveSite
+	nonActive := !active && activeUUIDs != nil
+	var out []siteCheck
+	if active && s.State != v1beta1.SiteStateWritable {
+		out = append(out, siteCheck{reason: v1beta1.UnstableReasonNoPrimary})
+	}
+	if !active && s.State != v1beta1.SiteStateReadOnly {
+		out = append(out, siteCheck{reason: v1beta1.UnstableReasonSiteNotReady, waivable: nonActive && s.State == v1beta1.SiteStateUnreachable})
+	}
+	if !active && restoreReclonePending(fg, s.Name) {
+		// Held out of failover and replication until its post-restore
+		// reclone.
+		out = append(out, siteCheck{reason: v1beta1.UnstableReasonRestoreReclonePending})
+	}
+	if s.RecoveryState != "" && !(s.RecoveryState == v1beta1.RecoveryStateBlocked && s.DivergenceDetectedBy == divergenceDetectedByAudit) {
+		waivable := false
+		if nonActive {
+			switch s.RecoveryState {
+			case v1beta1.RecoveryStateInProgress:
+				waivable = true
+			case v1beta1.RecoveryStateBlocked:
+				waivable = divergenceOwn(s, activeUUIDs)
+			case v1beta1.RecoveryStateRecloneRequired:
+				waivable = ownLossAttributed(fg, s)
+			}
+		}
+		out = append(out, siteCheck{reason: string(s.RecoveryState), waivable: waivable})
+	}
+	// Only a follower has a source. The active site's fields are cleared
+	// when it becomes active; a status written by an older operator can
+	// still carry its follower-era Pending (#319).
+	if reason, ok := sourceConvergenceUnstableReasons[s.SourceConvergenceState]; ok && !active {
+		waivable := false
+		if nonActive {
+			switch s.SourceConvergenceReason {
+			case v1beta1.SourceReasonProbeFailed, v1beta1.SourceReasonMutationFailed:
+				waivable = s.SourceConvergenceState == v1beta1.SourceConvergencePending
+			case v1beta1.SourceReasonGTIDDiverged:
+				waivable = s.SourceConvergenceState == v1beta1.SourceConvergenceBlocked && divergenceOwn(s, activeUUIDs)
+			case v1beta1.SourceReasonOwnTransactionsLost:
+				waivable = s.SourceConvergenceState == v1beta1.SourceConvergenceBlocked && ownLossAttributed(fg, s)
+			}
+		}
+		out = append(out, siteCheck{reason: reason, waivable: waivable})
+	}
+	if !active && !s.Replication.Running() {
+		out = append(out, siteCheck{reason: v1beta1.UnstableReasonReplicationNotRunning, waivable: nonActive})
+	}
+	return out
+}
+
 // recoveringSite is a site whose recovery the admission policy waives:
 // its status entry and the reason it would otherwise gate with.
 type recoveringSite struct {
@@ -694,78 +777,124 @@ type recoveringSite struct {
 
 // nonActiveRecoveries returns the sites other than the active site whose
 // recovery spec.deployment.admitDuringNonActiveRecovery waives, in status
-// order.
+// order: a site of spec.sites that fails at least one default per-site
+// check (siteChecks), every one of them a waivable one, whose latest probe
+// answered read-only (an unreachable site may have answered writable
+// before the debounce published it, and a former primary whose fence was
+// never confirmed still shows its writable answer), and whose divergent
+// or lost set, when it has one, is attributed (a divergent set the active
+// site's own server_uuids appear in is the active site's loss, not this
+// site's divergence). Nothing is waived when the active site's
+// server_uuid is not known. The reason is the first check it fails, the
+// one the default contract would report for it.
 func nonActiveRecoveries(fg *v1beta1.MysqlFailoverGroup) []recoveringSite {
+	activeUUIDs := activeSiteUUIDs(fg)
+	if len(activeUUIDs) == 0 {
+		return nil
+	}
 	var out []recoveringSite
 	for _, s := range fg.Status.Sites {
 		if s.Name == fg.Status.ActiveSite || fg.Spec.SiteByName(s.Name) == nil {
 			continue
 		}
-		if reason := nonActiveRecoveryReason(fg, s); reason != "" {
-			out = append(out, recoveringSite{status: s, reason: reason})
+		if s.LastProbeAnswer != v1beta1.SiteProbeAnswerReadOnly {
+			continue
+		}
+		if s.RecoveryState == v1beta1.RecoveryStateBlocked && !divergenceOwn(s, activeUUIDs) {
+			continue
+		}
+		if s.LostGtid != "" && !ownLossAttributed(fg, s) {
+			continue
+		}
+		checks := siteChecks(fg, s, activeUUIDs)
+		if len(checks) == 0 {
+			continue
+		}
+		all := true
+		for _, c := range checks {
+			all = all && c.waivable
+		}
+		if all {
+			out = append(out, recoveringSite{status: s, reason: checks[0].reason})
 		}
 	}
 	return out
 }
 
-// nonActiveRecoveryReason returns the unstableReason of s, a site other
-// than the active site, when its recovery is its own and the policy waives
-// it, and "" otherwise. Only a site observed read-only or unreachable
-// qualifies: a writable one is a second primary, an unclassified one may
-// be. A site awaiting its post-restore reclone belongs to the restore, and
-// a source-convergence wait the operator holds itself (SourceMismatch while
-// another operation suppresses it, RestorePeerHold) to that operation, so
-// neither qualifies. What qualifies, in this order:
-//   - a recovery state other than a replica-audit report (RecoveryBlocked,
-//     an old primary's divergence; RecloneRequired, its own transactions
-//     lost; RecoveryInProgress, being reattached as a replica);
-//   - an unreachable site (SiteNotReady);
-//   - a source the operator could not correct: the follower holds
-//     transactions the primary lacks (Blocked/GTIDDiverged), its status
-//     could not be read or the correction failed (Pending/ProbeFailed,
-//     Pending/MutationFailed);
-//   - replication that does not run (ReplicationNotRunning).
-func nonActiveRecoveryReason(fg *v1beta1.MysqlFailoverGroup, s v1beta1.SiteStatus) string {
-	if s.State != v1beta1.SiteStateReadOnly && s.State != v1beta1.SiteStateUnreachable {
-		return ""
-	}
-	if restoreReclonePending(fg, s.Name) {
-		return ""
-	}
-	if s.RecoveryState != "" && !(s.RecoveryState == v1beta1.RecoveryStateBlocked && s.DivergenceDetectedBy == divergenceDetectedByAudit) {
-		return string(s.RecoveryState)
-	}
-	if s.State == v1beta1.SiteStateUnreachable {
-		return v1beta1.UnstableReasonSiteNotReady
-	}
-	switch s.SourceConvergenceState {
-	case v1beta1.SourceConvergenceBlocked:
-		if s.SourceConvergenceReason == v1beta1.SourceReasonGTIDDiverged {
-			return v1beta1.UnstableReasonSourceConvergenceBlocked
+// activeSiteUUIDs returns the server_uuids the active site runs and has
+// run under: status.sites[].serverUUID and its entries of
+// ServerUUIDHistoryAnnotation, lower-case.
+func activeSiteUUIDs(fg *v1beta1.MysqlFailoverGroup) map[string]bool {
+	out := map[string]bool{}
+	for _, s := range fg.Status.Sites {
+		if s.Name == fg.Status.ActiveSite && s.ServerUUID != "" {
+			out[normalizeServerUUID(s.ServerUUID)] = true
 		}
-		return ""
-	case v1beta1.SourceConvergencePending:
-		if s.SourceConvergenceReason == v1beta1.SourceReasonProbeFailed || s.SourceConvergenceReason == v1beta1.SourceReasonMutationFailed {
-			return v1beta1.UnstableReasonSourceConvergencePending
+	}
+	for _, uuid := range parseServerUUIDHistory(fg.Annotations[v1beta1.ServerUUIDHistoryAnnotation], nil, types.NamespacedName{})[fg.Status.ActiveSite] {
+		out[normalizeServerUUID(uuid)] = true
+	}
+	return out
+}
+
+// divergenceOwn reports whether s's divergent set is known and holds no
+// transaction under a server_uuid of the active site. One that does is a
+// set the active site issued and no longer has: the active site lost its
+// own transactions and s holds the only copy, which is not s's recovery.
+func divergenceOwn(s v1beta1.SiteStatus, activeUUIDs map[string]bool) bool {
+	if s.DivergentGtid == "" {
+		return false
+	}
+	set, err := mysql.ParseGTIDSet(s.DivergentGtid)
+	if err != nil || len(set) == 0 {
+		return false
+	}
+	for sid := range set {
+		uuid, _, _ := strings.Cut(sid, ":")
+		if activeUUIDs[normalizeServerUUID(uuid)] {
+			return false
 		}
-		return ""
 	}
-	if !s.Replication.Running() {
-		return v1beta1.UnstableReasonReplicationNotRunning
-	}
-	return ""
+	return true
+}
+
+// ownLossAttributed reports whether s's own-transaction loss is known and
+// was found against the active site, which holds the transactions: the
+// reclone repairs it. A loss held only by another site (the primary lacks
+// the transactions too) or restored without its set is not attributed.
+func ownLossAttributed(fg *v1beta1.MysqlFailoverGroup, s v1beta1.SiteStatus) bool {
+	return s.LostGtid != "" && s.LostComparedTo == fg.Status.ActiveSite
 }
 
 // conditionExplained reports whether the waived sites explain a True
-// condition of type name with reason: each waivable reason names a
-// per-site problem, and one of the waived sites must have it. A reason not
-// listed here (a topology alert, a refusal, BootstrapFailed, a clone in
-// progress, RestoreReclonePending, a reason added later) is never waived.
+// condition of type name with reason. A reason not listed here (a topology
+// alert, a refusal, BootstrapFailed, a clone in progress,
+// RestoreReclonePending, a reason added later) is never waived.
 // BootstrapFailed and Bootstrapping stay because a clone involves the
 // active site as its donor, so its failure or progress is not the
-// recipient's alone. The replication reasons are read only from sites
-// observed read-only, which the per-site checks keep non-active.
-func conditionExplained(name, reason string, waived []recoveringSite) bool {
+// recipient's alone. Every site that is not waived is still checked on its
+// own after the conditions; a rule here only has to tie the condition to a
+// waived site, and to rule out what the per-site checks cannot see:
+//   - RecoveryPending summarizes the sites' recovery states: a waived site
+//     must have one (any other gating one fails its site's check).
+//   - ReplicationBroken is written for a read-only site whose replication
+//     threads are stopped: a waived read-only site must not replicate (a
+//     site not waived must).
+//   - ReplicationError is written for a site whose replica status reports
+//     an error, which status.sites[].replicationError publishes from the
+//     same snapshot: a waived site must report one and no core follower
+//     that is not waived may (its threads can run with an error, which
+//     its replication state does not show).
+//   - ReplicationSourceMismatch is written for a read-only follower that
+//     is not source-converged: a waived read-only site must not be.
+//   - SiteUnhealthy, with only the active site writable and no site
+//     unclassified (the per-site checks), means unreachable sites: a
+//     waived site must be unreachable.
+//   - OwnTransactionsLost: a waived site must carry an attributed loss.
+func conditionExplained(fg *v1beta1.MysqlFailoverGroup, name, reason string, waived []recoveringSite) bool {
+	if len(waived) == 0 {
+		return false
+	}
 	has := func(match func(s v1beta1.SiteStatus) bool) bool {
 		for _, w := range waived {
 			if match(w.status) {
@@ -774,25 +903,27 @@ func conditionExplained(name, reason string, waived []recoveringSite) bool {
 		}
 		return false
 	}
-	recovery := func(state v1beta1.SiteRecoveryState) bool {
-		return has(func(s v1beta1.SiteStatus) bool { return s.RecoveryState == state })
-	}
 	switch name {
 	case v1beta1.ConditionRecoveryPending:
 		switch reason {
-		case v1beta1.ReasonRecoveryInProgress:
-			return recovery(v1beta1.RecoveryStateInProgress)
-		case v1beta1.ReasonDivergentTransactions:
-			return recovery(v1beta1.RecoveryStateBlocked)
-		case v1beta1.ReasonOwnTransactionsLost:
-			return recovery(v1beta1.RecoveryStateRecloneRequired)
+		case v1beta1.ReasonRecoveryInProgress, v1beta1.ReasonDivergentTransactions, v1beta1.ReasonOwnTransactionsLost:
+			return has(func(s v1beta1.SiteStatus) bool {
+				return s.RecoveryState != "" && !(s.RecoveryState == v1beta1.RecoveryStateBlocked && s.DivergenceDetectedBy == divergenceDetectedByAudit)
+			})
 		}
 	case v1beta1.ConditionDegraded:
 		switch reason {
-		case v1beta1.ReasonReplicationBroken, v1beta1.ReasonReplicationError:
+		case v1beta1.ReasonReplicationBroken:
 			return has(func(s v1beta1.SiteStatus) bool {
 				return s.State == v1beta1.SiteStateReadOnly && !s.Replication.Running()
 			})
+		case v1beta1.ReasonReplicationError:
+			for _, s := range fg.Status.Sites {
+				if s.Name != fg.Status.ActiveSite && s.ReplicationError != "" && !isWaived(waived, s.Name) && !isReadOnlyReader(fg, s.Name) {
+					return false
+				}
+			}
+			return has(func(s v1beta1.SiteStatus) bool { return s.ReplicationError != "" })
 		case v1beta1.ReasonReplicationSourceMismatch:
 			return has(func(s v1beta1.SiteStatus) bool {
 				return s.State == v1beta1.SiteStateReadOnly && s.SourceConvergenceState != v1beta1.SourceConvergenceConverged
@@ -800,9 +931,7 @@ func conditionExplained(name, reason string, waived []recoveringSite) bool {
 		case v1beta1.ReasonSiteUnhealthy:
 			return has(func(s v1beta1.SiteStatus) bool { return s.State == v1beta1.SiteStateUnreachable })
 		case v1beta1.ReasonOwnTransactionsLost:
-			return has(func(s v1beta1.SiteStatus) bool {
-				return s.LostGtid != "" || s.RecoveryState == v1beta1.RecoveryStateRecloneRequired
-			})
+			return has(func(s v1beta1.SiteStatus) bool { return ownLossAttributed(fg, s) })
 		}
 	}
 	return false
@@ -1140,44 +1269,69 @@ func (m *DeploymentLeaseManager) List(ctx context.Context, fg *v1beta1.MysqlFail
 // HTTP callers must use this group, not combine List with a separate group read.
 // An in-memory operation reservation returns 423 until status can describe it.
 func (m *DeploymentLeaseManager) Snapshot(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (*v1beta1.MysqlFailoverGroup, []DeploymentLeaseView, error) {
+	snap, err := m.GroupSnapshot(ctx, fg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return snap.Group, snap.Leases, nil
+}
+
+// DeploymentGroupSnapshot is one observation of a group for the
+// deployment API: the group, its leases and its admission
+// (AdmissionReason) decided on that group under the admission mutex.
+type DeploymentGroupSnapshot struct {
+	Group             *v1beta1.MysqlFailoverGroup
+	Leases            []DeploymentLeaseView
+	UnstableReason    string
+	NonActiveRecovery []NonActiveSiteRecovery
+}
+
+// GroupSnapshot is Snapshot with the group's admission. The admission is
+// decided after the Lease reads, which can clear a lease refusal the
+// waiver consults, and a stable one is checked against the in-memory
+// operation reservation then: a caller serves this result and does not
+// decide admission again.
+func (m *DeploymentLeaseManager) GroupSnapshot(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (DeploymentGroupSnapshot, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for attempt := 0; attempt < 3; attempt++ {
 		fresh, err := m.fresh(ctx, fg)
 		if err != nil {
-			return nil, nil, err
+			return DeploymentGroupSnapshot{}, err
 		}
 		if err := m.topologyGate(fresh); err != nil {
-			return nil, nil, err
-		}
-		if reason, _ := m.AdmissionReason(fresh); reason == "" {
-			if err := m.gate(fresh); err != nil {
-				return nil, nil, err
-			}
+			return DeploymentGroupSnapshot{}, err
 		}
 		views, err := m.currentHolds(ctx, fresh)
 		if err != nil {
-			return nil, nil, err
+			return DeploymentGroupSnapshot{}, err
 		}
 		_, r, err := m.current(ctx, fresh, "migration")
 		if err != nil {
-			return nil, nil, err
+			return DeploymentGroupSnapshot{}, err
 		}
 		if r != nil && r.State == "active" {
 			views = append([]DeploymentLeaseView{r.DeploymentLeaseView}, views...)
 		}
 		last, err := m.fresh(ctx, fresh)
 		if err != nil {
-			return nil, nil, err
+			return DeploymentGroupSnapshot{}, err
 		}
 		if err := m.topologyGate(last); err != nil {
-			return nil, nil, err
+			return DeploymentGroupSnapshot{}, err
 		}
-		if last.ResourceVersion == fresh.ResourceVersion {
-			return fresh, views, nil
+		if last.ResourceVersion != fresh.ResourceVersion {
+			continue
 		}
+		reason, waived := m.AdmissionReason(fresh)
+		if reason == "" {
+			if err := m.gate(fresh); err != nil {
+				return DeploymentGroupSnapshot{}, err
+			}
+		}
+		return DeploymentGroupSnapshot{Group: fresh, Leases: views, UnstableReason: reason, NonActiveRecovery: waived}, nil
 	}
-	return nil, nil, &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: v1beta1.UnstableReasonTopologyObservationChanged, RetryAfterSeconds: 1}
+	return DeploymentGroupSnapshot{}, &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: v1beta1.UnstableReasonTopologyObservationChanged, RetryAfterSeconds: 1}
 }
 
 func (m *DeploymentLeaseManager) Hold(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (*DeploymentLeaseView, error) {

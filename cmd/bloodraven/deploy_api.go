@@ -281,13 +281,13 @@ func (h *deployAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch handler {
 	case "group":
-		fresh, leases, err := h.leases.Snapshot(ctx, fg)
+		snap, err := h.leases.GroupSnapshot(ctx, fg)
 		if err != nil {
 			deployError(w, err)
 			return
 		}
-		reason, waived := h.leases.AdmissionReason(fresh)
-		response := deployGroupResponse(fresh, leases, reason, waived)
+		fresh := snap.Group
+		response := deployGroupResponse(fresh, snap.Leases, snap.UnstableReason, snap.NonActiveRecovery)
 		var live *controller.ActiveSiteSample
 		if h.activeSample != nil {
 			if s, ok := h.activeSample(client.ObjectKeyFromObject(fresh)); ok {

@@ -252,9 +252,10 @@ func TestDeploymentProbeNonActiveRecovery(t *testing.T) {
 			e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", `{
   "metadata": {"name": "lion", "namespace": "orders"},
   "spec": `+tc.spec+`,
-  "status": {"activeSite": "dc1", "restoreReclones": {"phase": "Draining", "pending": ["dc3"]}, "sites": [
+  "status": {"activeSite": "dc1", "restoreReclones": {"phase": "Draining", "pending": ["dc3"]},
+    "conditions": [{"type": "Bootstrapping", "status": "False", "reason": "BootstrapFailed"}], "sites": [
     {"name": "dc1", "state": "Writable"},
-    {"name": "dc2", "state": "ReadOnly", "replication": "Broken", "recoveryState": "RecoveryBlocked", "divergenceDetectedBy": "OldPrimaryRecovery"},
+    {"name": "dc2", "state": "ReadOnly", "lastProbeAnswer": "ReadOnly", "replication": "Broken", "recoveryState": "RecoveryBlocked", "divergenceDetectedBy": "OldPrimaryRecovery"},
     {"name": "dc3", "state": "ReadOnly", "replication": "Broken", "sourceConvergenceState": "Pending", "sourceConvergenceReason": "RestorePeerHold"}]}
 }`, false)
 			e.rule(t, "get mysqldatabases.shipstream.io -n orders -o json", `{"items": []}`, false)
@@ -265,9 +266,13 @@ func TestDeploymentProbeNonActiveRecovery(t *testing.T) {
 			}
 			start, end := strings.Index(out, "{"), strings.Index(out, "\n}")
 			var got struct {
-				Admit *bool `json:"admitDuringNonActiveRecovery"`
+				Admit         *bool `json:"admitDuringNonActiveRecovery"`
+				Bootstrapping *struct {
+					Reason string `json:"reason"`
+				} `json:"bootstrapping"`
 				Sites []struct {
 					Name                    string `json:"name"`
+					LastProbeAnswer         string `json:"lastProbeAnswer"`
 					RecoveryState           string `json:"recoveryState"`
 					SourceConvergenceReason string `json:"sourceConvergenceReason"`
 					RestoreReclonePending   bool   `json:"restoreReclonePending"`
@@ -279,7 +284,10 @@ func TestDeploymentProbeNonActiveRecovery(t *testing.T) {
 			if got.Admit == nil || *got.Admit != tc.want {
 				t.Fatalf("admitDuringNonActiveRecovery = %v, want %v", got.Admit, tc.want)
 			}
-			if len(got.Sites) != 2 || got.Sites[0].Name != "dc2" || got.Sites[0].RecoveryState != "RecoveryBlocked" || got.Sites[0].RestoreReclonePending ||
+			if got.Bootstrapping == nil || got.Bootstrapping.Reason != "BootstrapFailed" {
+				t.Fatalf("bootstrapping = %+v, want the BootstrapFailed condition", got.Bootstrapping)
+			}
+			if len(got.Sites) != 2 || got.Sites[0].Name != "dc2" || got.Sites[0].LastProbeAnswer != "ReadOnly" || got.Sites[0].RecoveryState != "RecoveryBlocked" || got.Sites[0].RestoreReclonePending ||
 				got.Sites[1].Name != "dc3" || got.Sites[1].SourceConvergenceReason != "RestorePeerHold" || !got.Sites[1].RestoreReclonePending {
 				t.Fatalf("nonActiveSites = %+v", got.Sites)
 			}
