@@ -28,6 +28,9 @@ import (
 type pfFakeTopology struct {
 	mu sync.Mutex
 
+	// recordSequence is the number RecordPlannedPromotion reports.
+	recordSequence int64
+
 	heldRun  string
 	holdMode bool
 	// hydrateHold, when set, is what EnsureClaim hydrates into an empty
@@ -301,15 +304,19 @@ func (f *pfFakeTopology) Promote(ctx context.Context, ref PlannedRunRef, _ *v1be
 	return PromoteOutcome{Kind: PromoteConfirmed, Stage: PromotionStageWritable, TargetReachable: true, MayHaveWritten: true}, nil
 }
 
-func (f *pfFakeTopology) RecordPlannedPromotion(_ context.Context, ref PlannedRunRef, _ time.Time, _ string) error {
+func (f *pfFakeTopology) RecordPlannedPromotion(_ context.Context, ref PlannedRunRef, _ time.Time, _ string) (int64, error) {
 	if err := f.guard(ref); err != nil {
-		return err
+		return 0, err
 	}
 	f.note("record")
 	if f.record != nil {
-		return f.record(ref)
+		if err := f.record(ref); err != nil {
+			return 0, err
+		}
 	}
-	return nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.recordSequence, nil
 }
 
 func (f *pfFakeTopology) ApplyDNS(_ context.Context, ref PlannedRunRef) (v1beta1.PlannedFailoverDNSState, error) {

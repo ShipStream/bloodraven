@@ -370,7 +370,7 @@ func plannedSourceLeftFencedStanding(fg *v1beta1.MysqlFailoverGroup, now time.Ti
 		return false
 	}
 	rec, _, _ := EffectiveFailoverRecord(fg, now)
-	if rec.LastFailover.After(plannedRunStartTime(pf).UTC().Truncate(time.Second)) {
+	if failoverRecordedAfterRun(rec, pf) {
 		return false
 	}
 	for i := range fg.Status.Sites {

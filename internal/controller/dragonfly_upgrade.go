@@ -737,7 +737,7 @@ func (r *MysqlFailoverGroupReconciler) startDragonflySnapshotUpgrade(ctx context
 	now := metav1.Now()
 	// Every promotion recorded after this read numbers above it, whatever
 	// the clock of the process that records it.
-	seq := failoverSequenceFloor(fg)
+	seq := FailoverSequenceFloor(fg)
 	st := &v1beta1.DragonflyUpgradeStatus{
 		Phase:            v1beta1.DragonflyUpgradePhasePending,
 		SourceImage:      d.source,

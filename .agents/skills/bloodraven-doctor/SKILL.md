@@ -161,7 +161,7 @@ Sections 4, 5 and 10 keep their symptoms, probes, hard stops and actions here. T
   - a template rollout that waits (`DragonflyRolloutStalled`, log `dragonfly rollout: waiting`);
   - client connections on an old master (`client-kill: source unreachable; skipping`);
   - emergency promotion: `(sessions lost)`, `REPLICAOF NO ONE failed`, `promotion outcome unconfirmed`, `promotion failed`, `request coalesced` and the other skip messages, `dragonfly gate busy; retrying` (Warning `DragonflyPromotionDeferred`), a planned failover's `dragonfly.takeover.state: Failed` with `unconfirmed`, and how long each may take;
-  - snapshot-restore upgrades (`spec.dragonfly.upgradeStrategy: SnapshotRestore`): a run that does not start (`DragonflyUpgradeDeferred`), a `Failed` run and its reasons (`ActiveSiteChanged`, `SpecChanged`, `DragonflyDisabled`, `TimedOut`), and how to retry one.
+  - snapshot-restore upgrades (`spec.dragonfly.upgradeStrategy: SnapshotRestore`): a run that does not start (`DragonflyUpgradeDeferred`), a `Failed` run and its reasons (`ActiveSiteChanged`, decided by failover record `sequence` against `upgrade.failoverSequence`; `SpecChanged`, `DragonflyDisabled`, `TimedOut`), and how to retry one.
 - **Hard stops** (the reference bullets give the reasons and the exceptions):
   - Never run `REPLICAOF` by hand on a replica that kept the cache while its master restarted: it empties the replica.
   - Never promote by hand with `REPLICAOF NO ONE` while another site still answers as master: it keeps only what that replica holds. Fix the replica's link instead.

@@ -478,13 +478,17 @@ type TopologyManager struct {
 	// promotions from applying out of order. Protected by mu once running.
 	lastFailoverLocal bool
 	failoverCooldown  time.Duration
-	// lastFailoverSequence is the sequence of the record lastFailover and
-	// lastFailoverTarget hold (0: unsequenced). failoverSequence is the
-	// highest sequence this manager has restored, carried or allocated;
-	// recordPromotion numbers the next promotion above it. Both protected
-	// by mu once running.
+	// lastFailoverSequence is the number of the record lastFailover and
+	// lastFailoverTarget hold (0: unnumbered). sequencer numbers the
+	// group's promotions in this process (FailoverSequencer); the runner
+	// shares one among the group's managers. cooldownAnchor is the later
+	// stamp of a durable copy the restore did not take the record from: the
+	// cooldown runs from it when it is later than lastFailover, as it did
+	// when the restore took the later stamp, until this process records a
+	// promotion. All protected by mu once running.
 	lastFailoverSequence int64
-	failoverSequence     int64
+	sequencer            *FailoverSequencer
+	cooldownAnchor       time.Time
 
 	// lastActiveSite is the last site this process saw or made the group's
 	// unique writable primary-candidate, restored from status.activeSite at
@@ -838,10 +842,12 @@ type TopologyManager struct {
 	// plannedGateRunID and plannedGateAttemptAt rate-limit a waiting
 	// run's follower-mutation gate attempts. lastPlannedRunRecorded is the
 	// run whose promotion RecordPlannedPromotion last recorded (idempotence
-	// per runId). Protected by mu.
+	// per runId), and lastPlannedRunSequence the number its record took.
+	// Protected by mu.
 	plannedGateRunID       string
 	plannedGateAttemptAt   time.Time
 	lastPlannedRunRecorded string
+	lastPlannedRunSequence int64
 
 	// followerMutationGate is the admission barrier between follower
 	// mutations (recovery drain, old-primary recovery, source convergence)
@@ -1306,13 +1312,88 @@ func (tm *TopologyManager) SetLastFailover(t time.Time) {
 	tm.lastFailoverLocal = false
 }
 
-// SetLastFailoverSequence restores the sequence of the restored failover
-// record (0: unsequenced) and floor, the highest sequence either durable
-// copy holds; the next promotion is numbered above both. Called once at
-// startup, with SetLastFailover.
+// SetLastFailoverSequence restores the number of the restored failover
+// record (0: unnumbered) and floor, the highest number the group holds
+// (FailoverSequenceFloor); the next promotion is numbered above both.
+// Called once at startup, with SetLastFailover.
 func (tm *TopologyManager) SetLastFailoverSequence(seq, floor int64) {
+	if !validFailoverSequence(seq) {
+		seq = 0
+	}
 	tm.lastFailoverSequence = seq
-	tm.failoverSequence = max(tm.failoverSequence, seq, floor)
+	s := tm.sequencerLocked()
+	s.observe(seq)
+	s.observe(floor)
+}
+
+// SetFailoverSequencer gives the manager the group's sequencer in this
+// process. Call at startup, before Run.
+func (tm *TopologyManager) SetFailoverSequencer(s *FailoverSequencer) {
+	if s == nil || s == tm.sequencer {
+		return
+	}
+	if tm.sequencer != nil {
+		// Numbers the manager already saw are kept.
+		s.observe(tm.sequencer.highest())
+	}
+	tm.sequencer = s
+}
+
+// sequencerLocked is tm's sequencer, made on first use. Must hold mu once
+// running.
+func (tm *TopologyManager) sequencerLocked() *FailoverSequencer {
+	if tm.sequencer == nil {
+		tm.sequencer = NewFailoverSequencer()
+	}
+	return tm.sequencer
+}
+
+// renumberAboveForeignFailover handles a number fg holds that this process
+// never gave or saw (FailoverSequenceFloor above the group's sequencer): an
+// operator process that led before this one numbered it, and its write
+// landed after this process restored (a leader that lost its lease with a
+// write in flight). That process's promotions came before this leader's,
+// but its number can be the higher, and every writer would then keep its
+// record over this process's newer one. When the manager's record is one
+// this process recorded (lastFailoverLocal), it takes the next number
+// above and both copies are written again; otherwise the number is only
+// observed, so the next promotion numbers above it. Returns whether it
+// renumbered. Called after a status write, only while this process leads.
+func (tm *TopologyManager) renumberAboveForeignFailover(fg *v1beta1.MysqlFailoverGroup) bool {
+	foreign := FailoverSequenceFloor(fg)
+	tm.mu.Lock()
+	seq := tm.sequencerLocked()
+	if foreign <= seq.highest() {
+		tm.mu.Unlock()
+		return false
+	}
+	seq.observe(foreign)
+	current := tm.inMemoryFailoverRecordLocked()
+	if !tm.lastFailoverLocal || current.IsZero() {
+		tm.mu.Unlock()
+		return false
+	}
+	n := seq.next()
+	if n == 0 {
+		tm.mu.Unlock()
+		return false
+	}
+	tm.lastFailoverSequence = n
+	current.Sequence = n
+	tm.desiredFailoverState = &current
+	tm.failoverStateDirty = true
+	tm.statusWriteFailed = true
+	if tm.statusRetrySnapshot != nil {
+		snap := *tm.statusRetrySnapshot
+		snap.LastFailover, snap.LastFailoverTarget, snap.LastFailoverSequence, snap.PromotionGtidExecuted =
+			tm.lastFailover, tm.lastFailoverTarget, n, tm.promotionGtidExecuted
+		tm.statusRetrySnapshot = &snap
+	}
+	tm.mu.Unlock()
+	tm.logger.Warn("renumbered the failover record above a number another operator process gave",
+		"fg", tm.cfg.Name, "target", current.LastFailoverTarget, "lastFailover", current.LastFailover,
+		"sequence", n, "foreignSequence", foreign)
+	return true
 }
 
 // SetFailoverStateRecorder wires the out-of-band anti-flap store. Call once
@@ -1338,8 +1419,10 @@ func (tm *TopologyManager) recordFailover(ctx context.Context, now time.Time, ta
 // source is published to the poll (handoffFencedSource) in the critical
 // section that moves the authority epoch: a poll that started before the
 // promotion is discarded at its epoch check and cannot consume it with a
-// read from before the fence.
-func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, target, promotionGtid, fencedSource string) {
+// read from before the fence. It returns the number the record took, or 0
+// when it was ignored as an older local sample (or the sequencer is
+// exhausted).
+func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, target, promotionGtid, fencedSource string) int64 {
 	rec := FailoverRecord{LastFailover: now, LastFailoverTarget: target, PromotionGtidExecuted: promotionGtid}
 	if len(promotionGtid) > maxPromotionGtidAnnotationBytes {
 		tm.logger.Error("promotion watermark too large for the out-of-band failover record; only the status copy carries it",
@@ -1368,42 +1451,50 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 	// lock, so an older local sample can arrive second. The bookkeeping
 	// fields above stay last-writer-wins because they describe what this
 	// process just did and feed old-primary recovery.
+	// lastFailoverLocal is set only for a record stamped by this process's
+	// clock (a promotion it recorded, or one a retired manager of it
+	// recorded), so a stamp from another process never refuses one.
 	//
-	// An accepted record takes the next sequence under this lock, so two
-	// promotions of one process never share one, and the sequence order of
-	// its records is the order above. The durable copies are merged by
-	// that sequence, not by their stamps, so a process whose clock runs
+	// An accepted record takes the next number of the group's sequencer
+	// under this lock (a re-recorded event keeps its number), so its
+	// numbers follow the order above, and the anti-flap pair and the
+	// durable record always move together. The durable copies are merged
+	// by that number, not by their stamps, so a process whose clock runs
 	// behind the one that wrote the restored record still moves it forward.
-	ignoredOlderLocal := false
 	currentFailover, currentTarget := tm.lastFailover, tm.lastFailoverTarget
-	acceptLocal := !tm.lastFailoverLocal || !tm.lastFailover.After(now)
-	// Same monotone rule for the durable record.
-	acceptDurable := tm.desiredFailoverState == nil || !tm.desiredFailoverState.LastFailover.After(now)
-	if acceptLocal || acceptDurable {
-		tm.failoverSequence++
-		rec.Sequence = tm.failoverSequence
-	}
-	if acceptLocal {
+	accepted := !tm.lastFailoverLocal || !tm.lastFailover.After(now)
+	exhausted := false
+	if accepted {
+		current := FailoverRecord{LastFailover: tm.lastFailover, LastFailoverTarget: tm.lastFailoverTarget, Sequence: tm.lastFailoverSequence}
+		if rec.sameEvent(current) && current.Sequence > 0 {
+			rec.Sequence = current.Sequence
+		} else {
+			rec.Sequence = tm.sequencerLocked().next()
+			exhausted = rec.Sequence == 0
+		}
 		tm.lastFailover = now
 		tm.lastFailoverTarget = target
 		tm.lastFailoverSequence = rec.Sequence
 		tm.lastFailoverLocal = true
-	} else {
-		ignoredOlderLocal = true
-	}
-	if acceptDurable {
+		tm.cooldownAnchor = time.Time{}
 		cp := rec
 		tm.desiredFailoverState = &cp
 		tm.failoverStateDirty = true
 	}
 	tm.mu.Unlock()
-	if ignoredOlderLocal {
+	if !accepted {
 		tm.logger.Warn("ignored out-of-order local failover record",
 			"target", target, "lastFailover", now,
 			"currentTarget", currentTarget, "currentLastFailover", currentFailover)
+		return 0
+	}
+	if exhausted {
+		tm.logger.Error("failover sequence exhausted; the failover record is left unnumbered",
+			"fg", tm.cfg.Name, "target", target, "maxSequence", v1beta1.MaxFailoverSequence)
 	}
 
 	tm.flushFailoverState(ctx, true)
+	return rec.Sequence
 }
 
 // flushFailoverState writes the newest anti-flap record through the
@@ -3194,6 +3285,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		tm.mu.RLock()
 		promotedSite := tm.promotedSite
 		lastFailover := tm.lastFailover
+		if tm.cooldownAnchor.After(lastFailover) {
+			lastFailover = tm.cooldownAnchor
+		}
 		tm.mu.RUnlock()
 		if promotedSite != "" {
 			tm.clearKeyringRotationBlockedDirty()

@@ -454,6 +454,7 @@ type DragonflyUpgradeStatus struct {
 	// with startTime instead.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=9007199254740991
 	FailoverSequence *int64 `json:"failoverSequence,omitempty"`
 
 	// SnapshotTime is when SAVE completed successfully.

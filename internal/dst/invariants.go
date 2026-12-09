@@ -58,19 +58,8 @@ func (r *trialRunner) lastKnownTarget() string {
 	if r.currentTarget != "" {
 		return r.currentTarget
 	}
-	statusRecord := controller.FailoverRecord{}
-	if r.persisted != nil {
-		statusRecord = controller.FailoverRecord{
-			LastFailover:       r.persisted.LastFailover,
-			LastFailoverTarget: r.persisted.LastFailoverTarget,
-			Sequence:           r.persisted.LastFailoverSequence,
-		}
-	}
-	oobRecord := controller.FailoverRecord{}
-	if r.persistedFailover != nil {
-		oobRecord = *r.persistedFailover
-	}
-	return controller.NewerFailoverRecord(statusRecord, oobRecord).LastFailoverTarget
+	rec, _, _ := controller.EffectiveFailoverRecord(r.failoverRecordView(), r.clk.Now())
+	return rec.LastFailoverTarget
 }
 
 // splitBrainResolvable reports whether the operator has an automatic path out
@@ -696,9 +685,10 @@ func (r *trialRunner) armPromotion(target string, at time.Time) {
 // armRecordedPromotion arms a planned run's promotion when its Publishing
 // record commits, with the run's confirmation time. The record can commit
 // long after the promotion (a status outage), and after a later promotion
-// by another actor was armed. The operator's failover record is
-// timestamp-monotonic (the run's terminal write and the snapshot merge both
-// refuse to move it to an older failover), so the late record of an older
+// by another actor was armed. The operator's failover record never moves
+// to an older failover (the run's terminal write and the snapshot merge
+// both merge by mergeFailoverRecord; on the simulator's one clock the
+// number order is the time order), so the late record of an older
 // promotion changes neither the operator's target nor what a restart must
 // rehydrate, and it is not armed over the newer one.
 func (r *trialRunner) armRecordedPromotion(target string, confirmedAt time.Time) {

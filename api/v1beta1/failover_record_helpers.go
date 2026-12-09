@@ -2,6 +2,12 @@ package v1beta1
 
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+// MaxFailoverSequence is the highest failover record sequence the API
+// accepts (status.lastFailover.sequence and every copy of it): 2^53-1, the
+// largest integer every JSON reader holds exactly. A stored number above it
+// is malformed, and an operator that reached it numbers no further record.
+const MaxFailoverSequence int64 = 1<<53 - 1
+
 // LastFailoverTime returns status.lastFailover.time, nil without a record.
 func (s *MysqlFailoverGroupStatus) LastFailoverTime() *metav1.Time {
 	if s.LastFailover == nil {

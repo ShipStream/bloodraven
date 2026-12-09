@@ -364,8 +364,8 @@ func (s *simPlannedStore) MergeSnapshot(snap controller.TopologySnapshot) error 
 	}
 	next := *computed.DeepCopy()
 	// As updateCRStatus's second step: status.lastFailover starts from the
-	// live record and the snapshot's is merged over it under the
-	// timestamp-monotonic rule; observedGeneration never moves back.
+	// live record and the snapshot's is merged over it by the failover
+	// record merge; observedGeneration never moves back.
 	live := *fresh.DeepCopy()
 	controller.MergeTopologySnapshotStatus(&live, snap)
 	next.LastFailover = live.LastFailover
@@ -616,7 +616,7 @@ func (s *simPlannedStore) ConsumeRequest(_ context.Context, base *v1beta1.MysqlF
 // MarkDeadlineStart records now for (kind, runID) unless the annotation
 // already names runID, and returns the durable start.
 func (s *simPlannedStore) MarkDeadlineStart(_ context.Context, base *v1beta1.MysqlFailoverGroup,
-	kind controller.DeadlineKind, runID string, now time.Time) (time.Time, controller.WriteOutcome, error) {
+	kind controller.DeadlineKind, runID string, now time.Time, sequence int64) (time.Time, controller.WriteOutcome, error) {
 	key := kind.Annotation()
 	if key == "" {
 		return time.Time{}, controller.WriteNotCommitted, fmt.Errorf("unknown deadline kind %q", kind)
@@ -628,7 +628,7 @@ func (s *simPlannedStore) MarkDeadlineStart(_ context.Context, base *v1beta1.Mys
 			return nil
 		}
 		start = now.UTC().Truncate(time.Second)
-		return map[string]string{key: controller.FormatDeadlineStart(runID, start)}
+		return map[string]string{key: controller.FormatDeadlineStartWithSequence(runID, start, sequence)}
 	})
 	if out != controller.WriteCommitted {
 		return time.Time{}, out, err

@@ -127,13 +127,16 @@ type plannedClaim struct {
 	baseline              FailoverRecordRef  // second precision, compared with sameFailoverRecord
 	needsReprove          bool               // hydrated: re-prove before the next side effect
 	provisional           bool               // Fencing write not yet Committed
-	promotion             *recordedPromotion // {confirmedAt} only; the watermark always comes from the run's fence.gtidSet
+	promotion             *recordedPromotion // {confirmedAt, sequence} only; the watermark always comes from the run's fence.gtidSet
 }
 
 // recordedPromotion is what RecordPlannedPromotion leaves on the claim, so
-// a replacement manager of the same process applies it before Run.
+// a replacement manager of the same process applies it before Run: the
+// confirmation time and the number the run's record was given (0 until
+// the manager has numbered it).
 type recordedPromotion struct {
 	confirmedAt time.Time
+	sequence    int64
 }
 
 // PlannedClaimView is a copy of a held claim, for tests and the
@@ -411,6 +414,7 @@ func (tm *TopologyManager) claimPlannedFailover(ctx context.Context, req Planned
 	d, polled, decided := tm.plannedClaimRefusalLocked(req)
 	epoch := tm.authorityEpoch
 	inMemory := newFailoverRecordRef(tm.lastFailover, tm.lastFailoverTarget)
+	inMemory.Sequence = tm.lastFailoverSequence
 	tm.mu.RUnlock()
 	if decided {
 		return d, nil
@@ -584,78 +588,125 @@ func fillWireRegisteredManager(tm *TopologyManager, w ManagerWiring) {
 	// one (OPEN-2). The predecessor's own record was carried above, and
 	// the engine records the run into this manager again.
 	if pf := w.HydrateFrom; pf != nil && pf.RunID == held.runID && pf.Fence != nil && pf.Fence.GtidSet != nil {
-		tm.applyPlannedPromotionLocked(held.promotion.confirmedAt, held.target, *pf.Fence.GtidSet)
+		tm.applyPlannedPromotionLocked(held.promotion.confirmedAt, held.target, *pf.Fence.GtidSet, held.promotion.sequence)
 	}
 }
 
 // CarryRetiredFailoverRecord brings old's in-memory failover record into
-// tm under the timestamp-monotonic rule (DST-1): a retiring manager's
-// ordered-update handoff, recorded only in its memory and dropped from
-// status (a replaced manager's status writes are discarded) and from the
-// out-of-band store (its flush retries stop with its Run), would otherwise
-// be lost to the replacement, which could then promote inside the cooldown
-// or name the wrong last failover target. It takes old's lock, then tm's,
-// never both; the runner calls it at registration and again after the
-// retired manager's update workers exit.
+// tm under the failover record order (mergeFailoverRecord, DST-1): a
+// retiring manager's ordered-update handoff, recorded only in its memory
+// and dropped from status (a replaced manager's status writes are
+// discarded) and from the out-of-band store (its flush retries stop with
+// its Run), would otherwise be lost to the replacement, which could then
+// promote inside the cooldown or name the wrong last failover target. It
+// takes old's lock, then tm's, never both; the runner calls it at
+// registration and again after the retired manager's update workers exit.
 func CarryRetiredFailoverRecord(tm, old *TopologyManager) bool {
 	if tm == nil || old == nil || tm == old {
 		return false
 	}
-	rec, ok := old.failoverRecordSnapshot()
+	rec, ok := old.retiredFailoverRecord()
 	if !ok {
 		return false
 	}
 	return tm.carryFailoverRecord(rec)
 }
 
-// failoverRecordSnapshot is tm's in-memory failover triple.
-func (tm *TopologyManager) failoverRecordSnapshot() (FailoverRecord, bool) {
+// RetiredFailoverRecord is a retiring manager's in-memory failover record,
+// and whether this process's clock stamped it (a promotion a manager of
+// this process recorded) rather than another process's (a restored or
+// re-applied record).
+type RetiredFailoverRecord struct {
+	FailoverRecord
+	Local bool
+}
+
+// KeepNewerRetiredFailover replaces *stash with rec when rec is newer by the
+// failover record order, or fills its number and watermark when rec is the
+// same event. The runner's retired-record stash and the simulator's use it.
+func KeepNewerRetiredFailover(stash **RetiredFailoverRecord, rec RetiredFailoverRecord) {
+	if *stash == nil || compareFailoverRecords(rec.FailoverRecord, (*stash).FailoverRecord) > 0 {
+		cp := rec
+		*stash = &cp
+		return
+	}
+	cur := **stash
+	cur.FailoverRecord = mergeFailoverRecord(cur.FailoverRecord, rec.FailoverRecord, tieKeepsStored)
+	*stash = &cur
+}
+
+// retiredFailoverRecord is tm's in-memory failover record, as a carry
+// takes it.
+func (tm *TopologyManager) retiredFailoverRecord() (RetiredFailoverRecord, bool) {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	if tm.lastFailover.IsZero() || tm.lastFailoverTarget == "" {
-		return FailoverRecord{}, false
+		return RetiredFailoverRecord{}, false
 	}
+	return RetiredFailoverRecord{FailoverRecord: tm.inMemoryFailoverRecordLocked(), Local: tm.lastFailoverLocal}, true
+}
+
+// failoverRecordSnapshot is tm's in-memory failover record.
+func (tm *TopologyManager) failoverRecordSnapshot() (FailoverRecord, bool) {
+	rec, ok := tm.retiredFailoverRecord()
+	return rec.FailoverRecord, ok
+}
+
+// inMemoryFailoverRecordLocked is tm's in-memory failover record. Must hold mu.
+func (tm *TopologyManager) inMemoryFailoverRecordLocked() FailoverRecord {
 	return FailoverRecord{LastFailover: tm.lastFailover, LastFailoverTarget: tm.lastFailoverTarget,
-		PromotionGtidExecuted: tm.promotionGtidExecuted, Sequence: tm.lastFailoverSequence}, true
+		PromotionGtidExecuted: tm.promotionGtidExecuted, Sequence: tm.lastFailoverSequence}
 }
 
 // carryFailoverRecord applies rec iff it is strictly newer than tm's record
-// (compareFailoverRecords; an equal one is the same event or loses the tie,
-// as in applyPlannedPromotionLocked), and marks it for tm's next status
-// write and out-of-band flush, which persist it. Either way tm numbers its
-// next promotion above rec's sequence: the retired manager may have
-// allocated it after tm restored its counter from the durable copies.
-func (tm *TopologyManager) carryFailoverRecord(rec FailoverRecord) bool {
+// (compareFailoverRecords; an equal one is the same event or loses the tie)
+// and marks it for tm's next status write and out-of-band flush, which
+// persist it; the same event only lends tm's record a number it lacks. The
+// record stays stamped by this process's clock only if it was in the
+// retired manager (rec.Local), so a restored record from another clock
+// never refuses a later local promotion (recordPromotion). The number is
+// observed whatever happens: the group's managers share a sequencer, and a
+// manager wired without it still never gives the number again.
+func (tm *TopologyManager) carryFailoverRecord(rec RetiredFailoverRecord) bool {
 	if rec.LastFailover.IsZero() || rec.LastFailoverTarget == "" {
 		return false
 	}
+	tm.mu.Lock()
+	tm.sequencerLocked().observe(rec.Sequence)
+	tm.mu.Unlock()
 	if tm.getSite(rec.LastFailoverTarget) == nil {
 		// A site the replacement's configuration no longer has (removed
 		// or renamed): startup rejects such a durable record, and a
 		// carried one would name a site nothing can reach (K076).
 		tm.logger.Info("not carrying a retired topology manager's failover record: its target is no longer a site",
-			"target", rec.LastFailoverTarget, "lastFailover", rec.LastFailover)
+			"target", rec.LastFailoverTarget, "lastFailover", rec.LastFailover, "sequence", rec.Sequence)
 		return false
 	}
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	tm.failoverSequence = max(tm.failoverSequence, rec.Sequence)
-	current := FailoverRecord{LastFailover: tm.lastFailover, LastFailoverTarget: tm.lastFailoverTarget, Sequence: tm.lastFailoverSequence}
-	if !tm.lastFailover.IsZero() && compareFailoverRecords(rec, current) <= 0 {
+	current := tm.inMemoryFailoverRecordLocked()
+	if !tm.lastFailover.IsZero() && compareFailoverRecords(rec.FailoverRecord, current) <= 0 {
+		if rec.sameEvent(current) {
+			tm.lastFailoverSequence = mergeFailoverRecord(current, rec.FailoverRecord, tieKeepsStored).Sequence
+		}
 		return false
 	}
 	tm.lastFailover, tm.lastFailoverTarget = rec.LastFailover, rec.LastFailoverTarget
 	tm.lastFailoverSequence = rec.Sequence
-	tm.lastFailoverLocal = true
+	tm.lastFailoverLocal = rec.Local
+	tm.cooldownAnchor = time.Time{}
 	tm.nameActiveSiteLocked(rec.LastFailoverTarget, true)
 	if rec.PromotionGtidExecuted != "" {
 		tm.promotionGtidExecuted = rec.PromotionGtidExecuted
 		tm.groupHasData = true
 	}
 	tm.deploymentAuthorityLocked(rec.LastFailoverTarget)
-	if tm.desiredFailoverState == nil || compareFailoverRecords(rec, *tm.desiredFailoverState) > 0 {
-		cp := rec
-		tm.desiredFailoverState = &cp
+	desired := rec.FailoverRecord
+	if tm.desiredFailoverState != nil {
+		desired = mergeFailoverRecord(*tm.desiredFailoverState, rec.FailoverRecord, tieKeepsStored)
+	}
+	if tm.desiredFailoverState == nil || desired != *tm.desiredFailoverState {
+		tm.desiredFailoverState = &desired
 		tm.failoverStateDirty = true
 	}
 	// The next poll writes status even with nothing else changed, and a
@@ -668,36 +719,47 @@ func (tm *TopologyManager) carryFailoverRecord(rec FailoverRecord) bool {
 		tm.statusRetrySnapshot = &snap
 	}
 	tm.logger.Info("carried a retired topology manager's failover record",
-		"target", rec.LastFailoverTarget, "lastFailover", rec.LastFailover)
+		"target", rec.LastFailoverTarget, "lastFailover", rec.LastFailover, "sequence", rec.Sequence)
 	return true
 }
 
 // applyPlannedPromotionLocked brings a planned promotion recorded
 // elsewhere (the claim, or the run's durable Publishing or Succeeded
-// record) into this manager's failover record under the timestamp-monotonic
-// rule: it applies iff confirmedAt is not before the current lastFailover
-// (second precision) and, on equal times, only when the target matches (an
-// idempotent re-apply, which keeps the record's sequence). The run does not
-// record its promotion's sequence, so a promotion applied over another
-// record is unsequenced: the durable copies order it by time, as before
-// sequences, rather than numbering it above a record it may be older than.
-// Must hold tm.mu.
-func (tm *TopologyManager) applyPlannedPromotionLocked(confirmedAt time.Time, target, watermark string) bool {
+// record) into this manager's failover record: {confirmedAt, target,
+// watermark, seq}, where seq is the number the run's promotion was given
+// (status.plannedFailover.promotion.failoverSequence, the
+// planned-failover-confirmed annotation, or the claim), 0 for a run an
+// older operator recorded. It applies iff the run's record is newer than
+// the current one by the failover record order (by number when both are
+// numbered, so a faster leader's stamp on the run cannot put it back over
+// a later failover); the same event only fills the number. Must hold
+// tm.mu.
+func (tm *TopologyManager) applyPlannedPromotionLocked(confirmedAt time.Time, target, watermark string, seq int64) bool {
 	if confirmedAt.IsZero() || target == "" {
 		return false
 	}
-	at := confirmedAt.UTC().Truncate(time.Second)
-	cur := tm.lastFailover.UTC().Truncate(time.Second)
+	if !validFailoverSequence(seq) {
+		seq = 0
+	}
+	run := FailoverRecord{LastFailover: confirmedAt.UTC().Truncate(time.Second), LastFailoverTarget: target,
+		PromotionGtidExecuted: watermark, Sequence: seq}
+	tm.sequencerLocked().observe(seq)
+	current := tm.inMemoryFailoverRecordLocked()
 	switch {
-	case at.Before(cur):
+	case tm.lastFailover.IsZero():
+	case run.sameEvent(current):
+		tm.lastFailoverSequence = max(current.Sequence, seq)
+	case compareFailoverRecords(run, current) <= 0:
 		return false
-	case at.Equal(cur) && !tm.lastFailover.IsZero() && tm.lastFailoverTarget != target:
-		return false
+	default:
+		tm.lastFailoverSequence = seq
+		tm.lastFailoverLocal = false
+		tm.cooldownAnchor = time.Time{}
 	}
-	if !at.Equal(cur) || tm.lastFailoverTarget != target {
-		tm.lastFailoverSequence = 0
+	if tm.lastFailover.IsZero() {
+		tm.lastFailoverSequence = seq
 	}
-	tm.lastFailover, tm.lastFailoverTarget = at, target
+	tm.lastFailover, tm.lastFailoverTarget = run.LastFailover, target
 	tm.nameActiveSiteLocked(target, true)
 	if watermark != "" {
 		tm.promotionGtidExecuted = watermark
@@ -805,12 +867,13 @@ func plannedFenceAttributableEnd(fg *v1beta1.MysqlFailoverGroup) (pf *v1beta1.Pl
 
 // restorePlannedFailoverState brings the latest planned-failover run into
 // a new manager from view, the start's uncached read (nil: nothing):
-//   - a run that ended Succeeded (or is Publishing) applies its promotion
-//     iff its confirmedAt is not before the restored lastFailover and, on
-//     equal times, only when the target matches (an idempotent re-apply);
+//   - a run that ended Succeeded (or is Publishing) applies its promotion,
+//     numbered as the run recorded it, iff it is newer than the restored
+//     record by the failover record order (applyPlannedPromotionLocked);
 //   - a run that ended SourceLeftFenced with its own, attributable fence
 //     names its source for re-assert (§6.5), unless a failover recorded
-//     after the run started has moved authority since.
+//     after the run started (failoverRecordedAfterRun) has moved authority
+//     since.
 func (r *TopologyManagerRunner) restorePlannedFailoverState(tm *TopologyManager, view *v1beta1.MysqlFailoverGroup, nn types.NamespacedName) {
 	if view == nil {
 		return
@@ -823,22 +886,27 @@ func (r *TopologyManagerRunner) restorePlannedFailoverState(tm *TopologyManager,
 	defer tm.mu.Unlock()
 	confirmed := pf.Phase == v1beta1.PlannedFailoverPhasePublishing ||
 		(pf.Result != nil && pf.Result.Outcome == v1beta1.PlannedFailoverOutcomeSucceeded)
+	confirmedAnnotation := view.GetAnnotations()[v1beta1.PlannedFailoverConfirmedAnnotation]
 	if confirmed && pf.Promotion != nil && pf.Promotion.ConfirmationTime != nil && pf.Fence != nil && pf.Fence.GtidSet != nil {
-		tm.applyPlannedPromotionLocked(pf.Promotion.ConfirmationTime.Time, pf.TargetSite, *pf.Fence.GtidSet)
+		seq := pf.Promotion.FailoverSequence
+		if seq == 0 {
+			seq = deadlineStartSequence(confirmedAnnotation, pf.RunID)
+		}
+		tm.applyPlannedPromotionLocked(pf.Promotion.ConfirmationTime.Time, pf.TargetSite, *pf.Fence.GtidSet, seq)
 	} else if pf.Phase == v1beta1.PlannedFailoverPhasePromoting && pf.Promotion != nil && pf.Fence != nil && pf.Fence.GtidSet != nil {
 		// A confirmed tail that released its claim before Publishing
-		// committed left its confirmation in the planned-failover-confirmed
-		// annotation (K014): the run's record may not be durable yet.
-		if at, ok := parseDeadlineStart(view.GetAnnotations()[v1beta1.PlannedFailoverConfirmedAnnotation], pf.RunID); ok {
-			tm.applyPlannedPromotionLocked(at, pf.TargetSite, *pf.Fence.GtidSet)
+		// committed left its confirmation, and its record's number, in the
+		// planned-failover-confirmed annotation (K014): the run's record
+		// may not be durable yet.
+		if at, ok := parseDeadlineStart(confirmedAnnotation, pf.RunID); ok {
+			tm.applyPlannedPromotionLocked(at, pf.TargetSite, *pf.Fence.GtidSet, deadlineStartSequence(confirmedAnnotation, pf.RunID))
 		}
 	}
 	src, ok := plannedFenceAttributableEnd(view)
 	if !ok {
 		return
 	}
-	started := plannedRunStartTime(src).UTC().Truncate(time.Second)
-	if tm.lastFailover.UTC().Truncate(time.Second).After(started) {
+	if failoverRecordedAfterRun(tm.inMemoryFailoverRecordLocked(), src) {
 		return
 	}
 	tm.nameFencedSourceLocked(src.RunID, src.SourceSite, src.Fence.SourceServerUUID, plannedFenceGtidString(src))

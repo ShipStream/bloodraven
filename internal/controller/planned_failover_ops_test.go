@@ -653,8 +653,11 @@ func TestPlannedFacade_RequiresClaim(t *testing.T) {
 			_, err := f.topo.Rollback(context.Background(), f.ref, opsRun(v1beta1.PlannedFailoverPhaseRollingBack))
 			return err
 		},
-		"Record": func() error { return f.topo.RecordPlannedPromotion(context.Background(), f.ref, f.clk.Now(), opsF) },
-		"DNS":    func() error { _, err := f.topo.ApplyDNS(context.Background(), f.ref); return err },
+		"Record": func() error {
+			_, err := f.topo.RecordPlannedPromotion(context.Background(), f.ref, f.clk.Now(), opsF)
+			return err
+		},
+		"DNS": func() error { _, err := f.topo.ApplyDNS(context.Background(), f.ref); return err },
 	}
 	for name, call := range calls {
 		if err := call(); !errors.Is(err, errClaimLost) {
@@ -1055,7 +1058,7 @@ func TestRecordPlannedPromotion_OncePerRunAndCarriedToReplacement(t *testing.T) 
 	f.hold(false)
 	at := f.clk.Now()
 	for range 2 {
-		if err := f.topo.RecordPlannedPromotion(context.Background(), f.ref, at, opsF); err != nil {
+		if _, err := f.topo.RecordPlannedPromotion(context.Background(), f.ref, at, opsF); err != nil {
 			t.Fatal(err)
 		}
 	}

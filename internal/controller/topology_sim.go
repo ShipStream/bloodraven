@@ -273,6 +273,12 @@ func (tm *TopologyManager) FailoverRecordForSim() (FailoverRecord, bool) {
 	return tm.failoverRecordSnapshot()
 }
 
+// RetiredFailoverRecordForSim is FailoverRecordForSim with whether this
+// process's clock stamped the record, as the retired-record stash keeps it.
+func (tm *TopologyManager) RetiredFailoverRecordForSim() (RetiredFailoverRecord, bool) {
+	return tm.retiredFailoverRecord()
+}
+
 // PlannedFailoverOwnsSitesForSim is plannedFailoverOwnsSites: fg's unmarked
 // run is in a phase that owns the sites.
 func PlannedFailoverOwnsSitesForSim(fg *v1beta1.MysqlFailoverGroup) bool {

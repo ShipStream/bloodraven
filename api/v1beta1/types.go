@@ -1144,16 +1144,6 @@ type FailoverRecord struct {
 	// writes. Used for data-loss accounting.
 	// +optional
 	PromotionGtidExecuted string `json:"promotionGtidExecuted,omitempty"`
-
-	// Sequence orders this record against the out-of-band copy and
-	// against records other operator processes wrote, without their
-	// clocks: every promotion takes the next number above the highest
-	// either durable copy has held. Absent on a record written by an
-	// operator release from before the field, or by a path that could not
-	// learn the promotion's number; such a record is ordered by time.
-	// +optional
-	// +kubebuilder:validation:Minimum=0
-	Sequence int64 `json:"sequence,omitempty"`
 }
 
 // UpdatePhase is the phase of an in-flight ordered update. While the

@@ -306,7 +306,10 @@ const (
 	//
 	// On: MysqlFailoverGroup.
 	// Writer: operator.
-	// Value: `<runID>:since=<YYYYMMDDThhmmssZ>`, the confirmation time.
+	// Value: `<runID>:since=<YYYYMMDDThhmmssZ>[:sequence=<n>]`, the
+	// confirmation time and the number the run's failover record was
+	// given (status.lastFailover.sequence), which a restart orders the
+	// run's record by.
 	// Stability: Internal (may change).
 	PlannedFailoverConfirmedAnnotation = "bloodraven.shipstream.io/planned-failover-confirmed"
 
