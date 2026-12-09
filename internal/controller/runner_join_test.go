@@ -6,10 +6,12 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -352,5 +354,40 @@ func TestRunnerStopLeavesNoManagerGoroutines(t *testing.T) {
 	}
 	for _, g := range left {
 		t.Errorf("goroutine left running after Start returned:\n%s", g)
+	}
+}
+
+type closeRecorder struct {
+	*mockMySQL
+	closed atomic.Bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+// TestSiteConnectionsOutliveRunUntilItsWorkEnds: an ordered update still
+// running after Run returned (its rollback, say) keeps the site
+// connections open; they close once it has returned (#367).
+func TestSiteConnectionsOutliveRunUntilItsWorkEnds(t *testing.T) {
+	tm, _, _ := newTestTopologyManager(&mockMySQL{readOnly: false}, &mockMySQL{readOnly: true})
+	conn := &closeRecorder{mockMySQL: &mockMySQL{}}
+	done := make(chan struct{})
+	tm.updateWorkers.Add(1)
+	closed := make(chan struct{})
+	go func() {
+		closeSiteConnectionsAfterWork(done, tm, []mysql.Checker{conn})
+		close(closed)
+	}()
+	close(done)
+	requireBlocked(t, closed, "closeSiteConnectionsAfterWork")
+	if conn.closed.Load() {
+		t.Fatal("connections closed under a running ordered update")
+	}
+	tm.updateWorkers.Done()
+	requireReturns(t, closed, "closeSiteConnectionsAfterWork")
+	if !conn.closed.Load() {
+		t.Fatal("connections not closed")
 	}
 }

@@ -1499,11 +1499,9 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		defer close(done)
 		r.logger.Info("starting topology manager", "fg", nn)
 		tm.Run(tmCtx)
-		for i := range siteMySQL {
-			siteMySQL[i].Close()
-		}
 		r.logger.Info("topology manager stopped", "fg", nn)
 	}()
+	go closeSiteConnectionsAfterWork(done, tm, siteMySQL)
 
 	go func() {
 		defer close(archiverDone)
@@ -2141,6 +2139,18 @@ func waitStoppedManagedTopology(mt *managedTopology, wait time.Duration) {
 	if mt.dragonfly != nil && !mt.dragonfly.Stop(wait) {
 		mt.dragonfly.logger.Warn("timed out waiting for the Dragonfly manager to stop; its last step finishes under the group's Dragonfly gate",
 			"fg", mt.dragonfly.fgKey.String())
+	}
+}
+
+// closeSiteConnectionsAfterWork closes a manager's site connections once
+// its Run (done) and every goroutine Run started have returned: an ordered
+// update's rollback, a bootstrap or a clone-hold sweep may still be using
+// them after Run (#367).
+func closeSiteConnectionsAfterWork(done <-chan struct{}, tm *TopologyManager, checkers []internalmysql.Checker) {
+	<-done
+	tm.joinWork()
+	for _, c := range checkers {
+		c.Close()
 	}
 }
 
