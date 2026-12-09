@@ -984,17 +984,64 @@ const (
 	EventPITRMysqlConfRefused = "PITRMysqlConfRefused"
 )
 
-// Events: PITR archive encryption bindings. On: MysqlFailoverGroup.
+// Events: PITR archive encryption bindings. On: MysqlFailoverGroup, MysqlStandbyCluster.
 //
-// Events for the group's [archive encryption
+// Events for the [archive encryption
 // bindings](/docs/backup-and-restore/backup-encryption#archive-encryption-bindings)
-// (condition `PITRArchiveBindingReady`).
+// of a group and of a standby (condition `PITRArchiveBindingReady`). On a
+// `MysqlStandbyCluster` the key source is `spec.source.decryption` and a
+// binding is proven by the standby's own scan.
 const (
-	// A binding became `Bound` by sidecar proof or a check Job. Not
+	// A binding became `Bound` by sidecar proof or a check Job, or, on a
+	// standby, by a scan that verified the archive's descriptor. Not
 	// emitted when status-loss recovery rebuilds a binding; watch for the
-	// `pitr archive binding changed` log line with `cause=recovery`
-	// instead ([log schema](/docs/observability/log-schema)).
+	// `pitr archive binding changed` (or `standby pitr archive binding
+	// changed`) log line with `cause=recovery` instead ([log
+	// schema](/docs/observability/log-schema)).
 	EventPITRArchiveBound = "PITRArchiveBound"
+	// A binding was released. A group deletes its key snapshots; a
+	// standby keeps them, labelled
+	// `bloodraven.shipstream.io/pitr-binding-released=true`, and names
+	// them (or says that nothing matched).
+	EventPITRArchiveBindingReleased = "PITRArchiveBindingReleased"
+	// A profile in archive use, or a standby's `spec.source.decryption`,
+	// has encryption that differs from its `Bound` binding. Pods, and what
+	// a standby reads, are unchanged. Edge-triggered.
+	EventPITRArchiveEncryptionChangeRefused = "PITRArchiveEncryptionChangeRefused"
+	// A profile in archive use, or a standby's `spec.source.decryption`,
+	// has passphrase bytes that differ from its `Bound` binding's key
+	// snapshot (rotation, alias, rename while PITR was off, an edited DR
+	// Secret). Pods, and what a standby reads, are unchanged.
+	// Edge-triggered.
+	EventPITRArchiveKeyChangeRefused = "PITRArchiveKeyChangeRefused"
+	// The profile's (or the standby's decryption) Secret or key is gone;
+	// the snapshot still serves. On a standby the binding condition turns
+	// `False/KeySourceRemoved`, because a restore reading that Secret would
+	// have no key.
+	EventPITRArchiveKeySourceRemoved = "PITRArchiveKeySourceRemoved"
+	// A `Bound` binding's key snapshot is missing and cannot be reproduced
+	// ("Secret `<s>` held the accepted key of archive `<id>`: restore it
+	// from a backup of it, ..."), or is present but no longer passes the
+	// check of the accepted key ("... do not delete it, it may hold the
+	// only copy of that key; ..."). MySQL keeps running; the archiver
+	// fails closed. A standby reads with `spec.source.decryption` meanwhile
+	// and publishes no archive window unless that verifies; it never
+	// re-creates the snapshot.
+	EventPITRArchiveKeyMaterialLost = "PITRArchiveKeyMaterialLost"
+	// A key snapshot's acceptance annotation is malformed; it is never
+	// used for recovery and never deleted.
+	EventPITRArchiveKeySnapshotReadFailed = "PITRArchiveKeySnapshotReadFailed"
+	// A release annotation is malformed or its `confirm` is not the
+	// object's name; the annotation is removed.
+	EventPITRArchiveBindingReleaseRejected = "PITRArchiveBindingReleaseRejected"
+	// A destination in use gets no binding because 16 entries that stay
+	// (`Bound`, or used by a target) exist, or status-loss recovery found
+	// more accepted snapshots than free slots.
+	EventPITRArchiveBindingLimitReached = "PITRArchiveBindingLimitReached"
+)
+
+// Events: PITR archive encryption bindings of a group. On: MysqlFailoverGroup.
+const (
 	// The group has encryption at rest and archives binary logs through a
 	// backup profile without `spec.backup.profiles[].encryption`. The
 	// archive holds the plaintext of the binary logs, so it is protected
@@ -1002,15 +1049,6 @@ const (
 	// appears; the `EncryptionAtRestReady` condition's message carries it
 	// afterwards.
 	EventPITRArchiveNotEncrypted = "PITRArchiveNotEncrypted"
-	// A binding was released and its key snapshots deleted.
-	EventPITRArchiveBindingReleased = "PITRArchiveBindingReleased"
-	// A profile in archive use has encryption that differs from its
-	// `Bound` binding. Pods are unchanged. Edge-triggered.
-	EventPITRArchiveEncryptionChangeRefused = "PITRArchiveEncryptionChangeRefused"
-	// A profile in archive use has passphrase bytes that differ from its
-	// `Bound` binding's key snapshot (rotation, alias, rename while PITR
-	// was off). Pods are unchanged. Edge-triggered.
-	EventPITRArchiveKeyChangeRefused = "PITRArchiveKeyChangeRefused"
 	// A binding was refused (check Job or correlated sidecar refusal), a
 	// write target is not eligible (`ArchiveForeign`/`ArchiveCopy`), or
 	// site Deployments without a decodable render annotation are deferred
@@ -1019,32 +1057,14 @@ const (
 	// Check refusals name the role: "... reported by the writer check of
 	// ..." or "... reported by the reader check of ...".
 	EventPITRArchiveBindingRefused = "PITRArchiveBindingRefused"
-	// The profile's Secret or key is gone; the snapshot still serves.
-	EventPITRArchiveKeySourceRemoved = "PITRArchiveKeySourceRemoved"
-	// A deleted key snapshot was re-created under the same name from
-	// matching live bytes; no roll. Not emitted when another object of
-	// that name appeared first.
-	EventPITRArchiveKeySnapshotRecreated = "PITRArchiveKeySnapshotRecreated"
-	// A `Bound` binding's key snapshot is missing and cannot be reproduced
-	// ("Secret `<s>` held the accepted key of archive `<id>`: restore it
-	// from a backup of it, ..."), or is present but no longer passes the
-	// check of the accepted key ("... do not delete it, it may hold the
-	// only copy of that key; ..."). MySQL keeps running; the archiver
-	// fails closed.
-	EventPITRArchiveKeyMaterialLost = "PITRArchiveKeyMaterialLost"
-	// A key snapshot's acceptance annotation is malformed; it is never
-	// used for recovery and never deleted.
-	EventPITRArchiveKeySnapshotReadFailed = "PITRArchiveKeySnapshotReadFailed"
 	// A release annotation names a binding still in use; retried every
 	// minute.
 	EventPITRArchiveBindingReleaseRefused = "PITRArchiveBindingReleaseRefused"
-	// A release annotation is malformed or its `confirm` is not the group
-	// name; the annotation is removed.
-	EventPITRArchiveBindingReleaseRejected = "PITRArchiveBindingReleaseRejected"
-	// A destination in use gets no binding because 16 entries that stay
-	// (`Bound`, or used by a target) exist, or status-loss recovery found
-	// more accepted snapshots than free slots.
-	EventPITRArchiveBindingLimitReached = "PITRArchiveBindingLimitReached"
+	// A deleted key snapshot was re-created under the same name from
+	// matching live bytes; no roll. Not emitted when another object of
+	// that name appeared first. A standby never re-creates one: it reports
+	// `KeyMaterialLost`.
+	EventPITRArchiveKeySnapshotRecreated = "PITRArchiveKeySnapshotRecreated"
 )
 
 // Events: Backup and verification scheduling. On: MysqlFailoverGroup.
@@ -1591,8 +1611,11 @@ const (
 	// The standby's storage backend could not be resolved: an invalid
 	// `spec.source.s3` bucket, prefix or endpoint (a prefix must name more
 	// than the bucket root), an unreadable `credentialsSecretName` Secret,
-	// or a `spec.source.decryption.passphraseSecretKeyRef` Secret or key
-	// that is missing or empty. `BucketReadable` and `SourceConfigKnown`
+	// or no key to read the archive with: a
+	// `spec.source.decryption.passphraseSecretKeyRef` Secret or key that is
+	// missing or empty while the current destination is unbound (or its
+	// key snapshot is unusable too). With a usable key snapshot a missing
+	// Secret is `PITRArchiveKeySourceRemoved` instead. `BucketReadable` and `SourceConfigKnown`
 	// are `False` with reason `ConfigError`; retried every discovery
 	// interval.
 	EventConfigError = ReasonConfigError

@@ -105,10 +105,11 @@ rules:
   - apiGroups: [shipstream.io]
     resources: [mysqlbackupverifications/status]
     verbs: [get, patch, update]
-  # MysqlStandbyCluster CRD
+  # MysqlStandbyCluster CRD. patch: the operator removes a binding release
+  # annotation once it has handled it.
   - apiGroups: [shipstream.io]
     resources: [mysqlstandbyclusters]
-    verbs: [get, list, watch]
+    verbs: [get, list, patch, watch]
   - apiGroups: [shipstream.io]
     resources: [mysqlstandbyclusters/finalizers]
     verbs: [update]

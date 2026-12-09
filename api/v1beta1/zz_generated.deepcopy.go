@@ -1827,6 +1827,13 @@ func (in *MysqlStandbyClusterStatus) DeepCopyInto(out *MysqlStandbyClusterStatus
 		*out = new(StandbyDiscovered)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.PITRArchiveBindings != nil {
+		in, out := &in.PITRArchiveBindings, &out.PITRArchiveBindings
+		*out = make([]PITRArchiveBinding, len(*in))
+		for i := range *in {
+			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]metav1.Condition, len(*in))
