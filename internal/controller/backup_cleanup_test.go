@@ -66,16 +66,16 @@ func TestArtifactStorageFromJob(t *testing.T) {
 		wantErr string
 	}{
 		{name: "plain S3", job: func(t *testing.T) *batchv1.Job { return build(t, fgWithBackup(), 0) },
-			want: v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStorageS3, Location: "lion/snap", Bucket: "bloodraven-backups", EndpointURL: "https://minio.local", Region: "us-east-1"}},
+			want: v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStorageS3, Location: "lion/ns_ns/snap", Bucket: "bloodraven-backups", EndpointURL: "https://minio.local", Region: "us-east-1"}},
 		{name: "plain S3 on the AWS default endpoint", job: func(t *testing.T) *batchv1.Job { return build(t, awsDefault, 0) },
-			want: v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStorageS3, Location: "lion/snap", Bucket: "bloodraven-backups"}},
+			want: v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStorageS3, Location: "lion/ns_ns/snap", Bucket: "bloodraven-backups"}},
 		{name: "plain S3 with endpoint and region", job: func(t *testing.T) *batchv1.Job { return build(t, withEndpoint, 0) },
-			want: v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStorageS3, Location: "lion/snap", Bucket: "bloodraven-backups", EndpointURL: "https://minio.example:9000", Region: "us-west-2"}},
+			want: v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStorageS3, Location: "lion/ns_ns/snap", Bucket: "bloodraven-backups", EndpointURL: "https://minio.example:9000", Region: "us-west-2"}},
 		{name: "encrypted S3 reads the uploader", job: func(t *testing.T) *batchv1.Job { return build(t, fgWithEncryptedBackup(), 0) },
-			want: v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStorageS3, Location: "s3://bloodraven-backups/lion/snap/", Bucket: "bloodraven-backups", EndpointURL: "https://minio.local", Region: "us-east-1",
+			want: v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStorageS3, Location: "s3://bloodraven-backups/lion/ns_ns/snap/", Bucket: "bloodraven-backups", EndpointURL: "https://minio.local", Region: "us-east-1",
 				PassphraseSecretKeyRef: &v1beta1.SecretKeyRef{Name: testDumpKeySecret, Key: pitrKeySnapshotDataKey}}},
 		{name: "PVC claim", job: func(t *testing.T) *batchv1.Job { return build(t, fgWithBackup(), 1) },
-			want: v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStoragePVC, Location: "/backups/snap", ClaimName: ownedBackupPVCName("lion", "daily-local")}},
+			want: v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStoragePVC, Location: "/backups/ns_ns/snap", ClaimName: ownedBackupPVCName("lion", "daily-local")}},
 		{name: "bucket from a runtime-only source", job: func(t *testing.T) *batchv1.Job {
 			job := build(t, fgWithBackup(), 0)
 			for i, env := range job.Spec.Template.Spec.Containers[0].Env {
@@ -214,8 +214,11 @@ func TestArtifactIdentityProblem(t *testing.T) {
 		edit           func(*v1beta1.BackupArtifactStorage)
 		want           string
 	}{
-		{name: "matches the producing Job", recorded: "lion/art", storageType: v1beta1.BackupStorageS3, producer: producer},
-		{name: "no producer, plain S3", recorded: "lion/art", storageType: v1beta1.BackupStorageS3},
+		{name: "matches the producing Job", recorded: "lion/ns_ns/art", storageType: v1beta1.BackupStorageS3, producer: producer},
+		{name: "no producer, plain S3", recorded: "lion/ns_ns/art", storageType: v1beta1.BackupStorageS3},
+		// A backup launched before the namespace directory (#270)
+		// keeps its recorded "<prefix>/<name>".
+		{name: "no producer, legacy plain S3", recorded: "lion/art", storageType: v1beta1.BackupStorageS3},
 		{name: "encrypted S3", recorded: "s3://bloodraven-backups/lion/art/", storageType: v1beta1.BackupStorageS3},
 		{name: "PVC", recorded: "/backups/sub/art", storageType: v1beta1.BackupStoragePVC},
 		{name: "no recorded location", recorded: "", storageType: v1beta1.BackupStorageS3, want: "no recorded artifact location"},
@@ -225,11 +228,11 @@ func TestArtifactIdentityProblem(t *testing.T) {
 		{name: "differs from the producing Job", recorded: "elsewhere/art", storageType: v1beta1.BackupStorageS3, producer: producer, want: "differs from the producing Job"},
 		// The same location in another bucket, endpoint or key is
 		// another artifact: the full identity is compared.
-		{name: "same location, other bucket than the producing Job", recorded: "lion/art", storageType: v1beta1.BackupStorageS3, producer: producer,
+		{name: "same location, other bucket than the producing Job", recorded: "lion/ns_ns/art", storageType: v1beta1.BackupStorageS3, producer: producer,
 			edit: func(s *v1beta1.BackupArtifactStorage) { s.Bucket = "other" }, want: "differs from the producing Job's"},
-		{name: "same location, other endpoint than the producing Job", recorded: "lion/art", storageType: v1beta1.BackupStorageS3, producer: producer,
+		{name: "same location, other endpoint than the producing Job", recorded: "lion/ns_ns/art", storageType: v1beta1.BackupStorageS3, producer: producer,
 			edit: func(s *v1beta1.BackupArtifactStorage) { s.EndpointURL = "https://elsewhere.local" }, want: "differs from the producing Job's"},
-		{name: "same location, other passphrase than the producing Job", recorded: "lion/art", storageType: v1beta1.BackupStorageS3, producer: producer,
+		{name: "same location, other passphrase than the producing Job", recorded: "lion/ns_ns/art", storageType: v1beta1.BackupStorageS3, producer: producer,
 			edit: func(s *v1beta1.BackupArtifactStorage) {
 				s.PassphraseSecretKeyRef = &v1beta1.SecretKeyRef{Name: "other", Key: "k"}
 			}, want: "differs from the producing Job's"},
@@ -831,7 +834,7 @@ func TestRepairTerminalAttribution_BackfillsArtifactStorage(t *testing.T) {
 	if err := f.c.Get(ctx, client.ObjectKeyFromObject(f.mb), f.mb); err != nil {
 		t.Fatal(err)
 	}
-	if s := f.mb.Status.ArtifactStorage; s == nil || s.Location != "lion/art" || s.Bucket != "bloodraven-backups" {
+	if s := f.mb.Status.ArtifactStorage; s == nil || s.Location != "lion/ns_ns/art" || s.Bucket != "bloodraven-backups" {
 		t.Fatalf("artifactStorage not backfilled before deletion: %+v", s)
 	}
 }

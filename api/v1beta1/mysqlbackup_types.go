@@ -318,7 +318,9 @@ type BackupArtifactStorage struct {
 	Type BackupStorageType `json:"type"`
 
 	// Location is the artifact location the producing Job wrote, e.g.
-	// "s3://bucket/prefix/backup-name/" or "/backups/subpath/backup-name".
+	// "s3://bucket/prefix/ns_namespace/backup-name/" or
+	// "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
+	// backup created before the namespace directory).
 	// +optional
 	Location string `json:"location,omitempty"`
 	// Bucket is the S3 bucket the artifact was written to.

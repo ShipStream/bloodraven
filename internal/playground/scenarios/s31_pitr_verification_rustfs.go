@@ -8,6 +8,7 @@ import (
 	"time"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/backupmeta"
 	pgmysql "github.com/shipstream/bloodraven/internal/playground/mysql"
 	"github.com/shipstream/bloodraven/internal/playground/runner"
 	pgsidecar "github.com/shipstream/bloodraven/internal/playground/sidecar"
@@ -257,7 +258,8 @@ func s31WaitBackupSucceeded() runner.Step {
 			if err != nil {
 				return err
 			}
-			wantLocation := prefix + "/" + name
+			key := backupmeta.DumpLocation(prefix, env.Namespace, name)
+			wantLocation := key
 			storage := b.Status.ArtifactStorage
 			if storage == nil {
 				return fmt.Errorf("backup status.artifactStorage is unset")
