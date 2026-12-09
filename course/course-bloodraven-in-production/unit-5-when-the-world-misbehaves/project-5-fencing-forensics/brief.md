@@ -157,6 +157,8 @@ match the **whole** string, in the stream named.
 
 The em dash in the `rule-1` string is U+2014, not a hyphen.
 
+One operator fence is out of scope: `split-brain: fencing a writable site that lacks transactions it issued itself` (Unit 5 topic 2's own-loss fence). None of the bundles contains it, so it has no cause id here; in a real bundle, attribute it to the own-loss report on that site.
+
 ### Not a fence decision
 
 Every one of these contains `fenc` and none of them is an event you count. They are in the fixtures

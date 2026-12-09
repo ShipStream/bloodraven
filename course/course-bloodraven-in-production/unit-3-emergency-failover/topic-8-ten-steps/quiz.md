@@ -1,4 +1,4 @@
-# Quiz — The eleven steps of a promotion
+# Quiz — The steps of a promotion
 
 <!-- Rendered from course.json by course-template/tools/render-views.mjs.
      Edit course.json, then re-render. Edits here are overwritten. -->
@@ -7,7 +7,7 @@
 
 **Type:** MULTIPLE_CHOICE
 
-The operator begins a failover on `playground` and the very first statement — SET GLOBAL super_read_only = ON against the dead `iad` primary — fails with a connection error. What happens next?
+The operator begins a failover on `playground` and the fence attempt — SET GLOBAL super_read_only = ON against the dead `iad` primary — fails with a connection error, as the read_only probe before it did. What happens next?
 
 - The failover aborts and is retried on the next poll, because promoting without fencing risks split brain
 - The operator logs a warning and carries on towards the promotion
@@ -53,7 +53,7 @@ super_read_only is the real barrier — the MySQL manual is explicit that it pro
 
 **Type:** MULTIPLE_CHOICE
 
-Which of these is actually a step inside the failover sequence in `internal/controller/failover.go`?
+Which of these is actually a step of the promotion sequence?
 
 - Applying the NoExecute taint to the old primary's node
 - Repointing the surviving replicas at the newly promoted site
@@ -64,7 +64,7 @@ Which of these is actually a step inside the failover sequence in `internal/cont
 
 **Explanation:**
 
-Writable confirmation runs synchronously in the same call stack as the promotion — not deferred to the next poll — and on failure the operator logs that promotion succeeded but DNS was not flipped, and returns. Option 1 is the most common misreading: taints are a pure function of per-site state transitions and are applied earlier in the same poll by a different code path, so they merely appear alongside a failover. Option 2 is source convergence, an independent poll stage with its own 20 s budget; the published sequence lists it as a step, and that is a documentation error. Option 4 belongs to old-primary recovery, which runs later and only once the old primary comes back. Neighbours in the poll are not links in the chain. (objective 2)
+Writable confirmation runs synchronously in the same call stack as the promotion — not deferred to the next poll — and on failure the operator logs that promotion succeeded but DNS was not flipped, and returns. Option 1 is the most common misreading: taints are a pure function of per-site state transitions and are applied earlier in the same poll by a different code path, so they merely appear alongside a failover. Option 2 is source convergence, an independent poll stage with its own 20 s budget; the published sequence used to list it as a step, and the documentation now calls it a poll-driven consequence. Option 4 belongs to old-primary recovery, which runs later and only once the old primary comes back. Neighbours in the poll are not links in the chain. (objective 2)
 
 ## Question 5
 

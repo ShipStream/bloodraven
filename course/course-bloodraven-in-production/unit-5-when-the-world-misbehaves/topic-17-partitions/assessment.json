@@ -17,12 +17,12 @@
     },
     {
       "front": "Partition scenario D",
-      "back": "Asymmetric peer reachability — `iad` reaches `pdx` but `pdx` cannot reach `iad`. Simulator only: the DST fault `partitionOneWay` cuts one direction of a directed link, and hand-built trials pin both orientations; no live chaos scenario injects it.",
+      "back": "Asymmetric peer reachability — `iad` reaches `pdx` but `pdx` cannot reach `iad`. Simulator only: the DST fault `partitionOneWay` cuts one direction of a directed link, the campaign schedules both directions, and hand-built trials pin specific cases; no live chaos scenario injects it.",
       "orderIndex": 3
     },
     {
       "front": "Partition scenario E",
-      "back": "Every site is unreachable to the operator — total loss, no promotion, because no reachable candidate exists. Covered only indirectly, by chaos scenario 11, which scales every site to zero rather than breaking a network.",
+      "back": "Every site is unreachable to the operator — total loss, no promotion, because no reachable candidate exists. Covered indirectly, by chaos scenario 11, which scales every site to zero rather than breaking a network, and in the simulator by cutting the operator off from every site.",
       "orderIndex": 4
     },
     {
@@ -93,7 +93,7 @@
       "type": "TRUE_FALSE",
       "orderIndex": 2,
       "correctAnswer": false,
-      "explanation": "The reversal: crossing the lag threshold moves a condition, never a primary. `spec.replication.maxLagSeconds` only reports lag (a site's `Lagging` state and the `ReplicationLagging` Degraded condition) — it is not a promotion gate and it is not a promotion trigger. The failover row of the decision matrix needs zero writable sites, and `iad` is still writable, so there is no path to a promotion no matter how far `pdx` falls behind. This is deliberate rather than lazy: from the operator's point of view a broken link and a replica starved of I/O look identical, so acting on the difference would mean guessing. Human judgement decides, and the operator declining to act is the system working. (objective 8)"
+      "explanation": "The reversal: crossing the lag threshold moves a condition, never a primary. `spec.replication.maxLagSeconds` reports lag (a site's `Lagging` state and the `ReplicationLagging` Degraded condition) — it is not a promotion gate and it is not a promotion trigger. The failover row of the decision matrix needs zero writable sites, and `iad` is still writable, so there is no path to a promotion no matter how far `pdx` falls behind. This is deliberate rather than lazy: from the operator's point of view a broken link and a replica starved of I/O look identical, so acting on the difference would mean guessing. Human judgement decides, and the operator declining to act is the system working. (objective 8)"
     },
     {
       "question": "To test scenario A you SSH to the k3d node hosting `iad` and add an iptables DROP rule for port 3306 in the host network namespace. You then watch the operator report `iad` as `Writable` and `Ready=True` for the whole test window. What have you actually learned?",

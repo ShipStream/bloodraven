@@ -22,7 +22,7 @@ You need a completed emergency failover on `playground` that stays completed: `i
 
 **Explanation:**
 
-Scale-to-0 removes the pod and keeps the site down, which is exactly why scenarios 01 and 09b use it: determinism. Force-delete is a race against the Deployment respawn, about 8 s: while the deleted pod's stale endpoint black-holes the operator's probes, the operator can collect fewer than `failureThreshold` failures before the new pod answers, and a respawn that beats detection comes back `read_only=ON` and is simply re-asserted instead of failed over. A slower respawn does fail over, so the delete may or may not give you a failover, and even then the site comes straight back — useless for a demonstration. SQL `SHUTDOWN` restarts the container in place with pod, PVC and IP surviving; scenario 16 explicitly accepts either outcome, because the kubelet's restart speed may beat the ~6 s detection window (`pollInterval` 2 s x `failureThreshold` 3). A pod crash with the PVC intact is the genuine no-failover case: RPO 0, the primary comes back with the `read_only=ON` every `mysqld` boots with and the operator re-asserts it. (objective 1)
+Scale-to-0 removes the pod and keeps the site down, which is exactly why scenarios 01 and 09b use it: determinism. Force-delete is a race against the Deployment respawn, about 8 s: while the deleted pod's stale endpoint black-holes the operator's probes, the operator can collect fewer than `failureThreshold` failures before the new pod answers, and a respawn that beats detection comes back `read_only=ON` and is simply re-asserted instead of failed over. A slower respawn does fail over, so the delete may or may not give you a failover, and even then the site comes straight back — useless for a demonstration. SQL `SHUTDOWN` restarts the container in place with pod, PVC and IP surviving; scenario 16 explicitly accepts either outcome, because the kubelet's restart speed may beat the ~6 s detection window (`pollInterval` 2 s x `failureThreshold` 3). A pod crash with the PVC intact is the same race: the operator never looks at the PVC, so a restart that answers before `failureThreshold` failed polls comes back with the `read_only=ON` every `mysqld` boots with and is re-asserted, and a slower one (a long InnoDB crash recovery) is failed over. (objective 1)
 
 ## Question 2
 
@@ -30,7 +30,7 @@ Scale-to-0 removes the pod and keeps the site down, which is exactly why scenari
 
 Four separate incidents on `playground`, each with a single error at a different point of `Execute()`. In which one does `Execute()` return early, leaving `pdx` still read-only and no promotion recorded?
 
-- `SET GLOBAL super_read_only = ON` against the old primary returns a connection error
+- The old primary does not answer: its `read_only` probe and then `SET GLOBAL super_read_only = ON` both return connection errors
 - The relay-log drain on `pdx` hits its 30 s budget without catching up
 - `RESET REPLICA ALL` on `pdx` returns an error
 - `SELECT @@global.gtid_executed` on `pdx` returns an error
@@ -51,7 +51,7 @@ During the failover you watch a `<namespace>.db-readonly.bloodraven.shipstream.i
 
 **Explanation:**
 
-Ordering is not membership, and this is the inference the timing invites. Taints are a pure function of per-site state transitions, applied earlier in the same poll by a different code path: writable-to-anything-else adds the taint, anything-else-to-writable removes it, read-only to unreachable does nothing. The taint appears around a failover because the same transition drives both, not because the promotion applies it. Source convergence is the docs' other phantom step — an independent poll stage with its own 20 s budget. Both are neighbours in the poll, not links in the chain. The step people forget is a real one: step 2, killing application connections on the old primary, which runs only once the old primary is fenced. (objective 2)
+Ordering is not membership, and this is the inference the timing invites. Taints are a pure function of per-site state transitions, applied earlier in the same poll by a different code path: writable-to-anything-else adds the taint, anything-else-to-writable removes it, read-only to unreachable does nothing. The taint appears around a failover because the same transition drives both, not because the promotion applies it. Source convergence is the other phantom step older documentation listed — an independent poll stage with its own 20 s budget. Both are neighbours in the poll, not links in the chain. The step people forget is a real one: killing application connections on the old primary, which runs only once the old primary is fenced. (objective 2)
 
 ## Question 4
 
@@ -130,7 +130,7 @@ The shared `f4d07a53...:1-15` range is what both sites hold and is not loss; the
 
 **Explanation:**
 
-The 36 s is the tell: 6 s of detection plus a drain that spent its whole 30 s budget because the delayed applier could not finish the backlog it had received. That is the "primary kill with unapplied relay logs" row — the drain applies what it can within 30 s, and whatever is still unapplied is discarded at `RESET REPLICA ALL`. RPO 0 with no failover is the pod-crash-with-PVC-intact row, and a failover demonstrably happened here. "Near zero" is the clean-kill row and is exactly what the 36 s run rules out: a caught-up candidate is the case whose drain finishes on its first poll, at about 12 s. The worst row requires the PVC to be destroyed with the primary; the pod was killed, the PVC survived, so PITR's material is not the issue. Note also what does *not* bound this: `spec.replication.maxLagSeconds` only reports lag (a site's `Lagging` state and the `ReplicationLagging` Degraded condition) and is not a promotion gate. (objectives 3, 6)
+The 36 s is the tell: 6 s of detection plus a drain that spent its whole 30 s budget because the delayed applier could not finish the backlog it had received. That is the "primary kill with unapplied relay logs" row — the drain applies what it can within 30 s, and whatever is still unapplied is discarded at `RESET REPLICA ALL`. RPO 0 with no failover is the pod-crash-with-PVC-intact row, and a failover demonstrably happened here. "Near zero" is the clean-kill row and is exactly what the 36 s run rules out: a caught-up candidate is the case whose drain finishes on its first poll, at about 12 s. The worst row requires the PVC to be destroyed with the primary; the pod was killed, the PVC survived, so PITR's material is not the issue. Note also what does *not* bound this: `spec.replication.maxLagSeconds` reports lag (a site's `Lagging` state and the `ReplicationLagging` Degraded condition) and is not a promotion gate. (objectives 3, 6)
 
 ## Question 8
 

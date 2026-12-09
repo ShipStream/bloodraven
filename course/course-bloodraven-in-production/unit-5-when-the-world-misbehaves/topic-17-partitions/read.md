@@ -3,7 +3,7 @@
 `playground` is healthy on your three-site k3d playground: `iad` writable, `pdx` read-only and
 replicating, the counter app reading and writing without complaint. Then the page: "the network is partitioned."
 That is not a diagnosis. Five different failures wear it, and they do not share a response — one
-promotes, three deliberately do nothing, and one has never been injected in a test.
+promotes, three deliberately do nothing, and one has been injected only in the simulator, never on a live cluster.
 
 ## Five shapes, not one
 
@@ -77,10 +77,11 @@ off from every site.
 C and D live only in the deterministic simulator. Its links are **directed**: a cut from `pdx` to
 `iad` stops what `pdx` initiates — its replica fetch and its sidecar's peer checks — and leaves the
 other direction alone. D is the `partitionOneWay` fault, a single directed cut; C is `partitionPair`,
-the same primitive applied both ways. Hand-built trials pin D's two orientations: with the operator
-reaching both sites, a one-way cut promotes nothing and fences nothing; with the operator gone too, a
-primary that can still reach its peer stays writable, and one that cannot fences itself once the lease
-expires. The simulator could not express D at all until its link model stopped being symmetric, and no
+the same primitive applied both ways. The campaign schedules one-way cuts in both directions, and three
+hand-built trials pin specific cases: with the operator reaching both sites, a replica that cannot reach
+the primary promotes nothing and fences nothing; with the operator gone too (and the sidecar's topology
+check off), a primary that can still reach its peer stays writable, and one that cannot fences itself
+once the lease expires. The simulator could not express D at all until its link model stopped being symmetric, and no
 live cluster has injected it yet. That is not an apology. An untested failure mode is a known unknown
 you plan around; one you *believed* was tested is the one that hurts.
 
@@ -94,8 +95,8 @@ identical. Human judgement decides.
 Connect it to the matrix you already know. The failover row needs zero writable sites, at least one
 unreachable and at least one read-only. In scenario C `iad` is still writable, so that row is
 unreachable by construction. Lag runs on a separate channel entirely:
-`spec.replication.maxLagSeconds` (default 300, 30 in the playground) only reports: a site's
-`Lagging` replication state and the `ReplicationLagging` Degraded condition, never a promotion. So your options are the human ones —
+`spec.replication.maxLagSeconds` (default 300, 30 in the playground) shows up on `pdx` as
+its `Lagging` replication state and the `ReplicationLagging` Degraded condition, never as a promotion. So your options are the human ones —
 keep serving writes on `iad`, or wait for `pdx` to catch up and run a planned failover, which is
 RPO 0 by construction. The operator declining to act here is the system working.
 

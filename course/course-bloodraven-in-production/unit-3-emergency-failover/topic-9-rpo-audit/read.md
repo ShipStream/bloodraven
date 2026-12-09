@@ -25,8 +25,9 @@ each site's config in three passes. First a base map of sensible settings. Then 
 operator-owned invariants, written **after** your overrides, which simply overwrite whatever you put
 there. Before they land, every prefixed spelling of an owned option in your overrides is deleted
 outright — `skip-log-bin`, `disable-log-bin`, `loose-gtid-mode` and the rest of the `loose-`, `skip-`,
-`disable-`, `enable-` and `maximum-` forms — because MySQL honours the last occurrence and a sorted
-render would place any of them after the owned key. Deprecated aliases such as `log-slave-updates` are
+`disable-`, `enable-` and `maximum-` forms — because MySQL honours the last occurrence and such a key
+could override the owned value. The one exception is `loose-plugin-load-add`: it only appends to the
+plugin list, so it cannot remove the clone plugin, and it is how you load an extra plugin. Deprecated aliases such as `log-slave-updates` are
 mapped to their current names first, so they cannot slip past either.
 
 That ordering is the whole test. **Written after the overrides, it is a guarantee. Written before
@@ -101,7 +102,7 @@ window.
 
 ## The arithmetic
 
-Now count what you actually lost. At step 7 of the failover sequence the operator runs
+Now count what you actually lost. During the failover sequence the operator runs
 `SELECT @@global.gtid_executed` on the candidate — before it accepts a single write — and records the
 answer in `status.lastFailover.promotionGtidExecuted`. That is the high-water mark of everything `pdx` had
 received. When the old primary comes back and is compared against it, the operator subtracts one set
@@ -174,10 +175,13 @@ an estimate.
 ## The distractor: `maxLagSeconds`
 
 `spec.replication.maxLagSeconds` defaults to 300, and the playground manifest for `playground` sets 30. It
-only reports. A site whose reported lag exceeds it reads `replication: Lagging` (and reads `Healthy`
+reports lag. A site whose reported lag exceeds it reads `replication: Lagging` (and reads `Healthy`
 again only once its lag is a fifth of the threshold below it, so a lag hovering at the line does not
-flap the status), and the group's `Degraded` condition carries the `ReplicationLagging` reason. It is
-also the default a reader's `readOnlyMaxLagSeconds` inherits. It is **not** a promotion gate. Nothing in candidate selection consults it.
+flap the status). Separately, the group's `Degraded` condition carries the `ReplicationLagging` reason
+while a core site's raw lag is past it and no stronger `Degraded` reason applies; reader sites never
+raise it. The two signals do not always move together. It is also the cutoff a `ReadOnly` reader's
+endpoint uses when `readOnlyMaxLagSeconds` is unset, so lowering it can take a reader out of service.
+It is **not** a promotion gate. Nothing in candidate selection consults it.
 If `iad` dies while `pdx` is 400 seconds behind, Bloodraven promotes `pdx` anyway — because no writable
 site at all is almost always worse. If you believe `maxLagSeconds` bounds your RPO, your RPO is
 whatever the lag happened to be at the moment of the crash. What does bound it is a true GTID-superset

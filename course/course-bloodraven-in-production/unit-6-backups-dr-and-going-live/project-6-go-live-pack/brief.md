@@ -104,7 +104,7 @@ Exit code 0.
       *Done when:* `python3 starter/golive.py` prints `[metrics]  clean` and `[coverage] clean`, and the `post-failover-divergence` fixture line reads `5 firing, expected 5  OK`.
 
 - [ ] **4. Make the lag alert ignore the reader on purpose (TODO A)**
-      This is the centrepiece. Add a site-label exclusion for the `ReadOnly` site to `BloodravenReplicationLagging` and leave the threshold at `30`. Do not delete the rule and do not raise the threshold — `pdx` at 64 seconds behind is a genuine RPO drift on a promotable candidate and must still page. Remember what the threshold is and is not: `maxLagSeconds` only reports lag (a site's `Lagging` state and the `ReplicationLagging` condition). It is not a promotion gate, so a candidate past it is still promoted, because no writable site at all is almost always worse.
+      This is the centrepiece. Add a site-label exclusion for the `ReadOnly` site to `BloodravenReplicationLagging` and leave the threshold at `30`. Do not delete the rule and do not raise the threshold — `pdx` at 64 seconds behind is a genuine RPO drift on a promotable candidate and must still page. Remember what the threshold is and is not: `maxLagSeconds` reports lag (a site's `Lagging` state and the `ReplicationLagging` condition). It is not a promotion gate, so a candidate past it is still promoted, because no writable site at all is almost always worse.
       *Done when:* `python3 starter/golive.py` prints both `fixture reader-soak-3x: 0 firing, expected 0  OK` and `fixture candidate-lagging: 1 firing, expected 1  OK`.
 
 - [ ] **5. Finish the alert-to-runbook-to-first-command map (TODO D)**

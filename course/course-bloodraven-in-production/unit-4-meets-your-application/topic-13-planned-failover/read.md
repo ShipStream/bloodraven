@@ -134,7 +134,8 @@ There is no "transactions lost" counter on this path, because a clean switchover
 number.
 
 You met `spec.replication.maxLagSeconds` in Unit 2 and it looks like it belongs here. It does not. It
-only reports: a site's `Lagging` replication state and the `ReplicationLagging` Degraded condition. It is not a promotion gate
+reports lag (a site's `Lagging` replication state and the `ReplicationLagging` Degraded condition), and
+it is the reader-endpoint cutoff when `readOnlyMaxLagSeconds` is unset. It is not a promotion gate
 anywhere — the emergency path promotes a replica that is past the threshold anyway, because no writable
 site at all is nearly always worse — and `WaitingForLag` never consults it. Seconds are a bad gate on
 their own merits: `Seconds_Behind_Source` compares last-executed against last-*downloaded* relay event,

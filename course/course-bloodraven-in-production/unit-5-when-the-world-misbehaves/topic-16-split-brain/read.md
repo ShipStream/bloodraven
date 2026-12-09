@@ -26,7 +26,7 @@ The response is tiered, evaluated in this order every time the operator sees `Sp
 | --- | --- | --- |
 | 1 — history | `lastFailover.target` names a site that is **live, writable and promotable**, and carries no own-loss report | Fences every other site immediately, regardless of policy |
 | 2 — policy | No usable history **and** `sitePriorities` is non-empty | `ResolveSplitBrain` picks the winner, losers are fenced, winner is re-promoted through the standard path |
-| 3 — neither | No usable history **and** no priorities | Alert only. Manual resolution, by design |
+| 3 — neither | No usable history **and** no priorities | Alert only, manual resolution by design — except that a writable site with an own-loss report is still fenced while a site without one is writable |
 
 Tier 1's three conditions are a conjunction and all three matter: `site != nil && site.state == StateWritable && site.isPromotable()`. A recorded target that has since gone unreachable, been demoted to read-only, or had its role changed away from `PrimaryCandidate` does **not** win by memory alone — the operator falls through to tier 2. Authority has to be currently true, not merely once recorded.
 

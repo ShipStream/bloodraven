@@ -1,9 +1,9 @@
-# Flashcards — The eleven steps of a promotion
+# Flashcards — The steps of a promotion
 
 <!-- Rendered from course.json by course-template/tools/render-views.mjs.
      Edit course.json, then re-render. Edits here are overwritten. -->
 
-**Front:** Step 3 of the failover sequence: when does it run, and what can it do?
+**Front:** The emergency catch-up gate: when does it run, and what can it do?
 
 **Back:** The catch-up gate. Only when the old primary answered the fence, the operator waits up to 30 s for the candidate to execute the fenced old primary's whole GTID set. Caught up: RPO 0, carry on. Old primary silent for 5 s: carry on without it. Neither: the failover is refused before anything reaches the candidate.
 
@@ -17,7 +17,7 @@
 
 **Front:** The steps whose error or refusal ends the failover attempt
 
-**Back:** Four statements on the candidate abort on error: STOP REPLICA, RESET REPLICA ALL, SET GLOBAL super_read_only = OFF, SET GLOBAL read_only = OFF. Two gates refuse before anything reaches the candidate: an old primary that still answers writable after a failed fence (step 1), and a fenced old primary the candidate does not catch up with (step 3).
+**Back:** Four statements on the candidate abort on error: STOP REPLICA, RESET REPLICA ALL, SET GLOBAL super_read_only = OFF, SET GLOBAL read_only = OFF. Two gates refuse before anything reaches the candidate: an old primary that still answers writable after a failed fence, and a fenced old primary the candidate does not catch up with (the catch-up gate).
 
 ---
 
@@ -71,4 +71,4 @@
 
 **Front:** Why do scenarios 01 and 09b hold the site down with scale-to-0 instead of deleting the pod?
 
-**Back:** Determinism — a pod delete races the ~8 s Deployment respawn. If the new pod answers before failureThreshold failed polls there is no failover at all, and a respawn during the failover can restore the original topology through split-brain recovery instead. Scenario 09b switched from a force-delete to scale-to-0 for this reason.
+**Back:** Determinism — a pod delete races the ~8 s Deployment respawn. If the new pod answers before failureThreshold failed polls there is no failover at all and it is re-asserted; if not, the failover completes and the pod comes back read-only as an old primary to recover. Scenario 09b switched from a force-delete to scale-to-0 for this reason.

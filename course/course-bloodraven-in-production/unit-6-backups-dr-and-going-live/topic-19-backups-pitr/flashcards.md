@@ -27,7 +27,7 @@
 
 ---
 
-**Front:** Which 300-second default only reports replication lag and never chooses a backup source?
+**Front:** Which 300-second default reports replication lag but never chooses a backup source?
 
 **Back:** `spec.replication.maxLagSeconds` — a different field from `spec.backup.maxLagSecondsForSource`, which shares the same default.
 

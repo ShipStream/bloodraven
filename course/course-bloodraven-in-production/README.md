@@ -2,7 +2,7 @@
 
 > Stop treating the loss of a database site as an incident. You will hold a site down and watch Bloodraven promote another one in about 12 seconds, move the primary on purpose at an RPO of exactly zero, read the precise count of transactions an emergency failover cost you off the cluster itself, and roll a MySQL upgrade underneath live traffic without an incident.
 
-Most people meet a failover operator and assume the hard part is the promotion. It is not. Promotion is eleven short steps and takes about twelve seconds — that number is measured, not estimated, across nine recorded runs against a real cluster. The hard part is everything around it: knowing whether the operator will act at all, proving what the failover cost you, and discovering that a textbook-perfect promotion leaves your application reading yesterday's data on one code path and hard-failing on the other, with nothing anywhere paging anyone.
+Most people meet a failover operator and assume the hard part is the promotion. It is not. Promotion is a short sequence of steps and takes about twelve seconds — that number is measured, not estimated, across nine recorded runs against a real cluster. The hard part is everything around it: knowing whether the operator will act at all, proving what the failover cost you, and discovering that a textbook-perfect promotion leaves your application reading yesterday's data on one code path and hard-failing on the other, with nothing anywhere paging anyone.
 
 You start by standing up a real three-site failover group on your laptop with an application reading and writing through it, and learning to read its status well enough to name the active site. Then you learn the decision loop — a two-second poll and a small table — until you can predict the operator's next move from a status dump alone. Unit 3 makes it real: you hold a site down, time the promotion, and audit the exact GTID set you lost. Unit 4 is where the database meets the application, and where the wall you hit at the end of Unit 3 gets explained. Unit 5 removes the assumption that anyone can see the truth: sidecars that fence themselves, split brain, five shapes of network partition, and the operator itself going away. Unit 6 adds backups, point-in-time recovery, encryption, alerting and a disaster-recovery drill, and finishes with a go-live checklist you would actually sign. Unit 7 is the two days the rest of the course skips: building a group from nothing, the TLS the CRD makes you have, and upgrading MySQL and the operator underneath live traffic.
 
@@ -82,10 +82,10 @@ Under the failover machinery there is a two-second poll loop and a small table. 
 
 You hold a site down and watch the whole sequence run — fence, kill, drain, promote, confirm, record, flip. You time it against a stopwatch rather than against the documentation, then prove exactly what the outage cost you in transactions, and decide what to do with the old primary when it comes back carrying writes nobody else has. It is a textbook-perfect promotion: `pdx` is writable in about twelve seconds and the counter application carries on as if nothing happened. That is the problem. It is still reading from `iad`, the site you just demoted.
 
-**The eleven steps of a promotion** — Fence, kill, wait for catch-up, drain, stop, reset, record, rotate, unfence twice, confirm. What the code actually does, which steps are fatal, and why the same failover takes twelve seconds one day and thirty-six the next.
+**The steps of a promotion** — Fence, kill, wait for catch-up, drain, stop, reset, record, rotate, unfence twice, confirm. What the code actually does, which steps are fatal, and why the same failover takes twelve seconds one day and thirty-six the next.
 
   1. Put a site down hard enough to trigger a failover, and say why a container restart may not be enough
-  2. Name the steps of the failover sequence in order and say which ones are fatal on error
+  2. Given what the old primary and the candidate answer, predict whether a promotion proceeds, waits or refuses, and which steps abort it on error
   3. Explain the 30-second relay-log drain and when it costs the full budget
 
 **What it cost you** — The RPO contract in one sentence, the two durability settings a tenant can silently switch off, and the GTID arithmetic that turns an outage into an exact number of lost transactions.
@@ -237,7 +237,7 @@ Six units started from a group somebody else's script created. This one builds o
 **The card you keep** — Every default, reason string, promotion step, Service selector and metric label set on one screen — plus a glossary, and a rule for which facts belong in the dated appendix instead.
 
   10. Recall any shipped default and its playground override from one page
-  11. Name the five condition reasons, the eleven promotion steps with fatality, and the four Service kinds without looking them up
+  11. Name the five condition reasons, which promotion steps proceed, wait or refuse, and the four Service kinds without looking them up
   12. Use the version appendix to decide whether a fact you remember is still true
 
 *Unit test — Day 0 and day 2* (10 questions, pass at 70%). Quick check: can you build a group from an empty namespace, design a certificate every client can verify against, and roll a MySQL upgrade without turning it into an incident?
@@ -272,7 +272,7 @@ No. It is a course about running this one. There is no controller-runtime, no re
 
 **We already rehearse failover, and our chaos suite is green. What is left?**
 
-Two things, and they are the same thing seen twice. First, a green suite proves the operator's promises: Bloodraven ships close to eighty real-cluster chaos scenarios, and the ones that touch data integrity assert what it promises — that nothing acknowledged was lost, or that a loss was reported exactly. That is the correct thing for CI to assert, and it means CI has never shown you your own application on the sad path. Second, almost every rehearsal in this field — here and everywhere else — injects a process kill: delete the pod, kill the sandbox instance, power off the node. That is precisely the failure mode where fencing works best, because the node stops and everyone agrees it stopped. GitHub ran a deliberate promotion in February 2020 specifically to give their teams visibility, and it recreated the outage, because a silently clamped file-descriptor limit had never been exercised under load. Rehearsing the happy path is not rehearsing the failover.
+Two things, and they are the same thing seen twice. First, a green suite proves the promises its scenarios assert: Bloodraven ships close to eighty real-cluster chaos scenarios, and the data-integrity ones check that nothing acknowledged was lost, or that a loss was reported exactly. The known gaps are quarantined, not green — they are left out of every batch run. That is the correct thing for CI to assert, and it means CI has never shown you your own application on the sad path. Second, almost every rehearsal in this field — here and everywhere else — injects a process kill: delete the pod, kill the sandbox instance, power off the node. That is precisely the failure mode where fencing works best, because the node stops and everyone agrees it stopped. GitHub ran a deliberate promotion in February 2020 specifically to give their teams visibility, and it recreated the outage, because a silently clamped file-descriptor limit had never been exercised under load. Rehearsing the happy path is not rehearsing the failover.
 
 **Can Bloodraven give me zero data loss?**
 

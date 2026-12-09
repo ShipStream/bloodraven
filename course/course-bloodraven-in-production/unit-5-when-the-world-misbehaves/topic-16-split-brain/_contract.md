@@ -14,7 +14,7 @@ Start with the field, and be blunt about the documentation. **`spec.splitBrainPo
 
 Then the three tiers, in the order the operator evaluates them.
 
-Tier 1 — prior failover history. If the recorded `lastFailover.target` names a site that is **itself live, writable and promotable**, and carries no own-loss report, the operator fences everything else immediately, regardless of policy. All the conditions matter; a recorded target that is unreachable or has been demoted does not win by memory alone, and one that lost transactions it issued itself is fenced instead of kept. A site with an own-loss report never wins a split brain in any tier.
+Tier 1 — prior failover history. If the recorded `lastFailover.target` names a site that is **itself live, writable and promotable**, and carries no own-loss report, the operator fences everything else immediately, regardless of policy. All the conditions matter; a recorded target that is unreachable or has been demoted does not win by memory alone, and one that lost transactions it issued itself is fenced instead of kept, as long as a primary-candidate without a report is writable (otherwise nothing is fenced and `PromotionRefusedOwnTransactionsLost` is recorded). A site with an own-loss report never wins a split brain in any tier, and it is fenced even in tier 3.
 
 Tier 2 — no usable history, plus a non-empty `sitePriorities`. `state.ResolveSplitBrain` picks the winner, the operator fences the losers, and the winner is re-promoted through the standard path. `ResolveSplitBrain` refuses sites that are not primary candidates and refuses to guess with an empty list; it never falls back to the order sites were declared in.
 
