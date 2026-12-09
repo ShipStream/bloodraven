@@ -16,7 +16,7 @@ import (
 // set hashed reads as another renderer's (renderedByOther) and is checked
 // by legacyPodTemplateDrift and paced, also when two builds share an image
 // reference. Bump it with any change to what the hash covers.
-const specHashInputsRevision = "315"
+const specHashInputsRevision = "315+imagePullSecrets"
 
 // The names of the containers the operator renders into a site's pod.
 const (
@@ -40,6 +40,11 @@ var legacyTemplateIgnoredAnnotations = map[string]bool{
 // legacyPodTemplateDrift compares live's pod template with the running
 // render on the inputs writeOptionalPodTemplateInputs added to the hash
 // (#315), and names the first that differs, or returns "".
+//
+// spec.imagePullSecrets is left out on purpose: no earlier release rendered
+// it, so there is no older-renderer value to catch, and pull Secrets that
+// were patched onto a Deployment by hand or by a mutating webhook must not
+// roll a group that leaves the field unset.
 //
 // Those inputs enter the hash only off their default, so a group that sets
 // one back to its default (or empty) hashes exactly as before #315. A

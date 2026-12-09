@@ -22,6 +22,15 @@ import (
 // can tell operator-image containers apart from mysqlsh/mysql ones.
 const operatorPodsTestImage = "registry.test/bloodraven:operator-pods"
 
+// operatorPodsTestPullSecret is spec.backup.imagePullSecrets in
+// renderOperatorPods, and operatorPodsTestSitePullSecret its
+// spec.imagePullSecrets, so a pod that takes or merges in the MySQL pods'
+// Secrets is caught.
+const (
+	operatorPodsTestPullSecret     = "backup-registry"
+	operatorPodsTestSitePullSecret = "site-registry"
+)
+
 // renderedPod is one operator-built pod template, named for failures.
 type renderedPod struct {
 	name string
@@ -41,6 +50,8 @@ func renderOperatorPods(t *testing.T) (*v1beta1.MysqlFailoverGroup, []renderedPo
 	fg := fgWithEncryptedBackup()
 	fg.Spec.Backup.PITR = &v1beta1.PITRSpec{Enabled: true, ProfileName: "nightly-s3"}
 	fg.Spec.Backup.Profiles[0].Verification = &v1beta1.VerificationSpec{Enabled: true, Schedule: "0 3 * * 0"}
+	fg.Spec.Backup.ImagePullSecrets = []corev1.LocalObjectReference{{Name: operatorPodsTestPullSecret}}
+	fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: operatorPodsTestSitePullSecret}}
 	encProfile := fg.Spec.Backup.Profiles[0]
 	plainProfile := fg.Spec.Backup.Profiles[1]
 
@@ -178,6 +189,18 @@ func TestOperatorImageContainersUseAbsoluteBinaryPath(t *testing.T) {
 		}
 		if exp, ok := want[p.name]; ok && strings.Join(got, ",") != strings.Join(exp, ",") {
 			t.Errorf("%s: operator-image containers = %v, want %v (the walk must not pass vacuously)", p.name, got, exp)
+		}
+	}
+}
+
+// Every Job and CronJob pod the operator builds runs the backup image or
+// the operator image, so each must carry spec.backup.imagePullSecrets, and
+// only those: spec.imagePullSecrets belong to the MySQL pods.
+func TestOperatorPodsCarryBackupImagePullSecrets(t *testing.T) {
+	_, pods := renderOperatorPods(t)
+	for _, p := range pods {
+		if len(p.spec.ImagePullSecrets) != 1 || p.spec.ImagePullSecrets[0].Name != operatorPodsTestPullSecret {
+			t.Errorf("%s: imagePullSecrets = %v, want [%s]", p.name, p.spec.ImagePullSecrets, operatorPodsTestPullSecret)
 		}
 	}
 }
