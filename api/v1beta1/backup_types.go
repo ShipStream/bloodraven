@@ -42,7 +42,13 @@ type BackupSpec struct {
 	// +optional
 	Image string `json:"image,omitempty"`
 
-	// ImagePullSecrets for the backup image. Keyed by name.
+	// ImagePullSecrets for every Job and CronJob the operator runs for the
+	// group: backups, restores, verifications, the PITR archive check,
+	// artifact cleanup and the schedule triggers. They run the backup image
+	// and the operator image, so the list must grant access to both when
+	// either comes from a private registry. A non-empty list replaces the
+	// pull Secrets of the pods' ServiceAccount. The MySQL pods use
+	// spec.imagePullSecrets. Keyed by name.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
