@@ -338,8 +338,10 @@ type PITRArchiveBindingEncryption struct {
 	// Algorithm is empty for None.
 	// +optional
 	Algorithm EncryptionAlgorithm `json:"algorithm,omitempty"`
-	// KeySecretName is the immutable, operator-made key snapshot
-	// (mysql-<group>-pitr-key-<h10>); empty for None.
+	// KeySecretName is the immutable, operator-made key snapshot: a
+	// group's mysql-<group>-pitr-key-<h10>, a MysqlStandbyCluster's
+	// msc-<standby>-pitr-key-<h10> (both truncated with a hash suffix when
+	// the owner's name is long); empty for None.
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
 	KeySecretName string `json:"keySecretName,omitempty"`

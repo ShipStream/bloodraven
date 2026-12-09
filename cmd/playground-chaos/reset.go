@@ -461,15 +461,20 @@ const (
 	dumpKeySnapshotApp  = "mysql-dump-key"
 )
 
-// staleKeySnapshots selects the key snapshots a wipe deletes: every archive
-// key snapshot (the wipe also clears the bindings that name them), and
-// every dump key whose MysqlBackup is gone. A dump key of a backup that
+// staleKeySnapshots selects the key snapshots a wipe deletes: every group
+// archive key snapshot (the wipe also clears the bindings that name them),
+// and every dump key whose MysqlBackup is gone. A dump key of a backup that
 // still exists is kept: its artifact cleanup decrypts with it, and blocks
-// with PassphraseSecretMissing without it.
+// with PassphraseSecretMissing without it. A MysqlStandbyCluster's archive
+// key snapshots are kept too: the wipe does not touch the standby's
+// bindings, which would turn KeyMaterialLost without them.
 func staleKeySnapshots(secrets []corev1.Secret, liveBackups map[types.UID]bool) []corev1.Secret {
 	var out []corev1.Secret
 	for _, s := range secrets {
 		if s.Labels[keySnapshotAppLabel] == dumpKeySnapshotApp && liveBackups[types.UID(s.Labels[v1beta1.MysqlBackupUIDLabel])] {
+			continue
+		}
+		if s.Labels[v1beta1.StandbyClusterUIDLabel] != "" {
 			continue
 		}
 		out = append(out, s)

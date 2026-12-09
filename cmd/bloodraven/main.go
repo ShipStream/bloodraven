@@ -288,9 +288,10 @@ func main() {
 	// conditions). Activation (Phase 3) and continuous verification
 	// (Phase 2) are follow-up PRs. See WISHLIST/#7.
 	standbyReconciler := &controller.MysqlStandbyClusterReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("bloodraven-standby"),
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		Recorder:  mgr.GetEventRecorderFor("bloodraven-standby"),
+		APIReader: mgr.GetAPIReader(),
 	}
 	if err := standbyReconciler.SetupWithManager(mgr); err != nil {
 		logger.Error("unable to create standby controller", "error", err)
