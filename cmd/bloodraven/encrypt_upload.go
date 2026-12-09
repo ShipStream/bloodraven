@@ -30,7 +30,7 @@ import (
 // staging emptyDir (see the `mysqlsh-dump` init container), then this
 // subcommand walks the staged directory, encrypts every file with
 // AES-256-GCM, and uploads the ciphertext to the profile's storage
-// backend (S3 or PVC).
+// backend (S3, PVC or GCS).
 //
 // The terminal BLOODRAVEN_DUMP_COMPLETE sentinel is identical to what
 // the unencrypted dump script emits, so the operator's log-tail
@@ -38,14 +38,25 @@ import (
 // The "location" field points at the encrypted ciphertext prefix, where
 // the artifact actually lives on disk.
 //
+// With BLOODRAVEN_UPLOAD_PLAINTEXT=1 (and no passphrase) the same Job
+// shape uploads the staged dump unencrypted, as the main container
+// "backup-upload": GCS profiles always run this way, because mysqlsh
+// cannot write to GCS. The files are uploaded verbatim with an upload
+// manifest of their SHA-256 digests (BLOODRAVEN_UPLOAD.json), which the
+// download side requires and checks.
+//
 // Env contract (inputs):
 //
 //	BLOODRAVEN_BACKUP_NAME             logical backup name (for logs)
 //	BLOODRAVEN_SOURCE_DIR              local staging directory
-//	BLOODRAVEN_STORAGE_TYPE            S3 | PVC
-//	BLOODRAVEN_OUTPUT_URL              S3 prefix or PVC mount-relative path
+//	BLOODRAVEN_STORAGE_TYPE            S3 | PVC | GCS
+//	BLOODRAVEN_OUTPUT_URL              S3 or GCS key prefix, or PVC mount-relative path
 //	BLOODRAVEN_ENCRYPTION_ALGORITHM    algorithm identifier (AES-256-GCM)
 //	BLOODRAVEN_BACKUP_PASSPHRASE_FILE  path to a file containing the passphrase
+//	BLOODRAVEN_UPLOAD_PLAINTEXT        "1" instead of a passphrase: upload unencrypted
+//	BLOODRAVEN_GCS_BUCKET              GCS bucket (GCS storage only)
+//	BLOODRAVEN_GCS_ENDPOINT_URL        GCS endpoint override (optional)
+//	BLOODRAVEN_GCS_CREDS_DIR           mounted credentials Secret (GCS, optional)
 //	BLOODRAVEN_S3_BUCKET               S3 bucket name (S3 storage only)
 //	BLOODRAVEN_S3_ENDPOINT_OVERRIDE    S3 endpoint override (optional)
 //	BLOODRAVEN_AWS_CREDS_DIR           directory with AWS_* files (S3 storage only)
@@ -69,16 +80,19 @@ func runEncryptUpload(args []string) {
 	storageType := os.Getenv("BLOODRAVEN_STORAGE_TYPE")
 	outputURL := os.Getenv("BLOODRAVEN_OUTPUT_URL")
 	passphraseFile := os.Getenv("BLOODRAVEN_BACKUP_PASSPHRASE_FILE")
+	plaintext := os.Getenv(uploadPlaintextEnv) == "1"
 	algorithm := os.Getenv("BLOODRAVEN_ENCRYPTION_ALGORITHM")
-	if algorithm == "" {
+	if algorithm == "" && !plaintext {
 		algorithm = backupcrypto.AlgorithmAESGCMName
 	}
 
-	if name == "" || srcDir == "" || storageType == "" || outputURL == "" || passphraseFile == "" {
+	// Plaintext is an explicit choice: a Job that lost its passphrase
+	// env must fail, not upload a dump its profile says is encrypted.
+	if name == "" || srcDir == "" || storageType == "" || outputURL == "" || (passphraseFile == "") != plaintext {
 		baseLogger.Error("missing required env",
 			"name", name != "", "src", srcDir != "",
 			"storageType", storageType != "", "outputURL", outputURL != "",
-			"passphrase", passphraseFile != "")
+			"passphrase", passphraseFile != "", "plaintext", plaintext)
 		os.Exit(2)
 	}
 
@@ -93,10 +107,14 @@ func runEncryptUpload(args []string) {
 		"algorithm", algorithm,
 	)
 
-	passphrase, err := backupcrypto.ReadPassphraseFile(passphraseFile)
-	if err != nil {
-		logger.Error("read passphrase", "error", err)
-		os.Exit(2)
+	var passphrase []byte
+	if !plaintext {
+		var err error
+		passphrase, err = backupcrypto.ReadPassphraseFile(passphraseFile)
+		if err != nil {
+			logger.Error("read passphrase", "error", err)
+			os.Exit(2)
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -150,6 +168,20 @@ func runEncryptUpload(args []string) {
 		}
 	}
 
+	if plaintext {
+		files, total, err := uploadPlaintext(ctx, store, keyPrefix, srcDir, logger)
+		if err != nil {
+			logger.Error("upload", "error", err)
+			os.Exit(2)
+		}
+		finishUploadedBackup(ctx, logger, stamped, meta, backupmeta.DumpComplete{
+			Location: locationDisplay, SizeBytes: total, Size: humanBytes(total),
+			GtidExecuted: meta.GTIDExecuted, BinlogFile: meta.BinlogFile, BinlogPos: meta.BinlogPos,
+			Files: files,
+		})
+		return
+	}
+
 	printlnf("BLOODRAVEN_ENCRYPT_UPLOAD_START src=%s output=%s algorithm=%s",
 		srcDir, outputURL, algorithm)
 
@@ -187,9 +219,18 @@ func runEncryptUpload(args []string) {
 		os.Exit(2)
 	}
 
-	// The upload is the encrypted Job's final step: only now has the dump
-	// finished, so serverClock.end, which the dump captured on the source
-	// right after mysqlsh succeeded, goes into the stamp (D-8, D-52).
+	finishUploadedBackup(ctx, logger, stamped, meta, backupmeta.DumpComplete{
+		Location: locationDisplay, SizeBytes: totalPlaintext, Size: humanBytes(totalPlaintext),
+		GtidExecuted: meta.GTIDExecuted, BinlogFile: meta.BinlogFile, BinlogPos: meta.BinlogPos,
+		CiphertextBytes: totalCiphertext, Files: files, Encrypted: true, EncryptionAlgorithm: algorithm,
+	})
+}
+
+// finishUploadedBackup ends an upload Job: the upload is its final step,
+// so only now has the dump finished, and serverClock.end, which the dump
+// captured on the source right after mysqlsh succeeded, goes into the
+// stamp (D-8, D-52). Then the completion sentinel is printed.
+func finishUploadedBackup(ctx context.Context, logger *slog.Logger, stamped bool, meta dumpMeta, done backupmeta.DumpComplete) {
 	if stamped {
 		stamp, err := finishBackupStampFromEnv(ctx, meta.ServerClockEnd)
 		if err != nil {
@@ -199,12 +240,66 @@ func runEncryptUpload(args []string) {
 		}
 		logger.Info("backup stamp finished", "serverClockStart", stamp.ServerClock.Start.String(), "serverClockEnd", stamp.ServerClock.End.String())
 	}
+	printlnf("%s", backupmeta.FormatDumpComplete(done))
+}
 
-	printlnf("%s", backupmeta.FormatDumpComplete(backupmeta.DumpComplete{
-		Location: locationDisplay, SizeBytes: totalPlaintext, Size: humanBytes(totalPlaintext),
-		GtidExecuted: meta.GTIDExecuted, BinlogFile: meta.BinlogFile, BinlogPos: meta.BinlogPos,
-		CiphertextBytes: totalCiphertext, Files: files, Encrypted: true, EncryptionAlgorithm: algorithm,
-	}))
+// uploadPlaintextEnv selects the plaintext upload (encrypt-upload) and
+// download (decrypt-download) of a staged dump: "1", with no passphrase.
+const uploadPlaintextEnv = "BLOODRAVEN_UPLOAD_PLAINTEXT"
+
+// uploadManifestFileName is the manifest a plaintext upload writes last,
+// beside the dump files: their SHA-256 digests. Its presence marks a
+// complete upload, and the download refuses a prefix without it or with
+// any file it does not list.
+const uploadManifestFileName = "BLOODRAVEN_UPLOAD.json"
+
+// uploadPlaintext uploads every staged file of srcDir verbatim under
+// keyPrefix, then the upload manifest. It returns the file count and the
+// bytes uploaded.
+func uploadPlaintext(ctx context.Context, store sidecar.ArchiveStore, keyPrefix, srcDir string, logger *slog.Logger) (int, int64, error) {
+	relFiles, err := stagedDumpFiles(srcDir)
+	if err != nil {
+		return 0, 0, err
+	}
+	printlnf("BLOODRAVEN_UPLOAD_START src=%s files=%d", srcDir, len(relFiles))
+	digests := make(map[string]string, len(relFiles))
+	var total int64
+	for _, rel := range relFiles {
+		srcPath := filepath.Join(srcDir, filepath.FromSlash(rel))
+		sha, err := sha256File(srcPath)
+		if err != nil {
+			return 0, 0, err
+		}
+		info, err := os.Stat(srcPath)
+		if err != nil {
+			return 0, 0, err
+		}
+		fileStart := time.Now()
+		if err := util.RetryWithBackoff(ctx, nil, 2, 500*time.Millisecond, func() error {
+			return store.PutFile(ctx, path.Join(keyPrefix, rel), srcPath)
+		}); err != nil {
+			return 0, 0, fmt.Errorf("upload %s: %w", rel, err)
+		}
+		// The staging volume is read-only to this container, so the file
+		// cannot change under the upload; the digest above is the bytes
+		// sent, and the store checks its own transfer.
+		digests[rel] = sha
+		total += info.Size()
+		logger.Info("file uploaded", "rel", rel, "bytes", info.Size(), "sha256", sha, "duration_ms", time.Since(fileStart).Milliseconds())
+	}
+	manifest, err := json.MarshalIndent(EncryptionManifest{
+		Version:   1,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		FileCount: len(relFiles),
+		Files:     digests,
+	}, "", "  ")
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := store.Put(ctx, path.Join(keyPrefix, uploadManifestFileName), newBytesReader(manifest), int64(len(manifest))); err != nil {
+		return 0, 0, fmt.Errorf("upload manifest: %w", err)
+	}
+	return len(relFiles), total, nil
 }
 
 // encryptUploadStoreConfig is the store config for encrypt-upload, which
@@ -264,6 +359,20 @@ func storageConfigFromEnv(storageType, outputURL string) (*sidecar.PITRConfig, s
 		prefix := strings.TrimSuffix(outputURL, "/")
 		display, err := backupmeta.DisplayLocation(storageType, bucket, outputURL, true)
 		return cfg, prefix, display, err
+	case "GCS":
+		bucket := os.Getenv("BLOODRAVEN_GCS_BUCKET")
+		if bucket == "" {
+			return nil, "", "", fmt.Errorf("BLOODRAVEN_GCS_BUCKET is required for GCS storage")
+		}
+		cfg.GCS = &sidecar.PITRGCSConfig{
+			Bucket:      bucket,
+			EndpointURL: os.Getenv("BLOODRAVEN_GCS_ENDPOINT_URL"),
+			CredsDir:    os.Getenv("BLOODRAVEN_GCS_CREDS_DIR"),
+		}
+		// outputURL is the bucket-relative key prefix, as for S3.
+		prefix := strings.Trim(outputURL, "/")
+		display, err := backupmeta.DisplayLocation(storageType, bucket, outputURL, true)
+		return cfg, prefix, display, err
 	case "PVC":
 		mount := os.Getenv("BLOODRAVEN_PVC_MOUNT_PATH")
 		if mount == "" {
@@ -293,43 +402,10 @@ func storageConfigFromEnv(storageType, outputURL string) (*sidecar.PITRConfig, s
 // control shouldn't have any, and silently following them would widen
 // the trust boundary.
 func encryptAndUpload(ctx context.Context, store sidecar.ArchiveStore, keyPrefix, srcDir string, passphrase []byte) (int64, int64, int, map[string]string, error) {
-	// Pre-collect so we can report a stable count and upload files in a
-	// deterministic (lexical) order, useful for debugging.
-	var relFiles []string
-	err := filepath.Walk(srcDir, func(p string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if info.IsDir() {
-			return nil
-		}
-		// Reject non-regular entries (symlinks, devices, FIFOs,
-		// sockets). filepath.Walk uses lstat, so a symlink here is
-		// visible as ModeSymlink — but the downstream os.Open would
-		// follow it, letting a crafted link under the staging emptyDir
-		// exfiltrate arbitrary container-reachable files. The staging
-		// dir is operator-controlled; a non-regular entry is always a
-		// bug or an attack.
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("reject non-regular file %q in staging dir (mode=%s)", p, info.Mode())
-		}
-		// Skip the dump metadata sidecar; encrypt-upload carries those
-		// fields forward via the DUMP_COMPLETE sentinel instead.
-		if info.Name() == dumpMetaFileName {
-			return nil
-		}
-		rel, relErr := filepath.Rel(srcDir, p)
-		if relErr != nil {
-			return relErr
-		}
-		relFiles = append(relFiles, filepath.ToSlash(rel))
-		return nil
-	})
+	relFiles, err := stagedDumpFiles(srcDir)
 	if err != nil {
-		return 0, 0, 0, nil, fmt.Errorf("walk %s: %w", srcDir, err)
+		return 0, 0, 0, nil, err
 	}
-	sort.Strings(relFiles)
-
 	var totalPT, totalCT int64
 	digests := make(map[string]string, len(relFiles))
 	for _, rel := range relFiles {
@@ -365,6 +441,49 @@ func encryptAndUpload(ctx context.Context, store sidecar.ArchiveStore, keyPrefix
 		)
 	}
 	return totalPT, totalCT, len(relFiles), digests, nil
+}
+
+// stagedDumpFiles lists the regular files of the staged dump in srcDir,
+// relative and slash-separated, in lexical order (a stable count, and a
+// deterministic upload order for debugging). The dump metadata sidecar
+// file is left out: the uploader carries its fields forward on the
+// DUMP_COMPLETE sentinel instead.
+func stagedDumpFiles(srcDir string) ([]string, error) {
+	var relFiles []string
+	err := filepath.Walk(srcDir, func(p string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() {
+			return nil
+		}
+		// Reject non-regular entries (symlinks, devices, FIFOs,
+		// sockets). filepath.Walk uses lstat, so a symlink here is
+		// visible as ModeSymlink — but the downstream os.Open would
+		// follow it, letting a crafted link under the staging emptyDir
+		// exfiltrate arbitrary container-reachable files. The staging
+		// dir is operator-controlled; a non-regular entry is always a
+		// bug or an attack.
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("reject non-regular file %q in staging dir (mode=%s)", p, info.Mode())
+		}
+		// Skip the dump metadata sidecar; encrypt-upload carries those
+		// fields forward via the DUMP_COMPLETE sentinel instead.
+		if info.Name() == dumpMetaFileName {
+			return nil
+		}
+		rel, relErr := filepath.Rel(srcDir, p)
+		if relErr != nil {
+			return relErr
+		}
+		relFiles = append(relFiles, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk %s: %w", srcDir, err)
+	}
+	sort.Strings(relFiles)
+	return relFiles, nil
 }
 
 // encryptOneAndUpload encrypts one file into a temp file under
@@ -430,9 +549,12 @@ func encryptOneAndUpload(ctx context.Context, store sidecar.ArchiveStore, key, s
 // Env contract (inputs):
 //
 //	BLOODRAVEN_TARGET_DIR              local directory to drop plaintext into
-//	BLOODRAVEN_STORAGE_TYPE            S3 | PVC
-//	BLOODRAVEN_SOURCE_PREFIX           S3 prefix or PVC-relative path to source objects
+//	BLOODRAVEN_STORAGE_TYPE            S3 | PVC | GCS
+//	BLOODRAVEN_SOURCE_PREFIX           S3 or GCS key prefix, or PVC-relative path to source objects
 //	BLOODRAVEN_BACKUP_PASSPHRASE_FILE  path to a file containing the passphrase
+//	BLOODRAVEN_UPLOAD_PLAINTEXT        "1" instead of a passphrase: a plaintext upload
+//	                                   (downloadPlaintext)
+//	BLOODRAVEN_GCS_*                   as for encrypt-upload (GCS only)
 //	BLOODRAVEN_S3_BUCKET               S3 bucket (S3 only)
 //	BLOODRAVEN_S3_ENDPOINT_OVERRIDE    S3 endpoint override (optional)
 //	BLOODRAVEN_AWS_CREDS_DIR           AWS_* directory (S3 only)
@@ -454,10 +576,11 @@ func runDecryptDownload(args []string) {
 		allowPlaintext = true
 	}
 
-	if targetDir == "" || storageType == "" || sourcePrefix == "" || passphraseFile == "" {
+	plaintext := os.Getenv(uploadPlaintextEnv) == "1"
+	if targetDir == "" || storageType == "" || sourcePrefix == "" || (passphraseFile == "") != plaintext {
 		baseLogger.Error("missing required env",
 			"target", targetDir != "", "storageType", storageType != "",
-			"prefix", sourcePrefix != "", "passphrase", passphraseFile != "")
+			"prefix", sourcePrefix != "", "passphrase", passphraseFile != "", "plaintext", plaintext)
 		os.Exit(2)
 	}
 
@@ -469,10 +592,14 @@ func runDecryptDownload(args []string) {
 		"allow_plaintext_fallback", allowPlaintext,
 	)
 
-	passphrase, err := backupcrypto.ReadPassphraseFile(passphraseFile)
-	if err != nil {
-		logger.Error("read passphrase", "error", err)
-		os.Exit(2)
+	var passphrase []byte
+	if !plaintext {
+		var err error
+		passphrase, err = backupcrypto.ReadPassphraseFile(passphraseFile)
+		if err != nil {
+			logger.Error("read passphrase", "error", err)
+			os.Exit(2)
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -498,6 +625,23 @@ func runDecryptDownload(args []string) {
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		logger.Error("mkdir target", "target", targetDir, "error", err)
 		os.Exit(2)
+	}
+
+	if plaintext {
+		absTarget, err := filepath.Abs(targetDir)
+		if err != nil {
+			logger.Error("abs target", "error", err)
+			os.Exit(2)
+		}
+		manifestOptional := os.Getenv("BLOODRAVEN_DOWNLOAD_MANIFEST_OPTIONAL") == "1"
+		files, total, err := downloadPlaintext(ctx, store, keyPrefix, absTarget, manifestOptional, logger)
+		if err != nil {
+			logger.Error("download", "error", err)
+			_ = os.WriteFile("/dev/termination-log", []byte(compactTerminationMessage("download: "+err.Error())), 0644)
+			os.Exit(2)
+		}
+		printlnf("BLOODRAVEN_DOWNLOAD_COMPLETE files=%d bytes=%d", files, total)
+		return
 	}
 
 	printlnf("BLOODRAVEN_DECRYPT_DOWNLOAD_START prefix=%s target=%s", sourcePrefix, targetDir)
@@ -583,6 +727,127 @@ func runDecryptDownload(args []string) {
 	printlnf("BLOODRAVEN_DECRYPT_DOWNLOAD_COMPLETE files=%d bytes=%d", downloaded, totalBytes)
 	printlnf("BLOODRAVEN_ENCRYPT_METRICS stage=decrypt result=success duration=%.3f bytes=%d files=%d",
 		time.Since(runStart).Seconds(), totalBytes, downloaded)
+}
+
+// downloadPlaintext downloads a plaintext upload (uploadPlaintext) under
+// keyPrefix into target and checks it against its upload manifest: the
+// manifest must exist, every file it lists must be there with its SHA-256,
+// and nothing else may be under the prefix. A prefix holding an
+// encryption manifest is an encrypted dump and is refused, as is any
+// object that carries the BRV1 header: plaintext mode never passes
+// ciphertext to mysqlsh.
+//
+// manifestOptional (a direct restore source, which may hold a dump
+// Bloodraven did not upload) downloads a prefix without a manifest as it
+// is, with no digest check; a prefix with one is still checked against it.
+func downloadPlaintext(ctx context.Context, store sidecar.ArchiveStore, keyPrefix, target string, manifestOptional bool, logger *slog.Logger) (int, int64, error) {
+	if _, found, err := store.Get(ctx, path.Join(keyPrefix, encryptionManifestFileName)); err != nil {
+		return 0, 0, fmt.Errorf("check for an encryption manifest: %w", err)
+	} else if found {
+		return 0, 0, fmt.Errorf("%s holds an encrypted dump (%s); a passphrase is required", keyPrefix, encryptionManifestFileName)
+	}
+	raw, found, err := store.Get(ctx, path.Join(keyPrefix, uploadManifestFileName))
+	if err != nil {
+		return 0, 0, fmt.Errorf("read upload manifest: %w", err)
+	}
+	var manifest *EncryptionManifest
+	switch {
+	case found:
+		manifest = &EncryptionManifest{}
+		if err := json.Unmarshal(raw, manifest); err != nil {
+			return 0, 0, fmt.Errorf("parse upload manifest: %w", err)
+		}
+		if manifest.FileCount != len(manifest.Files) {
+			return 0, 0, fmt.Errorf("upload manifest lists %d files but counts %d", len(manifest.Files), manifest.FileCount)
+		}
+	case manifestOptional:
+		logger.Warn("no upload manifest; downloading the prefix as it is, without digest checks", "prefix", keyPrefix)
+	default:
+		return 0, 0, fmt.Errorf("%s has no upload manifest (%s): the upload did not complete, or the prefix holds no dump", keyPrefix, uploadManifestFileName)
+	}
+	keys, err := store.List(ctx, keyPrefix+"/")
+	if err != nil {
+		return 0, 0, fmt.Errorf("list %s: %w", keyPrefix, err)
+	}
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		return 0, 0, err
+	}
+	seen := make(map[string]bool, len(keys))
+	var total int64
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
+		rel := strings.TrimPrefix(strings.TrimPrefix(key, keyPrefix), "/")
+		if rel == "" || strings.HasSuffix(key, "/") || rel == uploadManifestFileName {
+			continue
+		}
+		var want string
+		if manifest != nil {
+			var listed bool
+			if want, listed = manifest.Files[rel]; !listed {
+				return 0, 0, fmt.Errorf("object %s is not in the upload manifest", key)
+			}
+		}
+		dst, err := safeJoinUnderRoot(target, rel)
+		if err != nil {
+			return 0, 0, fmt.Errorf("reject unsafe storage key %s: %w", key, err)
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return 0, 0, err
+		}
+		if err := store.GetFile(ctx, key, dst); err != nil {
+			return 0, 0, fmt.Errorf("download %s: %w", key, err)
+		}
+		if manifest != nil {
+			got, err := sha256File(dst)
+			if err != nil {
+				return 0, 0, err
+			}
+			if got != want {
+				_ = os.Remove(dst)
+				return 0, 0, fmt.Errorf("object %s has sha256 %s, the upload manifest says %s", key, got, want)
+			}
+		}
+		if head, err := readFileHead(dst, 8); err != nil {
+			return 0, 0, err
+		} else if backupcrypto.LooksEncrypted(head) {
+			_ = os.Remove(dst)
+			return 0, 0, fmt.Errorf("object %s is BRV1 ciphertext in a plaintext dump", key)
+		}
+		info, err := os.Stat(dst)
+		if err != nil {
+			return 0, 0, err
+		}
+		total += info.Size()
+		seen[rel] = true
+		logger.Info("downloaded", "key", key, "bytes", info.Size())
+	}
+	if manifest != nil {
+		for rel := range manifest.Files {
+			if !seen[rel] {
+				return 0, 0, fmt.Errorf("%s/%s, listed in the upload manifest, is missing", keyPrefix, rel)
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return 0, 0, fmt.Errorf("%s holds no dump files", keyPrefix)
+	}
+	return len(seen), total, nil
+}
+
+func readFileHead(p string, n int) ([]byte, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	m, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	return buf[:m], nil
 }
 
 // downloadAndDecrypt streams an encrypted object out of the archive

@@ -2,7 +2,7 @@
 // (design WS-D §3.1-§3.3, D-1 to D-7, D-18, D-27, D-34, D-43):
 //
 //   - Destination: the normalized, injective location of an archive
-//     (s3://… or pvc://…), its D-18 bounds, and ParseDestination;
+//     (s3://…, gs://… or pvc://…), its D-18 bounds, and ParseDestination;
 //   - ArchiveIDDerivations: the versioned archive ID derivation (D-2);
 //   - Descriptor: the write-once plaintext <keyPrefix>/archive.json, its
 //     canonical JSON, and its keyCheck (built by internal/backupcrypto);

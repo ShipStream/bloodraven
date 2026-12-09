@@ -501,16 +501,17 @@ type BackupRetention struct {
 }
 
 // BackupStorageType enumerates the supported storage backends.
-// +kubebuilder:validation:Enum=S3;PVC
+// +kubebuilder:validation:Enum=S3;PVC;GCS
 type BackupStorageType string
 
 const (
 	BackupStorageS3  BackupStorageType = "S3"
 	BackupStoragePVC BackupStorageType = "PVC"
+	BackupStorageGCS BackupStorageType = "GCS"
 )
 
-// BackupStorage is a tagged union. Exactly one of S3 or PVC must be set
-// and must match the Type discriminator.
+// BackupStorage is a tagged union. Exactly one of S3, PVC or GCS must be
+// set and must match the Type discriminator.
 //
 // pvc.provisioned is applied only when the operator creates the profile's
 // claim, so it is immutable for as long as the profile is in
@@ -523,14 +524,15 @@ const (
 // back under the same name in a later update is not visible here; the
 // controller refuses that profile's backups with BackupStorageMismatch.
 //
-// The last segment of s3.prefix or pvc.subPath must not start with "ns_":
-// that is the spelling of the namespace directories a profile writes its
-// dumps into ("<prefix>/ns_<namespace>/<name>"), so such a prefix would put
-// its own dumps where a profile one level up writes a namespace's dumps
-// (backupmeta.CheckProfilePrefix, which also refuses objects stored before
-// this rule).
-// +kubebuilder:validation:XValidation:rule="(self.type == 'S3' && has(self.s3) && !has(self.pvc)) || (self.type == 'PVC' && has(self.pvc) && !has(self.s3))",message="exactly one of s3 or pvc must be set and must match type"
+// The last segment of s3.prefix, gcs.prefix or pvc.subPath must not start
+// with "ns_": that is the spelling of the namespace directories a profile
+// writes its dumps into ("<prefix>/ns_<namespace>/<name>"), so such a
+// prefix would put its own dumps where a profile one level up writes a
+// namespace's dumps (backupmeta.CheckProfilePrefix, which also refuses
+// objects stored before this rule).
+// +kubebuilder:validation:XValidation:rule="(self.type == 'S3') == has(self.s3) && (self.type == 'PVC') == has(self.pvc) && (self.type == 'GCS') == has(self.gcs)",message="exactly one of s3, pvc or gcs must be set and must match type"
 // +kubebuilder:validation:XValidation:rule="!has(self.s3) || !has(self.s3.prefix) || !self.s3.prefix.matches('(^|/)ns_[^/]*(/+[.])*/*$')",message="the last segment of s3.prefix must not start with ns_: ns_<namespace> directories under the prefix hold each namespace's dumps"
+// +kubebuilder:validation:XValidation:rule="!has(self.gcs) || !has(self.gcs.prefix) || !self.gcs.prefix.matches('(^|/)ns_[^/]*(/+[.])*/*$')",message="the last segment of gcs.prefix must not start with ns_: ns_<namespace> directories under the prefix hold each namespace's dumps"
 // +kubebuilder:validation:XValidation:rule="!has(self.pvc) || !has(self.pvc.subPath) || !self.pvc.subPath.matches('(^|/)ns_[^/]*(/+[.])*/*$')",message="the last segment of pvc.subPath must not start with ns_: ns_<namespace> directories under the subPath hold each namespace's dumps"
 // +kubebuilder:validation:XValidation:rule="(has(self.pvc) && has(self.pvc.provisioned)) == (has(oldSelf.pvc) && has(oldSelf.pvc.provisioned)) && (!has(self.pvc) || !has(self.pvc.provisioned) || (has(self.pvc.provisioned.storageClassName) == has(oldSelf.pvc.provisioned.storageClassName) && (!has(self.pvc.provisioned.storageClassName) || self.pvc.provisioned.storageClassName == oldSelf.pvc.provisioned.storageClassName) && quantity(self.pvc.provisioned.size).compareTo(quantity(oldSelf.pvc.provisioned.size)) == 0))",message="pvc.provisioned is immutable and cannot be added or removed, also by changing storage.type: the operator applies it only when it creates the claim; add a profile under a new name for other values"
 type BackupStorage struct {
@@ -545,6 +547,74 @@ type BackupStorage struct {
 	// PVC configures a local PVC destination.
 	// +optional
 	PVC *PVCStorage `json:"pvc,omitempty"`
+
+	// GCS configures a Google Cloud Storage bucket, reached through the
+	// GCS JSON API with Workload Identity or a service account key.
+	// +optional
+	GCS *GCSStorage `json:"gcs,omitempty"`
+}
+
+// GCSStorage configures a Google Cloud Storage bucket. The operator's own
+// Job steps write and read it (mysqlsh cannot), so every GCS backup dumps
+// to the Job's staging volume first and is uploaded from there; restores
+// and verifications download it to staging before mysqlsh loads it.
+//
+// Credentials come from credentialsSecretName (a service account key) or,
+// when it is unset, from Application Default Credentials: on GKE, Workload
+// Identity for the ServiceAccount the pods run as (serviceAccountName, or
+// the namespace's default ServiceAccount).
+// +kubebuilder:validation:XValidation:rule="!has(self.credentialsSecretName) || !has(self.serviceAccountName)",message="set at most one of credentialsSecretName (a service account key) and serviceAccountName (Workload Identity)"
+type GCSStorage struct {
+	// Bucket is the GCS bucket name.
+	// +kubebuilder:validation:MinLength=3
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$`
+	// +required
+	Bucket string `json:"bucket"`
+
+	// Prefix is the object-name prefix inside the bucket. Each backup
+	// lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the
+	// PITR archive under "<prefix>/binlogs/". A leading or trailing "/" is
+	// ignored. Empty segments ("a//b") and "." or ".." segments are
+	// refused, and so is a last segment that starts with "ns_" (reserved
+	// for the namespace directories).
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="bytes(self).size() <= 512",message="prefix must be at most 512 bytes (UTF-8)"
+	// +kubebuilder:validation:Pattern=`^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$`
+	// +optional
+	Prefix string `json:"prefix,omitempty"`
+
+	// EndpointURL overrides the GCS service root, for a Private Service
+	// Connect endpoint (https://storage-<name>.p.googleapis.com) or an
+	// emulator. Empty uses https://storage.googleapis.com. An absolute
+	// http:// or https:// URL without credentials, a query or a fragment.
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="bytes(self).size() <= 512",message="endpointURL must be at most 512 bytes (UTF-8)"
+	// +kubebuilder:validation:Pattern=`^https?://[^\s/?#@]+(/[^\s?#]*)?$`
+	// +optional
+	EndpointURL string `json:"endpointURL,omitempty"`
+
+	// CredentialsSecretName names a Secret whose key "credentials.json"
+	// holds a Google service account key (JSON). Only that credential type
+	// is accepted. Omit it to use Workload Identity (serviceAccountName).
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$`
+	// +optional
+	CredentialsSecretName string `json:"credentialsSecretName,omitempty"`
+
+	// ServiceAccountName is the Kubernetes ServiceAccount the backup,
+	// restore, verification and cleanup Jobs of this profile run as, and
+	// the MySQL pods too when this profile holds the PITR archive. Bind it
+	// to a Google service account (GKE Workload Identity) that may read
+	// and write the bucket. Empty uses the namespace's default
+	// ServiceAccount. Changing it on the PITR archive profile rolls the
+	// MySQL pods.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$`
+	// +optional
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
 }
 
 // S3Storage configures S3 or S3-compatible destinations for mysqlsh
@@ -788,7 +858,7 @@ type BackupSchedule struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.pointInTime) || has(self.pointInTime.archiveProfileName)",message="pointInTime.archiveProfileName is required: name the backup profile whose PITR archive the restore reads"
 type InitFromBackupSpec struct {
 	// Source is a tagged reference to the artifact to restore.
-	// +kubebuilder:validation:XValidation:rule="(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0) + (has(self.pvc) ? 1 : 0) == 1",message="exactly one of backupRef, s3, or pvc must be set"
+	// +kubebuilder:validation:XValidation:rule="(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0) + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) == 1",message="exactly one of backupRef, s3, pvc, or gcs must be set"
 	// +required
 	Source RestoreSource `json:"source"`
 
@@ -834,6 +904,13 @@ type RestoreSource struct {
 	// a pre-created claim by name; provisioning fields are not supported here.
 	// +optional
 	PVC *InitFromBackupPVCSource `json:"pvc,omitempty"`
+
+	// GCS restores directly from a GCS prefix: prefix names the dump's
+	// directory. The dump is downloaded to the Job's staging volume before
+	// mysqlsh loads it; a dump Bloodraven uploaded is checked against its
+	// upload manifest. Credentials as on a GCS profile.
+	// +optional
+	GCS *GCSStorage `json:"gcs,omitempty"`
 }
 
 // InitFromBackupPVCSource identifies an existing PVC to mount as the restore
@@ -1003,7 +1080,7 @@ type RestoreInPlaceSpec struct {
 	Confirm string `json:"confirm"`
 
 	// Source is a tagged reference to the artifact to restore.
-	// +kubebuilder:validation:XValidation:rule="(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0) + (has(self.pvc) ? 1 : 0) == 1",message="exactly one of backupRef, s3, or pvc must be set"
+	// +kubebuilder:validation:XValidation:rule="(has(self.backupRef) ? 1 : 0) + (has(self.s3) ? 1 : 0) + (has(self.pvc) ? 1 : 0) + (has(self.gcs) ? 1 : 0) == 1",message="exactly one of backupRef, s3, pvc, or gcs must be set"
 	// +required
 	Source RestoreSource `json:"source"`
 

@@ -496,6 +496,23 @@ func checkStoreDestination(cfg *sidecar.PITRConfig, dest pitrarchive.Destination
 		if ep != dest.Endpoint {
 			return fmt.Errorf("BLOODRAVEN_PITR_S3_ENDPOINT_URL %q is not the endpoint of BLOODRAVEN_PITR_DESTINATION %s", cfg.S3.EndpointURL, dest)
 		}
+	case pitrarchive.DestinationGCS:
+		if cfg.GCS == nil {
+			return fmt.Errorf("BLOODRAVEN_PITR_STORAGE_TYPE=%s, but BLOODRAVEN_PITR_DESTINATION %s is GCS", cfg.StorageType, dest)
+		}
+		if cfg.GCS.Bucket != dest.Bucket {
+			return fmt.Errorf("BLOODRAVEN_PITR_GCS_BUCKET %q is not the bucket of BLOODRAVEN_PITR_DESTINATION %s", cfg.GCS.Bucket, dest)
+		}
+		ep := pitrarchive.GoogleEndpoint
+		if cfg.GCS.EndpointURL != "" {
+			var err error
+			if ep, err = pitrarchive.NormalizeEndpoint(cfg.GCS.EndpointURL); err != nil {
+				return fmt.Errorf("BLOODRAVEN_PITR_GCS_ENDPOINT_URL: %w", err)
+			}
+		}
+		if ep != dest.Endpoint {
+			return fmt.Errorf("BLOODRAVEN_PITR_GCS_ENDPOINT_URL %q is not the endpoint of BLOODRAVEN_PITR_DESTINATION %s", cfg.GCS.EndpointURL, dest)
+		}
 	case pitrarchive.DestinationPVC:
 		// The claim is mounted by the Job; the mount path cannot name it.
 		if cfg.PVC == nil {
@@ -1281,6 +1298,16 @@ func pitrDownloadConfigFromEnv() (*sidecar.PITRConfig, error) {
 			EndpointURL: os.Getenv("BLOODRAVEN_PITR_S3_ENDPOINT_URL"),
 			AWSCredsDir: os.Getenv("BLOODRAVEN_PITR_AWS_CREDS_DIR"),
 		}
+	case "GCS":
+		bucket := os.Getenv("BLOODRAVEN_PITR_GCS_BUCKET")
+		if bucket == "" {
+			return nil, fmt.Errorf("BLOODRAVEN_PITR_GCS_BUCKET is required for GCS")
+		}
+		cfg.GCS = &sidecar.PITRGCSConfig{
+			Bucket:      bucket,
+			EndpointURL: os.Getenv("BLOODRAVEN_PITR_GCS_ENDPOINT_URL"),
+			CredsDir:    os.Getenv("BLOODRAVEN_PITR_GCS_CREDS_DIR"),
+		}
 	case "PVC":
 		mount := os.Getenv("BLOODRAVEN_PITR_PVC_MOUNT_PATH")
 		if mount == "" {
@@ -1288,7 +1315,7 @@ func pitrDownloadConfigFromEnv() (*sidecar.PITRConfig, error) {
 		}
 		cfg.PVC = &sidecar.PITRPVCConfig{MountPath: mount}
 	default:
-		return nil, fmt.Errorf("BLOODRAVEN_PITR_STORAGE_TYPE=%q; must be S3 or PVC", storageType)
+		return nil, fmt.Errorf("BLOODRAVEN_PITR_STORAGE_TYPE=%q; must be S3, PVC or GCS", storageType)
 	}
 
 	// Encryption: when the profile enables archive encryption the

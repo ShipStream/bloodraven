@@ -36,6 +36,10 @@ func TestBackupDumpLocationSeparatesNamespaces(t *testing.T) {
 			"orders": "s3://bloodraven-backups/lion/ns_orders/nightly-1/", "billing": "s3://bloodraven-backups/lion/ns_billing/nightly-1/"}},
 		{name: "PVC", fg: fgWithBackup, profile: 1, want: map[string]string{
 			"orders": "/backups/ns_orders/nightly-1", "billing": "/backups/ns_billing/nightly-1"}},
+		{name: "GCS", fg: fgWithGCSBackup, profile: 2, want: map[string]string{
+			"orders": "gs://lion-backups/prod/ns_orders/nightly-1/", "billing": "gs://lion-backups/prod/ns_billing/nightly-1/"}},
+		{name: "encrypted GCS", fg: fgWithEncryptedGCSBackup, profile: 2, want: map[string]string{
+			"orders": "gs://lion-backups/prod/ns_orders/nightly-1/", "billing": "gs://lion-backups/prod/ns_billing/nightly-1/"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stamps := map[string]string{}
@@ -95,16 +99,20 @@ func TestBuildBackupJobRefusesBackupWithoutNamespace(t *testing.T) {
 // namespace directory is refused for new dumps (stored before the CRD rule);
 // a legacy replacement still writes where its backup recorded.
 func TestBuildBackupJobRefusesReservedPrefix(t *testing.T) {
+	SetOperatorImageDefaults(cleanupTestImage, "bloodraven")
+	t.Cleanup(func() { SetOperatorImageDefaults("", "") })
 	for _, tc := range []struct {
 		name    string
+		fg      func() *v1beta1.MysqlFailoverGroup
 		profile int
 		set     func(*v1beta1.BackupProfile)
 	}{
-		{name: "S3", profile: 0, set: func(p *v1beta1.BackupProfile) { p.Storage.S3.Prefix = "prod/ns_billing/" }},
-		{name: "PVC", profile: 1, set: func(p *v1beta1.BackupProfile) { p.Storage.PVC.SubPath = "prod/ns_billing" }},
+		{name: "S3", fg: fgWithBackup, profile: 0, set: func(p *v1beta1.BackupProfile) { p.Storage.S3.Prefix = "prod/ns_billing/" }},
+		{name: "PVC", fg: fgWithBackup, profile: 1, set: func(p *v1beta1.BackupProfile) { p.Storage.PVC.SubPath = "prod/ns_billing" }},
+		{name: "GCS", fg: fgWithGCSBackup, profile: 2, set: func(p *v1beta1.BackupProfile) { p.Storage.GCS.Prefix = "/prod/ns_billing/" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fg := fgWithBackup()
+			fg := tc.fg()
 			profile := fg.Spec.Backup.Profiles[tc.profile]
 			tc.set(&profile)
 			mb := backupCR("nightly-1", fg.Name, profile.Name)
@@ -148,8 +156,8 @@ func runningBackupOf(t *testing.T, fg *v1beta1.MysqlFailoverGroup, profile, name
 // replacement writes there too, not at the new layout, so the immutable
 // status.artifactStorage still names the artifact: the replacement's whole
 // destination (type, location, bucket, endpoint, region, claim, passphrase
-// key) equals the recorded one, on plain and encrypted S3 and on PVC with
-// and without subPath. A profile edited since the launch still refuses the
+// key) equals the recorded one, on plain and encrypted S3 and GCS and on
+// PVC with and without subPath. A profile edited since the launch still refuses the
 // replacement, and the refusal names the edit, not the layout: the legacy
 // layout is used only when it reproduces the recorded destination exactly.
 func TestBackupReplacementJobKeepsLegacyLocation(t *testing.T) {
@@ -178,6 +186,14 @@ func TestBackupReplacementJobKeepsLegacyLocation(t *testing.T) {
 		{name: "S3 bucket edited", fg: fgWithBackup, profile: "nightly-s3", edit: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.Backup.Profiles[0].Storage.S3.Bucket = "another-bucket"
 		}, refusal: `bucket="another-bucket"`},
+		{name: "GCS", fg: fgWithGCSBackup, profile: "nightly-gcs"},
+		{name: "encrypted GCS", fg: fgWithEncryptedGCSBackup, profile: "nightly-gcs"},
+		{name: "GCS prefix edited", fg: fgWithGCSBackup, profile: "nightly-gcs", edit: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.Backup.Profiles[2].Storage.GCS.Prefix = "elsewhere"
+		}, refusal: "elsewhere"},
+		{name: "GCS bucket edited", fg: fgWithGCSBackup, profile: "nightly-gcs", edit: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.Backup.Profiles[2].Storage.GCS.Bucket = "another-bucket"
+		}, refusal: "another-bucket"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "legacy-" + strings.ToLower(strings.ReplaceAll(tc.name, " ", "-"))
@@ -245,4 +261,21 @@ func TestBackupReplacementJobKeepsLegacyLocation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fgWithGCSBackup is fgWithBackup with a third profile, "nightly-gcs", on
+// GCS with Workload Identity (bucket "lion-backups", prefix "/prod/").
+func fgWithGCSBackup() *v1beta1.MysqlFailoverGroup {
+	return fgWithGCSProfile(gcsProfile("nightly-gcs", "mysql-backup", ""))
+}
+
+// fgWithEncryptedGCSBackup is fgWithGCSBackup with the GCS profile
+// encrypting its dumps.
+func fgWithEncryptedGCSBackup() *v1beta1.MysqlFailoverGroup {
+	p := gcsProfile("nightly-gcs", "mysql-backup", "")
+	p.Encryption = &v1beta1.BackupEncryptionSpec{
+		Algorithm:              "AES-256-GCM",
+		PassphraseSecretKeyRef: v1beta1.PassphraseSecretKeyRef{Name: "backup-passphrase", Key: "passphrase"},
+	}
+	return fgWithGCSProfile(p)
 }

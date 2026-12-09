@@ -12,7 +12,7 @@ import (
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 )
 
-// #270: a profile's prefix or subPath must not end in a segment spelled like
+// #270: a profile's prefix (S3 or GCS) or subPath must not end in a segment spelled like
 // a namespace directory ("ns_<namespace>"). Other segments, and restore
 // sources (whose prefix is a dump directory), are not affected.
 func TestBackupProfilePrefixReservesNamespaceDirectories(t *testing.T) {
@@ -31,6 +31,13 @@ func TestBackupProfilePrefixReservesNamespaceDirectories(t *testing.T) {
 		{name: "restore source dump directory", set: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: v1beta1.RestoreSource{S3: &v1beta1.S3Storage{
 				Bucket: "archive", Prefix: "prod/ns_orders/nightly-1", CredentialsSecretName: "s3-creds"}}}
+		}, ok: true},
+		{name: "gcs ns_ inside", set: func(fg *v1beta1.MysqlFailoverGroup) { setGCS(fg, "ns_prod/dumps") }, ok: true},
+		{name: "gcs ns_ last", field: "gcs.prefix", set: func(fg *v1beta1.MysqlFailoverGroup) { setGCS(fg, "prod/ns_orders") }},
+		{name: "gcs ns_ last with slash", field: "gcs.prefix", set: func(fg *v1beta1.MysqlFailoverGroup) { setGCS(fg, "/ns_orders/") }},
+		{name: "gcs restore source dump directory", set: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: v1beta1.RestoreSource{GCS: &v1beta1.GCSStorage{
+				Bucket: "archive", Prefix: "prod/ns_orders/nightly-1"}}}
 		}, ok: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -52,4 +59,8 @@ func TestBackupProfilePrefixReservesNamespaceDirectories(t *testing.T) {
 
 func setPVC(fg *v1beta1.MysqlFailoverGroup, subPath string) {
 	pitrProfile(fg, "b").Storage = v1beta1.BackupStorage{Type: v1beta1.BackupStoragePVC, PVC: &v1beta1.PVCStorage{ClaimName: "c", SubPath: subPath}}
+}
+
+func setGCS(fg *v1beta1.MysqlFailoverGroup, prefix string) {
+	pitrProfile(fg, "b").Storage = v1beta1.BackupStorage{Type: v1beta1.BackupStorageGCS, GCS: &v1beta1.GCSStorage{Bucket: "lion-backups", Prefix: prefix}}
 }

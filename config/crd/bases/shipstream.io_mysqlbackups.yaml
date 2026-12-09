@@ -187,7 +187,7 @@ spec:
                   where the artifact is and which key encrypted it.
                 properties:
                   bucket:
-                    description: Bucket is the S3 bucket the artifact was written
+                    description: Bucket is the S3 or GCS bucket the artifact was written
                       to.
                     type: string
                   claimName:
@@ -196,13 +196,14 @@ spec:
                     type: string
                   endpointURL:
                     description: |-
-                      EndpointURL is the S3 endpoint override in effect for the producing
-                      Job, empty for the AWS default endpoint.
+                      EndpointURL is the S3 or GCS endpoint override in effect for the
+                      producing Job, empty for the provider's default endpoint.
                     type: string
                   location:
                     description: |-
                       Location is the artifact location the producing Job wrote, e.g.
-                      "s3://bucket/prefix/ns_namespace/backup-name/" or
+                      "s3://bucket/prefix/ns_namespace/backup-name/",
+                      "gs://bucket/prefix/ns_namespace/backup-name/" or
                       "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
                       backup created before the namespace directory).
                     type: string
@@ -243,6 +244,7 @@ spec:
                     enum:
                     - S3
                     - PVC
+                    - GCS
                     type: string
                 required:
                 - type
@@ -644,7 +646,7 @@ spec:
                   where the artifact is and which key encrypted it.
                 properties:
                   bucket:
-                    description: Bucket is the S3 bucket the artifact was written
+                    description: Bucket is the S3 or GCS bucket the artifact was written
                       to.
                     type: string
                   claimName:
@@ -653,13 +655,14 @@ spec:
                     type: string
                   endpointURL:
                     description: |-
-                      EndpointURL is the S3 endpoint override in effect for the producing
-                      Job, empty for the AWS default endpoint.
+                      EndpointURL is the S3 or GCS endpoint override in effect for the
+                      producing Job, empty for the provider's default endpoint.
                     type: string
                   location:
                     description: |-
                       Location is the artifact location the producing Job wrote, e.g.
-                      "s3://bucket/prefix/ns_namespace/backup-name/" or
+                      "s3://bucket/prefix/ns_namespace/backup-name/",
+                      "gs://bucket/prefix/ns_namespace/backup-name/" or
                       "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
                       backup created before the namespace directory).
                     type: string
@@ -700,6 +703,7 @@ spec:
                     enum:
                     - S3
                     - PVC
+                    - GCS
                     type: string
                 required:
                 - type

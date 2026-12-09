@@ -115,6 +115,13 @@ const (
 	// spec.initFromBackup.source.s3 Secret counts only until the bootstrap
 	// restore succeeds: nothing reads it after that.
 	ConditionS3CredentialsReady = "S3CredentialsReady"
+	// ConditionGCSCredentialsReady reports whether every GCS
+	// credentialsSecretName the group references holds a non-empty
+	// credentials.json. A Job or archiver with such a Secret never falls
+	// back to Workload Identity, so a missing key would otherwise surface
+	// only when the next Job fails. Present only while a GCS profile names
+	// a credentials Secret.
+	ConditionGCSCredentialsReady = "GCSCredentialsReady"
 	// ConditionUpdating is True while an ordered update runs, with the
 	// update phase as its reason, and True/OrderedUpdateStalled while it is
 	// stopped on a site whose pod is not Ready; otherwise

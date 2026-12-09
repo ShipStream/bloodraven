@@ -318,16 +318,17 @@ type BackupArtifactStorage struct {
 	Type BackupStorageType `json:"type"`
 
 	// Location is the artifact location the producing Job wrote, e.g.
-	// "s3://bucket/prefix/ns_namespace/backup-name/" or
+	// "s3://bucket/prefix/ns_namespace/backup-name/",
+	// "gs://bucket/prefix/ns_namespace/backup-name/" or
 	// "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
 	// backup created before the namespace directory).
 	// +optional
 	Location string `json:"location,omitempty"`
-	// Bucket is the S3 bucket the artifact was written to.
+	// Bucket is the S3 or GCS bucket the artifact was written to.
 	// +optional
 	Bucket string `json:"bucket,omitempty"`
-	// EndpointURL is the S3 endpoint override in effect for the producing
-	// Job, empty for the AWS default endpoint.
+	// EndpointURL is the S3 or GCS endpoint override in effect for the
+	// producing Job, empty for the provider's default endpoint.
 	// +optional
 	EndpointURL string `json:"endpointURL,omitempty"`
 	// Region is the S3 region in effect for the producing Job.

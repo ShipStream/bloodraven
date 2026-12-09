@@ -92,3 +92,18 @@ func SplitS3Location(location string) (bucket, key string, inBucket bool) {
 	bucket, key, _ = strings.Cut(rest, "/")
 	return bucket, key, true
 }
+
+// SplitGCSLocation splits a GCS status.artifactStorage.location,
+// gs://<bucket>/<key>/, into its bucket and object key. ok is false for any
+// other form: every GCS dump records the full URL.
+func SplitGCSLocation(location string) (bucket, key string, ok bool) {
+	rest, ok := strings.CutPrefix(location, "gs://")
+	if !ok {
+		return "", "", false
+	}
+	bucket, key, _ = strings.Cut(rest, "/")
+	if bucket == "" {
+		return "", "", false
+	}
+	return bucket, key, true
+}
