@@ -846,6 +846,11 @@ type TopologyManager struct {
 	// outlive Run. Protected by mu (updateWorkers is self-synchronized).
 	retired       bool
 	updateWorkers sync.WaitGroup
+	// detachedWork counts the other goroutines Run's polls start that can
+	// write and outlive the poll: a bootstrap (clone, replication setup,
+	// keyring hold release) and the background load of the server_uuid
+	// history. joinWork waits for it.
+	detachedWork sync.WaitGroup
 
 	// predecessorUpdateInFlight is set on a manager that replaced one
 	// whose ordered-update goroutine was still running: that goroutine
@@ -5776,7 +5781,9 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 
 	tm.emitBootstrapStatus()
 
+	tm.detachedWork.Add(1)
 	go func() {
+		defer tm.detachedWork.Done()
 		allowSkipClone := source != "reclone"
 		var err error
 		if source != "fresh-deploy" {
@@ -7564,6 +7571,21 @@ func (tm *TopologyManager) sweepCloneHolds(ctx context.Context, abandoner CloneH
 // returns, no write of its sweeps is in flight.
 func (tm *TopologyManager) waitCloneHoldSweeps() {
 	tm.cloneHoldSweeps.Wait()
+}
+
+// joinWork blocks until every goroutine Run's polls started off the poll
+// loop has returned: ordered updates, stall rechecks, clone-hold sweeps,
+// reclone tail steps, bootstraps and the server_uuid history load. Polls
+// are what start them, so call it only once Run has returned; then it is a
+// join, and no write of this manager is in flight when it returns. The
+// reads a poll leaves behind after a timeout (site samples, own-loss
+// witnesses) write nothing.
+func (tm *TopologyManager) joinWork() {
+	tm.updateWorkers.Wait()
+	tm.stallRechecks.Wait()
+	tm.cloneHoldSweeps.Wait()
+	tm.recloneTailWorkers.Wait()
+	tm.detachedWork.Wait()
 }
 
 // cloneHoldSweepRunning reports whether a clone-hold sweep is running.

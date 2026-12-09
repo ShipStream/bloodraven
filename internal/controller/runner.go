@@ -478,13 +478,23 @@ func (r *TopologyManagerRunner) NeedLeaderElection() bool {
 
 // Start implements manager.Runnable. It discovers MysqlFailoverGroup resources,
 // starts a TopologyManager per group, and re-syncs periodically.
+//
+// When ctx ends it returns only once no goroutine it started, directly or
+// through its managers, can act any more (stopAll). The operator releases
+// its leader Lease on a stop only after Start has returned, so a new
+// leader never runs beside this one's last writes.
 func (r *TopologyManagerRunner) Start(ctx context.Context) error {
 	r.mu.Lock()
 	r.leaderContext = ctx
 	r.mu.Unlock()
 	r.logger.Info("topology manager runner starting")
+	var leasesDone chan struct{}
 	if r.deploymentLeases != nil {
-		go r.deploymentLeases.run(ctx, r.logger)
+		leasesDone = make(chan struct{})
+		go func() {
+			defer close(leasesDone)
+			r.deploymentLeases.run(ctx, r.logger)
+		}()
 	}
 
 	// Initial sync.
@@ -500,6 +510,10 @@ func (r *TopologyManagerRunner) Start(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			r.stopAll()
+			if leasesDone != nil {
+				<-leasesDone
+			}
+			r.logger.Info("topology manager runner stopped")
 			return nil
 		case <-ticker.C:
 			if err := r.sync(ctx); err != nil {
@@ -1669,10 +1683,42 @@ func (r *TopologyManagerRunner) stopAll() {
 	}
 	r.startFailures = nil
 	r.lastStartWarning = nil
+	// Every retired manager, also one an earlier restart replaced whose
+	// work has not ended yet (stopManagedTopology's wait is bounded).
+	var joining []*managedTopology
+	for _, mts := range r.retiring {
+		joining = append(joining, mts...)
+	}
 	r.mu.Unlock()
 	for _, mt := range stopping {
 		stopManagedTopology(mt)
 		clearManagedSiteGauges(mt.tm)
+	}
+	for _, mt := range joining {
+		joinManagedTopology(mt)
+	}
+}
+
+// joinManagedTopology blocks, without a bound, until none of mt's
+// goroutines can act: its Run, archiver poller and Dragonfly manager have
+// returned, and so has the work its polls started (TopologyManager.joinWork).
+// mt must be retired and cancelled. Bounding the wait is the manager's
+// graceful shutdown timeout, which keeps the leader Lease when it runs out.
+func joinManagedTopology(mt *managedTopology) {
+	if mt == nil {
+		return
+	}
+	if mt.dragonfly != nil {
+		mt.dragonfly.Join()
+	}
+	if mt.done != nil {
+		<-mt.done
+	}
+	if mt.archiverDone != nil {
+		<-mt.archiverDone
+	}
+	if mt.tm != nil && mt.done != nil {
+		mt.tm.joinWork()
 	}
 }
 

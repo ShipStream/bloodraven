@@ -52,7 +52,10 @@ spec:
       serviceAccountName: {{ include "bloodraven.serviceAccountName" . }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      terminationGracePeriodSeconds: 10
+      # The operator waits up to 10s for its leader-only work to stop, then
+      # releases the leader lease (a request bounded at 10s) and exits. The
+      # rest is margin, so the kubelet does not kill it mid-release.
+      terminationGracePeriodSeconds: 25
       containers:
         - name: operator
           image: {{ include "bloodraven.image" . }}
