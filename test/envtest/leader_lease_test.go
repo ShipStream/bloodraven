@@ -6,13 +6,16 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -54,7 +57,9 @@ type leaderManager struct {
 // startLeaderManager starts a manager wired as the operator's main wires
 // it (leaderlease.Configure, Bind, the tracking manager), with work as its
 // only leader-only runnable.
-func startLeaderManager(t *testing.T, ns string, grace time.Duration, work manager.RunnableFunc) *leaderManager {
+// leaseTransport, when set, wraps the transport of the leader election
+// client only, as a fault on the path to the Lease.
+func startLeaderManager(t *testing.T, ns string, grace time.Duration, work manager.RunnableFunc, leaseTransport ...func(http.RoundTripper) http.RoundTripper) *leaderManager {
 	t.Helper()
 	tracker := leaderlease.NewTracker()
 	logs := &syncBuffer{}
@@ -69,7 +74,11 @@ func startLeaderManager(t *testing.T, ns string, grace time.Duration, work manag
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := lock.Bind(cfg, base); err != nil {
+	lockCfg := rest.CopyConfig(cfg)
+	for _, wrap := range leaseTransport {
+		lockCfg.Wrap(wrap)
+	}
+	if err := lock.Bind(lockCfg, base); err != nil {
 		t.Fatal(err)
 	}
 	mgr := tracker.Manager(base)
@@ -214,5 +223,82 @@ func TestLeaderLeaseKeptWhileLeaderWorkRuns(t *testing.T) {
 	logs := leader.logs.String()
 	if !strings.Contains(logs, "leader lease kept: leader-only work is still running") {
 		t.Fatalf("kept lease not logged: %s", logs)
+	}
+}
+
+// hangingTransport makes every request hang, once hang is set, until its
+// context ends: an API server that stopped answering this client.
+type hangingTransport struct {
+	base http.RoundTripper
+	hang *atomic.Bool
+}
+
+func (h hangingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if h.hang.Load() {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+	return h.base.RoundTrip(req)
+}
+
+// TestLeaderLeaseKeptAfterFailedRenewal: when the leader's Lease requests
+// stop being answered while its leader-only work runs, client-go gives up
+// at the renew deadline and tries to release the Lease. The release is
+// refused without waiting on the API server, so the old leader stops well
+// before the Lease expires and the standby takes it only after that.
+func TestLeaderLeaseKeptAfterFailedRenewal(t *testing.T) {
+	ns := createNamespace(t, "leader-renewal")
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	stuck := func(context.Context) error {
+		<-release
+		return nil
+	}
+	var hang atomic.Bool
+	leader := startLeaderManager(t, ns, leaderlease.GracefulShutdownTimeout, stuck, func(rt http.RoundTripper) http.RoundTripper {
+		return hangingTransport{base: rt, hang: &hang}
+	})
+	leader.waitElected(t, 30*time.Second)
+	standby := startLeaderManager(t, ns, leaderlease.GracefulShutdownTimeout, waitForStop)
+	time.Sleep(2 * leaderlease.RetryPeriod)
+
+	hang.Store(true)
+	var err error
+	select {
+	case <-leader.returned:
+		err = leader.err
+	case <-time.After(leaderlease.LeaseDuration + 10*time.Second):
+		t.Fatal("the leader did not stop after its renewal failed")
+	}
+	stopped := time.Now()
+	if err == nil {
+		t.Fatal("the leader reported a clean stop after losing its renewal")
+	}
+
+	lease := readLeaderLease(t, ns)
+	if got := holder(lease); got != leader.lock.Identity() && got != standby.lock.Identity() {
+		t.Fatalf("lease holder %q: the old leader released it with its work running", got)
+	}
+	if lease.Spec.RenewTime == nil {
+		t.Fatal("lease has no renew time")
+	}
+	if holder(lease) == leader.lock.Identity() {
+		expires := lease.Spec.RenewTime.Add(leaderlease.LeaseDuration)
+		margin := expires.Sub(stopped)
+		t.Logf("old leader stopped %s before its lease expired", margin)
+		// The renew deadline leaves 5s; a release that waited on the API
+		// server's client timeout (5s) would leave none.
+		if margin < 2*time.Second {
+			t.Fatalf("old leader stopped only %s before its lease expired", margin)
+		}
+	}
+
+	elected := standby.waitElected(t, leaderlease.LeaseDuration+10*time.Second)
+	if elected.Before(stopped) {
+		t.Fatal("the standby was elected while the old leader still ran")
+	}
+	if got := holder(readLeaderLease(t, ns)); got != standby.lock.Identity() {
+		t.Fatalf("lease holder %q, want the standby %q", got, standby.lock.Identity())
 	}
 }

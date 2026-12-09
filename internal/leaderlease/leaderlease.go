@@ -12,6 +12,14 @@
 // has returned and no request of a leader-only HTTP handler is in flight.
 // A refused release leaves the Lease to expire, which is what happens
 // without release on cancel.
+//
+// The package mirrors internals of controller-runtime v0.25.2 and client-go
+// v0.37.1: how the manager groups runnables and builds its Lease lock, and
+// that client-go's release is the only write of a record without a holder,
+// preceded by a Get. The envtests in test/envtest/leader_lease_test.go are
+// the guard for an upgrade of either: they run a real manager against an
+// API server through a clean stop, a stop that times out and a failed
+// renewal.
 package leaderlease
 
 import (
@@ -20,6 +28,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"sync"
 	"time"
 
@@ -119,21 +128,55 @@ func (t *Tracker) Quiescent() (bool, []string) {
 // servers, runnables that opt out of leader election) are returned as they
 // are.
 func (t *Tracker) Track(r manager.Runnable) manager.Runnable {
+	wrapped, _ := t.track(r)
+	return wrapped
+}
+
+// track is Track that also returns the tracker's record (nil when r is not
+// tracked), for Untrack.
+func (t *Tracker) track(r manager.Runnable) (manager.Runnable, *trackedRunnable) {
 	if !leaderOnly(r) {
-		return r
+		return r, nil
 	}
-	tr := &trackedRunnable{tracker: t, inner: r, name: fmt.Sprintf("%T", r)}
+	tr := &trackedRunnable{tracker: t, inner: r, name: runnableName(r)}
 	t.mu.Lock()
 	t.runnables = append(t.runnables, tr)
 	t.mu.Unlock()
 	if w, ok := r.(warmupRunnable); ok {
-		return &trackedWarmupRunnable{trackedRunnable: tr, warmup: w}
+		return &trackedWarmupRunnable{trackedRunnable: tr, warmup: w}, tr
 	}
-	return tr
+	return tr, tr
+}
+
+// untrack forgets tr, a runnable the manager refused: it will never run.
+func (t *Tracker) untrack(tr *trackedRunnable) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, r := range t.runnables {
+		if r == tr {
+			t.runnables = append(t.runnables[:i], t.runnables[i+1:]...)
+			return
+		}
+	}
+}
+
+// runnableName is r's type, and for a controller its name: every
+// controller a builder registers has the same type. controller-runtime's
+// controller keeps the name in an exported Name field.
+func runnableName(r manager.Runnable) string {
+	typ := fmt.Sprintf("%T", r)
+	v := reflect.ValueOf(r)
+	if v.Kind() == reflect.Pointer && !v.IsNil() && v.Elem().Kind() == reflect.Struct {
+		if f := v.Elem().FieldByName("Name"); f.IsValid() && f.Kind() == reflect.String && f.String() != "" {
+			return fmt.Sprintf("%s %q", typ, f.String())
+		}
+	}
+	return typ
 }
 
 // Manager returns mgr with Add wrapped by Track, so the controllers that
-// builders register and every runnable added through it are tracked.
+// builders register and every runnable added through it are tracked. A
+// runnable the manager refuses is not tracked.
 func (t *Tracker) Manager(mgr manager.Manager) manager.Manager {
 	return &trackingManager{Manager: mgr, tracker: t}
 }
@@ -211,7 +254,14 @@ type trackingManager struct {
 }
 
 func (m *trackingManager) Add(r manager.Runnable) error {
-	return m.Manager.Add(m.tracker.Track(r))
+	wrapped, tr := m.tracker.track(r)
+	if err := m.Manager.Add(wrapped); err != nil {
+		if tr != nil {
+			m.tracker.untrack(tr)
+		}
+		return err
+	}
+	return nil
 }
 
 // Lock is the manager's leader election lock: the Lease lock
@@ -224,6 +274,11 @@ type Lock struct {
 	quiescent func() (bool, []string)
 	logger    *slog.Logger
 	inner     resourcelock.Interface
+	now       func() time.Time
+
+	mu sync.Mutex
+	// held is when this process last wrote itself as the holder.
+	held time.Time
 }
 
 var _ resourcelock.Interface = (*Lock)(nil)
@@ -233,7 +288,7 @@ var _ resourcelock.Interface = (*Lock)(nil)
 // the Lease on a stop only once quiescent reports no leader-only work. It
 // returns the lock, which must be bound (Bind) before the manager starts.
 func Configure(opts *manager.Options, id, namespace string, quiescent func() (bool, []string), logger *slog.Logger) *Lock {
-	lock := &Lock{id: id, namespace: namespace, quiescent: quiescent, logger: logger}
+	lock := &Lock{id: id, namespace: namespace, quiescent: quiescent, logger: logger, now: time.Now}
 	leaseDuration, renewDeadline, retryPeriod := LeaseDuration, RenewDeadline, RetryPeriod
 	opts.LeaderElection = true
 	opts.LeaderElectionID = id
@@ -246,9 +301,13 @@ func Configure(opts *manager.Options, id, namespace string, quiescent func() (bo
 	return lock
 }
 
-// Bind builds the Lease lock exactly as controller-runtime does for these
-// options (identity, client timeout, events from provider, normally the
-// manager).
+// Bind builds the Lease lock as controller-runtime does for these options:
+// the same identity, client timeout and Lease. Its Events (`became leader`,
+// `stopped leading`) are recorded through provider, normally the manager.
+// controller-runtime stops the manager's recorder with its caches, before
+// the leader election ends, so `stopped leading` is not recorded on a stop;
+// the logs `leader lease released` and `leader lease kept: …` say what
+// happened to the Lease instead.
 func (l *Lock) Bind(cfg *rest.Config, provider recorder.Provider) error {
 	inner, err := crleaderelection.NewResourceLock(cfg, provider, crleaderelection.Options{
 		LeaderElection:          true,
@@ -265,9 +324,40 @@ func (l *Lock) Bind(cfg *rest.Config, provider recorder.Provider) error {
 
 var errUnbound = errors.New("leader election lock is not bound")
 
+func (l *Lock) clockNow() time.Time {
+	if l.now == nil {
+		return time.Now()
+	}
+	return l.now()
+}
+
+// renewWindow is how long after the start of this process's last holder
+// write client-go's renew loop may still be running: the next renewal
+// starts RetryPeriod after the last one returned and gives up RenewDeadline
+// later. A renewal slow enough to run past it is refused its read, which
+// only ends a leadership that was about to end anyway.
+const renewWindow = RenewDeadline + RetryPeriod
+
+// Get reads the Lease. Once this process has held it and the renew window
+// has passed, the only caller left is client-go's release after a failed
+// renewal, and with leader-only work running Update would refuse that
+// release anyway. Get then fails at once: the read would otherwise take up
+// to the client timeout (5s) on an API server that stopped answering, and
+// client-go stops this process's runnables only after the release returns,
+// which would eat the margin between the renew deadline (10s) and the
+// Lease's expiry (15s).
 func (l *Lock) Get(ctx context.Context) (*resourcelock.LeaderElectionRecord, []byte, error) {
 	if l.inner == nil {
 		return nil, nil, errUnbound
+	}
+	l.mu.Lock()
+	held := l.held
+	l.mu.Unlock()
+	if !held.IsZero() && l.clockNow().Sub(held) > renewWindow {
+		if ok, pending := l.quiescent(); !ok {
+			l.logger.Warn(msgKept, "lease", l.inner.Describe(), "running", pending)
+			return nil, nil, ErrWorkRunning
+		}
 	}
 	return l.inner.Get(ctx)
 }
@@ -276,7 +366,25 @@ func (l *Lock) Create(ctx context.Context, ler resourcelock.LeaderElectionRecord
 	if l.inner == nil {
 		return errUnbound
 	}
-	return l.inner.Create(ctx, ler)
+	start := l.clockNow()
+	if err := l.inner.Create(ctx, ler); err != nil {
+		return err
+	}
+	l.noteHeld(ler, start)
+	return nil
+}
+
+// noteHeld records a holder write of this process that started at start:
+// the Lease runs from about then, however long the request took.
+func (l *Lock) noteHeld(ler resourcelock.LeaderElectionRecord, start time.Time) {
+	if ler.HolderIdentity == "" || ler.HolderIdentity != l.inner.Identity() {
+		return
+	}
+	l.mu.Lock()
+	if start.After(l.held) {
+		l.held = start
+	}
+	l.mu.Unlock()
 }
 
 // Update writes ler. A record without a holder is client-go's release
@@ -287,7 +395,12 @@ func (l *Lock) Update(ctx context.Context, ler resourcelock.LeaderElectionRecord
 		return errUnbound
 	}
 	if ler.HolderIdentity != "" {
-		return l.inner.Update(ctx, ler)
+		start := l.clockNow()
+		if err := l.inner.Update(ctx, ler); err != nil {
+			return err
+		}
+		l.noteHeld(ler, start)
+		return nil
 	}
 	if ok, pending := l.quiescent(); !ok {
 		l.logger.Warn(msgKept, "lease", l.inner.Describe(), "running", pending)

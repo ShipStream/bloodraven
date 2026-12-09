@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -381,6 +382,7 @@ func main() {
 	auxSrv := &http.Server{
 		Addr:              ":8082",
 		Handler:           mux,
+		ReadTimeout:       15 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -403,9 +405,7 @@ func main() {
 			return fmt.Errorf("auxiliary HTTP server failed: %w", err)
 		case <-ctx.Done():
 		}
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return auxSrv.Shutdown(shutdownCtx)
+		return shutdownHTTPServer(auxSrv)
 	})); err != nil {
 		logger.Error("unable to add auxiliary server", "error", err)
 		os.Exit(1)
@@ -475,9 +475,7 @@ func main() {
 				return fmt.Errorf("keyring escrow TLS server failed: %w", err)
 			case <-ctx.Done():
 			}
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			return escrowSrv.Shutdown(shutdownCtx)
+			return shutdownHTTPServer(escrowSrv)
 		})); err != nil {
 			logger.Error("unable to add keyring escrow TLS server", "error", err)
 			os.Exit(1)
@@ -509,6 +507,28 @@ func main() {
 }
 
 const msgUsageReporterNotAdded = "usage reporter not started"
+
+// httpShutdownGrace bounds how long a stopping HTTP server waits for its
+// requests in flight. The manager stops these servers before the leader-only
+// runnables, within the same leaderlease.GracefulShutdownTimeout, so a slow
+// client must not hold that budget.
+const httpShutdownGrace = 2 * time.Second
+
+// shutdownHTTPServer stops srv: it waits up to httpShutdownGrace for the
+// requests in flight, then closes every connection left.
+func shutdownHTTPServer(srv *http.Server) error {
+	srv.SetKeepAlivesEnabled(false)
+	ctx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
 
 // envBool reads a boolean environment variable; unset or empty is def.
 func envBool(name string, def bool) (bool, error) {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -16,9 +17,11 @@ import (
 
 type fakeLock struct {
 	updates []resourcelock.LeaderElectionRecord
+	gets    int
 }
 
 func (f *fakeLock) Get(context.Context) (*resourcelock.LeaderElectionRecord, []byte, error) {
+	f.gets++
 	return &resourcelock.LeaderElectionRecord{HolderIdentity: "me"}, nil, nil
 }
 func (f *fakeLock) Create(context.Context, resourcelock.LeaderElectionRecord) error { return nil }
@@ -190,5 +193,83 @@ func TestUnboundLockFailsClosed(t *testing.T) {
 	}
 	if lock.Identity() != "" {
 		t.Fatal("unbound lock has an identity; client-go must refuse to elect with it")
+	}
+}
+
+// TestLockGetFailsFastOnceRenewalIsOver: after a failed renewal client-go
+// reads the Lease before it releases it, and stops this process's
+// runnables only afterwards. With leader-only work running the release is
+// refused anyway, so the read must not spend the margin before the
+// Lease expires on an API server that stopped answering.
+func TestLockGetFailsFastOnceRenewalIsOver(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	quiet := false
+	inner := &fakeLock{}
+	lock := &Lock{
+		id: "lease", namespace: "ns", inner: inner,
+		quiescent: func() (bool, []string) { return quiet, []string{"runner (running)"} },
+		logger:    slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)),
+		now:       func() time.Time { return now },
+	}
+	ctx := context.Background()
+
+	// A standby that never held the Lease reads it whatever runs.
+	if _, _, err := lock.Get(ctx); err != nil || inner.gets != 1 {
+		t.Fatalf("standby read: err %v, reads %d", err, inner.gets)
+	}
+	if err := lock.Update(ctx, resourcelock.LeaderElectionRecord{HolderIdentity: "me"}); err != nil {
+		t.Fatal(err)
+	}
+	// Within the renew window client-go may still be renewing.
+	now = now.Add(renewWindow)
+	if _, _, err := lock.Get(ctx); err != nil || inner.gets != 2 {
+		t.Fatalf("read inside the renew window: err %v, reads %d", err, inner.gets)
+	}
+	// Past it, with work running, the release's read fails at once.
+	now = now.Add(time.Millisecond)
+	if _, _, err := lock.Get(ctx); !errors.Is(err, ErrWorkRunning) || inner.gets != 2 {
+		t.Fatalf("read after the renew window with work running: err %v, reads %d", err, inner.gets)
+	}
+	// Once nothing runs, the release goes ahead.
+	quiet = true
+	if _, _, err := lock.Get(ctx); err != nil || inner.gets != 3 {
+		t.Fatalf("read with nothing running: err %v, reads %d", err, inner.gets)
+	}
+	// A renewal by another holder's record is not ours.
+	quiet = false
+	if err := lock.Update(ctx, resourcelock.LeaderElectionRecord{HolderIdentity: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := lock.Get(ctx); !errors.Is(err, ErrWorkRunning) {
+		t.Fatalf("another holder's write restarted the window: %v", err)
+	}
+}
+
+type refusingManager struct{ manager.Manager }
+
+func (refusingManager) Add(manager.Runnable) error { return errors.New("manager already stopped") }
+
+func TestManagerForgetsARefusedRunnable(t *testing.T) {
+	tr := NewTracker()
+	noop := manager.RunnableFunc(func(context.Context) error { return nil })
+	if err := tr.Manager(refusingManager{}).Add(noop); err == nil {
+		t.Fatal("refusal not returned")
+	}
+	if ok, pending := tr.Quiescent(); !ok {
+		t.Fatalf("a runnable the manager refused would block every release: %v", pending)
+	}
+}
+
+type namedController struct{ Name string }
+
+func (*namedController) Start(context.Context) error { return nil }
+
+func TestRunnableNameNamesControllers(t *testing.T) {
+	tr := NewTracker()
+	tr.Track(&namedController{Name: "mysqlfailovergroup"})
+	tr.Track(manager.RunnableFunc(func(context.Context) error { return nil }))
+	_, pending := tr.Quiescent()
+	if len(pending) != 2 || !strings.Contains(pending[0], `"mysqlfailovergroup"`) || !strings.Contains(pending[1], "RunnableFunc") {
+		t.Fatalf("names: %v", pending)
 	}
 }

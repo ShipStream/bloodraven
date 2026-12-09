@@ -157,6 +157,12 @@ type TopologyManagerRunner struct {
 	// update goroutines may still be running. Rotation admission consults
 	// them until those goroutines exit (see retireManagerLocked).
 	retiring map[types.NamespacedName][]*managedTopology
+	// unjoined holds every retired manager until joinManagedTopology has
+	// returned for it: an entry leaves retiring once its admission-relevant
+	// work ends, which can be before its bootstrap, archiver or Dragonfly
+	// loop does. stopAll joins these, so the runner's Start returns only
+	// when none of them can act.
+	unjoined map[*managedTopology]struct{}
 	// dragonflyGates holds each group's Dragonfly ownership gate. Entries
 	// are never removed: a gate must outlive every manager that used it,
 	// including one whose stop timed out, so a recreated group cannot get a
@@ -482,7 +488,8 @@ func (r *TopologyManagerRunner) NeedLeaderElection() bool {
 // When ctx ends it returns only once no goroutine it started, directly or
 // through its managers, can act any more (stopAll). The operator releases
 // its leader Lease on a stop only after Start has returned, so a new
-// leader never runs beside this one's last writes.
+// leader never runs beside this one's goroutines. A request they already
+// sent may still complete on its server, as after a crash.
 func (r *TopologyManagerRunner) Start(ctx context.Context) error {
 	r.mu.Lock()
 	r.leaderContext = ctx
@@ -849,6 +856,14 @@ func (r *TopologyManagerRunner) handleRecloneAnnotation(ctx context.Context, fg 
 		return
 	}
 	req := parseRecloneAnnotation(raw)
+	// The cached group can still carry an annotation the previous leader
+	// removed when its clone finished: a leader handover takes about a
+	// second, which a lagging watch can outlast. A request this manager has
+	// not queued yet is confirmed with an uncached read before it is acted
+	// on (queued, or rejected and removed).
+	if !tm.recloneQueued(req.Site) && !r.recloneAnnotationCurrent(ctx, fg, nn, raw) {
+		return
+	}
 	if err := validateRecloneRequest(fg, req); err != nil {
 		r.logger.Warn("reclone annotation rejected", "fg", nn, "value", raw, "error", err.Error())
 		if r.recorder != nil {
@@ -890,6 +905,22 @@ func (r *TopologyManagerRunner) handleRecloneAnnotation(ctx context.Context, fg 
 				"admin requested CLONE INSTANCE of site %q", req.Site)
 		}
 	}
+}
+
+// recloneAnnotationCurrent reports whether an uncached read of the group
+// finds the same incarnation with the same reclone annotation value raw.
+// A read that fails defers the request to the next sync.
+func (r *TopologyManagerRunner) recloneAnnotationCurrent(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, raw string) bool {
+	reader := client.Reader(r.client)
+	if r.apiReader != nil {
+		reader = r.apiReader
+	}
+	var fresh v1beta1.MysqlFailoverGroup
+	if err := reader.Get(ctx, nn, &fresh); err != nil {
+		r.logger.Warn("could not confirm the reclone annotation; deferring it to the next sync", "fg", nn, "error", err)
+		return false
+	}
+	return fresh.UID == fg.UID && fresh.GetAnnotations()[v1beta1.RecloneAnnotation] == raw
 }
 
 // withdrawRemovedReclone cancels a reclone queued from the reclone
@@ -1683,15 +1714,22 @@ func (r *TopologyManagerRunner) stopAll() {
 	}
 	r.startFailures = nil
 	r.lastStartWarning = nil
-	// Every retired manager, also one an earlier restart replaced whose
-	// work has not ended yet (stopManagedTopology's wait is bounded).
-	var joining []*managedTopology
-	for _, mts := range r.retiring {
-		joining = append(joining, mts...)
+	// Every retired manager not joined yet, also one an earlier restart
+	// replaced (stopManagedTopology's wait is bounded, and it may have
+	// left retiring with work still running).
+	joining := make([]*managedTopology, 0, len(r.unjoined))
+	for mt := range r.unjoined {
+		joining = append(joining, mt)
 	}
 	r.mu.Unlock()
+	// Close every group's Dragonfly admission and cancel every manager
+	// before waiting for any of them, so no group's next step starts
+	// while an earlier group is being waited for.
 	for _, mt := range stopping {
-		stopManagedTopology(mt)
+		beginStopManagedTopology(mt)
+	}
+	for _, mt := range stopping {
+		waitStoppedManagedTopology(mt, managerStopWait)
 		clearManagedSiteGauges(mt.tm)
 	}
 	for _, mt := range joining {
@@ -1770,6 +1808,18 @@ func (r *TopologyManagerRunner) retireManagerLocked(nn types.NamespacedName, mt 
 	}
 	if r.managers[nn] == mt {
 		delete(r.managers, nn)
+	}
+	if r.unjoined == nil {
+		r.unjoined = make(map[*managedTopology]struct{})
+	}
+	if _, ok := r.unjoined[mt]; !ok {
+		r.unjoined[mt] = struct{}{}
+		go func() {
+			joinManagedTopology(mt)
+			r.mu.Lock()
+			delete(r.unjoined, mt)
+			r.mu.Unlock()
+		}()
 	}
 	if mt.tm == nil {
 		return
@@ -2053,18 +2103,13 @@ func stopManagedTopologyWait(mt *managedTopology, wait time.Duration) {
 	if mt == nil {
 		return
 	}
-	// Close Dragonfly admission first: from here on the old manager starts
-	// no new request, Tick or promotion step.
-	if mt.dragonfly != nil {
-		mt.dragonfly.BeginStop()
-	}
-	if mt.tm != nil {
-		mt.tm.deploymentTopologyPending()
-		mt.tm.HaltSiteMetrics()
-	}
-	if mt.cancel != nil {
-		mt.cancel()
-	}
+	beginStopManagedTopology(mt)
+	waitStoppedManagedTopology(mt, wait)
+}
+
+// waitStoppedManagedTopology is stopManagedTopologyWait's wait, for a
+// manager beginStopManagedTopology has stopped.
+func waitStoppedManagedTopology(mt *managedTopology, wait time.Duration) {
 	if mt.done != nil {
 		timer := time.NewTimer(wait)
 		select {
@@ -2096,6 +2141,26 @@ func stopManagedTopologyWait(mt *managedTopology, wait time.Duration) {
 	if mt.dragonfly != nil && !mt.dragonfly.Stop(wait) {
 		mt.dragonfly.logger.Warn("timed out waiting for the Dragonfly manager to stop; its last step finishes under the group's Dragonfly gate",
 			"fg", mt.dragonfly.fgKey.String())
+	}
+}
+
+// beginStopManagedTopology closes the Dragonfly manager's admission (from
+// here on the old manager starts no new request, Tick or promotion step),
+// marks the deployment topology pending, halts the site metrics and
+// cancels the manager. It does not wait; calling it again is harmless.
+func beginStopManagedTopology(mt *managedTopology) {
+	if mt == nil {
+		return
+	}
+	if mt.dragonfly != nil {
+		mt.dragonfly.BeginStop()
+	}
+	if mt.tm != nil {
+		mt.tm.deploymentTopologyPending()
+		mt.tm.HaltSiteMetrics()
+	}
+	if mt.cancel != nil {
+		mt.cancel()
 	}
 }
 

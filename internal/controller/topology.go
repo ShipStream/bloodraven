@@ -7577,9 +7577,12 @@ func (tm *TopologyManager) waitCloneHoldSweeps() {
 // loop has returned: ordered updates, stall rechecks, clone-hold sweeps,
 // reclone tail steps, bootstraps and the server_uuid history load. Polls
 // are what start them, so call it only once Run has returned; then it is a
-// join, and no write of this manager is in flight when it returns. The
-// reads a poll leaves behind after a timeout (site samples, own-loss
-// witnesses) write nothing.
+// join: when it returns no goroutine of this manager can send another
+// request. A request already sent may still complete on its server (a
+// statement mysqld keeps executing after its context was cancelled, an API
+// write the server commits), as after a crash. The reads a poll leaves
+// behind after a timeout (site samples, own-loss witnesses) write nothing,
+// and a FlushBinaryLogs past its 1s bound at most rotates a binary log.
 func (tm *TopologyManager) joinWork() {
 	tm.updateWorkers.Wait()
 	tm.stallRechecks.Wait()

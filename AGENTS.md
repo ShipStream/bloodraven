@@ -128,6 +128,13 @@ The runner stamps an in-progress marker on the MFG (`playground.bloodraven.ships
 ## Architecture & Configuration Notes
 This project is a Go 1.27 Kubernetes operator built around a single custom resource and two binaries. When making material changes to reconciliation, failover, CRD types, sidecar behavior, or deployment model, update the relevant documentation in `site/content/docs/` to keep code and docs aligned.
 
+## Leader-only work and the leader Lease
+On a stop the operator releases its leader Lease (`internal/leaderlease`) only once nothing that runs on the leader alone can act, and the next replica takes over within about 2 seconds. That is only safe while these rules hold; a leak fails no safety check by itself:
+
+- Every goroutine a topology manager starts that can write (MySQL, a sidecar, the API server) and outlives the poll that started it must be counted in a WaitGroup `TopologyManager.joinWork` waits for (`detachedWork` for a one-off). A goroutine the runner itself starts must be joined in `TopologyManagerRunner.Start` before it returns. `TestRunnerStopLeavesNoManagerGoroutines` drives real managers and fails on a goroutine of `internal/controller` left after `Start` returns.
+- Every runnable and controller is added through the tracking manager `main` builds (`leaderWork.Manager`), and every HTTP handler that writes only while this process leads goes through `leaderWork.Handler`.
+- `internal/leaderlease` mirrors controller-runtime and client-go internals (the pinned versions are in its package doc). After upgrading either, run `make test-envtest`: `test/envtest/leader_lease_test.go` checks the release on a clean stop, its refusal on a timed-out stop and after a failed renewal.
+
 ## Day-2 Diagnostic Agent Skill (`bloodraven-doctor`)
 The repository includes an AI diagnostic copilot skill located at `.agents/skills/bloodraven-doctor/` (symlinked as `skills/bloodraven-doctor/` for `npx skills add shipstream/bloodraven` compatibility).
 
