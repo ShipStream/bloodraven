@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -316,38 +317,126 @@ func TestReconcileInPlaceRestore_NewRunKeepsLastConsumedConfirm(t *testing.T) {
 }
 
 // Editing includeSchemas after the restore was accepted must not build a
-// Job whose scope differs from the fence that was applied.
+// Job whose scope differs from the fence and the checks made for the
+// accepted one. The confirm authorised the accepted scope only (#284): the
+// run ends with it used, wherever it is before the Job, and the edited
+// scope runs only under a newer confirm.
 func TestReconcileInPlaceRestore_ScopeChangedBeforeJobIsRejected(t *testing.T) {
-	fg := fgInPlaceRestore("orders") // the spec now asks for a per-schema restore
+	for _, phase := range []v1beta1.RestoreInPlacePhase{
+		v1beta1.RestoreInPlacePreflight, v1beta1.RestoreInPlaceFencing, v1beta1.RestoreInPlaceRestoring,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			ctx := context.Background()
+			fg := fgInPlaceRestore("orders") // the spec now asks for a per-schema restore
+			site := fg.Spec.Sites[0].Name
+			accepted := fg.Spec.RestoreInPlace.Confirm
+			fg.Status.RestoreInPlace = &v1beta1.RestoreInPlaceStatus{
+				Phase: phase, TargetSite: site, Scope: &v1beta1.RestoreScope{Type: v1beta1.RestoreScopeFull}, StartTime: ptrTime(time.Now()),
+				ConfirmTokenUsed: previousRestoreConfirm, RunConfirm: accepted, RunID: "run-1",
+			}
+			r, c := newReconciler(fg, succeededSeedBackup(), operatorCredsSecret())
+			for range 3 {
+				if _, err := r.reconcileInPlaceRestore(ctx, getFG(t, c, fg)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st := getFG(t, c, fg).Status.RestoreInPlace
+			if st.Phase != v1beta1.RestoreInPlaceFailed || !strings.Contains(st.Message, "scope changed") || st.ConfirmTokenUsed != accepted {
+				t.Fatalf("status = %+v, want a scope-change rejection that uses the run's confirm %s", st, accepted)
+			}
+			if !strings.Contains(st.Message, "bump spec.restoreInPlace.confirm to restore with the new scope") {
+				t.Fatalf("message %q, want it to ask for a bump", st.Message)
+			}
+			if !drainForEvent(r, v1beta1.EventRestoreInPlaceRejected) {
+				t.Fatal("no RestoreInPlaceRejected Event")
+			}
+			var job batchv1.Job
+			if err := c.Get(ctx, types.NamespacedName{Name: inPlaceRestoreJobName(fg.Name, site), Namespace: fg.Namespace}, &job); !apierrors.IsNotFound(err) {
+				t.Fatalf("no Job may be built for a changed scope, got err=%v", err)
+			}
+			if q := getFG(t, c, fg).Status.RestoreOfflineFence; q != nil {
+				t.Fatalf("fence record %+v, want none for a run that ended before Fencing applied it", q)
+			}
+
+			// A newer confirm runs the edited scope.
+			fresh := getFG(t, c, fg)
+			fresh.Spec.RestoreInPlace.Confirm = "2026-04-18T14:00:00Z"
+			if err := c.Update(ctx, fresh); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.reconcileInPlaceRestore(ctx, getFG(t, c, fg)); err != nil {
+				t.Fatal(err)
+			}
+			st = getFG(t, c, fg).Status.RestoreInPlace
+			if st.Phase != v1beta1.RestoreInPlacePreflight || !sameRestoreScope(st.Scope, &v1beta1.RestoreScope{Type: v1beta1.RestoreScopeSchema, Schema: "orders"}) ||
+				st.RunConfirm != "2026-04-18T14:00:00Z" || st.ConfirmTokenUsed != accepted {
+				t.Fatalf("status = %+v, want a new run of the edited scope under the bumped confirm", st)
+			}
+		})
+	}
+}
+
+// A scope edit stored after the scope check, while the Job is being built,
+// is not run over: the write-ahead that precedes the Job is refused because
+// the group's spec changed since the Job was built, nothing is created, and
+// the next pass ends the run for the edit (#284).
+func TestReconcileInPlaceRestore_ScopeEditWhileJobIsBuiltIsNotRunOver(t *testing.T) {
+	ctx := context.Background()
+	fg := fgInPlaceRestore("orders")
 	site := fg.Spec.Sites[0].Name
+	accepted := fg.Spec.RestoreInPlace.Confirm
 	fg.Status.RestoreInPlace = &v1beta1.RestoreInPlaceStatus{
-		Phase: v1beta1.RestoreInPlaceRestoring, TargetSite: site, Scope: &v1beta1.RestoreScope{Type: v1beta1.RestoreScopeFull}, StartTime: ptrTime(time.Now()),
-		ConfirmTokenUsed: previousRestoreConfirm,
+		Phase: v1beta1.RestoreInPlaceRestoring, TargetSite: site, Scope: &v1beta1.RestoreScope{Type: v1beta1.RestoreScopeSchema, Schema: "orders"},
+		StartTime: ptrTime(time.Now()), RunConfirm: accepted, RunID: "run-1",
 	}
-	r, c := newReconciler(fg, succeededSeedBackup(), operatorCredsSecret())
-	if _, err := r.reconcileInPlaceRestore(context.Background(), fg); err != nil {
-		t.Fatal(err)
+	seed := succeededSeedBackup()
+	var edited bool
+	c := fake.NewClientBuilder().WithScheme(testScheme()).WithStatusSubresource(&v1beta1.MysqlFailoverGroup{}).
+		WithObjects(withTestPassphraseSecrets([]client.Object{newTestSecret(), fg, seed, operatorCredsSecret()})...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			// The restore credentials are written after the scope check and
+			// before the Job is built: store the edit then. The fake client
+			// does not keep metadata.generation, so the edit bumps it.
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if sec, ok := obj.(*corev1.Secret); ok && sec.Name == restoreCredsSecretName(fg.Name) && !edited {
+					edited = true
+					var cur v1beta1.MysqlFailoverGroup
+					if err := cl.Get(ctx, client.ObjectKeyFromObject(fg), &cur); err != nil {
+						return err
+					}
+					cur.Spec.RestoreInPlace.LoadOptions = &v1beta1.LoadOptions{IncludeSchemas: []string{"billing"}}
+					cur.Generation++
+					if err := cl.Update(ctx, &cur); err != nil {
+						return err
+					}
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &MysqlFailoverGroupReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(20)}
+	jobKey := types.NamespacedName{Name: inPlaceRestoreJobName(fg.Name, site), Namespace: fg.Namespace}
+
+	if _, err := r.reconcileInPlaceRestore(ctx, getFG(t, c, fg)); err == nil {
+		t.Fatal("want the write-ahead refused for a spec that changed since the Job was built")
 	}
-	st := getFG(t, c, fg).Status.RestoreInPlace
-	if st.Phase != v1beta1.RestoreInPlaceFailed || !strings.Contains(st.Message, "scope changed") || st.ConfirmTokenUsed != previousRestoreConfirm {
-		t.Fatalf("status = %+v, want a scope-change rejection that consumes nothing", st)
-	}
-	if !strings.Contains(st.Message, "re-runs with the new scope under the same confirm") {
-		t.Fatalf("message %q, want it to say the restore re-runs without a bump", st.Message)
+	if !edited {
+		t.Fatal("the edit was not injected")
 	}
 	var job batchv1.Job
-	if err := c.Get(context.Background(), types.NamespacedName{Name: inPlaceRestoreJobName(fg.Name, site), Namespace: fg.Namespace}, &job); !apierrors.IsNotFound(err) {
-		t.Fatalf("no Job may be built for a changed scope, got err=%v", err)
+	if err := c.Get(ctx, jobKey, &job); !apierrors.IsNotFound(err) {
+		t.Fatalf("a Job was created from the spec before the edit: err=%v", err)
 	}
-	// The confirm was not used, so the next pass starts the edited
-	// request as a new run, under the same confirm.
-	if _, err := r.reconcileInPlaceRestore(context.Background(), getFG(t, c, fg)); err != nil {
+	if st := getFG(t, c, fg).Status.RestoreInPlace; st.Phase != v1beta1.RestoreInPlaceRestoring || st.JobCreating {
+		t.Fatalf("status = %+v, want Restoring without the write-ahead", st)
+	}
+	if _, err := r.reconcileInPlaceRestore(ctx, getFG(t, c, fg)); err != nil {
 		t.Fatal(err)
 	}
-	st = getFG(t, c, fg).Status.RestoreInPlace
-	if st.Phase != v1beta1.RestoreInPlacePreflight || !sameRestoreScope(st.Scope, &v1beta1.RestoreScope{Type: v1beta1.RestoreScopeSchema, Schema: "orders"}) ||
-		st.RunConfirm != fg.Spec.RestoreInPlace.Confirm || st.ConfirmTokenUsed != previousRestoreConfirm {
-		t.Fatalf("status = %+v, want a new run of the edited scope under confirm %s", st, fg.Spec.RestoreInPlace.Confirm)
+	if st := getFG(t, c, fg).Status.RestoreInPlace; st.Phase != v1beta1.RestoreInPlaceFailed || !strings.Contains(st.Message, "scope changed") || st.ConfirmTokenUsed != accepted {
+		t.Fatalf("status = %+v, want the run ended for the edit with its confirm used", st)
+	}
+	if err := c.Get(ctx, jobKey, &job); !apierrors.IsNotFound(err) {
+		t.Fatalf("a Job was created after the edit: err=%v", err)
 	}
 }
 
@@ -870,7 +959,10 @@ func TestReconcileInPlaceRestore_JobReadErrorKeepsGuards(t *testing.T) {
 // Reverting the manifest to the previous, already executed restore (a
 // GitOps "cancel") while the newer run has not created its Job cancels
 // that run: building its Job from the reverted spec would restore what the
-// revert was meant to undo. An invalid confirm cancels the same way.
+// revert was meant to undo. An invalid confirm cancels the same way. The
+// cancelled run's confirm is used, so a value moved back that is still
+// newer than the last used one does not start a run on the next pass
+// either (#284).
 func TestReconcileInPlaceRestore_ConfirmMovedBackBeforeJobCancels(t *testing.T) {
 	const newer = "2026-04-18T09:00:00Z"
 	for _, tc := range []struct {
@@ -882,6 +974,7 @@ func TestReconcileInPlaceRestore_ConfirmMovedBackBeforeJobCancels(t *testing.T) 
 		{name: "reverted in fencing", phase: v1beta1.RestoreInPlaceFencing},
 		{name: "reverted in restoring before the job", phase: v1beta1.RestoreInPlaceRestoring},
 		{name: "invalid confirm", phase: v1beta1.RestoreInPlaceFencing, confirm: "not-a-timestamp"},
+		{name: "moved back to an unused confirm", phase: v1beta1.RestoreInPlaceFencing, confirm: "2026-04-17T20:00:00Z"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fg := fgInPlaceRestore("orders")
@@ -902,8 +995,8 @@ func TestReconcileInPlaceRestore_ConfirmMovedBackBeforeJobCancels(t *testing.T) 
 				}
 			}
 			st := getFG(t, c, fg).Status.RestoreInPlace
-			if st.Phase != v1beta1.RestoreInPlaceFailed || !strings.Contains(st.Message, "does not advance past it") || st.ConfirmTokenUsed != executed {
-				t.Fatalf("status = %+v, want a cancellation that keeps confirmTokenUsed %s", st, executed)
+			if st.Phase != v1beta1.RestoreInPlaceFailed || !strings.Contains(st.Message, "does not advance past it") || st.ConfirmTokenUsed != newer {
+				t.Fatalf("status = %+v, want a cancellation that uses the run's confirm %s", st, newer)
 			}
 			var job batchv1.Job
 			key := types.NamespacedName{Name: inPlaceRestoreJobName(fg.Name, site), Namespace: fg.Namespace}

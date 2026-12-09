@@ -756,11 +756,13 @@ const (
 	EventRestoreInPlaceFailed = "RestoreInPlaceFailed"
 	// The run ends `Failed` with nothing restored because the request was
 	// refused: the spec is invalid (for example more than one
-	// `loadOptions.includeSchemas` entry), the operator account lacks
+	// `loadOptions.includeSchemas` entry) or the operator account lacks
 	// privileges a full-instance restore needs (the message names them;
-	// re-checked about once a minute), or the scope changed before the Job
-	// was created (the edited request then starts a new run). The confirm
-	// is not consumed, so a fixed spec runs with the same `confirm`.
+	// re-checked about once a minute). The confirm is not consumed, so a
+	// fixed spec runs with the same `confirm`. Also emitted when the scope
+	// was edited after the run was accepted and before its Job was
+	// created: that confirm authorised the accepted scope only and is
+	// used, so bump `confirm` to restore with the new scope.
 	EventRestoreInPlaceRejected = "RestoreInPlaceRejected"
 	// The run could not be turned into a restore Job: the restore
 	// credentials Secret or the restore Job spec could not be built (for
@@ -771,10 +773,17 @@ const (
 	// fenced, and again before the Job is created). The run ends `Failed`
 	// with nothing restored. The confirm counts as used, in `Preflight` too,
 	// so a backup that appears or finishes later under the name never
-	// starts the restore by itself: bump `confirm` to retry.
+	// starts the restore by itself: bump `confirm` to retry, once the
+	// source is usable (for a backup, `Succeeded` and not being deleted).
 	EventRestoreInPlaceBuildFailed = "RestoreInPlaceBuildFailed"
-	// `spec.restoreInPlace` was removed before the restore Job was
-	// created; the run ends `Failed` and nothing was restored.
+	// The run ends `Failed` before its restore Job was created, and
+	// nothing was restored, because `spec.restoreInPlace` was removed,
+	// `confirm` was changed to a value that does not advance past the
+	// run's own, or a site was added to `spec.sites` after the restore was
+	// accepted. A removal leaves the confirm unused, so applying the
+	// request again runs it; a site added makes the run start again with
+	// the current peers. A confirm moved back uses the run's confirm, so
+	// neither value starts anything: set a newer `confirm` to restore.
 	EventRestoreInPlaceCanceled = "RestoreInPlaceCanceled"
 	// `spec.restoreInPlace` was removed while its restore Job runs; the
 	// fence and guards hold until the Job finishes.

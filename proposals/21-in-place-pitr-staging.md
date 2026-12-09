@@ -4,6 +4,8 @@
 **Status:** Draft
 **Branch:** `docs/in-place-pitr-proposal`
 
+> **Superseded confirm rules (#284, PR #355).** Two rules below predate the rule the operator now follows ([When the confirm counts as used](../site/content/docs/7.backup-and-restore/2.backup-restore.md#when-the-confirm-counts-as-used), and the confirmation pattern in `site/content/docs/4.configuration/3.crd-versioning.md`): a confirm authorises the request as it was accepted, now, and a refusal about the data to load never leaves it unused. An implementation of this proposal must follow the current rule instead: (1) a referenced backup that is missing, not `Succeeded` or terminating uses the confirm (`RestoreInPlaceBuildFailed`, as today), it is not an acceptance-pass `RestoreInPlaceRejected` that keeps it; (2) a request identity change after acceptance (`RestoreInPlaceSuperseded`, a backup UID change included) uses the run's confirm, and the edited request runs only under a newer confirm. Only refusals that do not depend on the data loaded (an invalid spec, a missing privilege, the version gate of Q7) may keep the confirm unused.
+
 All names introduced here (fields, phases, reasons, Events, annotations, metrics, log messages, scripts, GTID tags) are **proposed**. Citations are `path:line` on `main` at `7c3626d` (after #233, merged as `d846f9f`, and #234). MySQL behaviour cited from the MySQL 9.7 Reference Manual is marked **unverified in repo** where nothing in this repository exercises it yet.
 
 ## Supported procedure
@@ -418,7 +420,7 @@ Stable reason strings, used in status messages and Events. "Consumed" follows on
 | `StagingLoaderDeadlineTooShort` | `loaderActiveDeadlineSeconds` set and below the loader budget (Preflight) | yes; the Verified artifact stays reusable |
 | `StagingFailed` | staging Job failed for any other reason (detail such as `GtidSetTooLarge`), or 3 staging-side Jobs were lost | yes |
 | `RestoreInPlaceStagingOnly` | PR5 flag on: the run stops after `Staged` | yes |
-| `RestoreInPlaceSuperseded` | the spec's request identity differs from the accepted one before the loader write-ahead (with or without a confirm bump) | no; the next pass starts a run from the current spec |
+| `RestoreInPlaceSuperseded` | the spec's request identity differs from the accepted one before the loader write-ahead (with or without a confirm bump) | ~~no; the next pass starts a run from the current spec~~ yes (superseded, see the note at the top); a newer confirm starts a run from the current spec |
 | `RestoreBarrierNotArchived` | barrier binlog not archived within 10 min at Fencing | yes (no Job) |
 | `RestoreBarrierSlotsFull` | Fencing step 4 with 32 barrier entries and none evictable; refused before allocating | yes (no Job) |
 | `RestoreInPlaceDuplicateLoader` | the loader Job is `Complete` but its counters are not `succeeded=1, failed=0` (a second pod ran); not Repaired, the record stays | yes (a Job ran) |

@@ -425,10 +425,7 @@ func (r *MysqlFailoverGroupReconciler) holdRestoreBackup(ctx context.Context, fg
 	case pin != nil && pin.UID != string(backup.UID):
 		return "the backup was replaced by another backup of the same name after this restore pinned it", false, nil
 	case backup.Status.Phase != v1beta1.BackupPhaseSucceeded:
-		if backup.Status.Phase == "" {
-			return "the backup is not Succeeded (it has no phase yet)", false, nil
-		}
-		return fmt.Sprintf("the backup is not Succeeded (phase %s)", backup.Status.Phase), false, nil
+		return "the backup is not Succeeded " + backupPhaseDetail(backup.Status.Phase), false, nil
 	case !backup.DeletionTimestamp.IsZero() && !held:
 		return "the backup is being deleted", false, nil
 	case builtFromUID != "" && builtFromUID != string(backup.UID):
@@ -465,6 +462,16 @@ func (r *MysqlFailoverGroupReconciler) holdRestoreBackup(ctx context.Context, fg
 	return "", false, nil
 }
 
+// backupPhaseDetail says, for a restore refusing a backup that is not
+// Succeeded, which phase it has: one still running is worth waiting for,
+// a failed one is not.
+func backupPhaseDetail(phase v1beta1.BackupPhase) string {
+	if phase == "" {
+		return "(it has no phase yet)"
+	}
+	return fmt.Sprintf("(phase %s)", phase)
+}
+
 // holdInPlaceRestoreBackup is holdRestoreBackup for the in-place run in
 // flight, when its source is a backupRef. ended says the run was ended
 // Failed because its backup cannot be held: nothing was restored, and the
@@ -491,10 +498,14 @@ func (r *MysqlFailoverGroupReconciler) holdInPlaceRestoreBackup(ctx context.Cont
 	}
 	if refusal != "" {
 		cur = fg.Status.RestoreInPlace
-		r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, inPlaceRunConfirm(cur, spec),
+		if !r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, inPlaceRunConfirm(cur, spec),
 			fmt.Sprintf("restoreInPlace.source.backupRef=%q cannot be held for the restore: %s; nothing was restored. "+
-				"The confirm is used: once source.backupRef names a Succeeded backup, bump spec.restoreInPlace.confirm to retry", name, refusal),
-			v1beta1.EventRestoreInPlaceBuildFailed)
+				"The confirm is used: once source.backupRef names a Succeeded backup that is not being deleted, "+
+				"bump spec.restoreInPlace.confirm to retry", name, refusal),
+			v1beta1.EventRestoreInPlaceBuildFailed) {
+			// Nothing may be created while the refusal is not stored.
+			return false, 0, fmt.Errorf("record the in-place restore's refusal of backup %s", name)
+		}
 		return true, 0, nil
 	}
 	return false, 0, nil

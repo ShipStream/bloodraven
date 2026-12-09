@@ -611,7 +611,7 @@ Once a restore is accepted, `status.restoreInPlace` drives it, not the spec. Rem
 
 ### Symptoms
 - `spec.restoreInPlace` is gone, but `status.restoreInPlace.phase` is still `Restoring` and the message reads `spec.restoreInPlace was removed; holding the fence until restore Job ... finishes`. There is a `RestoreInPlaceSpecRemoved` event.
-- Or `phase: Failed` with `cancelled: spec.restoreInPlace was removed ...` (`RestoreInPlaceCanceled`): nothing was restored.
+- Or `phase: Failed` with `cancelled: spec.restoreInPlace was removed ...` (`RestoreInPlaceCanceled`): nothing was restored, and the confirm is not used, so applying the request again runs it. `cancelled: spec.restoreInPlace.confirm changed from <a> to <b>, which does not advance past it` is a cancel by moving `confirm` back: the run's confirm is used (`confirmTokenUsed`), so neither value starts anything until a newer `confirm` is set.
 - Or `phase: Failed` with `RestoreInPlaceJobLost`: the run's Job vanished before its outcome was seen. `confirmTokenUsed` is that run's confirm, because its Job may have run. This also applies when `jobName` is empty but `jobCreating: true`: the operator had started creating the Job when its status write or the process was lost.
 
 ### Diagnostic steps
