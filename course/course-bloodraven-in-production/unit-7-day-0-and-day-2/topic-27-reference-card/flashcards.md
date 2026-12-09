@@ -21,9 +21,9 @@
 
 ---
 
-**Front:** The four fatal steps of a promotion
+**Front:** The steps that end a promotion attempt
 
-**Back:** `STOP REPLICA`, `RESET REPLICA ALL`, `SET GLOBAL super_read_only = OFF`, `SET GLOBAL read_only = OFF`. Everything else — fencing the old primary, killing its connections, the relay-log drain, recording the promotion GTID — warns and carries on.
+**Back:** Fatal on error: `STOP REPLICA`, `RESET REPLICA ALL`, `SET GLOBAL super_read_only = OFF`, `SET GLOBAL read_only = OFF`. Refusing before anything reaches the candidate: an old primary that still answers writable after a failed fence, and a fenced old primary the candidate does not catch up with in 30 s. Everything else — a fence on an old primary that does not answer, killing its connections, the relay-log drain, recording the promotion GTID, the binary log rotation — warns and carries on.
 
 ---
 
