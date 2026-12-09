@@ -2,6 +2,7 @@ package controller
 
 import (
 	"maps"
+	"slices"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -16,7 +17,7 @@ import (
 // set hashed reads as another renderer's (renderedByOther) and is checked
 // by legacyPodTemplateDrift and paced, also when two builds share an image
 // reference. Bump it with any change to what the hash covers.
-const specHashInputsRevision = "315"
+const specHashInputsRevision = "315+imagePullSecrets"
 
 // The names of the containers the operator renders into a site's pod.
 const (
@@ -39,7 +40,8 @@ var legacyTemplateIgnoredAnnotations = map[string]bool{
 
 // legacyPodTemplateDrift compares live's pod template with the running
 // render on the inputs writeOptionalPodTemplateInputs added to the hash
-// (#315), and names the first that differs, or returns "".
+// (#315, then imagePullSecrets), and names the first that differs, or
+// returns "".
 //
 // Those inputs enter the hash only off their default, so a group that sets
 // one back to its default (or empty) hashes exactly as before #315. A
@@ -73,6 +75,9 @@ func legacyPodTemplateDrift(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpe
 		if got := tpl.Spec.TerminationGracePeriodSeconds; got == nil || *got != *want {
 			return "terminationGracePeriodSeconds"
 		}
+	}
+	if !slices.Equal(tpl.Spec.ImagePullSecrets, mysqlPodImagePullSecrets(fg)) {
+		return "imagePullSecrets"
 	}
 	if unexpectedContainer(tpl.Spec.Containers, fg.Spec.ExtraContainers, mysqlContainerName, sidecarContainerName) {
 		return "extraContainers"

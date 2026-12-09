@@ -2011,8 +2011,9 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 					// expose a separate field for it.
 					Resources: defaultInitContainerResources(),
 				}), fg.Spec.ExtraInitContainers...),
-				Containers: append(containers, fg.Spec.ExtraContainers...),
-				Volumes:    volumes,
+				Containers:       append(containers, fg.Spec.ExtraContainers...),
+				Volumes:          volumes,
+				ImagePullSecrets: mysqlPodImagePullSecrets(fg),
 				// Pod-level security context is applied verbatim from
 				// spec.podSecurityContext (opt-in; nil-by-default to
 				// preserve backward-compat with existing clusters whose
@@ -2046,6 +2047,16 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 	}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, deploy, mutate)
 	return err
+}
+
+// mysqlPodImagePullSecrets returns spec.imagePullSecrets as a site's pod
+// template carries them: a copy, and nil when there are none, so a group
+// without them renders the template it rendered before the field existed.
+func mysqlPodImagePullSecrets(fg *v1beta1.MysqlFailoverGroup) []corev1.LocalObjectReference {
+	if len(fg.Spec.ImagePullSecrets) == 0 {
+		return nil
+	}
+	return slices.Clone(fg.Spec.ImagePullSecrets)
 }
 
 // mysqlPodAutomountToken keeps the namespace's default ServiceAccount
@@ -2707,6 +2718,14 @@ func writeOptionalPodTemplateInputs(h io.Writer, fg *v1beta1.MysqlFailoverGroup,
 	if len(fg.Spec.ExtraInitContainers) > 0 {
 		b, _ := json.Marshal(fg.Spec.ExtraInitContainers)
 		fmt.Fprintf(h, "extraInitContainers=%s\n", b)
+	}
+	// In list order, as the template carries them.
+	if secrets := mysqlPodImagePullSecrets(fg); len(secrets) > 0 {
+		names := make([]string, len(secrets))
+		for i, s := range secrets {
+			names[i] = s.Name
+		}
+		fmt.Fprintf(h, "imagePullSecrets=%q\n", names)
 	}
 	if v := sidecarLeaseTimeout(fg); v != defaultSidecarLeaseTimeout.String() {
 		fmt.Fprintf(h, "sidecar.leaseTimeout=%s\n", v)

@@ -63,6 +63,18 @@ type MysqlFailoverGroupSpec struct {
 	// +optional
 	Image string `json:"image,omitempty"`
 
+	// ImagePullSecrets are the pull Secrets of the MySQL pods, in the
+	// group's namespace. They apply to every image those pods run: the
+	// MySQL image, the sidecar and init containers, and extraContainers
+	// and extraInitContainers. Backup, restore and verification Jobs use
+	// spec.backup.imagePullSecrets instead. A change rolls the sites.
+	// Keyed by name.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
 	// Sites defines the sites that form this failover group. The slice must
 	// contain at least two sites with role PrimaryCandidate; additional
 	// sites with role DisasterRecovery may be appended for cross-region DR.

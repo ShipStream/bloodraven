@@ -190,6 +190,15 @@ func backupImage(fg *v1beta1.MysqlFailoverGroup) string {
 	return v1beta1.DefaultBackupImage
 }
 
+// backupPullSecrets returns spec.backup.imagePullSecrets, or nil when the
+// group has no backup block.
+func backupPullSecrets(fg *v1beta1.MysqlFailoverGroup) []corev1.LocalObjectReference {
+	if fg.Spec.Backup == nil {
+		return nil
+	}
+	return fg.Spec.Backup.ImagePullSecrets
+}
+
 // mysqlshScriptCommand is the command that runs one of the mounted Python
 // scripts with mysqlsh. --no-defaults (accepted only as the first
 // argument) keeps mysqlsh from reading option files: the Docker Official

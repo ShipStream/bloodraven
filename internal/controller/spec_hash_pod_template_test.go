@@ -39,6 +39,7 @@ func specHashAPIDefaults(fg *v1beta1.MysqlFailoverGroup) {
 	fg.Spec.PodAnnotations = map[string]string{}
 	fg.Spec.ExtraContainers = []corev1.Container{}
 	fg.Spec.ExtraInitContainers = []corev1.Container{}
+	fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{}
 	if fg.Spec.EncryptionAtRest != nil {
 		fg.Spec.EncryptionAtRest.Coverage = &v1beta1.EncryptionCoverageSpec{
 			Tables: &on, PrivilegeCheck: &on, RedoLog: &on, UndoLog: &on, BinaryLog: &on, SystemTablespace: &on,
@@ -141,6 +142,19 @@ func TestComputeSpecHash_CoversPodTemplateInputs(t *testing.T) {
 		{name: "extraInitContainers added", mutate: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.ExtraInitContainers = []corev1.Container{sidecar}
 		}},
+		{name: "imagePullSecrets added", mutate: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}}
+		}},
+		{name: "imagePullSecrets renamed", base: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}}
+		}, mutate: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.ImagePullSecrets[0].Name = "registry-2"
+		}},
+		{name: "imagePullSecrets removed", base: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}}
+		}, mutate: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.ImagePullSecrets = nil
+		}},
 		{name: "sidecar.leaseTimeout", base: specHashAPIDefaults, mutate: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.Sidecar.LeaseTimeout = &metav1.Duration{Duration: 30 * time.Second}
 		}},
@@ -170,6 +184,32 @@ func TestComputeSpecHash_CoversPodTemplateInputs(t *testing.T) {
 				t.Fatal("the change does not reach the pod template; it does not belong in the hash")
 			}
 		})
+	}
+}
+
+// spec.imagePullSecrets reach the site pod in list order, and a group
+// without them renders no pull Secrets (not an empty list), as before the
+// field existed.
+func TestRenderedPodTemplate_ImagePullSecrets(t *testing.T) {
+	fg := specHashGoldenFG(false)
+	if got := renderedPodTemplate(t, fg).Spec.ImagePullSecrets; got != nil {
+		t.Fatalf("unset: imagePullSecrets = %v, want nil", got)
+	}
+	fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{}
+	if got := renderedPodTemplate(t, fg).Spec.ImagePullSecrets; got != nil {
+		t.Fatalf("empty: imagePullSecrets = %v, want nil", got)
+	}
+	want := []corev1.LocalObjectReference{{Name: "registry"}, {Name: "mirror"}}
+	fg.Spec.ImagePullSecrets = want
+	tpl := renderedPodTemplate(t, fg)
+	if !equality.Semantic.DeepEqual(tpl.Spec.ImagePullSecrets, want) {
+		t.Fatalf("imagePullSecrets = %v, want %v", tpl.Spec.ImagePullSecrets, want)
+	}
+	reordered := fg.DeepCopy()
+	reordered.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "mirror"}, {Name: "registry"}}
+	site := fg.Spec.Sites[0]
+	if ComputeSpecHash(fg, site, "", testPITRRender(fg)) == ComputeSpecHash(reordered, site, "", testPITRRender(reordered)) {
+		t.Fatal("a reorder changes the template but left the hash unchanged")
 	}
 }
 

@@ -38,6 +38,7 @@ func TestLegacyPodTemplateDrift_NoneAgainstTheRunningRender(t *testing.T) {
 	withValues.Spec.PodAnnotations = map[string]string{"example.com/note": "x"}
 	withValues.Spec.ExtraContainers = []corev1.Container{{Name: "shipper", Image: "example.com/shipper:1"}}
 	withValues.Spec.ExtraInitContainers = []corev1.Container{{Name: "prep", Image: "example.com/prep:1"}}
+	withValues.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}, {Name: "mirror"}}
 	withValues.Spec.Sidecar.LeaseTimeout = &metav1.Duration{Duration: 30 * time.Second}
 	withValues.Spec.Sidecar.OperatorEndpoint = "bloodraven.ops.svc.cluster.local:8082"
 	for name, fg := range map[string]*v1beta1.MysqlFailoverGroup{
@@ -85,6 +86,9 @@ func TestLegacyPodTemplateDrift_FindsAValueRemovedFromTheSpec(t *testing.T) {
 		}},
 		{name: "extraInitContainers", want: "extraInitContainers", set: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.ExtraInitContainers = []corev1.Container{{Name: "prep", Image: "example.com/prep:1"}}
+		}},
+		{name: "imagePullSecrets", want: "imagePullSecrets", set: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}}
 		}},
 		{name: "sidecar.leaseTimeout", want: "sidecar.leaseTimeout", set: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.Sidecar.LeaseTimeout = &metav1.Duration{Duration: 30 * time.Second}

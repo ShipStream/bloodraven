@@ -5750,6 +5750,35 @@ spec:
                 default: mysql:9.7
                 description: 'Image is the MySQL container image. Default: mysql:9.7'
                 type: string
+              imagePullSecrets:
+                description: |-
+                  ImagePullSecrets are the pull Secrets of the MySQL pods, in the
+                  group's namespace. They apply to every image those pods run: the
+                  MySQL image, the sidecar and init containers, and extraContainers
+                  and extraInitContainers. Backup, restore and verification Jobs use
+                  spec.backup.imagePullSecrets instead. A change rolls the sites.
+                  Keyed by name.
+                items:
+                  description: |-
+                    LocalObjectReference contains enough information to let you locate the
+                    referenced object inside the same namespace.
+                  properties:
+                    name:
+                      default: ""
+                      description: |-
+                        Name of the referent.
+                        This field is effectively required, but due to backwards compatibility is
+                        allowed to be empty. Instances of this type with an empty value here are
+                        almost certainly wrong.
+                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      type: string
+                  type: object
+                  x-kubernetes-map-type: atomic
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               initFromBackup:
                 description: |-
                   InitFromBackup, when set, gates normal bootstrap on a one-shot
@@ -15611,6 +15640,35 @@ spec:
                 default: mysql:9.7
                 description: 'Image is the MySQL container image. Default: mysql:9.7'
                 type: string
+              imagePullSecrets:
+                description: |-
+                  ImagePullSecrets are the pull Secrets of the MySQL pods, in the
+                  group's namespace. They apply to every image those pods run: the
+                  MySQL image, the sidecar and init containers, and extraContainers
+                  and extraInitContainers. Backup, restore and verification Jobs use
+                  spec.backup.imagePullSecrets instead. A change rolls the sites.
+                  Keyed by name.
+                items:
+                  description: |-
+                    LocalObjectReference contains enough information to let you locate the
+                    referenced object inside the same namespace.
+                  properties:
+                    name:
+                      default: ""
+                      description: |-
+                        Name of the referent.
+                        This field is effectively required, but due to backwards compatibility is
+                        allowed to be empty. Instances of this type with an empty value here are
+                        almost certainly wrong.
+                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      type: string
+                  type: object
+                  x-kubernetes-map-type: atomic
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               initFromBackup:
                 description: |-
                   InitFromBackup, when set, gates normal bootstrap on a one-shot

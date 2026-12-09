@@ -377,6 +377,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileOneSchedule(ctx context.Context,
 					Spec: corev1.PodSpec{
 						RestartPolicy:      corev1.RestartPolicyOnFailure,
 						ServiceAccountName: scheduleTriggerName(fg.Name),
+						ImagePullSecrets:   backupPullSecrets(fg),
 						Tolerations:        groupReadOnlyTolerations(fg),
 						Containers: []corev1.Container{
 							{
