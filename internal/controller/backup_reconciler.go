@@ -364,7 +364,7 @@ func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 
 		// Build & create.
-		built, err := BuildBackupJob(BackupJobInputs{
+		inputs := BackupJobInputs{
 			FailoverGroup:        &fg,
 			Profile:              *profile,
 			Backup:               &backup,
@@ -373,7 +373,8 @@ func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			ScriptsConfigMapName: backupScriptsConfigMapName(fg.Name),
 			DumpKeySecretName:    dumpKey,
 			PITRArchiveID:        archiveID,
-		})
+		}
+		built, err := BuildBackupJob(inputs)
 		if err != nil {
 			return r.failBackup(ctx, &backup, v1beta1.ReasonBuildJobFailed, err.Error())
 		}
@@ -382,7 +383,19 @@ func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// a profile edit, write somewhere the status can never name: the
 		// backup fails instead of certifying an artifact it does not have.
 		if recorded := backup.Status.ArtifactStorage; recorded != nil && recorded.Location != "" {
-			if problem := producerStorageProblem(recorded, built); problem != "" {
+			problem := producerStorageProblem(recorded, built)
+			if problem != "" {
+				// A backup launched before the namespace directory (#270)
+				// recorded "<prefix>/<name>": its replacement Job writes
+				// there, never at the new layout, when that is the only
+				// difference.
+				legacyInputs := inputs
+				legacyInputs.LegacyDumpLocation = true
+				if legacy, err := BuildBackupJob(legacyInputs); err == nil && producerStorageProblem(recorded, legacy) == "" {
+					built, problem = legacy, ""
+				}
+			}
+			if problem != "" {
 				return r.failBackup(ctx, &backup, v1beta1.ReasonBuildJobFailed, fmt.Sprintf(
 					"the backup Job is gone and a replacement built from the current profile would not write to the destination recorded at launch: %s; create a new backup", problem))
 			}

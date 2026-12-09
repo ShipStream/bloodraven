@@ -29,6 +29,7 @@ import (
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/backupcrypto"
+	"github.com/shipstream/bloodraven/internal/backupmeta"
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
@@ -784,7 +785,9 @@ func (r *MysqlStandbyClusterReconciler) scanBucket(
 	// R-1: Find the newest dump directory by timestamp from @.json, not
 	// lexicographic order.
 	//
-	// Layout: <prefix>/<backupName>/@.json
+	// Layout: <prefix>/ns_<namespace>/<backupName>/@.json, or
+	// <prefix>/<backupName>/@.json for a dump written before the namespace
+	// directory (backupmeta.ParseDumpDir).
 	// Backup names come from GenerateName with random base36 suffixes —
 	// they do NOT sort by time. We:
 	//   1. Collect all @.json-bearing directories.
@@ -797,15 +800,16 @@ func (r *MysqlStandbyClusterReconciler) scanBucket(
 		if !strings.HasSuffix(key, "/"+standbyAtJSONSuffix) {
 			continue
 		}
-		// dir is "<prefix>/<backupName>".
+		// dir is "<prefix>/ns_<namespace>/<backupName>" or, legacy,
+		// "<prefix>/<backupName>".
 		dir := strings.TrimSuffix(key, "/"+standbyAtJSONSuffix)
 		rel, ok := standbyRelUnderPrefix(dir, prefix)
 		if !ok {
 			continue
 		}
-		// Reject nested directories: a valid backup dir is exactly one
-		// level deep under the prefix (no slash in rel).
-		if rel != "" && !strings.Contains(rel, "/") {
+		// Reject other nesting: a valid backup dir is a dump directory
+		// of one of the two layouts.
+		if _, _, isDump := backupmeta.ParseDumpDir(rel); isDump {
 			dumpDirs = append(dumpDirs, dir)
 		}
 	}
@@ -1257,9 +1261,9 @@ func (r *MysqlStandbyClusterReconciler) cachedDumpMeta(ctx context.Context, stor
 
 // pruneDumpMetaCache drops memoized entries for dumps no longer present under
 // scopePrefix. seen holds the @.json keys observed in the current scan. Only
-// keys with this scan's one-level-deep shape ("<scopePrefix><backupName>/@.json")
-// are eligible, so a standby watching a nested prefix never evicts another
-// standby's entries.
+// keys with this scan's dump-directory shape ("<scopePrefix><dir>/@.json",
+// dir a backupmeta.ParseDumpDir directory) are eligible, so a standby
+// watching a nested prefix never evicts another standby's entries.
 func (r *MysqlStandbyClusterReconciler) pruneDumpMetaCache(scopePrefix string, seen map[string]struct{}) {
 	if scopePrefix == "" {
 		// An empty prefix (bucket root) cannot be scoped against other
@@ -1279,7 +1283,8 @@ func (r *MysqlStandbyClusterReconciler) pruneDumpMetaCache(scopePrefix string, s
 		if rel == k {
 			continue // belongs to a different prefix
 		}
-		if strings.Count(rel, "/") == 1 && strings.HasSuffix(rel, "/"+standbyAtJSONSuffix) {
+		dir, isAtJSON := strings.CutSuffix(rel, "/"+standbyAtJSONSuffix)
+		if _, _, isDump := backupmeta.ParseDumpDir(dir); isAtJSON && isDump {
 			delete(r.dumpMetaCache, k)
 		}
 	}

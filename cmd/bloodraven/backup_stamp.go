@@ -47,11 +47,14 @@ import (
 //     the dump finished. Every other field must stay byte-identical.
 //
 // The stamp is BRV1-encrypted with the dump's passphrase when the dump is
-// encrypted. Its key is derived from the dump location (the profile prefix
-// plus the backup name), so it is unique to one backup name under one
-// prefix, not to one MysqlBackup: an earlier incarnation of the same name,
-// or a same-name backup in another namespace sharing the prefix, maps to the
-// same key. The start step therefore creates a stamp only on an empty dump
+// encrypted. Its key is derived from the dump location (the profile prefix,
+// the namespace directory and the backup name, backupmeta.DumpLocation), so
+// it is unique to one namespace and name under one prefix, not to one
+// MysqlBackup: an earlier incarnation of the same name maps to the same key,
+// and so does a same-name backup that shares the location some other way (a
+// legacy "<prefix>/<name>" location, which has no namespace directory, or
+// another cluster writing the same bucket and prefix). The start step
+// therefore creates a stamp only on an empty dump
 // location (an unstamped object there is someone else's), refuses a stamp
 // another backup owns, and replaces one exception, the unfinished stamp of
 // an earlier incarnation of this namespace and name, only once nothing

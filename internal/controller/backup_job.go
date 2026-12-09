@@ -86,6 +86,12 @@ type BackupJobInputs struct {
 	// PITRArchiveID is the archive ID the group's rendered writers archive
 	// to ("" when they archive nothing), stamped into the backup (K5, Δ30).
 	PITRArchiveID string
+	// LegacyDumpLocation writes the dump at "<prefix>/<name>", the layout
+	// before the namespace directory (#270). The reconciler sets it only
+	// to re-create the Job of a backup whose status.artifactStorage
+	// already records that location; every new backup uses
+	// backupmeta.DumpLocation.
+	LegacyDumpLocation bool
 }
 
 // BuildBackupJob renders a batchv1.Job that executes mysqlsh
@@ -194,7 +200,8 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 	// resolveBackupStorage returns the user-facing destination — S3
 	// prefix / PVC path. In the encrypted flow this is the target the
 	// uploader writes to, not the dump destination.
-	outputURL, storageEnv, storageVolumes, storageMounts, err := resolveBackupStorage(fg, in.Profile, backup.Name)
+	placement := dumpPlacement{namespace: backup.Namespace, name: backup.Name, legacy: in.LegacyDumpLocation}
+	outputURL, storageEnv, storageVolumes, storageMounts, err := resolveBackupStorage(fg, in.Profile, placement)
 	if err != nil {
 		return nil, err
 	}
@@ -773,13 +780,45 @@ func backupMySQLHost(fg *v1beta1.MysqlFailoverGroup, siteName string) string {
 	return fmt.Sprintf("%s:%d", internalSiteServiceHost(fg.Name, siteName, fg.Namespace), mysqlPort)
 }
 
+// dumpPlacement places one backup's dump under a profile's prefix or
+// subPath. Every storage backend resolves its location through it, so the
+// layout (backupmeta.DumpLocation) is decided in one place.
+type dumpPlacement struct {
+	namespace, name string
+	// legacy selects the pre-#270 "<prefix>/<name>" layout
+	// (BackupJobInputs.LegacyDumpLocation).
+	legacy bool
+}
+
+// under returns the dump location below prefix, which the caller has
+// already normalized the way that backend's readers resolve it.
+func (p dumpPlacement) under(prefix string) string {
+	if p.legacy {
+		return backupmeta.LegacyDumpLocation(prefix, p.name)
+	}
+	return backupmeta.DumpLocation(prefix, p.namespace, p.name)
+}
+
+func (p dumpPlacement) check() error {
+	if p.name == "" {
+		return fmt.Errorf("backup job: the backup has no name")
+	}
+	if p.namespace == "" && !p.legacy {
+		return fmt.Errorf("backup job: backup %q has no namespace to place its dump under", p.name)
+	}
+	return nil
+}
+
 // resolveBackupStorage returns (outputURL, extraEnv, volumes, mounts) for
 // the selected profile storage. For S3 destinations it also encodes the
 // bucket/endpoint as env vars so the static Python script can pick them up
 // without templating.
-func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.BackupProfile, backupName string) (
+func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.BackupProfile, placement dumpPlacement) (
 	string, []corev1.EnvVar, []corev1.Volume, []corev1.VolumeMount, error) {
 
+	if err := placement.check(); err != nil {
+		return "", nil, nil, nil, err
+	}
 	switch profile.Storage.Type {
 	case v1beta1.BackupStorageS3:
 		s3 := profile.Storage.S3
@@ -792,15 +831,12 @@ func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.Backup
 		// same prefix, as they are for the PITR archive. A leading "/"
 		// would make the stamp writer's key differ from the key dump-meta
 		// reads.
-		prefix := strings.Trim(s3.Prefix, "/")
-		if prefix != "" {
-			prefix += "/"
-		}
+		//
 		// MySQL Shell's S3 dump APIs treat BLOODRAVEN_OUTPUT_URL as a prefix and
 		// append their own separators while listing/writing dump objects. Passing a
 		// trailing slash yields a double-slash prefix ("name//") that S3-compatible
 		// stores such as RustFS reject with InvalidArgument.
-		outputURL := fmt.Sprintf("%s%s", prefix, backupName)
+		outputURL := placement.under(strings.Trim(s3.Prefix, "/"))
 		env := []corev1.EnvVar{
 			{Name: "BLOODRAVEN_S3_BUCKET", Value: s3.Bucket},
 		}
@@ -828,10 +864,7 @@ func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.Backup
 		if err := checkPVCSubPath(sub); err != nil {
 			return "", nil, nil, nil, fmt.Errorf("profile %q storage.pvc: %w", profile.Name, err)
 		}
-		outputPath := fmt.Sprintf("%s/%s", backupPVCMountPath, backupName)
-		if sub != "" {
-			outputPath = fmt.Sprintf("%s/%s/%s", backupPVCMountPath, sub, backupName)
-		}
+		outputPath := backupPVCMountPath + "/" + placement.under(sub)
 		volumes := []corev1.Volume{{
 			Name: "backups",
 			VolumeSource: corev1.VolumeSource{

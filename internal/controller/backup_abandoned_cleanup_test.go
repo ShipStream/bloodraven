@@ -330,14 +330,14 @@ func TestFinalize_AbandonedRecoversDestinationFromFailedProducer(t *testing.T) {
 	if done, _ := f.finalize(t); done {
 		t.Fatal("released the failed producer's artifacts without cleanup")
 	}
-	if s := f.mb.Status.ArtifactStorage; s == nil || s.Location != "lion/art" || s.Bucket != "bloodraven-backups" {
+	if s := f.mb.Status.ArtifactStorage; s == nil || s.Location != "lion/ns_ns/art" || s.Bucket != "bloodraven-backups" {
 		t.Fatalf("planned destination not recovered from the producer: %+v", s)
 	}
 	job, ok := f.cleanupJob(t)
 	if !ok {
 		t.Fatal("no cleanup Job")
 	}
-	if env := envMap(job.Spec.Template.Spec.Containers[0].Env); env["BLOODRAVEN_CLEANUP_MODE"] != "abandoned" || env["BLOODRAVEN_OUTPUT_URL"] != "lion/art" {
+	if env := envMap(job.Spec.Template.Spec.Containers[0].Env); env["BLOODRAVEN_CLEANUP_MODE"] != "abandoned" || env["BLOODRAVEN_OUTPUT_URL"] != "lion/ns_ns/art" {
 		t.Fatalf("cleanup env %v", env)
 	}
 }

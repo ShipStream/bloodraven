@@ -131,7 +131,7 @@ func TestBackupMetadataReview_OlderRecoveryDoesNotReplaceLatestSize(t *testing.T
 		t.Fatal(err)
 	}
 	backupMetadataLogs(t, r, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintln(w, backupmeta.FormatDumpComplete(backupmeta.DumpComplete{Location: "prod_backups/db dumps/metadata", SizeBytes: 42}))
+		_, _ = fmt.Fprintln(w, backupmeta.FormatDumpComplete(backupmeta.DumpComplete{Location: "prod_backups/db dumps/ns_ns/metadata", SizeBytes: 42}))
 	})
 	group, profile := mb.Spec.FailoverGroupRef.Name, mb.Spec.ProfileName
 	latest := bmetrics.BackupLastSuccessTimestamp.WithLabelValues(group, profile)
@@ -183,7 +183,7 @@ func TestBackupMetadataReview_RuntimeExpandedDestinations(t *testing.T) {
 					if err := c.Status().Update(context.Background(), &job); err != nil {
 						t.Fatal(err)
 					}
-					want := string(storage) + "/$cash/$(BLOODRAVEN_STORAGE_TYPE)/runtime"
+					want := string(storage) + "/$cash/$(BLOODRAVEN_STORAGE_TYPE)/ns_ns/runtime"
 					if storage == v1beta1.BackupStoragePVC {
 						want = "/backups/" + want
 					} else if encrypted {

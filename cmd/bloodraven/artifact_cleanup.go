@@ -105,8 +105,10 @@ func transient(format string, args ...any) *cleanupError {
 
 // runArtifactCleanup is the entry point for `bloodraven artifact-cleanup`,
 // the main container of the MysqlBackup finalizer's cleanup Job. It deletes
-// exactly one backup artifact: every object under "<prefix>/<name>/" in S3,
-// or the "<mount>/[<subPath>/]<name>" tree on a PVC.
+// exactly one backup artifact: every object under the recorded location
+// ("<prefix>/ns_<namespace>/<name>/", or "<prefix>/<name>/" for a backup
+// from before the namespace directory) in S3, or that tree under the mount
+// on a PVC.
 //
 // Exit codes: 0 done (including nothing found), 64 refused or misconfigured,
 // 75 transient storage error (backupmeta.CleanupExit*). A crash exits 2. The verdict is written to the termination log:
@@ -219,9 +221,11 @@ type stampGetter interface {
 // whose stamp could not be finished).
 //
 // Ownership is proven by the stamp alone. The stamp key is derived from the
-// dump location (prefix plus backup name), so it is shared by every backup
-// of that name under the prefix: earlier incarnations in this namespace and
-// same-name backups in other namespaces. A backup's Job writes the stamp
+// dump location (prefix, namespace directory and backup name), so it is
+// shared by every backup of that namespace and name under the prefix:
+// earlier incarnations, and a same-name backup of another cluster writing
+// the same prefix (or, at a legacy "<prefix>/<name>" location, of another
+// namespace). A backup's Job writes the stamp
 // before anything else, only on a location that holds no object, and
 // refuses a location that holds another backup's stamp, with one
 // exception: the unfinished stamp of an earlier incarnation of the same

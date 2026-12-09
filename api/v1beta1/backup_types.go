@@ -544,8 +544,8 @@ type S3Storage struct {
 	Bucket string `json:"bucket"`
 
 	// Prefix is the object-name prefix inside the bucket. Each backup
-	// lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-	// "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+	// lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+	// archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
 	// segments ("a//b") and "." or ".." segments are refused: the dump
 	// writer keeps a prefix as written, while the archive and every reader
 	// (standby discovery, dump-meta) resolve it as a path, so such a
@@ -604,7 +604,7 @@ type PVCStorage struct {
 	Provisioned *ProvisionedVolumeSpec `json:"provisioned,omitempty"`
 
 	// SubPath inside the PVC to use. Each backup lands under
-	// "<subPath>/<mysqlbackup-name>/".
+	// "<subPath>/ns_<namespace>/<mysqlbackup-name>/".
 	// A ".." segment is rejected so the path cannot leave the PVC.
 	// +kubebuilder:validation:MaxLength=512
 	// +kubebuilder:validation:XValidation:rule="bytes(self).size() <= 512",message="subPath must be at most 512 bytes (UTF-8)"
