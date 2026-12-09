@@ -653,8 +653,11 @@ func TestPlannedFacade_RequiresClaim(t *testing.T) {
 			_, err := f.topo.Rollback(context.Background(), f.ref, opsRun(v1beta1.PlannedFailoverPhaseRollingBack))
 			return err
 		},
-		"Record": func() error { return f.topo.RecordPlannedPromotion(context.Background(), f.ref, f.clk.Now(), opsF) },
-		"DNS":    func() error { _, err := f.topo.ApplyDNS(context.Background(), f.ref); return err },
+		"Record": func() error {
+			_, err := f.topo.RecordPlannedPromotion(context.Background(), f.ref, f.clk.Now(), opsF)
+			return err
+		},
+		"DNS": func() error { _, err := f.topo.ApplyDNS(context.Background(), f.ref); return err },
 	}
 	for name, call := range calls {
 		if err := call(); !errors.Is(err, errClaimLost) {
@@ -785,6 +788,11 @@ func TestRollbackPreconditions(t *testing.T) {
 			gotUnfence := slices.Contains(f.src.statements(), "sro=OFF")
 			if gotUnfence != tc.unfenced {
 				t.Fatalf("source statements = %v; unfence sent = %v, want %v", f.src.statements(), gotUnfence, tc.unfenced)
+			}
+			// Unfenced is the engine's proof that the fence was on the
+			// source (the write pause): only a pass that lifted it says so.
+			if res.Unfenced != (tc.unfenced && res.Outcome == v1beta1.PlannedFailoverOutcomeRolledBack) {
+				t.Fatalf("Unfenced = %v, want %v", res.Unfenced, tc.unfenced)
 			}
 			if tc.unfenced && tc.warning == "" {
 				if got := f.tgt.statements(); !slices.Equal(got, []string{"change:mysql-dc1", "start"}) {
@@ -1050,7 +1058,7 @@ func TestRecordPlannedPromotion_OncePerRunAndCarriedToReplacement(t *testing.T) 
 	f.hold(false)
 	at := f.clk.Now()
 	for range 2 {
-		if err := f.topo.RecordPlannedPromotion(context.Background(), f.ref, at, opsF); err != nil {
+		if _, err := f.topo.RecordPlannedPromotion(context.Background(), f.ref, at, opsF); err != nil {
 			t.Fatal(err)
 		}
 	}

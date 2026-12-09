@@ -98,7 +98,7 @@ func TestMysqlBackupReconciler_EncryptionFollowsLaunchedJob(t *testing.T) {
 					t.Fatal(err)
 				}
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-					_, _ = fmt.Fprintln(w, "BLOODRAVEN_DUMP_COMPLETE location=lion/attribution sizeBytes=42")
+					_, _ = fmt.Fprintln(w, "BLOODRAVEN_DUMP_COMPLETE location=lion/ns_ns/attribution sizeBytes=42")
 				}))
 				defer server.Close()
 				var err error
@@ -129,7 +129,7 @@ func TestMysqlBackupReconciler_EncryptionFollowsLaunchedJob(t *testing.T) {
 				got.Status.Encryption.Mode != wantMode || string(got.Status.Encryption.Algorithm) != wantAlgorithm {
 				t.Fatalf("phase=%s encryption=%+v; want Succeeded/%s/%q", got.Status.Phase, got.Status.Encryption, wantMode, wantAlgorithm)
 			}
-			if tc.logs && testArtifactLocation(&got) != "lion/attribution" {
+			if tc.logs && testArtifactLocation(&got) != "lion/ns_ns/attribution" {
 				t.Fatalf("plaintext sentinel was not collected: location=%q", testArtifactLocation(&got))
 			}
 			if err := c.Get(ctx, client.ObjectKeyFromObject(&job), &job); err != nil {

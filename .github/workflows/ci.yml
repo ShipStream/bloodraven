@@ -153,6 +153,18 @@ jobs:
         uses: azure/setup-helm@v5
         with:
           version: v3.19.0
+      # The alert rule tests in charts/bloodraven (examples/prometheusrule.yaml)
+      # fail rather than skip under CI when promtool is missing.
+      - name: Install promtool
+        env:
+          PROMETHEUS_VERSION: 3.5.0
+          PROMETHEUS_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
+        run: |
+          dir="prometheus-${PROMETHEUS_VERSION}.linux-amd64"
+          curl -sSfL -o /tmp/prometheus.tar.gz "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/${dir}.tar.gz"
+          echo "${PROMETHEUS_SHA256}  /tmp/prometheus.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/prometheus.tar.gz -C /tmp "${dir}/promtool"
+          sudo install -m 0755 "/tmp/${dir}/promtool" /usr/local/bin/promtool
       - name: Run unit tests
         run: make test-unit
       - name: Save Go build cache (main only)

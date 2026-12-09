@@ -277,7 +277,10 @@ PITR_VERDICT="$(mktemp /tmp/bloodraven-pitr-verdict.XXXXXX)"
 export BLOODRAVEN_PITR_VERDICT_PATH="$PITR_VERDICT"
 set +e
 RESTORE_LOG="$(mktemp /tmp/bloodraven-restore.XXXXXX.log)"
-mysqlsh --no-wizard --py -f "$SCRIPTS_DIR/restore.py" 2>&1 | tee "$RESTORE_LOG"
+# --no-defaults (first argument only): the Docker Official Image's
+# /etc/my.cnf has a [client] socket that mysqlsh would otherwise connect to
+# at start, exiting before restore.py runs (mysqlshScriptCommand).
+mysqlsh --no-defaults --no-wizard --py -f "$SCRIPTS_DIR/restore.py" 2>&1 | tee "$RESTORE_LOG"
 LOAD_RC=${PIPESTATUS[0]}
 set -e
 

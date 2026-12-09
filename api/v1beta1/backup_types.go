@@ -8,18 +8,22 @@ import (
 )
 
 // DefaultBackupImage is the default image that runs mysqlsh inside backup,
-// restore, and cleanup Jobs. We deliberately pin a full version here
+// restore, and verification Jobs. We deliberately pin a full version here
 // (major.minor) rather than a floating tag.
 //
-// A common mistake is to reach for "container-registry.oracle.com/mysql/
-// community-shell:8.0" — that repository does not exist in the Oracle
-// registry. The shipped mysqlsh binary is bundled with the community-server
-// image, which is what we default to here.
+// It is the Docker Official Image, the same image the MySQL sites default
+// to (spec.image), so a verification's ephemeral mysqld is the sites'
+// server version. It is a multi-arch index (amd64 and arm64) and ships
+// mysqlsh, the mysql client, mysqladmin and, under
+// /usr/libexec/mysqlsh, the mysqlbinlog the PITR replay runs. Oracle's
+// container-registry.oracle.com/mysql/community-server:9.7, the default
+// before issue #327, is an amd64-only manifest (arm64 is a separate
+// "-aarch64" tag), so its Jobs could not start on arm64 nodes.
 //
 // Production deployments should always pin this explicitly via
 // spec.backup.image; never rely on ":9" or ":latest" because cross-version
 // mysqlsh dump/load compatibility is not guaranteed.
-const DefaultBackupImage = "container-registry.oracle.com/mysql/community-server:9.7"
+const DefaultBackupImage = "mysql:9.7"
 
 // BackupSpec is the top-level backup configuration embedded in
 // MysqlFailoverGroupSpec as spec.backup. All fields are optional; omitting
@@ -32,12 +36,19 @@ type BackupSpec struct {
 	// util.dumpInstance() and util.loadDump() with native S3 support
 	// (mysqlsh 8.0.32+). Defaults to DefaultBackupImage; production
 	// deployments should always pin a full major.minor tag here and
-	// avoid floating tags.
-	// +kubebuilder:default="container-registry.oracle.com/mysql/community-server:9.7"
+	// avoid floating tags. The image must run on the architecture of the
+	// nodes the Jobs land on; the default is multi-arch.
+	// +kubebuilder:default="mysql:9.7"
 	// +optional
 	Image string `json:"image,omitempty"`
 
-	// ImagePullSecrets for the backup image. Keyed by name.
+	// ImagePullSecrets for every Job and CronJob the operator runs for the
+	// group: backups, restores, verifications, the PITR archive check,
+	// artifact cleanup and the schedule triggers. They run the backup image
+	// and the operator image, so the list must grant access to both when
+	// either comes from a private registry. A non-empty list replaces the
+	// pull Secrets of the pods' ServiceAccount. The MySQL pods use
+	// spec.imagePullSecrets. Keyed by name.
 	// +optional
 	// +listType=map
 	// +listMapKey=name
@@ -512,7 +523,17 @@ const (
 // name has no old value and is admitted. Removing a profile and adding it
 // back under the same name in a later update is not visible here; the
 // controller refuses that profile's backups with BackupStorageMismatch.
+//
+// The last segment of s3.prefix, gcs.prefix or pvc.subPath must not start
+// with "ns_": that is the spelling of the namespace directories a profile
+// writes its dumps into ("<prefix>/ns_<namespace>/<name>"), so such a
+// prefix would put its own dumps where a profile one level up writes a
+// namespace's dumps (backupmeta.CheckProfilePrefix, which also refuses
+// objects stored before this rule).
 // +kubebuilder:validation:XValidation:rule="(self.type == 'S3') == has(self.s3) && (self.type == 'PVC') == has(self.pvc) && (self.type == 'GCS') == has(self.gcs)",message="exactly one of s3, pvc or gcs must be set and must match type"
+// +kubebuilder:validation:XValidation:rule="!has(self.s3) || !has(self.s3.prefix) || !self.s3.prefix.matches('(^|/)ns_[^/]*(/+[.])*/*$')",message="the last segment of s3.prefix must not start with ns_: ns_<namespace> directories under the prefix hold each namespace's dumps"
+// +kubebuilder:validation:XValidation:rule="!has(self.gcs) || !has(self.gcs.prefix) || !self.gcs.prefix.matches('(^|/)ns_[^/]*(/+[.])*/*$')",message="the last segment of gcs.prefix must not start with ns_: ns_<namespace> directories under the prefix hold each namespace's dumps"
+// +kubebuilder:validation:XValidation:rule="!has(self.pvc) || !has(self.pvc.subPath) || !self.pvc.subPath.matches('(^|/)ns_[^/]*(/+[.])*/*$')",message="the last segment of pvc.subPath must not start with ns_: ns_<namespace> directories under the subPath hold each namespace's dumps"
 // +kubebuilder:validation:XValidation:rule="(has(self.pvc) && has(self.pvc.provisioned)) == (has(oldSelf.pvc) && has(oldSelf.pvc.provisioned)) && (!has(self.pvc) || !has(self.pvc.provisioned) || (has(self.pvc.provisioned.storageClassName) == has(oldSelf.pvc.provisioned.storageClassName) && (!has(self.pvc.provisioned.storageClassName) || self.pvc.provisioned.storageClassName == oldSelf.pvc.provisioned.storageClassName) && quantity(self.pvc.provisioned.size).compareTo(quantity(oldSelf.pvc.provisioned.size)) == 0))",message="pvc.provisioned is immutable and cannot be added or removed, also by changing storage.type: the operator applies it only when it creates the claim; add a profile under a new name for other values"
 type BackupStorage struct {
 	// Type is the storage backend discriminator.
@@ -552,9 +573,11 @@ type GCSStorage struct {
 	Bucket string `json:"bucket"`
 
 	// Prefix is the object-name prefix inside the bucket. Each backup
-	// lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-	// "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
-	// segments ("a//b") and "." or ".." segments are refused.
+	// lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the
+	// PITR archive under "<prefix>/binlogs/". A leading or trailing "/" is
+	// ignored. Empty segments ("a//b") and "." or ".." segments are
+	// refused, and so is a last segment that starts with "ns_" (reserved
+	// for the namespace directories).
 	// +kubebuilder:validation:MaxLength=512
 	// +kubebuilder:validation:XValidation:rule="bytes(self).size() <= 512",message="prefix must be at most 512 bytes (UTF-8)"
 	// +kubebuilder:validation:Pattern=`^/?(([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+)(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))*)?/?$`
@@ -606,8 +629,8 @@ type S3Storage struct {
 	Bucket string `json:"bucket"`
 
 	// Prefix is the object-name prefix inside the bucket. Each backup
-	// lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-	// "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+	// lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+	// archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
 	// segments ("a//b") and "." or ".." segments are refused: the dump
 	// writer keeps a prefix as written, while the archive and every reader
 	// (standby discovery, dump-meta) resolve it as a path, so such a
@@ -666,7 +689,7 @@ type PVCStorage struct {
 	Provisioned *ProvisionedVolumeSpec `json:"provisioned,omitempty"`
 
 	// SubPath inside the PVC to use. Each backup lands under
-	// "<subPath>/<mysqlbackup-name>/".
+	// "<subPath>/ns_<namespace>/<mysqlbackup-name>/".
 	// A ".." segment is rejected so the path cannot leave the PVC.
 	// +kubebuilder:validation:MaxLength=512
 	// +kubebuilder:validation:XValidation:rule="bytes(self).size() <= 512",message="subPath must be at most 512 bytes (UTF-8)"
@@ -1364,14 +1387,17 @@ type RestoreInPlaceStatus struct {
 	// +optional
 	Scope *RestoreScope `json:"scope,omitempty"`
 
-	// ConfirmTokenUsed records the spec.restoreInPlace.confirm value of
-	// the most recent executed restore. Subsequent reconciles ignore
-	// any spec.confirm <= this value; a new restore requires a strictly
-	// greater RFC 3339 timestamp. It carries over unchanged while a newer
-	// request is running and when that request is rejected or cancelled,
-	// and it is kept when spec.restoreInPlace is removed. A run whose Job
-	// disappeared after spec.restoreInPlace was removed (JobLost) may
-	// have executed, so it records that run's confirm (RunConfirm).
+	// ConfirmTokenUsed records the last used spec.restoreInPlace.confirm
+	// value. Subsequent reconciles ignore any spec.confirm <= this value;
+	// a new restore requires a strictly greater RFC 3339 timestamp. A
+	// run's confirm is used when its Job ran or may have run, and also
+	// when the run ended without a Job because it could not use its
+	// source, could not stop its peers after the fence, had its scope
+	// edited or was cancelled by moving confirm back. It carries over
+	// unchanged while a newer request is running and when that request is
+	// refused before it was accepted (an invalid spec, a missing
+	// privilege) or cancelled by removing spec.restoreInPlace or by a
+	// change of the peer set.
 	// +optional
 	ConfirmTokenUsed string `json:"confirmTokenUsed,omitempty"`
 
@@ -1380,7 +1406,7 @@ type RestoreInPlaceStatus struct {
 	// before the restore Job is created is bound into it first, so it is
 	// always the confirm the Job runs with. It identifies the run after
 	// spec.restoreInPlace is removed. Empty once the run is terminal;
-	// ConfirmTokenUsed then records what executed.
+	// ConfirmTokenUsed then records the last used confirm.
 	// +optional
 	RunConfirm string `json:"runConfirm,omitempty"`
 

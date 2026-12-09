@@ -222,6 +222,69 @@
       "gridPos": {"h": 7, "w": 8, "x": 16, "y": 51},
       "targets": [{"expr": "sum by (group, reason) (increase(bloodraven_planned_failovers_deferred_total{group=~\"$group\"}[1h]))", "refId": "A", "legendFormat": "{{group}} / {{reason}}"}],
       "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"drawStyle": "bars", "fillOpacity": 70}}}
+    },
+    {
+      "id": 40,
+      "type": "stat",
+      "title": "Automatic failover held",
+      "description": "Groups with a planned-failover automation hold (AutomaticFailoverHeld). Automatic failover stays held until the hold is acknowledged. 0 only while an operator that exports the hold is scraped; No data means the hold state is unknown (the operator is not scraped, or predates the metric). Runbook: /docs/operations/runbooks#planned-failover-automation-hold",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {"h": 7, "w": 6, "x": 0, "y": 58},
+      "targets": [{"expr": "count(max by (namespace, group) (bloodraven_automatic_failover_held{namespace=~\"$ns\", group=~\"$group\"}) == 1) or (0 * max(bloodraven_planned_failover_status_settlements_total{outcome=\"unknown\"}))", "refId": "A"}],
+      "options": {"colorMode": "background", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}},
+      "fieldConfig": {"defaults": {"unit": "short", "thresholds": {"mode": "absolute", "steps": [
+        {"color": "green", "value": null}, {"color": "red", "value": 1}
+      ]}}}
+    },
+    {
+      "id": 41,
+      "type": "table",
+      "title": "Planned failover outcomes by reason — 24h",
+      "description": "Terminal planned failovers by result.outcome and result.reason. Fleet-wide: the family has no group label.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {"h": 7, "w": 9, "x": 6, "y": 58},
+      "targets": [{"expr": "sum by (outcome, reason) (increase(bloodraven_planned_failover_outcomes_total[24h])) > 0", "refId": "A", "format": "table", "instant": true}],
+      "transformations": [{"id": "organize", "options": {"excludeByName": {"Time": true}}}],
+      "fieldConfig": {"defaults": {"unit": "short"}}
+    },
+    {
+      "id": 42,
+      "type": "timeseries",
+      "title": "Planned failover status settlements per hour",
+      "description": "Ambiguous status writes settled, by result. unknown means the operator could not decide and retries; a rising rate means status writes are failing. Fleet-wide.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {"h": 7, "w": 9, "x": 15, "y": 58},
+      "targets": [
+        {"expr": "sum by (outcome) (increase(bloodraven_planned_failover_status_settlements_total[1h]))", "refId": "A", "legendFormat": "{{outcome}}"},
+        {"expr": "sum by (namespace, group) (increase(bloodraven_planned_failover_watermark_mismatch_total{namespace=~\"$ns\", group=~\"$group\"}[1h]))", "refId": "B", "legendFormat": "watermark mismatch {{namespace}}/{{group}}"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"drawStyle": "bars", "fillOpacity": 70}}}
+    },
+    {
+      "id": 43,
+      "type": "timeseries",
+      "title": "Planned failover admission wait — p50 / p95",
+      "description": "Time from acceptance to the grant of the claim, deferrals included.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 65},
+      "targets": [
+        {"expr": "histogram_quantile(0.5,  sum by (target_site, le) (rate(bloodraven_planned_failover_admission_wait_seconds_bucket[1h])))", "refId": "A", "legendFormat": "p50 → {{target_site}}"},
+        {"expr": "histogram_quantile(0.95, sum by (target_site, le) (rate(bloodraven_planned_failover_admission_wait_seconds_bucket[1h])))", "refId": "B", "legendFormat": "p95 → {{target_site}}"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "s", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}}
+    },
+    {
+      "id": 44,
+      "type": "timeseries",
+      "title": "Planned failover write pause — p50 / p95",
+      "description": "Time the source was fenced before writes resumed (succeeded: on the target; rolled-back: on the source). DNS propagation is not included.",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 65},
+      "targets": [
+        {"expr": "histogram_quantile(0.5,  sum by (target_site, outcome, le) (rate(bloodraven_planned_failover_write_pause_seconds_bucket[1h])))", "refId": "A", "legendFormat": "p50 → {{target_site}} ({{outcome}})"},
+        {"expr": "histogram_quantile(0.95, sum by (target_site, outcome, le) (rate(bloodraven_planned_failover_write_pause_seconds_bucket[1h])))", "refId": "B", "legendFormat": "p95 → {{target_site}} ({{outcome}})"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "s", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}}
     }
   ]
 }

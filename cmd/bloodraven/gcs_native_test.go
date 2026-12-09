@@ -21,7 +21,9 @@ import (
 // docker). It runs the backup Job's GCS steps against fake-gcs-server
 // through the production store: the plaintext upload of a staged dump and
 // its manifest, the restore's checked download, and artifact cleanup of
-// exactly that backup (the stamp included, a sibling backup kept).
+// exactly that backup at its namespace-directory location (the stamp
+// included; siblings, the same name in another namespace and a legacy
+// "<prefix>/<name>" dump kept).
 func TestGCSBackupStepsNative(t *testing.T) {
 	if os.Getenv("BLOODRAVEN_OBJECTSTORE_NATIVE_TEST") != "1" {
 		t.Skip("opt-in object store emulator test (BLOODRAVEN_OBJECTSTORE_NATIVE_TEST=1, docker)")
@@ -36,20 +38,29 @@ func TestGCSBackupStepsNative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"lion-1", "lion-10"} {
-		if _, _, err := uploadPlaintext(ctx, store, "prod/"+name, stageDump(t), logger); err != nil {
-			t.Fatalf("upload %s: %v", name, err)
+	// The backup to clean up, a sibling whose name it prefixes, the same
+	// name in another namespace's directory, and the same name at the
+	// legacy "<prefix>/<name>" location: only the first may go.
+	target := backupmeta.DumpLocation("prod", "orders", "lion-1")
+	keys := []string{
+		target,
+		backupmeta.DumpLocation("prod", "orders", "lion-10"),
+		backupmeta.DumpLocation("prod", "billing", "lion-1"),
+		backupmeta.LegacyDumpLocation("prod", "lion-1"),
+	}
+	for _, key := range keys {
+		if _, _, err := uploadPlaintext(ctx, store, key, stageDump(t), logger); err != nil {
+			t.Fatalf("upload %s: %v", key, err)
 		}
-		stamp := backupmeta.StampKey("prod/" + name)
-		if err := store.Put(ctx, stamp, strings.NewReader("{}"), 2); err != nil {
+		if err := store.Put(ctx, backupmeta.StampKey(key), strings.NewReader("{}"), 2); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if n, _, err := downloadPlaintext(ctx, store, "prod/lion-1", t.TempDir(), false, logger); err != nil || n != 4 {
+	if n, _, err := downloadPlaintext(ctx, store, target, t.TempDir(), false, logger); err != nil || n != 4 {
 		t.Fatalf("download = %d files, %v", n, err)
 	}
 
-	req := artifactCleanupRequest{Name: "lion-1", StorageType: "GCS", Location: "gs://lion-backups/prod/lion-1/", Bucket: "lion-backups", Endpoint: root}
+	req := artifactCleanupRequest{Name: "lion-1", StorageType: "GCS", Location: "gs://lion-backups/" + target + "/", Bucket: "lion-backups", Endpoint: root}
 	n, cerr := runCleanupRequest(ctx, req, func(ctx context.Context, c *sidecar.PITRConfig) (cleanupStore, error) {
 		c.GCS.WithoutAuthentication = true
 		return sidecar.NewArchiveStore(ctx, c)
@@ -65,12 +76,13 @@ func TestGCSBackupStepsNative(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, k := range left {
-		if strings.HasPrefix(k, "prod/lion-1/") || k == backupmeta.StampKey("prod/lion-1") {
+		if strings.HasPrefix(k, target+"/") || k == backupmeta.StampKey(target) {
 			t.Errorf("cleanup left %s", k)
 		}
 	}
-	if len(left) != 6 {
-		t.Errorf("cleanup touched the sibling backup: %q", left)
+	// Each other backup keeps its 4 files, manifest and stamp.
+	if want := 6 * (len(keys) - 1); len(left) != want {
+		t.Errorf("cleanup touched another backup: %d objects left, want %d: %q", len(left), want, left)
 	}
 }
 

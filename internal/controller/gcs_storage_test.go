@@ -97,7 +97,7 @@ func TestBuildBackupJob_GCSWorkloadIdentity(t *testing.T) {
 	for k, want := range map[string]string{
 		"BLOODRAVEN_STORAGE_TYPE":     "GCS",
 		"BLOODRAVEN_GCS_BUCKET":       "lion-backups",
-		"BLOODRAVEN_OUTPUT_URL":       "prod/lion-gcs-1",
+		"BLOODRAVEN_OUTPUT_URL":       "prod/ns_ns/lion-gcs-1",
 		"BLOODRAVEN_UPLOAD_PLAINTEXT": "1",
 	} {
 		if env[k] != want {
@@ -120,7 +120,7 @@ func TestBuildBackupJob_GCSWorkloadIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if storage.Type != v1beta1.BackupStorageGCS || storage.Location != "gs://lion-backups/prod/lion-gcs-1/" || storage.Bucket != "lion-backups" {
+	if storage.Type != v1beta1.BackupStorageGCS || storage.Location != "gs://lion-backups/prod/ns_ns/lion-gcs-1/" || storage.Bucket != "lion-backups" {
 		t.Errorf("recorded storage %+v", storage)
 	}
 	if problem := artifactIdentityProblem(&v1beta1.MysqlBackup{ObjectMeta: metav1.ObjectMeta{Name: "lion-gcs-1"}}, storage, job); problem != "" {

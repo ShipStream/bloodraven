@@ -33,6 +33,9 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
       type: string
+    - jsonPath: .spec.retentionPolicy
+      name: Retention
+      type: string
     - jsonPath: .status.startTime
       name: Started
       type: date
@@ -120,6 +123,33 @@ spec:
                 minLength: 1
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
+              retentionPolicy:
+                default: Profile
+                description: |-
+                  RetentionPolicy decides whether the profile's retention may delete
+                  this backup:
+                    - Profile (default) puts it under the profile's retention
+                      (keepLast, keepWithinDays, keepFailed).
+                    - Keep exempts it: retention never deletes it, and it takes no
+                      keepLast or keepFailed slot from the profile's other backups. It
+                      does not hold binary logs: the PITR archive's retention ignores
+                      it unless a verification or a restore holds it, so once the
+                      backups that retention keeps started after it, the backup
+                      restores as a full dump but point-in-time recovery from it fails
+                      closed (typically PITRArchiveGap). The KeptPastRetention
+                      condition says whether the last retention pass would have
+                      deleted it without the Keep.
+                  It can be changed at any time, and only an operator that knows the
+                  field honours it. Setting it back to Profile ranks the backup by its
+                  completion time again at the next retention pass: a backup outside
+                  the profile's retention is deleted, and one inside it can push
+                  another backup out of keepLast. A scheduled retry of a kept backup
+                  that failed is kept too. It does not protect the backup from a
+                  delete by hand or from the deletion of its failover group.
+                enum:
+                - Profile
+                - Keep
+                type: string
               sourceSite:
                 description: |-
                   SourceSite, if set, forces a specific site (a spec.sites[].name of
@@ -172,8 +202,10 @@ spec:
                   location:
                     description: |-
                       Location is the artifact location the producing Job wrote, e.g.
-                      "s3://bucket/prefix/backup-name/", "gs://bucket/prefix/backup-name/"
-                      or "/backups/subpath/backup-name".
+                      "s3://bucket/prefix/ns_namespace/backup-name/",
+                      "gs://bucket/prefix/ns_namespace/backup-name/" or
+                      "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
+                      backup created before the namespace directory).
                     type: string
                   passphraseSecretKeyRef:
                     description: |-
@@ -458,6 +490,9 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
       type: string
+    - jsonPath: .spec.retentionPolicy
+      name: Retention
+      type: string
     - jsonPath: .status.startTime
       name: Started
       type: date
@@ -547,6 +582,33 @@ spec:
                 minLength: 1
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
+              retentionPolicy:
+                default: Profile
+                description: |-
+                  RetentionPolicy decides whether the profile's retention may delete
+                  this backup:
+                    - Profile (default) puts it under the profile's retention
+                      (keepLast, keepWithinDays, keepFailed).
+                    - Keep exempts it: retention never deletes it, and it takes no
+                      keepLast or keepFailed slot from the profile's other backups. It
+                      does not hold binary logs: the PITR archive's retention ignores
+                      it unless a verification or a restore holds it, so once the
+                      backups that retention keeps started after it, the backup
+                      restores as a full dump but point-in-time recovery from it fails
+                      closed (typically PITRArchiveGap). The KeptPastRetention
+                      condition says whether the last retention pass would have
+                      deleted it without the Keep.
+                  It can be changed at any time, and only an operator that knows the
+                  field honours it. Setting it back to Profile ranks the backup by its
+                  completion time again at the next retention pass: a backup outside
+                  the profile's retention is deleted, and one inside it can push
+                  another backup out of keepLast. A scheduled retry of a kept backup
+                  that failed is kept too. It does not protect the backup from a
+                  delete by hand or from the deletion of its failover group.
+                enum:
+                - Profile
+                - Keep
+                type: string
               sourceSite:
                 description: |-
                   SourceSite, if set, forces a specific site (a spec.sites[].name of
@@ -599,8 +661,10 @@ spec:
                   location:
                     description: |-
                       Location is the artifact location the producing Job wrote, e.g.
-                      "s3://bucket/prefix/backup-name/", "gs://bucket/prefix/backup-name/"
-                      or "/backups/subpath/backup-name".
+                      "s3://bucket/prefix/ns_namespace/backup-name/",
+                      "gs://bucket/prefix/ns_namespace/backup-name/" or
+                      "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
+                      backup created before the namespace directory).
                     type: string
                   passphraseSecretKeyRef:
                     description: |-

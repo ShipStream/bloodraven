@@ -65,7 +65,7 @@
       "type": "MULTIPLE_CHOICE",
       "orderIndex": 1,
       "options": [
-        "The ordered-update handoff promoted `pdx`; that path calls `recordFailover` and increments the counter but is never cooldown-gated, so the guard was never reached",
+        "The ordered-update handoff promoted `pdx`; that path calls `recordPromotion` (the handoff's `recordFailover`) and increments the counter but is never cooldown-gated, so the guard was never reached",
         "The operator restarted during the update and rehydrated an empty `lastFailover`, so the cooldown evaluated as expired",
         "The counter increments on promotion attempts rather than completed promotions, and attempts are not gated",
         "`spec.updateStrategy.type: Recreate` was set, which disables anti-flap for the duration of the rollout"

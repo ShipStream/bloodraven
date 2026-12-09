@@ -72,12 +72,15 @@ read for the rest of the course.
   source set), `Unknown` (not read yet, or the healthy streak is still building), or `NotApplicable`
   on the writable primary. It is a verdict, not a raw thread flag.
 - **`.secondsBehindSource`** — MySQL's `Seconds_Behind_Source` for that follower.
-- **`.gtidExecuted`** — the transaction history that follower has actually applied.
+- **`.gtidExecuted`** — the transaction history that site has actually executed: a follower's
+  applied set from its replication status, and on the primary its own `@@global.gtid_executed`.
+- **`.serverUUID`** — the site's `@@server_uuid`, its identity. A clone gives the site a new one.
 
 There is a trap in that list. The operator probes replication only on sites whose state is
 `ReadOnly`, so the writable primary's entry reads `replication: NotApplicable` and carries no
-`secondsBehindSource` and no `gtidExecuted` at all — those keys are absent, not zero. Absence means
-"not measured here", never "caught up".
+`secondsBehindSource` at all — the key is absent, not zero. Absence means "not measured here",
+never "caught up". The primary does carry a `gtidExecuted`: its own history, read on its own, not
+a measure of lag.
 
 And `.role` is not there at all. Role lives in `spec.sites[].role`. To tell which of two
 `ReadOnly` sites is the dedicated reader, read the spec.

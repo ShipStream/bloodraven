@@ -598,7 +598,7 @@ func TestFixR1_FenceRerunIdentityReadFailure(t *testing.T) {
 	f := newOpsFixture(t, "")
 	f.hold(false)
 	f.fenced()
-	f.topo.noteFenceSent("run-1", opsUUIDA) // an earlier attempt's SET, readback lost
+	f.topo.noteFenceSent("run-1", opsUUIDA, time.Time{}) // an earlier attempt's SET, readback lost
 	f.src.sroReadErr = errors.New("i/o timeout")
 	proof, err := f.topo.Fence(context.Background(), f.ref, opsUUIDA)
 	if err != nil || proof.Kind != FenceSourceUnreachable || !proof.Sent {

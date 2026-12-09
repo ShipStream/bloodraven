@@ -38,7 +38,7 @@ func handRunner(t *testing.T, actors bool) *trialRunner {
 // TestArmRecordedPromotion_LateRecordKeepsTheNewerPromotion: a planned run's
 // Publishing record can commit long after its promotion (a status outage),
 // and after an ordered update handed the primary back. The operator's
-// failover record is timestamp-monotonic, so the late record must not move
+// failover record never moves to an older failover, so the late record must not move
 // the harness's idea of the operator's target (and of what a restart must
 // rehydrate) back to the older promotion: WedgedNoPrimary then judged a
 // group whose real target needed a human against the wrong site.

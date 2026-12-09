@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -52,6 +53,92 @@ func TestDeploymentMetricsContract(t *testing.T) {
 				t.Fatalf("value = %v, want 7", value)
 			}
 		})
+	}
+}
+
+// The planned-failover families are registered with the documented type
+// and label names.
+func TestPlannedFailoverMetricsContract(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	Register(reg)
+	tests := []struct {
+		name     string
+		wantType dto.MetricType
+		seed     func()
+		cleanup  func()
+		labels   []string
+	}{
+		{"bloodraven_planned_failover_outcomes_total", dto.MetricType_COUNTER,
+			func() { PlannedFailoverOutcomesTotal.WithLabelValues("rolled-back", "LagTimeout").Inc() },
+			func() { PlannedFailoverOutcomesTotal.DeleteLabelValues("rolled-back", "LagTimeout") },
+			[]string{"outcome", "reason"}},
+		{"bloodraven_planned_failover_admission_wait_seconds", dto.MetricType_HISTOGRAM,
+			func() { PlannedFailoverAdmissionWaitSeconds.WithLabelValues("pdx").Observe(1) },
+			func() { PlannedFailoverAdmissionWaitSeconds.DeleteLabelValues("pdx") },
+			[]string{"target_site"}},
+		{"bloodraven_planned_failover_write_pause_seconds", dto.MetricType_HISTOGRAM,
+			func() { PlannedFailoverWritePauseSeconds.WithLabelValues("pdx", "succeeded").Observe(1) },
+			func() { PlannedFailoverWritePauseSeconds.DeleteLabelValues("pdx", "succeeded") },
+			[]string{"target_site", "outcome"}},
+		{"bloodraven_planned_failover_status_settlements_total", dto.MetricType_COUNTER,
+			func() { PlannedFailoverStatusSettlementsTotal.WithLabelValues("committed").Inc() },
+			func() { PlannedFailoverStatusSettlementsTotal.DeleteLabelValues("committed") },
+			[]string{"outcome"}},
+		{"bloodraven_planned_failover_watermark_mismatch_total", dto.MetricType_COUNTER,
+			func() { PlannedFailoverWatermarkMismatchTotal.WithLabelValues("ns", "g").Inc() },
+			func() { PlannedFailoverWatermarkMismatchTotal.DeleteLabelValues("ns", "g") },
+			[]string{"namespace", "group"}},
+		{"bloodraven_automatic_failover_held", dto.MetricType_GAUGE,
+			func() { SetAutomaticFailoverHeld("ns", "g") },
+			func() { DeleteAutomaticFailoverHeld("ns", "g") },
+			[]string{"namespace", "group"}},
+		{"bloodraven_planned_failover_source_left_fenced", dto.MetricType_GAUGE,
+			func() { SetPlannedFailoverSourceLeftFenced("ns", "g", true) },
+			func() { SetPlannedFailoverSourceLeftFenced("ns", "g", false) },
+			[]string{"namespace", "group"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.seed()
+			t.Cleanup(tt.cleanup)
+			family := gatherOne(t, reg, tt.name)
+			if family.GetType() != tt.wantType || len(family.Metric) != 1 {
+				t.Fatalf("family = %v, want one %s series", family, tt.wantType)
+			}
+			var names []string
+			for _, l := range family.Metric[0].Label {
+				names = append(names, l.GetName())
+			}
+			want := append([]string(nil), tt.labels...)
+			slices.Sort(want)
+			if !reflect.DeepEqual(names, want) {
+				t.Fatalf("labels = %v, want %v", names, want)
+			}
+		})
+	}
+}
+
+// Deleting a group's planned-failover series removes its hold and
+// watermark series and leaves other groups alone.
+func TestDeletePlannedFailoverGroup(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(AutomaticFailoverHeld, PlannedFailoverWatermarkMismatchTotal, PlannedFailoverSourceLeftFenced)
+	t.Cleanup(func() {
+		DeletePlannedFailoverGroup("ns", "a")
+		DeletePlannedFailoverGroup("ns", "b")
+	})
+	for _, g := range []string{"a", "b"} {
+		SetAutomaticFailoverHeld("ns", g)
+		PlannedFailoverWatermarkMismatchTotal.WithLabelValues("ns", g).Inc()
+		SetPlannedFailoverSourceLeftFenced("ns", g, true)
+	}
+	DeletePlannedFailoverGroup("ns", "a")
+	for _, family := range []string{"bloodraven_automatic_failover_held", "bloodraven_planned_failover_watermark_mismatch_total",
+		"bloodraven_planned_failover_source_left_fenced"} {
+		f := gatherOne(t, reg, family)
+		if len(f.Metric) != 1 || labelMap(f.Metric[0])["group"] != "b" {
+			t.Fatalf("%s after deleting group a = %v, want only group b", family, f.Metric)
+		}
 	}
 }
 
@@ -405,4 +492,29 @@ func labelMap(m *dto.Metric) map[string]string {
 		out[l.GetName()] = l.GetValue()
 	}
 	return out
+}
+
+// The planned-failover histograms' top buckets reach the longest value the
+// API allows, or histogram_quantile caps every longer one at the top bucket:
+// the admission wait at the longest cooldown (failoverCooldown <= 24h), the
+// write pause at maxLagWait (<= 1h) plus drainTimeout (<= 10m) and the
+// fence, promotion and rollback deadlines.
+func TestPlannedFailoverHistogramsCoverTheAPIBounds(t *testing.T) {
+	top := func(h *prometheus.HistogramVec, labels ...string) float64 {
+		t.Helper()
+		var m dto.Metric
+		if err := h.WithLabelValues(labels...).(prometheus.Metric).Write(&m); err != nil {
+			t.Fatal(err)
+		}
+		b := m.GetHistogram().GetBucket()
+		return b[len(b)-1].GetUpperBound()
+	}
+	defer PlannedFailoverAdmissionWaitSeconds.DeleteLabelValues("bucket-test")
+	defer PlannedFailoverWritePauseSeconds.DeleteLabelValues("bucket-test", "succeeded")
+	if got := top(PlannedFailoverAdmissionWaitSeconds, "bucket-test"); got < 24*3600 {
+		t.Errorf("admission wait top bucket = %vs, want at least 24h", got)
+	}
+	if got := top(PlannedFailoverWritePauseSeconds, "bucket-test", "succeeded"); got < 3600+600+3*60 {
+		t.Errorf("write pause top bucket = %vs, want at least 1h13m", got)
+	}
 }

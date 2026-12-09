@@ -405,6 +405,15 @@ func (m *DragonflyManager) Stop(wait time.Duration) bool {
 	}
 }
 
+// Join closes admission and waits, without a bound, for Run to return. A
+// Run that starts afterwards sees the stop and returns at once.
+func (m *DragonflyManager) Join() {
+	m.BeginStop()
+	if m.runStarted.Load() {
+		<-m.runDone
+	}
+}
+
 // safeTick wraps Tick in a panic-recovery guard. Panics are logged with
 // the recovered value and a stack trace; the loop continues with the
 // next tick.

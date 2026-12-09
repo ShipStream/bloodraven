@@ -197,7 +197,7 @@ const sections: Section[] = [
         'n|Not published',
       ] },
       { label: 'arm64', cells: [
-        'p|Multi-arch images; the smoke failover suite runs on arm64 before every release. The default backup image is amd64 only (<a href="https://github.com/ShipStream/bloodraven/issues/327">#327</a>)',
+        'g|Multi-arch images, the default backup image included; the smoke failover suite runs on arm64 before every release',
         'p|Multi-arch images',
         'g|Yes',
         'g|Yes, certified ARM64 images',

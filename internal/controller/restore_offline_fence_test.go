@@ -910,8 +910,8 @@ func TestFullRestore_RevertedManifestBeforeJobCancels(t *testing.T) {
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: fg.Namespace, Name: inPlaceRestoreJobName(fg.Name, site)}, &job); err == nil {
 		t.Fatalf("a destructive Job was built from the reverted spec (job confirm %s)", inPlaceRestoreJobConfirm(&job))
 	}
-	if st := fg.Status.RestoreInPlace; st.Phase != v1beta1.RestoreInPlaceFailed || st.ConfirmTokenUsed != executed {
-		t.Fatalf("status = %+v, want a cancellation keeping %s", st, executed)
+	if st := fg.Status.RestoreInPlace; st.Phase != v1beta1.RestoreInPlaceFailed || st.ConfirmTokenUsed != "2026-04-18T09:00:00Z" {
+		t.Fatalf("status = %+v, want a cancellation using the run's confirm 2026-04-18T09:00:00Z", st)
 	}
 	if mocks[site].offlineMode || fg.Status.RestoreOfflineFence != nil {
 		t.Fatalf("offline_mode=%v fence=%+v, want no fence left", mocks[site].offlineMode, fg.Status.RestoreOfflineFence)

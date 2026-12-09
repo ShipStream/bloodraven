@@ -187,15 +187,15 @@ func TestStore_TerminalMarkerFencesLateCommit(t *testing.T) {
 func TestStore_MarkDeadlineStartNeverMovesForward(t *testing.T) {
 	store, _, _, load := pfStoreFixture(t)
 	t0 := time.Date(2026, 11, 4, 12, 0, 0, 500, time.UTC)
-	start, out, err := store.MarkDeadlineStart(context.Background(), load(), DeadlineStatusStall, "run-1", t0)
+	start, out, err := store.MarkDeadlineStart(context.Background(), load(), DeadlineStatusStall, "run-1", t0, 0)
 	if out != WriteCommitted || err != nil || !start.Equal(t0.Truncate(time.Second)) {
 		t.Fatalf("first mark = %s %s %v", start, out, err)
 	}
-	again, out, _ := store.MarkDeadlineStart(context.Background(), load(), DeadlineStatusStall, "run-1", t0.Add(time.Minute))
+	again, out, _ := store.MarkDeadlineStart(context.Background(), load(), DeadlineStatusStall, "run-1", t0.Add(time.Minute), 0)
 	if out != WriteCommitted || !again.Equal(start) {
 		t.Fatalf("second mark = %s %s, want %s", again, out, start)
 	}
-	other, _, _ := store.MarkDeadlineStart(context.Background(), load(), DeadlineStatusStall, "run-2", t0.Add(time.Hour))
+	other, _, _ := store.MarkDeadlineStart(context.Background(), load(), DeadlineStatusStall, "run-2", t0.Add(time.Hour), 0)
 	if !other.Equal(t0.Add(time.Hour).Truncate(time.Second)) {
 		t.Errorf("another run's start = %s", other)
 	}

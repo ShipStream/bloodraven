@@ -193,7 +193,10 @@ func (t *Tailer) Wait(ctx context.Context, since time.Time, pred Predicate) (Mat
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	scanIdx := 0
+	// next is the append number of the next line to look at. Lines
+	// the ring dropped before they were scanned are gone; the scan
+	// resumes at the oldest line still held.
+	next := t.total - uint64(len(t.ring))
 	// Watcher goroutine that wakes us when the context fires. The
 	// watcher must take t.mu before broadcasting: otherwise the
 	// broadcast could race the moment between this goroutine's
@@ -215,12 +218,11 @@ func (t *Tailer) Wait(ctx context.Context, since time.Time, pred Predicate) (Mat
 	}()
 
 	for {
-		// Advance scanIdx if the buffer has rotated under us.
-		if scanIdx > len(t.ring) {
-			scanIdx = len(t.ring)
+		if oldest := t.total - uint64(len(t.ring)); next < oldest {
+			next = oldest
 		}
-		for ; scanIdx < len(t.ring); scanIdx++ {
-			m := t.ring[scanIdx]
+		for ; next < t.total; next++ {
+			m := t.line(next)
 			if !since.IsZero() && m.Time.Before(since) {
 				continue
 			}

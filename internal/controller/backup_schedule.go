@@ -377,6 +377,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileOneSchedule(ctx context.Context,
 					Spec: corev1.PodSpec{
 						RestartPolicy:      corev1.RestartPolicyOnFailure,
 						ServiceAccountName: scheduleTriggerName(fg.Name),
+						ImagePullSecrets:   fg.Spec.Backup.ImagePullSecrets,
 						Tolerations:        groupReadOnlyTolerations(fg),
 						Containers: []corev1.Container{
 							{
@@ -668,6 +669,9 @@ func (r *MysqlFailoverGroupReconciler) maybeScheduleRetry(ctx context.Context, f
 		Spec: v1beta1.MysqlBackupSpec{
 			FailoverGroupRef: v1beta1.LocalFailoverGroupRef{Name: fg.Name},
 			ProfileName:      sched.ProfileName,
+			// A Keep set on the attempt it replaces carries over: the
+			// retry is the recovery point the Keep was meant for.
+			RetentionPolicy: failed.Spec.RetentionPolicy,
 		},
 	}
 	if err := r.Create(ctx, retryCR); err != nil {

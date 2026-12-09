@@ -131,6 +131,13 @@ func (tm *TopologyManager) SetRecloneTailStepRunnerForSim(run func(step func()))
 // pre-reclone wait has returned (tests that assert none is left behind).
 func (tm *TopologyManager) WaitRecloneTailStepsForSim() { tm.waitRecloneTailWorkers() }
 
+// SetBeforeStatusSnapshotForSim installs fn to run in Poll just before it
+// builds the snapshot for its status write, so a harness can let work on
+// another goroutine (a clone) finish first. Poll reads it without tm.mu:
+// install it while no Poll runs, as a harness that drives Poll from its
+// own goroutine does between two calls.
+func (tm *TopologyManager) SetBeforeStatusSnapshotForSim(fn func()) { tm.beforeStatusSnapshot = fn }
+
 // SetSimHooksForSim installs the simulation's yield hooks on a facade built
 // by NewPlannedFailoverTopology. Call before first use.
 func SetSimHooksForSim(topo PlannedFailoverTopology, hooks SimHooks) {
@@ -271,6 +278,12 @@ func PlannedOwnRecordDurableForSim(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.P
 // as the runner's retired-record stash reads it (stashRetiredFailoverLocked).
 func (tm *TopologyManager) FailoverRecordForSim() (FailoverRecord, bool) {
 	return tm.failoverRecordSnapshot()
+}
+
+// RetiredFailoverRecordForSim is FailoverRecordForSim with whether this
+// process's clock stamped the record, as the retired-record stash keeps it.
+func (tm *TopologyManager) RetiredFailoverRecordForSim() (RetiredFailoverRecord, bool) {
+	return tm.retiredFailoverRecord()
 }
 
 // PlannedFailoverOwnsSitesForSim is plannedFailoverOwnsSites: fg's unmarked

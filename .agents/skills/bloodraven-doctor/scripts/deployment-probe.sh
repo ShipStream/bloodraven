@@ -16,6 +16,10 @@ echo "--- Deployment topology and planned operations ---"
 kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o json | jq '{
     group: .metadata.name, namespace: .metadata.namespace,
     activeSite: .status.activeSite, topologyGeneration: .status.topologyGeneration,
+    # Active site identity as status last recorded it; the deployment API
+    # field activeSiteObservation carries the per-poll value.
+    activeSiteIdentity: (.status.activeSite as $active |
+        [.status.sites[]? | select(.name == $active) | {serverUUID, gtidExecuted, lastSeenTime}] | first),
     plannedFailover: (.status.plannedFailover // null | if . == null then null else {
         runID, phase, sourceSite, targetSite,
         outcome: .result.outcome, reason: .result.reason, warnings: .result.warnings,
@@ -33,7 +37,12 @@ kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jso
     plannedHold: (
         ((.metadata.annotations // {})["bloodraven.shipstream.io/planned-failover-terminal"] // "" |
             (try fromjson catch null) |
-            if type == "object" and .schemaVersion == 1 and (.runID | type) == "string" and .runID != "" then . else null end) as $marker |
+            # A hold fails closed, as in the operator (parseHoldMarker): any
+            # schemaVersion, a run, outcome ManualRecoveryRequired. A reason
+            # is kept only from a marker this release reads strictly.
+            if type == "object" and (.runID | type) == "string" and (.runID | test("\\S")) then
+                (if .schemaVersion == 1 then . elif .outcome == "ManualRecoveryRequired" then {runID, outcome, reason: ""} else null end)
+            else null end) as $marker |
         ([.status.conditions[]? | select(.type == "AutomaticFailoverHeld" and .status == "True")] | length > 0) as $condHeld |
         if .status.plannedFailoverHold != null then
             {runID: .status.plannedFailoverHold.runID, reason: .status.plannedFailoverHold.reason,
@@ -45,12 +54,23 @@ kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jso
     restoreInPlace: .status.restoreInPlace, dragonflyUpgrade: .status.dragonfly.upgrade,
     restoreReclones: (.status.restoreReclones // null | if . == null then null else {phase, pending} end),
     degraded: ([.status.conditions[]? | select(.type == "Degraded") | {status, reason}] | first),
-    revokeRequested: ((.metadata.annotations // {}) | has("bloodraven.shipstream.io/revoke-deployment-leases"))
+    bootstrapping: ([.status.conditions[]? | select(.type == "Bootstrapping") | {status, reason}] | first),
+    revokeRequested: ((.metadata.annotations // {}) | has("bloodraven.shipstream.io/revoke-deployment-leases")),
+    # spec.deployment.admitDuringNonActiveRecovery: true lets the deployment
+    # API grant leases while only non-active sites recover. nonActiveSites
+    # lists candidates with the fields the waiver reads; the deployment
+    # API GET (stable, unstableReason, nonActiveRecovery) is the answer.
+    admitDuringNonActiveRecovery: (.spec.deployment.admitDuringNonActiveRecovery // false),
+    nonActiveSites: (.status.activeSite as $active | (.status.restoreReclones.pending // []) as $reclone |
+        [.status.sites[]? | select(.name != $active) | {name, state, lastProbeAnswer, replication, replicationError, recoveryState,
+            divergenceDetectedBy, divergentGtid, lostComparedTo, sourceConvergenceState, sourceConvergenceReason,
+            restoreReclonePending: (.name as $n | $reclone | index($n) != null)}])
 }'
 
 echo "Degraded reason RestoreReclonePending (restoreReclones.pending non-empty) keeps the deployment API unstable until the post-restore reclones finish or a Held queue is resolved (playbook 20)."
 echo "A non-terminal plannedFailover phase, a planned-failover claim, or a hold (plannedHold non-null: automaticFailoverHeld status=True, status.plannedFailoverHold, or a ManualRecoveryRequired terminal marker) keeps it unstable: unstableReason PlannedFailover for a run in flight or its claim, AutomaticFailoverHeld for a hold; a hold needs a human acknowledgement (playbook 38)."
 echo "Degraded reason BootstrapFailed (a failed clone whose target does not replicate yet) keeps it unstable (unstableReason BootstrapFailed) until the site replicates or a new clone starts."
+echo "With admitDuringNonActiveRecovery=true, the deployment API GET (stable, unstableReason, nonActiveRecovery) is the authoritative answer; nonActiveSites lists candidates. A site is waived only when every default check it fails is waivable (unreachable, not replicating, an old primary's divergence or attributed own loss, being reattached, sourceConvergenceReason ProbeFailed, MutationFailed, GTIDDiverged or OwnTransactionsLost), its lastProbeAnswer is ReadOnly, and a divergentGtid it carries holds none of the active site's server_uuids. Still gating: a writable, Unknown or writable-answering site, restoreReclonePending, SourceMismatch, RestorePeerHold or ActiveProbeFailed, a replicationError on a core follower that is not waived, a clone (bootstrapping True) or BootstrapFailed, and any recovery on the active site (playbook 6)."
 
 echo "--- Declared deployment callers ---"
 kubectl get mysqldatabases.shipstream.io -n "$NAMESPACE" -o json | jq --arg group "$MFG_NAME" '

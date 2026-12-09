@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -127,10 +128,13 @@ func (c TopologyConfig) PollIntervalDuration() time.Duration {
 
 // SiteSnapshot captures one site's observation at a point in time.
 type SiteSnapshot struct {
-	Name                    string
-	Role                    state.SiteRole
-	State                   state.SiteState
-	LastSeen                time.Time
+	Name     string
+	Role     state.SiteRole
+	State    state.SiteState
+	LastSeen time.Time
+	// LastProbeAnswer is what the site answered its latest successful
+	// probe (status.sites[].lastProbeAnswer), empty before the first.
+	LastProbeAnswer         v1beta1.SiteProbeAnswer
 	Replication             *mysql.ReplicaStatus // nil if site is primary or unreachable
 	SourceHost              string
 	SourceConvergenceState  SourceConvergenceState
@@ -153,6 +157,12 @@ type SiteSnapshot struct {
 	PendingWritable bool
 	// ClassificationOverdue mirrors state.SiteObservation.ClassificationOverdue.
 	ClassificationOverdue bool
+	// ServerUUID is the @@server_uuid the site last reported to a poll
+	// ("" before the first). GtidExecuted is @@global.gtid_executed read
+	// at the poll that set LastSeen, "" when that poll's read failed or
+	// has not answered yet (siteTracker.sampledSetForStatus).
+	ServerUUID   string
+	GtidExecuted string
 
 	// Per-site old-primary recovery state ("", RecoveryInProgress,
 	// RecoveryBlocked, or RecloneRequired) with the divergence report when
@@ -198,10 +208,13 @@ const (
 	sourceReasonDirectSource   = v1beta1.SourceReasonDirectSource
 	sourceReasonSourceMismatch = v1beta1.SourceReasonSourceMismatch
 	sourceReasonProbeFailed    = v1beta1.SourceReasonProbeFailed
-	sourceReasonMutationFailed = v1beta1.SourceReasonMutationFailed
-	sourceReasonGTIDDiverged   = v1beta1.SourceReasonGTIDDiverged
-	sourceReasonRestoreHold    = v1beta1.SourceReasonRestorePeerHold
-	sourceReasonOwnLoss        = v1beta1.SourceReasonOwnTransactionsLost
+	// sourceReasonActiveProbeFailed is checked before
+	// sourceReasonProbeFailed, which its text contains.
+	sourceReasonActiveProbeFailed = v1beta1.SourceReasonActiveProbeFailed
+	sourceReasonMutationFailed    = v1beta1.SourceReasonMutationFailed
+	sourceReasonGTIDDiverged      = v1beta1.SourceReasonGTIDDiverged
+	sourceReasonRestoreHold       = v1beta1.SourceReasonRestorePeerHold
+	sourceReasonOwnLoss           = v1beta1.SourceReasonOwnTransactionsLost
 )
 
 // TopologySnapshot captures the topology state at a point in time.
@@ -217,13 +230,17 @@ type TopologySnapshot struct {
 	ActiveSite         string
 	LastFailover       time.Time
 	LastFailoverTarget string
-	Alert              string              // non-empty if a cross-site alert fired this cycle
-	DegradedReason     string              // one of "Healthy", "SiteUnhealthy", "SplitBrain", "NoPrimary", "TotalLoss", "Initializing", or ""
-	UpdatePhase        v1beta1.UpdatePhase // non-empty if an ordered update is in progress
-	UpdateStalled      string              // why the ordered update is stopped on a pod that is not Ready (PodNotReadyError), or ""
-	BootstrapPhase     string              // non-empty if a fresh-deploy bootstrap is in progress or finished
-	BootstrapError     string              // non-empty if bootstrap failed
-	BootstrapSource    string              // "fresh-deploy", "auto-clone", or "reclone"
+	// LastFailoverSequence is the sequence of the record LastFailover and
+	// LastFailoverTarget describe (status.lastFailover.sequence), 0 when
+	// unsequenced.
+	LastFailoverSequence int64
+	Alert                string              // non-empty if a cross-site alert fired this cycle
+	DegradedReason       string              // one of "Healthy", "SiteUnhealthy", "SplitBrain", "NoPrimary", "TotalLoss", "Initializing", or ""
+	UpdatePhase          v1beta1.UpdatePhase // non-empty if an ordered update is in progress
+	UpdateStalled        string              // why the ordered update is stopped on a pod that is not Ready (PodNotReadyError), or ""
+	BootstrapPhase       string              // non-empty if a fresh-deploy bootstrap is in progress or finished
+	BootstrapError       string              // non-empty if bootstrap failed
+	BootstrapSource      string              // "fresh-deploy", "auto-clone", or "reclone"
 	// WritePause says which operation of the operator's own has paused
 	// writes, when DegradedReason is PlannedWritePause (see
 	// TopologyManager.plannedWritePause). Empty otherwise.
@@ -292,6 +309,14 @@ type TopologySnapshot struct {
 	// (status.sites[].lostGtid). Used by the runner to emit Events; not
 	// persisted on the CR.
 	OwnLossPromotionRefused []string
+
+	// OwnLossTrail is every change of an own-loss report that no status
+	// write has announced yet, oldest first, including reports made and
+	// ended since the last write; OwnLossSeq is the Seq of the newest
+	// change made when the snapshot was built. The runner emits the
+	// report's Events from them and acknowledges them. Not persisted.
+	OwnLossTrail []OwnLossTransition
+	OwnLossSeq   uint64
 
 	// BootstrapRefusedRestoreHold is the last site a clone into was
 	// refused because an in-place restore holds it ("" once a clone
@@ -368,6 +393,21 @@ type siteTracker struct {
 	// would stretch every poll and multiply detection time. Protected by
 	// TopologyManager.mu.
 	probeFailed bool
+	// serverUUID is the @@server_uuid the site last reported to the
+	// poll's sample read (startSiteSamples); a failed read keeps it.
+	// gtidExecuted is @@global.gtid_executed from the latest successful
+	// read, gtidSampledAt is when that read was issued (every transaction
+	// the site had committed before then is in the set), and
+	// gtidSampledWritable whether the site was the writable one then.
+	// sampleInFlight is true while a sample read of the site runs, and
+	// sampleSlow while the poll does not wait for its reads (a read did
+	// not answer within siteSampleWait). Protected by TopologyManager.mu.
+	serverUUID          string
+	gtidExecuted        string
+	gtidSampledAt       time.Time
+	gtidSampledWritable bool
+	sampleInFlight      bool
+	sampleSlow          bool
 }
 
 // isHealthyReplica reports whether the site is a read-only replica with debounced
@@ -385,6 +425,18 @@ func (t *siteTracker) isPromotable() bool {
 // suitable for feeding EvalCrossSite. Caller must hold tm.mu (read).
 func (t *siteTracker) observation() state.SiteObservation {
 	return state.SiteObservation{Name: t.name, Role: t.role, State: t.state, PendingWritable: t.pendingWritable()}
+}
+
+// probeAnswerLocked is what the site answered its latest successful
+// probe, empty before the first. Caller must hold tm.mu.
+func (t *siteTracker) probeAnswerLocked() v1beta1.SiteProbeAnswer {
+	switch {
+	case t.lastSeen.IsZero():
+		return ""
+	case t.lastAnswerWritable:
+		return v1beta1.SiteProbeAnswerWritable
+	}
+	return v1beta1.SiteProbeAnswerReadOnly
 }
 
 // pendingWritable reports whether a site not yet classified since the
@@ -452,6 +504,17 @@ type TopologyManager struct {
 	// promotions from applying out of order. Protected by mu once running.
 	lastFailoverLocal bool
 	failoverCooldown  time.Duration
+	// lastFailoverSequence is the number of the record lastFailover and
+	// lastFailoverTarget hold (0: unnumbered). sequencer numbers the
+	// group's promotions in this process (FailoverSequencer); the runner
+	// shares one among the group's managers. cooldownAnchor is the later
+	// stamp of a durable copy the restore did not take the record from: the
+	// cooldown runs from it when it is later than lastFailover, as it did
+	// when the restore took the later stamp, until this process records a
+	// promotion. All protected by mu once running.
+	lastFailoverSequence int64
+	sequencer            *FailoverSequencer
+	cooldownAnchor       time.Time
 
 	// lastActiveSite is the last site this process saw or made the group's
 	// unique writable primary-candidate, restored from status.activeSite at
@@ -508,6 +571,10 @@ type TopologyManager struct {
 	// set. It lets the failover picker refuse a wiped (empty) candidate
 	// even when the group has never failed over. Protected by mu.
 	groupHasData bool
+	// siteIdentityChanged is set when a sample read records a new
+	// server_uuid for a site, and cleared by the poll that turns it into
+	// a status write (awaitSiteSamples). Protected by mu.
+	siteIdentityChanged bool
 
 	// authorityEpoch advances whenever a promotion completes outside or
 	// inside the poll goroutine. Poll captures it before probing MySQL and
@@ -677,6 +744,12 @@ type TopologyManager struct {
 	// (CloneRecipientHeldError). Protected by mu.
 	cloneRecipientRetryAt time.Time
 
+	// deploymentRefusedRetryAt is when checkUpdate may start another
+	// attempt after the API server refused a site's Deployment as invalid
+	// (a spec value the group's schema accepts but a Deployment does not).
+	// Protected by mu.
+	deploymentRefusedRetryAt time.Time
+
 	// cloneUnseal is the clone whose start was last deferred until its
 	// recipient's pod runs the writable keyring (startBootstrapByName), or
 	// nil. Under OrderedUpdate that roll is a Deployment change only the
@@ -701,6 +774,9 @@ type TopologyManager struct {
 	updateStallRetryAt  time.Time
 	updateStallGen      uint64
 	updateStallChecking bool
+	// stallRechecks tracks recheckUpdateStall's goroutine through its
+	// status emission, which runs after updateStallChecking is cleared.
+	stallRechecks sync.WaitGroup
 
 	// Bootstrap orchestration. When bootstrap is nil or bootstrapCfg.ReplUser is
 	// empty, auto-bootstrap is disabled. bootstrapPhase/bootstrapErr are protected by mu.
@@ -792,10 +868,12 @@ type TopologyManager struct {
 	// plannedGateRunID and plannedGateAttemptAt rate-limit a waiting
 	// run's follower-mutation gate attempts. lastPlannedRunRecorded is the
 	// run whose promotion RecordPlannedPromotion last recorded (idempotence
-	// per runId). Protected by mu.
+	// per runId), and lastPlannedRunSequence the number its record took.
+	// Protected by mu.
 	plannedGateRunID       string
 	plannedGateAttemptAt   time.Time
 	lastPlannedRunRecorded string
+	lastPlannedRunSequence int64
 
 	// followerMutationGate is the admission barrier between follower
 	// mutations (recovery drain, old-primary recovery, source convergence)
@@ -811,6 +889,11 @@ type TopologyManager struct {
 	// outlive Run. Protected by mu (updateWorkers is self-synchronized).
 	retired       bool
 	updateWorkers sync.WaitGroup
+	// detachedWork counts the other goroutines Run's polls start that can
+	// write and outlive the poll: a bootstrap (clone, replication setup,
+	// keyring hold release) and the background load of the server_uuid
+	// history. joinWork waits for it.
+	detachedWork sync.WaitGroup
 
 	// predecessorUpdateInFlight is set on a manager that replaced one
 	// whose ordered-update goroutine was still running: that goroutine
@@ -824,6 +907,10 @@ type TopologyManager struct {
 	// emergency failover's or primary re-assert's eligibility checks and
 	// their beginAutoPromotionOf claim.
 	beforePromotionClaim func(target string)
+
+	// beforeStatusSnapshot, when set (tests only), runs in Poll just
+	// before it builds the snapshot for its status write, without tm.mu.
+	beforeStatusSnapshot func()
 
 	// predecessorBusy, set by the runner when this manager replaced
 	// another, reports whether a replaced manager is still changing the
@@ -1061,6 +1148,11 @@ type TopologyManager struct {
 	// ownLossCleared says, by site, why its last report ended (until the
 	// site is reported again). Protected by mu.
 	ownLossCleared map[string]string
+	// ownLossTrail is the changes of own-loss reports no status write has
+	// announced yet, oldest first, and ownLossSeq the Seq of the newest
+	// change made (own_transactions_lost_trail.go). Protected by mu.
+	ownLossTrail []OwnLossTransition
+	ownLossSeq   uint64
 	// siteIdentity holds the server_uuids each site has run under. It has
 	// its own lock.
 	siteIdentity siteIdentityTracker
@@ -1260,6 +1352,90 @@ func (tm *TopologyManager) SetLastFailover(t time.Time) {
 	tm.lastFailoverLocal = false
 }
 
+// SetLastFailoverSequence restores the number of the restored failover
+// record (0: unnumbered) and floor, the highest number the group holds
+// (FailoverSequenceFloor); the next promotion is numbered above both.
+// Called once at startup, with SetLastFailover.
+func (tm *TopologyManager) SetLastFailoverSequence(seq, floor int64) {
+	if !validFailoverSequence(seq) {
+		seq = 0
+	}
+	tm.lastFailoverSequence = seq
+	s := tm.sequencerLocked()
+	s.observe(seq)
+	s.observe(floor)
+}
+
+// SetFailoverSequencer gives the manager the group's sequencer in this
+// process. Call at startup, before Run.
+func (tm *TopologyManager) SetFailoverSequencer(s *FailoverSequencer) {
+	if s == nil || s == tm.sequencer {
+		return
+	}
+	if tm.sequencer != nil {
+		// Numbers the manager already saw are kept.
+		s.observe(tm.sequencer.highest())
+	}
+	tm.sequencer = s
+}
+
+// sequencerLocked is tm's sequencer, made on first use. Must hold mu once
+// running.
+func (tm *TopologyManager) sequencerLocked() *FailoverSequencer {
+	if tm.sequencer == nil {
+		tm.sequencer = NewFailoverSequencer()
+	}
+	return tm.sequencer
+}
+
+// renumberAboveForeignFailover handles a number fg holds that this process
+// never gave or saw (FailoverSequenceFloor above the group's sequencer): an
+// operator process that led before this one numbered it, and its write
+// landed after this process restored (a leader that lost its lease with a
+// write in flight). That process's promotions came before this leader's,
+// but its number can be the higher, and every writer would then keep its
+// record over this process's newer one. When the manager's record is one
+// this process recorded (lastFailoverLocal), it takes the next number
+// above and both copies are written again; otherwise the number is only
+// observed, so the next promotion numbers above it. Returns whether it
+// renumbered. Called after a status write, only while this process leads.
+func (tm *TopologyManager) renumberAboveForeignFailover(fg *v1beta1.MysqlFailoverGroup) bool {
+	foreign := FailoverSequenceFloor(fg)
+	tm.mu.Lock()
+	seq := tm.sequencerLocked()
+	if foreign <= seq.highest() {
+		tm.mu.Unlock()
+		return false
+	}
+	seq.observe(foreign)
+	current := tm.inMemoryFailoverRecordLocked()
+	if !tm.lastFailoverLocal || current.IsZero() {
+		tm.mu.Unlock()
+		return false
+	}
+	n := seq.next()
+	if n == 0 {
+		tm.mu.Unlock()
+		return false
+	}
+	tm.lastFailoverSequence = n
+	current.Sequence = n
+	tm.desiredFailoverState = &current
+	tm.failoverStateDirty = true
+	tm.statusWriteFailed = true
+	if tm.statusRetrySnapshot != nil {
+		snap := *tm.statusRetrySnapshot
+		snap.LastFailover, snap.LastFailoverTarget, snap.LastFailoverSequence, snap.PromotionGtidExecuted =
+			tm.lastFailover, tm.lastFailoverTarget, n, tm.promotionGtidExecuted
+		tm.statusRetrySnapshot = &snap
+	}
+	tm.mu.Unlock()
+	tm.logger.Warn("renumbered the failover record above a number another operator process gave",
+		"fg", tm.cfg.Name, "target", current.LastFailoverTarget, "lastFailover", current.LastFailover,
+		"sequence", n, "foreignSequence", foreign)
+	return true
+}
+
 // SetFailoverStateRecorder wires the out-of-band anti-flap store. Call once
 // at startup, before Run/Poll: the field is read from the poll path without
 // synchronization.
@@ -1283,8 +1459,10 @@ func (tm *TopologyManager) recordFailover(ctx context.Context, now time.Time, ta
 // source is published to the poll (handoffFencedSource) in the critical
 // section that moves the authority epoch: a poll that started before the
 // promotion is discarded at its epoch check and cannot consume it with a
-// read from before the fence.
-func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, target, promotionGtid, fencedSource string) {
+// read from before the fence. It returns the number the record took, or 0
+// when it was ignored as an older local sample (or the sequencer is
+// exhausted).
+func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, target, promotionGtid, fencedSource string) int64 {
 	rec := FailoverRecord{LastFailover: now, LastFailoverTarget: target, PromotionGtidExecuted: promotionGtid}
 	if len(promotionGtid) > maxPromotionGtidAnnotationBytes {
 		tm.logger.Error("promotion watermark too large for the out-of-band failover record; only the status copy carries it",
@@ -1313,29 +1491,50 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 	// lock, so an older local sample can arrive second. The bookkeeping
 	// fields above stay last-writer-wins because they describe what this
 	// process just did and feed old-primary recovery.
-	ignoredOlderLocal := false
+	// lastFailoverLocal is set only for a record stamped by this process's
+	// clock (a promotion it recorded, or one a retired manager of it
+	// recorded), so a stamp from another process never refuses one.
+	//
+	// An accepted record takes the next number of the group's sequencer
+	// under this lock (a re-recorded event keeps its number), so its
+	// numbers follow the order above, and the anti-flap pair and the
+	// durable record always move together. The durable copies are merged
+	// by that number, not by their stamps, so a process whose clock runs
+	// behind the one that wrote the restored record still moves it forward.
 	currentFailover, currentTarget := tm.lastFailover, tm.lastFailoverTarget
-	if !tm.lastFailoverLocal || !tm.lastFailover.After(now) {
+	accepted := !tm.lastFailoverLocal || !tm.lastFailover.After(now)
+	exhausted := false
+	if accepted {
+		current := FailoverRecord{LastFailover: tm.lastFailover, LastFailoverTarget: tm.lastFailoverTarget, Sequence: tm.lastFailoverSequence}
+		if rec.sameEvent(current) && current.Sequence > 0 {
+			rec.Sequence = current.Sequence
+		} else {
+			rec.Sequence = tm.sequencerLocked().next()
+			exhausted = rec.Sequence == 0
+		}
 		tm.lastFailover = now
 		tm.lastFailoverTarget = target
+		tm.lastFailoverSequence = rec.Sequence
 		tm.lastFailoverLocal = true
-	} else {
-		ignoredOlderLocal = true
-	}
-	// Same monotone rule for the durable record.
-	if tm.desiredFailoverState == nil || !tm.desiredFailoverState.LastFailover.After(now) {
+		tm.cooldownAnchor = time.Time{}
 		cp := rec
 		tm.desiredFailoverState = &cp
 		tm.failoverStateDirty = true
 	}
 	tm.mu.Unlock()
-	if ignoredOlderLocal {
+	if !accepted {
 		tm.logger.Warn("ignored out-of-order local failover record",
 			"target", target, "lastFailover", now,
 			"currentTarget", currentTarget, "currentLastFailover", currentFailover)
+		return 0
+	}
+	if exhausted {
+		tm.logger.Error("failover sequence exhausted; the failover record is left unnumbered",
+			"fg", tm.cfg.Name, "target", target, "maxSequence", v1beta1.MaxFailoverSequence)
 	}
 
 	tm.flushFailoverState(ctx, true)
+	return rec.Sequence
 }
 
 // flushFailoverState writes the newest anti-flap record through the
@@ -1561,7 +1760,8 @@ func (tm *TopologyManager) failoverRecordLocked() *platform.FailoverRecord {
 	if tm.lastFailover.IsZero() && tm.lastFailoverTarget == "" && tm.promotionGtidExecuted == "" {
 		return nil
 	}
-	rec := &platform.FailoverRecord{Target: tm.lastFailoverTarget, PromotionGtidExecuted: tm.promotionGtidExecuted}
+	rec := &platform.FailoverRecord{Target: tm.lastFailoverTarget, PromotionGtidExecuted: tm.promotionGtidExecuted,
+		Sequence: tm.lastFailoverSequence}
 	if !tm.lastFailover.IsZero() {
 		rec.Time = tm.lastFailover.Format(time.RFC3339)
 	}
@@ -1861,12 +2061,21 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	// while still unclassified. That changes the cross-site verdict
 	// (Initializing to NoPrimary) without a state transition.
 	classificationLapsed := false
+	// answerChanged records a site's first answer, or an answer other than
+	// its previous one, which status publishes (lastProbeAnswer) before
+	// the debounce publishes a state: the deployment API's waiver relies
+	// on it to tell an unreachable or read-only site that answered
+	// writable.
+	answerChanged := false
 	for i := range tm.sites {
 		overdueBefore := tm.classificationOverdueLocked(&tm.sites[i])
 		if !results[i].deferred {
 			tm.sites[i].probes++
 		}
 		if results[i].err == nil {
+			if tm.sites[i].lastSeen.IsZero() || tm.sites[i].lastAnswerWritable == results[i].readOnly {
+				answerChanged = true
+			}
 			tm.sites[i].lastSeen = now
 			tm.sites[i].lastAnswerWritable = !results[i].readOnly
 		}
@@ -1975,6 +2184,10 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	tm.mu.Unlock()
 
 	metrics.WSClientCount.Set(float64(tm.hub.ClientCount()))
+
+	// Sample every site that answered: its server_uuid and executed set.
+	// The reads run alongside the rest of the poll.
+	awaitSiteSamples := tm.startSiteSamples(ctx)
 
 	// Emit site state metrics every poll cycle. Delete first so a role
 	// change cannot leave a stale one-hot set under the previous role.
@@ -2179,6 +2392,9 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	// healthy, and each has to heal on its own cadence.
 	tm.flushFailoverState(ctx, false)
 
+	// A new server_uuid is a status change; a moving set is not.
+	identityChanged := awaitSiteSamples()
+
 	// Notify the status callback on any state change, recovery event, or
 	// update event — and additionally whenever a prior /status write was
 	// rejected, so a transiently-denied status update self-heals once the
@@ -2191,7 +2407,7 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 		tm.statusRefreshRequested = false
 	}
 	tm.mu.Unlock()
-	statusChanged := anyTransition || classificationLapsed || blockedSetChanged || fencedNonPromotable || fencedOldPrimary || replicationChanged || convergenceChanged || recoveryChanged || recloneStarted || autoCloneStarted || updateStarted || reasserted || refreshRequested
+	statusChanged := anyTransition || classificationLapsed || answerChanged || blockedSetChanged || fencedNonPromotable || fencedOldPrimary || replicationChanged || convergenceChanged || recoveryChanged || recloneStarted || autoCloneStarted || updateStarted || reasserted || refreshRequested || identityChanged
 	if (statusChanged || statusRetry) && tm.StatusCallback != nil {
 		var snapshot TopologySnapshot
 		haveSnapshot := false
@@ -2204,6 +2420,7 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 					snapshot.ActiveSite = tm.deploymentActiveSite
 					snapshot.LastFailover = tm.lastFailover
 					snapshot.LastFailoverTarget = tm.lastFailoverTarget
+					snapshot.LastFailoverSequence = tm.lastFailoverSequence
 					snapshot.PromotionGtidExecuted = tm.promotionGtidExecuted
 				}
 				snapshot.TopologyGeneration = tm.topologyGeneration
@@ -2239,6 +2456,9 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 			tm.mu.RUnlock()
 		}
 		if !haveSnapshot {
+			if tm.beforeStatusSnapshot != nil {
+				tm.beforeStatusSnapshot()
+			}
 			snapshot = tm.buildSnapshot(siteRepl)
 		}
 		tm.mu.Lock()
@@ -2589,6 +2809,7 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 			Role:                    tm.sites[i].role,
 			State:                   tm.sites[i].state,
 			LastSeen:                tm.sites[i].lastSeen,
+			LastProbeAnswer:         tm.sites[i].probeAnswerLocked(),
 			Replication:             repl,
 			SourceHost:              tm.sites[i].sourceHost,
 			SourceConvergenceState:  tm.sites[i].sourceConvergenceState,
@@ -2599,6 +2820,8 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 			PublishedReplication:    tm.sites[i].replicationState,
 			PendingWritable:         tm.sites[i].pendingWritable(),
 			ClassificationOverdue:   tm.classificationOverdueLocked(&tm.sites[i]),
+			ServerUUID:              tm.sites[i].serverUUID,
+			GtidExecuted:            tm.sites[i].sampledSetForStatus(),
 		}
 		if rec := tm.recovery[tm.sites[i].name]; rec != nil {
 			sites[i].RecoveryState = rec.state
@@ -2639,6 +2862,7 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		ActiveSite:              tm.activeSiteLocked(),
 		LastFailover:            tm.lastFailover,
 		LastFailoverTarget:      tm.lastFailoverTarget,
+		LastFailoverSequence:    tm.lastFailoverSequence,
 		ObservedAt:              tm.clock.Now(),
 		Alert:                   alert,
 		DegradedReason:          degradedReason,
@@ -2663,6 +2887,7 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		cp := *r
 		snap.PromotionCatchUpRefusal = &cp
 	}
+	snap.OwnLossTrail, snap.OwnLossSeq = tm.ownLossTrailLocked()
 	if tm.deploymentChanging > 0 || tm.deploymentAwaitingObservation {
 		snap.DeploymentEpoch = 0
 	}
@@ -2741,6 +2966,8 @@ func (tm *TopologyManager) topologyMessageLocked(siteRepl []*mysql.ReplicaStatus
 		if !tm.sites[i].lastSeen.IsZero() {
 			s.LastSeenTime = tm.sites[i].lastSeen.Format(time.RFC3339)
 		}
+		s.ServerUUID = tm.sites[i].serverUUID
+		s.GtidExecuted = tm.sites[i].sampledSetForStatus()
 		if repl != nil {
 			s.SecondsBehindSource = repl.SecondsBehindSource
 			s.GtidExecuted = repl.ExecutedGtidSet
@@ -3112,6 +3339,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		tm.mu.RLock()
 		promotedSite := tm.promotedSite
 		lastFailover := tm.lastFailover
+		if tm.cooldownAnchor.After(lastFailover) {
+			lastFailover = tm.cooldownAnchor
+		}
 		tm.mu.RUnlock()
 		if promotedSite != "" {
 			tm.clearKeyringRotationBlockedDirty()
@@ -4056,6 +4286,23 @@ type CloneUnsealRollState struct {
 	// hold (UnsealReason=CloneAbandoned) and its Deployment still renders
 	// the writable keyring: its seal roll is due (UpdateTarget.Reseal).
 	ResealDue bool
+	// NeverInitialized is true, with AwaitingRoll, when the site has at
+	// least one pod and every one of them is a sealed pod whose mysql
+	// container last refused to initialize a data directory it proved
+	// empty (podRefusedSealedFirstBoot, which says what that proves and
+	// what it assumes). Such a recipient has no mysqld to fence, and the
+	// ordered update rolls it although its MySQL does not answer, unless
+	// it answered in the same attempt.
+	NeverInitialized bool
+}
+
+// NeverInitializedSiteInspector is implemented by a KeyringGate that can
+// tell that a site lost its data volume while sealed: every pod of the
+// site refused to initialize the empty data directory on the read-only
+// keyring, so its MySQL will never answer until the site is cloned into on
+// a writable keyring. detectEmptySite takes such a site as an empty one.
+type NeverInitializedSiteInspector interface {
+	SealedSiteNeverInitialized(ctx context.Context, nn types.NamespacedName, site string) (bool, error)
 }
 
 // cloneUnsealIntent is a clone deferred until its recipient's pod rolls
@@ -4327,6 +4574,7 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	stallRetryAt := tm.updateStallRetryAt
 	keyringRetryAt := tm.keyringRollRetryAt
 	cloneRetryAt := tm.cloneRecipientRetryAt
+	refusedRetryAt := tm.deploymentRefusedRetryAt
 	cloneRecipient := ""
 	if activeName != "" {
 		if in := tm.cloneUnsealIntentLiveLocked(activeName, true); in != nil {
@@ -4346,7 +4594,8 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 	if len(driftSites) == 0 {
 		return false
 	}
-	if tm.clock.Now().Before(stallRetryAt) || tm.clock.Now().Before(keyringRetryAt) || tm.clock.Now().Before(cloneRetryAt) {
+	if tm.clock.Now().Before(stallRetryAt) || tm.clock.Now().Before(keyringRetryAt) || tm.clock.Now().Before(cloneRetryAt) ||
+		tm.clock.Now().Before(refusedRetryAt) {
 		return false
 	}
 	drifted := make(map[string]bool, len(driftSites))
@@ -4519,6 +4768,16 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			tm.mu.Lock()
 			tm.cloneRecipientRetryAt = tm.clock.Now().Add(cloneRecipientHoldRetry)
 			tm.mu.Unlock()
+		} else if apierrors.IsInvalid(err) {
+			// The group's spec renders a Deployment the API server
+			// refuses. Every attempt would take the lease and the
+			// follower-mutation claim only to fail the same way, so wait
+			// before the next; the spec has to be fixed.
+			tm.logger.Error("ordered update: the API server refused a site's Deployment as invalid; fix the group spec",
+				"error", err, "retryIn", deploymentRefusedRetry.String())
+			tm.mu.Lock()
+			tm.deploymentRefusedRetryAt = tm.clock.Now().Add(deploymentRefusedRetry)
+			tm.mu.Unlock()
 		} else if err != nil {
 			tm.logger.Error("ordered update failed", "error", err)
 			// Only the audit records divergence; let it look at the
@@ -4576,6 +4835,10 @@ func followerTarget(followers []UpdateTarget, name string) *UpdateTarget {
 // orderedUpdateStallRetry is how long checkUpdate waits after the ordered
 // update stopped on a pod that is not Ready before it tries again.
 const orderedUpdateStallRetry = 30 * time.Second
+
+// deploymentRefusedRetry is how long checkUpdate waits after the API
+// server refused a site's Deployment as invalid before it tries again.
+const deploymentRefusedRetry = time.Minute
 
 // keyringRollHoldRetry is how long checkUpdate waits after an attempt held
 // sites for their keyring before it tries again.
@@ -4750,7 +5013,8 @@ func (tm *TopologyManager) cloneRecipientHeldHook(site string) func(context.Cont
 
 // cloneRecipientHoldRetry is how long checkUpdate waits after an attempt
 // held an unreachable clone recipient (CloneRecipientHeldError) before it
-// tries again: the hold ends only when the recipient answers.
+// tries again: the hold ends when the recipient answers, or when every pod
+// of it shows the sealed first-boot refusal (podRefusedSealedFirstBoot).
 const cloneRecipientHoldRetry = 30 * time.Second
 
 // keyringRollProbe returns the UpdateTarget.KeyringRollBlocked check for
@@ -4833,7 +5097,9 @@ func (tm *TopologyManager) recheckUpdateStall(ctx context.Context) {
 		}
 		return
 	}
+	tm.stallRechecks.Add(1)
 	go func() {
+		defer tm.stallRechecks.Done()
 		ready := probe == nil
 		if probe != nil {
 			probeCtx, cancel := context.WithTimeout(ctx, podReadinessProbeTimeout)
@@ -5152,7 +5418,11 @@ type userSchemaChecker interface {
 // that share the cluster's GTID UUIDs and must not be cloned over. Schema
 // absence is consulted only when the site's GTIDs share no UUID with the
 // donor. Works for any number of sites; the donor is the writable site, and
-// the recipient is any reachable empty site. When multiple sites are empty
+// the recipient is any reachable empty site, or an unreachable one whose
+// every pod refused to initialize its empty data directory on the sealed
+// keyring (sealedNeverInitializedSites: a sealed site that lost its data
+// volume, which is never cloned into on that shortcut once its pod has
+// rolled; see SealedSiteNeverInitialized). When multiple sites are empty
 // the operator clones one per poll cycle. Returns ("", "") when no eligible
 // pair exists.
 func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty string) {
@@ -5164,10 +5434,16 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 		return tm.detectAndFenceEmptyWritableSite(ctx)
 	}
 
+	// An encrypted site that lost its data volume while sealed never
+	// answers: its pods refuse to initialize the empty data directory on
+	// the read-only keyring. It is empty, and the clone into it is what
+	// rolls it onto a writable keyring.
+	neverInitialized := tm.sealedNeverInitializedSites(ctx, active.name)
+
 	// Preserve the core-site reachability guard, but a missing reader must not
 	// block recovery of a promotable or dr-only site.
 	for i := range tm.sites {
-		if tm.sites[i].role == state.SiteRoleReadOnly {
+		if tm.sites[i].role == state.SiteRoleReadOnly || neverInitialized[tm.sites[i].name] {
 			continue
 		}
 		switch tm.sites[i].state {
@@ -5180,8 +5456,10 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 	for _, role := range []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRoleDROnly, state.SiteRoleReadOnly} {
 		for i := range tm.sites {
 			site := &tm.sites[i]
-			if site.name == active.name || site.role != role ||
-				(site.state != state.StateWritable && site.state != state.StateReadOnly) {
+			if site.name == active.name || site.role != role {
+				continue
+			}
+			if !neverInitialized[site.name] && site.state != state.StateWritable && site.state != state.StateReadOnly {
 				continue
 			}
 			// A site already under recovery must never be auto-cloned: the
@@ -5193,7 +5471,13 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 			inRecovery := rec != nil && (rec.state == v1beta1.RecoveryStateBlocked || rec.state == v1beta1.RecoveryStateInProgress)
 			probeFailed := site.probeFailed
 			tm.mu.RUnlock()
-			if inRecovery || probeFailed {
+			if inRecovery {
+				continue
+			}
+			if neverInitialized[site.name] {
+				return active.name, site.name
+			}
+			if probeFailed {
 				continue
 			}
 			var rs *mysql.ReplicaStatus
@@ -5242,6 +5526,43 @@ func (tm *TopologyManager) detectEmptySite(ctx context.Context) (donor, empty st
 		}
 	}
 	return "", ""
+}
+
+// sealedNeverInitializedSites returns the sites other than active whose
+// MySQL does not answer and whose pods all refused to initialize an empty
+// data directory on a sealed keyring (NeverInitializedSiteInspector). It
+// asks the gate only about sites that do not answer, within the keyring
+// gate's bound; a gate that does not answer in time names none.
+func (tm *TopologyManager) sealedNeverInitializedSites(ctx context.Context, active string) map[string]bool {
+	inspector, ok := tm.getKeyringGate().(NeverInitializedSiteInspector)
+	if !ok {
+		return nil
+	}
+	var out map[string]bool
+	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+	for i := range tm.sites {
+		site := &tm.sites[i]
+		tm.mu.RLock()
+		probeFailed := site.probeFailed
+		tm.mu.RUnlock()
+		if site.name == active || (!probeFailed && site.state != state.StateUnreachable && site.state != state.StateUnknown) {
+			continue
+		}
+		gateCtx, cancel := context.WithTimeout(ctx, tm.keyringGateTimeout())
+		never, err := inspector.SealedSiteNeverInitialized(gateCtx, nn, site.name)
+		cancel()
+		if err != nil {
+			tm.logger.Warn("could not read whether an unreachable site lost its data volume while sealed", "site", site.name, "error", err)
+			continue
+		}
+		if never {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[site.name] = true
+		}
+	}
+	return out
 }
 
 func (tm *TopologyManager) detectAndFenceEmptyWritableSite(ctx context.Context) (string, string) {
@@ -5639,7 +5960,9 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 
 	tm.emitBootstrapStatus()
 
+	tm.detachedWork.Add(1)
 	go func() {
+		defer tm.detachedWork.Done()
 		allowSkipClone := source != "reclone"
 		var err error
 		if source != "fresh-deploy" {
@@ -6960,12 +7283,13 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 		}
 		if oldIdentityKnown {
 			tm.mu.Lock()
-			lossChanged, lossLog := tm.settleOwnLossLocked(oldPrimary.name, lost, newPrimary.name, divergenceDetectedByRecovery, ownUUIDs, false)
 			if !lost.IsEmpty() {
 				// Not rejoined: replication is not configured, the site
 				// stays fenced, and requestOwnLossReclone reclones it. The
 				// marker only paces the next comparison; a divergence
-				// block that no longer holds is dropped with it.
+				// block that no longer holds is dropped with it, before
+				// the report is recorded, so the report (its log line and
+				// its Event) does not give the remedy of a blocked site.
 				rec := tm.recovery[oldPrimary.name]
 				if rec == nil {
 					rec = &siteRecovery{}
@@ -6976,6 +7300,7 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 				rec.retryAfter = tm.clock.Now().Add(recoveryRetryDelay)
 				rec.divergentGtid, rec.divergentCount = "", 0
 				rec.detectedBy, rec.comparedTo = "", ""
+				lossChanged, lossLog := tm.settleOwnLossLocked(oldPrimary.name, lost, newPrimary.name, divergenceDetectedByRecovery, ownUUIDs, false)
 				tm.mu.Unlock()
 				metrics.DivergentTransactions.WithLabelValues(oldPrimary.name).Set(0)
 				if lossLog != nil {
@@ -6983,6 +7308,7 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 				}
 				return lossChanged || wasRecovering, true, false
 			}
+			_, lossLog := tm.settleOwnLossLocked(oldPrimary.name, lost, newPrimary.name, divergenceDetectedByRecovery, ownUUIDs, false)
 			tm.mu.Unlock()
 			if lossLog != nil {
 				lossLog()
@@ -7427,6 +7753,24 @@ func (tm *TopologyManager) sweepCloneHolds(ctx context.Context, abandoner CloneH
 // returns, no write of its sweeps is in flight.
 func (tm *TopologyManager) waitCloneHoldSweeps() {
 	tm.cloneHoldSweeps.Wait()
+}
+
+// joinWork blocks until every goroutine Run's polls started off the poll
+// loop has returned: ordered updates, stall rechecks, clone-hold sweeps,
+// reclone tail steps, bootstraps and the server_uuid history load. Polls
+// are what start them, so call it only once Run has returned; then it is a
+// join: when it returns no goroutine of this manager can send another
+// request. A request already sent may still complete on its server (a
+// statement mysqld keeps executing after its context was cancelled, an API
+// write the server commits), as after a crash. The reads a poll leaves
+// behind after a timeout (site samples, own-loss witnesses) write nothing,
+// and a FlushBinaryLogs past its 1s bound at most rotates a binary log.
+func (tm *TopologyManager) joinWork() {
+	tm.updateWorkers.Wait()
+	tm.stallRechecks.Wait()
+	tm.cloneHoldSweeps.Wait()
+	tm.recloneTailWorkers.Wait()
+	tm.detachedWork.Wait()
 }
 
 // cloneHoldSweepRunning reports whether a clone-hold sweep is running.

@@ -30,7 +30,7 @@ import (
 // staging emptyDir (see the `mysqlsh-dump` init container), then this
 // subcommand walks the staged directory, encrypts every file with
 // AES-256-GCM, and uploads the ciphertext to the profile's storage
-// backend (S3 or PVC).
+// backend (S3, PVC or GCS).
 //
 // The terminal BLOODRAVEN_DUMP_COMPLETE sentinel is identical to what
 // the unencrypted dump script emits, so the operator's log-tail

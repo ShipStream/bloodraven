@@ -23,13 +23,13 @@
 
 **Front:** Partition scenario D
 
-**Back:** Asymmetric peer reachability — `iad` reaches `pdx` but `pdx` cannot reach `iad`. Analysis only: the DST fault model keys link state on a symmetric `pairKey`, so one-way reachability is unrepresentable and no test of any kind exercises this shape.
+**Back:** Asymmetric peer reachability — `iad` reaches `pdx` but `pdx` cannot reach `iad`. Simulator only: the DST fault `partitionOneWay` cuts one direction of a directed link, the campaign schedules both directions, and hand-built trials pin specific cases; no live chaos scenario injects it.
 
 ---
 
 **Front:** Partition scenario E
 
-**Back:** Every site is unreachable to the operator — total loss, no promotion, because no reachable candidate exists. Covered only indirectly, by chaos scenario 11, which scales every site to zero rather than breaking a network.
+**Back:** Every site is unreachable to the operator — total loss, no promotion, because no reachable candidate exists. Covered indirectly, by chaos scenario 11, which scales every site to zero rather than breaking a network, and in the simulator by cutting the operator off from every site.
 
 ---
 

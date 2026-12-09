@@ -3290,9 +3290,13 @@ Decisions:
    answering the auxiliary endpoints, as two replicas already do. Rejected: a Helm `pre-upgrade` hook that runs
    the check (its own ServiceAccount and RBAC as hook resources, and a hook that cannot pull its image blocks
    every upgrade). The upgrade E2E makes the mistake first and checks the lease.
-7. **Owner references are not migrated.** Workloads created before the upgrade name their owner as
-   `shipstream.io/v1alpha1`. That works while `v1alpha1` is served. The release that removes `v1alpha1` must
-   rewrite them first, or the garbage collector can no longer resolve the owners.
+7. **Owner references.** Workloads created before the upgrade name their owner as `shipstream.io/v1alpha1`.
+   That works while `v1alpha1` is served; the garbage collector cannot resolve those owners once it is
+   removed. Issue #300 rewrites them in v1.8.0: the operator, for each owner it reconciles; `kubectl
+   bloodraven migrate-storage` step 6, in every namespace, with its own ClusterRole; and the leader's scan
+   after start, which warns while any remain. See `site/content/docs/4.configuration/3.crd-versioning.md`
+   (Owner references). The release that removes `v1alpha1` must still check that none remain and prove,
+   in a kind E2E, that a group's dependents are collected once it is gone.
 
 **WS-F items that revision 3 adds.** They come with the C rows above and belong in WS-F's brief:
 

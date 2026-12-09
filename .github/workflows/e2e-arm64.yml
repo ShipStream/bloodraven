@@ -7,9 +7,9 @@
 # this): the amd64 E2E covers the logic, this covers the published arm64
 # images end to end, which only changes meaning when a release is cut.
 #
-# Smoke only, on purpose: the release profile's backup and PITR scenarios
-# use the default backup image (Oracle's community-server:9.7), which is
-# published for amd64 only, so they cannot pass on arm64 yet.
+# Smoke only, to keep the pre-publish gate short. The default backup image
+# is multi-arch since #327, so the release profile's backup and PITR
+# scenarios could run here too; they are not part of this gate yet.
 name: E2E arm64
 
 on:

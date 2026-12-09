@@ -445,8 +445,10 @@ clones only from a writable site with data.
 ```bash
 NS=bloodraven-playground
 
-# Clear the db-readonly taint on fra's node before the PVC delete,
-# otherwise local-path-provisioner helper pods get evicted.
+# Clear the db-readonly taint on fra's node before the PVC delete. setup.sh
+# makes the local-path helper pod tolerate it (#294), but on a cluster
+# whose provisioner does not (set up before that, or a k3s server that
+# re-applied its local-path-config) the helper pod would be evicted.
 NODE=$(kubectl -n $NS get pods -l bloodraven.shipstream.io/site=fra \
   -o jsonpath='{.items[0].spec.nodeName}')
 kubectl taint nodes $NODE bloodraven-playground.db-readonly.bloodraven.shipstream.io/playground- 2>/dev/null || true

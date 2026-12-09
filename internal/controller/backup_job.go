@@ -92,6 +92,12 @@ type BackupJobInputs struct {
 	// PITRArchiveID is the archive ID the group's rendered writers archive
 	// to ("" when they archive nothing), stamped into the backup (K5, Δ30).
 	PITRArchiveID string
+	// LegacyDumpLocation writes the dump at "<prefix>/<name>", the layout
+	// before the namespace directory (#270). The reconciler sets it only
+	// to re-create the Job of a backup whose status.artifactStorage
+	// already records that location; every new backup uses
+	// backupmeta.DumpLocation.
+	LegacyDumpLocation bool
 }
 
 // BuildBackupJob renders a batchv1.Job that executes mysqlsh
@@ -200,7 +206,8 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 	// resolveBackupStorage returns the user-facing destination — S3
 	// prefix / PVC path. In the encrypted flow this is the target the
 	// uploader writes to, not the dump destination.
-	outputURL, storageEnv, storageVolumes, storageMounts, err := resolveBackupStorage(fg, in.Profile, backup.Name)
+	placement := dumpPlacement{namespace: backup.Namespace, name: backup.Name, legacy: in.LegacyDumpLocation}
+	outputURL, storageEnv, storageVolumes, storageMounts, err := resolveBackupStorage(fg, in.Profile, placement)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +417,7 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		mainContainer = corev1.Container{
 			Name:            backupJobContainerName,
 			Image:           mysqlshImage,
-			Command:         []string{"mysqlsh", "--no-wizard", "--py", "-f", backupScriptsMountPath + "/dump.py"},
+			Command:         mysqlshScriptCommand("dump.py"),
 			Env:             envVars,
 			Resources:       bspec.Resources,
 			VolumeMounts:    mounts,
@@ -469,7 +476,7 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		initContainers = append(initContainers, corev1.Container{
 			Name:            backupDumpInitContainerName,
 			Image:           mysqlshImage,
-			Command:         []string{"mysqlsh", "--no-wizard", "--py", "-f", backupScriptsMountPath + "/dump.py"},
+			Command:         mysqlshScriptCommand("dump.py"),
 			Env:             dumpEnv,
 			Resources:       bspec.Resources,
 			VolumeMounts:    dumpMounts,
@@ -800,11 +807,51 @@ func backupMySQLHost(fg *v1beta1.MysqlFailoverGroup, siteName string) string {
 	return fmt.Sprintf("%s:%d", internalSiteServiceHost(fg.Name, siteName, fg.Namespace), mysqlPort)
 }
 
+// dumpPlacement places one backup's dump under a profile's prefix or
+// subPath. Every storage backend resolves its location through it, so the
+// layout (backupmeta.DumpLocation) is decided in one place.
+type dumpPlacement struct {
+	namespace, name string
+	// legacy selects the pre-#270 "<prefix>/<name>" layout
+	// (BackupJobInputs.LegacyDumpLocation).
+	legacy bool
+}
+
+// under returns the dump location below prefix. prefix is the backend's
+// own spelling and is used as given: S3 passes the prefix with its outer
+// slashes trimmed, PVC the subPath exactly as configured, as both did before
+// the namespace directory, so a legacy replacement reproduces the recorded
+// location byte for byte.
+func (p dumpPlacement) under(prefix string) string {
+	if p.legacy {
+		return backupmeta.LegacyDumpLocation(prefix, p.name)
+	}
+	return backupmeta.DumpLocation(prefix, p.namespace, p.name)
+}
+
+// check refuses a placement that cannot be written. The legacy layout has
+// no namespace in its path, but the Job still stamps the backup's
+// namespace, so both layouts need one. A prefix ending in a reserved
+// namespace-directory segment is refused for new dumps only: a legacy
+// replacement writes where its backup already recorded.
+func (p dumpPlacement) check(prefix string) error {
+	if p.name == "" {
+		return fmt.Errorf("the backup has no name")
+	}
+	if p.namespace == "" {
+		return fmt.Errorf("backup %q has no namespace to place its dump under", p.name)
+	}
+	if !p.legacy {
+		return backupmeta.CheckProfilePrefix(prefix)
+	}
+	return nil
+}
+
 // resolveBackupStorage returns (outputURL, extraEnv, volumes, mounts) for
 // the selected profile storage. For S3 destinations it also encodes the
 // bucket/endpoint as env vars so the static Python script can pick them up
 // without templating.
-func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.BackupProfile, backupName string) (
+func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.BackupProfile, placement dumpPlacement) (
 	string, []corev1.EnvVar, []corev1.Volume, []corev1.VolumeMount, error) {
 
 	switch profile.Storage.Type {
@@ -819,15 +866,16 @@ func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.Backup
 		// same prefix, as they are for the PITR archive. A leading "/"
 		// would make the stamp writer's key differ from the key dump-meta
 		// reads.
-		prefix := strings.Trim(s3.Prefix, "/")
-		if prefix != "" {
-			prefix += "/"
-		}
+		//
 		// MySQL Shell's S3 dump APIs treat BLOODRAVEN_OUTPUT_URL as a prefix and
 		// append their own separators while listing/writing dump objects. Passing a
 		// trailing slash yields a double-slash prefix ("name//") that S3-compatible
 		// stores such as RustFS reject with InvalidArgument.
-		outputURL := fmt.Sprintf("%s%s", prefix, backupName)
+		prefix := strings.Trim(s3.Prefix, "/")
+		if err := placement.check(prefix); err != nil {
+			return "", nil, nil, nil, fmt.Errorf("backup job: profile %q storage.s3: %w", profile.Name, err)
+		}
+		outputURL := placement.under(prefix)
 		env := []corev1.EnvVar{
 			{Name: "BLOODRAVEN_S3_BUCKET", Value: s3.Bucket},
 		}
@@ -850,10 +898,10 @@ func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.Backup
 		// The bucket-relative key prefix, normalized as for S3; the
 		// uploader records gs://<bucket>/<key>/.
 		prefix := strings.Trim(profile.Storage.GCS.Prefix, "/")
-		if prefix != "" {
-			prefix += "/"
+		if err := placement.check(prefix); err != nil {
+			return "", nil, nil, nil, fmt.Errorf("backup job: profile %q storage.gcs: %w", profile.Name, err)
 		}
-		return prefix + backupName, access.jobEnv(), access.jobVolumes(), access.jobMounts(), nil
+		return placement.under(prefix), access.jobEnv(), access.jobVolumes(), access.jobMounts(), nil
 
 	case v1beta1.BackupStoragePVC:
 		pvc := profile.Storage.PVC
@@ -868,10 +916,10 @@ func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.Backup
 		if err := checkPVCSubPath(sub); err != nil {
 			return "", nil, nil, nil, fmt.Errorf("profile %q storage.pvc: %w", profile.Name, err)
 		}
-		outputPath := fmt.Sprintf("%s/%s", backupPVCMountPath, backupName)
-		if sub != "" {
-			outputPath = fmt.Sprintf("%s/%s/%s", backupPVCMountPath, sub, backupName)
+		if err := placement.check(sub); err != nil {
+			return "", nil, nil, nil, fmt.Errorf("backup job: profile %q storage.pvc: %w", profile.Name, err)
 		}
+		outputPath := backupPVCMountPath + "/" + placement.under(sub)
 		volumes := []corev1.Volume{{
 			Name: "backups",
 			VolumeSource: corev1.VolumeSource{

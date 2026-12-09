@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ import (
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/controller"
+	"github.com/shipstream/bloodraven/internal/leaderlease"
 	"github.com/shipstream/bloodraven/internal/license"
 	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/platform"
@@ -161,19 +163,39 @@ func main() {
 		os.Exit(1)
 	}
 
-	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
+	gracefulShutdown := leaderlease.GracefulShutdownTimeout
+	mgrOptions := ctrl.Options{
 		Scheme:                 scheme,
 		HealthProbeBindAddress: ":8081",
 		Metrics: metricsserver.Options{
 			BindAddress: ":8080",
 		},
-		LeaderElection:   *leaderElect,
-		LeaderElectionID: "bloodraven.shipstream.io",
-	})
+		GracefulShutdownTimeout: &gracefulShutdown,
+	}
+	// The leader releases its Lease when it stops, so the next replica
+	// takes over at once, but only once every leader-only runnable has
+	// returned and no deployment API request is in flight (leaderWork).
+	// Release on cancel also requires the process to exit as soon as the
+	// manager returns, which the end of main does.
+	leaderWork := leaderlease.NewTracker()
+	var leaderLock *leaderlease.Lock
+	if *leaderElect {
+		leaderLock = leaderlease.Configure(&mgrOptions, "bloodraven.shipstream.io", "", leaderWork.Quiescent, logger)
+	}
+	baseMgr, err := ctrl.NewManager(restConfig, mgrOptions)
 	if err != nil {
 		logger.Error("unable to start manager", "error", err)
 		os.Exit(1)
 	}
+	if leaderLock != nil {
+		if err := leaderLock.Bind(restConfig, baseMgr); err != nil {
+			logger.Error("unable to start manager", "error", err)
+			os.Exit(1)
+		}
+	}
+	// Everything added below, the controllers included, goes through the
+	// tracker.
+	mgr := leaderWork.Manager(baseMgr)
 
 	// Create a typed clientset for operations that need it (e.g. node tainting).
 	clientset, err := kubernetes.NewForConfig(restConfig)
@@ -244,6 +266,11 @@ func main() {
 		logger.Error("unable to create backup controller", "error", err)
 		os.Exit(1)
 	}
+	if err := controller.IndexKeptBackups(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		logger.Error("unable to index kept backups", "error", err)
+		os.Exit(1)
+	}
+	ctrlmetrics.Registry.MustRegister(controller.NewKeptBackupsCollector(mgr.GetCache(), mgr.Elected()))
 
 	// Register the MysqlBackupVerification reconciler alongside the
 	// backup reconciler. Verification runs are short-lived Jobs owned
@@ -266,9 +293,10 @@ func main() {
 	// conditions). Activation (Phase 3) and continuous verification
 	// (Phase 2) are follow-up PRs. See WISHLIST/#7.
 	standbyReconciler := &controller.MysqlStandbyClusterReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("bloodraven-standby"),
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		Recorder:  mgr.GetEventRecorderFor("bloodraven-standby"),
+		APIReader: mgr.GetAPIReader(),
 	}
 	if err := standbyReconciler.SetupWithManager(mgr); err != nil {
 		logger.Error("unable to create standby controller", "error", err)
@@ -336,6 +364,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The owner reference check of issue #300 (crd_check.go), on the
+	// leader and beside the controllers: it only warns.
+	if err := mgr.Add(ownerRefCheckRunnable(restConfig, logger)); err != nil {
+		logger.Error("unable to add the owner reference check", "error", err)
+		os.Exit(1)
+	}
+
 	// Add health/ready probes
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		logger.Error("unable to set up health check", "error", err)
@@ -353,6 +388,7 @@ func main() {
 	auxSrv := &http.Server{
 		Addr:              ":8082",
 		Handler:           mux,
+		ReadTimeout:       15 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -375,9 +411,7 @@ func main() {
 			return fmt.Errorf("auxiliary HTTP server failed: %w", err)
 		case <-ctx.Done():
 		}
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return auxSrv.Shutdown(shutdownCtx)
+		return shutdownHTTPServer(auxSrv)
 	})); err != nil {
 		logger.Error("unable to add auxiliary server", "error", err)
 		os.Exit(1)
@@ -407,8 +441,12 @@ func main() {
 		escrowMux := newEscrowMux(mgr.GetClient(), logger)
 		if deployEnabled {
 			deployHandler := newDeployAPI(mgr.GetAPIReader(), clientset.AuthenticationV1().TokenReviews(), deploymentLeases, runner.IsLeader, logger, strings.TrimSpace(os.Getenv("BLOODRAVEN_DEPLOY_API_AUDIENCE")))
-			escrowMux.Handle("/deploy/v1/", deployHandler)
-			escrowMux.Handle("/deploy/v1", deployHandler)
+			deployHandler.activeSample = runner.ActiveSiteSample
+			// Its writes are admitted only while the runner leads, so a
+			// request in flight keeps the Lease from being released.
+			trackedDeploy := leaderWork.Handler(deployHandler)
+			escrowMux.Handle("/deploy/v1/", trackedDeploy)
+			escrowMux.Handle("/deploy/v1", trackedDeploy)
 		}
 		escrowSrv := &http.Server{
 			Addr:              escrowAddr,
@@ -443,9 +481,7 @@ func main() {
 				return fmt.Errorf("keyring escrow TLS server failed: %w", err)
 			case <-ctx.Done():
 			}
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			return escrowSrv.Shutdown(shutdownCtx)
+			return shutdownHTTPServer(escrowSrv)
 		})); err != nil {
 			logger.Error("unable to add keyring escrow TLS server", "error", err)
 			os.Exit(1)
@@ -468,6 +504,8 @@ func main() {
 	}
 
 	logger.Info("starting bloodraven manager", "version", Version)
+	// Nothing may run after Start returns: the Lease may already be
+	// released, and another replica leading.
 	if err := mgr.Start(signalCtx); err != nil {
 		logger.Error("manager exited with error", "error", err)
 		os.Exit(1)
@@ -475,6 +513,28 @@ func main() {
 }
 
 const msgUsageReporterNotAdded = "usage reporter not started"
+
+// httpShutdownGrace bounds how long a stopping HTTP server waits for its
+// requests in flight. The manager stops these servers before the leader-only
+// runnables, within the same leaderlease.GracefulShutdownTimeout, so a slow
+// client must not hold that budget.
+const httpShutdownGrace = 2 * time.Second
+
+// shutdownHTTPServer stops srv: it waits up to httpShutdownGrace for the
+// requests in flight, then closes every connection left.
+func shutdownHTTPServer(srv *http.Server) error {
+	srv.SetKeepAlivesEnabled(false)
+	ctx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
 
 // envBool reads a boolean environment variable; unset or empty is def.
 func envBool(name string, def bool) (bool, error) {

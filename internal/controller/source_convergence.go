@@ -142,6 +142,8 @@ func (tm *TopologyManager) checkSourceConvergence(ctx context.Context, siteRepl 
 				stateValue, reason = sourceConvergenceBlocked, sourceReasonGTIDDiverged
 			} else if strings.Contains(err.Error(), string(sourceReasonOwnLoss)) || errors.Is(err, errOwnTransactionsLost) {
 				stateValue, reason = sourceConvergenceBlocked, sourceReasonOwnLoss
+			} else if strings.Contains(err.Error(), string(sourceReasonActiveProbeFailed)) {
+				reason = sourceReasonActiveProbeFailed
 			} else if strings.Contains(err.Error(), string(sourceReasonProbeFailed)) {
 				reason = sourceReasonProbeFailed
 			}
@@ -223,7 +225,7 @@ func (tm *TopologyManager) ensureGTIDContained(ctx context.Context, active, foll
 	activeRaw, err := active.mysql.GetGtidExecuted(ctx)
 	if err != nil {
 		tm.logSourceFailure(follower, active, stage, err)
-		return fmt.Errorf("%s: %w", sourceReasonProbeFailed, err)
+		return fmt.Errorf("%s: %w", sourceReasonActiveProbeFailed, err)
 	}
 	followerSnap, identityKnown, err := readSiteGTIDSnapshot(ctx, follower.mysql)
 	if err != nil {
@@ -233,13 +235,13 @@ func (tm *TopologyManager) ensureGTIDContained(ctx context.Context, active, foll
 	followerRaw := followerSnap.GtidExecuted
 	activeGTID, activeErr := mysql.ParseGTIDSet(activeRaw)
 	followerGTID, followerErr := mysql.ParseGTIDSet(followerRaw)
-	if activeErr != nil || followerErr != nil {
-		parseErr := activeErr
-		if parseErr == nil {
-			parseErr = followerErr
-		}
-		tm.logSourceFailure(follower, active, stage, parseErr)
-		return fmt.Errorf("%s: %w", sourceReasonProbeFailed, parseErr)
+	if activeErr != nil {
+		tm.logSourceFailure(follower, active, stage, activeErr)
+		return fmt.Errorf("%s: %w", sourceReasonActiveProbeFailed, activeErr)
+	}
+	if followerErr != nil {
+		tm.logSourceFailure(follower, active, stage, followerErr)
+		return fmt.Errorf("%s: %w", sourceReasonProbeFailed, followerErr)
 	}
 	if !activeGTID.Contains(followerGTID) {
 		tm.logger.Warn("replication source convergence blocked",

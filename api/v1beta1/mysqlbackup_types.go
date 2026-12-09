@@ -12,6 +12,7 @@ import (
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=`.spec.profileName`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Retention",type=string,JSONPath=`.spec.retentionPolicy`
 // +kubebuilder:printcolumn:name="Started",type=date,JSONPath=`.status.startTime`
 // +kubebuilder:printcolumn:name="Completed",type=date,JSONPath=`.status.completionTime`
 // +kubebuilder:printcolumn:name="Location",type=string,JSONPath=`.status.artifactStorage.location`,priority=1
@@ -86,6 +87,49 @@ type MysqlBackupSpec struct {
 	// +kubebuilder:default=Delete
 	// +optional
 	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
+
+	// RetentionPolicy decides whether the profile's retention may delete
+	// this backup:
+	//   - Profile (default) puts it under the profile's retention
+	//     (keepLast, keepWithinDays, keepFailed).
+	//   - Keep exempts it: retention never deletes it, and it takes no
+	//     keepLast or keepFailed slot from the profile's other backups. It
+	//     does not hold binary logs: the PITR archive's retention ignores
+	//     it unless a verification or a restore holds it, so once the
+	//     backups that retention keeps started after it, the backup
+	//     restores as a full dump but point-in-time recovery from it fails
+	//     closed (typically PITRArchiveGap). The KeptPastRetention
+	//     condition says whether the last retention pass would have
+	//     deleted it without the Keep.
+	// It can be changed at any time, and only an operator that knows the
+	// field honours it. Setting it back to Profile ranks the backup by its
+	// completion time again at the next retention pass: a backup outside
+	// the profile's retention is deleted, and one inside it can push
+	// another backup out of keepLast. A scheduled retry of a kept backup
+	// that failed is kept too. It does not protect the backup from a
+	// delete by hand or from the deletion of its failover group.
+	// +kubebuilder:default=Profile
+	// +optional
+	RetentionPolicy BackupRetentionPolicy `json:"retentionPolicy,omitempty"`
+}
+
+// BackupRetentionPolicy is spec.retentionPolicy of a MysqlBackup.
+// +kubebuilder:validation:Enum=Profile;Keep
+type BackupRetentionPolicy string
+
+const (
+	// BackupRetentionPolicyProfile puts the backup under its profile's
+	// retention.
+	BackupRetentionPolicyProfile BackupRetentionPolicy = "Profile"
+	// BackupRetentionPolicyKeep exempts the backup from retention.
+	BackupRetentionPolicyKeep BackupRetentionPolicy = "Keep"
+)
+
+// KeptByPolicy reports whether spec.retentionPolicy exempts the backup
+// from retention. Anything but Keep, the empty value of an object stored
+// before the field existed included, is Profile.
+func (b *MysqlBackup) KeptByPolicy() bool {
+	return b.Spec.RetentionPolicy == BackupRetentionPolicyKeep
 }
 
 // LocalFailoverGroupRef is a same-namespace reference to a MysqlFailoverGroup.
@@ -274,8 +318,10 @@ type BackupArtifactStorage struct {
 	Type BackupStorageType `json:"type"`
 
 	// Location is the artifact location the producing Job wrote, e.g.
-	// "s3://bucket/prefix/backup-name/", "gs://bucket/prefix/backup-name/"
-	// or "/backups/subpath/backup-name".
+	// "s3://bucket/prefix/ns_namespace/backup-name/",
+	// "gs://bucket/prefix/ns_namespace/backup-name/" or
+	// "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
+	// backup created before the namespace directory).
 	// +optional
 	Location string `json:"location,omitempty"`
 	// Bucket is the S3 or GCS bucket the artifact was written to.

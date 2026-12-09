@@ -340,8 +340,10 @@ spec:
                       location:
                         description: |-
                           Location is the artifact location the producing Job wrote, e.g.
-                          "s3://bucket/prefix/backup-name/", "gs://bucket/prefix/backup-name/"
-                          or "/backups/subpath/backup-name".
+                          "s3://bucket/prefix/ns_namespace/backup-name/",
+                          "gs://bucket/prefix/ns_namespace/backup-name/" or
+                          "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
+                          backup created before the namespace directory).
                         type: string
                       passphraseSecretKeyRef:
                         description: |-
@@ -1060,8 +1062,10 @@ spec:
                       location:
                         description: |-
                           Location is the artifact location the producing Job wrote, e.g.
-                          "s3://bucket/prefix/backup-name/", "gs://bucket/prefix/backup-name/"
-                          or "/backups/subpath/backup-name".
+                          "s3://bucket/prefix/ns_namespace/backup-name/",
+                          "gs://bucket/prefix/ns_namespace/backup-name/" or
+                          "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
+                          backup created before the namespace directory).
                         type: string
                       passphraseSecretKeyRef:
                         description: |-

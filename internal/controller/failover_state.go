@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"strconv"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -45,10 +49,14 @@ const maxPromotionGtidAnnotationBytes = 64 << 10
 // the promotion watermark (the GTID set the promoted site held when it
 // took writes). The watermark rides with the record so a status outage
 // after a promotion cannot leave an older watermark in force.
+//
+// Sequence is the record's number (compareFailoverRecords); 0 is a record
+// an operator release from before the number wrote.
 type FailoverRecord struct {
 	LastFailover          time.Time
 	LastFailoverTarget    string
 	PromotionGtidExecuted string
+	Sequence              int64
 }
 
 // IsZero reports whether the record carries no failover history at all.
@@ -57,10 +65,95 @@ func (r FailoverRecord) IsZero() bool {
 }
 
 // sameEvent reports whether r and o describe the same promotion: equal
-// time (second precision) and target, whatever their watermarks.
+// time (second precision) and target, whatever their watermarks and
+// sequences.
 func (r FailoverRecord) sameEvent(o FailoverRecord) bool {
 	return r.LastFailover.UTC().Truncate(time.Second).Equal(o.LastFailover.UTC().Truncate(time.Second)) &&
 		r.LastFailoverTarget == o.LastFailoverTarget
+}
+
+// validFailoverSequence reports whether n can number a record: positive
+// and at most v1beta1.MaxFailoverSequence.
+func validFailoverSequence(n int64) bool {
+	return n > 0 && n <= v1beta1.MaxFailoverSequence
+}
+
+// compareFailoverRecords orders two failover records: positive when a is
+// newer than b, negative when it is older, 0 when neither is (the same
+// event, or a tie the caller breaks; see mergeFailoverRecord).
+//
+// Two numbered records are ordered by their numbers. Every promotion an
+// operator records, emergency, ordered-update handoff or planned, takes
+// the next number of the group's sequencer in that process, which starts
+// above every number either durable copy holds; so the order does not
+// depend on the clocks of the processes that stamped the records, and
+// among numbered records it is a total order. A record without a number
+// (one an operator release from before the number wrote) is ordered by
+// lastFailover at second precision, as is a pair with equal numbers, which
+// only two processes that each missed the other's record can produce.
+// Preferring a numbered record over an unnumbered one outright would be
+// wrong after a downgrade, where the older operator's newer promotion
+// carries none.
+func compareFailoverRecords(a, b FailoverRecord) int {
+	if a.Sequence > 0 && b.Sequence > 0 && a.Sequence != b.Sequence {
+		if a.Sequence > b.Sequence {
+			return 1
+		}
+		return -1
+	}
+	return a.LastFailover.UTC().Truncate(time.Second).Compare(b.LastFailover.UTC().Truncate(time.Second))
+}
+
+// failoverTie says which record mergeFailoverRecord keeps when neither is
+// newer and they name different targets.
+type failoverTie int
+
+const (
+	// tieKeepsStored keeps the stored record: the retired-manager carry,
+	// and restore, where status is the stored record.
+	tieKeepsStored failoverTie = iota
+	// tieTakesTarget keeps the stored record with the incoming target:
+	// the status write, where a planned failover names a target it could
+	// not confirm beside the record's time and watermark (OPEN-2).
+	tieTakesTarget
+	// tieTakesIncoming takes the incoming record: the annotation writer
+	// and the planned terminal write.
+	tieTakesIncoming
+)
+
+// mergeFailoverRecord is the one merge rule of failover records: what is
+// kept when incoming is written over stored. The newer by
+// compareFailoverRecords wins; a tie is broken by tie. When the two are
+// the same event, the kept record takes the higher number of the two and
+// the other's watermark when it has none, so no copy loses either. Every
+// writer goes through it: the status write, the annotation writer, the
+// planned terminal write, the retired-manager carry and its stash, and
+// restore.
+func mergeFailoverRecord(stored, incoming FailoverRecord, tie failoverTie) FailoverRecord {
+	var out FailoverRecord
+	switch c := compareFailoverRecords(incoming, stored); {
+	case c > 0:
+		out = incoming
+	case c < 0:
+		out = stored
+	case tie == tieTakesIncoming:
+		out = incoming
+	case tie == tieTakesTarget:
+		out = stored
+		out.LastFailoverTarget = incoming.LastFailoverTarget
+	default:
+		out = stored
+	}
+	if stored.sameEvent(incoming) {
+		out.Sequence = max(stored.Sequence, incoming.Sequence)
+		if out.PromotionGtidExecuted == "" {
+			out.PromotionGtidExecuted = stored.PromotionGtidExecuted
+		}
+		if out.PromotionGtidExecuted == "" {
+			out.PromotionGtidExecuted = incoming.PromotionGtidExecuted
+		}
+	}
+	return out
 }
 
 // encodableWatermark is the watermark the annotation can carry: "" when it
@@ -79,29 +172,6 @@ func (r FailoverRecord) encodableWatermark() string {
 // they treat it as absent and write over it (K023).
 func failoverStampFutureDated(stored, now time.Time) bool {
 	return !now.IsZero() && !stored.IsZero() && stored.After(now.Add(FailoverClockSkewGrace))
-}
-
-// supersedes reports whether writing r over stored moves the out-of-band
-// record forward: stored is older (second precision), or as old with a
-// different target, or as old and the same but without a watermark r can
-// supply, or implausibly future-dated against now. An older or equal
-// record is never written over a newer one.
-func (r FailoverRecord) supersedes(stored FailoverRecord, now time.Time) bool {
-	at := r.LastFailover.UTC().Truncate(time.Second)
-	st := stored.LastFailover.UTC().Truncate(time.Second)
-	switch {
-	case stored.IsZero():
-		return true
-	case failoverStampFutureDated(st, now):
-		return true
-	case st.After(at):
-		return false
-	case st.Before(at):
-		return true
-	case stored.LastFailoverTarget != r.LastFailoverTarget:
-		return true
-	}
-	return stored.PromotionGtidExecuted == "" && r.encodableWatermark() != ""
 }
 
 // FailoverStateRecorder persists a FailoverRecord out of band from the CR
@@ -149,36 +219,55 @@ func NewAnnotationFailoverStateRecorderWithClock(c client.Client, reader client.
 
 // RecordFailoverState writes the record's annotations as a read-compare-
 // patch: an uncached read, then a merge patch conditioned on the read's
-// resourceVersion (MergeFromWithOptimisticLock). It writes only when rec
-// supersedes the stored record (FailoverRecord.supersedes) and is otherwise
-// a no-op success, so a late write from an older process can no longer
-// overwrite a newer record. A conflict re-reads and retries, at most
-// failoverStateConflictRetries times. Only the owned keys change; every
-// other annotation on the object is left alone.
+// resourceVersion (MergeFromWithOptimisticLock). What it writes is rec
+// merged over the stored record (mergeFailoverRecord, a tie taking rec), and
+// it writes nothing when that is the stored record, so a late write from an
+// older process can no longer overwrite a newer record. A corrupt or
+// implausibly future-dated stored record is no record (K023). A conflict
+// re-reads and retries, at most failoverStateConflictRetries times. Only
+// the owned keys change; every other annotation on the object is left
+// alone. A record without a number keeps the stored sequence annotation: its
+// binding no longer names the record, but its number still counts toward
+// the next promotion's (FailoverSequenceFloor).
 //
 // The zero record deletes the owned annotations unconditionally (an
 // intentional clear, see ClearFailoverState).
 func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Context, rec FailoverRecord) error {
-	var encoded map[string]string
-	if rec.LastFailover.IsZero() {
+	clearing := rec.LastFailover.IsZero()
+	if clearing {
 		if rec.LastFailoverTarget != "" {
 			return fmt.Errorf("failover-state record has target %q without a timestamp", rec.LastFailoverTarget)
 		}
-	} else {
-		var err error
-		if encoded, err = FailoverRecordAnnotations(rec); err != nil {
-			return err
-		}
+	} else if _, err := FailoverRecordAnnotations(rec); err != nil {
+		return err
 	}
+	rec.LastFailover = rec.LastFailover.UTC().Truncate(time.Second)
 	var lastErr error
 	for attempt := 0; attempt < failoverStateConflictRetries; attempt++ {
 		var cur v1beta1.MysqlFailoverGroup
 		if err := s.reader.Get(ctx, s.nn, &cur); err != nil {
 			return err
 		}
-		if encoded != nil {
-			// A corrupt stored record is overwritten: it is no record.
-			if stored, err := FailoverRecordFromAnnotations(cur.GetAnnotations()); err == nil && !rec.supersedes(stored, s.clock.Now()) {
+		var encoded map[string]string
+		if !clearing {
+			stored, err := FailoverRecordFromAnnotations(cur.GetAnnotations())
+			if err != nil || failoverStampFutureDated(stored.LastFailover, s.clock.Now()) {
+				stored = FailoverRecord{}
+			}
+			write := mergeFailoverRecord(stored, rec, tieTakesIncoming)
+			if write == stored {
+				return nil
+			}
+			if encoded, err = FailoverRecordAnnotations(write); err != nil {
+				return err
+			}
+			if raw, ok := cur.GetAnnotations()[v1beta1.FailoverSequenceAnnotation]; ok && write.Sequence == 0 {
+				if _, _, err := parseFailoverSequenceAnnotation(raw); err == nil {
+					encoded[v1beta1.FailoverSequenceAnnotation] = raw
+				}
+			}
+			if maps.Equal(encoded, ownedFailoverAnnotations(cur.GetAnnotations())) {
+				// The difference is a watermark too large to encode.
 				return nil
 			}
 		}
@@ -187,10 +276,9 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 		for k, v := range cur.GetAnnotations() {
 			ann[k] = v
 		}
-		delete(ann, v1beta1.LastFailoverAnnotation)
-		delete(ann, v1beta1.LastFailoverTargetAnnotation)
-		delete(ann, v1beta1.PromotionGtidExecutedAnnotation)
-		delete(ann, v1beta1.PromotionGtidExecutedForAnnotation)
+		for _, k := range failoverRecordAnnotationKeys {
+			delete(ann, k)
+		}
 		for k, v := range encoded {
 			ann[k] = v
 		}
@@ -202,6 +290,18 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 		lastErr = err
 	}
 	return fmt.Errorf("out-of-band failover record kept conflicting: %w", lastErr)
+}
+
+// ownedFailoverAnnotations is the subset of annotations the out-of-band
+// record owns.
+func ownedFailoverAnnotations(annotations map[string]string) map[string]string {
+	out := make(map[string]string, len(failoverRecordAnnotationKeys))
+	for _, k := range failoverRecordAnnotationKeys {
+		if v, ok := annotations[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // FailoverRecordAnnotations encodes a non-zero record exactly as the
@@ -222,7 +322,36 @@ func FailoverRecordAnnotations(rec FailoverRecord) (map[string]string, error) {
 		out[v1beta1.PromotionGtidExecutedAnnotation] = w
 		out[v1beta1.PromotionGtidExecutedForAnnotation] = failoverWatermarkBinding(rec.LastFailover, rec.LastFailoverTarget)
 	}
+	if rec.Sequence > 0 {
+		out[v1beta1.FailoverSequenceAnnotation] = strconv.FormatInt(rec.Sequence, 10) + " " +
+			failoverWatermarkBinding(rec.LastFailover, rec.LastFailoverTarget)
+	}
 	return out, nil
+}
+
+// failoverRecordAnnotationKeys are the annotations the out-of-band record
+// owns: every write replaces all of them, a clear deletes them.
+var failoverRecordAnnotationKeys = []string{
+	v1beta1.LastFailoverAnnotation,
+	v1beta1.LastFailoverTargetAnnotation,
+	v1beta1.PromotionGtidExecutedAnnotation,
+	v1beta1.PromotionGtidExecutedForAnnotation,
+	v1beta1.FailoverSequenceAnnotation,
+}
+
+// parseFailoverSequenceAnnotation splits a FailoverSequenceAnnotation
+// value into its sequence and its event binding.
+func parseFailoverSequenceAnnotation(raw string) (int64, string, error) {
+	seqText, binding, ok := strings.Cut(raw, " ")
+	if !ok {
+		return 0, "", fmt.Errorf("%s annotation %q is not `<sequence> <last-failover> <last-failover-target>`", v1beta1.FailoverSequenceAnnotation, raw)
+	}
+	seq, err := strconv.ParseInt(seqText, 10, 64)
+	if err != nil || !validFailoverSequence(seq) {
+		return 0, "", fmt.Errorf("%s annotation %q: the sequence is not an integer from 1 to %d", v1beta1.FailoverSequenceAnnotation, raw,
+			v1beta1.MaxFailoverSequence)
+	}
+	return seq, binding, nil
 }
 
 // ClearFailoverState deletes the out-of-band anti-flap annotations. Callers
@@ -269,11 +398,49 @@ func FailoverRecordFromAnnotations(annotations map[string]string) (FailoverRecor
 	rec.LastFailover = t.UTC().Truncate(time.Second)
 	// The watermark counts only when its binding names this event (K095):
 	// a writer that knows only the two failover keys can advance them
-	// beside an older event's watermark.
-	if annotations[v1beta1.PromotionGtidExecutedForAnnotation] == failoverWatermarkBinding(rec.LastFailover, rec.LastFailoverTarget) {
+	// beside an older event's watermark. The sequence is bound the same
+	// way: an operator from before it advances the record and leaves the
+	// older event's sequence behind.
+	binding := failoverWatermarkBinding(rec.LastFailover, rec.LastFailoverTarget)
+	if annotations[v1beta1.PromotionGtidExecutedForAnnotation] == binding {
 		rec.PromotionGtidExecuted = annotations[v1beta1.PromotionGtidExecutedAnnotation]
 	}
+	if raw, ok := annotations[v1beta1.FailoverSequenceAnnotation]; ok {
+		seq, seqBinding, err := parseFailoverSequenceAnnotation(raw)
+		if err != nil {
+			return FailoverRecord{}, err
+		}
+		if seqBinding == binding {
+			rec.Sequence = seq
+		}
+	}
 	return rec, nil
+}
+
+// FailoverSequenceFloor is the highest failover sequence fg holds: the
+// status record's, the annotation's whether or not its binding still names
+// the annotated event (an unbound one was written for an earlier event,
+// and a later promotion must still number above it), and the one an
+// unfinished Dragonfly upgrade recorded at its start (it supersedes itself
+// on a failover numbered above it). Copies EffectiveFailoverRecord ignores
+// (future-dated, naming a site no longer in spec, a status number without
+// a record) count too, for the same reason. A number that is not valid
+// (validFailoverSequence) counts as none.
+func FailoverSequenceFloor(fg *v1beta1.MysqlFailoverGroup) int64 {
+	var floor int64
+	if n := fg.Status.LastFailoverSequence(); validFailoverSequence(n) {
+		floor = n
+	}
+	if raw, ok := fg.GetAnnotations()[v1beta1.FailoverSequenceAnnotation]; ok {
+		if seq, _, err := parseFailoverSequenceAnnotation(raw); err == nil {
+			floor = max(floor, seq)
+		}
+	}
+	if up := dragonflyUpgradeStatus(fg); up != nil && up.FailoverSequence != nil && up.CompletionTime == nil &&
+		validFailoverSequence(*up.FailoverSequence) {
+		floor = max(floor, *up.FailoverSequence)
+	}
+	return floor
 }
 
 // failoverWatermarkBinding is the PromotionGtidExecutedForAnnotation value
@@ -285,11 +452,39 @@ func failoverWatermarkBinding(at time.Time, target string) string {
 // FailoverRecordFromStatus reads the status-subresource copy of the durable
 // anti-flap record.
 func FailoverRecordFromStatus(fg *v1beta1.MysqlFailoverGroup) FailoverRecord {
-	rec := FailoverRecord{LastFailoverTarget: fg.Status.LastFailoverTarget(), PromotionGtidExecuted: fg.Status.PromotionGtidExecuted()}
-	if fg.Status.LastFailoverTime() != nil && !fg.Status.LastFailoverTime().IsZero() {
-		rec.LastFailover = fg.Status.LastFailoverTime().Time.UTC().Truncate(time.Second)
+	return statusFailoverRecord(&fg.Status)
+}
+
+// statusFailoverRecord is FailoverRecordFromStatus for a status.
+func statusFailoverRecord(st *v1beta1.MysqlFailoverGroupStatus) FailoverRecord {
+	rec := FailoverRecord{LastFailoverTarget: st.LastFailoverTarget(), PromotionGtidExecuted: st.PromotionGtidExecuted()}
+	if st.LastFailoverTime() != nil && !st.LastFailoverTime().IsZero() {
+		rec.LastFailover = st.LastFailoverTime().Time.UTC().Truncate(time.Second)
+	}
+	// A number orders a record only beside the event it numbers: a status
+	// copy with a number and no time or target (a partial edit or restore)
+	// must not win over a complete annotation record by it. Its number
+	// still counts toward the next one (FailoverSequenceFloor).
+	if n := st.LastFailoverSequence(); validFailoverSequence(n) && !rec.LastFailover.IsZero() && rec.LastFailoverTarget != "" {
+		rec.Sequence = n
 	}
 	return rec
+}
+
+// setStatusFailoverRecord writes merged, the merge of a record over stored
+// (statusFailoverRecord of st, or the zero record for one K023 ignores),
+// to st.lastFailover; it leaves st alone when merged is stored.
+func setStatusFailoverRecord(st *v1beta1.MysqlFailoverGroupStatus, stored, merged FailoverRecord) {
+	if merged == stored {
+		return
+	}
+	var at *metav1.Time
+	if !merged.LastFailover.IsZero() {
+		t := metav1.NewTime(merged.LastFailover)
+		at = &t
+	}
+	st.SetLastFailover(at, merged.LastFailoverTarget, merged.PromotionGtidExecuted)
+	st.SetLastFailoverSequence(merged.Sequence)
 }
 
 // FailoverRecordReadError reports invalid durable copies while allowing the
@@ -310,6 +505,30 @@ func (e *FailoverRecordReadError) Error() string {
 // unpaired, or implausibly future-dated copies are ignored independently so
 // one bad path cannot poison the cooldown or discard the other good path.
 func EffectiveFailoverRecord(fg *v1beta1.MysqlFailoverGroup, now time.Time) (FailoverRecord, bool, error) {
+	statusRecord, oobRecord, err := safeFailoverRecordCopies(fg, now)
+	return NewerFailoverRecord(statusRecord, oobRecord), compareFailoverRecords(oobRecord, statusRecord) > 0, err
+}
+
+// failoverCooldownStart is when fg's anti-flap cooldown runs from: the
+// later stamp of its two safe copies (safeFailoverRecordCopies), zero
+// without history. The newer record is chosen by number
+// (EffectiveFailoverRecord), the cooldown by time: a number orders
+// records, it measures no elapsed time, and a copy stamped later by
+// another process's clock keeps the cooldown it had before records were
+// numbered.
+func failoverCooldownStart(fg *v1beta1.MysqlFailoverGroup, now time.Time) time.Time {
+	statusRecord, oobRecord, _ := safeFailoverRecordCopies(fg, now)
+	if oobRecord.LastFailover.After(statusRecord.LastFailover) {
+		return oobRecord.LastFailover
+	}
+	return statusRecord.LastFailover
+}
+
+// safeFailoverRecordCopies returns fg's status and out-of-band copies of the
+// failover record, each the zero record when it is malformed, unpaired,
+// implausibly future-dated or names a site no longer in spec (err says
+// which).
+func safeFailoverRecordCopies(fg *v1beta1.MysqlFailoverGroup, now time.Time) (FailoverRecord, FailoverRecord, error) {
 	statusRecord := FailoverRecordFromStatus(fg)
 	oobRecord, oobErr := FailoverRecordFromAnnotations(fg.GetAnnotations())
 	readErr := &FailoverRecordReadError{Annotations: oobErr}
@@ -336,12 +555,10 @@ func EffectiveFailoverRecord(fg *v1beta1.MysqlFailoverGroup, now time.Time) (Fai
 		oobRecord = FailoverRecord{}
 	}
 
-	winner := NewerFailoverRecord(statusRecord, oobRecord)
-	fromAnnotations := winner != statusRecord
 	if readErr.Status == nil && readErr.Annotations == nil {
-		return winner, fromAnnotations, nil
+		return statusRecord, oobRecord, nil
 	}
-	return winner, fromAnnotations, readErr
+	return statusRecord, oobRecord, readErr
 }
 
 func failoverTargetInSpec(fg *v1beta1.MysqlFailoverGroup, target string) bool {
@@ -353,30 +570,32 @@ func failoverTargetInSpec(fg *v1beta1.MysqlFailoverGroup, target string) bool {
 	return false
 }
 
-// NewerFailoverRecord returns whichever record was stamped later.
+// NewerFailoverRecord returns the newer of a and b by mergeFailoverRecord
+// (the higher number when both are numbered, otherwise the later stamp),
+// with the number and watermark of the other when they are the same event.
 //
 // The two durable paths fail independently, so either can be the fresher
 // one after a restart: status is ahead when the annotation write was
 // rejected, the annotation is ahead when the status write was. Ties go to
 // the first argument, which callers pass as the CR status copy — when both
-// carry the same instant they describe the same promotion.
+// carry the same number and instant they describe the same promotion.
 //
-// That tie rule rests on a precondition: no two promotions share a truncated
-// second. Both paths store second precision (see the annotation doc above),
-// so two promotions inside one second would be indistinguishable here, and a
-// tie between them would be broken arbitrarily rather than correctly — the
-// rehydrated LastFailoverTarget could name the earlier one. The precondition
-// holds because a promotion is several MySQL round-trips (fence, GTID wait,
+// For a pair ordered by time that tie rule rests on a precondition: no two
+// promotions share a truncated second. Both paths store second precision
+// (see the annotation doc above), so two unnumbered promotions inside one
+// second would be indistinguishable here, and a tie between them would be
+// broken arbitrarily rather than correctly — the rehydrated
+// LastFailoverTarget could name the earlier one. The precondition holds
+// because a promotion is several MySQL round-trips (fence, GTID wait,
 // writable grant) and the paths that can promote back to back — planned
 // switchover and the ordered-update handoff — each complete one before
 // starting the next. The exposure if it were ever violated is bounded to a
-// stale fencing target for one cooldown window: the timestamps are equal, so
-// the cooldown deadline itself is correct either way.
+// stale fencing target for one cooldown window: the timestamps are equal,
+// so the cooldown deadline itself is correct either way. Numbered records
+// do not need it: the group's sequencer gives each promotion of one
+// operator process its own number.
 func NewerFailoverRecord(a, b FailoverRecord) FailoverRecord {
-	if b.LastFailover.After(a.LastFailover) {
-		return b
-	}
-	return a
+	return mergeFailoverRecord(a, b, tieKeepsStored)
 }
 
 // plannedFailoverInternalAnnotations are the planned failover's
