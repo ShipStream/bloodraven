@@ -1310,14 +1310,17 @@ type RestoreInPlaceStatus struct {
 	// +optional
 	Scope *RestoreScope `json:"scope,omitempty"`
 
-	// ConfirmTokenUsed records the spec.restoreInPlace.confirm value of
-	// the most recent executed restore. Subsequent reconciles ignore
-	// any spec.confirm <= this value; a new restore requires a strictly
-	// greater RFC 3339 timestamp. It carries over unchanged while a newer
-	// request is running and when that request is rejected or cancelled,
-	// and it is kept when spec.restoreInPlace is removed. A run whose Job
-	// disappeared after spec.restoreInPlace was removed (JobLost) may
-	// have executed, so it records that run's confirm (RunConfirm).
+	// ConfirmTokenUsed records the last used spec.restoreInPlace.confirm
+	// value. Subsequent reconciles ignore any spec.confirm <= this value;
+	// a new restore requires a strictly greater RFC 3339 timestamp. A
+	// run's confirm is used when its Job ran or may have run, and also
+	// when the run ended without a Job because it could not use its
+	// source, could not stop its peers after the fence, had its scope
+	// edited or was cancelled by moving confirm back. It carries over
+	// unchanged while a newer request is running and when that request is
+	// refused before it was accepted (an invalid spec, a missing
+	// privilege) or cancelled by removing spec.restoreInPlace or by a
+	// change of the peer set.
 	// +optional
 	ConfirmTokenUsed string `json:"confirmTokenUsed,omitempty"`
 
@@ -1326,7 +1329,7 @@ type RestoreInPlaceStatus struct {
 	// before the restore Job is created is bound into it first, so it is
 	// always the confirm the Job runs with. It identifies the run after
 	// spec.restoreInPlace is removed. Empty once the run is terminal;
-	// ConfirmTokenUsed then records what executed.
+	// ConfirmTokenUsed then records the last used confirm.
 	// +optional
 	RunConfirm string `json:"runConfirm,omitempty"`
 
