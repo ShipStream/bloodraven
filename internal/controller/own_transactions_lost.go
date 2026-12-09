@@ -400,7 +400,9 @@ func (tm *TopologyManager) loadSiteIdentitiesInBackground(ctx context.Context) {
 	if !start {
 		return
 	}
+	tm.detachedWork.Add(1)
 	go func() {
+		defer tm.detachedWork.Done()
 		_ = tm.LoadSiteIdentities(ctx)
 		t.mu.Lock()
 		t.loading = false

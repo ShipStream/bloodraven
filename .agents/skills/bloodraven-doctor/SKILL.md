@@ -265,6 +265,10 @@ kubectl get mysqlfailovergroup -A -o jsonpath='{range .items[*]}{.metadata.names
 
 The administrator's controls are the annotations `bloodraven.shipstream.io/rollout-admit` (admit this group now) and `bloodraven.shipstream.io/rollout-release-slot` (this group's unfinished roll no longer holds the slot), and the chart value `rollout.pacing=false` (every group rolls at once). All three change which pods restart: state the blast radius and ask before proposing one. See [playbook 50](./references/troubleshooting_playbooks.md#50-pods-did-not-roll-after-an-operator-upgrade-or-the-paced-rollout-is-halted).
 
+### 7e. No leader for about 15 seconds after an operator rollout
+
+A stopping operator pod releases its leader Lease once its leader-only work has returned, and the next pod takes over within about 2 seconds. When it logs WARN `leader lease kept: leader-only work is still running` instead, the next pod waits for the Lease to expire (up to 15 seconds). The log is in the **outgoing** pod, which the rollout deletes: read it while the rollout runs (`kubectl logs -n <operator-namespace> <old-pod> -f`) or from your retained logs; `support-bundle.sh` taken afterwards does not have it. The upgrade to the first release that releases the Lease, and a rollback to one that does not, always wait for the expiry. The [alert matrix](./references/alert_runbook_matrix.md) row for this WARN tells the two triggers apart (a stop that took longer than 10 seconds, or a failed renewal). Never delete or edit the leader election Lease `bloodraven.shipstream.io`.
+
 ### 8. Tenant database pending, adoption refused or account cleanup skipped
 
 - **Not a failure**: a `MysqlDatabase` `Pending` with `Ready=False/GroupNotYetCreated` waits for the `MysqlFailoverGroup` named by `spec.failoverGroupRef` to exist, and proceeds on its own once it does. Check the name and namespace if the group should already exist.
