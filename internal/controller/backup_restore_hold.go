@@ -42,7 +42,7 @@ import (
 // while restore pods of that group name still run. Because the pin is
 // persisted before the stamp and every attempt takes a new hold ID, a hold
 // never turns live again once it was seen dead, so a dead hold can be
-// stripped at any time (stripDeadRestoreHolds, stripDeadHolds): nothing
+// stripped at any time (stripDeadLiveHolds, stripDeadHolds): nothing
 // leaks when the operator restarts between any two steps, the group is
 // deleted mid-restore, or a release is lost.
 
@@ -308,21 +308,32 @@ func splitReaders(refs []artifactReader) (verifications, restores []artifactRead
 	return verifications, restores
 }
 
-// stripDeadRestoreHolds removes the restore holds on a live backup whose
-// restore can no longer read it: the restore ended and its release was
-// lost, or the restoring group was deleted. A hold that is still live is
-// left, and the returned duration says when to look again.
+// stripDeadLiveHolds removes the dead read holds on a live backup: its
+// restore holds whose restore can no longer read it (the restore ended and
+// its release was lost, or the restoring group was deleted) and, on a
+// backup whose spec.retentionPolicy is Keep, its verification holds whose
+// verification can no longer read it (for example one whose finalizer was
+// removed by hand). A hold that is still live is left, and the returned
+// duration says when to look again.
 //
-// A dead hold protects nothing (readers are decided by liveness, not by
-// the annotation), so this only keeps the backup's metadata honest and
-// lets the removal's update event start the retention pass that was
-// deferred. The patch carries the resourceVersion this pass read, so a hold
-// stamped since is never dropped.
-func (r *MysqlBackupReconciler) stripDeadRestoreHolds(ctx context.Context, backup *v1beta1.MysqlBackup) (time.Duration, error) {
-	if !backupHasRestoreHold(backup) {
+// On any other live backup a dead hold protects nothing (readers are
+// decided by liveness, not by the annotation), so stripping it only keeps
+// the backup's metadata honest and lets the removal's update event start
+// the retention pass that was deferred. On a kept backup a stamped hold
+// is what keeps its binlogs in the PITR cutoff (resolvePITRCutoff trusts
+// the stamp so that it makes no live LISTs), so a dead one would hold the
+// archive for as long as the backup is kept. The patch carries the
+// resourceVersion this pass read, so a hold stamped since is never
+// dropped.
+func (r *MysqlBackupReconciler) stripDeadLiveHolds(ctx context.Context, backup *v1beta1.MysqlBackup) (time.Duration, error) {
+	prefixes := []string{v1beta1.RestoreHoldAnnotationPrefix}
+	if backup.KeptByPolicy() {
+		prefixes = append(prefixes, v1beta1.VerificationHoldAnnotationPrefix)
+	}
+	if !backupHasHold(backup, prefixes) {
 		return 0, nil
 	}
-	dead, err := deadHoldKeys(ctx, r.apiReader(), backup, v1beta1.RestoreHoldAnnotationPrefix)
+	dead, err := deadHoldKeys(ctx, r.apiReader(), backup, prefixes...)
 	if err != nil {
 		return restoreHoldRecheck, err
 	}
@@ -335,14 +346,42 @@ func (r *MysqlBackupReconciler) stripDeadRestoreHolds(ctx context.Context, backu
 			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
 				return restoreHoldRetry, nil
 			}
-			return restoreHoldRecheck, fmt.Errorf("remove dead restore holds: %w", err)
+			return restoreHoldRecheck, fmt.Errorf("remove dead read holds: %w", err)
 		}
-		log.FromContext(ctx).Info("removed dead restore holds", "namespace", backup.Namespace, "backup", backup.Name, "holds", dead)
+		// One line per kind: the verification line's fields are a log
+		// contract.
+		var verifications, restores []string
+		for _, key := range dead {
+			if strings.HasPrefix(key, v1beta1.RestoreHoldAnnotationPrefix) {
+				restores = append(restores, key)
+			} else {
+				verifications = append(verifications, key)
+			}
+		}
+		if len(verifications) > 0 {
+			log.FromContext(ctx).Info("removed dead verification holds", "namespace", backup.Namespace, "backup", backup.Name, "holds", verifications)
+		}
+		if len(restores) > 0 {
+			log.FromContext(ctx).Info("removed dead restore holds", "namespace", backup.Namespace, "backup", backup.Name, "holds", restores)
+		}
 	}
-	if backupHasRestoreHold(backup) {
+	if backupHasHold(backup, prefixes) {
 		return restoreHoldRecheck, nil
 	}
 	return 0, nil
+}
+
+// backupHasHold reports whether the backup carries a hold annotation with
+// one of prefixes.
+func backupHasHold(b *v1beta1.MysqlBackup, prefixes []string) bool {
+	for key := range b.Annotations {
+		for _, p := range prefixes {
+			if strings.HasPrefix(key, p) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // restoreHoldReader is the uncached reader hold decisions are made with.
@@ -538,7 +577,7 @@ func (r *MysqlFailoverGroupReconciler) recordRestorePin(ctx context.Context, fg,
 // terminal status it reads was persisted by an earlier one. A release that
 // cannot finish yet (pods still stopping, a conflict) is not waited for:
 // the hold is dead once the pods stop, and the backup's reconciler strips
-// it (stripDeadRestoreHolds).
+// it (stripDeadLiveHolds).
 func (r *MysqlFailoverGroupReconciler) releaseTerminalRestoreHold(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, kind string) {
 	for _, run := range groupRestoreRuns(fg) {
 		if run.kind != kind || !run.terminal || run.ref == nil || run.ref.HoldID == "" {
