@@ -261,6 +261,12 @@ type MysqlFailoverGroupSpec struct {
 	// +optional
 	PlannedFailover *PlannedFailoverSpec `json:"plannedFailover,omitempty"`
 
+	// Deployment configures how the deployment API (/deploy/v1) admits
+	// coordination for this group. Omitted keeps the defaults of every
+	// field.
+	// +optional
+	Deployment *DeploymentAPISpec `json:"deployment,omitempty"`
+
 	// Dragonfly configures an optional per-site Dragonfly cluster
 	// co-managed with MySQL. When omitted or disabled, no Dragonfly
 	// resources are created.
@@ -350,6 +356,41 @@ type SplitBrainPolicySpec struct {
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +kubebuilder:validation:XValidation:rule="self.all(x, self.filter(y, y == x).size() == 1)",message="splitBrainPolicy.sitePriorities entries must be unique"
 	SitePriorities []string `json:"sitePriorities,omitempty"`
+}
+
+// DeploymentAPISpec configures the deployment API's admission policy for
+// one group.
+type DeploymentAPISpec struct {
+	// AdmitDuringNonActiveRecovery keeps the group stable for the
+	// deployment API, so it grants new leases, while the only recovery in
+	// the group is that of sites other than the active site: an old
+	// primary holding divergent transactions that waits for its reclone,
+	// a site that lacks transactions it issued itself, an old primary
+	// being reattached as a replica, a replica whose replication is not
+	// running or whose source cannot be corrected, or an unreachable
+	// replica. The active site must be writable and healthy, and anything
+	// else that makes the group unstable still refuses: a planned
+	// failover, an ordered update, a restore and its peer reclones, a
+	// Dragonfly upgrade or Dragonfly problem, a clone in progress or one
+	// that failed, a site in an unknown or writable state other than the
+	// active one, a source-convergence wait the operator itself holds, a
+	// topology change not yet persisted or observed, and any recovery or
+	// divergence on the active site. The deployment API lists the waived
+	// sites in nonActiveRecovery.
+	//
+	// The cost is redundancy: schema changes then run while the waived
+	// sites cannot take over, so a failure of the active site during the
+	// recovery has no failover target among them. Default: false (any
+	// site's recovery makes the group unstable).
+	// +optional
+	AdmitDuringNonActiveRecovery bool `json:"admitDuringNonActiveRecovery,omitempty"`
+}
+
+// AdmitsDuringNonActiveRecovery reports whether the group's deployment
+// admission waives the recovery of non-active sites
+// (spec.deployment.admitDuringNonActiveRecovery).
+func (s *MysqlFailoverGroupSpec) AdmitsDuringNonActiveRecovery() bool {
+	return s.Deployment != nil && s.Deployment.AdmitDuringNonActiveRecovery
 }
 
 // ReplicationSpec configures replication health monitoring.

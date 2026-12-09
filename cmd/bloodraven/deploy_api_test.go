@@ -854,7 +854,7 @@ func TestDeployGroupResponseReplicationRunning(t *testing.T) {
 	}
 	running := func(fg *v1beta1.MysqlFailoverGroup) (bool, int64) {
 		t.Helper()
-		health := deployGroupResponse(fg, nil, "")["health"].(map[string]any)
+		health := deployGroupResponse(fg, nil, "", nil)["health"].(map[string]any)
 		return health["replicationRunning"].(bool), health["replicationLagSeconds"].(int64)
 	}
 	for _, tc := range []struct {
@@ -920,6 +920,55 @@ func TestDeployAPIIgnoresActiveSiteSourceConvergence(t *testing.T) {
 		t.Fatalf("follower's Pending did not set recoveryPending: %v", health)
 	}
 	f.grant(t, "migration", "op2", "tenant", 30, 423)
+}
+
+// TestDeployAPINonActiveRecovery pins #323 over the HTTP path: a divergent
+// old primary awaiting its reclone gates the group by default, and with
+// spec.deployment.admitDuringNonActiveRecovery the group is stable, lists
+// the site in nonActiveRecovery, keeps health.recoveryPending, and grants
+// leases. nonActiveRecovery is an empty list otherwise, never null.
+func TestDeployAPINonActiveRecovery(t *testing.T) {
+	f := newDeployAPIFixture(t)
+	response := f.request(t, "GET", deployTestPath, "", "", 200)
+	if got, ok := response["nonActiveRecovery"].([]any); !ok || len(got) != 0 {
+		t.Fatalf("healthy group: nonActiveRecovery = %#v, want []", response["nonActiveRecovery"])
+	}
+
+	pdx := &f.group.Status.Sites[1]
+	pdx.Replication, pdx.RecoveryState, pdx.DivergenceDetectedBy = v1beta1.SiteReplicationBroken, v1beta1.RecoveryStateBlocked, v1beta1.DivergenceDetectorOldPrimaryRecovery
+	f.group.Status.Conditions = []metav1.Condition{
+		{Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse, Reason: v1beta1.ReasonReplicationUnhealthy, LastTransitionTime: metav1.NewTime(f.now)},
+		{Type: v1beta1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonDivergentTransactions, LastTransitionTime: metav1.NewTime(f.now)},
+		{Type: v1beta1.ConditionRecoveryPending, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonDivergentTransactions, LastTransitionTime: metav1.NewTime(f.now)},
+	}
+	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	response = f.request(t, "GET", deployTestPath, "", "", 200)
+	if response["stable"] != false || response["unstableReason"] != v1beta1.ReasonDivergentTransactions {
+		t.Fatalf("policy off: %v", response)
+	}
+	if got, ok := response["nonActiveRecovery"].([]any); !ok || len(got) != 0 {
+		t.Fatalf("policy off: nonActiveRecovery = %#v, want []", response["nonActiveRecovery"])
+	}
+	f.grant(t, "migration", "op1", "tenant", 30, 423)
+
+	f.group.Spec.Deployment = &v1beta1.DeploymentAPISpec{AdmitDuringNonActiveRecovery: true}
+	if err := f.client.Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	response = f.request(t, "GET", deployTestPath, "", "", 200)
+	if response["stable"] != true || response["unstableReason"] != "" {
+		t.Fatalf("policy on: %v", response)
+	}
+	want := []any{map[string]any{"site": "pdx", "reason": string(v1beta1.RecoveryStateBlocked)}}
+	if !reflect.DeepEqual(response["nonActiveRecovery"], want) {
+		t.Fatalf("policy on: nonActiveRecovery = %#v, want %#v", response["nonActiveRecovery"], want)
+	}
+	if health := response["health"].(map[string]any); health["recoveryPending"] != true || health["replicationRunning"] != false {
+		t.Fatalf("policy on: health hides the recovery: %v", health)
+	}
+	f.grant(t, "migration", "op1", "tenant", 30, 201)
 }
 
 // TestDeployAPIActiveSiteObservation pins #324: the group GET reports the

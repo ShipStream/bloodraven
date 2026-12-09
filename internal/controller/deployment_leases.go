@@ -158,7 +158,35 @@ func (m *DeploymentLeaseManager) holdClaimed(fg *v1beta1.MysqlFailoverGroup) boo
 // from it), is "AutomaticFailoverHeld": unlike a run it does not end by
 // itself.
 func (m *DeploymentLeaseManager) UnstableReason(fg *v1beta1.MysqlFailoverGroup) string {
-	reason := DeploymentUnstableReason(fg)
+	return m.unstableReason(fg, DeploymentUnstableReason(fg))
+}
+
+// AdmissionReason is UnstableReason under the group's admission policy, the
+// stability the deployment API serves and grants leases by. With
+// spec.deployment.admitDuringNonActiveRecovery it waives the recovery of
+// sites other than the active site (deploymentStability) and returns them
+// when the group is stable only because of it. A waiver also requires that
+// the operator records no group refusal (an unreadable payload, a workload
+// it cannot update): a divergence or own-loss report outranks a refusal in
+// Degraded, so the condition alone would not show it. Without the policy
+// it is UnstableReason.
+func (m *DeploymentLeaseManager) AdmissionReason(fg *v1beta1.MysqlFailoverGroup) (string, []NonActiveSiteRecovery) {
+	reason, waived := deploymentStability(fg, fg.Spec.AdmitsDuringNonActiveRecovery())
+	if reason = m.unstableReason(fg, reason); reason != "" {
+		return reason, nil
+	}
+	if len(waived) > 0 {
+		if refused := m.refusalReason(fg); refused != "" {
+			return refused, nil
+		}
+	}
+	return "", waived
+}
+
+// unstableReason overlays reason, a DeploymentUnstableReason result, with
+// the planned-failover claim slot, the automation hold and a workload
+// refusal.
+func (m *DeploymentLeaseManager) unstableReason(fg *v1beta1.MysqlFailoverGroup, reason string) string {
 	switch reason {
 	case v1beta1.UnstableReasonDeploymentRevocationPending, v1beta1.UnstableReasonInitializing, v1beta1.UnstableReasonNoPrimary, v1beta1.UnstableReasonPlannedFailover:
 		return reason
@@ -188,6 +216,21 @@ func (m *DeploymentLeaseManager) workloadRefused(fg *v1beta1.MysqlFailoverGroup)
 		return false
 	}
 	return len((*report).keys(client.ObjectKeyFromObject(fg), workloadRefusalPrefix)) > 0
+}
+
+// refusalReason returns the Degraded reason of fg's group refusals, ranked
+// as refusalReasonRank ranks them, or "" when there is none or no runner
+// reports them. A refusal is a workload selector mismatch or an unreadable
+// payload; anything but the first is reported as the second.
+func (m *DeploymentLeaseManager) refusalReason(fg *v1beta1.MysqlFailoverGroup) string {
+	report := m.refusals.Load()
+	if report == nil || (*report).keys == nil || len((*report).keys(client.ObjectKeyFromObject(fg), "")) == 0 {
+		return ""
+	}
+	if m.workloadRefused(fg) {
+		return v1beta1.ReasonWorkloadSelectorMismatch
+	}
+	return v1beta1.ReasonMetadataVersionUnsupported
 }
 
 func deploymentLeaseName(group, kind, operation string) string {
@@ -472,43 +515,78 @@ func orderedUpdateInProgress(fg *v1beta1.MysqlFailoverGroup) bool {
 }
 
 // DeploymentUnstableReason mirrors the companion API stability contract.
+// It ignores spec.deployment: the rollout pacer and every other caller that
+// needs the group fully redundant use it as it is. The deployment API
+// applies the group's policy (DeploymentLeaseManager.AdmissionReason).
 func DeploymentUnstableReason(fg *v1beta1.MysqlFailoverGroup) string {
+	reason, _ := deploymentStability(fg, false)
+	return reason
+}
+
+// NonActiveSiteRecovery is a site other than the active site whose recovery
+// spec.deployment.admitDuringNonActiveRecovery waived, with the reason that
+// would otherwise make the group unstable (an unstableReason value).
+type NonActiveSiteRecovery struct {
+	Site   string `json:"site"`
+	Reason string `json:"reason"`
+}
+
+// deploymentStability is DeploymentUnstableReason. With waive it applies
+// spec.deployment.admitDuringNonActiveRecovery: the recovery of sites other
+// than the active site (nonActiveRecoveryReason) no longer makes the group
+// unstable, and those sites are returned when nothing else does. A waiver
+// fails closed. Every check before the conditions is unchanged; a True
+// Degraded, RecoveryPending or Bootstrapping condition is waived only for a
+// reason the waived sites explain (conditionExplained); Ready=False only
+// for ReplicationUnhealthy that a waived core site explains; and every site
+// not waived passes the per-site checks as it does without the policy, so
+// only the active site is writable and no site is unclassified. That last
+// part is what makes the waiver safe: Degraded is last-writer-wins, and the
+// per-site replication reasons overwrite a topology alert (SplitBrain,
+// NoPrimary, TotalLoss) that the per-site states rule out on their own.
+func deploymentStability(fg *v1beta1.MysqlFailoverGroup, waive bool) (string, []NonActiveSiteRecovery) {
 	if _, pending := fg.Annotations[v1beta1.RevokeDeploymentLeasesAnnotation]; pending {
-		return v1beta1.UnstableReasonDeploymentRevocationPending
+		return v1beta1.UnstableReasonDeploymentRevocationPending, nil
 	}
 	if fg.Status.ActiveSite == "" {
 		ready := apimeta.FindStatusCondition(fg.Status.Conditions, v1beta1.ConditionReady)
 		switch {
 		case ready != nil && ready.Reason == v1beta1.ReasonInitializing:
-			return v1beta1.UnstableReasonInitializing
+			return v1beta1.UnstableReasonInitializing, nil
 		case ready != nil && ready.Reason == v1beta1.ReasonPlannedWritePause:
 			// The operator paused writes itself. The operation that did it
 			// is the reason, as it is before and after the pause:
 			// PlannedFailover or OrderedUpdate below, or NotReady when
 			// status no longer shows either.
 		default:
-			return v1beta1.UnstableReasonNoPrimary
+			return v1beta1.UnstableReasonNoPrimary, nil
 		}
 	}
 	if plannedFailoverActive(fg) {
-		return v1beta1.UnstableReasonPlannedFailover
+		return v1beta1.UnstableReasonPlannedFailover, nil
 	}
 	if orderedUpdateInProgress(fg) {
-		return v1beta1.UnstableReasonOrderedUpdate
+		return v1beta1.UnstableReasonOrderedUpdate, nil
 	}
 	if restoreInFlight(fg) || (fg.Status.Restore != nil && fg.Status.Restore.Phase != "" && fg.Status.Restore.Phase != v1beta1.BackupPhaseSucceeded && fg.Status.Restore.Phase != v1beta1.BackupPhaseFailed) {
-		return v1beta1.UnstableReasonRestore
+		return v1beta1.UnstableReasonRestore, nil
 	}
 	if d := fg.Status.Dragonfly; d != nil && d.Upgrade != nil && d.Upgrade.Phase != "" && d.Upgrade.Phase != v1beta1.DragonflyUpgradePhaseSucceeded && d.Upgrade.Phase != v1beta1.DragonflyUpgradePhaseFailed {
-		return v1beta1.UnstableReasonDragonflyUpgrade
+		return v1beta1.UnstableReasonDragonflyUpgrade, nil
 	}
 	if d := fg.Status.Dragonfly; d != nil {
 		if reason, ok := dragonflyUnstableReasons[d.Phase]; ok {
-			return reason
+			return reason, nil
 		}
 	}
 	if s := fg.Status.RestoreInPlace; s != nil && s.Phase != v1beta1.RestoreInPlaceSucceeded && s.Phase != v1beta1.RestoreInPlaceFailed && s.Phase != "" {
-		return v1beta1.UnstableReasonRestoreInPlace
+		return v1beta1.UnstableReasonRestoreInPlace, nil
+	}
+	// The sites whose recovery the policy waives. Without the policy, or
+	// with nothing to waive, every check below is the default one.
+	var waived []recoveringSite
+	if waive && fg.Status.ActiveSite != "" {
+		waived = nonActiveRecoveries(fg)
 	}
 	auditOnly := divergenceIsReplicaAuditOnly(fg)
 	for _, name := range []string{v1beta1.ConditionDegraded, v1beta1.ConditionRecoveryPending, v1beta1.ConditionBootstrapping} {
@@ -525,22 +603,34 @@ func DeploymentUnstableReason(fg *v1beta1.MysqlFailoverGroup) string {
 			if c.Reason == v1beta1.ReasonDivergentTransactions && (name == v1beta1.ConditionDegraded || auditOnly) {
 				continue
 			}
+			if conditionExplained(name, c.Reason, waived) {
+				continue
+			}
 			// RecoveryPending summarizes one site. When it names a
 			// replica's divergence but another site's recovery is what
 			// gates, report that site's state instead.
 			if name == v1beta1.ConditionRecoveryPending && c.Reason == v1beta1.ReasonDivergentTransactions {
 				if reason := gatingRecoveryState(fg); reason != "" {
-					return reason
+					return reason, nil
 				}
 			}
 			if c.Reason != "" {
-				return c.Reason
+				return c.Reason, nil
 			}
-			return name
+			return name, nil
 		}
 	}
+	readyWaived := false
 	if c := apimeta.FindStatusCondition(fg.Status.Conditions, v1beta1.ConditionReady); c == nil || c.Status != metav1.ConditionTrue {
-		return v1beta1.UnstableReasonNotReady
+		// Ready=False/ReplicationUnhealthy means a site is writable and a
+		// core follower does not replicate or is not source-converged. It
+		// is waived when a waived core site explains it; every core
+		// follower that is not waived must then be converged below, as
+		// Ready=True would have shown.
+		if c == nil || c.Status != metav1.ConditionFalse || c.Reason != v1beta1.ReasonReplicationUnhealthy || !waivesCoreSite(fg, waived) {
+			return v1beta1.UnstableReasonNotReady, nil
+		}
+		readyWaived = true
 	}
 	for _, configured := range fg.Spec.Sites {
 		found := false
@@ -551,35 +641,199 @@ func DeploymentUnstableReason(fg *v1beta1.MysqlFailoverGroup) string {
 			}
 		}
 		if !found {
-			return v1beta1.UnstableReasonSiteNotObserved
+			return v1beta1.UnstableReasonSiteNotObserved, nil
 		}
 	}
 	for _, s := range fg.Status.Sites {
+		if isWaived(waived, s.Name) {
+			continue
+		}
 		if s.Name == fg.Status.ActiveSite && s.State != v1beta1.SiteStateWritable {
-			return v1beta1.UnstableReasonNoPrimary
+			return v1beta1.UnstableReasonNoPrimary, nil
 		}
 		if s.Name != fg.Status.ActiveSite && s.State != v1beta1.SiteStateReadOnly {
-			return v1beta1.UnstableReasonSiteNotReady
+			return v1beta1.UnstableReasonSiteNotReady, nil
 		}
 		if s.Name != fg.Status.ActiveSite && restoreReclonePending(fg, s.Name) {
 			// Held out of failover and replication until its
 			// post-restore reclone.
-			return v1beta1.UnstableReasonRestoreReclonePending
+			return v1beta1.UnstableReasonRestoreReclonePending, nil
 		}
 		if s.RecoveryState != "" && !(s.RecoveryState == v1beta1.RecoveryStateBlocked && s.DivergenceDetectedBy == divergenceDetectedByAudit) {
-			return string(s.RecoveryState)
+			return string(s.RecoveryState), nil
 		}
 		// Only a follower has a source. The active site's fields are
 		// cleared when it becomes active; a status written by an older
 		// operator can still carry its follower-era Pending (#319).
 		if reason, ok := sourceConvergenceUnstableReasons[s.SourceConvergenceState]; ok && s.Name != fg.Status.ActiveSite {
-			return reason
+			return reason, nil
 		}
 		if s.Name != fg.Status.ActiveSite && !s.Replication.Running() {
-			return v1beta1.UnstableReasonReplicationNotRunning
+			return v1beta1.UnstableReasonReplicationNotRunning, nil
+		}
+		if readyWaived && s.Name != fg.Status.ActiveSite && !isReadOnlyReader(fg, s.Name) && s.SourceConvergenceState != v1beta1.SourceConvergenceConverged {
+			return v1beta1.UnstableReasonNotReady, nil
 		}
 	}
+	if len(waived) == 0 {
+		return "", nil
+	}
+	out := make([]NonActiveSiteRecovery, len(waived))
+	for i, w := range waived {
+		out[i] = NonActiveSiteRecovery{Site: w.status.Name, Reason: w.reason}
+	}
+	return "", out
+}
+
+// recoveringSite is a site whose recovery the admission policy waives:
+// its status entry and the reason it would otherwise gate with.
+type recoveringSite struct {
+	status v1beta1.SiteStatus
+	reason string
+}
+
+// nonActiveRecoveries returns the sites other than the active site whose
+// recovery spec.deployment.admitDuringNonActiveRecovery waives, in status
+// order.
+func nonActiveRecoveries(fg *v1beta1.MysqlFailoverGroup) []recoveringSite {
+	var out []recoveringSite
+	for _, s := range fg.Status.Sites {
+		if s.Name == fg.Status.ActiveSite || fg.Spec.SiteByName(s.Name) == nil {
+			continue
+		}
+		if reason := nonActiveRecoveryReason(fg, s); reason != "" {
+			out = append(out, recoveringSite{status: s, reason: reason})
+		}
+	}
+	return out
+}
+
+// nonActiveRecoveryReason returns the unstableReason of s, a site other
+// than the active site, when its recovery is its own and the policy waives
+// it, and "" otherwise. Only a site observed read-only or unreachable
+// qualifies: a writable one is a second primary, an unclassified one may
+// be. A site awaiting its post-restore reclone belongs to the restore, and
+// a source-convergence wait the operator holds itself (SourceMismatch while
+// another operation suppresses it, RestorePeerHold) to that operation, so
+// neither qualifies. What qualifies, in this order:
+//   - a recovery state other than a replica-audit report (RecoveryBlocked,
+//     an old primary's divergence; RecloneRequired, its own transactions
+//     lost; RecoveryInProgress, being reattached as a replica);
+//   - an unreachable site (SiteNotReady);
+//   - a source the operator could not correct: the follower holds
+//     transactions the primary lacks (Blocked/GTIDDiverged), its status
+//     could not be read or the correction failed (Pending/ProbeFailed,
+//     Pending/MutationFailed);
+//   - replication that does not run (ReplicationNotRunning).
+func nonActiveRecoveryReason(fg *v1beta1.MysqlFailoverGroup, s v1beta1.SiteStatus) string {
+	if s.State != v1beta1.SiteStateReadOnly && s.State != v1beta1.SiteStateUnreachable {
+		return ""
+	}
+	if restoreReclonePending(fg, s.Name) {
+		return ""
+	}
+	if s.RecoveryState != "" && !(s.RecoveryState == v1beta1.RecoveryStateBlocked && s.DivergenceDetectedBy == divergenceDetectedByAudit) {
+		return string(s.RecoveryState)
+	}
+	if s.State == v1beta1.SiteStateUnreachable {
+		return v1beta1.UnstableReasonSiteNotReady
+	}
+	switch s.SourceConvergenceState {
+	case v1beta1.SourceConvergenceBlocked:
+		if s.SourceConvergenceReason == v1beta1.SourceReasonGTIDDiverged {
+			return v1beta1.UnstableReasonSourceConvergenceBlocked
+		}
+		return ""
+	case v1beta1.SourceConvergencePending:
+		if s.SourceConvergenceReason == v1beta1.SourceReasonProbeFailed || s.SourceConvergenceReason == v1beta1.SourceReasonMutationFailed {
+			return v1beta1.UnstableReasonSourceConvergencePending
+		}
+		return ""
+	}
+	if !s.Replication.Running() {
+		return v1beta1.UnstableReasonReplicationNotRunning
+	}
 	return ""
+}
+
+// conditionExplained reports whether the waived sites explain a True
+// condition of type name with reason: each waivable reason names a
+// per-site problem, and one of the waived sites must have it. A reason not
+// listed here (a topology alert, a refusal, BootstrapFailed, a clone in
+// progress, RestoreReclonePending, a reason added later) is never waived.
+// BootstrapFailed and Bootstrapping stay because a clone involves the
+// active site as its donor, so its failure or progress is not the
+// recipient's alone. The replication reasons are read only from sites
+// observed read-only, which the per-site checks keep non-active.
+func conditionExplained(name, reason string, waived []recoveringSite) bool {
+	has := func(match func(s v1beta1.SiteStatus) bool) bool {
+		for _, w := range waived {
+			if match(w.status) {
+				return true
+			}
+		}
+		return false
+	}
+	recovery := func(state v1beta1.SiteRecoveryState) bool {
+		return has(func(s v1beta1.SiteStatus) bool { return s.RecoveryState == state })
+	}
+	switch name {
+	case v1beta1.ConditionRecoveryPending:
+		switch reason {
+		case v1beta1.ReasonRecoveryInProgress:
+			return recovery(v1beta1.RecoveryStateInProgress)
+		case v1beta1.ReasonDivergentTransactions:
+			return recovery(v1beta1.RecoveryStateBlocked)
+		case v1beta1.ReasonOwnTransactionsLost:
+			return recovery(v1beta1.RecoveryStateRecloneRequired)
+		}
+	case v1beta1.ConditionDegraded:
+		switch reason {
+		case v1beta1.ReasonReplicationBroken, v1beta1.ReasonReplicationError:
+			return has(func(s v1beta1.SiteStatus) bool {
+				return s.State == v1beta1.SiteStateReadOnly && !s.Replication.Running()
+			})
+		case v1beta1.ReasonReplicationSourceMismatch:
+			return has(func(s v1beta1.SiteStatus) bool {
+				return s.State == v1beta1.SiteStateReadOnly && s.SourceConvergenceState != v1beta1.SourceConvergenceConverged
+			})
+		case v1beta1.ReasonSiteUnhealthy:
+			return has(func(s v1beta1.SiteStatus) bool { return s.State == v1beta1.SiteStateUnreachable })
+		case v1beta1.ReasonOwnTransactionsLost:
+			return has(func(s v1beta1.SiteStatus) bool {
+				return s.LostGtid != "" || s.RecoveryState == v1beta1.RecoveryStateRecloneRequired
+			})
+		}
+	}
+	return false
+}
+
+// waivesCoreSite reports whether a waived site takes part in core
+// readiness (any role but ReadOnly): only such a site can explain
+// Ready=False/ReplicationUnhealthy.
+func waivesCoreSite(fg *v1beta1.MysqlFailoverGroup, waived []recoveringSite) bool {
+	for _, w := range waived {
+		if !isReadOnlyReader(fg, w.status.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWaived(waived []recoveringSite, site string) bool {
+	for _, w := range waived {
+		if w.status.Name == site {
+			return true
+		}
+	}
+	return false
+}
+
+// isReadOnlyReader reports whether the spec names site as a ReadOnly
+// reader, which core readiness leaves out.
+func isReadOnlyReader(fg *v1beta1.MysqlFailoverGroup, site string) bool {
+	s := fg.Spec.SiteByName(site)
+	return s != nil && s.IsReadOnlyReader()
 }
 
 // dragonflyUnstableReasons maps each Dragonfly phase that makes the group
@@ -688,7 +942,7 @@ func (m *DeploymentLeaseManager) Grant(ctx context.Context, fg *v1beta1.MysqlFai
 		metrics.DeployLeaseGrantsTotal.WithLabelValues(fg.Name, kind, "unstable").Inc()
 		return DeploymentLeaseResult{}, err
 	}
-	if reason := m.UnstableReason(fg); reason != "" {
+	if reason, _ := m.AdmissionReason(fg); reason != "" {
 		metrics.DeployLeaseGrantsTotal.WithLabelValues(fg.Name, kind, "unstable").Inc()
 		return DeploymentLeaseResult{}, &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: reason, RetryAfterSeconds: 1}
 	}
@@ -870,7 +1124,7 @@ func (m *DeploymentLeaseManager) validateWrite(ctx context.Context, fg *v1beta1.
 		return &DeploymentLeaseError{Status: 409, Code: "revoked", Reason: v1beta1.DeploymentLeaseRevokedTopologyChanged, TopologyGeneration: fresh.Status.TopologyGeneration}
 	}
 	if grant {
-		if reason := m.UnstableReason(fresh); reason != "" {
+		if reason, _ := m.AdmissionReason(fresh); reason != "" {
 			return &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: reason, RetryAfterSeconds: 1}
 		}
 	}
@@ -896,7 +1150,7 @@ func (m *DeploymentLeaseManager) Snapshot(ctx context.Context, fg *v1beta1.Mysql
 		if err := m.topologyGate(fresh); err != nil {
 			return nil, nil, err
 		}
-		if m.UnstableReason(fresh) == "" {
+		if reason, _ := m.AdmissionReason(fresh); reason == "" {
 			if err := m.gate(fresh); err != nil {
 				return nil, nil, err
 			}

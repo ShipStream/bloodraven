@@ -286,7 +286,8 @@ func (h *deployAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deployError(w, err)
 			return
 		}
-		response := deployGroupResponse(fresh, leases, h.leases.UnstableReason(fresh))
+		reason, waived := h.leases.AdmissionReason(fresh)
+		response := deployGroupResponse(fresh, leases, reason, waived)
 		var live *controller.ActiveSiteSample
 		if h.activeSample != nil {
 			if s, ok := h.activeSample(client.ObjectKeyFromObject(fresh)); ok {
@@ -340,7 +341,13 @@ func (h *deployAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func deployGroupResponse(fg *v1beta1.MysqlFailoverGroup, leases []controller.DeploymentLeaseView, reason string) map[string]any {
+// deployGroupResponse is the GET body. waived is nonActiveRecovery: the
+// sites whose recovery spec.deployment.admitDuringNonActiveRecovery waived,
+// served as an empty list rather than null when there are none.
+func deployGroupResponse(fg *v1beta1.MysqlFailoverGroup, leases []controller.DeploymentLeaseView, reason string, waived []controller.NonActiveSiteRecovery) map[string]any {
+	if waived == nil {
+		waived = []controller.NonActiveSiteRecovery{}
+	}
 	ready := apimeta.IsStatusConditionTrue(fg.Status.Conditions, v1beta1.ConditionReady)
 	degraded := ""
 	if c := apimeta.FindStatusCondition(fg.Status.Conditions, v1beta1.ConditionDegraded); c != nil && c.Status == metav1.ConditionTrue {
@@ -379,7 +386,7 @@ func deployGroupResponse(fg *v1beta1.MysqlFailoverGroup, leases []controller.Dep
 	if d := fg.Status.Dragonfly; d != nil && d.Upgrade != nil {
 		dragonfly = string(d.Upgrade.Phase)
 	}
-	return map[string]any{"group": fg.Name, "namespace": fg.Namespace, "activeSite": fg.Status.ActiveSite, "topologyGeneration": fg.Status.TopologyGeneration, "health": map[string]any{"ready": ready, "degradedReason": degraded, "replicationRunning": replicating, "replicationLagSeconds": lag, "recoveryPending": recovery}, "operations": map[string]any{"plannedFailover": planned, "updatePhase": fg.Status.UpdatePhase, "restoreInPlace": restore, "dragonflyUpgrade": dragonfly}, "stable": reason == "", "unstableReason": reason, "leases": leases}
+	return map[string]any{"group": fg.Name, "namespace": fg.Namespace, "activeSite": fg.Status.ActiveSite, "topologyGeneration": fg.Status.TopologyGeneration, "health": map[string]any{"ready": ready, "degradedReason": degraded, "replicationRunning": replicating, "replicationLagSeconds": lag, "recoveryPending": recovery}, "operations": map[string]any{"plannedFailover": planned, "updatePhase": fg.Status.UpdatePhase, "restoreInPlace": restore, "dragonflyUpgrade": dragonfly}, "stable": reason == "", "unstableReason": reason, "nonActiveRecovery": waived, "leases": leases}
 }
 
 // activeSiteObservation is the active site's server_uuid and executed

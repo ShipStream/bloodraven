@@ -156,3 +156,59 @@ func TestDeploymentLeaseTerminalPersistence(t *testing.T) {
 		})
 	}
 }
+
+// TestDeploymentAdmitDuringNonActiveRecoveryPersists pins #323 against the
+// API server: spec.deployment.admitDuringNonActiveRecovery is stored (not
+// pruned) and not defaulted, and the lease manager reads it from the group
+// it fetches, so an unreachable follower refuses a grant until the policy
+// is set and is then listed as waived.
+func TestDeploymentAdmitDuringNonActiveRecoveryPersists(t *testing.T) {
+	ns := createNamespace(t, "deploy-nonactive")
+	fg := newTestFG(ns)
+	if err := k8sClient.Create(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = k8sClient.Delete(ctx, fg) })
+	if fg.Spec.Deployment != nil {
+		t.Fatalf("spec.deployment defaulted to %+v, want absent", fg.Spec.Deployment)
+	}
+	fg.Status.TopologyGeneration = 3
+	fg.Status.ActiveSite = "dc1"
+	fg.Status.Conditions = []metav1.Condition{
+		{Type: v1beta1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonHealthy, LastTransitionTime: metav1.Now()},
+		{Type: v1beta1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonSiteUnhealthy, LastTransitionTime: metav1.Now()},
+	}
+	fg.Status.Sites = []v1beta1.SiteStatus{
+		{Name: "dc1", State: v1beta1.SiteStateWritable},
+		{Name: "dc2", State: v1beta1.SiteStateUnreachable, Replication: v1beta1.SiteReplicationUnknown},
+	}
+	if err := k8sClient.Status().Update(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	m := controller.NewDeploymentLeaseManager(k8sClient, k8sClient, nil)
+	m.SetClock(func() time.Time { return time.Date(2026, 9, 9, 12, 0, 0, 0, time.UTC) })
+	_, err := m.Grant(ctx, fg, "migration", "op1", "tenant", ns, "deployer", 30)
+	var leaseErr *controller.DeploymentLeaseError
+	if !errors.As(err, &leaseErr) || leaseErr.Status != 423 || leaseErr.Reason != v1beta1.ReasonSiteUnhealthy {
+		t.Fatalf("grant without the policy = %v, want 423 %s", err, v1beta1.ReasonSiteUnhealthy)
+	}
+
+	fg.Spec.Deployment = &v1beta1.DeploymentAPISpec{AdmitDuringNonActiveRecovery: true}
+	if err := k8sClient.Update(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	stored := &v1beta1.MysqlFailoverGroup{}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(fg), stored); err != nil {
+		t.Fatal(err)
+	}
+	if !stored.Spec.AdmitsDuringNonActiveRecovery() {
+		t.Fatalf("spec.deployment = %+v after the round trip, want admitDuringNonActiveRecovery: true", stored.Spec.Deployment)
+	}
+	reason, waived := m.AdmissionReason(stored)
+	if reason != "" || len(waived) != 1 || waived[0].Site != "dc2" || waived[0].Reason != v1beta1.UnstableReasonSiteNotReady {
+		t.Fatalf("AdmissionReason = %q %+v, want stable with dc2 waived", reason, waived)
+	}
+	if _, err := m.Grant(ctx, fg, "migration", "op1", "tenant", ns, "deployer", 30); err != nil {
+		t.Fatalf("grant with the policy: %v", err)
+	}
+}
