@@ -206,7 +206,8 @@ func TestTriageReportsHolds(t *testing.T) {
 func TestTriageReadsCurrentStatusShape(t *testing.T) {
 	e := newRuleEnv(t)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", "{}", false)
-	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.lastFailover.time}{\" target=\"}{.status.lastFailover.target}", "2026-11-05T10:00:00Z target=dc2", false)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.lastFailover.time}*failover-sequence}",
+		"2026-11-05T10:00:00Z|dc2|7|2026-11-05T10:00:00Z|dc2|7 2026-11-05T10:00:00Z dc2", false)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath=*Replication: {.replication}*", "Site: dc1\n  Replication: Lagging\n", false)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath=*EncryptionAtRestReady*", "True AllSitesSealed: all sites sealed", false)
 	e.rule(t, "get mysqlbackups -n orders -l bloodraven.shipstream.io/failover-group=lion -o custom-columns=NAME:.metadata.name,DELETING:.metadata.deletionTimestamp,POLICY:.spec.deletionPolicy,CLEANUP_START:.status.cleanupStartTime,LOCATION:.status.artifactStorage.location,BUCKET:*",
@@ -217,9 +218,31 @@ func TestTriageReadsCurrentStatusShape(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Last Failover:       2026-11-05T10:00:00Z target=dc2",
+		"Failover record:     status: 2026-11-05T10:00:00Z target=dc2 sequence=7; annotations: 2026-11-05T10:00:00Z target=dc2 sequence=7 2026-11-05T10:00:00Z dc2",
 		"Replication: Lagging",
 		"EncryptionAtRestReady: True AllSitesSealed",
 		"s3://bucket/lion/b1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("triage output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// A failover record that reached only the annotations (the status write
+// failed) is shown, with its number, instead of "None".
+func TestTriageShowsAnnotationOnlyFailoverRecord(t *testing.T) {
+	e := newRuleEnv(t)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", "{}", false)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.lastFailover.time}*failover-sequence}",
+		"|||2026-11-05T10:00:00Z|dc2|1 2026-11-05T10:00:00Z dc2", false)
+	out, err := e.run(t, scriptPath("triage.sh"), "-n", "orders", "lion")
+	if err != nil {
+		t.Fatalf("triage.sh failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"Last Failover:       None",
+		"Failover record:     status: none target=none sequence=none; annotations: 2026-11-05T10:00:00Z target=dc2 sequence=1 2026-11-05T10:00:00Z dc2",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("triage output lacks %q:\n%s", want, out)

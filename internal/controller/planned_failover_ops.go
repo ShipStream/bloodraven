@@ -495,7 +495,9 @@ func (p *runnerPlannedTopology) ManagerAuthority(nn types.NamespacedName) (Plann
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	return PlannedAuthority{ActiveSite: tm.effectiveActiveSiteLocked(), DeploymentActiveSite: tm.deploymentActiveSite,
-		TopologyGeneration: tm.topologyGeneration}, true
+		TopologyGeneration: tm.topologyGeneration, Failover: FailoverRecord{LastFailover: tm.lastFailover,
+			LastFailoverTarget: tm.lastFailoverTarget, PromotionGtidExecuted: tm.promotionGtidExecuted,
+			Sequence: tm.lastFailoverSequence}}, true
 }
 
 // ActiveSite is the current manager's effective active site.
@@ -1150,35 +1152,39 @@ func (p *runnerPlannedTopology) ReadTargetServerUUID(ctx context.Context, ref Pl
 // RecordPlannedPromotion records the confirmed promotion into the
 // topology manager (recordFailover) while the claim is held, once per
 // run, and leaves it on the claim for a replacement manager of this
-// process.
-func (p *runnerPlannedTopology) RecordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) error {
+// process. It returns the number the run's record was given.
+func (p *runnerPlannedTopology) RecordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) (int64, error) {
 	tm, err := p.manager(ref.Group)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
-		return err
+		return 0, err
 	}
-	tm.recordPlannedPromotion(ctx, ref, confirmedAt, watermark)
-	return nil
+	return tm.recordPlannedPromotion(ctx, ref, confirmedAt, watermark), nil
 }
 
-func (tm *TopologyManager) recordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) {
+func (tm *TopologyManager) recordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) int64 {
 	tm.mu.Lock()
 	done := tm.lastPlannedRunRecorded == ref.RunID
 	tm.lastPlannedRunRecorded = ref.RunID
+	seq := tm.lastPlannedRunSequence
 	slot := tm.plannedSlot
 	tm.mu.Unlock()
-	slot.update(ref.RunID, func(c *plannedClaim) { c.promotion = &recordedPromotion{confirmedAt: confirmedAt} })
-	if done {
-		return
+	if !done {
+		slot.update(ref.RunID, func(c *plannedClaim) { c.promotion = &recordedPromotion{confirmedAt: confirmedAt} })
+		// The run fenced its source before it promoted: the first poll
+		// after the promotion takes a source it cannot read as read-only,
+		// as after a maintenance handoff. With the target no longer
+		// debounced (promotionAwaitingPoll), a stale Writable source would
+		// otherwise read as a split brain for FailureThreshold polls.
+		seq = tm.recordPromotion(ctx, confirmedAt, ref.Target, watermark, ref.Source)
+		tm.mu.Lock()
+		tm.lastPlannedRunSequence = seq
+		tm.mu.Unlock()
 	}
-	// The run fenced its source before it promoted: the first poll after
-	// the promotion takes a source it cannot read as read-only, as after a
-	// maintenance handoff. With the target no longer debounced
-	// (promotionAwaitingPoll), a stale Writable source would otherwise read
-	// as a split brain for FailureThreshold polls.
-	tm.recordPromotion(ctx, confirmedAt, ref.Target, watermark, ref.Source)
+	slot.update(ref.RunID, func(c *plannedClaim) { c.promotion = &recordedPromotion{confirmedAt: confirmedAt, sequence: seq} })
+	return seq
 }
 
 // ApplyDNS points DNS at the confirmed target while the claim is held.

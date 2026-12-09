@@ -324,7 +324,7 @@ func (s *apiPlannedFailoverStore) ConsumeRequest(ctx context.Context, base *v1be
 // MarkDeadlineStart records now for (kind, runID) unless the annotation
 // already names runID, and returns the durable start.
 func (s *apiPlannedFailoverStore) MarkDeadlineStart(ctx context.Context, base *v1beta1.MysqlFailoverGroup, kind DeadlineKind, runID string,
-	now time.Time) (time.Time, WriteOutcome, error) {
+	now time.Time, sequence int64) (time.Time, WriteOutcome, error) {
 	key := kind.Annotation()
 	if key == "" {
 		return time.Time{}, WriteNotCommitted, fmt.Errorf("planned failover: unknown deadline kind %q", kind)
@@ -334,7 +334,7 @@ func (s *apiPlannedFailoverStore) MarkDeadlineStart(ctx context.Context, base *v
 	}
 	start := now.UTC().Truncate(time.Second)
 	outcome, err := s.patchAnnotations(ctx, base, func(a map[string]string) bool {
-		a[key] = FormatDeadlineStart(runID, start)
+		a[key] = FormatDeadlineStartWithSequence(runID, start, sequence)
 		return true
 	})
 	if outcome != WriteCommitted {

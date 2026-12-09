@@ -192,7 +192,11 @@ type pfPromoteMemo struct {
 	confirmed      bool
 	confirmedAt    time.Time
 	recorded       bool
-	dns            *v1beta1.PlannedFailoverDNSRecord
+	// sequence is the number the run's failover record was given (0:
+	// not known yet), written to the Publishing record, the
+	// planned-failover-confirmed annotation and the terminal record.
+	sequence int64
+	dns      *v1beta1.PlannedFailoverDNSRecord
 	// released: the confirmed tail recorded the promotion, published DNS
 	// and released the claim (the DST-4 ruling); the Publishing write that
 	// follows is bookkeeping and is retried without the claim.
@@ -727,7 +731,7 @@ func (e *PlannedFailoverEngine) noteStall(ctx context.Context, base *v1beta1.Mys
 	if err != nil || fresh == nil {
 		return
 	}
-	start, out, err := e.store.MarkDeadlineStart(ctx, fresh, DeadlineStatusStall, runID, e.clk.Now())
+	start, out, err := e.store.MarkDeadlineStart(ctx, fresh, DeadlineStatusStall, runID, e.clk.Now(), 0)
 	if out == WriteCommitted {
 		m.stallSince = start
 		return
@@ -921,7 +925,7 @@ func plannedFencedSourceAwaitingHeal(fg *v1beta1.MysqlFailoverGroup, now time.Ti
 		return nil, false
 	}
 	rec, _, _ := EffectiveFailoverRecord(fg, now)
-	if rec.LastFailover.After(plannedRunStartTime(src).UTC().Truncate(time.Second)) {
+	if failoverRecordedAfterRun(rec, src) {
 		return nil, false
 	}
 	for i := range fg.Status.Sites {
@@ -2519,7 +2523,7 @@ func (e *PlannedFailoverEngine) confirmedTail(ctx context.Context, fg *v1beta1.M
 			return e.endManualRecovery(ctx, fg, pf, v1beta1.PlannedFailoverReasonAuthorityChanged,
 				"a failover was recorded during the run, so its confirmed promotion is not recorded over it")
 		}
-		err := e.topo.RecordPlannedPromotion(ctx, ref, m.promote.confirmedAt, plannedFenceSet(pf))
+		seq, err := e.topo.RecordPlannedPromotion(ctx, ref, m.promote.confirmedAt, plannedFenceSet(pf))
 		if d, ferr, handled := e.facadeErr(ctx, fg, pf, err); handled {
 			return d, ferr
 		}
@@ -2529,6 +2533,9 @@ func (e *PlannedFailoverEngine) confirmedTail(ctx context.Context, fg *v1beta1.M
 			return plannedRequeueBackoff, nil
 		}
 		m.promote.recorded = true
+		if seq > 0 {
+			m.promote.sequence = seq
+		}
 	}
 	if m.promote.dns == nil {
 		state, err := e.topo.ApplyDNS(ctx, ref)
@@ -2554,7 +2561,7 @@ func (e *PlannedFailoverEngine) confirmedTail(ctx context.Context, fg *v1beta1.M
 		// The run's own durable evidence first (K014): once released, a
 		// restart before Publishing commits must recognise the run as
 		// confirmed even if a later failover has replaced its record.
-		if !e.markConfirmed(ctx, fg, pf, m.promote.confirmedAt) {
+		if !e.markConfirmed(ctx, fg, pf, m.promote.confirmedAt, m.promote.sequence) {
 			return plannedRequeueBackoff, nil
 		}
 		e.release(ctx, nn, pf.RunID, ReleasePublishing, "")
@@ -2563,18 +2570,19 @@ func (e *PlannedFailoverEngine) confirmedTail(ctx context.Context, fg *v1beta1.M
 	return e.writePublishing(ctx, fg, pf)
 }
 
-// markConfirmed records the run's confirmation time in the
-// planned-failover-confirmed annotation, reloading on a conflict. false:
-// it is not durable; the caller keeps the claim and retries.
+// markConfirmed records the run's confirmation time and its failover
+// record's number in the planned-failover-confirmed annotation, reloading
+// on a conflict. false: it is not durable; the caller keeps the claim and
+// retries.
 func (e *PlannedFailoverEngine) markConfirmed(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus,
-	confirmedAt time.Time) bool {
+	confirmedAt time.Time, sequence int64) bool {
 	ctx, cancel := persistCtx(ctx)
 	defer cancel()
 	base := fg
 	var out WriteOutcome
 	var err error
 	for attempt := 0; attempt < plannedWriteConflictRetries; attempt++ {
-		_, out, err = e.store.MarkDeadlineStart(ctx, base, DeadlinePromotionConfirmed, pf.RunID, confirmedAt)
+		_, out, err = e.store.MarkDeadlineStart(ctx, base, DeadlinePromotionConfirmed, pf.RunID, confirmedAt, sequence)
 		if out != WriteConflict {
 			break
 		}
@@ -2602,6 +2610,7 @@ func (e *PlannedFailoverEngine) publishRecorded(ctx context.Context, fg *v1beta1
 	m := e.runMemo(pf.RunID)
 	if !m.promote.released {
 		m.promote.confirmed, m.promote.confirmedAt = true, plannedOwnRecordTime(fg, pf, e.clk.Now())
+		m.promote.sequence = plannedOwnRecordSequence(fg, pf, m.promote.confirmedAt, e.clk.Now())
 		m.promote.recorded, m.promote.released = true, true
 		log.FromContext(ctx).Info("planned failover: promotion already recorded; publishing without the claim",
 			"fg", fg.Namespace+"/"+fg.Name, "runId", pf.RunID, "target", pf.TargetSite)
@@ -2623,6 +2632,9 @@ func (e *PlannedFailoverEngine) writePublishing(ctx context.Context, fg *v1beta1
 		next.Promotion = next.Promotion.DeepCopy()
 		next.Promotion.State = v1beta1.PlannedFailoverPromotionConfirmed
 		next.Promotion.ConfirmationTime = &confirmedAt
+		if m.promote.sequence > 0 {
+			next.Promotion.FailoverSequence = m.promote.sequence
+		}
 		next.Promotion.Warnings = warnings
 		next.DNS = dns
 		next.Message = fmt.Sprintf("promoted %q; publishing", pf.TargetSite)
@@ -2841,7 +2853,7 @@ func (e *PlannedFailoverEngine) managerAbsent(ctx context.Context, fg *v1beta1.M
 		var out WriteOutcome
 		var err error
 		mctx, cancel := persistCtx(ctx)
-		start, out, err = e.store.MarkDeadlineStart(mctx, fg, DeadlineManagerAbsent, pf.RunID, e.clk.Now())
+		start, out, err = e.store.MarkDeadlineStart(mctx, fg, DeadlineManagerAbsent, pf.RunID, e.clk.Now(), 0)
 		cancel()
 		if out != WriteCommitted {
 			log.FromContext(ctx).Info("planned failover: could not record the manager-absent-since annotation; retrying",
@@ -3034,6 +3046,11 @@ func (e *PlannedFailoverEngine) terminalRecord(pf *v1beta1.PlannedFailoverStatus
 		at := metav1.NewTime(end.confirmedAt.UTC().Truncate(time.Second))
 		next.Promotion.ConfirmationTime = &at
 	}
+	if end.outcome == v1beta1.PlannedFailoverOutcomeSucceeded && next.Promotion != nil && next.Promotion.FailoverSequence == 0 &&
+		m.promote.sequence > 0 {
+		next.Promotion = next.Promotion.DeepCopy()
+		next.Promotion.FailoverSequence = m.promote.sequence
+	}
 	e.applyPendingTakeoverOutcome(next)
 	if next.Dragonfly != nil && next.Dragonfly.Takeover != nil && next.Dragonfly.Takeover.State == v1beta1.DragonflyTakeoverSucceeded &&
 		end.outcome != v1beta1.PlannedFailoverOutcomeSucceeded {
@@ -3081,31 +3098,37 @@ func (e *PlannedFailoverEngine) terminalMutate(base *v1beta1.MysqlFailoverGroup,
 		}
 		confirmedAt, target, watermark := next.Promotion.ConfirmationTime.Time, next.TargetSite, plannedFenceSet(next)
 		authority, haveAuthority := e.topo.ManagerAuthority(nn)
+		rec := FailoverRecord{LastFailover: confirmedAt.UTC().Truncate(time.Second), LastFailoverTarget: target,
+			PromotionGtidExecuted: watermark, Sequence: next.Promotion.FailoverSequence}
+		if rec.Sequence == 0 && haveAuthority && authority.Failover.sameEvent(rec) {
+			// The manager numbered the run's record; the block was
+			// written before the number was known.
+			rec.Sequence = authority.Failover.Sequence
+		}
 		now := e.clk.Now()
 		return func(st *v1beta1.MysqlFailoverGroupStatus) {
 			if haveAuthority {
 				MergePlannedAuthority(st, authority)
 			}
-			applyPlannedFailoverRecord(st, confirmedAt, target, watermark, now)
+			applyPlannedFailoverRecord(st, rec, now)
 		}
 	}
 	return nil
 }
 
-// applyPlannedFailoverRecord applies the run's failover record
-// {confirmedAt, target, watermark} to status under the timestamp-monotonic
-// rule (§5.3): never to a strictly older lastFailover; on an equal one
-// (second precision) only the target and watermark may change.
-func applyPlannedFailoverRecord(st *v1beta1.MysqlFailoverGroupStatus, confirmedAt time.Time, target, watermark string, now time.Time) {
-	rec := newFailoverRecordRef(confirmedAt, target)
-	if lf := st.LastFailoverTime(); lf != nil {
-		stored := lf.UTC().Truncate(time.Second)
-		if stored.After(rec.LastFailover) && !failoverStampFutureDated(stored, now) {
-			return
-		}
+// applyPlannedFailoverRecord applies the run's failover record rec
+// {confirmedAt, target, watermark, sequence} to status by the failover
+// record merge (§5.3, mergeFailoverRecord): never over a newer record (by
+// number when both are numbered, else by time at second precision); over
+// an equal one the run's target and watermark are taken and the number is
+// kept or supplied. A stored record implausibly ahead of the writer's clock
+// is no record (K023).
+func applyPlannedFailoverRecord(st *v1beta1.MysqlFailoverGroupStatus, rec FailoverRecord, now time.Time) {
+	stored := statusFailoverRecord(st)
+	if failoverStampFutureDated(stored.LastFailover, now) {
+		stored = FailoverRecord{}
 	}
-	t := metav1.NewTime(rec.LastFailover)
-	st.SetLastFailover(&t, target, watermark)
+	setStatusFailoverRecord(st, stored, mergeFailoverRecord(stored, rec, tieTakesIncoming))
 }
 
 // finish writes the terminal record and, once it has committed, releases
@@ -3535,8 +3558,11 @@ func (e *PlannedFailoverEngine) stallOutcome(ctx context.Context, nn types.Names
 	case m.promote.confirmed:
 		ref := plannedRunRef(nn, pf)
 		if !m.promote.recorded {
-			if err := e.topo.RecordPlannedPromotion(ctx, ref, m.promote.confirmedAt, plannedFenceSet(pf)); err == nil {
+			if seq, err := e.topo.RecordPlannedPromotion(ctx, ref, m.promote.confirmedAt, plannedFenceSet(pf)); err == nil {
 				m.promote.recorded = true
+				if seq > 0 {
+					m.promote.sequence = seq
+				}
 			}
 		}
 		if m.promote.dns == nil && !m.promote.released {
@@ -3744,6 +3770,24 @@ func plannedOwnRecordTime(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFai
 		return time.Time{}
 	}
 	return rec.LastFailover
+}
+
+// plannedOwnRecordSequence is the number of the run's own failover record
+// {confirmedAt, target}: the one its block or its planned-failover-confirmed
+// annotation recorded, else the durable record's when the durable record
+// is the run's (a run recorded before the number reached either), else 0.
+func plannedOwnRecordSequence(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus, confirmedAt, now time.Time) int64 {
+	if pf.Promotion != nil && pf.Promotion.FailoverSequence > 0 {
+		return pf.Promotion.FailoverSequence
+	}
+	if n := deadlineStartSequence(fg.GetAnnotations()[v1beta1.PlannedFailoverConfirmedAnnotation], pf.RunID); n > 0 {
+		return n
+	}
+	rec, _, _ := EffectiveFailoverRecord(fg, now)
+	if rec.sameEvent(FailoverRecord{LastFailover: confirmedAt, LastFailoverTarget: pf.TargetSite}) {
+		return rec.Sequence
+	}
+	return 0
 }
 
 // ---------- legacy (§13) ----------

@@ -856,9 +856,9 @@ func (m *plannedMonitor) onYield(point string) {
 func (m *plannedMonitor) onCommit(kind string, before, after *v1beta1.MysqlFailoverGroup) {
 	m.cur = after
 	m.onMarker(before, after)
-	// The status failover record is timestamp-monotonic: no writer moves it
-	// to an older failover, the runner's two-step snapshot write included
-	// (K042).
+	// The status failover record never moves to an older failover, the
+	// runner's two-step snapshot write included (K042). Writers order by
+	// number; on the simulator's one clock that is also the time order.
 	if b := before.Status.LastFailoverTime(); b != nil {
 		if a := after.Status.LastFailoverTime(); a == nil || a.Before(b) {
 			m.violate("StatusRecordRegressed", fmt.Sprintf("%s|%d", kind, m.c.Seq()), fmt.Sprintf(

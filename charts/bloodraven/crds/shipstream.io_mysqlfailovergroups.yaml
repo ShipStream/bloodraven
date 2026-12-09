@@ -7539,6 +7539,18 @@ spec:
                         description: CompletionTime is set on Succeeded or Failed.
                         format: date-time
                         type: string
+                      failoverSequence:
+                        description: |-
+                          FailoverSequence is the highest failover record sequence either
+                          durable copy held when the run started (0: none). A failover
+                          record with a higher sequence that names another site than
+                          activeSite supersedes the run. Absent on a run an operator release
+                          from before the field started; that run compares the record's time
+                          with startTime instead.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       message:
                         description: Message is a human-readable status line.
                         type: string
@@ -7728,8 +7740,9 @@ spec:
                   recorded, the site it promoted and that site's GTID set at promotion.
                   Durable: the topology manager restores the failover cooldown and the
                   promotion watermark from it, or from its annotation copies
-                  (bloodraven.shipstream.io/last-failover, last-failover-target and
-                  promotion-gtid-executed) when those are newer, after a restart.
+                  (bloodraven.shipstream.io/last-failover, last-failover-target,
+                  promotion-gtid-executed and failover-sequence) when those are newer,
+                  after a restart.
                 properties:
                   promotionGtidExecuted:
                     description: |-
@@ -7737,6 +7750,18 @@ spec:
                       target at the moment of its promotion, before it began accepting
                       writes. Used for data-loss accounting.
                     type: string
+                  sequence:
+                    description: |-
+                      Sequence is the failover's number. Every promotion takes the next
+                      number above the highest the group's failover records have held, so
+                      two numbered records are ordered by it, not by the clocks of the
+                      operator processes that stamped them. Absent on a record an operator
+                      release from before the field wrote; such a record is ordered by
+                      time.
+                    format: int64
+                    maximum: 9007199254740991
+                    minimum: 0
+                    type: integer
                   target:
                     description: Target is the site the failover promoted.
                     type: string
@@ -8080,8 +8105,22 @@ spec:
                       ClaimBaseline identifies the durable failover record at the grant
                       (the newer of status and the out-of-band record): its time, at
                       second precision, and its target. A re-proof compares those two by
-                      value.
+                      value. Its sequence is the number of the topology manager's record
+                      at the grant: a failover numbered above it was recorded after the
+                      run started.
                     properties:
+                      sequence:
+                        description: |-
+                          Sequence is the failover's number. Every promotion takes the next
+                          number above the highest the group's failover records have held, so
+                          two numbered records are ordered by it, not by the clocks of the
+                          operator processes that stamped them. Absent on a record an operator
+                          release from before the field wrote; such a record is ordered by
+                          time.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       target:
                         description: Target is the site the failover promoted.
                         type: string
@@ -8306,6 +8345,17 @@ spec:
                       confirmationTime:
                         format: date-time
                         type: string
+                      failoverSequence:
+                        description: |-
+                          FailoverSequence is the number the topology manager gave the run's
+                          failover record (status.lastFailover.sequence) when it recorded the
+                          promotion. A restart that re-applies the run orders it by this
+                          number. Absent on a run an operator release from before the field
+                          recorded.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       intentTime:
                         format: date-time
                         type: string
@@ -17515,6 +17565,18 @@ spec:
                         description: CompletionTime is set on Succeeded or Failed.
                         format: date-time
                         type: string
+                      failoverSequence:
+                        description: |-
+                          FailoverSequence is the highest failover record sequence either
+                          durable copy held when the run started (0: none). A failover
+                          record with a higher sequence that names another site than
+                          activeSite supersedes the run. Absent on a run an operator release
+                          from before the field started; that run compares the record's time
+                          with startTime instead.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       message:
                         description: Message is a human-readable status line.
                         type: string
@@ -17704,8 +17766,9 @@ spec:
                   recorded, the site it promoted and that site's GTID set at promotion.
                   Durable: the topology manager restores the failover cooldown and the
                   promotion watermark from it, or from its annotation copies
-                  (bloodraven.shipstream.io/last-failover, last-failover-target and
-                  promotion-gtid-executed) when those are newer, after a restart.
+                  (bloodraven.shipstream.io/last-failover, last-failover-target,
+                  promotion-gtid-executed and failover-sequence) when those are newer,
+                  after a restart.
                 properties:
                   promotionGtidExecuted:
                     description: |-
@@ -17713,6 +17776,18 @@ spec:
                       target at the moment of its promotion, before it began accepting
                       writes. Used for data-loss accounting.
                     type: string
+                  sequence:
+                    description: |-
+                      Sequence is the failover's number. Every promotion takes the next
+                      number above the highest the group's failover records have held, so
+                      two numbered records are ordered by it, not by the clocks of the
+                      operator processes that stamped them. Absent on a record an operator
+                      release from before the field wrote; such a record is ordered by
+                      time.
+                    format: int64
+                    maximum: 9007199254740991
+                    minimum: 0
+                    type: integer
                   target:
                     description: Target is the site the failover promoted.
                     type: string
@@ -18056,8 +18131,22 @@ spec:
                       ClaimBaseline identifies the durable failover record at the grant
                       (the newer of status and the out-of-band record): its time, at
                       second precision, and its target. A re-proof compares those two by
-                      value.
+                      value. Its sequence is the number of the topology manager's record
+                      at the grant: a failover numbered above it was recorded after the
+                      run started.
                     properties:
+                      sequence:
+                        description: |-
+                          Sequence is the failover's number. Every promotion takes the next
+                          number above the highest the group's failover records have held, so
+                          two numbered records are ordered by it, not by the clocks of the
+                          operator processes that stamped them. Absent on a record an operator
+                          release from before the field wrote; such a record is ordered by
+                          time.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       target:
                         description: Target is the site the failover promoted.
                         type: string
@@ -18282,6 +18371,17 @@ spec:
                       confirmationTime:
                         format: date-time
                         type: string
+                      failoverSequence:
+                        description: |-
+                          FailoverSequence is the number the topology manager gave the run's
+                          failover record (status.lastFailover.sequence) when it recorded the
+                          promotion. A restart that re-applies the run orders it by this
+                          number. Absent on a run an operator release from before the field
+                          recorded.
+                        format: int64
+                        maximum: 9007199254740991
+                        minimum: 0
+                        type: integer
                       intentTime:
                         format: date-time
                         type: string

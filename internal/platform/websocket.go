@@ -33,11 +33,12 @@ type TopologyMessage struct {
 
 // FailoverRecord is the most recent failover, in the shape of the CR's
 // status.lastFailover: when it was recorded (RFC 3339), the site it
-// promoted, and that site's GTID set at promotion.
+// promoted, that site's GTID set at promotion, and the record's sequence.
 type FailoverRecord struct {
 	Time                  string `json:"time,omitempty"`
 	Target                string `json:"target,omitempty"`
 	PromotionGtidExecuted string `json:"promotionGtidExecuted,omitempty"`
+	Sequence              int64  `json:"sequence,omitempty"`
 }
 
 // TopologySite is a single site entry inside a TopologyMessage. Role,

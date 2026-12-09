@@ -82,13 +82,23 @@ fi
 # kubectl -o jsonpath tolerates missing keys: an unset field yields an empty
 # string with exit 0, so the || fallbacks below never fire on their own.
 ACTIVE_SITE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.activeSite}' 2>/dev/null || true)
-LAST_FAILOVER=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.lastFailover.time}{" target="}{.status.lastFailover.target}' 2>/dev/null || true)
 TOPOLOGY_GENERATION=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.topologyGeneration}' 2>/dev/null || true)
+# Both copies of the failover record from one read: the status copy, and
+# the annotation copy with its `<sequence> <last-failover> <target>` number.
+# The copy with the higher number is the newer record; a copy without one
+# is ordered by time. Fields are separated by `|`, which none can contain.
+FAILOVER_COPIES=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.lastFailover.time}{"|"}{.status.lastFailover.target}{"|"}{.status.lastFailover.sequence}{"|"}{.metadata.annotations.bloodraven\.shipstream\.io/last-failover}{"|"}{.metadata.annotations.bloodraven\.shipstream\.io/last-failover-target}{"|"}{.metadata.annotations.bloodraven\.shipstream\.io/failover-sequence}' 2>/dev/null || true)
+IFS='|' read -r LF_TIME LF_TARGET LF_SEQUENCE OOB_TIME OOB_TARGET OOB_SEQUENCE <<<"$FAILOVER_COPIES"
+LAST_FAILOVER=""
+if [[ -n "$LF_TIME" || -n "$LF_TARGET" ]]; then LAST_FAILOVER="$LF_TIME target=$LF_TARGET"; fi
 
 echo "Active Primary Site: ${ACTIVE_SITE:-Unknown}"
-if [[ -z "$LAST_FAILOVER" || "$LAST_FAILOVER" == " target=" ]]; then LAST_FAILOVER=""; fi
 echo "Last Failover:       ${LAST_FAILOVER:-None}"
 echo "Topology generation: ${TOPOLOGY_GENERATION:-unavailable}"
+if [[ -n "$LAST_FAILOVER" || -n "$OOB_TIME" || -n "$OOB_TARGET" || -n "$OOB_SEQUENCE" ]]; then
+    echo "Failover record:     status: ${LF_TIME:-none} target=${LF_TARGET:-none} sequence=${LF_SEQUENCE:-none}; annotations: ${OOB_TIME:-none} target=${OOB_TARGET:-none} sequence=${OOB_SEQUENCE:-none}"
+    echo "                     (the higher sequence is the newer record; the annotation's sequence counts only when its time and target match the annotation's)"
+fi
 # status.observedGeneration is the metadata.generation the topology manager
 # has applied; the topology conditions carry the same value. Lower than
 # metadata.generation means the last spec edit is not applied yet and those

@@ -356,7 +356,9 @@ type PlannedFailoverStatus struct {
 	// ClaimBaseline identifies the durable failover record at the grant
 	// (the newer of status and the out-of-band record): its time, at
 	// second precision, and its target. A re-proof compares those two by
-	// value.
+	// value. Its sequence is the number of the topology manager's record
+	// at the grant: a failover numbered above it was recorded after the
+	// run started.
 	// +optional
 	ClaimBaseline *FailoverRecordRef `json:"claimBaseline,omitempty"`
 
@@ -427,6 +429,16 @@ type FailoverRecordRef struct {
 	// Target is the site the failover promoted.
 	// +optional
 	Target string `json:"target,omitempty"`
+	// Sequence is the failover's number. Every promotion takes the next
+	// number above the highest the group's failover records have held, so
+	// two numbered records are ordered by it, not by the clocks of the
+	// operator processes that stamped them. Absent on a record an operator
+	// release from before the field wrote; such a record is ordered by
+	// time.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=9007199254740991
+	Sequence int64 `json:"sequence,omitempty"`
 }
 
 // PlannedFailoverSettings are a run's effective timing settings.
@@ -525,6 +537,15 @@ type PlannedFailoverPromotionRecord struct {
 	TargetServerUUID string `json:"targetServerUUID"`
 	// +optional
 	ConfirmationTime *metav1.Time `json:"confirmationTime,omitempty"`
+	// FailoverSequence is the number the topology manager gave the run's
+	// failover record (status.lastFailover.sequence) when it recorded the
+	// promotion. A restart that re-applies the run orders it by this
+	// number. Absent on a run an operator release from before the field
+	// recorded.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=9007199254740991
+	FailoverSequence int64 `json:"failoverSequence,omitempty"`
 	// Warnings are the warnings the run had collected when its promotion
 	// was confirmed. The Publishing record carries them so that the
 	// terminal record keeps them when another process writes it.

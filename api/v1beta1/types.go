@@ -877,8 +877,9 @@ type MysqlFailoverGroupStatus struct {
 	// recorded, the site it promoted and that site's GTID set at promotion.
 	// Durable: the topology manager restores the failover cooldown and the
 	// promotion watermark from it, or from its annotation copies
-	// (bloodraven.shipstream.io/last-failover, last-failover-target and
-	// promotion-gtid-executed) when those are newer, after a restart.
+	// (bloodraven.shipstream.io/last-failover, last-failover-target,
+	// promotion-gtid-executed and failover-sequence) when those are newer,
+	// after a restart.
 	// +optional
 	LastFailover *FailoverRecord `json:"lastFailover,omitempty"`
 

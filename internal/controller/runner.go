@@ -183,9 +183,13 @@ type TopologyManagerRunner struct {
 	// each group held when it last stopped (DST-1), with the UID of the CR
 	// incarnation it belongs to. A replacement of the same incarnation
 	// registered after the retired manager left retiring still receives
-	// it; the timestamp-monotonic carry makes a stale entry harmless.
+	// it; the carry's failover record order makes a stale entry harmless.
 	// Guarded by mu; removed with the group's claim slot.
 	retiredFailover map[types.NamespacedName]retiredFailoverRecord
+	// failoverSequencers holds each group's failover sequencer
+	// (FailoverSequencer), with the UID of the CR incarnation it numbers.
+	// Guarded by mu; removed with the group's claim slot.
+	failoverSequencers map[types.NamespacedName]failoverSequencerEntry
 	// retiredOwnLoss is the last retired manager of each group, kept until
 	// a replacement registers, so a replacement that starts only on a
 	// later sync pass (its first start failed) still takes over the
@@ -392,11 +396,18 @@ func (r *TopologyManagerRunner) slotLocked(nn types.NamespacedName) *PlannedClai
 	return slot
 }
 
+// failoverSequencerEntry is a group's failover sequencer and the CR
+// incarnation it numbers.
+type failoverSequencerEntry struct {
+	uid types.UID
+	seq *FailoverSequencer
+}
+
 // retiredFailoverRecord is a stashed retired-manager failover record and
 // the CR incarnation it belongs to.
 type retiredFailoverRecord struct {
 	uid types.UID
-	rec FailoverRecord
+	rec RetiredFailoverRecord
 }
 
 // sameIncarnation reports whether two CR UIDs may be the same incarnation
@@ -810,6 +821,7 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 		if _, ok := seen[nn]; !ok && r.managers[nn] == nil && len(r.retiring[nn]) == 0 {
 			delete(r.plannedClaims, nn)
 			delete(r.retiredFailover, nn)
+			delete(r.failoverSequencers, nn)
 			delete(r.incarnations, nn)
 		}
 	}
@@ -1328,7 +1340,7 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		return err
 	}
 
-	r.restoreFailoverState(tm, fg, nn)
+	r.restoreFailoverState(tm, failoverRestoreSource(fg, plannedView), nn)
 	r.restorePlannedFailoverState(tm, plannedView, nn)
 	if plannedView == nil && prev != nil {
 		// The uncached read failed, so nothing re-derived the planned
@@ -1424,6 +1436,12 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		tm.mu.Lock()
 		tm.statusWriteFailed = err != nil || tm.deploymentEpoch != snap.DeploymentEpoch || tm.topologyGeneration != snap.TopologyGeneration
 		tm.mu.Unlock()
+		if r.LeaderContext().Err() == nil {
+			var fresh v1beta1.MysqlFailoverGroup
+			if r.client.Get(tmCtx, nn, &fresh) == nil {
+				tm.renumberAboveForeignFailover(&fresh)
+			}
+		}
 	}
 	// BootstrapStatusCallback updates only the Bootstrapping condition so that
 	// unrelated conditions set by the most recent Poll cycle (Degraded,
@@ -1649,7 +1667,21 @@ func (r *TopologyManagerRunner) restoreFailoverState(tm *TopologyManager, fg *v1
 		reader = r.client
 	}
 	tm.SetFailoverStateRecorder(NewAnnotationFailoverStateRecorder(r.client, reader, nn))
+	tm.SetFailoverSequencer(r.failoverSequencerFor(nn, fg.UID))
 	tm.restoreFailoverRecordFrom(fg, nn, r.logger)
+}
+
+// failoverRestoreSource is the object the failover record is restored
+// from: the start's uncached read when it has one of the same CR
+// incarnation, else the cached fg. The cache can be a write behind at a
+// leader change, and the restored record and the sequence floor must
+// include a record already committed, or the first promotion is numbered
+// at or below it.
+func failoverRestoreSource(fg, view *v1beta1.MysqlFailoverGroup) *v1beta1.MysqlFailoverGroup {
+	if view == nil || view == fg || view.UID != fg.UID {
+		return fg
+	}
+	return view
 }
 
 // restoreFailoverRecordFrom is the manager-side part of restoreFailoverState:
@@ -1675,8 +1707,10 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 		tm.deploymentTopologyPending()
 	}
 
-	statusRecord := FailoverRecordFromStatus(fg)
-	failoverRecord, fromAnnotations, err := EffectiveFailoverRecord(fg, tm.clock.Now())
+	now := tm.clock.Now()
+	statusRecord, oobRecord, err := safeFailoverRecordCopies(fg, now)
+	failoverRecord := NewerFailoverRecord(statusRecord, oobRecord)
+	fromAnnotations := compareFailoverRecords(oobRecord, statusRecord) > 0
 	if err != nil {
 		var readErr *FailoverRecordReadError
 		if errors.As(err, &readErr) {
@@ -1700,26 +1734,43 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 	// than one msg with a source field: `restored lastFailoverTarget from CR
 	// status` is a documented stable event (site/content/docs/8.observability/7.log-schema.md), and
 	// the out-of-band case is worth alerting on in its own right — it means
-	// this group's status writes were failing when it last promoted.
+	// this group's status writes were failing when it last promoted. The
+	// numbers say why a copy won: the annotation's can be stamped earlier
+	// than status and still be the newer record.
 	if failoverRecord.LastFailoverTarget != "" {
 		tm.SetLastFailoverTarget(failoverRecord.LastFailoverTarget)
 		if fromAnnotations {
 			logger.Warn("restored lastFailoverTarget from out-of-band annotations",
 				"fg", nn.String(), "target", failoverRecord.LastFailoverTarget,
-				"statusTarget", statusRecord.LastFailoverTarget)
+				"statusTarget", statusRecord.LastFailoverTarget,
+				"sequence", failoverRecord.Sequence, "statusSequence", statusRecord.Sequence)
 		} else {
-			logger.Info("restored lastFailoverTarget from CR status", "fg", nn.String(), "target", failoverRecord.LastFailoverTarget)
+			logger.Info("restored lastFailoverTarget from CR status", "fg", nn.String(), "target", failoverRecord.LastFailoverTarget,
+				"sequence", failoverRecord.Sequence)
 		}
 	}
+	// The sequencer restores from everything the group holds, copies the
+	// restore ignores included: the next promotion must number above every
+	// number that is still stored.
+	tm.SetLastFailoverSequence(failoverRecord.Sequence, FailoverSequenceFloor(fg))
 	if !failoverRecord.LastFailover.IsZero() {
 		tm.SetLastFailover(failoverRecord.LastFailover)
 		if fromAnnotations {
 			logger.Warn("restored lastFailover from out-of-band annotations",
 				"fg", nn.String(), "lastFailover", failoverRecord.LastFailover,
-				"statusLastFailover", statusRecord.LastFailover)
+				"statusLastFailover", statusRecord.LastFailover,
+				"sequence", failoverRecord.Sequence, "statusSequence", statusRecord.Sequence)
 		} else {
-			logger.Info("restored lastFailover from CR status", "fg", nn.String(), "lastFailover", failoverRecord.LastFailover)
+			logger.Info("restored lastFailover from CR status", "fg", nn.String(), "lastFailover", failoverRecord.LastFailover,
+				"sequence", failoverRecord.Sequence)
 		}
+	}
+	// The record is chosen by number, the cooldown by time
+	// (failoverCooldownStart): a copy the restore did not take may be
+	// stamped later by another process's clock, and the cooldown runs from
+	// that later stamp until this process records a promotion.
+	if start := failoverCooldownStart(fg, now); start.After(failoverRecord.LastFailover) {
+		tm.cooldownAnchor = start
 	}
 	// The watermark goes with the newer record. An out-of-band record
 	// without one (written before it carried the watermark, or one too
@@ -1733,6 +1784,16 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 		// /status. Invalidate old leases even if authority returned to the same site.
 		tm.topologyGeneration++
 		tm.deploymentActiveSite = failoverRecord.LastFailoverTarget
+	}
+	// Converge the annotation copy on the restored record (the status copy
+	// follows with the first status write): a copy left behind, an older
+	// operator's unnumbered record above all, is otherwise compared again
+	// with every later record, and a pair ordered by time can disagree with
+	// one ordered by number.
+	if !failoverRecord.IsZero() && oobRecord != failoverRecord {
+		cp := failoverRecord
+		tm.desiredFailoverState = &cp
+		tm.failoverStateDirty = true
 	}
 }
 
@@ -1990,24 +2051,27 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 }
 
 // stashRetiredFailoverLocked keeps the newer of nn's stashed record and
-// mt's in-memory failover record. A manager of an earlier incarnation of
+// mt's in-memory failover record by the failover record order
+// (KeepNewerRetiredFailover), the one carry applies. A manager of an earlier incarnation of
 // the CR stashes nothing, and its record replaces nothing. Caller holds
 // r.mu.
 func (r *TopologyManagerRunner) stashRetiredFailoverLocked(nn types.NamespacedName, mt *managedTopology) {
 	if !sameIncarnation(mt.uid, r.incarnations[nn]) {
 		return
 	}
-	rec, ok := mt.tm.failoverRecordSnapshot()
+	rec, ok := mt.tm.retiredFailoverRecord()
 	if !ok {
 		return
 	}
 	if r.retiredFailover == nil {
 		r.retiredFailover = make(map[types.NamespacedName]retiredFailoverRecord)
 	}
-	if cur, ok := r.retiredFailover[nn]; ok && sameIncarnation(cur.uid, mt.uid) && !rec.LastFailover.After(cur.rec.LastFailover) {
-		return
+	var stash *RetiredFailoverRecord
+	if cur, ok := r.retiredFailover[nn]; ok && sameIncarnation(cur.uid, mt.uid) {
+		stash = &cur.rec
 	}
-	r.retiredFailover[nn] = retiredFailoverRecord{uid: mt.uid, rec: rec}
+	KeepNewerRetiredFailover(&stash, rec)
+	r.retiredFailover[nn] = retiredFailoverRecord{uid: mt.uid, rec: *stash}
 }
 
 // adoptIncarnationLocked records uid as nn's CR incarnation. When it
@@ -2034,6 +2098,24 @@ func (r *TopologyManagerRunner) adoptIncarnationLocked(nn types.NamespacedName, 
 		delete(r.plannedClaims, nn)
 	}
 	delete(r.retiredFailover, nn)
+	delete(r.failoverSequencers, nn)
+}
+
+// failoverSequencerFor is nn's failover sequencer for the CR incarnation
+// uid, made on first use: every manager of the incarnation in this process
+// shares it (FailoverSequencer). A new incarnation gets a new one.
+func (r *TopologyManagerRunner) failoverSequencerFor(nn types.NamespacedName, uid types.UID) *FailoverSequencer {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failoverSequencers == nil {
+		r.failoverSequencers = make(map[types.NamespacedName]failoverSequencerEntry)
+	}
+	if e, ok := r.failoverSequencers[nn]; ok && sameIncarnation(e.uid, uid) {
+		return e.seq
+	}
+	e := failoverSequencerEntry{uid: uid, seq: NewFailoverSequencer()}
+	r.failoverSequencers[nn] = e
+	return e.seq
 }
 
 // retiringChangingSites reports whether a retiring manager of nn is still
@@ -2881,30 +2963,28 @@ func MergeTopologySnapshotStatus(st *v1beta1.MysqlFailoverGroupStatus, snap Topo
 }
 
 // mergeFailoverTriple moves the failover record status.lastFailover{time,
-// target, promotionGtidExecuted} of st forward to snap's: a snapshot whose
-// failover time is strictly older (second precision) than the stored one
-// leaves the record alone, and an equal one may change only
-// the target (a planned failover naming an unconfirmed target). The status
-// write's conflict retry applies it again over the live triple, so a newer
-// record committed in between (the planned engine's) is not overwritten.
+// target, promotionGtidExecuted, sequence} of st forward to snap's by the
+// failover record merge (mergeFailoverRecord): a snapshot whose record is
+// older than the stored one (by number when both are numbered, else by
+// time at second precision) leaves the record alone, and an equal one may
+// change only the target (a planned failover naming an unconfirmed
+// target) and supply a number or watermark the stored record lacks for
+// the same event. The status write's conflict retry applies it again over
+// the live triple, so a newer record committed in between (the planned
+// engine's) is not overwritten.
 func mergeFailoverTriple(st *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
-	snapAt := snap.LastFailover.UTC().Truncate(time.Second)
-	var storedAt time.Time
-	if t := st.LastFailoverTime(); t != nil {
-		storedAt = t.UTC().Truncate(time.Second)
+	rec := FailoverRecord{LastFailover: snap.LastFailover, LastFailoverTarget: snap.LastFailoverTarget,
+		PromotionGtidExecuted: snap.PromotionGtidExecuted}
+	if validFailoverSequence(snap.LastFailoverSequence) {
+		rec.Sequence = snap.LastFailoverSequence
 	}
-	if !snapAt.IsZero() && failoverStampFutureDated(storedAt, snap.ObservedAt) {
+	stored := statusFailoverRecord(st)
+	if !snap.LastFailover.IsZero() && failoverStampFutureDated(stored.LastFailover, snap.ObservedAt) {
 		// A stored record implausibly ahead of the writer's clock is no
 		// record (K023): restore ignores it, so it must not block this one.
-		storedAt = time.Time{}
+		stored = FailoverRecord{}
 	}
-	switch {
-	case snapAt.After(storedAt):
-		t := metav1.NewTime(snap.LastFailover)
-		st.SetLastFailover(&t, snap.LastFailoverTarget, snap.PromotionGtidExecuted)
-	case snapAt.Equal(storedAt):
-		st.SetLastFailover(st.LastFailoverTime(), snap.LastFailoverTarget, st.PromotionGtidExecuted())
-	}
+	setStatusFailoverRecord(st, stored, mergeFailoverRecord(stored, rec, tieTakesTarget))
 }
 
 // MergePlannedAuthority merges a manager's authority into st with

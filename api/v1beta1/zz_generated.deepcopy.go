@@ -610,6 +610,11 @@ func (in *DragonflyUpgradeStatus) DeepCopyInto(out *DragonflyUpgradeStatus) {
 		in, out := &in.StartTime, &out.StartTime
 		*out = (*in).DeepCopy()
 	}
+	if in.FailoverSequence != nil {
+		in, out := &in.FailoverSequence, &out.FailoverSequence
+		*out = new(int64)
+		**out = **in
+	}
 	if in.SnapshotTime != nil {
 		in, out := &in.SnapshotTime, &out.SnapshotTime
 		*out = (*in).DeepCopy()
