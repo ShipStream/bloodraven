@@ -2,6 +2,8 @@
 
 Step-by-step diagnostic and remediation playbooks for common Bloodraven failure modes.
 
+Helper scripts are written as `./.agents/skills/bloodraven-doctor/scripts/<name>.sh`, relative to the root of the Bloodraven repository or of a project the skill was added to. If the skill is installed elsewhere, they are in the `scripts/` directory beside [SKILL.md](../SKILL.md).
+
 ---
 
 ## 1. Split-Brain / Dual-Writable Recovery
