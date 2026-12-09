@@ -255,7 +255,7 @@ func TestBuildBackupJob_S3_EnvAndConfig(t *testing.T) {
 	if envMap["AWS_REGION"] != "us-east-1" {
 		t.Errorf("want region env; got %v", envMap)
 	}
-	if !strings.HasPrefix(envMap["BLOODRAVEN_OUTPUT_URL"], "lion/lion-nightly-abc") {
+	if envMap["BLOODRAVEN_OUTPUT_URL"] != "lion/ns_ns/lion-nightly-abc" {
 		t.Errorf("bad output url: %q", envMap["BLOODRAVEN_OUTPUT_URL"])
 	}
 	if envMap["BLOODRAVEN_DUMP_OPTIONS"] == "" || !strings.Contains(envMap["BLOODRAVEN_DUMP_OPTIONS"], `"threads":8`) {
@@ -358,7 +358,7 @@ func TestBuildBackupJob_PVC_MountsClaim(t *testing.T) {
 			outputURL = e.Value
 		}
 	}
-	if !strings.HasPrefix(outputURL, backupPVCMountPath+"/lion-daily-xyz") {
+	if outputURL != backupPVCMountPath+"/ns_ns/lion-daily-xyz" {
 		t.Errorf("expected PVC output url, got %q", outputURL)
 	}
 
