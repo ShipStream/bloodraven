@@ -840,6 +840,10 @@ type PlannedAuthority struct {
 	ActiveSite           string
 	DeploymentActiveSite string
 	TopologyGeneration   int64
+	// Failover is the manager's in-memory failover record. The terminal
+	// write takes the sequence of the run's record from it when it is the
+	// same event.
+	Failover FailoverRecord
 }
 
 // ManagerRegistry is what the facade needs from the runner. Implemented by

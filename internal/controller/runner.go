@@ -1633,6 +1633,10 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 			logger.Info("restored lastFailoverTarget from CR status", "fg", nn.String(), "target", failoverRecord.LastFailoverTarget)
 		}
 	}
+	// The counter restores from both copies, those restore ignores
+	// included: the next promotion must number above every sequence that
+	// is still stored.
+	tm.SetLastFailoverSequence(failoverRecord.Sequence, failoverSequenceFloor(fg))
 	if !failoverRecord.LastFailover.IsZero() {
 		tm.SetLastFailover(failoverRecord.LastFailover)
 		if fromAnnotations {
@@ -2682,29 +2686,35 @@ func MergeTopologySnapshotStatus(st *v1beta1.MysqlFailoverGroupStatus, snap Topo
 }
 
 // mergeFailoverTriple moves the failover record status.lastFailover{time,
-// target, promotionGtidExecuted} of st forward to snap's: a snapshot whose
-// failover time is strictly older (second precision) than the stored one
-// leaves the record alone, and an equal one may change only
-// the target (a planned failover naming an unconfirmed target). The status
-// write's conflict retry applies it again over the live triple, so a newer
-// record committed in between (the planned engine's) is not overwritten.
+// target, promotionGtidExecuted, sequence} of st forward to snap's: a
+// snapshot whose record is older than the stored one (compareFailoverRecords:
+// by sequence when both carry one, else by time at second precision)
+// leaves the record alone, and an equal one may change only the target (a
+// planned failover naming an unconfirmed target) and supply a sequence the
+// stored record lacks. The status write's conflict retry applies it again
+// over the live triple, so a newer record committed in between (the
+// planned engine's) is not overwritten.
 func mergeFailoverTriple(st *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
-	snapAt := snap.LastFailover.UTC().Truncate(time.Second)
-	var storedAt time.Time
+	rec := FailoverRecord{LastFailover: snap.LastFailover, LastFailoverTarget: snap.LastFailoverTarget,
+		Sequence: snap.LastFailoverSequence}
+	stored := FailoverRecord{LastFailoverTarget: st.LastFailoverTarget(), Sequence: st.LastFailoverSequence()}
 	if t := st.LastFailoverTime(); t != nil {
-		storedAt = t.UTC().Truncate(time.Second)
+		stored.LastFailover = t.UTC().Truncate(time.Second)
 	}
-	if !snapAt.IsZero() && failoverStampFutureDated(storedAt, snap.ObservedAt) {
+	if !snap.LastFailover.IsZero() && failoverStampFutureDated(stored.LastFailover, snap.ObservedAt) {
 		// A stored record implausibly ahead of the writer's clock is no
 		// record (K023): restore ignores it, so it must not block this one.
-		storedAt = time.Time{}
+		stored = FailoverRecord{}
 	}
-	switch {
-	case snapAt.After(storedAt):
+	switch c := compareFailoverRecords(rec, stored); {
+	case c > 0:
 		t := metav1.NewTime(snap.LastFailover)
 		st.SetLastFailover(&t, snap.LastFailoverTarget, snap.PromotionGtidExecuted)
-	case snapAt.Equal(storedAt):
+		st.SetLastFailoverSequence(snap.LastFailoverSequence)
+	case c == 0:
+		seq := st.LastFailoverSequence()
 		st.SetLastFailover(st.LastFailoverTime(), snap.LastFailoverTarget, st.PromotionGtidExecuted())
+		st.SetLastFailoverSequence(max(seq, snap.LastFailoverSequence))
 	}
 }
 

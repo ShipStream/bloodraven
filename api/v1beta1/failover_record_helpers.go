@@ -28,8 +28,26 @@ func (s *MysqlFailoverGroupStatus) PromotionGtidExecuted() string {
 	return s.LastFailover.PromotionGtidExecuted
 }
 
-// SetLastFailover replaces status.lastFailover. A record with no time, no
-// target and no watermark is no record: it clears the field.
+// LastFailoverSequence returns status.lastFailover.sequence, 0 without a
+// record or without a sequence.
+func (s *MysqlFailoverGroupStatus) LastFailoverSequence() int64 {
+	if s.LastFailover == nil {
+		return 0
+	}
+	return s.LastFailover.Sequence
+}
+
+// SetLastFailoverSequence sets status.lastFailover.sequence; without a
+// record it does nothing.
+func (s *MysqlFailoverGroupStatus) SetLastFailoverSequence(seq int64) {
+	if s.LastFailover != nil {
+		s.LastFailover.Sequence = seq
+	}
+}
+
+// SetLastFailover replaces status.lastFailover, without a sequence (see
+// SetLastFailoverSequence). A record with no time, no target and no
+// watermark is no record: it clears the field.
 func (s *MysqlFailoverGroupStatus) SetLastFailover(t *metav1.Time, target, promotionGtidExecuted string) {
 	if t == nil && target == "" && promotionGtidExecuted == "" {
 		s.LastFailover = nil

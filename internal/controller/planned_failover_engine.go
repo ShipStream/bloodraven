@@ -3081,31 +3081,60 @@ func (e *PlannedFailoverEngine) terminalMutate(base *v1beta1.MysqlFailoverGroup,
 		}
 		confirmedAt, target, watermark := next.Promotion.ConfirmationTime.Time, next.TargetSite, plannedFenceSet(next)
 		authority, haveAuthority := e.topo.ManagerAuthority(nn)
+		rec := FailoverRecord{LastFailover: confirmedAt.UTC().Truncate(time.Second), LastFailoverTarget: target,
+			PromotionGtidExecuted: watermark}
+		var managerNewer *FailoverRecord
+		switch {
+		case !haveAuthority:
+		case authority.Failover.sameEvent(rec):
+			// The manager recorded the run's promotion (recordPromotion)
+			// and numbered it.
+			rec.Sequence = authority.Failover.Sequence
+		case authority.Failover.Sequence > 0:
+			// The manager recorded the run's promotion (the run reaches
+			// Succeeded only after it did, or after the record was
+			// durable) and has numbered a failover since.
+			cp := authority.Failover
+			managerNewer = &cp
+		}
 		now := e.clk.Now()
 		return func(st *v1beta1.MysqlFailoverGroupStatus) {
 			if haveAuthority {
 				MergePlannedAuthority(st, authority)
 			}
-			applyPlannedFailoverRecord(st, confirmedAt, target, watermark, now)
+			applyPlannedFailoverRecord(st, rec, managerNewer, now)
 		}
 	}
 	return nil
 }
 
-// applyPlannedFailoverRecord applies the run's failover record
-// {confirmedAt, target, watermark} to status under the timestamp-monotonic
-// rule (§5.3): never to a strictly older lastFailover; on an equal one
-// (second precision) only the target and watermark may change.
-func applyPlannedFailoverRecord(st *v1beta1.MysqlFailoverGroupStatus, confirmedAt time.Time, target, watermark string, now time.Time) {
-	rec := newFailoverRecordRef(confirmedAt, target)
+// applyPlannedFailoverRecord applies the run's failover record rec
+// {confirmedAt, target, watermark, sequence} to status under the monotonic
+// rule (§5.3): never over a newer lastFailover (compareFailoverRecords: by
+// sequence when both carry one, else by time at second precision); over
+// an equal one only the target and watermark may change, and the sequence
+// is kept or supplied. A run whose sequence the manager no longer holds
+// writes an unsequenced record, which is ordered by time, except over
+// managerNewer (non-nil: the record the manager numbered after the run's),
+// which it never replaces whatever the stamps say.
+func applyPlannedFailoverRecord(st *v1beta1.MysqlFailoverGroupStatus, rec FailoverRecord, managerNewer *FailoverRecord, now time.Time) {
+	stored := FailoverRecord{LastFailoverTarget: st.LastFailoverTarget(), Sequence: st.LastFailoverSequence()}
 	if lf := st.LastFailoverTime(); lf != nil {
-		stored := lf.UTC().Truncate(time.Second)
-		if stored.After(rec.LastFailover) && !failoverStampFutureDated(stored, now) {
-			return
-		}
+		stored.LastFailover = lf.UTC().Truncate(time.Second)
 	}
-	t := metav1.NewTime(rec.LastFailover)
-	st.SetLastFailover(&t, target, watermark)
+	if managerNewer != nil && stored.sameEvent(*managerNewer) {
+		return
+	}
+	if !failoverStampFutureDated(stored.LastFailover, now) && compareFailoverRecords(rec, stored) < 0 {
+		return
+	}
+	seq := rec.Sequence
+	if seq == 0 && rec.sameEvent(stored) {
+		seq = stored.Sequence
+	}
+	t := metav1.NewTime(rec.LastFailover.UTC().Truncate(time.Second))
+	st.SetLastFailover(&t, rec.LastFailoverTarget, rec.PromotionGtidExecuted)
+	st.SetLastFailoverSequence(seq)
 }
 
 // finish writes the terminal record and, once it has committed, releases

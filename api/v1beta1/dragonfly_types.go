@@ -446,6 +446,16 @@ type DragonflyUpgradeStatus struct {
 	// +optional
 	StartTime *metav1.Time `json:"startTime,omitempty"`
 
+	// FailoverSequence is the highest failover record sequence either
+	// durable copy held when the run started (0: none). A failover
+	// record with a higher sequence that names another site than
+	// activeSite supersedes the run. Absent on a run an operator release
+	// from before the field started; that run compares the record's time
+	// with startTime instead.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	FailoverSequence *int64 `json:"failoverSequence,omitempty"`
+
 	// SnapshotTime is when SAVE completed successfully.
 	// +optional
 	SnapshotTime *metav1.Time `json:"snapshotTime,omitempty"`

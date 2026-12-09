@@ -238,6 +238,7 @@ func newPlannedHarness(r *trialRunner) *plannedHarness {
 	if p := r.persisted; p != nil && !p.LastFailover.IsZero() {
 		lf := metav1.NewTime(p.LastFailover.UTC().Truncate(time.Second))
 		obj.Status.SetLastFailover(&lf, p.LastFailoverTarget, "")
+		obj.Status.SetLastFailoverSequence(p.LastFailoverSequence)
 	}
 	if f := r.persistedFailover; f != nil {
 		if a, err := controller.FailoverRecordAnnotations(*f); err == nil {

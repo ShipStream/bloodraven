@@ -421,6 +421,7 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 		statusRecord = controller.FailoverRecord{
 			LastFailover:       p.LastFailover,
 			LastFailoverTarget: p.LastFailoverTarget,
+			Sequence:           p.LastFailoverSequence,
 		}
 	}
 	oobRecord := controller.FailoverRecord{}
@@ -431,6 +432,7 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 	if rehydrated.LastFailoverTarget != "" {
 		tm.SetLastFailoverTarget(rehydrated.LastFailoverTarget)
 	}
+	tm.SetLastFailoverSequence(rehydrated.Sequence, max(statusRecord.Sequence, oobRecord.Sequence))
 	if !rehydrated.LastFailover.IsZero() {
 		tm.SetLastFailover(rehydrated.LastFailover)
 	}

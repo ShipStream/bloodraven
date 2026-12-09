@@ -41,7 +41,7 @@ func TestUltraK023_FutureDatedRecordDoesNotBlockWriters(t *testing.T) {
 		t.Run(tc.name+"/planned record", func(t *testing.T) {
 			stored := metav1.NewTime(tc.storedAt)
 			st := v1beta1.MysqlFailoverGroupStatus{LastFailover: &v1beta1.FailoverRecord{FailoverRecordRef: v1beta1.FailoverRecordRef{Time: &stored, Target: "dc1"}, PromotionGtidExecuted: "old"}}
-			applyPlannedFailoverRecord(&st, now, "dc2", "new", now)
+			applyPlannedFailoverRecord(&st, FailoverRecord{LastFailover: now, LastFailoverTarget: "dc2", PromotionGtidExecuted: "new"}, nil, now)
 			if got := st.LastFailoverTarget() == "dc2" && st.PromotionGtidExecuted() == "new"; got != tc.overwrite {
 				t.Fatalf("applied triple = %v %q %q; overwrite=%v", st.LastFailover, st.LastFailoverTarget(), st.PromotionGtidExecuted(), tc.overwrite)
 			}

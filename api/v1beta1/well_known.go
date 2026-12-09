@@ -194,6 +194,21 @@ const (
 	// Stability: Operator-owned read-only.
 	PromotionGtidExecutedForAnnotation = "bloodraven.shipstream.io/promotion-gtid-executed-for"
 
+	// FailoverSequenceAnnotation is the out-of-band copy of the failover
+	// record's sequence (status.lastFailover.sequence), bound to its
+	// event and written and deleted in the same patch as
+	// LastFailoverAnnotation and LastFailoverTargetAnnotation. A sequence
+	// whose binding does not name the event the other two keys record (a
+	// writer that knows only those keys advanced them) leaves that record
+	// unsequenced, but still counts toward the next promotion's number.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: `<sequence> <last-failover> <last-failover-target>` (one
+	// space each), for example `7 2026-11-04T10:00:00Z iad`.
+	// Stability: Operator-owned read-only.
+	FailoverSequenceAnnotation = "bloodraven.shipstream.io/failover-sequence"
+
 	// CloneServerUUIDAnnotation records, before CLONE INSTANCE is issued
 	// into a site, the server_uuid the site had, so the check that every
 	// clone gives its recipient a new one (CloneServerUUIDNotRotated) is

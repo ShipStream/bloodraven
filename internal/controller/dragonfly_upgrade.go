@@ -719,6 +719,10 @@ func copyDragonflyUpgradeStatus(in *v1beta1.DragonflyUpgradeStatus) *v1beta1.Dra
 		t := *in.CompletionTime
 		out.CompletionTime = &t
 	}
+	if in.FailoverSequence != nil {
+		seq := *in.FailoverSequence
+		out.FailoverSequence = &seq
+	}
 	return &out
 }
 
@@ -731,15 +735,19 @@ func copyDragonflyUpgradeStatus(in *v1beta1.DragonflyUpgradeStatus) *v1beta1.Dra
 // target.
 func (r *MysqlFailoverGroupReconciler) startDragonflySnapshotUpgrade(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, d dragonflyUpgradeDecision) (dragonflyUpgradeStep, error) {
 	now := metav1.Now()
+	// Every promotion recorded after this read numbers above it, whatever
+	// the clock of the process that records it.
+	seq := failoverSequenceFloor(fg)
 	st := &v1beta1.DragonflyUpgradeStatus{
-		Phase:       v1beta1.DragonflyUpgradePhasePending,
-		SourceImage: d.source,
-		TargetImage: d.target,
-		SpecDigest:  d.digest,
-		ActiveSite:  fg.Status.ActiveSite,
-		SnapshotDir: fg.Spec.Dragonfly.Snapshot.Dir,
-		StartTime:   &now,
-		Message:     fmt.Sprintf("started snapshot-restore upgrade to %q", d.target),
+		Phase:            v1beta1.DragonflyUpgradePhasePending,
+		SourceImage:      d.source,
+		TargetImage:      d.target,
+		SpecDigest:       d.digest,
+		ActiveSite:       fg.Status.ActiveSite,
+		SnapshotDir:      fg.Spec.Dragonfly.Snapshot.Dir,
+		StartTime:        &now,
+		FailoverSequence: &seq,
+		Message:          fmt.Sprintf("started snapshot-restore upgrade to %q", d.target),
 	}
 	if d.activeMoved {
 		st.Phase = v1beta1.DragonflyUpgradePhaseWaitingForActiveRestore
@@ -908,8 +916,11 @@ func dragonflyUpgradeSuperseded(fg *v1beta1.MysqlFailoverGroup, cur *v1beta1.Dra
 // reflects a promotion at once; with no manager registered it is the newer
 // of the status and out-of-band failover records. The upgrade is superseded
 // when that site is set and differs from the upgrade's retained active
-// site, and either the manager names it or the record's lastFailover is not
-// before the upgrade's start. It returns why, and the MySQL active site.
+// site, and either the manager names it or the record was recorded after
+// the upgrade started: its sequence is above the one the run recorded at
+// its start, or, when the run or the record has no sequence (an older
+// operator's), its lastFailover is not before the upgrade's start. It
+// returns why, and the MySQL active site.
 func (r *MysqlFailoverGroupReconciler) dragonflyUpgradeSupersededByMySQL(fg *v1beta1.MysqlFailoverGroup, cur *v1beta1.DragonflyUpgradeStatus) (why, active string) {
 	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
 	if r.Runner != nil {
@@ -928,7 +939,12 @@ func (r *MysqlFailoverGroupReconciler) dragonflyUpgradeSupersededByMySQL(fg *v1b
 	if rec.LastFailoverTarget == "" || rec.LastFailoverTarget == cur.ActiveSite || rec.LastFailover.IsZero() {
 		return "", ""
 	}
-	if cur.StartTime != nil && rec.LastFailover.Before(cur.StartTime.Time.UTC().Truncate(time.Second)) {
+	switch {
+	case cur.FailoverSequence != nil && rec.Sequence > 0:
+		if rec.Sequence <= *cur.FailoverSequence {
+			return "", ""
+		}
+	case cur.StartTime != nil && rec.LastFailover.Before(cur.StartTime.Time.UTC().Truncate(time.Second)):
 		return "", ""
 	}
 	return fmt.Sprintf("MySQL failed over to %q during the upgrade", rec.LastFailoverTarget), rec.LastFailoverTarget

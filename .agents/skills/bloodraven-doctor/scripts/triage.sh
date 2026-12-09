@@ -84,11 +84,18 @@ fi
 ACTIVE_SITE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.activeSite}' 2>/dev/null || true)
 LAST_FAILOVER=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.lastFailover.time}{" target="}{.status.lastFailover.target}' 2>/dev/null || true)
 TOPOLOGY_GENERATION=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.topologyGeneration}' 2>/dev/null || true)
+# The two copies of the failover record are ordered by their sequence: the
+# status copy's, and the annotation's `<sequence> <last-failover> <target>`.
+FAILOVER_SEQUENCE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.lastFailover.sequence}' 2>/dev/null || true)
+FAILOVER_SEQUENCE_OOB=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.metadata.annotations.bloodraven\.shipstream\.io/failover-sequence}' 2>/dev/null || true)
 
 echo "Active Primary Site: ${ACTIVE_SITE:-Unknown}"
 if [[ -z "$LAST_FAILOVER" || "$LAST_FAILOVER" == " target=" ]]; then LAST_FAILOVER=""; fi
 echo "Last Failover:       ${LAST_FAILOVER:-None}"
 echo "Topology generation: ${TOPOLOGY_GENERATION:-unavailable}"
+if [[ -n "$LAST_FAILOVER" ]]; then
+    echo "Failover sequence:   status=${FAILOVER_SEQUENCE:-none} annotation=${FAILOVER_SEQUENCE_OOB:-none}"
+fi
 # status.observedGeneration is the metadata.generation the topology manager
 # has applied; the topology conditions carry the same value. Lower than
 # metadata.generation means the last spec edit is not applied yet and those

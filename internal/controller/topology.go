@@ -224,13 +224,17 @@ type TopologySnapshot struct {
 	ActiveSite         string
 	LastFailover       time.Time
 	LastFailoverTarget string
-	Alert              string              // non-empty if a cross-site alert fired this cycle
-	DegradedReason     string              // one of "Healthy", "SiteUnhealthy", "SplitBrain", "NoPrimary", "TotalLoss", "Initializing", or ""
-	UpdatePhase        v1beta1.UpdatePhase // non-empty if an ordered update is in progress
-	UpdateStalled      string              // why the ordered update is stopped on a pod that is not Ready (PodNotReadyError), or ""
-	BootstrapPhase     string              // non-empty if a fresh-deploy bootstrap is in progress or finished
-	BootstrapError     string              // non-empty if bootstrap failed
-	BootstrapSource    string              // "fresh-deploy", "auto-clone", or "reclone"
+	// LastFailoverSequence is the sequence of the record LastFailover and
+	// LastFailoverTarget describe (status.lastFailover.sequence), 0 when
+	// unsequenced.
+	LastFailoverSequence int64
+	Alert                string              // non-empty if a cross-site alert fired this cycle
+	DegradedReason       string              // one of "Healthy", "SiteUnhealthy", "SplitBrain", "NoPrimary", "TotalLoss", "Initializing", or ""
+	UpdatePhase          v1beta1.UpdatePhase // non-empty if an ordered update is in progress
+	UpdateStalled        string              // why the ordered update is stopped on a pod that is not Ready (PodNotReadyError), or ""
+	BootstrapPhase       string              // non-empty if a fresh-deploy bootstrap is in progress or finished
+	BootstrapError       string              // non-empty if bootstrap failed
+	BootstrapSource      string              // "fresh-deploy", "auto-clone", or "reclone"
 	// WritePause says which operation of the operator's own has paused
 	// writes, when DegradedReason is PlannedWritePause (see
 	// TopologyManager.plannedWritePause). Empty otherwise.
@@ -474,6 +478,13 @@ type TopologyManager struct {
 	// promotions from applying out of order. Protected by mu once running.
 	lastFailoverLocal bool
 	failoverCooldown  time.Duration
+	// lastFailoverSequence is the sequence of the record lastFailover and
+	// lastFailoverTarget hold (0: unsequenced). failoverSequence is the
+	// highest sequence this manager has restored, carried or allocated;
+	// recordPromotion numbers the next promotion above it. Both protected
+	// by mu once running.
+	lastFailoverSequence int64
+	failoverSequence     int64
 
 	// lastActiveSite is the last site this process saw or made the group's
 	// unique writable primary-candidate, restored from status.activeSite at
@@ -1295,6 +1306,15 @@ func (tm *TopologyManager) SetLastFailover(t time.Time) {
 	tm.lastFailoverLocal = false
 }
 
+// SetLastFailoverSequence restores the sequence of the restored failover
+// record (0: unsequenced) and floor, the highest sequence either durable
+// copy holds; the next promotion is numbered above both. Called once at
+// startup, with SetLastFailover.
+func (tm *TopologyManager) SetLastFailoverSequence(seq, floor int64) {
+	tm.lastFailoverSequence = seq
+	tm.failoverSequence = max(tm.failoverSequence, seq, floor)
+}
+
 // SetFailoverStateRecorder wires the out-of-band anti-flap store. Call once
 // at startup, before Run/Poll: the field is read from the poll path without
 // synchronization.
@@ -1348,17 +1368,30 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 	// lock, so an older local sample can arrive second. The bookkeeping
 	// fields above stay last-writer-wins because they describe what this
 	// process just did and feed old-primary recovery.
+	//
+	// An accepted record takes the next sequence under this lock, so two
+	// promotions of one process never share one, and the sequence order of
+	// its records is the order above. The durable copies are merged by
+	// that sequence, not by their stamps, so a process whose clock runs
+	// behind the one that wrote the restored record still moves it forward.
 	ignoredOlderLocal := false
 	currentFailover, currentTarget := tm.lastFailover, tm.lastFailoverTarget
-	if !tm.lastFailoverLocal || !tm.lastFailover.After(now) {
+	acceptLocal := !tm.lastFailoverLocal || !tm.lastFailover.After(now)
+	// Same monotone rule for the durable record.
+	acceptDurable := tm.desiredFailoverState == nil || !tm.desiredFailoverState.LastFailover.After(now)
+	if acceptLocal || acceptDurable {
+		tm.failoverSequence++
+		rec.Sequence = tm.failoverSequence
+	}
+	if acceptLocal {
 		tm.lastFailover = now
 		tm.lastFailoverTarget = target
+		tm.lastFailoverSequence = rec.Sequence
 		tm.lastFailoverLocal = true
 	} else {
 		ignoredOlderLocal = true
 	}
-	// Same monotone rule for the durable record.
-	if tm.desiredFailoverState == nil || !tm.desiredFailoverState.LastFailover.After(now) {
+	if acceptDurable {
 		cp := rec
 		tm.desiredFailoverState = &cp
 		tm.failoverStateDirty = true
@@ -1596,7 +1629,8 @@ func (tm *TopologyManager) failoverRecordLocked() *platform.FailoverRecord {
 	if tm.lastFailover.IsZero() && tm.lastFailoverTarget == "" && tm.promotionGtidExecuted == "" {
 		return nil
 	}
-	rec := &platform.FailoverRecord{Target: tm.lastFailoverTarget, PromotionGtidExecuted: tm.promotionGtidExecuted}
+	rec := &platform.FailoverRecord{Target: tm.lastFailoverTarget, PromotionGtidExecuted: tm.promotionGtidExecuted,
+		Sequence: tm.lastFailoverSequence}
 	if !tm.lastFailover.IsZero() {
 		rec.Time = tm.lastFailover.Format(time.RFC3339)
 	}
@@ -2246,6 +2280,7 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 					snapshot.ActiveSite = tm.deploymentActiveSite
 					snapshot.LastFailover = tm.lastFailover
 					snapshot.LastFailoverTarget = tm.lastFailoverTarget
+					snapshot.LastFailoverSequence = tm.lastFailoverSequence
 					snapshot.PromotionGtidExecuted = tm.promotionGtidExecuted
 				}
 				snapshot.TopologyGeneration = tm.topologyGeneration
@@ -2683,6 +2718,7 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		ActiveSite:              tm.activeSiteLocked(),
 		LastFailover:            tm.lastFailover,
 		LastFailoverTarget:      tm.lastFailoverTarget,
+		LastFailoverSequence:    tm.lastFailoverSequence,
 		ObservedAt:              tm.clock.Now(),
 		Alert:                   alert,
 		DegradedReason:          degradedReason,

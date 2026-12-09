@@ -63,6 +63,7 @@ func (r *trialRunner) lastKnownTarget() string {
 		statusRecord = controller.FailoverRecord{
 			LastFailover:       r.persisted.LastFailover,
 			LastFailoverTarget: r.persisted.LastFailoverTarget,
+			Sequence:           r.persisted.LastFailoverSequence,
 		}
 	}
 	oobRecord := controller.FailoverRecord{}

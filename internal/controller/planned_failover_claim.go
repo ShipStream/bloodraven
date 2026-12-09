@@ -616,13 +616,15 @@ func (tm *TopologyManager) failoverRecordSnapshot() (FailoverRecord, bool) {
 		return FailoverRecord{}, false
 	}
 	return FailoverRecord{LastFailover: tm.lastFailover, LastFailoverTarget: tm.lastFailoverTarget,
-		PromotionGtidExecuted: tm.promotionGtidExecuted}, true
+		PromotionGtidExecuted: tm.promotionGtidExecuted, Sequence: tm.lastFailoverSequence}, true
 }
 
 // carryFailoverRecord applies rec iff it is strictly newer than tm's record
-// (second precision; an equal one is the same event or loses the tie, as
-// in applyPlannedPromotionLocked), and marks it for tm's next status write
-// and out-of-band flush, which persist it.
+// (compareFailoverRecords; an equal one is the same event or loses the tie,
+// as in applyPlannedPromotionLocked), and marks it for tm's next status
+// write and out-of-band flush, which persist it. Either way tm numbers its
+// next promotion above rec's sequence: the retired manager may have
+// allocated it after tm restored its counter from the durable copies.
 func (tm *TopologyManager) carryFailoverRecord(rec FailoverRecord) bool {
 	if rec.LastFailover.IsZero() || rec.LastFailoverTarget == "" {
 		return false
@@ -637,11 +639,13 @@ func (tm *TopologyManager) carryFailoverRecord(rec FailoverRecord) bool {
 	}
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	at := rec.LastFailover.UTC().Truncate(time.Second)
-	if !tm.lastFailover.IsZero() && !at.After(tm.lastFailover.UTC().Truncate(time.Second)) {
+	tm.failoverSequence = max(tm.failoverSequence, rec.Sequence)
+	current := FailoverRecord{LastFailover: tm.lastFailover, LastFailoverTarget: tm.lastFailoverTarget, Sequence: tm.lastFailoverSequence}
+	if !tm.lastFailover.IsZero() && compareFailoverRecords(rec, current) <= 0 {
 		return false
 	}
 	tm.lastFailover, tm.lastFailoverTarget = rec.LastFailover, rec.LastFailoverTarget
+	tm.lastFailoverSequence = rec.Sequence
 	tm.lastFailoverLocal = true
 	tm.nameActiveSiteLocked(rec.LastFailoverTarget, true)
 	if rec.PromotionGtidExecuted != "" {
@@ -649,7 +653,7 @@ func (tm *TopologyManager) carryFailoverRecord(rec FailoverRecord) bool {
 		tm.groupHasData = true
 	}
 	tm.deploymentAuthorityLocked(rec.LastFailoverTarget)
-	if tm.desiredFailoverState == nil || tm.desiredFailoverState.LastFailover.Before(rec.LastFailover) {
+	if tm.desiredFailoverState == nil || compareFailoverRecords(rec, *tm.desiredFailoverState) > 0 {
 		cp := rec
 		tm.desiredFailoverState = &cp
 		tm.failoverStateDirty = true
@@ -659,8 +663,8 @@ func (tm *TopologyManager) carryFailoverRecord(rec FailoverRecord) bool {
 	tm.statusWriteFailed = true
 	if tm.statusRetrySnapshot != nil {
 		snap := *tm.statusRetrySnapshot
-		snap.LastFailover, snap.LastFailoverTarget, snap.PromotionGtidExecuted =
-			tm.lastFailover, tm.lastFailoverTarget, tm.promotionGtidExecuted
+		snap.LastFailover, snap.LastFailoverTarget, snap.LastFailoverSequence, snap.PromotionGtidExecuted =
+			tm.lastFailover, tm.lastFailoverTarget, tm.lastFailoverSequence, tm.promotionGtidExecuted
 		tm.statusRetrySnapshot = &snap
 	}
 	tm.logger.Info("carried a retired topology manager's failover record",
@@ -673,7 +677,11 @@ func (tm *TopologyManager) carryFailoverRecord(rec FailoverRecord) bool {
 // record) into this manager's failover record under the timestamp-monotonic
 // rule: it applies iff confirmedAt is not before the current lastFailover
 // (second precision) and, on equal times, only when the target matches (an
-// idempotent re-apply). Must hold tm.mu.
+// idempotent re-apply, which keeps the record's sequence). The run does not
+// record its promotion's sequence, so a promotion applied over another
+// record is unsequenced: the durable copies order it by time, as before
+// sequences, rather than numbering it above a record it may be older than.
+// Must hold tm.mu.
 func (tm *TopologyManager) applyPlannedPromotionLocked(confirmedAt time.Time, target, watermark string) bool {
 	if confirmedAt.IsZero() || target == "" {
 		return false
@@ -685,6 +693,9 @@ func (tm *TopologyManager) applyPlannedPromotionLocked(confirmedAt time.Time, ta
 		return false
 	case at.Equal(cur) && !tm.lastFailover.IsZero() && tm.lastFailoverTarget != target:
 		return false
+	}
+	if !at.Equal(cur) || tm.lastFailoverTarget != target {
+		tm.lastFailoverSequence = 0
 	}
 	tm.lastFailover, tm.lastFailoverTarget = at, target
 	tm.nameActiveSiteLocked(target, true)

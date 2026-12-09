@@ -207,6 +207,9 @@ func TestTriageReadsCurrentStatusShape(t *testing.T) {
 	e := newRuleEnv(t)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", "{}", false)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.lastFailover.time}{\" target=\"}{.status.lastFailover.target}", "2026-11-05T10:00:00Z target=dc2", false)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.lastFailover.sequence}", "7", false)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.metadata.annotations.bloodraven*shipstream*io/failover-sequence}",
+		"7 2026-11-05T10:00:00Z dc2", false)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath=*Replication: {.replication}*", "Site: dc1\n  Replication: Lagging\n", false)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath=*EncryptionAtRestReady*", "True AllSitesSealed: all sites sealed", false)
 	e.rule(t, "get mysqlbackups -n orders -l bloodraven.shipstream.io/failover-group=lion -o custom-columns=NAME:.metadata.name,DELETING:.metadata.deletionTimestamp,POLICY:.spec.deletionPolicy,CLEANUP_START:.status.cleanupStartTime,LOCATION:.status.artifactStorage.location,BUCKET:*",
@@ -217,6 +220,7 @@ func TestTriageReadsCurrentStatusShape(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Last Failover:       2026-11-05T10:00:00Z target=dc2",
+		"Failover sequence:   status=7 annotation=7 2026-11-05T10:00:00Z dc2",
 		"Replication: Lagging",
 		"EncryptionAtRestReady: True AllSitesSealed",
 		"s3://bucket/lion/b1",

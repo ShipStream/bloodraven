@@ -495,7 +495,9 @@ func (p *runnerPlannedTopology) ManagerAuthority(nn types.NamespacedName) (Plann
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	return PlannedAuthority{ActiveSite: tm.effectiveActiveSiteLocked(), DeploymentActiveSite: tm.deploymentActiveSite,
-		TopologyGeneration: tm.topologyGeneration}, true
+		TopologyGeneration: tm.topologyGeneration, Failover: FailoverRecord{LastFailover: tm.lastFailover,
+			LastFailoverTarget: tm.lastFailoverTarget, PromotionGtidExecuted: tm.promotionGtidExecuted,
+			Sequence: tm.lastFailoverSequence}}, true
 }
 
 // ActiveSite is the current manager's effective active site.
