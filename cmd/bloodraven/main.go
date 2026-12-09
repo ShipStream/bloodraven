@@ -266,6 +266,11 @@ func main() {
 		logger.Error("unable to create backup controller", "error", err)
 		os.Exit(1)
 	}
+	if err := controller.IndexKeptBackups(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		logger.Error("unable to index kept backups", "error", err)
+		os.Exit(1)
+	}
+	ctrlmetrics.Registry.MustRegister(controller.NewKeptBackupsCollector(mgr.GetCache(), mgr.Elected()))
 
 	// Register the MysqlBackupVerification reconciler alongside the
 	// backup reconciler. Verification runs are short-lived Jobs owned

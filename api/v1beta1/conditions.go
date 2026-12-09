@@ -129,6 +129,15 @@ const (
 	ConditionArtifactCleanup  = "ArtifactCleanup"
 	ConditionJobCreated       = "JobCreated"
 	ConditionMetadataComplete = "MetadataComplete"
+	// ConditionKeptPastRetention is present on a finished MysqlBackup whose
+	// spec.retentionPolicy is Keep, and is written by each retention pass
+	// of its profile: True/RetentionPolicyKeep when the profile's retention
+	// would delete the backup without the Keep (setting retentionPolicy
+	// back to Profile deletes it), False/WithinRetention when retention
+	// would keep it anyway. It is information about the last pass, not a
+	// promise: time passing alone moves a backup out of keepWithinDays. It
+	// is removed when retentionPolicy is Profile.
+	ConditionKeptPastRetention = "KeptPastRetention"
 )
 
 // MysqlBackupVerification condition types.
@@ -320,6 +329,12 @@ const (
 	ReasonPendingTimedOut   = "PendingTimedOut"
 	ReasonProducerStopStuck = "ProducerStopStuck"
 	ReasonProfileReadOnly   = "ProfileReadOnly"
+	// ReasonRetentionPolicyKeep is KeptPastRetention=True: only
+	// spec.retentionPolicy Keep stops retention from deleting the backup.
+	ReasonRetentionPolicyKeep = "RetentionPolicyKeep"
+	// ReasonWithinRetention is KeptPastRetention=False: the profile's
+	// retention would keep the backup without the Keep as well.
+	ReasonWithinRetention = "WithinRetention"
 	// ReasonRunning is the Ready=False reason of a MysqlBackup whose Job
 	// runs.
 	ReasonRunning             = "Running"
