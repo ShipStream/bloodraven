@@ -57,7 +57,7 @@
   <line x1="257" y1="372" x2="359" y2="364" stroke="#1b7f4e" stroke-width="1.5"/>
   <line x1="257" y1="398" x2="359" y2="428" stroke="#1b7f4e" stroke-width="1.5"/>
   <path d="M 375 386 L 375 414" stroke="#b91c1c" stroke-width="2" marker-end="url(#arr)"/>
-  <text x="325" y="498" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" fill="#64748b">does nothing · untested</text>
+  <text x="325" y="498" text-anchor="middle" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" fill="#64748b">does nothing · simulator only</text>
 
   <!-- E -->
   <rect x="485" y="300" width="300" height="220" rx="10" fill="#f8fafc" stroke="#d0d5dc"/>

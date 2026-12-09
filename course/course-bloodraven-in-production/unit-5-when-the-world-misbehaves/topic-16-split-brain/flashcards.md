@@ -21,9 +21,9 @@
 
 ---
 
-**Front:** Tier 1's guard — the three conditions the recorded `lastFailover.target` must satisfy
+**Front:** Tier 1's guard — what the recorded `lastFailover.target` must satisfy
 
-**Back:** The site must exist (`keepSite != nil`), be currently `StateWritable`, and be `isPromotable()`. All three, as a conjunction.
+**Back:** The site must exist (`site != nil`), be currently `StateWritable`, and be `isPromotable()` — all three, as a conjunction — and carry no own-loss report (`status.sites[].lostGtid`). A target with a report is no authority: the operator fences the writable sites that carry one instead, as long as a primary-candidate without a report is writable; if none is, it fences nothing and records `PromotionRefusedOwnTransactionsLost`.
 
 ---
 
