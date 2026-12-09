@@ -187,11 +187,12 @@ func TestComputeSpecHash_CoversPodTemplateInputs(t *testing.T) {
 	}
 }
 
-// spec.imagePullSecrets reach the site pod in list order, and a group
-// without them renders no pull Secrets (not an empty list), as before the
-// field existed.
+// spec.imagePullSecrets reach the site pod sorted by name, a group without
+// them renders no pull Secrets (not an empty list), as before the field
+// existed, and spec.backup.imagePullSecrets never reach the site pod.
 func TestRenderedPodTemplate_ImagePullSecrets(t *testing.T) {
 	fg := specHashGoldenFG(false)
+	fg.Spec.Backup = &v1beta1.BackupSpec{ImagePullSecrets: []corev1.LocalObjectReference{{Name: "backup-registry"}}}
 	if got := renderedPodTemplate(t, fg).Spec.ImagePullSecrets; got != nil {
 		t.Fatalf("unset: imagePullSecrets = %v, want nil", got)
 	}
@@ -199,17 +200,30 @@ func TestRenderedPodTemplate_ImagePullSecrets(t *testing.T) {
 	if got := renderedPodTemplate(t, fg).Spec.ImagePullSecrets; got != nil {
 		t.Fatalf("empty: imagePullSecrets = %v, want nil", got)
 	}
-	want := []corev1.LocalObjectReference{{Name: "registry"}, {Name: "mirror"}}
-	fg.Spec.ImagePullSecrets = want
+	fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}, {Name: "mirror"}}
+	want := []corev1.LocalObjectReference{{Name: "mirror"}, {Name: "registry"}}
 	tpl := renderedPodTemplate(t, fg)
 	if !equality.Semantic.DeepEqual(tpl.Spec.ImagePullSecrets, want) {
 		t.Fatalf("imagePullSecrets = %v, want %v", tpl.Spec.ImagePullSecrets, want)
 	}
+	if fg.Spec.ImagePullSecrets[0].Name != "registry" {
+		t.Fatal("rendering sorted the spec in place")
+	}
+}
+
+// The list is a list-map keyed by name, so a reorder alone changes
+// neither the template nor the hash and does not roll the sites.
+func TestComputeSpecHash_ImagePullSecretsOrderIsIgnored(t *testing.T) {
+	fg := specHashGoldenFG(false)
+	fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}, {Name: "mirror"}}
 	reordered := fg.DeepCopy()
 	reordered.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "mirror"}, {Name: "registry"}}
 	site := fg.Spec.Sites[0]
-	if ComputeSpecHash(fg, site, "", testPITRRender(fg)) == ComputeSpecHash(reordered, site, "", testPITRRender(reordered)) {
-		t.Fatal("a reorder changes the template but left the hash unchanged")
+	if ComputeSpecHash(fg, site, "", testPITRRender(fg)) != ComputeSpecHash(reordered, site, "", testPITRRender(reordered)) {
+		t.Fatal("a reorder moved the hash")
+	}
+	if !equality.Semantic.DeepEqual(renderedPodTemplate(t, fg), renderedPodTemplate(t, reordered)) {
+		t.Fatal("a reorder changed the template")
 	}
 }
 

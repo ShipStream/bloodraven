@@ -23,9 +23,13 @@ import (
 const operatorPodsTestImage = "registry.test/bloodraven:operator-pods"
 
 // operatorPodsTestPullSecret is spec.backup.imagePullSecrets in
-// renderOperatorPods, and spec.imagePullSecrets is never set there, so a
-// pod that falls back to the MySQL pods' Secrets is caught.
-const operatorPodsTestPullSecret = "backup-registry"
+// renderOperatorPods, and operatorPodsTestSitePullSecret its
+// spec.imagePullSecrets, so a pod that takes or merges in the MySQL pods'
+// Secrets is caught.
+const (
+	operatorPodsTestPullSecret     = "backup-registry"
+	operatorPodsTestSitePullSecret = "site-registry"
+)
 
 // renderedPod is one operator-built pod template, named for failures.
 type renderedPod struct {
@@ -47,6 +51,7 @@ func renderOperatorPods(t *testing.T) (*v1beta1.MysqlFailoverGroup, []renderedPo
 	fg.Spec.Backup.PITR = &v1beta1.PITRSpec{Enabled: true, ProfileName: "nightly-s3"}
 	fg.Spec.Backup.Profiles[0].Verification = &v1beta1.VerificationSpec{Enabled: true, Schedule: "0 3 * * 0"}
 	fg.Spec.Backup.ImagePullSecrets = []corev1.LocalObjectReference{{Name: operatorPodsTestPullSecret}}
+	fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: operatorPodsTestSitePullSecret}}
 	encProfile := fg.Spec.Backup.Profiles[0]
 	plainProfile := fg.Spec.Backup.Profiles[1]
 
@@ -189,7 +194,8 @@ func TestOperatorImageContainersUseAbsoluteBinaryPath(t *testing.T) {
 }
 
 // Every Job and CronJob pod the operator builds runs the backup image or
-// the operator image, so each must carry spec.backup.imagePullSecrets.
+// the operator image, so each must carry spec.backup.imagePullSecrets, and
+// only those: spec.imagePullSecrets belong to the MySQL pods.
 func TestOperatorPodsCarryBackupImagePullSecrets(t *testing.T) {
 	_, pods := renderOperatorPods(t)
 	for _, p := range pods {

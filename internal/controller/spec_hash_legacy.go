@@ -2,7 +2,6 @@ package controller
 
 import (
 	"maps"
-	"slices"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -40,8 +39,12 @@ var legacyTemplateIgnoredAnnotations = map[string]bool{
 
 // legacyPodTemplateDrift compares live's pod template with the running
 // render on the inputs writeOptionalPodTemplateInputs added to the hash
-// (#315, then imagePullSecrets), and names the first that differs, or
-// returns "".
+// (#315), and names the first that differs, or returns "".
+//
+// spec.imagePullSecrets is left out on purpose: no earlier release rendered
+// it, so there is no older-renderer value to catch, and pull Secrets that
+// were patched onto a Deployment by hand or by a mutating webhook must not
+// roll a group that leaves the field unset.
 //
 // Those inputs enter the hash only off their default, so a group that sets
 // one back to its default (or empty) hashes exactly as before #315. A
@@ -75,9 +78,6 @@ func legacyPodTemplateDrift(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpe
 		if got := tpl.Spec.TerminationGracePeriodSeconds; got == nil || *got != *want {
 			return "terminationGracePeriodSeconds"
 		}
-	}
-	if !slices.Equal(tpl.Spec.ImagePullSecrets, mysqlPodImagePullSecrets(fg)) {
-		return "imagePullSecrets"
 	}
 	if unexpectedContainer(tpl.Spec.Containers, fg.Spec.ExtraContainers, mysqlContainerName, sidecarContainerName) {
 		return "extraContainers"

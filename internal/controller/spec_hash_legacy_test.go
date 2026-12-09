@@ -87,9 +87,6 @@ func TestLegacyPodTemplateDrift_FindsAValueRemovedFromTheSpec(t *testing.T) {
 		{name: "extraInitContainers", want: "extraInitContainers", set: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.ExtraInitContainers = []corev1.Container{{Name: "prep", Image: "example.com/prep:1"}}
 		}},
-		{name: "imagePullSecrets", want: "imagePullSecrets", set: func(fg *v1beta1.MysqlFailoverGroup) {
-			fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "registry"}}
-		}},
 		{name: "sidecar.leaseTimeout", want: "sidecar.leaseTimeout", set: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.Sidecar.LeaseTimeout = &metav1.Duration{Duration: 30 * time.Second}
 		}},
@@ -233,6 +230,44 @@ func TestLegacyTemplate_UnchangedGroupDoesNotRoll(t *testing.T) {
 		}
 		if d.Spec.Template.Annotations[v1beta1.SpecHashAnnotation] != before.Annotations[v1beta1.SpecHashAnnotation] {
 			t.Fatalf("pacing=%t: the template was rewritten", pacing)
+		}
+	}
+}
+
+// Pull Secrets patched onto the Deployments by hand or by a mutating
+// webhook, on a group that leaves spec.imagePullSecrets unset, are no
+// legacy drift: the upgrade restamps the Deployments and keeps the
+// template, so the pods keep the only credentials they may pull with.
+func TestLegacyTemplate_OutOfBandPullSecretsDoNotRoll(t *testing.T) {
+	ctx := context.Background()
+	for _, pacing := range []bool{true, false} {
+		fg := newTestFG()
+		r, c := newReconciler(fg)
+		rolloutReconcile(t, r, fg)
+		legacyAge(t, r, c, fg)
+		for _, site := range []string{"dc1", "dc2"} {
+			d := siteDeployment(t, c, fg, site)
+			d.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "hand-patched"}}
+			if err := c.Update(ctx, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		r.RolloutPacing = pacing
+		runner := rolloutRunner(c)
+		runner.SetRolloutPacing(pacing)
+		rolloutReconcile(t, r, fg)
+		if drift, held := driftView(t, runner, c, fg); len(drift) != 0 || len(held) != 0 {
+			t.Fatalf("pacing=%t: drift = %v, held = %v; want none", pacing, drift, held)
+		}
+		for _, site := range []string{"dc1", "dc2"} {
+			d := siteDeployment(t, c, fg, site)
+			if pacing && renderedByOther(d) {
+				t.Fatalf("pacing: %s was not restamped", site)
+			}
+			if got := d.Spec.Template.Spec.ImagePullSecrets; len(got) != 1 || got[0].Name != "hand-patched" {
+				t.Fatalf("pacing=%t: %s template was rewritten; imagePullSecrets = %v", pacing, site, got)
+			}
 		}
 	}
 }
