@@ -278,6 +278,13 @@ type pitrSnapshotNote struct {
 // returned as notes (Warning PITRArchiveKeySnapshotUnreadable). Destinations
 // in skip (a pending release) are not rebuilt.
 func recoverPITRBindings(fg *v1beta1.MysqlFailoverGroup, entries []v1beta1.PITRArchiveBinding, snaps []corev1.Secret, inUse map[string]bool, skip map[string]bool, now time.Time) (out []v1beta1.PITRArchiveBinding, rebuilt []string, overflow []string, unreadable []pitrSnapshotNote) {
+	return recoverPITRBindingsScoped(v1beta1.FailoverGroupUIDLabel, string(fg.UID), entries, snaps, inUse, skip, now)
+}
+
+// recoverPITRBindingsScoped is recoverPITRBindings for the snapshots whose
+// uidLabel is uid: a group's (FailoverGroupUIDLabel) or a
+// MysqlStandbyCluster's (StandbyClusterUIDLabel).
+func recoverPITRBindingsScoped(uidLabel, uid string, entries []v1beta1.PITRArchiveBinding, snaps []corev1.Secret, inUse map[string]bool, skip map[string]bool, now time.Time) (out []v1beta1.PITRArchiveBinding, rebuilt []string, overflow []string, unreadable []pitrSnapshotNote) {
 	type found struct {
 		a    pitrAcceptance
 		name string
@@ -296,7 +303,7 @@ func recoverPITRBindings(fg *v1beta1.MysqlFailoverGroup, entries []v1beta1.PITRA
 			unreadable = append(unreadable, pitrSnapshotNote{secret: s.Name, detail: "it does not hold the key its acceptance records"})
 			continue
 		}
-		if s.Labels[v1beta1.FailoverGroupUIDLabel] != string(fg.UID) || s.Labels[v1beta1.PITRBindingIDLabel] != pitrBindingIDFromString(a.Destination) {
+		if s.Labels[uidLabel] != uid || s.Labels[v1beta1.PITRBindingIDLabel] != pitrBindingIDFromString(a.Destination) {
 			continue
 		}
 		if prev, ok := best[a.Destination]; !ok || a.AcceptedAt.After(prev.a.AcceptedAt) ||
