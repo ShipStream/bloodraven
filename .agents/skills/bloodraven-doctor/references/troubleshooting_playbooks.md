@@ -1426,7 +1426,7 @@ A restore or verification fails with one of `PITRArchiveDivergentHistory`, `PITR
 ## 43. Backups or verifications kept or deleted against expectation (retention)
 
 ### Symptoms
-- More successful `MysqlBackup` CRs (and artifacts) remain than the profile should keep, with no `RetentionDeferred` Events.
+- More successful `MysqlBackup` CRs (and artifacts) remain than the profile should keep, with no `RetentionDeferred` Events. Check first for kept backups (`spec.retentionPolicy: Keep`, the `Retention` column): they are never pruned and do not count.
 - Failed `MysqlBackup` or `MysqlBackupVerification` CRs disappear as soon as they finish, or Succeeded verifications vanish right after their run.
 
 ### How retention decides
@@ -1435,21 +1435,23 @@ A restore or verification fails with one of `PITRArchiveDivergentHistory`, `PITR
 - Failed backups are capped by `keepFailed` (default 10), separately. An explicit `keepFailed: 0` keeps none: a failed backup is deleted once a newer backup of its schedule exists (its retry or the next run), and its leftovers go through artifact cleanup (playbook 35). That is configuration, not a fault. The latest failed backup of a schedule in `spec.backup.schedules` is never pruned, whatever `keepFailed` says, so `spec.backup.retry` can retry it and `status.backupSchedules` still reports it; the last backup of a removed or renamed schedule is pruned like any other. Under `keepFailed: 0` any other failed backup, an ad-hoc one included, is pruned two minutes after the operator records its verdict, or after an operator start, whichever is later (the grace lets `kubectl bloodraven backup --wait` read the verdict, also when the operator saw the Job finish late).
 - Verifications use `verification.retention.keepLast` (default 30) for Succeeded and `keepFailed` (default 10) for Failed runs; `0` keeps none, two minutes after the operator records each run's verdict. They apply to hand-made verifications of the profile too.
 - A backup whose profile is no longer in the group keeps every successful CR (only the default failed cap applies): no rules, no deletion.
-- There is no "never prune" setting. Released manifests with `retention: 0` (or `retentionPolicy` with `count: 0` and `maxAgeDays: 0`) disabled pruning; that has no equivalent and must become an explicit `keepLast`.
+- A backup with `spec.retentionPolicy: Keep` is skipped entirely: never deleted, successful or failed, and it takes no `keepLast` or `keepFailed` slot. Its `KeptPastRetention` condition says whether retention would delete it without the Keep (`True`/`RetentionPolicyKeep`) or not (`False`/`WithinRetention`); a Normal `KeptPastRetention` Event marks the turn to `True`. Setting it back to `Profile` ranks it by completion time again, so a `True` one is deleted at that pass. A kept backup does not hold PITR binlogs: once the archive prunes past it, a point-in-time restore from it refuses `PITRArchiveGap` while its dump-only restore still works.
+- There is no profile-wide "never prune" setting. Released manifests with `retention: 0` (or `retentionPolicy` with `count: 0` and `maxAgeDays: 0`) disabled pruning; that has no equivalent and must become an explicit `keepLast`.
 
 ### Diagnostic steps
 1. Read the effective retention (defaults are stored, so what you see is what applies):
    ```bash
    kubectl get mfg <group> -n <ns> -o json | jq '.spec.backup.profiles[] | {name, retention, verificationRetention: .verification.retention}'
    ```
-2. List the profile's backups newest first, with phase and deletion state:
+2. List the profile's backups newest first, with phase, retention policy, `KeptPastRetention` and deletion state:
    ```bash
-   kubectl get mysqlbackups -n <ns> -o json | jq -r '.items[] | select(.spec.failoverGroupRef.name=="<group>" and .spec.profileName=="<profile>") | [.status.completionTime, .metadata.name, .status.phase, (.metadata.deletionTimestamp // "-")] | @tsv' | sort -r
+   kubectl get mysqlbackups -n <ns> -o json | jq -r '.items[] | select(.spec.failoverGroupRef.name=="<group>" and .spec.profileName=="<profile>") | [.status.completionTime, .metadata.name, .status.phase, (.spec.retentionPolicy // "Profile"), ((.status.conditions // [])[] | select(.type=="KeptPastRetention") | .status + "/" + .reason) // "-", (.metadata.deletionTimestamp // "-")] | @tsv' | sort -r
    ```
 3. A backup outside both windows that stays with no `RetentionDeferred` Event: check that a finished backup of the same profile has been reconciled since the profile changed (a new backup finishing is enough), and that the CR names the profile exactly. One that is Terminating is in artifact cleanup (playbook 35), not retention.
 
 ### Safe remediation
 - Change `retention` on the profile; it applies the next time a finished backup or verification of that profile is reconciled. To keep failed runs for investigation, set `keepFailed` above 0 (or omit it for 10).
+- To keep one backup past the retention, set `spec.retentionPolicy: Keep` on it (`kubectl bloodraven keep-backup <backup>`). Releasing a kept backup whose `KeptPastRetention` is `True` deletes it at once: a change that needs the user's approval.
 - Do not delete a held backup by hand to enforce retention (playbook 36), and do not delete backups to free the PITR archive faster than retention would: the binlog cutoff follows the oldest successful backup still kept.
 
 ## 44. A site workload is refused (`WorkloadSelectorMismatch`) or an internal payload is unreadable (`MetadataVersionUnsupported`)

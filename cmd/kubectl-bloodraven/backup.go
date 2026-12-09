@@ -25,6 +25,8 @@ Flags:
   --profile string       profile name from spec.backup.profiles (required)
   --source-site string   force a specific site as the dump source
   --triggered-by string  free-form value of the CR's triggered-by annotation (default: "manual")
+  --keep                 create it with spec.retentionPolicy Keep: the profile's
+                         retention never deletes it (see keep-backup)
   --wait                 block until the backup reaches Succeeded or Failed
   --timeout DURATION     timeout for --wait (default: 2h)
   --kubeconfig string    path to kubeconfig
@@ -41,6 +43,7 @@ func runBackup(args []string, stdout, stderr *os.File) error {
 		sourceSite  string
 		triggeredBy string
 		wait        bool
+		keep        bool
 		timeout     time.Duration
 	)
 	registerCommonFlags(fs, &cf)
@@ -48,6 +51,7 @@ func runBackup(args []string, stdout, stderr *os.File) error {
 	fs.StringVar(&sourceSite, "source-site", "", "force a specific site as the dump source")
 	fs.StringVar(&triggeredBy, "triggered-by", "manual", "free-form value of the CR's triggered-by annotation")
 	fs.BoolVar(&wait, "wait", false, "block until the backup reaches Succeeded or Failed")
+	fs.BoolVar(&keep, "keep", false, "create the backup with spec.retentionPolicy Keep")
 	fs.DurationVar(&timeout, "timeout", 2*time.Hour, "timeout for --wait")
 	fs.Usage = func() { fmt.Fprint(stderr, backupUsage) }
 	positional, err := parseFlagsAndArgs(fs, args)
@@ -92,12 +96,21 @@ func runBackup(args []string, stdout, stderr *os.File) error {
 	}
 
 	backup := buildBackupCR(ns, group, profile, sourceSite, triggeredBy)
+	if keep {
+		backup.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+	}
 	if err := cl.Create(ctx, backup); err != nil {
 		return fmt.Errorf("create MysqlBackup: %w", err)
 	}
 	fmt.Fprintf(stdout, "Created MysqlBackup %s/%s (profile=%s, triggeredBy=%s)\n", backup.Namespace, backup.Name, profile, triggeredBy)
 	if sourceSite != "" {
 		fmt.Fprintf(stdout, "  Source site override: %s\n", sourceSite)
+	}
+	if keep {
+		if backup.Spec.RetentionPolicy != v1beta1.BackupRetentionPolicyKeep {
+			return fmt.Errorf("MysqlBackup %s/%s was created without retentionPolicy Keep: the installed MysqlBackup CRD predates the field; upgrade the CRDs, then run kubectl bloodraven keep-backup %s", backup.Namespace, backup.Name, backup.Name)
+		}
+		fmt.Fprintln(stdout, "  Retention: Keep (the profile's retention never deletes it)")
 	}
 
 	if !wait {

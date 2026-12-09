@@ -2112,7 +2112,8 @@ func (r *MysqlBackupReconciler) pruneRetention(ctx context.Context, trigger *v1b
 	var profile *v1beta1.BackupProfile
 	var fg v1beta1.MysqlFailoverGroup
 	groupRead := false
-	if err := r.Get(ctx, types.NamespacedName{Namespace: trigger.Namespace, Name: trigger.Spec.FailoverGroupRef.Name}, &fg); err == nil {
+	groupErr := r.Get(ctx, types.NamespacedName{Namespace: trigger.Namespace, Name: trigger.Spec.FailoverGroupRef.Name}, &fg)
+	if groupErr == nil {
 		groupRead = true
 		profile = findProfile(&fg, trigger.Spec.ProfileName)
 	}
@@ -2146,12 +2147,24 @@ func (r *MysqlBackupReconciler) pruneRetention(ctx context.Context, trigger *v1b
 		filtered = append(filtered, b)
 	}
 
+	// The condition is written before pruning, so a backup whose Keep was
+	// just removed loses it even when the pass then keeps the backup. It
+	// is not written while the group cannot be read: the rules are unknown.
+	var conditionErr error
+	if groupErr == nil || apierrors.IsNotFound(groupErr) {
+		conditionErr = r.syncKeptPastRetention(ctx, filtered, policy, trigger.Spec.ProfileName, scheduleLatest)
+	}
+
 	if policy.pruneSucceeded {
 		if err := r.pruneSuccessful(ctx, filtered, policy.keepLast, policy.keepWithin); err != nil {
 			return 0, err
 		}
 	}
-	return r.pruneFailed(ctx, filtered, int(policy.keepFailed), scheduleLatest, time.Now())
+	requeue, err := r.pruneFailed(ctx, filtered, int(policy.keepFailed), scheduleLatest, time.Now())
+	if err != nil {
+		return 0, err
+	}
+	return requeue, conditionErr
 }
 
 // latestScheduledBackups returns the names of the backups that are their
@@ -2228,11 +2241,14 @@ func resolveRetention(profile *v1beta1.BackupProfile) backupRetentionPolicy {
 //
 // A CR no rule keeps is deleted unless a verification or a restore may
 // still be reading its artifact (deleteUnreadBackup).
+//
+// A backup whose spec.retentionPolicy is Keep is not ranked: it is never
+// deleted and takes no keepLast slot.
 func (r *MysqlBackupReconciler) pruneSuccessful(ctx context.Context, all []v1beta1.MysqlBackup, keepLast int32, keepWithin time.Duration) error {
 	keepLast = max(keepLast, 1)
 	bucket := make([]v1beta1.MysqlBackup, 0, len(all))
 	for _, b := range all {
-		if b.Status.Phase == v1beta1.BackupPhaseSucceeded {
+		if b.Status.Phase == v1beta1.BackupPhaseSucceeded && !b.KeptByPolicy() {
 			bucket = append(bucket, b)
 		}
 	}
@@ -2283,11 +2299,16 @@ func (r *MysqlBackupReconciler) pruneSuccessful(ctx context.Context, all []v1bet
 //
 // A Failed backup still inside its terminalRetentionGrace is kept too,
 // and the returned duration says when the first such grace ends.
+//
+// A backup whose spec.retentionPolicy is Keep is not ranked: it is never
+// deleted and takes no keepFailed slot. Each victim is read again
+// uncached and deleted with UID and resourceVersion preconditions, so a
+// Keep set after the cached List wins.
 func (r *MysqlBackupReconciler) pruneFailed(ctx context.Context, all []v1beta1.MysqlBackup, keep int, scheduleLatest map[string]bool, now time.Time) (time.Duration, error) {
 	keep = max(keep, 0)
 	bucket := make([]v1beta1.MysqlBackup, 0, len(all))
 	for _, b := range all {
-		if b.Status.Phase == v1beta1.BackupPhaseFailed {
+		if b.Status.Phase == v1beta1.BackupPhaseFailed && !b.KeptByPolicy() {
 			bucket = append(bucket, b)
 		}
 	}
@@ -2309,11 +2330,30 @@ func (r *MysqlBackupReconciler) pruneFailed(ctx context.Context, all []v1beta1.M
 			requeue = shorterRequeue(requeue, grace)
 			continue
 		}
-		if err := r.Delete(ctx, &victim); err != nil && !apierrors.IsNotFound(err) {
-			return 0, fmt.Errorf("delete old %s backup %s: %w", v1beta1.BackupPhaseFailed, victim.Name, err)
+		if err := r.deleteFailedBackup(ctx, &victim); err != nil {
+			return 0, err
 		}
 	}
 	return requeue, nil
+}
+
+// deleteFailedBackup deletes a Failed retention victim unless the API
+// server's copy is another object, is being deleted, is no longer Failed
+// or is now kept by spec.retentionPolicy.
+func (r *MysqlBackupReconciler) deleteFailedBackup(ctx context.Context, victim *v1beta1.MysqlBackup) error {
+	var fresh v1beta1.MysqlBackup
+	if err := r.apiReader().Get(ctx, client.ObjectKeyFromObject(victim), &fresh); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if fresh.UID != victim.UID || !fresh.DeletionTimestamp.IsZero() || fresh.Status.Phase != v1beta1.BackupPhaseFailed || fresh.KeptByPolicy() {
+		return nil
+	}
+	uid, rv := fresh.UID, fresh.ResourceVersion
+	err := r.Delete(ctx, &fresh, client.Preconditions{UID: &uid, ResourceVersion: &rv})
+	if err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete old %s backup %s: %w", v1beta1.BackupPhaseFailed, victim.Name, err)
+	}
+	return nil
 }
 
 // terminalRetentionGrace is how long a Failed backup or a terminal

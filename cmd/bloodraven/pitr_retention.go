@@ -54,7 +54,15 @@ func resolvePITRCutoff(ctx context.Context, reader, holdReader client.Reader, na
 		if !b.DeletionTimestamp.IsZero() && b.Status.Phase != v1beta1.BackupPhaseSucceeded {
 			continue
 		}
-		if !b.DeletionTimestamp.IsZero() && !controller.BackupHasReadHold(b) {
+		// A successful backup whose retentionPolicy is Keep bounds
+		// nothing either, on the same terms: binlog retention follows the
+		// backups the profile's retention keeps, so a kept backup does not
+		// hold the archive for as long as it is kept, and point-in-time
+		// recovery from it fails closed (PITRArchiveGap) once the
+		// binlogs after it are gone. One that is read keeps them, so a
+		// replay in progress is not cut short.
+		kept := b.KeptByPolicy() && b.Status.Phase == v1beta1.BackupPhaseSucceeded
+		if (kept || !b.DeletionTimestamp.IsZero()) && !controller.BackupHasReadHold(b) {
 			if readers == nil {
 				readers = controller.NewBackupReadChecker(holdReader)
 			}

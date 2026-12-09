@@ -390,3 +390,59 @@ func TestEnvtest_ArtifactStorageImmutable(t *testing.T) {
 		t.Fatalf("unrelated status update rejected: %v", err)
 	}
 }
+
+// TestEnvtest_KeptBackupSurvivesRetention pins #353 against a real API
+// server: a backup whose retentionPolicy is Keep is not deleted by
+// retention and gets KeptPastRetention=True through the status
+// subresource; once released it is ranked by its completion time again and
+// deleted at the next pass.
+func TestEnvtest_KeptBackupSurvivesRetention(t *testing.T) {
+	ns := createNamespace(t, "kept-backup-retention")
+	fg := newVerificationFG(ns)
+	fg.Spec.Backup.Profiles[0].Retention = v1beta1.BackupRetention{KeepLast: 1}
+	if err := k8sClient.Create(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	old := createHeldTestBackup(t, ns, fg.Name, "lion-nightly-old", time.Now().Add(-48*time.Hour))
+	old.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+	if err := k8sClient.Update(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	newest := createHeldTestBackup(t, ns, fg.Name, "lion-nightly-new", time.Now().Add(-time.Hour))
+	reconcile := func(b *v1beta1.MysqlBackup) {
+		t.Helper()
+		r := &controller.MysqlBackupReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: scheme, Recorder: record.NewFakeRecorder(50)}
+		for range 3 {
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)}); err != nil {
+				t.Fatalf("reconcile %s: %v", b.Name, err)
+			}
+		}
+	}
+	reconcile(newest)
+	var got v1beta1.MysqlBackup
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(old), &got); err != nil {
+		t.Fatalf("kept backup: %v", err)
+	}
+	if !got.DeletionTimestamp.IsZero() {
+		t.Fatal("retention deleted the kept backup")
+	}
+	cond := apiMeta.FindStatusCondition(got.Status.Conditions, v1beta1.ConditionKeptPastRetention)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != v1beta1.ReasonRetentionPolicyKeep {
+		t.Fatalf("KeptPastRetention = %+v, want True/%s", cond, v1beta1.ReasonRetentionPolicyKeep)
+	}
+
+	got.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyProfile
+	if err := k8sClient.Update(ctx, &got); err != nil {
+		t.Fatal(err)
+	}
+	reconcile(&got)
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(old), &got); err != nil {
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		t.Fatal(err)
+	}
+	if got.DeletionTimestamp.IsZero() {
+		t.Fatal("the released backup, outside keepLast 1, was not deleted")
+	}
+}

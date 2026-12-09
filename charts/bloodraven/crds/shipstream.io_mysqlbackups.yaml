@@ -33,6 +33,9 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
       type: string
+    - jsonPath: .spec.retentionPolicy
+      name: Retention
+      type: string
     - jsonPath: .status.startTime
       name: Started
       type: date
@@ -119,6 +122,29 @@ spec:
                 maxLength: 63
                 minLength: 1
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+              retentionPolicy:
+                default: Profile
+                description: |-
+                  RetentionPolicy decides whether the profile's retention may delete
+                  this backup:
+                    - Profile (default) puts it under the profile's retention
+                      (keepLast, keepWithinDays, keepFailed).
+                    - Keep exempts it: retention never deletes it, and it takes no
+                      keepLast or keepFailed slot from the profile's other backups. It
+                      does not hold binary logs: the PITR archive's retention ignores
+                      it, so once the backups that retention keeps are newer, the
+                      backup restores as a full dump but point-in-time recovery from
+                      it fails with PITRArchiveGap. The KeptPastRetention condition
+                      says whether retention would delete it without the Keep.
+                  It can be changed at any time. Setting it back to Profile ranks the
+                  backup by its completion time again, so a backup outside the
+                  profile's retention is deleted at the next retention pass. It does
+                  not protect the backup from a delete by hand or from the deletion of
+                  its failover group.
+                enum:
+                - Profile
+                - Keep
                 type: string
               sourceSite:
                 description: |-
@@ -456,6 +482,9 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
       type: string
+    - jsonPath: .spec.retentionPolicy
+      name: Retention
+      type: string
     - jsonPath: .status.startTime
       name: Started
       type: date
@@ -544,6 +573,29 @@ spec:
                 maxLength: 63
                 minLength: 1
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+              retentionPolicy:
+                default: Profile
+                description: |-
+                  RetentionPolicy decides whether the profile's retention may delete
+                  this backup:
+                    - Profile (default) puts it under the profile's retention
+                      (keepLast, keepWithinDays, keepFailed).
+                    - Keep exempts it: retention never deletes it, and it takes no
+                      keepLast or keepFailed slot from the profile's other backups. It
+                      does not hold binary logs: the PITR archive's retention ignores
+                      it, so once the backups that retention keeps are newer, the
+                      backup restores as a full dump but point-in-time recovery from
+                      it fails with PITRArchiveGap. The KeptPastRetention condition
+                      says whether retention would delete it without the Keep.
+                  It can be changed at any time. Setting it back to Profile ranks the
+                  backup by its completion time again, so a backup outside the
+                  profile's retention is deleted at the next retention pass. It does
+                  not protect the backup from a delete by hand or from the deletion of
+                  its failover group.
+                enum:
+                - Profile
+                - Keep
                 type: string
               sourceSite:
                 description: |-

@@ -12,6 +12,7 @@ import (
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=`.spec.profileName`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Retention",type=string,JSONPath=`.spec.retentionPolicy`
 // +kubebuilder:printcolumn:name="Started",type=date,JSONPath=`.status.startTime`
 // +kubebuilder:printcolumn:name="Completed",type=date,JSONPath=`.status.completionTime`
 // +kubebuilder:printcolumn:name="Location",type=string,JSONPath=`.status.artifactStorage.location`,priority=1
@@ -86,6 +87,45 @@ type MysqlBackupSpec struct {
 	// +kubebuilder:default=Delete
 	// +optional
 	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
+
+	// RetentionPolicy decides whether the profile's retention may delete
+	// this backup:
+	//   - Profile (default) puts it under the profile's retention
+	//     (keepLast, keepWithinDays, keepFailed).
+	//   - Keep exempts it: retention never deletes it, and it takes no
+	//     keepLast or keepFailed slot from the profile's other backups. It
+	//     does not hold binary logs: the PITR archive's retention ignores
+	//     it, so once the backups that retention keeps are newer, the
+	//     backup restores as a full dump but point-in-time recovery from
+	//     it fails with PITRArchiveGap. The KeptPastRetention condition
+	//     says whether retention would delete it without the Keep.
+	// It can be changed at any time. Setting it back to Profile ranks the
+	// backup by its completion time again, so a backup outside the
+	// profile's retention is deleted at the next retention pass. It does
+	// not protect the backup from a delete by hand or from the deletion of
+	// its failover group.
+	// +kubebuilder:default=Profile
+	// +optional
+	RetentionPolicy BackupRetentionPolicy `json:"retentionPolicy,omitempty"`
+}
+
+// BackupRetentionPolicy is spec.retentionPolicy of a MysqlBackup.
+// +kubebuilder:validation:Enum=Profile;Keep
+type BackupRetentionPolicy string
+
+const (
+	// BackupRetentionPolicyProfile puts the backup under its profile's
+	// retention.
+	BackupRetentionPolicyProfile BackupRetentionPolicy = "Profile"
+	// BackupRetentionPolicyKeep exempts the backup from retention.
+	BackupRetentionPolicyKeep BackupRetentionPolicy = "Keep"
+)
+
+// KeptByPolicy reports whether spec.retentionPolicy exempts the backup
+// from retention. Anything but Keep, the empty value of an object stored
+// before the field existed included, is Profile.
+func (b *MysqlBackup) KeptByPolicy() bool {
+	return b.Spec.RetentionPolicy == BackupRetentionPolicyKeep
 }
 
 // LocalFailoverGroupRef is a same-namespace reference to a MysqlFailoverGroup.

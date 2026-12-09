@@ -109,6 +109,7 @@ kubectl get jobs -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MF
 kubectl get mysqlbackups.shipstream.io -n "$NAMESPACE" -o json 2>/dev/null | \
     jq --arg group "$MFG_NAME" '[.items[] | select(.spec.failoverGroupRef.name == $group) |
       {name: .metadata.name, profile: .spec.profileName, phase: .status.phase,
+       retentionPolicy: (.spec.retentionPolicy // "Profile"),
        deletionTimestamp: .metadata.deletionTimestamp,
        verificationHolds: (.metadata.annotations // {} | with_entries(select(.key | startswith("verification-hold.bloodraven.shipstream.io/")))),
        startTime: .status.startTime, completionTime: .status.completionTime,

@@ -350,3 +350,74 @@ func TestPITRCutoffListsVerificationsOnce(t *testing.T) {
 		t.Fatalf("cutoff %v", resp["cutoffTime"])
 	}
 }
+
+// TestPITRCutoffIgnoresKeptBackup pins #353: a successful backup whose
+// spec.retentionPolicy is Keep does not bound binlog retention, so keeping
+// an old backup does not hold the archive for as long as it is kept. One
+// that a verification or a restore reads still does, so a replay in
+// progress is not cut short, and a kept backup still in flight defers
+// retention like any other.
+func TestPITRCutoffIgnoresKeptBackup(t *testing.T) {
+	start := time.Date(2026, 4, 15, 0, 0, 0, 0, time.UTC)
+	reading := &v1beta1.MysqlBackupVerification{
+		ObjectMeta: metav1.ObjectMeta{Name: "v", Namespace: "ns", UID: "uid-v"},
+		Spec:       v1beta1.MysqlBackupVerificationSpec{FailoverGroupRef: v1beta1.LocalFailoverGroupRef{Name: "fg"}, ProfileName: "p"},
+		Status: v1beta1.MysqlBackupVerificationStatus{Phase: v1beta1.VerificationPhaseRestoring,
+			BackupRef: &v1beta1.VerificationBackupRef{Name: "old", UID: "uid-old", ArtifactStorage: &v1beta1.BackupArtifactStorage{Type: v1beta1.BackupStorageS3, Location: "x/old"}}},
+	}
+	for _, tc := range []struct {
+		name     string
+		held     bool
+		reader   bool
+		running  bool
+		cutoff   time.Time
+		retained int
+		deferred string
+	}{
+		{name: "kept and not read", cutoff: start.Add(time.Hour), retained: 1},
+		{name: "kept with a stamped hold", held: true, cutoff: start, retained: 2},
+		{name: "kept, unstamped, verification reading", reader: true, cutoff: start, retained: 2},
+		{name: "kept and still running", running: true, deferred: "backupInFlight"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := clientgoscheme.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			if err := v1beta1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			old := retentionBoundaryBackup("old", retentionTestSID+":1-10", start)
+			old.UID = "uid-old"
+			old.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+			if tc.held {
+				old.Annotations = map[string]string{v1beta1.VerificationHoldAnnotationPrefix + "uid-v": "v"}
+			}
+			if tc.running {
+				old.Status.Phase = v1beta1.BackupPhaseRunning
+			}
+			newer := retentionBoundaryBackup("newer", retentionTestSID+":1-20", start.Add(time.Hour))
+			objs := []client.Object{old, newer}
+			if tc.reader {
+				objs = append(objs, reading)
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+			resp, err := resolvePITRCutoff(context.Background(), c, c, "ns", "fg", cutoffTestArchive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.deferred != "" {
+				if resp["retentionDeferredReason"] != tc.deferred || resp["cutoffTime"] != nil {
+					t.Fatalf("got %v, want retention deferred %s", resp, tc.deferred)
+				}
+				return
+			}
+			if resp["cutoffTime"] != tc.cutoff.Format(time.RFC3339) {
+				t.Fatalf("cutoff %v, want %s", resp["cutoffTime"], tc.cutoff.Format(time.RFC3339))
+			}
+			if sets, _ := resp["retainedGTIDs"].([]string); len(sets) != tc.retained {
+				t.Fatalf("retainedGTIDs %v, want %d", resp["retainedGTIDs"], tc.retained)
+			}
+		})
+	}
+}

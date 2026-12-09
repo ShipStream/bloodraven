@@ -91,7 +91,7 @@ func TestPrinterColumnsFollowTheSchema(t *testing.T) {
 	want := map[string]string{
 		"MysqlFailoverGroup":      "Active=.status.activeSite Ready Age",
 		"MysqlDatabase":           "Group=.spec.failoverGroupRef.name Database=.spec.databaseName Owner=.status.ownerUser Phase=.status.phase Ready Policy=.spec.deletionPolicy Age",
-		"MysqlBackup":             "Group=.spec.failoverGroupRef.name Profile=.spec.profileName Phase=.status.phase Ready Started=.status.startTime Completed=.status.completionTime Location=.status.artifactStorage.location Size=.status.size Age",
+		"MysqlBackup":             "Group=.spec.failoverGroupRef.name Profile=.spec.profileName Phase=.status.phase Ready Retention=.spec.retentionPolicy Started=.status.startTime Completed=.status.completionTime Location=.status.artifactStorage.location Size=.status.size Age",
 		"MysqlBackupVerification": "Group=.spec.failoverGroupRef.name Profile=.spec.profileName Phase=.status.phase Ready Backup=.status.backupRef.name Started=.status.startTime Completed=.status.completionTime Age",
 		"MysqlStandbyCluster":     "Dump=.status.discovered.latestDump.name NewestBinlog=.status.discovered.binlogArchive.newestEventTime Ready Age",
 	}

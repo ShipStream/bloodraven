@@ -475,7 +475,9 @@ func (r *MysqlBackupReconciler) deleteUnreadBackup(ctx context.Context, victim *
 	if err := r.apiReader().Get(ctx, client.ObjectKeyFromObject(victim), &fresh); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	if fresh.UID != victim.UID || !fresh.DeletionTimestamp.IsZero() || fresh.Status.Phase != v1beta1.BackupPhaseSucceeded {
+	// A Keep set after the cached List wins: the precondition below
+	// carries the resourceVersion read here.
+	if fresh.UID != victim.UID || !fresh.DeletionTimestamp.IsZero() || fresh.Status.Phase != v1beta1.BackupPhaseSucceeded || fresh.KeptByPolicy() {
 		return nil
 	}
 	readers, err := checker.readers(ctx, &fresh)
