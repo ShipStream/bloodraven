@@ -1314,16 +1314,34 @@ A standby only reads the source archive; there is no `MysqlFailoverGroup`, sidec
    kubectl get mysqlstandbycluster <name> -n <ns> -o jsonpath='{.spec.source}{"\n"}{.status.discovered}{"\n"}'
    ```
    While the archive is refused, `status.discovered.latestDump` still names the dump but there is no `status.discovered.binlogArchive` (identity and window are published together or not at all): recovery is limited to the dump.
-2. Read the descriptor at the source prefix (`aws s3 cp s3://<bucket>/<prefix>/binlogs/archive.json - | jq .`, with `spec.source.s3.bucket` and `prefix`) with the standby's credentials, and compare its encryption mode with `spec.source.decryption` (set: `Passphrase`/`AES-256-GCM` expected; unset: `None`).
+2. Check first whether the current destination is bound (`status.pitrArchiveBindings[]`, the entry whose `destination` matches `spec.source.s3`). Then read the descriptor at the source prefix (`aws s3 cp s3://<bucket>/<prefix>/binlogs/archive.json - | jq .`, with `spec.source.s3.bucket` and `prefix`) with the standby's credentials. Unbound: compare its encryption mode with `spec.source.decryption` (set: `Passphrase`/`AES-256-GCM` expected; unset: `None`). Bound: compare its `archiveID`, `source` and `encryption.mode` with the binding's; the scan reads with the binding's identity and key snapshot, not with `spec.source.decryption`.
 3. By reason (the `SourceConfigKnown` reason is the token without `PITR`):
    - `ArchiveDescriptorMissing` on a replicated bucket: usually replication lag; wait, or copy `archive.json` from the source.
-   - `ArchiveEncryptionMismatch` / `ArchiveKeyMismatch`: fix `spec.source.decryption` (Secret name and key) to match what the source archive was written with.
+   - `ArchiveEncryptionMismatch` / `ArchiveKeyMismatch` with no binding for the destination: fix `spec.source.decryption` (Secret name and key) to match what the source archive was written with.
+   - `ArchiveIdentityMismatch`, `ArchiveKeyMismatch` or `ArchiveEncryptionMismatch` whose message names a binding ("binding `<id>` accepted archive `<A>` … release the binding"): the standby reads with its bound key and expects the bound archive, and `archive.json` at the destination is now another one (another `archiveID`, or the same one re-created with a new key and `createdAt`). Confirm at the source that the archive was really re-created before you release; then release on the standby (the release keeps the old key snapshot, labelled released) and the same reconcile binds the new archive with `source.decryption`. An `ArchiveIdentityMismatch` without the hint is a manifest naming another archive next to the bound `archive.json`: the prefix mixes two archives; a release cannot help.
    - `ArchiveListFailed`: on an S3 403 grant `s3:ListBucket` to the standby's credentials; otherwise it is retried.
    - `ArchiveVersionUnsupported`: a newer source release (upgrade the standby's operator), or a damaged `archive.json` (restore it at the source or in the copy).
    - `ArchiveIdentityMismatch`, `ArchiveObjectInvalid`, `ArchiveLegacy`, `ArchiveHistoryReset`, `ArchiveUnsafeHistory`, `ArchiveUnreadable`: the source archive itself is the problem; work it from the source group with the sections above and playbooks 40 to 42. On a replicated copy, check the copy is complete before applying a permanent remedy (new prefix, quarantine): a manifest can arrive before the objects it lists.
 4. `ScanIncomplete` ("manifest … was listed but is gone; rescanning") is transient.
 
-See [Multi-cluster DR](../../../../site/content/docs/5.architecture/3.multi-cluster-dr.md).
+**Standby archive binding** (`PITRArchiveBindingReady` on the standby, also the `Ready` reason when the first two conditions are `True`):
+
+```bash
+kubectl get mysqlstandbycluster <name> -n <ns> -o jsonpath='{range .status.conditions[?(@.type=="PITRArchiveBindingReady")]}{.status} {.reason}: {.message}{"\n"}{end}'
+kubectl get mysqlstandbycluster <name> -n <ns> -o jsonpath='{range .status.pitrArchiveBindings[*]}{.id}{"\t"}{.reason}{"\t"}{.archiveID}{"\t"}{.encryption.keySecretName}{"\t"}{.destination}{"\n"}{end}'
+kubectl get secrets -n <ns> -l app.kubernetes.io/name=mysql-pitr-key,bloodraven.shipstream.io/standby-cluster-uid=$(kubectl get mysqlstandbycluster <name> -n <ns> -o jsonpath='{.metadata.uid}') \
+  -o 'custom-columns=NAME:.metadata.name,BINDING:.metadata.labels.bloodraven\.shipstream\.io/pitr-binding-id,RELEASED:.metadata.labels.bloodraven\.shipstream\.io/pitr-binding-released,DESTINATION:.metadata.annotations.bloodraven\.shipstream\.io/pitr-destination'
+```
+
+- `KeyChangeRefused` / `EncryptionChangeRefused` / `KeySourceRemoved`: the standby still reads the archive with its snapshot (`binlogArchive` is published); the DR Secret or `spec.source.decryption` changed or is gone. Put it back to the accepted key (copy it from the snapshot into the Secret if there is no other copy). A DR group restored from this prefix reads its own profile's Secret, so a wrong or missing DR Secret is a real DR risk even though the standby keeps working. Do not release: an archive has one key, so a release only leaves the destination unbound.
+- `KeyMaterialLost`: the snapshot is missing or fails its check. The standby never re-creates it. Restore it from a backup of it; or, when `source.decryption` holds the original key (the message then says it opens the archive), release the binding: the next scan snapshots that key. Never delete a snapshot that fails its check.
+- `KeySnapshotCreateFailed`: the API refused the new snapshot; the message carries the error (Secret quota, admission policy, RBAC). Fix that; the next scan retries.
+- `Unknown/Authenticating`: no scan has verified the current destination's archive yet (work `SourceConfigKnown` above), or the binding was just released.
+- Source rotated (new prefix at the source): change `spec.source.s3.prefix` (and `source.decryption`); the new destination binds on its first verified scan, and the old binding stays for restores into the pre-rotation history.
+- Release: `kubectl annotate mysqlstandbycluster <name> -n <ns> bloodraven.shipstream.io/release-pitr-archive-binding=<id>:confirm=<name>:uid=<uid>`. Never refused, deletes nothing: the snapshots stay, labelled `pitr-binding-released=true`. Get the user's approval anyway: it lets the standby accept whatever key `source.decryption` holds now.
+- Deleting a standby key snapshot (released or not) is the user's decision alone: once the source cluster is gone it may be the only copy of the archive key, and the deletion is irreversible. Never do it as part of a diagnosis.
+
+See [Multi-cluster DR](../../../../site/content/docs/5.architecture/3.multi-cluster-dr.md) (Archive binding).
 
 ---
 
@@ -1619,6 +1637,7 @@ Do not:
 
 ### Symptoms
 - Warning Event `OwnTransactionsLost` on the group: "`<site>` lacks N transactions it issued itself that `<other site>` holds (`<set>`); …". The rest of the message says which of two cases this is (see Cause): "replication cannot bring them back … The operator does not replicate or promote it and reclones it", or "the primary does not hold them either, so the site keeps replicating and is not recloned automatically; it is not promoted while `<other site>` holds them".
+- A report can be over before you look: the operator's own reclone can finish within the poll that made the report, so no stored status ever showed it. The Events still record it: `OwnTransactionsLost` followed by Normal `OwnTransactionsLostResolved` "… it was recloned", and the log lines `own transactions lost` and `own transactions lost cleared: the site was recloned`. Nothing is left to do for such a report: the reclone made the site a copy of the primary, which holds the transactions. The cause of the older volume is still worth finding. The Event carries only the first 48 characters of the set and expires after about an hour; the whole set is in the `lostGtid` field of the WARN `own transactions lost` line, so capture it before the operator logs rotate.
 - `status.sites[].recoveryState: RecloneRequired` with `lostGtid`, `lostTransactionCount` and `lostComparedTo` (the site that holds the transactions); `RecoveryPending=True` and `Degraded=True` with reason `OwnTransactionsLost`; `bloodraven_own_transactions_lost{site}` above 0; the deployment API reports `unstableReason: RecloneRequired`. `kubectl bloodraven status <group>` lists the set and the whole condition message under "Site reports".
 - Operator log WARN `own transactions lost` (`site`, `lostGtid`, `comparedTo`, `serverUUIDs`, `detectedBy`, `remedy`), then, for a site that lacks what the primary holds, INFO `reclone requested for a site that lacks transactions it issued itself` and the usual `starting bootstrap` with `source=reclone`.
 - A site that lacks what the primary holds is read-only and fenced. If it has no replication channel, none is configured; `sourceConvergenceReason: OwnTransactionsLost` on a site whose stopped channel is not restarted. A site whose report rests on another site keeps replicating.

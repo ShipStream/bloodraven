@@ -35,8 +35,10 @@ const (
 	// False/InProgress before.
 	//
 	// MysqlStandbyCluster: True/SourceDiscovered when BucketReadable and
-	// SourceConfigKnown are both True; otherwise False with the reason of
-	// the first of the two that is not.
+	// SourceConfigKnown are both True and PITRArchiveBindingReady is True
+	// or absent; otherwise the status, reason and message of the first of
+	// the three that is not (False, or Unknown for a binding still to be
+	// taken).
 	ConditionReady = "Ready"
 )
 
@@ -87,7 +89,11 @@ const (
 	// subsystem.
 	ConditionEncryptionAtRestReady = "EncryptionAtRestReady"
 	// ConditionPITRArchiveBindingReady reports the group's PITR archive
-	// bindings.
+	// bindings. A MysqlStandbyCluster has it too, for the binding of the
+	// source archive it reads at its current destination: True/Bound,
+	// False/KeyChangeRefused, EncryptionChangeRefused, KeySourceRemoved,
+	// KeyMaterialLost, KeySnapshotCreateFailed or BindingLimitReached, or
+	// Unknown/Authenticating until a scan verifies the archive there.
 	ConditionPITRArchiveBindingReady = "PITRArchiveBindingReady"
 	// ConditionPITRArchiveReady reports whether every site's PITR archiver is
 	// running. It is separate from Degraded, which replication reasons
@@ -396,6 +402,13 @@ const (
 	ReasonAuthFailed              = "AuthFailed"
 	ReasonConfigError             = "ConfigError"
 	ReasonDumpFound               = "DumpFound"
+	// PITRArchiveBindingReady=False reasons of a standby: the
+	// spec.source.decryption Secret or key of a bound Passphrase archive is
+	// gone (the standby keeps reading with its key snapshot, but a restore
+	// that reads the Secret would have no key), or the key snapshot of a
+	// verified archive could not be created (quota, admission, RBAC).
+	ReasonKeySnapshotCreateFailed = "KeySnapshotCreateFailed"
+	ReasonKeySourceRemoved        = "KeySourceRemoved"
 	ReasonListFailed              = "ListFailed"
 	ReasonListSucceeded           = "ListSucceeded"
 	ReasonMetadataUnreadable      = "MetadataUnreadable"
