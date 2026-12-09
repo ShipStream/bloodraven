@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -763,11 +764,15 @@ func (tm *TopologyManager) settleOwnLossLocked(site string, lost mysql.GTIDSet, 
 // dropOwnLossLocked ends site's report for the reason why. Caller holds
 // tm.mu.
 func (tm *TopologyManager) dropOwnLossLocked(site, why string) {
+	var ended string
+	if rec := tm.ownLoss[site]; rec != nil {
+		ended = rec.lostGtid
+	}
 	delete(tm.ownLoss, site)
 	delete(tm.ownLossProof, site)
 	tm.forgetOwnLossRefusalLocked(site)
 	tm.noteOwnLossClearedLocked(site, why)
-	tm.noteOwnLossTransitionLocked(OwnLossTransition{Site: site, Cleared: why})
+	tm.noteOwnLossTransitionLocked(OwnLossTransition{Site: site, Cleared: why, EndedGtid: ended})
 	metrics.OwnTransactionsLost.WithLabelValues(site).Set(0)
 }
 
@@ -825,7 +830,9 @@ func (tm *TopologyManager) SetOwnTransactionsLostUnknown(site string) {
 // site prev has no report for is dropped: prev cleared it, or never had
 // it. The failed-reclone count and its retry time come with the record,
 // so a spec change does not restart a failing clone at once; an operator
-// restart does (the count is not stored).
+// restart does (the count is not stored). The changes prev made that no
+// status write announced yet come too (carryOwnLossTrailLocked), and a
+// report of a site that left spec.sites ends with a change of its own.
 func (tm *TopologyManager) carryOwnLossReports(prev *TopologyManager) {
 	if prev == nil || prev == tm {
 		return
@@ -848,14 +855,17 @@ func (tm *TopologyManager) carryOwnLossReports(prev *TopologyManager) {
 			metrics.OwnTransactionsLost.WithLabelValues(site).Set(0)
 		}
 	}
-	for site, rec := range carried {
+	for _, site := range slices.Sorted(maps.Keys(carried)) {
+		rec := carried[site]
 		if tm.getSite(site) == nil {
+			// The site left spec.sites: its report ends with it, and
+			// says so (a carried change may have announced it).
+			tm.noteOwnLossTransitionLocked(OwnLossTransition{Site: site, Cleared: "the site was removed from the group", EndedGtid: rec.lostGtid})
 			continue
 		}
 		if tm.ownLoss == nil {
 			tm.ownLoss = map[string]*ownLossRecord{}
 		}
-		rec := rec
 		// The request, its refusal and the review time are this manager's
 		// to make again.
 		rec.recloneAnnounced, rec.recloneRefusal, rec.recloneWaiting = false, "", ""
@@ -1569,7 +1579,7 @@ func (tm *TopologyManager) requestOwnLossReclone() {
 			delete(tm.ownLoss, name)
 			delete(tm.ownLossProof, name)
 			tm.forgetOwnLossRefusalLocked(name)
-			tm.noteOwnLossTransitionLocked(OwnLossTransition{Site: name, Promoted: true})
+			tm.noteOwnLossTransitionLocked(OwnLossTransition{Site: name, Promoted: true, EndedGtid: rec.lostGtid})
 			metrics.OwnTransactionsLost.WithLabelValues(name).Set(0)
 			lost, count := rec.lostGtid, rec.lostCount
 			logs = append(logs, func() {

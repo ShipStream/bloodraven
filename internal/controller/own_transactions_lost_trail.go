@@ -18,12 +18,23 @@ import (
 // announce, and the record that the site lost transactions is gone (#351).
 //
 // So the manager keeps every change in order (ownLossTrail), each snapshot
-// carries the changes not yet announced, and the status writer announces
-// them, oldest first, after a write that succeeded (or found the status
-// already stored), then acknowledges them (ackOwnLossTrail). A change is
-// announced at least once by the process that made it, provided a status
-// write succeeds after it; a report restored from status at a start is
-// not a change (the process that stored it announced it), its end is.
+// carries the changes not yet announced, and the status writer submits
+// them to the Event recorder, oldest first, after a write that succeeded
+// or after an uncached read found the status it would write already
+// stored, then acknowledges them (ackOwnLossTrail).
+//
+// What that gives is ordered, at-least-once submission to a best-effort
+// recorder, per operator process; it is not a durable incident record (the
+// log lines are). Every change this process made is submitted once a
+// status write succeeds after it, also across a manager replaced in the
+// same process, also when the replacement first failed to start
+// (TopologyManagerRunner.retiredOwnLoss). Every report that ends is closed
+// by OwnTransactionsLostResolved, or by OwnTransactionsLostSitePromoted
+// when the site was made the primary without a reclone. Not covered: a
+// report restored from status at a start is not announced again (the
+// process that stored it did); changes past ownLossTrailMax while no write
+// succeeds; changes a process made and that no write announced before it
+// stopped; and Events the recorder itself drops or that expire.
 
 // ownLossTrailMax bounds the changes kept while no status write succeeds.
 // Past it the oldest are dropped: their log lines remain, and the newest
@@ -48,6 +59,9 @@ type OwnLossTransition struct {
 	Blocked bool
 	// Cleared says why the report ended.
 	Cleared string
+	// EndedGtid is the set of the report that ended ("" when it had none:
+	// restored from a status that did not store it).
+	EndedGtid string
 	// Promoted is true when the report ended because the site was made
 	// the primary without a reclone.
 	Promoted bool

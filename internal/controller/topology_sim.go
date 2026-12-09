@@ -133,7 +133,9 @@ func (tm *TopologyManager) WaitRecloneTailStepsForSim() { tm.waitRecloneTailWork
 
 // SetBeforeStatusSnapshotForSim installs fn to run in Poll just before it
 // builds the snapshot for its status write, so a harness can let work on
-// another goroutine (a clone) finish first. Call before the first Poll.
+// another goroutine (a clone) finish first. Poll reads it without tm.mu:
+// install it while no Poll runs, as a harness that drives Poll from its
+// own goroutine does between two calls.
 func (tm *TopologyManager) SetBeforeStatusSnapshotForSim(fn func()) { tm.beforeStatusSnapshot = fn }
 
 // SetSimHooksForSim installs the simulation's yield hooks on a facade built

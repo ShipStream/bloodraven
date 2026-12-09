@@ -7118,12 +7118,13 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 		}
 		if oldIdentityKnown {
 			tm.mu.Lock()
-			lossChanged, lossLog := tm.settleOwnLossLocked(oldPrimary.name, lost, newPrimary.name, divergenceDetectedByRecovery, ownUUIDs, false)
 			if !lost.IsEmpty() {
 				// Not rejoined: replication is not configured, the site
 				// stays fenced, and requestOwnLossReclone reclones it. The
 				// marker only paces the next comparison; a divergence
-				// block that no longer holds is dropped with it.
+				// block that no longer holds is dropped with it, before
+				// the report is recorded, so the report (its log line and
+				// its Event) does not give the remedy of a blocked site.
 				rec := tm.recovery[oldPrimary.name]
 				if rec == nil {
 					rec = &siteRecovery{}
@@ -7134,6 +7135,7 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 				rec.retryAfter = tm.clock.Now().Add(recoveryRetryDelay)
 				rec.divergentGtid, rec.divergentCount = "", 0
 				rec.detectedBy, rec.comparedTo = "", ""
+				lossChanged, lossLog := tm.settleOwnLossLocked(oldPrimary.name, lost, newPrimary.name, divergenceDetectedByRecovery, ownUUIDs, false)
 				tm.mu.Unlock()
 				metrics.DivergentTransactions.WithLabelValues(oldPrimary.name).Set(0)
 				if lossLog != nil {
@@ -7141,6 +7143,7 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 				}
 				return lossChanged || wasRecovering, true, false
 			}
+			_, lossLog := tm.settleOwnLossLocked(oldPrimary.name, lost, newPrimary.name, divergenceDetectedByRecovery, ownUUIDs, false)
 			tm.mu.Unlock()
 			if lossLog != nil {
 				lossLog()

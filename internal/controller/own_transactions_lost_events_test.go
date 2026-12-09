@@ -49,7 +49,7 @@ func TestEmitFailoverEvents_OwnTransactionsLost(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := record.NewFakeRecorder(20)
 			r := &TopologyManagerRunner{recorder: rec, logger: testLogger()}
-			r.emitFailoverEvents(newTestFG(), &v1beta1.MysqlFailoverGroupStatus{Sites: []v1beta1.SiteStatus{tt.old}}, tt.snap)
+			r.emitFailoverEvents(newTestFG(), &v1beta1.MysqlFailoverGroupStatus{Sites: []v1beta1.SiteStatus{tt.old}}, tt.snap, nil)
 			got := strings.Join(drainEvents(rec), "\n")
 			for _, w := range tt.want {
 				if !strings.Contains(got, w) {

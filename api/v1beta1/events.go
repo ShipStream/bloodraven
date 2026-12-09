@@ -61,8 +61,14 @@ const (
 	// operator's own reclone can finish within the poll that made the
 	// report); once more after an operator restart when the installed
 	// CRD does not store `lostGtid`. A report restored from status at an
-	// operator start is not announced again. See [A returning site that lost its own
-	// transactions](/docs/operations/failover#a-returning-site-that-lost-its-own-transactions).
+	// operator start is not announced again. The own-loss Events are
+	// submitted in order, at least once per change, by the operator
+	// process that made the change, after its next status write
+	// succeeds; like every Kubernetes Event they are best-effort (the
+	// API server expires them after about an hour, and a recorder under
+	// load can drop them), so they are no durable record: the operator
+	// log line `own transactions lost` carries the whole set. See [A
+	// returning site that lost its own transactions](/docs/operations/failover#a-returning-site-that-lost-its-own-transactions).
 	EventOwnTransactionsLost = ReasonOwnTransactionsLost
 	// A site's `OwnTransactionsLost` report ended. The message gives the
 	// cause: the site was recloned; a new comparison with the primary it
@@ -70,9 +76,15 @@ const (
 	// or every other site was compared and none holds transactions the
 	// site issued and lacks (the site that held them was recloned, or
 	// they were replayed onto the primary and the site received them).
-	// Every announced report is resolved, in order, also one that began
-	// and ended between two status writes and one restored from status
-	// after an operator restart.
+	// A report that ends is closed by this Event, or by
+	// `OwnTransactionsLostSitePromoted` when the site was made the
+	// primary without a reclone; also one that began and ended between
+	// two status writes, one restored from status after an operator
+	// restart, and one whose set the status did not store. A report
+	// whose end the process that saw it could not announce (it stopped
+	// first, or more than 64 changes waited for a status write that
+	// succeeds) has no closing Event; status (no `lostGtid`) and the
+	// `own transactions lost cleared: …` log line still show its end.
 	EventOwnTransactionsLostResolved = "OwnTransactionsLostResolved"
 	// The automatic reclone of a site that lacks transactions it issued
 	// itself has failed three or more times in a row. The operator keeps
@@ -107,7 +119,11 @@ const (
 	// `server_uuid` was changed first, it issues the lost GTIDs again:
 	// the same GTID then names two transactions, replicas that hold the
 	// first skip the second, and the PITR archive of the group cannot be
-	// trusted across them. The message names the site and the set.
+	// trusted across them. The message names the site and the set. It
+	// closes the report in place of `OwnTransactionsLostResolved`. A
+	// report that ended first because no other site holds its
+	// transactions, before the site was made the primary, is closed by
+	// `OwnTransactionsLostResolved`.
 	EventOwnTransactionsLostSitePromoted = "OwnTransactionsLostSitePromoted"
 	// The source a planned failover left fenced (`SourceLeftFenced`) was
 	// made writable again by the primary re-assert although it no longer

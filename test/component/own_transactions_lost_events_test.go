@@ -1,11 +1,13 @@
 package component
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 )
@@ -86,10 +88,53 @@ func TestOwnTransactionsLost_EventsWhenTheCloneEndsBeforeTheSnapshot(t *testing.
 	assertOwnLossAnnounced(t, f.drainEvents())
 }
 
-// The status write that would show the report fails (the API server is
-// unavailable, say), and the clone ends before the next one: the status
-// goes from no report to no report. The Events are emitted with the first
-// write that succeeds.
+// gateClone makes dc1's armed clone wait until the returned function is
+// called, so a test can run polls while the clone has not ended.
+func (f *ownLossFixture) gateClone() (release func()) {
+	gate := make(chan struct{})
+	f.dc1.mu.Lock()
+	inner := f.dc1.onClone
+	f.dc1.onClone = func() {
+		<-gate
+		inner()
+	}
+	f.dc1.mu.Unlock()
+	return func() { close(gate) }
+}
+
+// pollUntil polls, without waiting for a clone, until cond holds.
+func (f *ownLossFixture) pollUntil(what string, cond func() bool) {
+	f.t.Helper()
+	for i := 0; i < 20 && !cond(); i++ {
+		f.clk.Advance(time.Second)
+		f.tm.Poll(context.Background())
+	}
+	if !cond() {
+		f.t.Fatalf("%s did not happen; logs:\n%s", what, f.logs.String())
+	}
+}
+
+// finishReclone lets the gated clone end and polls the report away.
+func (f *ownLossFixture) finishReclone(release func()) {
+	f.t.Helper()
+	release()
+	f.waitBootstrap()
+	f.poll(6)
+	f.dc1.mu.Lock()
+	uuid := f.dc1.serverUUID
+	f.dc1.mu.Unlock()
+	if uuid != ownLossUUIDclone {
+		f.t.Fatalf("dc1 was not recloned (server_uuid %s); logs:\n%s", uuid, f.logs.String())
+	}
+	if got := f.statusSite("dc1"); got.LostGtid != "" || got.RecoveryState != "" {
+		f.t.Fatalf("persisted dc1 status = %+v, want no report", got)
+	}
+}
+
+// Every status write that would show the report fails (the API server is
+// unavailable, say) while the clone runs, and the clone ends before a
+// write succeeds: the status goes from no report to no report. The Events
+// go out with the first write that succeeds.
 func TestOwnTransactionsLost_EventsWhenTheWriteThatShowsTheReportFails(t *testing.T) {
 	var refused atomic.Int32
 	f := newOwnLossFixtureWith(t, func(fg *v1beta1.MysqlFailoverGroup) error {
@@ -102,23 +147,42 @@ func TestOwnTransactionsLost_EventsWhenTheWriteThatShowsTheReportFails(t *testin
 	f.failoverAndReturn()
 	replicationBeforeClone := false
 	f.armClone(&replicationBeforeClone)
+	release := f.gateClone()
 	f.drainEvents()
 
-	f.poll(8)
+	f.pollUntil("a refused status write that shows the report", func() bool { return refused.Load() > 0 })
+	if evs := f.drainEvents(); strings.Contains(evs, "OwnTransactionsLost") {
+		t.Fatalf("events before any write succeeded = %q, want none", evs)
+	}
+	f.finishReclone(release)
+	assertOwnLossAnnounced(t, f.drainEvents())
+}
 
-	f.dc1.mu.Lock()
-	uuid := f.dc1.serverUUID
-	f.dc1.mu.Unlock()
-	if uuid != ownLossUUIDclone {
-		t.Fatalf("dc1 was not recloned (server_uuid %s); logs:\n%s", uuid, f.logs.String())
-	}
-	if got := f.statusSite("dc1"); got.LostGtid != "" || got.RecoveryState != "" {
-		t.Fatalf("persisted dc1 status = %+v, want no report", got)
-	}
-	// Whether the poll that made the report built its snapshot before the
-	// clone ended decides whether a write showing it was attempted; the
-	// Events do not depend on it.
-	t.Logf("%d status writes showing the report were refused", refused.Load())
+// The status write that shows the report commits, but its client sees a
+// timeout: the status stores the report and no Event went out. The report
+// is still announced (the stored status is not taken for an announcement),
+// then resolved.
+func TestOwnTransactionsLost_EventsWhenTheWriteThatShowsTheReportTimesOut(t *testing.T) {
+	var timedOut atomic.Int32
+	var f *ownLossFixture
+	f = newOwnLossFixtureWith(t, func(fg *v1beta1.MysqlFailoverGroup) error {
+		if persistedOwnLoss(fg) && timedOut.Load() == 0 {
+			timedOut.Add(1)
+			if err := f.c.Status().Update(context.Background(), fg); err != nil {
+				return err
+			}
+			return errors.New("context deadline exceeded")
+		}
+		return nil
+	})
+	f.failoverAndReturn()
+	replicationBeforeClone := false
+	f.armClone(&replicationBeforeClone)
+	release := f.gateClone()
+	f.drainEvents()
+
+	f.pollUntil("a status write that commits the report and times out", func() bool { return timedOut.Load() > 0 })
+	f.finishReclone(release)
 	assertOwnLossAnnounced(t, f.drainEvents())
 }
 
