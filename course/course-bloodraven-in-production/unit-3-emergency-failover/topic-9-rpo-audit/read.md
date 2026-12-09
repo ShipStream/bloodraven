@@ -23,8 +23,11 @@ a distinction that decides whether your RPO story survives contact with a tenant
 each site's config in three passes. First a base map of sensible settings. Then your overrides —
 `spec.mysqlConf`, and then a site's own `mysqlConf`, which beats the group's. Then a short block of
 operator-owned invariants, written **after** your overrides, which simply overwrite whatever you put
-there. Finally `skip-log-bin` and `disable-log-bin` are deleted outright, because MySQL honours the
-last occurrence and a sorted render would place either alias after `log-bin`.
+there. Before they land, every prefixed spelling of an owned option in your overrides is deleted
+outright — `skip-log-bin`, `disable-log-bin`, `loose-gtid-mode` and the rest of the `loose-`, `skip-`,
+`disable-`, `enable-` and `maximum-` forms — because MySQL honours the last occurrence and a sorted
+render would place any of them after the owned key. Deprecated aliases such as `log-slave-updates` are
+mapped to their current names first, so they cannot slip past either.
 
 That ordering is the whole test. **Written after the overrides, it is a guarantee. Written before
 them, it is a default.**
@@ -38,7 +41,7 @@ them, it is a default.**
       "aspect": "Which settings?",
       "cells": [
         "sync-binlog=1, innodb-flush-log-at-trx-commit=2, binlog-expire-logs-seconds=1209600 (14 days)",
-        "gtid-mode=ON, enforce-gtid-consistency=ON, log-replica-updates=ON, log-bin, skip-replica-start=ON, plugin-load-add=mysql_clone.so"
+        "gtid-mode=ON, enforce-gtid-consistency=ON, log-replica-updates=ON, log-bin, skip-replica-start=ON, plugin-load-add=mysql_clone.so, partial-revokes=ON, replica-preserve-commit-order=ON (plus the encryption settings when encryptionAtRest is on)"
       ]
     },
     {
@@ -52,7 +55,7 @@ them, it is a default.**
       "aspect": "What does losing it cost?",
       "cells": [
         "The durability and retention story the RPO documentation tells",
-        "GTID identity, binlog continuity, and the ability to clone or replicate at all"
+        "GTID identity, binlog continuity, the ability to clone or replicate at all, and the source-order commits PITR replay relies on"
       ]
     },
     {
@@ -98,7 +101,7 @@ window.
 
 ## The arithmetic
 
-Now count what you actually lost. At step 6 of the failover sequence the operator runs
+Now count what you actually lost. At step 7 of the failover sequence the operator runs
 `SELECT @@global.gtid_executed` on the candidate — before it accepts a single write — and records the
 answer in `status.lastFailover.promotionGtidExecuted`. That is the high-water mark of everything `pdx` had
 received. When the old primary comes back and is compared against it, the operator subtracts one set
@@ -171,8 +174,10 @@ an estimate.
 ## The distractor: `maxLagSeconds`
 
 `spec.replication.maxLagSeconds` defaults to 300, and the playground manifest for `playground` sets 30. It
-drives exactly one thing: a `ReplicationLagging` reason on the `Degraded` condition when a site's
-reported lag exceeds it. It is **not** a promotion gate. Nothing in candidate selection consults it.
+only reports. A site whose reported lag exceeds it reads `replication: Lagging` (and reads `Healthy`
+again only once its lag is a fifth of the threshold below it, so a lag hovering at the line does not
+flap the status), and the group's `Degraded` condition carries the `ReplicationLagging` reason. It is
+also the default a reader's `readOnlyMaxLagSeconds` inherits. It is **not** a promotion gate. Nothing in candidate selection consults it.
 If `iad` dies while `pdx` is 400 seconds behind, Bloodraven promotes `pdx` anyway — because no writable
 site at all is almost always worse. If you believe `maxLagSeconds` bounds your RPO, your RPO is
 whatever the lag happened to be at the moment of the crash. What does bound it is a true GTID-superset

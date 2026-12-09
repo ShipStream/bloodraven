@@ -59,7 +59,7 @@
 
 **Front:** `spec.replication.maxLagSeconds` (default 300)
 
-**Back:** It drives only the ReplicationLagging Degraded condition; a replica beyond the threshold is still promoted.
+**Back:** It only reports lag: a site's Lagging replication state and the ReplicationLagging Degraded condition. A replica beyond the threshold is still promoted.
 
 ---
 

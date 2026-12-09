@@ -23,7 +23,7 @@
 
 **Front:** Partition scenario D
 
-**Back:** Asymmetric peer reachability — `iad` reaches `pdx` but `pdx` cannot reach `iad`. Analysis only: the DST fault model keys link state on a symmetric `pairKey`, so one-way reachability is unrepresentable and no test of any kind exercises this shape.
+**Back:** Asymmetric peer reachability — `iad` reaches `pdx` but `pdx` cannot reach `iad`. Simulator only: the DST fault `partitionOneWay` cuts one direction of a directed link, and hand-built trials pin both orientations; no live chaos scenario injects it.
 
 ---
 

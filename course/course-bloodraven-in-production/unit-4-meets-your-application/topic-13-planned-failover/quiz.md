@@ -18,7 +18,7 @@
 
 **Explanation:**
 
-The gate is a true GTID-set superset test: the reconciler polls the target's `GTID_EXECUTED` and advances only when it contains `status.plannedFailover.fence.gtidSet`. `maxLagSeconds` is not it — that field drives exactly one thing, the `ReplicationLagging` Degraded condition, and is never a promotion gate on either the planned or the emergency path. A streak of `Seconds_Behind_Source = 0` is not it either, and is a bad signal on its own merits: it compares last-executed against last-downloaded relay event, so it reads 0 when the IO thread has stalled. The relay-log drain belongs to the emergency sequence, not to planned failover's lag gate. (objective 8)
+The gate is a true GTID-set superset test: the reconciler polls the target's `GTID_EXECUTED` and advances only when it contains `status.plannedFailover.fence.gtidSet`. `maxLagSeconds` is not it — that field only reports lag (a site's `Lagging` state and the `ReplicationLagging` Degraded condition) and is never a promotion gate on either the planned or the emergency path. A streak of `Seconds_Behind_Source = 0` is not it either, and is a bad signal on its own merits: it compares last-executed against last-downloaded relay event, so it reads 0 when the IO thread has stalled. The relay-log drain belongs to the emergency sequence, not to planned failover's lag gate. (objective 8)
 
 ## Question 2
 

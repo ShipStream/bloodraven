@@ -33,7 +33,7 @@ rollout to the ordered updater, which does this:
     },
     {
       "label": "Failover",
-      "detail": "Promote the freshly-upgraded standby through the ordinary ten-step sequence. Your primary moves here. This records a failover and increments bloodraven_failovers_total."
+      "detail": "Hand the primary to the freshly-upgraded standby: fence the active site, wait until the standby holds its whole fenced GTID set, then promote it, checking that it holds nothing more and nothing less. This is a verified handoff, not the emergency sequence: a standby that does not catch up aborts it and the active site is unfenced. Your primary moves here. This records a failover and increments bloodraven_failovers_total."
     },
     {
       "label": "UpdateOldPrimary",

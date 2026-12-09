@@ -23,7 +23,7 @@
 
 **Front:** Name the settings Bloodraven writes after user overrides, so no spec.mysqlConf entry can weaken them.
 
-**Back:** gtid-mode=ON, enforce-gtid-consistency=ON, log-replica-updates=ON, log-bin, skip-replica-start=ON, and plugin-load-add=mysql_clone.so.
+**Back:** gtid-mode=ON, enforce-gtid-consistency=ON, log-replica-updates=ON, log-bin, skip-replica-start=ON, plugin-load-add=mysql_clone.so, partial-revokes=ON and replica-preserve-commit-order=ON, plus the encryption settings when encryption at rest is on. Prefixed spellings of any of them (skip-log-bin, loose-gtid-mode, ...) are stripped from the overrides.
 
 ---
 
@@ -63,9 +63,9 @@
 
 ---
 
-**Front:** spec.replication.maxLagSeconds — default value and the one behaviour it drives.
+**Front:** spec.replication.maxLagSeconds — default value and what it drives.
 
-**Back:** Default 300; it sets the ReplicationLagging reason on the Degraded condition and does nothing else.
+**Back:** Default 300; it marks a site's replication Lagging and sets the ReplicationLagging reason on the Degraded condition. Both are reports: it never gates or triggers a promotion.
 
 ---
 

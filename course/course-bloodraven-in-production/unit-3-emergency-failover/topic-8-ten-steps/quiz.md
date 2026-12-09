@@ -1,4 +1,4 @@
-# Quiz — The ten steps of a promotion
+# Quiz — The eleven steps of a promotion
 
 <!-- Rendered from course.json by course-template/tools/render-views.mjs.
      Edit course.json, then re-render. Edits here are overwritten. -->
@@ -10,7 +10,7 @@
 The operator begins a failover on `playground` and the very first statement — SET GLOBAL super_read_only = ON against the dead `iad` primary — fails with a connection error. What happens next?
 
 - The failover aborts and is retried on the next poll, because promoting without fencing risks split brain
-- The operator logs a warning and carries straight on to the next step
+- The operator logs a warning and carries on towards the promotion
 - The candidate is promoted but left read-only until the fence can be confirmed
 - The operator skips the relay-log drain and promotes immediately, to shorten the unfenced window
 
@@ -18,19 +18,19 @@ The operator begins a failover on `playground` and the very first statement — 
 
 **Explanation:**
 
-Fencing the old primary is a warn-only step: the code logs 'failed to fence old primary (may be unreachable)' and continues. That is the design, not an oversight — the old primary is usually unreachable, which is the whole reason a failover is running. Option 1 is the common belief that fencing gates promotion; it does not, and if it did, an unreachable primary would block every failover you actually need. Option 3 invents a half-promoted state that does not exist in Execute(): the two read-only clears are unconditional and fatal on error. Option 4 confuses two independent things — the drain's 30 s budget is about the candidate's relay logs and is never shortened by what happened on the old primary. Only STOP REPLICA, RESET REPLICA ALL and the two read-only clears abort the sequence. (objective 2)
+A fence that fails on an old primary that does not answer is warn-only: the code logs 'failed to fence old primary (may be unreachable)' and goes on, skipping the connection kill and the catch-up wait, which both need a fenced old primary. That is the design, not an oversight — the old primary is usually unreachable, which is the whole reason a failover is running. The one failed fence that stops the failover is on an old primary that still answers writable when probed again: it is alive and serving, so promoting would leave two primaries. Option 1 is the belief that any fencing failure gates promotion; it does not, and if it did, an unreachable primary would block every failover you actually need. Option 3 invents a half-promoted state that does not exist in Execute(): the two read-only clears are unconditional and fatal on error. Option 4 confuses two independent things — the drain's 30 s budget is about the candidate's relay logs and is never shortened by what happened on the old primary. Of the statements sent to the candidate, only STOP REPLICA, RESET REPLICA ALL and the two read-only clears abort the sequence. (objective 2)
 
 ## Question 2
 
 **Type:** TRUE_FALSE
 
-A `kubectl delete pod --grace-period=0 --force` against the primary will not trigger a failover, because the Deployment recreates the pod in under five seconds.
+A `kubectl delete pod --grace-period=0 --force` against the primary is a reliable way to make `playground` fail over.
 
 **Correct answer:** false
 
 **Explanation:**
 
-The reversal: a force-delete does trigger failover, and the fast respawn does not save the primary. Scenario 09b force-deletes the primary and hard-waits for activeSite to flip and lastFailover to stamp before it even reaches its real assertion — and it passes. The debounce never looks at pod objects; it looks at whether mysqld answers CheckReadOnly, and a cold container start plus InnoDB recovery comfortably exceeds the 6 s detection window (pollInterval 2 s x failureThreshold 3). The genuinely marginal injection is a container restart in place — scenario 16 issues SQL SHUTDOWN, keeps the pod, PVC and IP, and explicitly accepts either outcome depending on how fast the kubelet restarts the container against that same ~6 s window. Scale-to-0 is preferred in scenario 01 for determinism, not because delete fails. (objective 1)
+It is a race, not a fault. The debounce never looks at pod objects; it counts polls that mysqld fails to answer (failureThreshold 3). The Deployment respawns the pod in about 8 s, and while the deleted pod's stale endpoint black-holes the operator's probes, the operator can collect fewer than three failures before the new pod answers — then no failover happens at all, and the returning primary, which boots read_only=ON, is simply re-asserted. A slower respawn does fail over, and you cannot tell in advance which you will get. That is why scenarios 01 and 09b hold the site down with scale-to-0; 09b used a force-delete until a chaos round found it sometimes produced no failover. A container restart in place is the same kind of race — scenario 16 issues SQL SHUTDOWN, keeps the pod, PVC and IP, and explicitly accepts either outcome depending on how fast the kubelet restarts the container against the ~6 s detection window (pollInterval 2 s x failureThreshold 3). (objective 1)
 
 ## Question 3
 

@@ -27,7 +27,7 @@
 
 ---
 
-**Front:** Which 300-second default drives only the `ReplicationLagging` Degraded condition and never chooses a backup source?
+**Front:** Which 300-second default only reports replication lag and never chooses a backup source?
 
 **Back:** `spec.replication.maxLagSeconds` — a different field from `spec.backup.maxLagSecondsForSource`, which shares the same default.
 
@@ -71,4 +71,4 @@
 
 **Front:** `/pitr-cutoff` — who calls it, with what, and what happens if the operator is not wired up?
 
-**Back:** The sidecar archiver GETs it on the operator with `namespace`, `group` and `profile`; with no retention config wired in there is no pruning at all.
+**Back:** The sidecar archiver GETs it on the operator with `namespace`, `group`, `archive` and `coverage=gtid-v1`, and prunes only files older than the cutoff whose transactions every retained backup holds; with no retention config wired in there is no pruning at all.

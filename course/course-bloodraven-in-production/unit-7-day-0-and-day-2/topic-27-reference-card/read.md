@@ -19,12 +19,13 @@ quote a version, an issue number or a documentation defect.
 | — | per site | same | Probe backoff: past `failureThreshold` a failing site's probe interval doubles per extra failure, exponent capped at 4, hard cap 30 s. Other sites keep `pollInterval`, so a second fault still takes 6 s; a long-down site can take up to 30 s to be noticed coming back. |
 | `failoverCooldown` | `5m` | `30s` | Gates **automatic promotion only**, at one call site, immediately before the promotion call. A blocked promotion is retried at expiry (`retryAt`). CEL: 30 s–24 h; it cannot be switched off, and `0` is refused. |
 | `connectionDrainTimeout` | `30s` | same | Bounds the post-promotion retry window for evicting sessions from a fenced former primary — only while it is reachable. CEL: 1 s–10 m. |
-| `replication.maxLagSeconds` | `300` | `30` | The `ReplicationLagging` Degraded reason. **Never a promotion gate.** Skipped entirely for `role: ReadOnly` sites. An explicit `0` means fully caught up; it is not read as unset. |
+| `replication.maxLagSeconds` | `300` | `30` | Reporting only: a site's `Lagging` replication state (back to `Healthy` a fifth of the threshold below it) and the `ReplicationLagging` Degraded reason, which skips `role: ReadOnly` sites entirely. **Never a promotion gate.** An explicit `0` means fully caught up; it is not read as unset. |
 | `replication.readOnlyMaxLagSeconds` | *(nil — inherits `maxLagSeconds`)* | `10` | Reader-endpoint membership only. An explicit `0` means zero reported lag, and is not the same as unset. |
 | `dns.ttlSeconds` | `60` | `10` | `recordTTL` on the `DNSEndpoint`. The floor on how long a stale answer survives. |
 | `sidecar.leaseTimeout` | `20s` | same | Rule #2 self-fence window. CEL: 3 s–10 m, and ≥ 3 × `peerCheckInterval`. |
 | `sidecar.peerCheckInterval` | `5s` | same | Sidecar tick. CEL: 1 s–1 m. 20 / 5 = **4 ticks** of silence before a lease fence. |
-| relay-log drain | `30s` | same | Step 3 of the promotion. Done when `Executed_Gtid_Set` contains the `Retrieved_Gtid_Set` read at its first poll; only an SQL-thread error ends it early. Non-fatal on timeout. |
+| emergency catch-up gate | `30s` | same | Step 3 of the promotion, only when the old primary answered the fence. The candidate must execute the fenced old primary's whole GTID set, or the failover is refused before anything reaches the candidate. |
+| relay-log drain | `30s` | same | Step 4 of the promotion. Done when `Executed_Gtid_Set` contains the `Retrieved_Gtid_Set` read at its first poll; only an SQL-thread error ends it early. Non-fatal on timeout. |
 | source convergence | `20s` | same | A separate poll stage, not a failover step. |
 | `plannedFailover.maxLagWait` | `5m` | same | The GTID-superset gate. Expiry rolls back (`RolledBack{LagTimeout}`): nothing was written to the target yet. CEL: 1 s–1 h, and the annotation's `maxLagWait=` override takes the same range. |
 | `plannedFailover.drainTimeout` | `30s` | same | Connection drain before the write endpoint moves. Exhaustion proceeds anyway. CEL: 1 s–10 m. |
@@ -36,7 +37,7 @@ quote a version, an issue number or a documentation defect.
 | `backup.pitr.maxBinlogSize` | `100M` | — | Written *before* `spec.mysqlConf`, so your override wins. |
 | `backup.retention` | `7` | — | Backups kept per profile. |
 | Measured failover, clean | **12.0 s** | — | Nine-plus recorded runs, 12.004–12.02 s, one outlier at 13.008 s. |
-| Failover worst case, full drain | **up to ≈ 37 s** | — | 6 s detection + a drain that spent its whole 30 s budget, because the candidate could not apply its received backlog in time, + the binary log rotation (bounded at 1 s, about 12 ms on a healthy server, so such a run usually reads about 36 s). The promotion statements add milliseconds. |
+| Failover worst case, full drain | **up to ≈ 37 s** | — | With a dead old primary: 6 s detection + a drain that spent its whole 30 s budget, because the candidate could not apply its received backlog in time, + the binary log rotation (bounded at 1 s, about 12 ms on a healthy server, so such a run usually reads about 36 s). The promotion statements add milliseconds. An old primary that still answers the fence adds the catch-up gate's wait, up to 30 s, or refuses the failover. |
 
 ## The five condition reasons
 
@@ -56,23 +57,24 @@ Replication adds its own reasons to `Degraded`: `ReplicationLagging`, `Replicati
 **Evaluation order** (a row fires only if every row above declined):
 fence-first early return → `TotalLoss` → `SplitBrain` → failover → `NoPrimary` → degraded-with-peer-down → `Healthy`.
 
-## The ten promotion steps, with fatality
+## The eleven promotion steps, with fatality
 
-`FailoverController.Execute`, in order. **Fatal** means the promotion aborts; everything else logs and
-carries on.
+`FailoverController.ExecuteWithOptions`, in order. **Fatal** means the promotion aborts; **refuses**
+means the attempt ends before anything reaches the candidate; everything else logs and carries on.
 
 | # | Step | On error |
 |---|---|---|
-| 1 | `SET GLOBAL super_read_only = ON` on the old primary | warns only |
-| 2 | Kill application connections on the old primary | warns only |
-| 3 | Relay-log drain on the candidate, 30 s budget | warns, promotes anyway |
-| 4 | `STOP REPLICA` on the candidate | **fatal** |
-| 5 | `RESET REPLICA ALL` on the candidate | **fatal** |
-| 6 | `SELECT @@global.gtid_executed` → `lastFailover.promotionGtidExecuted` | warns only |
-| 7 | `FLUSH BINARY LOGS` on the candidate, own connection, bounded at 1 s | warns only |
-| 8 | `SET GLOBAL super_read_only = OFF` | **fatal** |
-| 9 | `SET GLOBAL read_only = OFF` | **fatal** |
-| 10 | Writable confirmation, synchronously | logs, skips the DNS flip, returns |
+| 1 | `SET GLOBAL super_read_only = ON` on the old primary | warns if it does not answer; **refuses** if it still answers writable |
+| 2 | Kill application connections on the old primary, only once it is fenced | warns only |
+| 3 | Wait for the candidate to catch up with a fenced old primary, 30 s budget | **refuses** if it does not catch up; proceeds if the old primary goes silent for 5 s |
+| 4 | Relay-log drain on the candidate, 30 s budget | warns, promotes anyway |
+| 5 | `STOP REPLICA` on the candidate | **fatal** |
+| 6 | `RESET REPLICA ALL` on the candidate | **fatal** |
+| 7 | `SELECT @@global.gtid_executed` → `lastFailover.promotionGtidExecuted` | warns only |
+| 8 | `FLUSH BINARY LOGS` on the candidate, own connection, bounded at 1 s | warns only |
+| 9 | `SET GLOBAL super_read_only = OFF` | **fatal** |
+| 10 | `SET GLOBAL read_only = OFF` | **fatal** |
+| 11 | Writable confirmation, synchronously | logs, skips the DNS flip, returns |
 
 Then, outside the sequence: the durable failover record and the counter are stamped **before** DNS.
 Node taints and source convergence are poll neighbours, not steps.

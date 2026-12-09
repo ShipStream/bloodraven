@@ -55,7 +55,7 @@ rarely blinds both. The figure is the map; the match below is the taxonomy; the 
     },
     {
       "term": "Polls look healthy; peer checks fail one way only",
-      "match": "D — nothing promotes, nothing fences; analysis-only, never injected"
+      "match": "D — nothing promotes, nothing fences; simulator only, never on a live cluster"
     },
     {
       "term": "Every site unreachable",
@@ -70,16 +70,19 @@ rarely blinds both. The figure is the map; the match below is the taxonomy; the 
 Two of the five have live-cluster chaos coverage. A: scenario 09 partitions the active pod with a
 deny-all NetworkPolicy; scenario 06 reaches the same self-fence by scaling the operator and every
 peer to zero. B: scenario 17, a negative-assertion suite that fails if partitioning the replica ever
-*does* trigger a failover or a self-fence. C lives only in the deterministic simulator, as the
-`partitionPair` fault. E is touched sideways by scenario 11, which reaches total loss by scaling
-sites down, not by breaking a network.
+*does* trigger a failover or a self-fence. E is touched sideways by scenario 11, which reaches total
+loss by scaling sites down, not by breaking a network, and in the simulator by cutting the operator
+off from every site.
 
-D is **analysis only** — the simulator cannot express it. Its link state is keyed by a symmetric
-`pairKey(a, b)`, which sorts the two site names before joining them, so "`iad` reaches `pdx`" and
-"`pdx` reaches `iad`" are the same key. One-way reachability is unrepresentable in the fault model,
-and everything above about D is argued from the code, never observed under injection. That is not an
-apology. An untested failure mode is a known unknown you plan around; one you *believed* was tested
-is the one that hurts.
+C and D live only in the deterministic simulator. Its links are **directed**: a cut from `pdx` to
+`iad` stops what `pdx` initiates — its replica fetch and its sidecar's peer checks — and leaves the
+other direction alone. D is the `partitionOneWay` fault, a single directed cut; C is `partitionPair`,
+the same primitive applied both ways. Hand-built trials pin D's two orientations: with the operator
+reaching both sites, a one-way cut promotes nothing and fences nothing; with the operator gone too, a
+primary that can still reach its peer stays writable, and one that cannot fences itself once the lease
+expires. The simulator could not express D at all until its link model stopped being symmetric, and no
+live cluster has injected it yet. That is not an apology. An untested failure mode is a known unknown
+you plan around; one you *believed* was tested is the one that hurts.
 
 ## A broken replication link is not a failover
 
@@ -91,8 +94,8 @@ identical. Human judgement decides.
 Connect it to the matrix you already know. The failover row needs zero writable sites, at least one
 unreachable and at least one read-only. In scenario C `iad` is still writable, so that row is
 unreachable by construction. Lag runs on a separate channel entirely:
-`spec.replication.maxLagSeconds` (default 300, 30 in the playground) drives only the
-`ReplicationLagging` Degraded condition, never a promotion. So your options are the human ones —
+`spec.replication.maxLagSeconds` (default 300, 30 in the playground) only reports: a site's
+`Lagging` replication state and the `ReplicationLagging` Degraded condition, never a promotion. So your options are the human ones —
 keep serving writes on `iad`, or wait for `pdx` to catch up and run a planned failover, which is
 RPO 0 by construction. The operator declining to act here is the system working.
 

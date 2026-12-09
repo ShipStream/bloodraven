@@ -169,7 +169,7 @@ on purpose.
 | `SELF-FENCING: killed app connections` | Eviction after a fence that already succeeded. |
 | `SELF-FENCING: failed to kill connections after fencing` | The fence holds; eviction was incomplete. |
 | `SELF-FENCING: super_read_only write failed but the fence is in place; skipping connection eviction` | The write errored but a follow-up read shows it landed. |
-| `failed to fence old primary (may be unreachable)` | Step 1 of the failover sequence missing an unreachable host. It only warns. |
+| `failed to fence old primary (may be unreachable)` | Step 1 of the failover sequence missing an unreachable host. It warns; the failover goes on unless the old primary still answers writable, which refuses it. |
 | `failed to fence returning old primary` | The operator's fence write was rejected. |
 | `fencing: adopted active-site view from peer` | A peer relayed a fresher topology view. This is what *drives* rule #1, not rule #1. |
 | `fencing: MySQL is writable after prior self-fence; rearming monitor` | The opposite of a fence. |

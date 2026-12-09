@@ -83,8 +83,8 @@ replica qualifies only if its observed state is `ReadOnly`, it is actually repli
 `secondsBehindSource` is at or below `maxLagSecondsForSource` — default **300**. Above that gate,
 the stale replica loses and the active site takes the job as `"primary-fallback"`, which itself
 requires the primary to be `Writable` and promotable. Do not confuse the gate with
-`spec.replication.maxLagSeconds`, which also defaults to 300 but drives only the
-`ReplicationLagging` condition and never picks a backup source.
+`spec.replication.maxLagSeconds`, which also defaults to 300 but only reports lag (a site's
+`Lagging` state and the `ReplicationLagging` condition) and never picks a backup source.
 
 Sites with `role: ReadOnly` are excluded from the replica pool outright. An explicit
 `sourceSite` naming one is not silently ignored — it is **rejected**:
@@ -183,15 +183,18 @@ wins. Contrast that with `gtid-mode`, `log-bin` and `log-replica-updates`, which
     },
     {
       "label": "Prune",
-      "detail": "GET /pitr-cutoff. Entries whose lastEventTime precedes the cutoff are removed from the manifest and deleted from storage."
+      "detail": "GET /pitr-cutoff. Entries whose lastEventTime precedes the cutoff, and whose transactions every retained backup already holds, are removed from the manifest and deleted from storage."
     }
   ]
 }
 ```
 
 Pruning deserves honesty. The archiver asks the operator for the cutoff over
-`/pitr-cutoff?namespace=&group=&profile=`, at most once per sweep interval (default one hour),
-piggybacked on an archive scan rather than a second ticker. Errors are logged and deliberately
+`/pitr-cutoff?namespace=&group=&archive=&coverage=gtid-v1`, at most once per sweep interval (default
+one hour), piggybacked on an archive scan rather than a second ticker. `archive` names the archive the
+sidecar writes to, and `coverage` asks for the GTID proof: a file is pruned only when it is older than
+the cutoff **and** every retained backup holds its transactions, so time alone never deletes a binlog
+a restore still needs. Errors are logged and deliberately
 **not** raised into archiver status, so a transient 503 from the operator does not turn your PITR
 health red. And if the retention config is absent — no operator address wired into the sidecar —
 `maybeRunRetention` returns immediately and there is no pruning at all. Archived binlogs accumulate

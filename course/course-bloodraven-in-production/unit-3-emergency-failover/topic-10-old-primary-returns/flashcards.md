@@ -29,7 +29,7 @@
 
 **Front:** RecoveryPending is True. What separates reason RecoveryInProgress from reason DivergentTransactions?
 
-**Back:** RecoveryInProgress means the STOP/RESET/CHANGE/START rejoin sequence is running; DivergentTransactions means it is blocked, and the message names the divergent count and the reclone annotation to apply.
+**Back:** RecoveryInProgress means the STOP/RESET/CHANGE/START rejoin sequence is running; DivergentTransactions means it is blocked, and the message names the divergent count and how to reclone the site. (The third reason, OwnTransactionsLost, is the site that lost transactions it issued itself.)
 
 ---
 
