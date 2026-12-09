@@ -56,9 +56,12 @@ const (
 	// the transactions (that site is recloned, or they are replayed onto
 	// the primary and replicate back). For a site whose replication from
 	// the primary runs, raised only once the deficit cannot be replication
-	// lag. Emitted on detection and when the set changes; once more
-	// after an operator restart when the installed CRD does not store
-	// `lostGtid`. See [A returning site that lost its own
+	// lag. Emitted on detection and when the set changes, also for a
+	// report that ended before any status write showed it (the
+	// operator's own reclone can finish within the poll that made the
+	// report); once more after an operator restart when the installed
+	// CRD does not store `lostGtid`. A report restored from status at an
+	// operator start is not announced again. See [A returning site that lost its own
 	// transactions](/docs/operations/failover#a-returning-site-that-lost-its-own-transactions).
 	EventOwnTransactionsLost = ReasonOwnTransactionsLost
 	// A site's `OwnTransactionsLost` report ended. The message gives the
@@ -67,6 +70,9 @@ const (
 	// or every other site was compared and none holds transactions the
 	// site issued and lacks (the site that held them was recloned, or
 	// they were replayed onto the primary and the site received them).
+	// Every announced report is resolved, in order, also one that began
+	// and ended between two status writes and one restored from status
+	// after an operator restart.
 	EventOwnTransactionsLostResolved = "OwnTransactionsLostResolved"
 	// The automatic reclone of a site that lacks transactions it issued
 	// itself has failed three or more times in a row. The operator keeps

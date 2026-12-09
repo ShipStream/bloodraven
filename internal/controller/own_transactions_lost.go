@@ -725,6 +725,7 @@ func (tm *TopologyManager) settleOwnLossLocked(site string, lost mysql.GTIDSet, 
 		// not announced again.
 		return true, nil
 	}
+	tm.noteOwnLossReportLocked(site, rec)
 	if witness {
 		remedy := fmt.Sprintf("the site is not promoted while %s holds these transactions, which the primary does not have: reclone %s to discard them, or replay them onto the primary (this site then receives them by replication), or reclone this site (kubectl bloodraven reclone %s %s --cold)",
 			comparedTo, comparedTo, tm.cfg.Name, site)
@@ -766,6 +767,7 @@ func (tm *TopologyManager) dropOwnLossLocked(site, why string) {
 	delete(tm.ownLossProof, site)
 	tm.forgetOwnLossRefusalLocked(site)
 	tm.noteOwnLossClearedLocked(site, why)
+	tm.noteOwnLossTransitionLocked(OwnLossTransition{Site: site, Cleared: why})
 	metrics.OwnTransactionsLost.WithLabelValues(site).Set(0)
 }
 
@@ -833,9 +835,13 @@ func (tm *TopologyManager) carryOwnLossReports(prev *TopologyManager) {
 	for site, rec := range prev.ownLoss {
 		carried[site] = *rec
 	}
+	trail, seq := prev.ownLossTrailLocked()
 	prev.mu.RUnlock()
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
+	// The changes prev made that no status write announced yet are
+	// announced by this manager's writes.
+	tm.carryOwnLossTrailLocked(trail, seq)
 	for site := range tm.ownLoss {
 		if _, ok := carried[site]; !ok {
 			delete(tm.ownLoss, site)
@@ -1559,10 +1565,11 @@ func (tm *TopologyManager) requestOwnLossReclone() {
 			// Made writable without a reclone (the operator does not
 			// promote it), and no other site can be writing: the report
 			// no longer describes a replica to repair. The runner records
-			// the promotion from the status change.
+			// the promotion (OwnTransactionsLostSitePromoted).
 			delete(tm.ownLoss, name)
 			delete(tm.ownLossProof, name)
 			tm.forgetOwnLossRefusalLocked(name)
+			tm.noteOwnLossTransitionLocked(OwnLossTransition{Site: name, Promoted: true})
 			metrics.OwnTransactionsLost.WithLabelValues(name).Set(0)
 			lost, count := rec.lostGtid, rec.lostCount
 			logs = append(logs, func() {

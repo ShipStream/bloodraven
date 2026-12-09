@@ -300,6 +300,14 @@ type TopologySnapshot struct {
 	// persisted on the CR.
 	OwnLossPromotionRefused []string
 
+	// OwnLossTrail is every change of an own-loss report that no status
+	// write has announced yet, oldest first, including reports made and
+	// ended since the last write; OwnLossSeq is the Seq of the newest
+	// change made when the snapshot was built. The runner emits the
+	// report's Events from them and acknowledges them. Not persisted.
+	OwnLossTrail []OwnLossTransition
+	OwnLossSeq   uint64
+
 	// BootstrapRefusedRestoreHold is the last site a clone into was
 	// refused because an in-place restore holds it ("" once a clone
 	// started). Used by the runner to emit an Event; not persisted.
@@ -860,6 +868,10 @@ type TopologyManager struct {
 	// their beginAutoPromotionOf claim.
 	beforePromotionClaim func(target string)
 
+	// beforeStatusSnapshot, when set (tests only), runs in Poll just
+	// before it builds the snapshot for its status write, without tm.mu.
+	beforeStatusSnapshot func()
+
 	// predecessorBusy, set by the runner when this manager replaced
 	// another, reports whether a replaced manager is still changing the
 	// sites (see predecessorMutating). Protected by mu.
@@ -1096,6 +1108,11 @@ type TopologyManager struct {
 	// ownLossCleared says, by site, why its last report ended (until the
 	// site is reported again). Protected by mu.
 	ownLossCleared map[string]string
+	// ownLossTrail is the changes of own-loss reports no status write has
+	// announced yet, oldest first, and ownLossSeq the Seq of the newest
+	// change made (own_transactions_lost_trail.go). Protected by mu.
+	ownLossTrail []OwnLossTransition
+	ownLossSeq   uint64
 	// siteIdentity holds the server_uuids each site has run under. It has
 	// its own lock.
 	siteIdentity siteIdentityTracker
@@ -2281,6 +2298,9 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 			tm.mu.RUnlock()
 		}
 		if !haveSnapshot {
+			if tm.beforeStatusSnapshot != nil {
+				tm.beforeStatusSnapshot()
+			}
 			snapshot = tm.buildSnapshot(siteRepl)
 		}
 		tm.mu.Lock()
@@ -2707,6 +2727,7 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		cp := *r
 		snap.PromotionCatchUpRefusal = &cp
 	}
+	snap.OwnLossTrail, snap.OwnLossSeq = tm.ownLossTrailLocked()
 	if tm.deploymentChanging > 0 || tm.deploymentAwaitingObservation {
 		snap.DeploymentEpoch = 0
 	}
