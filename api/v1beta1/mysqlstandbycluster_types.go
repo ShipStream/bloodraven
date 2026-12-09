@@ -16,9 +16,12 @@ import (
 // relationship from this cluster to a source MysqlFailoverGroup's dumps and
 // PITR archive in a shared object store. The controller scans the source
 // prefix every spec.freshness.discoveryInterval and publishes the
-// BucketReadable and SourceConfigKnown conditions, summarised by Ready, with
-// status.discovered (the newest dump and the verified binlog archive window). It never
-// contacts MySQL, runs no restore Jobs and writes nothing to the bucket.
+// BucketReadable, SourceConfigKnown and PITRArchiveBindingReady conditions,
+// summarised by Ready, with status.discovered (the newest dump and the
+// verified binlog archive window) and status.pitrArchiveBindings (the
+// archive encryption identity it accepted). It never contacts MySQL, runs no
+// restore Jobs and writes nothing to the bucket; the only objects it creates
+// are the immutable key snapshot Secrets of its bindings.
 //
 // One MysqlStandbyCluster per DR relationship per namespace. Failback uses a
 // second MysqlStandbyCluster on the original source cluster pointing at the
@@ -82,7 +85,13 @@ type StandbySource struct {
 	// Required when the source profile encrypts. The Secret must exist in
 	// this (DR) cluster's namespace; see
 	// https://bloodraven.dev/docs/architecture/multi-cluster-dr for
-	// distributing the passphrase across clusters.
+	// distributing the passphrase across clusters. The Secret is read until
+	// a scan verifies the archive with it: the standby then binds the
+	// archive to a key snapshot (status.pitrArchiveBindings) and reads with
+	// the snapshot. A later edit of the Secret, or of this field, is
+	// reported (PITRArchiveBindingReady=False/KeyChangeRefused or
+	// EncryptionChangeRefused) and never changes what the standby reads;
+	// releasing the binding is the way to accept another key.
 	// +optional
 	Decryption *BackupDecryptionSpec `json:"decryption,omitempty"`
 }
@@ -162,8 +171,25 @@ type MysqlStandbyClusterStatus struct {
 	// +optional
 	Discovered *StandbyDiscovered `json:"discovered,omitempty"`
 
-	// Conditions are BucketReadable and SourceConfigKnown, and Ready, which
-	// summarises the two.
+	// PITRArchiveBindings are the encryption identities the standby
+	// accepted for the source archives it reads, one per destination: the
+	// destination of spec.source.s3 and earlier ones, which stay until they
+	// are released. A binding is taken by the first scan that verifies the
+	// archive's descriptor with the source.decryption passphrase (or as
+	// None without one); for Passphrase the passphrase is copied into an
+	// immutable key snapshot Secret (msc-<name>-pitr-key-<h10>) and every
+	// later scan reads with that snapshot. Entries are always Bound, with
+	// reason Bound or KeyMaterialLost; check is never set. A lost encrypted
+	// entry is rebuilt from its snapshot's acceptance annotation; a lost
+	// plaintext entry is taken again by the next scan.
+	// +optional
+	// +listType=map
+	// +listMapKey=id
+	// +kubebuilder:validation:MaxItems=16
+	PITRArchiveBindings []PITRArchiveBinding `json:"pitrArchiveBindings,omitempty"`
+
+	// Conditions are BucketReadable, SourceConfigKnown and
+	// PITRArchiveBindingReady, and Ready, which summarises them.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

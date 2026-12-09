@@ -38,8 +38,8 @@ const (
 
 // Keys: Action annotations.
 //
-// A user (or kubectl bloodraven) sets these on the MysqlFailoverGroup to
-// request a one-shot action. They share one value grammar,
+// A user (or kubectl bloodraven) sets these on the MysqlFailoverGroup (one
+// of them also on a MysqlStandbyCluster) to request a one-shot action. They share one value grammar,
 // `<subject>(:<key>=<value>)*`: the subject is a site name or an operation
 // id, a pair splits at its first `=`, and a value matches
 // `^[A-Za-z0-9._/+-]+$`, so it never contains `:` or `=`. An instant inside
@@ -143,11 +143,14 @@ const (
 
 	// ReleasePITRArchiveBindingAnnotation releases one PITR archive
 	// binding and deletes its key snapshots. The binding id is derived from
-	// the destination, so it recurs in a re-created group of the same
+	// the destination, so it recurs in a re-created object of the same
 	// name: the uid pair keeps a stale request from releasing the new
-	// group's binding.
+	// object's binding. A group refuses the release while anything uses
+	// the binding. A MysqlStandbyCluster mounts its snapshots nowhere, so
+	// it releases any binding, also the one of its current destination:
+	// its next scan binds the source.decryption passphrase again.
 	//
-	// On: MysqlFailoverGroup.
+	// On: MysqlFailoverGroup, MysqlStandbyCluster.
 	// Writer: user; the operator removes it.
 	// Value: `<binding id>:confirm=<metadata.name>:uid=<metadata.uid>`.
 	// Stability: Public.
@@ -800,6 +803,16 @@ const (
 	// Value: the group's metadata.uid.
 	// Stability: Internal (may change).
 	FailoverGroupUIDLabel = "bloodraven.shipstream.io/failover-group-uid"
+
+	// StandbyClusterUIDLabel is the MysqlStandbyCluster's metadata.uid.
+	// A standby's archive key snapshots have no owner reference, so it
+	// scopes every listing to one standby incarnation.
+	//
+	// On: archive key snapshot Secrets of a MysqlStandbyCluster.
+	// Writer: operator.
+	// Value: the standby's metadata.uid.
+	// Stability: Internal (may change).
+	StandbyClusterUIDLabel = "bloodraven.shipstream.io/standby-cluster-uid"
 
 	// MysqlBackupUIDLabel is the MysqlBackup's uid.
 	//

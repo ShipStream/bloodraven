@@ -651,7 +651,13 @@ func TestStandbyCluster_PassphraseUsesTrimPassphrase(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "pp", Namespace: "default"},
 		Data:       map[string][]byte{"passphrase": []byte("\vkey  \n")},
 	}}, &fakeStore{Objects: map[string][]byte{}})
-	file, dir, err := r.resolvePassphraseToFile(context.Background(), "default", v1beta1.PassphraseSecretKeyRef{Name: "pp"}, "")
+	cr := minimalStandbyCR("test-sc", "default")
+	cr.Spec.Source.Decryption = &v1beta1.BackupDecryptionSpec{PassphraseSecretKeyRef: v1beta1.PassphraseSecretKeyRef{Name: "pp"}}
+	live, err := r.readStandbyLiveKey(context.Background(), cr)
+	if err != nil || live.missing != "" {
+		t.Fatalf("readStandbyLiveKey = %+v, %v", live, err)
+	}
+	file, dir, err := writeStandbyPassphraseFile(live.trimmed, "")
 	if err != nil {
 		t.Fatal(err)
 	}

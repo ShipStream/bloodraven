@@ -35,8 +35,10 @@ const (
 	// False/InProgress before.
 	//
 	// MysqlStandbyCluster: True/SourceDiscovered when BucketReadable and
-	// SourceConfigKnown are both True; otherwise False with the reason of
-	// the first of the two that is not.
+	// SourceConfigKnown are both True and PITRArchiveBindingReady is True
+	// or absent; otherwise the status, reason and message of the first of
+	// the three that is not (False, or Unknown for a binding still to be
+	// taken).
 	ConditionReady = "Ready"
 )
 
@@ -87,7 +89,11 @@ const (
 	// subsystem.
 	ConditionEncryptionAtRestReady = "EncryptionAtRestReady"
 	// ConditionPITRArchiveBindingReady reports the group's PITR archive
-	// bindings.
+	// bindings. A MysqlStandbyCluster has it too, for the bindings of the
+	// source archives it reads: True/Bound, False/KeyChangeRefused,
+	// EncryptionChangeRefused, KeyMaterialLost or BindingLimitReached, or
+	// Unknown/Authenticating until a scan verifies the archive at the
+	// current destination.
 	ConditionPITRArchiveBindingReady = "PITRArchiveBindingReady"
 	// ConditionPITRArchiveReady reports whether every site's PITR archiver is
 	// running. It is separate from Degraded, which replication reasons

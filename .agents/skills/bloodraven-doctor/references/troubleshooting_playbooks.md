@@ -1315,13 +1315,29 @@ A standby only reads the source archive; there is no `MysqlFailoverGroup`, sidec
 2. Read the descriptor at the source prefix (`aws s3 cp s3://<bucket>/<prefix>/binlogs/archive.json - | jq .`, with `spec.source.s3.bucket` and `prefix`) with the standby's credentials, and compare its encryption mode with `spec.source.decryption` (set: `Passphrase`/`AES-256-GCM` expected; unset: `None`).
 3. By reason (the `SourceConfigKnown` reason is the token without `PITR`):
    - `ArchiveDescriptorMissing` on a replicated bucket: usually replication lag; wait, or copy `archive.json` from the source.
-   - `ArchiveEncryptionMismatch` / `ArchiveKeyMismatch`: fix `spec.source.decryption` (Secret name and key) to match what the source archive was written with.
+   - `ArchiveEncryptionMismatch` / `ArchiveKeyMismatch` with no binding for the destination: fix `spec.source.decryption` (Secret name and key) to match what the source archive was written with.
+   - `ArchiveIdentityMismatch`, `ArchiveKeyMismatch` or `ArchiveEncryptionMismatch` whose message names a binding ("binding `<id>` accepted archive `<A>` … release the binding"): the standby reads with its bound key and expects the bound archive, and the destination now holds something else. Confirm at the source that the archive was really replaced (a new `archiveID` in `archive.json`) before you release; then release on the standby and the same reconcile binds the new archive with `source.decryption`.
    - `ArchiveListFailed`: on an S3 403 grant `s3:ListBucket` to the standby's credentials; otherwise it is retried.
    - `ArchiveVersionUnsupported`: a newer source release (upgrade the standby's operator), or a damaged `archive.json` (restore it at the source or in the copy).
    - `ArchiveIdentityMismatch`, `ArchiveObjectInvalid`, `ArchiveLegacy`, `ArchiveHistoryReset`, `ArchiveUnsafeHistory`, `ArchiveUnreadable`: the source archive itself is the problem; work it from the source group with the sections above and playbooks 40 to 42. On a replicated copy, check the copy is complete before applying a permanent remedy (new prefix, quarantine): a manifest can arrive before the objects it lists.
 4. `ScanIncomplete` ("manifest … was listed but is gone; rescanning") is transient.
 
-See [Multi-cluster DR](../../../../site/content/docs/5.architecture/3.multi-cluster-dr.md).
+**Standby archive binding** (`PITRArchiveBindingReady` on the standby, also the `Ready` reason when the first two conditions are `True`):
+
+```bash
+kubectl get mysqlstandbycluster <name> -n <ns> -o jsonpath='{range .status.conditions[?(@.type=="PITRArchiveBindingReady")]}{.status} {.reason}: {.message}{"\n"}{end}'
+kubectl get mysqlstandbycluster <name> -n <ns> -o jsonpath='{range .status.pitrArchiveBindings[*]}{.id}{"\t"}{.reason}{"\t"}{.archiveID}{"\t"}{.encryption.keySecretName}{"\t"}{.destination}{"\n"}{end}'
+kubectl get secrets -n <ns> -l app.kubernetes.io/name=mysql-pitr-key,bloodraven.shipstream.io/standby-cluster-uid=$(kubectl get mysqlstandbycluster <name> -n <ns> -o jsonpath='{.metadata.uid}') \
+  -o 'custom-columns=NAME:.metadata.name,BINDING:.metadata.labels.bloodraven\.shipstream\.io/pitr-binding-id,DESTINATION:.metadata.annotations.bloodraven\.shipstream\.io/pitr-destination'
+```
+
+- `KeyChangeRefused` / `EncryptionChangeRefused`: the standby still reads with its snapshot (`binlogArchive` is published); the DR Secret or `spec.source.decryption` changed. Put it back to the accepted key. A DR group restored from this prefix would read its own profile's Secret, so a wrong DR Secret is a real DR risk even though the standby keeps working. An archive has one key, so releasing does not help unless the archive at that destination was replaced.
+- `KeyMaterialLost`: the snapshot is missing and `source.decryption` does not open the archive (put the original key in the Secret: the next scan re-creates the snapshot), or the snapshot is present but fails its check (do not delete it; restore it from a backup of it, or keep its bytes elsewhere before releasing).
+- `Unknown/Authenticating`: no scan has verified the current destination's archive yet; work `SourceConfigKnown` above.
+- Source rotated (new prefix at the source): change `spec.source.s3.prefix` (and `source.decryption`); the new destination binds on its first verified scan, and the old binding stays for restores into the pre-rotation history until released.
+- Release: `kubectl annotate mysqlstandbycluster <name> -n <ns> bloodraven.shipstream.io/release-pitr-archive-binding=<id>:confirm=<name>:uid=<uid>`. It deletes the snapshot (the DR cluster's copy of the key) and is never refused on a standby: confirm the passphrase is kept elsewhere first, and get the user's approval.
+
+See [Multi-cluster DR](../../../../site/content/docs/5.architecture/3.multi-cluster-dr.md) (Archive binding).
 
 ---
 

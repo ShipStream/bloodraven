@@ -42,9 +42,12 @@ spec:
           relationship from this cluster to a source MysqlFailoverGroup's dumps and
           PITR archive in a shared object store. The controller scans the source
           prefix every spec.freshness.discoveryInterval and publishes the
-          BucketReadable and SourceConfigKnown conditions, summarised by Ready, with
-          status.discovered (the newest dump and the verified binlog archive window). It never
-          contacts MySQL, runs no restore Jobs and writes nothing to the bucket.
+          BucketReadable, SourceConfigKnown and PITRArchiveBindingReady conditions,
+          summarised by Ready, with status.discovered (the newest dump and the
+          verified binlog archive window) and status.pitrArchiveBindings (the
+          archive encryption identity it accepted). It never contacts MySQL, runs no
+          restore Jobs and writes nothing to the bucket; the only objects it creates
+          are the immutable key snapshot Secrets of its bindings.
 
           One MysqlStandbyCluster per DR relationship per namespace. Failback uses a
           second MysqlStandbyCluster on the original source cluster pointing at the
@@ -99,7 +102,13 @@ spec:
                       Required when the source profile encrypts. The Secret must exist in
                       this (DR) cluster's namespace; see
                       https://bloodraven.dev/docs/architecture/multi-cluster-dr for
-                      distributing the passphrase across clusters.
+                      distributing the passphrase across clusters. The Secret is read until
+                      a scan verifies the archive with it: the standby then binds the
+                      archive to a key snapshot (status.pitrArchiveBindings) and reads with
+                      the snapshot. A later edit of the Secret, or of this field, is
+                      reported (PITRArchiveBindingReady=False/KeyChangeRefused or
+                      EncryptionChangeRefused) and never changes what the standby reads;
+                      releasing the binding is the way to accept another key.
                     properties:
                       passphraseSecretKeyRef:
                         description: |-
@@ -206,8 +215,8 @@ spec:
             properties:
               conditions:
                 description: |-
-                  Conditions are BucketReadable and SourceConfigKnown, and Ready, which
-                  summarises the two.
+                  Conditions are BucketReadable, SourceConfigKnown and
+                  PITRArchiveBindingReady, and Ready, which summarises them.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -413,6 +422,154 @@ spec:
                   computed against.
                 format: int64
                 type: integer
+              pitrArchiveBindings:
+                description: |-
+                  PITRArchiveBindings are the encryption identities the standby
+                  accepted for the source archives it reads, one per destination: the
+                  destination of spec.source.s3 and earlier ones, which stay until they
+                  are released. A binding is taken by the first scan that verifies the
+                  archive's descriptor with the source.decryption passphrase (or as
+                  None without one); for Passphrase the passphrase is copied into an
+                  immutable key snapshot Secret (msc-<name>-pitr-key-<h10>) and every
+                  later scan reads with that snapshot. Entries are always Bound, with
+                  reason Bound or KeyMaterialLost; check is never set. A lost encrypted
+                  entry is rebuilt from its snapshot's acceptance annotation; a lost
+                  plaintext entry is taken again by the next scan.
+                items:
+                  description: |-
+                    PITRArchiveBinding is the encryption identity the group accepted for one
+                    PITR archive destination it writes or reads. Accepted encrypted
+                    bindings are reconstructible from their key snapshot's acceptance
+                    annotation; plaintext bindings are re-proven (the descriptor records the
+                    mode).
+                  properties:
+                    archiveID:
+                      description: |-
+                        ArchiveID is the descriptor's archive ID once a descriptor was
+                        verified or created.
+                      pattern: ^(ar1-[a-z2-7]{26})?$
+                      type: string
+                    check:
+                      description: Check is the check Job authenticating Encryption,
+                        while one runs.
+                      properties:
+                        jobName:
+                          description: JobName is the check Job's name.
+                          maxLength: 63
+                          minLength: 1
+                          type: string
+                        jobUID:
+                          description: JobUID is the only Job whose result is accepted.
+                          type: string
+                      required:
+                      - jobName
+                      type: object
+                    destination:
+                      description: |-
+                        Destination is the normalized archive destination (s3://… or
+                        pvc://…).
+                      maxLength: 4096
+                      minLength: 1
+                      type: string
+                    encryption:
+                      description: |-
+                        Encryption is the accepted identity when State is Bound. Otherwise it
+                        is the candidate under test (Pending) or the last candidate tried
+                        (Refused); read it only when State is Bound.
+                      properties:
+                        algorithm:
+                          description: Algorithm is empty for None.
+                          enum:
+                          - AES-256-GCM
+                          type: string
+                        keySecretName:
+                          description: |-
+                            KeySecretName is the immutable, operator-made key snapshot
+                            (mysql-<group>-pitr-key-<h10>); empty for None.
+                          maxLength: 253
+                          type: string
+                        mode:
+                          description: Mode is the archive's encryption mode.
+                          enum:
+                          - None
+                          - Passphrase
+                          type: string
+                      required:
+                      - mode
+                      type: object
+                    id:
+                      description: |-
+                        ID identifies the binding: "pab-" and the first 16 hex digits of the
+                        SHA-256 of "bloodraven-pitr-binding-v1\0" and Destination. It is the
+                        release annotation's subject.
+                      pattern: ^pab-[0-9a-f]{16}$
+                      type: string
+                    lastTransitionTime:
+                      description: LastTransitionTime is when State or Reason last
+                        changed.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Message is a human-readable explanation of Reason.
+                      maxLength: 2048
+                      type: string
+                    reason:
+                      description: Reason qualifies State.
+                      enum:
+                      - Authenticating
+                      - Establishing
+                      - Bound
+                      - KeyMaterialLost
+                      - KeyMismatch
+                      - ArchiveForeign
+                      - ArchiveCopy
+                      - ArchiveLegacy
+                      - ArchiveDescriptorMissing
+                      - ArchiveNotFound
+                      - ArchiveEncryptionMismatch
+                      - ArchiveVersionUnsupported
+                      - ArchiveListFailed
+                      type: string
+                    source:
+                      description: |-
+                        Source is the group that created the archive. Set from a verified
+                        descriptor, and from a refusal that names the owner (ArchiveForeign).
+                      properties:
+                        name:
+                          description: Name is the source group's name.
+                          maxLength: 253
+                          type: string
+                        namespace:
+                          description: Namespace is the source group's namespace.
+                          maxLength: 63
+                          type: string
+                        uid:
+                          description: UID is the source group's metadata.uid.
+                          type: string
+                      required:
+                      - name
+                      - namespace
+                      - uid
+                      type: object
+                    state:
+                      description: State is whether Encryption is accepted.
+                      enum:
+                      - Pending
+                      - Bound
+                      - Refused
+                      type: string
+                  required:
+                  - destination
+                  - encryption
+                  - id
+                  - reason
+                  - state
+                  type: object
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
             type: object
         required:
         - spec
@@ -444,9 +601,12 @@ spec:
           relationship from this cluster to a source MysqlFailoverGroup's dumps and
           PITR archive in a shared object store. The controller scans the source
           prefix every spec.freshness.discoveryInterval and publishes the
-          BucketReadable and SourceConfigKnown conditions, summarised by Ready, with
-          status.discovered (the newest dump and the verified binlog archive window). It never
-          contacts MySQL, runs no restore Jobs and writes nothing to the bucket.
+          BucketReadable, SourceConfigKnown and PITRArchiveBindingReady conditions,
+          summarised by Ready, with status.discovered (the newest dump and the
+          verified binlog archive window) and status.pitrArchiveBindings (the
+          archive encryption identity it accepted). It never contacts MySQL, runs no
+          restore Jobs and writes nothing to the bucket; the only objects it creates
+          are the immutable key snapshot Secrets of its bindings.
 
           One MysqlStandbyCluster per DR relationship per namespace. Failback uses a
           second MysqlStandbyCluster on the original source cluster pointing at the
@@ -501,7 +661,13 @@ spec:
                       Required when the source profile encrypts. The Secret must exist in
                       this (DR) cluster's namespace; see
                       https://bloodraven.dev/docs/architecture/multi-cluster-dr for
-                      distributing the passphrase across clusters.
+                      distributing the passphrase across clusters. The Secret is read until
+                      a scan verifies the archive with it: the standby then binds the
+                      archive to a key snapshot (status.pitrArchiveBindings) and reads with
+                      the snapshot. A later edit of the Secret, or of this field, is
+                      reported (PITRArchiveBindingReady=False/KeyChangeRefused or
+                      EncryptionChangeRefused) and never changes what the standby reads;
+                      releasing the binding is the way to accept another key.
                     properties:
                       passphraseSecretKeyRef:
                         description: |-
@@ -608,8 +774,8 @@ spec:
             properties:
               conditions:
                 description: |-
-                  Conditions are BucketReadable and SourceConfigKnown, and Ready, which
-                  summarises the two.
+                  Conditions are BucketReadable, SourceConfigKnown and
+                  PITRArchiveBindingReady, and Ready, which summarises them.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -815,6 +981,154 @@ spec:
                   computed against.
                 format: int64
                 type: integer
+              pitrArchiveBindings:
+                description: |-
+                  PITRArchiveBindings are the encryption identities the standby
+                  accepted for the source archives it reads, one per destination: the
+                  destination of spec.source.s3 and earlier ones, which stay until they
+                  are released. A binding is taken by the first scan that verifies the
+                  archive's descriptor with the source.decryption passphrase (or as
+                  None without one); for Passphrase the passphrase is copied into an
+                  immutable key snapshot Secret (msc-<name>-pitr-key-<h10>) and every
+                  later scan reads with that snapshot. Entries are always Bound, with
+                  reason Bound or KeyMaterialLost; check is never set. A lost encrypted
+                  entry is rebuilt from its snapshot's acceptance annotation; a lost
+                  plaintext entry is taken again by the next scan.
+                items:
+                  description: |-
+                    PITRArchiveBinding is the encryption identity the group accepted for one
+                    PITR archive destination it writes or reads. Accepted encrypted
+                    bindings are reconstructible from their key snapshot's acceptance
+                    annotation; plaintext bindings are re-proven (the descriptor records the
+                    mode).
+                  properties:
+                    archiveID:
+                      description: |-
+                        ArchiveID is the descriptor's archive ID once a descriptor was
+                        verified or created.
+                      pattern: ^(ar1-[a-z2-7]{26})?$
+                      type: string
+                    check:
+                      description: Check is the check Job authenticating Encryption,
+                        while one runs.
+                      properties:
+                        jobName:
+                          description: JobName is the check Job's name.
+                          maxLength: 63
+                          minLength: 1
+                          type: string
+                        jobUID:
+                          description: JobUID is the only Job whose result is accepted.
+                          type: string
+                      required:
+                      - jobName
+                      type: object
+                    destination:
+                      description: |-
+                        Destination is the normalized archive destination (s3://… or
+                        pvc://…).
+                      maxLength: 4096
+                      minLength: 1
+                      type: string
+                    encryption:
+                      description: |-
+                        Encryption is the accepted identity when State is Bound. Otherwise it
+                        is the candidate under test (Pending) or the last candidate tried
+                        (Refused); read it only when State is Bound.
+                      properties:
+                        algorithm:
+                          description: Algorithm is empty for None.
+                          enum:
+                          - AES-256-GCM
+                          type: string
+                        keySecretName:
+                          description: |-
+                            KeySecretName is the immutable, operator-made key snapshot
+                            (mysql-<group>-pitr-key-<h10>); empty for None.
+                          maxLength: 253
+                          type: string
+                        mode:
+                          description: Mode is the archive's encryption mode.
+                          enum:
+                          - None
+                          - Passphrase
+                          type: string
+                      required:
+                      - mode
+                      type: object
+                    id:
+                      description: |-
+                        ID identifies the binding: "pab-" and the first 16 hex digits of the
+                        SHA-256 of "bloodraven-pitr-binding-v1\0" and Destination. It is the
+                        release annotation's subject.
+                      pattern: ^pab-[0-9a-f]{16}$
+                      type: string
+                    lastTransitionTime:
+                      description: LastTransitionTime is when State or Reason last
+                        changed.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Message is a human-readable explanation of Reason.
+                      maxLength: 2048
+                      type: string
+                    reason:
+                      description: Reason qualifies State.
+                      enum:
+                      - Authenticating
+                      - Establishing
+                      - Bound
+                      - KeyMaterialLost
+                      - KeyMismatch
+                      - ArchiveForeign
+                      - ArchiveCopy
+                      - ArchiveLegacy
+                      - ArchiveDescriptorMissing
+                      - ArchiveNotFound
+                      - ArchiveEncryptionMismatch
+                      - ArchiveVersionUnsupported
+                      - ArchiveListFailed
+                      type: string
+                    source:
+                      description: |-
+                        Source is the group that created the archive. Set from a verified
+                        descriptor, and from a refusal that names the owner (ArchiveForeign).
+                      properties:
+                        name:
+                          description: Name is the source group's name.
+                          maxLength: 253
+                          type: string
+                        namespace:
+                          description: Namespace is the source group's namespace.
+                          maxLength: 63
+                          type: string
+                        uid:
+                          description: UID is the source group's metadata.uid.
+                          type: string
+                      required:
+                      - name
+                      - namespace
+                      - uid
+                      type: object
+                    state:
+                      description: State is whether Encryption is accepted.
+                      enum:
+                      - Pending
+                      - Bound
+                      - Refused
+                      type: string
+                  required:
+                  - destination
+                  - encryption
+                  - id
+                  - reason
+                  - state
+                  type: object
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
             type: object
         required:
         - spec
