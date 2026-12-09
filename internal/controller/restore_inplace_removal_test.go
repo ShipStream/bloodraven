@@ -332,9 +332,22 @@ func TestReconcileInPlaceRestore_ScopeChangedBeforeJobIsRejected(t *testing.T) {
 	if st.Phase != v1beta1.RestoreInPlaceFailed || !strings.Contains(st.Message, "scope changed") || st.ConfirmTokenUsed != previousRestoreConfirm {
 		t.Fatalf("status = %+v, want a scope-change rejection that consumes nothing", st)
 	}
+	if !strings.Contains(st.Message, "re-runs with the new scope under the same confirm") {
+		t.Fatalf("message %q, want it to say the restore re-runs without a bump", st.Message)
+	}
 	var job batchv1.Job
 	if err := c.Get(context.Background(), types.NamespacedName{Name: inPlaceRestoreJobName(fg.Name, site), Namespace: fg.Namespace}, &job); !apierrors.IsNotFound(err) {
 		t.Fatalf("no Job may be built for a changed scope, got err=%v", err)
+	}
+	// The confirm was not used, so the next pass starts the edited
+	// request as a new run, under the same confirm.
+	if _, err := r.reconcileInPlaceRestore(context.Background(), getFG(t, c, fg)); err != nil {
+		t.Fatal(err)
+	}
+	st = getFG(t, c, fg).Status.RestoreInPlace
+	if st.Phase != v1beta1.RestoreInPlacePreflight || !sameRestoreScope(st.Scope, &v1beta1.RestoreScope{Type: v1beta1.RestoreScopeSchema, Schema: "orders"}) ||
+		st.RunConfirm != fg.Spec.RestoreInPlace.Confirm || st.ConfirmTokenUsed != previousRestoreConfirm {
+		t.Fatalf("status = %+v, want a new run of the edited scope under confirm %s", st, fg.Spec.RestoreInPlace.Confirm)
 	}
 }
 

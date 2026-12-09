@@ -825,10 +825,11 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 		// The fence was applied for the scope accepted at Preflight. A Job
 		// for a different scope would drop what the fence does not cover
 		// (or keep a whole-instance fence for a single schema), so an edit
-		// that lands before the Job exists ends this run instead.
+		// that lands before the Job exists ends this run instead. The
+		// confirm is not used, so the edited request starts a new run.
 		if specScope, _ := inPlaceRestoreScope(spec); cur.Scope != nil && !sameRestoreScope(specScope, cur.Scope) {
 			r.stampTerminalFailure(ctx, fg, target, cur.Scope, cur.ConfirmTokenUsed,
-				fmt.Sprintf("spec.restoreInPlace scope changed from %s to %s after the restore was accepted; nothing was restored. Bump confirm to restore with the new scope",
+				fmt.Sprintf("spec.restoreInPlace scope changed from %s to %s after the restore was accepted; nothing was restored. The restore re-runs with the new scope under the same confirm",
 					restoreScopeString(cur.Scope), restoreScopeString(specScope)), v1beta1.EventRestoreInPlaceRejected)
 			return 0, nil
 		}
@@ -1178,20 +1179,25 @@ func (r *MysqlFailoverGroupReconciler) setInPlaceRestoreStatus(ctx context.Conte
 // stampTerminalFailure writes a Failed status with the given message
 // and preserves prior metadata (scope, startTime, target).
 //
-// confirmUsed records the spec.restoreInPlace.confirm value that this
-// terminal failure belongs to. It MUST be set for a genuine execution
-// failure (an accepted confirm whose restore Job was built/created and
-// then failed): recording it makes the terminal Failed stable on the
-// same confirm, so the reconciler does not silently re-arm and re-run
-// the destructive restore — a user must bump confirm to a strictly
-// newer RFC 3339 timestamp to retry (matching the RestoreInPlaceFailed
-// and ConfirmTokenUsed contract). For a run that never executed (a
-// validation rejection, a cancellation) it MUST be the last confirm that
-// did execute (lastConsumedConfirm, "" when none), never the rejected
-// one: that keeps the rejected confirm usable once the spec is fixed,
-// keeps the invalid-timestamp behavior (a still-invalid spec.Confirm keeps
-// failing confirmAdvances, so the status holds), and still stops an older
-// manifest from re-running the restore it already ran.
+// confirmUsed records the spec.restoreInPlace.confirm value this terminal
+// failure leaves used. It MUST be the run's confirm (inPlaceRunConfirm)
+// when the run's Job was created or may have been, when the fenced run
+// could not go on by itself (PeerStopFailed: a retry would fence again in
+// a loop), or when the run's source cannot be used (a Job or credentials
+// that cannot be built, a backup that cannot be held, in Preflight too:
+// see holdInPlaceRestoreBackup). Recording it makes the terminal Failed
+// stable on the same confirm, so the reconciler does not silently re-arm
+// and re-run the destructive restore — a user must bump confirm to a
+// strictly newer RFC 3339 timestamp to retry. For a refusal or
+// cancellation of the request itself (an invalid spec, a missing
+// privilege, a scope edit, a removed spec, a confirm that does not
+// advance, a changed peer set) it MUST be the last confirm that did
+// execute (lastConsumedConfirm, "" when none), never the rejected one:
+// that keeps the rejected confirm usable once the spec is fixed, keeps the
+// invalid-timestamp behavior (a still-invalid spec.Confirm keeps failing
+// confirmAdvances, so the status holds), and still stops an older manifest
+// from re-running the restore it already ran. The restore docs ("When the
+// confirm counts as used") list every ending.
 func (r *MysqlFailoverGroupReconciler) stampTerminalFailure(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, target string, scope *v1beta1.RestoreScope, confirmUsed, msg, eventReason string) {
 	now := metav1.Now()
 	cur := fg.Status.RestoreInPlace

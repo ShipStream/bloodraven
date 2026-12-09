@@ -425,7 +425,10 @@ func (r *MysqlFailoverGroupReconciler) holdRestoreBackup(ctx context.Context, fg
 	case pin != nil && pin.UID != string(backup.UID):
 		return "the backup was replaced by another backup of the same name after this restore pinned it", false, nil
 	case backup.Status.Phase != v1beta1.BackupPhaseSucceeded:
-		return "the backup is not Succeeded", false, nil
+		if backup.Status.Phase == "" {
+			return "the backup is not Succeeded (it has no phase yet)", false, nil
+		}
+		return fmt.Sprintf("the backup is not Succeeded (phase %s)", backup.Status.Phase), false, nil
 	case !backup.DeletionTimestamp.IsZero() && !held:
 		return "the backup is being deleted", false, nil
 	case builtFromUID != "" && builtFromUID != string(backup.UID):
@@ -465,10 +468,14 @@ func (r *MysqlFailoverGroupReconciler) holdRestoreBackup(ctx context.Context, fg
 // holdInPlaceRestoreBackup is holdRestoreBackup for the in-place run in
 // flight, when its source is a backupRef. ended says the run was ended
 // Failed because its backup cannot be held: nothing was restored, and the
-// confirm counts as used, as for a Job that could not be built (a backup
-// that turns up later under the awaited name must not start a destructive
-// restore on its own). wait is the requeue when the hold could not be
-// confirmed yet.
+// confirm counts as used, as for a Job that could not be built. That holds
+// in Preflight too, where nothing is fenced yet (#284): what clears this
+// refusal is a backup created, finished or replaced under the name, not a
+// change to the request, so a confirm kept armed would start a destructive
+// restore of data nobody confirmed, at a time nobody chose. It is also the
+// reason the UID pin exists: a same-name replacement is loaded only under a
+// newer confirm. wait is the requeue when the hold could not be confirmed
+// yet.
 func (r *MysqlFailoverGroupReconciler) holdInPlaceRestoreBackup(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, builtFromUID string) (ended bool, wait time.Duration, err error) {
 	spec, cur := fg.Spec.RestoreInPlace, fg.Status.RestoreInPlace
 	if spec == nil || cur == nil || spec.Source.BackupRef == nil {
@@ -485,7 +492,8 @@ func (r *MysqlFailoverGroupReconciler) holdInPlaceRestoreBackup(ctx context.Cont
 	if refusal != "" {
 		cur = fg.Status.RestoreInPlace
 		r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, inPlaceRunConfirm(cur, spec),
-			fmt.Sprintf("restoreInPlace.source.backupRef=%q cannot be held for the restore: %s; nothing was restored", name, refusal),
+			fmt.Sprintf("restoreInPlace.source.backupRef=%q cannot be held for the restore: %s; nothing was restored. "+
+				"The confirm is used: once source.backupRef names a Succeeded backup, bump spec.restoreInPlace.confirm to retry", name, refusal),
 			v1beta1.EventRestoreInPlaceBuildFailed)
 		return true, 0, nil
 	}

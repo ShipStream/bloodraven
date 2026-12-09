@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1115,8 +1116,11 @@ func TestRestoreHold_InPlace(t *testing.T) {
 }
 
 // A backup that cannot be held ends the run in Preflight: nothing is
-// fenced, no Job is created, and the confirm counts as used, so a backup
-// that turns up later under that name does not start the restore.
+// fenced, no Job is created, and the confirm counts as used (#284), so a
+// backup that turns up, finishes or is replaced later under that name does
+// not start the restore, however often the manifest is applied again. One
+// bump of confirm retries, and that run pins the backup the name resolves
+// to then.
 func TestRestoreHold_InPlace_RefusedInPreflight(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1129,7 +1133,7 @@ func TestRestoreHold_InPlace_RefusedInPreflight(t *testing.T) {
 			b := restoreHoldSeed()
 			b.Status.Phase = v1beta1.BackupPhaseRunning
 			return b
-		}(), message: "the backup is not Succeeded"},
+		}(), message: "the backup is not Succeeded (phase Running)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1150,21 +1154,82 @@ func TestRestoreHold_InPlace_RefusedInPreflight(t *testing.T) {
 			if st.ConfirmTokenUsed != fg.Spec.RestoreInPlace.Confirm {
 				t.Fatalf("confirmTokenUsed = %q, want the run's confirm consumed", st.ConfirmTokenUsed)
 			}
+			if !strings.Contains(st.Message, "bump spec.restoreInPlace.confirm to retry") {
+				t.Fatalf("message %q does not say how to retry", st.Message)
+			}
 			if !drainForEvent(r, v1beta1.EventRestoreInPlaceBuildFailed) {
 				t.Fatal("no RestoreInPlaceBuildFailed Event")
 			}
-			// Terminal on the same confirm: nothing starts again.
-			if _, err := r.reconcileInPlaceRestore(ctx, fetchGroup(t, c, "lion")); err != nil {
-				t.Fatal(err)
+			refused := st.DeepCopy()
+
+			// The name now resolves to a usable backup. Re-applying the
+			// same manifest changes nothing in the group, so these passes
+			// are what a GitOps re-apply leads to as well.
+			usable := makeSeedUsable(t, c)
+			for range 3 {
+				if _, err := r.reconcileInPlaceRestore(ctx, fetchGroup(t, c, "lion")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if _, ok := restoreJobExists(t, c, jobName); ok {
 				t.Fatal("restore Job created")
 			}
-			if got := fetchGroup(t, c, "lion").Status.RestoreInPlace.Phase; got != v1beta1.RestoreInPlaceFailed {
-				t.Fatalf("phase = %s after another pass, want Failed", got)
+			if got := fetchGroup(t, c, "lion").Status.RestoreInPlace; !reflect.DeepEqual(got, refused) {
+				t.Fatalf("status.restoreInPlace = %+v after the backup became usable, want the refusal kept: %+v", got, refused)
+			}
+			if drainForEvent(r, v1beta1.EventRestoreInPlaceStarted) {
+				t.Fatal("a run started under the used confirm")
+			}
+			if keys := restoreHoldAnnotations(fetchBackup(t, c, "seed")); len(keys) != 0 {
+				t.Fatalf("the refused run held the backup: %v", keys)
+			}
+
+			// One bump retries, from the backup the name resolves to now.
+			fg = fetchGroup(t, c, "lion")
+			fg.Spec.RestoreInPlace.Confirm = "2026-04-18T14:00:00Z"
+			if err := c.Update(ctx, fg); err != nil {
+				t.Fatal(err)
+			}
+			fg = driveInPlace(t, r, c, func(s *v1beta1.RestoreInPlaceStatus) bool { return s.JobName != "" })
+			if ref := fg.Status.RestoreInPlace.BackupRef; ref == nil || ref.UID != string(usable.UID) {
+				t.Fatalf("retry pinned %+v, want the usable backup %s", ref, usable.UID)
+			}
+			if got := fg.Status.RestoreInPlace.RunConfirm; got != "2026-04-18T14:00:00Z" {
+				t.Fatalf("retry runs under %q, want the bumped confirm", got)
 			}
 		})
 	}
+}
+
+// makeSeedUsable leaves a Succeeded backup named "seed" that is not being
+// deleted: the existing one finished, or a new one in place of one that is
+// gone or being deleted.
+func makeSeedUsable(t *testing.T, c client.Client) *v1beta1.MysqlBackup {
+	t.Helper()
+	ctx := context.Background()
+	var b v1beta1.MysqlBackup
+	err := c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "seed"}, &b)
+	switch {
+	case err == nil && b.DeletionTimestamp.IsZero():
+		b.Status.Phase = v1beta1.BackupPhaseSucceeded
+		if err := c.Update(ctx, &b); err != nil {
+			t.Fatal(err)
+		}
+		return &b
+	case err == nil:
+		b.Finalizers = nil
+		if err := c.Update(ctx, &b); err != nil {
+			t.Fatal(err)
+		}
+	case !apierrors.IsNotFound(err):
+		t.Fatal(err)
+	}
+	fresh := restoreHoldSeed()
+	fresh.UID = "uid-seed-later"
+	if err := c.Create(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	return fresh
 }
 
 // The backup pinned in Preflight is deleted (by hand, the hold removed) and

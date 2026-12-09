@@ -759,17 +759,19 @@ const (
 	// `loadOptions.includeSchemas` entry), the operator account lacks
 	// privileges a full-instance restore needs (the message names them;
 	// re-checked about once a minute), or the scope changed before the Job
-	// was created. The confirm is not consumed, so a fixed spec runs with
-	// the same `confirm`.
+	// was created (the edited request then starts a new run). The confirm
+	// is not consumed, so a fixed spec runs with the same `confirm`.
 	EventRestoreInPlaceRejected = "RestoreInPlaceRejected"
-	// The restore credentials Secret or the restore Job spec could not be
-	// built (for example a `backupRef` whose profile is gone or moved to
-	// another backend), or the `backupRef` backup could not be held for
-	// the run (it is gone, not `Succeeded`, being deleted, or was replaced
-	// by another backup of the same name; checked in `Preflight`, before
-	// anything is fenced, and again before the Job is created). The run
-	// ends `Failed` with nothing restored; the confirm counts as used, so
-	// bump `confirm` to retry.
+	// The run could not be turned into a restore Job: the restore
+	// credentials Secret or the restore Job spec could not be built (for
+	// example a `backupRef` whose profile is gone or moved to another
+	// backend), or the `backupRef` backup could not be held for the run (it
+	// is gone, not `Succeeded`, being deleted, or was replaced by another
+	// backup of the same name; checked in `Preflight`, before anything is
+	// fenced, and again before the Job is created). The run ends `Failed`
+	// with nothing restored. The confirm counts as used, in `Preflight` too,
+	// so a backup that appears or finishes later under the name never
+	// starts the restore by itself: bump `confirm` to retry.
 	EventRestoreInPlaceBuildFailed = "RestoreInPlaceBuildFailed"
 	// `spec.restoreInPlace` was removed before the restore Job was
 	// created; the run ends `Failed` and nothing was restored.
