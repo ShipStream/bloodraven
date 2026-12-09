@@ -8,6 +8,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/backupmeta"
 	"github.com/shipstream/bloodraven/internal/playground/runner"
 )
 
@@ -192,11 +193,12 @@ func s30WaitBackupSucceeded(v s30Variant) runner.Step {
 			if err != nil {
 				return err
 			}
-			wantLocation := prefix + "/" + name
+			key := backupmeta.DumpLocation(prefix, env.Namespace, name)
+			wantLocation := key
 			if v.encrypted {
 				// encrypt-upload reports the ciphertext prefix as a
 				// full s3:// URL (cmd/bloodraven storageConfigFromEnv).
-				wantLocation = "s3://" + backupE2EBucket + "/" + prefix + "/" + name + "/"
+				wantLocation = "s3://" + backupE2EBucket + "/" + key + "/"
 			}
 			storage := b.Status.ArtifactStorage
 			if storage == nil {

@@ -1606,9 +1606,9 @@ const (
 // Events: MysqlStandbyCluster. On: MysqlStandbyCluster.
 const (
 	// A discovery scan changed `status.discovered` (the newest dump, the
-	// archive identity or its binlog window). The message gives the dump
-	// and the manifest and binlog counts. Rescans that find nothing new
-	// emit nothing.
+	// archive identity or its binlog window). The message gives the dump,
+	// its location (which names its namespace directory) and the manifest
+	// and binlog counts. Rescans that find nothing new emit nothing.
 	EventBucketScanned = "BucketScanned"
 	// A binlog manifest under the source prefix could not be read or
 	// parsed. The source archive is refused: `SourceConfigKnown=False`
@@ -1616,7 +1616,8 @@ const (
 	// `ArchiveVersionUnsupported` or `ArchiveUnreadable`), and
 	// `latestDump` is published without `binlogArchive`.
 	EventManifestParseFailed = "ManifestParseFailed"
-	// The newest dump's `@.json` metadata is unreadable or malformed.
+	// The newest dump's `@.json` or `@.done.json` metadata is unreadable
+	// or malformed; the message names the dump and its location.
 	// `SourceConfigKnown` is `False` with reason `MetadataUnreadable`; the
 	// bucket itself stays readable.
 	EventMetadataParseFailed = "MetadataParseFailed"

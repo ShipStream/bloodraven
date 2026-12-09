@@ -178,6 +178,10 @@ spec:
                       prefix:
                         description: |-
                           Prefix is the source profile's object-name prefix inside the bucket.
+                          It must belong to one source group: the standby takes the newest dump
+                          of any namespace under it, beside the one PITR archive there. Dumps are
+                          found under "<prefix>/ns_<namespace>/<dump>/" and, from before the
+                          namespace directory, "<prefix>/<dump>/".
                           A leading or trailing "/" is ignored; at least one segment is
                           required. Empty segments ("a//b") and "." or ".." segments are
                           refused, as on S3Storage.
@@ -390,8 +394,9 @@ spec:
                     properties:
                       completionTime:
                         description: |-
-                          CompletionTime is the source-side completion time recorded in the
-                          dump's @.json metadata. Absent when the metadata does not record one.
+                          CompletionTime is the source-side completion time mysqlsh records in
+                          the dump's @.done.json when the dump finishes. Absent for a dump that
+                          has not finished.
                         format: date-time
                         type: string
                       gtidExecuted:
@@ -401,7 +406,9 @@ spec:
                       location:
                         description: |-
                           Location is the dump directory's object key under the bucket, with
-                          a trailing "/" (e.g. "orders/west/orders-nightly-20260520/").
+                          a trailing "/" (e.g. "orders/west/ns_orders/orders-nightly-20260520/",
+                          or "orders/west/orders-nightly-20260520/" for a dump taken before the
+                          namespace directory).
                         type: string
                       name:
                         description: Name is the dump directory's basename (the source
@@ -743,6 +750,10 @@ spec:
                       prefix:
                         description: |-
                           Prefix is the source profile's object-name prefix inside the bucket.
+                          It must belong to one source group: the standby takes the newest dump
+                          of any namespace under it, beside the one PITR archive there. Dumps are
+                          found under "<prefix>/ns_<namespace>/<dump>/" and, from before the
+                          namespace directory, "<prefix>/<dump>/".
                           A leading or trailing "/" is ignored; at least one segment is
                           required. Empty segments ("a//b") and "." or ".." segments are
                           refused, as on S3Storage.
@@ -955,8 +966,9 @@ spec:
                     properties:
                       completionTime:
                         description: |-
-                          CompletionTime is the source-side completion time recorded in the
-                          dump's @.json metadata. Absent when the metadata does not record one.
+                          CompletionTime is the source-side completion time mysqlsh records in
+                          the dump's @.done.json when the dump finishes. Absent for a dump that
+                          has not finished.
                         format: date-time
                         type: string
                       gtidExecuted:
@@ -966,7 +978,9 @@ spec:
                       location:
                         description: |-
                           Location is the dump directory's object key under the bucket, with
-                          a trailing "/" (e.g. "orders/west/orders-nightly-20260520/").
+                          a trailing "/" (e.g. "orders/west/ns_orders/orders-nightly-20260520/",
+                          or "orders/west/orders-nightly-20260520/" for a dump taken before the
+                          namespace directory).
                         type: string
                       name:
                         description: Name is the dump directory's basename (the source
