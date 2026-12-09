@@ -57,7 +57,7 @@
     },
     {
       "front": "Confusable pair: `maxLagSeconds` versus `maxLagWait`.",
-      "back": "`spec.replication.maxLagSeconds` (default 300) drives only the `ReplicationLagging` Degraded condition; `spec.plannedFailover.maxLagWait` (default 5m) is the timeout on the GTID superset gate.",
+      "back": "`spec.replication.maxLagSeconds` (default 300) reports lag (a site's `Lagging` state and the `ReplicationLagging` Degraded condition); `spec.plannedFailover.maxLagWait` (default 5m) is the timeout on the GTID superset gate.",
       "orderIndex": 11
     }
   ],
@@ -73,7 +73,7 @@
         "The relay-log drain on `pdx` to finish inside its 30-second budget before promotion runs."
       ],
       "correctOptionIndex": 1,
-      "explanation": "The gate is a true GTID-set superset test: the reconciler polls the target's `GTID_EXECUTED` and advances only when it contains `status.plannedFailover.fence.gtidSet`. `maxLagSeconds` is not it — that field drives exactly one thing, the `ReplicationLagging` Degraded condition, and is never a promotion gate on either the planned or the emergency path. A streak of `Seconds_Behind_Source = 0` is not it either, and is a bad signal on its own merits: it compares last-executed against last-downloaded relay event, so it reads 0 when the IO thread has stalled. The relay-log drain belongs to the emergency sequence, not to planned failover's lag gate. (objective 8)"
+      "explanation": "The gate is a true GTID-set superset test: the reconciler polls the target's `GTID_EXECUTED` and advances only when it contains `status.plannedFailover.fence.gtidSet`. `maxLagSeconds` is not it — that field reports lag (a site's `Lagging` state and the `ReplicationLagging` Degraded condition) and is never a promotion gate on either the planned or the emergency path. A streak of `Seconds_Behind_Source = 0` is not it either, and is a bad signal on its own merits: it compares last-executed against last-downloaded relay event, so it reads 0 when the IO thread has stalled. The relay-log drain belongs to the emergency sequence, not to planned failover's lag gate. (objective 8)"
     },
     {
       "question": "`drainTimeout` is a barrier: when it expires with application connections still open on the source, the planned failover aborts and the source is unfenced.",

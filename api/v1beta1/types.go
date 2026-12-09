@@ -277,6 +277,12 @@ type MysqlFailoverGroupSpec struct {
 	// +optional
 	PlannedFailover *PlannedFailoverSpec `json:"plannedFailover,omitempty"`
 
+	// Deployment configures how the deployment API (/deploy/v1) admits
+	// coordination for this group. Omitted keeps the defaults of every
+	// field.
+	// +optional
+	Deployment *DeploymentAPISpec `json:"deployment,omitempty"`
+
 	// Dragonfly configures an optional per-site Dragonfly cluster
 	// co-managed with MySQL. When omitted or disabled, no Dragonfly
 	// resources are created.
@@ -366,6 +372,47 @@ type SplitBrainPolicySpec struct {
 	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +kubebuilder:validation:XValidation:rule="self.all(x, self.filter(y, y == x).size() == 1)",message="splitBrainPolicy.sitePriorities entries must be unique"
 	SitePriorities []string `json:"sitePriorities,omitempty"`
+}
+
+// DeploymentAPISpec configures the deployment API's admission policy for
+// one group.
+type DeploymentAPISpec struct {
+	// AdmitDuringNonActiveRecovery keeps the group stable for the
+	// deployment API, so it grants new leases, while the only recovery in
+	// the group is that of sites other than the active site and is their
+	// own: an unreachable replica, a replica that does not replicate or
+	// whose source correction failed, an old primary waiting for its
+	// reclone or being reattached, or a site that lost transactions the
+	// active site still holds. Every default per-site check runs on every
+	// site, and a site is waived only when each check it fails is one of
+	// these and its latest probe answered read-only. Anything else that
+	// makes the group unstable still refuses: a planned failover, an
+	// ordered update, a restore and its peer reclones, a Dragonfly upgrade
+	// or Dragonfly problem, a clone in progress (the reclone itself) or
+	// one that failed, a writable, unclassified or writable-answering
+	// non-active site, a source correction the operator holds back itself
+	// or that failed on the active site, a topology change not yet
+	// persisted or observed, and any recovery or divergence on the active
+	// site. The deployment API lists the waived sites in
+	// nonActiveRecovery. The policy changes deployment admission only (GET
+	// and grants), not failover, promotion or the paced rollout, and
+	// changing it does not revoke a held lease.
+	//
+	// The cost is redundancy: schema changes then run while the waived
+	// sites are behind or unavailable. If the active site fails meanwhile,
+	// emergency failover can still promote a waived read-only site, which
+	// lacks the deployment's changes and every write it missed. DDL can
+	// also make a later replay of a divergent site's transactions fail.
+	// Default: false (any site's recovery makes the group unstable).
+	// +optional
+	AdmitDuringNonActiveRecovery bool `json:"admitDuringNonActiveRecovery,omitempty"`
+}
+
+// AdmitsDuringNonActiveRecovery reports whether the group's deployment
+// admission waives the recovery of non-active sites
+// (spec.deployment.admitDuringNonActiveRecovery).
+func (s *MysqlFailoverGroupSpec) AdmitsDuringNonActiveRecovery() bool {
+	return s.Deployment != nil && s.Deployment.AdmitDuringNonActiveRecovery
 }
 
 // ReplicationSpec configures replication health monitoring.
@@ -1014,6 +1061,25 @@ type SiteStatus struct {
 	// +optional
 	SecondsBehindSource *int64 `json:"secondsBehindSource,omitempty"`
 
+	// ReplicationError is the last error the site's replica status
+	// reported (Last_IO_Error or Last_SQL_Error), at most 512 bytes. It is
+	// written with the other topology fields, the same write that reports
+	// it in the Degraded condition (ReplicationError), and is empty when
+	// the site reported none or its replica status was not read.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	ReplicationError string `json:"replicationError,omitempty"`
+
+	// LastProbeAnswer is what the site answered the operator's latest
+	// successful probe: ReadOnly or Writable. A probe that fails leaves
+	// it unchanged, so an Unreachable site shows what it last answered,
+	// and a site that answers writable shows Writable before the
+	// recoveryThreshold debounce publishes the state. It is kept while no
+	// operator process has had an answer from the site. Empty until the
+	// operator has had one.
+	// +optional
+	LastProbeAnswer SiteProbeAnswer `json:"lastProbeAnswer,omitempty"`
+
 	// RecoveryState tracks old-primary recovery progress after failover.
 	// Absent when no recovery is needed. RecoveryInProgress means the site is
 	// being reconfigured, or is stabilizing, as a replica of the current primary.
@@ -1100,6 +1166,17 @@ type SiteStatus struct {
 	// +optional
 	SourceConvergenceReason SourceConvergenceReason `json:"sourceConvergenceReason,omitempty"`
 }
+
+// SiteProbeAnswer is what a site answered a probe.
+// +kubebuilder:validation:Enum=ReadOnly;Writable
+type SiteProbeAnswer string
+
+const (
+	// SiteProbeAnswerReadOnly: the site answered read_only=1.
+	SiteProbeAnswerReadOnly SiteProbeAnswer = "ReadOnly"
+	// SiteProbeAnswerWritable: the site answered read_only=0.
+	SiteProbeAnswerWritable SiteProbeAnswer = "Writable"
+)
 
 // SiteState is the observed state of a site's MySQL server.
 // +kubebuilder:validation:Enum=Writable;ReadOnly;Unreachable;Unknown
@@ -1195,7 +1272,7 @@ const (
 )
 
 // SourceConvergenceReason explains a SourceConvergenceState.
-// +kubebuilder:validation:Enum=DirectSource;SourceMismatch;ProbeFailed;MutationFailed;GTIDDiverged;RestorePeerHold;OwnTransactionsLost
+// +kubebuilder:validation:Enum=DirectSource;SourceMismatch;ProbeFailed;ActiveProbeFailed;MutationFailed;GTIDDiverged;RestorePeerHold;OwnTransactionsLost
 type SourceConvergenceReason string
 
 const (
@@ -1205,9 +1282,12 @@ const (
 	// SourceReasonSourceMismatch: the follower replicates from another
 	// source, or its threads are not running.
 	SourceReasonSourceMismatch SourceConvergenceReason = "SourceMismatch"
-	// SourceReasonProbeFailed: the follower's replication status could
-	// not be read.
+	// SourceReasonProbeFailed: the follower's replication status or GTID
+	// set could not be read.
 	SourceReasonProbeFailed SourceConvergenceReason = "ProbeFailed"
+	// SourceReasonActiveProbeFailed: the active primary's GTID set could
+	// not be read or parsed, so the follower was not compared with it.
+	SourceReasonActiveProbeFailed SourceConvergenceReason = "ActiveProbeFailed"
 	// SourceReasonMutationFailed: a source correction failed.
 	SourceReasonMutationFailed SourceConvergenceReason = "MutationFailed"
 	// SourceReasonGTIDDiverged: the follower holds transactions the

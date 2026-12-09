@@ -104,7 +104,10 @@ behind it.
 operator restart landing in the middle of STOP/RESET/CHANGE/START, so a restarted operator finds a
 marker rather than a half-configured site. While it runs, the `RecoveryPending` condition is `True`
 with reason `RecoveryInProgress`. When divergence blocks instead, the same condition is `True` with
-reason `DivergentTransactions`, and its message names the count and the exact annotation to apply.
+reason `DivergentTransactions`, and its message names the count and the exact annotation to apply. (The
+same reason also covers a replica that the operator's periodic GTID audit catches holding transactions
+the primary lacks; that message names the `kubectl bloodraven reclone` command instead, or making the
+primary contain them.)
 Blocked reports are re-verified every 30 s, so a site that diverges further gets a refreshed set rather
 than a stale under-count, and divergence you resolve externally is noticed on the next pass.
 
