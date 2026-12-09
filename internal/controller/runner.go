@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -96,9 +97,13 @@ type managedTopology struct {
 	// the same report on every write and never resolve it. In memory, so
 	// with such a CRD a report is announced once more after a restart.
 	// Status is written from the poll loop and from an ordered update's
-	// goroutine, so the map has a lock of its own.
-	ownLossAnnouncedMu sync.Mutex
-	ownLossAnnounced   map[string]ownLossAnnouncement
+	// goroutine, so the map has a lock of its own. ownLossAnnouncedSeq is
+	// the Seq of the newest own-loss change announced (OwnLossTrail),
+	// under the same lock. A replacement of this manager starts with a
+	// copy of both, with the trail it takes over (startManager).
+	ownLossAnnouncedMu  sync.Mutex
+	ownLossAnnounced    map[string]ownLossAnnouncement
+	ownLossAnnouncedSeq uint64
 	// crdDegraded is until when status writes are made with the values
 	// the installed CRD accepted (degradeStatusForOlderCRD), without
 	// trying the current ones first; crdDegradedLogged says the condition
@@ -174,6 +179,13 @@ type TopologyManagerRunner struct {
 	// it; the timestamp-monotonic carry makes a stale entry harmless.
 	// Guarded by mu; removed with the group's claim slot.
 	retiredFailover map[types.NamespacedName]retiredFailoverRecord
+	// retiredOwnLoss is the last retired manager of each group, kept until
+	// a replacement registers, so a replacement that starts only on a
+	// later sync pass (its first start failed) still takes over the
+	// own-loss reports and the trail of changes no status write announced
+	// (carryOwnLossReports). Guarded by mu; removed when a manager
+	// registers or the group is deleted.
+	retiredOwnLoss map[types.NamespacedName]*managedTopology
 	// incarnations is the CR UID each group's claim slot and retired record
 	// belong to. Guarded by mu; removed with the group's claim slot.
 	incarnations map[types.NamespacedName]types.UID
@@ -767,6 +779,11 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			stopping = append(stopping, mt)
 		}
 	}
+	for nn := range r.retiredOwnLoss {
+		if _, ok := seen[nn]; !ok && r.managers[nn] == nil {
+			delete(r.retiredOwnLoss, nn)
+		}
+	}
 	for nn := range r.plannedClaims {
 		if _, ok := seen[nn]; !ok && r.managers[nn] == nil && len(r.retiring[nn]) == 0 {
 			delete(r.plannedClaims, nn)
@@ -1322,13 +1339,27 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 			"fg", nn, "site", site.Name, "divergentGtid", site.DivergentGtid, "divergentTransactionCount", count,
 			"detectedBy", site.DivergenceDetectedBy, "comparedTo", site.DivergenceComparedTo)
 	}
-	if prev != nil {
-		// A manager replaced in this process (a spec or credential change)
-		// hands over its own-loss reports: they are newer than the status
-		// read above and carry their kind, and with them how often the
-		// automatic reclone of a reported site has failed, so the
-		// replacement does not clone again at once.
-		tm.carryOwnLossReports(prev.tm)
+	// A manager replaced in this process (a spec or credential change)
+	// hands over its own-loss reports: they are newer than the status read
+	// above and carry their kind, and with them how often the automatic
+	// reclone of a reported site has failed, so the replacement does not
+	// clone again at once. Also the changes no status write announced, and
+	// what was announced, so they are announced once. A replacement that
+	// starts on a later pass (its first start failed) takes them from the
+	// retired manager of the same incarnation.
+	ownLossFrom := prev
+	if ownLossFrom == nil {
+		r.mu.RLock()
+		if old := r.retiredOwnLoss[nn]; old != nil && sameIncarnation(old.uid, fg.UID) {
+			ownLossFrom = old
+		}
+		r.mu.RUnlock()
+	}
+	var ownLossAnnounced map[string]ownLossAnnouncement
+	var ownLossAnnouncedSeq uint64
+	if ownLossFrom != nil {
+		tm.carryOwnLossReports(ownLossFrom.tm)
+		ownLossAnnounced, ownLossAnnouncedSeq = ownLossFrom.ownLossAnnouncedCopy()
 	}
 
 	tmCtx, cancel := context.WithCancel(ctx)
@@ -1343,7 +1374,7 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		if current == nil || current.tm != tm {
 			return
 		}
-		err := r.updateCRStatus(tmCtx, nn, snap)
+		err := r.updateCRStatusFor(tmCtx, nn, snap, current)
 		tm.mu.Lock()
 		tm.statusWriteFailed = err != nil || tm.deploymentEpoch != snap.DeploymentEpoch || tm.topologyGeneration != snap.TopologyGeneration
 		tm.mu.Unlock()
@@ -1448,6 +1479,9 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		archiver:     archiver,
 		archiverDone: archiverDone,
 		dragonfly:    dfMgr,
+
+		ownLossAnnounced:    ownLossAnnounced,
+		ownLossAnnouncedSeq: ownLossAnnouncedSeq,
 	})
 
 	go func() {
@@ -1733,6 +1767,10 @@ func (r *TopologyManagerRunner) retireManagerLocked(nn types.NamespacedName, mt 
 	}
 	r.retiring[nn] = append(r.retiring[nn], mt)
 	r.stashRetiredFailoverLocked(nn, mt)
+	if r.retiredOwnLoss == nil {
+		r.retiredOwnLoss = make(map[types.NamespacedName]*managedTopology)
+	}
+	r.retiredOwnLoss[nn] = mt
 	// A clone-hold sweep that was releasing a site when the manager
 	// retired may still be writing that site's keyring status; its guard
 	// against admitting a clone into the site is this manager's only.
@@ -1853,6 +1891,7 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 	}
 	WireRegisteredManager(mt.tm, w)
 	r.managers[nn] = mt
+	delete(r.retiredOwnLoss, nn)
 }
 
 // stashRetiredFailoverLocked keeps the newer of nn's stashed record and
@@ -2060,6 +2099,18 @@ func stopManagedTopologyWait(mt *managedTopology, wait time.Duration) {
 // error to arm/disarm a per-poll retry so a transiently-denied write heals
 // once permissions return.
 func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.NamespacedName, snap TopologySnapshot) error {
+	r.mu.RLock()
+	mt := r.managers[nn]
+	r.mu.RUnlock()
+	return r.updateCRStatusFor(ctx, nn, snap, mt)
+}
+
+// updateCRStatusFor is updateCRStatus for a snapshot origin built: the
+// manager whose own-loss changes the write announces and acknowledges. A
+// write admitted before origin was retired still settles its own trail,
+// so the replacement, which takes over what is not acknowledged, does not
+// announce it again. nil announces with no memory of earlier writes.
+func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.NamespacedName, snap TopologySnapshot, origin *managedTopology) error {
 	// Fetch the CR to get the latest resourceVersion and generation for the status update.
 	var freshFG v1beta1.MysqlFailoverGroup
 	if err := r.client.Get(ctx, nn, &freshFG); err != nil {
@@ -2407,9 +2458,29 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 	// Keyring promotion Events compare in-memory last-seen, so they must
 	// still run here: after an operator restart the CR already carries
 	// the overlay Alert and a DeepEqual skip would otherwise stay silent.
-	if equality.Semantic.DeepEqual(existingStatus, &freshFG.Status) {
+	unchanged := equality.Semantic.DeepEqual(existingStatus, &freshFG.Status)
+	if unchanged && len(snap.OwnLossTrail) > 0 {
+		// A report made and ended since the last write can leave the
+		// status as it was. Its Events are submitted only once the API
+		// server confirms that status is stored: the read above can come
+		// from the informer cache, which answers while the API server
+		// does not, and lags a write that committed. A cache that lags
+		// sends the status through the write below.
+		stored, err := r.storedStatusEquals(ctx, nn, &freshFG.Status)
+		if apierrors.IsNotFound(err) {
+			r.logger.Warn("CR deleted, skipping status update", "fg", nn)
+			return nil
+		}
+		if err != nil {
+			r.logger.Error("confirm stored status before own-loss events", "fg", nn, "error", err)
+			return err
+		}
+		unchanged = stored
+	}
+	if unchanged {
 		r.logger.Debug("status unchanged, skipping update", "fg", nn)
 		r.emitKeyringPromotionEvents(&freshFG, snap)
+		r.announceOwnLoss(origin, &freshFG, existingStatus, snap)
 		if r.deploymentLeases != nil {
 			r.deploymentLeases.confirmTopology(&freshFG, snap.DeploymentEpoch)
 		}
@@ -2581,7 +2652,7 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 	if newDivergentPromotion && r.recorder != nil {
 		r.recorder.Eventf(&freshFG, corev1.EventTypeWarning, v1beta1.ReasonDivergentSitePromoted, "%s", divergentPromotionMessage(*snap.DivergentPromotion))
 	}
-	r.emitFailoverEvents(&freshFG, existingStatus, snap)
+	r.emitFailoverEvents(&freshFG, existingStatus, snap, origin)
 	r.emitPITRArchiveReissueRisk(&freshFG, persistedActiveFrom)
 	r.emitOrderedUpdateStallEvent(&freshFG, existingStatus)
 	r.emitPITRArchiveEvents(&freshFG, pitrArchivePrev)
@@ -2878,8 +2949,12 @@ func (r *TopologyManagerRunner) populatePITRStatusFor(nn types.NamespacedName, f
 // emitFailoverEvents fires Kubernetes Events when significant failover or
 // recovery state transitions occur. It compares the existing persisted status
 // against the snapshot being written to detect one-shot transitions.
-func (r *TopologyManagerRunner) emitFailoverEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
+//
+// The own-loss Events come from origin's trail (announceOwnLoss), which
+// is acknowledged also without a recorder.
+func (r *TopologyManagerRunner) emitFailoverEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot, origin *managedTopology) {
 	if r.recorder == nil {
+		r.announceOwnLoss(origin, fg, existingStatus, snap)
 		return
 	}
 
@@ -2908,7 +2983,7 @@ func (r *TopologyManagerRunner) emitFailoverEvents(fg *v1beta1.MysqlFailoverGrou
 	recoveryActive := func(st v1beta1.SiteRecoveryState) bool {
 		return st == v1beta1.RecoveryStateInProgress || st == v1beta1.RecoveryStateBlocked
 	}
-	r.emitOwnLossEvents(fg, existingStatus, snap)
+	r.announceOwnLoss(origin, fg, existingStatus, snap)
 	for _, s := range snap.Sites {
 		// Data loss detected: RecoveryBlocked appeared where it wasn't before,
 		// or the periodic re-verification found the divergent set has CHANGED
@@ -2978,57 +3053,99 @@ type ownLossAnnouncement struct {
 // when it is gone, with the cause. A report that ends with the site
 // writable was not repaired: the site was made the primary as it is.
 //
-// What was announced last is remembered per manager (ownLossAnnounced);
-// the stored status is consulted only for the first write after a start,
-// because an installed CRD that predates status.sites[].lostGtid prunes
-// the field.
-func (r *TopologyManagerRunner) emitOwnLossEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
-	nn := FailoverGroupNamespacedName(fg)
-	r.mu.RLock()
-	mt := r.managers[nn]
-	r.mu.RUnlock()
+// The changes are taken from the trail of the manager that built the
+// snapshot (snap.OwnLossTrail, own_transactions_lost_trail.go) in the
+// order they were made, then from the snapshot's sites: a report made and
+// ended between two status writes is announced and resolved although
+// neither status shows it. A change that opens a report is compared with
+// what this manager announced only, never with the stored status: no
+// write announced it, and a write that stored it may have committed
+// without its Events (a timeout). A change that ends a report closes it
+// whatever was announced: the manager had the report.
+//
+// What was announced last is remembered per manager (ownLossAnnounced,
+// carried to a replacement); the stored status is the baseline only for
+// the first write of a manager, because an installed CRD that predates
+// status.sites[].lostGtid prunes the field. A snapshot without a trail
+// (one built by a test) is compared site by site as before, unless a
+// write has announced a change already: its OwnLossSeq of 0 then reads as
+// a snapshot older than that one, and announces nothing. mt is the
+// manager the snapshot came from; nil keeps no memory between calls.
+func (r *TopologyManagerRunner) emitOwnLossEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot, mt *managedTopology) {
 	stored := make(map[string]string, len(existingStatus.Sites))
 	for _, s := range existingStatus.Sites {
 		stored[s.Name] = s.LostGtid
 	}
+	announced := map[string]ownLossAnnouncement{}
+	var announcedSeq uint64
 	if mt != nil {
 		mt.ownLossAnnouncedMu.Lock()
 		defer mt.ownLossAnnouncedMu.Unlock()
+		if mt.ownLossAnnounced == nil {
+			mt.ownLossAnnounced = map[string]ownLossAnnouncement{}
+		}
+		announced, announcedSeq = mt.ownLossAnnounced, mt.ownLossAnnouncedSeq
+	}
+	prevOf := func(site string) ownLossAnnouncement {
+		if a, ok := announced[site]; ok {
+			return a
+		}
+		return ownLossAnnouncement{lostGtid: stored[site]}
+	}
+	current := make(map[string]SiteSnapshot, len(snap.Sites))
+	for _, s := range snap.Sites {
+		current[s.Name] = s
+	}
+	last := make(map[string]int, len(snap.OwnLossTrail))
+	for i, t := range snap.OwnLossTrail {
+		last[t.Site] = i
+	}
+	for i, t := range snap.OwnLossTrail {
+		if t.Seq <= announcedSeq {
+			// Announced by an earlier write.
+			continue
+		}
+		s := t.siteView()
+		prev, known := announced[t.Site]
+		ends := t.LostGtid == ""
+		if ends {
+			if !known {
+				prev = ownLossAnnouncement{lostGtid: stored[t.Site]}
+			}
+			if prev.lostGtid == "" {
+				prev.lostGtid = t.EndedGtid
+			}
+		} else {
+			if !known {
+				prev = ownLossAnnouncement{}
+			}
+			if cur, ok := current[t.Site]; ok && last[t.Site] == i && cur.LostGtid == t.LostGtid {
+				// The site's newest change, and the report still stands:
+				// announce it as the snapshot shows it (holder, count, a
+				// divergence block recorded since). An earlier change of
+				// the same set keeps its own details.
+				s = cur
+			}
+		}
+		r.announceOwnLossChange(fg, prev, s, ends)
+		next := ownLossAnnouncement{lostGtid: t.LostGtid}
+		if t.LostGtid != "" && t.LostGtid == prev.lostGtid {
+			next.failures = prev.failures
+		}
+		announced[t.Site] = next
+	}
+	if snap.OwnLossSeq < announcedSeq {
+		// Built before a snapshot whose write announced newer changes:
+		// its sites show an older state, not a change.
+		return
+	}
+	if mt != nil {
+		mt.ownLossAnnouncedSeq = snap.OwnLossSeq
 	}
 	for _, s := range snap.Sites {
-		prev := ownLossAnnouncement{lostGtid: stored[s.Name]}
-		if mt != nil {
-			if a, ok := mt.ownLossAnnounced[s.Name]; ok {
-				prev = a
-			}
-		}
+		prev := prevOf(s.Name)
+		r.announceOwnLossChange(fg, prev, s, false)
 		next := ownLossAnnouncement{lostGtid: s.LostGtid}
-		switch {
-		case s.LostGtid != "" && s.LostGtid != prev.lostGtid:
-			what := fmt.Sprintf("replication cannot bring them back and a promotion would issue their GTIDs again. The operator does not replicate or promote it and reclones it (by hand: kubectl bloodraven reclone %s %s --cold)", fg.Name, s.Name)
-			switch {
-			case s.RecoveryState == v1beta1.RecoveryStateBlocked:
-				what = fmt.Sprintf("replication cannot bring them back and a promotion would issue their GTIDs again. It also holds transactions the primary lacks, so it is not recloned automatically: decide about those, then reclone it (kubectl bloodraven reclone %s %s)", fg.Name, s.Name)
-			case s.LostToWitness:
-				holder := lostHeldBy(s.LostComparedTo)
-				what = fmt.Sprintf("the primary does not hold them either, so the site keeps replicating and is not recloned automatically; it is not promoted while %s holds them. Reclone %s to discard them, or replay them onto the primary (this site then receives them by replication), or reclone %s (kubectl bloodraven reclone %s %s --cold)",
-					holder, holder, s.Name, fg.Name, s.Name)
-			}
-			r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventOwnTransactionsLost,
-				"%s lacks %d transactions it issued itself that %s holds (%s); %s",
-				s.Name, s.LostTxnCount, lostHeldBy(s.LostComparedTo), truncateGtidHint(s.LostGtid), what)
-		case s.LostGtid == "" && prev.lostGtid != "" && s.State == state.StateWritable:
-			r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventOwnTransactionsLostSitePromoted,
-				"%s is the primary although it lacks transactions it issued itself (%s) and was not recloned; unless its server_uuid was changed first it issues their GTIDs again",
-				s.Name, truncateGtidHint(prev.lostGtid))
-		case s.LostGtid == "" && prev.lostGtid != "":
-			why := s.LostCleared
-			if why == "" {
-				why = "a new comparison no longer finds transactions it issued and lacks"
-			}
-			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventOwnTransactionsLostResolved,
-				"%s is no longer reported as lacking transactions it issued itself: %s", s.Name, why)
-		}
 		if s.LostGtid != "" && s.LostGtid == prev.lostGtid {
 			next.failures = prev.failures
 		}
@@ -3038,13 +3155,83 @@ func (r *TopologyManagerRunner) emitOwnLossEvents(fg *v1beta1.MysqlFailoverGroup
 				"the automatic reclone of %s, which lacks transactions it issued itself, has failed %d times in a row (%s); every attempt makes the primary send its whole data set. See the BootstrapFailed condition for the clone's error, or reclone it by hand once the cause is fixed: kubectl bloodraven reclone %s %s --cold",
 				s.Name, s.RecloneFailures, s.RecloneWaiting, fg.Name, s.Name)
 		}
-		if mt != nil {
-			if mt.ownLossAnnounced == nil {
-				mt.ownLossAnnounced = map[string]ownLossAnnouncement{}
-			}
-			mt.ownLossAnnounced[s.Name] = next
-		}
+		announced[s.Name] = next
 	}
+}
+
+// ownLossAnnouncedCopy returns what mt's status writes announced, for a
+// manager that takes its trail over.
+func (mt *managedTopology) ownLossAnnouncedCopy() (map[string]ownLossAnnouncement, uint64) {
+	mt.ownLossAnnouncedMu.Lock()
+	defer mt.ownLossAnnouncedMu.Unlock()
+	return maps.Clone(mt.ownLossAnnounced), mt.ownLossAnnouncedSeq
+}
+
+// announceOwnLossChange emits the Event for the change of site s's report
+// from prev, the report announced last, to what s shows: a new or changed
+// set, its end with the cause, or its end by a promotion. ends says that
+// s is the end of a report the manager had, which is closed also when
+// nothing announced its set (a report restored without it).
+func (r *TopologyManagerRunner) announceOwnLossChange(fg *v1beta1.MysqlFailoverGroup, prev ownLossAnnouncement, s SiteSnapshot, ends bool) {
+	closes := s.LostGtid == "" && (prev.lostGtid != "" || ends)
+	switch {
+	case s.LostGtid != "" && s.LostGtid != prev.lostGtid:
+		what := fmt.Sprintf("replication cannot bring them back and a promotion would issue their GTIDs again. The operator does not replicate or promote it and reclones it (by hand: kubectl bloodraven reclone %s %s --cold)", fg.Name, s.Name)
+		switch {
+		case s.RecoveryState == v1beta1.RecoveryStateBlocked:
+			what = fmt.Sprintf("replication cannot bring them back and a promotion would issue their GTIDs again. It also holds transactions the primary lacks, so it is not recloned automatically: decide about those, then reclone it (kubectl bloodraven reclone %s %s)", fg.Name, s.Name)
+		case s.LostToWitness:
+			holder := lostHeldBy(s.LostComparedTo)
+			what = fmt.Sprintf("the primary does not hold them either, so the site keeps replicating and is not recloned automatically; it is not promoted while %s holds them. Reclone %s to discard them, or replay them onto the primary (this site then receives them by replication), or reclone %s (kubectl bloodraven reclone %s %s --cold)",
+				holder, holder, s.Name, fg.Name, s.Name)
+		}
+		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventOwnTransactionsLost,
+			"%s lacks %d transactions it issued itself that %s holds (%s); %s",
+			s.Name, s.LostTxnCount, lostHeldBy(s.LostComparedTo), truncateGtidHint(s.LostGtid), what)
+	case closes && s.State == state.StateWritable:
+		set := truncateGtidHint(prev.lostGtid)
+		if set == "" {
+			set = "the set was not stored"
+		}
+		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventOwnTransactionsLostSitePromoted,
+			"%s is the primary although it lacks transactions it issued itself (%s) and was not recloned; unless its server_uuid was changed first it issues their GTIDs again",
+			s.Name, set)
+	case closes:
+		why := s.LostCleared
+		if why == "" {
+			why = "a new comparison no longer finds transactions it issued and lacks"
+		}
+		r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventOwnTransactionsLostResolved,
+			"%s is no longer reported as lacking transactions it issued itself: %s", s.Name, why)
+	}
+}
+
+// announceOwnLoss submits the own-loss Events of a status write that
+// succeeded (or found its status stored) and acknowledges origin's trail
+// up to the snapshot, so origin's later snapshots, and a manager that
+// takes its trail over, do not carry the changes again.
+func (r *TopologyManagerRunner) announceOwnLoss(origin *managedTopology, fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
+	if r.recorder != nil {
+		r.emitOwnLossEvents(fg, existingStatus, snap, origin)
+	}
+	if origin != nil {
+		origin.tm.ackOwnLossTrail(snap.OwnLossSeq)
+	}
+}
+
+// storedStatusEquals reports whether the status the API server holds for
+// nn is want, read past the informer cache when an uncached reader is
+// wired.
+func (r *TopologyManagerRunner) storedStatusEquals(ctx context.Context, nn types.NamespacedName, want *v1beta1.MysqlFailoverGroupStatus) (bool, error) {
+	var reader client.Reader = r.client
+	if r.apiReader != nil {
+		reader = r.apiReader
+	}
+	var live v1beta1.MysqlFailoverGroup
+	if err := reader.Get(ctx, nn, &live); err != nil {
+		return false, err
+	}
+	return equality.Semantic.DeepEqual(&live.Status, want), nil
 }
 
 // emitPITRArchiveReissueRisk fires when a status write persisted an
