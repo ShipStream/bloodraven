@@ -354,9 +354,12 @@ func TestPITRCutoffListsVerificationsOnce(t *testing.T) {
 // TestPITRCutoffIgnoresKeptBackup pins #353: a successful backup whose
 // spec.retentionPolicy is Keep does not bound binlog retention, so keeping
 // an old backup does not hold the archive for as long as it is kept. One
-// that a verification or a restore reads still does, so a replay in
-// progress is not cut short, and a kept backup still in flight defers
-// retention like any other.
+// with a stamped read hold still does, so a replay in progress is not cut
+// short; readers are not looked up live for a kept backup (no live LISTs
+// per lookup), so an unstamped reader (a run of an operator that predates
+// holds) does not count. A kept backup still in flight defers retention
+// like any other, and a Terminating kept backup is judged like any
+// Terminating backup.
 func TestPITRCutoffIgnoresKeptBackup(t *testing.T) {
 	start := time.Date(2026, 4, 15, 0, 0, 0, 0, time.UTC)
 	reading := &v1beta1.MysqlBackupVerification{
@@ -376,7 +379,7 @@ func TestPITRCutoffIgnoresKeptBackup(t *testing.T) {
 	}{
 		{name: "kept and not read", cutoff: start.Add(time.Hour), retained: 1},
 		{name: "kept with a stamped hold", held: true, cutoff: start, retained: 2},
-		{name: "kept, unstamped, verification reading", reader: true, cutoff: start, retained: 2},
+		{name: "kept, unstamped, verification reading", reader: true, cutoff: start.Add(time.Hour), retained: 1},
 		{name: "kept and still running", running: true, deferred: "backupInFlight"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -419,5 +422,33 @@ func TestPITRCutoffIgnoresKeptBackup(t *testing.T) {
 				t.Fatalf("retainedGTIDs %v, want %d", resp["retainedGTIDs"], tc.retained)
 			}
 		})
+	}
+}
+
+// TestPITRCutoffMakesNoLiveReadsForKeptBackups: a kept backup is
+// long-lived, so its readers are taken from its stamped holds only and the
+// uncached reader is never asked; a lookup that would fail on a live LIST
+// still answers.
+func TestPITRCutoffMakesNoLiveReadsForKeptBackups(t *testing.T) {
+	start := time.Date(2026, 4, 15, 0, 0, 0, 0, time.UTC)
+	scheme := runtime.NewScheme()
+	if err := v1beta1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	old := retentionBoundaryBackup("old", retentionTestSID+":1-10", start)
+	old.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+	newer := retentionBoundaryBackup("newer", retentionTestSID+":1-20", start.Add(time.Hour))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(old, newer).Build()
+	live := interceptor.NewClient(c, interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("live LIST")
+		},
+	})
+	resp, err := resolvePITRCutoff(context.Background(), c, live, "ns", "fg", cutoffTestArchive)
+	if err != nil {
+		t.Fatalf("a kept backup made a live read: %v", err)
+	}
+	if resp["cutoffTime"] != start.Add(time.Hour).Format(time.RFC3339) {
+		t.Fatalf("cutoff %v, want the non-kept backup's start", resp["cutoffTime"])
 	}
 }

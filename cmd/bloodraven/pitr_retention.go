@@ -55,14 +55,21 @@ func resolvePITRCutoff(ctx context.Context, reader, holdReader client.Reader, na
 			continue
 		}
 		// A successful backup whose retentionPolicy is Keep bounds
-		// nothing either, on the same terms: binlog retention follows the
-		// backups the profile's retention keeps, so a kept backup does not
-		// hold the archive for as long as it is kept, and point-in-time
-		// recovery from it fails closed (PITRArchiveGap) once the
-		// binlogs after it are gone. One that is read keeps them, so a
-		// replay in progress is not cut short.
-		kept := b.KeptByPolicy() && b.Status.Phase == v1beta1.BackupPhaseSucceeded
-		if (kept || !b.DeletionTimestamp.IsZero()) && !controller.BackupHasReadHold(b) {
+		// nothing either: binlog retention follows the backups the
+		// profile's retention keeps, so a kept backup does not hold the
+		// archive for as long as it is kept, and point-in-time recovery
+		// from it fails closed once the binlogs after it are gone. A
+		// verification or a restore stamps its hold before it reads, and
+		// a stamped hold keeps them, so a replay that began before this
+		// lookup is not cut short. Only the stamp is consulted: a kept
+		// backup is long-lived, and asking the API server for its readers
+		// would add live LISTs to every lookup. The backup reconciler
+		// strips a dead hold from a kept backup (stripDeadLiveHolds), so a
+		// lost release does not hold the archive.
+		if b.KeptByPolicy() && b.Status.Phase == v1beta1.BackupPhaseSucceeded && b.DeletionTimestamp.IsZero() && !controller.BackupHasReadHold(b) {
+			continue
+		}
+		if !b.DeletionTimestamp.IsZero() && !controller.BackupHasReadHold(b) {
 			if readers == nil {
 				readers = controller.NewBackupReadChecker(holdReader)
 			}

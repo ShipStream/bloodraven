@@ -471,16 +471,11 @@ func (r *MysqlBackupReconciler) apiReader() client.Reader {
 // after that List must stamp a hold (bumping the resourceVersion) before
 // it reads, so the precondition still protects it.
 func (r *MysqlBackupReconciler) deleteUnreadBackup(ctx context.Context, victim *v1beta1.MysqlBackup, checker *BackupReadChecker) error {
-	var fresh v1beta1.MysqlBackup
-	if err := r.apiReader().Get(ctx, client.ObjectKeyFromObject(victim), &fresh); err != nil {
-		return client.IgnoreNotFound(err)
+	fresh, err := r.freshRetentionVictim(ctx, victim)
+	if err != nil || fresh == nil {
+		return err
 	}
-	// A Keep set after the cached List wins: the precondition below
-	// carries the resourceVersion read here.
-	if fresh.UID != victim.UID || !fresh.DeletionTimestamp.IsZero() || fresh.Status.Phase != v1beta1.BackupPhaseSucceeded || fresh.KeptByPolicy() {
-		return nil
-	}
-	readers, err := checker.readers(ctx, &fresh)
+	readers, err := checker.readers(ctx, fresh)
 	if err != nil {
 		return fmt.Errorf("check readers of backup %s: %w", fresh.Name, err)
 	}
@@ -500,19 +495,11 @@ func (r *MysqlBackupReconciler) deleteUnreadBackup(ctx context.Context, victim *
 				"fg", fresh.Spec.FailoverGroupRef.Name, "profile", fresh.Spec.ProfileName,
 				"restoreGroups", readerNames(restores))
 		}
-		r.Recorder.Eventf(&fresh, corev1.EventTypeNormal, v1beta1.EventRetentionDeferred,
+		r.Recorder.Eventf(fresh, corev1.EventTypeNormal, v1beta1.EventRetentionDeferred,
 			"retention keeps this backup while %s may be reading it", describeReaders(readers))
 		return nil
 	}
-	uid, rv := fresh.UID, fresh.ResourceVersion
-	err = r.Delete(ctx, &fresh, client.Preconditions{UID: &uid, ResourceVersion: &rv})
-	if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("delete old succeeded backup %s: %w", fresh.Name, err)
-	}
-	return nil
+	return r.deleteRetentionVictim(ctx, fresh)
 }
 
 // errHoldKeySnapshotGone is stampPITRKeySnapshotHold's error when the read

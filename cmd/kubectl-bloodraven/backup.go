@@ -99,7 +99,16 @@ func runBackup(args []string, stdout, stderr *os.File) error {
 	if keep {
 		backup.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
 	}
-	if err := cl.Create(ctx, backup); err != nil {
+	var createOpts []client.CreateOption
+	if keep {
+		// Strict, so a CRD that predates spec.retentionPolicy refuses
+		// the backup instead of creating it without the Keep.
+		createOpts = append(createOpts, client.FieldValidation(metav1.FieldValidationStrict))
+	}
+	if err := cl.Create(ctx, backup, createOpts...); err != nil {
+		if keep && unknownFieldError(err) {
+			return fmt.Errorf("the API server refused spec.retentionPolicy: its MysqlBackup CRD predates the field; upgrade the CRDs, or create the backup without --keep (%w)", err)
+		}
 		return fmt.Errorf("create MysqlBackup: %w", err)
 	}
 	fmt.Fprintf(stdout, "Created MysqlBackup %s/%s (profile=%s, triggeredBy=%s)\n", backup.Namespace, backup.Name, profile, triggeredBy)
@@ -107,9 +116,6 @@ func runBackup(args []string, stdout, stderr *os.File) error {
 		fmt.Fprintf(stdout, "  Source site override: %s\n", sourceSite)
 	}
 	if keep {
-		if backup.Spec.RetentionPolicy != v1beta1.BackupRetentionPolicyKeep {
-			return fmt.Errorf("MysqlBackup %s/%s was created without retentionPolicy Keep: the installed MysqlBackup CRD predates the field; upgrade the CRDs, then run kubectl bloodraven keep-backup %s", backup.Namespace, backup.Name, backup.Name)
-		}
 		fmt.Fprintln(stdout, "  Retention: Keep (the profile's retention never deletes it)")
 	}
 

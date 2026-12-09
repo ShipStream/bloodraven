@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -22,8 +23,11 @@ import (
 // writes only a condition that changed, so a pass that changes nothing
 // writes nothing, and records the KeptPastRetention Event when the
 // condition turns True. A write that conflicts is skipped: the write that
-// won reconciles the backup, which runs another pass.
+// won reconciles the backup, which runs another pass. Any other failed
+// write does not stop the others; the errors are joined, and the caller
+// looks again after keptConditionRetry.
 func (r *MysqlBackupReconciler) syncKeptPastRetention(ctx context.Context, all []v1beta1.MysqlBackup, policy backupRetentionPolicy, profile string, scheduleLatest map[string]bool) error {
+	var errs []error
 	for i := range all {
 		b := &all[i]
 		if b.Status.Phase != v1beta1.BackupPhaseSucceeded && b.Status.Phase != v1beta1.BackupPhaseFailed {
@@ -53,14 +57,25 @@ func (r *MysqlBackupReconciler) syncKeptPastRetention(ctx context.Context, all [
 			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
 				continue
 			}
-			return fmt.Errorf("write %s on backup %s: %w", v1beta1.ConditionKeptPastRetention, b.Name, err)
+			errs = append(errs, fmt.Errorf("write %s on backup %s: %w", v1beta1.ConditionKeptPastRetention, b.Name, err))
+			continue
 		}
 		if turnedTrue {
 			r.Recorder.Event(patched, corev1.EventTypeNormal, v1beta1.EventKeptPastRetention, want.Message)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
+
+// keptConditionRetry is how soon a backup whose retention pass failed to
+// write a KeptPastRetention condition is looked at again: nothing else
+// may run a pass of a quiet profile.
+const keptConditionRetry = 30 * time.Second
+
+// keptPITRNote is appended to the KeptPastRetention message of a backup
+// stamped with a PITR archive, whatever the condition's status: the
+// binlog cutoff ignores a kept backup as soon as it is kept.
+const keptPITRNote = ". Keep does not hold the binary logs written after this backup: point-in-time recovery from it works only while the PITR archive still holds them"
 
 // keptPastRetentionCondition is the KeptPastRetention condition of b, a
 // finished backup whose retentionPolicy is Keep, among all (the profile's
@@ -76,15 +91,15 @@ func keptPastRetentionCondition(b *v1beta1.MysqlBackup, all []v1beta1.MysqlBacku
 		ObservedGeneration: b.Generation,
 		LastTransitionTime: metav1.Now(),
 	}
-	if !deleted {
+	if deleted {
+		c.Status, c.Reason = metav1.ConditionTrue, v1beta1.ReasonRetentionPolicyKeep
+		c.Message = rules + " would delete this backup; spec.retentionPolicy Keep keeps it. Setting retentionPolicy to Profile deletes it at the next retention pass"
+	} else {
 		c.Status, c.Reason = metav1.ConditionFalse, v1beta1.ReasonWithinRetention
-		c.Message = rules + " keeps this backup as well"
-		return c
+		c.Message = rules + " keeps this backup as well, as of this pass; it can fall outside later, and returning it to the ranking can push another backup out"
 	}
-	c.Status, c.Reason = metav1.ConditionTrue, v1beta1.ReasonRetentionPolicyKeep
-	c.Message = rules + " would delete this backup; spec.retentionPolicy Keep keeps it. Setting retentionPolicy to Profile deletes it at the next retention pass"
 	if b.Status.Phase == v1beta1.BackupPhaseSucceeded && b.Status.PITRArchiveID != "" {
-		c.Message += ". The PITR archive keeps no binary logs for this backup: point-in-time recovery from it works only while the archive still holds the binary logs written after it"
+		c.Message += keptPITRNote
 	}
 	return c
 }
@@ -92,6 +107,10 @@ func keptPastRetentionCondition(b *v1beta1.MysqlBackup, all []v1beta1.MysqlBacku
 // retentionWouldDelete reports whether the profile's retention would
 // delete b if its retentionPolicy were Profile, and describes the rules
 // that decide it.
+//
+// It ranks b among the profile's other backups of its phase in
+// retentionRanksBefore order, the order pruneSuccessful and pruneFailed
+// cut by, so a completion-time tie is decided the same way.
 func retentionWouldDelete(b *v1beta1.MysqlBackup, all []v1beta1.MysqlBackup, policy backupRetentionPolicy, profile string, scheduleLatest map[string]bool) (bool, string) {
 	completed := timeOrZero(b.Status.CompletionTime)
 	newer := 0
@@ -101,7 +120,7 @@ func retentionWouldDelete(b *v1beta1.MysqlBackup, all []v1beta1.MysqlBackup, pol
 		if o.KeptByPolicy() || o.Status.Phase != b.Status.Phase {
 			continue
 		}
-		if timeOrZero(o.Status.CompletionTime).After(completed) {
+		if retentionRanksBefore(o, b) {
 			newer++
 		}
 	}

@@ -446,3 +446,53 @@ func TestEnvtest_KeptBackupSurvivesRetention(t *testing.T) {
 		t.Fatal("the released backup, outside keepLast 1, was not deleted")
 	}
 }
+
+// TestEnvtest_RetentionPolicyRefusedByAPredatingCRD pins what `kubectl
+// bloodraven keep-backup` and `backup --keep` rely on: a CRD that predates
+// spec.retentionPolicy (here v1.7.0's) silently drops the field from an
+// ordinary write, so the plugin would report a Keep the server never
+// stored, while the same write with strict field validation is refused
+// with an "unknown field" error: Invalid on a patch, BadRequest on a
+// create (unknownFieldError in the plugin accepts both).
+func TestEnvtest_RetentionPolicyRefusedByAPredatingCRD(t *testing.T) {
+	e := startUpgradeEnv(t, "crd-v1.7.0")
+	ns := e.namespace("old-crd-keep")
+	old, err := client.New(e.cfg, client.Options{Scheme: schemeAt(t, v1beta1.DeprecatedGroupVersion)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := newSucceededBackup(ns, "lion", "nightly")
+	if err := old.Create(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+
+	lax := b.DeepCopy()
+	patch := client.MergeFrom(b.DeepCopy())
+	lax.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+	if err := old.Patch(ctx, lax, patch); err != nil {
+		t.Fatalf("lax patch: %v", err)
+	}
+	var stored v1beta1.MysqlBackup
+	if err := old.Get(ctx, client.ObjectKeyFromObject(b), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Spec.RetentionPolicy != "" {
+		t.Fatalf("the v1.7.0 CRD stored retentionPolicy %q; this test no longer shows why the plugin writes strictly", stored.Spec.RetentionPolicy)
+	}
+
+	strict := stored.DeepCopy()
+	patch = client.MergeFromWithOptions(stored.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	strict.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+	err = old.Patch(ctx, strict, patch, client.FieldValidation(metav1.FieldValidationStrict))
+	if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), `unknown field "spec.retentionPolicy"`) {
+		t.Fatalf("strict patch = %v, want Invalid naming the unknown field", err)
+	}
+
+	created := newSucceededBackup(ns, "lion", "nightly")
+	created.Name = "lion-nightly-kept"
+	created.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+	err = old.Create(ctx, created, client.FieldValidation(metav1.FieldValidationStrict))
+	if !apierrors.IsBadRequest(err) || !strings.Contains(err.Error(), `unknown field "spec.retentionPolicy"`) {
+		t.Fatalf("strict create = %v, want BadRequest naming the unknown field", err)
+	}
+}

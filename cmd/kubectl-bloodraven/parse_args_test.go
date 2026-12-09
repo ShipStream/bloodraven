@@ -56,6 +56,8 @@ func TestCommandsAcceptTrailingFlags(t *testing.T) {
 		{"reclone", "orders", "iad", "-n", "orders", "--cold", "--kubeconfig", kc},
 		{"backup", "orders", "--profile", "nightly", "-n", "orders", "--kubeconfig", kc},
 		{"verify-backup", "orders", "--profile", "nightly", "-n", "orders", "--kubeconfig", kc},
+		{"verify-backup", "orders", "--profile", "nightly", "--backup", "b", "--no-point-in-time", "--kubeconfig", kc},
+		{"backup", "orders", "--profile", "nightly", "--keep", "--kubeconfig", kc},
 		{"keep-backup", "orders-nightly-abcde", "-n", "orders", "--kubeconfig", kc},
 		{"keep-backup", "orders-nightly-abcde", "--release", "--yes", "--kubeconfig", kc},
 		{"status", "orders", "-n", "orders", "--kubeconfig", kc},

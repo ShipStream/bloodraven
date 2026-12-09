@@ -128,7 +128,9 @@ const (
 	// of its profile: True/RetentionPolicyKeep when the profile's retention
 	// would delete the backup without the Keep (setting retentionPolicy
 	// back to Profile deletes it), False/WithinRetention when retention
-	// would keep it anyway. It is removed when retentionPolicy is Profile.
+	// would keep it anyway. It is information about the last pass, not a
+	// promise: time passing alone moves a backup out of keepWithinDays. It
+	// is removed when retentionPolicy is Profile.
 	ConditionKeptPastRetention = "KeptPastRetention"
 )
 

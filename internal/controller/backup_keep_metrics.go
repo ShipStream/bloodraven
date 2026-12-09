@@ -18,15 +18,39 @@ var (
 		"Sum of status.sizeBytes of the Succeeded MysqlBackups whose spec.retentionPolicy is Keep, per (namespace, group, profile). Backups of unknown size count as 0.",
 		[]string{"namespace", "group", "profile"}, nil)
 	keptBackupOldestDesc = prometheus.NewDesc("bloodraven_backup_kept_oldest_completion_timestamp_seconds",
-		"Unix timestamp of the oldest completion among the Succeeded MysqlBackups whose spec.retentionPolicy is Keep, per (namespace, group, profile).",
+		"Unix timestamp of the oldest completion among the finished (Succeeded or Failed) MysqlBackups whose spec.retentionPolicy is Keep, per (namespace, group, profile).",
 		[]string{"namespace", "group", "profile"}, nil)
 )
 
 // keptBackupsListTimeout bounds the List one scrape makes.
 const keptBackupsListTimeout = 5 * time.Second
 
+// KeptBackupIndex is the cache field index of MysqlBackups by
+// spec.retentionPolicy: it holds only the kept ones, so a scrape lists
+// (and copies) those and not every backup of the cluster.
+const KeptBackupIndex = "spec.retentionPolicy"
+
+// KeptBackupIndexValue is the KeptBackupIndex value of a kept backup.
+const KeptBackupIndexValue = string(v1beta1.BackupRetentionPolicyKeep)
+
+// KeptBackupIndexer is the KeptBackupIndex extractor: one value for a
+// kept backup, none for any other.
+func KeptBackupIndexer(o client.Object) []string {
+	if b, ok := o.(*v1beta1.MysqlBackup); ok && b.KeptByPolicy() {
+		return []string{KeptBackupIndexValue}
+	}
+	return nil
+}
+
+// IndexKeptBackups registers KeptBackupIndex with the manager's cache.
+// It must run before the cache starts.
+func IndexKeptBackups(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &v1beta1.MysqlBackup{}, KeptBackupIndex, KeptBackupIndexer)
+}
+
 // KeptBackupsCollector exports the backups that spec.retentionPolicy Keep
-// exempts from retention, read from the manager's cache at scrape time:
+// exempts from retention, read from the manager's cache (through
+// KeptBackupIndex) at scrape time:
 // a series disappears with the last kept backup of its profile, whatever
 // removed it (a delete by hand, a change back to Profile, the group's
 // deletion). Only the leader exports them, like the other backup metrics,
@@ -70,7 +94,7 @@ func (c *KeptBackupsCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), keptBackupsListTimeout)
 	defer cancel()
 	var list v1beta1.MysqlBackupList
-	if err := c.reader.List(ctx, &list); err != nil {
+	if err := c.reader.List(ctx, &list, client.MatchingFields{KeptBackupIndex: KeptBackupIndexValue}); err != nil {
 		return
 	}
 	totals := map[keptBackupsKey]*keptBackupsTotals{}
@@ -86,10 +110,12 @@ func (c *KeptBackupsCollector) Collect(ch chan<- prometheus.Metric) {
 			totals[key] = t
 		}
 		t.count++
-		if b.Status.Phase != v1beta1.BackupPhaseSucceeded {
+		if b.Status.Phase == v1beta1.BackupPhaseSucceeded {
+			t.bytes += max(b.Status.SizeBytes, 0)
+		}
+		if b.Status.Phase != v1beta1.BackupPhaseSucceeded && b.Status.Phase != v1beta1.BackupPhaseFailed {
 			continue
 		}
-		t.bytes += max(b.Status.SizeBytes, 0)
 		if done := timeOrZero(b.Status.CompletionTime); !done.IsZero() && (t.oldest.IsZero() || done.Before(t.oldest)) {
 			t.oldest = done
 		}

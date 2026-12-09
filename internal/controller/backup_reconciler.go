@@ -175,10 +175,11 @@ func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			return ctrl.Result{}, err
 		}
 		// A restore hold whose restore ended without releasing it, or
-		// whose group was deleted, is stripped here; while one is live
-		// the backup is looked at again (nothing else reports a deleted
-		// group to this reconciler).
-		holdRequeue, err := r.stripDeadRestoreHolds(ctx, &backup)
+		// whose group was deleted, is stripped here, and so is a dead
+		// verification hold on a kept backup; while one is live the
+		// backup is looked at again (nothing else reports a deleted group
+		// or verification to this reconciler).
+		holdRequeue, err := r.stripDeadLiveHolds(ctx, &backup)
 		if err != nil {
 			logger.Error(err, "strip dead restore holds")
 		}
@@ -640,15 +641,23 @@ func (r *MysqlBackupReconciler) recoverBackupIdentity(ctx context.Context, backu
 // generation was reconciled: status.observedGeneration and the Ready
 // condition's observedGeneration move to it, while the phase, the Ready
 // verdict and its transition time stay as they are.
+//
+// A backup whose Keep was released also loses KeptPastRetention here, in
+// the same write: the retention pass that follows may delete it, and a
+// Terminating backup is in no later pass that would remove it.
 func (r *MysqlBackupReconciler) acknowledgeTerminalGeneration(ctx context.Context, backup *v1beta1.MysqlBackup) error {
 	ready := apiMeta.FindStatusCondition(backup.Status.Conditions, v1beta1.ConditionReady)
-	if backup.Status.ObservedGeneration == backup.Generation && (ready == nil || ready.ObservedGeneration == backup.Generation) {
+	staleKept := !backup.KeptByPolicy() && apiMeta.FindStatusCondition(backup.Status.Conditions, v1beta1.ConditionKeptPastRetention) != nil
+	if !staleKept && backup.Status.ObservedGeneration == backup.Generation && (ready == nil || ready.ObservedGeneration == backup.Generation) {
 		return nil
 	}
 	patch := client.MergeFrom(backup.DeepCopy())
 	backup.Status.ObservedGeneration = backup.Generation
 	if ready := apiMeta.FindStatusCondition(backup.Status.Conditions, v1beta1.ConditionReady); ready != nil {
 		ready.ObservedGeneration = backup.Generation
+	}
+	if staleKept {
+		apiMeta.RemoveStatusCondition(&backup.Status.Conditions, v1beta1.ConditionKeptPastRetention)
 	}
 	if err := r.Status().Patch(ctx, backup, patch); err != nil {
 		return fmt.Errorf("acknowledge terminal backup generation: %w", err)
@@ -2164,6 +2173,9 @@ func (r *MysqlBackupReconciler) pruneRetention(ctx context.Context, trigger *v1b
 	if err != nil {
 		return 0, err
 	}
+	if conditionErr != nil {
+		requeue = shorterRequeue(requeue, keptConditionRetry)
+	}
 	return requeue, conditionErr
 }
 
@@ -2255,11 +2267,7 @@ func (r *MysqlBackupReconciler) pruneSuccessful(ctx context.Context, all []v1bet
 	if len(bucket) <= int(keepLast) {
 		return nil
 	}
-	sort.Slice(bucket, func(i, j int) bool {
-		ti := timeOrZero(bucket[i].Status.CompletionTime)
-		tj := timeOrZero(bucket[j].Status.CompletionTime)
-		return ti.After(tj)
-	})
+	sort.Slice(bucket, func(i, j int) bool { return retentionRanksBefore(&bucket[i], &bucket[j]) })
 	cutoff := time.Now().Add(-keepWithin)
 	var checker *BackupReadChecker
 	for i, b := range bucket {
@@ -2315,11 +2323,7 @@ func (r *MysqlBackupReconciler) pruneFailed(ctx context.Context, all []v1beta1.M
 	if len(bucket) <= keep {
 		return 0, nil
 	}
-	sort.Slice(bucket, func(i, j int) bool {
-		ti := timeOrZero(bucket[i].Status.CompletionTime)
-		tj := timeOrZero(bucket[j].Status.CompletionTime)
-		return ti.After(tj)
-	})
+	sort.Slice(bucket, func(i, j int) bool { return retentionRanksBefore(&bucket[i], &bucket[j]) })
 	var requeue time.Duration
 	for i := keep; i < len(bucket); i++ {
 		victim := bucket[i]
@@ -2337,21 +2341,53 @@ func (r *MysqlBackupReconciler) pruneFailed(ctx context.Context, all []v1beta1.M
 	return requeue, nil
 }
 
-// deleteFailedBackup deletes a Failed retention victim unless the API
-// server's copy is another object, is being deleted, is no longer Failed
-// or is now kept by spec.retentionPolicy.
+// deleteFailedBackup deletes a Failed retention victim that
+// freshRetentionVictim still finds deletable.
 func (r *MysqlBackupReconciler) deleteFailedBackup(ctx context.Context, victim *v1beta1.MysqlBackup) error {
+	fresh, err := r.freshRetentionVictim(ctx, victim)
+	if err != nil || fresh == nil {
+		return err
+	}
+	return r.deleteRetentionVictim(ctx, fresh)
+}
+
+// retentionRanksBefore is the order retention ranks a profile's backups
+// in, newest first: by completion time (a backup without one last), then
+// by name, so a tie at the keepLast or keepFailed boundary is broken the
+// same way on every pass and by retentionWouldDelete.
+func retentionRanksBefore(a, b *v1beta1.MysqlBackup) bool {
+	ta, tb := timeOrZero(a.Status.CompletionTime), timeOrZero(b.Status.CompletionTime)
+	if !ta.Equal(tb) {
+		return ta.After(tb)
+	}
+	return a.Name < b.Name
+}
+
+// freshRetentionVictim reads a retention victim again, uncached, and
+// returns it when retention may still delete it: the same object (UID),
+// not being deleted, still in the phase it was ranked in, and not kept
+// by spec.retentionPolicy. A Keep, a hold or a phase change written
+// after the cached List therefore wins; deleteRetentionVictim then
+// deletes with the resourceVersion read here. nil means leave it.
+func (r *MysqlBackupReconciler) freshRetentionVictim(ctx context.Context, victim *v1beta1.MysqlBackup) (*v1beta1.MysqlBackup, error) {
 	var fresh v1beta1.MysqlBackup
 	if err := r.apiReader().Get(ctx, client.ObjectKeyFromObject(victim), &fresh); err != nil {
-		return client.IgnoreNotFound(err)
+		return nil, client.IgnoreNotFound(err)
 	}
-	if fresh.UID != victim.UID || !fresh.DeletionTimestamp.IsZero() || fresh.Status.Phase != v1beta1.BackupPhaseFailed || fresh.KeptByPolicy() {
-		return nil
+	if fresh.UID != victim.UID || !fresh.DeletionTimestamp.IsZero() || fresh.Status.Phase != victim.Status.Phase || fresh.KeptByPolicy() {
+		return nil, nil
 	}
+	return &fresh, nil
+}
+
+// deleteRetentionVictim deletes fresh with UID and resourceVersion
+// preconditions; a conflict (it changed since it was read) or its
+// absence is no error, and the next pass decides again.
+func (r *MysqlBackupReconciler) deleteRetentionVictim(ctx context.Context, fresh *v1beta1.MysqlBackup) error {
 	uid, rv := fresh.UID, fresh.ResourceVersion
-	err := r.Delete(ctx, &fresh, client.Preconditions{UID: &uid, ResourceVersion: &rv})
+	err := r.Delete(ctx, fresh, client.Preconditions{UID: &uid, ResourceVersion: &rv})
 	if err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete old %s backup %s: %w", v1beta1.BackupPhaseFailed, victim.Name, err)
+		return fmt.Errorf("delete old %s backup %s: %w", fresh.Status.Phase, fresh.Name, err)
 	}
 	return nil
 }

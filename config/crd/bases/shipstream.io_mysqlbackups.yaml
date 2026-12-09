@@ -133,15 +133,19 @@ spec:
                     - Keep exempts it: retention never deletes it, and it takes no
                       keepLast or keepFailed slot from the profile's other backups. It
                       does not hold binary logs: the PITR archive's retention ignores
-                      it, so once the backups that retention keeps are newer, the
-                      backup restores as a full dump but point-in-time recovery from
-                      it fails with PITRArchiveGap. The KeptPastRetention condition
-                      says whether retention would delete it without the Keep.
-                  It can be changed at any time. Setting it back to Profile ranks the
-                  backup by its completion time again, so a backup outside the
-                  profile's retention is deleted at the next retention pass. It does
-                  not protect the backup from a delete by hand or from the deletion of
-                  its failover group.
+                      it unless a verification or a restore holds it, so once the
+                      backups that retention keeps started after it, the backup
+                      restores as a full dump but point-in-time recovery from it fails
+                      closed (typically PITRArchiveGap). The KeptPastRetention
+                      condition says whether the last retention pass would have
+                      deleted it without the Keep.
+                  It can be changed at any time, and only an operator that knows the
+                  field honours it. Setting it back to Profile ranks the backup by its
+                  completion time again at the next retention pass: a backup outside
+                  the profile's retention is deleted, and one inside it can push
+                  another backup out of keepLast. A scheduled retry of a kept backup
+                  that failed is kept too. It does not protect the backup from a
+                  delete by hand or from the deletion of its failover group.
                 enum:
                 - Profile
                 - Keep
@@ -584,15 +588,19 @@ spec:
                     - Keep exempts it: retention never deletes it, and it takes no
                       keepLast or keepFailed slot from the profile's other backups. It
                       does not hold binary logs: the PITR archive's retention ignores
-                      it, so once the backups that retention keeps are newer, the
-                      backup restores as a full dump but point-in-time recovery from
-                      it fails with PITRArchiveGap. The KeptPastRetention condition
-                      says whether retention would delete it without the Keep.
-                  It can be changed at any time. Setting it back to Profile ranks the
-                  backup by its completion time again, so a backup outside the
-                  profile's retention is deleted at the next retention pass. It does
-                  not protect the backup from a delete by hand or from the deletion of
-                  its failover group.
+                      it unless a verification or a restore holds it, so once the
+                      backups that retention keeps started after it, the backup
+                      restores as a full dump but point-in-time recovery from it fails
+                      closed (typically PITRArchiveGap). The KeptPastRetention
+                      condition says whether the last retention pass would have
+                      deleted it without the Keep.
+                  It can be changed at any time, and only an operator that knows the
+                  field honours it. Setting it back to Profile ranks the backup by its
+                  completion time again at the next retention pass: a backup outside
+                  the profile's retention is deleted, and one inside it can push
+                  another backup out of keepLast. A scheduled retry of a kept backup
+                  that failed is kept too. It does not protect the backup from a
+                  delete by hand or from the deletion of its failover group.
                 enum:
                 - Profile
                 - Keep

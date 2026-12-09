@@ -2,16 +2,21 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -45,6 +50,7 @@ func TestPruneRetention_KeepExemptsBackups(t *testing.T) {
 	const profile = "nightly-s3"
 	s00 := succeededBackup("s-00", "ns", fg.Name, profile, at(h))
 	s01 := keptBackup(succeededBackup("s-01", "ns", fg.Name, profile, at(2*h)))
+	s01.Status.PITRArchiveID = "ar1-aaaaaaaaaaaaaaaaaaaaaaaaaa"
 	s02 := succeededBackup("s-02", "ns", fg.Name, profile, at(3*h))
 	s03 := succeededBackup("s-03", "ns", fg.Name, profile, at(4*h))
 	s04 := keptBackup(succeededBackup("s-04", "ns", fg.Name, profile, at(30*d)))
@@ -69,7 +75,10 @@ func TestPruneRetention_KeepExemptsBackups(t *testing.T) {
 		text   string
 	}{
 		{"s-01", metav1.ConditionFalse, v1beta1.ReasonWithinRetention, `the retention of profile "nightly-s3" (keepLast 2) keeps this backup as well`},
-		{"s-04", metav1.ConditionTrue, v1beta1.ReasonRetentionPolicyKeep, "The PITR archive keeps no binary logs for this backup"},
+		// The binlog note is on both branches: the cutoff ignores a kept
+		// backup whatever the condition says.
+		{"s-01", metav1.ConditionFalse, v1beta1.ReasonWithinRetention, "Keep does not hold the binary logs written after this backup"},
+		{"s-04", metav1.ConditionTrue, v1beta1.ReasonRetentionPolicyKeep, "Keep does not hold the binary logs written after this backup"},
 		{"f-00", metav1.ConditionTrue, v1beta1.ReasonRetentionPolicyKeep, `the retention of profile "nightly-s3" (keepFailed 0) would delete this backup`},
 	} {
 		cond := keptPastRetention(t, c, tc.name)
@@ -247,16 +256,21 @@ func TestKeptBackupsCollector(t *testing.T) {
 	a.Status.SizeBytes = 100
 	b := keptBackup(succeededBackup("b", "ns", "lion", "nightly", at(time.Hour)))
 	b.Status.SizeBytes = 50
-	f := keptBackup(failedBackup("f", "lion", "nightly", at(time.Hour)))
+	// The oldest finished kept backup is a failed one: it counts for the
+	// age gauge, not for the bytes.
+	f := keptBackup(failedBackup("f", "lion", "nightly", at(100*time.Hour)))
+	f.Status.SizeBytes = 7
 	plain := succeededBackup("plain", "ns", "lion", "nightly", at(time.Hour))
 	plain.Status.SizeBytes = 1000
 	deleting := keptBackup(succeededBackup("deleting", "ns", "lion", "nightly", at(time.Hour)))
 	deleting.DeletionTimestamp = &metav1.Time{Time: now}
 	deleting.Finalizers = []string{v1beta1.MysqlBackupFinalizer}
-	r, _ := newBackupReconciler(t, a, b, f, &plain, deleting)
+	reader := fake.NewClientBuilder().WithScheme(testScheme()).
+		WithIndex(&v1beta1.MysqlBackup{}, KeptBackupIndex, KeptBackupIndexer).
+		WithObjects(a, b, f, &plain, deleting).Build()
 
 	elected := make(chan struct{})
-	col := NewKeptBackupsCollector(r.Client, elected)
+	col := NewKeptBackupsCollector(reader, elected)
 	if n := testutil.CollectAndCount(col); n != 0 {
 		t.Fatalf("a replica that is not the leader exported %d series", n)
 	}
@@ -280,11 +294,176 @@ bloodraven_backup_kept_bytes{group="lion",namespace="ns",profile="nightly"} 150
 	}
 	for _, mf := range families {
 		if mf.GetName() == "bloodraven_backup_kept_oldest_completion_timestamp_seconds" {
-			if got := int64(mf.GetMetric()[0].GetGauge().GetValue()); got != a.Status.CompletionTime.Unix() {
-				t.Errorf("oldest completion = %d, want %d", got, a.Status.CompletionTime.Unix())
+			if got := int64(mf.GetMetric()[0].GetGauge().GetValue()); got != f.Status.CompletionTime.Unix() {
+				t.Errorf("oldest completion = %d, want the failed backup's %d", got, f.Status.CompletionTime.Unix())
 			}
 			return
 		}
 	}
 	t.Error("no oldest-completion series")
+}
+
+// TestRetentionRanksTiesLikeThePruner pins one total order for retention
+// and KeptPastRetention: at a completion-time tie the name decides, on both
+// sides of the keepLast boundary, so the condition's verdict is what a
+// release then gets.
+func TestRetentionRanksTiesLikeThePruner(t *testing.T) {
+	done := metav1.NewTime(time.Now().Add(-48 * time.Hour).Truncate(time.Second))
+	for _, tc := range []struct {
+		kept, other string
+		deleted     bool
+	}{
+		{kept: "a-kept", other: "b-plain"},
+		{kept: "z-kept", other: "b-plain", deleted: true},
+	} {
+		t.Run(tc.kept, func(t *testing.T) {
+			fg := fgWithBackup()
+			fg.Spec.Backup.Profiles[0].Retention = v1beta1.BackupRetention{KeepLast: 1}
+			other := succeededBackup(tc.other, "ns", fg.Name, "nightly-s3", done)
+			kept := keptBackup(succeededBackup(tc.kept, "ns", fg.Name, "nightly-s3", done))
+			r, c := newBackupReconciler(t, fg, &other, kept)
+			if _, err := r.pruneRetention(context.Background(), &other); err != nil {
+				t.Fatal(err)
+			}
+			cond := keptPastRetention(t, c, tc.kept)
+			if cond == nil || (cond.Status == metav1.ConditionTrue) != tc.deleted {
+				t.Fatalf("KeptPastRetention = %+v, want True=%v", cond, tc.deleted)
+			}
+			var b v1beta1.MysqlBackup
+			if err := c.Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: tc.kept}, &b); err != nil {
+				t.Fatal(err)
+			}
+			b.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyProfile
+			if err := c.Update(context.Background(), &b); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.pruneRetention(context.Background(), &b); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{tc.kept}
+			if tc.deleted {
+				want = []string{tc.other}
+			}
+			assertEqualSet(t, listBackupNames(t, r), want)
+		})
+	}
+}
+
+// TestSyncKeptPastRetention_FailedWriteDoesNotStopThePass: a status write
+// that fails on one kept backup does not keep the others from being
+// judged; the pass reports the error and asks to be run again, and a
+// conflict records no Event.
+func TestSyncKeptPastRetention_FailedWriteDoesNotStopThePass(t *testing.T) {
+	now := time.Now()
+	at := func(age time.Duration) metav1.Time { return metav1.NewTime(now.Add(-age)) }
+	fg := fgWithBackup()
+	fg.Spec.Backup.Profiles[0].Retention = v1beta1.BackupRetention{KeepLast: 1}
+	newest := succeededBackup("newest", "ns", fg.Name, "nightly-s3", at(time.Hour))
+	broken := keptBackup(succeededBackup("a-broken", "ns", fg.Name, "nightly-s3", at(48*time.Hour)))
+	racing := keptBackup(succeededBackup("b-racing", "ns", fg.Name, "nightly-s3", at(49*time.Hour)))
+	fine := keptBackup(succeededBackup("c-fine", "ns", fg.Name, "nightly-s3", at(50*time.Hour)))
+	r, c := newBackupReconciler(t, fg, &newest, broken, racing, fine)
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			switch obj.GetName() {
+			case "a-broken":
+				return apierrors.NewInternalError(errors.New("etcd unavailable"))
+			case "b-racing":
+				return apierrors.NewConflict(schema.GroupResource{Group: "shipstream.io", Resource: "mysqlbackups"}, obj.GetName(), errors.New("changed"))
+			}
+			return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	rec := r.Recorder.(*record.FakeRecorder)
+	requeue, err := r.pruneRetention(context.Background(), &newest)
+	if err == nil || !strings.Contains(err.Error(), "a-broken") {
+		t.Fatalf("pruneRetention error = %v, want the failed write named", err)
+	}
+	if requeue != keptConditionRetry {
+		t.Errorf("requeue = %s, want %s", requeue, keptConditionRetry)
+	}
+	if cond := keptPastRetention(t, c, "c-fine"); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Errorf("c-fine after a failed write on another backup: %+v", cond)
+	}
+	if events := drainEventReasons(rec); len(events) != 1 {
+		t.Errorf("events = %q, want only c-fine's", events)
+	}
+}
+
+// TestPruneRetention_NoConditionWhileTheGroupIsUnreadable: without the
+// group the rules are unknown, so no KeptPastRetention is written.
+func TestPruneRetention_NoConditionWhileTheGroupIsUnreadable(t *testing.T) {
+	fg := fgWithBackup()
+	kept := keptBackup(succeededBackup("kept", "ns", fg.Name, "nightly-s3", metav1.NewTime(time.Now().Add(-48*time.Hour))))
+	r, c := newBackupReconciler(t, fg, kept)
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*v1beta1.MysqlFailoverGroup); ok {
+				return apierrors.NewServiceUnavailable("api server unavailable")
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	})
+	if _, err := r.pruneRetention(context.Background(), kept); err != nil {
+		t.Fatal(err)
+	}
+	if cond := keptPastRetention(t, c, "kept"); cond != nil {
+		t.Errorf("condition written without the group's rules: %+v", cond)
+	}
+}
+
+// TestAcknowledgeTerminalGeneration_DropsKeptPastRetentionOnRelease: the
+// release's own reconcile removes the condition in the write that
+// acknowledges the new generation, before the pass that may delete the
+// backup; a Terminating backup is in no later pass.
+func TestAcknowledgeTerminalGeneration_DropsKeptPastRetentionOnRelease(t *testing.T) {
+	b := succeededBackup("released", "ns", "lion", "nightly-s3", metav1.NewTime(time.Now()))
+	b.Generation, b.Status.ObservedGeneration = 2, 1
+	b.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionKeptPastRetention, Status: metav1.ConditionTrue,
+		Reason: v1beta1.ReasonRetentionPolicyKeep, LastTransitionTime: metav1.Now()}}
+	r, c := newBackupReconciler(t, &b)
+	if err := r.acknowledgeTerminalGeneration(context.Background(), &b); err != nil {
+		t.Fatal(err)
+	}
+	if cond := keptPastRetention(t, c, "released"); cond != nil {
+		t.Errorf("KeptPastRetention left on a released backup: %+v", cond)
+	}
+}
+
+// TestStripDeadLiveHolds_VerificationHoldOnKeptBackup: a stamped
+// verification hold keeps a kept backup's binlogs in the PITR cutoff, so
+// a dead one is stripped from a kept live backup; on any other live
+// backup it is left (it protects nothing there, as before).
+func TestStripDeadLiveHolds_VerificationHoldOnKeptBackup(t *testing.T) {
+	for _, keep := range []bool{true, false} {
+		t.Run(fmt.Sprintf("keep=%v", keep), func(t *testing.T) {
+			b := succeededBackup("held", "ns", "lion", "nightly-s3", metav1.NewTime(time.Now()))
+			if keep {
+				b.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+			}
+			b.Annotations = map[string]string{v1beta1.VerificationHoldAnnotationPrefix + "uid-gone": "gone"}
+			r, c := newBackupReconciler(t, &b)
+			var fresh v1beta1.MysqlBackup
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(&b), &fresh); err != nil {
+				t.Fatal(err)
+			}
+			requeue, err := r.stripDeadLiveHolds(context.Background(), &fresh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(&b), &fresh); err != nil {
+				t.Fatal(err)
+			}
+			if held := controllerHasVerificationHold(&fresh); held == keep {
+				t.Errorf("hold present = %v after the strip (keep=%v)", held, keep)
+			}
+			if requeue != 0 {
+				t.Errorf("requeue = %s with no live hold left", requeue)
+			}
+		})
+	}
+}
+
+func controllerHasVerificationHold(b *v1beta1.MysqlBackup) bool {
+	return backupHasHold(b, []string{v1beta1.VerificationHoldAnnotationPrefix})
 }

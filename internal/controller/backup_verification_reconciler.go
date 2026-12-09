@@ -585,7 +585,13 @@ func (r *MysqlBackupVerificationReconciler) resolveBackup(ctx context.Context, v
 	); err != nil {
 		return nil, fmt.Errorf("list backups: %w", err)
 	}
-	var best *v1beta1.MysqlBackup
+	// A point-in-time verification prefers the newest backup under the
+	// profile's retention to a kept one (spec.retentionPolicy Keep): the
+	// binlog cutoff ignores kept backups, so the binlogs after a kept
+	// backup that finished last but started before the others may be
+	// gone. A kept backup is picked only when it is the only candidate.
+	preferRetained := v.Spec.PointInTime != nil
+	var best, bestKept *v1beta1.MysqlBackup
 	for i := range list.Items {
 		b := &list.Items[i]
 		if b.Status.Phase != v1beta1.BackupPhaseSucceeded || !b.DeletionTimestamp.IsZero() {
@@ -594,9 +600,18 @@ func (r *MysqlBackupVerificationReconciler) resolveBackup(ctx context.Context, v
 		if b.Status.CompletionTime == nil {
 			continue
 		}
+		if preferRetained && b.KeptByPolicy() {
+			if bestKept == nil || b.Status.CompletionTime.After(bestKept.Status.CompletionTime.Time) {
+				bestKept = b
+			}
+			continue
+		}
 		if best == nil || b.Status.CompletionTime.After(best.Status.CompletionTime.Time) {
 			best = b
 		}
+	}
+	if best == nil {
+		best = bestKept
 	}
 	if best == nil {
 		return nil, fmt.Errorf("no Succeeded MysqlBackup found for group=%s, profile=%s",

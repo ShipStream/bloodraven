@@ -190,7 +190,7 @@ Sections 4, 5 and 10 keep their symptoms, probes, hard stops and actions here. T
   - Never repair an old artifact location by globally substituting spaces or underscores.
   - Do not enable plaintext fallback to bypass an unexplained encryption mismatch.
   - A recipient exiting with code 78 (`sealed-keyring-uninitialized-datadir`, `sealed-keyring-unusable-datadir`) is playbook 58, not playbook 55's `Recreate` procedure; a recipient whose MySQL does not answer is rolled by an administrator only after its host is verified off at the infrastructure level.
-  - Never set `spec.retentionPolicy: Profile` on a kept backup (or run `keep-backup --release`) without the user's approval: with `KeptPastRetention=True` retention deletes it, and its artifact, within seconds.
+  - Never set `spec.retentionPolicy: Profile` on a finished kept backup (or run `keep-backup --release --yes`) without the user's approval, whatever `KeptPastRetention` says: the release deletes it, and its artifact, within seconds when it is outside the retention, and otherwise can push another backup out of `keepLast`. Never set a Keep and then roll the operator back to a release without the field without first protecting kept backups (`deletionPolicy: Retain`, copies of dumps on group-provisioned claims).
   - `DestinationMismatch` needs a human to inspect storage and delete by hand. Force-delete a producer pod stuck in `ProducerStopStuck` only once its node is confirmed down.
 - **Probe**:
   ```bash
