@@ -952,6 +952,8 @@ var fieldSinks = map[string]string{
 	"k8s.io/api/core/v1.Event.Reason": sinkEvent,
 	// The reason of a deployment API lease refusal (423 and 409 bodies).
 	modulePath + "/internal/controller.DeploymentLeaseError.Reason": sinkUnstableReason,
+	// The reason of a site the deployment API lists in nonActiveRecovery.
+	modulePath + "/internal/controller.NonActiveSiteRecovery.Reason": sinkUnstableReason,
 	// Typed status reasons that are not conditions (A-33). The planned
 	// failover's rollback, result and hold reasons are not listed: the
 	// engine passes them through pointers this analysis does not follow,

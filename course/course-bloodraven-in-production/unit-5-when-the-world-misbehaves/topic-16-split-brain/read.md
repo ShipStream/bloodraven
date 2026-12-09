@@ -24,11 +24,13 @@ The response is tiered, evaluated in this order every time the operator sees `Sp
 
 | Tier | Trigger | What the operator does |
 | --- | --- | --- |
-| 1 — history | `lastFailover.target` names a site that is **live, writable and promotable** | Fences every other site immediately, regardless of policy |
+| 1 — history | `lastFailover.target` names a site that is **live, writable and promotable**, and carries no own-loss report | Fences every other site immediately, regardless of policy |
 | 2 — policy | No usable history **and** `sitePriorities` is non-empty | `ResolveSplitBrain` picks the winner, losers are fenced, winner is re-promoted through the standard path |
-| 3 — neither | No usable history **and** no priorities | Alert only. Manual resolution, by design |
+| 3 — neither | No usable history **and** no priorities | Alert only, manual resolution by design — except that a writable site with an own-loss report is still fenced while a site without one is writable |
 
-Tier 1's three conditions are a conjunction and all three matter: `keepSite != nil && keepSite.state == StateWritable && keepSite.isPromotable()`. A recorded target that has since gone unreachable, been demoted to read-only, or had its role changed away from `PrimaryCandidate` does **not** win by memory alone — the operator falls through to tier 2. Authority has to be currently true, not merely once recorded.
+Tier 1's three conditions are a conjunction and all three matter: `site != nil && site.state == StateWritable && site.isPromotable()`. A recorded target that has since gone unreachable, been demoted to read-only, or had its role changed away from `PrimaryCandidate` does **not** win by memory alone — the operator falls through to tier 2. Authority has to be currently true, not merely once recorded.
+
+There is a fourth check behind the three. A target carrying an own-loss report — the Unit 3 site that came back without transactions it issued itself, reported in `status.sites[].lostGtid` — is no authority either, because every write it takes reuses GTIDs that may already name another transaction. Instead of keeping it, the operator fences every writable site that carries such a report, as long as a primary-candidate without one is writable. The same rule holds in every tier: a site with an own-loss report never wins a split brain, and tier 2 picks only among the sites without one.
 
 Tier 2 runs `state.ResolveSplitBrain(writable, sitePriorities)`. It walks your list in order and takes the earliest entry that is both currently writable and `PrimaryCandidate`; every other writable site becomes a loser to fence. Two refusals are worth memorising. An empty list returns `("", nil)` — it will not guess. So does a list whose entries name nothing currently writable and promotable. It **never falls back to the order sites were declared in** under `spec.sites`. No policy means no automated resolution.
 

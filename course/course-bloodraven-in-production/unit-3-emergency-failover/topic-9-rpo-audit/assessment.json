@@ -17,7 +17,7 @@
     },
     {
       "front": "Name the settings Bloodraven writes after user overrides, so no spec.mysqlConf entry can weaken them.",
-      "back": "gtid-mode=ON, enforce-gtid-consistency=ON, log-replica-updates=ON, log-bin, skip-replica-start=ON, and plugin-load-add=mysql_clone.so.",
+      "back": "gtid-mode=ON, enforce-gtid-consistency=ON, log-replica-updates=ON, log-bin, skip-replica-start=ON, plugin-load-add=mysql_clone.so, partial-revokes=ON and replica-preserve-commit-order=ON, plus the encryption settings when encryption at rest is on. Prefixed spellings of any of them (skip-log-bin, loose-gtid-mode, ...) are stripped from the overrides, except loose-plugin-load-add, which only appends.",
       "orderIndex": 3
     },
     {
@@ -51,8 +51,8 @@
       "orderIndex": 9
     },
     {
-      "front": "spec.replication.maxLagSeconds — default value and the one behaviour it drives.",
-      "back": "Default 300; it sets the ReplicationLagging reason on the Degraded condition and does nothing else.",
+      "front": "spec.replication.maxLagSeconds — default value and what it drives.",
+      "back": "Default 300; it marks a site's replication Lagging and sets the ReplicationLagging reason on the Degraded condition, and a reader without its own readOnlyMaxLagSeconds uses it as its endpoint cutoff. It never gates or triggers a promotion.",
       "orderIndex": 10
     },
     {
@@ -80,7 +80,7 @@
       "type": "TRUE_FALSE",
       "orderIndex": 1,
       "correctAnswer": false,
-      "explanation": "The reversal: Bloodraven promotes it anyway. maxLagSeconds drives exactly one thing — the ReplicationLagging reason on the Degraded condition — and nothing in candidate selection consults it, because no writable site at all is almost always worse than a stale one. The practical consequence is the point: if you believe maxLagSeconds bounds your RPO, your RPO is whatever the lag happened to be when the primary died. A true GTID-superset test is what actually bounds loss, and that gate belongs to the planned path. (objective 4)"
+      "explanation": "The reversal: Bloodraven promotes it anyway. maxLagSeconds reports lag — a site's Lagging replication state and the ReplicationLagging reason on the Degraded condition — and nothing in candidate selection consults it, because no writable site at all is almost always worse than a stale one. The practical consequence is the point: if you believe maxLagSeconds bounds your RPO, your RPO is whatever the lag happened to be when the primary died. A true GTID-superset test is what actually bounds loss: the planned path always runs one, and the emergency path runs one only when the old primary answered the fence (the catch-up gate). (objective 4)"
     },
     {
       "question": "You hold the old primary's gtid_executed set (O) and the value recorded in status.lastFailover.promotionGtidExecuted for the new primary (N). Which expression gives the number of transactions lost?",

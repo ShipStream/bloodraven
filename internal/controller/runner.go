@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
 	appsv1 "k8s.io/api/apps/v1"
@@ -2781,10 +2782,13 @@ func MergeTopologySnapshotStatus(st *v1beta1.MysqlFailoverGroupStatus, snap Topo
 	}
 	st.TopologyGeneration = snap.TopologyGeneration
 	// A manager that has not read a site yet (it started while the site
-	// was down) keeps the server_uuid the site last reported.
+	// was down) keeps the server_uuid the site last reported, and what it
+	// last answered.
 	storedUUID := make(map[string]string, len(st.Sites))
+	storedAnswer := make(map[string]v1beta1.SiteProbeAnswer, len(st.Sites))
 	for _, s := range st.Sites {
 		storedUUID[s.Name] = s.ServerUUID
+		storedAnswer[s.Name] = s.LastProbeAnswer
 	}
 	// Ensure the Sites slice is allocated to match the number of sites.
 	if len(st.Sites) != len(snap.Sites) {
@@ -2794,6 +2798,9 @@ func MergeTopologySnapshotStatus(st *v1beta1.MysqlFailoverGroupStatus, snap Topo
 		st.Sites[i] = siteStatusFromSnapshot(s, snap.MaxLagSeconds)
 		if st.Sites[i].ServerUUID == "" {
 			st.Sites[i].ServerUUID = storedUUID[s.Name]
+		}
+		if st.Sites[i].LastProbeAnswer == "" {
+			st.Sites[i].LastProbeAnswer = storedAnswer[s.Name]
 		}
 	}
 
@@ -3924,6 +3931,7 @@ func siteStatusFromSnapshot(s SiteSnapshot, maxLagSeconds int64) v1beta1.SiteSta
 	status := v1beta1.SiteStatus{
 		Name:                    s.Name,
 		State:                   apiSiteState(s.State),
+		LastProbeAnswer:         s.LastProbeAnswer,
 		SourceHost:              s.SourceHost,
 		SourceConvergenceState:  v1beta1.SourceConvergenceState(s.SourceConvergenceState),
 		SourceConvergenceReason: s.SourceConvergenceReason,
@@ -3944,8 +3952,24 @@ func siteStatusFromSnapshot(s SiteSnapshot, maxLagSeconds int64) v1beta1.SiteSta
 	if s.Replication != nil {
 		status.SecondsBehindSource = s.Replication.SecondsBehindSource
 		status.GtidExecuted = s.Replication.ExecutedGtidSet
+		status.ReplicationError = truncateUTF8(s.Replication.LastError, maxReplicationErrorBytes)
 	}
 	return status
+}
+
+// maxReplicationErrorBytes bounds status.sites[].replicationError (the
+// CRD's maxLength).
+const maxReplicationErrorBytes = 512
+
+// truncateUTF8 returns s cut to at most n bytes at a rune boundary.
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func conditionBool(v bool) metav1.ConditionStatus {

@@ -164,7 +164,7 @@ Now commit to a verdict on each of these. Not "noted" — block or accept-with-a
 | Backups on a PVC only | PVC-local backups are not durable; the failure that takes the PVC takes them. | **Block.** |
 | No backup ever verified | An unverified backup is an assumption. Schrödinger backups. | **Block.** |
 | The application-side write gap | No shipped alert covers it. Unowned, it is invisible until an incident. | **Block** until somebody owns it by name. |
-| `replication.maxLagSeconds` (whatever you set) | Drives only the `ReplicationLagging` condition. It is **not** a promotion gate — a replica beyond the threshold is still promoted. `playground` sets `30`; a group that omits the field gets `300`. Either way it gates nothing. | Accept, owner must know this. |
+| `replication.maxLagSeconds` (whatever you set) | Reports lag (a site's `Lagging` state and the `ReplicationLagging` condition) and, while `readOnlyMaxLagSeconds` is unset, sets the reader-endpoint cutoff. It is **not** a promotion gate — a replica beyond the threshold is still promoted. `playground` sets `30`; a group that omits the field gets `300`. Either way it gates no promotion. | Accept, owner must know this. |
 | Runbook timings from the playground | The playground overrides the shipped defaults: `failoverCooldown: 30s` (vs 5m), `maxLagSeconds: 30` (vs 300), `dns.ttlSeconds: 10` (vs 60). No timing you measured there transfers. | Accept, owner re-measures on real config. |
 | A `role: ReadOnly` reader in the group | It can neither be promoted nor source a backup. It is not a spare. | Accept, owner must know this. |
 

@@ -47,7 +47,7 @@ A cross-site replication link stays broken for twenty minutes while `iad` remain
 
 **Explanation:**
 
-The reversal: crossing the lag threshold moves a condition, never a primary. `spec.replication.maxLagSeconds` drives only the `ReplicationLagging` Degraded condition — it is not a promotion gate and it is not a promotion trigger. The failover row of the decision matrix needs zero writable sites, and `iad` is still writable, so there is no path to a promotion no matter how far `pdx` falls behind. This is deliberate rather than lazy: from the operator's point of view a broken link and a replica starved of I/O look identical, so acting on the difference would mean guessing. Human judgement decides, and the operator declining to act is the system working. (objective 8)
+The reversal: crossing the lag threshold moves a condition, never a primary. `spec.replication.maxLagSeconds` reports lag (a site's `Lagging` state and the `ReplicationLagging` Degraded condition) — it is not a promotion gate and it is not a promotion trigger. The failover row of the decision matrix needs zero writable sites, and `iad` is still writable, so there is no path to a promotion no matter how far `pdx` falls behind. This is deliberate rather than lazy: from the operator's point of view a broken link and a replica starved of I/O look identical, so acting on the difference would mean guessing. Human judgement decides, and the operator declining to act is the system working. (objective 8)
 
 ## Question 4
 
