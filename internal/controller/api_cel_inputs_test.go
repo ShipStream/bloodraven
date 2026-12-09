@@ -242,6 +242,10 @@ var celUnboundedExempt = map[string]string{
 	// parse, within budget on 1.31 and 1.37. Making it a string type like
 	// StorageQuantity would force quoting a byte count for no cost gain.
 	"MysqlFailoverGroup.spec.dragonfly.maxMemory (int-or-string)": "Quantity",
+	// corev1.LocalObjectReference, which controller-gen cannot give a
+	// maxLength. The rule only takes size() of each name, a constant-cost
+	// call, over a list bounded at 16 items (installs on 1.31 and 1.37).
+	"MysqlFailoverGroup.spec.imagePullSecrets[].name": "LocalObjectReference",
 	// Operator-written status, compared whole by the write-once rule; the
 	// values come from bounded spec fields. A bound on status would refuse
 	// a status write mid-run (no ratcheting on 1.31) rather than protect
