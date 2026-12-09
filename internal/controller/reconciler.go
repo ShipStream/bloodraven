@@ -874,15 +874,39 @@ func (r *MysqlFailoverGroupReconciler) secretToFailoverGroup(ctx context.Context
 }
 
 // mapBackupToGroup enqueues the MysqlFailoverGroup referenced by a
-// MysqlBackup so that spec.status.backupSchedules[] stays fresh.
-func (r *MysqlFailoverGroupReconciler) mapBackupToGroup(_ context.Context, obj client.Object) []reconcile.Request {
+// MysqlBackup so that spec.status.backupSchedules[] stays fresh, and every
+// group of the namespace whose unfinished bootstrap restore reads the
+// backup by name: a restore refused because the backup was missing or not
+// Succeeded starts as soon as it is usable, not at that group's next
+// resync.
+func (r *MysqlFailoverGroupReconciler) mapBackupToGroup(ctx context.Context, obj client.Object) []reconcile.Request {
 	backup, ok := obj.(*v1beta1.MysqlBackup)
-	if !ok || backup.Spec.FailoverGroupRef.Name == "" {
+	if !ok {
 		return nil
 	}
-	return []reconcile.Request{
-		{NamespacedName: types.NamespacedName{Namespace: backup.Namespace, Name: backup.Spec.FailoverGroupRef.Name}},
+	var requests []reconcile.Request
+	if backup.Spec.FailoverGroupRef.Name != "" {
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{Namespace: backup.Namespace, Name: backup.Spec.FailoverGroupRef.Name},
+		})
 	}
+	var groups v1beta1.MysqlFailoverGroupList
+	if err := r.List(ctx, &groups, client.InNamespace(backup.Namespace)); err != nil {
+		log.FromContext(ctx).Error(err, "list failover groups restoring from a backup", "namespace", backup.Namespace, "backup", backup.Name)
+		return requests
+	}
+	for i := range groups.Items {
+		fg := &groups.Items[i]
+		init := fg.Spec.InitFromBackup
+		if fg.Name == backup.Spec.FailoverGroupRef.Name || init == nil || init.Source.BackupRef == nil || init.Source.BackupRef.Name != backup.Name {
+			continue
+		}
+		if rs := fg.Status.Restore; rs != nil && rs.Phase == v1beta1.BackupPhaseSucceeded {
+			continue
+		}
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(fg)})
+	}
+	return requests
 }
 
 func (r *MysqlFailoverGroupReconciler) handleDeletion(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) error {
