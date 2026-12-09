@@ -40,6 +40,8 @@ func TestBackupDumpLocationSeparatesNamespaces(t *testing.T) {
 			"orders": "gs://lion-backups/prod/ns_orders/nightly-1/", "billing": "gs://lion-backups/prod/ns_billing/nightly-1/"}},
 		{name: "encrypted GCS", fg: fgWithEncryptedGCSBackup, profile: 2, want: map[string]string{
 			"orders": "gs://lion-backups/prod/ns_orders/nightly-1/", "billing": "gs://lion-backups/prod/ns_billing/nightly-1/"}},
+		{name: "Azure Blob", fg: fgWithAzureBackup, profile: 2, want: map[string]string{
+			"orders": "azblob://lionbackups/mysql/prod/ns_orders/nightly-1/", "billing": "azblob://lionbackups/mysql/prod/ns_billing/nightly-1/"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stamps := map[string]string{}
@@ -110,6 +112,7 @@ func TestBuildBackupJobRefusesReservedPrefix(t *testing.T) {
 		{name: "S3", fg: fgWithBackup, profile: 0, set: func(p *v1beta1.BackupProfile) { p.Storage.S3.Prefix = "prod/ns_billing/" }},
 		{name: "PVC", fg: fgWithBackup, profile: 1, set: func(p *v1beta1.BackupProfile) { p.Storage.PVC.SubPath = "prod/ns_billing" }},
 		{name: "GCS", fg: fgWithGCSBackup, profile: 2, set: func(p *v1beta1.BackupProfile) { p.Storage.GCS.Prefix = "/prod/ns_billing/" }},
+		{name: "Azure Blob", fg: fgWithAzureBackup, profile: 2, set: func(p *v1beta1.BackupProfile) { p.Storage.AzureBlob.Prefix = "prod/ns_billing" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fg := tc.fg()
@@ -156,8 +159,8 @@ func runningBackupOf(t *testing.T, fg *v1beta1.MysqlFailoverGroup, profile, name
 // replacement writes there too, not at the new layout, so the immutable
 // status.artifactStorage still names the artifact: the replacement's whole
 // destination (type, location, bucket, endpoint, region, claim, passphrase
-// key) equals the recorded one, on plain and encrypted S3 and GCS and on
-// PVC with and without subPath. A profile edited since the launch still refuses the
+// key) equals the recorded one, on plain and encrypted S3, GCS and Azure
+// Blob and on PVC with and without subPath. A profile edited since the launch still refuses the
 // replacement, and the refusal names the edit, not the layout: the legacy
 // layout is used only when it reproduces the recorded destination exactly.
 func TestBackupReplacementJobKeepsLegacyLocation(t *testing.T) {
@@ -194,6 +197,11 @@ func TestBackupReplacementJobKeepsLegacyLocation(t *testing.T) {
 		{name: "GCS bucket edited", fg: fgWithGCSBackup, profile: "nightly-gcs", edit: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.Backup.Profiles[2].Storage.GCS.Bucket = "another-bucket"
 		}, refusal: "another-bucket"},
+		{name: "Azure Blob", fg: fgWithAzureBackup, profile: "nightly-azure"},
+		{name: "encrypted Azure Blob", fg: fgWithEncryptedAzureBackup, profile: "nightly-azure"},
+		{name: "Azure Blob container edited", fg: fgWithAzureBackup, profile: "nightly-azure", edit: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.Backup.Profiles[2].Storage.AzureBlob.Container = "another-container"
+		}, refusal: "another-container"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "legacy-" + strings.ToLower(strings.ReplaceAll(tc.name, " ", "-"))
@@ -273,6 +281,24 @@ func fgWithGCSBackup() *v1beta1.MysqlFailoverGroup {
 // encrypting its dumps.
 func fgWithEncryptedGCSBackup() *v1beta1.MysqlFailoverGroup {
 	p := gcsProfile("nightly-gcs", "mysql-backup", "")
+	p.Encryption = &v1beta1.BackupEncryptionSpec{
+		Algorithm:              "AES-256-GCM",
+		PassphraseSecretKeyRef: v1beta1.PassphraseSecretKeyRef{Name: "backup-passphrase", Key: "passphrase"},
+	}
+	return fgWithGCSProfile(p)
+}
+
+// fgWithAzureBackup is fgWithBackup with a third profile, "nightly-azure",
+// on Azure Blob with Workload Identity (account "lionbackups", container
+// "mysql", prefix "prod").
+func fgWithAzureBackup() *v1beta1.MysqlFailoverGroup {
+	return fgWithGCSProfile(azureProfile("nightly-azure", "mysql-backup", ""))
+}
+
+// fgWithEncryptedAzureBackup is fgWithAzureBackup with the Azure Blob
+// profile encrypting its dumps.
+func fgWithEncryptedAzureBackup() *v1beta1.MysqlFailoverGroup {
+	p := azureProfile("nightly-azure", "mysql-backup", "")
 	p.Encryption = &v1beta1.BackupEncryptionSpec{
 		Algorithm:              "AES-256-GCM",
 		PassphraseSecretKeyRef: v1beta1.PassphraseSecretKeyRef{Name: "backup-passphrase", Key: "passphrase"},

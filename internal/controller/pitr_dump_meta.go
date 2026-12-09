@@ -8,14 +8,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
-	"github.com/shipstream/bloodraven/internal/backupmeta"
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
 )
 
 // pitrDumpSource is where a PITR restore's or verification's dump lives and
 // what the dump-meta init container must find in its stamp (§4.2).
 type pitrDumpSource struct {
-	// StorageType is S3, PVC or GCS.
+	// StorageType is S3, PVC, GCS or AzureBlob.
 	StorageType v1beta1.BackupStorageType
 	// Prefix is the dump location relative to the store: the S3 key prefix
 	// (no bucket, no trailing slash) or the path relative to the claim's
@@ -24,9 +23,9 @@ type pitrDumpSource struct {
 
 	S3Bucket, S3EndpointURL, S3Region, AWSCredsSecret string
 	PVCClaim                                          string
-	// GCS is the access to a GCS dump (its recorded bucket and endpoint,
-	// rendered literally, and the profile's identity).
-	GCS *gcsAccess
+	// Object is the access to a GCS or Azure Blob dump (its recorded
+	// destination, rendered literally, and the profile's identity).
+	Object *objectAccess
 
 	// Recorded marks S3Bucket, S3EndpointURL and S3Region as the resolved
 	// values a MysqlBackup recorded: they are rendered literally, so
@@ -80,17 +79,13 @@ func pitrDumpSourceForBackup(backup *v1beta1.MysqlBackup, profile *v1beta1.Backu
 		src.S3Bucket, src.S3EndpointURL, src.S3Region = storage.Bucket, storage.EndpointURL, storage.Region
 		src.AWSCredsSecret = profile.Storage.S3.CredentialsSecretName
 		src.Prefix = strings.Trim(prefix, "/")
-	case v1beta1.BackupStorageGCS:
-		access, err := gcsAccessForArtifact(storage, profile)
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		access, key, err := objectAccessForArtifact(storage, profile)
 		if err != nil {
 			return src, fmt.Errorf("backup %q: %w", backup.Name, err)
 		}
-		src.GCS = &access
-		_, key, ok := backupmeta.SplitGCSLocation(storage.Location)
-		if !ok {
-			return src, fmt.Errorf("backup %q records GCS location %q, not gs://<bucket>/<key>/", backup.Name, storage.Location)
-		}
-		src.Prefix = strings.Trim(key, "/")
+		src.Object = &access
+		src.Prefix = key
 	case v1beta1.BackupStoragePVC:
 		src.PVCClaim = storage.ClaimName
 		// The location is the in-pod path the backup Job wrote under
@@ -162,15 +157,14 @@ func buildDumpMetaInitContainer(fg *v1beta1.MysqlFailoverGroup, src pitrDumpSour
 			mounts = append(mounts, corev1.VolumeMount{Name: "pitr-dump-aws-creds", MountPath: backupAWSCredsMountPath, ReadOnly: true})
 			env = append(env, corev1.EnvVar{Name: "BLOODRAVEN_AWS_CREDS_DIR", Value: backupAWSCredsMountPath})
 		}
-	case v1beta1.BackupStorageGCS:
-		if src.GCS == nil || src.GCS.Bucket == "" {
-			return corev1.Container{}, nil, fmt.Errorf("point-in-time replay: the dump's GCS bucket is unknown")
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		if src.Object == nil || src.Object.Bucket == "" {
+			return corev1.Container{}, nil, fmt.Errorf("point-in-time replay: the dump's %s location is unknown", src.StorageType)
 		}
-		env = append(env, src.GCS.jobEnv()...)
-		if src.GCS.CredentialsSecret != "" {
-			volumes = append(volumes, gcsCredsVolume("pitr-dump-gcs-creds", src.GCS.CredentialsSecret))
-			mounts = append(mounts, corev1.VolumeMount{Name: "pitr-dump-gcs-creds", MountPath: backupGCSCredsMountPath, ReadOnly: true})
-		}
+		env = append(env, src.Object.jobEnv()...)
+		vols, ms := src.Object.namedJobCreds("pitr-dump-object-creds")
+		volumes = append(volumes, vols...)
+		mounts = append(mounts, ms...)
 	case v1beta1.BackupStoragePVC:
 		if src.PVCClaim == "" {
 			return corev1.Container{}, nil, fmt.Errorf("point-in-time replay: the dump's claim is unknown")

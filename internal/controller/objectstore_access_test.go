@@ -112,7 +112,7 @@ func TestBuildBackupJob_GCSWorkloadIdentity(t *testing.T) {
 	if encrypted, _ := backupJobEncryptionChoice(job); encrypted {
 		t.Error("a plaintext GCS Job reads as encrypted")
 	}
-	if findVolume(spec.Volumes, gcsCredsVolumeName) != nil {
+	if findVolume(spec.Volumes, "gcs-creds") != nil {
 		t.Error("a Workload Identity profile mounts a credentials Secret")
 	}
 
@@ -151,7 +151,7 @@ func TestBuildBackupJob_GCSServiceAccountKeyEncrypted(t *testing.T) {
 	if _, ok := env["BLOODRAVEN_UPLOAD_PLAINTEXT"]; ok {
 		t.Error("an encrypted upload is marked plaintext")
 	}
-	v := findVolume(spec.Volumes, gcsCredsVolumeName)
+	v := findVolume(spec.Volumes, "gcs-creds")
 	if v == nil || v.Secret.SecretName != "gcs-key" || len(v.Secret.Items) != 1 || v.Secret.Items[0].Key != "credentials.json" {
 		t.Fatalf("credentials volume %+v", v)
 	}
@@ -287,7 +287,7 @@ func TestPITRSidecarFragments_GCS(t *testing.T) {
 	if env["BLOODRAVEN_PITR_STORAGE_TYPE"] != "GCS" || env["BLOODRAVEN_PITR_GCS_BUCKET"] != "lion-backups" || env["BLOODRAVEN_PITR_GCS_CREDS_DIR"] != pitrGCSCredsMountDir {
 		t.Errorf("sidecar env %v", env)
 	}
-	v := findVolume(frags.PodVolumes, pitrGCSCredsVolumeName)
+	v := findVolume(frags.PodVolumes, "pitr-gcs-creds")
 	if v == nil || v.Secret.Optional == nil || !*v.Secret.Optional || *v.Secret.DefaultMode != 0o444 {
 		t.Fatalf("the archive's key Secret must be optional and readable by the sidecar: %+v", v)
 	}
@@ -295,24 +295,24 @@ func TestPITRSidecarFragments_GCS(t *testing.T) {
 
 func TestPodIdentityRefusesTwoServiceAccounts(t *testing.T) {
 	var p podIdentity
-	key := &gcsAccess{CredentialsSecret: "k", ServiceAccountName: "ignored"}
-	a := &gcsAccess{ServiceAccountName: "a"}
+	key := &objectAccess{Type: v1beta1.BackupStorageGCS, CredentialsSecret: "k", ServiceAccountName: "ignored"}
+	a := &objectAccess{Type: v1beta1.BackupStorageGCS, ServiceAccountName: "a"}
 	if err := p.need(key, "keyed"); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.need(a, "dump"); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.need(&gcsAccess{ServiceAccountName: "a"}, "archive"); err != nil {
+	if err := p.need(&objectAccess{Type: v1beta1.BackupStorageGCS, ServiceAccountName: "a"}, "archive"); err != nil {
 		t.Fatalf("the same ServiceAccount twice: %v", err)
 	}
-	if err := p.need(&gcsAccess{}, "archive"); err == nil || !strings.Contains(err.Error(), "default") {
+	if err := p.need(&objectAccess{Type: v1beta1.BackupStorageGCS}, "archive"); err == nil || !strings.Contains(err.Error(), "default") {
 		t.Fatalf("the default and a named ServiceAccount = %v, want a refusal", err)
 	}
-	var spec corev1.PodSpec
-	p.apply(&spec)
-	if spec.ServiceAccountName != "a" {
-		t.Errorf("applied %q", spec.ServiceAccountName)
+	var tmpl corev1.PodTemplateSpec
+	p.apply(&tmpl)
+	if tmpl.Spec.ServiceAccountName != "a" || tmpl.Labels[azureWorkloadIdentityLabel] != "" {
+		t.Errorf("applied %q, labels %v", tmpl.Spec.ServiceAccountName, tmpl.Labels)
 	}
 }
 
@@ -381,5 +381,218 @@ func TestRestoreJob_GCSDirectSource(t *testing.T) {
 	fg.Spec.InitFromBackup.Source.GCS.Prefix = "/"
 	if _, err := r.buildRestoreJob(context.Background(), fg, fg.Spec.Sites[0].Name, "creds"); err == nil {
 		t.Error("a direct GCS source at the bucket root was accepted")
+	}
+}
+
+func azureProfile(name, serviceAccount, secret string) v1beta1.BackupProfile {
+	return v1beta1.BackupProfile{
+		Name: name,
+		Storage: v1beta1.BackupStorage{
+			Type: v1beta1.BackupStorageAzureBlob,
+			AzureBlob: &v1beta1.AzureBlobStorage{
+				StorageAccount: "lionbackups", Container: "mysql", Prefix: "prod",
+				ServiceAccountName: serviceAccount, CredentialsSecretName: secret,
+			},
+		},
+	}
+}
+
+// An Azure Blob profile with Workload Identity runs staged as GCS does, as
+// its ServiceAccount, with the pod labelled for the Workload Identity
+// webhook, and records azblob://<account>/<container>/<key>/.
+func TestBuildBackupJob_AzureWorkloadIdentity(t *testing.T) {
+	SetOperatorImageDefaults("bloodraven:test", "bloodraven")
+	defer SetOperatorImageDefaults("", "")
+	p := azureProfile("nightly-azure", "mysql-backup", "")
+	fg := fgWithGCSProfile(p)
+	job := gcsBackupJob(t, fg, p, "")
+	tmpl := job.Spec.Template
+	if tmpl.Spec.ServiceAccountName != "mysql-backup" || tmpl.Labels[azureWorkloadIdentityLabel] != "true" {
+		t.Errorf("pod runs as %q with labels %v; want the ServiceAccount and the Workload Identity label", tmpl.Spec.ServiceAccountName, tmpl.Labels)
+	}
+	if job.Labels[azureWorkloadIdentityLabel] != "" {
+		t.Error("the Workload Identity label leaked onto the Job's own labels")
+	}
+	upload := containerNamed(tmpl.Spec, backupUploadContainerName)
+	if upload == nil {
+		t.Fatal("no upload container")
+	}
+	env := envMap(upload.Env)
+	if env["BLOODRAVEN_STORAGE_TYPE"] != "AzureBlob" || env["BLOODRAVEN_AZURE_ACCOUNT"] != "lionbackups" || env["BLOODRAVEN_AZURE_CONTAINER"] != "mysql" ||
+		env["BLOODRAVEN_OUTPUT_URL"] != "prod/ns_ns/lion-gcs-1" || env["BLOODRAVEN_UPLOAD_PLAINTEXT"] != "1" {
+		t.Errorf("uploader env %v", env)
+	}
+	storage, err := artifactStorageFromJob(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storage.Type != v1beta1.BackupStorageAzureBlob || storage.Location != "azblob://lionbackups/mysql/prod/ns_ns/lion-gcs-1/" || storage.Bucket != "mysql" {
+		t.Errorf("recorded storage %+v", storage)
+	}
+	if problem := artifactIdentityProblem(&v1beta1.MysqlBackup{ObjectMeta: metav1.ObjectMeta{Name: "lion-gcs-1"}}, storage, job); problem != "" {
+		t.Errorf("artifactIdentityProblem = %q", problem)
+	}
+}
+
+func TestBuildBackupJob_AzureAccountKey(t *testing.T) {
+	SetOperatorImageDefaults("bloodraven:test", "bloodraven")
+	defer SetOperatorImageDefaults("", "")
+	p := azureProfile("nightly-azure", "", "azure-key")
+	job := gcsBackupJob(t, fgWithGCSProfile(p), p, "")
+	tmpl := job.Spec.Template
+	if tmpl.Spec.ServiceAccountName != "" || tmpl.Labels[azureWorkloadIdentityLabel] != "" {
+		t.Errorf("a key-authenticated pod runs as %q with labels %v", tmpl.Spec.ServiceAccountName, tmpl.Labels)
+	}
+	v := findVolume(tmpl.Spec.Volumes, "azure-creds")
+	if v == nil || v.Secret.SecretName != "azure-key" || len(v.Secret.Items) != 0 {
+		t.Fatalf("credentials volume %+v", v)
+	}
+	if env := envMap(containerNamed(tmpl.Spec, backupUploadContainerName).Env); env["BLOODRAVEN_AZURE_CREDS_DIR"] != backupAzureCredsMountPath {
+		t.Errorf("uploader env %v", env)
+	}
+}
+
+func recordedAzureSeed(profile string) *v1beta1.MysqlBackup {
+	seed := succeededSeedBackup()
+	seed.Spec.ProfileName = profile
+	seed.Status.ArtifactStorage = &v1beta1.BackupArtifactStorage{
+		Type: v1beta1.BackupStorageAzureBlob, Location: "azblob://recordedacct/recorded/r/seed/",
+		Bucket: "recorded", EndpointURL: "https://recordedacct.blob.core.chinacloudapi.cn",
+	}
+	return seed
+}
+
+func TestRestoreAndVerification_AzureBackupRef(t *testing.T) {
+	SetOperatorImageDefaults("bloodraven:test", "bloodraven")
+	defer SetOperatorImageDefaults("", "")
+	check := func(t *testing.T, what string, tmpl corev1.PodTemplateSpec) {
+		t.Helper()
+		dl := containerNamed(tmpl.Spec, "decrypt-download")
+		if dl == nil {
+			t.Fatalf("%s: no download step", what)
+		}
+		env := envMap(dl.Env)
+		for k, want := range map[string]string{
+			"BLOODRAVEN_STORAGE_TYPE": "AzureBlob", "BLOODRAVEN_SOURCE_PREFIX": "r/seed",
+			"BLOODRAVEN_AZURE_ACCOUNT": "recordedacct", "BLOODRAVEN_AZURE_CONTAINER": "recorded",
+			"BLOODRAVEN_AZURE_ENDPOINT_URL": "https://recordedacct.blob.core.chinacloudapi.cn", "BLOODRAVEN_UPLOAD_PLAINTEXT": "1",
+		} {
+			if env[k] != want {
+				t.Errorf("%s: download %s = %q, want %q", what, k, env[k], want)
+			}
+		}
+		if tmpl.Spec.ServiceAccountName != "mysql-backup" || tmpl.Labels[azureWorkloadIdentityLabel] != "true" {
+			t.Errorf("%s: pod runs as %q with labels %v", what, tmpl.Spec.ServiceAccountName, tmpl.Labels)
+		}
+	}
+	fg := fgInitFromMysqlBackup()
+	fg.Spec.Backup.Profiles = append(fg.Spec.Backup.Profiles, azureProfile("nightly-azure", "mysql-backup", ""))
+	seed := recordedAzureSeed("nightly-azure")
+	r, _ := newReconciler(fg, seed)
+	job, err := r.buildRestoreJob(context.Background(), fg, fg.Spec.Sites[0].Name, "creds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, "restore", job.Spec.Template)
+
+	vfg := verifyFG()
+	p := azureProfile("nightly-azure", "mysql-backup", "")
+	vfg.Spec.Backup.Profiles = append(vfg.Spec.Backup.Profiles, p)
+	vjob, err := buildVerificationJob(verificationJobInputs{FailoverGroup: vfg, Profile: p, Backup: seed,
+		Verification: verifyCR("verify", vfg.Name, "nightly-azure"), CredsSecretName: "creds", ScriptsConfigMapName: "scripts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, "verification", vjob.Spec.Template)
+	if !verificationJobReadsBackup(vjob, verificationBackupSnapshot(seed)) {
+		t.Error("verificationJobReadsBackup does not recognize the Azure Job")
+	}
+
+	cleanup, err := buildCleanupJob(cleanupJobInputs{FailoverGroup: vfg, Profile: &p, Backup: seed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env := envMap(cleanup.Spec.Template.Spec.Containers[0].Env); env["BLOODRAVEN_AZURE_ACCOUNT"] != "recordedacct" || env["BLOODRAVEN_OUTPUT_URL"] != "azblob://recordedacct/recorded/r/seed/" {
+		t.Errorf("cleanup env %v", env)
+	}
+	if cleanup.Spec.Template.Labels[azureWorkloadIdentityLabel] != "true" {
+		t.Error("the cleanup pod is not labelled for Workload Identity")
+	}
+}
+
+func TestReconcileDeployment_AzureArchiveWorkloadIdentity(t *testing.T) {
+	ctx := context.Background()
+	fg := renderFG()
+	fg.Spec.Backup.Profiles = []v1beta1.BackupProfile{azureProfile("a", "mysql-archiver", "")}
+	bindAllTestPITRArchives(fg)
+	render := testPITRRender(fg)
+	if !render.Enabled || render.StorageType != "AzureBlob" || render.ServiceAccountName != "mysql-archiver" {
+		t.Fatalf("render %+v", render)
+	}
+	frags, err := buildPITRSidecarFragments(fg, render)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env := envMap(frags.SidecarEnv); env["BLOODRAVEN_PITR_AZURE_ACCOUNT"] != "lionbackups" || env["BLOODRAVEN_PITR_AZURE_CONTAINER"] != "mysql" {
+		t.Errorf("sidecar env %v", env)
+	}
+	r, c := newReconciler(fg)
+	site := fg.Spec.Sites[0]
+	serverID, err := site.MySQLServerID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileDeployment(ctx, fg, site, serverID, fg.Spec.Image, testGroupPITRRender(fg)); err != nil {
+		t.Fatal(err)
+	}
+	var got appsv1.Deployment
+	if err := c.Get(ctx, client.ObjectKey{Namespace: fg.Namespace, Name: resourceName(fg.Name, site.Name)}, &got); err != nil {
+		t.Fatal(err)
+	}
+	tmpl := got.Spec.Template
+	if tmpl.Spec.ServiceAccountName != "mysql-archiver" || tmpl.Labels[azureWorkloadIdentityLabel] != "true" {
+		t.Errorf("MySQL pods run as %q with labels %v", tmpl.Spec.ServiceAccountName, tmpl.Labels)
+	}
+	if got.Spec.Selector != nil && got.Spec.Selector.MatchLabels[azureWorkloadIdentityLabel] != "" {
+		t.Error("the Workload Identity label leaked into the selector")
+	}
+}
+
+func TestObjectStoreCredentialsConditions(t *testing.T) {
+	ctx := context.Background()
+	fg := fgWithBackup()
+	fg.Spec.Backup.Profiles = append(fg.Spec.Backup.Profiles,
+		gcsProfile("g", "", "gcs-key"), azureProfile("a1", "", "az-both"), azureProfile("a2", "", "az-ok"))
+	secret := func(name string, data map[string]string) *corev1.Secret {
+		s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: fg.Namespace}, Data: map[string][]byte{}}
+		for k, v := range data {
+			s.Data[k] = []byte(v)
+		}
+		return s
+	}
+	r, c := newReconciler(fg, secret("gcs-key", map[string]string{"credentials.json": "{}"}),
+		secret("az-both", map[string]string{"AZURE_STORAGE_KEY": "k", "AZURE_STORAGE_SAS_TOKEN": "s"}),
+		secret("az-ok", map[string]string{"AZURE_STORAGE_SAS_TOKEN": "s"}))
+	if err := r.reconcileObjectStoreCredentialsConditions(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	var got v1beta1.MysqlFailoverGroup
+	if err := c.Get(ctx, client.ObjectKeyFromObject(fg), &got); err != nil {
+		t.Fatal(err)
+	}
+	var gcs, az *metav1.Condition
+	for i := range got.Status.Conditions {
+		switch got.Status.Conditions[i].Type {
+		case v1beta1.ConditionGCSCredentialsReady:
+			gcs = &got.Status.Conditions[i]
+		case v1beta1.ConditionAzureBlobCredentialsReady:
+			az = &got.Status.Conditions[i]
+		}
+	}
+	if gcs == nil || gcs.Status != metav1.ConditionTrue {
+		t.Errorf("GCSCredentialsReady = %+v, want True", gcs)
+	}
+	if az == nil || az.Status != metav1.ConditionFalse || !strings.Contains(az.Message, "az-both") || strings.Contains(az.Message, "az-ok") {
+		t.Errorf("AzureBlobCredentialsReady = %+v, want False naming only az-both", az)
 	}
 }

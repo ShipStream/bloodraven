@@ -28,6 +28,13 @@ func DisplayLocation(storageType, bucket, output string, encrypted bool) (string
 			return "", fmt.Errorf("GCS backup Job has no bucket")
 		}
 		return fmt.Sprintf("gs://%s/%s/", bucket, strings.Trim(output, "/")), nil
+	case "AzureBlob":
+		// bucket is "<account>/<container>": every Azure Blob backup is
+		// uploaded by the operator, and its location names the account.
+		if strings.Count(bucket, "/") != 1 || strings.HasPrefix(bucket, "/") || strings.HasSuffix(bucket, "/") {
+			return "", fmt.Errorf("Azure Blob backup Job has no storage account and container")
+		}
+		return fmt.Sprintf("azblob://%s/%s/", bucket, strings.Trim(output, "/")), nil
 	default:
 		return "", fmt.Errorf("backup Job has unknown storage type %q", storageType)
 	}

@@ -194,29 +194,15 @@ func buildPITRSidecarFragments(fg *v1beta1.MysqlFailoverGroup, in pitrRenderInpu
 			})
 		}
 
-	case pitrarchive.DestinationGCS:
-		access := gcsAccess{Bucket: literalArtifactEnvValue(in.Bucket), EndpointURL: literalArtifactEnvValue(in.EndpointURL), CredentialsSecret: in.CredentialsSecret}
-		out.SidecarEnv = append(out.SidecarEnv, access.pitrEnv()...)
-		if in.CredentialsSecret != "" {
-			// Readable by the non-root sidecar without a pod fsGroup, as
-			// the S3 credentials are. Optional, as the archive key is: a
-			// missing Secret leaves mysqld running and the archiver
-			// failing closed at store init, instead of keeping the MySQL
-			// pod from starting.
-			optional := true
-			out.PodVolumes = append(out.PodVolumes, corev1.Volume{
-				Name: pitrGCSCredsVolumeName,
-				VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{
-						SecretName:  in.CredentialsSecret,
-						DefaultMode: ptr32(0o444),
-						Optional:    &optional,
-						Items:       []corev1.KeyToPath{{Key: gcsCredentialsSecretKey, Path: gcsCredentialsSecretKey}},
-					},
-				},
-			})
-			out.SidecarVolumeMounts = append(out.SidecarVolumeMounts, access.pitrMounts()...)
+	case pitrarchive.DestinationGCS, pitrarchive.DestinationAzureBlob:
+		access := objectAccess{Type: v1beta1.BackupStorageGCS, Bucket: literalArtifactEnvValue(dest.Bucket),
+			EndpointURL: literalArtifactEnvValue(in.EndpointURL), CredentialsSecret: in.CredentialsSecret}
+		if dest.Kind == pitrarchive.DestinationAzureBlob {
+			access.Type, access.Account = v1beta1.BackupStorageAzureBlob, literalArtifactEnvValue(dest.Account)
 		}
+		out.SidecarEnv = append(out.SidecarEnv, access.pitrEnv()...)
+		out.PodVolumes = append(out.PodVolumes, access.sidecarVolumes()...)
+		out.SidecarVolumeMounts = append(out.SidecarVolumeMounts, access.pitrMounts()...)
 
 	case pitrarchive.DestinationPVC:
 		out.PodVolumes = append(out.PodVolumes, corev1.Volume{
@@ -510,9 +496,9 @@ type restorePITRFragments struct {
 	// container mounts ("" for a plaintext archive). Callers label the Job
 	// with it (v1beta1.PITRKeySecretLabel, Δ18) and a verification holds it (K9).
 	KeySecretName string
-	// GCSIdentity is the GCS access of the init container, for the pod's
-	// ServiceAccount (podIdentity); nil for other storage.
-	GCSIdentity *gcsAccess
+	// ObjectIdentity is the GCS or Azure Blob access of the init container,
+	// for the pod's ServiceAccount (podIdentity); nil for other storage.
+	ObjectIdentity *objectAccess
 }
 
 // buildRestorePITRFragments wires up the restore-side PITR handoff
@@ -737,17 +723,18 @@ func buildRestorePITRFragmentsFor(fg *v1beta1.MysqlFailoverGroup, req *pitrRepla
 			})
 		}
 
-	case v1beta1.BackupStorageGCS:
-		access, err := gcsAccessForProfile(profile)
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		access, _, err := objectAccessForProfile(profile)
 		if err != nil {
 			return out, fmt.Errorf("pitr %w", err)
 		}
-		access.Bucket = literalArtifactEnvValue(access.Bucket)
+		access.Account = literalArtifactEnvValue(dest.Account)
+		access.Bucket = literalArtifactEnvValue(dest.Bucket)
 		access.EndpointURL = literalArtifactEnvValue(access.EndpointURL)
 		initEnv = append(initEnv, access.pitrEnv()...)
 		volumes = append(volumes, access.pitrVolumes()...)
 		initMounts = append(initMounts, access.pitrMounts()...)
-		out.GCSIdentity = &access
+		out.ObjectIdentity = &access
 
 	case v1beta1.BackupStoragePVC:
 		if profile.Storage.PVC == nil {

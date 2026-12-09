@@ -12,7 +12,7 @@ import (
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 )
 
-// #270: a profile's prefix (S3 or GCS) or subPath must not end in a segment spelled like
+// #270: a profile's prefix (S3, GCS or Azure Blob) or subPath must not end in a segment spelled like
 // a namespace directory ("ns_<namespace>"). Other segments, and restore
 // sources (whose prefix is a dump directory), are not affected.
 func TestBackupProfilePrefixReservesNamespaceDirectories(t *testing.T) {
@@ -35,6 +35,13 @@ func TestBackupProfilePrefixReservesNamespaceDirectories(t *testing.T) {
 		{name: "gcs ns_ inside", set: func(fg *v1beta1.MysqlFailoverGroup) { setGCS(fg, "ns_prod/dumps") }, ok: true},
 		{name: "gcs ns_ last", field: "gcs.prefix", set: func(fg *v1beta1.MysqlFailoverGroup) { setGCS(fg, "prod/ns_orders") }},
 		{name: "gcs ns_ last with slash", field: "gcs.prefix", set: func(fg *v1beta1.MysqlFailoverGroup) { setGCS(fg, "/ns_orders/") }},
+		{name: "azureBlob ns_ inside", set: func(fg *v1beta1.MysqlFailoverGroup) { setAzureBlob(fg, "ns_prod/dumps") }, ok: true},
+		{name: "azureBlob ns_ last", field: "azureBlob.prefix", set: func(fg *v1beta1.MysqlFailoverGroup) { setAzureBlob(fg, "prod/ns_orders") }},
+		{name: "azureBlob ns_ last with slash", field: "azureBlob.prefix", set: func(fg *v1beta1.MysqlFailoverGroup) { setAzureBlob(fg, "/ns_orders/") }},
+		{name: "azureBlob restore source dump directory", set: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: v1beta1.RestoreSource{AzureBlob: &v1beta1.AzureBlobStorage{
+				StorageAccount: "lionbackups", Container: "mysql", Prefix: "prod/ns_orders/nightly-1"}}}
+		}, ok: true},
 		{name: "gcs restore source dump directory", set: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.InitFromBackup = &v1beta1.InitFromBackupSpec{Source: v1beta1.RestoreSource{GCS: &v1beta1.GCSStorage{
 				Bucket: "archive", Prefix: "prod/ns_orders/nightly-1"}}}
@@ -63,4 +70,9 @@ func setPVC(fg *v1beta1.MysqlFailoverGroup, subPath string) {
 
 func setGCS(fg *v1beta1.MysqlFailoverGroup, prefix string) {
 	pitrProfile(fg, "b").Storage = v1beta1.BackupStorage{Type: v1beta1.BackupStorageGCS, GCS: &v1beta1.GCSStorage{Bucket: "lion-backups", Prefix: prefix}}
+}
+
+func setAzureBlob(fg *v1beta1.MysqlFailoverGroup, prefix string) {
+	pitrProfile(fg, "b").Storage = v1beta1.BackupStorage{Type: v1beta1.BackupStorageAzureBlob, AzureBlob: &v1beta1.AzureBlobStorage{
+		StorageAccount: "lionbackups", Container: "mysql", Prefix: prefix}}
 }

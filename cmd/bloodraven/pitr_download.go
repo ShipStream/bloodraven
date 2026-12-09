@@ -513,6 +513,23 @@ func checkStoreDestination(cfg *sidecar.PITRConfig, dest pitrarchive.Destination
 		if ep != dest.Endpoint {
 			return fmt.Errorf("BLOODRAVEN_PITR_GCS_ENDPOINT_URL %q is not the endpoint of BLOODRAVEN_PITR_DESTINATION %s", cfg.GCS.EndpointURL, dest)
 		}
+	case pitrarchive.DestinationAzureBlob:
+		if cfg.Azure == nil {
+			return fmt.Errorf("BLOODRAVEN_PITR_STORAGE_TYPE=%s, but BLOODRAVEN_PITR_DESTINATION %s is Azure Blob", cfg.StorageType, dest)
+		}
+		if cfg.Azure.Account != dest.Account || cfg.Azure.Container != dest.Bucket {
+			return fmt.Errorf("BLOODRAVEN_PITR_AZURE_ACCOUNT %q and BLOODRAVEN_PITR_AZURE_CONTAINER %q are not those of BLOODRAVEN_PITR_DESTINATION %s", cfg.Azure.Account, cfg.Azure.Container, dest)
+		}
+		ep := pitrarchive.AzureEndpoint
+		if cfg.Azure.EndpointURL != "" {
+			var err error
+			if ep, err = pitrarchive.NormalizeEndpoint(cfg.Azure.EndpointURL); err != nil {
+				return fmt.Errorf("BLOODRAVEN_PITR_AZURE_ENDPOINT_URL: %w", err)
+			}
+		}
+		if ep != dest.Endpoint {
+			return fmt.Errorf("BLOODRAVEN_PITR_AZURE_ENDPOINT_URL %q is not the endpoint of BLOODRAVEN_PITR_DESTINATION %s", cfg.Azure.EndpointURL, dest)
+		}
 	case pitrarchive.DestinationPVC:
 		// The claim is mounted by the Job; the mount path cannot name it.
 		if cfg.PVC == nil {
@@ -1308,6 +1325,16 @@ func pitrDownloadConfigFromEnv() (*sidecar.PITRConfig, error) {
 			EndpointURL: os.Getenv("BLOODRAVEN_PITR_GCS_ENDPOINT_URL"),
 			CredsDir:    os.Getenv("BLOODRAVEN_PITR_GCS_CREDS_DIR"),
 		}
+	case "AzureBlob":
+		cfg.Azure = &sidecar.PITRAzureConfig{
+			Account:     os.Getenv("BLOODRAVEN_PITR_AZURE_ACCOUNT"),
+			Container:   os.Getenv("BLOODRAVEN_PITR_AZURE_CONTAINER"),
+			EndpointURL: os.Getenv("BLOODRAVEN_PITR_AZURE_ENDPOINT_URL"),
+			CredsDir:    os.Getenv("BLOODRAVEN_PITR_AZURE_CREDS_DIR"),
+		}
+		if cfg.Azure.Account == "" || cfg.Azure.Container == "" {
+			return nil, fmt.Errorf("BLOODRAVEN_PITR_AZURE_ACCOUNT and BLOODRAVEN_PITR_AZURE_CONTAINER are required for AzureBlob")
+		}
 	case "PVC":
 		mount := os.Getenv("BLOODRAVEN_PITR_PVC_MOUNT_PATH")
 		if mount == "" {
@@ -1315,7 +1342,7 @@ func pitrDownloadConfigFromEnv() (*sidecar.PITRConfig, error) {
 		}
 		cfg.PVC = &sidecar.PITRPVCConfig{MountPath: mount}
 	default:
-		return nil, fmt.Errorf("BLOODRAVEN_PITR_STORAGE_TYPE=%q; must be S3, PVC or GCS", storageType)
+		return nil, fmt.Errorf("BLOODRAVEN_PITR_STORAGE_TYPE=%q; must be S3, PVC, GCS or AzureBlob", storageType)
 	}
 
 	// Encryption: when the profile enables archive encryption the

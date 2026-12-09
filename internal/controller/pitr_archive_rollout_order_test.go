@@ -234,9 +234,9 @@ func TestPITRArchiveDisabledDetail(t *testing.T) {
 		want    string
 	}{
 		{name: "profileName names no profile", mutate: func(fg *v1beta1.MysqlFailoverGroup) { fg.Spec.Backup.PITR.ProfileName = "does-not-exist" }, listed: true,
-			want: pitrArchiveDisabledPrefix + `spec.backup.pitr.profileName "does-not-exist" names no entry in spec.backup.profiles; set it to an existing S3, PVC or GCS profile`},
+			want: pitrArchiveDisabledPrefix + `spec.backup.pitr.profileName "does-not-exist" names no entry in spec.backup.profiles; set it to an existing S3, PVC, GCS or Azure Blob profile`},
 		{name: "profileName empty", mutate: func(fg *v1beta1.MysqlFailoverGroup) { fg.Spec.Backup.PITR.ProfileName = "" }, listed: true,
-			want: pitrArchiveDisabledPrefix + "spec.backup.pitr.profileName is empty; set it to an existing S3, PVC or GCS profile"},
+			want: pitrArchiveDisabledPrefix + "spec.backup.pitr.profileName is empty; set it to an existing S3, PVC, GCS or Azure Blob profile"},
 		{name: "an existing profile with an invalid destination", mutate: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.Backup.Profiles[0].Storage.S3.EndpointURL = "https://archive.example:notaport"
 		}, listed: true, want: "profile \"nightly\" (spec.backup.pitr.profileName) has no valid archive destination"},

@@ -122,6 +122,10 @@ const (
 	// only when the next Job fails. Present only while a GCS profile names
 	// a credentials Secret.
 	ConditionGCSCredentialsReady = "GCSCredentialsReady"
+	// ConditionAzureBlobCredentialsReady is ConditionGCSCredentialsReady
+	// for Azure Blob: every credentialsSecretName holds exactly one of a
+	// non-empty AZURE_STORAGE_KEY and AZURE_STORAGE_SAS_TOKEN.
+	ConditionAzureBlobCredentialsReady = "AzureBlobCredentialsReady"
 	// ConditionUpdating is True while an ordered update runs, with the
 	// update phase as its reason, and True/OrderedUpdateStalled while it is
 	// stopped on a site whose pod is not Ready; otherwise
