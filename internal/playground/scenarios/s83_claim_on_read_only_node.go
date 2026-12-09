@@ -109,7 +109,8 @@ func s83ProvisionOnReadOnlyNode() runner.Step {
 					ActiveDeadlineSeconds: &deadlineSeconds,
 					// Scheduled, not nodeName: a WaitForFirstConsumer claim is
 					// only provisioned for a pod the scheduler places.
-					NodeSelector: map[string]string{corev1.LabelHostname: node},
+					NodeSelector:     map[string]string{corev1.LabelHostname: node},
+					ImagePullSecrets: mfg.Spec.ImagePullSecrets,
 					Tolerations: []corev1.Toleration{{
 						Key: taint, Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute,
 					}},
