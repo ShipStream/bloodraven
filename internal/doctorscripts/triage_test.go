@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/controller"
 )
@@ -29,12 +31,16 @@ case "$expr" in
   '{.status.plannedFailover.phase}') st phase ;;
   '{.status.plannedFailover.runID}') st pfrun ;;
   '{.status.plannedFailover.result.outcome}') st outcome ;;
+  '{.status.plannedFailover.admission.waitReason}') st wait ;;
+  *'containerStatuses[?(@.name=="mysql")]'*) st mysqlexits ;;
 esac
 exit 0
 `
 
 type triageCase struct {
-	marker, cond, holdRun, phase, pfRun, outcome string
+	marker, cond, holdRun, phase, pfRun, outcome, wait string
+	// mysqlExits is what the pods' mysql container exit query prints.
+	mysqlExits string
 }
 
 func runTriage(t *testing.T, c triageCase, withJQ bool) string {
@@ -51,7 +57,7 @@ func runTriage(t *testing.T, c triageCase, withJQ bool) string {
 		t.Fatal(err)
 	}
 	for name, v := range map[string]string{"marker": c.marker, "cond": c.cond, "holdrun": c.holdRun,
-		"phase": c.phase, "pfrun": c.pfRun, "outcome": c.outcome} {
+		"phase": c.phase, "pfrun": c.pfRun, "outcome": c.outcome, "wait": c.wait, "mysqlexits": c.mysqlExits} {
 		if v == "" {
 			continue
 		}
@@ -131,15 +137,53 @@ func TestTriageReportsHolds(t *testing.T) {
 			notWant: []string{"acknowledge-planned-failover-hold=r1"},
 		},
 		{
-			name:    "malformed marker proves nothing",
-			c:       triageCase{marker: strings.Replace(mrr, `"schemaVersion":1`, `"schemaVersion":2`, 1), phase: "Promoting", pfRun: "r1"},
+			// The operator's hold fails closed (parseHoldMarker), and
+			// bloodraven_automatic_failover_held pages on such a marker.
+			name: "hold marker of a newer schemaVersion still holds",
+			c:    triageCase{marker: strings.Replace(mrr, `"schemaVersion":1`, `"schemaVersion":2`, 1), phase: "Promoting", pfRun: "r1"},
+			want: []string{"🔴 AutomaticFailoverHeld: held by the terminal marker only", "run=r1",
+				"unreadable marker", "acknowledge-planned-failover-hold=r1"},
+		},
+		{
+			name:    "non-hold marker of a newer schemaVersion proves nothing",
+			c:       triageCase{marker: strings.Replace(marker("r1", v1beta1.PlannedFailoverOutcomeSucceeded, ""), `"schemaVersion":1`, `"schemaVersion":2`, 1), phase: "Promoting", pfRun: "r1"},
 			notWant: []string{"🔴", "acknowledge-planned-failover-hold"},
 		},
+		{
+			name:    "malformed marker proves nothing",
+			c:       triageCase{marker: `{"schemaVersion":1,"runID":"","outcome":"ManualRecoveryRequired"}`, phase: "Promoting", pfRun: "r1"},
+			notWant: []string{"🔴", "acknowledge-planned-failover-hold"},
+		},
+		{
+			name:    "a wait the marker ended is not diagnosed",
+			c:       triageCase{marker: marker("r1", v1beta1.PlannedFailoverOutcomeNotStarted, v1beta1.PlannedFailoverReasonStatusStalled), phase: "Admitting", pfRun: "r1", wait: "PeerUnreadable"},
+			notWant: []string{"Waiting because a PrimaryCandidate"},
+		},
+		{
+			name: "a live wait is diagnosed",
+			c:    triageCase{phase: "Admitting", pfRun: "r1", wait: "PeerUnreadable"},
+			want: []string{"Waiting because a PrimaryCandidate"},
+		},
 	} {
+		// Triage reports a hold exactly when the operator enforces one.
+		fg := &v1beta1.MysqlFailoverGroup{}
+		if tc.c.marker != "" {
+			fg.Annotations = map[string]string{v1beta1.PlannedFailoverTerminalAnnotation: tc.c.marker}
+		}
+		if tc.c.holdRun != "" {
+			fg.Status.PlannedFailoverHold = &v1beta1.PlannedFailoverHold{RunID: tc.c.holdRun}
+		}
+		if strings.HasPrefix(tc.c.cond, "True") {
+			fg.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionAutomaticFailoverHeld, Status: metav1.ConditionTrue}}
+		}
+		operatorHolds := controller.PlannedHoldFrom(fg) != nil
 		for _, withJQ := range []bool{true, false} {
 			name := tc.name + map[bool]string{true: " (jq)", false: " (sed)"}[withJQ]
 			t.Run(name, func(t *testing.T) {
 				out := runTriage(t, tc.c, withJQ)
+				if reported := strings.Contains(out, "🔴 AutomaticFailoverHeld"); reported != operatorHolds {
+					t.Errorf("triage reports a hold: %v; the operator holds: %v\n%s", reported, operatorHolds, out)
+				}
 				for _, w := range tc.want {
 					if !strings.Contains(out, w) {
 						t.Errorf("output lacks %q:\n%s", w, out)
@@ -162,7 +206,8 @@ func TestTriageReportsHolds(t *testing.T) {
 func TestTriageReadsCurrentStatusShape(t *testing.T) {
 	e := newRuleEnv(t)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", "{}", false)
-	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.lastFailover.time}{\" target=\"}{.status.lastFailover.target}", "2026-11-05T10:00:00Z target=dc2", false)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.lastFailover.time}*failover-sequence}",
+		"2026-11-05T10:00:00Z|dc2|7|2026-11-05T10:00:00Z|dc2|7 2026-11-05T10:00:00Z dc2", false)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath=*Replication: {.replication}*", "Site: dc1\n  Replication: Lagging\n", false)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath=*EncryptionAtRestReady*", "True AllSitesSealed: all sites sealed", false)
 	e.rule(t, "get mysqlbackups -n orders -l bloodraven.shipstream.io/failover-group=lion -o custom-columns=NAME:.metadata.name,DELETING:.metadata.deletionTimestamp,POLICY:.spec.deletionPolicy,CLEANUP_START:.status.cleanupStartTime,LOCATION:.status.artifactStorage.location,BUCKET:*",
@@ -173,9 +218,31 @@ func TestTriageReadsCurrentStatusShape(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Last Failover:       2026-11-05T10:00:00Z target=dc2",
+		"Failover record:     status: 2026-11-05T10:00:00Z target=dc2 sequence=7; annotations: 2026-11-05T10:00:00Z target=dc2 sequence=7 2026-11-05T10:00:00Z dc2",
 		"Replication: Lagging",
 		"EncryptionAtRestReady: True AllSitesSealed",
 		"s3://bucket/lion/b1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("triage output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// A failover record that reached only the annotations (the status write
+// failed) is shown, with its number, instead of "None".
+func TestTriageShowsAnnotationOnlyFailoverRecord(t *testing.T) {
+	e := newRuleEnv(t)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", "{}", false)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.lastFailover.time}*failover-sequence}",
+		"|||2026-11-05T10:00:00Z|dc2|1 2026-11-05T10:00:00Z dc2", false)
+	out, err := e.run(t, scriptPath("triage.sh"), "-n", "orders", "lion")
+	if err != nil {
+		t.Fatalf("triage.sh failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"Last Failover:       None",
+		"Failover record:     status: none target=none sequence=none; annotations: 2026-11-05T10:00:00Z target=dc2 sequence=1 2026-11-05T10:00:00Z dc2",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("triage output lacks %q:\n%s", want, out)
@@ -292,6 +359,58 @@ func TestTriageReportsPacedRollout(t *testing.T) {
 				}
 			}
 			for _, w := range c.absent {
+				if strings.Contains(out, w) {
+					t.Errorf("triage output contains %q:\n%s", w, out)
+				}
+			}
+		})
+	}
+}
+
+// TestTriageReportsSealedFirstBootRefusal pins that triage.sh shows the
+// mysql container's exit and flags the launcher's sealed first-boot
+// refusals (exit 78) with playbook 58, telling the recoverable reason from
+// the one that needs the claim replaced.
+func TestTriageReportsSealedFirstBootRefusal(t *testing.T) {
+	const pod = "mysql-lion-dc2-abc"
+	for _, tc := range []struct {
+		name          string
+		exits         string
+		want, notWant []string
+	}{
+		{
+			name:    "empty data directory",
+			exits:   pod + " mysql exit: \n" + pod + " mysql last exit: 78 sealed-keyring-uninitialized-datadir: the data directory /var/lib/mysql is empty\n\n",
+			want:    []string{pod + " mysql last exit: 78 sealed-keyring-uninitialized-datadir:", "🟢 Exit 78 sealed-keyring-uninitialized-datadir", "playbook 58"},
+			notWant: []string{"🟠 Exit 78"},
+		},
+		{
+			name:    "residue",
+			exits:   pod + " mysql exit: 78 sealed-keyring-unusable-datadir: the data directory /var/lib/mysql has no mysql directory\n\n" + pod + " mysql last exit: \n",
+			want:    []string{"🟠 Exit 78 sealed-keyring-unusable-datadir", "replace its claim"},
+			notWant: []string{"🟢 Exit 78"},
+		},
+		{
+			name:    "another exit",
+			exits:   pod + " mysql exit: \n" + pod + " mysql last exit: 137 \n",
+			want:    []string{pod + " mysql last exit: 137"},
+			notWant: []string{"Exit 78", "playbook 58"},
+		},
+		{
+			name:    "no exits",
+			exits:   pod + " mysql exit: \n" + pod + " mysql last exit: \n",
+			notWant: []string{"mysql container last exits"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exits := strings.ReplaceAll(tc.exits, `\n`, "\n")
+			out := runTriage(t, triageCase{mysqlExits: exits}, false)
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("triage output lacks %q:\n%s", w, out)
+				}
+			}
+			for _, w := range tc.notWant {
 				if strings.Contains(out, w) {
 					t.Errorf("triage output contains %q:\n%s", w, out)
 				}

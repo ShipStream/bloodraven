@@ -560,11 +560,11 @@ func (s *ultraACtxStore) Write(ctx context.Context, base *v1beta1.MysqlFailoverG
 }
 
 func (s *ultraACtxStore) MarkDeadlineStart(ctx context.Context, base *v1beta1.MysqlFailoverGroup, kind DeadlineKind, runID string,
-	now time.Time) (time.Time, WriteOutcome, error) {
+	now time.Time, sequence int64) (time.Time, WriteOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return time.Time{}, WriteNotCommitted, err
 	}
-	return s.PlannedFailoverStore.MarkDeadlineStart(ctx, base, kind, runID, now)
+	return s.PlannedFailoverStore.MarkDeadlineStart(ctx, base, kind, runID, now, sequence)
 }
 
 func (s *ultraACtxStore) WriteTerminalMarker(ctx context.Context, base *v1beta1.MysqlFailoverGroup, m TerminalMarker) (WriteOutcome, error) {

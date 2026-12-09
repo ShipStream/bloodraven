@@ -101,7 +101,7 @@ func TestMysqlBackupReconciler_RecoversCompletionAfterLogFailure(t *testing.T) {
 	r, c, fg, mb, job := backupMetadataFixture(t, false)
 	var available atomic.Bool
 	var requests atomic.Int32
-	location := "prod_backups/db dumps/metadata"
+	location := "prod_backups/db dumps/ns_ns/metadata"
 	backupMetadataLogs(t, r, func(w http.ResponseWriter, req *http.Request) {
 		requests.Add(1)
 		if !available.Load() {
@@ -186,7 +186,7 @@ func TestMysqlBackupReconciler_RecoversMissingArtifactStorage(t *testing.T) {
 	if err := c.Get(context.Background(), client.ObjectKeyFromObject(mb), mb); err != nil {
 		t.Fatal(err)
 	}
-	if testArtifactLocation(mb) != "prod_backups/db dumps/metadata" {
+	if testArtifactLocation(mb) != "prod_backups/db dumps/ns_ns/metadata" {
 		t.Fatalf("historical successful artifact remains unaddressable: %+v", mb.Status)
 	}
 }
@@ -211,7 +211,7 @@ func TestMysqlBackupReconciler_CompletionFallbackUsesJob(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, c, fg, mb, job := backupMetadataFixture(t, tc.encrypted)
-			location := "prod_backups/db dumps/metadata"
+			location := "prod_backups/db dumps/ns_ns/metadata"
 			if tc.encrypted {
 				location = "s3://bloodraven-backups/" + location + "/"
 			}
@@ -349,7 +349,7 @@ func TestMysqlBackupReconciler_RecoversLocationBeforeFinalization(t *testing.T) 
 			if err := c.Get(context.Background(), client.ObjectKey{Namespace: mb.Namespace, Name: cleanupJobName(mb.Name)}, &cleanup); err != nil {
 				t.Fatal(err)
 			}
-			if done || envMap(cleanup.Spec.Template.Spec.Containers[0].Env)["BLOODRAVEN_OUTPUT_URL"] != "prod_backups/db dumps/metadata" {
+			if done || envMap(cleanup.Spec.Template.Spec.Containers[0].Env)["BLOODRAVEN_OUTPUT_URL"] != "prod_backups/db dumps/ns_ns/metadata" {
 				t.Fatalf("successful artifact released without correct cleanup: done=%v", done)
 			}
 		})
@@ -367,7 +367,7 @@ func TestBackupJobDestinationUsesMainContainer(t *testing.T) {
 					fg = fgWithEncryptedBackup()
 				}
 				profile := fg.Spec.Backup.Profiles[0]
-				want := "prod_backups/db dumps/metadata"
+				want := "prod_backups/db dumps/ns_ns/metadata"
 				if storage == v1beta1.BackupStoragePVC {
 					profile.Storage = v1beta1.BackupStorage{Type: storage, PVC: &v1beta1.PVCStorage{ClaimName: "backups", SubPath: "prod_backups/db dumps"}}
 					want = "/backups/" + want

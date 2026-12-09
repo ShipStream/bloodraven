@@ -10,7 +10,7 @@ import (
 )
 
 // K074/K076: /status and /ws/status carry the failover record in one
-// shape (lastFailover{time, target, promotionGtidExecuted}), and
+// shape (lastFailover{time, target, promotionGtidExecuted, sequence}), and
 // /ws/status carries the ordered update's current phase.
 func TestStatusWireShapesAgree(t *testing.T) {
 	fg := newTestFG()
@@ -21,7 +21,7 @@ func TestStatusWireShapesAgree(t *testing.T) {
 	}
 	at := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
 	tm.mu.Lock()
-	tm.lastFailover, tm.lastFailoverTarget, tm.promotionGtidExecuted = at, "dc2", "uuid:1-10"
+	tm.lastFailover, tm.lastFailoverTarget, tm.promotionGtidExecuted, tm.lastFailoverSequence = at, "dc2", "uuid:1-10", 7
 	tm.mu.Unlock()
 	tm.updater = NewUpdateController(NewFailoverController(testLogger()), testLogger())
 	tm.updater.setPhase("UpdatingReplica")
@@ -47,7 +47,7 @@ func TestStatusWireShapesAgree(t *testing.T) {
 	if err := json.Unmarshal(wsRaw, &ws); err != nil {
 		t.Fatal(err)
 	}
-	want := platform.FailoverRecord{Time: at.Format(time.RFC3339), Target: "dc2", PromotionGtidExecuted: "uuid:1-10"}
+	want := platform.FailoverRecord{Time: at.Format(time.RFC3339), Target: "dc2", PromotionGtidExecuted: "uuid:1-10", Sequence: 7}
 	if rest.LastFailover == nil || *rest.LastFailover != want || ws.LastFailover == nil || *ws.LastFailover != want {
 		t.Fatalf("/status lastFailover %+v, /ws/status %+v; want both %+v", rest.LastFailover, ws.LastFailover, want)
 	}

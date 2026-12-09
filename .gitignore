@@ -25,3 +25,6 @@ site/.data/
 # (internal/playground/scenarios) and the course project test harnesses.
 __pycache__/
 *.py[cod]
+
+# A `go build ./cmd/bloodraven` in the repository root writes this binary.
+/bloodraven

@@ -82,13 +82,23 @@ fi
 # kubectl -o jsonpath tolerates missing keys: an unset field yields an empty
 # string with exit 0, so the || fallbacks below never fire on their own.
 ACTIVE_SITE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.activeSite}' 2>/dev/null || true)
-LAST_FAILOVER=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.lastFailover.time}{" target="}{.status.lastFailover.target}' 2>/dev/null || true)
 TOPOLOGY_GENERATION=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.topologyGeneration}' 2>/dev/null || true)
+# Both copies of the failover record from one read: the status copy, and
+# the annotation copy with its `<sequence> <last-failover> <target>` number.
+# The copy with the higher number is the newer record; a copy without one
+# is ordered by time. Fields are separated by `|`, which none can contain.
+FAILOVER_COPIES=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.lastFailover.time}{"|"}{.status.lastFailover.target}{"|"}{.status.lastFailover.sequence}{"|"}{.metadata.annotations.bloodraven\.shipstream\.io/last-failover}{"|"}{.metadata.annotations.bloodraven\.shipstream\.io/last-failover-target}{"|"}{.metadata.annotations.bloodraven\.shipstream\.io/failover-sequence}' 2>/dev/null || true)
+IFS='|' read -r LF_TIME LF_TARGET LF_SEQUENCE OOB_TIME OOB_TARGET OOB_SEQUENCE <<<"$FAILOVER_COPIES"
+LAST_FAILOVER=""
+if [[ -n "$LF_TIME" || -n "$LF_TARGET" ]]; then LAST_FAILOVER="$LF_TIME target=$LF_TARGET"; fi
 
 echo "Active Primary Site: ${ACTIVE_SITE:-Unknown}"
-if [[ -z "$LAST_FAILOVER" || "$LAST_FAILOVER" == " target=" ]]; then LAST_FAILOVER=""; fi
 echo "Last Failover:       ${LAST_FAILOVER:-None}"
 echo "Topology generation: ${TOPOLOGY_GENERATION:-unavailable}"
+if [[ -n "$LAST_FAILOVER" || -n "$OOB_TIME" || -n "$OOB_TARGET" || -n "$OOB_SEQUENCE" ]]; then
+    echo "Failover record:     status: ${LF_TIME:-none} target=${LF_TARGET:-none} sequence=${LF_SEQUENCE:-none}; annotations: ${OOB_TIME:-none} target=${OOB_TARGET:-none} sequence=${OOB_SEQUENCE:-none}"
+    echo "                     (the higher sequence is the newer record; the annotation's sequence counts only when its time and target match the annotation's)"
+fi
 # status.observedGeneration is the metadata.generation the topology manager
 # has applied; the topology conditions carry the same value. Lower than
 # metadata.generation means the last spec edit is not applied yet and those
@@ -235,9 +245,10 @@ PF_MARKER=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMES
 MARKER_RUN=""
 MARKER_OUTCOME=""
 MARKER_REASON=""
+MARKER_LENIENT=""
 if [[ -n "$PF_MARKER" ]]; then
     # The marker is {"schemaVersion":1,"runID":...,"outcome":...,"reason":...}.
-    # A marker the operator cannot parse proves nothing, so neither do we.
+    # Only a marker the operator reads strictly proves a terminal outcome.
     if command -v jq >/dev/null 2>&1; then
         MARKER_FIELDS=$(printf '%s' "$PF_MARKER" | jq -r 'select(type == "object" and .schemaVersion == 1 and (.runID | type) == "string" and .runID != "") | [.runID, (.outcome // ""), (.reason // "")] | join("|")' 2>/dev/null || true)
     elif [[ "$PF_MARKER" =~ \"schemaVersion\":1[,}] ]]; then
@@ -246,6 +257,26 @@ if [[ -n "$PF_MARKER" ]]; then
         MARKER_FIELDS=""
     fi
     IFS='|' read -r MARKER_RUN MARKER_OUTCOME MARKER_REASON <<<"$MARKER_FIELDS" || true
+    # A hold fails closed in the operator (parseHoldMarker): a marker the
+    # strict read above rejects (a newer schemaVersion, an edited one) still
+    # holds automation when it names a run with outcome
+    # ManualRecoveryRequired, and bloodraven_automatic_failover_held pages on
+    # it. It proves no terminal outcome, so only the hold reads it.
+    if [[ -z "$MARKER_RUN" ]]; then
+        if command -v jq >/dev/null 2>&1; then
+            LENIENT_RUN=$(printf '%s' "$PF_MARKER" | jq -r 'select(type == "object" and (.runID | type) == "string" and (.runID | test("\\S")) and .outcome == "ManualRecoveryRequired") | .runID' 2>/dev/null || true)
+        elif [[ "$PF_MARKER" =~ \"outcome\":\"ManualRecoveryRequired\" ]]; then
+            LENIENT_RUN=$(printf '%s' "$PF_MARKER" | sed -n 's/.*"runID":"\([^"]*[^"[:space:]][^"]*\)".*/\1/p')
+        else
+            LENIENT_RUN=""
+        fi
+        if [[ -n "$LENIENT_RUN" ]]; then
+            MARKER_RUN="$LENIENT_RUN"
+            MARKER_OUTCOME="ManualRecoveryRequired"
+            MARKER_REASON="<unreadable marker: not written by this operator release>"
+            MARKER_LENIENT=1
+        fi
+    fi
 fi
 HOLD=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{range .status.conditions[?(@.type=="AutomaticFailoverHeld")]}{.status}{" "}{.reason}{end}' 2>/dev/null || true)
 HOLD_RECORD=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.plannedFailoverHold.runID}{" reason="}{.status.plannedFailoverHold.reason}{" "}{.status.plannedFailoverHold.sourceSite}{"->"}{.status.plannedFailoverHold.targetSite}{" ambiguousSites="}{.status.plannedFailoverHold.ambiguousSites}' 2>/dev/null || true)
@@ -264,7 +295,7 @@ if [[ "$HOLD" == True* || -n "$HOLD_RUN" ]]; then
     fi
     echo "  Emergency failover, split-brain resolution, the re-assert, ordered updates, rotations, recovery and DNS reconcile are held for this group."
     if [[ -n "$HOLD_RUN" ]]; then
-        echo "  Resolve the split brain by hand, then (with approval) kubectl bloodraven ack-planned-failover-hold $MFG_NAME -n $NAMESPACE, or annotate bloodraven.shipstream.io/acknowledge-planned-failover-hold=$HOLD_RUN: see playbook 38."
+        echo "  Resolve the split brain by hand, then (with approval) kubectl bloodraven ack-planned-failover-hold $MFG_NAME -n $NAMESPACE --run-id $HOLD_RUN, or annotate bloodraven.shipstream.io/acknowledge-planned-failover-hold=$HOLD_RUN: see playbook 38."
     else
         echo "  The condition names no run (no status.plannedFailoverHold): no acknowledgement can clear it; see playbook 38."
     fi
@@ -283,7 +314,7 @@ if [[ -n "$PF_PHASE" ]]; then
     fi
     # The marker's outcome is the run's outcome when it names this run and
     # the status result has not been written yet.
-    if [[ -z "$PF_OUTCOME" && -n "$MARKER_RUN" && "$MARKER_RUN" == "$PF_RUN" ]]; then
+    if [[ -z "$PF_OUTCOME" && -z "${MARKER_LENIENT:-}" && -n "$MARKER_RUN" && "$MARKER_RUN" == "$PF_RUN" ]]; then
         PF_OUTCOME="$MARKER_OUTCOME"
     fi
     case "$PF_OUTCOME" in
@@ -295,7 +326,8 @@ if [[ -n "$PF_PHASE" ]]; then
             echo "  The run may have written to the target and could not explain the result; automation is held: see playbook 38."
             echo "  With reason=SourceUnfenced the source restarted on older data and is writable: the message names the transactions it lost. Do not reclone a site that holds them (playbook 38, \"The source lost transactions\")." ;;
     esac
-    if [[ "$PF_PHASE" == "Admitting" && "$PF_WAIT" == "PeerUnreadable" ]]; then
+    # admission.waitReason is stale once a terminal marker has ended the run.
+    if [[ "$PF_PHASE" == "Admitting" && "$PF_WAIT" == "PeerUnreadable" && ! ( -n "$MARKER_RUN" && "$MARKER_RUN" == "$PF_RUN" ) ]]; then
         echo "  Waiting because a PrimaryCandidate or DisasterRecovery site does not answer. Planned failovers are strict: it ends NotStarted/AdmissionTimeout after 2 minutes unless the site answers."
     fi
 fi
@@ -340,6 +372,22 @@ fi
 echo ""
 echo "--- 5. Pod Health & Restarts ---"
 kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" -o wide 2>/dev/null || echo "No pods found."
+# The mysql container's last exit, with its termination message: a
+# CrashLoopBackOff alone does not say why. Exit code 78 with a
+# sealed-keyring-* reason is the launcher refusing a sealed first boot.
+MYSQL_EXITS=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" mysql exit: "}{range .status.containerStatuses[?(@.name=="mysql")]}{.state.terminated.exitCode}{" "}{.state.terminated.message}{end}{"\n"}{.metadata.name}{" mysql last exit: "}{range .status.containerStatuses[?(@.name=="mysql")]}{.lastState.terminated.exitCode}{" "}{.lastState.terminated.message}{end}{"\n"}{end}' 2>/dev/null \
+    | grep -E ' mysql (last )?exit: [0-9]' | awk '{ print substr($0, 1, 400) }' || true)
+if [[ -n "$MYSQL_EXITS" ]]; then
+    echo "mysql container last exits:"
+    echo "$MYSQL_EXITS" | sed 's/^/  /'
+    if grep -q 'exit: 78 sealed-keyring-uninitialized-datadir:' <<<"$MYSQL_EXITS"; then
+        echo "  🟢 Exit 78 sealed-keyring-uninitialized-datadir: a sealed site lost its data volume and its pod refuses to initialize it on the read-only keyring. The operator normally auto-clones it within minutes; if it does not, see playbook 58."
+    fi
+    if grep -q 'exit: 78 sealed-keyring-unusable-datadir:' <<<"$MYSQL_EXITS"; then
+        echo "  🟠 Exit 78 sealed-keyring-unusable-datadir: a sealed site's data directory holds files but no mysql directory (or cannot be listed). The operator does not recover it by itself: replace its claim, see playbook 58."
+    fi
+fi
 
 echo ""
 echo "--- 6. Recent Anomalous Events (Last 10) ---"
@@ -384,7 +432,7 @@ echo ""
 echo "--- 8. Backup Completion Metadata ---"
 kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o 'jsonpath={range .status.backupSchedules[*]}Schedule: {.name}{"\t"}RetryConflict: {.retryConflict}{"\n"}{end}' 2>/dev/null || echo "Backup schedule status unavailable."
 # Project public fields only; never dump credential or passphrase env/volumes.
-kubectl get mysqlbackups -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME" -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,PHASE:.status.phase,ATTEMPT:.status.attempt,LAUNCH_ATTEMPT:.metadata.annotations.bloodraven\.shipstream\.io/backup-attempt,RETRY_OF:.metadata.labels.bloodraven\.shipstream\.io/backup-retry-of,ROOT:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root,ROOT_UID:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root-uid,JOB:.status.jobName,LOCATION:.status.artifactStorage.location,FG_UID:.status.failoverGroupUID,PITR_ARCHIVE_ID:.status.pitrArchiveID,METADATA:.status.conditions[?(@.type=="MetadataComplete")].status,REASON:.status.conditions[?(@.type=="MetadataComplete")].reason' 2>/dev/null || echo "Backup status unavailable."
+kubectl get mysqlbackups -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME" -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,PHASE:.status.phase,ATTEMPT:.status.attempt,LAUNCH_ATTEMPT:.metadata.annotations.bloodraven\.shipstream\.io/backup-attempt,RETRY_OF:.metadata.labels.bloodraven\.shipstream\.io/backup-retry-of,ROOT:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root,ROOT_UID:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root-uid,JOB:.status.jobName,LOCATION:.status.artifactStorage.location,FG_UID:.status.failoverGroupUID,PITR_ARCHIVE_ID:.status.pitrArchiveID,METADATA:.status.conditions[?(@.type=="MetadataComplete")].status,REASON:.status.conditions[?(@.type=="MetadataComplete")].reason,RETENTION:.spec.retentionPolicy,KEPT_PAST_RETENTION:.status.conditions[?(@.type=="KeptPastRetention")].status' 2>/dev/null || echo "Backup status unavailable."
 kubectl get jobs -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME,bloodraven.shipstream.io/resource=backup" -o 'custom-columns=NAME:.metadata.name,OWNER_UID:.metadata.ownerReferences[*].uid,SUCCEEDED:.status.succeeded,CONTAINERS:.spec.template.spec.containers[*].name,STORAGE:.spec.template.spec.containers[*].env[?(@.name=="BLOODRAVEN_STORAGE_TYPE")].value,OUTPUT:.spec.template.spec.containers[*].env[?(@.name=="BLOODRAVEN_OUTPUT_URL")].value,BUCKET:.spec.template.spec.containers[*].env[?(@.name=="BLOODRAVEN_S3_BUCKET")].value' 2>/dev/null || echo "Backup Job inputs unavailable."
 echo "Artifact cleanup (Terminating backups show DELETING; CLEANUP is the ArtifactCleanup reason):"
 kubectl get mysqlbackups -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME" -o 'custom-columns=NAME:.metadata.name,DELETING:.metadata.deletionTimestamp,POLICY:.spec.deletionPolicy,CLEANUP_START:.status.cleanupStartTime,LOCATION:.status.artifactStorage.location,BUCKET:.status.artifactStorage.bucket,CLAIM:.status.artifactStorage.claimName,CLEANUP:.status.conditions[?(@.type=="ArtifactCleanup")].reason,MESSAGE:.status.conditions[?(@.type=="ArtifactCleanup")].message' 2>/dev/null || echo "Artifact cleanup status unavailable."

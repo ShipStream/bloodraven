@@ -62,6 +62,10 @@ type MysqlBackupVerificationReconciler struct {
 	// graceClock says when a terminal verification's
 	// terminalRetentionGrace starts.
 	graceClock retentionGraceClock
+
+	// ownerRefs rewrites owner references that name the verification
+	// through shipstream.io/v1alpha1 (owner_refs.go).
+	ownerRefs ownerRefRewriter
 }
 
 // +kubebuilder:rbac:groups=shipstream.io,resources=mysqlbackupverifications,verbs=get;list;watch;create;update;patch;delete
@@ -75,7 +79,7 @@ type MysqlBackupVerificationReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
 
-func (r *MysqlBackupVerificationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *MysqlBackupVerificationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	logger := log.FromContext(ctx).WithValues("mysqlbackupverification", req.NamespacedName)
 
 	var v v1beta1.MysqlBackupVerification
@@ -112,6 +116,15 @@ func (r *MysqlBackupVerificationReconciler) Reconcile(ctx context.Context, req c
 		}
 		return ctrl.Result{}, nil
 	}
+
+	// Owner references that still name it through v1alpha1
+	// (owner_refs.go). Not on the deletion path above: the garbage
+	// collector still resolves v1alpha1, and finalizing must not wait.
+	sweep := r.ownerRefs.run(ctx, r.Client, r.APIReader, &v, verificationOwnerRefSources)
+	if sweep.patched {
+		return ctrl.Result{RequeueAfter: ownerRefSettleDelay}, nil
+	}
+	defer func() { result = sweep.result(result, retErr) }()
 
 	// Stamp finalizer + labels on first encounter.
 	if !controllerutil.ContainsFinalizer(&v, v1beta1.MysqlBackupVerificationFinalizer) {
@@ -572,7 +585,13 @@ func (r *MysqlBackupVerificationReconciler) resolveBackup(ctx context.Context, v
 	); err != nil {
 		return nil, fmt.Errorf("list backups: %w", err)
 	}
-	var best *v1beta1.MysqlBackup
+	// A point-in-time verification prefers the newest backup under the
+	// profile's retention to a kept one (spec.retentionPolicy Keep): the
+	// binlog cutoff ignores kept backups, so the binlogs after a kept
+	// backup that finished last but started before the others may be
+	// gone. A kept backup is picked only when it is the only candidate.
+	preferRetained := v.Spec.PointInTime != nil
+	var best, bestKept *v1beta1.MysqlBackup
 	for i := range list.Items {
 		b := &list.Items[i]
 		if b.Status.Phase != v1beta1.BackupPhaseSucceeded || !b.DeletionTimestamp.IsZero() {
@@ -581,9 +600,18 @@ func (r *MysqlBackupVerificationReconciler) resolveBackup(ctx context.Context, v
 		if b.Status.CompletionTime == nil {
 			continue
 		}
+		if preferRetained && b.KeptByPolicy() {
+			if bestKept == nil || b.Status.CompletionTime.After(bestKept.Status.CompletionTime.Time) {
+				bestKept = b
+			}
+			continue
+		}
 		if best == nil || b.Status.CompletionTime.After(best.Status.CompletionTime.Time) {
 			best = b
 		}
+	}
+	if best == nil {
+		best = bestKept
 	}
 	if best == nil {
 		return nil, fmt.Errorf("no Succeeded MysqlBackup found for group=%s, profile=%s",

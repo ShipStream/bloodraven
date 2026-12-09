@@ -29,6 +29,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	kubetesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -551,7 +552,7 @@ func TestDeployAPIUnstableAndFreshSnapshot(t *testing.T) {
 		t.Fatalf("stale snapshot returned: %v", response)
 	}
 	wantHealth := map[string]any{"ready": false, "degradedReason": "ReplicaDown", "replicationRunning": false, "replicationLagSeconds": float64(9), "recoveryPending": true}
-	wantOperations := map[string]any{"plannedFailover": map[string]any{"phase": string(v1beta1.PlannedFailoverPhaseDeferred), "outcome": "", "reason": "DeploymentHold"}, "updatePhase": "UpdatingReplicas", "restoreInPlace": string(v1beta1.RestoreInPlaceSucceeded), "dragonflyUpgrade": string(v1beta1.DragonflyUpgradePhaseSucceeded)}
+	wantOperations := map[string]any{"plannedFailover": map[string]any{"runID": "run-1", "phase": string(v1beta1.PlannedFailoverPhaseDeferred), "outcome": "", "reason": "DeploymentHold"}, "updatePhase": "UpdatingReplicas", "restoreInPlace": string(v1beta1.RestoreInPlaceSucceeded), "dragonflyUpgrade": string(v1beta1.DragonflyUpgradePhaseSucceeded)}
 	if !reflect.DeepEqual(response["health"], wantHealth) || !reflect.DeepEqual(response["operations"], wantOperations) {
 		t.Fatalf("persisted fields missing: %v", response)
 	}
@@ -562,7 +563,8 @@ func TestDeployAPIUnstableAndFreshSnapshot(t *testing.T) {
 // a reason belongs to the run's current phase (an admission reason is not
 // reported after admission), a terminal run reports its result (even an
 // empty reason), and a terminal marker naming the run wins over a stale
-// live phase.
+// live phase. runID and waitReason are optional keys, present only when
+// set; waitReason is reported only while the run waits for admission.
 func TestPlannedFailoverOperationProjection(t *testing.T) {
 	marker := func(runID string, outcome v1beta1.PlannedFailoverOutcome, reason v1beta1.PlannedFailoverReason) map[string]string {
 		return map[string]string{v1beta1.PlannedFailoverTerminalAnnotation: controller.TerminalMarker{RunID: runID, Outcome: outcome, Reason: reason}.String()}
@@ -576,41 +578,54 @@ func TestPlannedFailoverOperationProjection(t *testing.T) {
 		"no run": {want: map[string]string{"phase": "", "outcome": "", "reason": ""}},
 		"admitting reports its wait reason": {
 			pf:   &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseAdmitting, Admission: waited},
-			want: map[string]string{"phase": "Admitting", "outcome": "", "reason": "PeerUnreadable"},
+			want: map[string]string{"runID": "r1", "phase": "Admitting", "outcome": "", "reason": "PeerUnreadable", "waitReason": "PeerUnreadable"},
+		},
+		"admitting before a wait is recorded": {
+			pf:   &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseAdmitting, Admission: &v1beta1.PlannedFailoverAdmission{}},
+			want: map[string]string{"runID": "r1", "phase": "Admitting", "outcome": "", "reason": ""},
 		},
 		"deferred reports its defer reason": {
 			pf: &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseDeferred,
 				Admission: &v1beta1.PlannedFailoverAdmission{DeferReason: v1beta1.PlannedFailoverDeferCooldownActive}},
-			want: map[string]string{"phase": "Deferred", "outcome": "", "reason": "CooldownActive"},
+			want: map[string]string{"runID": "r1", "phase": "Deferred", "outcome": "", "reason": "CooldownActive"},
+		},
+		"deferred with a refused admission reservation reports both": {
+			pf: &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseDeferred,
+				Admission: &v1beta1.PlannedFailoverAdmission{DeferReason: v1beta1.PlannedFailoverDeferDeploymentHold, WaitReason: v1beta1.PlannedFailoverWaitUpdateInFlight}},
+			want: map[string]string{"runID": "r1", "phase": "Deferred", "outcome": "", "reason": "DeploymentHold", "waitReason": "UpdateInFlight"},
 		},
 		"a live phase drops the admission reason": {
 			pf:   &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseWaitingForLag, Admission: waited},
-			want: map[string]string{"phase": "WaitingForLag", "outcome": "", "reason": ""},
+			want: map[string]string{"runID": "r1", "phase": "WaitingForLag", "outcome": "", "reason": ""},
 		},
 		"succeeded with an empty reason is not the admission reason": {
 			pf: &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseSucceeded, Admission: waited,
 				Result: &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeSucceeded}},
-			want: map[string]string{"phase": "Succeeded", "outcome": "Succeeded", "reason": ""},
+			want: map[string]string{"runID": "r1", "phase": "Succeeded", "outcome": "Succeeded", "reason": ""},
 		},
 		"failed reports its result reason": {
 			pf: &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseFailed, Admission: waited,
 				Result: &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeRolledBack, Reason: v1beta1.PlannedFailoverReasonLagTimeout}},
-			want: map[string]string{"phase": "Failed", "outcome": "RolledBack", "reason": "LagTimeout"},
+			want: map[string]string{"runID": "r1", "phase": "Failed", "outcome": "RolledBack", "reason": "LagTimeout"},
 		},
 		"a matching marker ends a live-looking run": {
-			pf:          &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseWaitingForLag},
-			annotations: marker("r1", v1beta1.PlannedFailoverOutcomeRolledBack, v1beta1.PlannedFailoverReasonLagTimeout),
-			want:        map[string]string{"phase": "Failed", "outcome": "RolledBack", "reason": "LagTimeout"},
+			pf:          &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhaseAdmitting, Admission: waited},
+			annotations: marker("r1", v1beta1.PlannedFailoverOutcomeNotStarted, v1beta1.PlannedFailoverReasonStatusStalled),
+			want:        map[string]string{"runID": "r1", "phase": "Failed", "outcome": "NotStarted", "reason": "StatusStalled"},
 		},
 		"a matching success marker": {
 			pf:          &v1beta1.PlannedFailoverStatus{RunID: "r1", Phase: v1beta1.PlannedFailoverPhasePublishing},
 			annotations: marker("r1", v1beta1.PlannedFailoverOutcomeSucceeded, ""),
-			want:        map[string]string{"phase": "Succeeded", "outcome": "Succeeded", "reason": ""},
+			want:        map[string]string{"runID": "r1", "phase": "Succeeded", "outcome": "Succeeded", "reason": ""},
 		},
 		"another run's marker is ignored": {
 			pf:          &v1beta1.PlannedFailoverStatus{RunID: "r2", Phase: v1beta1.PlannedFailoverPhaseWaitingForLag},
 			annotations: marker("r1", v1beta1.PlannedFailoverOutcomeRolledBack, v1beta1.PlannedFailoverReasonLagTimeout),
-			want:        map[string]string{"phase": "WaitingForLag", "outcome": "", "reason": ""},
+			want:        map[string]string{"runID": "r2", "phase": "WaitingForLag", "outcome": "", "reason": ""},
+		},
+		"a block without a runID has no runID key": {
+			pf:   &v1beta1.PlannedFailoverStatus{Phase: v1beta1.PlannedFailoverPhaseFailed},
+			want: map[string]string{"phase": "Failed", "outcome": "", "reason": ""},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -619,6 +634,40 @@ func TestPlannedFailoverOperationProjection(t *testing.T) {
 			fg.Status.PlannedFailover = tc.pf
 			if got := plannedFailoverOperation(fg); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("plannedFailoverOperation = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPlannedFailoverOperationJSON pins the wire shape of
+// operations.plannedFailover: phase, outcome and reason are always present,
+// runID and waitReason only when set.
+func TestPlannedFailoverOperationJSON(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pf   *v1beta1.PlannedFailoverStatus
+		want string
+	}{
+		"no run": {want: `{"outcome":"","phase":"","reason":""}`},
+		"admitting": {
+			pf: &v1beta1.PlannedFailoverStatus{RunID: "6f1c2a4e", Phase: v1beta1.PlannedFailoverPhaseAdmitting,
+				Admission: &v1beta1.PlannedFailoverAdmission{WaitReason: v1beta1.PlannedFailoverWaitTargetNotReady}},
+			want: `{"outcome":"","phase":"Admitting","reason":"TargetNotReady","runID":"6f1c2a4e","waitReason":"TargetNotReady"}`,
+		},
+		"failed": {
+			pf: &v1beta1.PlannedFailoverStatus{RunID: "6f1c2a4e", Phase: v1beta1.PlannedFailoverPhaseFailed,
+				Result: &v1beta1.PlannedFailoverResult{Outcome: v1beta1.PlannedFailoverOutcomeManualRecoveryRequired, Reason: v1beta1.PlannedFailoverReasonForeignWritable}},
+			want: `{"outcome":"ManualRecoveryRequired","phase":"Failed","reason":"ForeignWritable","runID":"6f1c2a4e"}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fg := &v1beta1.MysqlFailoverGroup{}
+			fg.Status.PlannedFailover = tc.pf
+			got, err := json.Marshal(plannedFailoverOperation(fg))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("operations.plannedFailover = %s; want %s", got, tc.want)
 			}
 		})
 	}
@@ -805,7 +854,7 @@ func TestDeployGroupResponseReplicationRunning(t *testing.T) {
 	}
 	running := func(fg *v1beta1.MysqlFailoverGroup) (bool, int64) {
 		t.Helper()
-		health := deployGroupResponse(fg, nil, "")["health"].(map[string]any)
+		health := deployGroupResponse(fg, nil, "", nil)["health"].(map[string]any)
 		return health["replicationRunning"].(bool), health["replicationLagSeconds"].(int64)
 	}
 	for _, tc := range []struct {
@@ -871,4 +920,149 @@ func TestDeployAPIIgnoresActiveSiteSourceConvergence(t *testing.T) {
 		t.Fatalf("follower's Pending did not set recoveryPending: %v", health)
 	}
 	f.grant(t, "migration", "op2", "tenant", 30, 423)
+}
+
+// TestDeployAPINonActiveRecovery pins #323 over the HTTP path: a divergent
+// old primary awaiting its reclone gates the group by default, and with
+// spec.deployment.admitDuringNonActiveRecovery the group is stable, lists
+// the site in nonActiveRecovery, keeps health.recoveryPending, and grants
+// leases. nonActiveRecovery is an empty list otherwise, never null.
+func TestDeployAPINonActiveRecovery(t *testing.T) {
+	f := newDeployAPIFixture(t)
+	response := f.request(t, "GET", deployTestPath, "", "", 200)
+	if got, ok := response["nonActiveRecovery"].([]any); !ok || len(got) != 0 {
+		t.Fatalf("healthy group: nonActiveRecovery = %#v, want []", response["nonActiveRecovery"])
+	}
+
+	f.group.Status.Sites[0].ServerUUID = "11111111-1111-4111-8111-111111111111"
+	pdx := &f.group.Status.Sites[1]
+	pdx.LastProbeAnswer = v1beta1.SiteProbeAnswerReadOnly
+	pdx.Replication, pdx.RecoveryState, pdx.DivergenceDetectedBy = v1beta1.SiteReplicationBroken, v1beta1.RecoveryStateBlocked, v1beta1.DivergenceDetectorOldPrimaryRecovery
+	pdx.DivergentGtid = "3e11fa47-71ca-11e1-9e33-c80aa9429562:46"
+	f.group.Status.Conditions = []metav1.Condition{
+		{Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse, Reason: v1beta1.ReasonReplicationUnhealthy, LastTransitionTime: metav1.NewTime(f.now)},
+		{Type: v1beta1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonDivergentTransactions, LastTransitionTime: metav1.NewTime(f.now)},
+		{Type: v1beta1.ConditionRecoveryPending, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonDivergentTransactions, LastTransitionTime: metav1.NewTime(f.now)},
+	}
+	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	response = f.request(t, "GET", deployTestPath, "", "", 200)
+	if response["stable"] != false || response["unstableReason"] != v1beta1.ReasonDivergentTransactions {
+		t.Fatalf("policy off: %v", response)
+	}
+	if got, ok := response["nonActiveRecovery"].([]any); !ok || len(got) != 0 {
+		t.Fatalf("policy off: nonActiveRecovery = %#v, want []", response["nonActiveRecovery"])
+	}
+	f.grant(t, "migration", "op1", "tenant", 30, 423)
+
+	f.group.Spec.Deployment = &v1beta1.DeploymentAPISpec{AdmitDuringNonActiveRecovery: true}
+	if err := f.client.Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	response = f.request(t, "GET", deployTestPath, "", "", 200)
+	if response["stable"] != true || response["unstableReason"] != "" {
+		t.Fatalf("policy on: %v", response)
+	}
+	want := []any{map[string]any{"site": "pdx", "reason": string(v1beta1.RecoveryStateBlocked)}}
+	if !reflect.DeepEqual(response["nonActiveRecovery"], want) {
+		t.Fatalf("policy on: nonActiveRecovery = %#v, want %#v", response["nonActiveRecovery"], want)
+	}
+	if health := response["health"].(map[string]any); health["recoveryPending"] != true || health["replicationRunning"] != false {
+		t.Fatalf("policy on: health hides the recovery: %v", health)
+	}
+	f.grant(t, "migration", "op1", "tenant", 30, 201)
+
+	// An unreachable replica is waived too. health.recoveryPending keeps
+	// its narrower meaning and is false: nonActiveRecovery is the signal.
+	if err := f.client.Get(context.Background(), client.ObjectKeyFromObject(f.group), f.group); err != nil {
+		t.Fatal(err)
+	}
+	pdx = &f.group.Status.Sites[1]
+	pdx.State, pdx.Replication, pdx.RecoveryState, pdx.DivergenceDetectedBy, pdx.DivergentGtid = v1beta1.SiteStateUnreachable, v1beta1.SiteReplicationUnknown, "", "", ""
+	f.group.Status.Conditions = []metav1.Condition{
+		{Type: v1beta1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonHealthy, LastTransitionTime: metav1.NewTime(f.now)},
+		{Type: v1beta1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonSiteUnhealthy, LastTransitionTime: metav1.NewTime(f.now)},
+	}
+	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	response = f.request(t, "GET", deployTestPath, "", "", 200)
+	want = []any{map[string]any{"site": "pdx", "reason": v1beta1.UnstableReasonSiteNotReady}}
+	if response["stable"] != true || !reflect.DeepEqual(response["nonActiveRecovery"], want) {
+		t.Fatalf("unreachable replica: %v", response)
+	}
+	if health := response["health"].(map[string]any); health["recoveryPending"] != false || health["replicationRunning"] != false || health["degradedReason"] != v1beta1.ReasonSiteUnhealthy {
+		t.Fatalf("unreachable replica: health = %v, want recoveryPending false with the outage in replicationRunning and degradedReason", health)
+	}
+}
+
+// TestDeployAPIActiveSiteObservation pins #324: the group GET reports the
+// active site's server_uuid and executed set, from the topology manager's
+// latest poll when it names the same site as status.activeSite and from
+// status.sites[] otherwise, never another site's.
+func TestDeployAPIActiveSiteObservation(t *testing.T) {
+	f := newDeployAPIFixture(t)
+	seen := metav1.NewTime(time.Date(2026, 9, 9, 11, 59, 58, 0, time.UTC))
+	f.group.Status.Sites[0].ServerUUID = "uuid-iad"
+	f.group.Status.Sites[0].GtidExecuted = "uuid-iad:1-10"
+	f.group.Status.Sites[0].LastSeenTime = &seen
+	f.group.Status.Sites[1].ServerUUID = "uuid-pdx"
+	f.group.Status.Sites[1].GtidExecuted = "uuid-iad:1-9"
+	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	observation := func() map[string]any {
+		t.Helper()
+		return f.request(t, "GET", deployTestPath, "", "", 200)["activeSiteObservation"].(map[string]any)
+	}
+	want := func(got map[string]any, uuid, gtid, at string) {
+		t.Helper()
+		if got["serverUUID"] != uuid || got["gtidExecuted"] != gtid || got["observedAt"] != at || len(got) != 3 {
+			t.Fatalf("activeSiteObservation = %v, want serverUUID %q gtidExecuted %q observedAt %q", got, uuid, gtid, at)
+		}
+	}
+
+	// No topology manager: status.sites[], at its lastSeenTime.
+	want(observation(), "uuid-iad", "uuid-iad:1-10", "2026-09-09T11:59:58Z")
+
+	sampledAt := time.Date(2026, 9, 9, 11, 59, 59, 500_000_000, time.UTC)
+	live := controller.ActiveSiteSample{Site: "iad", ServerUUID: "uuid-iad", GtidExecuted: "uuid-iad:1-12", ObservedAt: sampledAt}
+	var gotKey types.NamespacedName
+	f.api.activeSample = func(nn types.NamespacedName) (controller.ActiveSiteSample, bool) {
+		gotKey = nn
+		return live, true
+	}
+	want(observation(), "uuid-iad", "uuid-iad:1-12", "2026-09-09T11:59:59.5Z")
+	if gotKey != (types.NamespacedName{Namespace: "database-ns", Name: "orders"}) {
+		t.Fatalf("sample asked for %v", gotKey)
+	}
+
+	// A read that found an empty set (no transaction yet) is a read: it
+	// has an observedAt. From status, an empty set cannot be told from a
+	// site that was not read, so it has none (below).
+	live.GtidExecuted = ""
+	want(observation(), "uuid-iad", "", "2026-09-09T11:59:59.5Z")
+	live.GtidExecuted = "uuid-iad:1-12"
+
+	// The manager names another site than status: status wins.
+	live.Site = "pdx"
+	want(observation(), "uuid-iad", "uuid-iad:1-10", "2026-09-09T11:59:58Z")
+
+	// No set in status: no set and no time, the server_uuid stays.
+	f.api.activeSample = nil
+	f.group.Status.Sites[0].GtidExecuted = ""
+	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
+	want(observation(), "uuid-iad", "", "")
+}
+
+func TestActiveSiteObservationWithoutActiveSite(t *testing.T) {
+	fg := &v1beta1.MysqlFailoverGroup{}
+	fg.Status.Sites = []v1beta1.SiteStatus{{Name: "iad", ServerUUID: "u", GtidExecuted: "u:1"}}
+	got := activeSiteObservation(fg, &controller.ActiveSiteSample{Site: "iad", ServerUUID: "u", GtidExecuted: "u:1-2", ObservedAt: time.Now()})
+	if got["serverUUID"] != "" || got["gtidExecuted"] != "" || got["observedAt"] != "" {
+		t.Fatalf("activeSiteObservation without an active site = %v", got)
+	}
 }

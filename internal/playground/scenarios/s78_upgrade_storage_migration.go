@@ -13,6 +13,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -49,7 +50,21 @@ type s78Object struct {
 
 type s78Run struct {
 	before map[string]s78Object
+	// ownerRef is the dependent s78DryRun creates with an owner reference
+	// through shipstream.io/v1alpha1 that only the command rewrites.
+	ownerRef *unstructured.Unstructured
 }
+
+// s78OwnerRefConfigMap is that dependent's name. Its owner is the
+// MysqlDatabase upgrade-e2e.sh creates: the operator rewrites references
+// to groups, backups and verifications, never to a MysqlDatabase, so the
+// command's step 6 is the only writer that can change it.
+const (
+	s78OwnerRefConfigMap = "s78-owner-reference"
+	s78OwnerRefDatabase  = "upgrade-e2e"
+)
+
+var s78ConfigMaps = corev1.SchemeGroupVersion.WithResource("configmaps")
 
 var (
 	s78Mu   sync.Mutex
@@ -101,6 +116,7 @@ func scenario78UpgradeStorageMigration() runner.Scenario {
 			"the e2e `upgrade` job runs it by name",
 		Timeout:        15 * time.Minute,
 		CleanupTimeout: time.Minute,
+		Cleanup:        s78Cleanup,
 		Precheck:       s78Precheck,
 		Steps: []runner.Step{
 			{Phase: runner.PhaseVerify, Name: "the upgraded operator's check at start passed on the previous release's objects", Do: s78VerifyStartupCheck},
@@ -254,12 +270,21 @@ func s78DryRun(ctx context.Context, env *runner.Env) error {
 	if err != nil {
 		return err
 	}
+	if err := s78CreateOwnerRefDependent(ctx, env, run); err != nil {
+		return err
+	}
 	out, err := s78Command(ctx, env, " --dry-run")
 	if err != nil {
 		return err
 	}
 	if !strings.Contains(out, "all conform") || !strings.Contains(out, "Dry run:") {
 		return fmt.Errorf("the dry run did not report that every object conforms and that it changed nothing:\n%s", out)
+	}
+	if want := fmt.Sprintf("would rewrite: ConfigMap %s/%s", env.Namespace, s78OwnerRefConfigMap); !strings.Contains(out, want) {
+		return fmt.Errorf("the dry run does not list the dependent that names its owner through %s (%q):\n%s", v1beta1.DeprecatedGroupVersion, want, out)
+	}
+	if err := s78CheckOwnerRefDependent(ctx, env, run, v1beta1.DeprecatedGroupVersion.String()); err != nil {
+		return fmt.Errorf("after the dry run: %w", err)
 	}
 	storedAfter, _, err := s78StoredVersions(ctx, env)
 	if err != nil {
@@ -281,6 +306,12 @@ func s78Migrate(ctx context.Context, env *runner.Env) error {
 	}
 	if !strings.Contains(out, "Done. Every Bloodraven object is stored as shipstream.io/v1beta1.") {
 		return fmt.Errorf("migrate-storage did not report that it finished:\n%s", out)
+	}
+	if !strings.Contains(out, "Every owner reference to a Bloodraven object, on the kinds the operator creates, names shipstream.io/v1beta1.") {
+		return fmt.Errorf("migrate-storage did not report its owner references current:\n%s", out)
+	}
+	if err := s78CheckOwnerRefDependent(ctx, env, s78State(env), v1beta1.GroupVersion.String()); err != nil {
+		return fmt.Errorf("after the migration: %w", err)
 	}
 	env.Capture.Measure(fmt.Sprintf("migrate-storage took %s for %d objects", time.Since(started).Round(100*time.Millisecond), len(s78State(env).before)))
 	return nil
@@ -353,4 +384,74 @@ func s78VerifyIdempotentAndHealthy(ctx context.Context, env *runner.Env) error {
 			return mfg.Status.ActiveSite != "", fmt.Sprintf("activeSite=%q", mfg.Status.ActiveSite), nil
 		})
 	return err
+}
+
+// s78CreateOwnerRefDependent creates a ConfigMap owned by the MysqlDatabase
+// through shipstream.io/v1alpha1, as v1.7.0 wrote owner references, so that
+// the command's own step 6 is exercised: scenario 74 left no stale
+// reference that the operator rewrites.
+func s78CreateOwnerRefDependent(ctx context.Context, env *runner.Env, run *s78Run) error {
+	dyn, err := s78Dynamic(env)
+	if err != nil {
+		return err
+	}
+	db, err := dyn.Resource(v1beta1.GroupVersion.WithResource("mysqldatabases")).Namespace(env.Namespace).Get(ctx, s78OwnerRefDatabase, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read the MysqlDatabase %s that owns the owner reference fixture: %w", s78OwnerRefDatabase, err)
+	}
+	cm := &unstructured.Unstructured{}
+	cm.SetAPIVersion("v1")
+	cm.SetKind("ConfigMap")
+	cm.SetName(s78OwnerRefConfigMap)
+	cm.SetNamespace(env.Namespace)
+	cm.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion: v1beta1.DeprecatedGroupVersion.String(), Kind: "MysqlDatabase", Name: db.GetName(), UID: db.GetUID(),
+	}})
+	_ = dyn.Resource(s78ConfigMaps).Namespace(env.Namespace).Delete(ctx, s78OwnerRefConfigMap, metav1.DeleteOptions{})
+	created, err := dyn.Resource(s78ConfigMaps).Namespace(env.Namespace).Create(ctx, cm, metav1.CreateOptions{})
+	if err != nil {
+		return fmt.Errorf("create the owner reference fixture: %w", err)
+	}
+	run.ownerRef = created
+	return nil
+}
+
+// s78CheckOwnerRefDependent checks that the fixture is the object
+// s78CreateOwnerRefDependent created, and that its owner reference differs
+// from what it was created with in the apiVersion only, which is apiVersion.
+func s78CheckOwnerRefDependent(ctx context.Context, env *runner.Env, run *s78Run, apiVersion string) error {
+	if run.ownerRef == nil {
+		return fmt.Errorf("the owner reference fixture was not created")
+	}
+	dyn, err := s78Dynamic(env)
+	if err != nil {
+		return err
+	}
+	got, err := dyn.Resource(s78ConfigMaps).Namespace(env.Namespace).Get(ctx, s78OwnerRefConfigMap, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if got.GetUID() != run.ownerRef.GetUID() {
+		return fmt.Errorf("ConfigMap %s was replaced (UID %s, was %s)", s78OwnerRefConfigMap, got.GetUID(), run.ownerRef.GetUID())
+	}
+	want := run.ownerRef.GetOwnerReferences()
+	want[0].APIVersion = apiVersion
+	refs := got.GetOwnerReferences()
+	if len(refs) != 1 || refs[0].APIVersion != want[0].APIVersion || refs[0].Kind != want[0].Kind || refs[0].Name != want[0].Name ||
+		refs[0].UID != want[0].UID || refs[0].Controller != nil || refs[0].BlockOwnerDeletion != nil {
+		return fmt.Errorf("ConfigMap %s owner references = %+v, want %+v", s78OwnerRefConfigMap, refs, want)
+	}
+	return nil
+}
+
+func s78Cleanup(ctx context.Context, env *runner.Env) error {
+	dyn, err := s78Dynamic(env)
+	if err != nil {
+		return err
+	}
+	err = dyn.Resource(s78ConfigMaps).Namespace(env.Namespace).Delete(ctx, s78OwnerRefConfigMap, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
 }

@@ -190,6 +190,17 @@ func backupImage(fg *v1beta1.MysqlFailoverGroup) string {
 	return v1beta1.DefaultBackupImage
 }
 
+// mysqlshScriptCommand is the command that runs one of the mounted Python
+// scripts with mysqlsh. --no-defaults (accepted only as the first
+// argument) keeps mysqlsh from reading option files: the Docker Official
+// Image's /etc/my.cnf has a [client] socket, and mysqlsh, which reads the
+// [mysqlsh] and [client] groups, then connects to that socket at start and
+// exits before the script runs. The scripts pass every connection option
+// explicitly. verify_script.sh runs restore.py the same way.
+func mysqlshScriptCommand(script string) []string {
+	return []string{"mysqlsh", "--no-defaults", "--no-wizard", "--py", "-f", backupScriptsMountPath + "/" + script}
+}
+
 // mysqlImageFor returns the resolved MySQL server image for a failover
 // group. Mirrors the resolution used by the Deployment syncer in
 // reconciler.go. Exposed here so backup CRs can stamp the tag in use at

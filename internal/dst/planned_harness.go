@@ -238,6 +238,7 @@ func newPlannedHarness(r *trialRunner) *plannedHarness {
 	if p := r.persisted; p != nil && !p.LastFailover.IsZero() {
 		lf := metav1.NewTime(p.LastFailover.UTC().Truncate(time.Second))
 		obj.Status.SetLastFailover(&lf, p.LastFailoverTarget, "")
+		obj.Status.SetLastFailoverSequence(p.LastFailoverSequence)
 	}
 	if f := r.persistedFailover; f != nil {
 		if a, err := controller.FailoverRecordAnnotations(*f); err == nil {
@@ -1153,6 +1154,13 @@ func (s *simSink) RunTerminal(_ types.NamespacedName, pf *v1beta1.PlannedFailove
 }
 
 func (s *simSink) LagWaitObserved(types.NamespacedName, string, time.Duration) {}
+
+func (s *simSink) AdmissionGranted(types.NamespacedName, string, time.Duration) {}
+
+func (s *simSink) WritePauseObserved(types.NamespacedName, string, v1beta1.PlannedFailoverOutcome, time.Duration) {
+}
+
+func (s *simSink) WatermarkMismatch(types.NamespacedName) {}
 
 func (s *simSink) Deferred(_ types.NamespacedName, reason v1beta1.PlannedFailoverDeferReason) {
 	s.events = append(s.events, "deferred/"+string(reason))

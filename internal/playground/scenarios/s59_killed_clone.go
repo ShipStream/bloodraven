@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -255,18 +256,37 @@ func s59VerifyBootstrapFailed(st *s59State) runner.Step {
 			if err != nil {
 				return err
 			}
+			ro, err := cand.ReadOnly(ctx)
+			if err != nil {
+				return fmt.Errorf("read read_only on %s: %w", st.candidate, err)
+			}
+			if !ro {
+				return fmt.Errorf("recipient %s is writable (read_only=OFF) after the failed clone", st.candidate)
+			}
 			sro, err := cand.SuperReadOnly(ctx)
 			if err != nil {
 				return fmt.Errorf("read super_read_only on %s: %w", st.candidate, err)
 			}
 			if !sro {
-				return fmt.Errorf("recipient %s is not super_read_only after the failed clone", st.candidate)
+				// An automatic re-clone of the emptied site may already
+				// have started: BootstrapReplica clears super_read_only
+				// (MySQL refuses CLONE INSTANCE under it) and keeps
+				// read_only ON. Only that explains super_read_only=OFF.
+				recloning := func(line string) bool {
+					return strings.Contains(line, `"msg":"starting bootstrap"`) &&
+						strings.Contains(line, fmt.Sprintf(`"recipient":%q`, st.candidate))
+				}
+				if hit, line := firstMatchSince(tail, m.Time, recloning); hit {
+					env.Capture.Note("super_read_only=OFF on the recipient because a new clone started: " + line)
+				} else {
+					return fmt.Errorf("recipient %s is not super_read_only after the failed clone, and no new clone started", st.candidate)
+				}
 			}
 			gtid, err := cand.GtidExecuted(ctx)
 			if err != nil {
 				return err
 			}
-			env.Capture.Note(fmt.Sprintf("recipient %s after the killed clone: super_read_only=ON gtid_executed=%q", st.candidate, gtid))
+			env.Capture.Note(fmt.Sprintf("recipient %s after the killed clone: read_only=ON super_read_only=%t gtid_executed=%q", st.candidate, sro, gtid))
 			// The clone was killed and rolled back in the running mysqld:
 			// nothing was installed and nothing restarted, so the
 			// recipient is the server it was. (The throttle keeps any

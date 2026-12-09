@@ -43,23 +43,34 @@ func listPITRSiteDeployments(ctx context.Context, reader client.Reader, fg *v1be
 // normalized destination, or ok=false when PITR is disabled or the profile
 // is missing or invalid (§4.6 row 1).
 func activePITRProfile(fg *v1beta1.MysqlFailoverGroup) (*v1beta1.BackupProfile, pitrarchive.Destination, bool) {
-	if !pitrEnabled(fg) || fg.Spec.Backup.PITR.ProfileName == "" {
-		return nil, pitrarchive.Destination{}, false
+	profile, dest, problem := resolveActivePITRProfile(fg)
+	return profile, dest, problem == ""
+}
+
+// resolveActivePITRProfile is activePITRProfile with, when it fails, why
+// ("" on success): an operator-facing sentence naming the field to fix.
+func resolveActivePITRProfile(fg *v1beta1.MysqlFailoverGroup) (*v1beta1.BackupProfile, pitrarchive.Destination, string) {
+	if !pitrEnabled(fg) {
+		return nil, pitrarchive.Destination{}, "spec.backup.pitr.enabled is false"
 	}
-	profile := findProfile(fg, fg.Spec.Backup.PITR.ProfileName)
+	name := fg.Spec.Backup.PITR.ProfileName
+	if name == "" {
+		return nil, pitrarchive.Destination{}, "spec.backup.pitr.profileName is empty; set it to an existing S3, PVC, GCS or Azure Blob profile"
+	}
+	profile := findProfile(fg, name)
 	if profile == nil {
-		return nil, pitrarchive.Destination{}, false
-	}
-	dest, err := pitrprofile.DestinationFor(fg, profile)
-	if err != nil {
-		return nil, pitrarchive.Destination{}, false
+		return nil, pitrarchive.Destination{}, fmt.Sprintf("spec.backup.pitr.profileName %q names no entry in spec.backup.profiles; set it to an existing S3, PVC, GCS or Azure Blob profile", name)
 	}
 	switch profile.Storage.Type {
 	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC, v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
 	default:
-		return nil, pitrarchive.Destination{}, false
+		return nil, pitrarchive.Destination{}, fmt.Sprintf("profile %q (spec.backup.pitr.profileName) has storage type %q; PITR archives only to S3, PVC, GCS or Azure Blob storage", name, profile.Storage.Type)
 	}
-	return profile, dest, true
+	dest, err := pitrprofile.DestinationFor(fg, profile)
+	if err != nil {
+		return nil, pitrarchive.Destination{}, fmt.Sprintf("profile %q (spec.backup.pitr.profileName) has no valid archive destination: %v; fix its storage settings", name, err)
+	}
+	return profile, dest, ""
 }
 
 // pitrProfileRender is profile's render at dest without an encryption

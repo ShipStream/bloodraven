@@ -202,8 +202,9 @@ func TestRestoreReclone_ArmedWhenRestoreIsAccepted(t *testing.T) {
 			if tc.schema != "" {
 				fg.Spec.RestoreInPlace.LoadOptions = &v1beta1.LoadOptions{IncludeSchemas: []string{tc.schema}}
 			}
+			scope, _ := inPlaceRestoreScope(fg.Spec.RestoreInPlace)
 			fg.Status.RestoreInPlace = &v1beta1.RestoreInPlaceStatus{
-				Phase: v1beta1.RestoreInPlacePreflight, Scope: &v1beta1.RestoreScope{Type: v1beta1.RestoreScopeFull}, StartTime: ptrTime(time.Now()),
+				Phase: v1beta1.RestoreInPlacePreflight, Scope: scope, StartTime: ptrTime(time.Now()),
 			}
 			r, c := newReconciler(fg, succeededSeedBackup(), operatorCredsSecret())
 			withFenceRunner(r, c, fg)

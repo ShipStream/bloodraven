@@ -38,8 +38,8 @@ const (
 
 // Keys: Action annotations.
 //
-// A user (or kubectl bloodraven) sets these on the MysqlFailoverGroup to
-// request a one-shot action. They share one value grammar,
+// A user (or kubectl bloodraven) sets these on the MysqlFailoverGroup (one
+// of them also on a MysqlStandbyCluster) to request a one-shot action. They share one value grammar,
 // `<subject>(:<key>=<value>)*`: the subject is a site name or an operation
 // id, a pair splits at its first `=`, and a value matches
 // `^[A-Za-z0-9._/+-]+$`, so it never contains `:` or `=`. An instant inside
@@ -143,11 +143,17 @@ const (
 
 	// ReleasePITRArchiveBindingAnnotation releases one PITR archive
 	// binding and deletes its key snapshots. The binding id is derived from
-	// the destination, so it recurs in a re-created group of the same
+	// the destination, so it recurs in a re-created object of the same
 	// name: the uid pair keeps a stale request from releasing the new
-	// group's binding.
+	// object's binding. A group refuses the release while anything uses
+	// the binding, and deletes its snapshots. A MysqlStandbyCluster
+	// mounts its snapshots nowhere, so it releases any binding, also the
+	// one of its current destination (its next scan binds the
+	// source.decryption passphrase again), and it keeps the snapshots,
+	// labelled with PITRBindingReleasedLabel: they may be the DR
+	// cluster's only copy of a key. Delete those yourself.
 	//
-	// On: MysqlFailoverGroup.
+	// On: MysqlFailoverGroup, MysqlStandbyCluster.
 	// Writer: user; the operator removes it.
 	// Value: `<binding id>:confirm=<metadata.name>:uid=<metadata.uid>`.
 	// Stability: Public.
@@ -194,6 +200,21 @@ const (
 	// Stability: Operator-owned read-only.
 	PromotionGtidExecutedForAnnotation = "bloodraven.shipstream.io/promotion-gtid-executed-for"
 
+	// FailoverSequenceAnnotation is the out-of-band copy of the failover
+	// record's sequence (status.lastFailover.sequence), bound to its
+	// event and written and deleted in the same patch as
+	// LastFailoverAnnotation and LastFailoverTargetAnnotation. A sequence
+	// whose binding does not name the event the other two keys record (a
+	// writer that knows only those keys advanced them) leaves that record
+	// unsequenced, but still counts toward the next promotion's number.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: `<sequence> <last-failover> <last-failover-target>` (one
+	// space each), for example `7 2026-11-04T10:00:00Z iad`.
+	// Stability: Operator-owned read-only.
+	FailoverSequenceAnnotation = "bloodraven.shipstream.io/failover-sequence"
+
 	// CloneServerUUIDAnnotation records, before CLONE INSTANCE is issued
 	// into a site, the server_uuid the site had, so the check that every
 	// clone gives its recipient a new one (CloneServerUUIDNotRotated) is
@@ -228,7 +249,9 @@ const (
 	// The pre-clone server_uuid and the clone are written by the same
 	// write as the clone identity record, before the clone is issued.
 	// Removing the annotation narrows both checks to the site's current
-	// server_uuid until the operator has seen the others again.
+	// server_uuid until the operator has seen the others again. Do not
+	// parse it for a site's current server_uuid: read
+	// `status.sites[].serverUUID`.
 	//
 	// On: MysqlFailoverGroup.
 	// Writer: operator.
@@ -289,7 +312,10 @@ const (
 	//
 	// On: MysqlFailoverGroup.
 	// Writer: operator.
-	// Value: `<runID>:since=<YYYYMMDDThhmmssZ>`, the confirmation time.
+	// Value: `<runID>:since=<YYYYMMDDThhmmssZ>[:sequence=<n>]`, the
+	// confirmation time and the number the run's failover record was
+	// given (status.lastFailover.sequence), which a restart orders the
+	// run's record by.
 	// Stability: Internal (may change).
 	PlannedFailoverConfirmedAnnotation = "bloodraven.shipstream.io/planned-failover-confirmed"
 
@@ -798,6 +824,29 @@ const (
 	// Value: the group's metadata.uid.
 	// Stability: Internal (may change).
 	FailoverGroupUIDLabel = "bloodraven.shipstream.io/failover-group-uid"
+
+	// StandbyClusterUIDLabel is the MysqlStandbyCluster's metadata.uid.
+	// A standby's archive key snapshots have no owner reference, so it
+	// scopes every listing to one standby incarnation.
+	//
+	// On: archive key snapshot Secrets of a MysqlStandbyCluster.
+	// Writer: operator.
+	// Value: the standby's metadata.uid.
+	// Stability: Internal (may change).
+	StandbyClusterUIDLabel = "bloodraven.shipstream.io/standby-cluster-uid"
+
+	// PITRBindingReleasedLabel marks a MysqlStandbyCluster's key snapshot
+	// whose binding was released. It is kept, never used for recovery,
+	// and adopted again only by a scan that binds the same archive
+	// incarnation with the same key. Select on it to delete released
+	// copies once the key is kept elsewhere; deleting one is irreversible
+	// once the source cluster is gone.
+	//
+	// On: archive key snapshot Secrets of a MysqlStandbyCluster.
+	// Writer: operator.
+	// Value: `true`.
+	// Stability: Operator-owned read-only.
+	PITRBindingReleasedLabel = "bloodraven.shipstream.io/pitr-binding-released"
 
 	// MysqlBackupUIDLabel is the MysqlBackup's uid.
 	//

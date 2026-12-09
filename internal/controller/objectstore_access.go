@@ -364,6 +364,15 @@ func describeServiceAccount(name string) string {
 	return fmt.Sprintf("%q", name)
 }
 
+// objectStorageField is the spelling of a native object store's block in
+// BackupStorage and RestoreSource ("gcs" or "azureBlob").
+func objectStorageField(typ v1beta1.BackupStorageType) string {
+	if typ == v1beta1.BackupStorageAzureBlob {
+		return "azureBlob"
+	}
+	return "gcs"
+}
+
 // objectCredentialRefs lists the GCS and Azure Blob credentialsSecretName
 // references a Job can still read: the backup profiles', and the direct
 // restore sources' as s3CredentialRefs lists them.
@@ -372,11 +381,7 @@ func objectCredentialRefs(fg *v1beta1.MysqlFailoverGroup, typ v1beta1.BackupStor
 	add := func(field string, gcs *v1beta1.GCSStorage, az *v1beta1.AzureBlobStorage) {
 		a, _ := objectAccessFor(gcs, az)
 		if a.Type == typ && a.CredentialsSecret != "" {
-			block := "gcs"
-			if typ == v1beta1.BackupStorageAzureBlob {
-				block = "azureBlob"
-			}
-			refs = append(refs, s3CredentialRef{field: fmt.Sprintf(field, block), secret: a.CredentialsSecret})
+			refs = append(refs, s3CredentialRef{field: fmt.Sprintf(field, objectStorageField(typ)), secret: a.CredentialsSecret})
 		}
 	}
 	if fg.Spec.Backup != nil {

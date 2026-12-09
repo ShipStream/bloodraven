@@ -1186,7 +1186,7 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 			return nil, fmt.Errorf("get referenced mysqlbackup: %w", err)
 		}
 		if ref.Status.Phase != v1beta1.BackupPhaseSucceeded {
-			return nil, fmt.Errorf("referenced mysqlbackup %s is not Succeeded", ref.Name)
+			return nil, fmt.Errorf("referenced mysqlbackup %s is not Succeeded %s", ref.Name, backupPhaseDetail(ref.Status.Phase))
 		}
 		sourceBackupUID = string(ref.UID)
 		// The artifact is read at the destination its producing Job
@@ -1403,10 +1403,7 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 		// One spelling of the prefix for downloading and dump-meta, as for
 		// S3 (F036).
 		access, prefix := objectAccessFor(src.GCS, src.AzureBlob)
-		block := "gcs"
-		if src.AzureBlob != nil {
-			block = "azureBlob"
-		}
+		block := objectStorageField(access.Type)
 		decryptObject, decryptObjectPrefix = &access, strings.Trim(prefix, "/")
 		decryptObjectDirect = true
 		decryptSourceKind = string(access.Type)
@@ -1831,7 +1828,7 @@ func (r *MysqlFailoverGroupReconciler) buildRestoreJobSpec(ctx context.Context, 
 							// other failures fall back to the log tail.
 							TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 							Image:                    image,
-							Command:                  []string{"mysqlsh", "--no-wizard", "--py", "-f", backupScriptsMountPath + "/restore.py"},
+							Command:                  mysqlshScriptCommand("restore.py"),
 							Env:                      env,
 							Resources:                mainResources,
 							VolumeMounts:             mounts,

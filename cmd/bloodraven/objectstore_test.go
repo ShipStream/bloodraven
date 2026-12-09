@@ -36,13 +36,20 @@ func TestStorageConfigFromEnv_GCS(t *testing.T) {
 }
 
 func TestCleanupGCSPrefix(t *testing.T) {
-	if got, cerr := cleanupGCSPrefix("gs://b/prod/lion-1/", "b", "lion-1"); cerr != nil || got != "prod/lion-1/" {
-		t.Fatalf("cleanupGCSPrefix = %q, %v", got, cerr)
+	// The namespace-directory layout and a legacy "<prefix>/<name>" location.
+	for loc, want := range map[string]string{
+		"gs://b/prod/ns_orders/lion-1/": "prod/ns_orders/lion-1/",
+		"gs://b/prod/lion-1/":           "prod/lion-1/",
+	} {
+		if got, cerr := cleanupGCSPrefix(loc, "b", "lion-1"); cerr != nil || got != want {
+			t.Fatalf("cleanupGCSPrefix(%q) = %q, %v; want %q", loc, got, cerr, want)
+		}
 	}
 	for _, c := range []struct{ loc, bucket, name string }{
 		{"gs://other/prod/lion-1/", "b", "lion-1"}, // cross-bucket
 		{"prod/lion-1", "b", "lion-1"},             // not a URL
 		{"gs://b/prod/lion-10/", "b", "lion-1"},    // another backup
+		{"gs://b/prod/ns_orders/", "b", "lion-1"},  // a whole namespace directory
 		{"gs://b/prod/../lion-1/", "b", "lion-1"},  // dot-dot
 		{"gs://b/lion-1/", "", "lion-1"},           // no bucket
 	} {
@@ -253,15 +260,22 @@ func TestStorageConfigFromEnv_AzureBlob(t *testing.T) {
 }
 
 func TestCleanupAzurePrefix(t *testing.T) {
-	if got, cerr := cleanupAzurePrefix("azblob://acct/c/prod/lion-1/", "acct", "c", "lion-1"); cerr != nil || got != "prod/lion-1/" {
-		t.Fatalf("cleanupAzurePrefix = %q, %v", got, cerr)
+	// The namespace-directory layout and a legacy "<prefix>/<name>" location.
+	for loc, want := range map[string]string{
+		"azblob://acct/c/prod/ns_orders/lion-1/": "prod/ns_orders/lion-1/",
+		"azblob://acct/c/prod/lion-1/":           "prod/lion-1/",
+	} {
+		if got, cerr := cleanupAzurePrefix(loc, "acct", "c", "lion-1"); cerr != nil || got != want {
+			t.Fatalf("cleanupAzurePrefix(%q) = %q, %v; want %q", loc, got, cerr, want)
+		}
 	}
 	for _, c := range []struct{ loc, account, container, name string }{
-		{"azblob://other/c/prod/lion-1/", "acct", "c", "lion-1"}, // another account
-		{"azblob://acct/d/prod/lion-1/", "acct", "c", "lion-1"},  // another container
-		{"gs://c/prod/lion-1/", "acct", "c", "lion-1"},           // not azblob
-		{"azblob://acct/c/prod/lion-10/", "acct", "c", "lion-1"}, // another backup
-		{"azblob://acct/c/lion-1/", "", "c", "lion-1"},           // no account
+		{"azblob://other/c/prod/lion-1/", "acct", "c", "lion-1"},   // another account
+		{"azblob://acct/d/prod/lion-1/", "acct", "c", "lion-1"},    // another container
+		{"gs://c/prod/lion-1/", "acct", "c", "lion-1"},             // not azblob
+		{"azblob://acct/c/prod/lion-10/", "acct", "c", "lion-1"},   // another backup
+		{"azblob://acct/c/prod/ns_orders/", "acct", "c", "lion-1"}, // a whole namespace directory
+		{"azblob://acct/c/lion-1/", "", "c", "lion-1"},             // no account
 	} {
 		if _, cerr := cleanupAzurePrefix(c.loc, c.account, c.container, c.name); cerr == nil {
 			t.Errorf("cleanupAzurePrefix(%+v) accepted", c)

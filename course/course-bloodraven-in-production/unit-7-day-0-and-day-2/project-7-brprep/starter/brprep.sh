@@ -163,7 +163,7 @@ check_silent() {
 #     plan: mysql:9.7 -> mysql:9.8
 #     1. upgrade standby <site> first (a replica may run a newer MySQL than
 #        its source; a source may not run a newer MySQL than its replica)
-#     2. promote <site> through the ordinary nine-step sequence
+#     2. promote <site> through the ordered-update handoff
 #     3. upgrade the former active <site>, now a standby
 #     active site after this rollout: <site>
 #     expect: bloodraven_failovers_total increments

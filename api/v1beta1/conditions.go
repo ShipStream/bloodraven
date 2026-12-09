@@ -35,8 +35,10 @@ const (
 	// False/InProgress before.
 	//
 	// MysqlStandbyCluster: True/SourceDiscovered when BucketReadable and
-	// SourceConfigKnown are both True; otherwise False with the reason of
-	// the first of the two that is not.
+	// SourceConfigKnown are both True and PITRArchiveBindingReady is True
+	// or absent; otherwise the status, reason and message of the first of
+	// the three that is not (False, or Unknown for a binding still to be
+	// taken).
 	ConditionReady = "Ready"
 )
 
@@ -87,7 +89,11 @@ const (
 	// subsystem.
 	ConditionEncryptionAtRestReady = "EncryptionAtRestReady"
 	// ConditionPITRArchiveBindingReady reports the group's PITR archive
-	// bindings.
+	// bindings. A MysqlStandbyCluster has it too, for the binding of the
+	// source archive it reads at its current destination: True/Bound,
+	// False/KeyChangeRefused, EncryptionChangeRefused, KeySourceRemoved,
+	// KeyMaterialLost, KeySnapshotCreateFailed or BindingLimitReached, or
+	// Unknown/Authenticating until a scan verifies the archive there.
 	ConditionPITRArchiveBindingReady = "PITRArchiveBindingReady"
 	// ConditionPITRArchiveReady reports whether every site's PITR archiver is
 	// running. It is separate from Degraded, which replication reasons
@@ -134,6 +140,15 @@ const (
 	ConditionArtifactCleanup  = "ArtifactCleanup"
 	ConditionJobCreated       = "JobCreated"
 	ConditionMetadataComplete = "MetadataComplete"
+	// ConditionKeptPastRetention is present on a finished MysqlBackup whose
+	// spec.retentionPolicy is Keep, and is written by each retention pass
+	// of its profile: True/RetentionPolicyKeep when the profile's retention
+	// would delete the backup without the Keep (setting retentionPolicy
+	// back to Profile deletes it), False/WithinRetention when retention
+	// would keep it anyway. It is information about the last pass, not a
+	// promise: time passing alone moves a backup out of keepWithinDays. It
+	// is removed when retentionPolicy is Profile.
+	ConditionKeptPastRetention = "KeptPastRetention"
 )
 
 // MysqlBackupVerification condition types.
@@ -325,6 +340,12 @@ const (
 	ReasonPendingTimedOut   = "PendingTimedOut"
 	ReasonProducerStopStuck = "ProducerStopStuck"
 	ReasonProfileReadOnly   = "ProfileReadOnly"
+	// ReasonRetentionPolicyKeep is KeptPastRetention=True: only
+	// spec.retentionPolicy Keep stops retention from deleting the backup.
+	ReasonRetentionPolicyKeep = "RetentionPolicyKeep"
+	// ReasonWithinRetention is KeptPastRetention=False: the profile's
+	// retention would keep the backup without the Keep as well.
+	ReasonWithinRetention = "WithinRetention"
 	// ReasonRunning is the Ready=False reason of a MysqlBackup whose Job
 	// runs.
 	ReasonRunning             = "Running"
@@ -392,6 +413,13 @@ const (
 	ReasonAuthFailed              = "AuthFailed"
 	ReasonConfigError             = "ConfigError"
 	ReasonDumpFound               = "DumpFound"
+	// PITRArchiveBindingReady=False reasons of a standby: the
+	// spec.source.decryption Secret or key of a bound Passphrase archive is
+	// gone (the standby keeps reading with its key snapshot, but a restore
+	// that reads the Secret would have no key), or the key snapshot of a
+	// verified archive could not be created (quota, admission, RBAC).
+	ReasonKeySnapshotCreateFailed = "KeySnapshotCreateFailed"
+	ReasonKeySourceRemoved        = "KeySourceRemoved"
 	ReasonListFailed              = "ListFailed"
 	ReasonListSucceeded           = "ListSucceeded"
 	ReasonMetadataUnreadable      = "MetadataUnreadable"

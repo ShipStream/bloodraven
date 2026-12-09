@@ -108,6 +108,7 @@ func (r *resetter) run(ctx context.Context) error {
 
 func (r *resetter) resetPhases() []resetPhase {
 	return []resetPhase{
+		{"make local-path helper pod tolerate taints", r.tolerateTaintsInLocalPathHelper},
 		{"scale operator down", r.scaleOperatorDown},
 		{"scale MySQL down", r.scaleMysqlDown},
 		{"sync MySQL deployment specs", r.syncMySQLDeploymentSpecs},
@@ -317,20 +318,94 @@ func (r *resetter) nodeIsLocalContainer(ctx context.Context, node string) bool {
 	return exec.CommandContext(ctx, r.runtime, "container", "inspect", node).Run() == nil
 }
 
+// tolerateTaintsInLocalPathHelper makes the local-path helper pod tolerate
+// the operator's db-readonly taints, as setup.sh does, for a cluster set up
+// before it did (#294), and rolls a provisioner that has not loaded that
+// template yet. It runs before the reset takes anything down, so a cluster
+// it cannot change stops the reset before MySQL is wiped, and the helper
+// pods that delete the old volumes on tainted nodes already tolerate it.
+func (r *resetter) tolerateTaintsInLocalPathHelper(ctx context.Context, _ []v1beta1.SiteSpec) error {
+	return r.forEachLocalPathProvisioner(ctx, func(ns string) error {
+		digest, changed, err := r.k.EnsureLocalPathHelperToleratesTaints(ctx, ns)
+		if errors.Is(err, pgkube.ErrHelperPodTemplateUnusable) {
+			r.warn("%v; not changing it", err)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if changed {
+			r.info("local-path helper pod in %s now tolerates every taint", ns)
+		}
+		dep, err := r.k.Kubernetes.AppsV1().Deployments(ns).Get(ctx, pgkube.LocalPathProvisionerDeployment, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if dep.Spec.Template.Annotations[pgkube.LocalPathHelperDigestAnnotation] == digest {
+			return nil
+		}
+		return r.rollLocalPathProvisioner(ctx, ns, map[string]string{pgkube.LocalPathHelperDigestAnnotation: digest})
+	})
+}
+
+// restartLocalPathProvisioner restarts the provisioner after the wipe, which
+// resets its failure count, and waits until the restarted pods serve.
 func (r *resetter) restartLocalPathProvisioner(ctx context.Context, _ []v1beta1.SiteSpec) error {
-	dep, err := r.k.Kubernetes.AppsV1().Deployments("kube-system").Get(ctx, "local-path-provisioner", metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		r.warn("local-path-provisioner not found; skipping")
-		return nil
-	}
+	return r.forEachLocalPathProvisioner(ctx, func(ns string) error {
+		annotations := map[string]string{"kubectl.kubernetes.io/restartedAt": time.Now().UTC().Format(time.RFC3339Nano)}
+		cm, err := r.k.Kubernetes.CoreV1().ConfigMaps(ns).Get(ctx, pgkube.LocalPathConfigMap, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if helperPod, ok := cm.Data[pgkube.LocalPathHelperPodKey]; ok {
+			annotations[pgkube.LocalPathHelperDigestAnnotation] = pgkube.HelperPodDigest(helperPod)
+		}
+		return r.rollLocalPathProvisioner(ctx, ns, annotations)
+	})
+}
+
+// forEachLocalPathProvisioner calls fn for each namespace that holds both a
+// local-path-config and the provisioner Deployment. A ConfigMap of that name
+// without a Deployment beside it is not the playground's provisioner.
+func (r *resetter) forEachLocalPathProvisioner(ctx context.Context, fn func(ns string) error) error {
+	namespaces, err := r.k.LocalPathProvisionerNamespaces(ctx)
 	if err != nil {
 		return err
 	}
-	patch := []byte(fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":%q}}}}}`, time.Now().UTC().Format(time.RFC3339Nano)))
-	if _, err := r.k.Kubernetes.AppsV1().Deployments("kube-system").Patch(ctx, dep.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{}); err != nil {
+	if len(namespaces) == 0 {
+		r.warn("%s not found; skipping", pgkube.LocalPathConfigMap)
+		return nil
+	}
+	for _, ns := range namespaces {
+		if _, err := r.k.Kubernetes.AppsV1().Deployments(ns).Get(ctx, pgkube.LocalPathProvisionerDeployment, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			r.warn("%s/%s not found; skipping %s/%s", ns, pgkube.LocalPathProvisionerDeployment, ns, pgkube.LocalPathConfigMap)
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := fn(ns); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rollLocalPathProvisioner sets annotations on the provisioner's pod
+// template and waits until the rollout that starts has finished: an
+// Available condition alone still describes the old pod, which keeps the
+// template it read when it started.
+func (r *resetter) rollLocalPathProvisioner(ctx context.Context, ns string, annotations map[string]string) error {
+	patch, err := json.Marshal(map[string]any{
+		"spec": map[string]any{"template": map[string]any{"metadata": map[string]any{"annotations": annotations}}},
+	})
+	if err != nil {
 		return err
 	}
-	return r.waitDeploymentAvailable(ctx, "kube-system", dep.Name, 60*time.Second)
+	dep, err := r.k.Kubernetes.AppsV1().Deployments(ns).Patch(ctx, pgkube.LocalPathProvisionerDeployment, types.StrategicMergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		return err
+	}
+	return r.waitDeploymentRolledOut(ctx, ns, pgkube.LocalPathProvisionerDeployment, dep.Generation, 120*time.Second)
 }
 
 func (r *resetter) reapplyMysqlSecret(ctx context.Context, _ []v1beta1.SiteSpec) error {
@@ -386,15 +461,20 @@ const (
 	dumpKeySnapshotApp  = "mysql-dump-key"
 )
 
-// staleKeySnapshots selects the key snapshots a wipe deletes: every archive
-// key snapshot (the wipe also clears the bindings that name them), and
-// every dump key whose MysqlBackup is gone. A dump key of a backup that
+// staleKeySnapshots selects the key snapshots a wipe deletes: every group
+// archive key snapshot (the wipe also clears the bindings that name them),
+// and every dump key whose MysqlBackup is gone. A dump key of a backup that
 // still exists is kept: its artifact cleanup decrypts with it, and blocks
-// with PassphraseSecretMissing without it.
+// with PassphraseSecretMissing without it. A MysqlStandbyCluster's archive
+// key snapshots are kept too: the wipe does not touch the standby's
+// bindings, which would turn KeyMaterialLost without them.
 func staleKeySnapshots(secrets []corev1.Secret, liveBackups map[types.UID]bool) []corev1.Secret {
 	var out []corev1.Secret
 	for _, s := range secrets {
 		if s.Labels[keySnapshotAppLabel] == dumpKeySnapshotApp && liveBackups[types.UID(s.Labels[v1beta1.MysqlBackupUIDLabel])] {
+			continue
+		}
+		if s.Labels[v1beta1.StandbyClusterUIDLabel] != "" {
 			continue
 		}
 		out = append(out, s)
@@ -653,6 +733,28 @@ func (r *resetter) waitDeploymentAvailable(ctx context.Context, namespace, name 
 		}
 		return deploymentAvailable(dep), deploymentSummary(dep), nil
 	})
+}
+
+// waitDeploymentRolledOut waits until the Deployment's rollout of generation
+// has finished, by the rule `kubectl rollout status` applies: the controller
+// has observed the generation, every replica is updated and available, and
+// no old replica is left.
+func (r *resetter) waitDeploymentRolledOut(ctx context.Context, namespace, name string, generation int64, timeout time.Duration) error {
+	return pollUntil(ctx, timeout, time.Second, func(ctx context.Context) (bool, string, error) {
+		dep, err := r.k.Kubernetes.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return false, "get deployment failed: " + err.Error(), nil
+		}
+		return deploymentRolledOut(dep, generation), fmt.Sprintf("generation=%d observed=%d replicas=%d %s", generation, dep.Status.ObservedGeneration, dep.Status.Replicas, deploymentSummary(dep)), nil
+	})
+}
+
+func deploymentRolledOut(dep *appsv1.Deployment, generation int64) bool {
+	status := dep.Status
+	return status.ObservedGeneration >= generation &&
+		status.UpdatedReplicas >= desiredReplicas(dep) &&
+		status.Replicas <= status.UpdatedReplicas &&
+		status.AvailableReplicas >= status.UpdatedReplicas
 }
 
 func deploymentAvailable(dep *appsv1.Deployment) bool {

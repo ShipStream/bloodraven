@@ -163,11 +163,13 @@ const s75BinderPod = "s75-backup-claim-binder"
 
 // s75BindBackupClaim binds the profile's claim on the active primary's
 // node. The playground's local-path provisioner creates a volume with a
-// helper pod that does not tolerate the operator's NoExecute db-readonly
-// taint, so a claim first consumed by a backup Job scheduled onto a
-// read-only site's node is never provisioned. The primary's node is not
-// tainted; once the claim is bound there, the backup and restore Jobs
-// follow the volume's node affinity.
+// helper pod. setup.sh and the reset make it tolerate the operator's
+// NoExecute db-readonly taint (#294), but a cluster set up before them, or
+// whose k3s restored its local-path-config, has a helper pod that is evicted
+// from a read-only site's node, and a claim first consumed by a backup Job
+// scheduled there is never provisioned. The primary's node is not tainted;
+// once the claim is bound there, the backup and restore Jobs follow the
+// volume's node affinity.
 func s75BindBackupClaim(ctx context.Context, env *runner.Env) error {
 	claim := s75PVCName(env)
 	pvcs := env.Kube.Kubernetes.CoreV1().PersistentVolumeClaims(env.Namespace)
@@ -202,6 +204,7 @@ func s75BindBackupClaim(ctx context.Context, env *runner.Env) error {
 						RestartPolicy:         corev1.RestartPolicyNever,
 						ActiveDeadlineSeconds: &deadlineSeconds,
 						NodeSelector:          map[string]string{corev1.LabelHostname: primaryPod.Spec.NodeName},
+						ImagePullSecrets:      mfg.Spec.ImagePullSecrets,
 						Containers: []corev1.Container{{
 							Name: "binder", Image: mfg.Spec.Image, ImagePullPolicy: corev1.PullIfNotPresent,
 							Command:      []string{"sleep", "600"},
@@ -510,7 +513,7 @@ func s75ClientLog(ctx context.Context, env *runner.Env) ([]s75ClientRecord, []by
 	return parseS75ClientLog(data), data, nil
 }
 
-func s75ClientPodSpec(env *runner.Env, image, primaryHost, siteHost string) *corev1.Pod {
+func s75ClientPodSpec(env *runner.Env, image string, pullSecrets []corev1.LocalObjectReference, primaryHost, siteHost string) *corev1.Pod {
 	deadline := int64(3600)
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -524,6 +527,7 @@ func s75ClientPodSpec(env *runner.Env, image, primaryHost, siteHost string) *cor
 		Spec: corev1.PodSpec{
 			RestartPolicy:         corev1.RestartPolicyNever,
 			ActiveDeadlineSeconds: &deadline,
+			ImagePullSecrets:      pullSecrets,
 			Tolerations:           []corev1.Toleration{{Key: v1beta1.ReadOnlyTaintKey(env.Namespace, env.FG), Operator: corev1.TolerationOpExists}},
 			Containers: []corev1.Container{{
 				Name:            "client",
@@ -579,7 +583,7 @@ func s75OpenAppSessions() runner.Step {
 			if err := s75WaitPodGone(ctx, env, 90*time.Second); err != nil {
 				return err
 			}
-			pod := s75ClientPodSpec(env, mfg.Spec.Image, s75ServiceHost(env, s75PrimaryServiceName(env)), s75ServiceHost(env, siteService))
+			pod := s75ClientPodSpec(env, mfg.Spec.Image, mfg.Spec.ImagePullSecrets, s75ServiceHost(env, s75PrimaryServiceName(env)), s75ServiceHost(env, siteService))
 			if _, err := env.Kube.Kubernetes.CoreV1().Pods(env.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 				return fmt.Errorf("create %s: %w", s75ClientPod, err)
 			}

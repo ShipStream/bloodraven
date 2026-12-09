@@ -25,6 +25,7 @@ import (
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
+	"github.com/shipstream/bloodraven/internal/metrics"
 )
 
 const (
@@ -131,8 +132,31 @@ func (s *apiPlannedFailoverStore) Settle(ctx context.Context, nn types.Namespace
 // uncached; committed means the write landed; a moved resourceVersion
 // means the write (conditioned on baseRV) can never land; an unmoved one
 // is moved by a conditioned metadata fence. Each attempt is detached from
-// ctx's cancellation and bounded at 10s.
+// ctx's cancellation and bounded at 10s. Every settlement is counted in
+// bloodraven_planned_failover_status_settlements_total by its result.
 func (s *apiPlannedFailoverStore) settle(ctx context.Context, nn types.NamespacedName, baseRV string,
+	committed func(*v1beta1.MysqlFailoverGroup) bool) (WriteOutcome, error) {
+	outcome, err := s.settleAttempts(ctx, nn, baseRV, committed)
+	metrics.PlannedFailoverStatusSettlementsTotal.WithLabelValues(settlementOutcomeLabel(outcome)).Inc()
+	return outcome, err
+}
+
+// settlementOutcomeLabel is the outcome label of
+// bloodraven_planned_failover_status_settlements_total. Settlement decides
+// Committed, NotCommitted or Gone, or leaves the write Unknown.
+func settlementOutcomeLabel(o WriteOutcome) string {
+	switch o {
+	case WriteCommitted:
+		return "committed"
+	case WriteNotCommitted:
+		return "not-committed"
+	case WriteGone:
+		return "gone"
+	}
+	return "unknown"
+}
+
+func (s *apiPlannedFailoverStore) settleAttempts(ctx context.Context, nn types.NamespacedName, baseRV string,
 	committed func(*v1beta1.MysqlFailoverGroup) bool) (WriteOutcome, error) {
 	detached := context.WithoutCancel(ctx)
 	var lastErr error
@@ -246,20 +270,28 @@ func (s *apiPlannedFailoverStore) patchAnnotations(ctx context.Context, base *v1
 // another run's ManualRecoveryRequired marker.
 var errTerminalMarkerHeld = errors.New("planned failover: the terminal marker holds another run's ManualRecoveryRequired hold")
 
-// WriteTerminalMarker records m in the planned-failover-terminal annotation.
-// It never replaces another run's ManualRecoveryRequired marker, which may
-// be that hold's only durable evidence (K166): NotCommitted.
+// WriteTerminalMarker records m in the planned-failover-terminal annotation
+// and, in the same conditioned patch, removes the request annotation base
+// carries: a request made while the run was live, which its rules refuse,
+// so no request the run decided on outlives the run's end. It never
+// replaces another run's ManualRecoveryRequired marker, which may be that
+// hold's only durable evidence (K166): NotCommitted.
 func (s *apiPlannedFailoverStore) WriteTerminalMarker(ctx context.Context, base *v1beta1.MysqlFailoverGroup, m TerminalMarker) (WriteOutcome, error) {
 	if cur, ok := ParseTerminalMarker(base.GetAnnotations()[v1beta1.PlannedFailoverTerminalAnnotation]); ok && cur.RunID != m.RunID &&
 		cur.Outcome == v1beta1.PlannedFailoverOutcomeManualRecoveryRequired {
 		return WriteNotCommitted, errTerminalMarkerHeld
 	}
 	return s.patchAnnotations(ctx, base, func(a map[string]string) bool {
-		if a[v1beta1.PlannedFailoverTerminalAnnotation] == m.String() {
-			return false
+		changed := false
+		if a[v1beta1.PlannedFailoverTerminalAnnotation] != m.String() {
+			a[v1beta1.PlannedFailoverTerminalAnnotation] = m.String()
+			changed = true
 		}
-		a[v1beta1.PlannedFailoverTerminalAnnotation] = m.String()
-		return true
+		if _, ok := a[v1beta1.PlannedFailoverAnnotation]; ok {
+			delete(a, v1beta1.PlannedFailoverAnnotation)
+			changed = true
+		}
+		return changed
 	})
 }
 
@@ -292,7 +324,7 @@ func (s *apiPlannedFailoverStore) ConsumeRequest(ctx context.Context, base *v1be
 // MarkDeadlineStart records now for (kind, runID) unless the annotation
 // already names runID, and returns the durable start.
 func (s *apiPlannedFailoverStore) MarkDeadlineStart(ctx context.Context, base *v1beta1.MysqlFailoverGroup, kind DeadlineKind, runID string,
-	now time.Time) (time.Time, WriteOutcome, error) {
+	now time.Time, sequence int64) (time.Time, WriteOutcome, error) {
 	key := kind.Annotation()
 	if key == "" {
 		return time.Time{}, WriteNotCommitted, fmt.Errorf("planned failover: unknown deadline kind %q", kind)
@@ -302,7 +334,7 @@ func (s *apiPlannedFailoverStore) MarkDeadlineStart(ctx context.Context, base *v
 	}
 	start := now.UTC().Truncate(time.Second)
 	outcome, err := s.patchAnnotations(ctx, base, func(a map[string]string) bool {
-		a[key] = FormatDeadlineStart(runID, start)
+		a[key] = FormatDeadlineStartWithSequence(runID, start, sequence)
 		return true
 	})
 	if outcome != WriteCommitted {

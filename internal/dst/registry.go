@@ -53,7 +53,11 @@ type simRegistry struct {
 	// ManagerWiring.RetiredFailover, so a predecessor that has already left
 	// retiring still hands its record on. A restart (a new registry) drops
 	// it with the process.
-	retiredFailover *controller.FailoverRecord
+	retiredFailover *controller.RetiredFailoverRecord
+	// sequencer is the group's failover sequencer in this process, shared
+	// by every manager the registry registers, as the runner's
+	// failoverSequencerFor.
+	sequencer *controller.FailoverSequencer
 }
 
 // retiringManager is a replaced manager that still polls for a while,
@@ -78,6 +82,7 @@ func newSimRegistry(nn types.NamespacedName) *simRegistry {
 		slot:         &controller.PlannedClaimSlot{},
 		leaderCtx:    ctx,
 		leaderCancel: cancel,
+		sequencer:    controller.NewFailoverSequencer(),
 	}
 }
 
@@ -125,6 +130,7 @@ func (g *simRegistry) LeaderContext() context.Context { return g.leaderCtx }
 func (g *simRegistry) register(tm *controller.TopologyManager, w controller.ManagerWiring) {
 	g.mu.Lock()
 	w.Slot = g.slot
+	tm.SetFailoverSequencer(g.sequencer)
 	// As the runner's registerManagerWith: the retiring managers' records
 	// are carried into the new one (DST-1).
 	for _, rm := range g.retiring {
@@ -202,17 +208,14 @@ func (g *simRegistry) retireCurrentLocked(pollsLeft int, updateInFlight func() b
 	return old
 }
 
-// stashLocked keeps the newer of the stash and tm's in-memory record
-// (stashRetiredFailoverLocked). g.mu is held.
+// stashLocked keeps the newer of the stash and tm's in-memory record by the
+// failover record order (stashRetiredFailoverLocked). g.mu is held.
 func (g *simRegistry) stashLocked(tm *controller.TopologyManager) {
-	rec, ok := tm.FailoverRecordForSim()
+	rec, ok := tm.RetiredFailoverRecordForSim()
 	if !ok {
 		return
 	}
-	if g.retiredFailover != nil && !rec.LastFailover.After(g.retiredFailover.LastFailover) {
-		return
-	}
-	g.retiredFailover = &rec
+	controller.KeepNewerRetiredFailover(&g.retiredFailover, rec)
 }
 
 // stash is stashLocked for a caller without g.mu.

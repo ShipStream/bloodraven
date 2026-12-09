@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +45,9 @@ type PlannedRunRef struct {
 type FailoverRecordRef struct {
 	LastFailover       time.Time
 	LastFailoverTarget string
+	// Sequence is the record's number (0: unnumbered). It is carried, not
+	// compared: sameFailoverRecord identifies a record by time and target.
+	Sequence int64
 }
 
 // newFailoverRecordRef truncates t to the second in UTC, the precision of
@@ -69,18 +73,43 @@ func failoverRecordRefFromAPI(r *v1beta1.FailoverRecordRef) FailoverRecordRef {
 	if r.Time != nil {
 		t = r.Time.Time
 	}
-	return newFailoverRecordRef(t, r.Target)
+	ref := newFailoverRecordRef(t, r.Target)
+	if validFailoverSequence(r.Sequence) {
+		ref.Sequence = r.Sequence
+	}
+	return ref
 }
 
 // toAPI converts to the persisted copy, at second precision. A zero time is
 // omitted.
 func (r FailoverRecordRef) toAPI() *v1beta1.FailoverRecordRef {
-	out := &v1beta1.FailoverRecordRef{Target: r.LastFailoverTarget}
+	out := &v1beta1.FailoverRecordRef{Target: r.LastFailoverTarget, Sequence: r.Sequence}
 	if !r.LastFailover.IsZero() {
 		t := metav1.NewTime(r.LastFailover.UTC().Truncate(time.Second))
 		out.Time = &t
 	}
 	return out
+}
+
+// failoverRecordedAfterRun reports whether rec is a failover recorded after
+// the run pf started. A numbered record other than the one the run claimed
+// against was recorded after the run started when its number is above that
+// record's (claimBaseline.sequence; every number is given above the
+// numbers the group held, and nothing records a failover under the claim),
+// whatever its stamp says: a later failover stamped by a slower clock is
+// still later. An unnumbered record (an older operator's), or a run that
+// claimed nothing, is judged by time against the run's start.
+func failoverRecordedAfterRun(rec FailoverRecord, pf *v1beta1.PlannedFailoverStatus) bool {
+	if rec.IsZero() {
+		return false
+	}
+	if pf.ClaimBaseline != nil && rec.Sequence > 0 {
+		base := failoverRecordRefFromAPI(pf.ClaimBaseline)
+		if !sameFailoverRecord(newFailoverRecordRef(rec.LastFailover, rec.LastFailoverTarget), base) {
+			return rec.Sequence > base.Sequence
+		}
+	}
+	return rec.LastFailover.UTC().Truncate(time.Second).After(plannedRunStartTime(pf).UTC().Truncate(time.Second))
 }
 
 // durableFailoverRecord is the newer of status and the out-of-band record
@@ -313,13 +342,43 @@ func statusHoldNames(st *v1beta1.MysqlFailoverGroupStatus, runID string) bool {
 
 // deadlineStartGrammar is the A-78 grammar of a durable deadline start:
 // the run id, then since=<instant> in the ISO 8601 basic UTC form (an
-// instant inside an annotation value has no colons).
-var deadlineStartGrammar = actionvalue.Grammar{Keys: []string{"since"}, Required: []string{"since"}}
+// instant inside an annotation value has no colons), and, on the
+// planned-failover-confirmed annotation, sequence=<n>: the number the
+// run's failover record was given.
+var deadlineStartGrammar = actionvalue.Grammar{Keys: []string{"since", "sequence"}, Required: []string{"since"}}
 
 // FormatDeadlineStart renders a durable deadline start:
 // "<runID>:since=<YYYYMMDDThhmmssZ>", at second precision.
 func FormatDeadlineStart(runID string, start time.Time) string {
-	return actionvalue.Format(runID, actionvalue.Pair{Key: "since", Value: actionvalue.FormatInstant(start)})
+	return FormatDeadlineStartWithSequence(runID, start, 0)
+}
+
+// FormatDeadlineStartWithSequence is FormatDeadlineStart with
+// ":sequence=<n>" appended when sequence is a valid failover sequence.
+func FormatDeadlineStartWithSequence(runID string, start time.Time, sequence int64) string {
+	pairs := []actionvalue.Pair{{Key: "since", Value: actionvalue.FormatInstant(start)}}
+	if validFailoverSequence(sequence) {
+		pairs = append(pairs, actionvalue.Pair{Key: "sequence", Value: strconv.FormatInt(sequence, 10)})
+	}
+	return actionvalue.Format(runID, pairs...)
+}
+
+// deadlineStartSequence is the sequence a deadline start recorded for
+// runID, or 0 (absent, malformed, another run, or not a valid number).
+func deadlineStartSequence(v, runID string) int64 {
+	parsed, err := actionvalue.Parse(v, deadlineStartGrammar)
+	if err != nil || parsed.Subject() != runID {
+		return 0
+	}
+	raw, ok := parsed.Get("sequence")
+	if !ok {
+		return 0
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || !validFailoverSequence(n) {
+		return 0
+	}
+	return n
 }
 
 // ParseDeadlineStart reads a FormatDeadlineStart value; false when it is
@@ -560,15 +619,18 @@ type PlannedFailoverStore interface {
 	Settle(ctx context.Context, nn types.NamespacedName, baseRV, runID string, revision int64) (WriteOutcome, error)
 
 	// Metadata writes: MergeFromWithOptimisticLock on base, never /status.
-	// WriteConflict means reload and retry.
+	// WriteConflict means reload and retry. WriteTerminalMarker also removes
+	// the request annotation base carries, in the same patch.
 	WriteTerminalMarker(ctx context.Context, base *v1beta1.MysqlFailoverGroup, m TerminalMarker) (WriteOutcome, error)
 	ClearTerminalMarker(ctx context.Context, base *v1beta1.MysqlFailoverGroup, runID string) (WriteOutcome, error) // only if it names runID
 	// ConsumeRequest removes the request annotation; only after Admitting committed.
 	ConsumeRequest(ctx context.Context, base *v1beta1.MysqlFailoverGroup) (WriteOutcome, error)
 	// MarkDeadlineStart records now for (kind, runID) unless a value for the
 	// same runID exists, and returns the durable start (never moved forward).
+	// sequence (DeadlinePromotionConfirmed only; 0 elsewhere) is the number
+	// the run's failover record was given, recorded beside the start.
 	MarkDeadlineStart(ctx context.Context, base *v1beta1.MysqlFailoverGroup, kind DeadlineKind, runID string,
-		now time.Time) (time.Time, WriteOutcome, error)
+		now time.Time, sequence int64) (time.Time, WriteOutcome, error)
 	ClearDeadlineStart(ctx context.Context, base *v1beta1.MysqlFailoverGroup, kind DeadlineKind, runID string) (WriteOutcome, error)
 	// ClearHold commits, in one conditioned status write, the terminal record
 	// final (when base does not carry it yet; nil otherwise), the removal of
@@ -668,6 +730,9 @@ type FenceProof struct {
 	// engine treats it as its own fence.sent: the fence is attributable to
 	// the run, and the next attempt re-proves it rather than re-sending.
 	Sent bool
+	// SentAt is when the memo's SET was sent (zero when the facade does not
+	// know): the start of the write pause the engine reports.
+	SentAt time.Time
 }
 
 // LagProbe is one observation of the target catching up with the fenced set.
@@ -767,6 +832,11 @@ type RollbackResult struct {
 	// SourceLeftFenced{SourceLost} when the rollback deadline passes on
 	// such a pass.
 	SourceUnreachable bool
+	// Unfenced is set on a RolledBack result whose pass lifted the run's
+	// (attributed) fence from the source and read it back writable: proof
+	// that the fence was on the source, also when its Applied state was
+	// never recorded.
+	Unfenced bool
 }
 
 // PlannedFailoverTopology is the engine's only path to topology managers and
@@ -812,7 +882,10 @@ type PlannedFailoverTopology interface {
 	ProbeLag(ctx context.Context, ref PlannedRunRef, fenced string) (LagProbe, error)
 	ReadTargetServerUUID(ctx context.Context, ref PlannedRunRef) (string, error) // pinned; for the Promoting intent
 	Promote(ctx context.Context, ref PlannedRunRef, pf *v1beta1.PlannedFailoverStatus) (PromoteOutcome, error)
-	RecordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) error
+	// RecordPlannedPromotion returns the number the run's failover record
+	// was given (0: none, the record was ignored as older than the
+	// manager's).
+	RecordPlannedPromotion(ctx context.Context, ref PlannedRunRef, confirmedAt time.Time, watermark string) (int64, error)
 	ApplyDNS(ctx context.Context, ref PlannedRunRef) (v1beta1.PlannedFailoverDNSState, error)
 	NameUnconfirmedTarget(ref PlannedRunRef) error // errManagerAbsent: no name recorded
 	// NameFencedSource binds the name to sourceServerUUID, the server the
@@ -831,6 +904,10 @@ type PlannedAuthority struct {
 	ActiveSite           string
 	DeploymentActiveSite string
 	TopologyGeneration   int64
+	// Failover is the manager's in-memory failover record. The terminal
+	// write takes the sequence of the run's record from it when it is the
+	// same event.
+	Failover FailoverRecord
 }
 
 // ManagerRegistry is what the facade needs from the runner. Implemented by
@@ -858,10 +935,23 @@ type RegistrySnapshot struct {
 type PlannedFailoverSink interface {
 	Event(fg *v1beta1.MysqlFailoverGroup, eventType, reason, message string)
 	// RunTerminal records bloodraven_planned_failovers_total{target_site,
-	// result=labels.PlannedFailoverResult(pf.Result.Outcome)} and the duration histogram.
+	// result=labels.PlannedFailoverResult(pf.Result.Outcome)},
+	// bloodraven_planned_failover_outcomes_total{outcome, reason} and the
+	// duration histogram.
 	RunTerminal(nn types.NamespacedName, pf *v1beta1.PlannedFailoverStatus)
 	LagWaitObserved(nn types.NamespacedName, target string, d time.Duration)
 	Deferred(nn types.NamespacedName, reason v1beta1.PlannedFailoverDeferReason)
+	// AdmissionGranted reports the time from a run's acceptance to the
+	// grant of its claim, once per run, after its Fencing write committed.
+	AdmissionGranted(nn types.NamespacedName, target string, wait time.Duration)
+	// WritePauseObserved reports how long the run kept writes paused, once
+	// per run, for a terminal outcome that resumed them (Succeeded or
+	// RolledBack).
+	WritePauseObserved(nn types.NamespacedName, target string, outcome v1beta1.PlannedFailoverOutcome, d time.Duration)
+	// WatermarkMismatch reports, once per run, a durable failover record
+	// that names the run's promotion with a watermark other than its
+	// fenced set.
+	WatermarkMismatch(nn types.NamespacedName)
 }
 
 // SimHooks is nil-Yield in production.
@@ -890,11 +980,12 @@ type ManagerWiring struct {
 	// Predecessors are the group's retiring managers. Their in-memory
 	// failover records (an ordered-update handoff recorded on a manager
 	// that is being replaced, say) are carried into the new manager under
-	// the timestamp-monotonic rule before its Run (DST-1).
+	// the failover record order (mergeFailoverRecord) before its Run
+	// (DST-1).
 	Predecessors []*TopologyManager
 	// RetiredFailover is the newest record a manager of the group held
 	// when it retired, for a predecessor that has already left retiring.
-	RetiredFailover *FailoverRecord
+	RetiredFailover *RetiredFailoverRecord
 }
 
 // WireRegisteredManager applies everything a manager must see before Run:

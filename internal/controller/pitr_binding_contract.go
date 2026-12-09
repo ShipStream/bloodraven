@@ -842,7 +842,13 @@ var pitrBindingReleaseGrammar = actionvalue.Grammar{
 // for a malformed value or a confirm or uid that is not fg's (Warning
 // PITRArchiveBindingReleaseRejected; the annotation is removed).
 func parsePITRBindingRelease(value string, fg *v1beta1.MysqlFailoverGroup) (string, error) {
-	full := actionvalue.Format("<id>", actionvalue.ConfirmPairs(fg.Name, string(fg.UID))...)
+	return parsePITRBindingReleaseFor(value, fg.Name, string(fg.UID))
+}
+
+// parsePITRBindingReleaseFor is parsePITRBindingRelease for the object
+// named name with uid uid (a group or a MysqlStandbyCluster).
+func parsePITRBindingReleaseFor(value, name, uid string) (string, error) {
+	full := actionvalue.Format("<id>", actionvalue.ConfirmPairs(name, uid)...)
 	v, err := actionvalue.Parse(value, pitrBindingReleaseGrammar)
 	if err != nil {
 		return "", fmt.Errorf("release value %v; expected %s", err, full)
@@ -851,7 +857,7 @@ func parsePITRBindingRelease(value string, fg *v1beta1.MysqlFailoverGroup) (stri
 	if !pitrBindingIDRE(id) {
 		return "", fmt.Errorf("release id %q is not a binding id (pab- and 16 hex digits)", id)
 	}
-	if err := actionvalue.Confirm(v, fg.Name, string(fg.UID)); err != nil {
+	if err := actionvalue.Confirm(v, name, uid); err != nil {
 		return "", fmt.Errorf("release of %s rejected: %v; expected %s", id, err, full)
 	}
 	return id, nil

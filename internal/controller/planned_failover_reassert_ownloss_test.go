@@ -257,11 +257,11 @@ func TestPlannedFencedSource_BindingEndsWhenTheSiteIsNamedByAnotherPath(t *testi
 		}},
 		{"a planned promotion is recorded", func(f *lossFixture) {
 			f.tm.mu.Lock()
-			f.tm.applyPlannedPromotionLocked(f.clk.Now().Add(time.Hour), "dc1", lossUUIDOld+":1-100")
+			f.tm.applyPlannedPromotionLocked(f.clk.Now().Add(time.Hour), "dc1", lossUUIDOld+":1-100", 0)
 			f.tm.mu.Unlock()
 		}},
 		{"a retired manager's failover record is carried", func(f *lossFixture) {
-			f.tm.carryFailoverRecord(FailoverRecord{LastFailover: f.clk.Now().Add(time.Hour), LastFailoverTarget: "dc2"})
+			f.tm.carryFailoverRecord(RetiredFailoverRecord{FailoverRecord: FailoverRecord{LastFailover: f.clk.Now().Add(time.Hour), LastFailoverTarget: "dc2"}, Local: true})
 		}},
 		{"a promotion of the same site is recorded", func(f *lossFixture) {
 			f.tm.recordFailover(context.Background(), f.clk.Now(), "dc2", lossUUIDOld+":1-100")

@@ -478,7 +478,8 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 			return processed, err
 		}
 		if direct != nil {
-			fence, err := u.cloneRecipientWriteGate(ctx, follower)
+			var unanswered *followerProbeError
+			fence, err := u.cloneRecipientWriteGate(ctx, follower, !errors.As(direct, &unanswered))
 			if errors.Is(err, errCloneRecipientUnreachable) {
 				cloneHeld.add(follower.Name, err)
 				continue
@@ -843,8 +844,8 @@ func heldError(keyring *KeyringRollHeldError, clone *CloneRecipientHeldError) er
 // cloneRecipientWriteGate decides, right before the ordered update writes
 // its Deployment, whether a clone recipient that is not a direct replica
 // (UpdateTarget.CloneRecipient) may be rolled, and returns how it was
-// fenced ("super_read_only"). The caller writes the Deployment as soon as
-// it returns.
+// fenced ("super_read_only", or "none (...)" for a recipient with no
+// mysqld, below). The caller writes the Deployment as soon as it returns.
 //
 // A recipient whose MySQL answers is fenced on one pinned session, so every
 // statement reaches the same server: its @@server_uuid is read, a
@@ -859,11 +860,20 @@ func heldError(keyring *KeyringRollHeldError, clone *CloneRecipientHeldError) er
 // operator can read proves its mysqld stopped: an unready pod still takes
 // connections through the -internal Service, which publishes not-ready
 // addresses, pod and node status are reports an isolated host can outlive,
-// and a host can keep serving after its Node object is deleted. It is
-// never rolled: the refusal wraps errCloneRecipientUnreachable, and the
-// update reports it (CloneRecipientHeld) and retries; the roll goes ahead
-// once the site answers.
-func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target UpdateTarget) (string, error) {
+// and a host can keep serving after its Node object is deleted. Its roll
+// is held: the refusal wraps errCloneRecipientUnreachable, and the update
+// reports it (CloneRecipientHeld) and retries; the roll goes ahead once the
+// site answers. The exception is a recipient with no server to fence: it
+// gave no SQL answer in this attempt, and every pod of it is sealed and
+// refused, on its last start, to initialize a data directory that held
+// nothing a mysqld writes (CloneUnsealRollState.NeverInitialized, read
+// uncached right before the write; podRefusedSealedFirstBoot says what that
+// proves and what it assumes). It is rolled unfenced.
+//
+// answered says that the site's MySQL answered SQL in this attempt already
+// (requireDirectReplica read its read_only): a mysqld ran there, so it is
+// never rolled unfenced, whatever its pods report.
+func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target UpdateTarget, answered bool) (string, error) {
 	kind := "clone recipient"
 	if target.Reseal {
 		kind = "resealing site"
@@ -892,7 +902,7 @@ func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target U
 		defer func() { _ = sess.Close() }()
 	}
 	if err != nil && !errors.Is(err, mysql.ErrSessionUnsupported) {
-		return u.unreachableCloneRecipient(target, err, stillStands)
+		return u.unreachableCloneRecipient(target, err, stillStands, answered || sess != nil)
 	}
 	if err != nil || identity == "" {
 		return "", fmt.Errorf("%s %s answers but its server cannot be identified (@@server_uuid: %v)", kind, target.Name, err)
@@ -944,12 +954,24 @@ func (u *UpdateController) cloneRecipientWriteGate(ctx context.Context, target U
 }
 
 // unreachableCloneRecipient is cloneRecipientWriteGate for a recipient
-// whose MySQL did not answer (probeErr): held, reported, never rolled.
+// whose MySQL did not answer (probeErr): held and reported, and the roll
+// goes ahead once it answers. The exception is a clone recipient whose
+// every pod proves, read uncached right now, that it never ran a mysqld
+// (CloneUnsealRollState.NeverInitialized), and whose MySQL gave no SQL
+// answer in this attempt (answered false: neither the replication probe
+// nor the session reached a server): it is rolled without a fence.
 func (u *UpdateController) unreachableCloneRecipient(target UpdateTarget, probeErr error,
-	stillStands func() (CloneUnsealRollState, error)) (string, error) {
+	stillStands func() (CloneUnsealRollState, error), answered bool) (string, error) {
 	st, err := stillStands()
 	if err != nil {
 		return "", err
+	}
+	if !target.Reseal && !answered && st.NeverInitialized {
+		// Every pod of the site proves it never ran a mysqld and never
+		// will (podRefusedSealedFirstBoot): there is no server to fence.
+		u.logger.Info("ordered update: clone recipient never initialized its data directory on the sealed keyring; rolling it without a fence",
+			"site", target.Name, "reason", fmt.Sprintf("its MySQL does not answer (%v)", probeErr), "pods", strings.Join(st.Diagnostics, "; "))
+		return "none (no mysqld: data directory never initialized)", nil
 	}
 	why := fmt.Sprintf("its MySQL does not answer (%v)", probeErr)
 	if target.Reseal {
@@ -1165,7 +1187,7 @@ func (u *UpdateController) requireDirectReplica(ctx context.Context, target Upda
 	defer cancel()
 	ro, err := target.Checker.CheckReadOnly(probeCtx)
 	if err != nil {
-		return fmt.Errorf("precondition: follower %s probe failed: %w", target.Name, err)
+		return &followerProbeError{site: target.Name, err: err}
 	}
 	if !ro {
 		return fmt.Errorf("precondition: follower %s is writable: %w", target.Name, errFollowerWritable)
@@ -1176,6 +1198,20 @@ func (u *UpdateController) requireDirectReplica(ctx context.Context, target Upda
 	}
 	return nil
 }
+
+// followerProbeError is the requireDirectReplica refusal in which the
+// site's MySQL gave no answer: its read_only could not be read. Every other
+// refusal follows an answer.
+type followerProbeError struct {
+	site string
+	err  error
+}
+
+func (e *followerProbeError) Error() string {
+	return fmt.Sprintf("precondition: follower %s probe failed: %v", e.site, e.err)
+}
+
+func (e *followerProbeError) Unwrap() error { return e.err }
 
 // errActivePrimaryLost is returned by waitForReplicaReadyWatching when the
 // replication source stopped answering while a rolled site was waiting to
@@ -1373,6 +1409,12 @@ func sitesOnTemplate(active UpdateTarget, followers []UpdateTarget) []UpdateTarg
 // one that ended this attempt's wait for the site: a pod Ready then may
 // have crashed since. One probe is enough because Ready already means Ready
 // for podStableFor, so a crash loop caught between crashes is refused.
+//
+// A site whose every pod refused to initialize its empty data directory on
+// the sealed keyring (PodReadiness.NeverInitialized) does not refuse: it
+// lost its data volume, says nothing about the template, and is not in
+// service. Otherwise a second sealed site that lost its volume would keep
+// the first from being rolled for its clone, and neither would recover.
 func (u *UpdateController) requirePodsReady(ctx context.Context, sites []UpdateTarget, next string) error {
 	for _, s := range sites {
 		if s.PodReady == nil {
@@ -1384,6 +1426,11 @@ func (u *UpdateController) requirePodsReady(ctx context.Context, sites []UpdateT
 				return ctx.Err()
 			}
 			return &PodNotReadyError{Site: s.Name, Reason: podVerdictReason(pr, err), Next: next, Err: err}
+		}
+		if !pr.Ready && pr.NeverInitialized {
+			u.logger.Info("ordered update: a site on the template lost its data volume while sealed; not waiting for its pod",
+				"site", s.Name, "pod", pr.Pod, "next", next)
+			continue
 		}
 		if !pr.Ready {
 			return &PodNotReadyError{Site: s.Name, Pod: pr.Pod, Reason: pr.Reason, Next: next}

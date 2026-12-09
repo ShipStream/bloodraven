@@ -152,6 +152,88 @@ var (
 		Buckets: []float64{0.5, 1, 2, 5, 10, 30, 60, 120, 300},
 	}, []string{"target_site"})
 
+	// PlannedFailoverOutcomesTotal counts the same terminal runs as
+	// PlannedFailoversTotal, by outcome and reason
+	// (status.plannedFailover.result). It is a separate family so that the
+	// labels of bloodraven_planned_failovers_total, which dashboards and
+	// recording rules select on, stay as they are. outcome is the kebab-case
+	// of result.outcome ("other" outside the enum); reason is result.reason
+	// as the API spells it, like every reason label, and empty for a run
+	// without one (every Succeeded run). Both are bounded by the API enums:
+	// the CRD validates status, and a terminal marker keeps only enum
+	// reasons.
+	PlannedFailoverOutcomesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bloodraven_planned_failover_outcomes_total",
+		Help: "Total admin-triggered planned failovers by the run's result.outcome (kebab-case) and result.reason (empty for none).",
+	}, []string{"outcome", "reason"})
+
+	// PlannedFailoverAdmissionWaitSeconds is the time from a run's
+	// acceptance (status.plannedFailover.startTime) to the grant of its
+	// claim, deferrals included. Observed once per run, by the process
+	// whose Fencing write committed. A run that never gets its claim has no
+	// sample; it is counted as not-started. The buckets reach the longest
+	// cooldown deferral (failoverCooldown is at most 24h).
+	PlannedFailoverAdmissionWaitSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "bloodraven_planned_failover_admission_wait_seconds",
+		Help:    "Time from the acceptance of a planned failover to the grant of its claim, deferrals included.",
+		Buckets: []float64{0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200, 14400, 28800, 86400},
+	}, []string{"target_site"})
+
+	// PlannedFailoverWritePauseSeconds is how long a planned failover kept
+	// the group from taking writes: from the fence on the source to the
+	// confirmed promotion of the target (outcome succeeded) or the end of
+	// the rollback that unfenced the source (outcome rolled-back). Other
+	// outcomes leave writes paused or their end unknown, so they have no
+	// sample. DNS propagation and client reconnects are not included. The
+	// buckets reach the longest pause the settings allow (maxLagWait 1h,
+	// drainTimeout 10m, the fence, promotion and rollback deadlines).
+	PlannedFailoverWritePauseSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "bloodraven_planned_failover_write_pause_seconds",
+		Help:    "Time a planned failover kept the source fenced before writes resumed on the target (succeeded) or on the source (rolled-back).",
+		Buckets: []float64{0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 5400},
+	}, []string{"target_site", "outcome"})
+
+	// PlannedFailoverStatusSettlementsTotal counts the settlements of
+	// ambiguous planned-failover status writes (a timeout, a reset or a
+	// 5xx) by their result: committed, not-committed (proven never to
+	// land), gone (the group was deleted) or unknown (still undecided; the
+	// run keeps its claim and retries).
+	PlannedFailoverStatusSettlementsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bloodraven_planned_failover_status_settlements_total",
+		Help: "Settlements of ambiguous planned-failover status writes by result (committed, not-committed, gone, unknown).",
+	}, []string{"outcome"})
+
+	// PlannedFailoverWatermarkMismatchTotal counts planned-failover runs
+	// that found the group's durable failover record naming their own
+	// promotion (their target, not before their promotion intent) with a
+	// promotion watermark other than their fenced GTID set. The run then
+	// treats the record as another writer's. Counted once per run per
+	// operator process. Any increase is unexpected.
+	PlannedFailoverWatermarkMismatchTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bloodraven_planned_failover_watermark_mismatch_total",
+		Help: "Planned-failover runs that found their own failover record carrying a promotion watermark other than their fenced GTID set.",
+	}, []string{"namespace", "group"})
+
+	// AutomaticFailoverHeld is 1 while a planned-failover automation hold
+	// stands on a group (status.plannedFailoverHold, a True
+	// AutomaticFailoverHeld condition, or a ManualRecoveryRequired terminal
+	// marker). No series exists for a group without a hold. The held run
+	// and its reason are in status.plannedFailoverHold.
+	AutomaticFailoverHeld = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "bloodraven_automatic_failover_held",
+		Help: "1 while a planned-failover automation hold (AutomaticFailoverHeld) stands on a failover group.",
+	}, []string{"namespace", "group"})
+
+	// PlannedFailoverSourceLeftFenced is 1 while a group's latest planned
+	// failover ended SourceLeftFenced and its source has not taken writes
+	// since (not observed writable, no failover recorded after the run).
+	// No series exists otherwise. It names the group the outcome counter
+	// cannot, and lasts as long as the condition rather than 15 minutes.
+	PlannedFailoverSourceLeftFenced = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "bloodraven_planned_failover_source_left_fenced",
+		Help: "1 while a failover group's latest planned failover ended SourceLeftFenced and its source has not taken writes since.",
+	}, []string{"namespace", "group"})
+
 	SplitBrainAutoResolveTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "bloodraven_split_brain_auto_resolve_total",
 		Help: "Total successful losing-site fences while auto-resolving split brain by spec.splitBrainPolicy.sitePriorities. The label is the preferred (winning) site.",
@@ -588,6 +670,9 @@ func DeleteKeyringSiteMetrics(namespace, group, site string) {
 func Register(reg prometheus.Registerer) {
 	reg.MustRegister(PollLatency, StateTransitions, TaintOperations, WSClientCount, DNSFlipCount, FailoversTotal, FailoverCatchUpRefusalsTotal,
 		PlannedFailoversTotal, PlannedFailoverDurationSeconds, PlannedFailoverLagWaitSeconds,
+		PlannedFailoverOutcomesTotal, PlannedFailoverAdmissionWaitSeconds, PlannedFailoverWritePauseSeconds,
+		PlannedFailoverStatusSettlementsTotal, PlannedFailoverWatermarkMismatchTotal, AutomaticFailoverHeld,
+		PlannedFailoverSourceLeftFenced,
 		DeployLeasesActive, DeployLeaseGrantsTotal, DeployLeaseExpirationsTotal,
 		DeployLeaseRevocationsTotal, DeployLeaseAgeSeconds, PlannedFailoversDeferredTotal,
 		SplitBrainAutoResolveTotal, PrimaryReassertTotal,
@@ -610,6 +695,41 @@ func Register(reg prometheus.Registerer) {
 		LicenseInfo, LicenseUpdatesExpiry, UpdateAvailable,
 		RolloutGroups, RolloutGroupPhase, RolloutAdmissionsTotal, RolloutDeferralsTotal,
 		RolloutStallsTotal, RolloutCompletionsTotal, RolloutRecordNotStored)
+}
+
+// SetAutomaticFailoverHeld records a standing hold on the group.
+func SetAutomaticFailoverHeld(namespace, group string) {
+	AutomaticFailoverHeld.WithLabelValues(namespace, group).Set(1)
+}
+
+// DeleteAutomaticFailoverHeld removes the group's hold series: the hold
+// ended, or the group is gone.
+func DeleteAutomaticFailoverHeld(namespace, group string) {
+	AutomaticFailoverHeld.DeleteLabelValues(namespace, group)
+}
+
+// InitPlannedFailoverWatermarkMismatch creates the group's watermark-mismatch
+// series at zero, so its first mismatch is an increase.
+func InitPlannedFailoverWatermarkMismatch(namespace, group string) {
+	PlannedFailoverWatermarkMismatchTotal.WithLabelValues(namespace, group)
+}
+
+// SetPlannedFailoverSourceLeftFenced records whether the group's latest
+// planned failover left its source fenced; false removes the series.
+func SetPlannedFailoverSourceLeftFenced(namespace, group string, fenced bool) {
+	if fenced {
+		PlannedFailoverSourceLeftFenced.WithLabelValues(namespace, group).Set(1)
+		return
+	}
+	PlannedFailoverSourceLeftFenced.DeleteLabelValues(namespace, group)
+}
+
+// DeletePlannedFailoverGroup removes the group-scoped planned-failover
+// series of a deleted group.
+func DeletePlannedFailoverGroup(namespace, group string) {
+	DeleteAutomaticFailoverHeld(namespace, group)
+	PlannedFailoverSourceLeftFenced.DeleteLabelValues(namespace, group)
+	PlannedFailoverWatermarkMismatchTotal.DeleteLabelValues(namespace, group)
 }
 
 // LicenseLabels is the identity of a license series for one group.

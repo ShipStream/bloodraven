@@ -88,16 +88,22 @@ func TestSupportBundlePITRKeySnapshotsMetadataOnly(t *testing.T) {
 		"NAME                         KEY_SECRET\nmysql-lion-pitr-check-0a1b2c3d   mysql-lion-pitr-key-a1b2c3d4e5\n", false)
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o custom-columns=ID:.status.pitrArchiveBindings*",
 		"ID                     STATE\npab-0123456789abcdef   Bound\n", false)
+	e.rule(t, "get secrets -n orders -l app.kubernetes.io/name=mysql-pitr-key,bloodraven.shipstream.io/standby-cluster-uid -o custom-columns=*",
+		"NAME                           STANDBY_UID\nmsc-dr-pitr-key-0123456789   u1\n", false)
+	e.rule(t, "get mysqlstandbyclusters.shipstream.io -n orders -o json",
+		`{"items":[{"metadata":{"name":"dr","uid":"u1"},"spec":{"source":{"s3":{"bucket":"b","prefix":"p"}}},"status":{"pitrArchiveBindings":[{"id":"pab-0123456789abcdef"}]}}]}`, false)
 	e.rule(t, "get secret*", "", true)
 	out := filepath.Join(e.dir, "bundle.tar.gz")
 	if log, err := e.run(t, scriptPath("support-bundle.sh"), "-n", "orders", "-o", out, "lion"); err != nil {
 		t.Fatalf("support-bundle.sh failed: %v\n%s", err, log)
 	}
 	for file, want := range map[string]string{
-		"mysql-pitr-key-secrets.txt":  "mysql-lion-pitr-key-a1b2c3d4e5",
-		"mysql-dump-key-secrets.txt":  "mysqlbackup-nightly-1-dump-key-1a2b3c4d",
-		"pitr-archive-check-jobs.txt": "mysql-lion-pitr-check-0a1b2c3d",
-		"pitr-bindings.txt":           "pab-0123456789abcdef",
+		"mysql-pitr-key-secrets.txt":   "mysql-lion-pitr-key-a1b2c3d4e5",
+		"mysql-dump-key-secrets.txt":   "mysqlbackup-nightly-1-dump-key-1a2b3c4d",
+		"pitr-archive-check-jobs.txt":  "mysql-lion-pitr-check-0a1b2c3d",
+		"pitr-bindings.txt":            "pab-0123456789abcdef",
+		"standby-pitr-key-secrets.txt": "msc-dr-pitr-key-0123456789",
+		"standby-bindings.json":        "pab-0123456789abcdef",
 	} {
 		if got := bundleFile(t, out, file); !strings.Contains(got, want) {
 			t.Errorf("%s = %q, want it to contain %q", file, got, want)
@@ -134,6 +140,35 @@ func assertNoSecretRead(t *testing.T, e ruleEnv) {
 	for _, call := range kubectlCalls(t, e) {
 		if strings.HasPrefix(call, "get secret") {
 			t.Errorf("triage.sh read a Secret: %q", call)
+		}
+	}
+}
+
+// In a DR namespace with standbys and no group, support-bundle.sh collects
+// the standbys' bindings and key snapshot metadata instead of exiting.
+func TestSupportBundleStandbyOnlyNamespace(t *testing.T) {
+	e := newRuleEnv(t)
+	e.rule(t, "get mysqlstandbyclusters.shipstream.io -n dr -o jsonpath=*", "orders-east", false)
+	e.rule(t, "get mysqlstandbyclusters.shipstream.io -n dr -o json",
+		`{"items":[{"metadata":{"name":"orders-east","uid":"u1"},"status":{"pitrArchiveBindings":[{"id":"pab-0123456789abcdef","encryption":{"mode":"None"}}]}}]}`, false)
+	e.rule(t, "get secrets -n dr -l app.kubernetes.io/name=mysql-pitr-key,bloodraven.shipstream.io/standby-cluster-uid -o custom-columns=*",
+		"NAME                           RELEASED\nmsc-orders-east-pitr-key-0123456789   true\n", false)
+	e.rule(t, "get secret*", "", true)
+	out := filepath.Join(e.dir, "bundle.tar.gz")
+	if log, err := e.run(t, scriptPath("support-bundle.sh"), "-n", "dr", "-o", out); err != nil {
+		t.Fatalf("support-bundle.sh failed in a standby-only namespace: %v\n%s", err, log)
+	}
+	for file, want := range map[string]string{
+		"standby-bindings.json":        "pab-0123456789abcdef",
+		"standby-pitr-key-secrets.txt": "msc-orders-east-pitr-key-0123456789",
+	} {
+		if got := bundleFile(t, out, file); !strings.Contains(got, want) {
+			t.Errorf("%s = %q, want it to contain %q", file, got, want)
+		}
+	}
+	for _, call := range kubectlCalls(t, e) {
+		if strings.Contains(call, "failover-group=") || strings.HasPrefix(call, "get mysqlfailovergroups.shipstream.io  ") {
+			t.Errorf("a group-scoped call ran with no group: %q", call)
 		}
 	}
 }

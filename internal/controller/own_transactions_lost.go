@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -399,7 +400,9 @@ func (tm *TopologyManager) loadSiteIdentitiesInBackground(ctx context.Context) {
 	if !start {
 		return
 	}
+	tm.detachedWork.Add(1)
 	go func() {
+		defer tm.detachedWork.Done()
 		_ = tm.LoadSiteIdentities(ctx)
 		t.mu.Lock()
 		t.loading = false
@@ -725,6 +728,7 @@ func (tm *TopologyManager) settleOwnLossLocked(site string, lost mysql.GTIDSet, 
 		// not announced again.
 		return true, nil
 	}
+	tm.noteOwnLossReportLocked(site, rec)
 	if witness {
 		remedy := fmt.Sprintf("the site is not promoted while %s holds these transactions, which the primary does not have: reclone %s to discard them, or replay them onto the primary (this site then receives them by replication), or reclone this site (kubectl bloodraven reclone %s %s --cold)",
 			comparedTo, comparedTo, tm.cfg.Name, site)
@@ -762,10 +766,15 @@ func (tm *TopologyManager) settleOwnLossLocked(site string, lost mysql.GTIDSet, 
 // dropOwnLossLocked ends site's report for the reason why. Caller holds
 // tm.mu.
 func (tm *TopologyManager) dropOwnLossLocked(site, why string) {
+	var ended string
+	if rec := tm.ownLoss[site]; rec != nil {
+		ended = rec.lostGtid
+	}
 	delete(tm.ownLoss, site)
 	delete(tm.ownLossProof, site)
 	tm.forgetOwnLossRefusalLocked(site)
 	tm.noteOwnLossClearedLocked(site, why)
+	tm.noteOwnLossTransitionLocked(OwnLossTransition{Site: site, Cleared: why, EndedGtid: ended})
 	metrics.OwnTransactionsLost.WithLabelValues(site).Set(0)
 }
 
@@ -823,7 +832,9 @@ func (tm *TopologyManager) SetOwnTransactionsLostUnknown(site string) {
 // site prev has no report for is dropped: prev cleared it, or never had
 // it. The failed-reclone count and its retry time come with the record,
 // so a spec change does not restart a failing clone at once; an operator
-// restart does (the count is not stored).
+// restart does (the count is not stored). The changes prev made that no
+// status write announced yet come too (carryOwnLossTrailLocked), and a
+// report of a site that left spec.sites ends with a change of its own.
 func (tm *TopologyManager) carryOwnLossReports(prev *TopologyManager) {
 	if prev == nil || prev == tm {
 		return
@@ -833,23 +844,30 @@ func (tm *TopologyManager) carryOwnLossReports(prev *TopologyManager) {
 	for site, rec := range prev.ownLoss {
 		carried[site] = *rec
 	}
+	trail, seq := prev.ownLossTrailLocked()
 	prev.mu.RUnlock()
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
+	// The changes prev made that no status write announced yet are
+	// announced by this manager's writes.
+	tm.carryOwnLossTrailLocked(trail, seq)
 	for site := range tm.ownLoss {
 		if _, ok := carried[site]; !ok {
 			delete(tm.ownLoss, site)
 			metrics.OwnTransactionsLost.WithLabelValues(site).Set(0)
 		}
 	}
-	for site, rec := range carried {
+	for _, site := range slices.Sorted(maps.Keys(carried)) {
+		rec := carried[site]
 		if tm.getSite(site) == nil {
+			// The site left spec.sites: its report ends with it, and
+			// says so (a carried change may have announced it).
+			tm.noteOwnLossTransitionLocked(OwnLossTransition{Site: site, Cleared: "the site was removed from the group", EndedGtid: rec.lostGtid})
 			continue
 		}
 		if tm.ownLoss == nil {
 			tm.ownLoss = map[string]*ownLossRecord{}
 		}
-		rec := rec
 		// The request, its refusal and the review time are this manager's
 		// to make again.
 		rec.recloneAnnounced, rec.recloneRefusal, rec.recloneWaiting = false, "", ""
@@ -1559,10 +1577,11 @@ func (tm *TopologyManager) requestOwnLossReclone() {
 			// Made writable without a reclone (the operator does not
 			// promote it), and no other site can be writing: the report
 			// no longer describes a replica to repair. The runner records
-			// the promotion from the status change.
+			// the promotion (OwnTransactionsLostSitePromoted).
 			delete(tm.ownLoss, name)
 			delete(tm.ownLossProof, name)
 			tm.forgetOwnLossRefusalLocked(name)
+			tm.noteOwnLossTransitionLocked(OwnLossTransition{Site: name, Promoted: true, EndedGtid: rec.lostGtid})
 			metrics.OwnTransactionsLost.WithLabelValues(name).Set(0)
 			lost, count := rec.lostGtid, rec.lostCount
 			logs = append(logs, func() {
