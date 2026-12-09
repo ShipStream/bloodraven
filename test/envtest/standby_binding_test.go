@@ -46,9 +46,11 @@ func (s *lockedStore) List(ctx context.Context, prefix string) ([]string, error)
 }
 
 // The standby's archive binding against a real API server: the binding
-// entry passes the CRD schema, the key snapshot is immutable, and a release
-// annotation wakes the reconciler at once (the discovery interval is 5m),
-// is removed, and its removal does not wake it again.
+// entry passes the CRD schema, the key snapshot is immutable (its labels
+// are not), and a release annotation wakes the reconciler at once (the
+// discovery interval is 5m), keeps the snapshot (labelled released, then
+// re-adopted by the rebinding), is removed, and its removal does not wake
+// the reconciler again.
 func TestMysqlStandbyCluster_ArchiveBindingAndRelease(t *testing.T) {
 	ns := createNamespace(t, "standby-binding")
 	ensureEnvtestS3CredsSecret(t, ns, "envtest-s3-creds")
@@ -101,16 +103,10 @@ func TestMysqlStandbyCluster_ArchiveBindingAndRelease(t *testing.T) {
 	}
 	var scans atomic.Int64
 	r := &controller.MysqlStandbyClusterReconciler{Client: mgr.GetClient(), Scheme: scheme, Recorder: record.NewFakeRecorder(1024), APIReader: mgr.GetAPIReader()}
-	r.SetNewStoreFunc(func(_ context.Context, c *sidecar.PITRConfig) (sidecar.ArchiveStore, error) {
+	// The plaintext store: the reconciler wraps it with the keys it picks.
+	r.SetNewStoreFunc(func(context.Context, *sidecar.PITRConfig) (sidecar.ArchiveStore, error) {
 		scans.Add(1)
-		var k []byte
-		if c.PassphraseFile != "" {
-			var err error
-			if k, err = backupcrypto.ReadPassphraseFile(c.PassphraseFile); err != nil {
-				return nil, err
-			}
-		}
-		return sidecar.WrapWithEncryptionOptions(store, k, false), nil
+		return store, nil
 	})
 	if err := r.SetupWithManager(mgr); err != nil {
 		t.Fatal(err)
@@ -170,8 +166,8 @@ func TestMysqlStandbyCluster_ArchiveBindingAndRelease(t *testing.T) {
 	}
 	firstUID := snap.UID
 
-	// Release: wakes the reconciler at once, deletes the snapshot, and the
-	// next scan binds the same key again under a new snapshot object.
+	// Release: wakes the reconciler at once and keeps the snapshot; the
+	// next scan binds the same key again and re-adopts the same object.
 	before := scans.Load()
 	got.Annotations = map[string]string{v1beta1.ReleasePITRArchiveBindingAnnotation: b.ID + ":confirm=dr:uid=" + string(got.UID)}
 	if err := k8sClient.Update(ctx, &got); err != nil {
@@ -186,8 +182,8 @@ func TestMysqlStandbyCluster_ArchiveBindingAndRelease(t *testing.T) {
 	if err := k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: b.Encryption.KeySecretName}, &again); err != nil {
 		t.Fatal(err)
 	}
-	if again.UID == firstUID {
-		t.Fatal("the release deletes the snapshot; the rebinding creates a new one")
+	if again.UID != firstUID || again.Labels[v1beta1.PITRBindingReleasedLabel] != "" {
+		t.Fatalf("the release keeps the snapshot and the rebinding re-adopts it: uid %s (was %s), labels %v", again.UID, firstUID, again.Labels)
 	}
 	settled := scans.Load()
 	time.Sleep(3 * time.Second)

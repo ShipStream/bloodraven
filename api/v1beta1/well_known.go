@@ -146,9 +146,12 @@ const (
 	// the destination, so it recurs in a re-created object of the same
 	// name: the uid pair keeps a stale request from releasing the new
 	// object's binding. A group refuses the release while anything uses
-	// the binding. A MysqlStandbyCluster mounts its snapshots nowhere, so
-	// it releases any binding, also the one of its current destination:
-	// its next scan binds the source.decryption passphrase again.
+	// the binding, and deletes its snapshots. A MysqlStandbyCluster
+	// mounts its snapshots nowhere, so it releases any binding, also the
+	// one of its current destination (its next scan binds the
+	// source.decryption passphrase again), and it keeps the snapshots,
+	// labelled with PITRBindingReleasedLabel: they may be the DR
+	// cluster's only copy of a key. Delete those yourself.
 	//
 	// On: MysqlFailoverGroup, MysqlStandbyCluster.
 	// Writer: user; the operator removes it.
@@ -813,6 +816,19 @@ const (
 	// Value: the standby's metadata.uid.
 	// Stability: Internal (may change).
 	StandbyClusterUIDLabel = "bloodraven.shipstream.io/standby-cluster-uid"
+
+	// PITRBindingReleasedLabel marks a MysqlStandbyCluster's key snapshot
+	// whose binding was released. It is kept, never used for recovery,
+	// and adopted again only by a scan that binds the same archive
+	// incarnation with the same key. Select on it to delete released
+	// copies once the key is kept elsewhere; deleting one is irreversible
+	// once the source cluster is gone.
+	//
+	// On: archive key snapshot Secrets of a MysqlStandbyCluster.
+	// Writer: operator.
+	// Value: `true`.
+	// Stability: Operator-owned read-only.
+	PITRBindingReleasedLabel = "bloodraven.shipstream.io/pitr-binding-released"
 
 	// MysqlBackupUIDLabel is the MysqlBackup's uid.
 	//

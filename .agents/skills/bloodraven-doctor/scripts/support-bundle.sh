@@ -54,11 +54,18 @@ if [[ -z "$NAMESPACE" ]]; then
     [[ -z "$NAMESPACE" ]] && NAMESPACE="default"
 fi
 
+# A DR namespace may hold only MysqlStandbyClusters (no group exists there
+# until a recovery): collect those, the operator log and the Events.
+STANDBY_ONLY=""
 if [[ -z "$MFG_NAME" ]]; then
     MFG_NAME=$(kubectl get mysqlfailovergroups.shipstream.io -n "$NAMESPACE" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
     if [[ -z "$MFG_NAME" ]]; then
-        echo "❌ No MySQLFailoverGroup found."
-        exit 1
+        if [[ -n "$(kubectl get mysqlstandbyclusters.shipstream.io -n "$NAMESPACE" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)" ]]; then
+            STANDBY_ONLY=1
+        else
+            echo "❌ No MySQLFailoverGroup or MysqlStandbyCluster found."
+            exit 1
+        fi
     fi
 fi
 
@@ -84,7 +91,13 @@ OUTPUT_DIR="$STAGING_ROOT/$BUNDLE_NAME"
 mkdir "$OUTPUT_DIR"
 
 echo "📦 Collecting Bloodraven Support Bundle..."
-echo "Group: $MFG_NAME | Namespace: $NAMESPACE | Destination: $OUTPUT_FILE"
+if [[ -n "$STANDBY_ONLY" ]]; then
+    echo "Group: none (standbys only) | Namespace: $NAMESPACE | Destination: $OUTPUT_FILE"
+else
+    echo "Group: $MFG_NAME | Namespace: $NAMESPACE | Destination: $OUTPUT_FILE"
+fi
+
+if [[ -z "$STANDBY_ONLY" ]]; then
 
 # 1. Capture CR specification & status (redacting obvious passwords/secrets if any)
 kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o yaml 2>/dev/null | \
@@ -137,11 +150,6 @@ for app in mysql-pitr-key mysql-dump-key; do
     kubectl get secrets -n "$NAMESPACE" -l "app.kubernetes.io/name=$app,bloodraven.shipstream.io/failover-group=$MFG_NAME" -o 'custom-columns=NAME:.metadata.name,CREATED:.metadata.creationTimestamp,IMMUTABLE:.immutable,OWNERS:.metadata.ownerReferences[*].kind,GROUP_UID:.metadata.labels.bloodraven\.shipstream\.io/failover-group-uid,BINDING_ID:.metadata.labels.bloodraven\.shipstream\.io/pitr-binding-id,BACKUP:.metadata.labels.bloodraven\.shipstream\.io/mysqlbackup,BACKUP_UID:.metadata.labels.bloodraven\.shipstream\.io/mysqlbackup-uid,DESTINATION:.metadata.annotations.bloodraven\.shipstream\.io/pitr-destination' \
         > "$OUTPUT_DIR/${app}-secrets.txt" 2>/dev/null || true
 done
-# DR standbys in the namespace: their archive bindings and the key snapshot
-# Secrets they made (labelled by standby UID, not by group), metadata only.
-kubectl get mysqlstandbyclusters.shipstream.io -n "$NAMESPACE" -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,BINDING_ID:.status.pitrArchiveBindings[*].id,REASON:.status.pitrArchiveBindings[*].reason,MODE:.status.pitrArchiveBindings[*].encryption.mode,KEY_SECRET:.status.pitrArchiveBindings[*].encryption.keySecretName,ARCHIVE_ID:.status.pitrArchiveBindings[*].archiveID,DESTINATION:.status.pitrArchiveBindings[*].destination,CONDITION:.status.conditions[?(@.type=="PITRArchiveBindingReady")].reason' > "$OUTPUT_DIR/standby-bindings.txt" 2>/dev/null || true
-kubectl get secrets -n "$NAMESPACE" -l "app.kubernetes.io/name=mysql-pitr-key,bloodraven.shipstream.io/standby-cluster-uid" -o 'custom-columns=NAME:.metadata.name,CREATED:.metadata.creationTimestamp,IMMUTABLE:.immutable,OWNERS:.metadata.ownerReferences[*].kind,STANDBY_UID:.metadata.labels.bloodraven\.shipstream\.io/standby-cluster-uid,BINDING_ID:.metadata.labels.bloodraven\.shipstream\.io/pitr-binding-id,DESTINATION:.metadata.annotations.bloodraven\.shipstream\.io/pitr-destination' \
-    > "$OUTPUT_DIR/standby-pitr-key-secrets.txt" 2>/dev/null || true
 kubectl get jobs -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME,bloodraven.shipstream.io/resource=pitr-archive-check" -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,CREATED:.metadata.creationTimestamp,KEY_SECRET:.metadata.labels.bloodraven\.shipstream\.io/pitr-key-secret,ACTIVE:.status.active,SUCCEEDED:.status.succeeded,FAILED:.status.failed' > "$OUTPUT_DIR/pitr-archive-check-jobs.txt" 2>/dev/null || true
 kubectl get pods -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME,bloodraven.shipstream.io/resource=pitr-archive-check" -o 'custom-columns=POD:.metadata.name,JOB:.metadata.labels.job-name,PHASE:.status.phase,WAITING:.status.containerStatuses[*].state.waiting.reason,EXIT:.status.containerStatuses[*].state.terminated.exitCode,RESULT:.status.containerStatuses[*].state.terminated.message' > "$OUTPUT_DIR/pitr-archive-check-pods.txt" 2>/dev/null || true
 kubectl get mysqlbackupverifications -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME" -o json 2>/dev/null | \
@@ -182,11 +190,24 @@ for pod in $(kubectl get pods -n "$NAMESPACE" -l "bloodraven.shipstream.io/failo
         grep -E 'BLOODRAVEN_PITR_(START|SEGMENT|COMPLETE|FAILED|PARTIAL|DIVERGENT|ON_HISTORY_EXCLUSIONS|RESULT)' > "$OUTPUT_DIR/${pod}-replay.log" || true
 done
 
-# 3. Capture Events
-kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp > "$OUTPUT_DIR/events.txt" 2>/dev/null || true
-
 # Project known public fields; raw Lease annotations contain ownership hashes.
 bash "$(dirname "${BASH_SOURCE[0]}")/deployment-probe.sh" "$NAMESPACE" "$MFG_NAME" > "$OUTPUT_DIR/deployment.txt" 2> "$OUTPUT_DIR/deployment-errors.txt" || true
+fi
+
+# DR standbys in the namespace: their conditions, discovery and archive
+# bindings (one JSON object per standby, so None and Passphrase bindings
+# stay aligned), and the key snapshot Secrets they made (labelled by
+# standby UID, not by group), metadata only. Bindings name snapshots;
+# they hold no key material.
+kubectl get mysqlstandbyclusters.shipstream.io -n "$NAMESPACE" -o json 2>/dev/null | \
+    jq '[.items[] | {name: .metadata.name, uid: .metadata.uid, source: {s3: .spec.source.s3, decryptionSecret: .spec.source.decryption.passphraseSecretKeyRef.name},
+         conditions: .status.conditions, discovered: .status.discovered, bindings: (.status.pitrArchiveBindings // [])}]' \
+    > "$OUTPUT_DIR/standby-bindings.json" 2> "$OUTPUT_DIR/standby-bindings-errors.txt" || true
+kubectl get secrets -n "$NAMESPACE" -l "app.kubernetes.io/name=mysql-pitr-key,bloodraven.shipstream.io/standby-cluster-uid" -o 'custom-columns=NAME:.metadata.name,CREATED:.metadata.creationTimestamp,IMMUTABLE:.immutable,OWNERS:.metadata.ownerReferences[*].kind,STANDBY_UID:.metadata.labels.bloodraven\.shipstream\.io/standby-cluster-uid,BINDING_ID:.metadata.labels.bloodraven\.shipstream\.io/pitr-binding-id,RELEASED:.metadata.labels.bloodraven\.shipstream\.io/pitr-binding-released,DESTINATION:.metadata.annotations.bloodraven\.shipstream\.io/pitr-destination' \
+    > "$OUTPUT_DIR/standby-pitr-key-secrets.txt" 2>/dev/null || true
+
+# 3. Capture Events
+kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp > "$OUTPUT_DIR/events.txt" 2>/dev/null || true
 
 # 4. Capture Operator Logs (last 500 lines)
 OPERATOR_POD=$(kubectl get pods -A -l app.kubernetes.io/name=bloodraven -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
@@ -198,7 +219,10 @@ if [[ -n "$OPERATOR_POD" ]]; then
 fi
 
 # 5. Capture logs for ALL containers in each MySQL pod dynamically
-PODS=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
+PODS=""
+if [[ -z "$STANDBY_ONLY" ]]; then
+    PODS=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
+fi
 for pod in $PODS; do
     CONTAINERS=$(kubectl get pod "$pod" -n "$NAMESPACE" -o jsonpath='{.spec.containers[*].name}' 2>/dev/null || true)
     for c in $CONTAINERS; do

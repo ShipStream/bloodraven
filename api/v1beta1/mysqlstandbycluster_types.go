@@ -85,13 +85,15 @@ type StandbySource struct {
 	// Required when the source profile encrypts. The Secret must exist in
 	// this (DR) cluster's namespace; see
 	// https://bloodraven.dev/docs/architecture/multi-cluster-dr for
-	// distributing the passphrase across clusters. The Secret is read until
-	// a scan verifies the archive with it: the standby then binds the
-	// archive to a key snapshot (status.pitrArchiveBindings) and reads with
-	// the snapshot. A later edit of the Secret, or of this field, is
-	// reported (PITRArchiveBindingReady=False/KeyChangeRefused or
-	// EncryptionChangeRefused) and never changes what the standby reads;
-	// releasing the binding is the way to accept another key.
+	// distributing the passphrase across clusters. The archive is read with
+	// it until a scan verifies the archive: the standby then binds the
+	// archive to a key snapshot (status.pitrArchiveBindings) and reads the
+	// archive with the snapshot. A later edit of the Secret, or of this
+	// field, is reported (PITRArchiveBindingReady=False/KeyChangeRefused,
+	// KeySourceRemoved or EncryptionChangeRefused, and so Ready=False) and
+	// never changes what the archive is read with; put the accepted key
+	// back. Dumps' metadata is read with this passphrase first, then the
+	// snapshot's.
 	// +optional
 	Decryption *BackupDecryptionSpec `json:"decryption,omitempty"`
 }
@@ -177,11 +179,13 @@ type MysqlStandbyClusterStatus struct {
 	// are released. A binding is taken by the first scan that verifies the
 	// archive's descriptor with the source.decryption passphrase (or as
 	// None without one); for Passphrase the passphrase is copied into an
-	// immutable key snapshot Secret (msc-<name>-pitr-key-<h10>) and every
-	// later scan reads with that snapshot. Entries are always Bound, with
-	// reason Bound or KeyMaterialLost; check is never set. A lost encrypted
-	// entry is rebuilt from its snapshot's acceptance annotation; a lost
-	// plaintext entry is taken again by the next scan.
+	// immutable key snapshot Secret (msc-<name>-pitr-key-<h10>, truncated
+	// for long names; the entry's encryption.keySecretName names it) and
+	// every later scan reads the archive with that snapshot. Entries are
+	// always Bound, with reason Bound or KeyMaterialLost; check is never
+	// set. A lost encrypted entry is rebuilt from its snapshot's acceptance
+	// annotation; a lost plaintext entry is taken again by the next scan.
+	// A release removes an entry and keeps its snapshot.
 	// +optional
 	// +listType=map
 	// +listMapKey=id

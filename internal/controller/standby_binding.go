@@ -5,12 +5,14 @@ package controller
 // scan that verified the archive's descriptor accepted, as a group binds the
 // archives it reads (#203): the passphrase is copied into an immutable,
 // ownerless key snapshot Secret with an acceptance annotation, and every
-// later scan reads with the snapshot. An edit of spec.source.decryption, or
-// of the Secret it names, is reported on PITRArchiveBindingReady and never
-// changes what the standby reads. Unlike a group's, a standby's binding is
+// later scan reads the archive with the snapshot. An edit of
+// spec.source.decryption, or of the Secret it names, is reported on
+// PITRArchiveBindingReady (and so on Ready) and never changes what the
+// standby reads the archive with. Unlike a group's, a standby's binding is
 // proven by the scan itself (no check Job: the operator reads the bucket),
-// its entries are only ever Bound, and it can be released while it is in
-// use, because nothing mounts the snapshot.
+// its entries are only ever Bound, and a release only unbinds: the snapshot
+// is kept, labelled released, because it may be the DR cluster's only copy
+// of the key. Deleting it is a separate, explicit act.
 
 import (
 	"bytes"
@@ -38,6 +40,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/actionvalue"
 	"github.com/shipstream/bloodraven/internal/backupcrypto"
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
 const (
@@ -47,11 +50,11 @@ const (
 	// binding status write lost a race with another writer.
 	standbyBindingConflictRequeue = time.Second
 
-	// logMsgStandbyBindingChanged: INFO {mysqlstandbycluster, bindingID,
-	// destination, archiveID, state, reason, keySecretName, cause}.
+	// logMsgStandbyBindingChanged: INFO {standby, bindingID, destination,
+	// archiveID, state, reason, keySecretName, cause}.
 	logMsgStandbyBindingChanged = "standby pitr archive binding changed"
-	// logMsgStandbyBindingReleased: INFO {mysqlstandbycluster, bindingID,
-	// destination}.
+	// logMsgStandbyBindingReleased: INFO {standby, bindingID, destination,
+	// keptSnapshots}.
 	logMsgStandbyBindingReleased = "standby pitr archive binding released"
 
 	// standbyBindingCauseScan: a scan verified the archive's descriptor
@@ -59,14 +62,20 @@ const (
 	standbyBindingCauseScan = "scan"
 )
 
-// standbyKeySnapshotName is the key snapshot of the standby's binding of
-// archive archiveID at destination: msc-<standby>-pitr-key-<h10>, where h10
-// is the first 10 hex digits of SHA-256(domain ‖ standby uid ‖ "\0" ‖
-// destination ‖ "\0" ‖ archiveID). An archive has exactly one key, and a
-// standby snapshots only a key its scan already verified, so the name needs
-// no key material: it reveals nothing about the passphrase. The uid keeps a
-// re-created standby of the same name off its predecessor's snapshots.
-func standbyKeySnapshotName(sc *v1beta1.MysqlStandbyCluster, destination, archiveID string) string {
+// standbyKeySnapshotName is the key snapshot of the standby's binding of one
+// archive incarnation at destination: msc-<standby>-pitr-key-<h10>, where
+// h10 is the first 10 hex digits of SHA-256(domain ‖ standby uid ‖ "\0" ‖
+// destination ‖ "\0" ‖ archiveID ‖ "\0" ‖ descriptor createdAt). The archive
+// ID is derived from the source group and the destination only, so a group
+// that re-creates its archive at the same prefix reuses it; createdAt tells
+// the incarnations apart. An incarnation has exactly one key, and a standby
+// snapshots only a key its scan already verified, so the name needs no key
+// material: it reveals nothing about the passphrase. The uid keeps a
+// re-created standby of the same name off its predecessor's snapshots. A
+// standby name longer than about 39 characters is truncated with a hash
+// suffix (truncateDNS1123): find snapshots by the binding's keySecretName or
+// the standby-cluster-uid label, not by the name pattern.
+func standbyKeySnapshotName(sc *v1beta1.MysqlStandbyCluster, destination, archiveID string, createdAt time.Time) string {
 	h := sha256.New()
 	h.Write([]byte(standbyKeySnapshotNameDomain))
 	h.Write([]byte(sc.UID))
@@ -74,6 +83,8 @@ func standbyKeySnapshotName(sc *v1beta1.MysqlStandbyCluster, destination, archiv
 	h.Write([]byte(destination))
 	h.Write([]byte{0})
 	h.Write([]byte(archiveID))
+	h.Write([]byte{0})
+	h.Write([]byte(createdAt.UTC().Format(time.RFC3339Nano)))
 	return truncateDNS1123("msc-" + sc.Name + "-pitr-key-" + hex.EncodeToString(h.Sum(nil))[:10])
 }
 
@@ -88,8 +99,14 @@ func standbyKeySnapshotLabels(sc *v1beta1.MysqlStandbyCluster, destination strin
 	}
 }
 
+// standbySnapshotReleased reports whether a release marked s.
+func standbySnapshotReleased(s *corev1.Secret) bool {
+	return s.Labels[v1beta1.PITRBindingReleasedLabel] == "true"
+}
+
 // standbySnapshotIntegrityProblem explains why s does not hold entry's
-// accepted key, or "".
+// accepted key, or "". It does not look at the released label: adoption
+// accepts a released snapshot, integrity does not.
 func standbySnapshotIntegrityProblem(sc *v1beta1.MysqlStandbyCluster, entry *v1beta1.PITRArchiveBinding, s *corev1.Secret) string {
 	if s.Labels[v1beta1.StandbyClusterUIDLabel] != string(sc.UID) {
 		return fmt.Sprintf("Secret %s does not carry this standby's UID label", s.Name)
@@ -152,30 +169,55 @@ func (r *MysqlStandbyClusterReconciler) readStandbyLiveKey(ctx context.Context, 
 	return out, nil
 }
 
-// standbyReadKey is what one scan reads the source archive with.
+// standbyReadKey is what one scan reads the source with.
 type standbyReadKey struct {
-	// passphrase is the key (trimmed); nil for None, or when a bound
-	// archive's key is lost and spec.source.decryption has none either.
+	// passphrase is the archive key (trimmed); nil for None.
 	passphrase []byte
+	// dumpKeys are the keys a dump's @.json is tried with, in order:
+	// spec.source.decryption first (a dump key may differ from the archive
+	// key, and that is the Secret a restore reads), then the binding's
+	// snapshot. Empty reads plaintext.
+	dumpKeys [][]byte
 	// encryption is the identity the scan expects of the descriptor.
 	encryption pitrarchive.EncryptionIdentity
 	// archiveID and sourceUID are the bound archive's ("" before a
 	// binding): a scan refuses another archive at the destination.
 	archiveID string
 	sourceUID types.UID
-	// bound: the scan reads with the binding (its snapshot, or None).
-	bound bool
-	// configErr: there is no binding and spec.source.decryption's Secret
-	// or key is missing (BucketReadable=False/ConfigError, as before
-	// bindings existed).
+	// configErr: there is no key to read the archive with (no binding and
+	// spec.source.decryption's Secret or key is missing, or a bound key
+	// snapshot is unusable and the Secret has none either):
+	// BucketReadable=False/ConfigError.
 	configErr error
 }
 
+// standbyKeyFallbackStore reads an object with each store's key in turn and
+// returns the first that reads; every other call goes to the first store.
+// It serves the dumps' @.json, which may be encrypted with another key than
+// the archive.
+type standbyKeyFallbackStore struct {
+	sidecar.ArchiveStore
+	others []sidecar.ArchiveStore
+}
+
+func (s standbyKeyFallbackStore) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	data, ok, err := s.ArchiveStore.Get(ctx, key)
+	if err == nil || isContextErr(err) {
+		return data, ok, err
+	}
+	for _, o := range s.others {
+		if d, ok2, err2 := o.Get(ctx, key); err2 == nil {
+			return d, ok2, nil
+		}
+	}
+	return data, ok, err
+}
+
 // standbyBindingPass is one reconcile's work on a standby's bindings: it
-// releases, recovers and checks them before the scan (newStandbyBindingPass),
-// picks the key the scan reads with, takes or repairs the binding of the
-// current destination from the scan's verdict (observe), and computes
-// PITRArchiveBindingReady (condition).
+// recovers and checks them before the scan (newStandbyBindingPass), picks
+// the keys the scan reads with, takes the binding of the current destination
+// from the scan's verdict (observe), and computes PITRArchiveBindingReady
+// (condition).
 type standbyBindingPass struct {
 	r   *MysqlStandbyClusterReconciler
 	sc  *v1beta1.MysqlStandbyCluster
@@ -196,15 +238,16 @@ type standbyBindingPass struct {
 	read   standbyReadKey
 
 	// lost is the current entry's integrity finding when its snapshot is
-	// unusable: pitrIntegrityNotFound (re-created from a verifying
-	// spec.source.decryption key) or pitrIntegrityInvalid (never touched).
+	// unusable (pitrIntegrityNotFound or pitrIntegrityInvalid); lostWhy
+	// explains it.
 	lost    pitrIntegrity
 	lostWhy string
 
 	limit            bool
 	overflow         []string
 	nameHeld         string
-	recreated        []string
+	createErr        string
+	readopted        string
 	notes            []pitrSnapshotNote
 	keySourceRemoved string
 }
@@ -218,25 +261,38 @@ func (p *standbyBindingPass) current() *v1beta1.PITRArchiveBinding {
 }
 
 func (p *standbyBindingPass) setState(e *v1beta1.PITRArchiveBinding, reason v1beta1.PITRArchiveBindingReason, message, cause string) {
+	message = truncatePITRMessage(message)
+	if e.State == v1beta1.PITRArchiveBindingBound && e.Reason == reason && e.Message == message {
+		return
+	}
 	if e.State != v1beta1.PITRArchiveBindingBound || e.Reason != reason {
 		e.LastTransitionTime = &metav1.Time{Time: p.now}
 	}
-	e.State, e.Reason, e.Message = v1beta1.PITRArchiveBindingBound, reason, truncatePITRMessage(message)
+	e.State, e.Reason, e.Message = v1beta1.PITRArchiveBindingBound, reason, message
 	p.causes[e.ID] = cause
+}
+
+// standbyDestination is the archive destination of sc's spec.source.s3,
+// or false when it does not resolve (buildStoreCfg reports why).
+func standbyDestination(sc *v1beta1.MysqlStandbyCluster) (pitrarchive.Destination, bool) {
+	s3 := &sc.Spec.Source.S3
+	d, err := pitrarchive.NewS3Destination(s3.Bucket, s3.Prefix, s3.EndpointURL)
+	if err != nil {
+		return pitrarchive.Destination{}, false
+	}
+	// buildStoreCfg refuses a bucket root the same way.
+	if dir := path.Dir(d.KeyPrefix); dir == "." || dir == "" {
+		return pitrarchive.Destination{}, false
+	}
+	return d, true
 }
 
 // newStandbyBindingPass prepares the pass: recovery of entries whose
 // accepted snapshot survived a status loss, the integrity of every encrypted
-// entry's snapshot, and the key the scan reads with.
+// entry's snapshot, and the keys the scan reads with.
 func (r *MysqlStandbyClusterReconciler) newStandbyBindingPass(ctx context.Context, sc *v1beta1.MysqlStandbyCluster) (*standbyBindingPass, error) {
 	p := &standbyBindingPass{r: r, sc: sc, now: time.Now(), causes: map[string]string{}, byName: map[string]*corev1.Secret{}}
-	s3 := &sc.Spec.Source.S3
-	if d, err := pitrarchive.NewS3Destination(s3.Bucket, s3.Prefix, s3.EndpointURL); err == nil {
-		// buildStoreCfg refuses a bucket root the same way.
-		if dir := path.Dir(d.KeyPrefix); dir != "." && dir != "" {
-			p.dest, p.destOK = d, true
-		}
-	}
+	p.dest, p.destOK = standbyDestination(sc)
 	p.base = make([]v1beta1.PITRArchiveBinding, 0, len(sc.Status.PITRArchiveBindings))
 	for i := range sc.Status.PITRArchiveBindings {
 		p.base = append(p.base, *sc.Status.PITRArchiveBindings[i].DeepCopy())
@@ -252,19 +308,32 @@ func (r *MysqlStandbyClusterReconciler) newStandbyBindingPass(ctx context.Contex
 	}); err != nil {
 		return nil, fmt.Errorf("list standby key snapshots: %w", err)
 	}
+	var active []corev1.Secret
 	for i := range list.Items {
-		p.byName[list.Items[i].Name] = &list.Items[i]
+		s := &list.Items[i]
+		p.byName[s.Name] = s
+		if standbySnapshotReleased(s) {
+			continue
+		}
+		active = append(active, *s)
+		if _, ok := s.Annotations[v1beta1.PITRAcceptedAnnotation]; !ok {
+			// A standby creates every snapshot with its acceptance, so a
+			// missing one was removed by hand.
+			p.notes = append(p.notes, pitrSnapshotNote{secret: s.Name, detail: "it has no acceptance annotation"})
+		}
 	}
 
-	// Recovery: an accepted snapshot rebuilds the Bound entry of a
-	// destination that has none (after a status loss, or a crash between
-	// the snapshot's creation and the status write).
+	// Recovery: an accepted, unreleased snapshot rebuilds the Bound entry
+	// of a destination that has none (after a status loss, or a crash
+	// between the snapshot's creation and the status write).
 	inUse := map[string]bool{}
 	if p.destOK {
 		inUse[p.dest.String()] = true
 	}
 	var rebuilt []string
-	p.entries, rebuilt, p.overflow, p.notes = recoverPITRBindingsScoped(v1beta1.StandbyClusterUIDLabel, string(sc.UID), p.entries, list.Items, inUse, nil, p.now)
+	var unreadable []pitrSnapshotNote
+	p.entries, rebuilt, p.overflow, unreadable = recoverPITRBindingsScoped(v1beta1.StandbyClusterUIDLabel, string(sc.UID), p.entries, active, inUse, nil, p.now)
+	p.notes = append(p.notes, unreadable...)
 	if err := p.confirmRecovered(ctx, rebuilt); err != nil {
 		return nil, err
 	}
@@ -287,9 +356,9 @@ func (r *MysqlStandbyClusterReconciler) newStandbyBindingPass(ctx context.Contex
 	live, err := r.readStandbyLiveKey(ctx, sc)
 	if err != nil {
 		if p.current() != nil {
-			// A bound standby does not need the Secret to read, but the
-			// drift it reports cannot be judged: retry rather than write a
-			// condition computed without it.
+			// A bound standby does not need the Secret to read the
+			// archive, but the drift it reports cannot be judged: retry
+			// rather than write a condition computed without it.
 			return nil, err
 		}
 		live.missing = err.Error()
@@ -301,8 +370,8 @@ func (r *MysqlStandbyClusterReconciler) newStandbyBindingPass(ctx context.Contex
 
 // confirmRecovered re-reads (uncached) the snapshot of every entry recovery
 // rebuilt from the cached listing and drops the rebuild when the snapshot is
-// gone, terminating or no longer verifies, so a lagging cache never
-// resurrects a binding a release just removed.
+// gone, terminating, released or no longer verifies, so a lagging cache
+// never resurrects a binding a release just removed.
 func (p *standbyBindingPass) confirmRecovered(ctx context.Context, rebuilt []string) error {
 	for _, id := range rebuilt {
 		e := findBindingIn(p.entries, id)
@@ -314,8 +383,9 @@ func (p *standbyBindingPass) confirmRecovered(ctx context.Context, rebuilt []str
 		if err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("confirm recovered standby key snapshot %s: %w", e.Encryption.KeySecretName, err)
 		}
-		if err == nil && s.DeletionTimestamp == nil && standbySnapshotIntegrityProblem(p.sc, e, &s) == "" {
+		if err == nil && s.DeletionTimestamp == nil && !standbySnapshotReleased(&s) && standbySnapshotIntegrityProblem(p.sc, e, &s) == "" {
 			p.causes[id] = pitrBindingCauseRecovery
+			p.byName[s.Name] = &s
 			continue
 		}
 		if prev := findBindingIn(p.base, id); prev != nil {
@@ -335,9 +405,9 @@ func (p *standbyBindingPass) confirmRecovered(ctx context.Context, rebuilt []str
 
 // checkIntegrity checks the snapshot of every Passphrase entry. A failing
 // or missing cached copy is confirmed through the uncached reader, so a
-// lagging cache never raises KeyMaterialLost. Nothing is ever deleted. The
-// current destination's missing snapshot is left to observe, which
-// re-creates it when spec.source.decryption verifies the bound archive.
+// lagging cache never raises KeyMaterialLost. Nothing is ever deleted or
+// re-created: nothing a standby stores can prove that another key is the
+// accepted one, so the way back is restoring the snapshot or a release.
 func (p *standbyBindingPass) checkIntegrity(ctx context.Context) error {
 	for i := range p.entries {
 		e := &p.entries[i]
@@ -345,7 +415,13 @@ func (p *standbyBindingPass) checkIntegrity(ctx context.Context) error {
 			continue
 		}
 		res, why := pitrIntegrityOK, ""
-		if cached := p.byName[e.Encryption.KeySecretName]; cached == nil || standbySnapshotIntegrityProblem(p.sc, e, cached) != "" {
+		problem := func(s *corev1.Secret) string {
+			if standbySnapshotReleased(s) {
+				return fmt.Sprintf("Secret %s is labelled %s=true", s.Name, v1beta1.PITRBindingReleasedLabel)
+			}
+			return standbySnapshotIntegrityProblem(p.sc, e, s)
+		}
+		if cached := p.byName[e.Encryption.KeySecretName]; cached == nil || problem(cached) != "" {
 			var s corev1.Secret
 			err := p.r.apiReader().Get(ctx, types.NamespacedName{Namespace: p.sc.Namespace, Name: e.Encryption.KeySecretName}, &s)
 			switch {
@@ -354,7 +430,7 @@ func (p *standbyBindingPass) checkIntegrity(ctx context.Context) error {
 			case err != nil:
 				return fmt.Errorf("get standby key snapshot %s: %w", e.Encryption.KeySecretName, err)
 			default:
-				if why = standbySnapshotIntegrityProblem(p.sc, e, &s); why != "" {
+				if why = problem(&s); why != "" {
 					res = pitrIntegrityInvalid
 				} else {
 					p.byName[s.Name] = &s
@@ -372,22 +448,27 @@ func (p *standbyBindingPass) checkIntegrity(ctx context.Context) error {
 			if res == pitrIntegrityNotFound {
 				cause = pitrBindingCauseC3
 			}
-			if msg := p.keyMaterialLostMessage(e, res, why); e.Reason != v1beta1.PITRArchiveBindingReasonKeyMaterialLost || e.Message != msg {
-				p.setState(e, v1beta1.PITRArchiveBindingReasonKeyMaterialLost, msg, cause)
-			}
+			p.setState(e, v1beta1.PITRArchiveBindingReasonKeyMaterialLost, p.keyMaterialLostMessage(e, res, why, false), cause)
 		}
 	}
 	return nil
 }
 
-// keyMaterialLostMessage explains a lost key and the way back.
-func (p *standbyBindingPass) keyMaterialLostMessage(e *v1beta1.PITRArchiveBinding, res pitrIntegrity, why string) string {
+// keyMaterialLostMessage explains a lost key and the way back. liveOpens:
+// spec.source.decryption opened the bound archive in this scan.
+func (p *standbyBindingPass) keyMaterialLostMessage(e *v1beta1.PITRArchiveBinding, res pitrIntegrity, why string, liveOpens bool) string {
+	var msg string
 	if res == pitrIntegrityNotFound {
-		return fmt.Sprintf("%s; it held the accepted key of archive %s: restore it from a backup of it, or set spec.source.decryption to the original passphrase while the standby reads %s so the operator re-creates it",
-			why, e.ArchiveID, e.Destination)
+		msg = fmt.Sprintf("%s; it held the accepted key of archive %s: restore it from a backup of it; the standby does not re-create it by itself, because nothing it stores proves another key is the accepted one",
+			why, e.ArchiveID)
+	} else {
+		msg = fmt.Sprintf("%s; it no longer passes the check of the accepted key of archive %s: do not delete it, it may hold the only copy of that key in this cluster; restore its labels and annotations, or its bytes, from a backup of it",
+			why, e.ArchiveID)
 	}
-	return fmt.Sprintf("%s; it no longer passes the check of the accepted key of archive %s: do not delete it, it may hold the only copy of that key in this cluster; restore its labels and annotations, or its bytes, from a backup of it, or, once the original passphrase is safely kept elsewhere, release the binding (%s) so the next scan binds spec.source.decryption again",
-		why, e.ArchiveID, p.releaseCommand(e.ID))
+	if liveOpens {
+		msg += fmt.Sprintf("; spec.source.decryption opens the archive, so the standby reads with it meanwhile; to accept it as the archive's key, release the binding (%s): a release keeps the existing snapshot, and the next scan snapshots spec.source.decryption", p.releaseCommand(e.ID))
+	}
+	return msg
 }
 
 // releaseCommand is the release annotation for binding id.
@@ -397,28 +478,35 @@ func (p *standbyBindingPass) releaseCommand(id string) string {
 
 // selectReadKey picks what the scan reads with. A Bound entry of the
 // current destination is read with its own identity: its snapshot, or None.
-// When its snapshot is unusable the scan reads with spec.source.decryption
-// (re-creating the snapshot when that verifies the bound archive). Without
-// a binding the scan reads with spec.source.decryption, as it always did.
+// When its snapshot is unusable the archive is read with
+// spec.source.decryption, which gives discovery but never the binding back.
+// Without a binding the scan reads with spec.source.decryption, as it
+// always did. Dumps are read with spec.source.decryption first, then the
+// snapshot.
 func (p *standbyBindingPass) selectReadKey() {
+	var dumpKeys [][]byte
+	if len(p.live.trimmed) > 0 {
+		dumpKeys = append(dumpKeys, p.live.trimmed)
+	}
 	e := p.current()
 	if e == nil {
 		if !p.live.set {
 			p.read = standbyReadKey{encryption: pitrarchive.EncryptionIdentity{Mode: pitrarchive.EncryptionNone}}
 			return
 		}
-		p.read = standbyReadKey{encryption: pitrarchive.EncryptionIdentity{Mode: pitrarchive.EncryptionPassphrase, Algorithm: pitrarchive.AlgorithmAES256GCM}}
+		p.read = standbyReadKey{
+			encryption: pitrarchive.EncryptionIdentity{Mode: pitrarchive.EncryptionPassphrase, Algorithm: pitrarchive.AlgorithmAES256GCM},
+			passphrase: p.live.trimmed, dumpKeys: dumpKeys,
+		}
 		if p.live.missing != "" {
 			p.read.configErr = errors.New(p.live.missing)
-			return
 		}
-		p.read.passphrase = p.live.trimmed
 		return
 	}
 	p.read = standbyReadKey{
 		encryption: pitrarchive.EncryptionIdentity{Mode: pitrarchive.EncryptionMode(e.Encryption.Mode), Algorithm: string(e.Encryption.Algorithm)},
 		archiveID:  e.ArchiveID,
-		bound:      true,
+		dumpKeys:   dumpKeys,
 	}
 	if e.Source != nil {
 		p.read.sourceUID = e.Source.UID
@@ -428,30 +516,38 @@ func (p *standbyBindingPass) selectReadKey() {
 	}
 	if p.lost == pitrIntegrityOK {
 		if s := p.byName[e.Encryption.KeySecretName]; s != nil {
-			p.read.passphrase = append([]byte(nil), s.Data[pitrKeySnapshotDataKey]...)
+			key := append([]byte(nil), s.Data[pitrKeySnapshotDataKey]...)
+			p.read.passphrase = key
+			if !bytes.Equal(key, p.live.trimmed) {
+				p.read.dumpKeys = append(p.read.dumpKeys, key)
+			}
 			return
 		}
 	}
-	p.read.bound = false
 	p.read.passphrase = p.live.trimmed
+	if len(p.read.passphrase) == 0 {
+		why := p.live.missing
+		if !p.live.set {
+			why = "spec.source.decryption is not set"
+		}
+		p.read.configErr = fmt.Errorf("binding %s cannot be read: %s, and %s", e.ID, p.lostWhy, why)
+	}
 }
 
-// observe applies a scan's verdict to the current destination's binding:
-// a verified descriptor binds a destination that has none (snapshot first,
-// with its acceptance, then the status write), and re-creates a bound
-// archive's missing snapshot from the spec.source.decryption key it was
-// read with. A refusal of the archive the standby is bound to gets the
-// release hint.
+// observe applies a scan's verdict to the current destination's binding: a
+// verified descriptor binds a destination that has none (snapshot first,
+// with its acceptance, then the status write). A refusal of the archive
+// file itself at a bound destination gets the release hint.
 func (p *standbyBindingPass) observe(ctx context.Context, result *standbyScanResult) error {
 	if !p.destOK || result == nil {
 		return nil
 	}
 	e := p.current()
-	if refusal := result.ArchiveRefusal; refusal != nil && e != nil && p.read.bound {
+	if refusal := result.ArchiveRefusal; refusal != nil && e != nil && result.Descriptor == nil {
 		switch refusal.reason {
 		case v1beta1.ReasonArchiveIdentityMismatch, string(v1beta1.PITRArchiveRefusalReasonArchiveKeyMismatch),
 			string(v1beta1.PITRArchiveRefusalReasonArchiveEncryptionMismatch):
-			refusal.message = fmt.Sprintf("%s; binding %s accepted archive %s (%s) at this destination: if the source replaced its archive there, release the binding (%s) so the next scan binds the new one",
+			refusal.message = fmt.Sprintf("%s; binding %s accepted archive %s (%s) at this destination: if the source re-created its archive there, release the binding (%s); a release keeps the key snapshot, and the next scan binds the new archive with spec.source.decryption",
 				refusal.message, e.ID, e.ArchiveID, pitrCandidateLabel(e.Encryption), p.releaseCommand(e.ID))
 		}
 	}
@@ -460,30 +556,20 @@ func (p *standbyBindingPass) observe(ctx context.Context, result *standbyScanRes
 		return nil
 	}
 	if e != nil {
-		if e.Encryption.Mode != v1beta1.EncryptionModePassphrase || p.lost == pitrIntegrityOK || desc.ArchiveID != e.ArchiveID {
-			return nil
-		}
-		// The bound archive verified with spec.source.decryption's key:
-		// that key is the accepted one (an archive has one key).
-		switch p.lost {
-		case pitrIntegrityNotFound:
-			created, err := p.createSnapshot(ctx, e, p.read.passphrase)
-			if err != nil {
-				return err
-			}
-			if created {
-				p.recreated = append(p.recreated, e.Encryption.KeySecretName)
-				p.setState(e, v1beta1.PITRArchiveBindingReasonBound, "", pitrBindingCauseC3)
-			}
-		case pitrIntegrityInvalid:
-			p.setState(e, v1beta1.PITRArchiveBindingReasonKeyMaterialLost,
-				p.keyMaterialLostMessage(e, pitrIntegrityInvalid, p.lostWhy)+"; spec.source.decryption verifies the archive, so the standby reads with it meanwhile", pitrBindingCauseIntegrity)
+		if e.Encryption.Mode == v1beta1.EncryptionModePassphrase && p.lost != pitrIntegrityOK {
+			p.setState(e, v1beta1.PITRArchiveBindingReasonKeyMaterialLost, p.keyMaterialLostMessage(e, p.lost, p.lostWhy, true), pitrBindingCauseIntegrity)
 		}
 		return nil
 	}
 	if len(p.entries) >= pitrArchiveBindingsMax {
 		p.limit = true
 		return nil
+	}
+	// A snapshot this standby accepted for the destination may exist that
+	// the cached listing missed (a status write that lost a race after the
+	// snapshot was created): rebuild from it instead of binding anew.
+	if found, err := p.recoverUncached(ctx); err != nil || found {
+		return err
 	}
 	src := v1beta1.PITRArchiveSource{Namespace: desc.Source.Namespace, Name: desc.Source.Name, UID: desc.Source.UID}
 	ne := v1beta1.PITRArchiveBinding{
@@ -495,13 +581,10 @@ func (p *standbyBindingPass) observe(ctx context.Context, result *standbyScanRes
 		LastTransitionTime: &metav1.Time{Time: p.now},
 	}
 	if ne.Encryption.Mode == v1beta1.EncryptionModePassphrase {
-		ne.Encryption.KeySecretName = standbyKeySnapshotName(p.sc, ne.Destination, ne.ArchiveID)
-		created, err := p.createSnapshot(ctx, &ne, p.read.passphrase)
-		if err != nil {
+		ne.Encryption.KeySecretName = standbyKeySnapshotName(p.sc, ne.Destination, ne.ArchiveID, desc.CreatedAt)
+		ok, err := p.createSnapshot(ctx, &ne, p.read.passphrase)
+		if err != nil || !ok {
 			return err
-		}
-		if !created {
-			return nil
 		}
 	}
 	p.entries = append(p.entries, ne)
@@ -509,12 +592,44 @@ func (p *standbyBindingPass) observe(ctx context.Context, result *standbyScanRes
 	return nil
 }
 
+// recoverUncached rebuilds the current destination's entry from an
+// accepted, unreleased snapshot read uncached, and reports whether it did.
+func (p *standbyBindingPass) recoverUncached(ctx context.Context) (bool, error) {
+	var list corev1.SecretList
+	if err := p.r.apiReader().List(ctx, &list, client.InNamespace(p.sc.Namespace), client.MatchingLabels{
+		labelAppName: appNamePITRKeySnapshot, v1beta1.StandbyClusterUIDLabel: string(p.sc.UID), v1beta1.PITRBindingIDLabel: pitrBindingID(p.dest),
+	}); err != nil {
+		return false, fmt.Errorf("list standby key snapshots of %s: %w", pitrBindingID(p.dest), err)
+	}
+	var active []corev1.Secret
+	for i := range list.Items {
+		if s := &list.Items[i]; s.DeletionTimestamp == nil && !standbySnapshotReleased(s) {
+			active = append(active, *s)
+		}
+	}
+	out, rebuilt, _, _ := recoverPITRBindingsScoped(v1beta1.StandbyClusterUIDLabel, string(p.sc.UID), p.entries, active, map[string]bool{p.dest.String(): true}, nil, p.now)
+	for _, id := range rebuilt {
+		if id != pitrBindingID(p.dest) {
+			continue
+		}
+		p.entries = append(p.entries, *findBindingIn(out, id))
+		p.causes[id] = pitrBindingCauseRecovery
+		for i := range active {
+			p.byName[active[i].Name] = &active[i]
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 // createSnapshot creates entry's key snapshot holding passphrase, with its
 // acceptance, before the status write that records entry Bound. An existing
 // object of the name is adopted only when it is this standby's snapshot of
-// the same archive and holds the same bytes (a crash between the create and
-// the status write); otherwise nothing is created, the name is reported
-// held and the entry is not recorded. It never deletes or overwrites.
+// the same archive incarnation and holds the same bytes: a crash between the
+// create and the status write, or a snapshot an earlier release kept (its
+// released label is removed). Anything else is reported (name held, or the
+// API refusing the Secret) and the entry is not recorded. It never deletes
+// or overwrites.
 func (p *standbyBindingPass) createSnapshot(ctx context.Context, entry *v1beta1.PITRArchiveBinding, passphrase []byte) (bool, error) {
 	if len(passphrase) == 0 {
 		return false, nil
@@ -546,28 +661,49 @@ func (p *standbyBindingPass) createSnapshot(ctx context.Context, entry *v1beta1.
 		return true, nil
 	}
 	if !apierrors.IsAlreadyExists(err) {
-		return false, fmt.Errorf("create standby key snapshot %s: %w", snap.Name, err)
+		// A quota, an admission policy or missing RBAC: a binding outcome
+		// (KeySnapshotCreateFailed), not a reconcile error, so discovery
+		// is still published.
+		p.createErr = fmt.Sprintf("creating key snapshot Secret %s for binding %s failed: %v", snap.Name, entry.ID, err)
+		return false, nil
 	}
 	var existing corev1.Secret
 	if err := p.r.apiReader().Get(ctx, client.ObjectKeyFromObject(snap), &existing); err != nil {
 		if apierrors.IsNotFound(err) {
+			p.createErr = fmt.Sprintf("key snapshot Secret %s for binding %s existed at create and was gone at read; retrying", snap.Name, entry.ID)
 			return false, nil
 		}
 		return false, fmt.Errorf("get standby key snapshot %s: %w", snap.Name, err)
 	}
-	if existing.DeletionTimestamp == nil && standbySnapshotIntegrityProblem(p.sc, entry, &existing) == "" &&
-		bytes.Equal(existing.Data[pitrKeySnapshotDataKey], passphrase) {
-		p.byName[existing.Name] = &existing
-		return true, nil
+	if existing.DeletionTimestamp != nil || standbySnapshotIntegrityProblem(p.sc, entry, &existing) != "" ||
+		!bytes.Equal(existing.Data[pitrKeySnapshotDataKey], passphrase) {
+		detail := "is not this standby's snapshot of this archive with this key"
+		if _, ok := existing.Annotations[v1beta1.PITRAcceptedAnnotation]; !ok {
+			detail = "carries no acceptance annotation"
+		}
+		p.nameHeld = fmt.Sprintf("Secret %s, the key snapshot name of binding %s, exists and %s; nothing was created and the binding is not taken: do not delete it before you know whose key it holds; move it aside once that key is kept elsewhere", snap.Name, entry.ID, detail)
+		return false, nil
 	}
-	p.nameHeld = fmt.Sprintf("Secret %s, the key snapshot name of binding %s, is held by an object that is not its snapshot; nothing was created and the binding is not taken: move that Secret aside", snap.Name, entry.ID)
-	return false, nil
+	if standbySnapshotReleased(&existing) {
+		patch := client.MergeFromWithOptions(existing.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		delete(existing.Labels, v1beta1.PITRBindingReleasedLabel)
+		if err := p.r.Patch(ctx, &existing, patch); err != nil {
+			p.createErr = fmt.Sprintf("re-adopting released key snapshot Secret %s for binding %s failed: %v", existing.Name, entry.ID, err)
+			return false, nil
+		}
+		p.readopted = existing.Name
+	}
+	p.byName[existing.Name] = &existing
+	return true, nil
 }
 
 // drift compares the current Bound entry with spec.source.decryption: a
-// change of mode (EncryptionChangeRefused) or of passphrase bytes
-// (KeyChangeRefused). A missing Secret or key is no drift: it is recorded
-// in keySourceRemoved, and the snapshot still serves.
+// change of mode (EncryptionChangeRefused), a missing Secret or key
+// (KeySourceRemoved) or other passphrase bytes (KeyChangeRefused). The
+// standby keeps reading with the binding in each case; each is a DR risk,
+// because a restore reads the Secret, not the snapshot. None of them is
+// fixed by a release (an archive has one key): the messages say to put the
+// accepted key back.
 func (p *standbyBindingPass) drift() (reason, text string) {
 	e := p.current()
 	if e == nil || e.Reason == v1beta1.PITRArchiveBindingReasonKeyMaterialLost {
@@ -579,31 +715,31 @@ func (p *standbyBindingPass) drift() (reason, text string) {
 	}
 	if want != e.Encryption.Mode {
 		return v1beta1.ReasonEncryptionChangeRefused, fmt.Sprintf(
-			"spec.source.decryption configures %s, but archive %s at %s was accepted as %s (binding %s); the standby keeps reading it as %s; to accept another identity, release the binding (%s)",
-			want, e.ArchiveID, e.Destination, pitrIdentityLabel(e.Encryption), e.ID, e.Encryption.Mode, p.releaseCommand(e.ID))
+			"spec.source.decryption configures %s, but archive %s at %s was accepted as %s (binding %s); the standby keeps reading it as %s; set spec.source.decryption back to match the archive, which a restore from this prefix needs",
+			want, e.ArchiveID, e.Destination, pitrIdentityLabel(e.Encryption), e.ID, e.Encryption.Mode)
 	}
 	if want != v1beta1.EncryptionModePassphrase {
 		return "", ""
 	}
 	if p.live.missing != "" {
-		p.keySourceRemoved = fmt.Sprintf("spec.source.decryption: %s (binding %s keeps using key snapshot %s)", p.live.missing, e.ID, e.Encryption.KeySecretName)
-		return "", ""
+		p.keySourceRemoved = fmt.Sprintf("spec.source.decryption: %s (binding %s keeps reading with key snapshot %s)", p.live.missing, e.ID, e.Encryption.KeySecretName)
+		return v1beta1.ReasonKeySourceRemoved, p.keySourceRemoved + "; restore the Secret with the archive's key, which a restore from this prefix needs (copy it from the key snapshot if you have no other copy)"
 	}
 	snap := p.byName[e.Encryption.KeySecretName]
 	if snap == nil || bytes.Equal(snap.Data[pitrKeySnapshotDataKey], p.live.trimmed) {
 		return "", ""
 	}
 	return v1beta1.ReasonKeyChangeRefused, fmt.Sprintf(
-		"spec.source.decryption's passphrase (Secret %s key %s) is not the key accepted for archive %s at %s, kept in key snapshot %s; the standby keeps reading with the snapshot; restore the Secret, or release the binding (%s) to accept the Secret's key",
-		p.live.secret, p.live.key, e.ArchiveID, e.Destination, e.Encryption.KeySecretName, p.releaseCommand(e.ID))
+		"spec.source.decryption's passphrase (Secret %s key %s) is not the key accepted for archive %s at %s, kept in key snapshot %s; the standby keeps reading with the snapshot; put the accepted key back in the Secret, which a restore from this prefix needs (an archive has one key, so a release does not help)",
+		p.live.secret, p.live.key, e.ArchiveID, e.Destination, e.Encryption.KeySecretName)
 }
 
 // condition computes PITRArchiveBindingReady: nil (removed) when the
 // destination does not resolve and nothing is bound; otherwise the first of
-// BindingLimitReached, EncryptionChangeRefused, KeyChangeRefused,
-// KeyMaterialLost (of the current destination's binding), Authenticating
-// (the current destination has no binding yet) and Bound, with the notes
-// appended.
+// BindingLimitReached, KeySnapshotCreateFailed, EncryptionChangeRefused,
+// KeySourceRemoved, KeyChangeRefused, KeyMaterialLost (of the current
+// destination's binding), Authenticating (the current destination has no
+// binding yet) and Bound, with the notes appended.
 func (p *standbyBindingPass) condition() *metav1.Condition {
 	if !p.destOK && len(p.entries) == 0 {
 		return nil
@@ -638,7 +774,9 @@ func (p *standbyBindingPass) condition() *metav1.Condition {
 		if len(p.overflow) > 0 {
 			parts = append(parts, fmt.Sprintf("accepted bindings %s could not be rebuilt (at most %d bindings)", strings.Join(p.overflow, ", "), pitrArchiveBindingsMax))
 		}
-		set(metav1.ConditionFalse, v1beta1.ReasonBindingLimitReached, strings.Join(parts, "; ")+"; release bindings that are no longer needed ("+p.releaseCommand("<id>")+")")
+		set(metav1.ConditionFalse, v1beta1.ReasonBindingLimitReached, strings.Join(parts, "; ")+"; release bindings that are no longer needed ("+p.releaseCommand("<id>")+"; a release keeps the key snapshot)")
+	case cur == nil && p.createErr != "":
+		set(metav1.ConditionFalse, v1beta1.ReasonKeySnapshotCreateFailed, p.createErr+"; the standby reads the archive with spec.source.decryption, unbound, and retries every scan")
 	case driftReason != "":
 		set(metav1.ConditionFalse, driftReason, driftText)
 	case len(lost) > 0:
@@ -662,9 +800,6 @@ func (p *standbyBindingPass) condition() *metav1.Condition {
 	for _, l := range earlierLost {
 		notes = append(notes, "earlier key material lost: "+l)
 	}
-	if p.keySourceRemoved != "" {
-		notes = append(notes, "key source removed: "+p.keySourceRemoved)
-	}
 	for _, n := range p.notes {
 		notes = append(notes, fmt.Sprintf("key snapshot %s is unreadable: %s (never deleted by the operator)", n.secret, n.detail))
 	}
@@ -685,6 +820,11 @@ func (p *standbyBindingPass) sortedEntries() []v1beta1.PITRArchiveBinding {
 	return out
 }
 
+// standbyLogName is the standby's log identity, namespace/name.
+func standbyLogName(sc *v1beta1.MysqlStandbyCluster) string {
+	return sc.Namespace + "/" + sc.Name
+}
+
 // emit logs entry changes and emits the edge-triggered Events, after the
 // status write that recorded them.
 func (p *standbyBindingPass) emit(ctx context.Context, beforeCond, cond *metav1.Condition) {
@@ -698,23 +838,20 @@ func (p *standbyBindingPass) emit(ctx context.Context, beforeCond, cond *metav1.
 			continue
 		}
 		cause := p.causes[e.ID]
-		if cause == "" {
-			cause = pitrBindingCauseInput
-		}
-		logger.Info(logMsgStandbyBindingChanged, "mysqlstandbycluster", sc.Name, "bindingID", e.ID, "destination", e.Destination,
+		logger.Info(logMsgStandbyBindingChanged, "standby", standbyLogName(sc), "bindingID", e.ID, "destination", e.Destination,
 			"archiveID", e.ArchiveID, "state", string(e.State), "reason", string(e.Reason),
 			"keySecretName", e.Encryption.KeySecretName, "cause", cause)
 		switch {
 		case prev == nil && cause == standbyBindingCauseScan:
+			how := cause
+			if p.readopted != "" && p.readopted == e.Encryption.KeySecretName {
+				how += ", re-adopting the released key snapshot"
+			}
 			rec.Eventf(sc, corev1.EventTypeNormal, v1beta1.EventPITRArchiveBound, "binding %s for %s is Bound to archive %s (%s) by %s",
-				e.ID, e.Destination, e.ArchiveID, pitrCandidateLabel(e.Encryption), cause)
+				e.ID, e.Destination, e.ArchiveID, pitrCandidateLabel(e.Encryption), how)
 		case e.Reason == v1beta1.PITRArchiveBindingReasonKeyMaterialLost && (prev == nil || prev.Reason != e.Reason):
 			rec.Eventf(sc, corev1.EventTypeWarning, v1beta1.EventPITRArchiveKeyMaterialLost, "binding %s: %s", e.ID, e.Message)
 		}
-	}
-	for _, name := range p.recreated {
-		rec.Eventf(sc, corev1.EventTypeWarning, v1beta1.EventPITRArchiveKeySnapshotRecreated,
-			"key snapshot %s was missing and was re-created from spec.source.decryption, which verified the bound archive", name)
 	}
 	if cond == nil {
 		return
@@ -726,6 +863,8 @@ func (p *standbyBindingPass) emit(ctx context.Context, beforeCond, cond *metav1.
 			rec.Event(sc, corev1.EventTypeWarning, v1beta1.EventPITRArchiveEncryptionChangeRefused, cond.Message)
 		case v1beta1.ReasonKeyChangeRefused:
 			rec.Event(sc, corev1.EventTypeWarning, v1beta1.EventPITRArchiveKeyChangeRefused, cond.Message)
+		case v1beta1.ReasonKeySourceRemoved:
+			rec.Event(sc, corev1.EventTypeWarning, v1beta1.EventPITRArchiveKeySourceRemoved, cond.Message)
 		case v1beta1.ReasonBindingLimitReached:
 			rec.Event(sc, corev1.EventTypeWarning, v1beta1.EventPITRArchiveBindingLimitReached, cond.Message)
 		}
@@ -733,9 +872,6 @@ func (p *standbyBindingPass) emit(ctx context.Context, beforeCond, cond *metav1.
 	old := ""
 	if beforeCond != nil {
 		old = beforeCond.Message
-	}
-	if k := p.keySourceRemoved; k != "" && !strings.Contains(old, "key source removed: "+k) {
-		rec.Event(sc, corev1.EventTypeWarning, v1beta1.EventPITRArchiveKeySourceRemoved, k)
 	}
 	for _, n := range p.notes {
 		if !strings.Contains(old, "key snapshot "+n.secret+" is unreadable") {
@@ -752,7 +888,7 @@ const (
 	// standbyReleaseNone: no release annotation, or one already handled.
 	standbyReleaseNone standbyReleaseOutcome = iota
 	// standbyReleaseDone: the binding (if any) left the status and its
-	// snapshots were deleted; sc holds the stored object.
+	// snapshots are labelled released; sc holds the stored object.
 	standbyReleaseDone
 	// standbyReleaseConflict: the standby or a snapshot changed under the
 	// release; retried shortly.
@@ -762,10 +898,12 @@ const (
 // processStandbyRelease handles the release annotation. A malformed or
 // unconfirmed value is rejected (Warning, annotation removed). A valid one
 // removes the binding from the stored status (a resourceVersion-conditioned
-// write), then deletes every snapshot labelled with its id (with
-// preconditions), then removes the annotation; a crash in between finishes
-// the release on the next pass, which handles the annotation before
-// recovery can rebuild the binding. sc is refreshed from the server.
+// write that also turns PITRArchiveBindingReady Unknown when it was the
+// current destination's), then labels every snapshot of the binding id, and
+// the one the entry named, released, which keeps them out of recovery and
+// integrity but never deletes them, then records the release and removes the
+// annotation. A crash in between finishes on the next pass, which handles
+// the annotation before recovery could rebuild the binding.
 func (r *MysqlStandbyClusterReconciler) processStandbyRelease(ctx context.Context, sc *v1beta1.MysqlStandbyCluster) (standbyReleaseOutcome, error) {
 	value, ok := sc.Annotations[v1beta1.ReleasePITRArchiveBindingAnnotation]
 	if !ok {
@@ -779,7 +917,7 @@ func (r *MysqlStandbyClusterReconciler) processStandbyRelease(ctx context.Contex
 		if _, err := r.removeStandbyReleaseAnnotation(ctx, sc, value); err != nil {
 			return standbyReleaseNone, err
 		}
-		// sc keeps its resourceVersion: a binding status write based on it
+		// sc keeps its resourceVersion: a status write based on it
 		// conflicts rather than overwrite what it has not read.
 		delete(sc.Annotations, v1beta1.ReleasePITRArchiveBindingAnnotation)
 		return standbyReleaseNone, nil
@@ -796,20 +934,32 @@ func (r *MysqlStandbyClusterReconciler) processStandbyRelease(ctx context.Contex
 	if fresh.UID != sc.UID || fresh.Annotations[v1beta1.ReleasePITRArchiveBindingAnnotation] != value {
 		return standbyReleaseConflict, nil
 	}
-	destination := ""
+	var released *v1beta1.PITRArchiveBinding
 	kept := make([]v1beta1.PITRArchiveBinding, 0, len(fresh.Status.PITRArchiveBindings))
-	for _, e := range fresh.Status.PITRArchiveBindings {
+	for i := range fresh.Status.PITRArchiveBindings {
+		e := fresh.Status.PITRArchiveBindings[i]
 		if e.ID == id {
-			destination = e.Destination
+			released = e.DeepCopy()
 			continue
 		}
 		kept = append(kept, e)
 	}
-	if len(kept) != len(fresh.Status.PITRArchiveBindings) {
+	if released != nil {
 		if len(kept) == 0 {
 			kept = nil
 		}
 		fresh.Status.PITRArchiveBindings = kept
+		if d, ok := standbyDestination(&fresh); ok && pitrBindingID(d) == id {
+			now := metav1.Now()
+			msg := fmt.Sprintf("binding %s was released; the next scan binds the archive at %s with spec.source.decryption", id, d)
+			c := metav1.Condition{Type: v1beta1.ConditionPITRArchiveBindingReady, Status: metav1.ConditionUnknown,
+				Reason: string(v1beta1.PITRArchiveBindingReasonAuthenticating), Message: msg, ObservedGeneration: fresh.Generation, LastTransitionTime: now}
+			setCondition(&fresh.Status.Conditions, c)
+			if ready := meta.FindStatusCondition(fresh.Status.Conditions, v1beta1.ConditionReady); ready != nil && ready.Status == metav1.ConditionTrue {
+				c.Type = v1beta1.ConditionReady
+				setCondition(&fresh.Status.Conditions, c)
+			}
+		}
 		if err := r.Status().Update(ctx, &fresh); err != nil {
 			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
 				return standbyReleaseConflict, nil
@@ -824,21 +974,69 @@ func (r *MysqlStandbyClusterReconciler) processStandbyRelease(ctx context.Contex
 	}); err != nil {
 		return standbyReleaseNone, fmt.Errorf("list standby key snapshots of %s: %w", id, err)
 	}
-	for i := range list.Items {
-		s := &list.Items[i]
+	snaps := list.Items
+	if released != nil && released.Encryption.KeySecretName != "" {
+		// The entry's own snapshot also when its labels were edited.
+		listed := false
+		for i := range snaps {
+			listed = listed || snaps[i].Name == released.Encryption.KeySecretName
+		}
+		if !listed {
+			var s corev1.Secret
+			err := reader.Get(ctx, types.NamespacedName{Namespace: sc.Namespace, Name: released.Encryption.KeySecretName}, &s)
+			switch {
+			case err == nil:
+				snaps = append(snaps, s)
+			case !apierrors.IsNotFound(err):
+				return standbyReleaseNone, fmt.Errorf("get standby key snapshot %s: %w", released.Encryption.KeySecretName, err)
+			}
+		}
+	}
+	destination := ""
+	if released != nil {
+		destination = released.Destination
+	}
+	var names []string
+	for i := range snaps {
+		s := &snaps[i]
 		if destination == "" {
 			destination = s.Annotations[v1beta1.PITRDestinationAnnotation]
 		}
-		uid, rv := s.UID, s.ResourceVersion
-		if err := r.Delete(ctx, s, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil {
+		names = append(names, s.Name)
+		if standbySnapshotReleased(s) {
+			continue
+		}
+		patch := client.MergeFromWithOptions(s.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		if s.Labels == nil {
+			s.Labels = map[string]string{}
+		}
+		s.Labels[v1beta1.PITRBindingReleasedLabel] = "true"
+		if err := r.Patch(ctx, s, patch); err != nil {
 			switch {
 			case apierrors.IsNotFound(err):
 			case apierrors.IsConflict(err):
 				return standbyReleaseConflict, nil
 			default:
-				return standbyReleaseNone, fmt.Errorf("delete standby key snapshot %s: %w", s.Name, err)
+				return standbyReleaseNone, fmt.Errorf("label standby key snapshot %s released: %w", s.Name, err)
 			}
 		}
+	}
+	sort.Strings(names)
+
+	// Recorded before the annotation is removed, so a lost race there
+	// cannot leave the release unrecorded.
+	logger.Info(logMsgStandbyBindingReleased, "standby", standbyLogName(sc), "bindingID", id, "destination", destination, "keptSnapshots", names)
+	switch {
+	case released == nil && len(names) == 0:
+		r.Recorder.Eventf(sc, corev1.EventTypeNormal, v1beta1.EventPITRArchiveBindingReleased,
+			"release of binding %s: no binding or key snapshot of this standby matches; nothing changed", id)
+	case released == nil:
+		r.Recorder.Eventf(sc, corev1.EventTypeNormal, v1beta1.EventPITRArchiveBindingReleased,
+			"binding %s (%s) is released; its key snapshots %s are kept, labelled %s=true", id, destination, strings.Join(names, ", "), v1beta1.PITRBindingReleasedLabel)
+	default:
+		r.Recorder.Eventf(sc, corev1.EventTypeNormal, v1beta1.EventPITRArchiveBindingReleased,
+			"binding %s (%s) released; its key snapshots %s are kept, labelled %s=true (delete them yourself only once the key is kept elsewhere); the next scan binds the archive at the current destination with spec.source.decryption",
+			id, destination, strings.Join(names, ", "), v1beta1.PITRBindingReleasedLabel)
 	}
 
 	patched, err := r.removeStandbyReleaseAnnotation(ctx, &fresh, value)
@@ -850,11 +1048,7 @@ func (r *MysqlStandbyClusterReconciler) processStandbyRelease(ctx context.Contex
 		// are retried before any scan can bind again.
 		return standbyReleaseConflict, nil
 	}
-	fresh.ObjectMeta = patched.ObjectMeta
-	logger.Info(logMsgStandbyBindingReleased, "mysqlstandbycluster", sc.Name, "bindingID", id, "destination", destination)
-	r.Recorder.Eventf(sc, corev1.EventTypeNormal, v1beta1.EventPITRArchiveBindingReleased,
-		"binding %s (%s) released; its key snapshots were deleted; the next scan binds the archive at the current destination with spec.source.decryption", id, destination)
-	*sc = fresh
+	*sc = *patched
 	return standbyReleaseDone, nil
 }
 
@@ -886,8 +1080,8 @@ func (r *MysqlStandbyClusterReconciler) removeStandbyReleaseAnnotation(ctx conte
 }
 
 // standbyReleaseRequested admits an update that sets the release
-// annotation or changes its value. Removing it does not wake the
-// reconciler: the operator removes it itself.
+// annotation (also to an empty value) or changes its value. Removing it
+// does not wake the reconciler: the operator removes it itself.
 func standbyReleaseRequested() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc:  func(event.CreateEvent) bool { return false },
@@ -898,12 +1092,8 @@ func standbyReleaseRequested() predicate.Predicate {
 				return false
 			}
 			v, ok := e.ObjectNew.GetAnnotations()[v1beta1.ReleasePITRArchiveBindingAnnotation]
-			return ok && v != e.ObjectOld.GetAnnotations()[v1beta1.ReleasePITRArchiveBindingAnnotation]
+			old, had := e.ObjectOld.GetAnnotations()[v1beta1.ReleasePITRArchiveBindingAnnotation]
+			return ok && (!had || v != old)
 		},
 	}
-}
-
-// standbyBindingCondition returns sc's stored PITRArchiveBindingReady.
-func standbyBindingCondition(sc *v1beta1.MysqlStandbyCluster) *metav1.Condition {
-	return meta.FindStatusCondition(sc.Status.Conditions, v1beta1.ConditionPITRArchiveBindingReady)
 }
