@@ -913,6 +913,14 @@ spec:
                               match type
                             rule: (self.type == 'S3' && has(self.s3) && !has(self.pvc))
                               || (self.type == 'PVC' && has(self.pvc) && !has(self.s3))
+                          - message: 'the last segment of s3.prefix must not start
+                              with ns_: ns_<namespace> directories under the prefix
+                              hold each namespace''s dumps'
+                            rule: '!has(self.s3) || !has(self.s3.prefix) || !self.s3.prefix.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
+                          - message: 'the last segment of pvc.subPath must not start
+                              with ns_: ns_<namespace> directories under the subPath
+                              hold each namespace''s dumps'
+                            rule: '!has(self.pvc) || !has(self.pvc.subPath) || !self.pvc.subPath.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
                           - message: 'pvc.provisioned is immutable and cannot be added
                               or removed, also by changing storage.type: the operator
                               applies it only when it creates the claim; add a profile
@@ -10774,6 +10782,14 @@ spec:
                               match type
                             rule: (self.type == 'S3' && has(self.s3) && !has(self.pvc))
                               || (self.type == 'PVC' && has(self.pvc) && !has(self.s3))
+                          - message: 'the last segment of s3.prefix must not start
+                              with ns_: ns_<namespace> directories under the prefix
+                              hold each namespace''s dumps'
+                            rule: '!has(self.s3) || !has(self.s3.prefix) || !self.s3.prefix.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
+                          - message: 'the last segment of pvc.subPath must not start
+                              with ns_: ns_<namespace> directories under the subPath
+                              hold each namespace''s dumps'
+                            rule: '!has(self.pvc) || !has(self.pvc.subPath) || !self.pvc.subPath.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
                           - message: 'pvc.provisioned is immutable and cannot be added
                               or removed, also by changing storage.type: the operator
                               applies it only when it creates the claim; add a profile

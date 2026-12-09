@@ -2,7 +2,9 @@ package controller
 
 import (
 	"testing"
+	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -93,5 +95,38 @@ func TestMysqlStandbyCluster_DumpMetaCachePrunesNamespaceDirectories(t *testing.
 	}
 	if _, ok := r.dumpMetaCache[newKey]; !ok {
 		t.Errorf("present dump %q should stay cached", newKey)
+	}
+}
+
+// Review C4 (#270): mysqlsh writes the completion time to @.done.json, not
+// @.json. The newest dump is chosen by that time across both layouts; a dump
+// without @.done.json (still running, or failed) loses to every finished
+// one, and once it finishes a later scan picks it up.
+func TestMysqlStandbyCluster_NewestDumpByDoneJSONAcrossLayouts(t *testing.T) {
+	cr := minimalStandbyCR("test-sc", "default")
+	store := &fakeStore{Objects: map[string][]byte{
+		"orders/binlogs/archive.json":      standbyTestDescriptor(),
+		"orders/binlogs/manifest-dc1.json": []byte(`{"version":2,"archiveId":"ar1-aaaaaaaaaaaaaaaaaaaaaaaaaa","site":"dc1","files":[]}`),
+		// Legacy and lexicographically first, but older.
+		"orders/a-legacy/@.json":      []byte(`{"gtidExecuted":"old:1-5"}`),
+		"orders/a-legacy/@.done.json": []byte(`{"end":"2026-05-19 04:00:00"}`),
+		// The newest finished dump.
+		"orders/ns_shop/nightly-2/@.json":      []byte(`{"gtidExecuted":"new:1-9"}`),
+		"orders/ns_shop/nightly-2/@.done.json": []byte(`{"end":"2026-05-20 04:00:00"}`),
+		// Lexicographically last, still running.
+		"orders/ns_zoo/nightly-3/@.json": []byte(`{"gtidExecuted":"running:1-1"}`),
+	}}
+	r, _ := newTestReconciler(t, []client.Object{cr}, store)
+	updated, _ := reconcileStandby(t, r, "test-sc", "default")
+	got := discoveredDump(updated.Status.Discovered)
+	if got.Location != "orders/ns_shop/nightly-2/" || got.GtidExecuted != "new:1-9" || got.CompletionTime == nil ||
+		!got.CompletionTime.Equal(&metav1.Time{Time: time.Date(2026, 5, 20, 4, 0, 0, 0, time.UTC)}) {
+		t.Fatalf("latestDump = %+v, want the finished ns_shop/nightly-2 ending 2026-05-20T04:00:00Z", got)
+	}
+
+	store.Objects["orders/ns_zoo/nightly-3/@.done.json"] = []byte(`{"end":"2026-05-21 04:00:00"}`)
+	updated, _ = reconcileStandby(t, r, "test-sc", "default")
+	if got := discoveredDump(updated.Status.Discovered); got.Location != "orders/ns_zoo/nightly-3/" {
+		t.Fatalf("latestDump = %s, want the dump that has finished since the last scan", got.Location)
 	}
 }

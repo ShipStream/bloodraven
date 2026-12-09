@@ -790,8 +790,11 @@ type dumpPlacement struct {
 	legacy bool
 }
 
-// under returns the dump location below prefix, which the caller has
-// already normalized the way that backend's readers resolve it.
+// under returns the dump location below prefix. prefix is the backend's
+// own spelling and is used as given: S3 passes the prefix with its outer
+// slashes trimmed, PVC the subPath exactly as configured, as both did before
+// the namespace directory, so a legacy replacement reproduces the recorded
+// location byte for byte.
 func (p dumpPlacement) under(prefix string) string {
 	if p.legacy {
 		return backupmeta.LegacyDumpLocation(prefix, p.name)
@@ -799,12 +802,20 @@ func (p dumpPlacement) under(prefix string) string {
 	return backupmeta.DumpLocation(prefix, p.namespace, p.name)
 }
 
-func (p dumpPlacement) check() error {
+// check refuses a placement that cannot be written. The legacy layout has
+// no namespace in its path, but the Job still stamps the backup's
+// namespace, so both layouts need one. A prefix ending in a reserved
+// namespace-directory segment is refused for new dumps only: a legacy
+// replacement writes where its backup already recorded.
+func (p dumpPlacement) check(prefix string) error {
 	if p.name == "" {
-		return fmt.Errorf("backup job: the backup has no name")
+		return fmt.Errorf("the backup has no name")
 	}
-	if p.namespace == "" && !p.legacy {
-		return fmt.Errorf("backup job: backup %q has no namespace to place its dump under", p.name)
+	if p.namespace == "" {
+		return fmt.Errorf("backup %q has no namespace to place its dump under", p.name)
+	}
+	if !p.legacy {
+		return backupmeta.CheckProfilePrefix(prefix)
 	}
 	return nil
 }
@@ -816,9 +827,6 @@ func (p dumpPlacement) check() error {
 func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.BackupProfile, placement dumpPlacement) (
 	string, []corev1.EnvVar, []corev1.Volume, []corev1.VolumeMount, error) {
 
-	if err := placement.check(); err != nil {
-		return "", nil, nil, nil, err
-	}
 	switch profile.Storage.Type {
 	case v1beta1.BackupStorageS3:
 		s3 := profile.Storage.S3
@@ -836,7 +844,11 @@ func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.Backup
 		// append their own separators while listing/writing dump objects. Passing a
 		// trailing slash yields a double-slash prefix ("name//") that S3-compatible
 		// stores such as RustFS reject with InvalidArgument.
-		outputURL := placement.under(strings.Trim(s3.Prefix, "/"))
+		prefix := strings.Trim(s3.Prefix, "/")
+		if err := placement.check(prefix); err != nil {
+			return "", nil, nil, nil, fmt.Errorf("backup job: profile %q storage.s3: %w", profile.Name, err)
+		}
+		outputURL := placement.under(prefix)
 		env := []corev1.EnvVar{
 			{Name: "BLOODRAVEN_S3_BUCKET", Value: s3.Bucket},
 		}
@@ -863,6 +875,9 @@ func resolveBackupStorage(fg *v1beta1.MysqlFailoverGroup, profile v1beta1.Backup
 		sub := pvc.SubPath
 		if err := checkPVCSubPath(sub); err != nil {
 			return "", nil, nil, nil, fmt.Errorf("profile %q storage.pvc: %w", profile.Name, err)
+		}
+		if err := placement.check(sub); err != nil {
+			return "", nil, nil, nil, fmt.Errorf("backup job: profile %q storage.pvc: %w", profile.Name, err)
 		}
 		outputPath := backupPVCMountPath + "/" + placement.under(sub)
 		volumes := []corev1.Volume{{

@@ -516,7 +516,16 @@ const (
 // name has no old value and is admitted. Removing a profile and adding it
 // back under the same name in a later update is not visible here; the
 // controller refuses that profile's backups with BackupStorageMismatch.
+//
+// The last segment of s3.prefix or pvc.subPath must not start with "ns_":
+// that is the spelling of the namespace directories a profile writes its
+// dumps into ("<prefix>/ns_<namespace>/<name>"), so such a prefix would put
+// its own dumps where a profile one level up writes a namespace's dumps
+// (backupmeta.CheckProfilePrefix, which also refuses objects stored before
+// this rule).
 // +kubebuilder:validation:XValidation:rule="(self.type == 'S3' && has(self.s3) && !has(self.pvc)) || (self.type == 'PVC' && has(self.pvc) && !has(self.s3))",message="exactly one of s3 or pvc must be set and must match type"
+// +kubebuilder:validation:XValidation:rule="!has(self.s3) || !has(self.s3.prefix) || !self.s3.prefix.matches('(^|/)ns_[^/]*(/+[.])*/*$')",message="the last segment of s3.prefix must not start with ns_: ns_<namespace> directories under the prefix hold each namespace's dumps"
+// +kubebuilder:validation:XValidation:rule="!has(self.pvc) || !has(self.pvc.subPath) || !self.pvc.subPath.matches('(^|/)ns_[^/]*(/+[.])*/*$')",message="the last segment of pvc.subPath must not start with ns_: ns_<namespace> directories under the subPath hold each namespace's dumps"
 // +kubebuilder:validation:XValidation:rule="(has(self.pvc) && has(self.pvc.provisioned)) == (has(oldSelf.pvc) && has(oldSelf.pvc.provisioned)) && (!has(self.pvc) || !has(self.pvc.provisioned) || (has(self.pvc.provisioned.storageClassName) == has(oldSelf.pvc.provisioned.storageClassName) && (!has(self.pvc.provisioned.storageClassName) || self.pvc.provisioned.storageClassName == oldSelf.pvc.provisioned.storageClassName) && quantity(self.pvc.provisioned.size).compareTo(quantity(oldSelf.pvc.provisioned.size)) == 0))",message="pvc.provisioned is immutable and cannot be added or removed, also by changing storage.type: the operator applies it only when it creates the claim; add a profile under a new name for other values"
 type BackupStorage struct {
 	// Type is the storage backend discriminator.

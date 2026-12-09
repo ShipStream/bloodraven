@@ -1,6 +1,10 @@
 package backupmeta
 
-import "strings"
+import (
+	"fmt"
+	"path"
+	"strings"
+)
 
 // Dump location layout (#270).
 //
@@ -54,18 +58,45 @@ func joinDumpLocation(prefix, rel string) string {
 	return prefix + "/" + rel
 }
 
+// InNamespaceDir reports whether location, a recorded dump location (a key,
+// an s3:// URL or a PVC path, with or without a trailing "/"), is in
+// namespace's namespace directory, i.e. was written in the current layout.
+func InNamespaceDir(location, namespace string) bool {
+	dir := path.Dir(strings.TrimRight(location, "/"))
+	return path.Base(dir) == NamespaceDir(namespace)
+}
+
 // ParseDumpDir reads rel, a dump directory relative to a profile prefix, as
 // "ns_<namespace>/<name>" or, for a legacy dump, "<name>". namespace is ""
 // for a legacy dump. Any other shape (deeper nesting, an empty segment, a
-// first segment that is not a namespace directory) is not a dump directory.
+// first segment that is not a namespace directory, a namespace directory
+// on its own) is not a dump directory.
 func ParseDumpDir(rel string) (namespace, name string, ok bool) {
 	first, rest, nested := strings.Cut(rel, "/")
 	if !nested {
-		return "", rel, rel != ""
+		if rel == "" || strings.HasPrefix(rel, NamespaceDirPrefix) {
+			return "", "", false
+		}
+		return "", rel, true
 	}
 	namespace, isNamespace := strings.CutPrefix(first, NamespaceDirPrefix)
 	if !isNamespace || namespace == "" || rest == "" || strings.Contains(rest, "/") {
 		return "", "", false
 	}
 	return namespace, rest, true
+}
+
+// CheckProfilePrefix refuses a profile prefix (S3) or subPath (PVC) whose
+// last segment starts with NamespaceDirPrefix. Such a prefix is itself
+// spelled like a namespace directory of its parent: its dumps would sit
+// where a profile one level up writes the dumps of that namespace, and a
+// standby watching the parent would take them for that profile's dumps. The
+// CRD refuses it at admission (BackupStorage); this covers objects stored
+// before that rule.
+func CheckProfilePrefix(prefix string) error {
+	last := path.Base(path.Clean("/" + prefix))
+	if strings.HasPrefix(last, NamespaceDirPrefix) {
+		return fmt.Errorf("prefix %q ends in the segment %q; segments starting with %q are reserved for the namespace directories of the dumps, so rename that segment", prefix, last, NamespaceDirPrefix)
+	}
+	return nil
 }

@@ -232,9 +232,10 @@ type stampGetter interface {
 // namespace and name is replaced, and only once nothing remains under the
 // location (backup-stamp's abandonedStampOf). So the objects under a
 // location whose stamp names this backup's UID are this backup's. No stamp,
-// or another backup's stamp, deletes nothing: the location may belong to a
-// live backup in another namespace that shares the prefix, or to a later
-// backup of the same name. The dump is deleted before the stamp, so an
+// or another backup's stamp, deletes nothing: the location may belong to
+// another writer of the same exact location (a same-name backup of another
+// cluster sharing the prefix, or of another namespace at a legacy
+// "<prefix>/<name>" location), or to a later backup of the same name. The dump is deleted before the stamp, so an
 // interrupted run keeps its proof.
 //
 // Deleting nothing is reported two ways. Another backup's stamp means this

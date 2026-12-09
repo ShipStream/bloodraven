@@ -1320,6 +1320,7 @@ A standby only reads the source archive; there is no `MysqlFailoverGroup`, sidec
    - `ArchiveVersionUnsupported`: a newer source release (upgrade the standby's operator), or a damaged `archive.json` (restore it at the source or in the copy).
    - `ArchiveIdentityMismatch`, `ArchiveObjectInvalid`, `ArchiveLegacy`, `ArchiveHistoryReset`, `ArchiveUnsafeHistory`, `ArchiveUnreadable`: the source archive itself is the problem; work it from the source group with the sections above and playbooks 40 to 42. On a replicated copy, check the copy is complete before applying a permanent remedy (new prefix, quarantine): a manifest can arrive before the objects it lists.
 4. `ScanIncomplete` ("manifest … was listed but is gone; rescanning") is transient.
+5. A `Ready` standby can still name a stale dump. Source backups now write to `<prefix>/ns_<namespace>/<backup>/`; a standby operator from before that layout sees only dumps directly under the prefix, so after the source's operator is upgraded first it keeps publishing the last pre-upgrade dump as `latestDump`. Compare `status.discovered.latestDump.location` with the newest Succeeded source `MysqlBackup`'s `status.artifactStorage.location` (on the source cluster) before relying on the standby; if the standby is behind, upgrade its operator. A `latestDump` from an `ns_*` directory of another namespace means the prefix is shared by several groups: each group needs its own prefix.
 
 See [Multi-cluster DR](../../../../site/content/docs/5.architecture/3.multi-cluster-dr.md).
 

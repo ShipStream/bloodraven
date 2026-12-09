@@ -44,6 +44,8 @@ func TestParseDumpDir(t *testing.T) {
 		{"ns_orders/a/b", "", "", false},
 		{"orders/nightly-1", "", "", false},
 		{"binlogs/dc1", "", "", false},
+		// A namespace directory on its own is no legacy dump.
+		{"ns_orders", "", "", false},
 	} {
 		namespace, name, ok := ParseDumpDir(tc.rel)
 		if namespace != tc.namespace || name != tc.name || ok != tc.ok {
@@ -65,6 +67,46 @@ func TestNamespaceDirIsNoObjectName(t *testing.T) {
 		}
 		if dir == "binlogs" {
 			t.Errorf("%q is the PITR archive directory", dir)
+		}
+	}
+}
+
+func TestCheckProfilePrefix(t *testing.T) {
+	for _, tc := range []struct {
+		prefix string
+		ok     bool
+	}{
+		{"", true},
+		{"prod", true},
+		{"/prod/orders/", true},
+		{"ns_prod/orders", true},
+		{"prod/ns_orders", false},
+		{"prod/ns_orders/", false},
+		{"ns_orders", false},
+		{"prod/ns_orders/.", false},
+		{"prod//ns_orders", false},
+	} {
+		if err := CheckProfilePrefix(tc.prefix); (err == nil) != tc.ok {
+			t.Errorf("CheckProfilePrefix(%q) = %v, want ok=%v", tc.prefix, err, tc.ok)
+		}
+	}
+}
+
+func TestInNamespaceDir(t *testing.T) {
+	for _, tc := range []struct {
+		location string
+		want     bool
+	}{
+		{"prod/ns_orders/nightly-1", true},
+		{"s3://bucket/prod/ns_orders/nightly-1/", true},
+		{"/backups/sub/ns_orders/nightly-1", true},
+		{"ns_orders/nightly-1", true},
+		{"prod/nightly-1", false},
+		{"s3://bucket/nightly-1/", false},
+		{"prod/ns_billing/nightly-1", false},
+	} {
+		if got := InNamespaceDir(tc.location, "orders"); got != tc.want {
+			t.Errorf("InNamespaceDir(%q, orders) = %v, want %v", tc.location, got, tc.want)
 		}
 	}
 }

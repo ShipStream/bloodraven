@@ -385,14 +385,26 @@ func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if recorded := backup.Status.ArtifactStorage; recorded != nil && recorded.Location != "" {
 			problem := producerStorageProblem(recorded, built)
 			if problem != "" {
-				// A backup launched before the namespace directory (#270)
-				// recorded "<prefix>/<name>": its replacement Job writes
-				// there, never at the new layout, when that is the only
-				// difference.
+				// A backup launched before the namespace directory (#270,
+				// operators up to v1.9.x) recorded "<prefix>/<name>": its
+				// replacement Job writes there, never at the new layout,
+				// when that is the only difference. This fallback can go
+				// once upgrades from v1.9.x are no longer supported: a
+				// backup launched by such an operator is then long past
+				// its Job's activeDeadlineSeconds and never rebuilt.
 				legacyInputs := inputs
 				legacyInputs.LegacyDumpLocation = true
-				if legacy, err := BuildBackupJob(legacyInputs); err == nil && producerStorageProblem(recorded, legacy) == "" {
-					built, problem = legacy, ""
+				if legacy, err := BuildBackupJob(legacyInputs); err == nil {
+					switch legacyProblem := producerStorageProblem(recorded, legacy); {
+					case legacyProblem == "":
+						built, problem = legacy, ""
+					case !backupmeta.InNamespaceDir(recorded.Location, backup.Namespace):
+						// The backup was launched in the legacy layout, so
+						// the legacy comparison names what really changed
+						// (a prefix, bucket, endpoint, claim or key), not
+						// the layout.
+						problem = legacyProblem
+					}
 				}
 			}
 			if problem != "" {

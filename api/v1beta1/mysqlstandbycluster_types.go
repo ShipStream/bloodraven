@@ -89,8 +89,9 @@ type StandbySource struct {
 
 // StandbyS3Source is the source group's S3 backup destination, read-only.
 // The fields mean what they mean on the source profile's S3Storage, except
-// that the prefix is required: the standby scans "<prefix>/<dump>/" for
-// dumps and "<prefix>/binlogs/" for the PITR archive, never a bucket root.
+// that the prefix is required: the standby scans "<prefix>/ns_<namespace>/<dump>/"
+// and, for dumps taken before the namespace directory, "<prefix>/<dump>/" for
+// dumps, and "<prefix>/binlogs/" for the PITR archive, never a bucket root.
 type StandbyS3Source struct {
 	// Bucket is the S3 bucket name.
 	// +kubebuilder:validation:MinLength=1
@@ -100,6 +101,10 @@ type StandbyS3Source struct {
 	Bucket string `json:"bucket"`
 
 	// Prefix is the source profile's object-name prefix inside the bucket.
+	// It must belong to one source group: the standby takes the newest dump
+	// of any namespace under it, beside the one PITR archive there. Dumps are
+	// found under "<prefix>/ns_<namespace>/<dump>/" and, from before the
+	// namespace directory, "<prefix>/<dump>/".
 	// A leading or trailing "/" is ignored; at least one segment is
 	// required. Empty segments ("a//b") and "." or ".." segments are
 	// refused, as on S3Storage.
@@ -197,12 +202,15 @@ type StandbyDump struct {
 	Name string `json:"name"`
 
 	// Location is the dump directory's object key under the bucket, with
-	// a trailing "/" (e.g. "orders/west/orders-nightly-20260520/").
+	// a trailing "/" (e.g. "orders/west/ns_orders/orders-nightly-20260520/",
+	// or "orders/west/orders-nightly-20260520/" for a dump taken before the
+	// namespace directory).
 	// +required
 	Location string `json:"location"`
 
-	// CompletionTime is the source-side completion time recorded in the
-	// dump's @.json metadata. Absent when the metadata does not record one.
+	// CompletionTime is the source-side completion time mysqlsh records in
+	// the dump's @.done.json when the dump finishes. Absent for a dump that
+	// has not finished.
 	// +optional
 	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
 
