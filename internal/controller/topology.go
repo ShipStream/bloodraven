@@ -128,10 +128,13 @@ func (c TopologyConfig) PollIntervalDuration() time.Duration {
 
 // SiteSnapshot captures one site's observation at a point in time.
 type SiteSnapshot struct {
-	Name                    string
-	Role                    state.SiteRole
-	State                   state.SiteState
-	LastSeen                time.Time
+	Name     string
+	Role     state.SiteRole
+	State    state.SiteState
+	LastSeen time.Time
+	// LastProbeAnswer is what the site answered its latest successful
+	// probe (status.sites[].lastProbeAnswer), empty before the first.
+	LastProbeAnswer         v1beta1.SiteProbeAnswer
 	Replication             *mysql.ReplicaStatus // nil if site is primary or unreachable
 	SourceHost              string
 	SourceConvergenceState  SourceConvergenceState
@@ -205,10 +208,13 @@ const (
 	sourceReasonDirectSource   = v1beta1.SourceReasonDirectSource
 	sourceReasonSourceMismatch = v1beta1.SourceReasonSourceMismatch
 	sourceReasonProbeFailed    = v1beta1.SourceReasonProbeFailed
-	sourceReasonMutationFailed = v1beta1.SourceReasonMutationFailed
-	sourceReasonGTIDDiverged   = v1beta1.SourceReasonGTIDDiverged
-	sourceReasonRestoreHold    = v1beta1.SourceReasonRestorePeerHold
-	sourceReasonOwnLoss        = v1beta1.SourceReasonOwnTransactionsLost
+	// sourceReasonActiveProbeFailed is checked before
+	// sourceReasonProbeFailed, which its text contains.
+	sourceReasonActiveProbeFailed = v1beta1.SourceReasonActiveProbeFailed
+	sourceReasonMutationFailed    = v1beta1.SourceReasonMutationFailed
+	sourceReasonGTIDDiverged      = v1beta1.SourceReasonGTIDDiverged
+	sourceReasonRestoreHold       = v1beta1.SourceReasonRestorePeerHold
+	sourceReasonOwnLoss           = v1beta1.SourceReasonOwnTransactionsLost
 )
 
 // TopologySnapshot captures the topology state at a point in time.
@@ -415,6 +421,18 @@ func (t *siteTracker) isPromotable() bool {
 // suitable for feeding EvalCrossSite. Caller must hold tm.mu (read).
 func (t *siteTracker) observation() state.SiteObservation {
 	return state.SiteObservation{Name: t.name, Role: t.role, State: t.state, PendingWritable: t.pendingWritable()}
+}
+
+// probeAnswerLocked is what the site answered its latest successful
+// probe, empty before the first. Caller must hold tm.mu.
+func (t *siteTracker) probeAnswerLocked() v1beta1.SiteProbeAnswer {
+	switch {
+	case t.lastSeen.IsZero():
+		return ""
+	case t.lastAnswerWritable:
+		return v1beta1.SiteProbeAnswerWritable
+	}
+	return v1beta1.SiteProbeAnswerReadOnly
 }
 
 // pendingWritable reports whether a site not yet classified since the
@@ -1913,12 +1931,21 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	// while still unclassified. That changes the cross-site verdict
 	// (Initializing to NoPrimary) without a state transition.
 	classificationLapsed := false
+	// answerChanged records a site's first answer, or an answer other than
+	// its previous one, which status publishes (lastProbeAnswer) before
+	// the debounce publishes a state: the deployment API's waiver relies
+	// on it to tell an unreachable or read-only site that answered
+	// writable.
+	answerChanged := false
 	for i := range tm.sites {
 		overdueBefore := tm.classificationOverdueLocked(&tm.sites[i])
 		if !results[i].deferred {
 			tm.sites[i].probes++
 		}
 		if results[i].err == nil {
+			if tm.sites[i].lastSeen.IsZero() || tm.sites[i].lastAnswerWritable == results[i].readOnly {
+				answerChanged = true
+			}
 			tm.sites[i].lastSeen = now
 			tm.sites[i].lastAnswerWritable = !results[i].readOnly
 		}
@@ -2250,7 +2277,7 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 		tm.statusRefreshRequested = false
 	}
 	tm.mu.Unlock()
-	statusChanged := anyTransition || classificationLapsed || blockedSetChanged || fencedNonPromotable || fencedOldPrimary || replicationChanged || convergenceChanged || recoveryChanged || recloneStarted || autoCloneStarted || updateStarted || reasserted || refreshRequested || identityChanged
+	statusChanged := anyTransition || classificationLapsed || answerChanged || blockedSetChanged || fencedNonPromotable || fencedOldPrimary || replicationChanged || convergenceChanged || recoveryChanged || recloneStarted || autoCloneStarted || updateStarted || reasserted || refreshRequested || identityChanged
 	if (statusChanged || statusRetry) && tm.StatusCallback != nil {
 		var snapshot TopologySnapshot
 		haveSnapshot := false
@@ -2651,6 +2678,7 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 			Role:                    tm.sites[i].role,
 			State:                   tm.sites[i].state,
 			LastSeen:                tm.sites[i].lastSeen,
+			LastProbeAnswer:         tm.sites[i].probeAnswerLocked(),
 			Replication:             repl,
 			SourceHost:              tm.sites[i].sourceHost,
 			SourceConvergenceState:  tm.sites[i].sourceConvergenceState,
