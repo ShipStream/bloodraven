@@ -304,6 +304,14 @@ type TopologySnapshot struct {
 	// persisted on the CR.
 	OwnLossPromotionRefused []string
 
+	// OwnLossTrail is every change of an own-loss report that no status
+	// write has announced yet, oldest first, including reports made and
+	// ended since the last write; OwnLossSeq is the Seq of the newest
+	// change made when the snapshot was built. The runner emits the
+	// report's Events from them and acknowledges them. Not persisted.
+	OwnLossTrail []OwnLossTransition
+	OwnLossSeq   uint64
+
 	// BootstrapRefusedRestoreHold is the last site a clone into was
 	// refused because an in-place restore holds it ("" once a clone
 	// started). Used by the runner to emit an Event; not persisted.
@@ -877,6 +885,10 @@ type TopologyManager struct {
 	// their beginAutoPromotionOf claim.
 	beforePromotionClaim func(target string)
 
+	// beforeStatusSnapshot, when set (tests only), runs in Poll just
+	// before it builds the snapshot for its status write, without tm.mu.
+	beforeStatusSnapshot func()
+
 	// predecessorBusy, set by the runner when this manager replaced
 	// another, reports whether a replaced manager is still changing the
 	// sites (see predecessorMutating). Protected by mu.
@@ -1113,6 +1125,11 @@ type TopologyManager struct {
 	// ownLossCleared says, by site, why its last report ended (until the
 	// site is reported again). Protected by mu.
 	ownLossCleared map[string]string
+	// ownLossTrail is the changes of own-loss reports no status write has
+	// announced yet, oldest first, and ownLossSeq the Seq of the newest
+	// change made (own_transactions_lost_trail.go). Protected by mu.
+	ownLossTrail []OwnLossTransition
+	ownLossSeq   uint64
 	// siteIdentity holds the server_uuids each site has run under. It has
 	// its own lock.
 	siteIdentity siteIdentityTracker
@@ -2407,6 +2424,9 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 			tm.mu.RUnlock()
 		}
 		if !haveSnapshot {
+			if tm.beforeStatusSnapshot != nil {
+				tm.beforeStatusSnapshot()
+			}
 			snapshot = tm.buildSnapshot(siteRepl)
 		}
 		tm.mu.Lock()
@@ -2834,6 +2854,7 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		cp := *r
 		snap.PromotionCatchUpRefusal = &cp
 	}
+	snap.OwnLossTrail, snap.OwnLossSeq = tm.ownLossTrailLocked()
 	if tm.deploymentChanging > 0 || tm.deploymentAwaitingObservation {
 		snap.DeploymentEpoch = 0
 	}
@@ -7227,12 +7248,13 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 		}
 		if oldIdentityKnown {
 			tm.mu.Lock()
-			lossChanged, lossLog := tm.settleOwnLossLocked(oldPrimary.name, lost, newPrimary.name, divergenceDetectedByRecovery, ownUUIDs, false)
 			if !lost.IsEmpty() {
 				// Not rejoined: replication is not configured, the site
 				// stays fenced, and requestOwnLossReclone reclones it. The
 				// marker only paces the next comparison; a divergence
-				// block that no longer holds is dropped with it.
+				// block that no longer holds is dropped with it, before
+				// the report is recorded, so the report (its log line and
+				// its Event) does not give the remedy of a blocked site.
 				rec := tm.recovery[oldPrimary.name]
 				if rec == nil {
 					rec = &siteRecovery{}
@@ -7243,6 +7265,7 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 				rec.retryAfter = tm.clock.Now().Add(recoveryRetryDelay)
 				rec.divergentGtid, rec.divergentCount = "", 0
 				rec.detectedBy, rec.comparedTo = "", ""
+				lossChanged, lossLog := tm.settleOwnLossLocked(oldPrimary.name, lost, newPrimary.name, divergenceDetectedByRecovery, ownUUIDs, false)
 				tm.mu.Unlock()
 				metrics.DivergentTransactions.WithLabelValues(oldPrimary.name).Set(0)
 				if lossLog != nil {
@@ -7250,6 +7273,7 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 				}
 				return lossChanged || wasRecovering, true, false
 			}
+			_, lossLog := tm.settleOwnLossLocked(oldPrimary.name, lost, newPrimary.name, divergenceDetectedByRecovery, ownUUIDs, false)
 			tm.mu.Unlock()
 			if lossLog != nil {
 				lossLog()
