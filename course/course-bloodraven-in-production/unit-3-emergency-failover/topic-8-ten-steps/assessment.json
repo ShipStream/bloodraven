@@ -1,8 +1,8 @@
 {
   "flashcards": [
     {
-      "front": "The step of the failover sequence that appears nowhere in the documentation",
-      "back": "Step 2 — kill application connections on the old primary: SELECT id FROM information_schema.processlist WHERE id != CONNECTION_ID() AND command NOT IN ('Binlog Dump', 'Binlog Dump GTID'), then KILL each id.",
+      "front": "The emergency catch-up gate: when does it run, and what can it do?",
+      "back": "The catch-up gate. Only when the old primary answered the fence, the operator waits up to 30 s for the candidate to execute the fenced old primary's whole GTID set. Caught up: RPO 0, carry on. Old primary silent for 5 s: carry on without it. Neither: the failover is refused before anything reaches the candidate.",
       "orderIndex": 0
     },
     {
@@ -11,8 +11,8 @@
       "orderIndex": 1
     },
     {
-      "front": "The four steps of Execute() whose error aborts the failover",
-      "back": "STOP REPLICA, RESET REPLICA ALL, SET GLOBAL super_read_only = OFF, SET GLOBAL read_only = OFF — the four that change the candidate's own replication and read-only state.",
+      "front": "The steps whose error or refusal ends the failover attempt",
+      "back": "Four statements on the candidate abort on error: STOP REPLICA, RESET REPLICA ALL, SET GLOBAL super_read_only = OFF, SET GLOBAL read_only = OFF. Two gates refuse before anything reaches the candidate: an old primary that still answers writable after a failed fence, and a fenced old primary the candidate does not catch up with (the catch-up gate).",
       "orderIndex": 2
     },
     {
@@ -56,31 +56,31 @@
       "orderIndex": 10
     },
     {
-      "front": "Why does scenario 01 hold the site down with scale-to-0 instead of deleting the pod?",
-      "back": "Determinism — a pod-delete races the ~5 s Deployment respawn, and that race can restore the original topology through split-brain recovery instead of completing the failover.",
+      "front": "Why do scenarios 01 and 09b hold the site down with scale-to-0 instead of deleting the pod?",
+      "back": "Determinism — a pod delete races the ~8 s Deployment respawn. If the new pod answers before failureThreshold failed polls there is no failover at all and it is re-asserted; if not, the failover completes and the pod comes back read-only as an old primary to recover. Scenario 09b switched from a force-delete to scale-to-0 for this reason.",
       "orderIndex": 11
     }
   ],
   "quiz": [
     {
-      "question": "The operator begins a failover on `playground` and the very first statement — SET GLOBAL super_read_only = ON against the dead `iad` primary — fails with a connection error. What happens next?",
+      "question": "The operator begins a failover on `playground` and the fence attempt — SET GLOBAL super_read_only = ON against the dead `iad` primary — fails with a connection error, as the read_only probe before it did. What happens next?",
       "type": "MULTIPLE_CHOICE",
       "orderIndex": 0,
       "options": [
         "The failover aborts and is retried on the next poll, because promoting without fencing risks split brain",
-        "The operator logs a warning and carries straight on to the next step",
+        "The operator logs a warning and carries on towards the promotion",
         "The candidate is promoted but left read-only until the fence can be confirmed",
         "The operator skips the relay-log drain and promotes immediately, to shorten the unfenced window"
       ],
       "correctOptionIndex": 1,
-      "explanation": "Fencing the old primary is a warn-only step: the code logs 'failed to fence old primary (may be unreachable)' and continues. That is the design, not an oversight — the old primary is usually unreachable, which is the whole reason a failover is running. Option 1 is the common belief that fencing gates promotion; it does not, and if it did, an unreachable primary would block every failover you actually need. Option 3 invents a half-promoted state that does not exist in Execute(): the two read-only clears are unconditional and fatal on error. Option 4 confuses two independent things — the drain's 30 s budget is about the candidate's relay logs and is never shortened by what happened on the old primary. Only STOP REPLICA, RESET REPLICA ALL and the two read-only clears abort the sequence. (objective 2)"
+      "explanation": "A fence that fails on an old primary that does not answer is warn-only: the code logs 'failed to fence old primary (may be unreachable)' and goes on, skipping the connection kill and the catch-up wait, which both need a fenced old primary. That is the design, not an oversight — the old primary is usually unreachable, which is the whole reason a failover is running. The one failed fence that stops the failover is on an old primary that still answers writable when probed again: it is alive and serving, so promoting would leave two primaries. Option 1 is the belief that any fencing failure gates promotion; it does not, and if it did, an unreachable primary would block every failover you actually need. Option 3 invents a half-promoted state that does not exist in Execute(): the two read-only clears are unconditional and fatal on error. Option 4 confuses two independent things — the drain's 30 s budget is about the candidate's relay logs and is never shortened by what happened on the old primary. Of the statements sent to the candidate, only STOP REPLICA, RESET REPLICA ALL and the two read-only clears abort the sequence. (objective 2)"
     },
     {
-      "question": "A `kubectl delete pod --grace-period=0 --force` against the primary will not trigger a failover, because the Deployment recreates the pod in under five seconds.",
+      "question": "A `kubectl delete pod --grace-period=0 --force` against the primary is a reliable way to make `playground` fail over.",
       "type": "TRUE_FALSE",
       "orderIndex": 1,
       "correctAnswer": false,
-      "explanation": "The reversal: a force-delete does trigger failover, and the fast respawn does not save the primary. Scenario 09b force-deletes the primary and hard-waits for activeSite to flip and lastFailover to stamp before it even reaches its real assertion — and it passes. The debounce never looks at pod objects; it looks at whether mysqld answers CheckReadOnly, and a cold container start plus InnoDB recovery comfortably exceeds the 6 s detection window (pollInterval 2 s x failureThreshold 3). The genuinely marginal injection is a container restart in place — scenario 16 issues SQL SHUTDOWN, keeps the pod, PVC and IP, and explicitly accepts either outcome depending on how fast the kubelet restarts the container against that same ~6 s window. Scale-to-0 is preferred in scenario 01 for determinism, not because delete fails. (objective 1)"
+      "explanation": "It is a race, not a fault. The debounce never looks at pod objects; it counts polls that mysqld fails to answer (failureThreshold 3). The Deployment respawns the pod in about 8 s, and while the deleted pod's stale endpoint black-holes the operator's probes, the operator can collect fewer than three failures before the new pod answers — then no failover happens at all, and the returning primary, which boots read_only=ON, is simply re-asserted. A slower respawn does fail over, and you cannot tell in advance which you will get. That is why scenarios 01 and 09b hold the site down with scale-to-0; 09b used a force-delete until a chaos round found it sometimes produced no failover. A container restart in place is the same kind of race — scenario 16 issues SQL SHUTDOWN, keeps the pod, PVC and IP, and explicitly accepts either outcome depending on how fast the kubelet restarts the container against the ~6 s detection window (pollInterval 2 s x failureThreshold 3). (objective 1)"
     },
     {
       "question": "Promotion clears `super_read_only` and then `read_only`. Given the candidate is about to accept writes either way, why does the sequence care about `super_read_only` specifically?",
@@ -96,7 +96,7 @@
       "explanation": "super_read_only is the real barrier — the MySQL manual is explicit that it prohibits updates even from users holding CONNECTION_ADMIN or SUPER, while read_only does not — and it is exactly what the sidecar's fencing sets. A candidate arriving at promotion may already be fenced, so the promotion has to clear that specific variable. Option 2 is backwards: MySQL couples the two the other way round, and setting read_only=OFF implicitly forces super_read_only=OFF. Option 3 confuses fencing with replication control: replication threads keep applying under super_read_only, which is precisely why STOP REPLICA and RESET REPLICA ALL are separate, fatal steps. Option 4 invents persistence — neither variable survives a restart on its own, and durability of the promotion comes from the failover record stamped before the DNS flip. (objective 2)"
     },
     {
-      "question": "Which of these is actually a step inside the failover sequence in `internal/controller/failover.go`?",
+      "question": "Which of these is actually a step of the promotion sequence?",
       "type": "MULTIPLE_CHOICE",
       "orderIndex": 3,
       "options": [
@@ -106,7 +106,7 @@
         "Recording the old primary's divergent GTID set"
       ],
       "correctOptionIndex": 2,
-      "explanation": "Writable confirmation runs synchronously in the same call stack as the promotion — not deferred to the next poll — and on failure the operator logs that promotion succeeded but DNS was not flipped, and returns. Option 1 is the most common misreading: taints are a pure function of per-site state transitions and are applied earlier in the same poll by a different code path, so they merely appear alongside a failover. Option 2 is source convergence, an independent poll stage with its own 20 s budget; the published sequence lists it as a step, and that is a documentation error. Option 4 belongs to old-primary recovery, which runs later and only once the old primary comes back. Neighbours in the poll are not links in the chain. (objective 2)"
+      "explanation": "Writable confirmation runs synchronously in the same call stack as the promotion — not deferred to the next poll — and on failure the operator logs that promotion succeeded but DNS was not flipped, and returns. Option 1 is the most common misreading: taints are a pure function of per-site state transitions and are applied earlier in the same poll by a different code path, so they merely appear alongside a failover. Option 2 is source convergence, an independent poll stage with its own 20 s budget; the published sequence used to list it as a step, and the documentation now calls it a poll-driven consequence. Option 4 belongs to old-primary recovery, which runs later and only once the old primary comes back. Neighbours in the poll are not links in the chain. (objective 2)"
     },
     {
       "question": "A failover on `playground` measures 36 s from primary kill to `activeSite` flip, where your previous runs all landed at 12 s. Account for the extra 24 seconds, and say what you would check to confirm your explanation.",

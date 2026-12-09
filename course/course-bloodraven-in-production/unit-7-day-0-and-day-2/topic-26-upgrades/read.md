@@ -33,7 +33,7 @@ rollout to the ordered updater, which does this:
     },
     {
       "label": "Failover",
-      "detail": "Promote the freshly-upgraded standby through the ordinary ten-step sequence. Your primary moves here. This records a failover and increments bloodraven_failovers_total."
+      "detail": "Hand the primary to the freshly-upgraded standby: fence the active site, wait until the standby holds its whole fenced GTID set, then promote it, checking that it holds nothing more and nothing less. This is a verified handoff, not the emergency sequence: a standby that does not catch up aborts it, and the operator unfences the active site if it still holds everything it held at the fence. Your primary moves here. This records a failover and increments bloodraven_failovers_total."
     },
     {
       "label": "UpdateOldPrimary",
@@ -116,8 +116,9 @@ no rollback path.
 
 Say this out loud before you run one, because otherwise your on-call will say it at 02:00.
 
-The `Failover` phase performs a **real promotion**, through the same code path as an emergency
-failover, and its completion callback stamps the durable failover record and increments
+The `Failover` phase performs a **real promotion**, through the verified handoff (`ExecuteHandoff`:
+fence, wait for the whole fenced set, promote with equality checks) rather than the emergency
+sequence, and its completion callback stamps the durable failover record and increments
 `bloodraven_failovers_total`. And it is **not cooldown-gated** — `failoverCooldown` guards the
 automatic path only, and nothing in the update controller consults it.
 
