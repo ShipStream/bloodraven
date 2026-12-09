@@ -1229,6 +1229,12 @@ const (
 	// is reading it. The message names the verifications and the restoring
 	// groups.
 	EventRetentionDeferred = "RetentionDeferred"
+	// Retention would delete this backup, and keeps it because its
+	// `spec.retentionPolicy` is `Keep` (`KeptPastRetention=True`). Emitted
+	// once, when the condition turns True; the message gives the profile's
+	// rules and says that setting `retentionPolicy: Profile` deletes the
+	// backup.
+	EventKeptPastRetention = "KeptPastRetention"
 	// A Job named `mysqlbackup-<backup>` exists but is not owned by this
 	// `MysqlBackup` (a Job orphaned by an earlier backup of the same name,
 	// or an older operator's cleanup Job for a backup named `<backup>`
