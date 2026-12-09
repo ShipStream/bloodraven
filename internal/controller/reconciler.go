@@ -418,6 +418,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	r.warnOnSidecarVersionSkew(ctx, &fg)
+	r.warnOnImagePullSecrets(ctx, &fg)
 
 	// The runner's drift check only reads the digest key, so it must exist
 	// even when every Deployment is deferred to the ordered update.
@@ -2035,8 +2036,9 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 					// expose a separate field for it.
 					Resources: defaultInitContainerResources(),
 				}), fg.Spec.ExtraInitContainers...),
-				Containers: append(containers, fg.Spec.ExtraContainers...),
-				Volumes:    volumes,
+				Containers:       append(containers, fg.Spec.ExtraContainers...),
+				Volumes:          volumes,
+				ImagePullSecrets: mysqlPodImagePullSecrets(fg),
 				// Pod-level security context is applied verbatim from
 				// spec.podSecurityContext (opt-in; nil-by-default to
 				// preserve backward-compat with existing clusters whose
@@ -2070,6 +2072,21 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 	}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, deploy, mutate)
 	return err
+}
+
+// mysqlPodImagePullSecrets returns spec.imagePullSecrets as a site's pod
+// template carries them: a copy sorted by name, and nil when there are
+// none, so a group without them renders the template it rendered before
+// the field existed. The field is a list-map keyed by name, so its order
+// means nothing (the kubelet tries every Secret); sorting keeps a reorder,
+// by a GitOps tool or a server-side apply merge, from rolling the sites.
+func mysqlPodImagePullSecrets(fg *v1beta1.MysqlFailoverGroup) []corev1.LocalObjectReference {
+	if len(fg.Spec.ImagePullSecrets) == 0 {
+		return nil
+	}
+	out := slices.Clone(fg.Spec.ImagePullSecrets)
+	slices.SortFunc(out, func(a, b corev1.LocalObjectReference) int { return strings.Compare(a.Name, b.Name) })
+	return out
 }
 
 // mysqlPodAutomountToken keeps the namespace's default ServiceAccount
@@ -2697,15 +2714,17 @@ const (
 	defaultSidecarPeerCheckInterval            = 5 * time.Second
 )
 
-// writeOptionalPodTemplateInputs hashes the spec fields that are copied
-// into the pod template and that the hash used to leave out (#315).
-// Under OrderedUpdate an existing Deployment is only written when the hash
-// moves, so a change to one of them never reached a running pod.
+// writeOptionalPodTemplateInputs hashes the pod template inputs that enter
+// the hash only off their default or empty value, so a group that leaves
+// them alone hashes exactly as before and does not roll on the upgrade
+// that adds them. Maps are written in sorted key order.
 //
-// Each enters the hash only when it is set to something other than its
-// default or empty value, so a group that leaves them alone hashes exactly
-// as before and does not roll on the upgrade that adds them. Maps are
-// written in sorted key order.
+// Two kinds share it. The #315 inputs were copied into the pod template
+// before the hash covered them: under OrderedUpdate an existing Deployment
+// is only written when the hash moves, so a change to one of them never
+// reached a running pod, and legacyPodTemplateDrift compares them on
+// Deployments an earlier release wrote. spec.imagePullSecrets is a newer
+// field that no earlier release rendered, so it needs no such comparison.
 func writeOptionalPodTemplateInputs(h io.Writer, fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec) {
 	writeSortedMap := func(name string, m map[string]string) {
 		keys := make([]string, 0, len(m))
@@ -2731,6 +2750,14 @@ func writeOptionalPodTemplateInputs(h io.Writer, fg *v1beta1.MysqlFailoverGroup,
 	if len(fg.Spec.ExtraInitContainers) > 0 {
 		b, _ := json.Marshal(fg.Spec.ExtraInitContainers)
 		fmt.Fprintf(h, "extraInitContainers=%s\n", b)
+	}
+	// Sorted by name, as the template carries them.
+	if secrets := mysqlPodImagePullSecrets(fg); len(secrets) > 0 {
+		names := make([]string, len(secrets))
+		for i, s := range secrets {
+			names[i] = s.Name
+		}
+		fmt.Fprintf(h, "imagePullSecrets=%q\n", names)
 	}
 	if v := sidecarLeaseTimeout(fg); v != defaultSidecarLeaseTimeout.String() {
 		fmt.Fprintf(h, "sidecar.leaseTimeout=%s\n", v)

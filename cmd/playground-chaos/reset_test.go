@@ -237,6 +237,11 @@ func TestStaleKeySnapshotsKeepsDumpKeysOfLiveBackups(t *testing.T) {
 		secret("mysqlbackup-live-dump-key-aaaaaaaa", "mysql-dump-key", "live-uid"),
 		secret("mysqlbackup-gone-dump-key-bbbbbbbb", "mysql-dump-key", "gone-uid"),
 		secret("mysqlbackup-unlabelled-dump-key", "mysql-dump-key", ""),
+		func() corev1.Secret {
+			s := secret("msc-dr-pitr-key-0123456789", "mysql-pitr-key", "")
+			s.Labels["bloodraven.shipstream.io/standby-cluster-uid"] = "standby-uid"
+			return s
+		}(),
 	}, map[types.UID]bool{"live-uid": true})
 	var names []string
 	for _, s := range got {

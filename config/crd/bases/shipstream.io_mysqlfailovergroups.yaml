@@ -284,7 +284,14 @@ spec:
                       nodes the Jobs land on; the default is multi-arch.
                     type: string
                   imagePullSecrets:
-                    description: ImagePullSecrets for the backup image. Keyed by name.
+                    description: |-
+                      ImagePullSecrets for every Job and CronJob the operator runs for the
+                      group: backups, restores, verifications, the PITR archive check,
+                      artifact cleanup and the schedule triggers. They run the backup image
+                      and the operator image, so the list must grant access to both when
+                      either comes from a private registry. A non-empty list replaces the
+                      pull Secrets of the pods' ServiceAccount. The MySQL pods use
+                      spec.imagePullSecrets. Keyed by name.
                     items:
                       description: |-
                         LocalObjectReference contains enough information to let you locate the
@@ -5750,6 +5757,41 @@ spec:
                 default: mysql:9.7
                 description: 'Image is the MySQL container image. Default: mysql:9.7'
                 type: string
+              imagePullSecrets:
+                description: |-
+                  ImagePullSecrets are the pull Secrets of the MySQL pods, in the
+                  group's namespace. They apply to every image those pods run: image
+                  (also run by the init and keyring-init containers), the sidecar, and
+                  extraContainers and extraInitContainers. A non-empty list replaces
+                  the pull Secrets of the pods' ServiceAccount (the namespace's
+                  default), as in any pod, so it must cover every registry the pods
+                  pull from. The group's Jobs and CronJobs use
+                  spec.backup.imagePullSecrets instead. Order does not matter. A change
+                  rolls the sites. Keyed by name; a name must not be empty.
+                items:
+                  description: |-
+                    LocalObjectReference contains enough information to let you locate the
+                    referenced object inside the same namespace.
+                  properties:
+                    name:
+                      default: ""
+                      description: |-
+                        Name of the referent.
+                        This field is effectively required, but due to backwards compatibility is
+                        allowed to be empty. Instances of this type with an empty value here are
+                        almost certainly wrong.
+                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      type: string
+                  type: object
+                  x-kubernetes-map-type: atomic
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+                x-kubernetes-validations:
+                - message: spec.imagePullSecrets[].name must not be empty
+                  rule: self.all(s, size(s.name) > 0)
               initFromBackup:
                 description: |-
                   InitFromBackup, when set, gates normal bootstrap on a one-shot
@@ -7847,8 +7889,10 @@ spec:
                           type: string
                         keySecretName:
                           description: |-
-                            KeySecretName is the immutable, operator-made key snapshot
-                            (mysql-<group>-pitr-key-<h10>); empty for None.
+                            KeySecretName is the immutable, operator-made key snapshot: a
+                            group's mysql-<group>-pitr-key-<h10>, a MysqlStandbyCluster's
+                            msc-<standby>-pitr-key-<h10> (both truncated with a hash suffix when
+                            the owner's name is long); empty for None.
                           maxLength: 253
                           type: string
                         mode:
@@ -10148,7 +10192,14 @@ spec:
                       nodes the Jobs land on; the default is multi-arch.
                     type: string
                   imagePullSecrets:
-                    description: ImagePullSecrets for the backup image. Keyed by name.
+                    description: |-
+                      ImagePullSecrets for every Job and CronJob the operator runs for the
+                      group: backups, restores, verifications, the PITR archive check,
+                      artifact cleanup and the schedule triggers. They run the backup image
+                      and the operator image, so the list must grant access to both when
+                      either comes from a private registry. A non-empty list replaces the
+                      pull Secrets of the pods' ServiceAccount. The MySQL pods use
+                      spec.imagePullSecrets. Keyed by name.
                     items:
                       description: |-
                         LocalObjectReference contains enough information to let you locate the
@@ -15614,6 +15665,41 @@ spec:
                 default: mysql:9.7
                 description: 'Image is the MySQL container image. Default: mysql:9.7'
                 type: string
+              imagePullSecrets:
+                description: |-
+                  ImagePullSecrets are the pull Secrets of the MySQL pods, in the
+                  group's namespace. They apply to every image those pods run: image
+                  (also run by the init and keyring-init containers), the sidecar, and
+                  extraContainers and extraInitContainers. A non-empty list replaces
+                  the pull Secrets of the pods' ServiceAccount (the namespace's
+                  default), as in any pod, so it must cover every registry the pods
+                  pull from. The group's Jobs and CronJobs use
+                  spec.backup.imagePullSecrets instead. Order does not matter. A change
+                  rolls the sites. Keyed by name; a name must not be empty.
+                items:
+                  description: |-
+                    LocalObjectReference contains enough information to let you locate the
+                    referenced object inside the same namespace.
+                  properties:
+                    name:
+                      default: ""
+                      description: |-
+                        Name of the referent.
+                        This field is effectively required, but due to backwards compatibility is
+                        allowed to be empty. Instances of this type with an empty value here are
+                        almost certainly wrong.
+                        More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                      type: string
+                  type: object
+                  x-kubernetes-map-type: atomic
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+                x-kubernetes-validations:
+                - message: spec.imagePullSecrets[].name must not be empty
+                  rule: self.all(s, size(s.name) > 0)
               initFromBackup:
                 description: |-
                   InitFromBackup, when set, gates normal bootstrap on a one-shot
@@ -17711,8 +17797,10 @@ spec:
                           type: string
                         keySecretName:
                           description: |-
-                            KeySecretName is the immutable, operator-made key snapshot
-                            (mysql-<group>-pitr-key-<h10>); empty for None.
+                            KeySecretName is the immutable, operator-made key snapshot: a
+                            group's mysql-<group>-pitr-key-<h10>, a MysqlStandbyCluster's
+                            msc-<standby>-pitr-key-<h10> (both truncated with a hash suffix when
+                            the owner's name is long); empty for None.
                           maxLength: 253
                           type: string
                         mode:

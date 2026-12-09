@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"strings"
 	"sync"
@@ -749,7 +748,9 @@ func TestMysqlStandbyCluster_SlashBoundedPrefix(t *testing.T) {
 	}
 }
 
-func TestMysqlStandbyCluster_DecryptionConfiguresPassphraseFile(t *testing.T) {
+// The decryption passphrase reaches the store in memory: the plaintext store
+// is wrapped with it, and no passphrase file is written.
+func TestMysqlStandbyCluster_DecryptionWrapsTheStore(t *testing.T) {
 	cr := minimalStandbyCR("test-sc", "default")
 	cr.Spec.Source.Decryption = &v1beta1.BackupDecryptionSpec{
 		PassphraseSecretKeyRef: v1beta1.PassphraseSecretKeyRef{Name: "backup-passphrase", Key: "secret"},
@@ -765,28 +766,27 @@ func TestMysqlStandbyCluster_DecryptionConfiguresPassphraseFile(t *testing.T) {
 		"orders/binlogs/archive.json":      standbyTestDescriptor(),
 		"orders/binlogs/manifest-dc1.json": []byte(`{"version":2,"archiveId":"ar1-aaaaaaaaaaaaaaaaaaaaaaaaaa","site":"dc1","files":[]}`),
 	}}
-	var passphrase string
+	var keys []string
 	r := &MysqlStandbyClusterReconciler{
 		Client:   fakeClient,
 		Scheme:   scheme,
 		Recorder: record.NewFakeRecorder(32),
 		newStoreFunc: func(_ context.Context, cfg *sidecar.PITRConfig) (sidecar.ArchiveStore, error) {
-			if cfg.PassphraseFile == "" {
-				t.Fatal("PassphraseFile is empty")
+			if cfg.PassphraseFile != "" {
+				t.Fatalf("a passphrase file was written: %s", cfg.PassphraseFile)
 			}
-			data, err := os.ReadFile(cfg.PassphraseFile)
-			if err != nil {
-				t.Fatalf("read passphrase file: %v", err)
-			}
-			passphrase = string(data)
 			return store, nil
+		},
+		wrapStore: func(inner sidecar.ArchiveStore, passphrase []byte) sidecar.ArchiveStore {
+			keys = append(keys, string(passphrase))
+			return inner
 		},
 	}
 
 	reconcileStandby(t, r, "test-sc", "default")
 
-	if passphrase != "correct horse battery staple" {
-		t.Errorf("passphrase: want secret data, got %q", passphrase)
+	if len(keys) == 0 || keys[0] != "correct horse battery staple" {
+		t.Errorf("store keys: want the secret data first, got %q", keys)
 	}
 }
 

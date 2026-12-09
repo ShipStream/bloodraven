@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -28,7 +29,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
-	"github.com/shipstream/bloodraven/internal/backupcrypto"
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
@@ -36,17 +36,29 @@ import (
 // MysqlStandbyClusterReconciler reconciles MysqlStandbyCluster CRs.
 //
 // It discovers source backup artifacts (dumps and the PITR binlog archive) by
-// scanning the configured object-store prefix, publishes status.discovered and
-// stamps the BucketReadable and SourceConfigKnown conditions. It never contacts
-// MySQL and creates no Jobs.
+// scanning the configured object-store prefix, publishes status.discovered
+// and status.pitrArchiveBindings, and stamps the BucketReadable,
+// SourceConfigKnown and PITRArchiveBindingReady conditions, summarised by
+// Ready. It binds each source archive it reads to the key its first verified
+// scan accepted (standby_binding.go). It never contacts MySQL and creates no
+// Jobs.
 type MysqlStandbyClusterReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
+	// APIReader reads uncached: a key snapshot before it is reported
+	// missing or rebuilt, and the standby during a release. Nil falls back
+	// to Client (tests).
+	APIReader client.Reader
 
 	// newStoreFunc is the factory for ArchiveStore instances. Overridable
-	// in tests to inject a fake store without network access.
+	// in tests to inject a fake store without network access. It builds the
+	// plaintext store; the reconciler wraps it with each key (wrapStore).
 	newStoreFunc func(ctx context.Context, cfg *sidecar.PITRConfig) (sidecar.ArchiveStore, error)
+	// wrapStore wraps a store with a passphrase (nil:
+	// sidecar.WrapWithEncryptionOptions, refusing plaintext). Tests
+	// override it to see which key each read uses.
+	wrapStore func(inner sidecar.ArchiveStore, passphrase []byte) sidecar.ArchiveStore
 
 	// dumpMetaCache memoizes parsed dump @.json metadata keyed by the
 	// object's full key. Dump directories are immutable once written, so a
@@ -91,9 +103,10 @@ type MysqlStandbyClusterReconciler struct {
 	dumpMetaCache map[string]standbyDumpMeta
 }
 
-// +kubebuilder:rbac:groups=shipstream.io,resources=mysqlstandbyclusters,verbs=get;list;watch
+// +kubebuilder:rbac:groups=shipstream.io,resources=mysqlstandbyclusters,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=shipstream.io,resources=mysqlstandbyclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=shipstream.io,resources=mysqlstandbyclusters/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;delete
 
 // standbyDefaultDiscoveryInterval is used when spec.freshness is nil or
 // spec.freshness.discoveryInterval is nil. Must match the CRD default.
@@ -135,13 +148,16 @@ const standbyMinDiscoveryInterval = 30 * time.Second
 // Reconcile is the main reconciliation loop.
 //
 // Reconcile order:
-//  1. Validate spec.
-//  2. Resolve storage backend → ArchiveStore.
-//  3. Scan the bucket prefix.
-//  4. Stamp status.discovered.
-//  5. Set BucketReadable condition.
-//  6. Set SourceConfigKnown condition.
-//  7. Requeue after discoveryInterval.
+//  1. Handle a binding release annotation.
+//  2. Validate spec.
+//  3. Recover and check the archive bindings; pick the key the scan reads
+//     with (the binding's snapshot, or spec.source.decryption before one).
+//  4. Resolve storage backend → ArchiveStore.
+//  5. Scan the bucket prefix; bind the archive its descriptor verified.
+//  6. Stamp status.discovered and status.pitrArchiveBindings.
+//  7. Set BucketReadable, SourceConfigKnown, PITRArchiveBindingReady and
+//     Ready.
+//  8. Requeue after discoveryInterval.
 func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx).WithValues("mysqlstandbycluster", req.NamespacedName)
 
@@ -153,9 +169,17 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 		return ctrl.Result{}, err
 	}
 
-	// Deletion: the standby owns nothing, so it has no finalizer.
+	// Deletion: the standby owns nothing (its key snapshots outlive it, as
+	// a group's do), so it has no finalizer.
 	if !sc.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
+	}
+
+	switch outcome, err := r.processStandbyRelease(ctx, &sc); {
+	case err != nil:
+		return ctrl.Result{}, err
+	case outcome == standbyReleaseConflict:
+		return ctrl.Result{RequeueAfter: standbyBindingConflictRequeue}, nil
 	}
 
 	interval := standbyDefaultDiscoveryInterval
@@ -170,7 +194,7 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 	}
 
 	// ---------------------------------------------------------------
-	// Step 1: Validate spec
+	// Validate spec
 	// ---------------------------------------------------------------
 	if sc.Spec.Transport != v1beta1.StandbyTransportObjectStore {
 		// The CRD admits only ObjectStore (and defaults to it); this guards
@@ -183,13 +207,17 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 			sourceKnown:    metav1.ConditionFalse,
 			sourceReason:   v1beta1.ReasonConfigError,
 			sourceMsg:      "transport not ObjectStore",
-		}, interval, nil)
+		}, interval, nil, nil)
 	}
 
 	// ---------------------------------------------------------------
-	// Step 2: Resolve storage backend
+	// Bindings, then the storage backend
 	// ---------------------------------------------------------------
-	storeCfg, storePrefix, archive, credsDir, configErr := r.buildStoreCfg(ctx, &sc)
+	bp, err := r.newStandbyBindingPass(ctx, &sc)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	storeCfg, storePrefix, archive, credsDir, configErr := r.buildStoreCfg(ctx, &sc, bp.read)
 	if credsDir != "" {
 		// Safety-net defer: keeps the tempdir clean even on unexpected
 		// panics. The on-success path removes it immediately after newStore
@@ -207,7 +235,7 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 			sourceKnown:    metav1.ConditionFalse,
 			sourceReason:   v1beta1.ReasonConfigError,
 			sourceMsg:      "storage backend unresolvable",
-		}, interval, nil)
+		}, interval, nil, bp)
 	}
 
 	newStore := r.newStoreFunc
@@ -234,16 +262,32 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 			sourceKnown:    metav1.ConditionFalse,
 			sourceReason:   v1beta1.ReasonAuthFailed,
 			sourceMsg:      "store construction failed",
-		}, interval, nil)
+		}, interval, nil, bp)
 	}
 
 	// ---------------------------------------------------------------
-	// Step 3: Scan the bucket prefix
+	// Scan the bucket prefix
 	// ---------------------------------------------------------------
 	// scanBucket manages its own two-phase budgets derived from the parent ctx
 	// and the discovery interval: a fixed List timeout, then a work-aware read
 	// timeout computed after List from the discovered work size (WISHLIST #44).
-	discovered, scanErr := r.scanBucket(ctx, logger, &sc, store, storePrefix, archive, interval)
+	// The archive is read with the binding's key; dump metadata with
+	// spec.source.decryption first, then that key (a dump key may differ).
+	archiveStore := r.wrap(store, bp.read.passphrase)
+	var dumpStore sidecar.ArchiveStore = store
+	if len(bp.read.dumpKeys) > 0 {
+		fb := standbyKeyFallbackStore{ArchiveStore: r.wrap(store, bp.read.dumpKeys[0])}
+		for _, k := range bp.read.dumpKeys[1:] {
+			fb.others = append(fb.others, r.wrap(store, k))
+		}
+		dumpStore = fb
+	}
+	discovered, scanErr := r.scanBucket(ctx, logger, &sc, archiveStore, dumpStore, storePrefix, archive, interval)
+	if scanErr == nil {
+		if err := bp.observe(ctx, discovered); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if scanErr != nil {
 		// A context error from scanBucket means List itself was cut short by a
 		// deadline/cancel (it never completed) — distinct from a genuine List
@@ -266,7 +310,7 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 				sourceKnown:    metav1.ConditionFalse,
 				sourceReason:   v1beta1.ReasonScanIncomplete,
 				sourceMsg:      "bucket scan did not complete before deadline; last-known-good discovered preserved",
-			}, interval, nil)
+			}, interval, nil, bp)
 		}
 
 		// scanErr here means a fatal List failure (not a metadata parse error).
@@ -290,7 +334,7 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 			sourceKnown:    metav1.ConditionFalse,
 			sourceReason:   v1beta1.ReasonListFailed,
 			sourceMsg:      "bucket not readable",
-		}, interval, nil)
+		}, interval, nil, bp)
 	}
 
 	// Incompleteness AFTER a successful List (deadline fired during the @.json
@@ -331,7 +375,7 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 			sourceKnown:    metav1.ConditionFalse,
 			sourceReason:   v1beta1.ReasonScanIncomplete,
 			sourceMsg:      sourceMsg,
-		}, interval, nil)
+		}, interval, nil, bp)
 	}
 
 	// scanBucket may return a MetadataUnreadable error (R-6) embedded in
@@ -345,19 +389,30 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 			"prefix", storePrefix,
 			"dumpName", discovered.dumpName(),
 			"manifestCount", discovered.manifestCount())
+		sourceReason := v1beta1.ReasonMetadataUnreadable
+		sourceMsg := fmt.Sprintf("dump %q found but @.json is unreadable: %v", discovered.dumpName(), discovered.MetadataErr)
+		if refusal := discovered.ArchiveRefusal; refusal != nil {
+			// The archive refusal names the archive problem and, at a bound
+			// destination, the way out: it leads, with the dump's problem
+			// after it.
+			sourceReason = refusal.reason
+			sourceMsg = refusal.message + "; also " + sourceMsg
+			if prev := meta.FindStatusCondition(sc.Status.Conditions, v1beta1.StandbyConditionSourceConfigKnown); prev == nil || prev.Reason != refusal.reason {
+				r.Recorder.Eventf(&sc, corev1.EventTypeWarning, v1beta1.EventPITRArchiveRefused, "%s", refusal.message)
+			}
+		}
 		return r.stampConditionsAndRequeue(ctx, &sc, standbyConditionPair{
 			bucketReadable: metav1.ConditionTrue,
 			bucketReason:   v1beta1.ReasonListSucceeded,
 			bucketMsg:      "",
 			sourceKnown:    metav1.ConditionFalse,
-			sourceReason:   v1beta1.ReasonMetadataUnreadable,
-			sourceMsg: fmt.Sprintf("dump %q found but @.json is unreadable: %v",
-				discovered.dumpName(), discovered.MetadataErr),
-		}, interval, nil)
+			sourceReason:   sourceReason,
+			sourceMsg:      sourceMsg,
+		}, interval, nil, bp)
 	}
 
 	// ---------------------------------------------------------------
-	// Steps 4–7: Stamp status, set conditions, requeue
+	// Stamp status, set conditions, requeue
 	// ---------------------------------------------------------------
 	sourceReason := v1beta1.ReasonDumpFound
 	sourceMsg := ""
@@ -367,7 +422,7 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 		sourceKnown = metav1.ConditionFalse
 		sourceReason = refusal.reason
 		sourceMsg = refusal.message
-		if prev := standbyFindStatusCondition(&sc, v1beta1.StandbyConditionSourceConfigKnown); prev == nil || prev.Reason != refusal.reason {
+		if prev := meta.FindStatusCondition(sc.Status.Conditions, v1beta1.StandbyConditionSourceConfigKnown); prev == nil || prev.Reason != refusal.reason {
 			r.Recorder.Eventf(&sc, corev1.EventTypeWarning, v1beta1.EventPITRArchiveRefused, "%s", refusal.message)
 		}
 	} else if discovered.LatestDump == nil {
@@ -393,7 +448,7 @@ func (r *MysqlStandbyClusterReconciler) Reconcile(ctx context.Context, req ctrl.
 		sourceKnown:    sourceKnown,
 		sourceReason:   sourceReason,
 		sourceMsg:      sourceMsg,
-	}, interval, discovered)
+	}, interval, discovered, bp)
 }
 
 // SetNewStoreFunc overrides the ArchiveStore factory. Used by tests to inject a
@@ -406,14 +461,24 @@ func (r *MysqlStandbyClusterReconciler) SetNewStoreFunc(
 
 // SetupWithManager registers the reconciler with the manager.
 func (r *MysqlStandbyClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// Only a change of the spec (or a deletion) wakes the reconciler; the
-	// discovery loop is driven by RequeueAfter. Its own status writes must
-	// not: a failure message that differs on every attempt (an S3 error
-	// carries its request ID) is a status change on every attempt, and
-	// reacting to it would rescan the bucket as fast as it answers.
+	// Only a change of the spec (or a deletion), or a binding release
+	// request, wakes the reconciler; the discovery loop is driven by
+	// RequeueAfter. Its own status writes must not: a failure message that
+	// differs on every attempt (an S3 error carries its request ID) is a
+	// status change on every attempt, and reacting to it would rescan the
+	// bucket as fast as it answers. Key snapshots are not watched: the next
+	// scan checks them.
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1beta1.MysqlStandbyCluster{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&v1beta1.MysqlStandbyCluster{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, standbyReleaseRequested()))).
 		Complete(r)
+}
+
+// apiReader is the uncached reader (Client when none is set).
+func (r *MysqlStandbyClusterReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // ----------------------------------------------------------------------
@@ -424,15 +489,16 @@ func (r *MysqlStandbyClusterReconciler) SetupWithManager(mgr ctrl.Manager) error
 // (which NewArchiveStore consumes) and returns:
 //   - PITRConfig for constructing the store
 //   - the logical prefix to scan (the dumps' prefix, beside <prefix>/binlogs)
-//   - the archive the standby expects there (destination and encryption)
+//   - the archive the standby expects there (destination, encryption and,
+//     once bound, the archive's identity)
 //   - the path to a temporary credentials directory (empty when not needed)
 //   - any configuration error
 //
 // It reads AWS credentials from the referenced Kubernetes Secret and writes
-// them to a temporary directory that the sidecar SDK reads at store
-// construction time. The caller must os.RemoveAll the returned dir after the
-// store has been constructed.
-func (r *MysqlStandbyClusterReconciler) buildStoreCfg(ctx context.Context, sc *v1beta1.MysqlStandbyCluster) (*sidecar.PITRConfig, string, standbyArchiveExpectation, string, error) {
+// them, and the passphrase of read, to a temporary directory that the
+// sidecar SDK reads at store construction time. The caller must
+// os.RemoveAll the returned dir after the store has been constructed.
+func (r *MysqlStandbyClusterReconciler) buildStoreCfg(ctx context.Context, sc *v1beta1.MysqlStandbyCluster, read standbyReadKey) (*sidecar.PITRConfig, string, standbyArchiveExpectation, string, error) {
 	s3 := &sc.Spec.Source.S3
 	// The archive destination is normalized exactly as the source group's
 	// sidecars normalize it (§3.1), so the standby reads the same
@@ -450,7 +516,9 @@ func (r *MysqlStandbyClusterReconciler) buildStoreCfg(ctx context.Context, sc *v
 	}
 	archive := standbyArchiveExpectation{
 		dest:       dest,
-		encryption: pitrarchive.EncryptionIdentity{Mode: pitrarchive.EncryptionNone},
+		encryption: read.encryption,
+		archiveID:  read.archiveID,
+		sourceUID:  read.sourceUID,
 	}
 	s3Cfg, credsDir, err := r.buildS3PitrCfg(ctx, sc.Namespace, s3)
 	if err != nil {
@@ -460,28 +528,25 @@ func (r *MysqlStandbyClusterReconciler) buildStoreCfg(ctx context.Context, sc *v
 		StorageType: "S3",
 		S3:          s3Cfg,
 	}
-	if sc.Spec.Source.Decryption != nil && sc.Spec.Source.Decryption.PassphraseSecretKeyRef.Name != "" {
-		passphraseFile, dir, err := r.resolvePassphraseToFile(ctx, sc.Namespace, sc.Spec.Source.Decryption.PassphraseSecretKeyRef, credsDir)
-		if err != nil {
-			return nil, "", archive, dir, err
-		}
-		credsDir = dir
-		cfg.PassphraseFile = passphraseFile
-		// The archive's descriptor must record the passphrase mode with the
-		// only algorithm there is; its keyCheck is verified by the
-		// encrypting store's passphrase.
-		archive.encryption = pitrarchive.EncryptionIdentity{Mode: pitrarchive.EncryptionPassphrase, Algorithm: pitrarchive.AlgorithmAES256GCM}
+	if read.configErr != nil {
+		return nil, "", archive, credsDir, read.configErr
 	}
+	// The passphrases never reach the disk: the plaintext store is wrapped
+	// with each key in memory (wrap).
 	return cfg, prefix, archive, credsDir, nil
 }
 
 // standbyArchiveExpectation is what the standby expects of the source
-// archive's descriptor: its normalized destination and the encryption the
-// standby's decryption settings imply. The source group's UID is unknown to
-// the standby, so it reads as a reader that expects no particular source.
+// archive's descriptor: its normalized destination, the encryption of its
+// binding (or, before one, the encryption spec.source.decryption implies)
+// and, once bound, the bound archive's ID and source UID. Before a binding
+// the source group's UID is unknown to the standby, so it reads as a reader
+// that expects no particular source.
 type standbyArchiveExpectation struct {
 	dest       pitrarchive.Destination
 	encryption pitrarchive.EncryptionIdentity
+	archiveID  string
+	sourceUID  types.UID
 }
 
 // standbyArchiveRefusal is why the standby refuses the source archive. reason
@@ -523,15 +588,6 @@ func newStandbyArchiveRefusal(err error) *standbyArchiveRefusal {
 	return &standbyArchiveRefusal{reason: reason, message: err.Error()}
 }
 
-func standbyFindStatusCondition(sc *v1beta1.MysqlStandbyCluster, condType string) *metav1.Condition {
-	for i := range sc.Status.Conditions {
-		if sc.Status.Conditions[i].Type == condType {
-			return &sc.Status.Conditions[i]
-		}
-	}
-	return nil
-}
-
 // buildS3PitrCfg resolves S3 credentials from the referenced Kubernetes
 // Secret and returns (PITRS3Config, tempCredsDir, error). tempCredsDir is
 // non-empty when credentials were written to disk; the caller must remove
@@ -556,36 +612,16 @@ func (r *MysqlStandbyClusterReconciler) buildS3PitrCfg(ctx context.Context, name
 	return cfg, credsDir, nil
 }
 
-func (r *MysqlStandbyClusterReconciler) resolvePassphraseToFile(ctx context.Context, namespace string, ref v1beta1.PassphraseSecretKeyRef, dir string) (string, string, error) {
-	var secret corev1.Secret
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &secret); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", dir, fmt.Errorf("Secret %q not found", ref.Name)
-		}
-		return "", dir, fmt.Errorf("get Secret %q: %w", ref.Name, err)
+// wrap returns inner reading and writing with passphrase (inner itself
+// when passphrase is empty), refusing plaintext objects.
+func (r *MysqlStandbyClusterReconciler) wrap(inner sidecar.ArchiveStore, passphrase []byte) sidecar.ArchiveStore {
+	if r.wrapStore != nil {
+		return r.wrapStore(inner, passphrase)
 	}
-
-	key := ref.PassphraseSecretKeyOrDefault()
-	// The one trim rule (D-7): the archive's keyCheck was computed over
-	// these bytes, so strings.TrimSpace (which also strips \v \f U+0085
-	// U+00A0) would turn a valid key into a KeyMismatch.
-	passphrase := string(backupcrypto.TrimPassphrase(secret.Data[key]))
-	if passphrase == "" {
-		return "", dir, fmt.Errorf("Secret %q key %q is missing or empty", ref.Name, key)
+	if len(passphrase) == 0 {
+		return inner
 	}
-
-	if dir == "" {
-		var err error
-		dir, err = standbyTempDir()
-		if err != nil {
-			return "", "", fmt.Errorf("create passphrase tempdir: %w", err)
-		}
-	}
-	passphraseFile := filepath.Join(dir, backupPassphraseFileName)
-	if err := os.WriteFile(passphraseFile, []byte(passphrase), 0o600); err != nil {
-		return "", dir, fmt.Errorf("write passphrase file: %w", err)
-	}
-	return passphraseFile, dir, nil
+	return sidecar.WrapWithEncryptionOptions(inner, passphrase, false)
 }
 
 // resolveS3CredsToDir fetches the named Secret and writes its AWS credential
@@ -687,6 +723,10 @@ type standbyScanResult struct {
 	// ArchiveRefusal is set when the source archive was refused. LatestDump
 	// is still published; BinlogArchive stays nil.
 	ArchiveRefusal *standbyArchiveRefusal
+	// Descriptor is the archive's descriptor when it verified with the key
+	// the scan read with, also when a manifest refused the archive later:
+	// it is the proof that binds the key.
+	Descriptor *pitrarchive.Descriptor
 	// MetadataErr is set when the chosen dump's @.json could not be parsed.
 	// The caller stamps SourceConfigKnown=False / MetadataUnreadable in that case.
 	MetadataErr error
@@ -755,12 +795,14 @@ func (s *standbyScanResult) fileCount() int32 {
 //     preserves last-known-good status.discovered and stamps ScanIncomplete.
 //
 // logger and sc are used to emit a Warning event (R-4) when LoadManifest fails
-// for a specific manifest key.
+// for a specific manifest key. store reads the archive and lists; dumpStore
+// reads the dumps' @.json.
 func (r *MysqlStandbyClusterReconciler) scanBucket(
 	ctx context.Context,
 	logger interface{ Info(string, ...interface{}) },
 	sc *v1beta1.MysqlStandbyCluster,
 	store sidecar.ArchiveStore,
+	dumpStore sidecar.ArchiveStore,
 	prefix string,
 	archive standbyArchiveExpectation,
 	interval time.Duration,
@@ -845,7 +887,7 @@ func (r *MysqlStandbyClusterReconciler) scanBucket(
 		for i, dir := range dumpDirs {
 			g.Go(func() error {
 				atKey := dir + "/" + standbyAtJSONSuffix
-				meta, metaErr := r.cachedDumpMeta(gctx, store, atKey)
+				meta, metaErr := r.cachedDumpMeta(gctx, dumpStore, atKey)
 				results[i] = candidateResult{meta: meta, err: metaErr}
 				return nil
 			})
@@ -956,6 +998,8 @@ func (r *MysqlStandbyClusterReconciler) scanBucket(
 	// -------------------------------------------------------------------
 	desc, openErr := sidecar.OpenArchiveForRead(readCtx, store, binlogPrefix, pitrarchive.Expectation{
 		Role:        pitrarchive.RoleReader,
+		SourceUID:   archive.sourceUID,
+		ArchiveID:   archive.archiveID,
 		Destination: archive.dest,
 		Encryption:  archive.encryption,
 	})
@@ -971,6 +1015,7 @@ func (r *MysqlStandbyClusterReconciler) scanBucket(
 		result.ArchiveRefusal = newStandbyArchiveRefusal(openErr)
 		return result, nil
 	}
+	result.Descriptor = desc
 
 	// -------------------------------------------------------------------
 	// Read per-site binlog manifests under <prefix>/binlogs/.
@@ -1299,11 +1344,12 @@ type standbyConditionPair struct {
 	sourceMsg      string
 }
 
-// standbyReadyCondition summarises cp: True/SourceDiscovered when the bucket
-// is readable and the source is known, otherwise False with the reason and
-// message of the first of BucketReadable and SourceConfigKnown that is not
-// True.
-func standbyReadyCondition(cp standbyConditionPair, generation int64, now metav1.Time) metav1.Condition {
+// standbyReadyCondition summarises cp and binding (PITRArchiveBindingReady,
+// nil when absent): True/SourceDiscovered when the bucket is readable, the
+// source is known and the binding is True or absent, otherwise the status,
+// reason and message of the first of BucketReadable, SourceConfigKnown and
+// PITRArchiveBindingReady that is not True.
+func standbyReadyCondition(cp standbyConditionPair, binding *metav1.Condition, generation int64, now metav1.Time) metav1.Condition {
 	c := metav1.Condition{
 		Type:               v1beta1.ConditionReady,
 		Status:             metav1.ConditionTrue,
@@ -1317,6 +1363,8 @@ func standbyReadyCondition(cp standbyConditionPair, generation int64, now metav1
 		c.Status, c.Reason, c.Message = metav1.ConditionFalse, cp.bucketReason, cp.bucketMsg
 	case cp.sourceKnown != metav1.ConditionTrue:
 		c.Status, c.Reason, c.Message = metav1.ConditionFalse, cp.sourceReason, cp.sourceMsg
+	case binding != nil && binding.Status != metav1.ConditionTrue:
+		c.Status, c.Reason, c.Message = binding.Status, binding.Reason, binding.Message
 	}
 	return c
 }
@@ -1332,10 +1380,34 @@ func (r *MysqlStandbyClusterReconciler) stampConditionsAndRequeue(
 	cp standbyConditionPair,
 	interval time.Duration,
 	discovered *standbyScanResult,
+	bp *standbyBindingPass,
 ) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	now := metav1.Now()
-	patch := client.MergeFrom(sc.DeepCopy())
+	base := sc.DeepCopy()
+	// Every write carries the resourceVersion it was computed from: a
+	// cached copy that lags a release or an earlier binding write, or a
+	// standby deleted and re-created under the same name, must not be
+	// overwritten (see the conflict handling below).
+	patch := client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})
+
+	// The archive bindings and their condition.
+	beforeBinding := meta.FindStatusCondition(sc.Status.Conditions, v1beta1.ConditionPITRArchiveBindingReady).DeepCopy()
+	var bindingCond *metav1.Condition
+	if bp != nil {
+		if bindingCond = bp.condition(); bindingCond != nil {
+			bindingCond.LastTransitionTime = now
+			setCondition(&sc.Status.Conditions, *bindingCond)
+		} else {
+			meta.RemoveStatusCondition(&sc.Status.Conditions, v1beta1.ConditionPITRArchiveBindingReady)
+		}
+		entries := bp.sortedEntries()
+		if !pitrBindingsEqual(sc.Status.PITRArchiveBindings, entries) {
+			sc.Status.PITRArchiveBindings = entries
+		}
+	} else {
+		bindingCond = beforeBinding
+	}
 
 	// R-2: when stamping BucketReadable=False, preserve Status.Discovered
 	// (do not nil it). The condition Message already carries the staleness
@@ -1358,9 +1430,10 @@ func (r *MysqlStandbyClusterReconciler) stampConditionsAndRequeue(
 		Reason:             cp.sourceReason,
 		Message:            cp.sourceMsg,
 	})
-	setCondition(&sc.Status.Conditions, standbyReadyCondition(cp, sc.Generation, now))
+	setCondition(&sc.Status.Conditions, standbyReadyCondition(cp, bindingCond, sc.Generation, now))
 	sc.Status.ObservedGeneration = sc.Generation
 
+	scanned := false
 	if discovered != nil {
 		// R-5: LastScanTime is the wall-clock time of the most recent
 		// successful bucket scan. BucketScanned events remain suppressed
@@ -1388,18 +1461,44 @@ func (r *MysqlStandbyClusterReconciler) stampConditionsAndRequeue(
 
 		newDiscovered.LastScanTime = &now
 		sc.Status.Discovered = newDiscovered
-		if changed {
-			// R-5 (BucketScanned event): emit only on a state transition
-			// (the dump, the archive identity or its window changed).
-			r.Recorder.Eventf(sc, corev1.EventTypeNormal, v1beta1.EventBucketScanned,
-				"scanned prefix: dump=%q manifests=%d binlogs=%d",
-				discovered.dumpName(), discovered.manifestCount(), discovered.fileCount())
-		}
+		scanned = changed
 	}
 
-	if err := r.Status().Patch(ctx, sc, patch); err != nil {
+	err := r.Status().Patch(ctx, sc, patch)
+	if apierrors.IsConflict(err) {
+		// The cached copy this pass started from was stale (usually by this
+		// reconciler's own previous write). When the stored object is the
+		// same standby at the same generation and its bindings are the ones
+		// this pass started from, nothing this pass decided on moved: write
+		// its status over the fresh object. Otherwise write nothing; the
+		// next pass starts from the stored state, and recovery rebuilds a
+		// binding whose snapshot this pass created.
+		var fresh v1beta1.MysqlStandbyCluster
+		if gerr := r.apiReader().Get(ctx, client.ObjectKeyFromObject(sc), &fresh); gerr != nil ||
+			fresh.UID != base.UID || fresh.Generation != base.Generation ||
+			!pitrBindingsEqual(fresh.Status.PITRArchiveBindings, base.Status.PITRArchiveBindings) {
+			return ctrl.Result{RequeueAfter: standbyBindingConflictRequeue}, nil
+		}
+		keepConditionTransitionTimes(fresh.Status.Conditions, sc.Status.Conditions)
+		fresh.Status = *sc.Status.DeepCopy()
+		if err = r.Status().Update(ctx, &fresh); apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+			return ctrl.Result{RequeueAfter: standbyBindingConflictRequeue}, nil
+		}
+	}
+	if err != nil {
 		logger.Error(err, "failed to patch standby status")
 		return ctrl.Result{RequeueAfter: interval}, fmt.Errorf("patch status: %w", err)
+	}
+	if scanned {
+		// R-5 (BucketScanned event): emitted only on a state transition
+		// (the dump, the archive identity or its window changed), once
+		// the status that records it is written.
+		r.Recorder.Eventf(sc, corev1.EventTypeNormal, v1beta1.EventBucketScanned,
+			"scanned prefix: dump=%q manifests=%d binlogs=%d",
+			discovered.dumpName(), discovered.manifestCount(), discovered.fileCount())
+	}
+	if bp != nil {
+		bp.emit(ctx, beforeBinding, bindingCond)
 	}
 	return ctrl.Result{RequeueAfter: interval}, nil
 }
