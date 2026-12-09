@@ -1111,6 +1111,15 @@ const (
 	// `initFromBackup.source.s3` Secret is checked only until the
 	// bootstrap restore succeeds; after that it can be deleted.
 	EventS3CredentialsIncomplete = "S3CredentialsIncomplete"
+	// A Secret named in `spec.imagePullSecrets` or
+	// `spec.backup.imagePullSecrets` is missing from the group's namespace,
+	// or its type is neither `kubernetes.io/dockerconfigjson` nor
+	// `kubernetes.io/dockercfg`, so the kubelet cannot pull with it. The
+	// message names the field, each Secret and its problem. Advisory only:
+	// the operator renders the pods anyway, and a pod that has to pull an
+	// image from a registry only that Secret grants waits in
+	// `ImagePullBackOff`. Create or fix the Secret under that name.
+	EventImagePullSecretInvalid = "ImagePullSecretInvalid"
 )
 
 // Events: Operator lifecycle and license. On: MysqlFailoverGroup.

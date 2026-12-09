@@ -38,7 +38,8 @@ rollout:
   # group is tried instead.
   startGrace: 5m
 
-# -- Image pull secrets for private registries
+# -- Image pull secrets for the operator pods. MySQL pods use their group's
+# spec.imagePullSecrets, and backup Jobs its spec.backup.imagePullSecrets.
 imagePullSecrets: []
 
 serviceAccount:
