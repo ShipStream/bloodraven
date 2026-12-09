@@ -430,7 +430,7 @@ The operator partially revokes the `app` user's write and DDL privileges on the 
 ### Diagnostic steps
 
 1. Compare the backup's recorded location with the producing Job's main-container `BLOODRAVEN_OUTPUT_URL` and `BLOODRAVEN_STORAGE_TYPE`. Use `mysqlsh` for plaintext Jobs and `backup-encrypt-upload` for encrypted Jobs; the encrypted dump init container points at temporary staging, not the stored artifact. Do not consult today's mutable profile to reconstruct an older destination.
-2. Account for the S3 display convention: plaintext Jobs record a bucket-relative key; encrypted Jobs record `s3://<BLOODRAVEN_S3_BUCKET>/<output-prefix>/`. PVC Jobs record the original absolute output path.
+2. Account for the S3 display convention: plaintext Jobs record a bucket-relative key; encrypted Jobs record `s3://<BLOODRAVEN_S3_BUCKET>/<output-prefix>/`. PVC Jobs record the original absolute output path. Current Jobs write to `<prefix>/ns_<namespace>/<name>`; a backup launched by an operator from before the namespace directory recorded `<prefix>/<name>` and stays there. Both are valid: read the recorded one, never move a backup between the two or rebuild its path from its name.
 3. Inspect the completion log format. `v=2` percent-encodes token values and preserves underscores, percent signs, and whitespace. Unversioned logs used the same underscore for both original spaces and literal underscores, so the original value cannot be recovered from that log alone. Legacy tagged GTID and binlog metadata may also be damaged in already-stored status.
 
 ### Safe remediation
@@ -1323,6 +1323,7 @@ A standby only reads the source archive; there is no `MysqlFailoverGroup`, sidec
    - `ArchiveVersionUnsupported`: a newer source release (upgrade the standby's operator), or a damaged `archive.json` (restore it at the source or in the copy).
    - `ArchiveIdentityMismatch`, `ArchiveObjectInvalid`, `ArchiveLegacy`, `ArchiveHistoryReset`, `ArchiveUnsafeHistory`, `ArchiveUnreadable`: the source archive itself is the problem; work it from the source group with the sections above and playbooks 40 to 42. On a replicated copy, check the copy is complete before applying a permanent remedy (new prefix, quarantine): a manifest can arrive before the objects it lists.
 4. `ScanIncomplete` ("manifest … was listed but is gone; rescanning") is transient.
+5. A `Ready` standby can still name a stale dump. Source backups now write to `<prefix>/ns_<namespace>/<backup>/`; a standby operator from before that layout sees only dumps directly under the prefix, so after the source's operator is upgraded first it keeps publishing the last pre-upgrade dump as `latestDump`. Compare `status.discovered.latestDump.location` with the newest Succeeded source `MysqlBackup`'s `status.artifactStorage.location` (on the source cluster) before relying on the standby; if the standby is behind, upgrade its operator. A `latestDump` from an `ns_*` directory of another namespace means the prefix is shared by several groups: each group needs its own prefix.
 
 **Standby archive binding** (`PITRArchiveBindingReady` on the standby, also the `Ready` reason when the first two conditions are `True`):
 

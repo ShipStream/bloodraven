@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strings"
 	"sync"
@@ -53,7 +54,9 @@ func (s *fakeStore) Open(ctx context.Context, key string) (io.ReadCloser, error)
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("missing %s", key)
+		// As the real stores do, so an encrypting wrapper reports
+		// (nil, false, nil) for a missing object.
+		return nil, fmt.Errorf("missing %s: %w", key, os.ErrNotExist)
 	}
 	return io.NopCloser(strings.NewReader(string(data))), nil
 }

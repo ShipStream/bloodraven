@@ -833,7 +833,7 @@ spec:
                                 subPath:
                                   description: |-
                                     SubPath inside the PVC to use. Each backup lands under
-                                    "<subPath>/<mysqlbackup-name>/".
+                                    "<subPath>/ns_<namespace>/<mysqlbackup-name>/".
                                     A ".." segment is rejected so the path cannot leave the PVC.
                                   maxLength: 512
                                   pattern: ^/*((?:[^/.][^/]*|\.|\.[^/.][^/]*|\.\.[^/]+)/+)*(?:[^/.][^/]*|\.|\.[^/.][^/]*|\.\.[^/]+)?$
@@ -885,8 +885,8 @@ spec:
                                 prefix:
                                   description: |-
                                     Prefix is the object-name prefix inside the bucket. Each backup
-                                    lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                                    "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                                    lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                                    archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                                     segments ("a//b") and "." or ".." segments are refused: the dump
                                     writer keeps a prefix as written, while the archive and every reader
                                     (standby discovery, dump-meta) resolve it as a path, so such a
@@ -920,6 +920,14 @@ spec:
                               match type
                             rule: (self.type == 'S3' && has(self.s3) && !has(self.pvc))
                               || (self.type == 'PVC' && has(self.pvc) && !has(self.s3))
+                          - message: 'the last segment of s3.prefix must not start
+                              with ns_: ns_<namespace> directories under the prefix
+                              hold each namespace''s dumps'
+                            rule: '!has(self.s3) || !has(self.s3.prefix) || !self.s3.prefix.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
+                          - message: 'the last segment of pvc.subPath must not start
+                              with ns_: ns_<namespace> directories under the subPath
+                              hold each namespace''s dumps'
+                            rule: '!has(self.pvc) || !has(self.pvc.subPath) || !self.pvc.subPath.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
                           - message: 'pvc.provisioned is immutable and cannot be added
                               or removed, also by changing storage.type: the operator
                               applies it only when it creates the claim; add a profile
@@ -6060,8 +6068,8 @@ spec:
                           prefix:
                             description: |-
                               Prefix is the object-name prefix inside the bucket. Each backup
-                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                              archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                               segments ("a//b") and "." or ".." segments are refused: the dump
                               writer keeps a prefix as written, while the archive and every reader
                               (standby discovery, dump-meta) resolve it as a path, so such a
@@ -6672,8 +6680,8 @@ spec:
                           prefix:
                             description: |-
                               Prefix is the object-name prefix inside the bucket. Each backup
-                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                              archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                               segments ("a//b") and "." or ".." segments are refused: the dump
                               writer keeps a prefix as written, while the archive and every reader
                               (standby discovery, dump-meta) resolve it as a path, so such a
@@ -10848,7 +10856,7 @@ spec:
                                 subPath:
                                   description: |-
                                     SubPath inside the PVC to use. Each backup lands under
-                                    "<subPath>/<mysqlbackup-name>/".
+                                    "<subPath>/ns_<namespace>/<mysqlbackup-name>/".
                                     A ".." segment is rejected so the path cannot leave the PVC.
                                   maxLength: 512
                                   pattern: ^/*((?:[^/.][^/]*|\.|\.[^/.][^/]*|\.\.[^/]+)/+)*(?:[^/.][^/]*|\.|\.[^/.][^/]*|\.\.[^/]+)?$
@@ -10900,8 +10908,8 @@ spec:
                                 prefix:
                                   description: |-
                                     Prefix is the object-name prefix inside the bucket. Each backup
-                                    lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                                    "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                                    lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                                    archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                                     segments ("a//b") and "." or ".." segments are refused: the dump
                                     writer keeps a prefix as written, while the archive and every reader
                                     (standby discovery, dump-meta) resolve it as a path, so such a
@@ -10935,6 +10943,14 @@ spec:
                               match type
                             rule: (self.type == 'S3' && has(self.s3) && !has(self.pvc))
                               || (self.type == 'PVC' && has(self.pvc) && !has(self.s3))
+                          - message: 'the last segment of s3.prefix must not start
+                              with ns_: ns_<namespace> directories under the prefix
+                              hold each namespace''s dumps'
+                            rule: '!has(self.s3) || !has(self.s3.prefix) || !self.s3.prefix.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
+                          - message: 'the last segment of pvc.subPath must not start
+                              with ns_: ns_<namespace> directories under the subPath
+                              hold each namespace''s dumps'
+                            rule: '!has(self.pvc) || !has(self.pvc.subPath) || !self.pvc.subPath.matches(''(^|/)ns_[^/]*(/+[.])*/*$'')'
                           - message: 'pvc.provisioned is immutable and cannot be added
                               or removed, also by changing storage.type: the operator
                               applies it only when it creates the claim; add a profile
@@ -16075,8 +16091,8 @@ spec:
                           prefix:
                             description: |-
                               Prefix is the object-name prefix inside the bucket. Each backup
-                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                              archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                               segments ("a//b") and "." or ".." segments are refused: the dump
                               writer keeps a prefix as written, while the archive and every reader
                               (standby discovery, dump-meta) resolve it as a path, so such a
@@ -16687,8 +16703,8 @@ spec:
                           prefix:
                             description: |-
                               Prefix is the object-name prefix inside the bucket. Each backup
-                              lands under "<prefix>/<mysqlbackup-name>/" and the PITR archive under
-                              "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
+                              lands under "<prefix>/ns_<namespace>/<mysqlbackup-name>/" and the PITR
+                              archive under "<prefix>/binlogs/". A leading or trailing "/" is ignored. Empty
                               segments ("a//b") and "." or ".." segments are refused: the dump
                               writer keeps a prefix as written, while the archive and every reader
                               (standby discovery, dump-meta) resolve it as a path, so such a
