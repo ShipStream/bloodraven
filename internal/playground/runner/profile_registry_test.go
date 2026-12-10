@@ -34,8 +34,8 @@ func TestProfilesSelectRegisteredScenarios(t *testing.T) {
 	// rollout halt (73, #244) to 29, and the claim on a read-only site's
 	// node (83, #294), which is also in smoke, to 30.
 	release := runner.SelectForProfile(all, runner.ProfileRelease)
-	if len(release) != 30 {
-		t.Fatalf("release profile selected %d scenarios, want 30", len(release))
+	if len(release) != 31 {
+		t.Fatalf("release profile selected %d scenarios, want 31", len(release))
 	}
 	if !containsScenarioID(release, "73-paced-rollout-bad-build-halt") {
 		t.Error("release profile must include 73-paced-rollout-bad-build-halt (#244)")

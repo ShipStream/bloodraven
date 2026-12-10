@@ -2615,7 +2615,7 @@ func groupFenced(fg *v1beta1.MysqlFailoverGroup) (reason, message string, fenced
 		return v1beta1.ReasonRestoreInProgress,
 			fmt.Sprintf("group %q has not finished its initFromBackup restore (phase %s)", fg.Name, phase), true
 	}
-	if inPlaceRestoreInFlight(fg) {
+	if fg.Status.RestoreDamage != nil || inPlaceRestoreInFlight(fg) {
 		phase := "requested" // spec set, status not yet observed
 		if fg.Status.RestoreInPlace != nil {
 			phase = string(fg.Status.RestoreInPlace.Phase)

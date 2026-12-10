@@ -146,6 +146,10 @@ const (
 	// the operator itself has paused writes for a maintenance handoff or a
 	// planned failover (`PlannedWritePause`).
 	EventNoPrimaryDetected = "NoPrimaryDetected"
+
+	// After status loss, automatic promotion and lease admission wait for
+	// a unique writable primary candidate.
+	EventAwaitingPrimaryObservation = ReasonAwaitingPrimaryObservation
 	// Both sites are unreachable.
 	EventTotalLossDetected = "TotalLossDetected"
 	// Degraded condition cleared, topology is healthy. Not emitted when
@@ -772,9 +776,9 @@ const (
 	EventRestoreInPlaceSucceeded = "RestoreInPlaceSucceeded"
 	// The run's restore Job failed; the run ends `Failed` with the Job's
 	// failure in the message. The confirm the Job ran with is used
-	// (`confirmTokenUsed`), so bump `confirm` to retry. The fence and
-	// topology freeze are released; for the peers of a full-instance
-	// restore see `RestoreReclonesHeld` or `RestoreReclonesDiscarded`.
+	// (`confirmTokenUsed`), so bump `confirm` to retry. A full-instance
+	// loader failure keeps the primary and peers fenced until repair or
+	// explicit dataset acceptance.
 	EventRestoreInPlaceFailed = "RestoreInPlaceFailed"
 	// The run ends `Failed` with nothing restored because the request was
 	// refused: the spec is invalid (for example more than one
@@ -858,6 +862,14 @@ const (
 	// The restore finished and `offline_mode` on the primary is back to
 	// its prior value.
 	EventRestoreOfflineFenceReleased = "RestoreOfflineFenceReleased"
+
+	// The loader write-ahead keeps the primary fenced until a full-instance
+	// repair or explicit dataset acceptance.
+	EventRestoreInPlaceDamagedPrimaryFenced = "RestoreInPlaceDamagedPrimaryFenced"
+
+	// An administrator accepted the fenced dataset and the operator verified
+	// that the loader and peer receivers stopped.
+	EventRestoreInPlaceDamagedPrimaryReleased = "RestoreInPlaceDamagedPrimaryReleased"
 	// The operator could not put `offline_mode` back after the restore; it
 	// retries. Applications without `CONNECTION_ADMIN` cannot connect
 	// until it succeeds.
@@ -904,14 +916,10 @@ const (
 	// A restore that had replaced an earlier restore's reclone queue ended
 	// without changing the primary. The earlier queue drains again.
 	EventRestoreReclonesRestored = "RestoreReclonesRestored"
-	// A full-instance restore ran its Job on the primary, failed, and the
-	// primary changed (or could not be compared). Every peer, plus any
-	// site of a replaced earlier queue, is held: replication receiver
-	// stopped, pre-restore data kept, excluded from promotion and the
-	// reader Services, nothing cloned. An administrator restores the
-	// primary (for example from a backup of a held site), sets
-	// `status.restoreReclones.phase` to `Draining`, or removes the queue
-	// (which resumes their replication from the current primary).
+	// A full-instance loader may have changed the primary. Every peer,
+	// including the sites of a replaced queue, keeps its pre-restore
+	// dataset with its replication receiver stopped. Repair the primary
+	// or explicitly accept the inspected dataset before draining the queue.
 	EventRestoreReclonesHeld = "RestoreReclonesHeld"
 	// A queued site became the primary (a manual promotion; a planned
 	// failover refuses a queued target) before it was recloned. It keeps
@@ -1243,6 +1251,10 @@ const (
 	// with `PendingTimedOut` after 30 minutes if it is still there.
 	// Emitted once on entering the wait.
 	EventBackupJobConflict = ReasonBackupJobConflict
+
+	// A new backup waits while its source might hold partial restore data.
+	EventRestoreDamagedPrimary = ReasonRestoreDamagedPrimary
+
 	// No site qualifies as the backup's source (unreachable, not
 	// replicating, or lagging beyond `maxLagSecondsForSource`). The backup
 	// waits in `Pending` with `Ready=False/WaitingForHealthySource` and

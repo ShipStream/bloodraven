@@ -850,7 +850,9 @@ type MysqlFailoverGroupStatus struct {
 
 	// ActiveSite is the name of the site currently acting as primary (writable).
 	// Durable: the topology manager restores it after a restart, before it
-	// has observed the sites.
+	// has observed the sites. If status is lost while failover history remains,
+	// the UID-scoped awaiting-primary-observation annotation holds automatic
+	// promotion until a unique writable primary candidate is observed.
 	// +optional
 	ActiveSite string `json:"activeSite,omitempty"`
 
@@ -932,6 +934,13 @@ type MysqlFailoverGroupStatus struct {
 	// operator re-applies the fence and restores the prior value from it.
 	// +optional
 	RestoreOfflineFence *RestoreOfflineFenceStatus `json:"restoreOfflineFence,omitempty"`
+
+	// RestoreDamage keeps the primary fenced after a full-instance loader may
+	// have changed its dataset. It survives retries, spec edits and failures.
+	// Durable: keep this record with the offline fence and held peer queue
+	// across backups and CR migrations so automation cannot resume prematurely.
+	// +optional
+	RestoreDamage *RestoreDamageStatus `json:"restoreDamage,omitempty"`
 
 	// BackupSchedules is a per-schedule rollup of the most recent backup
 	// activity for each entry in spec.backup.schedules.

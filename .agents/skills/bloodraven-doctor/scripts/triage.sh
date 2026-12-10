@@ -128,6 +128,10 @@ if [[ -n "$RESTORE_STATUS" && "$RESTORE_STATUS" != " reason= job= message=" ]]; 
         echo "  PITR refusal: see playbook 32 (divergent history, gap, order, reuse: playbook 42)."
     fi
 fi
+RESTORE_DAMAGE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.restoreDamage.originRunID}' 2>/dev/null || true)
+if [[ -n "$RESTORE_DAMAGE" ]]; then
+    echo "Damaged primary fenced (origin run $RESTORE_DAMAGE). Follow playbook 22 and keep the MySQL and peer fences in place."
+fi
 RESTORE_RECLONES=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.restoreReclones.phase}{" pending=["}{.status.restoreReclones.pending[*]}{"] requested="}{.status.restoreReclones.requested}{" failures="}{.status.restoreReclones.failures[*].message}' 2>/dev/null || true)
 if [[ "$RESTORE_RECLONES" != " pending=[] requested= failures=" && -n "$RESTORE_RECLONES" ]]; then
     echo "Post-restore reclones: $RESTORE_RECLONES (pending sites are not promoted automatically and are out of the -replica and read-only Services; their replication receiver is stopped until their reclone; Held = nothing is cloned or replicated into them after a failed restore)"

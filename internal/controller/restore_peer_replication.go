@@ -69,7 +69,14 @@ var errRestorePeerStartBusy = errors.New("a replication start is in flight")
 // to stopRestorePeerReplication (it lets a running receiver catch up
 // first), and a Draining site is restarted by its own reclone.
 func restorePeerHoldFromStatus(fg *v1beta1.MysqlFailoverGroup) (held, restop []string) {
-	if fg == nil || fg.Status.RestoreReclones == nil {
+	if fg == nil {
+		return nil, nil
+	}
+	if damage := fg.Status.RestoreDamage; damage != nil {
+		peers := restoreRecloneRecipients(fg, damage.Site)
+		return peers, peers
+	}
+	if fg.Status.RestoreReclones == nil {
 		return nil, nil
 	}
 	q := fg.Status.RestoreReclones
@@ -110,6 +117,7 @@ type restoreProtection struct {
 	held, restop, blocked, pending []string
 	frozen                         bool
 	fenceSite, fenceOwner          string
+	fenceEvents                    bool
 }
 
 // restoreProtectionFromStatus derives the protection from status.
@@ -120,6 +128,7 @@ func restoreProtectionFromStatus(fg *v1beta1.MysqlFailoverGroup) restoreProtecti
 		held: sortedSet(held), restop: sortedSet(restop), blocked: sortedSet(restoreRecloneBlockedSites(fg)),
 		pending: sortedSet(restoreReclonePendingSites(fg)), frozen: inPlaceRestoreFreezesTopology(fg),
 		fenceSite: fenceSite, fenceOwner: fenceOwner,
+		fenceEvents: fenceSite != "" && fg.Status.RestoreOfflineFence.PriorEventScheduler != "",
 	}
 }
 
@@ -152,7 +161,7 @@ func restoreOfflineFenceGuard(fg *v1beta1.MysqlFailoverGroup) (site, owner strin
 // equal reports whether p and q are the same guards.
 func (p restoreProtection) equal(q restoreProtection) bool {
 	return slices.Equal(p.held, q.held) && slices.Equal(p.restop, q.restop) && slices.Equal(p.blocked, q.blocked) &&
-		slices.Equal(p.pending, q.pending) && p.frozen == q.frozen && p.fenceSite == q.fenceSite && p.fenceOwner == q.fenceOwner
+		slices.Equal(p.pending, q.pending) && p.frozen == q.frozen && p.fenceSite == q.fenceSite && p.fenceOwner == q.fenceOwner && p.fenceEvents == q.fenceEvents
 }
 
 // onlyTightens reports whether moving from cur to p only adds guards: more
@@ -163,7 +172,7 @@ func (p restoreProtection) equal(q restoreProtection) bool {
 // receiver, and may stop one a legitimate reclone started), is not.
 func (p restoreProtection) onlyTightens(cur restoreProtection) bool {
 	fenceOK := (p.fenceSite == cur.fenceSite && p.fenceOwner == cur.fenceOwner) || (cur.fenceSite == "" && p.fenceSite != "")
-	return slices.Equal(p.restop, cur.restop) && isSubset(cur.held, p.held) && isSubset(cur.blocked, p.blocked) &&
+	return (p.fenceEvents || !cur.fenceEvents) && slices.Equal(p.restop, cur.restop) && isSubset(cur.held, p.held) && isSubset(cur.blocked, p.blocked) &&
 		isSubset(cur.pending, p.pending) && (p.frozen || !cur.frozen) && fenceOK
 }
 
@@ -179,7 +188,7 @@ func isSubset(sub, set []string) bool {
 // restoreProtectionSnapshot returns a copy of the manager's guards.
 func (tm *TopologyManager) restoreProtectionSnapshot() restoreProtection {
 	tm.restoreFenceMu.Lock()
-	fenceSite, fenceOwner := tm.restoreFenceSite, tm.restoreFenceOwner
+	fenceSite, fenceOwner, fenceEvents := tm.restoreFenceSite, tm.restoreFenceOwner, tm.restoreFenceEvents
 	tm.restoreFenceMu.Unlock()
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
@@ -189,7 +198,7 @@ func (tm *TopologyManager) restoreProtectionSnapshot() restoreProtection {
 		blocked:   append([]string(nil), tm.restoreRecloneBlocked...),
 		pending:   append([]string(nil), tm.restoreReclonePending...),
 		frozen:    tm.topologyFrozen,
-		fenceSite: fenceSite, fenceOwner: fenceOwner,
+		fenceSite: fenceSite, fenceOwner: fenceOwner, fenceEvents: fenceEvents,
 	}
 }
 
@@ -205,7 +214,7 @@ func (tm *TopologyManager) setRestoreProtection(p restoreProtection) {
 	tm.mu.Unlock()
 	tm.SetRestoreReclonePending(p.pending)
 	tm.SetTopologyFrozen(p.frozen)
-	tm.SetRestoreOfflineFence(p.fenceSite, p.fenceOwner)
+	tm.SetRestoreOfflineFence(p.fenceSite, p.fenceOwner, p.fenceEvents)
 }
 
 // tightenRestoreProtection adds p's guards (held, blocked and pending
@@ -226,7 +235,7 @@ func (tm *TopologyManager) tightenRestoreProtection(p restoreProtection) {
 		tm.SetTopologyFrozen(true)
 	}
 	if cur.fenceSite == "" && p.fenceSite != "" {
-		tm.SetRestoreOfflineFence(p.fenceSite, p.fenceOwner)
+		tm.SetRestoreOfflineFence(p.fenceSite, p.fenceOwner, p.fenceEvents)
 	}
 }
 

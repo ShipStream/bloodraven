@@ -69,6 +69,7 @@ type mockMySQL struct {
 	checkReadOnlyCalls       int
 	replicaStatusCalls       int
 	// restore offline_mode fence (mysql.RestoreFencer)
+	eventScheduler    string
 	offlineMode       bool
 	offlineModeSets   []bool
 	noConnectionAdmin bool
@@ -139,6 +140,24 @@ func (m *mockMySQL) SetOfflineMode(_ context.Context, on bool) error {
 	m.offlineModeSets = append(m.offlineModeSets, on)
 	return nil
 }
+
+func (m *mockMySQL) GetEventScheduler(context.Context) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.eventScheduler == "" {
+		return "OFF", nil
+	}
+	return m.eventScheduler, nil
+}
+
+func (m *mockMySQL) SetEventScheduler(_ context.Context, state string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.eventScheduler = state
+	return nil
+}
+
+func (m *mockMySQL) DrainEventWorkers(context.Context) (int, error) { return 0, nil }
 
 func (m *mockMySQL) EvictSessions(_ context.Context, keepUsers []string) (int, []string, error) {
 	m.mu.Lock()

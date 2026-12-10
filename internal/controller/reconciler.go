@@ -2483,7 +2483,7 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 	// maintenance-mode handles the affected schema.
 	if inPlaceRestoreFencesPrimaryService(fg) {
 		for i := range sites {
-			if sites[i].role == "primary" {
+			if sites[i].role == "primary" || (fg.Status.RestoreDamage != nil && sites[i].spec.Name == fg.Status.RestoreDamage.Site) {
 				sites[i].role = "fenced"
 			}
 		}
@@ -2554,7 +2554,7 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 		} else if si.status.State == v1beta1.SiteStateWritable || si.status.State == v1beta1.SiteStateReadOnly {
 			healthy = v1beta1.LabelValueTrue
 		}
-		if restoreWithheld {
+		if restoreWithheld || fg.Status.RestoreDamage != nil {
 			healthy = v1beta1.LabelValueFalse
 		}
 		// A peer the in-place restore has not recloned yet still serves

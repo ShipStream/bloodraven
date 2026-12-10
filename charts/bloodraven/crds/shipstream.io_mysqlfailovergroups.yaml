@@ -7242,7 +7242,9 @@ spec:
                 description: |-
                   ActiveSite is the name of the site currently acting as primary (writable).
                   Durable: the topology manager restores it after a restart, before it
-                  has observed the sites.
+                  has observed the sites. If status is lost while failover history remains,
+                  the UID-scoped awaiting-primary-observation annotation holds automatic
+                  promotion until a unique writable primary candidate is observed.
                 type: string
               backupSchedules:
                 description: |-
@@ -8987,6 +8989,35 @@ spec:
                       is being populated.
                     type: string
                 type: object
+              restoreDamage:
+                description: |-
+                  RestoreDamage keeps the primary fenced after a full-instance loader may
+                  have changed its dataset. It survives retries, spec edits and failures.
+                  Durable: keep this record with the offline fence and held peer queue
+                  across backups and CR migrations so automation cannot resume prematurely.
+                properties:
+                  originRunID:
+                    description: OriginRunID is the run whose loader first required
+                      the damage fence.
+                    type: string
+                  runID:
+                    description: RunID is the owning run, which may be a later repair
+                      attempt.
+                    type: string
+                  since:
+                    description: Since is when the original loader was authorized
+                      to start.
+                    format: date-time
+                    type: string
+                  site:
+                    description: Site is the target primary that must remain fenced.
+                    type: string
+                required:
+                - originRunID
+                - runID
+                - since
+                - site
+                type: object
               restoreInPlace:
                 description: |-
                   RestoreInPlace tracks an in-flight or completed in-place restore
@@ -9372,6 +9403,14 @@ spec:
                     description: |-
                       ConfirmToken is the spec.restoreInPlace.confirm value of the
                       restore that owns the fence.
+                    type: string
+                  priorEventScheduler:
+                    description: PriorEventScheduler is the runtime event_scheduler
+                      before fencing.
+                    enum:
+                    - "ON"
+                    - "OFF"
+                    - DISABLED
                     type: string
                   priorOfflineMode:
                     description: |-
@@ -17268,7 +17307,9 @@ spec:
                 description: |-
                   ActiveSite is the name of the site currently acting as primary (writable).
                   Durable: the topology manager restores it after a restart, before it
-                  has observed the sites.
+                  has observed the sites. If status is lost while failover history remains,
+                  the UID-scoped awaiting-primary-observation annotation holds automatic
+                  promotion until a unique writable primary candidate is observed.
                 type: string
               backupSchedules:
                 description: |-
@@ -19013,6 +19054,35 @@ spec:
                       is being populated.
                     type: string
                 type: object
+              restoreDamage:
+                description: |-
+                  RestoreDamage keeps the primary fenced after a full-instance loader may
+                  have changed its dataset. It survives retries, spec edits and failures.
+                  Durable: keep this record with the offline fence and held peer queue
+                  across backups and CR migrations so automation cannot resume prematurely.
+                properties:
+                  originRunID:
+                    description: OriginRunID is the run whose loader first required
+                      the damage fence.
+                    type: string
+                  runID:
+                    description: RunID is the owning run, which may be a later repair
+                      attempt.
+                    type: string
+                  since:
+                    description: Since is when the original loader was authorized
+                      to start.
+                    format: date-time
+                    type: string
+                  site:
+                    description: Site is the target primary that must remain fenced.
+                    type: string
+                required:
+                - originRunID
+                - runID
+                - since
+                - site
+                type: object
               restoreInPlace:
                 description: |-
                   RestoreInPlace tracks an in-flight or completed in-place restore
@@ -19398,6 +19468,14 @@ spec:
                     description: |-
                       ConfirmToken is the spec.restoreInPlace.confirm value of the
                       restore that owns the fence.
+                    type: string
+                  priorEventScheduler:
+                    description: PriorEventScheduler is the runtime event_scheduler
+                      before fencing.
+                    enum:
+                    - "ON"
+                    - "OFF"
+                    - DISABLED
                     type: string
                   priorOfflineMode:
                     description: |-

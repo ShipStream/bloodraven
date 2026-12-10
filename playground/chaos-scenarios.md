@@ -1567,13 +1567,13 @@ Found on a k3d playground with the `playground/ledger` workload, which records e
 **Today (F6, open)**: The reader keeps the transactions as errant GTIDs, its source convergence stays `Blocked`, and its Service has no endpoints until someone reclones it. Rewriting scenario 09 hit the same thing unprompted: a reader that received writes the newly promoted site lacked was left `Blocked`.
 
 ### 62. Full-Instance Restore Failing After Its DROP {#62-full-instance-restore-failing-after-its-drop}
-**Category**: Backup/restore | **Risk**: High | **Automated**: `62-full-restore-fails-after-drop-keeps-peers` (full profile, `ResetBeforeRunAll`)
+**Category**: Backup/restore | **Risk**: High | **Automated**: `62-full-restore-fails-after-drop-keeps-peers` (release and full profiles, `ResetBeforeRunAll`)
 
-**Hypothesis**: A full-instance in-place restore stops every peer's replication receiver before its Job runs (#212). When the Job drops the user schemas and then fails, `status.restoreReclones` is `Held`, every peer's receiver stays `OFF` across a two-minute window with the topology unfrozen, and every peer still holds the marker rows written before the restore (one in the backup, one after it).
+**Hypothesis**: A full-instance in-place restore stops every peer's replication receiver before its Job runs (#212). When the Job drops the user schemas and then fails, `status.restoreReclones` is `Held`, the primary stays offline with its event scheduler disabled, and every peer retains both marker rows with its receiver stopped during the two-minute check.
 
 **Injection**: Seed `chaos_s62_marker`, take a backup, write a second marker row, scale RustFS to 0, then start a full-instance restore (nothing before the Job reads object storage; cutting it once the status read `Fencing` raced a restore that finished in seconds), so the Job passes its `offline_mode` check, logs `BLOODRAVEN_DROP_ALL_USER_SCHEMAS_DONE`, and fails reading the dump. The scenario fails if the Job did not reach its DROP step.
 
-**Cleanup**: removes the spec and Job, and removes `status.restoreReclones`, which resumes the peers' replication from the damaged primary; run-all resets before the next destructive scenario.
+**Cleanup**: brings RustFS back, repairs the primary with the original backup under a new confirm, and waits for the primary fence to release and the peers to finish recloning.
 
 **Status**: written and compiled, not yet run on a live cluster.
 

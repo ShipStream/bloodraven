@@ -53,6 +53,7 @@ import (
 //	bootstrap (promotable site)  R    R   A4  R   R     W
 //	bootstrap (reader)           A10  R   A4  R   R     A10
 //	in-place restore             R    R   A4  R   R     W
+//	awaiting primary observation R    R   A   A   A     A
 //	predecessor's ordered update R    R   R   R   R     W
 //	predecessor still promoting  R    R   R   R   R     W
 //	predecessor in a follower    R    R   A4  R   R     W
@@ -153,7 +154,7 @@ func (tm *TopologyManager) beginAutoPromotionOf(target string) (began, rotationB
 // orderedUpdateClaimRefusedLocked reports whether an ordered update planned
 // at authority epoch against active may not claim now. Must hold tm.mu.
 func (tm *TopologyManager) orderedUpdateClaimRefusedLocked(epoch uint64, active string) bool {
-	return tm.retired || tm.authorityEpoch != epoch || tm.activeSiteLocked() != active ||
+	return tm.retired || tm.awaitingPrimaryObservation || tm.authorityEpoch != epoch || tm.activeSiteLocked() != active ||
 		tm.deploymentChanging > 0 || tm.promotionUnobservedLocked() || tm.topologyFrozen ||
 		tm.plannedClaimHeldLocked() || !bootstrapIdlePhase(tm.bootstrapPhase) || tm.predecessorUpdateInFlight
 }
