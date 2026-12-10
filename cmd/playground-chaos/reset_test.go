@@ -174,8 +174,13 @@ func TestMFGStatusFieldsToClear(t *testing.T) {
 	if !slices.Contains(wipe, "storage") || slices.Contains(normalize, "storage") {
 		t.Fatal("only a wipe removes the claims described by storage status")
 	}
-	if len(wipe) != len(normalize)+3 {
-		t.Fatalf("normalization fields %v must be the wipe fields %v minus encryptionAtRest, pitrArchiveBindings and storage", normalize, wipe)
+	for _, field := range []string{"restoreDamage", "restoreOfflineFence", "restoreReclones"} {
+		if !slices.Contains(wipe, field) || slices.Contains(normalize, field) {
+			t.Fatalf("only a wipe clears %s, which protects the stored MySQL dataset", field)
+		}
+	}
+	if len(wipe) != len(normalize)+6 {
+		t.Fatalf("unexpected difference between wipe fields %v and normalization fields %v", wipe, normalize)
 	}
 
 	// Every top-level status field the failover and planned-failover
@@ -195,8 +200,6 @@ func TestMFGStatusFieldsToClear(t *testing.T) {
 		"observedGeneration":  "the spec generation the operator applied, not failover state; it never moves backwards",
 		"restore":             "backup/restore history, not failover state",
 		"restoreInPlace":      "backup/restore history, not failover state",
-		"restoreReclones":     "backup/restore history, not failover state",
-		"restoreOfflineFence": "backup/restore history, not failover state",
 		"backupSchedules":     "backup scheduling state",
 		"lastBackupTime":      "backup scheduling state",
 		"pitr":                "backup/PITR state",
@@ -281,6 +284,9 @@ func TestClearMFGFailoverStatusKeepsEncryptionAtRest(t *testing.T) {
 	if got.Annotations["unrelated"] != "kept" {
 		t.Fatalf("reset removed an unrelated annotation: %v", got.Annotations)
 	}
+	if got.Status.RestoreDamage == nil || got.Annotations[v1beta1.AwaitingPrimaryObservationAnnotation] == "" {
+		t.Fatal("live normalization removed dataset protection")
+	}
 
 	if err := r.clearMFGStatus(ctx, nil); err != nil {
 		t.Fatalf("clearMFGStatus: %v", err)
@@ -291,6 +297,9 @@ func TestClearMFGFailoverStatusKeepsEncryptionAtRest(t *testing.T) {
 	}
 	if got.Status.EncryptionAtRest != nil {
 		t.Fatalf("wipe pass kept encryptionAtRest = %+v", got.Status.EncryptionAtRest)
+	}
+	if got.Status.RestoreDamage != nil || got.Annotations[v1beta1.AwaitingPrimaryObservationAnnotation] != "" {
+		t.Fatal("wipe kept protection for the removed dataset")
 	}
 }
 
@@ -305,8 +314,9 @@ func newStatusResetter(t *testing.T) (*resetter, *v1beta1.MysqlFailoverGroup) {
 		ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: "playground", Annotations: map[string]string{
 			// A Deferred request keeps its annotation; reset must drop it
 			// with the status block it belongs to.
-			v1beta1.PlannedFailoverAnnotation:         "pdx",
-			v1beta1.PlannedFailoverTerminalAnnotation: `{"schemaVersion":1,"runID":"r1","outcome":"Succeeded"}`,
+			v1beta1.PlannedFailoverAnnotation:            "pdx",
+			v1beta1.PlannedFailoverTerminalAnnotation:    `{"schemaVersion":1,"runID":"r1","outcome":"Succeeded"}`,
+			v1beta1.AwaitingPrimaryObservationAnnotation: "held",
 			"unrelated": "kept",
 		}},
 		Status: v1beta1.MysqlFailoverGroupStatus{
@@ -316,6 +326,7 @@ func newStatusResetter(t *testing.T) (*resetter, *v1beta1.MysqlFailoverGroup) {
 				PromotionGtidExecuted: "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5",
 			},
 			PlannedFailover: &v1beta1.PlannedFailoverStatus{Phase: v1beta1.PlannedFailoverPhaseSucceeded},
+			RestoreDamage:   &v1beta1.RestoreDamageStatus{Site: "iad", RunID: "restore", OriginRunID: "restore", Since: failedOver},
 			EncryptionAtRest: &v1beta1.EncryptionAtRestStatus{
 				ObservedGeneration: 3,
 				Sites: []v1beta1.SiteEncryptionStatus{
