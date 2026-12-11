@@ -73,8 +73,10 @@ func (m *netMysql) KillConnections(context.Context) (int, error) {
 
 // safetyNetRoutes answers /healthz and /peer/* as reachable, and
 // /active-site with activeSite, or as unreachable when activeSite is nil.
-// Operator and peer stay reachable throughout, so the lease rule never
-// fires and only the safety net (or rule #1) can fence.
+// The peer stays reachable throughout and, while the operator is
+// unreachable, reports that it cannot reach the operator either (an
+// operator outage), so the lease rule never fires and only the safety net
+// (or rule #1) can fence.
 func safetyNetRoutes(activeSite *string) []routingRoute {
 	active := func(r *http.Request) (*http.Response, error) {
 		if activeSite == nil {
@@ -82,10 +84,13 @@ func safetyNetRoutes(activeSite *string) []routingRoute {
 		}
 		return jsonResponse(http.StatusOK, map[string]string{"activeSite": *activeSite})(r)
 	}
+	ping := func(r *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: activeSite != nil})(r)
+	}
 	return []routingRoute{
 		{"/active-site", active},
 		{"/healthz", jsonResponse(http.StatusOK, nil)},
-		{"/peer/ping", jsonResponse(http.StatusOK, nil)},
+		{"/peer/ping", ping},
 		{"/peer/active-site", jsonResponse(http.StatusNoContent, nil)},
 	}
 }

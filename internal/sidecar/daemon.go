@@ -25,6 +25,10 @@ type daemonOptions struct {
 	newStore       ArchiveStoreFactory
 	storeRetryWait func(ctx context.Context, d time.Duration) bool
 	runArchiver    func(ctx context.Context, a *BinlogArchiver)
+	// killer ends mysqld when a required fence does not land. RunDaemon
+	// sets the /proc killer; tests leave it nil, so nothing on the host
+	// running them is ever signalled.
+	killer MySQLDKiller
 }
 
 // RunDaemon wires and runs the sidecar's services until ctx is cancelled
@@ -37,7 +41,7 @@ type daemonOptions struct {
 // monitor run whether or not the PITR archive store can be built (see
 // ArchiverSupervisor).
 func RunDaemon(ctx context.Context, cfg *Config, mysql *LiveMysql, logger *slog.Logger) error {
-	return runDaemon(ctx, cfg, mysql, logger, daemonOptions{})
+	return runDaemon(ctx, cfg, mysql, logger, daemonOptions{killer: &ProcKiller{}})
 }
 
 func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog.Logger, opts daemonOptions) error {
@@ -114,6 +118,9 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 		logger,
 	).WithTopology(cfg.MySite, cfg.PodNamespace, cfg.FailoverGroup, topology).
 		WithSafetyNet(mysql)
+	if opts.killer != nil {
+		fm.WithKiller(opts.killer)
+	}
 	srv.SetFencing(fm)
 
 	// Run the HTTP server, fencing monitor, and the optional archiver
@@ -146,10 +153,17 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 		fm.ArmSafetyNet()
 	}
 
-	wg.Add(1)
+	// The lease runs from here for the monitor and its watchdog alike;
+	// the watchdog must not start against an unseeded lease.
+	fm.SeedStartupGrace(time.Now())
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		fm.Run(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		fm.RunWatchdog(ctx)
 	}()
 
 	if archiver != nil {

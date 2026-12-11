@@ -22,18 +22,23 @@ import (
 //
 // The restarted process must refuse: the cooldown from beta's promotion is
 // still running, and the only question is whether it knows that.
+//
+// A crashed site's sidecar is gone with it, so each promotion waits for the
+// emergency failover gate: the crashed primary's operator lease (30 polls)
+// plus the fence budget after the demotion is published, about 42 polls
+// after the crash. Each crashed site stays down past that.
 func antiFlapTrial(extraOps ...Op) Trial {
 	const (
 		warmup   = 8
-		cooldown = 60
-		healAt   = 40
+		cooldown = 90
+		healAt   = 116
 	)
 	ops := []Op{
 		{At: 10, Kind: OpCrash, Site: "alpha", Fenced: true},   // beta gets promoted
-		{At: 22, Kind: OpRecover, Site: "alpha", Fenced: true}, // alpha returns as a replica
-		{At: 26, Kind: OpRestartOperator},                      // fresh process, inside the cooldown
-		{At: 28, Kind: OpCrash, Site: "beta", Fenced: true},    // now it wants alpha
-		{At: 34, Kind: OpRecover, Site: "beta", Fenced: true},
+		{At: 56, Kind: OpRecover, Site: "alpha", Fenced: true}, // alpha returns as a replica
+		{At: 60, Kind: OpRestartOperator},                      // fresh process, inside the cooldown
+		{At: 62, Kind: OpCrash, Site: "beta", Fenced: true},    // now it wants alpha
+		{At: 110, Kind: OpRecover, Site: "beta", Fenced: true},
 	}
 	ops = append(ops, extraOps...)
 	// Ops must be applied in schedule order; the harness relies on it.
@@ -73,8 +78,8 @@ func violationsNamed(vs []Violation, name string) []Violation {
 //
 // With status writes denied for the whole fault window, the CR status copy
 // of lastFailover never lands. If that were the only durable copy, the
-// process that starts at poll 26 would rehydrate nothing, treat the cooldown
-// as expired, and promote alpha the moment beta dies at poll 28 — the
+// process that starts at poll 60 would rehydrate nothing, treat the cooldown
+// as expired, and promote alpha once beta dies at poll 62 — the
 // CooldownViolated(restart) class. The out-of-band store is what makes it
 // refuse.
 func TestAntiFlapSurvivesStatusOutageAcrossRestart(t *testing.T) {

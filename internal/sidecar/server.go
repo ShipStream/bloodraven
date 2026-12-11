@@ -206,9 +206,18 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(status)
 }
 
+// handlePeerPing answers a peer's liveness check. With a fencing monitor
+// attached it answers its PeerPing (protocol 2): whether this sidecar
+// reaches the operator, its relayed operator view and its own fence. A peer
+// that predates protocol 2 only reads the status code.
 func (s *Server) handlePeerPing(w http.ResponseWriter, _ *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	w.Write([]byte("pong"))
+	if s.fencing == nil {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("pong"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.fencing.PeerPing())
 }
 
 // handlePeerActiveSite relays this sidecar's last-known authoritative
@@ -223,8 +232,8 @@ func (s *Server) handlePeerActiveSite(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	snap := s.topology.Snapshot()
-	if snap.ActiveSite == "" || snap.ObservedAt.IsZero() {
+	snap, ok := relayView(s.topology.Snapshot(), time.Now())
+	if !ok {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -291,11 +300,6 @@ func (s *Server) handleKeyringStatus(w http.ResponseWriter, _ *http.Request) {
 	_ = json.NewEncoder(w).Encode(s.keyring.Snapshot())
 }
 
-// activeSiteResponse is the JSON response from the operator's /active-site endpoint.
-type activeSiteResponse struct {
-	ActiveSite string `json:"activeSite"`
-}
-
 // SafetyNetMySQLTimeout bounds each MySQL write RunSafetyNet issues. The
 // safety net runs before the fencing monitor starts, so a hung mysqld must
 // not hold startup there. A write that does not finish in time is handed
@@ -339,14 +343,20 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 			"error", err, "timeout", SafetyNetMySQLTimeout)
 	}
 
-	activeSite, err := s.queryActiveSite(ctx, cfg)
+	answer, err := s.queryActiveSite(ctx, cfg)
+	activeSite := answer.ActiveSite
 
 	// Seed the shared topology cache with the operator's answer, fenced or
 	// not. The fencing monitor re-polls on its own cadence, but this
 	// guarantees the cache is warm from the first tick onward and gives
-	// peers a usable /peer/active-site response immediately.
+	// peers a usable relayed view immediately.
 	if err == nil && activeSite != "" && s.topology != nil {
-		s.topology.Set(activeSite, time.Now())
+		s.topology.SetView(TopologySnapshot{
+			ActiveSite: activeSite,
+			Demote:     answer.Demote,
+			Protocol:   answer.Protocol,
+			ObservedAt: time.Now(),
+		})
 	}
 
 	if !fenced {
@@ -369,6 +379,12 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 		return true
 	}
 
+	if answer.Demote == cfg.MySite {
+		s.logger.Info("safety net: the operator is failing over away from this site, staying fenced",
+			"site", cfg.MySite)
+		return true
+	}
+
 	// We are the active site — clear the fence so the primary can accept writes.
 	s.logger.Info("safety net: this is the active site, clearing super_read_only", "site", cfg.MySite)
 	clearCtx, cancelClear := context.WithTimeout(ctx, SafetyNetMySQLTimeout)
@@ -380,35 +396,37 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	return true
 }
 
-func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (string, error) {
+func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAnswer, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	url := fmt.Sprintf("http://%s/active-site?namespace=%s&group=%s",
-		cfg.BloodravenAddress, cfg.PodNamespace, cfg.FailoverGroup)
+	// The startup request reports this sidecar's identity, so the operator
+	// counts it as the site's contact like the monitor's requests.
+	report := &SidecarReport{Site: cfg.MySite, Protocol: FenceProtocol}
+	url := activeSiteURL(cfg.BloodravenAddress, cfg.PodNamespace, cfg.FailoverGroup, report)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
-		return "", fmt.Errorf("create request: %w", err)
+		return ActiveSiteAnswer{}, fmt.Errorf("create request: %w", err)
 	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("request operator: %w", err)
+		return ActiveSiteAnswer{}, fmt.Errorf("request operator: %w", err)
 	}
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		var result activeSiteResponse
+		var result ActiveSiteAnswer
 		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			return "", fmt.Errorf("decode response: %w", err)
+			return ActiveSiteAnswer{}, fmt.Errorf("decode response: %w", err)
 		}
-		return result.ActiveSite, nil
+		return result, nil
 	case http.StatusServiceUnavailable:
-		return "", fmt.Errorf("operator not ready (503)")
+		return ActiveSiteAnswer{}, fmt.Errorf("operator not ready (503)")
 	case http.StatusNotFound:
-		return "", fmt.Errorf("failover group %s/%s not found (404)", cfg.PodNamespace, cfg.FailoverGroup)
+		return ActiveSiteAnswer{}, fmt.Errorf("failover group %s/%s not found (404)", cfg.PodNamespace, cfg.FailoverGroup)
 	default:
-		return "", fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return ActiveSiteAnswer{}, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 }

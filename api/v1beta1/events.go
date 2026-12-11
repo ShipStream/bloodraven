@@ -113,6 +113,24 @@ const (
 	// answering. See [Catch-up with a reachable old
 	// primary](/docs/operations/failover#catch-up-with-a-reachable-old-primary).
 	EventPromotionRefusedCandidateBehind = "PromotionRefusedCandidateBehind"
+	// Emergency failover held back: the old primary did not answer the
+	// operator's fence, and its sidecar is not proven to have fenced it or
+	// killed its mysqld yet. The operator has told every sidecar that the
+	// old primary is being demoted, and promotes once its sidecar reports
+	// the fence or its operator lease has run out (sidecar.leaseTimeout plus
+	// about 10s after the first fence attempt; longer right after an
+	// operator restart). The message names both sites and what the failover
+	// waits for. See [Fencing an old primary the operator cannot
+	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
+	EventFailoverAwaitingOldPrimaryFence = "FailoverAwaitingOldPrimaryFence"
+	// Emergency failover blocked: the old primary's sidecar reports that it
+	// had to fence its MySQL and could neither set super_read_only nor kill
+	// mysqld. Promoting would leave two writable primaries, so the failover
+	// waits until the sidecar reports the fence, or mysqld stops (stop the
+	// old primary's pod, with approval). See [Fencing an old primary the
+	// operator cannot
+	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
+	EventFailoverBlockedOldPrimaryFenceFailed = "FailoverBlockedOldPrimaryFenceFailed"
 	// A site carrying an `OwnTransactionsLost` report became the primary
 	// without a reclone (an administrator made it writable) while every
 	// other site is read-only. Unless its

@@ -10,8 +10,10 @@ MFG_NAME=""
 ENDPOINT="status" # fencing is the shipped alias for /status (self_fenced)
 
 usage() {
-    echo "Usage: $0 [-n <namespace>] [<mysql-failover-group>] [status|keyring|fencing|health|livez|peer|archiver]"
+    echo "Usage: $0 [-n <namespace>] [<mysql-failover-group>] [status|keyring|fencing|health|livez|peer|ping|archiver]"
     echo "Probes sidecar HTTP endpoints on Bloodraven MySQL pods."
+    echo "  peer    the relayed operator view (/peer/active-site): active site and any demotion"
+    echo "  ping    /peer/ping: whether the sidecar reaches the operator, its relayed view and its fence state"
     echo "  health  readiness: MySQL accepts a connection within 2s (503 when not)"
     echo "  livez   liveness: process up and fencing loop making progress (never touches MySQL)"
     exit 0
@@ -26,7 +28,7 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             usage
             ;;
-        status|keyring|fencing|health|livez|peer|archiver)
+        status|keyring|fencing|health|livez|peer|ping|archiver)
             ENDPOINT="$1"
             shift
             ;;
@@ -70,6 +72,9 @@ case "$ENDPOINT" in
         ;;
     peer)
         TARGET_PATH="/peer/active-site"
+        ;;
+    ping)
+        TARGET_PATH="/peer/ping"
         ;;
     archiver)
         TARGET_PATH="/archiver/status"

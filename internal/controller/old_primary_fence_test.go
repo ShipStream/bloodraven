@@ -1,0 +1,265 @@
+package controller
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/shipstream/bloodraven/internal/clock"
+	"github.com/shipstream/bloodraven/internal/mysql"
+	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
+)
+
+// gateTiming is the default sidecar timing of a two-site group.
+var gateTiming = sidecar.NewFenceTiming(20*time.Second, 5*time.Second, 1)
+
+func newGateTopologyManager(t *testing.T) (*TopologyManager, *mockMySQL, *mockMySQL, *clock.FakeClock) {
+	t.Helper()
+	site0 := &mockMySQL{readOnly: false}
+	site1 := &mockMySQL{readOnly: true}
+	cfg := testTopologyConfig()
+	cfg.SidecarFence = gateTiming
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+	tm := NewTopologyManagerWithClock(cfg, []mysql.Checker{site0, site1}, NewFailoverControllerWithClock(testLogger(), clk),
+		nil, nil, BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), clk)
+	tm.failoverCooldown = 0
+	return tm, site0, site1, clk
+}
+
+// sidecarAsks is one /active-site request from site's sidecar.
+func sidecarAsks(tm *TopologyManager, site string, reachableFor time.Duration, own sidecar.FenceReport, peers ...sidecar.PeerFenceReport) sidecar.ActiveSiteAnswer {
+	return tm.SidecarActiveSite(&sidecar.SidecarReport{
+		Site:           site,
+		Protocol:       sidecar.FenceProtocol,
+		ReachableForMs: reachableFor.Milliseconds(),
+		Fence:          own,
+		Peers:          peers,
+	})
+}
+
+// loseSite makes every call to m fail, the fence write included.
+func loseSite(m *mockMySQL) {
+	err := errors.New("connection refused")
+	m.setError(err)
+	m.mu.Lock()
+	m.superReadOnlyErr = err
+	m.mu.Unlock()
+}
+
+func promoted(m *mockMySQL) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.readOnly
+}
+
+// pollFor polls once per poll interval for d of fake time.
+func pollFor(tm *TopologyManager, clk *clock.FakeClock, d time.Duration) {
+	step := tm.cfg.PollIntervalDuration()
+	for elapsed := time.Duration(0); elapsed < d; elapsed += step {
+		clk.Advance(step)
+		pollN(tm, 1)
+	}
+}
+
+// loseOldPrimary takes dc1 down and polls until the operator has decided to
+// fail over and published the demotion.
+func loseOldPrimary(t *testing.T, tm *TopologyManager, site0 *mockMySQL, clk *clock.FakeClock) {
+	t.Helper()
+	pollN(tm, 2)
+	loseSite(site0)
+	pollFor(tm, clk, 5*tm.cfg.PollIntervalDuration())
+	if got := tm.demotionPending(); got != "dc1" {
+		t.Fatalf("demotion pending %q after dc1 was lost, want dc1", got)
+	}
+}
+
+// Issue #316: the operator cannot reach the old primary, so nothing it sends
+// confirms the fence. It must not promote the candidate until the old
+// primary's sidecar has fenced it, whatever the candidate's sidecar says.
+func TestFenceGate_HoldsThePromotionUntilTheOldPrimaryIsProvenFenced(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	if promoted(site1) {
+		t.Fatal("dc2 was promoted before any sidecar received the demotion")
+	}
+
+	answer := sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
+	if answer.Demote != "dc1" || answer.Protocol != sidecar.FenceProtocol {
+		t.Fatalf("answer %+v does not demote dc1", answer)
+	}
+	pollFor(tm, clk, 5*time.Second)
+	if promoted(site1) {
+		t.Fatal("dc2 was promoted with dc1's fence unproven and its lease still running")
+	}
+
+	// dc1's sidecar, cut off from the operator, fenced on the relayed
+	// demotion; dc2's sidecar relays that.
+	sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly},
+		sidecar.PeerFenceReport{Site: "dc1", Fence: sidecar.FenceReport{State: sidecar.FenceStateFenced}})
+	pollFor(tm, clk, time.Second)
+	if !promoted(site1) {
+		t.Fatal("dc2 was not promoted once dc1's sidecar reported the fence")
+	}
+	if got := tm.demotionPending(); got != "" {
+		t.Errorf("demotion of %q still pending after the promotion", got)
+	}
+}
+
+// A crashed old primary reports nothing. The operator promotes once its
+// lease must have run out: the lease from the demotion's publication, plus
+// the sidecar's fence budget.
+func TestFenceGate_PromotesOnceTheOldPrimaryLeaseMustHaveRunOut(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	tm.fence.mu.Lock()
+	since := tm.fence.intent.since
+	tm.fence.mu.Unlock()
+	sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
+
+	deadline := since.Add(gateTiming.RequestTimeout() + gateTiming.LeaseTimeout + gateTiming.FenceBudget() + fenceGateSlack)
+	for clk.Now().Add(tm.cfg.PollIntervalDuration()).Before(deadline) {
+		pollFor(tm, clk, tm.cfg.PollIntervalDuration())
+		sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
+		if promoted(site1) {
+			t.Fatalf("dc2 promoted at %s, before dc1's lease must have run out (%s)", clk.Now(), deadline)
+		}
+	}
+	pollFor(tm, clk, 2*time.Second)
+	if !promoted(site1) {
+		t.Fatalf("dc2 not promoted at %s, after the deadline %s", clk.Now(), deadline)
+	}
+}
+
+// A candidate's sidecar that may have reported the operator down to the old
+// primary just before (its requests have been answered only briefly) may
+// have kept it writable past its lease: the attestation lasts its TTL.
+func TestFenceGate_WaitsOutARecentAttestation(t *testing.T) {
+	tm, site0, _, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	tm.fence.mu.Lock()
+	since := tm.fence.intent.since
+	tm.fence.mu.Unlock()
+	now := clk.Now()
+	sidecarAsks(tm, "dc2", 0, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
+
+	p := tm.oldPrimaryFenceProof("dc1")
+	if p.proven {
+		t.Fatal("proven right after the demotion")
+	}
+	tm.fence.mu.Lock()
+	want := now.Add(gateTiming.RequestTimeout() + gateTiming.AttestationTTL())
+	if lease := since.Add(gateTiming.RequestTimeout() + gateTiming.LeaseTimeout); lease.After(want) {
+		want = lease
+	}
+	want = want.Add(gateTiming.FenceBudget() + fenceGateSlack)
+	tm.fence.mu.Unlock()
+	clk.Advance(want.Sub(clk.Now()) - time.Second)
+	if tm.oldPrimaryFenceProof("dc1").proven {
+		t.Fatal("proven before a recent attestation could have run out")
+	}
+	clk.Advance(time.Second)
+	if !tm.oldPrimaryFenceProof("dc1").proven {
+		t.Fatal("not proven once the attestation and the lease must have run out")
+	}
+}
+
+// The old primary's sidecar answers but reports that it could neither
+// write super_read_only nor kill mysqld: promoting would leave two
+// writable primaries, so the gate blocks past every deadline.
+func TestFenceGate_BlocksOnAReportedFenceFailure(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	sidecarAsks(tm, "dc1", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateFailed})
+	sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
+	pollFor(tm, clk, 2*time.Minute)
+	if promoted(site1) {
+		t.Fatal("dc2 was promoted while dc1's sidecar reports its fence failed")
+	}
+	if p := tm.oldPrimaryFenceProof("dc1"); !p.blocked || !strings.Contains(p.reason, "kill mysqld") {
+		t.Fatalf("proof %+v, want blocked on the failed fence", p)
+	}
+	tm.mu.RLock()
+	wait := tm.fenceWait
+	tm.mu.RUnlock()
+	if wait == nil || !wait.Blocked {
+		t.Fatalf("recorded wait %+v, want a blocked wait for the Event", wait)
+	}
+
+	// The sidecar killed mysqld after all.
+	sidecarAsks(tm, "dc1", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateKilled})
+	pollFor(tm, clk, time.Second)
+	if !promoted(site1) {
+		t.Fatal("dc2 not promoted once dc1's sidecar reported mysqld killed")
+	}
+}
+
+// A report from before the demotion proves nothing about the old
+// primary now.
+func TestFenceGate_IgnoresAReportFromBeforeTheDemotion(t *testing.T) {
+	tm, site0, _, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	sidecarAsks(tm, "dc1", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateFenced, AgeMs: 0})
+	clk.Advance(time.Minute)
+	loseSite(site0)
+	pollFor(tm, clk, 5*tm.cfg.PollIntervalDuration())
+	if p := tm.oldPrimaryFenceProof("dc1"); p.proven {
+		t.Fatalf("a fence reported before the demotion proved it: %+v", p)
+	}
+}
+
+// The demotion lives only while the emergency path keeps it: it lapses
+// without a refresh, and ends when the old primary is the only writable
+// site again.
+func TestFenceGate_DemotionLifetime(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	tm.publishDemotion("dc1", "dc2")
+	if a := sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{}); a.Demote != "dc1" {
+		t.Fatalf("answer %+v, want the demotion", a)
+	}
+	clk.Advance(tm.demotionTTL() + time.Second)
+	if a := sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{}); a.Demote != "" {
+		t.Fatalf("a demotion nobody refreshed is still served: %+v", a)
+	}
+
+	tm.publishDemotion("dc1", "dc2")
+	tm.withdrawDemotionOfServingPrimary()
+	if got := tm.demotionPending(); got != "" {
+		t.Fatalf("demotion of %q kept while dc1 is the only writable site", got)
+	}
+}
+
+// The catch-up refusal gives the old primary its writes back; its sidecar
+// must not fence it again on a demotion still being served.
+func TestFenceGate_WithdrawnBeforeARefusedFailoverReleasesTheOldPrimary(t *testing.T) {
+	tm, _, _, _ := newGateTopologyManager(t)
+	tm.publishDemotion("dc1", "dc2")
+	opts := FailoverOptions{BeforeOldPrimaryRelease: func() { tm.withdrawDemotion("dc1", "test") }}
+	opts.BeforeOldPrimaryRelease()
+	if got := tm.demotionPending(); got != "" {
+		t.Fatalf("demotion of %q survives the release hook", got)
+	}
+}
+
+// ExecuteWithOptions sends nothing to the candidate while the gate is not
+// satisfied, and reports when to try again.
+func TestExecuteWithOptions_GateHoldsTheCandidate(t *testing.T) {
+	old := &mockMySQL{}
+	loseSite(old)
+	cand := &mockMySQL{readOnly: true}
+	fc := NewFailoverController(testLogger())
+	retry := time.Now().Add(time.Minute)
+	_, err := fc.ExecuteWithOptions(t.Context(), cand, old, "dc2", FailoverOptions{
+		OldPrimarySite:      "dc1",
+		OldPrimaryFenceGate: func() fenceProof { return fenceProof{retryAt: retry, reason: "waiting"} },
+	})
+	var wait *OldPrimaryFenceUnprovenError
+	if !errors.As(err, &wait) || !wait.RetryAt.Equal(retry) {
+		t.Fatalf("err %v, want an OldPrimaryFenceUnprovenError retrying at %s", err, retry)
+	}
+	if !cand.readOnly || cand.stopReplicaCalls != 0 {
+		t.Fatal("the candidate was touched while the gate held it")
+	}
+}

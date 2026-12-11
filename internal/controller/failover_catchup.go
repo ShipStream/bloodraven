@@ -55,6 +55,29 @@ type FailoverOptions struct {
 	// OldPrimaryLossWindow is how long the fenced old primary may fail its
 	// probes before the gate stops waiting for it.
 	OldPrimaryLossWindow time.Duration
+	// OldPrimaryFenceGate, when set, is asked before the candidate is
+	// touched when the old primary's fence could not be confirmed (it did
+	// not answer). Unless it proves the old primary fenced, nothing is
+	// sent to the candidate and an *OldPrimaryFenceUnprovenError is
+	// returned. See old_primary_fence.go.
+	OldPrimaryFenceGate func() fenceProof
+	// BeforeOldPrimaryRelease runs before a refused failover gives the old
+	// primary its writes back.
+	BeforeOldPrimaryRelease func()
+}
+
+// OldPrimaryFenceUnprovenError is an emergency failover held back because
+// the old primary did not answer its fence and its sidecar has not been
+// proven to have fenced it yet. Nothing was sent to the candidate.
+type OldPrimaryFenceUnprovenError struct {
+	OldPrimarySite string
+	Reason         string
+	Blocked        bool
+	RetryAt        time.Time
+}
+
+func (e *OldPrimaryFenceUnprovenError) Error() string {
+	return fmt.Sprintf("emergency failover held back: the old primary %s is not proven fenced: %s", e.OldPrimarySite, e.Reason)
 }
 
 func (o FailoverOptions) withDefaults() FailoverOptions {
@@ -376,6 +399,9 @@ func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candid
 	}
 	if held == nil {
 		held = mysql.GTIDSet{}
+	}
+	if opts.BeforeOldPrimaryRelease != nil {
+		opts.BeforeOldPrimaryRelease()
 	}
 	released := f.releaseFence(ctx, handoffRollbackTimeout, emergencyFenceRelease, candidateSite, oldPrimary, held, cause)
 	e.Err = released

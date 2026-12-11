@@ -21,6 +21,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/metrics/labels"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 	"github.com/shipstream/bloodraven/internal/util"
 )
@@ -82,6 +83,13 @@ type TopologyConfig struct {
 	// config was extracted. A change triggers a manager restart so the
 	// DragonflyManager goroutine is started or stopped to match.
 	DragonflyEnabled bool
+
+	// SidecarFence is the fence timing of the group's sidecars. It enables
+	// the emergency failover gate (old_primary_fence.go): an old primary
+	// whose fence the operator cannot confirm is not failed over from until
+	// its sidecar has fenced it or must have. The zero value disables the
+	// gate; only internal configs built for tests leave it zero.
+	SidecarFence sidecar.FenceTiming
 }
 
 // Equal reports whether two TopologyConfig values have the same field
@@ -327,6 +335,24 @@ type TopologySnapshot struct {
 	// gate refused (nil before the first). Its Seq changes with each
 	// refusal; the runner emits one Event per Seq. Not persisted.
 	PromotionCatchUpRefusal *PromotionCatchUpRefusal
+
+	// OldPrimaryFenceWait is the last emergency failover the old primary
+	// fence gate held back (nil before the first). Its Seq changes when a
+	// wait starts or changes reason; the runner emits one Event per Seq.
+	// Not persisted.
+	OldPrimaryFenceWait *OldPrimaryFenceWait
+}
+
+// OldPrimaryFenceWait records an emergency failover the fence gate holds
+// back until the old primary's sidecar has fenced it (old_primary_fence.go).
+type OldPrimaryFenceWait struct {
+	Seq        uint64
+	Candidate  string
+	OldPrimary string
+	Reason     string
+	// Blocked: the old primary's sidecar reports that its fence failed, so
+	// the failover waits until that changes.
+	Blocked bool
 }
 
 // PromotionCatchUpRefusal records an emergency failover refused because
@@ -685,7 +711,11 @@ type TopologyManager struct {
 	// further apart up to catchUpRefusalMaxBackoff; catchUpRetryAt is when
 	// the next attempt may pause the old primary's writes again. Reset by a
 	// promotion. All protected by mu.
-	catchUpRefusal           *PromotionCatchUpRefusal
+	catchUpRefusal *PromotionCatchUpRefusal
+	// fence is the emergency failover gate's state (old_primary_fence.go),
+	// under its own mutex. fenceWait is the last wait it reported, under mu.
+	fence                    fenceGate
+	fenceWait                *OldPrimaryFenceWait
 	catchUpRefusalSeq        uint64
 	catchUpRefusals          int
 	catchUpRefusedCandidate  string
@@ -2883,6 +2913,10 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		BootstrapRefusedRestoreHold:    tm.bootstrapRefusedSite,
 		BootstrapFailureResolved:       tm.bootstrapFailureResolvedLocked(),
 	}
+	if w := tm.fenceWait; w != nil {
+		cp := *w
+		snap.OldPrimaryFenceWait = &cp
+	}
 	if r := tm.catchUpRefusal; r != nil {
 		cp := *r
 		snap.PromotionCatchUpRefusal = &cp
@@ -3144,6 +3178,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 	if action.Alert != "" && tm.plannedWritePause(action) == "" {
 		tm.logger.Warn("ALERT", "message", action.Alert)
 	}
+	tm.withdrawDemotionOfServingPrimary()
 
 	tm.mu.RLock()
 	lastFailoverTarget := tm.lastFailoverTarget
@@ -3443,6 +3478,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		if tm.deferAfterCatchUpRefusal(ctx, candidate.name, oldPrimaryName, oldPrimaryChecker, splitBrainWinner) {
 			return
 		}
+		if tm.awaitOldPrimaryFence(oldPrimaryName, candidate.name) {
+			return
+		}
 
 		tm.logger.Info("initiating failover", "candidate", candidate.name, "oldPrimary", oldPrimaryName)
 		if tm.beforePromotionClaim != nil {
@@ -3468,9 +3506,22 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		defer tm.finishDeploymentTopologyChange()
 
 		promotionGtid, err := tm.failover.ExecuteWithOptions(ctx, candidate.mysql, oldPrimaryChecker, candidate.name,
-			FailoverOptions{OldPrimarySite: oldPrimaryName, AllowDivergentOldPrimary: splitBrainWinner})
+			FailoverOptions{
+				OldPrimarySite:           oldPrimaryName,
+				AllowDivergentOldPrimary: splitBrainWinner,
+				OldPrimaryFenceGate:      tm.fenceGateFor(oldPrimaryName, candidate.name),
+				BeforeOldPrimaryRelease: func() {
+					tm.withdrawDemotion(oldPrimaryName, "the failover was refused and the old primary keeps its writes")
+				},
+			})
 		if refusal := (*CandidateNotCaughtUpError)(nil); errors.As(err, &refusal) {
 			tm.recordCatchUpRefusal(refusal)
+			return
+		}
+		if wait := (*OldPrimaryFenceUnprovenError)(nil); errors.As(err, &wait) {
+			// Nothing was sent to the candidate. The demotion stays
+			// published; the next attempt runs when the verdict may change.
+			tm.armCrossSiteRetryAfter(wait.RetryAt)
 			return
 		}
 		if err != nil {
@@ -3498,6 +3549,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		tm.recordFailover(ctx, tm.clock.Now(), candidate.name, promotionGtid)
 		metrics.FailoversTotal.WithLabelValues(candidate.name).Inc()
 		tm.resetCatchUpRefusals()
+		// The candidate is the active site now: rule #1 fences the old
+		// primary from here on.
+		tm.withdrawDemotion(oldPrimaryName, "the candidate was promoted")
 
 		if err := tm.applyDNS(ctx, candidate.name, candidate.lbIP); err != nil {
 			tm.logger.Error("DNS flip failed after successful promotion", "site", candidate.name, "error", err)
@@ -6812,6 +6866,8 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 
 	tm.logger.Warn("re-asserting fenced promoted primary: no site is writable and the last failover target is GTID-complete; restoring writability",
 		"site", target, "authority", authority)
+	// Its sidecar would fence it again while a demotion of it stands.
+	tm.withdrawDemotion(target, "the operator re-asserts it as the primary")
 
 	if err := targetSite.mysql.SetSuperReadOnly(ctx, false); err != nil {
 		tm.logger.Error("primary re-assert: failed to clear super_read_only", "site", target, "error", err)

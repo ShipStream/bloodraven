@@ -441,10 +441,27 @@ func ConfigFromEnv() (*Config, error) {
 }
 
 func normalizeFenceDurations(leaseTimeout, peerCheckInterval time.Duration) (time.Duration, time.Duration) {
-	if peerCheckInterval < minPeerCheckInterval {
+	lease, interval := ClampFenceDurations(leaseTimeout, peerCheckInterval)
+	if interval != peerCheckInterval {
 		slog.Warn("clamping unsafe sidecar peer check interval",
 			"configured", peerCheckInterval.String(),
 			"minimum", minPeerCheckInterval.String())
+	}
+	if lease != leaseTimeout {
+		slog.Warn("clamping unsafe sidecar lease timeout",
+			"configured", leaseTimeout.String(),
+			"minimum", lease.String(),
+			"peerCheckInterval", interval.String())
+	}
+	return lease, interval
+}
+
+// ClampFenceDurations applies the sidecar's minimums to a configured lease
+// timeout and peer check interval and returns the values the sidecar runs
+// with. The operator calls it to derive the same timing for its emergency
+// failover gate (FenceTiming).
+func ClampFenceDurations(leaseTimeout, peerCheckInterval time.Duration) (time.Duration, time.Duration) {
+	if peerCheckInterval < minPeerCheckInterval {
 		peerCheckInterval = minPeerCheckInterval
 	}
 	minLease := minLeaseTimeout
@@ -452,10 +469,6 @@ func normalizeFenceDurations(leaseTimeout, peerCheckInterval time.Duration) (tim
 		minLease = ratioMin
 	}
 	if leaseTimeout < minLease {
-		slog.Warn("clamping unsafe sidecar lease timeout",
-			"configured", leaseTimeout.String(),
-			"minimum", minLease.String(),
-			"peerCheckInterval", peerCheckInterval.String())
 		leaseTimeout = minLease
 	}
 	return leaseTimeout, peerCheckInterval
