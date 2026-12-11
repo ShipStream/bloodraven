@@ -93,14 +93,20 @@ well-known-doc: ## Regenerate site/content/docs/4.configuration/12.well-known-me
 
 ##@ Testing
 
-test: test-unit test-component test-license-roundtrip ## Run fast tests (unit + component + license roundtrip) — default PR gate
+test: test-unit test-dst-quick test-component test-license-roundtrip ## Run fast tests (unit + DST quick sweep + component + license roundtrip) — default PR gate
 
 test-all: ## Run all tests including integration (network listeners)
 	go test -tags integration -race ./...
 
-test-unit: ## Run unit tests under internal/, cmd/ and charts/ (chart render tests need helm)
-	go test -race -timeout 20m ./internal/... ./cmd/... ./charts/...
+test-unit: ## Run unit tests under internal/ (except the DST, test-dst-quick), cmd/ and charts/ (chart render tests need helm)
+	go test -race -timeout 20m $$(go list ./internal/... | grep -v '/internal/dst$$') ./cmd/... ./charts/...
 	BLOODRAVEN_TEST_ENCRYPTED_BINLOGS=1 go test -race ./internal/sidecar
+
+# The DST quick sweeps run as their own target and CI job: under -race the
+# package alone takes about 19 minutes on a hosted runner, too close to the
+# unit run's per-package timeout to share it.
+test-dst-quick: ## Run the deterministic simulation package's quick sweeps and hand-built trials (internal/dst)
+	go test -race -timeout 40m ./internal/dst/
 
 test-component: ## Run component tests (cross-package with fakes, no real cluster)
 	go test -race ./test/component/
