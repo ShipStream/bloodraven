@@ -531,11 +531,13 @@ type TopologyManager struct {
 	// read_only=ON every mysqld boots with (a primary whose MySQL
 	// restarted), never from super_read_only: that is a fence, and without
 	// operator history a fence stays for a human. Both protected by mu.
-	awaitingPrimaryObservation bool
-	clearPrimaryObservation    func(context.Context) (bool, error)
-
 	lastActiveSite      string
 	lastActiveSiteNamed bool
+
+	primaryObservationMu       sync.Mutex
+	awaitingPrimaryObservation bool
+	clearPrimaryObservation    func(context.Context, bool) (bool, error)
+
 	// plannedFencedSource (planned failover, F2) binds a source a planned
 	// run named to the server its fence intent names; see
 	// planned_failover_claim.go. Protected by mu.
@@ -5355,10 +5357,7 @@ func (tm *TopologyManager) retryFreshDeployBootstrap(ctx context.Context, action
 // every post-failover write. A site with user schemas (or a non-empty GTID
 // set when the schema check is unavailable) is never part of a fresh deploy.
 func (tm *TopologyManager) isFreshDeploy(ctx context.Context) bool {
-	return tm.probeFreshDeploy(ctx, false)
-}
 
-func (tm *TopologyManager) probeFreshDeploy(ctx context.Context, requireEmptyGTIDs bool) bool {
 	for i := range tm.sites {
 		if st := tm.sites[i].state; st != state.StateWritable && st != state.StateReadOnly {
 			return false
@@ -5396,9 +5395,6 @@ func (tm *TopologyManager) probeFreshDeploy(ctx context.Context, requireEmptyGTI
 			return false
 		}
 		hasData := !gtid.IsEmpty()
-		if requireEmptyGTIDs && hasData {
-			return false
-		}
 		if checker, ok := tm.sites[i].mysql.(userSchemaChecker); ok {
 			var hs bool
 			schemaErr := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
@@ -6563,6 +6559,10 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	}
 
 	tm.mu.RLock()
+	if tm.awaitingPrimaryObservation {
+		tm.mu.RUnlock()
+		return false
+	}
 	target, authority := tm.lastFailoverTarget, "lastFailoverTarget"
 	named := true
 	restoreSeed := false

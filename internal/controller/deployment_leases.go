@@ -561,7 +561,7 @@ func deploymentStability(fg *v1beta1.MysqlFailoverGroup, waive bool) (string, []
 	if _, pending := fg.Annotations[v1beta1.RevokeDeploymentLeasesAnnotation]; pending {
 		return v1beta1.UnstableReasonDeploymentRevocationPending, nil
 	}
-	if fg.Status.RestoreDamage != nil {
+	if effectiveRestoreDamage(fg) != nil {
 		return v1beta1.ReasonRestoreDamagedPrimary, nil
 	}
 	if reason := primaryObservationReason(fg); reason != "" {
@@ -1039,7 +1039,7 @@ func (m *DeploymentLeaseManager) gate(fg *v1beta1.MysqlFailoverGroup) error {
 		return &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: v1beta1.UnstableReasonDeploymentRevocationPending, RetryAfterSeconds: 1}
 	}
 	reason := primaryObservationReason(fg)
-	if fg.Status.RestoreDamage != nil {
+	if effectiveRestoreDamage(fg) != nil {
 		reason = v1beta1.ReasonRestoreDamagedPrimary
 	}
 	if reason != "" {
@@ -1385,7 +1385,7 @@ func (m *DeploymentLeaseManager) BeginPlanned(ctx context.Context, fg *v1beta1.M
 	if err != nil || hold != nil {
 		return hold, err
 	}
-	if fg.Status.RestoreDamage != nil && operation != deploymentOperationRestoreInPlace {
+	if effectiveRestoreDamage(fg) != nil && operation != deploymentOperationRestoreInPlace {
 		return nil, &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: v1beta1.ReasonRestoreDamagedPrimary}
 	}
 	// Another operation is refused while a planned-failover run owns the

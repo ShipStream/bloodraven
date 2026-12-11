@@ -223,6 +223,14 @@ const (
 	// Stability: Internal (may change).
 	AwaitingPrimaryObservationAnnotation = "bloodraven.shipstream.io/awaiting-primary-observation"
 
+	// AcknowledgePrimaryObservationAnnotation releases an observation hold after an administrator verifies authority.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: administrator.
+	// Value: The group UID, a colon and the exact awaiting-primary-observation annotation value.
+	// Stability: Public.
+	AcknowledgePrimaryObservationAnnotation = "bloodraven.shipstream.io/acknowledge-primary-observation"
+
 	// CloneServerUUIDAnnotation records, before CLONE INSTANCE is issued
 	// into a site, the server_uuid the site had, so the check that every
 	// clone gives its recipient a new one (CloneServerUUIDNotRotated) is
@@ -357,6 +365,14 @@ const (
 	// Value: status.restoreDamage.originRunID.
 	// Stability: Public.
 	RestoreAcceptDamagedAnnotation = "bloodraven.shipstream.io/restore-accept-damaged"
+
+	// RestoreDamageAnnotation preserves the damage and database fence if status is lost.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: Versioned JSON with the group UID, damage record and original fence values.
+	// Stability: Internal (may change).
+	RestoreDamageAnnotation = "bloodraven.shipstream.io/restore-damage"
 
 	// RestoreBackupUIDAnnotation records the MysqlBackup a restore Job was
 	// built from (source.backupRef). The Job is created only when that is

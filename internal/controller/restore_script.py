@@ -1238,6 +1238,10 @@ def _claim_full_restore(session):
         return
     # The session remains open until the loader has finished. A second pod
     # cannot mutate this mysqld while the first pod holds the lock.
+    deadline = int(os.environ.get("BLOODRAVEN_RESTORE_JOB_DEADLINE", "7200"))
+    session_timeout = min(31536000, deadline + 300)
+    session.run_sql("SET SESSION wait_timeout = ?, SESSION interactive_timeout = ?",
+                    [session_timeout, session_timeout])
     row = session.run_sql("SELECT GET_LOCK('bloodraven_in_place_restore', 0)").fetch_one()
     if not row or row[0] != 1:
         raise RuntimeError("another full-instance loader already holds the execution lock")

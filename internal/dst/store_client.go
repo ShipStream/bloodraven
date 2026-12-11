@@ -123,3 +123,27 @@ func (c *storeClient) Patch(_ context.Context, obj client.Object, patch client.P
 func NewPlannedStoreClient(store *PlannedStore, denied func() bool) client.Client {
 	return &storeClient{store: store, denied: denied}
 }
+
+func (c *storeClient) Status() client.SubResourceWriter {
+	return storeStatusWriter{store: c.store}
+}
+
+type storeStatusWriter struct {
+	client.SubResourceWriter
+	store *simPlannedStore
+}
+
+func (w storeStatusWriter) Update(_ context.Context, obj client.Object, _ ...client.SubResourceUpdateOption) error {
+	s := w.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.obj == nil {
+		return apierrors.NewNotFound(gr, obj.GetName())
+	}
+	if parseRV(obj.GetResourceVersion()) != s.rv {
+		return apierrors.NewConflict(gr, obj.GetName(), errStoreConflict)
+	}
+	s.commitStatusLocked("primaryObservation", obj.(*v1beta1.MysqlFailoverGroup).Status)
+	s.obj.DeepCopyInto(obj.(*v1beta1.MysqlFailoverGroup))
+	return nil
+}

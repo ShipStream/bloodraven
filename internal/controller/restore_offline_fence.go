@@ -185,7 +185,13 @@ func (tm *TopologyManager) ReleaseRestoreOfflineFence(ctx context.Context, site,
 			return err
 		}
 		if priorScheduler != "" {
-			if err := withMySQLSafetyTimeout(ctx, func(c context.Context) error { return f.SetEventScheduler(c, priorScheduler) }); err != nil {
+			if err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
+				current, err := f.GetEventScheduler(c)
+				if err != nil || current == "DISABLED" {
+					return err
+				}
+				return f.SetEventScheduler(c, priorScheduler)
+			}); err != nil {
 				return err
 			}
 		}
@@ -425,6 +431,10 @@ func (r *MysqlFailoverGroupReconciler) enforceRestoreOfflineFence(ctx context.Co
 		}
 		return "recording the offline_mode fence", nil
 	}
+	return r.ensureRestoreOfflineFence(ctx, fg, q)
+}
+
+func (r *MysqlFailoverGroupReconciler) ensureRestoreOfflineFence(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, q *v1beta1.RestoreOfflineFenceStatus) (string, error) {
 	if q.SessionsEvicted && q.PriorEventScheduler != "" {
 		return "", nil
 	}
@@ -450,8 +460,8 @@ func (r *MysqlFailoverGroupReconciler) enforceRestoreOfflineFence(ctx context.Co
 			return "", err
 		}
 		q = fg.Status.RestoreOfflineFence
-		if q == nil || q.PriorOfflineMode == nil {
-			return "recording the prior offline_mode", nil
+		if q == nil || q.PriorOfflineMode == nil || q.PriorEventScheduler == "" {
+			return "waiting for the API server to retain both database fence settings; install the current CRDs", nil
 		}
 	}
 	remaining, protected, err := r.Runner.EnforceRestoreOfflineFence(ctx, nn, q.Site, fenceOwner(q))
@@ -523,6 +533,10 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreOfflineFence(ctx context.
 			return 15 * time.Second, nil
 		}
 	}
+	if err := r.writeRestoreDamageMarker(ctx, fg, true); err != nil {
+		return 0, err
+	}
+
 	if err := r.mutateRestoreOfflineFence(ctx, fg, func(fresh *v1beta1.MysqlFailoverGroup) bool {
 		fq := fresh.Status.RestoreOfflineFence
 		if fq == nil || fq.Site != q.Site || fenceOwner(fq) != fenceOwner(q) || restoreOfflineFenceWanted(fresh) {
@@ -581,4 +595,57 @@ func fenceRestoreEvents(ctx context.Context, f mysql.RestoreFencer) (workers int
 		return err
 	})
 	return workers, err
+}
+
+func (r *TopologyManagerRunner) restoreFenceConfirmed(ctx context.Context, nn types.NamespacedName, site string) (bool, error) {
+	tm, err := r.restoreFenceManager(nn)
+	if err != nil {
+		return false, err
+	}
+	f, err := tm.restoreFencer(site)
+	if err != nil {
+		return false, err
+	}
+	offline, err := tm.RestoreOfflineMode(ctx, site)
+	if err != nil || !offline {
+		return false, err
+	}
+	workers, err := fenceRestoreEvents(ctx, f)
+	return err == nil && workers == 0, err
+}
+
+func (r *TopologyManagerRunner) prepareRestoreRepair(ctx context.Context, nn types.NamespacedName, site string) error {
+	tm, err := r.restoreFenceManager(nn)
+	if err != nil {
+		return err
+	}
+	if !tm.isTopologyFrozen() {
+		return fmt.Errorf("repair requires a frozen topology")
+	}
+	s := tm.getSite(site)
+	if s == nil {
+		return fmt.Errorf("unknown repair site %s", site)
+	}
+	return withMySQLSafetyTimeout(ctx, func(c context.Context) error {
+		ro, err := s.mysql.CheckReadOnly(c)
+		if err != nil || !ro {
+			return err
+		}
+		writable, unknown := tm.WritablePeers(c, site)
+		if len(writable)+len(unknown) != 0 {
+			return fmt.Errorf("repair requires read-only peers: writable=%v unknown=%v", writable, unknown)
+		}
+		ready, err := r.restoreFenceConfirmed(c, nn, site)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			return fmt.Errorf("repair requires the database restore fence on %s", site)
+		}
+		// The application fence and peer checks must precede granting writes to the repair loader.
+		if err := s.mysql.SetSuperReadOnly(c, false); err != nil {
+			return err
+		}
+		return s.mysql.SetReadOnly(c, false)
+	})
 }

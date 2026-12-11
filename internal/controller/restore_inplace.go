@@ -87,18 +87,18 @@ func (r *MysqlFailoverGroupReconciler) plannedFailoverBlocksRestore(fg *v1beta1.
 func inPlaceRestoreFreezesTopology(fg *v1beta1.MysqlFailoverGroup) bool {
 	// Preflight may wait indefinitely on a renewed deployment hold. No MySQL
 	// mutation has started, so emergency failover must remain available.
-	return fg.Status.RestoreDamage != nil || inPlaceRestoreInFlight(fg) && fg.Status.RestoreInPlace != nil && fg.Status.RestoreInPlace.Phase != v1beta1.RestoreInPlacePreflight
+	return effectiveRestoreDamage(fg) != nil || inPlaceRestoreInFlight(fg) && fg.Status.RestoreInPlace != nil && fg.Status.RestoreInPlace.Phase != v1beta1.RestoreInPlacePreflight
 }
 
 // inPlaceRestoreFencesPrimaryService reports whether the current
 // in-place restore phase should cause syncPodLabels to strip the
 // primary role label on the active site (and thus drain the -primary
 // Service). True for full-instance restores in Fencing, Restoring, or
-// Resuming phases; false for per-schema restores (other tenants keep
+// Resuming phases, or while a damage record holds. False for per-schema restores (other tenants keep
 // writing) and when no in-place restore is in flight. The scope is the
 // one the run was accepted with (see inPlaceRunScope), not the spec's.
 func inPlaceRestoreFencesPrimaryService(fg *v1beta1.MysqlFailoverGroup) bool {
-	if fg.Status.RestoreDamage != nil {
+	if effectiveRestoreDamage(fg) != nil {
 		return true
 	}
 	if fg.Status.RestoreInPlace == nil {
@@ -342,6 +342,23 @@ func validateInPlaceRestoreSpec(spec *v1beta1.RestoreInPlaceSpec) error {
 // error when it has already stamped a terminal status (i.e. the
 // reconciler should not crash-loop on a user-recoverable error).
 func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (time.Duration, error) {
+	if fg.Annotations[v1beta1.RestoreAcceptDamagedAnnotation] != "" &&
+		(fg.Status.RestoreDamage == nil || restoreRepairPending(fg)) {
+		if err := r.clearDamageAcceptance(ctx, fg); err != nil {
+			return 0, err
+		}
+	}
+	if damage := fg.Status.RestoreDamage; damage != nil {
+		if q := fg.Status.RestoreOfflineFence; q != nil && q.PriorEventScheduler == "" {
+			wait, err := r.ensureRestoreOfflineFence(ctx, fg, q)
+			if wait != "" {
+				return 2 * time.Second, err
+			}
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
 	if wait, err := r.acceptRestoreDamage(ctx, fg); wait > 0 || err != nil {
 		return wait, err
 	}
@@ -385,8 +402,8 @@ func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestore(ctx context.Conte
 	if cur == nil {
 		if damage := fg.Status.RestoreDamage; damage != nil {
 			if _, schema := inPlaceRestoreScope(spec); schema != "" {
-				r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreInPlaceRejected,
-					"%s A per-schema restore cannot repair the instance.", restoreDamageMessage(damage))
+				r.rejectInPlaceRestore(ctx, fg, prev, lastConsumedConfirm(prev), damage.Site, nil,
+					restoreDamageMessage(damage)+" A per-schema restore cannot repair the instance.")
 				return 0, nil
 			}
 			stopped, err := restoreExecutionStopped(ctx, r.restoreHoldReader(), fg.Namespace, fg.Name)
@@ -614,7 +631,8 @@ func (r *MysqlFailoverGroupReconciler) inPlacePreflight(ctx context.Context, fg 
 			break
 		}
 	}
-	if activeStatus == nil || activeStatus.State != v1beta1.SiteStateWritable {
+	if activeStatus == nil || (activeStatus.State != v1beta1.SiteStateWritable &&
+		(damage == nil || activeStatus.State != v1beta1.SiteStateReadOnly)) {
 		observedState := "<unknown>"
 		if activeStatus != nil {
 			observedState = string(activeStatus.State)
@@ -799,6 +817,11 @@ func (r *MysqlFailoverGroupReconciler) inPlaceFencing(ctx context.Context, fg *v
 			return 2 * time.Second, nil
 		}
 		cur = fg.Status.RestoreInPlace
+		if fg.Status.RestoreDamage != nil {
+			if err := r.Runner.prepareRestoreRepair(ctx, client.ObjectKeyFromObject(fg), cur.TargetSite); err != nil {
+				return 0, err
+			}
+		}
 	}
 
 	next := &v1beta1.RestoreInPlaceStatus{
@@ -842,6 +865,28 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 			return 0, fmt.Errorf("get in-place restore job: %w", err)
 		}
 		jobExists = false
+	}
+
+	if isFullInstance && !jobExists && r.Runner != nil && fg.Status.RestoreOfflineFence == nil &&
+		cur.JobName == "" && !cur.JobCreating {
+		next := cur.DeepCopy()
+		next.Phase = v1beta1.RestoreInPlaceFencing
+		next.Message = "recording the database fence before launching the restore"
+		if !r.setInPlaceRestoreStatus(ctx, fg, next) {
+			return 0, fmt.Errorf("return restore to Fencing")
+		}
+		return 2 * time.Second, nil
+	}
+
+	if q := fg.Status.RestoreOfflineFence; isFullInstance && q != nil && q.Site == target && q.PriorEventScheduler == "" {
+		wait, err := r.ensureRestoreOfflineFence(ctx, fg, q)
+		if wait != "" {
+			return 2 * time.Second, err
+		}
+		if err != nil {
+			return 0, err
+		}
+		cur = fg.Status.RestoreInPlace
 	}
 
 	// Keep the restore credentials Secret in place — the Job mounts it, and a
@@ -919,6 +964,26 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 			return wait, err
 		}
 		cur = fg.Status.RestoreInPlace
+		if isFullInstance {
+			if err := r.Create(ctx, built.DeepCopy(), client.DryRunAll); err != nil {
+				if apierrors.IsInvalid(err) || apierrors.IsForbidden(err) || apierrors.IsBadRequest(err) {
+					r.stampTerminalFailure(ctx, fg, target, cur.Scope, inPlaceRunConfirm(cur, spec),
+						fmt.Sprintf("restore Job admission dry run: %v", err), v1beta1.EventRestoreInPlaceBuildFailed)
+					return 0, nil
+				}
+				return 0, fmt.Errorf("dry-run in-place restore Job: %w", err)
+			}
+		}
+		if isFullInstance && fg.Status.RestoreOfflineFence != nil && r.Runner != nil {
+			confirmed, err := r.Runner.restoreFenceConfirmed(ctx, client.ObjectKeyFromObject(fg), target)
+			if err != nil {
+				return 0, fmt.Errorf("confirm restore fence before authorizing loader: %w", err)
+			}
+			if !confirmed {
+				return 2 * time.Second, nil
+			}
+		}
+
 		// Write-ahead: record that the Job may start, with the confirm it
 		// is built with, before it exists. A crash or a lost status write
 		// right after Create then still shows that this run may have
@@ -936,6 +1001,11 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 		}
 		if _, schema := inPlaceRunScope(fg); schema == "" && fg.Status.RestoreDamage == nil {
 			return 0, fmt.Errorf("the API server did not retain restoreDamage; install the current CRDs before running a full-instance restore")
+		}
+		if isFullInstance && fg.Status.RestoreOfflineFence != nil {
+			if err := r.writeRestoreDamageMarker(ctx, fg, false); err != nil {
+				return 0, err
+			}
 		}
 		if err := r.Create(ctx, built); err != nil {
 			if fg.Status.RestoreDamage == nil && (apierrors.IsInvalid(err) || apierrors.IsForbidden(err) || apierrors.IsBadRequest(err)) {
@@ -1124,7 +1194,10 @@ func (r *MysqlFailoverGroupReconciler) inPlaceRestoring(ctx context.Context, fg 
 	// is not silently re-armed on the same confirm; the user must bump confirm
 	// to a strictly newer timestamp to retry. stampTerminalFailure emits
 	// the RestoreInPlaceFailed Event.
-	r.stampTerminalFailure(ctx, fg, target, cur.Scope, acceptedConfirm, message, v1beta1.EventRestoreInPlaceFailed)
+	if r.stampTerminalFailure(ctx, fg, target, cur.Scope, acceptedConfirm, message, v1beta1.EventRestoreInPlaceFailed) &&
+		fg.Status.RestoreDamage != nil && fg.Status.RestoreOfflineFence != nil {
+		return 0, r.writeRestoreDamageMarker(ctx, fg, false)
+	}
 	return 0, nil
 }
 
@@ -1168,7 +1241,6 @@ func (r *MysqlFailoverGroupReconciler) inPlaceResuming(ctx context.Context, fg *
 		ConfirmTokenUsed: confirmUsed,
 		StartTime:        cur.StartTime,
 		CompletionTime:   &now,
-		RunID:            cur.RunID,
 		Message:          "in-place restore complete",
 	}
 	applyRestoreMetadataToInPlaceStatus(next, restoreMetadataFromInPlaceStatus(cur))
@@ -1351,6 +1423,9 @@ func (r *MysqlFailoverGroupReconciler) inPlaceFencePrivilegeRejection(ctx contex
 	}
 	err := r.Runner.RestoreFencePrivileges(ctx, client.ObjectKeyFromObject(fg), target)
 	if errors.Is(err, errRestoreFenceNoPrivilege) {
+		if strings.Contains(err.Error(), "performance_schema") {
+			return fmt.Sprintf("%s%v on %s. Enable performance_schema at MySQL startup or give the operator account SELECT on performance_schema.threads as indicated. The restore rechecks this prerequisite with the same confirm.", restorePrivilegeRejectionPrefix, err, target), nil
+		}
 		return fmt.Sprintf("%s%v on %s. A full-instance restore disconnects application sessions with offline_mode and kills the ones "+
 			"that remain, and the operator account must keep working under it; grant these ON *.* to the operator account (%s). "+
 			"The restore is retried with the same confirm about once a minute",
@@ -1659,6 +1734,15 @@ func (r *MysqlFailoverGroupReconciler) buildInPlaceRestoreJob(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
+	if isFullInstance {
+		deadline := *job.Spec.ActiveDeadlineSeconds
+		if deadline >= 31536000 {
+			return nil, fmt.Errorf("the full-instance loader deadline must be shorter than MySQL's maximum session timeout")
+		}
+		container := &job.Spec.Template.Spec.Containers[0]
+		container.Env = append(container.Env, corev1.EnvVar{Name: "BLOODRAVEN_RESTORE_JOB_DEADLINE", Value: fmt.Sprint(deadline)})
+	}
+
 	// Stamp the confirm token so inPlaceRestoring can distinguish this
 	// request's Job from a leftover Job that shares the fixed name. It is
 	// the run's durable confirm (inPlaceRestoring binds a confirm bumped
@@ -1680,7 +1764,11 @@ func (r *MysqlFailoverGroupReconciler) buildInPlaceRestoreJob(ctx context.Contex
 // signal that the -primary Service has shed endpoints and the fence is
 // observable to clients.
 func (r *MysqlFailoverGroupReconciler) primaryPodLabelFenced(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) bool {
-	if fg.Status.ActiveSite == "" {
+	target := fg.Status.ActiveSite
+	if damage := effectiveRestoreDamage(fg); damage != nil {
+		target = damage.Site
+	}
+	if target == "" {
 		return false
 	}
 	pods := &corev1.PodList{}
@@ -1689,7 +1777,7 @@ func (r *MysqlFailoverGroupReconciler) primaryPodLabelFenced(ctx context.Context
 		client.MatchingLabels{
 			labelAppName:      "mysql",
 			labelInstance:     fg.Name,
-			v1beta1.SiteLabel: fg.Status.ActiveSite,
+			v1beta1.SiteLabel: target,
 		},
 	); err != nil {
 		return false

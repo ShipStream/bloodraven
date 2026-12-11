@@ -101,6 +101,8 @@ Sections 4, 5 and 10 keep their symptoms, probes, hard stops and actions here. T
 
 ### 1. Topology & Split-Brain Triage
 
+Safety guards can take precedence in Degraded. Check per-site state, recent Events and the deployment API reason to identify concurrent incidents.
+
 - `AwaitingPrimaryObservation`: after status loss, confirm live MySQL roles and GTID sets. Automatic promotions and deployment leases wait for a unique writable primary candidate. Keep the observation annotation while investigating.
 - **Symptom**: `NoPrimary` (both sites read-only) or multiple sites accepting writes (`read_only=OFF`).
 - **Not a symptom**: `Ready`/`Degraded` `False` with reason `PlannedWritePause`. A maintenance handoff or a planned failover has fenced the active site and not promoted the other one yet; `status.activeSite` is empty meanwhile. It ends without anyone acting. If the operation ends with no writable site, the group reports `NoPrimary` (see the alert matrix).
@@ -173,6 +175,8 @@ Sections 4, 5 and 10 keep their symptoms, probes, hard stops and actions here. T
 - **Action**: Refer to [Dragonfly Degraded Playbook](./references/troubleshooting_playbooks.md#4-dragonfly-cache--session-degradation).
 
 ### 5. Backups, PITR Archiver & Verification
+
+- **Damaged primary** (`status.restoreDamage`, `RestoreInPlaceDamagedPrimaryFenced`) is indexed in [backup and restore signals](./references/backup_pitr_signals.md#5-backups-pitr-archiver--verification).
 
 **Hard stop:** while `status.restoreDamage` exists, leave `offline_mode`, `event_scheduler`, and the peer replication holds in place. See the damaged-primary recovery instructions in [playbook 22](./references/troubleshooting_playbooks.md#22-full-instance-restore-stuck-in-fencing-or-applications-locked-out-after-a-restore-offline_mode).
 - **Symptom**: `BloodravenBackupStale`, failed backup Job, or stale backup verification.

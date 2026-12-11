@@ -250,7 +250,7 @@ func restoreHoldLive(ctx context.Context, reader client.Reader, backup *v1beta1.
 	err := reader.Get(ctx, types.NamespacedName{Namespace: backup.Namespace, Name: group}, &fg)
 	switch {
 	case err == nil:
-		if fg.Status.RestoreDamage != nil {
+		if effectiveRestoreDamage(&fg) != nil {
 			return true, nil
 		}
 		for _, run := range groupRestoreRuns(&fg) {
@@ -601,7 +601,7 @@ func (r *MysqlFailoverGroupReconciler) recordRestorePin(ctx context.Context, fg,
 // the hold is dead once the pods stop, and the backup's reconciler strips
 // it (stripDeadLiveHolds).
 func (r *MysqlFailoverGroupReconciler) releaseTerminalRestoreHold(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, kind string) {
-	if fg.Status.RestoreDamage != nil {
+	if effectiveRestoreDamage(fg) != nil {
 		return
 	}
 	for _, run := range groupRestoreRuns(fg) {

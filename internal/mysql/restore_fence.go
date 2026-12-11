@@ -349,7 +349,7 @@ func (m *checker) DrainEventWorkers(ctx context.Context) (int, error) {
 	for _, id := range workers {
 		if _, err := m.db.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", id)); err != nil {
 			var serverErr *mysql.MySQLError
-			if !errors.As(err, &serverErr) || serverErr.Number != errUnknownThread {
+			if !errors.As(err, &serverErr) || (serverErr.Number != errUnknownThread && serverErr.Number != errKillDenied) {
 				return 0, err
 			}
 		}

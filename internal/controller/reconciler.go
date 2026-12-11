@@ -351,6 +351,10 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, nil
 	}
 
+	if err := r.recoverRestoreDamage(ctx, &fg); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	_, holdClaimed := r.plannedTopologyFacade().HeldHoldClaim(req.NamespacedName)
 	syncPlannedFailoverGroupMetrics(&fg, holdClaimed)
 
@@ -680,6 +684,11 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if inPlaceRequeue, err := r.reconcileInPlaceRestore(ctx, &fg); err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconcile in-place restore: %w", err)
 	} else if inPlaceRequeue > 0 {
+		if fg.Status.RestoreDamage != nil {
+			if err := r.reconcileBackupSchedules(ctx, &fg); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		// A restore in Preflight waits for a planned failover already in
 		// flight, and for a held claim or automation hold
 		// (inPlacePreflight). Keep driving the engine on this pass (its

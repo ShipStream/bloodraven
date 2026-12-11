@@ -258,3 +258,21 @@ func TestFingerprint_StateLostKeepsPrecedenceOverReplacement(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusLossHoldsPromotionAcrossReplacement(t *testing.T) {
+	trial := antiFlapTrial()
+	trial.SeedHistory = true
+	trial.Actors.Enabled = true
+	trial.Ops = []Op{
+		{At: 10, Kind: OpCrash, Site: "alpha", Fenced: true},
+		{At: 10, Kind: OpLoseGroupStatus},
+		{At: 10, Kind: OpRestartOperator},
+		{At: 16, Kind: OpRestartOperator},
+		{At: 24, Kind: OpRecover, Site: "alpha", BootWritable: true},
+		{At: 31, Kind: OpCrash, Site: "alpha", Fenced: true},
+	}
+	r := RunTrial(trial, true, nil)
+	if len(r.PromotionPolls) == 0 || r.PromotionPolls[0] < 31 {
+		t.Fatalf("want the first promotion after the recovered primary was observed and lost again; promotions at %v", r.PromotionPolls)
+	}
+}

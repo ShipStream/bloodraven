@@ -55,6 +55,7 @@ type TrialResult struct {
 func (r TrialResult) Failed() bool { return len(r.Violations) > 0 }
 
 type trialRunner struct {
+	observeLostStatus bool
 	// siteIdentities is the durable record of the sites' server_uuids
 	// (ownloss.go).
 	siteIdentities simSiteIdentityStore
@@ -800,6 +801,9 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.cluster.SetDirLink(op.Site, op.Peer, false)
 	case OpRestartOperator:
 		r.restartOperator(poll)
+	case OpLoseGroupStatus:
+		r.observeLostStatus = true
+		r.pl.store.MutateStatus(func(st *v1beta1.MysqlFailoverGroupStatus) { *st = v1beta1.MysqlFailoverGroupStatus{} })
 	case OpCrashOperatorMid:
 		// Arming only schedules the death; it lands inside this poll's
 		// mutation sequence, wherever the countdown runs out. If the

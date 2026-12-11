@@ -361,7 +361,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileOneSchedule(ctx context.Context,
 		// the pointer.
 		tzCopy := tz
 		cj.Spec.TimeZone = &tzCopy
-		cj.Spec.Suspend = boolPtr(sched.Suspend || fg.Status.RestoreDamage != nil)
+		cj.Spec.Suspend = boolPtr(sched.Suspend || effectiveRestoreDamage(fg) != nil)
 		cj.Spec.ConcurrencyPolicy = concurrency
 		cj.Spec.StartingDeadlineSeconds = sched.StartingDeadlineSeconds
 		cj.Spec.SuccessfulJobsHistoryLimit = sched.SuccessfulJobsHistoryLimit
@@ -599,7 +599,7 @@ func (r *MysqlFailoverGroupReconciler) maybeScheduleRetry(ctx context.Context, f
 	// A suspended schedule makes no new backups, retries included: the
 	// procedures that stop every producer before deleting a group rely on
 	// it. Unsuspending resumes the retry from the same failed attempt.
-	if sched.Suspend || fg.Status.RestoreDamage != nil {
+	if sched.Suspend || effectiveRestoreDamage(fg) != nil {
 		return nil, 0, "", nil
 	}
 	retry := fg.Spec.Backup.Retry

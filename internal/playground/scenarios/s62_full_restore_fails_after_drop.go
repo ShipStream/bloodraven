@@ -386,6 +386,7 @@ func s62CheckPeer(ctx context.Context, env *runner.Env, peer string) error {
 
 func s62Cleanup(ctx context.Context, env *runner.Env) error {
 	var errs []error
+	keepBackup := false
 	if err := removeRestoreInPlaceSpec(ctx, env); err != nil {
 		errs = append(errs, fmt.Errorf("remove restoreInPlace spec: %w", err))
 	}
@@ -405,12 +406,15 @@ func s62Cleanup(ctx context.Context, env *runner.Env) error {
 		}
 		if mfg.Status.RestoreDamage != nil && ctxFetch(env, "s62Confirm") != "" {
 			if err := s62RepairPrimary(ctx, env); err != nil {
-				return fmt.Errorf("repair the damaged playground group: %w", errors.Join(err, errors.Join(errs...)))
+				errs = append(errs, fmt.Errorf("repair the damaged playground group: %w", err))
+				keepBackup = true
 			}
 		}
 	}
-	if err := deleteBackupCRs(ctx, env, ctxFetch(env, "backupName"), ""); err != nil {
-		errs = append(errs, err)
+	if !keepBackup {
+		if err := deleteBackupCRs(ctx, env, ctxFetch(env, "backupName"), ""); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if err := restoreOriginalBackupSpec(ctx, env); err != nil {
 		errs = append(errs, err)

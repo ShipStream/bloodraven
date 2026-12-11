@@ -709,23 +709,23 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 		upgradePaused := dragonflyUpgradeInFlight(dragonflyUpgradeStatus(fg))
 
 		recreated := live && !sameIncarnation(existing.uid, fg.UID)
-		if live && existing.cfg.Equal(cfg) && !recreated {
-			if needsPrimaryObservation(fg) {
-				reader := r.apiReader
-				if reader == nil {
-					reader = r.client
-				}
-				var fresh v1beta1.MysqlFailoverGroup
-				if err := reader.Get(ctx, nn, &fresh); err != nil {
-					return err
-				}
-				if !sameIncarnation(existing.uid, fresh.UID) {
+		if live && existing.tm != nil && !recreated && (needsPrimaryObservation(fg) || !existing.cfg.Equal(cfg)) {
+			view := fg.DeepCopy()
+			if r.apiReader != nil {
+				if err := r.apiReader.Get(ctx, nn, view); err != nil {
+					r.logger.Warn("could not check primary observation hold", "fg", nn.String(), "error", err)
 					continue
 				}
-				if err := r.armPrimaryObservation(ctx, existing.tm, &fresh); err != nil {
-					return err
-				}
 			}
+			if !sameIncarnation(existing.uid, view.UID) {
+				continue
+			}
+			if err := r.armPrimaryObservation(ctx, existing.tm, view); err != nil {
+				r.logger.Warn("could not persist primary observation hold", "fg", nn.String(), "error", err)
+				continue
+			}
+		}
+		if live && existing.cfg.Equal(cfg) && !recreated {
 			existing.tm.SetAutoBootstrapSuppressed(suppress)
 			existing.tm.SetInitRestoreSeed(initRestoreSeedSite(fg))
 			if initRestoreReadyStale(fg) {
@@ -1356,31 +1356,35 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		return err
 	}
 
-	observationView := plannedView
-	if observationView == nil {
-		observationView = &v1beta1.MysqlFailoverGroup{}
-		if err := r.apiReader.Get(ctx, nn, observationView); err != nil {
-			for _, c := range siteMySQL {
-				c.Close()
-			}
-			return fmt.Errorf("read primary observation hold: %w", err)
+	if plannedView == nil {
+		// sync verified the predecessor before retiring it. Retain its
+		// hold across a failed second read without arming from the cache.
+		if prev != nil && prev.tm != nil && sameIncarnation(prev.uid, fg.UID) {
+			prev.tm.mu.RLock()
+			tm.awaitingPrimaryObservation = prev.tm.awaitingPrimaryObservation
+			prev.tm.mu.RUnlock()
+		} else {
+			tm.awaitingPrimaryObservation = true
 		}
-	}
-	if !sameIncarnation(fg.UID, observationView.UID) {
+	} else if !sameIncarnation(fg.UID, plannedView.UID) {
 		for _, c := range siteMySQL {
 			c.Close()
 		}
 		return fmt.Errorf("group %s was recreated during manager start", nn)
 	}
-	if err := r.armPrimaryObservation(ctx, tm, observationView); err != nil {
+	observationView := plannedView
+	if observationView == nil {
+		uid := fg.UID
+		tm.clearPrimaryObservation = func(ctx context.Context, observed bool) (bool, error) {
+			return r.clearPrimaryObservation(ctx, nn, uid, observed)
+		}
+	} else if err := r.BindPrimaryObservation(ctx, tm, observationView); err != nil {
 		for _, c := range siteMySQL {
 			c.Close()
 		}
 		return err
 	}
-	tm.clearPrimaryObservation = func(ctx context.Context) (bool, error) {
-		return r.clearPrimaryObservation(ctx, nn, fg.UID)
-	}
+
 	r.restoreFailoverState(tm, failoverRestoreSource(fg, plannedView), nn)
 	r.restorePlannedFailoverState(tm, plannedView, nn)
 	if plannedView == nil && prev != nil {
@@ -1731,6 +1735,9 @@ func failoverRestoreSource(fg, view *v1beta1.MysqlFailoverGroup) *v1beta1.MysqlF
 // RestoreFailoverStateForSim.
 func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, logger *slog.Logger) {
 	tm.topologyGeneration = fg.Status.TopologyGeneration
+	if fg.Status.ActiveSite != "" {
+		tm.topologyGeneration = max(1, tm.topologyGeneration)
+	}
 	tm.deploymentActiveSite = fg.Status.ActiveSite
 	// Observed, not named: this process did not make that site primary.
 	tm.lastActiveSite = fg.Status.ActiveSite
@@ -2751,14 +2758,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		if err := r.client.Get(ctx, nn, &fresh); err != nil {
 			return err
 		}
-		if origin != nil && needsPrimaryObservation(&fresh) && r.apiReader != nil {
-			// Confirm suspected status loss before arming. In the ordinary
-			// path the status update's resourceVersion already prevents
-			// a cached view from overwriting an unseen change.
-			if err := r.apiReader.Get(ctx, nn, &fresh); err != nil {
-				return err
-			}
-		}
+
 		if origin != nil && !sameIncarnation(origin.uid, fresh.UID) {
 			superseded = true
 			return nil
@@ -2859,7 +2859,6 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		fresh.Status.RestoreReclones = reclones
 		fresh.Status.RestoreOfflineFence = offlineFence
 		fresh.Status.RestoreDamage = damage
-		applySafetyConditions(&fresh, now, gen)
 		fresh.Status.EncryptionAtRest = encryption
 		fresh.Status.PITRArchiveBindings = pitrBindings
 		fresh.Status.Storage = siteStorage
@@ -2881,6 +2880,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		} else {
 			removeCondition(&fresh.Status.Conditions, v1beta1.ConditionPITRArchiveReady)
 		}
+		applySafetyConditions(&fresh, now, gen)
 		r.applyPITRArchiveStatus(ctx, nn, &fresh)
 		keepConditionTransitionTimes(live.Conditions, fresh.Status.Conditions)
 		sentLost := statusLostGtid(&fresh.Status)

@@ -578,7 +578,9 @@ func (r *resetter) clearResetAnnotations(ctx context.Context, wipe bool) error {
 	annotations := map[string]any{v1beta1.PlannedFailoverAnnotation: nil}
 	if wipe {
 		annotations[v1beta1.AwaitingPrimaryObservationAnnotation] = nil
+		annotations[v1beta1.AcknowledgePrimaryObservationAnnotation] = nil
 		annotations[v1beta1.RestoreAcceptDamagedAnnotation] = nil
+		annotations[v1beta1.RestoreDamageAnnotation] = nil
 	}
 	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
 	if err != nil {

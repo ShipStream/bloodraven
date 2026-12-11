@@ -22,6 +22,7 @@ const (
 	OpPartOneWay      OpKind = "partitionOneWay"
 	OpHealOneWay      OpKind = "healOneWay"
 	OpRestartOperator OpKind = "restartOperator"
+	OpLoseGroupStatus OpKind = "loseGroupStatus" // explicit actor trials only
 	OpAmbiguousMuts   OpKind = "ambiguousMutations"
 	OpFailMuts        OpKind = "failMutations"
 	// OpFailFlush and OpSlowFlush are the binary log rotation faults: the

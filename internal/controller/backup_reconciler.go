@@ -267,7 +267,7 @@ func (r *MysqlBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	profile := findProfile(&fg, backup.Spec.ProfileName)
 
 	if apierrors.IsNotFound(jobErr) {
-		if damage := fg.Status.RestoreDamage; damage != nil &&
+		if damage := effectiveRestoreDamage(&fg); damage != nil &&
 			(backup.Spec.SourceSite == "" || backup.Spec.SourceSite == damage.Site) {
 			return r.pendBackup(ctx, &backup, v1beta1.ReasonRestoreDamagedPrimary, restoreDamageMessage(damage))
 		}

@@ -52,6 +52,8 @@ kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jso
         else null end),
     updatePhase: .status.updatePhase,
     restoreInPlace: .status.restoreInPlace, dragonflyUpgrade: .status.dragonfly.upgrade,
+    restoreDamage: .status.restoreDamage,
+    awaitingPrimaryObservation: .metadata.annotations["bloodraven.shipstream.io/awaiting-primary-observation"],
     restoreReclones: (.status.restoreReclones // null | if . == null then null else {phase, pending} end),
     degraded: ([.status.conditions[]? | select(.type == "Degraded") | {status, reason}] | first),
     bootstrapping: ([.status.conditions[]? | select(.type == "Bootstrapping") | {status, reason}] | first),
@@ -69,6 +71,7 @@ kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jso
 
 echo "Degraded reason RestoreReclonePending (restoreReclones.pending non-empty) keeps the deployment API unstable until the post-restore reclones finish or a Held queue is resolved (playbook 20)."
 echo "A non-terminal plannedFailover phase, a planned-failover claim, or a hold (plannedHold non-null: automaticFailoverHeld status=True, status.plannedFailoverHold, or a ManualRecoveryRequired terminal marker) keeps it unstable: unstableReason PlannedFailover for a run in flight or its claim, AutomaticFailoverHeld for a hold; a hold needs a human acknowledgement (playbook 38)."
+echo "AwaitingPrimaryObservation holds deployment leases until the operator observes a unique writer or an administrator acknowledges the exact marker. RestoreDamagedPrimary requires repair or explicit acceptance (playbook 22). The deployment API remains authoritative for lease admission."
 echo "Degraded reason BootstrapFailed (a failed clone whose target does not replicate yet) keeps it unstable (unstableReason BootstrapFailed) until the site replicates or a new clone starts."
 echo "With admitDuringNonActiveRecovery=true, the deployment API GET (stable, unstableReason, nonActiveRecovery) is the authoritative answer; nonActiveSites lists candidates. A site is waived only when every default check it fails is waivable (unreachable, not replicating, an old primary's divergence or attributed own loss, being reattached, sourceConvergenceReason ProbeFailed, MutationFailed, GTIDDiverged or OwnTransactionsLost), its lastProbeAnswer is ReadOnly, and a divergentGtid it carries holds none of the active site's server_uuids. Still gating: a writable, Unknown or writable-answering site, restoreReclonePending, SourceMismatch, RestorePeerHold or ActiveProbeFailed, a replicationError on a core follower that is not waived, a clone (bootstrapping True) or BootstrapFailed, and any recovery on the active site (playbook 6)."
 
