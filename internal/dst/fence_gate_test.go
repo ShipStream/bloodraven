@@ -1,0 +1,101 @@
+package dst
+
+import (
+	"strings"
+	"testing"
+)
+
+// grantPolls returns the polls at which the operator cleared read_only on
+// site: the promotion's write grant.
+func grantPolls(events []Event, site string) []int {
+	var out []int
+	for _, e := range events {
+		if e.Kind == EvSetRO && e.Site == site && strings.Contains(e.Detail, "on=false") && (e.Actor == "" || e.Actor == ActorTM) {
+			out = append(out, e.Poll)
+		}
+	}
+	return out
+}
+
+// Issue #316: the primary loses the operator (and the operator loses it)
+// while it still reaches its peer. Before the fix the reachable peer kept
+// the primary's lease alive, the operator promoted the peer, and the old
+// primary fenced only once it learned the new active site from the peer:
+// both sites were writable in between.
+//
+// Now the operator publishes the demotion before it promotes, the peer
+// relays it, and the old primary fences itself first. The promotion waits
+// for that (the fence gate).
+func TestShapeA_OldPrimaryFencesBeforeThePeerIsPromoted(t *testing.T) {
+	const (
+		cutAt  = 10
+		lease  = 8
+		healAt = 70
+	)
+	trial := twoSiteHandTrial(lease, true, healAt,
+		Op{At: cutAt, Kind: OpPartOpSite, Site: "alpha"},
+	)
+	r := RunTrial(trial, true, nil)
+
+	grants := grantPolls(r.Events, "beta")
+	if len(grants) == 0 {
+		t.Fatalf("beta was never promoted\nevents:\n%s", formatEvents(r.Events))
+	}
+	var fencedBefore []int
+	for _, p := range fencePolls(r.Events, "alpha") {
+		if p > cutAt && p <= grants[0] {
+			fencedBefore = append(fencedBefore, p)
+		}
+	}
+	if len(fencedBefore) == 0 {
+		t.Fatalf("beta was promoted at poll %d while alpha, cut off from the operator but not from beta, had not fenced\nevents:\n%s",
+			grants[0], formatEvents(r.Events))
+	}
+	// The fence must land in an earlier poll than the grant, or earlier in
+	// the same one.
+	if fencedBefore[0] == grants[0] {
+		for _, e := range r.Events {
+			if e.Poll != grants[0] {
+				continue
+			}
+			if e.Kind == EvSetRO && e.Site == "beta" {
+				t.Fatalf("beta's write grant preceded alpha's fence in poll %d", grants[0])
+			}
+			if e.Kind == EvSidecarFence && e.Site == "alpha" {
+				break
+			}
+		}
+	}
+	for _, v := range r.Violations {
+		t.Errorf("violation: %s", v)
+	}
+	t.Logf("shape A: alpha fenced at %v, beta granted at %v", fencedBefore, grants)
+}
+
+// The same cut, but the old primary is crashed rather than partitioned:
+// nothing can report its fence, so the promotion waits out its operator
+// lease and the fence budget, and then goes ahead.
+func TestShapeA_CrashedOldPrimaryIsFailedOverFromAfterItsLease(t *testing.T) {
+	const (
+		crashAt = 10
+		lease   = 8
+		healAt  = 70
+	)
+	trial := twoSiteHandTrial(lease, true, healAt,
+		Op{At: crashAt, Kind: OpCrash, Site: "alpha", Fenced: true},
+	)
+	r := RunTrial(trial, true, nil)
+	grants := grantPolls(r.Events, "beta")
+	if len(grants) == 0 {
+		t.Fatalf("beta was never promoted\nevents:\n%s", formatEvents(r.Events))
+	}
+	if grants[0] < crashAt+lease {
+		t.Errorf("beta was promoted at poll %d, inside alpha's %d-poll operator lease from the crash at %d", grants[0], lease, crashAt)
+	}
+	if grants[0] >= healAt {
+		t.Errorf("beta was promoted only at poll %d, after the heal", grants[0])
+	}
+	for _, v := range r.Violations {
+		t.Errorf("violation: %s", v)
+	}
+}

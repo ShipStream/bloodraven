@@ -33,6 +33,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/metrics"
 	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -90,6 +91,9 @@ type managedTopology struct {
 	// lastCatchUpRefusalSeq is the Seq of the last
 	// PromotionRefusedCandidateBehind Event emitted.
 	lastCatchUpRefusalSeq uint64
+	// lastFenceWaitSeq is the Seq of the last
+	// FailoverAwaitingOldPrimaryFence Event emitted.
+	lastFenceWaitSeq uint64
 	// ownLossAnnounced is, by site, the own-loss report the last status
 	// write announced (emitOwnLossEvents). It takes the place of the
 	// stored status for the comparison once a write has happened: an
@@ -1863,6 +1867,19 @@ func (r *TopologyManagerRunner) Status(nn types.NamespacedName) (StatusResponse,
 		return StatusResponse{}, false
 	}
 	return mt.tm.Status(), true
+}
+
+// SidecarActiveSite answers a sidecar's /active-site request for the group
+// nn and records the report it carries (nil from a sidecar that predates
+// protocol 2). It returns false when no manager runs the group.
+func (r *TopologyManagerRunner) SidecarActiveSite(nn types.NamespacedName, report *sidecar.SidecarReport) (sidecar.ActiveSiteAnswer, bool) {
+	r.mu.RLock()
+	mt, ok := r.managers[nn]
+	r.mu.RUnlock()
+	if !ok {
+		return sidecar.ActiveSiteAnswer{}, false
+	}
+	return mt.tm.SidecarActiveSite(report), true
 }
 
 // AllStatuses returns a map of all active topology manager statuses.
@@ -3647,6 +3664,18 @@ func (r *TopologyManagerRunner) emitKeyringPromotionEvents(fg *v1beta1.MysqlFail
 			c.Candidate, c.OldPrimary, c.Candidate, c.MissingTransactions, c.Waited.Round(time.Millisecond), c.Reason,
 			catchUpOldPrimaryOutcomeText(c.OldPrimaryOutcome), c.RetryAt.UTC().Format(time.RFC3339))
 		mt.lastCatchUpRefusalSeq = c.Seq
+	}
+	if w := snap.OldPrimaryFenceWait; w != nil && w.Seq != mt.lastFenceWaitSeq {
+		if w.Blocked {
+			r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventFailoverBlockedOldPrimaryFenceFailed,
+				"emergency failover to %s held back: the old primary %s may still take writes, %s; it waits until its sidecar fences it",
+				w.Candidate, w.OldPrimary, w.Reason)
+		} else {
+			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventFailoverAwaitingOldPrimaryFence,
+				"emergency failover to %s held back until the old primary %s is fenced: it did not answer the operator's fence; %s",
+				w.Candidate, w.OldPrimary, w.Reason)
+		}
+		mt.lastFenceWaitSeq = w.Seq
 	}
 	if snap.BootstrapRefusedRestoreHold != mt.lastBootstrapRefusedRestoreHold {
 		if snap.BootstrapRefusedRestoreHold != "" {

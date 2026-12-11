@@ -167,6 +167,11 @@ func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate m
 				return "", f.refuseEmergencyFailover(ctx, candidateSite, oldPrimary, wasWritable, held, refusal, opts)
 			}
 		}
+		if !fenced && opts.OldPrimaryFenceGate != nil {
+			if p := opts.OldPrimaryFenceGate(); !p.proven {
+				return "", &OldPrimaryFenceUnprovenError{OldPrimarySite: opts.OldPrimarySite, Reason: p.reason, Blocked: p.blocked, RetryAt: p.retryAt}
+			}
+		}
 	}
 
 	// On candidate: WaitForRelayLogDrain (30s timeout).

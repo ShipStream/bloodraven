@@ -64,7 +64,11 @@ const (
 	// v8: the mysql container starts through mysqlLauncher in every group
 	// (issue #265). A pod rendered before it has no launcher, so a clone
 	// there keeps the recipient's server_uuid.
-	deploymentPodRenderVersion = "deployment-pod-render-v8-mysql-launcher"
+	//
+	// v9: the pod's containers share one process namespace and the sidecar
+	// runs as mysqld's user in every group, so the sidecar can kill a hung
+	// mysqld it must fence (issue #318).
+	deploymentPodRenderVersion = "deployment-pod-render-v9-sidecar-kills-mysqld"
 
 	// sidecarLivenessPath is the sidecar's liveness probe target. It must
 	// not depend on MySQL: the sidecar fences MySQL when MySQL misbehaves,
@@ -1816,22 +1820,23 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		sidecarEnv = append(sidecarEnv, mysqlTLSSidecarEnv(fg, site)...)
 		sidecarVolumeMounts = append(sidecarVolumeMounts, pitrFrags.SidecarVolumeMounts...)
 		sidecarSecurityContext := fg.Spec.ContainerSecurityContext.DeepCopy()
-		// The keyring file is mode 0600 owned by mysqld's uid so it is
-		// not world-readable inside the pod; the escrow agent has to run
-		// as that same uid to read it. Same defaulting rule as PITR:
-		// only fill in what the user left unset.
-		if pitr.inputs.Enabled || fg.Spec.EncryptionEnabled() {
-			if sidecarSecurityContext == nil {
-				sidecarSecurityContext = &corev1.SecurityContext{}
-			}
-			if sidecarSecurityContext.RunAsUser == nil {
-				uid := mysqlDataUID
-				sidecarSecurityContext.RunAsUser = &uid
-			}
-			if sidecarSecurityContext.RunAsGroup == nil {
-				gid := mysqlDataGID
-				sidecarSecurityContext.RunAsGroup = &gid
-			}
+		// The sidecar runs as mysqld's user: kill(2) of mysqld, which the
+		// fencing monitor needs when a fence does not land on a hung
+		// mysqld (issue #318), is allowed between processes of one uid.
+		// The keyring file is also mode 0600 owned by mysqld's uid, and
+		// PITR reads the binary logs. Only what the user left unset is
+		// filled in; a uid set in spec.containerSecurityContext applies to
+		// both containers.
+		if sidecarSecurityContext == nil {
+			sidecarSecurityContext = &corev1.SecurityContext{}
+		}
+		if sidecarSecurityContext.RunAsUser == nil {
+			uid := mysqlDataUID
+			sidecarSecurityContext.RunAsUser = &uid
+		}
+		if sidecarSecurityContext.RunAsGroup == nil {
+			gid := mysqlDataGID
+			sidecarSecurityContext.RunAsGroup = &gid
 		}
 		sidecarContainer := corev1.Container{
 			Name:  sidecarContainerName,
@@ -2039,6 +2044,9 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 				Containers:       append(containers, fg.Spec.ExtraContainers...),
 				Volumes:          volumes,
 				ImagePullSecrets: mysqlPodImagePullSecrets(fg),
+				// The sidecar kills a hung mysqld it must fence, which needs
+				// it to see mysqld's process (issue #318).
+				ShareProcessNamespace: boolPtr(true),
 				// Pod-level security context is applied verbatim from
 				// spec.podSecurityContext (opt-in; nil-by-default to
 				// preserve backward-compat with existing clusters whose
@@ -2888,7 +2896,27 @@ func CRConfigToTopologyConfig(fg *v1beta1.MysqlFailoverGroup) (TopologyConfig, e
 		ReadOnlyMaxLagSeconds:  fg.Spec.EffectiveReadOnlyMaxLagSeconds(),
 		SitePriorities:         sitePriorities,
 		DragonflyEnabled:       dragonflyEnabled(fg),
+		SidecarFence:           sidecarFenceTiming(fg),
 	}, nil
+}
+
+// sidecarFenceTiming is the fence timing the group's sidecars run with:
+// the rendered lease timeout and peer check interval, clamped as the
+// sidecar clamps them, and one peer per other site.
+func sidecarFenceTiming(fg *v1beta1.MysqlFailoverGroup) sidecar.FenceTiming {
+	lease := defaultSidecarLeaseTimeout
+	if fg.Spec.Sidecar.LeaseTimeout != nil {
+		lease = fg.Spec.Sidecar.LeaseTimeout.Duration
+	}
+	interval := defaultSidecarPeerCheckInterval
+	if fg.Spec.Sidecar.PeerCheckInterval != nil {
+		interval = fg.Spec.Sidecar.PeerCheckInterval.Duration
+	}
+	peers := len(fg.Spec.Sites) - 1
+	if peers < 0 {
+		peers = 0
+	}
+	return sidecar.NewFenceTiming(lease, interval, peers)
 }
 
 func (r *MysqlFailoverGroupReconciler) cleanupLegacyConfigMap(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pitr pitrRenderInputs) error {

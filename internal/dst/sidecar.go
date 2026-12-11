@@ -53,6 +53,7 @@ func (r *trialRunner) buildSidecars() {
 	for i, name := range r.trial.SiteNames {
 		r.sidecars[i] = r.newSidecar(name)
 	}
+	r.sidecarsStarted = true
 }
 
 func (r *trialRunner) newSidecar(site string) *simSidecar {
@@ -85,6 +86,13 @@ func (r *trialRunner) newSidecar(site string) *simSidecar {
 	// Run seeds the lease timestamps before its first tick; the harness
 	// drives Check directly, so it seeds them here instead.
 	s.monitor.SeedStartupGrace(r.clk.Now())
+	if !r.sidecarsStarted {
+		// The trial's first sidecars stand for ones that ran long before
+		// it, in contact with the operator: none has reported the operator
+		// down to a peer recently. A sidecar rebuilt after a crash is a
+		// restarted container and starts its run now.
+		s.monitor.SetRunningSinceForSim(r.clk.Now().Add(-time.Hour))
+	}
 	return s
 }
 
@@ -112,6 +120,7 @@ func (r *trialRunner) tickSidecars(ctx context.Context) {
 			r.sidecars[i] = r.newSidecar(name)
 		}
 		r.sidecars[i].monitor.Check(ctx)
+		r.sidecars[i].monitor.WatchdogCheck(ctx)
 	}
 }
 
@@ -332,11 +341,11 @@ func (t *simTransport) serveOperator(w *simResponse, u *url.URL) error {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return json.NewEncoder(w).Encode(map[string]string{"error": "no active topology managers"})
 		}
-		return json.NewEncoder(w).Encode(map[string]string{
-			"namespace":  q.Get("namespace"),
-			"group":      q.Get("group"),
-			"activeSite": t.r.tm.Status().ActiveSite,
-		})
+		var report *sidecar.SidecarReport
+		if rep, ok := sidecar.ParseSidecarReport(q); ok {
+			report = &rep
+		}
+		return json.NewEncoder(w).Encode(t.r.tm.SidecarActiveSite(report))
 	default:
 		return fmt.Errorf("dst: unmodeled operator endpoint %q", u.Path)
 	}
@@ -349,9 +358,14 @@ func (t *simTransport) serveOperator(w *simResponse, u *url.URL) error {
 func (t *simTransport) servePeer(w *simResponse, u *url.URL, peer string) error {
 	switch u.Path {
 	case "/peer/ping":
-		w.WriteHeader(http.StatusOK)
-		w.writeString("pong")
-		return nil
+		sc := t.r.sidecarFor(peer)
+		if sc == nil {
+			w.WriteHeader(http.StatusOK)
+			w.writeString("pong")
+			return nil
+		}
+		w.Header().Set("Content-Type", "application/json")
+		return json.NewEncoder(w).Encode(sc.monitor.PeerPing())
 	case "/peer/active-site":
 		sc := t.r.sidecarFor(peer)
 		if sc == nil {

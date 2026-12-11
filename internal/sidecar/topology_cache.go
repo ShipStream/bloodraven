@@ -10,19 +10,18 @@ import (
 //
 // The FencingMonitor writes the cache from two sources:
 //  1. Direct polls of the operator's /active-site endpoint.
-//  2. Peer-relayed reads via /peer/active-site on peer sidecars, used
-//     when this sidecar is partitioned from the operator but can still
-//     reach a peer that is not.
+//  2. Peer-relayed reads (/peer/ping from protocol 2 on, /peer/active-site
+//     before it), used when this sidecar is partitioned from the operator
+//     but can still reach a peer that is not.
 //
-// The Server reads the cache to serve /peer/active-site. The zero
-// value is "no cached view yet" — ActiveSite == "" and ObservedAt
-// is zero. That state is deliberately indistinguishable from a
-// sidecar that has never been told anything, so callers treat it as
-// "unknown, make no fencing decision".
+// The Server reads the cache to serve /peer/active-site and /peer/ping. The
+// zero value is "no cached view yet" — ActiveSite == "" and ObservedAt is
+// zero. That state is deliberately indistinguishable from a sidecar that has
+// never been told anything, so callers treat it as "unknown, make no fencing
+// decision".
 type TopologyCache struct {
-	mu         sync.RWMutex
-	activeSite string
-	observedAt time.Time
+	mu   sync.RWMutex
+	view TopologySnapshot
 }
 
 // TopologySnapshot is the on-the-wire shape of /peer/active-site
@@ -32,16 +31,31 @@ type TopologyCache struct {
 type TopologySnapshot struct {
 	ActiveSite string    `json:"activeSite"`
 	ObservedAt time.Time `json:"observedAt"`
+	// Demote is the site the operator's view demotes (ActiveSiteAnswer.Demote).
+	Demote string `json:"demote,omitempty"`
+	// Protocol is the FenceProtocol of the operator answer the view came
+	// from; 0 when it predates protocol 2, or was relayed by a peer that
+	// does. Only a protocol 2 view says anything by not demoting a site.
+	Protocol int `json:"protocol,omitempty"`
+	// AgeMs is set on the wire only: how long before the response the view
+	// was observed, on the sender's clock. Receivers prefer it to
+	// ObservedAt, which another node's clock skews.
+	AgeMs *int64 `json:"ageMs,omitempty"`
 }
 
-// Set unconditionally overwrites the cached view. Use for values
-// read directly from the operator — the operator is always
-// authoritative, so we never compare timestamps.
+// Set unconditionally overwrites the cached view with one that carries no
+// demotion and no protocol. Use for values read directly from the operator —
+// the operator is always authoritative, so we never compare timestamps.
 func (c *TopologyCache) Set(activeSite string, observedAt time.Time) {
+	c.SetView(TopologySnapshot{ActiveSite: activeSite, ObservedAt: observedAt})
+}
+
+// SetView unconditionally overwrites the cached view.
+func (c *TopologyCache) SetView(v TopologySnapshot) {
+	v.AgeMs = nil
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.activeSite = activeSite
-	c.observedAt = observedAt
+	c.view = v
 }
 
 // Adopt updates the cache only if observedAt is strictly newer
@@ -49,13 +63,18 @@ func (c *TopologyCache) Set(activeSite string, observedAt time.Time) {
 // prevents a stale peer from dragging our cache backwards and
 // avoids flapping when peers disagree briefly.
 func (c *TopologyCache) Adopt(activeSite string, observedAt time.Time) bool {
+	return c.AdoptView(TopologySnapshot{ActiveSite: activeSite, ObservedAt: observedAt})
+}
+
+// AdoptView is Adopt for a whole view.
+func (c *TopologyCache) AdoptView(v TopologySnapshot) bool {
+	v.AgeMs = nil
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !observedAt.After(c.observedAt) {
+	if !v.ObservedAt.After(c.view.ObservedAt) {
 		return false
 	}
-	c.activeSite = activeSite
-	c.observedAt = observedAt
+	c.view = v
 	return true
 }
 
@@ -64,5 +83,5 @@ func (c *TopologyCache) Adopt(activeSite string, observedAt time.Time) bool {
 func (c *TopologyCache) Snapshot() TopologySnapshot {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return TopologySnapshot{ActiveSite: c.activeSite, ObservedAt: c.observedAt}
+	return c.view
 }

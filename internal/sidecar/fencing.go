@@ -7,7 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,7 +29,8 @@ type Fencer interface {
 }
 
 // FencingMonitor polls Bloodraven and every peer sidecar, and self-
-// fences (sets super_read_only=ON) when one of two conditions holds:
+// fences (sets super_read_only=ON) a writable MySQL when one of these
+// holds:
 //
 //  1. Topology mismatch: the operator-authoritative active site
 //     disagrees with this sidecar's own site. Fires immediately,
@@ -37,20 +38,34 @@ type Fencer interface {
 //     after a failover while the operator is unreachable to it but
 //     reachable to the peer" gap (WISHLIST item #4).
 //
-//  2. Lease expiry: both the operator AND every peer are unreachable
-//     beyond leaseTimeout. The classic fallback for when the sidecar
-//     can't learn anything authoritative.
+//  2. Demotion: the operator's view (direct, or relayed by a peer) says
+//     an emergency failover is moving away from this site
+//     (ActiveSiteAnswer.Demote). The operator publishes that before it
+//     promotes anything, so the old primary fences before the peer can be
+//     writable (issue #316).
 //
-// Multi-site semantics for rule #2: the monitor tracks a per-peer
-// "last-seen" timestamp. The site is considered to have peer
-// connectivity as long as *any* peer answered within the lease
-// timeout. Self-fencing fires only when every peer is silent.
+//  3. Operator lease (topology mode): no operator answer naming this site
+//     active, directly or relayed by a peer, for longer than leaseTimeout,
+//     unless every peer reports that it cannot reach the operator either
+//     (an operator outage, during which nothing can be promoted, so the
+//     primary keeps serving). A reachable peer alone no longer keeps the
+//     site writable: the operator may be promoting that peer.
 //
-// Topology-aware fencing (rule #1) is only active when mySite,
-// namespace, and group are all non-empty AND a TopologyCache is
-// attached. Otherwise the monitor degrades to lease-only behavior,
-// which matches historical behavior and keeps single-site test
+//  4. Lease expiry (lease-only mode, without topology): both the operator
+//     AND every peer are unreachable beyond leaseTimeout.
+//
+// Topology-aware fencing (rules 1 to 3) is only active when mySite,
+// namespace, and group are all non-empty AND a TopologyCache is attached;
+// rule 3 also needs the operator's address. Otherwise the monitor degrades
+// to rule 4, which matches historical behavior and keeps single-site test
 // harnesses simple.
+//
+// When the fence must be in place and its super_read_only write does not
+// land, the monitor kills mysqld (WithKiller): a hung or stopped mysqld
+// would otherwise run its clients' queued statements the moment it
+// resumes, before any SQL fence (issue #318). The watchdog (RunWatchdog)
+// does the same on its own goroutine within FenceTiming.FenceBudget, so the
+// operator can rely on that bound whatever the main loop is waiting on.
 //
 // With WithSafetyNet, the monitor also finishes the startup safety net
 // when startup could not, and re-applies it after a long MySQL outage
@@ -58,27 +73,59 @@ type Fencer interface {
 // tick is bounded, so a hung mysqld costs the loop a few seconds per tick
 // and never stops it.
 type FencingMonitor struct {
-	mysql            Fencer
-	bloodravenAddr   string
-	peerAddrs        []string
-	checkInterval    time.Duration
-	leaseTimeout     time.Duration
+	mysql          Fencer
+	killer         MySQLDKiller
+	bloodravenAddr string
+	peerAddrs      []string
+	checkInterval  time.Duration
+	leaseTimeout   time.Duration
+	timing         FenceTiming
+
+	// mu guards the state the watchdog and the HTTP server read: the lease
+	// timestamps, the peer reports, the operator's reachability, what the
+	// monitor knows of mysqld, and safetyNetPending. Fields written only by
+	// the monitor goroutine and read by nobody else are not guarded. Tests
+	// that drive Check or evaluate directly may set guarded fields without
+	// it while nothing else runs.
+	mu               sync.Mutex
 	lastBloodravenOK time.Time
 	lastPeerOK       map[string]time.Time
-	// fenced is written by the monitor goroutine and read by the sidecar
-	// HTTP handler that reports self-fenced state, so it is atomic rather
-	// than a plain bool. fencePending is monitor-goroutine-only: it records
-	// an ambiguous SET whose confirmation probe also failed, so a later tick
-	// can resolve the outcome without attributing an older process's fence
-	// to this monitor.
+	peers            map[string]*peerState
+	// operatorReachable is whether the latest /active-site request was
+	// answered (true before the first); reachableSince is the start of the
+	// current run of answered requests: the first answered one after a
+	// failure, or the process's start.
+	operatorReachable bool
+	reachableSince    time.Time
+	// lastSeenWritable is true when the latest answered probe said
+	// read_only=OFF. A failed probe leaves it as it was: a mysqld that hung
+	// while writable may still commit. killArmed allows one kill until
+	// mysqld answers again, so a mysqld that is slow to start after a kill
+	// is not killed again. fenceState and fenceStateAt are the FenceReport.
+	lastSeenWritable bool
+	killArmed        bool
+	fenceState       FenceState
+	fenceStateAt     time.Time
+	// evictPending is set by a watchdog fence, which does not evict
+	// sessions; the next evaluate does.
+	evictPending bool
+
+	// fenced is written by the monitor and watchdog goroutines and read by
+	// the sidecar HTTP handler that reports self-fenced state, so it is
+	// atomic rather than a plain bool. fencePending is monitor-goroutine-
+	// only: it records an ambiguous SET whose confirmation probe also
+	// failed, so a later tick can resolve the outcome without attributing
+	// an older process's fence to this monitor.
 	fenced       atomic.Bool
 	fencePending bool
-	logger       *slog.Logger
-	httpClient   *http.Client
-	clock        clock.Clock
+	// writeMu serializes the fence writes of the monitor and the watchdog.
+	writeMu    sync.Mutex
+	logger     *slog.Logger
+	httpClient *http.Client
+	clock      clock.Clock
 
 	// Topology-aware fields. Populated by WithTopology; zero values
-	// disable rule #1 above. mySite/namespace/group are the identity
+	// disable rules 1 to 3 above. mySite/namespace/group are the identity
 	// this sidecar uses when hitting the operator's /active-site
 	// endpoint and when comparing against the cached authoritative
 	// answer.
@@ -93,12 +140,13 @@ type FencingMonitor struct {
 	// direct answer, as RunSafetyNet does at startup.
 	operatorAnswered   bool
 	operatorActiveSite string
+	operatorDemote     string
 
-	// Deferred safety net, populated by WithSafetyNet and owned by the
-	// monitor goroutine. safetyNetPending means the startup guarantee
-	// (super-fenced unless the operator confirms this site is active) is
-	// not established yet: RunSafetyNet could not reach MySQL, or MySQL
-	// has since been unreachable long enough to have restarted.
+	// Deferred safety net, populated by WithSafetyNet. safetyNetPending
+	// (guarded by mu) means the startup guarantee (super-fenced unless the
+	// operator confirms this site is active) is not established yet:
+	// RunSafetyNet could not reach MySQL, MySQL has since been unreachable
+	// long enough to have restarted, or the monitor killed mysqld.
 	// mysqlDownSince is when the current run of failed MySQL probes began,
 	// and is zero while MySQL answers.
 	safetyNetClearer SuperReadOnlyClearer
@@ -118,6 +166,25 @@ type FencingMonitor struct {
 	// latest progress: Run's start and the start and end of every Check.
 	// It is zero until the loop starts, and atomic because /livez reads it.
 	heartbeat atomic.Int64
+
+	// wdBusySince is when the watchdog first found the monitor holding
+	// writeMu while a fence is required. Watchdog goroutine only.
+	wdBusySince time.Time
+}
+
+// peerState is what the monitor last heard from one peer.
+type peerState struct {
+	// attestedAt is the start of the tick whose answer from this peer said
+	// it cannot reach the operator, and carried no demotion of this site.
+	// Zero when the peer's latest answer did not, or predates protocol 2.
+	// A missed answer leaves it as it was.
+	attestedAt time.Time
+	// site, fence and fenceAt are the peer's own report from its latest
+	// protocol 2 answer; fenceAt is when its state was last confirmed, on
+	// this sidecar's clock (the request's start, less the reported age).
+	site    string
+	fence   FenceState
+	fenceAt time.Time
 }
 
 // SuperReadOnlyClearer is the one write the deferred safety net needs
@@ -137,11 +204,24 @@ const (
 	// monitor goroutine, whatever http.Client was injected.
 	httpRequestTimeout = 2 * time.Second
 
-	// evaluateTimeout caps all MySQL work in one tick: the read_only
-	// probe, one super_read_only probe, and one fence or clear with its
-	// confirming read. Each step has its own shorter bound too; the cap
-	// keeps a tick bounded if a later change adds a step.
-	evaluateTimeout = 2*mysqlProbeTimeout + fenceTimeout + fenceProbeTimeout
+	// fenceWriteTimeout bounds a super_read_only write or clear issued by
+	// the monitor goroutine.
+	fenceWriteTimeout = 5 * time.Second
+
+	// evictionTimeout bounds the eviction of application sessions after a
+	// fence has landed.
+	evictionTimeout = 15 * time.Second
+
+	// evaluateNoFenceMax is the longest a tick's MySQL work takes when it
+	// does not fence: the read_only probe, then one super_read_only probe
+	// and one write with its confirming read (the safety net, or an
+	// ambiguous fence being resolved).
+	evaluateNoFenceMax = 2*mysqlProbeTimeout + fenceWriteTimeout + fenceProbeTimeout
+
+	// evaluateTimeout caps all MySQL work in one tick, eviction included.
+	// Each step has its own shorter bound too; the cap keeps a tick bounded
+	// if a later change adds a step.
+	evaluateTimeout = evaluateNoFenceMax + evictionTimeout
 
 	// safetyNetOutageRearm is how long MySQL must stay unreachable before
 	// the monitor re-arms the startup safety net. A mysqld gone this long
@@ -154,6 +234,9 @@ const (
 	// protection without the restart, and without the gap in which no
 	// fencing agent runs.
 	safetyNetOutageRearm = 30 * time.Second
+
+	// maxPeerPingBody bounds how much of a /peer/ping answer is read.
+	maxPeerPingBody = 64 << 10
 )
 
 // NewFencingMonitor creates a new FencingMonitor.
@@ -191,16 +274,22 @@ func NewFencingMonitorFull(
 			cleaned = append(cleaned, p)
 		}
 	}
+	peers := make(map[string]*peerState, len(cleaned))
+	for _, p := range cleaned {
+		peers[p] = &peerState{}
+	}
 	return &FencingMonitor{
 		mysql:          mysql,
 		bloodravenAddr: bloodravenAddr,
 		peerAddrs:      cleaned,
 		checkInterval:  checkInterval,
 		leaseTimeout:   leaseTimeout,
+		timing:         FenceTiming{LeaseTimeout: leaseTimeout, CheckInterval: checkInterval, Peers: len(cleaned)},
 		logger:         logger,
 		clock:          clk,
 		httpClient:     httpClient,
 		lastPeerOK:     make(map[string]time.Time, len(cleaned)),
+		peers:          peers,
 	}
 }
 
@@ -210,9 +299,9 @@ func NewFencingMonitorFull(
 //
 // mySite, namespace, and group identify this sidecar to the
 // operator's /active-site endpoint. cache is shared with the sidecar
-// HTTP server so peers can relay the view through /peer/active-site.
-// Passing "" for any identity field, or nil for cache, leaves
-// topology-aware fencing disabled and the monitor continues to use
+// HTTP server so peers can relay the view through /peer/ping and
+// /peer/active-site. Passing "" for any identity field, or nil for cache,
+// leaves topology-aware fencing disabled and the monitor continues to use
 // the lease-expiry rule only.
 func (f *FencingMonitor) WithTopology(mySite, namespace, group string, cache *TopologyCache) *FencingMonitor {
 	f.mySite = mySite
@@ -222,20 +311,81 @@ func (f *FencingMonitor) WithTopology(mySite, namespace, group string, cache *To
 	return f
 }
 
+// WithKiller lets the monitor kill mysqld when a required fence does not
+// land. Without it such a fence is reported as failed (FenceStateFailed).
+func (f *FencingMonitor) WithKiller(k MySQLDKiller) *FencingMonitor {
+	f.killer = k
+	return f
+}
+
 // topologyEnabled reports whether the monitor has everything it
 // needs to fetch and compare authoritative topology state.
 func (f *FencingMonitor) topologyEnabled() bool {
 	return f.topology != nil && f.mySite != "" && f.namespace != "" && f.group != ""
 }
 
-// topologyMismatch reports whether the cached authoritative view names an
-// active site other than this one (rule #1).
-func (f *FencingMonitor) topologyMismatch() (TopologySnapshot, bool) {
-	if !f.topologyEnabled() {
-		return TopologySnapshot{}, false
+// operatorLease reports whether rule 3 (the operator lease) replaces
+// rule 4: topology is enabled and there is an operator to hold it from.
+func (f *FencingMonitor) operatorLease() bool {
+	return f.topologyEnabled() && f.bloodravenAddr != ""
+}
+
+// Reasons the monitor must fence a writable MySQL (fenceReason).
+const (
+	fenceReasonMismatch     = "topologyMismatch"
+	fenceReasonDemoted      = "demoted"
+	fenceReasonOperatorLost = "operatorLeaseExpired"
+	fenceReasonLeaseExpired = "leaseExpired"
+)
+
+// fenceReason returns why a writable MySQL must be fenced now, or "".
+func (f *FencingMonitor) fenceReason(now time.Time) string {
+	if f.topologyEnabled() {
+		snap := f.topology.Snapshot()
+		if snap.ActiveSite != "" && snap.ActiveSite != f.mySite {
+			return fenceReasonMismatch
+		}
+		if snap.Demote == f.mySite {
+			return fenceReasonDemoted
+		}
 	}
-	snap := f.topology.Snapshot()
-	return snap, snap.ActiveSite != "" && snap.ActiveSite != f.mySite
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.operatorLease() {
+		if now.Sub(f.lastBloodravenOK) <= f.leaseTimeout || f.attestedLocked(now) {
+			return ""
+		}
+		return fenceReasonOperatorLost
+	}
+	bloodravenDown := now.Sub(f.lastBloodravenOK) > f.leaseTimeout
+	// Peers: if no peers are configured, treat peers as "down" so the
+	// operator-only signal drives fencing. Otherwise require *every*
+	// peer to be silent beyond the lease.
+	peersDown := true
+	if len(f.peerAddrs) > 0 {
+		latest := f.latestPeerSeenLocked()
+		peersDown = latest.IsZero() || now.Sub(latest) > f.leaseTimeout
+	}
+	if bloodravenDown && peersDown {
+		return fenceReasonLeaseExpired
+	}
+	return ""
+}
+
+// attestedLocked reports whether every peer recently reported that it
+// cannot reach the operator either. With no peers nothing attests.
+func (f *FencingMonitor) attestedLocked(now time.Time) bool {
+	if len(f.peerAddrs) == 0 {
+		return false
+	}
+	ttl := f.timing.AttestationTTL()
+	for _, addr := range f.peerAddrs {
+		p := f.peers[addr]
+		if p == nil || p.attestedAt.IsZero() || now.Sub(p.attestedAt) > ttl {
+			return false
+		}
+	}
+	return true
 }
 
 // WithSafetyNet enables the deferred startup safety net. Call once after
@@ -263,13 +413,27 @@ func (f *FencingMonitor) safetyNetEnabled() bool {
 // starts Run. It is a no-op while the safety net is disabled.
 func (f *FencingMonitor) ArmSafetyNet() {
 	if f.safetyNetEnabled() {
+		f.mu.Lock()
 		f.safetyNetPending = true
+		// The startup fence did not land, so mysqld may be writable and
+		// unresponsive: allow one kill if it must be fenced.
+		f.killArmed = true
+		f.mu.Unlock()
 	}
 }
 
-// SafetyNetPending reports whether the deferred safety net is armed. It is
-// not safe to call concurrently with Run.
-func (f *FencingMonitor) SafetyNetPending() bool { return f.safetyNetPending }
+// SafetyNetPending reports whether the deferred safety net is armed.
+func (f *FencingMonitor) SafetyNetPending() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.safetyNetPending
+}
+
+func (f *FencingMonitor) setSafetyNetPending(v bool) {
+	f.mu.Lock()
+	f.safetyNetPending = v
+	f.mu.Unlock()
+}
 
 func (f *FencingMonitor) beat() { f.heartbeat.Store(f.clock.Now().UnixNano()) }
 
@@ -302,7 +466,8 @@ func (f *FencingMonitor) Stalled() bool {
 }
 
 // SeedStartupGrace stamps every reachability signal as seen right now, so
-// rule #2 cannot fire until a full lease has elapsed since this call.
+// the lease rules cannot fire until a full lease has elapsed since this
+// call.
 //
 // Run does this before its first tick, which is the only thing that keeps a
 // freshly started sidecar from fencing its own primary on tick one: an
@@ -311,16 +476,41 @@ func (f *FencingMonitor) Stalled() bool {
 // instead of Run — deterministic harnesses — must call this first or they
 // are testing a monitor no production process ever is.
 //
-// The reachability timestamps this writes are owned by a single goroutine:
-// Run (or, in harnesses, whichever goroutine drives Check). They are
-// deliberately unsynchronized — the only cross-goroutine field on the
-// monitor is the atomic fenced flag — so SeedStartupGrace must not be
-// called concurrently with Run or Check.
+// The grace does not extend the operator's view of this site's lease: the
+// operator counts a sidecar's lease from the last answer it served, and a
+// restarted sidecar cannot have been served one later than its start.
+//
+// SeedStartupGrace must not be called concurrently with Run or Check.
 func (f *FencingMonitor) SeedStartupGrace(now time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lastBloodravenOK = now
 	for _, addr := range f.peerAddrs {
 		f.lastPeerOK[addr] = now
 	}
+	f.seedReachableLocked(now)
+}
+
+// seedReachableLocked starts the run of answered operator requests at the
+// process's start: before its first request fails, this process has never
+// reported the operator down to a peer.
+func (f *FencingMonitor) seedReachableLocked(since time.Time) {
+	if f.reachableSince.IsZero() {
+		f.operatorReachable = true
+		f.reachableSince = since
+	}
+}
+
+// SetRunningSinceForSim makes the monitor report that its operator
+// requests have all been answered since t, as a sidecar that was running
+// before a deterministic simulation started would. Call before the first
+// Check, and only from a simulation: a production sidecar's run starts at
+// its own start.
+func (f *FencingMonitor) SetRunningSinceForSim(t time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.operatorReachable = true
+	f.reachableSince = t
 }
 
 // Run starts the fencing monitor loop. Blocks until ctx is cancelled.
@@ -340,24 +530,42 @@ func (f *FencingMonitor) Run(ctx context.Context) {
 	}
 }
 
+// RunWatchdog runs WatchdogCheck every second until ctx is cancelled.
+// Start it after Run has seeded the startup grace.
+func (f *FencingMonitor) RunWatchdog(ctx context.Context) {
+	ticker := f.clock.NewTicker(watchdogInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C():
+			f.WatchdogCheck(ctx)
+		}
+	}
+}
+
 // Check performs a single fencing check cycle. Exported for deterministic testing.
 func (f *FencingMonitor) Check(ctx context.Context) {
 	f.beat()
 	defer f.beat()
 
+	start := f.clock.Now()
 	f.operatorAnswered = false
 	f.operatorActiveSite = ""
-	f.checkBloodraven(ctx)
-	if f.topologyEnabled() {
+	f.operatorDemote = ""
+	if f.operatorLease() {
+		// The /active-site answer is the operator contact rule 3 counts;
+		// /healthz answers from any operator replica, leader or not.
 		f.checkActiveSite(ctx)
+	} else {
+		f.checkBloodraven(ctx)
+		if f.topologyEnabled() {
+			f.checkActiveSite(ctx)
+		}
 	}
 	for _, addr := range f.peerAddrs {
-		f.checkPeer(ctx, addr)
-		// A peer's view is a relay of the operator's, so it only fills in
-		// when the operator did not answer this tick.
-		if f.topologyEnabled() && !f.operatorAnswered {
-			f.checkPeerTopology(ctx, addr)
-		}
+		f.checkPeer(ctx, addr, start)
 	}
 	f.evaluate(ctx)
 }
@@ -384,19 +592,26 @@ func (f *FencingMonitor) checkBloodraven(ctx context.Context) {
 	resp.Body.Close()
 
 	if resp.StatusCode == http.StatusOK {
+		f.mu.Lock()
 		f.lastBloodravenOK = f.clock.Now()
+		f.mu.Unlock()
 	}
 }
 
-func (f *FencingMonitor) checkPeer(ctx context.Context, addr string) {
+// checkPeer pings one peer. A protocol 2 peer answers with its PeerPing:
+// its relayed view of the operator, whether it reaches the operator, and its
+// own fence. A peer that predates it answers "pong", and its view is read
+// from /peer/active-site when the operator did not answer this tick.
+func (f *FencingMonitor) checkPeer(ctx context.Context, addr string, tickStart time.Time) {
 	if addr == "" {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, httpRequestTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, httpRequestTimeout)
 	defer cancel()
+	sent := f.clock.Now()
 	url := fmt.Sprintf("http://%s/peer/ping", addr)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
 		f.logger.Warn("fencing: failed to create peer request", "peer", addr, "error", err)
 		return
@@ -407,37 +622,220 @@ func (f *FencingMonitor) checkPeer(ctx context.Context, addr string) {
 		f.logger.Debug("fencing: peer unreachable", "peer", addr, "error", err)
 		return
 	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPeerPingBody))
 	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || readErr != nil {
+		return
+	}
 
-	if resp.StatusCode == http.StatusOK {
-		f.lastPeerOK[addr] = f.clock.Now()
+	var ping PeerPing
+	modern := json.Unmarshal(body, &ping) == nil && ping.Protocol >= FenceProtocol
+
+	f.mu.Lock()
+	f.lastPeerOK[addr] = f.clock.Now()
+	ps := f.peers[addr]
+	if ps == nil {
+		ps = &peerState{}
+		f.peers[addr] = ps
+	}
+	if !modern {
+		ps.attestedAt = time.Time{}
+		ps.site, ps.fence, ps.fenceAt = "", FenceStateUnknown, time.Time{}
+		f.mu.Unlock()
+		if f.topologyEnabled() && !f.operatorAnswered {
+			f.checkPeerTopology(ctx, addr)
+		}
+		return
+	}
+	ps.site = ping.Site
+	ps.fence = ping.Fence.State
+	ps.fenceAt = sent.Add(-time.Duration(ping.Fence.AgeMs) * time.Millisecond)
+	demotesMe := ping.View != nil && ping.View.Demote != "" && ping.View.Demote == f.mySite
+	if !ping.OperatorReachable && !demotesMe {
+		ps.attestedAt = tickStart
+	} else {
+		ps.attestedAt = time.Time{}
+	}
+	f.mu.Unlock()
+
+	if ping.View != nil && f.topologyEnabled() {
+		f.takePeerView(addr, *ping.View, sent)
 	}
 }
 
+// takePeerView applies a peer's relayed view. A protocol 2 view that names
+// this site active and does not demote it renews the operator lease from
+// the moment the peer observed it; any view is adopted into the cache when
+// the operator did not answer this tick and it is newer than the cache.
+//
+// The observation time is the request's start less the age the peer
+// reports, so it is never later than the true one, whatever the two clocks
+// read. A peer that sends no age is placed by its own clock, capped at now.
+func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent time.Time) {
+	if view.ActiveSite == "" && view.Demote == "" {
+		return
+	}
+	observed := view.ObservedAt
+	if view.AgeMs != nil {
+		observed = sent.Add(-time.Duration(*view.AgeMs) * time.Millisecond)
+	}
+	if observed.IsZero() {
+		return
+	}
+	// observedAt is the peer's clock. A view from our future (clock skew
+	// or a forged response) would otherwise outrank every later view and
+	// pin the cache, so it counts as observed now.
+	if now := f.clock.Now(); observed.After(now) {
+		observed = now
+	}
+	view.ObservedAt = observed
+
+	if f.operatorLease() && view.Protocol >= FenceProtocol && view.ActiveSite == f.mySite && view.Demote != f.mySite {
+		f.mu.Lock()
+		if observed.After(f.lastBloodravenOK) {
+			f.lastBloodravenOK = observed
+		}
+		f.mu.Unlock()
+	}
+	if f.operatorAnswered {
+		return
+	}
+	if f.topology.AdoptView(view) {
+		f.logger.Info("fencing: adopted active-site view from peer",
+			"peer", addr, "activeSite", view.ActiveSite, "observedAt", view.ObservedAt)
+	}
+}
+
+// Report is what this sidecar tells the operator with each /active-site
+// request: its fence state and the latest one each protocol 2 peer reported.
+func (f *FencingMonitor) Report() SidecarReport {
+	now := f.clock.Now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r := SidecarReport{
+		Site:     f.mySite,
+		Protocol: FenceProtocol,
+		Fence:    fenceReport(f.fenceState, f.fenceStateAt, now),
+	}
+	if f.operatorReachable && !f.reachableSince.IsZero() {
+		if ms := now.Sub(f.reachableSince).Milliseconds(); ms > 0 {
+			r.ReachableForMs = ms
+		}
+	}
+	for _, addr := range f.peerAddrs {
+		p := f.peers[addr]
+		if p == nil || p.site == "" || p.fenceAt.IsZero() {
+			continue
+		}
+		r.Peers = append(r.Peers, PeerFenceReport{Site: p.site, Fence: fenceReport(p.fence, p.fenceAt, now)})
+	}
+	return r
+}
+
+func fenceReport(state FenceState, at, now time.Time) FenceReport {
+	if at.IsZero() {
+		return FenceReport{State: FenceStateUnknown}
+	}
+	age := now.Sub(at).Milliseconds()
+	if age < 0 {
+		age = 0
+	}
+	return FenceReport{State: state, AgeMs: age}
+}
+
+// PeerPing is this sidecar's /peer/ping answer.
+func (f *FencingMonitor) PeerPing() PeerPing {
+	now := f.clock.Now()
+	f.mu.Lock()
+	p := PeerPing{
+		Protocol:          FenceProtocol,
+		Site:              f.mySite,
+		OperatorReachable: f.operatorReachable,
+		Fence:             fenceReport(f.fenceState, f.fenceStateAt, now),
+	}
+	f.mu.Unlock()
+	if f.topology != nil {
+		if v, ok := relayView(f.topology.Snapshot(), now); ok {
+			p.View = &v
+		}
+	}
+	return p
+}
+
+// relayView is a cached view as a peer receives it, with its age; false
+// when there is none to relay. A view without an active site is relayed
+// only when it demotes a site: while the operator fails over away from a
+// primary it cannot reach, it names no active site, and the demotion must
+// still reach the old primary through its peers.
+func relayView(snap TopologySnapshot, now time.Time) (TopologySnapshot, bool) {
+	if (snap.ActiveSite == "" && snap.Demote == "") || snap.ObservedAt.IsZero() {
+		return TopologySnapshot{}, false
+	}
+	age := now.Sub(snap.ObservedAt).Milliseconds()
+	if age < 0 {
+		age = 0
+	}
+	snap.AgeMs = &age
+	return snap, true
+}
+
 // checkActiveSite fetches the operator's authoritative view of the
-// current active site for this failover group. On success the cache
-// is overwritten (operator is always authoritative, so we never
-// compare timestamps here). Failures are silent — the cache ages
-// naturally and peer relays can keep it fresh.
+// current active site for this failover group, and reports this sidecar's
+// fence state with the request. On success the cache is overwritten
+// (operator is always authoritative, so we never compare timestamps here).
+// Failures are silent — the cache ages naturally and peer relays can keep
+// it fresh.
 func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	if f.bloodravenAddr == "" {
 		return
 	}
+	answer, ok := f.queryOperator(ctx)
+	f.mu.Lock()
+	if ok && !f.operatorReachable {
+		f.reachableSince = f.clock.Now()
+	}
+	f.operatorReachable = ok
+	f.mu.Unlock()
+	if !ok {
+		return
+	}
 
+	now := f.clock.Now()
+	f.operatorAnswered = true
+	f.operatorActiveSite = answer.ActiveSite
+	f.operatorDemote = answer.Demote
+	if answer.Demote != f.mySite && (answer.ActiveSite == "" || answer.ActiveSite == f.mySite) {
+		f.mu.Lock()
+		f.lastBloodravenOK = now
+		f.mu.Unlock()
+	}
+	// An answer without an active site (e.g. quorum not yet established)
+	// clears any older active-site view, so a stale cache cannot self-fence
+	// a newly promoted site during the promotion-confirmation gap.
+	f.topology.SetView(TopologySnapshot{
+		ActiveSite: answer.ActiveSite,
+		Demote:     answer.Demote,
+		Protocol:   answer.Protocol,
+		ObservedAt: now,
+	})
+}
+
+// queryOperator sends one /active-site request with this sidecar's report.
+func (f *FencingMonitor) queryOperator(ctx context.Context) (ActiveSiteAnswer, bool) {
 	ctx, cancel := context.WithTimeout(ctx, httpRequestTimeout)
 	defer cancel()
-	endpoint := fmt.Sprintf("http://%s/active-site?namespace=%s&group=%s",
-		f.bloodravenAddr, url.QueryEscape(f.namespace), url.QueryEscape(f.group))
+	report := f.Report()
+	endpoint := activeSiteURL(f.bloodravenAddr, f.namespace, f.group, &report)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		f.logger.Warn("fencing: failed to create active-site request", "error", err)
-		return
+		return ActiveSiteAnswer{}, false
 	}
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
 		f.logger.Debug("fencing: operator /active-site unreachable", "error", err)
-		return
+		return ActiveSiteAnswer{}, false
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -449,36 +847,24 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 		// mean no authoritative view available — not a fencing signal
 		// on its own. Log at debug.
 		f.logger.Debug("fencing: operator /active-site non-200", "status", resp.StatusCode)
-		return
+		return ActiveSiteAnswer{}, false
 	}
 
-	var body struct {
-		ActiveSite string `json:"activeSite"`
-	}
+	var body ActiveSiteAnswer
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		f.logger.Warn("fencing: decode /active-site response", "error", err)
-		return
+		return ActiveSiteAnswer{}, false
 	}
-	f.operatorAnswered = true
-	f.operatorActiveSite = body.ActiveSite
-	if body.ActiveSite == "" {
-		// Operator admits it has no active site (e.g. quorum not yet
-		// established). Clear any older active-site view so a stale
-		// cache cannot self-fence a newly promoted site during the
-		// promotion-confirmation gap.
-		f.topology.Set("", f.clock.Now())
-		return
-	}
-	f.topology.Set(body.ActiveSite, f.clock.Now())
+	return body, true
 }
 
-// checkPeerTopology asks a peer sidecar for its last-known authoritative
-// view of the active site. This is the partition-tolerant path: if
-// this sidecar's link to the operator is broken but a peer's link
-// still works, the peer's cache stays fresh and we can adopt it.
-// Adoption only happens when the peer's observedAt is strictly newer
-// than our own, so a stale peer never drags us backwards. Check skips
-// it in ticks where the operator answered.
+// checkPeerTopology asks a peer sidecar that predates protocol 2 for its
+// last-known authoritative view of the active site. This is the
+// partition-tolerant path: if this sidecar's link to the operator is
+// broken but a peer's link still works, the peer's cache stays fresh and
+// we can adopt it. Adoption only happens when the peer's observedAt is
+// strictly newer than our own, so a stale peer never drags us backwards.
+// Check skips it in ticks where the operator answered.
 func (f *FencingMonitor) checkPeerTopology(ctx context.Context, addr string) {
 	if addr == "" {
 		return
@@ -486,6 +872,7 @@ func (f *FencingMonitor) checkPeerTopology(ctx context.Context, addr string) {
 
 	ctx, cancel := context.WithTimeout(ctx, httpRequestTimeout)
 	defer cancel()
+	sent := f.clock.Now()
 	endpoint := fmt.Sprintf("http://%s/peer/active-site", addr)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -514,24 +901,15 @@ func (f *FencingMonitor) checkPeerTopology(ctx context.Context, addr string) {
 		f.logger.Warn("fencing: decode /peer/active-site response", "peer", addr, "error", err)
 		return
 	}
-	if snap.ActiveSite == "" || snap.ObservedAt.IsZero() {
+	if snap.ObservedAt.IsZero() && snap.AgeMs == nil {
 		return
 	}
-	// observedAt is the peer's clock. A view from our future (clock skew
-	// or a forged response) would otherwise outrank every later view and
-	// pin the cache, so it counts as observed now.
-	if now := f.clock.Now(); snap.ObservedAt.After(now) {
-		snap.ObservedAt = now
-	}
-	if f.topology.Adopt(snap.ActiveSite, snap.ObservedAt) {
-		f.logger.Info("fencing: adopted active-site view from peer",
-			"peer", addr, "activeSite", snap.ActiveSite, "observedAt", snap.ObservedAt)
-	}
+	f.takePeerView(addr, snap, sent)
 }
 
-// latestPeerSeen returns the most recent time at which any peer was
+// latestPeerSeenLocked returns the most recent time at which any peer was
 // observed healthy. Returns the zero time when no peers are configured.
-func (f *FencingMonitor) latestPeerSeen() time.Time {
+func (f *FencingMonitor) latestPeerSeenLocked() time.Time {
 	var latest time.Time
 	for _, t := range f.lastPeerOK {
 		if t.After(latest) {
@@ -539,6 +917,35 @@ func (f *FencingMonitor) latestPeerSeen() time.Time {
 		}
 	}
 	return latest
+}
+
+// observeMySQL records an answered read_only probe. A read-only answer is
+// reported as fenced only once super_read_only is confirmed
+// (confirmFenceForReport, the safety net, a fence write).
+func (f *FencingMonitor) observeMySQL(readOnly bool) {
+	now := f.clock.Now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastSeenWritable = !readOnly
+	f.killArmed = !readOnly
+	if readOnly {
+		f.fenceState = FenceStateReadOnly
+	} else {
+		f.fenceState = FenceStateWritable
+	}
+	f.fenceStateAt = now
+}
+
+// noteFenceState records a confirmed fence state.
+func (f *FencingMonitor) noteFenceState(s FenceState) {
+	now := f.clock.Now()
+	f.mu.Lock()
+	f.fenceState = s
+	f.fenceStateAt = now
+	if s.Proves() {
+		f.lastSeenWritable = false
+	}
+	f.mu.Unlock()
 }
 
 func (f *FencingMonitor) evaluate(ctx context.Context) {
@@ -549,13 +956,16 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 	readOnly, err := f.probeReadOnly(ctx)
 	if err != nil {
 		f.noteMySQLUnreachable()
+		// A required fence that cannot be written is the watchdog's: it
+		// kills mysqld if it was writable.
 		f.logger.Warn("fencing: could not check read_only status", "error", err)
 		return
 	}
 	f.noteMySQLReachable()
+	f.observeMySQL(readOnly)
 	promoted := f.sawReadOnly && !readOnly
 	f.sawReadOnly = readOnly
-	if f.safetyNetPending && f.resolveSafetyNet(ctx, readOnly) {
+	if f.SafetyNetPending() && f.resolveSafetyNet(ctx, readOnly) {
 		return
 	}
 	if f.fencePending {
@@ -567,6 +977,7 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 		f.fencePending = false
 		if superReadOnly {
 			f.fenced.Store(true)
+			f.noteFenceState(FenceStateFenced)
 			f.logger.Warn("SELF-FENCING: previously unconfirmed super_read_only write is now confirmed")
 			f.logger.Error("SELF-FENCED: super_read_only=ON has been set, only Bloodraven can restore")
 			return
@@ -574,15 +985,17 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 	}
 	if f.fenced.Load() {
 		if readOnly {
+			f.evictAfterWatchdogFence(ctx)
+			f.confirmFenceForReport(ctx)
 			return
 		}
 		// Writability after a self-fence means an actor with SUPER
 		// privileges restored it — by contract ("only Bloodraven can
 		// restore") that is the operator promoting or re-asserting this
 		// site. Treat the restore as fresh evidence of controller
-		// intervention and grant a full lease window before rule #2 can
-		// fire again, exactly like process startup. Without this reset
-		// the monitor re-evaluates against pre-outage timestamps and
+		// intervention and grant a full lease window before the lease
+		// rules can fire again, exactly like process startup. Without this
+		// reset the monitor re-evaluates against pre-outage timestamps and
 		// instantly re-fences a freshly promoted primary whose operator
 		// is driving MySQL but not yet reachable through its auxiliary
 		// Service (endpoint readiness lags an operator restart), wedging
@@ -604,6 +1017,7 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 		f.rearm()
 	}
 	if readOnly {
+		f.confirmFenceForReport(ctx)
 		return
 	}
 
@@ -617,47 +1031,199 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 		}
 	}
 
-	// Rule #1 — topology mismatch. If the cached authoritative
-	// active site is known and disagrees with our site, fence
-	// immediately. This catches the "stale primary returns from a
-	// partition to find the operator has failed over to the peer"
-	// scenario even when the peer is reachable (peer reachability
-	// alone would otherwise keep rule #2 quiet).
-	if snap, mismatch := f.topologyMismatch(); mismatch {
+	reason := f.fenceReason(f.clock.Now())
+	switch reason {
+	case "":
+		return
+	case fenceReasonMismatch:
+		// Rule #1 — topology mismatch. If the cached authoritative
+		// active site is known and disagrees with our site, fence
+		// immediately. This catches the "stale primary returns from a
+		// partition to find the operator has failed over to the peer"
+		// scenario even when the peer is reachable.
+		snap := f.topology.Snapshot()
 		f.logger.Error("SELF-FENCING: topology mismatch — operator-authoritative active site disagrees with our site, setting super_read_only=ON",
 			"site", f.mySite,
 			"authoritativeActiveSite", snap.ActiveSite,
 			"observedAt", snap.ObservedAt,
 		)
-		f.doFence(ctx)
+	case fenceReasonDemoted:
+		snap := f.topology.Snapshot()
+		f.logger.Error("SELF-FENCING: the operator is failing over away from this site, setting super_read_only=ON",
+			"site", f.mySite,
+			"activeSite", snap.ActiveSite,
+			"observedAt", snap.ObservedAt,
+		)
+	case fenceReasonOperatorLost:
+		f.mu.Lock()
+		lastOK := f.lastBloodravenOK
+		f.mu.Unlock()
+		f.logger.Error("SELF-FENCING: no operator answer naming this site active within the lease timeout, and not every peer reports the operator down, setting super_read_only=ON",
+			"site", f.mySite,
+			"bloodravenLastOk", lastOK,
+			"peers", f.peerAddrs,
+			"leaseTimeout", f.leaseTimeout,
+		)
+	default:
+		f.mu.Lock()
+		lastOK, latestPeer := f.lastBloodravenOK, f.latestPeerSeenLocked()
+		f.mu.Unlock()
+		f.logger.Error("SELF-FENCING: Bloodraven and every peer unreachable beyond lease timeout, setting super_read_only=ON",
+			"bloodravenLastOk", lastOK,
+			"latestPeerOk", latestPeer,
+			"peers", f.peerAddrs,
+			"leaseTimeout", f.leaseTimeout,
+		)
+	}
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	if !f.doFence(ctx) {
+		f.kill(reason)
+	}
+}
+
+// confirmFenceForReport reads super_read_only on a read-only MySQL while a
+// fence is required, so the report to the operator can prove the fence. A
+// site that need not fence reports read-only without the extra read.
+func (f *FencingMonitor) confirmFenceForReport(ctx context.Context) {
+	if f.fenceReason(f.clock.Now()) == "" {
 		return
 	}
+	superReadOnly, err := f.probeSuperReadOnly(ctx)
+	if err != nil || !superReadOnly {
+		return
+	}
+	f.noteFenceState(FenceStateFenced)
+}
 
-	// Rule #2 — lease expiry on every reachability signal.
+// evictAfterWatchdogFence evicts application sessions after a fence the
+// watchdog set, which evicts nothing itself: its write must finish within
+// its own short bound. See doFence for why eviction is not retried.
+func (f *FencingMonitor) evictAfterWatchdogFence(ctx context.Context) {
+	f.mu.Lock()
+	pending := f.evictPending
+	f.evictPending = false
+	f.mu.Unlock()
+	if !pending {
+		return
+	}
+	evictCtx, cancel := context.WithTimeout(ctx, evictionTimeout)
+	defer cancel()
+	if killed, err := f.mysql.KillConnections(evictCtx); err != nil {
+		f.logger.Warn("SELF-FENCING: failed to kill connections after fencing", "error", err, "count", killed)
+	} else {
+		f.logger.Info("SELF-FENCING: killed app connections", "count", killed)
+	}
+}
+
+// WatchdogCheck fences or kills a writable mysqld that must be fenced. It
+// does not wait for the monitor's next tick: the operator's emergency
+// failover gate counts on the fence being in place within
+// FenceTiming.FenceBudget of the moment it is required (a lease expiry, or
+// a demotion the monitor learned). It writes super_read_only with a short
+// bound and kills mysqld when the write does not land. RunWatchdog calls it
+// every second; deterministic harnesses call it directly.
+func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
+	if !f.topologyEnabled() {
+		return
+	}
 	now := f.clock.Now()
-	bloodravenDown := now.Sub(f.lastBloodravenOK) > f.leaseTimeout
-
-	// Peers: if no peers are configured, treat peers as "down" so the
-	// operator-only signal drives fencing. Otherwise require *every*
-	// peer to be silent beyond the lease.
-	peersDown := true
-	if len(f.peerAddrs) > 0 {
-		latest := f.latestPeerSeen()
-		peersDown = latest.IsZero() || now.Sub(latest) > f.leaseTimeout
-	}
-
-	if !bloodravenDown || !peersDown {
+	reason := f.fenceReason(now)
+	if reason == "" {
+		f.wdBusySince = time.Time{}
 		return
 	}
+	f.mu.Lock()
+	armed := f.lastSeenWritable || f.killArmed
+	f.mu.Unlock()
+	if !armed {
+		f.wdBusySince = time.Time{}
+		return
+	}
+	if !f.writeMu.TryLock() {
+		// The monitor is writing (its own fence, or a safety net write),
+		// bounded by fenceWriteTimeout. A write that outlasts that and the
+		// watchdog's own bound has not landed in time.
+		if f.wdBusySince.IsZero() {
+			f.wdBusySince = now
+			return
+		}
+		if now.Sub(f.wdBusySince) >= watchdogFenceTimeout {
+			f.logger.Error("SELF-FENCING: fence write did not finish in time; killing mysqld",
+				"site", f.mySite, "reason", reason)
+			f.kill(reason)
+			f.wdBusySince = time.Time{}
+		}
+		return
+	}
+	defer f.writeMu.Unlock()
+	f.wdBusySince = time.Time{}
 
-	f.logger.Error("SELF-FENCING: Bloodraven and every peer unreachable beyond lease timeout, setting super_read_only=ON",
-		"bloodravenLastOk", f.lastBloodravenOK,
-		"latestPeerOk", f.latestPeerSeen(),
-		"peers", f.peerAddrs,
-		"leaseTimeout", f.leaseTimeout,
-	)
+	f.logger.Error("SELF-FENCING: watchdog setting super_read_only=ON",
+		"site", f.mySite, "reason", reason)
+	wctx, cancel := context.WithTimeout(ctx, watchdogFenceTimeout)
+	err := f.mysql.SetSuperReadOnly(wctx)
+	cancel()
+	if err == nil {
+		f.fenced.Store(true)
+		f.noteFenceState(FenceStateFenced)
+		f.mu.Lock()
+		f.evictPending = true
+		f.mu.Unlock()
+		f.logger.Error("SELF-FENCED: super_read_only=ON has been set, only Bloodraven can restore")
+		return
+	}
+	f.logger.Error("SELF-FENCING: watchdog super_read_only write failed; killing mysqld",
+		"site", f.mySite, "reason", reason, "error", err)
+	f.kill(reason)
+}
 
-	f.doFence(ctx)
+// kill ends mysqld after a required fence did not land. A killed mysqld
+// restarts read_only=ON, and the armed safety net adds super_read_only once
+// it answers, unless the operator confirms this site active again. kill
+// does nothing when no kill is armed: mysqld was not seen writable, or it
+// was already killed and has not answered since.
+func (f *FencingMonitor) kill(reason string) {
+	f.mu.Lock()
+	armed := f.lastSeenWritable || f.killArmed
+	f.mu.Unlock()
+	if !armed {
+		return
+	}
+	if f.killer == nil {
+		f.noteFenceState(FenceStateFailed)
+		f.logger.Error("SELF-FENCING FAILED: the fence did not land and this sidecar cannot kill mysqld",
+			"site", f.mySite, "reason", reason)
+		return
+	}
+	n, err := f.killer.KillMySQLD()
+	if err != nil && n == 0 {
+		f.noteFenceState(FenceStateFailed)
+		f.logger.Error("SELF-FENCING FAILED: could not kill mysqld",
+			"site", f.mySite, "reason", reason, "error", err)
+		return
+	}
+	state := FenceStateKilled
+	if n == 0 {
+		state = FenceStateAbsent
+	}
+	f.fenced.Store(true)
+	f.mu.Lock()
+	f.fenceState = state
+	f.fenceStateAt = f.clock.Now()
+	f.lastSeenWritable = false
+	f.killArmed = false
+	f.mu.Unlock()
+	if f.safetyNetEnabled() {
+		f.setSafetyNetPending(true)
+	}
+	if n == 0 {
+		f.logger.Error("SELF-FENCED: no mysqld process is running; it restarts read-only",
+			"site", f.mySite, "reason", reason)
+		return
+	}
+	f.logger.Error("SELF-FENCED: killed mysqld; it restarts read-only",
+		"site", f.mySite, "reason", reason, "processes", n, "error", err)
 }
 
 // rearm grants a full lease window and drops the cached active-site view,
@@ -667,10 +1233,12 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 // not adopted afterwards (TopologyCache.Adopt needs a newer observation).
 func (f *FencingMonitor) rearm() {
 	now := f.clock.Now()
+	f.mu.Lock()
 	f.lastBloodravenOK = now
 	for addr := range f.lastPeerOK {
 		f.lastPeerOK[addr] = now
 	}
+	f.mu.Unlock()
 	if f.topologyEnabled() {
 		f.topology.Set("", now)
 	}
@@ -696,6 +1264,13 @@ func (f *FencingMonitor) noteMySQLUnreachable() {
 	if f.mysqlDownSince.IsZero() {
 		f.mysqlDownSince = f.clock.Now()
 	}
+	// A killed mysqld that is still down stays killed: refresh the state so
+	// the operator sees it is current.
+	f.mu.Lock()
+	if f.fenceState == FenceStateKilled || f.fenceState == FenceStateAbsent {
+		f.fenceStateAt = f.clock.Now()
+	}
+	f.mu.Unlock()
 }
 
 // noteMySQLReachable ends a run of failed MySQL probes. If the run lasted
@@ -710,10 +1285,10 @@ func (f *FencingMonitor) noteMySQLReachable() {
 	}
 	down := f.clock.Now().Sub(f.mysqlDownSince)
 	f.mysqlDownSince = time.Time{}
-	if down < safetyNetOutageRearm || !f.safetyNetEnabled() || f.safetyNetPending || f.fencePending {
+	if down < safetyNetOutageRearm || !f.safetyNetEnabled() || f.SafetyNetPending() || f.fencePending {
 		return
 	}
-	f.safetyNetPending = true
+	f.setSafetyNetPending(true)
 	f.logger.Warn("safety net: MySQL was unreachable long enough to have restarted; re-arming",
 		"unreachableFor", down, "threshold", safetyNetOutageRearm)
 }
@@ -721,15 +1296,15 @@ func (f *FencingMonitor) noteMySQLReachable() {
 // resolveSafetyNet finishes an armed safety net on a tick where MySQL
 // answered. It applies RunSafetyNet's rule to the state MySQL is in now:
 // super-fenced, unless the operator itself confirms on this tick that this
-// site is active. A peer-relayed view is not enough, the same as at
-// startup. It returns true when it handled the tick and false to hand the
-// tick to the normal rules.
+// site is active and does not demote it. A peer-relayed view is not enough,
+// the same as at startup. It returns true when it handled the tick and
+// false to hand the tick to the normal rules.
 //
-// While armed, the safety net takes precedence over the lease rule, since
-// it fences in every case the lease rule would. The exception is a
-// writable instance whose authoritative view names another active site:
-// that is rule #1, which also evicts sessions and records the self-fence.
-// The tick goes to rule #1 rather than fencing twice.
+// While armed, the safety net takes precedence over the lease rules, since
+// it fences in every case they would. The exception is a writable instance
+// whose authoritative view names another active site or demotes it: that
+// is rule #1 or #2, which also evicts sessions and records the self-fence.
+// The tick goes to them rather than fencing twice.
 //
 // The fence here does not evict sessions or set self_fenced, the same as
 // RunSafetyNet. Eviction on a site the operator has not ruled on could kill
@@ -744,7 +1319,7 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 		return true
 	}
 
-	if f.operatorAnswered && f.operatorActiveSite == f.mySite {
+	if f.operatorAnswered && f.operatorActiveSite == f.mySite && f.operatorDemote != f.mySite {
 		switch {
 		case !readOnly && !superReadOnly:
 			f.logger.Info("safety net: operator confirms this is the active site; MySQL is already writable",
@@ -754,34 +1329,41 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 				"site", f.mySite)
 		default:
 			f.logger.Info("safety net: this is the active site, clearing super_read_only", "site", f.mySite)
-			clearCtx, cancel := context.WithTimeout(ctx, fenceTimeout)
-			defer cancel()
-			if err := f.safetyNetClearer.ClearSuperReadOnly(clearCtx); err != nil {
+			f.writeMu.Lock()
+			clearCtx, cancel := context.WithTimeout(ctx, fenceWriteTimeout)
+			err := f.safetyNetClearer.ClearSuperReadOnly(clearCtx)
+			cancel()
+			f.writeMu.Unlock()
+			if err != nil {
 				f.logger.Error("safety net: failed to clear super_read_only on active site", "error", err)
 				return true
 			}
 		}
-		f.safetyNetPending = false
+		f.setSafetyNetPending(false)
 		return true
 	}
 
 	if superReadOnly {
-		f.safetyNetPending = false
+		f.setSafetyNetPending(false)
+		f.noteFenceState(FenceStateFenced)
 		f.logger.Info("safety net: super_read_only=ON confirmed; staying fenced",
 			"site", f.mySite, "activeSite", f.operatorActiveSite, "operatorAnswered", f.operatorAnswered)
 		return true
 	}
 
 	if !readOnly && !f.fenced.Load() {
-		if _, mismatch := f.topologyMismatch(); mismatch {
-			f.safetyNetPending = false
+		if reason := f.fenceReason(f.clock.Now()); reason == fenceReasonMismatch || reason == fenceReasonDemoted {
+			f.setSafetyNetPending(false)
 			return false
 		}
 	}
 
-	fenceCtx, cancel := context.WithTimeout(ctx, fenceTimeout)
-	defer cancel()
-	if err := f.mysql.SetSuperReadOnly(fenceCtx); err != nil {
+	f.writeMu.Lock()
+	fenceCtx, cancel := context.WithTimeout(ctx, fenceWriteTimeout)
+	err = f.mysql.SetSuperReadOnly(fenceCtx)
+	cancel()
+	f.writeMu.Unlock()
+	if err != nil {
 		// As in doFence, an error means the outcome is unknown, so ask the
 		// server. Anything short of a confirmed fence stays armed and is
 		// retried on the next tick.
@@ -791,24 +1373,12 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 			return true
 		}
 	}
-	f.safetyNetPending = false
+	f.setSafetyNetPending(false)
+	f.noteFenceState(FenceStateFenced)
 	f.logger.Info("safety net: set super_read_only=ON after MySQL became reachable",
 		"site", f.mySite, "activeSite", f.operatorActiveSite, "operatorAnswered", f.operatorAnswered)
 	return true
 }
-
-// fenceTimeout bounds the whole fence sequence — the super_read_only
-// write and the connection eviction that follows it — because both run
-// on the monitor's own goroutine. Either one blocking on an unresponsive
-// server would stop every subsequent fencing check for this site,
-// indefinitely, and losing the tick loop is worse than losing this
-// attempt: a fence that times out is retried on the next tick, whereas a
-// wedged loop never fences again.
-//
-// Chosen well above a healthy sequence (one SET GLOBAL plus a handful of
-// KILLs against local MySQL) and well below the point where a stalled
-// monitor stops mattering.
-const fenceTimeout = 20 * time.Second
 
 // fenceProbeTimeout bounds the read that resolves an ambiguous fence
 // write. Short: it runs after the fence sequence already spent its own
@@ -818,12 +1388,22 @@ const fenceProbeTimeout = 5 * time.Second
 
 // doFence performs the actual SET GLOBAL super_read_only=ON +
 // KILL-app-connections step and flips the fenced flag. Separated so
-// both fencing rules share the same write sequence.
-func (f *FencingMonitor) doFence(ctx context.Context) {
-	fenceCtx, cancelFence := context.WithTimeout(ctx, fenceTimeout)
-	defer cancelFence()
-
-	if err := f.mysql.SetSuperReadOnly(fenceCtx); err != nil {
+// every fencing rule shares the same write sequence. It reports whether
+// the fence is known to be in place; false means the write failed or its
+// outcome is unknown, and the caller may kill mysqld. The caller holds
+// writeMu.
+//
+// The write and the eviction are bounded separately (fenceWriteTimeout,
+// evictionTimeout), because both run on the monitor's own goroutine.
+// Either one blocking on an unresponsive server would stop every
+// subsequent fencing check for this site, and losing the tick loop is
+// worse than losing this attempt: a fence that times out is retried on the
+// next tick (or ends in a kill), whereas a wedged loop never fences again.
+func (f *FencingMonitor) doFence(ctx context.Context) bool {
+	writeCtx, cancelWrite := context.WithTimeout(ctx, fenceWriteTimeout)
+	err := f.mysql.SetSuperReadOnly(writeCtx)
+	cancelWrite()
+	if err != nil {
 		// A write that reports an error may still have landed. Cancelling
 		// the context tears down the client connection; it does not roll
 		// back a SET GLOBAL the server already applied, and the same is
@@ -840,29 +1420,30 @@ func (f *FencingMonitor) doFence(ctx context.Context) {
 		if probeErr != nil {
 			f.fencePending = true
 			f.logger.Error("SELF-FENCING: super_read_only write outcome is unconfirmed; will probe again", "error", err, "probeError", probeErr)
-			return
+			return false
 		}
 		if !landed {
 			f.logger.Error("SELF-FENCING FAILED: could not set super_read_only", "error", err)
-			return
+			return false
 		}
 		// The fence holds, so record it and emit the terminal event. The
-		// eviction is skipped deliberately: fenceCtx is spent, every KILL
-		// on it would fail immediately, and eviction is cleanup on a fence
-		// that already holds — the same surviving-session cost documented
-		// below for a partial eviction, with the same bound (reads only).
+		// eviction is skipped deliberately: the connection that carried
+		// the write failed, and eviction is cleanup on a fence that already
+		// holds — the same surviving-session cost documented below for a
+		// partial eviction, with the same bound (reads only).
 		f.fenced.Store(true)
+		f.noteFenceState(FenceStateFenced)
 		f.logger.Warn("SELF-FENCING: super_read_only write failed but the fence is in place; skipping connection eviction",
 			"error", err)
 		f.logger.Error("SELF-FENCED: super_read_only=ON has been set, only Bloodraven can restore")
-		return
+		return true
 	}
 	// The fence *is* super_read_only=ON, so record it the moment that
 	// write lands rather than after the eviction below. Eviction is
-	// cleanup on a fence that already holds, and it runs under the shared
-	// fenceTimeout below — a site draining a slow KILL would otherwise
-	// report self_fenced=false while demonstrably fenced.
+	// cleanup on a fence that already holds — a site draining a slow KILL
+	// would otherwise report self_fenced=false while demonstrably fenced.
 	f.fenced.Store(true)
+	f.noteFenceState(FenceStateFenced)
 
 	// KillConnections reports a partial eviction as (killed>0, err): the
 	// sessions it could identify are gone, but it could not enumerate or
@@ -883,13 +1464,16 @@ func (f *FencingMonitor) doFence(ctx context.Context) {
 	// Draining phase; emergency failover and autonomous self-fence recovery
 	// use spec.connectionDrainTimeout. Do not retry from the sidecar — only
 	// the operator can prove that no promotion session is in flight.
-	if killed, err := f.mysql.KillConnections(fenceCtx); err != nil {
+	evictCtx, cancelEvict := context.WithTimeout(ctx, evictionTimeout)
+	defer cancelEvict()
+	if killed, err := f.mysql.KillConnections(evictCtx); err != nil {
 		f.logger.Warn("SELF-FENCING: failed to kill connections after fencing", "error", err, "count", killed)
 	} else {
 		f.logger.Info("SELF-FENCING: killed app connections", "count", killed)
 	}
 
 	f.logger.Error("SELF-FENCED: super_read_only=ON has been set, only Bloodraven can restore")
+	return true
 }
 
 // fenceLanded reports whether super_read_only is in place after a fence
@@ -920,4 +1504,9 @@ func (f *FencingMonitor) fenceLanded(ctx context.Context) (bool, error) {
 // rearmed. Safe to call from any goroutine.
 func (f *FencingMonitor) IsFenced() bool {
 	return f.fenced.Load()
+}
+
+// activeSiteURL is the /active-site URL for a request carrying report.
+func activeSiteURL(addr, namespace, group string, report *SidecarReport) string {
+	return fmt.Sprintf("http://%s/active-site?%s", addr, ActiveSiteQuery(namespace, group, report).Encode())
 }

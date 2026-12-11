@@ -251,7 +251,7 @@ kubectl annotate mysqlfailovergroup <group> -n <namespace> \
 
 Verify `DeploymentLeaseRevoked` and renewals reporting `OperatorRevoked`. Revocation does not roll back DDL, kill the client, or itself change topology generation. Planned failover, ordered update, and restore-in-place can proceed after holds end and normal preflight passes. Emergency failover, returning-primary fencing, and primary reassertion never wait on a hold. Never delete the leader-election Lease.
 
-For an isolated writable site, probe `/status` (`self_fenced`) and `/peer/active-site`, not `/fencing`. Keep the effective timeout `max(configured leaseTimeout, 3s, 3 * max(peerCheckInterval, 1s)) < 60s` for a 60s DNS TTL and allow additional margin for monitor ticks, network timeouts, and SQL fence completion. A reachable peer can prevent lease-expiry fencing, but a fresh conflicting authoritative topology triggers immediate fencing without waiting for expiry.
+For an isolated writable site, probe `/status` (`self_fenced`), `/peer/active-site` and `/peer/ping` (`sidecar-probe.sh ... ping`), not `/fencing`. Keep the effective timeout `max(configured leaseTimeout, 3s, 3 * max(peerCheckInterval, 1s)) < 60s` for a 60s DNS TTL; the watchdog fences within about 5s of expiry. A reachable peer keeps a primary writable past its lease only while every peer reports the operator unreachable too (`operatorReachable: false`). A fresh conflicting authoritative topology, or a demotion of the site, triggers immediate fencing without waiting for expiry.
 
 ---
 
@@ -2068,3 +2068,33 @@ The operator then auto-clones the site from the active site. It unseals the site
 - Do not copy files into the data directory, or delete some of them, to get past `data directory has files in it`. Replace the claim.
 - Do not patch `status.encryptionAtRest` to unseal the site. The clone's own unseal is what makes the roll safe and binds it to the clone.
 - Do not use `Recreate` while another site with a running mysqld is in `driftSites`: it restarts that site too, the active one included.
+
+## 54. Emergency failover held back until the old primary is fenced
+
+### Symptoms
+
+- Normal Event `FailoverAwaitingOldPrimaryFence`, or Warning `FailoverBlockedOldPrimaryFenceFailed` when blocked: `emergency failover to <candidate> held back until the old primary <site> is fenced: ...`.
+- Operator WARN `emergency failover: demoting the old primary before promoting; its sidecar fences it`, then WARN (ERROR with `blocked=true`) `emergency failover waits for the old primary's fence` with a `reason`.
+- The group is `NoPrimary` or `SiteUnhealthy` with no promotion yet.
+
+### Cause
+
+The old primary did not answer the operator's fence, so nothing the operator sent proves it stopped taking writes: it may have lost only the operator (issue #316) or its `mysqld` may hang with client statements queued (issue #318). The operator demoted it in every `/active-site` answer, the sidecars relay that, and the old primary's sidecar fences it or kills `mysqld`. The operator promotes once a sidecar reports the old primary `fenced`, `killed` or `absent`, or once its operator lease must have run out: `sidecar.leaseTimeout` + about 10s after the decision. After an operator restart or outage the wait can be longer (about 45s with the defaults), because the replica's sidecar reported the operator down meanwhile, which could have kept an isolated old primary writable.
+
+### Diagnostic steps
+
+1. Read `reason`: `no sidecar has received the demotion yet` (no sidecar reaches the operator's `/active-site`; check the auxiliary Service and NetworkPolicy), `waiting until <time> ...` (bounded; wait), or `blocked` (the old primary's sidecar reports `failed`).
+2. `bash ./.agents/skills/bloodraven-doctor/scripts/sidecar-probe.sh -n <namespace> <group> ping` on every site: the candidate's sidecar should show `operatorReachable: true` and a `view` with `demote: <old primary>`; the old primary's, if it answers, its `fence.state`.
+3. For `blocked`: the old primary's sidecar logs (`SELF-FENCING FAILED: could not kill mysqld`, with the error). Check that the pod has `shareProcessNamespace: true` and that the `sidecar` and `mysql` containers run as the same uid (`kubectl get pod <pod> -o jsonpath='{.spec.shareProcessNamespace} {.spec.containers[*].securityContext}'`). A pod rendered by an operator before this protection has neither, until the group rolls.
+
+### Safe remediation
+
+- Bounded wait: nothing to do; the failover proceeds at the deadline or sooner.
+- Blocked: with approval, stop the old primary's pod (`kubectl delete pod <pod> --grace-period=0`, or scale its site down). A `mysqld` that is not running proves the fence: its sidecar reports `absent`, or the replacement pod's sidecar reports `fenced`. Then let the group roll onto the current pod template.
+- No sidecar received the demotion: restore the sidecars' path to the operator's auxiliary Service. Until then the operator cannot rule out that the old primary still takes writes.
+
+### What NOT to do
+
+- Do not make the replica writable by hand while the old primary may still take writes: that is the dual-writable window the wait exists to prevent, and every transaction the old primary commits meanwhile becomes divergent.
+- Do not lower `sidecar.leaseTimeout` mid-incident to shorten the wait: the sidecars apply the new value only when their pods roll.
+- Do not restart or kill the old primary's sidecar: it is the agent that fences it.

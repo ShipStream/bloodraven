@@ -678,7 +678,11 @@ func newAuxMuxWithLogger(runner *controller.TopologyManagerRunner, hub *platform
 			return
 		}
 		nn := types.NamespacedName{Namespace: ns, Name: group}
-		status, found := runner.Status(nn)
+		var report *sidecar.SidecarReport
+		if rep, ok := sidecar.ParseSidecarReport(r.URL.Query()); ok {
+			report = &rep
+		}
+		answer, found := runner.SidecarActiveSite(nn, report)
 		if !found {
 			if len(runner.AllStatuses()) == 0 {
 				rw.WriteHeader(http.StatusServiceUnavailable)
@@ -689,11 +693,8 @@ func newAuxMuxWithLogger(runner *controller.TopologyManagerRunner, hub *platform
 			json.NewEncoder(rw).Encode(map[string]string{"error": "failover group not found"})
 			return
 		}
-		json.NewEncoder(rw).Encode(map[string]string{
-			"namespace":  ns,
-			"group":      group,
-			"activeSite": status.ActiveSite,
-		})
+		answer.Namespace, answer.Group = ns, group
+		json.NewEncoder(rw).Encode(answer)
 	})))
 	// Retention requires GTID lower bounds from every retained backup. Legacy
 	// clients receive no cutoff, preventing unsafe time-only deletion during skew.

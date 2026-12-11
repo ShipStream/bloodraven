@@ -16,6 +16,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -113,6 +114,9 @@ type trialRunner struct {
 	// sidecars are the per-site fencing actors (sidecar.go). Each wraps a
 	// real sidecar.FencingMonitor.
 	sidecars []*simSidecar
+	// sidecarsStarted is set once the trial's first sidecars are built;
+	// later ones are restarted containers.
+	sidecarsStarted bool
 	// sidecarTick rotates deterministic sidecar execution order so peer-relay
 	// races are sampled from every site first, rather than permanently
 	// privileging declaration order.
@@ -301,6 +305,16 @@ func (r *trialRunner) setup(capture bool) {
 		RecoveryThreshold: 2,
 		FailoverCooldown:  int64(time.Duration(t.CooldownSec) * time.Second),
 		SitePriorities:    t.Priorities,
+	}
+	if t.SidecarTopology {
+		// The emergency failover gate needs the sidecars' operator lease,
+		// which only topology-aware sidecars hold. The sim sidecars run
+		// with these durations unclamped (newSidecar), and so does the gate.
+		r.cfg.SidecarFence = sidecar.FenceTiming{
+			LeaseTimeout:  time.Duration(t.SidecarLeasePolls) * simPollInterval,
+			CheckInterval: simPollInterval,
+			Peers:         len(t.SiteNames) - 1,
+		}
 	}
 
 	if t.SeedHistory {
