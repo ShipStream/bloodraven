@@ -50,6 +50,9 @@ type TrialResult struct {
 	// Rollout is the paced-rollout fleet's report; nil unless the trial is
 	// a rollout trial.
 	Rollout *RolloutResult
+	// RestoreGuard is the restore-guard crash-table trial's report; nil
+	// unless the trial is a restore-guard trial.
+	RestoreGuard *RestoreGuardResult
 }
 
 // Failed reports whether any invariant was violated.
@@ -240,6 +243,9 @@ func (s *simFailoverStore) RecordFailoverState(ctx context.Context, rec controll
 func RunTrial(trial Trial, capture bool, handler slog.Handler) (result TrialResult) {
 	if trial.Rollout.Enabled {
 		return runRolloutTrial(trial, capture, handler)
+	}
+	if trial.RestoreGuard.Enabled {
+		return runRestoreGuardTrial(trial, capture, handler)
 	}
 	if handler == nil {
 		handler = slog.DiscardHandler
