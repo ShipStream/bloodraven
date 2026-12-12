@@ -210,6 +210,8 @@ This course is separately licensed; see the notice in the page footer.
 
 ### Old-primary recovery, divergence, reclone
 
+<!-- bloodraven:allow-legacy-tokens:start -->
+
 | # | Claim | Value / verbatim quote | Source | Angle |
 |---|---|---|---|---|
 | 76 | Recovery states are exactly three strings plus a bare `""` backoff marker: `RecoveryInProgress`, `RecoveryBlocked` (the site holds transactions the primary lacks) and `RecloneRequired` (the site lacks transactions it issued itself and holds nothing the primary lacks) | `RecoveryStateInProgress SiteRecoveryState = "RecoveryInProgress"`; `RecoveryStateBlocked SiteRecoveryState = "RecoveryBlocked"`; `RecoveryStateRecloneRequired SiteRecoveryState = "RecloneRequired"` | `api/v1beta1/types.go:1214-1226`; `internal/controller/topology.go:6754, 6913` | A1 |
@@ -234,6 +236,8 @@ This course is separately licensed; see the notice in the page footer.
 | 278 | The failover picker refuses a candidate whose data regressed — empty `gtid_executed` in a group that has held data, or a set not containing `promotionGtidExecuted` — and logs it at ERROR; with no candidate left nothing promotes and the decision is re-evaluated every 10 s | `tm.logger.Error("failover picker: refusing candidate whose data regressed", …)`; `func promotionDataRegression(candidate mysql.GTIDSet, lastPromotionRaw string, groupHasData bool) string` | `internal/controller/topology.go:3605-3694, 6040-6066`; `site/content/docs/8.observability/7.log-schema.md` | A1 |
 | 280 | A clone is verified, not assumed: the operator requires a new `Completed` row in the recipient's `performance_schema.clone_status` and a non-empty `GTID_EXECUTED`; otherwise the bootstrap fails (`Bootstrapping=False/BootstrapFailed` and `Degraded=True/BootstrapFailed`, `bootstrap failed`) and the recipient is re-fenced; a successful clone ends at `Bootstrapping=False/NotBootstrapping` | `if verifyErr := tm.verifyCloneOutcome(ctx, primary, replica, prevClone); verifyErr != nil { … replica.SetSuperReadOnly(probeCtx, true) … }`; `c.Status, c.Reason, c.Message = metav1.ConditionFalse, v1beta1.ReasonBootstrapFailed, label+" failed"` | `internal/controller/topology.go:5886-5894, 5930-5988`; `internal/controller/runner.go:3556-3570` | A1 |
 | 95 | `CLONE INSTANCE` statement and `spec.cloneTimeout` default `1h` (a duration, bounded 1m..24h, applied to MySQL in whole seconds rounded up) | `fmt.Sprintf("CLONE INSTANCE FROM '%s'@'%s':3306 IDENTIFIED BY '%s'", …)` + `" REQUIRE SSL"` when TLS; `// +kubebuilder:default="1h0m0s"` | `internal/mysql/clone.go:26-71`; `api/v1beta1/types.go:149-159` | A1 |
+
+<!-- bloodraven:allow-legacy-tokens:end -->
 
 ### Durability and RPO
 
