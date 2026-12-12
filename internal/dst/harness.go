@@ -380,11 +380,31 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 	// empty site, so no clone goroutine can start and determinism holds.
 	// simChecker's clone methods error loudly if that assumption breaks.
 	bootstrap := controller.NewBootstrapController(r.logger)
+	var updater *controller.UpdateController
+	var uClk *quiesceClock
+	if r.pl != nil {
+		uClk = newQuiesceClock(r.clk)
+		updater = controller.NewUpdateControllerWithClock(fc, r.logger, uClk)
+		updater.SetTickIntervalForTest(time.Second)
+		updater.SetRolledSiteTimeoutForTest(5 * time.Second)
+		updater.SetHandoffOptionsForSim(controller.HandoffOptions{
+			PreFenceCatchUp:  5 * time.Second,
+			CatchUp:          5 * time.Second,
+			PollInterval:     time.Second,
+			SourceLossWindow: 5 * time.Second,
+			Clock:            uClk,
+		})
+	}
 	tm := controller.NewTopologyManagerWithClock(
-		r.cfg, checkers, fc, nil, bootstrap,
+		r.cfg, checkers, fc, updater, bootstrap,
 		controller.BootstrapConfig{ReplUser: "repl", ReplPassword: "sim-pw"},
 		r.tainter, r.hub, r.dns, r.logger, r.clk,
 	)
+	if r.pl != nil {
+		r.pl.updaterClocks[tm] = uClk
+		tm.SetSimYieldForSim(r.pl.yield)
+		tm.SetCrossSiteRetryObserverForSim(r.pl.mon.noteCrossSiteRetry)
+	}
 	tm.SetSleepForTest(func(time.Duration) {})
 	// PITR archiving is "enabled" only while a reclone wait is scripted
 	// (OpRecloneWait); otherwise the source answers disabled and a reclone

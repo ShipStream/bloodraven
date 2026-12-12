@@ -10,6 +10,7 @@ import (
 	"time"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
@@ -28,6 +29,7 @@ const UpdatePhaseNone UpdatePhase = ""
 type UpdateController struct {
 	failover *FailoverController
 	logger   *slog.Logger
+	clock    clock.Clock
 
 	// Recheck the active site's live drift before fencing it. An online
 	// filesystem expansion can finish while followers are being rolled.
@@ -304,14 +306,31 @@ func (e *PodNotReadyError) Unwrap() error { return e.Err }
 
 // NewUpdateController creates a new UpdateController.
 func NewUpdateController(failover *FailoverController, logger *slog.Logger) *UpdateController {
+	return NewUpdateControllerWithClock(failover, logger, clock.RealClock{})
+}
+
+// NewUpdateControllerWithClock creates an UpdateController with an injectable
+// clock, for tests and simulations that drive time themselves.
+func NewUpdateControllerWithClock(failover *FailoverController, logger *slog.Logger, clk clock.Clock) *UpdateController {
+	if clk == nil {
+		clk = clock.RealClock{}
+	}
 	return &UpdateController{
 		failover:          failover,
 		logger:            logger,
+		clock:             clk,
 		tickInterval:      5 * time.Second,
 		failFastDuration:  30 * time.Second,
 		primaryLossWindow: defaultActivePrimaryLossWindow,
 		rolledSiteTimeout: 5 * time.Minute,
 	}
+}
+
+func (u *UpdateController) clk() clock.Clock {
+	if u.clock == nil {
+		return clock.RealClock{}
+	}
+	return u.clock
 }
 
 // IsUpdating returns true if an ordered update is in progress.
@@ -771,7 +790,9 @@ func (u *UpdateController) handoffCandidateWritable(ctx context.Context, candida
 	var lastErr error
 	for attempt := 0; attempt < handoffWritableProbeAttempts; attempt++ {
 		if attempt > 0 {
-			time.Sleep(u.handoffOptions().withDefaults().PollInterval)
+			t := u.clk().NewTimer(u.handoffOptions().withDefaults().PollInterval)
+			<-t.C()
+			t.Stop()
 		}
 		var ro bool
 		lastErr = withMySQLSafetyTimeout(probeCtx, func(c context.Context) error {
@@ -794,6 +815,9 @@ func (u *UpdateController) handoffOptions() HandoffOptions {
 	opts := u.handoff
 	if opts.SourceLossWindow <= 0 {
 		opts.SourceLossWindow = u.primaryLossWindow
+	}
+	if opts.Clock == nil {
+		opts.Clock = u.clk()
 	}
 	return opts
 }
@@ -1016,10 +1040,18 @@ func withMySQLSafetyTimeoutValue[T any](ctx context.Context, read func(context.C
 type primaryWatch struct {
 	primary mysql.Checker
 	window  time.Duration
+	clock   clock.Clock
 
 	mu         sync.Mutex
 	writableAt time.Time
 	last       string
+}
+
+// watchClockProvider is an optional interface implemented by test/DST clocks
+// so primaryWatch's background timer can be tracked separately from the main
+// updater goroutine's timers. RealClock does not implement it.
+type watchClockProvider interface {
+	WatchClock() clock.Clock
 }
 
 // newPrimaryWatch starts a watch of primary, taken as writable now; nil
@@ -1032,14 +1064,18 @@ func (u *UpdateController) newPrimaryWatch(primary mysql.Checker) *primaryWatch 
 	if window <= 0 {
 		window = defaultActivePrimaryLossWindow
 	}
-	return &primaryWatch{primary: primary, window: window, writableAt: time.Now(), last: "not probed yet"}
+	clk := u.clk()
+	if p, ok := clk.(watchClockProvider); ok {
+		clk = p.WatchClock()
+	}
+	return &primaryWatch{primary: primary, window: window, clock: clk, writableAt: clk.Now(), last: "not probed yet"}
 }
 
 // remaining is the time left before the primary counts as lost.
 func (w *primaryWatch) remaining() time.Duration {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return time.Until(w.writableAt.Add(w.window))
+	return w.writableAt.Add(w.window).Sub(w.clock.Now())
 }
 
 func (w *primaryWatch) lostErr() error {
@@ -1084,7 +1120,7 @@ func (w *primaryWatch) check(ctx context.Context) error {
 	case a.err == nil && !a.readOnly:
 		// Confirmed when the answer arrives: a slow probe does not use up
 		// the window it confirms.
-		w.writableAt, w.last = time.Now(), "writable"
+		w.writableAt, w.last = w.clock.Now(), "writable"
 	case a.err == nil:
 		w.last = "read_only=ON"
 	default:
@@ -1097,22 +1133,29 @@ func (w *primaryWatch) check(ctx context.Context) error {
 	return nil
 }
 
-// waitUntil waits until next, or until the window closes when that is
-// sooner, and returns ctx's error when ctx ends first.
-func (w *primaryWatch) waitUntil(ctx context.Context, next time.Time) error {
-	d := time.Until(next)
+// newTimerUntil creates a timer for next, or for when the window closes when
+// that is sooner; returns nil when the deadline has already passed.
+func (w *primaryWatch) newTimerUntil(next time.Time) clock.Timer {
+	d := next.Sub(w.clock.Now())
 	if left := w.remaining(); left < d {
 		d = left
 	}
 	if d <= 0 {
+		return nil
+	}
+	return w.clock.NewTimer(d)
+}
+
+// waitTimer waits on t (nil: returns ctx.Err() immediately) or ctx.Done().
+func (w *primaryWatch) waitTimer(ctx context.Context, t clock.Timer) error {
+	if t == nil {
 		return ctx.Err()
 	}
-	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-t.C:
+	case <-t.C():
 		return nil
 	}
 }
@@ -1129,14 +1172,18 @@ func (u *UpdateController) whileWatching(ctx context.Context, watch *primaryWatc
 	lost := make(chan error, 1)
 	done := make(chan struct{})
 	watched := make(chan struct{})
+	// Create the first timer synchronously before spawning the watch goroutine
+	// so deterministic fake-clock tests see it registered before fn starts.
+	next := watch.clock.Now().Add(u.tickInterval)
+	firstTimer := watch.newTimerUntil(next)
 	go func() {
 		defer close(watched)
 		// Probes start on a fixed cadence, one tick after the previous
 		// one started, not a tick after it answered: a slow probe does
 		// not delay the next.
-		next := time.Now().Add(u.tickInterval)
+		t := firstTimer
 		for {
-			if err := watch.waitUntil(fnCtx, next); err != nil {
+			if err := watch.waitTimer(fnCtx, t); err != nil {
 				return
 			}
 			select {
@@ -1144,7 +1191,7 @@ func (u *UpdateController) whileWatching(ctx context.Context, watch *primaryWatc
 				return
 			default:
 			}
-			next = time.Now().Add(u.tickInterval)
+			next = watch.clock.Now().Add(u.tickInterval)
 			if err := watch.check(fnCtx); err != nil {
 				if errors.Is(err, errActivePrimaryLost) {
 					lost <- err
@@ -1152,6 +1199,7 @@ func (u *UpdateController) whileWatching(ctx context.Context, watch *primaryWatc
 				}
 				return
 			}
+			t = watch.newTimerUntil(next)
 		}
 	}()
 	err := fn(fnCtx)
@@ -1291,7 +1339,8 @@ func (u *UpdateController) waitForRolled(ctx context.Context, target UpdateTarge
 	want string, mysqlReady func() bool) error {
 	var pod PodReadiness
 	var podErr error
-	deadline := time.Now().Add(timeout)
+	clk := u.clk()
+	deadline := clk.Now().Add(timeout)
 	for {
 		ready := mysqlReady()
 		podReady := true
@@ -1305,17 +1354,19 @@ func (u *UpdateController) waitForRolled(ctx context.Context, target UpdateTarge
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if time.Now().After(deadline) {
+		if clk.Now().After(deadline) {
 			if !podReady {
 				return &PodNotReadyError{Site: target.Name, Pod: pod.Pod, Reason: podVerdictReason(pod, podErr),
 					Rolled: true, Waited: timeout, Err: podErr}
 			}
 			return fmt.Errorf("timeout waiting for %s", want)
 		}
+		t := clk.NewTimer(u.tickInterval)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return ctx.Err()
-		case <-time.After(u.tickInterval):
+		case <-t.C():
 		}
 	}
 }
@@ -1502,8 +1553,9 @@ func (u *UpdateController) waitForReplicaReady(ctx context.Context, standby Upda
 			failFastThreshold = 1
 		}
 	}
-	deadline := time.Now().Add(timeout)
-	ticker := time.NewTicker(u.tickInterval)
+	clk := u.clk()
+	deadline := clk.Now().Add(timeout)
+	ticker := clk.NewTicker(u.tickInterval)
 	defer ticker.Stop()
 
 	// writableObservations counts ticks where we confirmed the standby is
@@ -1559,22 +1611,23 @@ func (u *UpdateController) waitForReplicaReady(ctx context.Context, standby Upda
 			}
 		}
 
-		if time.Now().After(deadline) {
+		if clk.Now().After(deadline) {
 			return fmt.Errorf("timeout waiting for replica to be ready")
 		}
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-ticker.C():
 		}
 	}
 }
 
 // waitForSiteReady waits for a site to be reachable.
 func (u *UpdateController) waitForSiteReady(ctx context.Context, checker mysql.Checker, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	ticker := time.NewTicker(u.tickInterval)
+	clk := u.clk()
+	deadline := clk.Now().Add(timeout)
+	ticker := clk.NewTicker(u.tickInterval)
 	defer ticker.Stop()
 
 	for {
@@ -1583,14 +1636,14 @@ func (u *UpdateController) waitForSiteReady(ctx context.Context, checker mysql.C
 			return nil
 		}
 
-		if time.Now().After(deadline) {
+		if clk.Now().After(deadline) {
 			return fmt.Errorf("timeout waiting for site to be ready")
 		}
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-ticker.C():
 		}
 	}
 }

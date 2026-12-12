@@ -21,6 +21,9 @@ type FailoverController struct {
 	// catchUpSleep, when set, replaces the wait between the catch-up
 	// gate's probes (SetCatchUpSleepForSim).
 	catchUpSleep func(ctx context.Context, d time.Duration) error
+	// simYield, when set (DST only), yields inside promote outside all locks.
+	// Nil in production.
+	simYield func(point string)
 }
 
 // NewFailoverController creates a new FailoverController.
@@ -84,6 +87,11 @@ func (f *FailoverController) rotateBinlog(ctx context.Context, c binlogFlusher, 
 		clk = clock.RealClock{}
 	}
 	start := clk.Now()
+	if err := ctx.Err(); err != nil {
+		fields := append([]any{"site", site, "durationMs", clk.Since(start).Milliseconds()}, attrs...)
+		f.logger.Warn(r.failed, append(fields, "timedOut", false, "error", err)...)
+		return false
+	}
 	// The timer exists before the flush starts: a simulated flush advances
 	// a fake clock from inside the call.
 	timer := clk.NewTimer(BinlogRotationTimeout)
@@ -256,6 +264,9 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 		f.logger.Warn("failed to record promotion GTID", "error", err)
 	}
 	f.rotateBinlog(ctx, candidate, candidateSite, promotionRotation)
+	if f.simYield != nil {
+		f.simYield(YieldPromotionMidForSim + ":" + candidateSite)
+	}
 	// Clear super_read_only (may have been set by sidecar fencing or previous state).
 	if err := candidate.SetSuperReadOnly(ctx, false); err != nil {
 		return "", err

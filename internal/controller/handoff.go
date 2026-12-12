@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
@@ -72,6 +73,21 @@ type HandoffOptions struct {
 	// SourceSite names the source in the log lines about its binary log
 	// rotation.
 	SourceSite string
+	// Clock bounds the handoff's catch-up budgets and poll intervals. Nil
+	// falls back to the FailoverController's clock.
+	Clock clock.Clock
+}
+
+func (f *FailoverController) handoffClk(opts HandoffOptions) clock.Clock {
+	if opts.Clock != nil {
+		return opts.Clock
+	}
+	return f.clk()
+}
+
+func isRealClock(clk clock.Clock) bool {
+	_, ok := clk.(clock.RealClock)
+	return ok
 }
 
 func (o HandoffOptions) withDefaults() HandoffOptions {
@@ -130,6 +146,7 @@ func (o HandoffOptions) withDefaults() HandoffOptions {
 // writes, so the source stays fenced.
 func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, source mysql.Checker, candidateSite string, opts HandoffOptions) (string, error) {
 	opts = opts.withDefaults()
+	clk := f.handoffClk(opts)
 
 	var sourceReadOnly bool
 	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
@@ -146,7 +163,11 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 	// Everything before the fence (both reads and the catch-up wait) shares
 	// one PreFenceCatchUp deadline, so a slow candidate cannot hold the
 	// update, and with it emergency failover, for longer than that.
-	preFenceCtx, cancelPreFence := context.WithTimeout(ctx, opts.PreFenceCatchUp)
+	preFenceDeadline := clk.Now().Add(opts.PreFenceCatchUp)
+	preFenceCtx, cancelPreFence := ctx, func() {}
+	if isRealClock(clk) {
+		preFenceCtx, cancelPreFence = context.WithTimeout(ctx, opts.PreFenceCatchUp)
+	}
 	defer cancelPreFence()
 	// Candidate first, then source: a transaction the candidate applies
 	// between the two reads is already in the source's set when the source
@@ -165,10 +186,7 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 			"candidate", candidateSite, "extraTransactions", divergent.Transactions, "extraGtid", divergent.Gtid)
 		return "", fmt.Errorf("maintenance handoff: %w", divergent)
 	}
-	remaining := opts.PreFenceCatchUp
-	if deadline, ok := preFenceCtx.Deadline(); ok {
-		remaining = max(time.Until(deadline).Round(time.Millisecond), 0)
-	}
+	remaining := max(preFenceDeadline.Sub(clk.Now()).Round(time.Millisecond), 0)
 	if err := f.waitForCandidateGTIDs(preFenceCtx, candidate, source, current, remaining, opts); err != nil {
 		return "", f.refuseHandoff(candidateSite,
 			fmt.Errorf("maintenance handoff: candidate %s did not reach the source GTID set before fencing: %w", candidateSite, err))
@@ -176,7 +194,11 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 
 	// The fenced phase: fence, evict, read the fenced set and prove
 	// catch-up, all against one deadline that starts with the fence.
-	fencedCtx, cancelFenced := context.WithTimeout(ctx, opts.CatchUp)
+	fencedDeadline := clk.Now().Add(opts.CatchUp)
+	fencedCtx, cancelFenced := ctx, func() {}
+	if isRealClock(clk) {
+		fencedCtx, cancelFenced = context.WithTimeout(ctx, opts.CatchUp)
+	}
 	defer cancelFenced()
 	if err := withMySQLSafetyTimeout(fencedCtx, func(probeCtx context.Context) error {
 		return source.SetSuperReadOnly(probeCtx, true)
@@ -208,13 +230,17 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 			errors.New("maintenance handoff: the fenced source no longer holds every transaction it held before the fence"))
 	}
 	f.logger.Info("maintenance handoff: fenced source", "candidate", candidateSite, "sourceGtid", fencedRaw)
+	if f.simYield != nil {
+		f.simYield(YieldHandoffFencedForSim + ":" + opts.SourceSite)
+	}
 	// The source is read-only and its set is final: rotate its binary log,
 	// best effort, so the last transactions it took as the primary sit in
 	// a sealed file its sidecar can archive (see rotateBinlog). Bounded by
 	// BinlogRotationTimeout inside the fenced phase; whether it was
 	// acknowledged changes nothing below.
 	f.rotateBinlog(fencedCtx, source, opts.SourceSite, outgoingPrimaryRotation, "candidate", candidateSite)
-	if err := f.waitForCandidateGTIDs(fencedCtx, candidate, source, fenced, opts.CatchUp, opts); err != nil {
+	fencedRemaining := max(fencedDeadline.Sub(clk.Now()).Round(time.Millisecond), 0)
+	if err := f.waitForCandidateGTIDs(fencedCtx, candidate, source, fenced, fencedRemaining, opts); err != nil {
 		cause := fmt.Errorf("maintenance handoff: candidate %s did not reach the fenced source GTID set: %w", candidateSite, err)
 		if errors.Is(err, errActivePrimaryLost) {
 			return "", f.abortHandoffWithin(ctx, handoffLostSourceRollbackTimeout, candidateSite, source, fenced, cause)
@@ -223,6 +249,9 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 	}
 	cancelFenced()
 	f.logger.Info("maintenance handoff: candidate caught up to fenced source", "candidate", candidateSite, "sourceGtid", fencedRaw)
+	if f.simYield != nil {
+		f.simYield(YieldHandoffPromotingForSim + ":" + candidateSite)
+	}
 
 	promotionGtid, stage, err := f.promoteVerified(ctx, candidate, candidateSite, fenced)
 	if err != nil {
@@ -428,10 +457,16 @@ func (f *FailoverController) releaseFence(ctx context.Context, budget time.Durat
 // answering for opts.SourceLossWindow, or timeout elapses. Every probe runs
 // under the wait's deadline, so a slow probe cannot stretch it.
 func (f *FailoverController) waitForCandidateGTIDs(ctx context.Context, candidate, source mysql.Checker, want mysql.GTIDSet, timeout time.Duration, opts HandoffOptions) error {
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	clk := f.handoffClk(opts)
+	deadline := clk.Now().Add(timeout)
+	waitCtx, cancel := ctx, func() {}
+	if isRealClock(clk) {
+		waitCtx, cancel = context.WithTimeout(ctx, timeout)
+	}
 	defer cancel()
-	timer := time.NewTimer(opts.PollInterval)
-	defer timer.Stop()
+	budgetExpired := func() bool {
+		return (waitCtx.Err() != nil && ctx.Err() == nil) || timeout <= 0 || !clk.Now().Before(deadline)
+	}
 	var (
 		have            mysql.GTIDSet
 		lastReadErr     error
@@ -442,7 +477,7 @@ func (f *FailoverController) waitForCandidateGTIDs(ctx context.Context, candidat
 		switch {
 		case err == nil:
 			have, lastReadErr = parsed, nil
-			if have.Contains(want) && waitCtx.Err() == nil {
+			if have.Contains(want) && !budgetExpired() {
 				return nil
 			}
 		case errors.Is(err, errUnparseableGTID):
@@ -467,21 +502,30 @@ func (f *FailoverController) waitForCandidateGTIDs(ctx context.Context, candidat
 		switch {
 		case sourceErr == nil:
 			sourceLostSince = time.Time{}
-		case waitCtx.Err() != nil:
+		case budgetExpired() || ctx.Err() != nil:
 			// The wait's own deadline or cancellation, not evidence
 			// about the source.
 		case sourceLostSince.IsZero():
-			sourceLostSince = time.Now()
-		case time.Since(sourceLostSince) >= opts.SourceLossWindow:
+			sourceLostSince = clk.Now()
+		case clk.Since(sourceLostSince) >= opts.SourceLossWindow:
 			return fmt.Errorf("%w: %v", errActivePrimaryLost, sourceErr)
 		}
 
-		if waitCtx.Err() == nil {
-			select {
-			case <-waitCtx.Done():
-			case <-timer.C:
-				timer.Reset(opts.PollInterval)
-				continue
+		if !budgetExpired() && ctx.Err() == nil {
+			sleep := opts.PollInterval
+			if left := deadline.Sub(clk.Now()); left < sleep {
+				sleep = left
+			}
+			if sleep > 0 {
+				t := clk.NewTimer(sleep)
+				select {
+				case <-waitCtx.Done():
+					t.Stop()
+				case <-t.C():
+					if !budgetExpired() {
+						continue
+					}
+				}
 			}
 		}
 		if errors.Is(ctx.Err(), context.Canceled) {
