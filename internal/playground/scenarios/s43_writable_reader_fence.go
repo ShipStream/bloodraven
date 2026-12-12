@@ -190,7 +190,10 @@ func s43ObserveFence(state *s43RunState) runner.Step {
 				pglogs.Watch{
 					Label:  "sidecar:" + state.topo.reader,
 					Tailer: sidecarTail,
-					Pred:   pglogs.Substring("SELF-FENCING: topology mismatch"),
+					Pred: func(line string) bool {
+						return pglogs.Substring("SELF-FENCING: topology mismatch")(line) ||
+							pglogs.Structured("SELF-FENCING: watchdog setting super_read_only=ON", map[string]string{"reason": "topologyMismatch"})(line)
+					},
 				})
 			cancelLog()
 			if err != nil {

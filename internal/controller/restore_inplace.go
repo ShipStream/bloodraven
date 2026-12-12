@@ -467,6 +467,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileInPlaceRestore(ctx context.Conte
 			RunConfirm:       spec.Confirm,
 			RunID:            string(uuid.NewUUID()),
 			StartTime:        &now,
+			BackupRef:        boundBackupRefForConfirm(prev, spec),
 			Message:          "validating preconditions",
 		}
 		applyRestoreMetadataToInPlaceStatus(next, r.restoreSourceMetadata(ctx, fg, spec.Source))
@@ -550,7 +551,8 @@ func (r *MysqlFailoverGroupReconciler) inPlacePreflight(ctx context.Context, fg 
 	// below, which could otherwise hold the rejection back indefinitely.
 	// Nothing has been fenced yet, so the confirm is not consumed.
 	if err := validateInPlaceRestoreSpec(spec); err != nil {
-		r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, cur.ConfirmTokenUsed, err.Error(), v1beta1.EventRestoreInPlaceRejected)
+		runConfirm, backupRef := r.bindUnusedConfirmBackupRef(ctx, fg, cur)
+		r.stampTerminalFailureWithBinding(ctx, fg, cur.TargetSite, cur.Scope, cur.ConfirmTokenUsed, runConfirm, backupRef, err.Error(), v1beta1.EventRestoreInPlaceRejected)
 		return 0, nil
 	}
 	// Every check below is for the scope the run was accepted with.
@@ -1362,6 +1364,10 @@ func (r *MysqlFailoverGroupReconciler) writeInPlaceRestoreStatus(ctx context.Con
 // only then: an Event saying the run ended (and its confirm is used) must
 // not stand beside a status that still shows the run in flight.
 func (r *MysqlFailoverGroupReconciler) stampTerminalFailure(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, target string, scope *v1beta1.RestoreScope, confirmUsed, msg, eventReason string) bool {
+	return r.stampTerminalFailureWithBinding(ctx, fg, target, scope, confirmUsed, "", nil, msg, eventReason)
+}
+
+func (r *MysqlFailoverGroupReconciler) stampTerminalFailureWithBinding(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, target string, scope *v1beta1.RestoreScope, confirmUsed, runConfirm string, backupRef *v1beta1.RestoreBackupRef, msg, eventReason string) bool {
 	now := metav1.Now()
 	cur := fg.Status.RestoreInPlace
 	var start *metav1.Time
@@ -1381,6 +1387,8 @@ func (r *MysqlFailoverGroupReconciler) stampTerminalFailure(ctx context.Context,
 		TargetSite:       target,
 		Scope:            scope,
 		ConfirmTokenUsed: confirmUsed,
+		RunConfirm:       runConfirm,
+		BackupRef:        backupRef,
 		StartTime:        start,
 		CompletionTime:   &now,
 		Message:          msg,
@@ -1395,18 +1403,81 @@ func (r *MysqlFailoverGroupReconciler) stampTerminalFailure(ctx context.Context,
 	return true
 }
 
+// boundBackupRefForConfirm returns the backupRef (without HoldID) that
+// prev bound to spec.Confirm while the request waited without consuming
+// its confirm (#369). Passing it into Preflight makes holdRestoreBackup
+// refuse a same-name replacement under that confirm (and consume it),
+// while a newer confirm drops the old binding and resolves the name fresh.
+func boundBackupRefForConfirm(prev *v1beta1.RestoreInPlaceStatus, spec *v1beta1.RestoreInPlaceSpec) *v1beta1.RestoreBackupRef {
+	if prev == nil || spec == nil || spec.Source.BackupRef == nil || spec.Source.BackupRef.Name == "" {
+		return nil
+	}
+	if prev.RunConfirm == "" || prev.RunConfirm != spec.Confirm {
+		return nil
+	}
+	if prev.BackupRef == nil || prev.BackupRef.UID == "" || prev.BackupRef.Name != spec.Source.BackupRef.Name {
+		return nil
+	}
+	return &v1beta1.RestoreBackupRef{
+		Name: prev.BackupRef.Name,
+		UID:  prev.BackupRef.UID,
+	}
+}
+
+// bindUnusedConfirmBackupRef resolves and returns the (runConfirm, backupRef)
+// binding to record on a non-consuming terminal rejection (#369).
+//
+// If prev already binds this spec.Confirm to spec.Source.BackupRef.Name,
+// the original bound UID is preserved (never overwritten with a
+// replacement backup's UID). Otherwise, the named MysqlBackup is read
+// uncached and its UID is recorded with HoldID: "" (no hold).
+//
+// Returns ("", nil) when the spec has no valid confirm, no backupRef, or
+// the named backup does not exist yet.
+func (r *MysqlFailoverGroupReconciler) bindUnusedConfirmBackupRef(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, prev *v1beta1.RestoreInPlaceStatus) (string, *v1beta1.RestoreBackupRef) {
+	spec := fg.Spec.RestoreInPlace
+	if spec == nil || spec.Source.BackupRef == nil || spec.Source.BackupRef.Name == "" {
+		return "", nil
+	}
+	if _, err := parseConfirmTimestamp(spec.Confirm); err != nil {
+		return "", nil
+	}
+	name := spec.Source.BackupRef.Name
+	if prev != nil && prev.RunConfirm == spec.Confirm && prev.BackupRef != nil && prev.BackupRef.Name == name && prev.BackupRef.UID != "" {
+		return spec.Confirm, prev.BackupRef.DeepCopy()
+	}
+	var backup v1beta1.MysqlBackup
+	if err := r.restoreHoldReader().Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: name}, &backup); err != nil || backup.UID == "" {
+		return "", nil
+	}
+	return spec.Confirm, &v1beta1.RestoreBackupRef{Name: backup.Name, UID: string(backup.UID)}
+}
+
+func sameRestoreBackupRef(a, b *v1beta1.RestoreBackupRef) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // rejectInPlaceRestore stamps a validation rejection: Failed, keeping the
 // last used confirm (keepConfirm) rather than consuming the rejected
-// one, so a fixed spec can run on the same confirm. Because the confirm is
-// not consumed, every later reconcile re-validates the same spec; when
-// prev already records this exact rejection it is left alone. Re-stamping
+// one, so a fixed spec can run on the same confirm. When spec.Source.BackupRef
+// resolves to an existing MysqlBackup, its UID is bound to spec.Confirm
+// (with HoldID: "") so a same-name replacement while waiting is refused
+// once the request is accepted (#369). Because the confirm is not consumed,
+// every later reconcile re-validates the same spec; when prev already
+// records this exact rejection and binding it is left alone. Re-stamping
 // would bump completionTime, and that status write would trigger the next
 // reconcile, a hot loop of writes and events.
 func (r *MysqlFailoverGroupReconciler) rejectInPlaceRestore(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, prev *v1beta1.RestoreInPlaceStatus, keepConfirm, target string, scope *v1beta1.RestoreScope, msg string) {
-	if prev != nil && prev.Phase == v1beta1.RestoreInPlaceFailed && prev.ConfirmTokenUsed == keepConfirm && prev.Message == msg {
+	runConfirm, backupRef := r.bindUnusedConfirmBackupRef(ctx, fg, prev)
+	if prev != nil && prev.Phase == v1beta1.RestoreInPlaceFailed &&
+		prev.ConfirmTokenUsed == keepConfirm && prev.Message == msg &&
+		prev.RunConfirm == runConfirm && sameRestoreBackupRef(prev.BackupRef, backupRef) {
 		return
 	}
-	r.stampTerminalFailure(ctx, fg, target, scope, keepConfirm, msg, v1beta1.EventRestoreInPlaceRejected)
+	r.stampTerminalFailureWithBinding(ctx, fg, target, scope, keepConfirm, runConfirm, backupRef, msg, v1beta1.EventRestoreInPlaceRejected)
 }
 
 // errPreviousRestoreFence holds Preflight while an earlier restore's
