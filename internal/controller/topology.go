@@ -318,13 +318,18 @@ type TopologySnapshot struct {
 	// persisted on the CR.
 	OwnLossPromotionRefused []string
 
-	// OwnLossTrail is every change of an own-loss report that no status
-	// write has announced yet, oldest first, including reports made and
-	// ended since the last write; OwnLossSeq is the Seq of the newest
-	// change made when the snapshot was built. The runner emits the
-	// report's Events from them and acknowledges them. Not persisted.
-	OwnLossTrail []OwnLossTransition
-	OwnLossSeq   uint64
+	// HasTopologyEventOutbox is true for snapshots built by a TopologyManager
+	// (which records failover, divergence, recovery, and own-loss transitions
+	// in TopologyEvents). Legacy unit-test snapshots that leave it false fall
+	// back to comparing the stored status against the snapshot.
+	HasTopologyEventOutbox bool
+	// TopologyEvents is every topology transition that no status write has
+	// announced yet, oldest first, including transitions that started and
+	// ended since the last write; TopologyEventSeq is the Seq of the newest
+	// transition made when the snapshot was built. The runner emits Events
+	// from them and acknowledges them. Not persisted.
+	TopologyEvents   []TopologyEventEntry
+	TopologyEventSeq uint64
 
 	// BootstrapRefusedRestoreHold is the last site a clone into was
 	// refused because an in-place restore holds it ("" once a clone
@@ -1184,11 +1189,9 @@ type TopologyManager struct {
 	// ownLossCleared says, by site, why its last report ended (until the
 	// site is reported again). Protected by mu.
 	ownLossCleared map[string]string
-	// ownLossTrail is the changes of own-loss reports no status write has
-	// announced yet, oldest first, and ownLossSeq the Seq of the newest
-	// change made (own_transactions_lost_trail.go). Protected by mu.
-	ownLossTrail []OwnLossTransition
-	ownLossSeq   uint64
+	// eventOutbox holds topology transitions no status write has announced
+	// yet, oldest first (topology_event_outbox.go). Protected by mu.
+	eventOutbox topologyEventOutbox
 	// siteIdentity holds the server_uuids each site has run under. It has
 	// its own lock.
 	siteIdentity siteIdentityTracker
@@ -1542,7 +1545,8 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 	exhausted := false
 	if accepted {
 		current := FailoverRecord{LastFailover: tm.lastFailover, LastFailoverTarget: tm.lastFailoverTarget, Sequence: tm.lastFailoverSequence}
-		if rec.sameEvent(current) && current.Sequence > 0 {
+		sameEvent := rec.sameEvent(current)
+		if sameEvent && current.Sequence > 0 {
 			rec.Sequence = current.Sequence
 		} else {
 			rec.Sequence = tm.sequencerLocked().next()
@@ -1556,6 +1560,9 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 		cp := rec
 		tm.desiredFailoverState = &cp
 		tm.failoverStateDirty = true
+		if !sameEvent {
+			tm.noteFailoverExecutedLocked(target)
+		}
 	}
 	tm.mu.Unlock()
 	if !accepted {
@@ -2490,6 +2497,10 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 				if tm.bootstrapErr != nil {
 					snapshot.BootstrapError = tm.bootstrapErr.Error()
 				}
+				if snapshot.HasTopologyEventOutbox || len(tm.eventOutbox.entries) > 0 || tm.eventOutbox.seq > 0 {
+					snapshot.HasTopologyEventOutbox = true
+					snapshot.TopologyEvents, snapshot.TopologyEventSeq = tm.topologyEventOutboxLocked()
+				}
 			}
 			tm.mu.RUnlock()
 		}
@@ -2929,7 +2940,8 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		cp := *r
 		snap.PromotionCatchUpRefusal = &cp
 	}
-	snap.OwnLossTrail, snap.OwnLossSeq = tm.ownLossTrailLocked()
+	snap.HasTopologyEventOutbox = true
+	snap.TopologyEvents, snap.TopologyEventSeq = tm.topologyEventOutboxLocked()
 	if tm.deploymentChanging > 0 || tm.deploymentAwaitingObservation {
 		snap.DeploymentEpoch = 0
 	}
@@ -7089,6 +7101,9 @@ func (tm *TopologyManager) clearHealthyRecoverySites(ctx context.Context, siteRe
 			}
 		}
 		tm.mu.Lock()
+		if tm.ownLoss[name] == nil {
+			tm.noteOldPrimaryRecoveredLocked(name)
+		}
 		delete(tm.recovery, name)
 		tm.mu.Unlock()
 		metrics.DivergentTransactions.WithLabelValues(name).Set(0)
@@ -7442,17 +7457,26 @@ func (tm *TopologyManager) initiateRecovery(ctx context.Context, oldPrimaryIdx, 
 	// Blocked reports are periodically re-verified (see
 	// checkRecoveryWithConvergence) so further divergence refreshes the
 	// report; rate-limit the re-check to the recovery retry cadence.
+	set := divergent.String()
 	rec = tm.recovery[oldPrimary.name]
+	wasBlocked := rec != nil && rec.state == v1beta1.RecoveryStateBlocked
+	reportChanged := !wasBlocked ||
+		(rec.divergentGtid != "" && rec.divergentGtid != set) ||
+		rec.divergentCount != count ||
+		(rec.comparedTo != "" && newPrimary.name != "" && rec.comparedTo != newPrimary.name)
 	if rec == nil {
 		rec = &siteRecovery{}
 		tm.recovery[oldPrimary.name] = rec
 	}
 	rec.state = v1beta1.RecoveryStateBlocked
 	rec.retryAfter = tm.clock.Now().Add(recoveryRetryDelay)
-	rec.divergentGtid = divergent.String()
+	rec.divergentGtid = set
 	rec.divergentCount = count
 	rec.detectedBy = divergenceDetectedByRecovery
 	rec.comparedTo = newPrimary.name
+	if reportChanged {
+		tm.noteDivergenceDetectedLocked(oldPrimary.name, set, count, divergenceDetectedByRecovery, newPrimary.name)
+	}
 	// A site can both hold transactions the primary lacks and lack some
 	// it issued. The block wins: those transactions need an
 	// administrator's decision, so nothing is cloned over them. The loss
