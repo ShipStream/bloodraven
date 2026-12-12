@@ -23,13 +23,19 @@ const (
 	// YieldBeforePublish is before the grant's publish, outside tm.mu: the
 	// publish takes the lock after the yield, and a yield with tm.mu held
 	// would panic the scheduler's lock discipline.
-	YieldBeforePublish = controller.YieldBeforePublishForSim
-	YieldAfterPublish  = controller.YieldAfterPublishForSim // after the grant's publish
-	YieldBeforeStmt    = controller.YieldBeforeStmtForSim   // + ":<site>:<statement>"
-	YieldAfterStmt     = controller.YieldAfterStmtForSim    // + ":<site>:<statement>"
-	YieldGateProbe     = controller.YieldGateProbeForSim    // after the pre-write gate's probe
-	YieldConfirmProbe  = controller.YieldConfirmProbeForSim // after the confirm path's peer probe
+	YieldBeforePublish    = controller.YieldBeforePublishForSim
+	YieldAfterPublish     = controller.YieldAfterPublishForSim     // after the grant's publish
+	YieldBeforeStmt       = controller.YieldBeforeStmtForSim       // + ":<site>:<statement>"
+	YieldAfterStmt        = controller.YieldAfterStmtForSim        // + ":<site>:<statement>"
+	YieldGateProbe        = controller.YieldGateProbeForSim        // after the pre-write gate's probe
+	YieldConfirmProbe     = controller.YieldConfirmProbeForSim     // after the confirm path's peer probe
+	YieldPromotionClaimed = controller.YieldPromotionClaimedForSim // after beginAutoPromotionOf, before promotion statements
+	YieldPromotionMid     = controller.YieldPromotionMidForSim     // inside promote/re-assert, before clearing read_only
+	YieldFollowerMutation = controller.YieldFollowerMutationForSim // inside an admitted follower-mutation section
+	YieldHandoffFenced    = controller.YieldHandoffFencedForSim    // inside ExecuteHandoff, after fencing source
+	YieldHandoffPromoting = controller.YieldHandoffPromotingForSim // inside ExecuteHandoff, before promoteVerified
 
+	YieldUpdateApply = "upd.apply"    // ordered update ApplyUpdate hook
 	YieldStmtIssued  = "stmt.issued"  // slow statement, between issue and apply
 	YieldStmtApplied = "stmt.applied" // slow statement, between apply and ack
 

@@ -252,6 +252,6 @@ func (tm *TopologyManager) reconcilePrimaryObservation(ctx context.Context) {
 		tm.topologyGeneration = max(1, tm.topologyGeneration)
 		tm.statusRefreshRequested = true
 		tm.mu.Unlock()
-		tm.armCrossSiteRetry()
+		tm.armCrossSiteRetryFor(CrossSiteRetryPrimaryObservation)
 	}
 }

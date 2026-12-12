@@ -158,17 +158,173 @@ func (tm *TopologyManager) SetReadyForSim() {
 // Yield points the planned-failover engine and its topology facade pass to
 // SimHooks.Yield (§15.1). A statement point carries ":<site>:<statement>".
 const (
-	YieldEngineLoadForSim    = "engine.load"          // after the uncached Load
-	YieldEngineWriteForSim   = "engine.write"         // after each store Write
-	YieldEngineSettleForSim  = "engine.settle"        // after each Settle
-	YieldPeerProbeForSim     = "facade.peerProbe"     // after a live peer probe (grant, fence, rollback)
-	YieldBeforePublishForSim = "facade.beforePublish" // before the grant's publish, which then takes tm.mu
-	YieldAfterPublishForSim  = "facade.afterPublish"  // after the grant's publish
-	YieldBeforeStmtForSim    = "facade.beforeStmt"    // before a facade statement
-	YieldAfterStmtForSim     = "facade.afterStmt"     // after a facade statement
-	YieldGateProbeForSim     = "facade.gateProbe"     // after the pre-write gate's probe
-	YieldConfirmProbeForSim  = "facade.confirmProbe"  // after the confirm path's peer probe
+	YieldEngineLoadForSim       = "engine.load"          // after the uncached Load
+	YieldEngineWriteForSim      = "engine.write"         // after each store Write
+	YieldEngineSettleForSim     = "engine.settle"        // after each Settle
+	YieldPeerProbeForSim        = "facade.peerProbe"     // after a live peer probe (grant, fence, rollback)
+	YieldBeforePublishForSim    = "facade.beforePublish" // before the grant's publish, which then takes tm.mu
+	YieldAfterPublishForSim     = "facade.afterPublish"  // after the grant's publish
+	YieldBeforeStmtForSim       = "facade.beforeStmt"    // before a facade statement
+	YieldAfterStmtForSim        = "facade.afterStmt"     // after a facade statement
+	YieldGateProbeForSim        = "facade.gateProbe"     // after the pre-write gate's probe
+	YieldConfirmProbeForSim     = "facade.confirmProbe"  // after the confirm path's peer probe
+	YieldPromotionClaimedForSim = "tm.promotionClaimed"  // after beginAutoPromotionOf, before promotion statements
+	YieldPromotionMidForSim     = "tm.promotionMid"      // inside promote/re-assert, before clearing read_only
+	YieldFollowerMutationForSim = "tm.followerMutation"  // inside an admitted follower-mutation section (gate active)
+	YieldHandoffFencedForSim    = "upd.handoffFenced"    // inside ExecuteHandoff, after fencing source
+	YieldHandoffPromotingForSim = "upd.handoffPromote"   // inside ExecuteHandoff, after catch-up and before promoteVerified
 )
+
+// SetSimYieldForSim installs the simulation's yield hook on tm and its
+// failover controller. Call before the first Poll.
+func (tm *TopologyManager) SetSimYieldForSim(fn func(point string)) {
+	tm.simYield = fn
+	if tm.failover != nil {
+		tm.failover.simYield = fn
+	}
+}
+
+// SetCrossSiteRetryObserverForSim installs fn to observe every attributed
+// cross-site retry decision (K177). Call before the first Poll.
+func (tm *TopologyManager) SetCrossSiteRetryObserverForSim(fn func(CrossSiteRetryReason)) {
+	tm.mu.Lock()
+	tm.onCrossSiteRetry = fn
+	tm.mu.Unlock()
+}
+
+// BeginFollowerMutationForSim admits one follower-mutation section through
+// the production follower-mutation gate. Simulation only.
+func (tm *TopologyManager) BeginFollowerMutationForSim() (release func(), ok bool) {
+	return tm.beginFollowerMutation()
+}
+
+// SetHandoffOptionsForSim configures the maintenance handoff budgets on u.
+// Call before the updater runs.
+func (u *UpdateController) SetHandoffOptionsForSim(opts HandoffOptions) {
+	u.handoff = opts
+}
+
+// SetSimGateHooksForSim installs onWait and onWake callbacks on tm's
+// follower-mutation gate so a lockstep simulation observes blocking admit
+// waits without wall-clock polling.
+func (tm *TopologyManager) SetSimGateHooksForSim(onWait, onWake func()) {
+	tm.followerMutationGate.mu.Lock()
+	tm.followerMutationGate.onWait = onWait
+	tm.followerMutationGate.onWake = onWake
+	tm.followerMutationGate.mu.Unlock()
+}
+
+// FollowerMutationBusyForSim reports whether tm's follower-mutation gate
+// currently has an admitted section active.
+func (tm *TopologyManager) FollowerMutationBusyForSim() bool {
+	return tm.followerMutationGate.busy()
+}
+
+// SimRealUpdate is one production ordered update prepared on tm, ready to
+// run synchronously on a simulation-managed goroutine via Run.
+type SimRealUpdate struct {
+	tm        *TopologyManager
+	epoch     uint64
+	active    UpdateTarget
+	followers []UpdateTarget
+}
+
+// PrepareRealOrderedUpdateForSim prepares a real UpdateController.ExecuteTargets
+// run on tm with the same admission guards and target construction as
+// startUpdate. Returns an error if an update cannot start now.
+func (tm *TopologyManager) PrepareRealOrderedUpdateForSim() (*SimRealUpdate, error) {
+	if tm.updater == nil || tm.isUpdating() || tm.isBootstrapping() {
+		return nil, errOrderedUpdateRefused
+	}
+	tm.mu.Lock()
+	if tm.deploymentUpdatePending || tm.retired || tm.predecessorUpdateInFlight || tm.plannedClaimHeldLocked() {
+		tm.mu.Unlock()
+		return nil, errOrderedUpdateRefused
+	}
+	activeName := tm.activeSiteLocked()
+	if activeName == "" {
+		tm.mu.Unlock()
+		return nil, errOrderedUpdateRefused
+	}
+	epoch := tm.authorityEpoch
+	tm.deploymentUpdatePending = true
+	tm.updateWorkers.Add(1)
+	tm.mu.Unlock()
+
+	activeSite := tm.getSite(activeName)
+	active := UpdateTarget{
+		Name:         activeName,
+		Host:         activeSite.host,
+		Checker:      activeSite.mysql,
+		Promotable:   true,
+		Drifted:      true,
+		ReplUser:     tm.bootstrapCfg.ReplUser,
+		ReplPassword: tm.bootstrapCfg.ReplPassword,
+		UseSSL:       tm.bootstrapCfg.UseSSL,
+	}
+	followers := make([]UpdateTarget, 0, len(tm.sites)-1)
+	for i := range tm.sites {
+		site := &tm.sites[i]
+		if site.name == activeName {
+			continue
+		}
+		tm.mu.RLock()
+		block := tm.handoffBlockLocked(site.name)
+		tm.mu.RUnlock()
+		followers = append(followers, UpdateTarget{
+			Name:                  site.name,
+			Host:                  site.host,
+			Checker:               site.mysql,
+			Promotable:            site.isPromotable(),
+			ExpectedSource:        activeSite.host,
+			RotationBlocked:       block.rotation,
+			ReclonePending:        block.reclonePending,
+			DivergenceBlocked:     block.divergence.state == v1beta1.RecoveryStateBlocked,
+			DivergentTransactions: block.divergence.divergentCount,
+			DivergentGtid:         block.divergence.divergentGtid,
+			HandoffBlocked:        tm.liveHandoffRefusal(site.name),
+		})
+	}
+	return &SimRealUpdate{
+		tm:        tm,
+		epoch:     epoch,
+		active:    active,
+		followers: followers,
+	}, nil
+}
+
+// Active returns the site name the update was planned against.
+func (u *SimRealUpdate) Active() string { return u.active.Name }
+
+// Run executes the production claimOrderedUpdate + UpdateController.ExecuteTargets
+// sequence synchronously (mirroring startUpdate's goroutine body).
+func (u *SimRealUpdate) Run(ctx context.Context,
+	applyUpdate func(ctx context.Context, siteName string) error,
+	onPromoted func(target, promotionGTID string)) error {
+	defer u.tm.updateWorkers.Done()
+	defer func() {
+		u.tm.mu.Lock()
+		u.tm.deploymentUpdatePending = false
+		u.tm.mu.Unlock()
+	}()
+	claimed, err := u.tm.claimOrderedUpdate(ctx, u.epoch, u.active.Name)
+	if err != nil || !claimed {
+		return err
+	}
+	defer func() {
+		u.tm.finishDeploymentTopologyChange()
+		u.tm.mu.Lock()
+		u.tm.deploymentUpdateRunning = false
+		u.tm.mu.Unlock()
+	}()
+	_, err = u.tm.updater.ExecuteTargets(ctx, u.active, u.followers, applyUpdate, func(target, promotionGTID string) {
+		u.tm.recordHandoffPromotion(ctx, u.active.Name, target, promotionGTID)
+		if onPromoted != nil {
+			onPromoted(target, promotionGTID)
+		}
+	})
+	return err
+}
 
 // RetireForSim retires tm as the runner does before unregistering it.
 func (tm *TopologyManager) RetireForSim() { tm.retire() }

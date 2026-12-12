@@ -3,7 +3,6 @@ package dst
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -46,8 +45,13 @@ type plannedHarness struct {
 	nextEngine   time.Time
 	lastEngineRV int64
 
-	// updates are the live update actors of this process.
-	updates []*updateActor
+	// updates are the live real-updater actors of this process; updaterClocks
+	// maps each manager to its quiesceClock; activeUpd is non-nil while an
+	// update actor's goroutine is stepping.
+	updates       []*updateActor
+	updaterClocks map[*controller.TopologyManager]*quiesceClock
+	activeUpd     *updateActor
+	follower      *followerMutationActor
 
 	// recorder is the production out-of-band recorder over the simulated
 	// object; oobRecs are the records it accepted, for OpOOBLateWrite.
@@ -247,18 +251,20 @@ func newPlannedHarness(r *trialRunner) *plannedHarness {
 	}
 
 	pl := &plannedHarness{
-		r:            r,
-		nn:           nn,
-		store:        newSimPlannedStore(obj, r.clk),
-		sched:        newYieldScheduler(t.Actors.SchedSeed),
-		mon:          newPlannedMonitor(r.cluster, t.SiteNames, t.Roles),
-		sink:         &simSink{},
-		ops:          append([]Op(nil), t.Actors.ActiveOps()...),
-		unsupported:  map[OpKind]int{},
-		counts:       map[string]int{},
-		lastEngineRV: -1,
-		pendingReset: map[string]resetOwner{},
+		r:             r,
+		nn:            nn,
+		store:         newSimPlannedStore(obj, r.clk),
+		sched:         newYieldScheduler(t.Actors.SchedSeed),
+		mon:           newPlannedMonitor(r.cluster, t.SiteNames, t.Roles),
+		sink:          &simSink{},
+		updaterClocks: map[*controller.TopologyManager]*quiesceClock{},
+		ops:           append([]Op(nil), t.Actors.ActiveOps()...),
+		unsupported:   map[OpKind]int{},
+		counts:        map[string]int{},
+		lastEngineRV:  -1,
+		pendingReset:  map[string]resetOwner{},
 	}
+	pl.follower = &followerMutationActor{pl: pl}
 	pl.newProcess()
 	pl.mon.cur = pl.store.Object()
 	pl.mon.claim = slotView{pl}
@@ -266,7 +272,7 @@ func newPlannedHarness(r *trialRunner) *plannedHarness {
 	pl.mon.noManager = pl.noManager
 	pl.mon.activeSite = pl.managerActiveSite
 	pl.store.dead = r.cluster.OperatorDead
-	pl.store.yield = pl.sched.Yield
+	pl.store.yield = pl.yield
 	pl.store.clusterStatusDenied = r.cluster.StatusDenied
 	pl.store.onCommit = func(kind string, before, after *v1beta1.MysqlFailoverGroup) {
 		pl.mon.onCommit(kind, before, after)
@@ -276,7 +282,7 @@ func newPlannedHarness(r *trialRunner) *plannedHarness {
 	pl.recorder = controller.NewAnnotationFailoverStateRecorderWithClock(pl.oobClient, nil, nn, r.clk)
 
 	r.cluster.setPlannedHooks(plannedHooks{
-		yield:      pl.sched.Yield,
+		yield:      pl.yield,
 		slow:       t.Actors.isSlow,
 		onMutation: pl.onMutation,
 		onEvent:    pl.mon.onEvent,
@@ -319,23 +325,45 @@ func newPlannedHarness(r *trialRunner) *plannedHarness {
 	pl.sched.observe(pl.mon.onYield)
 	pl.sched.observe(pl.onYield)
 	pl.registerSchedActors()
-
-	// The topology manager logs its planned deferrals; the tap turns them
-	// into monitor input (AutomationHeldByPendingRequest).
-	r.logger = slog.New(&deferralTap{next: r.logger.Handler(), fn: pl.mon.noteDeferral})
 	return pl
+}
+
+// yield routes yield points from the real updater's goroutine back to the
+// main DST goroutine (preserving the lockstep invariant) and calls the
+// scheduler directly for main-goroutine actors.
+func (pl *plannedHarness) yield(point string) {
+	if pl.activeUpd != nil {
+		pl.activeUpd.yieldFromActor(point)
+		return
+	}
+	pl.sched.Yield(point)
+}
+
+// shutdownActors stops all live update goroutines and releases any held
+// follower-mutation section so no goroutines leak across restarts or at
+// trial end.
+func (pl *plannedHarness) shutdownActors() {
+	if pl.follower != nil {
+		pl.follower.drop()
+	}
+	for _, a := range pl.updates {
+		a.shutdown()
+	}
+	pl.updates = nil
+	pl.activeUpd = nil
 }
 
 // newProcess builds the per-process state: the registry (slot), the facade
 // and the engine. Called at setup and at every operator restart.
 func (pl *plannedHarness) newProcess() {
+	pl.shutdownActors()
 	if pl.reg != nil {
 		pl.reg.shutdown()
 	}
 	pl.reg = newSimRegistry(pl.nn)
 	pl.reg.retire = (*controller.TopologyManager).RetireForSim
 	pl.reg.changingSites = (*controller.TopologyManager).ChangingSitesForSim
-	hooks := controller.SimHooks{Yield: pl.sched.Yield}
+	hooks := controller.SimHooks{Yield: pl.yield}
 	pl.facade = controller.NewPlannedFailoverTopology(pl.reg)
 	controller.SetSimHooksForSim(pl.facade, hooks)
 	pl.eng = controller.NewPlannedFailoverEngine(pl.store, pl.facade, pl.sink, pl.r.clk, hooks)
@@ -343,7 +371,7 @@ func (pl *plannedHarness) newProcess() {
 		pl.runSeq++
 		return fmt.Sprintf("run-%04d", pl.runSeq)
 	})
-	pl.updates = nil
+	pl.updaterClocks = map[*controller.TopologyManager]*quiesceClock{}
 	pl.nextEngine = time.Time{}
 	pl.lastEngineRV = -1
 	pl.builtSinceRestart = false
@@ -388,13 +416,41 @@ func (pl *plannedHarness) registerSchedActors() {
 	pl.sched.addActor(&schedActor{
 		name:  string(ActorUpdate),
 		pct:   40,
-		ready: func() bool { return !r.cluster.OperatorDead() && len(pl.liveUpdates()) > 0 },
+		ready: func() bool { return !r.cluster.OperatorDead() && len(pl.readyUpdates()) > 0 },
 		step: func(ctx context.Context) {
-			if live := pl.liveUpdates(); len(live) > 0 {
-				live[0].stepOnce(WithActor(ctx, ActorUpdate))
+			if ready := pl.readyUpdates(); len(ready) > 0 {
+				ready[0].stepOnce(WithActor(ctx, ActorUpdate))
 				pl.afterUpdates()
 			}
 		},
+	})
+	pl.sched.addActor(&schedActor{
+		name: "follower",
+		pct:  15,
+		ready: func() bool {
+			if r.cluster.OperatorDead() {
+				return false
+			}
+			if pl.follower.holding() {
+				return true
+			}
+			p := r.cluster.Poll()
+			return p >= r.trial.WarmupPolls && p < r.trial.HealAt && pl.reg.Current() != nil
+		},
+		step: func(context.Context) { pl.follower.step() },
+	})
+	pl.sched.addActor(&schedActor{
+		name: "replaceMidMutation",
+		pct:  15,
+		ready: func() bool {
+			p := r.cluster.Poll()
+			if p < r.trial.WarmupPolls || p >= r.trial.HealAt || r.cluster.OperatorDead() || pl.startPending || pl.reg.absent() {
+				return false
+			}
+			cur := pl.reg.Current()
+			return cur != nil && cur.ChangingSitesForSim()
+		},
+		step: func(context.Context) { pl.replaceCurrentManager(1) },
 	})
 	pl.sched.addActor(&schedActor{
 		name: string(ActorSidecar),
@@ -433,11 +489,22 @@ func (v slotView) Releases() []claimRelease {
 	return out
 }
 
-// attributeReleases drains the slot's release notes and attributes them to
-// owner, the actor that ran since the previous scheduler switch (K177).
+// attributeReleases drains the slot's release notes using the caller
+// identity recorded on each ClaimReleaseNote (K177), cross-checked against
+// the scheduler's running actor.
 func (pl *plannedHarness) attributeReleases(owner string) {
 	for _, n := range pl.reg.Slot(pl.nn).ReleasesForSim() {
-		pl.releases = append(pl.releases, claimRelease{RunID: n.RunID, Why: n.Why, By: owner})
+		by := n.Caller
+		if by == "" {
+			if owner != "" {
+				by = owner
+			} else {
+				by = "unknown"
+			}
+		} else if owner != "" && owner != by {
+			by = owner
+		}
+		pl.releases = append(pl.releases, claimRelease{RunID: n.RunID, Why: n.Why, By: by})
 	}
 }
 
@@ -569,11 +636,14 @@ func (pl *plannedHarness) applyOp(op Op, poll int) {
 			pl.unsupported[op.Kind]++
 			return
 		}
-		if a := startUpdateActor(r, tm); a != nil {
+		if a := startUpdateActor(pl, tm); a != nil {
 			pl.updates = append(pl.updates, a)
 			pl.counts["updatesStarted"]++
 		} else {
 			pl.counts["updatesRefused"]++
+			if _, _, held := pl.reg.Slot(pl.nn).HeldForSim(); held {
+				pl.counts["interleavingRow2"]++
+			}
 		}
 	case OpReplaceManager:
 		if r.cluster.OperatorDead() {
@@ -588,27 +658,9 @@ func (pl *plannedHarness) applyOp(op Op, poll int) {
 			pl.counts["replaceWithoutManager"]++
 			return
 		}
-		pl.mon.noteReplace()
-		if !r.lastPromotionAt.IsZero() {
-			// Cleared by the next status write that carries the promotion.
-			r.replacedBeforeRecord = true
-		}
-		old := r.tm
-		view, _ := pl.startView(true)
-		tm := r.newManager(view)
-		var inFlight func() bool
-		if old != nil {
-			inFlight = old.OrderedUpdateClaimedForSim
-			// As the runner's startManager: the replacement takes over
-			// its predecessor's own-loss reports, with their kind.
-			tm.CarryOwnLossReportsForSim(old)
-		}
-		if !pl.reg.replace(tm, pl.wiringFrom(view), op.N, inFlight) {
+		if !pl.replaceCurrentManager(op.N) {
 			pl.unsupported[op.Kind]++
 		}
-		pl.builtSinceRestart = true
-		r.tm = tm
-		pl.counts["managersReplaced"]++
 	case OpManagerAbsent, OpManagerAbsentLong:
 		var inFlight func() bool
 		if cur := pl.reg.Current(); cur != nil {
@@ -828,6 +880,43 @@ func (pl *plannedHarness) liveUpdates() []*updateActor {
 	return append(retiring, current...)
 }
 
+// readyUpdates is the subset of liveUpdates that can advance now.
+func (pl *plannedHarness) readyUpdates() []*updateActor {
+	var out []*updateActor
+	for _, a := range pl.liveUpdates() {
+		if a.ready() {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// replaceCurrentManager retires the current manager and installs a fresh
+// replacement, shared by OpReplaceManager and mid-mutation replacement yields.
+func (pl *plannedHarness) replaceCurrentManager(polls int) bool {
+	r := pl.r
+	pl.mon.noteReplace()
+	if !r.lastPromotionAt.IsZero() {
+		// Cleared by the next status write that carries the promotion.
+		r.replacedBeforeRecord = true
+	}
+	old := r.tm
+	view, _ := pl.startView(true)
+	tm := r.newManager(view)
+	var inFlight func() bool
+	if old != nil {
+		inFlight = old.OrderedUpdateClaimedForSim
+		// As the runner's startManager: the replacement takes over
+		// its predecessor's own-loss reports, with their kind.
+		tm.CarryOwnLossReportsForSim(old)
+	}
+	ok := pl.reg.replace(tm, pl.wiringFrom(view), polls, inFlight)
+	pl.builtSinceRestart = true
+	r.tm = tm
+	pl.counts["managersReplaced"]++
+	return ok
+}
+
 // afterUpdates drops finished actors; when a replaced manager's update has
 // ended and no other replaced manager holds one, the current manager's
 // predecessor guard is cleared, as retireManagerLocked's goroutine does.
@@ -889,7 +978,7 @@ func (pl *plannedHarness) pollActors(ctx context.Context) {
 		pl.pollCurrent(ctx)
 		pl.pollRetiring(ctx)
 	}
-	for _, a := range pl.liveUpdates() {
+	for _, a := range pl.readyUpdates() {
 		if pl.r.cluster.OperatorDead() {
 			break
 		}
@@ -922,6 +1011,10 @@ func (pl *plannedHarness) pollCurrentBody(ctx context.Context) {
 			pl.counts["tmPollsAtYield"]++
 		}
 		tm.Poll(WithActor(ctx, ActorTM))
+		if cur := pl.reg.Current(); cur != nil && cur != tm {
+			pl.reg.stash(tm)
+			controller.CarryRetiredFailoverRecord(cur, tm)
+		}
 	}
 }
 
@@ -973,6 +1066,37 @@ func (pl *plannedHarness) stepEngine(ctx context.Context) {
 	}
 	pl.counts["enginePasses"]++
 	pl.mon.noteEnginePass()
+	pl.noteInterleavingCoverage()
+}
+
+// noteInterleavingCoverage records when DST reaches the #235 interleavings
+// (rows 1, 2, 3, 9 and the follower-mutation gate).
+func (pl *plannedHarness) noteInterleavingCoverage() {
+	obj := pl.store.Object()
+	if obj == nil || obj.Status.PlannedFailover == nil || obj.Status.PlannedFailover.Admission == nil {
+		return
+	}
+	pf := obj.Status.PlannedFailover
+	if pf.Phase != v1beta1.PlannedFailoverPhaseAdmitting {
+		return
+	}
+	switch pf.Admission.WaitReason {
+	case v1beta1.PlannedFailoverWaitPredecessorBusy:
+		snap := pl.reg.Snapshot(pl.nn)
+		for _, rm := range snap.Retiring {
+			if rm.OrderedUpdateClaimedForSim() {
+				pl.counts["interleavingRow1"]++
+			} else if rm.ChangingSitesForSim() {
+				pl.counts["interleavingRow9"]++
+			}
+		}
+	case v1beta1.PlannedFailoverWaitUpdateInFlight:
+		pl.counts["interleavingUpdateInFlight"]++
+	case v1beta1.PlannedFailoverWaitPromotionInFlight:
+		pl.counts["interleavingRow3"]++
+	case v1beta1.PlannedFailoverWaitRecoveryInFlight:
+		pl.counts["interleavingFollowerGate"]++
+	}
 }
 
 // tickOneSidecar ticks the next live site's sidecar (a scheduler step).
@@ -999,6 +1123,9 @@ func (pl *plannedHarness) tickOneSidecar(ctx context.Context) {
 func (pl *plannedHarness) endPoll(p int) {
 	if a := pl.restart; a != nil && a.target != "" && !a.fired {
 		pl.fireRestart()
+	}
+	if pl.follower != nil {
+		pl.follower.tick()
 	}
 	pl.mon.endPoll(p, pl.reg.Current() != nil && pl.builtSinceRestart)
 	pl.reg.endPoll()
@@ -1027,11 +1154,16 @@ func (pl *plannedHarness) healAll() {
 	if pl.restart != nil && !pl.restart.fired {
 		pl.restart = nil // an armed restart must not fire in the settle window
 	}
+	if pl.follower != nil {
+		pl.follower.drop()
+	}
 	pl.reg.healAbsence()
 }
 
-// finish runs the end-of-trial planned invariants.
+// finish runs the end-of-trial planned invariants and shuts down any live
+// actor goroutines.
 func (pl *plannedHarness) finish() []Violation {
+	pl.shutdownActors()
 	if pl.mon == nil {
 		return nil
 	}
@@ -1172,38 +1304,6 @@ func (s *simSink) WatermarkMismatch(types.NamespacedName) {}
 
 func (s *simSink) Deferred(_ types.NamespacedName, reason v1beta1.PlannedFailoverDeferReason) {
 	s.events = append(s.events, "deferred/"+string(reason))
-}
-
-// plannedDeferralMsg is the topology manager's planned-failover deferral
-// log line (a log-schema contract message).
-const plannedDeferralMsg = "cross-site action deferred: planned failover in progress"
-
-// deferralTap forwards to next and reports every planned deferral line.
-type deferralTap struct {
-	next slog.Handler
-	fn   func()
-}
-
-func (h *deferralTap) Enabled(ctx context.Context, l slog.Level) bool {
-	return l >= slog.LevelInfo || h.next.Enabled(ctx, l)
-}
-
-func (h *deferralTap) Handle(ctx context.Context, rec slog.Record) error {
-	if rec.Message == plannedDeferralMsg {
-		h.fn()
-	}
-	if h.next.Enabled(ctx, rec.Level) {
-		return h.next.Handle(ctx, rec)
-	}
-	return nil
-}
-
-func (h *deferralTap) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &deferralTap{next: h.next.WithAttrs(attrs), fn: h.fn}
-}
-
-func (h *deferralTap) WithGroup(name string) slog.Handler {
-	return &deferralTap{next: h.next.WithGroup(name), fn: h.fn}
 }
 
 // stalledClaimSlack is how long past the status-stall deadline the stall

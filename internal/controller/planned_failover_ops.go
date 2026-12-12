@@ -431,12 +431,12 @@ func (p *runnerPlannedTopology) ReleasePlannedFailoverClaim(nn types.NamespacedN
 		return p.ConvertToHold(nn, runID)
 	}
 	snap := p.reg.Snapshot(nn)
-	if !snap.Slot.release(runID, why) {
+	if !snap.Slot.releaseBy(runID, why, ClaimReleaseCallerEngine) {
 		return false
 	}
 	p.forgetRun(runID)
 	if tm := snap.Current; tm != nil {
-		tm.armCrossSiteRetry()
+		tm.armCrossSiteRetryFor(CrossSiteRetryClaimReleased)
 		tm.logger.Info("planned failover: claim released", "runId", runID, "why", string(why))
 	}
 	return true
@@ -447,7 +447,7 @@ func (p *runnerPlannedTopology) ReleasePlannedFailoverClaim(nn types.NamespacedN
 // comma-separated, as the engine logs them).
 func (p *runnerPlannedTopology) ConvertToHold(nn types.NamespacedName, runID string, sites ...string) bool {
 	snap := p.reg.Snapshot(nn)
-	if !snap.Slot.toHold(runID) {
+	if !snap.Slot.toHoldBy(runID, ClaimReleaseCallerEngine) {
 		return false
 	}
 	p.forgetRun(runID)

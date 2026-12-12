@@ -174,16 +174,24 @@ production planned-failover path end to end:
   object. While no manager is registered the operator's `/active-site`
   answers 503. A restart builds a new registry (the slot and the stash are
   dropped).
-- **Ordered updates.** `update_actor.go` is a step model of
-  `ExecuteTargets`' handoff over the real claim API (`BeginOrderedUpdateForSim`,
-  `ClaimOrderedUpdateForSim`, `RecordHandoffForSim`, `FinishOrderedUpdateForSim`):
-  fence the active, wait for the standby, then STOP, RESET and
-  read_only=OFF on one pinned session, recording the handoff in the same
-  step as the callback does. A read_only=OFF that returns an error is
-  recorded too when a pooled probe then finds the standby writable, as
-  `ExecuteTargets` does (N2); without that evidence nothing is recorded.
-  It keeps stepping on a retired manager; when it ends, the successor's
-  predecessor guard is cleared.
+- **Ordered updates.** `update_actor.go` runs the real production
+  `UpdateController.ExecuteTargets` and `FailoverController.ExecuteHandoff`
+  over a lockstep coroutine goroutine and a fake-timer quiescence detector
+  (`quiesceClock`), driving the production `claimOrderedUpdate` and
+  `recordHandoffPromotion` paths. Yields inside `ExecuteHandoff`, slow
+  statements, `ApplyUpdate`, fake timers, and `followerMutationGate` waits
+  hand control back to the main DST goroutine so every actor interleaves
+  deterministically without data races. It keeps stepping on a retired
+  manager; when it ends, the successor's predecessor guard is cleared.
+- **Follower-mutation actor and TM-internal yields.** `TopologyManager` and
+  `FailoverController` carry nil-in-production yield hooks inside emergency
+  promotions, primary re-asserts, and admitted follower-mutation sections
+  (`tm.promotionClaimed`, `tm.promotionMid`, `tm.followerMutation`), and
+  `followerMutationActor` holds a section through the production
+  `followerMutationGate` (`BeginFollowerMutationForSim`) so the planned-failover
+  engine's non-blocking `tryAdmit` gate and the updater's blocking `admit`
+  gate are both exercised. Together with mid-mutation manager replacement
+  yields, DST reaches #235 interleavings 1–3 and 9 with the production updater.
 - **Status-write loss.** `pfWriteLost`, `pfWriteAmbiguous`, `pfWriteLate`,
   `pfReadOutage` and `pfStatusDenied` (with restarts inside the outage)
   script the store; the fault stream's status and out-of-band outages apply
@@ -219,15 +227,17 @@ production planned-failover path end to end:
   three deep, never re-entering an actor on the stack, and panics if a
   tracked mutex (`Cluster.mu`, the store's and registry's, and every
   manager's `tm.mu`, `failoverStateWriteMu`, `restoreProtectionMu`,
-  `restoreFenceMu`) is held. The scheduler tracks the running actor, so a
-  claim release is attributed to the actor that made it. The production
-  yield points are aliases of the controller's `Yield*ForSim` constants. A
-  manager polls once per tick: on a scheduler
+  `restoreFenceMu`) is held. The scheduler tracks the running actor and
+  cross-checks it against the caller identity recorded on each
+  `ClaimReleaseNote` (K177), so a claim release is directly attributed to
+  its caller. The production yield points are aliases of the controller's
+  `Yield*ForSim` constants. A manager polls once per tick: on a scheduler
   draw the engine pass runs first and a yield inside it may pull the tick's
   Poll forward, but never adds a second one (that would advance debounce
   with no time passing). Only the planned and update actors' statements can
-  be slow: the topology manager probes from per-site goroutines, so there
-  are no TM-internal yields (F2).
+  be slow; `TopologyManager` yields only on its main poll goroutine
+  (promotions and follower-mutation sections), never from its per-site probe
+  goroutines.
 - **Ops.** `plannedFailover`, `orderedUpdate`, `replaceManager`,
   `managerAbsent` (and its long form), the store faults above,
   `oobLateWrite` (an older record replayed through the production recorder,
@@ -964,18 +974,15 @@ out as a witness and no reclone is held by a restore), Dragonfly (the engine ski
 Dragonfly rows of the #235 table are controller unit tests), deployment
 leases, and wall-clock `context.WithTimeout` expiry (timeouts are modeled as
 injected call errors instead; the engine's pass bounds are wall time and
-never fire in a trial). Planned failovers, ordered updates, manager
-replacement and status-write loss are modeled in trials with the actors on.
-The update actor is a step model of `ExecuteTargets`' handoff over the real
-claim API: it exercises the claim protocol and predecessor tracking, not
-`ExecuteHandoff`'s internals, which the component tests cover with the
-production updater. There are no yields inside the topology manager, so
-interleavings inside one `Poll` are component-test territory (rows 1–3 and
-9 of the #235 interleaving table). An update actor keeps stepping on a
-manager retired by a `managerAbsent` window, as the runner's retired
-manager's update worker does. The topology manager's planned deferrals are
-observed through their log line (`deferralTap`): a deferral through another
-path without that line would go unseen.
+never fire in a trial). Planned failovers, real ordered updates (`UpdateController.ExecuteTargets`
+and `FailoverController.ExecuteHandoff`), TM-internal promotion and
+follower-mutation yields, manager replacement and status-write loss are
+modeled in trials with the actors on, reaching rows 1–3 and 9 of the #235
+interleaving table. An update actor keeps stepping on a manager retired by
+a `managerAbsent` window, as the runner's retired manager's update worker
+does. The topology manager's cross-site retry decisions (including planned
+deferrals) are observed directly through `SetCrossSiteRetryObserverForSim`,
+and claim releases record their caller identity on `ClaimReleaseNote` (K177).
 
 The simulator only contains failure modes we teach it. When the playground or
 production surfaces a new MySQL behavior, encode it here too — and keep the

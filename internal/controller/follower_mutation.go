@@ -34,6 +34,11 @@ type mutationGate struct {
 	// refuses new mutations exactly like a blocking handoff.
 	tryPending map[string]time.Time
 	clock      clock.Clock
+	// onWait / onWake, when set (DST only), bracket a blocking admit's wait
+	// on idle so a lockstep simulation knows the caller is parked on the gate.
+	// Nil in production.
+	onWait func()
+	onWake func()
 }
 
 func (g *mutationGate) now() time.Time {
@@ -98,10 +103,16 @@ func (g *mutationGate) admit(ctx context.Context, publish func()) error {
 		g.mu.Unlock()
 	}()
 	if idle != nil {
+		if g.onWait != nil {
+			g.onWait()
+		}
 		select {
 		case <-idle:
 		case <-ctx.Done():
 			return ctx.Err()
+		}
+		if g.onWake != nil {
+			g.onWake()
 		}
 	}
 	publish()
@@ -182,6 +193,9 @@ func (tm *TopologyManager) beginFollowerMutation() (release func(), ok bool) {
 	if tm.followerMutationSuppressed() {
 		tm.followerMutationGate.exit()
 		return nil, false
+	}
+	if tm.simYield != nil {
+		tm.simYield(YieldFollowerMutationForSim)
 	}
 	return tm.followerMutationGate.exit, true
 }

@@ -1431,6 +1431,14 @@ func (m *plannedMonitor) checkWatermarks(obj *v1beta1.MysqlFailoverGroup) {
 	}
 }
 
+// noteCrossSiteRetry observes every attributed cross-site retry decision
+// from TopologyManager (K177), replacing log-line matching.
+func (m *plannedMonitor) noteCrossSiteRetry(reason controller.CrossSiteRetryReason) {
+	if reason == controller.CrossSiteRetryPlannedFailover {
+		m.noteDeferral()
+	}
+}
+
 // noteDeferral records a "planned failover in progress" cross-site
 // deferral (AutomationHeldByPendingRequest).
 func (m *plannedMonitor) noteDeferral() {
