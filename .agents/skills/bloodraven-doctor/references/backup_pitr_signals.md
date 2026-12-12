@@ -53,4 +53,6 @@ For a `PITR*` reason on `status.restore.reason` or a verification's `Verified` c
 - **Loss evidence (latest)**: a head transaction committed before some site was promoted without it refuses `PITRArchiveDivergentHistory` ("lost at the promotion of …"); two incomparable heads refuse `PITRArchiveSplitBrain`, which also names the set to exclude ("The heads include …") when one head is a lost tail.
 - **Marker**: a site with `historyIntegrity` set cannot certify history; plans that need its rows refuse `PITRArchiveUnsafeHistory`. New prefix plus full backup.
 - **On-history exclusions**: excluding a transaction on the target history (a bad `UPDATE`) is allowed but uncertified; check `pointInTime.onHistoryExclusions`.
+<!-- bloodraven:allow-legacy-tokens:start -->
 - `pointInTime.sites`, `allowUnverifiedCrossSite`, `PITRBackupBoundUnknown`, `PITRCrossSiteOrder`, `PITRArchiveSiteOmitted` and `PointInTimeCrossSiteUnverified` are gone in v1.7.0. `initFromBackup.pointInTime.archiveProfileName` is required and may not resolve to the group's own active PITR destination.
+<!-- bloodraven:allow-legacy-tokens:end -->

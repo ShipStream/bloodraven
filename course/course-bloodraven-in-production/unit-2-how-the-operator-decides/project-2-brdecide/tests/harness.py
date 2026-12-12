@@ -188,12 +188,14 @@ AWKWARD = {
     "playground-reader-unpolled.json": {
         "coreCount": 2, "writable": ["iad"], "readOnly": ["pdx"], "reason": "Healthy",
     },
+    # bloodraven:allow-legacy-tokens:start
     # The annotation is an hour ahead — outside the 5m grace, so it is discarded.
     "playground-history-skewed.json": {
         "lastFailover": "2026-08-12T12:03:16Z", "lastFailoverSource": "status",
         "lastFailoverTarget": "pdx", "cooldownRemaining": 240.0,
         "promotionBlockedBy": "cooldown", "willRun": [],
     },
+    # bloodraven:allow-legacy-tokens:end
     # Equal timestamps describe the same promotion: the tie goes to status.
     "playground-history-tie.json": {
         "lastFailoverSource": "status", "cooldownRemaining": 44.0,
@@ -242,6 +244,7 @@ def cooldown_gate() -> None:
         "willRun": [],
     })
 
+    # bloodraven:allow-legacy-tokens:start
     # The annotation copy is an hour newer than the status copy. Reading status
     # alone puts the promotion outside the default 5m cooldown and lets it run.
     check("playground-history-conflict.json", {
@@ -253,6 +256,7 @@ def cooldown_gate() -> None:
         "promotionBlockedBy": "cooldown",
         "willRun": [],
     })
+    # bloodraven:allow-legacy-tokens:end
 
     # Same topology, no history at all: the promotion is not blocked.
     check("playground-iad-down.json", {
