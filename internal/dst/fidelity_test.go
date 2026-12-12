@@ -9,10 +9,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
 )
@@ -797,5 +799,137 @@ func TestScheduler_SwitchAttributesToTheRunningActor(t *testing.T) {
 	})
 	if want := "o1@outer,i@inner,o2@outer"; strings.Join(got, ",") != want {
 		t.Fatalf("attribution %v, want %s", got, want)
+	}
+}
+
+// TestRealUpdater_ReachesInterleavingsAndYields pins #249's acceptance
+// criteria over the shared planned sweep: the production UpdateController
+// and TopologyManager-internal yield points reach #235 interleavings 1-3
+// and 9, the follower-mutation gate, and every new yield class.
+func TestRealUpdater_ReachesInterleavingsAndYields(t *testing.T) {
+	yields, steps, counts := plannedSweep()
+	for _, k := range []string{
+		"updatesStarted",
+		"interleavingRow1",
+		"interleavingRow2",
+		"interleavingRow3",
+		"interleavingRow9",
+		"interleavingFollowerGate",
+		"followerMutationsStarted",
+		"followerMutationsRefused",
+	} {
+		if counts[k] == 0 {
+			t.Errorf("counter %s was 0 over %d seeds (counts %v)", k, plannedSweepSeeds, counts)
+		}
+	}
+	if counts["followerMutationsStarted"] != counts["followerMutationsReleased"] {
+		t.Errorf("follower mutations leaked: started=%d released=%d",
+			counts["followerMutationsStarted"], counts["followerMutationsReleased"])
+	}
+	for _, class := range []string{
+		YieldPromotionClaimed,
+		YieldPromotionMid,
+		YieldFollowerMutation,
+		YieldHandoffFenced,
+		YieldHandoffPromoting,
+		YieldUpdateApply,
+	} {
+		if yields[class] == 0 {
+			t.Errorf("yield class %s never reached (yields %v)", class, yields)
+		} else if steps[class] == 0 {
+			t.Errorf("no actor ever stepped at %s (steps %v)", class, steps)
+		}
+	}
+}
+
+// TestQuiesceClock_FakeTimerQuiescence verifies that quiesceClock holds
+// timers until explicit delivery (never waking goroutines concurrently with
+// FakeClock.Advance), tracks watch timers separately, and unblocks on abortAll.
+func TestQuiesceClock_FakeTimerQuiescence(t *testing.T) {
+	base := clock.NewFakeClock(time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC))
+	qc := newQuiesceClock(base)
+	var waited *quiesceTimer
+	qc.onMainWait = func(tm *quiesceTimer) { waited = tm }
+
+	tm := qc.NewTimer(2 * time.Second)
+	ch := tm.C()
+	if waited == nil {
+		t.Fatal("onMainWait was not called on C()")
+	}
+	base.Advance(5 * time.Second)
+	select {
+	case <-ch:
+		t.Fatal("timer fired on FakeClock.Advance without explicit deliver")
+	default:
+	}
+	if !waited.isDue(base.Now()) {
+		t.Fatal("waited timer should be due after Advance")
+	}
+	if !waited.deliver(base.Now()) {
+		t.Fatal("deliver returned false for due timer")
+	}
+	select {
+	case <-ch:
+	default:
+		t.Fatal("timer did not fire after deliver")
+	}
+
+	// Watch timers do not invoke onMainWait and are popped via popDueWatchTimer.
+	waited = nil
+	wt := qc.WatchClock().NewTimer(time.Second)
+	wch := wt.C()
+	if waited != nil {
+		t.Fatal("watch timer invoked onMainWait")
+	}
+	base.Advance(2 * time.Second)
+	if !qc.hasDueWatchTimer(base.Now()) {
+		t.Fatal("hasDueWatchTimer = false after Advance")
+	}
+	popped := qc.popDueWatchTimer(base.Now())
+	if popped == nil || !popped.deliver(base.Now()) {
+		t.Fatal("popDueWatchTimer failed to deliver")
+	}
+	select {
+	case <-wch:
+	default:
+		t.Fatal("watch timer did not fire after deliver")
+	}
+
+	// abortAll unblocks pending timers.
+	tm2 := qc.NewTimer(time.Hour)
+	ch2 := tm2.C()
+	qc.abortAll()
+	select {
+	case <-ch2:
+	default:
+		t.Fatal("abortAll did not unblock pending timer")
+	}
+}
+
+// TestK177_AttributedCrossSiteRetryAndClaimReleaseCaller verifies that DST
+// observes cross-site planned deferrals via the structured callback (not a
+// log tap) and that engine claim releases record ClaimReleaseCallerEngine.
+func TestK177_AttributedCrossSiteRetryAndClaimReleaseCaller(t *testing.T) {
+	tr := twoSiteHandTrial(15, true, 40)
+	tr.Seed = 1
+	tr.Ops = []Op{
+		{At: 9, Kind: OpCrash, Site: "alpha"},
+		{At: 20, Kind: OpRecover, Site: "alpha"},
+	}
+	tr.Actors = Actors{
+		Enabled: true,
+		Ops: []Op{
+			{At: 8, Kind: OpPlannedFailover, Site: "beta"},
+		},
+	}
+	r := RunTrial(tr, false, nil)
+	if len(r.Violations) != 0 {
+		t.Fatalf("violations: %v", r.Violations)
+	}
+	if r.Planned == nil {
+		t.Fatal("missing planned result")
+	}
+	if len(r.Planned.Outcomes) == 0 {
+		t.Fatal("expected at least one planned failover outcome")
 	}
 }

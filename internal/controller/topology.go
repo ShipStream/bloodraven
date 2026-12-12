@@ -1036,6 +1036,12 @@ type TopologyManager struct {
 	// crossSiteRetryNotBefore has passed. Protected by mu.
 	crossSiteRetry          bool
 	crossSiteRetryNotBefore time.Time
+	// onCrossSiteRetry, when set (DST/tests), observes every attributed
+	// cross-site retry decision (K177), called outside tm.mu.
+	onCrossSiteRetry func(CrossSiteRetryReason)
+	// simYield, when set (DST only), yields at internal promotion and
+	// follower-mutation points outside all locks. Nil in production.
+	simYield                func(point string)
 	keyringPromotionSkipped []string
 	keyringPromotionRefused []string
 
@@ -3201,7 +3207,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 	// auto-cloning an empty peer) would actively fight the restore.
 	// Defer until the in-place restore reconciler clears the flag.
 	if tm.isTopologyFrozen() {
-		tm.armCrossSiteRetry()
+		tm.armCrossSiteRetryFor(CrossSiteRetryRestore)
 		tm.logger.Info("cross-site action deferred: in-place restore in progress")
 		return
 	}
@@ -3212,7 +3218,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 	// or resolving the transient split-brain window as if it were a real
 	// one. A request that is only waiting holds nothing and defers nothing.
 	if tm.plannedClaimHeld() {
-		tm.armCrossSiteRetry()
+		tm.armCrossSiteRetryFor(CrossSiteRetryPlannedFailover)
 		tm.logger.Info("cross-site action deferred: planned failover in progress")
 		return
 	}
@@ -3223,7 +3229,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 	// a spurious failover. A clone into a non-promotable reader is excluded —
 	// see bootstrapBlocksCrossSite.
 	if tm.bootstrapBlocksCrossSite() || tm.isUpdating() {
-		tm.armCrossSiteRetry()
+		tm.armCrossSiteRetryFor(CrossSiteRetryBootstrapOrUpdate)
 		tm.mu.RLock()
 		phase := tm.bootstrapPhase
 		tm.mu.RUnlock()
@@ -3356,7 +3362,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				"candidates", action.PromotionCandidates)
 			// A candidate whose GTID read timed out, or that is refused until
 			// it is recloned, produces no further transition. Re-evaluate.
-			tm.armCrossSiteRetryAfter(tm.clock.Now().Add(failoverRetryBackoff))
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryNoCandidate, tm.clock.Now().Add(failoverRetryBackoff))
 		}
 	}
 
@@ -3392,7 +3398,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		tm.mu.RUnlock()
 		if promotedSite != "" {
 			tm.clearKeyringRotationBlockedDirty()
-			tm.armCrossSiteRetry()
+			tm.armCrossSiteRetryFor(CrossSiteRetryPromotionUnobserved)
 			return
 		}
 		if !lastFailover.IsZero() && tm.clock.Since(lastFailover) < tm.failoverCooldown {
@@ -3401,7 +3407,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			retryAt := lastFailover.Add(tm.failoverCooldown)
 			tm.logger.Info("failover blocked by anti-flap cooldown",
 				"lastFailover", lastFailover, "cooldown", tm.failoverCooldown, "retryAt", retryAt)
-			tm.armCrossSiteRetryAfter(retryAt)
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryCooldown, retryAt)
 			return
 		}
 
@@ -3512,10 +3518,17 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		if !began {
 			// Another actor claimed the sites after the checks above;
 			// decide again once it has let go.
-			tm.armCrossSiteRetry()
+			reason := CrossSiteRetryClaimRefused
+			if tm.plannedClaimHeld() {
+				reason = CrossSiteRetryPlannedFailover
+			}
+			tm.armCrossSiteRetryFor(reason)
 			return
 		}
 		defer tm.finishDeploymentTopologyChange()
+		if tm.simYield != nil {
+			tm.simYield(YieldPromotionClaimedForSim + ":" + candidate.name)
+		}
 
 		promotionGtid, err := tm.failover.ExecuteWithOptions(ctx, candidate.mysql, oldPrimaryChecker, candidate.name,
 			FailoverOptions{
@@ -3533,13 +3546,13 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		if wait := (*OldPrimaryFenceUnprovenError)(nil); errors.As(err, &wait) {
 			// Nothing was sent to the candidate. The demotion stays
 			// published; the next attempt runs when the verdict may change.
-			tm.armCrossSiteRetryAfter(wait.RetryAt)
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, wait.RetryAt)
 			return
 		}
 		if err != nil {
 			retryAt := tm.clock.Now().Add(failoverRetryBackoff)
 			tm.logger.Error("failover failed", "error", err, "retryAt", retryAt)
-			tm.armCrossSiteRetryAfter(retryAt)
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryFailoverFailed, retryAt)
 			return
 		}
 		tm.deploymentPromotionExecuted(candidate.name)
@@ -4526,19 +4539,43 @@ func (tm *TopologyManager) isUpdating() bool {
 	return running || tm.updater != nil && tm.updater.IsUpdating()
 }
 
-func (tm *TopologyManager) armCrossSiteRetry() {
-	tm.armCrossSiteRetryAfter(time.Time{})
+// CrossSiteRetryReason attributes why TopologyManager armed its cross-site
+// retry flag (K177), so tests and DST observe deferrals directly instead of
+// matching log lines.
+type CrossSiteRetryReason string
+
+const (
+	CrossSiteRetryRestore             CrossSiteRetryReason = "restore"
+	CrossSiteRetryPlannedFailover     CrossSiteRetryReason = "plannedFailover"
+	CrossSiteRetryBootstrapOrUpdate   CrossSiteRetryReason = "bootstrapOrUpdate"
+	CrossSiteRetryNoCandidate         CrossSiteRetryReason = "noCandidate"
+	CrossSiteRetryPromotionUnobserved CrossSiteRetryReason = "promotionUnobserved"
+	CrossSiteRetryCooldown            CrossSiteRetryReason = "cooldown"
+	CrossSiteRetryClaimRefused        CrossSiteRetryReason = "claimRefused"
+	CrossSiteRetryFenceGate           CrossSiteRetryReason = "fenceGate"
+	CrossSiteRetryFailoverFailed      CrossSiteRetryReason = "failoverFailed"
+	CrossSiteRetryCatchUp             CrossSiteRetryReason = "catchUp"
+	CrossSiteRetryPrimaryObservation  CrossSiteRetryReason = "primaryObservation"
+	CrossSiteRetryClaimReleased       CrossSiteRetryReason = "claimReleased"
+)
+
+func (tm *TopologyManager) armCrossSiteRetryFor(reason CrossSiteRetryReason) {
+	tm.armCrossSiteRetryForAfter(reason, time.Time{})
 }
 
-// armCrossSiteRetryAfter arms the deferred-decision retry no earlier than
+// armCrossSiteRetryForAfter arms the deferred-decision retry no earlier than
 // notBefore. Arming twice keeps the later bound so a cooldown is not cut short.
-func (tm *TopologyManager) armCrossSiteRetryAfter(notBefore time.Time) {
+func (tm *TopologyManager) armCrossSiteRetryForAfter(reason CrossSiteRetryReason, notBefore time.Time) {
 	tm.mu.Lock()
 	tm.crossSiteRetry = true
 	if notBefore.After(tm.crossSiteRetryNotBefore) {
 		tm.crossSiteRetryNotBefore = notBefore
 	}
+	obs := tm.onCrossSiteRetry
 	tm.mu.Unlock()
+	if obs != nil && reason != "" {
+		obs(reason)
+	}
 }
 
 func (tm *TopologyManager) clearCrossSiteRetry() {
@@ -6880,6 +6917,9 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		return false
 	}
 	defer tm.finishDeploymentTopologyChange()
+	if tm.simYield != nil {
+		tm.simYield(YieldPromotionClaimedForSim + ":" + target)
+	}
 
 	// Stamp the attempt before mutating MySQL so failures are also
 	// rate-limited by the cooldown instead of retried at poll frequency.
@@ -6895,6 +6935,9 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	if err := targetSite.mysql.SetSuperReadOnly(ctx, false); err != nil {
 		tm.logger.Error("primary re-assert: failed to clear super_read_only", "site", target, "error", err)
 		return true
+	}
+	if tm.simYield != nil {
+		tm.simYield(YieldPromotionMidForSim + ":" + target)
 	}
 	if err := targetSite.mysql.SetReadOnly(ctx, false); err != nil {
 		tm.logger.Error("primary re-assert: failed to clear read_only", "site", target, "error", err)

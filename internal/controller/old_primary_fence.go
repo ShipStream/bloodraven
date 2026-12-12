@@ -426,7 +426,7 @@ func (tm *TopologyManager) awaitOldPrimaryFence(oldPrimary, candidate string) bo
 		return false
 	}
 	tm.logFenceWait(oldPrimary, candidate, p)
-	tm.armCrossSiteRetryAfter(p.retryAt)
+	tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, p.retryAt)
 	return true
 }
 

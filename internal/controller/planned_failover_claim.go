@@ -100,10 +100,17 @@ func (s *PlannedClaimSlot) generation() uint64 {
 	return s.releaseGen
 }
 
+// ClaimReleaseCallerEngine identifies the planned-failover engine as the
+// caller that released (or converted to a hold) a claim. Recorded on
+// ClaimReleaseNote so tests and the simulator observe caller identity
+// directly instead of inferring it from scheduler order (K177).
+const ClaimReleaseCallerEngine = "pf"
+
 // ClaimReleaseNote records one release (or conversion to a hold).
 type ClaimReleaseNote struct {
-	RunID string
-	Why   ClaimReleaseReason
+	RunID  string
+	Why    ClaimReleaseReason
+	Caller string
 }
 
 type plannedClaimMode int
@@ -251,6 +258,10 @@ func (s *PlannedClaimSlot) update(runID string, fn func(*plannedClaim)) bool {
 // hold record is left), and a Run claim by neither; a zombie release
 // applies to a Run claim only.
 func (s *PlannedClaimSlot) release(runID string, why ClaimReleaseReason) bool {
+	return s.releaseBy(runID, why, "")
+}
+
+func (s *PlannedClaimSlot) releaseBy(runID string, why ClaimReleaseReason, caller string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.held == nil || s.held.runID != runID {
@@ -262,7 +273,7 @@ func (s *PlannedClaimSlot) release(runID string, why ClaimReleaseReason) bool {
 	s.held = nil
 	s.releaseGen++
 	s.recent[s.releaseGen%uint64(len(s.recent))] = releasedRun{gen: s.releaseGen, runID: runID}
-	s.noteLocked(ClaimReleaseNote{RunID: runID, Why: why})
+	s.noteLocked(ClaimReleaseNote{RunID: runID, Why: why, Caller: caller})
 	return true
 }
 
@@ -273,6 +284,10 @@ func (s *PlannedClaimSlot) release(runID string, why ClaimReleaseReason) bool {
 // standing hold is re-asserted on every pass and must not grow the release
 // notes or repeat the log line.
 func (s *PlannedClaimSlot) toHold(runID string) bool {
+	return s.toHoldBy(runID, "")
+}
+
+func (s *PlannedClaimSlot) toHoldBy(runID string, caller string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
@@ -286,7 +301,7 @@ func (s *PlannedClaimSlot) toHold(runID string) bool {
 		s.held.mode = claimModeHold
 		s.held.provisional, s.held.needsReprove = false, false
 	}
-	s.noteLocked(ClaimReleaseNote{RunID: runID, Why: ReleaseToHold})
+	s.noteLocked(ClaimReleaseNote{RunID: runID, Why: ReleaseToHold, Caller: caller})
 	return true
 }
 

@@ -286,7 +286,7 @@ func (g *simRegistry) retiringToPoll() []*controller.TopologyManager {
 			rm.pollsLeft--
 			out = append(out, rm.tm)
 		}
-		if rm.pollsLeft > 0 || (rm.updateInFlight != nil && rm.updateInFlight()) {
+		if rm.pollsLeft > 0 || (rm.updateInFlight != nil && rm.updateInFlight()) || (g.changingSites != nil && g.changingSites(rm.tm)) {
 			kept = append(kept, rm)
 		} else {
 			dropped = append(dropped, rm.tm)

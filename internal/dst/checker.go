@@ -465,6 +465,9 @@ var errFlushFailed = errors.New("Error 1227: access denied (sim: FLUSH BINARY LO
 // Nothing happens to the model after the cancellation, so the abandoned
 // goroutine cannot race the operator's next statement.
 func (m *simChecker) FlushBinaryLogs(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	actor := actorFrom(ctx)
 	m.c.mu.Lock()
 	if err := m.reachableLocked(); err != nil {
