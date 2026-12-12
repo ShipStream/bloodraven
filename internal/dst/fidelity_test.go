@@ -933,3 +933,76 @@ func TestK177_AttributedCrossSiteRetryAndClaimReleaseCaller(t *testing.T) {
 		t.Fatal("expected at least one planned failover outcome")
 	}
 }
+
+// TestUpdateActor_PrimaryLossWhileParkedAtApplyYieldDoesNotDeadlock verifies
+// that when a due primaryWatch timer returns errActivePrimaryLost while the
+// real update actor is parked at YieldUpdateApply, yieldFromActorCtx wakes on
+// ctx.Done() and stepOnce completes cleanly instead of deadlocking.
+func TestUpdateActor_PrimaryLossWhileParkedAtApplyYieldDoesNotDeadlock(t *testing.T) {
+	tr := twoSiteHandTrial(15, true, 40)
+	tr.Seed = 1
+	tr.Actors = Actors{Enabled: true}
+	r := &trialRunner{
+		trial:             tr,
+		logger:            discardLogger(),
+		kindsSeen:         make(map[string]struct{}),
+		reasonsSeen:       make(map[string]struct{}),
+		operatorDeadUntil: -1,
+	}
+	r.setup(false)
+	defer r.pl.shutdownActors()
+
+	ctx := context.Background()
+	for range 3 {
+		r.tm.Poll(ctx)
+		r.clk.Advance(simPollInterval)
+	}
+
+	a := startUpdateActor(r.pl, r.tm)
+	if a == nil {
+		t.Fatal("startUpdateActor returned nil")
+	}
+	defer a.shutdown()
+
+	var lastYield string
+	r.pl.sched.observe(func(point string) { lastYield = point })
+
+	for i := 0; i < 20 && !(a.state == pauseYield && strings.HasPrefix(lastYield, YieldUpdateApply+":")); i++ {
+		if !a.active() {
+			t.Fatalf("update actor finished before reaching %s (lastYield=%q)", YieldUpdateApply, lastYield)
+		}
+		if a.state == pauseTimer {
+			r.clk.Advance(simPollInterval)
+		}
+		a.stepOnce(ctx)
+	}
+	if a.state != pauseYield || !strings.HasPrefix(lastYield, YieldUpdateApply+":") {
+		t.Fatalf("actor did not park at %s: state=%v lastYield=%q", YieldUpdateApply, a.state, lastYield)
+	}
+
+	// Kill the active primary and advance the fake clock past primaryWatch's
+	// loss window so the next due watch timer triggers errActivePrimaryLost
+	// while the actor is still parked at YieldUpdateApply.
+	r.cluster.Crash("alpha")
+	r.clk.Advance(time.Minute)
+	if !a.clk.hasDueWatchTimer(r.clk.Now()) {
+		t.Fatal("expected a due primaryWatch timer while parked at YieldUpdateApply")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.stepOnce(ctx)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stepOnce deadlocked when primaryWatch reported errActivePrimaryLost at YieldUpdateApply")
+	}
+	if a.active() {
+		t.Fatalf("update actor still active after primaryWatch reported primary loss (state=%v)", a.state)
+	}
+	if a.claimed() {
+		t.Fatal("update actor still holds mutation claim after aborting on primary loss")
+	}
+}

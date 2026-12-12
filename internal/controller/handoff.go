@@ -477,7 +477,7 @@ func (f *FailoverController) waitForCandidateGTIDs(ctx context.Context, candidat
 		switch {
 		case err == nil:
 			have, lastReadErr = parsed, nil
-			if have.Contains(want) && !budgetExpired() {
+			if have.Contains(want) && !budgetExpired() && ctx.Err() == nil {
 				return nil
 			}
 		case errors.Is(err, errUnparseableGTID):

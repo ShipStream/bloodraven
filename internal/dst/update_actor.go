@@ -2,6 +2,7 @@ package dst
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -242,6 +243,8 @@ func (q *quiesceClock) abortAll() {
 // Real ordered-update actor (production UpdateController + ExecuteHandoff)
 // ---------------------------------------------------------------------------
 
+var errUpdateActorStopped = errors.New("update actor stopped")
+
 type pauseKind int
 
 const (
@@ -346,7 +349,9 @@ func (a *updateActor) run() {
 		if a.r.cluster.OperatorDead() {
 			return errOperatorDead
 		}
-		a.yieldFromActor(YieldUpdateApply + ":" + siteName)
+		if err := a.yieldFromActorCtx(ctx, YieldUpdateApply+":"+siteName); err != nil {
+			return err
+		}
 		if a.r.cluster.OperatorDead() {
 			return errOperatorDead
 		}
@@ -368,14 +373,27 @@ func (a *updateActor) run() {
 }
 
 func (a *updateActor) yieldFromActor(point string) {
+	_ = a.yieldFromActorCtx(context.Background(), point)
+}
+
+func (a *updateActor) yieldFromActorCtx(ctx context.Context, point string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	select {
 	case a.paused <- pauseEvent{kind: pauseYield, point: point}:
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-a.stopCh:
-		return
+		return errUpdateActorStopped
 	}
 	select {
 	case <-a.resume:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-a.stopCh:
+		return errUpdateActorStopped
 	}
 }
 

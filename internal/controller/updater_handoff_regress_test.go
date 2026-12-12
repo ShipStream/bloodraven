@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/testutil"
 )
@@ -251,5 +252,39 @@ func TestExecuteTargets_HandoffAbortSaysAWritableRegressedSourceIsWritable(t *te
 	}
 	if calls := roleCalls(src.GetCalls()); slices.Contains(calls, "SetReadOnly(OFF)") || slices.Contains(calls, "SetSuperReadOnly(OFF)") {
 		t.Fatalf("the handoff sent the regressed source an unfence: role calls %v", calls)
+	}
+}
+
+// A canceled parent context must not be masked by a candidate that already
+// holds the target GTID set before the catch-up deadline elapses.
+func TestWaitForCandidateGTIDs_CanceledContextReturnsErrorEvenWhenCaughtUp(t *testing.T) {
+	want, err := mysql.ParseGTIDSet(handoffUUID + ":1-10")
+	if err != nil {
+		t.Fatalf("ParseGTIDSet: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		clk  clock.Clock
+	}{
+		{name: "realClock", clk: nil},
+		{name: "fakeClock", clk: clock.NewFakeClock(time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := NewFailoverController(testutil.TestLogger())
+			candidate := &testutil.FakeMySQL{GtidExecutedVal: handoffUUID + ":1-10"}
+			source := &testutil.FakeMySQL{ReadOnlyVal: false}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			opts := HandoffOptions{
+				PollInterval:     time.Millisecond,
+				SourceLossWindow: time.Second,
+				Clock:            tc.clk,
+			}
+			err := f.waitForCandidateGTIDs(ctx, candidate, source, want, 5*time.Second, opts)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waitForCandidateGTIDs() = %v, want context.Canceled", err)
+			}
+		})
 	}
 }
