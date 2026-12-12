@@ -48,8 +48,9 @@ const (
 	// between the operator and a sidecar over a gate.
 	fenceGateSlack = 3 * time.Second
 	// demotionIntentMinTTL is the shortest time a published demotion stays
-	// valid without the emergency path refreshing it.
-	demotionIntentMinTTL = 20 * time.Second
+	// valid without the emergency path refreshing it. It exceeds the 30s
+	// relay-log drain bound so a demotion does not lapse mid-drain.
+	demotionIntentMinTTL = 45 * time.Second
 )
 
 // fenceObservation is a sidecar's fence state and when it was last
@@ -65,8 +66,7 @@ type fenceObservation struct {
 // sidecarContact is what the operator knows of one site's sidecar from the
 // /active-site requests it served.
 type sidecarContact struct {
-	protocol   int
-	lastServed time.Time
+	protocol int
 	// attestableUntil is the latest time the sidecar may have told its
 	// peers it cannot reach the operator: the start of its current run of
 	// answered requests (SidecarReport.ReachableForMs), plus the request
@@ -82,12 +82,11 @@ type sidecarContact struct {
 	fence           fenceObservation
 }
 
-// demotionIntent is a published demotion: an emergency failover from site to
-// candidate is under way. since is its publication, refreshed its latest
-// confirmation by the emergency path.
+// demotionIntent is a published demotion: an emergency failover from site is
+// under way. since is its publication, refreshed its latest confirmation by
+// the emergency path.
 type demotionIntent struct {
 	site      string
-	candidate string
 	since     time.Time
 	refreshed time.Time
 }
@@ -100,6 +99,15 @@ type fenceGate struct {
 	// relayed is the latest fence state peers relayed for each site.
 	relayed map[string]fenceObservation
 	intent  demotionIntent
+	// legacyContactSince records the demotion publication (intent.since)
+	// when a pre-protocol-2 /active-site request was served during that
+	// demotion, so rolling upgrades fall back to the full lease deadline
+	// instead of deadlocking.
+	legacyContactSince time.Time
+	// failedSince records the demotion publication (intent.since) when a
+	// post-demotion FenceStateFailed report was observed for intent.site.
+	// It stays sticky until a post-demotion Proves() report supersedes it.
+	failedSince time.Time
 	// waitLogged is the publication and reason of the last gate wait that
 	// was logged, so a wait is logged once per change.
 	waitLogged string
@@ -158,12 +166,27 @@ func (tm *TopologyManager) publishDemotion(site, candidate string) {
 	defer tm.fence.mu.Unlock()
 	if tm.currentDemotionLocked(now, active) == site {
 		tm.fence.intent.refreshed = now
-		tm.fence.intent.candidate = candidate
 		return
 	}
-	tm.fence.intent = demotionIntent{site: site, candidate: candidate, since: now, refreshed: now}
+	tm.fence.intent = demotionIntent{site: site, since: now, refreshed: now}
+	tm.fence.legacyContactSince = time.Time{}
+	tm.fence.failedSince = time.Time{}
 	tm.logger.Warn("emergency failover: demoting the old primary before promoting; its sidecar fences it",
 		"oldPrimary", site, "candidate", candidate)
+}
+
+// clearDemotion silently clears a published demotion of site after the
+// failover has succeeded (unlike withdrawDemotion, which logs a withdrawal
+// without promotion).
+func (tm *TopologyManager) clearDemotion(site string) {
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	if tm.fence.intent.site == "" || tm.fence.intent.site != site {
+		return
+	}
+	tm.fence.intent = demotionIntent{}
+	tm.fence.legacyContactSince = time.Time{}
+	tm.fence.failedSince = time.Time{}
 }
 
 // withdrawDemotion ends a published demotion of site, before the operator
@@ -175,6 +198,8 @@ func (tm *TopologyManager) withdrawDemotion(site, why string) {
 		return
 	}
 	tm.fence.intent = demotionIntent{}
+	tm.fence.legacyContactSince = time.Time{}
+	tm.fence.failedSince = time.Time{}
 	tm.logger.Info("emergency failover: demotion withdrawn", "site", site, "reason", why)
 }
 
@@ -223,13 +248,27 @@ func (tm *TopologyManager) SidecarActiveSite(report *sidecar.SidecarReport) side
 	tm.mu.RLock()
 	active := tm.effectiveActiveSiteLocked()
 	known := report != nil && tm.getSite(report.Site) != nil
+	var knownPeers map[string]bool
+	if known && len(report.Peers) > 0 {
+		knownPeers = make(map[string]bool, len(report.Peers))
+		for _, p := range report.Peers {
+			if tm.getSite(p.Site) != nil {
+				knownPeers[p.Site] = true
+			}
+		}
+	}
 	tm.mu.RUnlock()
 
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
 	demote := tm.currentDemotionLocked(now, active)
 	if known {
-		tm.recordSidecarReportLocked(now, report, demote)
+		tm.recordSidecarReportLocked(now, report, demote, knownPeers)
+		if demote != "" && report.Protocol < sidecar.FenceProtocol && !tm.fence.legacyContactSince.Equal(tm.fence.intent.since) {
+			tm.fence.legacyContactSince = tm.fence.intent.since
+		}
+	} else if report == nil && demote != "" && !tm.fence.legacyContactSince.Equal(tm.fence.intent.since) {
+		tm.fence.legacyContactSince = tm.fence.intent.since
 	}
 	return sidecar.ActiveSiteAnswer{
 		Namespace:  tm.cfg.Namespace,
@@ -240,7 +279,7 @@ func (tm *TopologyManager) SidecarActiveSite(report *sidecar.SidecarReport) side
 	}
 }
 
-func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.SidecarReport, demote string) {
+func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.SidecarReport, demote string, knownPeers map[string]bool) {
 	rtt := tm.cfg.SidecarFence.RequestTimeout()
 	if tm.fence.contacts == nil {
 		tm.fence.contacts = make(map[string]*sidecarContact)
@@ -260,7 +299,6 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 		c.attestableUntil = now.Add(rtt - time.Duration(r.ReachableForMs)*time.Millisecond)
 	}
 	c.protocol = r.Protocol
-	c.lastServed = now
 	if demote != "" && !c.intentSince.Equal(tm.fence.intent.since) {
 		c.intentSince = tm.fence.intent.since
 		c.intentServedAt = now
@@ -270,18 +308,38 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 		// The state was confirmed AgeMs before the request was sent, and
 		// the request took at most the request timeout to arrive.
 		age := time.Duration(r.Fence.AgeMs) * time.Millisecond
-		c.fence = fenceObservation{state: r.Fence.State, at: now.Add(-age - rtt), seen: now.Add(-age)}
+		if age < 0 {
+			age = 0
+		}
+		seen := now.Add(-age)
+		if seen.After(now) {
+			seen = now
+		}
+		c.fence = fenceObservation{state: r.Fence.State, at: seen.Add(-rtt), seen: seen}
+		if demote != "" && r.Site == demote && r.Fence.State == sidecar.FenceStateFailed && !seen.Before(tm.fence.intent.since) {
+			tm.fence.failedSince = tm.fence.intent.since
+		}
 	}
 	for _, p := range r.Peers {
-		if p.Site == r.Site || p.Fence.State == sidecar.FenceStateUnknown {
+		if p.Site == r.Site || !knownPeers[p.Site] || p.Fence.State == sidecar.FenceStateUnknown {
 			continue
 		}
 		// Relayed: the peer's own request to this sidecar took at most a
 		// request timeout as well.
 		age := time.Duration(p.Fence.AgeMs) * time.Millisecond
-		obs := fenceObservation{state: p.Fence.State, at: now.Add(-age - 2*rtt), seen: now.Add(-age)}
+		if age < 0 {
+			age = 0
+		}
+		seen := now.Add(-age)
+		if seen.After(now) {
+			seen = now
+		}
+		obs := fenceObservation{state: p.Fence.State, at: seen.Add(-2 * rtt), seen: seen}
 		if prev, ok := tm.fence.relayed[p.Site]; !ok || obs.seen.After(prev.seen) {
 			tm.fence.relayed[p.Site] = obs
+		}
+		if demote != "" && p.Site == demote && p.Fence.State == sidecar.FenceStateFailed && !seen.Before(tm.fence.intent.since) {
+			tm.fence.failedSince = tm.fence.intent.since
 		}
 	}
 }
@@ -318,7 +376,7 @@ func (tm *TopologyManager) oldPrimaryFenceProof(site string) fenceProof {
 	if latest.state.Proves() && !latest.at.Before(since) {
 		return fenceProof{proven: true, reason: fmt.Sprintf("its sidecar reports it %s", latest.state)}
 	}
-	if latest.state == sidecar.FenceStateFailed && !latest.seen.Before(since) {
+	if (latest.state == sidecar.FenceStateFailed && !latest.seen.Before(since)) || tm.fence.failedSince.Equal(since) {
 		return fenceProof{blocked: true, retryAt: retry,
 			reason: "its sidecar reports that it could neither set super_read_only nor kill mysqld"}
 	}
@@ -331,9 +389,11 @@ func (tm *TopologyManager) oldPrimaryFenceProof(site string) fenceProof {
 			deadline = t
 		}
 	}
-	// Served the demotion itself: it fences in that tick.
+	// Served the demotion itself: it fences in that tick, plus one check
+	// interval so a live sidecar can report FenceStateFailed on its next
+	// tick before the deadline fires.
 	if c := tm.fence.contacts[site]; c != nil && c.intentSince.Equal(since) && c.protocol >= sidecar.FenceProtocol {
-		consider(c.intentServedAt.Add(rtt + budget))
+		consider(c.intentServedAt.Add(2*rtt + budget + timing.CheckInterval))
 	}
 	// Its lease ran out, and no peer can keep it writable by attesting.
 	var attestEnd time.Time
@@ -352,10 +412,21 @@ func (tm *TopologyManager) oldPrimaryFenceProof(site string) fenceProof {
 		}
 		consider(leaseEnd.Add(budget))
 	}
+	// Rolling upgrade fallback: when only pre-protocol-2 sidecars have
+	// queried /active-site during this demotion, fall back to the full
+	// lease deadline rather than deadlocking (legacy peers never send
+	// operator-outage attestations).
+	if deadline.IsZero() && tm.fence.legacyContactSince.Equal(since) {
+		consider(since.Add(rtt + timing.LeaseTimeout + budget))
+	}
 	if deadline.IsZero() {
 		return fenceProof{retryAt: retry, reason: "no sidecar has received the demotion yet"}
 	}
 	if !now.Before(deadline) {
+		if latest.state == sidecar.FenceStateWritable && !latest.at.Before(deadline) {
+			return fenceProof{blocked: true, retryAt: retry,
+				reason: "its sidecar still reports it writable past the fence deadline"}
+		}
 		return fenceProof{proven: true, reason: "its lease has run out and its sidecar must have fenced it or killed mysqld"}
 	}
 	if deadline.Before(retry) {

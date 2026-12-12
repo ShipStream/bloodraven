@@ -150,7 +150,11 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 	// is bounded, so a hung mysqld cannot hold startup here. If it could
 	// not settle, the monitor finishes it once MySQL answers.
 	if !srv.RunSafetyNet(ctx, cfg) {
-		fm.ArmSafetyNet()
+		if srv.SafetyNetConnRefused() {
+			fm.ArmSafetyNetBooting()
+		} else {
+			fm.ArmSafetyNet()
+		}
 	}
 
 	// The lease runs from here for the monitor and its watchdog alike;

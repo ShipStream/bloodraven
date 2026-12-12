@@ -263,3 +263,68 @@ func TestExecuteWithOptions_GateHoldsTheCandidate(t *testing.T) {
 		t.Fatal("the candidate was touched while the gate held it")
 	}
 }
+
+func TestFenceGate_LegacySidecarFallsBackToLeaseDeadline(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+
+	// A pre-protocol-2 sidecar queries /active-site with no SidecarReport (nil).
+	tm.SidecarActiveSite(nil)
+
+	// Promotion must wait through the lease deadline rather than deadlocking.
+	pollFor(tm, clk, gateTiming.LeaseTimeout)
+	if promoted(site1) {
+		t.Fatal("dc2 was promoted before legacy sidecar lease deadline elapsed")
+	}
+	pollFor(tm, clk, gateTiming.RequestTimeout()+gateTiming.FenceBudget()+fenceGateSlack+2*time.Second)
+	if !promoted(site1) {
+		t.Fatal("dc2 stayed deadlocked instead of promoting after legacy sidecar lease deadline")
+	}
+}
+
+func TestFenceGate_UnknownRelayedPeerIgnored(t *testing.T) {
+	tm, _, _, _ := newGateTopologyManager(t)
+	pollN(tm, 2)
+	sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly},
+		sidecar.PeerFenceReport{Site: "ghost-site", Fence: sidecar.FenceReport{State: sidecar.FenceStateFenced}})
+	tm.fence.mu.Lock()
+	_, found := tm.fence.relayed["ghost-site"]
+	tm.fence.mu.Unlock()
+	if found {
+		t.Fatal("unknown relayed peer site was inserted into fence.relayed")
+	}
+}
+
+func TestFenceGate_FailedReportStaysStickyOverWritable(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+
+	// Sidecar reports FenceStateFailed, then a subsequent probe reports Writable.
+	sidecarAsks(tm, "dc1", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateFailed})
+	sidecarAsks(tm, "dc1", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateWritable})
+
+	pollFor(tm, clk, gateTiming.LeaseTimeout+gateTiming.FenceBudget()+gateTiming.CheckInterval+10*time.Second)
+	if promoted(site1) {
+		t.Fatal("dc2 was promoted despite a post-demotion FenceStateFailed report")
+	}
+}
+
+func TestFenceGate_DirectDeadlineIncludesCheckInterval(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	tm.cfg.SidecarFence = sidecar.NewFenceTiming(30*time.Second, 10*time.Second, 1)
+	loseOldPrimary(t, tm, site0, clk)
+
+	// Old primary receives the demotion directly.
+	sidecarAsks(tm, "dc1", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateWritable})
+
+	// Advance 12s (past old rtt+budget=10s, before +checkInterval=22s) and deliver Failed.
+	pollFor(tm, clk, 12*time.Second)
+	if promoted(site1) {
+		t.Fatal("dc2 promoted before dc1 had one checkInterval to report FenceStateFailed")
+	}
+	sidecarAsks(tm, "dc1", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateFailed})
+	pollFor(tm, clk, 30*time.Second)
+	if promoted(site1) {
+		t.Fatal("dc2 promoted after dc1 reported FenceStateFailed")
+	}
+}

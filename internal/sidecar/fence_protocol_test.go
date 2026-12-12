@@ -480,3 +480,88 @@ func TestProcKillerSignalsOnlyMySQLD(t *testing.T) {
 		t.Fatalf("a refused kill reported %d kills and error %v", n, err)
 	}
 }
+
+func TestProcKillerRefusesAbsentWithoutSharedPIDNamespace(t *testing.T) {
+	root := t.TempDir()
+	// Only self PID exists — simulates an unshared PID namespace.
+	dir := filepath.Join(root, strconv.Itoa(os.Getpid()))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "comm"), []byte("sidecar\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	k := &ProcKiller{Proc: root}
+	if n, err := k.KillMySQLD(); err == nil || n != 0 {
+		t.Fatalf("isolated /proc returned (%d, %v), want error instead of false absent", n, err)
+	}
+}
+
+func TestWatchdogDisarmsAfterSuccessfulFence(t *testing.T) {
+	rig := newFenceRig(t)
+	rig.fm.observeMySQL(false)
+	rig.fm.topology.SetView(TopologySnapshot{ActiveSite: "other-site", Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
+
+	rig.fm.WatchdogCheck(context.Background())
+	rig.fm.mu.Lock()
+	state := rig.fm.fenceState
+	armed := rig.fm.lastSeenWritable || rig.fm.killArmed
+	rig.fm.mu.Unlock()
+	if state != FenceStateFenced {
+		t.Fatalf("state = %s, want fenced", state)
+	}
+	if armed {
+		t.Fatal("watchdog remained armed after noteFenceState(FenceStateFenced)")
+	}
+}
+
+func TestWatchdogDemotionOverridesStaleReadOnlySample(t *testing.T) {
+	rig := newFenceRig(t)
+	killer := &recordingKiller{n: 1}
+	rig.fm.WithKiller(killer)
+	rig.fm.observeMySQL(true)
+	rig.db.down = true
+	rig.fm.topology.SetView(TopologySnapshot{ActiveSite: rig.fm.mySite, Demote: rig.fm.mySite, Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
+
+	rig.fm.WatchdogCheck(context.Background())
+	if killer.calls != 1 {
+		t.Fatalf("killer calls = %d, want 1 when demoted after stale read-only sample", killer.calls)
+	}
+}
+
+func TestRearmPreservesSameTickDemotion(t *testing.T) {
+	rig := newFenceRig(t)
+	rig.fm.operatorAnswered = true
+	rig.fm.operatorDemote = rig.fm.mySite
+	rig.fm.rearm()
+	if got := rig.fm.topology.Snapshot().Demote; got != rig.fm.mySite {
+		t.Fatalf("rearm() cleared same-tick demotion: got %q, want %q", got, rig.fm.mySite)
+	}
+}
+
+func TestArmSafetyNetBootingDoesNotArmKill(t *testing.T) {
+	rig := newFenceRig(t)
+	rig.fm.WithSafetyNet(rig.db).ArmSafetyNetBooting()
+	rig.fm.mu.Lock()
+	pending, killArmed := rig.fm.safetyNetPending, rig.fm.killArmed
+	rig.fm.mu.Unlock()
+	if !pending || killArmed {
+		t.Fatalf("ArmSafetyNetBooting: pending=%v killArmed=%v, want true/false", pending, killArmed)
+	}
+}
+
+func TestParseSidecarReportClampsOverflowAges(t *testing.T) {
+	q := ActiveSiteQuery("ns", "grp", &SidecarReport{
+		Site:           "dc1",
+		Protocol:       FenceProtocol,
+		ReachableForMs: 9223372036854775807,
+		Fence:          FenceReport{State: FenceStateFenced, AgeMs: 9223372036854775807},
+	})
+	rep, ok := ParseSidecarReport(q)
+	if !ok {
+		t.Fatal("ParseSidecarReport rejected valid large int64 ms")
+	}
+	if time.Duration(rep.Fence.AgeMs)*time.Millisecond < 0 {
+		t.Fatalf("clamped AgeMs still overflows time.Duration: %d", rep.Fence.AgeMs)
+	}
+}

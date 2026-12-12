@@ -685,6 +685,9 @@ func newAuxMuxWithLogger(runner *controller.TopologyManagerRunner, hub *platform
 		answer, found := runner.SidecarActiveSite(nn, report)
 		if !found {
 			if len(runner.AllStatuses()) == 0 {
+				// Close the keep-alive connection so sidecars do not stay
+				// pinned to a non-leader replica behind the aux Service.
+				rw.Header().Set("Connection", "close")
 				rw.WriteHeader(http.StatusServiceUnavailable)
 				json.NewEncoder(rw).Encode(map[string]string{"error": "no active topology managers"})
 				return

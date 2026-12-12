@@ -3517,6 +3517,10 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		}
 		defer tm.finishDeploymentTopologyChange()
 
+		// Withdraw any lingering demotion targeting the candidate before
+		// granting it writes so its sidecar does not immediately re-fence.
+		tm.withdrawDemotion(candidate.name, "the site is being promoted")
+
 		promotionGtid, err := tm.failover.ExecuteWithOptions(ctx, candidate.mysql, oldPrimaryChecker, candidate.name,
 			FailoverOptions{
 				OldPrimarySite:           oldPrimaryName,
@@ -3562,8 +3566,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		metrics.FailoversTotal.WithLabelValues(candidate.name).Inc()
 		tm.resetCatchUpRefusals()
 		// The candidate is the active site now: rule #1 fences the old
-		// primary from here on.
-		tm.withdrawDemotion(oldPrimaryName, "the candidate was promoted")
+		// primary from here on. Clear silently (this is a completed
+		// promotion, not a withdrawal without promotion).
+		tm.clearDemotion(oldPrimaryName)
 
 		if err := tm.applyDNS(ctx, candidate.name, candidate.lbIP); err != nil {
 			tm.logger.Error("DNS flip failed after successful promotion", "site", candidate.name, "error", err)
@@ -6625,6 +6630,13 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	}
 	if target == "" {
 		target, authority, named = tm.lastActiveSite, "lastActiveSite", tm.lastActiveSiteNamed
+		if !named && target != "" && tm.demotionPending() == target {
+			// The operator itself demoted this observed primary, so its
+			// sidecar set super_read_only=ON. Allow re-assert (subject to
+			// full GTID-completeness checks below) if SQL healed before
+			// any candidate was promoted, avoiding an indefinite NO PRIMARY wedge.
+			named = true
+		}
 	}
 	promotedSite := tm.promotedSite
 	lastReassert := tm.lastReassert

@@ -2,6 +2,7 @@ package sidecar
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -226,8 +227,12 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 	if r.Protocol, err = strconv.Atoi(q.Get(queryProtocol)); err != nil || r.Protocol < 0 {
 		return SidecarReport{}, false
 	}
+	const maxReportMs = math.MaxInt64 / int64(time.Millisecond)
 	if r.ReachableForMs, err = strconv.ParseInt(q.Get(queryReachable), 10, 64); err != nil || r.ReachableForMs < 0 {
 		return SidecarReport{}, false
+	}
+	if r.ReachableForMs > maxReportMs {
+		r.ReachableForMs = maxReportMs
 	}
 	r.Fence.State = FenceState(q.Get(queryFence))
 	if !validFenceState(r.Fence.State) {
@@ -235,6 +240,9 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 	}
 	if r.Fence.AgeMs, err = strconv.ParseInt(q.Get(queryFenceAgeMs), 10, 64); err != nil || r.Fence.AgeMs < 0 {
 		return SidecarReport{}, false
+	}
+	if r.Fence.AgeMs > maxReportMs {
+		r.Fence.AgeMs = maxReportMs
 	}
 	for _, raw := range q[queryPeer] {
 		parts := strings.Split(raw, ":")
@@ -247,6 +255,9 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 		}
 		if p.Fence.AgeMs, err = strconv.ParseInt(parts[2], 10, 64); err != nil || p.Fence.AgeMs < 0 {
 			return SidecarReport{}, false
+		}
+		if p.Fence.AgeMs > maxReportMs {
+			p.Fence.AgeMs = maxReportMs
 		}
 		r.Peers = append(r.Peers, p)
 	}

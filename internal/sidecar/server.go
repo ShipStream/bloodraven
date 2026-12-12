@@ -3,10 +3,12 @@ package sidecar
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"syscall"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/metrics"
@@ -20,7 +22,8 @@ type Server struct {
 	archiver   ArchiverStatusSource
 	topology   *TopologyCache
 	keyring    *KeyringAgent
-	fencing    *FencingMonitor
+	fencing              *FencingMonitor
+	safetyNetConnRefused bool
 }
 
 // NewServer creates a new sidecar HTTP server.
@@ -323,7 +326,15 @@ const SafetyNetMySQLTimeout = 3 * time.Second
 // MySQL answers. When the fence fails, RunSafetyNet does not try the clear:
 // the monitor reads super_read_only and decides from the instance's actual
 // state.
+// SafetyNetConnRefused reports whether the last RunSafetyNet failed its
+// initial SetSuperReadOnly specifically with ECONNREFUSED (mysqld still
+// booting and not listening yet).
+func (s *Server) SafetyNetConnRefused() bool {
+	return s.safetyNetConnRefused
+}
+
 func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
+	s.safetyNetConnRefused = false
 	if cfg.MySite == "" || cfg.PodNamespace == "" || cfg.FailoverGroup == "" || cfg.BloodravenAddress == "" {
 		s.logger.Info("safety net skipped: required identity not configured",
 			"site", cfg.MySite, "namespace", cfg.PodNamespace,
@@ -339,6 +350,7 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	if fenced {
 		s.logger.Info("safety net: set super_read_only=ON as precaution on startup")
 	} else {
+		s.safetyNetConnRefused = errors.Is(err, syscall.ECONNREFUSED)
 		s.logger.Warn("safety net: could not set initial super_read_only; the fencing monitor will retry",
 			"error", err, "timeout", SafetyNetMySQLTimeout)
 	}
@@ -347,10 +359,11 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	activeSite := answer.ActiveSite
 
 	// Seed the shared topology cache with the operator's answer, fenced or
-	// not. The fencing monitor re-polls on its own cadence, but this
-	// guarantees the cache is warm from the first tick onward and gives
-	// peers a usable relayed view immediately.
-	if err == nil && activeSite != "" && s.topology != nil {
+	// not — including demote-only answers (ActiveSite == "" with Demote != "").
+	// The fencing monitor re-polls on its own cadence, but this guarantees
+	// the cache is warm from the first tick onward and gives peers a usable
+	// relayed view immediately.
+	if err == nil && (activeSite != "" || answer.Demote != "") && s.topology != nil {
 		s.topology.SetView(TopologySnapshot{
 			ActiveSite: activeSite,
 			Demote:     answer.Demote,
@@ -392,6 +405,9 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	if err := s.mysql.ClearSuperReadOnly(clearCtx); err != nil {
 		s.logger.Error("safety net: failed to clear super_read_only on active site", "error", err)
 		return false
+	}
+	if s.fencing != nil {
+		s.fencing.ObserveWritable()
 	}
 	return true
 }

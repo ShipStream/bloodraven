@@ -106,9 +106,6 @@ type FencingMonitor struct {
 	killArmed        bool
 	fenceState       FenceState
 	fenceStateAt     time.Time
-	// evictPending is set by a watchdog fence, which does not evict
-	// sessions; the next evaluate does.
-	evictPending bool
 
 	// fenced is written by the monitor and watchdog goroutines and read by
 	// the sidecar HTTP handler that reports self-fenced state, so it is
@@ -422,6 +419,25 @@ func (f *FencingMonitor) ArmSafetyNet() {
 	}
 }
 
+// ArmSafetyNetBooting records that the startup safety net did not settle
+// because mysqld refused connections (still booting with --read-only=ON).
+// It leaves killArmed false so the watchdog does not SIGKILL a booting
+// standby mysqld before it finishes initializing.
+func (f *FencingMonitor) ArmSafetyNetBooting() {
+	if f.safetyNetEnabled() {
+		f.mu.Lock()
+		f.safetyNetPending = true
+		f.mu.Unlock()
+	}
+}
+
+// ObserveWritable records that the safety net just cleared super_read_only on
+// the confirmed active site, arming the watchdog immediately in case mysqld
+// hangs before the first monitor probe.
+func (f *FencingMonitor) ObserveWritable() {
+	f.observeMySQL(false)
+}
+
 // SafetyNetPending reports whether the deferred safety net is armed.
 func (f *FencingMonitor) SafetyNetPending() bool {
 	f.mu.Lock()
@@ -564,8 +580,18 @@ func (f *FencingMonitor) Check(ctx context.Context) {
 			f.checkActiveSite(ctx)
 		}
 	}
-	for _, addr := range f.peerAddrs {
-		f.checkPeer(ctx, addr, start)
+	if len(f.peerAddrs) == 1 {
+		f.checkPeer(ctx, f.peerAddrs[0], start)
+	} else if len(f.peerAddrs) > 1 {
+		var wg sync.WaitGroup
+		for _, addr := range f.peerAddrs {
+			wg.Add(1)
+			go func(peerAddr string) {
+				defer wg.Done()
+				f.checkPeer(ctx, peerAddr, start)
+			}(addr)
+		}
+		wg.Wait()
 	}
 	f.evaluate(ctx)
 }
@@ -929,9 +955,18 @@ func (f *FencingMonitor) observeMySQL(readOnly bool) {
 	f.lastSeenWritable = !readOnly
 	f.killArmed = !readOnly
 	if readOnly {
-		f.fenceState = FenceStateReadOnly
+		// Preserve an already-proven FenceStateFenced rather than
+		// downgrading it to FenceStateReadOnly before confirmFenceForReport.
+		if f.fenceState != FenceStateFenced {
+			f.fenceState = FenceStateReadOnly
+		}
 	} else {
-		f.fenceState = FenceStateWritable
+		// Do not clear FenceStateFailed back to FenceStateWritable while
+		// a fence is still failing; noteFenceState or a cleared fence
+		// supersedes it.
+		if f.fenceState != FenceStateFailed {
+			f.fenceState = FenceStateWritable
+		}
 	}
 	f.fenceStateAt = now
 }
@@ -944,6 +979,7 @@ func (f *FencingMonitor) noteFenceState(s FenceState) {
 	f.fenceStateAt = now
 	if s.Proves() {
 		f.lastSeenWritable = false
+		f.killArmed = false
 	}
 	f.mu.Unlock()
 }
@@ -985,7 +1021,6 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 	}
 	if f.fenced.Load() {
 		if readOnly {
-			f.evictAfterWatchdogFence(ctx)
 			f.confirmFenceForReport(ctx)
 			return
 		}
@@ -1096,26 +1131,6 @@ func (f *FencingMonitor) confirmFenceForReport(ctx context.Context) {
 	f.noteFenceState(FenceStateFenced)
 }
 
-// evictAfterWatchdogFence evicts application sessions after a fence the
-// watchdog set, which evicts nothing itself: its write must finish within
-// its own short bound. See doFence for why eviction is not retried.
-func (f *FencingMonitor) evictAfterWatchdogFence(ctx context.Context) {
-	f.mu.Lock()
-	pending := f.evictPending
-	f.evictPending = false
-	f.mu.Unlock()
-	if !pending {
-		return
-	}
-	evictCtx, cancel := context.WithTimeout(ctx, evictionTimeout)
-	defer cancel()
-	if killed, err := f.mysql.KillConnections(evictCtx); err != nil {
-		f.logger.Warn("SELF-FENCING: failed to kill connections after fencing", "error", err, "count", killed)
-	} else {
-		f.logger.Info("SELF-FENCING: killed app connections", "count", killed)
-	}
-}
-
 // WatchdogCheck fences or kills a writable mysqld that must be fenced. It
 // does not wait for the monitor's next tick: the operator's emergency
 // failover gate counts on the fence being in place within
@@ -1134,7 +1149,10 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 		return
 	}
 	f.mu.Lock()
-	armed := f.lastSeenWritable || f.killArmed
+	// An explicit demotion naming this site must override an older
+	// read-only sample when mysqld may have been promoted and hung before
+	// the next local probe, unless this monitor already proved a fence/kill.
+	armed := f.lastSeenWritable || f.killArmed || (reason == fenceReasonDemoted && !f.fenceState.Proves())
 	f.mu.Unlock()
 	if !armed {
 		f.wdBusySince = time.Time{}
@@ -1167,10 +1185,10 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 	if err == nil {
 		f.fenced.Store(true)
 		f.noteFenceState(FenceStateFenced)
-		f.mu.Lock()
-		f.evictPending = true
-		f.mu.Unlock()
 		f.logger.Error("SELF-FENCED: super_read_only=ON has been set, only Bloodraven can restore")
+		return
+	}
+	if currentReason := f.fenceReason(f.clock.Now()); currentReason == "" {
 		return
 	}
 	f.logger.Error("SELF-FENCING: watchdog super_read_only write failed; killing mysqld",
@@ -1185,7 +1203,7 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 // was already killed and has not answered since.
 func (f *FencingMonitor) kill(reason string) {
 	f.mu.Lock()
-	armed := f.lastSeenWritable || f.killArmed
+	armed := f.lastSeenWritable || f.killArmed || (reason == fenceReasonDemoted && !f.fenceState.Proves())
 	f.mu.Unlock()
 	if !armed {
 		return
@@ -1197,10 +1215,10 @@ func (f *FencingMonitor) kill(reason string) {
 		return
 	}
 	n, err := f.killer.KillMySQLD()
-	if err != nil && n == 0 {
+	if err != nil {
 		f.noteFenceState(FenceStateFailed)
 		f.logger.Error("SELF-FENCING FAILED: could not kill mysqld",
-			"site", f.mySite, "reason", reason, "error", err)
+			"site", f.mySite, "reason", reason, "processes", n, "error", err)
 		return
 	}
 	state := FenceStateKilled
@@ -1223,7 +1241,7 @@ func (f *FencingMonitor) kill(reason string) {
 		return
 	}
 	f.logger.Error("SELF-FENCED: killed mysqld; it restarts read-only",
-		"site", f.mySite, "reason", reason, "processes", n, "error", err)
+		"site", f.mySite, "reason", reason, "processes", n)
 }
 
 // rearm grants a full lease window and drops the cached active-site view,
@@ -1240,7 +1258,19 @@ func (f *FencingMonitor) rearm() {
 	}
 	f.mu.Unlock()
 	if f.topologyEnabled() {
-		f.topology.Set("", now)
+		// Preserve a demotion of this site learned from the operator on
+		// this very tick so rearming on the first writable probe does not
+		// erase the demotion before evaluate/WatchdogCheck act on it.
+		if f.operatorAnswered && f.operatorDemote == f.mySite {
+			f.topology.SetView(TopologySnapshot{
+				ActiveSite: "",
+				Demote:     f.operatorDemote,
+				Protocol:   FenceProtocol,
+				ObservedAt: now,
+			})
+		} else {
+			f.topology.Set("", now)
+		}
 	}
 }
 
@@ -1264,8 +1294,28 @@ func (f *FencingMonitor) noteMySQLUnreachable() {
 	if f.mysqlDownSince.IsZero() {
 		f.mysqlDownSince = f.clock.Now()
 	}
-	// A killed mysqld that is still down stays killed: refresh the state so
-	// the operator sees it is current.
+	// A killed/absent mysqld stays killed only if no mysqld process is
+	// running. If the killer can inspect /proc, verify absence before
+	// refreshing fenceStateAt; if a restarted mysqld is now running (or
+	// cannot be verified absent), clear the stale killed/absent state.
+	f.mu.Lock()
+	wasGone := f.fenceState == FenceStateKilled || f.fenceState == FenceStateAbsent
+	f.mu.Unlock()
+	if !wasGone {
+		return
+	}
+	if checker, ok := f.killer.(MySQLDProcessChecker); ok {
+		running, err := checker.MySQLDRunning()
+		if err != nil || running {
+			f.mu.Lock()
+			if f.fenceState == FenceStateKilled || f.fenceState == FenceStateAbsent {
+				f.fenceState = FenceStateUnknown
+				f.fenceStateAt = time.Time{}
+			}
+			f.mu.Unlock()
+			return
+		}
+	}
 	f.mu.Lock()
 	if f.fenceState == FenceStateKilled || f.fenceState == FenceStateAbsent {
 		f.fenceStateAt = f.clock.Now()
@@ -1338,6 +1388,7 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 				f.logger.Error("safety net: failed to clear super_read_only on active site", "error", err)
 				return true
 			}
+			f.observeMySQL(false)
 		}
 		f.setSafetyNetPending(false)
 		return true

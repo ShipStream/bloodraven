@@ -144,11 +144,13 @@ func (f *FailoverController) Execute(ctx context.Context, candidate mysql.Checke
 // only costs another timeout.
 func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate mysql.Checker, oldPrimary mysql.Checker, candidateSite string, opts FailoverOptions) (string, error) {
 	opts = opts.withDefaults()
+	oldPrimaryFenced := false
 	if oldPrimary != nil {
 		wasWritable, fenced, err := f.fenceOldPrimary(ctx, oldPrimary, opts.OldPrimarySite)
 		if err != nil {
 			return "", err
 		}
+		oldPrimaryFenced = fenced
 		if fenced {
 			var killed int
 			if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
@@ -179,6 +181,15 @@ func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate m
 		f.logger.Warn("relay log drain did not complete cleanly, proceeding with promotion", "error", err)
 	} else {
 		f.logger.Info("relay log drain complete")
+	}
+
+	// Re-check the old-primary fence gate after relay-log drain so a
+	// concurrent FenceStateFailed report received during drain still aborts
+	// promotion before granting writes.
+	if oldPrimary != nil && !oldPrimaryFenced && opts.OldPrimaryFenceGate != nil {
+		if p := opts.OldPrimaryFenceGate(); !p.proven {
+			return "", &OldPrimaryFenceUnprovenError{OldPrimarySite: opts.OldPrimarySite, Reason: p.reason, Blocked: p.blocked, RetryAt: p.retryAt}
+		}
 	}
 
 	return f.promote(ctx, candidate, candidateSite)

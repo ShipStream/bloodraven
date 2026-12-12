@@ -1840,12 +1840,22 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 			sidecarSecurityContext = &corev1.SecurityContext{}
 		}
 		if sidecarSecurityContext.RunAsUser == nil {
-			uid := mysqlDataUID
-			sidecarSecurityContext.RunAsUser = &uid
+			if fg.Spec.PodSecurityContext != nil && fg.Spec.PodSecurityContext.RunAsUser != nil {
+				uid := *fg.Spec.PodSecurityContext.RunAsUser
+				sidecarSecurityContext.RunAsUser = &uid
+			} else {
+				uid := mysqlDataUID
+				sidecarSecurityContext.RunAsUser = &uid
+			}
 		}
 		if sidecarSecurityContext.RunAsGroup == nil {
-			gid := mysqlDataGID
-			sidecarSecurityContext.RunAsGroup = &gid
+			if fg.Spec.PodSecurityContext != nil && fg.Spec.PodSecurityContext.RunAsGroup != nil {
+				gid := *fg.Spec.PodSecurityContext.RunAsGroup
+				sidecarSecurityContext.RunAsGroup = &gid
+			} else {
+				gid := mysqlDataGID
+				sidecarSecurityContext.RunAsGroup = &gid
+			}
 		}
 		sidecarContainer := corev1.Container{
 			Name:  sidecarContainerName,
