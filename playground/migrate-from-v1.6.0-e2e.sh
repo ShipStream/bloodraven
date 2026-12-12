@@ -283,6 +283,7 @@ step_seed() {
 
   old kubectl -n "$NS" create secret generic acme-mysql-owner \
     --from-literal=username=acme_owner --from-literal=password=acme-owner-password --dry-run=client -o yaml | old kubectl apply -f -
+  # bloodraven:allow-legacy-tokens:start
   # v1.6.0's shape: groupRef, which v1.7.0 renamed to failoverGroupRef.
   old kubectl apply -f - <<EOF
 apiVersion: shipstream.io/v1alpha1
@@ -298,6 +299,7 @@ spec:
     secretName: acme-mysql-owner
     privileges: [ALL PRIVILEGES]
 EOF
+  # bloodraven:allow-legacy-tokens:end
   old kubectl -n "$NS" wait mysqldatabase/tenant-acme --for=condition=Ready --timeout=180s
   sql old "$site" "
     CREATE TABLE IF NOT EXISTS $TENANT_SCHEMA.orders (id INT PRIMARY KEY, customer VARCHAR(64) NOT NULL, total DECIMAL(10,2) NOT NULL);

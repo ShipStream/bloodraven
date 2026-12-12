@@ -233,7 +233,8 @@ func EvalCrossSite(observations []SiteObservation, sitePriorities []string) Cros
 			if len(pendingReclone) > 0 {
 				refusals = append(refusals, fmt.Sprintf(
 					"refusing to promote %s (pending post-restore reclone; holds pre-restore data); "+
-						"bring the primary back, or remove status.restoreReclones (kubectl patch --subresource=status) to accept that data",
+						"bring the primary back, or follow the break-glass reclone-queue release runbook "+
+						"(/docs/backup-and-restore/backup-restore#break-glass-releasing-the-reclone-queue) to accept that data",
 					strings.Join(pendingReclone, ", ")))
 			}
 			if len(ownLost) > 0 {

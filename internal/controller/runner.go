@@ -3709,8 +3709,8 @@ func (r *TopologyManagerRunner) emitKeyringPromotionEvents(fg *v1beta1.MysqlFail
 		if len(snap.RestoreReclonePromotionRefused) > 0 {
 			r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventPromotionRefusedReclonePending,
 				"automatic promotion refused: %s not yet recloned after the in-place restore and hold pre-restore data; "+
-					"bring the primary back, or accept that data by removing status.restoreReclones "+
-					"(kubectl patch mfg <group> --subresource=status --type=json -p '[{\"op\":\"remove\",\"path\":\"/status/restoreReclones\"}]')",
+					"bring the primary back, or follow the break-glass reclone-queue release runbook "+
+					"(/docs/backup-and-restore/backup-restore#break-glass-releasing-the-reclone-queue) to accept that data",
 				strings.Join(snap.RestoreReclonePromotionRefused, ", "))
 		}
 		mt.lastRestoreReclonePromotionRefused = append([]string(nil), snap.RestoreReclonePromotionRefused...)

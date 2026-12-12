@@ -969,8 +969,14 @@ func TestRunner_PendingRecloneRefusalNamesWorkingRemedy(t *testing.T) {
 	runner := &TopologyManagerRunner{recorder: rec, managers: map[types.NamespacedName]*managedTopology{nn: {}}}
 	runner.emitKeyringPromotionEvents(fg, TopologySnapshot{RestoreReclonePromotionRefused: []string{"pdx"}})
 	events := strings.Join(drainEvents(rec), "\n")
-	if strings.Contains(events, "kubectl bloodraven promote") || !strings.Contains(events, "--subresource=status") {
-		t.Fatalf("event %q must name bringing the primary back or removing status.restoreReclones", events)
+	if strings.Contains(events, "kubectl bloodraven promote") ||
+		strings.Contains(events, "--subresource=status") ||
+		strings.Contains(events, "--subresource status") {
+		t.Fatalf("event %q must not embed a status-patch or promote command", events)
+	}
+	if !strings.Contains(events, "bring the primary back") ||
+		!strings.Contains(events, "#break-glass-releasing-the-reclone-queue") {
+		t.Fatalf("event %q must name bringing the primary back and the break-glass runbook anchor", events)
 	}
 }
 

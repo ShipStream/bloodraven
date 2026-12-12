@@ -598,7 +598,14 @@ A full-instance in-place restore replaces the primary's data. The other sites st
 1. A failing clone: fix the cause (donor reachability, the clone plugin, recipient disk space, a sealed keyring) and let the queue retry. Do not set your own reclone annotation for a queued site. The queue would wait for it, and a clone it did not request does not remove the site.
 2. The primary failed while only queued sites remain: prefer bringing the primary back; the queue then resumes. Promoting a queued site means serving its pre-restore data:
    - With the primary up there is no in-place promotion: a queued site's receiver is stopped, so it cannot catch up and a planned failover to it is refused (`TargetUnhealthy`).
-   - With the primary down and no damage record or durable restore marker present: clear the queue with `kubectl patch mfg <group> -n <ns> --subresource=status --type=json -p '[{"op":"remove","path":"/status/restoreReclones"}]'`, after which automatic failover proceeds. Then reclone the remaining sites by hand from whichever primary you keep.
+   - **Break-glass, unsupported** (requires status RBAC; releases every queued site without validation and restarts their replication from the current primary): with the primary permanently down and no damage record or durable restore marker present, clear the queue:
+     <!-- bloodraven:break-glass-status-write:start -->
+     ```bash
+     kubectl patch mfg <group> -n <ns> --subresource=status --type=json \
+       -p '[{"op":"remove","path":"/status/restoreReclones"}]'
+     ```
+     <!-- bloodraven:break-glass-status-write:end -->
+     Automatic failover then proceeds. Then reclone the remaining sites by hand from whichever primary you keep.
 3. `RestoreReclonesDiscarded` after a failed restore means the restore left the primary unchanged: it never created its Job, or the primary's `gtid_executed` still equals `status.restoreReclones.fencedGtidExecuted` (for example the Job failed before its `DROP`). The peers resume replicating and are eligible for promotion again. If the failed restore had replaced an earlier restore's queue, a `RestoreReclonesRestored` event means that queue is draining again. If the event says the primary is unchanged but the Job ran, check the primary: a load without binlogging into a primary that had no user schemas changes data without GTIDs.
 4. A `Held` queue protects the pre-restore copies. While `status.restoreDamage`
    exists, keep their receivers stopped and keep the primary fenced. Use a
@@ -955,7 +962,9 @@ The PVC store checks its volume when it is built: the mount path must be a mount
 ### Symptoms
 - `status.restore.reason`, or the verification's `Verified` condition reason, is a `PITR*` token, and the message starts with it. The failing step may be the `dump-meta` or `pitr-download` init container (before MySQL Shell starts) or `restore.py` in the main container.
 - A restore with `allowPartial: true` completes with `status.restore.provenance.pointInTime.outcome: Partial` and a Warning Event `PITRReplayTruncated`: the archive held nothing at or after the target, so it replayed to the archive head.
+<!-- bloodraven:allow-legacy-tokens:start -->
 - `PITRArchiveSiteOmitted`, `PITRCrossSiteOrder`, `PITRBackupBoundUnknown`, `PointInTimeCrossSiteUnverified` and `PITRSharedArchivePrefix` no longer occur. `PITRReplayUnsupported` now means only XA in the replay, an event the planner cannot certify `mysqlbinlog` replays (`LOAD DATA`, an incident, an unknown event type) inside a replayed transaction, an anonymous GTID, a transaction without an original commit time, or no `mysqlbinlog`.
+<!-- bloodraven:allow-legacy-tokens:end -->
 
 ### Diagnostic steps
 1. Read `kubectl get mfg <group> -n <namespace> -o jsonpath='{.status.restore}'` or `kubectl get mysqlbackupverification <verification> -n <namespace> -o yaml`, the Events, and every container's termination message:
@@ -1055,11 +1064,13 @@ Do not:
 - Run maintenance on a replica with binlogging on. Use `SET SESSION sql_log_bin=0` for replica-local work.
 
 ### After an emergency promotion of a divergent site (`DivergentPromotion=True`)
-The site was the only candidate left, and its extras are now the primary's history. A later divergent promotion is appended to the same condition (one record per line, newest last, the five newest kept); each also has its own `DivergentSitePromoted` Event. Review every set named in the condition with the data owner (step 2 above, on the new primary), then remove the condition:
+The site was the only candidate left, and its extras are now the primary's history. A later divergent promotion is appended to the same condition (one record per line, newest last, the five newest kept); each also has its own `DivergentSitePromoted` Event. Review every set named in the condition with the data owner (step 2 above, on the new primary), then remove the condition (**break-glass, unsupported** — requires status RBAC):
+<!-- bloodraven:break-glass-status-write:start -->
 ```bash
 kubectl get mysqlfailovergroup <group> -n <ns> -o json | jq '.status.conditions | map(.type) | index("DivergentPromotion")'
 kubectl patch mysqlfailovergroup <group> -n <ns> --subresource=status --type=json -p '[{"op":"remove","path":"/status/conditions/<index>"}]'
 ```
+<!-- bloodraven:break-glass-status-write:end -->
 The operator does not set it again for the same promotion.
 
 ---
@@ -1462,7 +1473,9 @@ A restore or verification fails with one of `PITRArchiveDivergentHistory`, `PITR
 - Verifications use `verification.retention.keepLast` (default 30) for Succeeded and `keepFailed` (default 10) for Failed runs; `0` keeps none, two minutes after the operator records each run's verdict. They apply to hand-made verifications of the profile too.
 - A backup whose profile is no longer in the group keeps every successful CR (only the default failed cap applies): no rules, no deletion.
 - A backup with `spec.retentionPolicy: Keep` is skipped entirely: never deleted, successful or failed, and it takes no `keepLast` or `keepFailed` slot. Its `KeptPastRetention` condition says whether the last retention pass would have deleted it without the Keep (`True`/`RetentionPolicyKeep`) or not (`False`/`WithinRetention`); a Normal `KeptPastRetention` Event marks the turn to `True`. The condition is not refreshed by time passing. Setting it back to `Profile` ranks it by completion time again at that pass: outside the retention it is deleted, inside it can push the oldest other backup out. A kept backup does not hold PITR binlogs: once the archive prunes past it, a point-in-time restore from it fails closed (`PITRArchiveGap`, or `PITRNoArchivedReplay` / `PITRTargetNotCovered`) while its dump-only restore still works. An operator from before the field ignores the Keep entirely.
+<!-- bloodraven:allow-legacy-tokens:start -->
 - There is no profile-wide "never prune" setting. Released manifests with `retention: 0` (or the profile-level `spec.backup.profiles[].retentionPolicy`, not the per-backup `MysqlBackup` field, with `count: 0` and `maxAgeDays: 0`) disabled pruning; that has no equivalent and must become an explicit `keepLast`.
+<!-- bloodraven:allow-legacy-tokens:end -->
 
 ### Diagnostic steps
 1. Read the effective retention (defaults are stored, so what you see is what applies):
@@ -1492,7 +1505,9 @@ A restore or verification fails with one of `PITRArchiveDivergentHistory`, `PITR
    kubectl get deployment mysql-<group>-<site> -n <ns> -o jsonpath='{.spec.selector.matchLabels}{"\n"}'
    kubectl get statefulset <group>-dragonfly-<site> -n <ns> -o jsonpath='{.spec.selector.matchLabels}{"\n"}'
    ```
+<!-- bloodraven:allow-legacy-tokens:start -->
    The operator renders `app.kubernetes.io/name`, `app.kubernetes.io/instance` and `bloodraven.shipstream.io/site`. A selector with `shipstream.io/site` is an object left by an earlier release; one with other keys was created by hand under the operator's name.
+<!-- bloodraven:allow-legacy-tokens:end -->
 2. For `MetadataVersionUnsupported`, read the payload's `schemaVersion`. A higher number than this operator reads means a newer operator wrote it (a downgrade, or two operator versions running against one group):
    ```bash
    kubectl get mfg <group> -n <ns> -o jsonpath='{.metadata.annotations.bloodraven\.shipstream\.io/planned-failover-terminal}{"\n"}'
@@ -1940,7 +1955,7 @@ The operator declared the primary `Unreachable` (`failureThreshold` failed polls
 ## 54. An encrypted site's roll is held for its keyring, or its pod crash-loops with `MY-013279` after an ordered update
 
 ### Symptoms
-- Held (the operator protecting the site): operator INFO `ordered update: holding site; replacing its pod now would lose keyring keys` with `site` and `reason`, every 10s, or with `updateStrategy: Recreate` INFO `site deployment held; replacing its pod would lose keyring keys`. The site keeps its pod and its spec drift; an active site is not handed off. Typical right after a clone (`bootstrap completed successfully` for an auto-clone, reclone or post-restore reclone) or a rotation, while `status.encryptionAtRest.sites[<site>].phase` is `Unsealed`.
+- Held (the operator protecting the site): operator INFO `ordered update: holding site; replacing its pod now would lose keyring keys` with `site` and `reason`, every 10s, or with `updateStrategy.type: Recreate` INFO `site deployment held; replacing its pod would lose keyring keys`. The site keeps its pod and its spec drift; an active site is not handed off. Typical right after a clone (`bootstrap completed successfully` for an auto-clone, reclone or post-restore reclone) or a rotation, while `status.encryptionAtRest.sites[<site>].phase` is `Unsealed`.
 - Broken (an operator up to v1.8.0 rolled the site anyway): the site's new mysql container exits at once and restarts forever; its previous log reads `[ERROR] [MY-013279] [Repl] Can't find key from keyring`, then `[MY-010958] Cannot get file password for encrypted replication log file`, `[MY-010041] Can't init tc log`, `Aborting`. The ordered update reports `ordered update: stalled; site pod not Ready` for the site. `status.encryptionAtRest.sites[<site>]` shows `phase: Unsealed` with no `unsealReason`, message `waiting for the Deployment to roll onto the writable keyring rendering`, and its sidecar escrows a "new" version with the digest of an older one.
 
 ### Cause
@@ -1972,7 +1987,7 @@ An unsealed site (bootstrap, a clone, a rotation) runs its keyring in a memory-b
 - A reclone was requested (`bloodraven.shipstream.io/reclone-site`, often the one `RecoveryPending=True/DivergentTransactions` advises for a divergent old primary), or the operator's own reclone, a post-restore reclone or an auto-clone is due, and `Bootstrapping` never turns `True`.
 - Operator INFO `bootstrap deferred: waiting for the recipient keyring to be unsealed` (`recipient`, `source`) on every poll.
 - `status.encryptionAtRest.sites[<recipient>]`: `phase: Unsealed`, `unsealReason: Clone`, message `waiting for the Deployment to roll onto the writable keyring rendering`; `EncryptionAtRestReady=False/KeyringNotSealed`.
-- With `updateStrategy: OrderedUpdate` on v1.8.2 or older, also INFO `ordered update: deferring follower update; no drifted follower is a healthy direct replica` with `driftSites` naming the recipient, every 30s.
+- With `updateStrategy.type: OrderedUpdate` on v1.8.2 or older, also INFO `ordered update: deferring follower update; no drifted follower is a healthy direct replica` with `driftSites` naming the recipient, every 30s.
 
 ### Cause
 A clone recipient needs a writable keyring, so the clone gate unseals it, which changes its pod template. Under `OrderedUpdate` only the ordered update applies that change, and up to v1.8.2 it rolled only drifted followers that replicate directly from the active site. A site being recloned rarely does (it is divergent, broken or empty), so the update waited for it to replicate and the clone waited for the roll, for ever. Fixed releases roll the site a clone waits for whatever its replication (operator INFO `ordered update: updating clone recipient that is not a direct replica`), and the clone starts on the next poll. The roll is bound to the clone (its request, its donor, the site's `Unsealed`/`Clone` state, checked again right before the write) and fenced: `super_read_only=ON` is set and `@@super_read_only` read back on one pinned connection to the same server (`@@server_uuid`) right before the write. That is the only way the operator rolls such a site. A recipient whose MySQL does not answer is **never rolled automatically**: nothing Kubernetes reports proves an isolated host stopped serving. Its roll waits (WARN `ordered update: holding clone recipient; its MySQL does not answer`, Warning Event `CloneRecipientRollHeld`, retried every 30s) until it answers. The one exception is a sealed recipient that lost its data volume: every pod of it refused to initialize the empty data directory on the read-only keyring (exit code 78, `sealed-keyring-uninitialized-datadir`), so it has no mysqld, and it is rolled without a fence (playbook 58). A recipient seen writable is never rolled this way, and a roll that would lose keyring keys is still held (playbook 54). If the active primary is not confirmed writable (it does not answer, or answers `read_only=ON`) for about 10s during the rollout and the wait after it, the update ends so emergency failover or the re-assert can act.

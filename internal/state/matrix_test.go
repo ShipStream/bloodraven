@@ -463,9 +463,16 @@ func TestEvalCrossSite_PromotionBlocked(t *testing.T) {
 			t.Fatalf("alert = %q, want a pending-reclone refusal naming pdx", got.Alert)
 		}
 		// With no writable primary a planned failover (kubectl bloodraven
-		// promote) cannot run; the alert must name the remedies that can.
-		if strings.Contains(got.Alert, "kubectl bloodraven promote") || !strings.Contains(got.Alert, "status.restoreReclones") {
-			t.Fatalf("alert = %q, want the bring-back / remove-status.restoreReclones remedies", got.Alert)
+		// promote) cannot run; the alert must point to the remedies that can
+		// without embedding a manual status-patch command.
+		if strings.Contains(got.Alert, "kubectl bloodraven promote") ||
+			strings.Contains(got.Alert, "--subresource=status") ||
+			strings.Contains(got.Alert, "--subresource status") {
+			t.Fatalf("alert = %q, must not embed a status-patch or promote command", got.Alert)
+		}
+		if !strings.Contains(got.Alert, "bring the primary back") ||
+			!strings.Contains(got.Alert, "#break-glass-releasing-the-reclone-queue") {
+			t.Fatalf("alert = %q, want the bring-back remedy and break-glass runbook anchor", got.Alert)
 		}
 	})
 	t.Run("own transactions lost", func(t *testing.T) {
