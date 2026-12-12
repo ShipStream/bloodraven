@@ -723,7 +723,8 @@ func (r *MysqlFailoverGroupReconciler) cancelOnPeerSetChange(ctx context.Context
 	if len(added) == 0 {
 		return false
 	}
-	r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, cur.ConfirmTokenUsed,
+	runConfirm, backupRef := r.bindUnusedConfirmBackupRef(ctx, fg, cur)
+	r.stampTerminalFailureWithBinding(ctx, fg, cur.TargetSite, cur.Scope, cur.ConfirmTokenUsed, runConfirm, backupRef,
 		fmt.Sprintf("cancelled: the peer set changed after the restore was accepted (%s not in status.restoreReclones.pending); nothing was restored. "+
 			"The restore re-runs with the current peers", strings.Join(added, ", ")),
 		v1beta1.EventRestoreInPlaceCanceled)
