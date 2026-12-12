@@ -277,7 +277,7 @@ func TestDeploymentLeaseEmergencyNeverWaitsForAdmission(t *testing.T) {
 	tm.deploymentActiveSite = "dc1"
 	tm.sites[0].state, tm.sites[1].state = state.StateUnreachable, state.StateReadOnly
 	// Simulate an arbitrarily slow lease API-server call holding admission.
-	m.mu.Lock()
+	unlock := m.lockGroup(client.ObjectKeyFromObject(fg))
 	done := make(chan struct{})
 	go func() {
 		tm.applyCrossSiteAction(context.Background(), state.CrossSiteAction{PromotionCandidates: []string{"dc2"}})
@@ -285,9 +285,9 @@ func TestDeploymentLeaseEmergencyNeverWaitsForAdmission(t *testing.T) {
 	}()
 	select {
 	case <-done:
-		m.mu.Unlock()
+		unlock()
 	case <-time.After(2 * time.Second):
-		m.mu.Unlock()
+		unlock()
 		t.Fatal("emergency promotion waited for deployment admission")
 	}
 	if target.readOnly || tm.topologyGeneration != fg.Status.TopologyGeneration+1 {
@@ -792,17 +792,17 @@ func TestDeploymentLeaseReassertNeverWaitsForAdmission(t *testing.T) {
 	tm.deploymentLeases = m
 	tm.topologyGeneration, tm.deploymentActiveSite = 7, "dc1"
 	setWedgedTopology(tm, "dc1")
-	m.mu.Lock()
+	unlock := m.lockGroup(client.ObjectKeyFromObject(fg))
 	done := make(chan bool, 1)
 	go func() { done <- tm.checkPrimaryReassert(context.Background()) }()
 	select {
 	case attempted := <-done:
-		m.mu.Unlock()
+		unlock()
 		if !attempted || primary.readOnly {
 			t.Fatal("reassert did not restore writability")
 		}
 	case <-time.After(2 * time.Second):
-		m.mu.Unlock()
+		unlock()
 		t.Fatal("reassert waited for lease admission")
 	}
 	if tm.topologyGeneration != 7 {

@@ -69,16 +69,29 @@ type deploymentLeaseRecord struct {
 	Reason         string    `json:"reason,omitempty"`
 }
 
+// deploymentGroupLock is one group's reference-counted admission mutex
+// (groupLocks). Kept in the map only while at least one caller holds or waits
+// on it, so deleted or idle groups do not accumulate entries.
+type deploymentGroupLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // DeploymentLeaseManager must be shared by the leader's HTTP API and controllers.
-// Reader must bypass the informer cache. The mutex serializes admission and API
-// writes, not MySQL actions; Kubernetes resource versions fence competing writers.
+// Reader must bypass the informer cache. Per-group admission locks serialize
+// admission and API writes for a single group without blocking other groups
+// across network/API I/O (K119); Kubernetes resource versions fence competing
+// writers.
 type DeploymentLeaseManager struct {
 	client   client.Client
 	reader   client.Reader
 	recorder record.EventRecorder
-	mu       sync.Mutex
-	now      func() time.Time
-	planned  map[types.NamespacedName]string
+	// groupLocksMu guards groupLocks and planned. It is a leaf lock, never
+	// held across API calls or network I/O.
+	groupLocksMu sync.Mutex
+	groupLocks   map[types.NamespacedName]*deploymentGroupLock
+	now          func() time.Time
+	planned      map[types.NamespacedName]string
 	// pending is separate from admission: emergency topology changes never wait
 	// for a lease read/write or the admission mutex.
 	pending         sync.Map
@@ -112,7 +125,63 @@ func NewDeploymentLeaseManager(c client.Client, reader client.Reader, recorder r
 	if reader == nil {
 		reader = c
 	}
-	return &DeploymentLeaseManager{client: c, reader: reader, recorder: recorder, now: time.Now, planned: make(map[types.NamespacedName]string), wake: make(chan struct{}, 1)}
+	return &DeploymentLeaseManager{
+		client:     c,
+		reader:     reader,
+		recorder:   recorder,
+		now:        time.Now,
+		groupLocks: make(map[types.NamespacedName]*deploymentGroupLock),
+		planned:    make(map[types.NamespacedName]string),
+		wake:       make(chan struct{}, 1),
+	}
+}
+
+// lockGroup acquires the per-group admission mutex for nn and returns its
+// release function. Never nest calls for the same group.
+func (m *DeploymentLeaseManager) lockGroup(nn types.NamespacedName) func() {
+	m.groupLocksMu.Lock()
+	if m.groupLocks == nil {
+		m.groupLocks = make(map[types.NamespacedName]*deploymentGroupLock)
+	}
+	l := m.groupLocks[nn]
+	if l == nil {
+		l = &deploymentGroupLock{}
+		m.groupLocks[nn] = l
+	}
+	l.refs++
+	m.groupLocksMu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		m.groupLocksMu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(m.groupLocks, nn)
+		}
+		m.groupLocksMu.Unlock()
+	}
+}
+
+func (m *DeploymentLeaseManager) plannedOperation(nn types.NamespacedName) string {
+	m.groupLocksMu.Lock()
+	defer m.groupLocksMu.Unlock()
+	return m.planned[nn]
+}
+
+func (m *DeploymentLeaseManager) setPlannedOperation(nn types.NamespacedName, operation string) {
+	m.groupLocksMu.Lock()
+	defer m.groupLocksMu.Unlock()
+	if m.planned == nil {
+		m.planned = make(map[types.NamespacedName]string)
+	}
+	m.planned[nn] = operation
+}
+
+func (m *DeploymentLeaseManager) clearPlannedOperation(nn types.NamespacedName) {
+	m.groupLocksMu.Lock()
+	defer m.groupLocksMu.Unlock()
+	delete(m.planned, nn)
 }
 
 // SetClock is a test seam. Configure before serving requests.
@@ -1048,7 +1117,7 @@ func (m *DeploymentLeaseManager) gate(fg *v1beta1.MysqlFailoverGroup) error {
 	if err := m.topologyGate(fg); err != nil {
 		return err
 	}
-	if reason := m.planned[nn]; reason != "" {
+	if reason := m.plannedOperation(nn); reason != "" {
 		return &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: reason, RetryAfterSeconds: 1}
 	}
 	return nil
@@ -1072,11 +1141,10 @@ func sameDeploymentHolder(r *deploymentLeaseRecord, operation, instance, namespa
 func validDeploymentKind(kind string) bool { return kind == "migration" || kind == "failover-hold" }
 
 func (m *DeploymentLeaseManager) Grant(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, kind, operationID, instance, namespace, serviceAccount string, ttl int) (DeploymentLeaseResult, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !validDeploymentKind(kind) || operationID == "" || instance == "" || namespace == "" || serviceAccount == "" {
 		return DeploymentLeaseResult{}, &DeploymentLeaseError{Status: 400, Code: "invalid_request"}
 	}
+	defer m.lockGroup(client.ObjectKeyFromObject(fg))()
 	fg, err := m.fresh(ctx, fg)
 	if err != nil {
 		return DeploymentLeaseResult{}, err
@@ -1167,14 +1235,12 @@ func (m *DeploymentLeaseManager) Grant(ctx context.Context, fg *v1beta1.MysqlFai
 }
 
 func (m *DeploymentLeaseManager) Renew(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, kind, operationID, instance, namespace, serviceAccount, token string, ttl int) (DeploymentLeaseResult, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockGroup(client.ObjectKeyFromObject(fg))()
 	return m.mutate(ctx, fg, kind, operationID, instance, namespace, serviceAccount, token, ttl, false)
 }
 
 func (m *DeploymentLeaseManager) Release(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, kind, operationID, instance, namespace, serviceAccount, token string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockGroup(client.ObjectKeyFromObject(fg))()
 	_, err := m.mutate(ctx, fg, kind, operationID, instance, namespace, serviceAccount, token, 0, true)
 	return err
 }
@@ -1306,8 +1372,7 @@ type DeploymentGroupSnapshot struct {
 // operation reservation then: a caller serves this result and does not
 // decide admission again.
 func (m *DeploymentLeaseManager) GroupSnapshot(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (DeploymentGroupSnapshot, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockGroup(client.ObjectKeyFromObject(fg))()
 	for attempt := 0; attempt < 3; attempt++ {
 		fresh, err := m.fresh(ctx, fg)
 		if err != nil {
@@ -1349,8 +1414,7 @@ func (m *DeploymentLeaseManager) GroupSnapshot(ctx context.Context, fg *v1beta1.
 }
 
 func (m *DeploymentLeaseManager) Hold(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (*DeploymentLeaseView, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockGroup(client.ObjectKeyFromObject(fg))()
 	fg, err := m.fresh(ctx, fg)
 	if err != nil {
 		return nil, err
@@ -1372,8 +1436,8 @@ func (m *DeploymentLeaseManager) hold(ctx context.Context, fg *v1beta1.MysqlFail
 // BeginPlanned atomically checks holds and reserves admission. The caller must
 // persist its operation phase before EndPlanned, and never retain the mutex.
 func (m *DeploymentLeaseManager) BeginPlanned(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, operation string) (*DeploymentLeaseView, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	nn := client.ObjectKeyFromObject(fg)
+	defer m.lockGroup(nn)()
 	fg, err := m.fresh(ctx, fg)
 	if err != nil {
 		return nil, err
@@ -1397,21 +1461,20 @@ func (m *DeploymentLeaseManager) BeginPlanned(ctx context.Context, fg *v1beta1.M
 		(operation != deploymentOperationOrderedUpdate && orderedUpdateInProgress(fg)) {
 		return nil, &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: v1beta1.UnstableReasonConcurrentOperation, RetryAfterSeconds: 1}
 	}
-	nn := client.ObjectKeyFromObject(fg)
 	if _, pending := m.pending.Load(nn); pending {
 		return nil, &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: v1beta1.UnstableReasonTopologyPersistencePending, RetryAfterSeconds: 1}
 	}
-	if m.planned[nn] != "" {
-		return nil, &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: m.planned[nn]}
+	if current := m.plannedOperation(nn); current != "" {
+		return nil, &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: current}
 	}
-	m.planned[nn] = operation
+	m.setPlannedOperation(nn, operation)
 	return nil, nil
 }
 
 func (m *DeploymentLeaseManager) EndPlanned(fg *v1beta1.MysqlFailoverGroup) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.planned, client.ObjectKeyFromObject(fg))
+	nn := client.ObjectKeyFromObject(fg)
+	defer m.lockGroup(nn)()
+	m.clearPlannedOperation(nn)
 }
 
 // TopologyPending closes admission without consulting leases or taking locks.
@@ -1428,8 +1491,7 @@ func (m *DeploymentLeaseManager) TopologyPending(nn types.NamespacedName) uint64
 
 // TopologyPersisted revokes old generations before reopening admission.
 func (m *DeploymentLeaseManager) TopologyPersisted(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, epoch uint64) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockGroup(client.ObjectKeyFromObject(fg))()
 	fg, err := m.fresh(ctx, fg)
 	if err != nil {
 		return err
@@ -1453,8 +1515,7 @@ func (m *DeploymentLeaseManager) Revoke(ctx context.Context, fg *v1beta1.MysqlFa
 	if reason != v1beta1.DeploymentLeaseRevokedTopologyChanged && reason != v1beta1.DeploymentLeaseRevokedByOperator {
 		return fmt.Errorf("invalid revocation reason")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockGroup(client.ObjectKeyFromObject(fg))()
 	fg, err := m.fresh(ctx, fg)
 	if err != nil {
 		return err
@@ -1465,8 +1526,7 @@ func (m *DeploymentLeaseManager) Revoke(ctx context.Context, fg *v1beta1.MysqlFa
 // reconcileRevocation runs before operation-specific reconcile early returns.
 // Admission stays closed until every revocation and annotation removal persist.
 func (m *DeploymentLeaseManager) reconcileRevocation(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockGroup(client.ObjectKeyFromObject(fg))()
 	fresh, err := m.fresh(ctx, fg)
 	if err != nil {
 		return err
@@ -1500,7 +1560,7 @@ func (m *DeploymentLeaseManager) reconcileRevocation(ctx context.Context, fg *v1
 	return nil
 }
 
-// Caller holds m.mu and supplies an uncached group observation.
+// Caller holds fg's group admission lock and supplies an uncached group observation.
 func (m *DeploymentLeaseManager) revoke(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, reason string) error {
 	holds, err := m.currentHolds(ctx, fg)
 	if err != nil {
