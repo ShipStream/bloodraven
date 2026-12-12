@@ -210,6 +210,8 @@ This course is separately licensed; see the notice in the page footer.
 
 ### Old-primary recovery, divergence, reclone
 
+<!-- bloodraven:allow-legacy-tokens:start -->
+
 | # | Claim | Value / verbatim quote | Source | Angle |
 |---|---|---|---|---|
 | 76 | Recovery states are exactly three strings plus a bare `""` backoff marker: `RecoveryInProgress`, `RecoveryBlocked` (the site holds transactions the primary lacks) and `RecloneRequired` (the site lacks transactions it issued itself and holds nothing the primary lacks) | `RecoveryStateInProgress SiteRecoveryState = "RecoveryInProgress"`; `RecoveryStateBlocked SiteRecoveryState = "RecoveryBlocked"`; `RecoveryStateRecloneRequired SiteRecoveryState = "RecloneRequired"` | `api/v1beta1/types.go:1214-1226`; `internal/controller/topology.go:6754, 6913` | A1 |
@@ -217,9 +219,7 @@ This course is separately licensed; see the notice in the page footer.
 | 78 | Containment comparison: no divergence ⇔ the new primary's GTID set **contains** the old primary's. A rejoin also requires that the old primary still holds every transaction it issued itself; otherwise it is `RecloneRequired` and never promoted. When the primary holds what it lost, the operator reclones it, after checking at the clone that the primary holds everything the site holds; when only another site (a witness) holds it, the site keeps replicating and is not recloned automatically (`site/content/docs/6.operations/6.failover.md`, "A returning site that lost its own transactions") | `if newGtid.Contains(oldGtid) { … tm.logger.Info("no GTID divergence, auto-recovering old primary as replica", "site", oldPrimary.name)` | `internal/controller/topology.go:7027, 7064` | A1 |
 | 79 | Divergence path computes the set difference and count | `divergent := oldGtid.Subtract(newGtid)`; `count := divergent.TransactionCount()` | `internal/controller/topology.go:7083-7133` | A1 |
 | 80 | The comparison runs against a GTID re-read **after** a defensive fence, so the set cannot grow underneath it | `// Re-read after the fence: this is the authoritative set the divergence comparison runs against (the fence guarantees it can no longer grow).` | `internal/controller/topology.go:6965-6975` | A1 |
-<!-- bloodraven:allow-legacy-tokens:start -->
 | 81 | Recovery is deliberately **not** gated on the recorded failover target (`lastFailover.target`); safety comes from a directly confirmed unique writable primary | `// Deliberately NOT gated on lastFailoverTarget:` | `internal/controller/topology.go:6117-6125` | A1 |
-<!-- bloodraven:allow-legacy-tokens:end -->
 | 82 | The rejoin SQL sequence, in order | 1. `SET GLOBAL super_read_only = ON` 2. `STOP REPLICA` 3. `RESET REPLICA ALL` 4. `CHANGE REPLICATION SOURCE TO` 5. `START REPLICA` | `internal/controller/recovery.go:10-44` | A1 |
 | 83 | `CHANGE REPLICATION SOURCE` always uses `SOURCE_AUTO_POSITION=1`; adds `GET_SOURCE_PUBLIC_KEY=1` when TLS is off | `"CHANGE REPLICATION SOURCE TO SOURCE_HOST='%s', SOURCE_USER='%s', SOURCE_PASSWORD='%s', SOURCE_AUTO_POSITION=1"` | `internal/mysql/replication.go:304-321` | A1 |
 | 84 | `RecoveryInProgress` is persisted **before** the mutation runs, as the restart handoff | `// Persist RecoveryInProgress before the rewrite starts, so an operator restart inside STOP/RESET/CHANGE/START finds it.` | `internal/controller/topology.go:6220-6227` | A1 |
@@ -236,6 +236,8 @@ This course is separately licensed; see the notice in the page footer.
 | 278 | The failover picker refuses a candidate whose data regressed — empty `gtid_executed` in a group that has held data, or a set not containing `promotionGtidExecuted` — and logs it at ERROR; with no candidate left nothing promotes and the decision is re-evaluated every 10 s | `tm.logger.Error("failover picker: refusing candidate whose data regressed", …)`; `func promotionDataRegression(candidate mysql.GTIDSet, lastPromotionRaw string, groupHasData bool) string` | `internal/controller/topology.go:3605-3694, 6040-6066`; `site/content/docs/8.observability/7.log-schema.md` | A1 |
 | 280 | A clone is verified, not assumed: the operator requires a new `Completed` row in the recipient's `performance_schema.clone_status` and a non-empty `GTID_EXECUTED`; otherwise the bootstrap fails (`Bootstrapping=False/BootstrapFailed` and `Degraded=True/BootstrapFailed`, `bootstrap failed`) and the recipient is re-fenced; a successful clone ends at `Bootstrapping=False/NotBootstrapping` | `if verifyErr := tm.verifyCloneOutcome(ctx, primary, replica, prevClone); verifyErr != nil { … replica.SetSuperReadOnly(probeCtx, true) … }`; `c.Status, c.Reason, c.Message = metav1.ConditionFalse, v1beta1.ReasonBootstrapFailed, label+" failed"` | `internal/controller/topology.go:5886-5894, 5930-5988`; `internal/controller/runner.go:3556-3570` | A1 |
 | 95 | `CLONE INSTANCE` statement and `spec.cloneTimeout` default `1h` (a duration, bounded 1m..24h, applied to MySQL in whole seconds rounded up) | `fmt.Sprintf("CLONE INSTANCE FROM '%s'@'%s':3306 IDENTIFIED BY '%s'", …)` + `" REQUIRE SSL"` when TLS; `// +kubebuilder:default="1h0m0s"` | `internal/mysql/clone.go:26-71`; `api/v1beta1/types.go:149-159` | A1 |
+
+<!-- bloodraven:allow-legacy-tokens:end -->
 
 ### Durability and RPO
 

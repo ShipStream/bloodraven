@@ -960,10 +960,12 @@ The PVC store checks its volume when it is built: the mount path must be a mount
 ## 32. PITR restore or verification refused (archive identity, dump, target, coverage)
 
 ### Symptoms
+<!-- bloodraven:allow-legacy-tokens:start -->
+
 - `status.restore.reason`, or the verification's `Verified` condition reason, is a `PITR*` token, and the message starts with it. The failing step may be the `dump-meta` or `pitr-download` init container (before MySQL Shell starts) or `restore.py` in the main container.
 - A restore with `allowPartial: true` completes with `status.restore.provenance.pointInTime.outcome: Partial` and a Warning Event `PITRReplayTruncated`: the archive held nothing at or after the target, so it replayed to the archive head.
-<!-- bloodraven:allow-legacy-tokens:start -->
 - `PITRArchiveSiteOmitted`, `PITRCrossSiteOrder`, `PITRBackupBoundUnknown`, `PointInTimeCrossSiteUnverified` and `PITRSharedArchivePrefix` no longer occur. `PITRReplayUnsupported` now means only XA in the replay, an event the planner cannot certify `mysqlbinlog` replays (`LOAD DATA`, an incident, an unknown event type) inside a replayed transaction, an anonymous GTID, a transaction without an original commit time, or no `mysqlbinlog`.
+
 <!-- bloodraven:allow-legacy-tokens:end -->
 
 ### Diagnostic steps
@@ -1467,14 +1469,16 @@ A restore or verification fails with one of `PITRArchiveDivergentHistory`, `PITR
 - Failed `MysqlBackup` or `MysqlBackupVerification` CRs disappear as soon as they finish, or Succeeded verifications vanish right after their run.
 
 ### How retention decides
+<!-- bloodraven:allow-legacy-tokens:start -->
+
 - It runs whenever a finished (`Succeeded` or `Failed`) backup or verification is reconciled, over the CRs of the same group and `spec.profileName` (labels are not used), skipping CRs already being deleted.
 - A successful backup is kept when **any** rule keeps it: it is one of the newest `spec.backup.profiles[].retention.keepLast` (default 7, at least 1, so the newest successful backup is never pruned), or it completed within `keepWithinDays` (unset: no age rule). It is deleted only outside both, and then only when no verification may be reading it (playbook 36).
 - Failed backups are capped by `keepFailed` (default 10), separately. An explicit `keepFailed: 0` keeps none: a failed backup is deleted once a newer backup of its schedule exists (its retry or the next run), and its leftovers go through artifact cleanup (playbook 35). That is configuration, not a fault. The latest failed backup of a schedule in `spec.backup.schedules` is never pruned, whatever `keepFailed` says, so `spec.backup.retry` can retry it and `status.backupSchedules` still reports it; the last backup of a removed or renamed schedule is pruned like any other. Under `keepFailed: 0` any other failed backup, an ad-hoc one included, is pruned two minutes after the operator records its verdict, or after an operator start, whichever is later (the grace lets `kubectl bloodraven backup --wait` read the verdict, also when the operator saw the Job finish late).
 - Verifications use `verification.retention.keepLast` (default 30) for Succeeded and `keepFailed` (default 10) for Failed runs; `0` keeps none, two minutes after the operator records each run's verdict. They apply to hand-made verifications of the profile too.
 - A backup whose profile is no longer in the group keeps every successful CR (only the default failed cap applies): no rules, no deletion.
 - A backup with `spec.retentionPolicy: Keep` is skipped entirely: never deleted, successful or failed, and it takes no `keepLast` or `keepFailed` slot. Its `KeptPastRetention` condition says whether the last retention pass would have deleted it without the Keep (`True`/`RetentionPolicyKeep`) or not (`False`/`WithinRetention`); a Normal `KeptPastRetention` Event marks the turn to `True`. The condition is not refreshed by time passing. Setting it back to `Profile` ranks it by completion time again at that pass: outside the retention it is deleted, inside it can push the oldest other backup out. A kept backup does not hold PITR binlogs: once the archive prunes past it, a point-in-time restore from it fails closed (`PITRArchiveGap`, or `PITRNoArchivedReplay` / `PITRTargetNotCovered`) while its dump-only restore still works. An operator from before the field ignores the Keep entirely.
-<!-- bloodraven:allow-legacy-tokens:start -->
 - There is no profile-wide "never prune" setting. Released manifests with `retention: 0` (or the profile-level `spec.backup.profiles[].retentionPolicy`, not the per-backup `MysqlBackup` field, with `count: 0` and `maxAgeDays: 0`) disabled pruning; that has no equivalent and must become an explicit `keepLast`.
+
 <!-- bloodraven:allow-legacy-tokens:end -->
 
 ### Diagnostic steps
@@ -1505,9 +1509,9 @@ A restore or verification fails with one of `PITRArchiveDivergentHistory`, `PITR
    kubectl get deployment mysql-<group>-<site> -n <ns> -o jsonpath='{.spec.selector.matchLabels}{"\n"}'
    kubectl get statefulset <group>-dragonfly-<site> -n <ns> -o jsonpath='{.spec.selector.matchLabels}{"\n"}'
    ```
-<!-- bloodraven:allow-legacy-tokens:start -->
+   <!-- bloodraven:allow-legacy-tokens:start -->
    The operator renders `app.kubernetes.io/name`, `app.kubernetes.io/instance` and `bloodraven.shipstream.io/site`. A selector with `shipstream.io/site` is an object left by an earlier release; one with other keys was created by hand under the operator's name.
-<!-- bloodraven:allow-legacy-tokens:end -->
+   <!-- bloodraven:allow-legacy-tokens:end -->
 2. For `MetadataVersionUnsupported`, read the payload's `schemaVersion`. A higher number than this operator reads means a newer operator wrote it (a downgrade, or two operator versions running against one group):
    ```bash
    kubectl get mfg <group> -n <ns> -o jsonpath='{.metadata.annotations.bloodraven\.shipstream\.io/planned-failover-terminal}{"\n"}'
