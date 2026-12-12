@@ -190,20 +190,15 @@ func (s *apiPlannedFailoverStore) settleOnce(ctx context.Context, nn types.Names
 	if cur.ResourceVersion != baseRV {
 		return WriteNotCommitted, errors.New("settle: the object moved past the write's base version; the write can never commit"), false
 	}
-	fenced := cur.DeepCopy()
-	if fenced.Annotations == nil {
-		fenced.Annotations = map[string]string{}
-	}
-	fenced.Annotations[v1beta1.PlannedFailoverStatusFenceAnnotation] = nextStatusFenceValue(cur.Annotations[v1beta1.PlannedFailoverStatusFenceAnnotation], s.clk.Now())
-	patch := client.MergeFromWithOptions(cur.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	switch err := s.client.Patch(actx, fenced, patch); {
-	case err == nil && (fenced.ResourceVersion == "" || fenced.ResourceVersion == baseRV):
+	err = fenceStatusWrites(actx, s.client, cur, v1beta1.PlannedFailoverStatusFenceAnnotation, s.clk.Now(), nil)
+	switch {
+	case err == nil:
+		return WriteNotCommitted, errors.New("settle: fenced the write's base version; the write can never commit"), false
+	case errors.Is(err, errStatusFenceUnmoved):
 		// The API server skips a patch that changes nothing without moving
 		// the resourceVersion, so a nil error alone proves nothing: the
 		// pending write's precondition may still hold (K029). Retry.
 		return WriteUnknown, errors.New("settle: the fence did not move the object's resourceVersion"), true
-	case err == nil:
-		return WriteNotCommitted, errors.New("settle: fenced the write's base version; the write can never commit"), false
 	case apierrors.IsConflict(err):
 		return WriteUnknown, fmt.Errorf("settle: fence conflicted: %w", err), true
 	case apierrors.IsNotFound(err):
@@ -211,17 +206,6 @@ func (s *apiPlannedFailoverStore) settleOnce(ctx context.Context, nn types.Names
 	default:
 		return WriteUnknown, fmt.Errorf("settle: fence: %w", err), false
 	}
-}
-
-// nextStatusFenceValue is the fence value for now, moved past prev by a
-// nanosecond when the clock has not advanced past it (a coarse clock, two
-// fences in one tick), so the fence always changes the annotation.
-func nextStatusFenceValue(prev string, now time.Time) string {
-	v := FormatStatusFenceValue(now)
-	if t, err := time.Parse(statusFenceLayout, prev); err == nil && !now.After(t) {
-		v = FormatStatusFenceValue(t.Add(time.Nanosecond))
-	}
-	return v
 }
 
 // classifyPlannedStatusWrite maps a write error to its outcome. definite is
@@ -281,18 +265,11 @@ func (s *apiPlannedFailoverStore) WriteTerminalMarker(ctx context.Context, base 
 		cur.Outcome == v1beta1.PlannedFailoverOutcomeManualRecoveryRequired {
 		return WriteNotCommitted, errTerminalMarkerHeld
 	}
-	return s.patchAnnotations(ctx, base, func(a map[string]string) bool {
-		changed := false
-		if a[v1beta1.PlannedFailoverTerminalAnnotation] != m.String() {
-			a[v1beta1.PlannedFailoverTerminalAnnotation] = m.String()
-			changed = true
-		}
-		if _, ok := a[v1beta1.PlannedFailoverAnnotation]; ok {
-			delete(a, v1beta1.PlannedFailoverAnnotation)
-			changed = true
-		}
-		return changed
+	err := fenceStatusWrites(ctx, s.client, base, v1beta1.PlannedFailoverStatusFenceAnnotation, s.clk.Now(), func(a map[string]string) {
+		a[v1beta1.PlannedFailoverTerminalAnnotation] = m.String()
+		delete(a, v1beta1.PlannedFailoverAnnotation)
 	})
+	return classifyPlannedMetaWrite(err), err
 }
 
 // ClearTerminalMarker removes the marker only if it names runID.

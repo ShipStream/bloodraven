@@ -298,18 +298,12 @@ func (r *MysqlFailoverGroupReconciler) settleKeyringRotationReservations(ctx con
 	return true
 }
 
-// fenceEncryptionStatusWrites advances read's resourceVersion with a write
-// conditioned on it. Once it succeeds, a status write conditioned on that
-// or any older version, such as one whose response was lost, can no longer
-// commit.
+// fenceEncryptionStatusWrites advances read's resourceVersion with a
+// conditioned, byte-changing metadata write and verifies that resourceVersion
+// moved. Once it succeeds, a status write conditioned on that or any older
+// version, such as one whose response was lost, can no longer commit.
 func (r *MysqlFailoverGroupReconciler) fenceEncryptionStatusWrites(ctx context.Context, read *v1beta1.MysqlFailoverGroup) error {
-	fenced := read.DeepCopy()
-	patch := client.MergeFromWithOptions(read.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	if fenced.Annotations == nil {
-		fenced.Annotations = map[string]string{}
-	}
-	fenced.Annotations[v1beta1.EncryptionStatusFenceAnnotation] = time.Now().UTC().Format(time.RFC3339Nano)
-	return r.Patch(ctx, fenced, patch)
+	return fenceStatusWrites(ctx, r.Client, read, v1beta1.EncryptionStatusFenceAnnotation, r.encryptionNow().Time, nil)
 }
 
 // reconcileSiteKeyring advances one site. Returns true when the site is
