@@ -833,7 +833,7 @@ func (tm *TopologyManager) SetOwnTransactionsLostUnknown(site string) {
 // it. The failed-reclone count and its retry time come with the record,
 // so a spec change does not restart a failing clone at once; an operator
 // restart does (the count is not stored). The changes prev made that no
-// status write announced yet come too (carryOwnLossTrailLocked), and a
+// status write announced yet come too (carryTopologyEventOutboxLocked), and a
 // report of a site that left spec.sites ends with a change of its own.
 func (tm *TopologyManager) carryOwnLossReports(prev *TopologyManager) {
 	if prev == nil || prev == tm {
@@ -844,13 +844,13 @@ func (tm *TopologyManager) carryOwnLossReports(prev *TopologyManager) {
 	for site, rec := range prev.ownLoss {
 		carried[site] = *rec
 	}
-	trail, seq := prev.ownLossTrailLocked()
+	entries, seq := prev.topologyEventOutboxLocked()
 	prev.mu.RUnlock()
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	// The changes prev made that no status write announced yet are
+	// The transitions prev made that no status write announced yet are
 	// announced by this manager's writes.
-	tm.carryOwnLossTrailLocked(trail, seq)
+	tm.carryTopologyEventOutboxLocked(entries, seq)
 	for site := range tm.ownLoss {
 		if _, ok := carried[site]; !ok {
 			delete(tm.ownLoss, site)
