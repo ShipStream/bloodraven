@@ -678,3 +678,147 @@ func TestEnvtest_RestoreHoldOutlastsADelete(t *testing.T) {
 		t.Fatalf("cleanup did not start once the restore had ended: %v", err)
 	}
 }
+
+// TestEnvtest_InPlaceRestoreUnusedConfirmBackupRefBinding verifies #369
+// against a real API server: a non-consuming rejection's bound (runConfirm,
+// backupRef without holdID) survives the CRD status subresource without any
+// schema change, refuses a same-name replacement backup once the confirm is
+// later accepted (consuming the confirm), and a newer confirm drops the old
+// binding and resolves the replacement fresh.
+func TestEnvtest_InPlaceRestoreUnusedConfirmBackupRefBinding(t *testing.T) {
+	controller.SetOperatorImageDefaults("registry.test/bloodraven:envtest", "bloodraven")
+	t.Cleanup(func() { controller.SetOperatorImageDefaults("", "") })
+
+	ns := createNamespace(t, "restore-inplace-binding")
+	ensureSecret(t, ns)
+
+	confirm1 := "2026-04-17T14:00:00Z"
+	confirm2 := "2026-04-18T14:00:00Z"
+
+	fg := newVerificationFG(ns)
+	fg.Spec.RestoreInPlace = &v1beta1.RestoreInPlaceSpec{
+		Confirm: confirm1,
+		Source:  v1beta1.RestoreSource{BackupRef: &v1beta1.LocalMysqlBackupRef{Name: "seed"}},
+		LoadOptions: &v1beta1.LoadOptions{
+			IncludeSchemas: []string{"app"},
+		},
+	}
+	if err := k8sClient.Create(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	fgKey := client.ObjectKeyFromObject(fg)
+
+	first := createHeldTestBackup(t, ns, fg.Name, "seed", time.Now().Add(-time.Hour))
+	firstUID := string(first.UID)
+	if firstUID == "" {
+		t.Fatal("API server did not assign UID to first MysqlBackup")
+	}
+
+	// Simulate the terminal non-consuming rejection status written when a
+	// request with backupRef is refused before Preflight (e.g. missing
+	// operator MySQL privilege): RunConfirm + BackupRef.UID (no HoldID),
+	// ConfirmTokenUsed empty.
+	now := metav1.Now()
+	fg.Status.ActiveSite = fg.Spec.Sites[0].Name
+	fg.Status.Sites = []v1beta1.SiteStatus{{Name: fg.Spec.Sites[0].Name, State: v1beta1.SiteStateWritable}}
+	fg.Status.RestoreInPlace = &v1beta1.RestoreInPlaceStatus{
+		Phase:          v1beta1.RestoreInPlaceFailed,
+		RunConfirm:     confirm1,
+		BackupRef:      &v1beta1.RestoreBackupRef{Name: "seed", UID: firstUID},
+		StartTime:      &now,
+		CompletionTime: &now,
+		Message:        "restoreInPlace rejected: the operator MySQL account lacks CONNECTION_ADMIN on iad",
+	}
+	if err := k8sClient.Status().Update(ctx, fg); err != nil {
+		t.Fatalf("status update with bound backupRef: %v", err)
+	}
+
+	// Verify round-trip through the real API server status subresource.
+	if err := k8sClient.Get(ctx, fgKey, fg); err != nil {
+		t.Fatal(err)
+	}
+	if st := fg.Status.RestoreInPlace; st == nil || st.Phase != v1beta1.RestoreInPlaceFailed ||
+		st.ConfirmTokenUsed != "" || st.RunConfirm != confirm1 ||
+		st.BackupRef == nil || st.BackupRef.Name != "seed" || st.BackupRef.UID != firstUID || st.BackupRef.HoldID != "" {
+		t.Fatalf("round-tripped status.restoreInPlace = %+v, want Failed with RunConfirm=%q BackupRef={Name:seed UID:%s HoldID:\"\"}", st, confirm1, firstUID)
+	}
+
+	// Delete the first backup (strip finalizer so envtest removes it immediately)
+	// and recreate a new MysqlBackup under the same name with a new UID.
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(first), first); err != nil {
+		t.Fatal(err)
+	}
+	first.Finalizers = nil
+	if err := k8sClient.Update(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8sClient.Delete(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	second := createHeldTestBackup(t, ns, fg.Name, "seed", time.Now())
+	secondUID := string(second.UID)
+	if secondUID == "" || secondUID == firstUID {
+		t.Fatalf("replacement UID = %q, want distinct from %q", secondUID, firstUID)
+	}
+
+	reconcileGroup := func() {
+		t.Helper()
+		r := &controller.MysqlFailoverGroupReconciler{
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Scheme:    scheme,
+			Recorder:  record.NewFakeRecorder(100),
+		}
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: fgKey}); err != nil {
+			t.Fatalf("group reconcile: %v", err)
+		}
+		if err := k8sClient.Get(ctx, fgKey, fg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Pass 1: confirm1 is accepted and enters Preflight carrying firstUID.
+	reconcileGroup()
+	if st := fg.Status.RestoreInPlace; st == nil || st.Phase != v1beta1.RestoreInPlacePreflight ||
+		st.BackupRef == nil || st.BackupRef.UID != firstUID || st.BackupRef.HoldID != "" {
+		t.Fatalf("after acceptance (Preflight): status = %+v, want Preflight carrying %s without HoldID", st, firstUID)
+	}
+
+	// Pass 2: Preflight calls holdInPlaceRestoreBackup -> detects secondUID != firstUID,
+	// refuses as replaced, and consumes confirm1.
+	reconcileGroup()
+	if st := fg.Status.RestoreInPlace; st == nil || st.Phase != v1beta1.RestoreInPlaceFailed ||
+		st.ConfirmTokenUsed != confirm1 || st.RunConfirm != "" ||
+		!strings.Contains(st.Message, "was replaced by another backup of the same name") {
+		t.Fatalf("after replacement check: status = %+v, want Failed (replaced) consuming %q", st, confirm1)
+	}
+	var gotSecond v1beta1.MysqlBackup
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(second), &gotSecond); err != nil {
+		t.Fatal(err)
+	}
+	if holds := restoreHolds(&gotSecond); len(holds) != 0 {
+		t.Fatalf("replacement backup must not be held after refusal, got %v", holds)
+	}
+
+	// Bumping confirm to confirm2 drops the old binding and pins + holds secondUID.
+	fg.Spec.RestoreInPlace.Confirm = confirm2
+	if err := k8sClient.Update(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	reconcileGroup()
+	if st := fg.Status.RestoreInPlace; st == nil || st.Phase != v1beta1.RestoreInPlacePreflight || st.BackupRef != nil {
+		t.Fatalf("after confirm2 Preflight: status = %+v, want Preflight with nil BackupRef", st)
+	}
+	reconcileGroup()
+	if st := fg.Status.RestoreInPlace; st == nil || st.Phase != v1beta1.RestoreInPlaceFencing ||
+		st.BackupRef == nil || st.BackupRef.UID != secondUID || st.BackupRef.HoldID == "" {
+		t.Fatalf("after confirm2 hold: status = %+v, want Fencing holding %s", st, secondUID)
+	}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(second), &gotSecond); err != nil {
+		t.Fatal(err)
+	}
+	wantHold := v1beta1.RestoreHoldAnnotationPrefix + fg.Status.RestoreInPlace.BackupRef.HoldID
+	if holds := restoreHolds(&gotSecond); len(holds) != 1 || holds[0] != wantHold {
+		t.Fatalf("holds on replacement backup after confirm2 = %v, want [%s]", holds, wantHold)
+	}
+}
