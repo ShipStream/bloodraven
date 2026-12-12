@@ -41,13 +41,13 @@ Three details inside that sequence earn their own sentence.
 
 The single most expensive misreading of this function has nothing to do with which row fires. It is what the winning row *writes down*.
 
-The failover row sets `Reason = "SiteUnhealthy"`. That string is written verbatim onto the `Degraded` condition in `status.conditions`, with `snap.Alert` as the message. There is **no `Failover` reason**, and there never was one — the topology that is one promotion away from recovery reports the same reason as every other unhealthy shape. So a Prometheus or `kubectl` rule matching a condition reason of `Failover` does not fire rarely. It fires **never**, silently, through every promotion you will ever do.
+The failover row sets `Reason = "SiteUnhealthy"`. That string is written verbatim onto the `Degraded` condition in `status.conditions`, with `snap.Alert` as the message. There is **no `Failover` reason** on `Degraded` or from `EvalCrossSite` — the topology that is one promotion away from recovery reports the same reason as every other unhealthy shape. So a Prometheus or `kubectl` rule matching `Degraded` with a condition reason of `Failover` does not fire rarely. It fires **never**, silently, through every promotion you will ever do.
 
-Exactly five reason strings reach `status.conditions`:
+`EvalCrossSite` emits five steady-state topology reasons plus `Initializing` (before every primary-candidate is classified on operator startup, written as `Ready=Unknown/Initializing` and `Degraded=Unknown/Initializing`):
 
-`Healthy` · `SiteUnhealthy` · `SplitBrain` · `NoPrimary` · `TotalLoss`
+`Healthy` · `SiteUnhealthy` · `SplitBrain` · `NoPrimary` · `TotalLoss` (+ `Initializing`)
 
-Write your rules against those, and read "a failover happened" off `bloodraven_failovers_total` — a counter, not a condition.
+On top of those, the runner layers `Degraded` overlay reasons for replication problems (`ReplicationLagging`, `ReplicationBroken`, `ReplicationError`, `ReplicationSourceMismatch`), safety and lifecycle states (`BootstrapFailed`, `RestoreReclonePending`, `DivergentTransactions`, `OwnTransactionsLost`, and operator refusals), and `PlannedWritePause` (`Degraded=False` during operator-controlled handoffs). None of them is `Failover`. Write your rules against the real reasons, and read "a failover happened" off `bloodraven_failovers_total` — a counter, not a condition.
 
 ## What a summary table cannot carry
 

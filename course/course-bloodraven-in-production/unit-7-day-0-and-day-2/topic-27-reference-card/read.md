@@ -39,9 +39,9 @@ quote a version, an issue number or a documentation defect.
 | Measured failover, clean | **12.0 s** | — | Nine-plus recorded runs, 12.004–12.02 s, one outlier at 13.008 s. |
 | Failover worst case, full drain | **up to ≈ 37 s** | — | With an old primary that refuses connections (a scaled-down pod): 6 s detection + a drain that spent its whole 30 s budget, because the candidate could not apply its received backlog in time, + the binary log rotation (bounded at 1 s, about 12 ms on a healthy server, so such a run usually reads about 36 s). The promotion statements add milliseconds. One that drops packets silently can add up to two 5 s probe timeouts in step 1; one that still answers the fence adds the catch-up gate's wait, up to 30 s, or refuses the failover. |
 
-## The five condition reasons
+## Condition reasons
 
-There are exactly five, they come straight from `EvalCrossSite`, and **`Failover` is not one of them.**
+`EvalCrossSite` emits **five steady-state topology reasons** plus **`Initializing`**, and **`Failover` is not among them** (the failover row emits `SiteUnhealthy`).
 
 | Reason | The topology it describes |
 |---|---|
@@ -50,12 +50,17 @@ There are exactly five, they come straight from `EvalCrossSite`, and **`Failover
 | `SplitBrain` | More than one **core** site writable. Readers are excluded from the tally. |
 | `NoPrimary` | No core site writable and none unreachable. Will not self-heal; the matrix refuses to auto-elect. |
 | `TotalLoss` | Every core site unreachable. |
+| `Initializing` | No core site confirmed writable and at least one primary-candidate still unclassified after operator start. Written as `Ready=Unknown/Initializing` and `Degraded=Unknown/Initializing`. |
 
-Replication adds its own reasons to `Degraded`: `ReplicationLagging`, `ReplicationBroken`,
-`ReplicationError`, `ReplicationSourceMismatch`. All four skip `role: ReadOnly` sites entirely.
+The runner layers additional reasons onto `Degraded` (and sibling conditions):
+
+- **Replication overlays** (`Degraded=True`, all four skip `role: ReadOnly` sites): `ReplicationLagging`, `ReplicationBroken`, `ReplicationError`, `ReplicationSourceMismatch`.
+- **Safety and lifecycle overlays** (`Degraded=True`): `BootstrapFailed`, `RestoreReclonePending`, `DivergentTransactions`, `OwnTransactionsLost`, and operator refusals (`WorkloadSelectorMismatch`, `MetadataVersionUnsupported`).
+- **Operator-controlled write pause** (`Ready=False`, `Degraded=False`): `PlannedWritePause`, during a planned failover or ordered-update handoff.
+- **Sibling conditions** (their own condition types, not `Degraded`): `DivergentPromotion=True` carries `DivergentSitePromoted`; `Updating=True` carries the update phase or `OrderedUpdateStalled`; `RecoveryPending=True` carries `RecoveryInProgress`, `DivergentTransactions`, or `OwnTransactionsLost`.
 
 **Evaluation order** (a row fires only if every row above declined):
-fence-first early return → `TotalLoss` → `SplitBrain` → failover → `NoPrimary` → degraded-with-peer-down → `Healthy`.
+fence-first early return → `TotalLoss` → `SplitBrain` → failover → `Initializing` → `NoPrimary` → degraded-with-peer-down → `Healthy`.
 
 ## The eleven promotion steps, with fatality
 
