@@ -598,12 +598,15 @@ A full-instance in-place restore replaces the primary's data. The other sites st
 1. A failing clone: fix the cause (donor reachability, the clone plugin, recipient disk space, a sealed keyring) and let the queue retry. Do not set your own reclone annotation for a queued site. The queue would wait for it, and a clone it did not request does not remove the site.
 2. The primary failed while only queued sites remain: prefer bringing the primary back; the queue then resumes. Promoting a queued site means serving its pre-restore data:
    - With the primary up there is no in-place promotion: a queued site's receiver is stopped, so it cannot catch up and a planned failover to it is refused (`TargetUnhealthy`).
-   - With the primary down: clear the queue with `kubectl patch mfg <group> -n <ns> --subresource=status --type=json -p '[{"op":"remove","path":"/status/restoreReclones"}]'`, after which automatic failover proceeds. Then reclone the remaining sites by hand from whichever primary you keep.
+   - With the primary down and no damage record or durable restore marker present: clear the queue with `kubectl patch mfg <group> -n <ns> --subresource=status --type=json -p '[{"op":"remove","path":"/status/restoreReclones"}]'`, after which automatic failover proceeds. Then reclone the remaining sites by hand from whichever primary you keep.
 3. `RestoreReclonesDiscarded` after a failed restore means the restore left the primary unchanged: it never created its Job, or the primary's `gtid_executed` still equals `status.restoreReclones.fencedGtidExecuted` (for example the Job failed before its `DROP`). The peers resume replicating and are eligible for promotion again. If the failed restore had replaced an earlier restore's queue, a `RestoreReclonesRestored` event means that queue is draining again. If the event says the primary is unchanged but the Job ran, check the primary: a load without binlogging into a primary that had no user schemas changes data without GTIDs.
-4. A `Held` queue (`RestoreReclonesHeld`): the primary may hold the failed restore's dropped or half-loaded data, and the held sites keep their pre-restore data with replication stopped. Do not `START REPLICA` on a held site and do not clone from the primary until its data is checked. Scheduled backups skip the held sites (they do not replicate) and fall back to the primary: suspend schedules whose retention could age out the last good backup. A `RestorePeerReplicationStoppedBehind` event names a held site that is missing its last pre-fence transactions. Then choose one:
-   - Restore the held data into the primary: create a `MysqlBackup` with `spec.sourceSite: <held-site>`, then run a new full-instance restore from it (it reclones every peer once it succeeds).
-   - Keep the primary's data once it is verified good: `kubectl patch mfg <group> -n <ns> --subresource=status --type=merge -p '{"status":{"restoreReclones":{"phase":"Draining"}}}'`; the held sites are recloned from it.
-   - Remove `status.restoreReclones`: this resumes the held sites' replication from the current primary, which replicates whatever the failed restore did to it.
+4. A `Held` queue protects the pre-restore copies. While `status.restoreDamage`
+   exists, keep their receivers stopped and keep the primary fenced. Use a
+   new full-instance repair, or explicitly accept the inspected primary
+   dataset through playbook 22 before draining the queue. If the primary is
+   permanently lost, take a backup from an eligible held peer with
+   `MysqlBackup.spec.sourceSite` and restore it into a new group using
+   `initFromBackup`. Keep the original group fenced.
 
 ## 21. In-place restore stays fenced after `spec.restoreInPlace` was removed, or ends "cancelled"
 
@@ -625,7 +628,9 @@ Once a restore is accepted, `status.restoreInPlace` drives it, not the spec. Rem
 
 ## 22. Full-instance restore stuck in Fencing, or applications locked out after a restore (`offline_mode`)
 
-A full-instance in-place restore fences the primary with `SET GLOBAL offline_mode = ON`. MySQL then disconnects and refuses every session without `CONNECTION_ADMIN`/`SUPER`, with error 3032 `ER_SERVER_OFFLINE_MODE`. The fence is recorded in `status.restoreOfflineFence` (`site`, `confirmToken`, `runID`, `priorOfflineMode`, `sessionsEvicted`). The restore Job starts only after no client session from before the fence remains. The operator puts the prior value back when the restore ends.
+A full-instance in-place restore fences the primary with `SET GLOBAL offline_mode = ON`. MySQL then disconnects and refuses every session without `CONNECTION_ADMIN`/`SUPER`, with error 3032 `ER_SERVER_OFFLINE_MODE`. The fence is recorded in `status.restoreOfflineFence` (`site`, `confirmToken`, `runID`, `priorOfflineMode`, `sessionsEvicted`). The restore Job starts only after no client session from before the fence remains. The operator also disables the event scheduler and drains active event workers. It restores the prior values when the run ends and no damage record holds the fence.
+
+If `status.restoreDamage` exists, keep the primary offline and the peer receivers stopped. A full-instance repair with a newer `confirm` can use a backup explicitly taken from a held peer. To accept the existing dataset, verify it, confirm the loader has stopped, and annotate the group with `bloodraven.shipstream.io/restore-accept-damaged=<originRunID>` after the run is terminal. Confirm shutdown or external fencing before removing a loader pod from a lost node. Wait for the operator to verify peer stops and release the fence.
 
 ### Symptoms
 - `Failed` with `restoreInPlace rejected: the operator MySQL account lacks <privileges>` (any of `CONNECTION_ADMIN`, `SYSTEM_VARIABLES_ADMIN`, `PROCESS`, `REPLICATION_SLAVE_ADMIN`): preflight refused the restore (nothing fenced, confirm not consumed).
@@ -649,9 +654,9 @@ A full-instance in-place restore fences the primary with `SET GLOBAL offline_mod
 ### Safe remediation
 1. Missing privilege: grant the ones the message names, e.g. `GRANT CONNECTION_ADMIN, SYSTEM_VARIABLES_ADMIN, PROCESS, REPLICATION_SLAVE_ADMIN ON *.* TO '<operator-user>'@'%';` (the restore also needs DDL and DML). The operator re-checks about once a minute with the same `confirm`; nothing else is needed.
 2. Fencing waits on a stuck session: find it in the processlist and `KILL <id>`. Do not lift `offline_mode` while the restore is in `Fencing`, `Restoring` or `Resuming`; the operator re-asserts it every poll anyway.
-3. Locked out after a terminal restore because the release keeps failing: fix operator reachability to the primary. If applications must come back now, run `SET GLOBAL offline_mode = OFF;` on the primary. If `priorOfflineMode` was `true`, the primary was already in offline mode before the restore; leave it ON. The operator clears the record once its release succeeds.
+3. Locked out after a terminal restore with no `status.restoreDamage` because the release keeps failing: fix operator reachability to the primary. If applications must come back now, run `SET GLOBAL offline_mode = OFF;` on the primary. If `priorOfflineMode` was `true`, the primary was already in offline mode before the restore; leave it ON. The operator clears the record once its release succeeds.
 4. Applications running as accounts with `CONNECTION_ADMIN`/`SUPER` are not fenced at all. Remove those privileges from application accounts.
-5. After an operator downgrade during a full-instance restore, nothing releases the fence (older operators do not know `status.restoreOfflineFence`). Once the restore is terminal, run `SET GLOBAL offline_mode = OFF;` on the primary unless `priorOfflineMode` was `true`.
+5. Before downgrading, resolve the damage with a repair or explicit acceptance and verify that the operator released the database fence. If the primary is permanently lost, keep the old group fenced and restore a backup from an eligible held peer into a new group with `initFromBackup`.
 6. Fencing waits on a peer, or the run ended `RestoreInPlacePeerStopFailed`: restore the operator's connectivity to the peer (or its `REPLICATION_SLAVE_ADMIN` grant), then bump `spec.restoreInPlace.confirm`. A site cannot be removed from `spec.sites`: admission refuses the edit, and dropping a site means replacing the group (site docs "Replacing a site"). Do not stop the peer's replication by hand to get past the check and then start it again: while a full-instance restore runs or its queue is `Armed`/`Held`, a running receiver pulls the restore's `DROP` statements. Do not downgrade the operator while `status.restoreReclones` is `Armed` or `Held`: an older operator restarts the held receivers.
 
 ## 23. Ordered update stalls on the active site (`maintenance handoff aborted`)

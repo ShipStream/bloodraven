@@ -65,25 +65,26 @@ var releaseScenarios = map[string]bool{
 	"42-reader-stall-no-group-degradation": true,
 	"83-claim-on-read-only-node":           true,
 	// additional release scenarios
-	"04-data-integrity-on-failover":           true, // data plane correctness
-	"05-operator-kill-during-failover":        true, // operator resilience mid-failover
-	"06-self-fence-isolated-primary":          true, // taint/DNS self-fencing
-	"09-network-partition-self-fence":         true, // NetworkPolicy/partition
-	"10-full-bootstrap-after-data-wipe":       true, // PVC loss → re-bootstrap
-	"12-old-primary-recovery-no-divergence":   true, // old-primary recovery
-	"23-failover-state-durability":            true, // state survives operator restart
-	"30-backup-verification-rustfs":           true, // RustFS backup restore verification
-	"30-encrypted-backup-verification-rustfs": true, // encrypt-upload / decrypt-download operator-image containers
-	"31-pitr-verification-rustfs":             true, // RustFS PITR replay verification
-	"37-pitr-planned-failback-no-reclone":     true, // #206: anchored replica-copy era across a planned failback
-	"68-pitr-failback-with-reclone":           true, // #206, #264: failback with reclone; an era nobody flushed is archived as the outgoing primary's tail
-	"70-pitr-lossy-failover":                  true, // #206, #264: lost set, excludeGtids, the returning old primary's unarchived tail, reissue risk, history reset
-	"40-reader-data-loss-reclone":             true, // reader PVC loss, endpoint shedding, and direct-source auto-clone
-	"41-reader-availability-during-failover":  true, // reader keeps serving through unplanned failover, then repoints
-	"43-writable-reader-fence":                true, // writable reader fenced, rejected as target, blocked on divergence
-	"44-reader-source-convergence-invariant":  true, // wrong-source reader heals as a poll-loop invariant
-	"53-deployment-hold-expiry":               true, // planned hold deferral and TTL recovery
-	"55-deployment-emergency-revocation":      true, // emergency bypass and live lease revocation
+	"04-data-integrity-on-failover":                true, // data plane correctness
+	"05-operator-kill-during-failover":             true, // operator resilience mid-failover
+	"06-self-fence-isolated-primary":               true, // taint/DNS self-fencing
+	"09-network-partition-self-fence":              true, // NetworkPolicy/partition
+	"10-full-bootstrap-after-data-wipe":            true, // PVC loss → re-bootstrap
+	"12-old-primary-recovery-no-divergence":        true, // old-primary recovery
+	"23-failover-state-durability":                 true, // state survives operator restart
+	"30-backup-verification-rustfs":                true, // RustFS backup restore verification
+	"30-encrypted-backup-verification-rustfs":      true, // encrypt-upload / decrypt-download operator-image containers
+	"31-pitr-verification-rustfs":                  true, // RustFS PITR replay verification
+	"37-pitr-planned-failback-no-reclone":          true, // #206: anchored replica-copy era across a planned failback
+	"68-pitr-failback-with-reclone":                true, // #206, #264: failback with reclone; an era nobody flushed is archived as the outgoing primary's tail
+	"70-pitr-lossy-failover":                       true, // #206, #264: lost set, excludeGtids, the returning old primary's unarchived tail, reissue risk, history reset
+	"40-reader-data-loss-reclone":                  true, // reader PVC loss, endpoint shedding, and direct-source auto-clone
+	"41-reader-availability-during-failover":       true, // reader keeps serving through unplanned failover, then repoints
+	"43-writable-reader-fence":                     true, // writable reader fenced, rejected as target, blocked on divergence
+	"44-reader-source-convergence-invariant":       true, // wrong-source reader heals as a poll-loop invariant
+	"53-deployment-hold-expiry":                    true, // planned hold deferral and TTL recovery
+	"55-deployment-emergency-revocation":           true, // emergency bypass and live lease revocation
+	"62-full-restore-fails-after-drop-keeps-peers": true, // damaged primary stays fenced until repair
 	// durable planned-failover claim (#235)
 	"63-planned-failover-operator-restart-mid-lag": true, // claim rehydrates across an operator restart mid WaitingForLag
 	// chaos round 2026-10-15 regressions

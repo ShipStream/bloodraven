@@ -189,7 +189,8 @@ func (m *DeploymentLeaseManager) AdmissionReason(fg *v1beta1.MysqlFailoverGroup)
 // automation hold and a workload refusal.
 func (m *DeploymentLeaseManager) unstableReason(fg *v1beta1.MysqlFailoverGroup, reason string) string {
 	switch reason {
-	case v1beta1.UnstableReasonDeploymentRevocationPending, v1beta1.UnstableReasonInitializing, v1beta1.UnstableReasonNoPrimary, v1beta1.UnstableReasonPlannedFailover:
+	case v1beta1.UnstableReasonDeploymentRevocationPending, v1beta1.UnstableReasonInitializing, v1beta1.UnstableReasonNoPrimary, v1beta1.UnstableReasonPlannedFailover,
+		v1beta1.ReasonRestoreDamagedPrimary, v1beta1.ReasonAwaitingPrimaryObservation:
 		return reason
 	}
 	holdClaimed := m.holdClaimed(fg)
@@ -559,6 +560,12 @@ type NonActiveSiteRecovery struct {
 func deploymentStability(fg *v1beta1.MysqlFailoverGroup, waive bool) (string, []NonActiveSiteRecovery) {
 	if _, pending := fg.Annotations[v1beta1.RevokeDeploymentLeasesAnnotation]; pending {
 		return v1beta1.UnstableReasonDeploymentRevocationPending, nil
+	}
+	if effectiveRestoreDamage(fg) != nil {
+		return v1beta1.ReasonRestoreDamagedPrimary, nil
+	}
+	if reason := primaryObservationReason(fg); reason != "" {
+		return reason, nil
 	}
 	if fg.Status.ActiveSite == "" {
 		ready := apimeta.FindStatusCondition(fg.Status.Conditions, v1beta1.ConditionReady)
@@ -1031,6 +1038,13 @@ func (m *DeploymentLeaseManager) gate(fg *v1beta1.MysqlFailoverGroup) error {
 	if _, pending := fg.Annotations[v1beta1.RevokeDeploymentLeasesAnnotation]; pending {
 		return &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: v1beta1.UnstableReasonDeploymentRevocationPending, RetryAfterSeconds: 1}
 	}
+	reason := primaryObservationReason(fg)
+	if effectiveRestoreDamage(fg) != nil {
+		reason = v1beta1.ReasonRestoreDamagedPrimary
+	}
+	if reason != "" {
+		return &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: reason, RetryAfterSeconds: 1}
+	}
 	if err := m.topologyGate(fg); err != nil {
 		return err
 	}
@@ -1370,6 +1384,9 @@ func (m *DeploymentLeaseManager) BeginPlanned(ctx context.Context, fg *v1beta1.M
 	hold, err := m.hold(ctx, fg)
 	if err != nil || hold != nil {
 		return hold, err
+	}
+	if effectiveRestoreDamage(fg) != nil && operation != deploymentOperationRestoreInPlace {
+		return nil, &DeploymentLeaseError{Status: 423, Code: "unstable", Reason: v1beta1.ReasonRestoreDamagedPrimary}
 	}
 	// Another operation is refused while a planned-failover run owns the
 	// sites, holds a (possibly provisional) claim, or a hold stands: the

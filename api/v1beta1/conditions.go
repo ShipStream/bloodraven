@@ -583,3 +583,13 @@ const (
 	DeploymentLeaseRevokedByOperator      = "OperatorRevoked"
 	DeploymentLeaseRevokedTopologyChanged = "TopologyChanged"
 )
+
+const (
+	// ConditionRestoreInPlaceDamagedPrimaryFenced reports the persistent full-instance restore fence.
+	ConditionRestoreInPlaceDamagedPrimaryFenced = "RestoreInPlaceDamagedPrimaryFenced"
+
+	ReasonRestoreFailedAfterJob      = "RestoreFailedAfterJob"
+	ReasonRepaired                   = "Repaired"
+	ReasonAwaitingPrimaryObservation = "AwaitingPrimaryObservation"
+	ReasonRestoreDamagedPrimary      = "RestoreDamagedPrimary"
+)

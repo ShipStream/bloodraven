@@ -220,6 +220,9 @@ func TestTopologyClaimMatrix(t *testing.T) {
 				t.Fatalf("setup: %s", why)
 			}
 		}},
+		{"awaiting primary observation", "RRAAAA", func(t *testing.T, f *claimFixture) {
+			f.tm.awaitingPrimaryObservation = true
+		}},
 		{"in-place restore", "RRARRW", func(t *testing.T, f *claimFixture) {
 			f.tm.SetTopologyFrozen(true) // runner, from status.restoreInPlace
 		}},

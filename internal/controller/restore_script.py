@@ -1233,6 +1233,28 @@ def _require_offline_mode(session):
     print("BLOODRAVEN_OFFLINE_FENCE_OK", flush=True)
 
 
+def _claim_full_restore(session):
+    if not _bool("BLOODRAVEN_RESTORE_EXECUTION_LOCK"):
+        return
+    # The session remains open until the loader has finished. A second pod
+    # cannot mutate this mysqld while the first pod holds the lock.
+    deadline = int(os.environ.get("BLOODRAVEN_RESTORE_JOB_DEADLINE", "7200"))
+    session_timeout = min(31536000, deadline + 300)
+    session.run_sql("SET SESSION wait_timeout = ?, SESSION interactive_timeout = ?",
+                    [session_timeout, session_timeout])
+    row = session.run_sql("SELECT GET_LOCK('bloodraven_in_place_restore', 0)").fetch_one()
+    if not row or row[0] != 1:
+        raise RuntimeError("another full-instance loader already holds the execution lock")
+    row = session.run_sql("SELECT @@GLOBAL.event_scheduler").fetch_one()
+    if not row or row[0] not in ("OFF", "DISABLED"):
+        raise RuntimeError("event_scheduler is enabled; refusing to drop schemas")
+    row = session.run_sql(
+        "SELECT COUNT(*) FROM performance_schema.threads WHERE NAME = 'thread/sql/event_worker'"
+    ).fetch_one()
+    if not row or row[0] != 0:
+        raise RuntimeError("an event worker is still running; refusing to drop schemas")
+
+
 def _restore_local_infile(session, prev):
     """Restore @@GLOBAL.local_infile to the value _prepare_local_infile
     captured. No-op when prev is None (unchanged / already ON)."""
@@ -1356,6 +1378,7 @@ def main():
     # ends up OFF again whatever happens.
     local_infile_state = {"previous": None}
     try:
+        _claim_full_restore(session)
         _prepare_local_infile(session, local_infile_state)
         # Destructive preflight for in-place restore. The bootstrap restore
         # path does not set any of the triggering env vars, so these are

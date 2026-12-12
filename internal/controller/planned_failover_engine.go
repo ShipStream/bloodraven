@@ -1039,6 +1039,8 @@ func plannedAdmissionWaitReason(fg *v1beta1.MysqlFailoverGroup, err error) (v1be
 		switch le.Reason {
 		case v1beta1.UnstableReasonTopologyPersistencePending:
 			return v1beta1.PlannedFailoverWaitAuthorityUnsettled, "the last topology change is not yet persisted"
+		case v1beta1.ReasonRestoreDamagedPrimary:
+			return v1beta1.PlannedFailoverWaitRestoreInFlight, "a damaged-primary restore fence holds the sites"
 		case v1beta1.UnstableReasonConcurrentOperation:
 			if inPlaceRestoreInFlight(fg) {
 				return v1beta1.PlannedFailoverWaitRestoreInFlight, "an in-place restore holds the sites"

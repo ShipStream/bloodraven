@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -439,7 +440,9 @@ func (r *resetter) reapplyMysqlSecret(ctx context.Context, _ []v1beta1.SiteSpec)
 // converged cluster: its encryptionAtRest records the escrow Secret each
 // site's keyring is projected from, and dropping it would make the
 // restarted operator treat encrypted sites as a fresh bootstrap; its
-// archive bindings name the snapshots its pods mount.
+// archive bindings name the snapshots its pods mount. Restore damage,
+// database fences and the reclone queue protect this dataset and survive
+// only the live normalization pass.
 // plannedFailoverHold must go with plannedFailover: a hold left behind is
 // hydrated by the restarted operator and keeps emergency failover,
 // bootstrap and DNS reconcile held on the fresh cluster.
@@ -448,7 +451,7 @@ func (r *resetter) reapplyMysqlSecret(ctx context.Context, _ []v1beta1.SiteSpec)
 func mfgStatusFieldsToClear(keepEncryption bool) []string {
 	fields := []string{"activeSite", "sites", "conditions", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"}
 	if !keepEncryption {
-		fields = append(fields, "encryptionAtRest", "pitrArchiveBindings", "storage")
+		fields = append(fields, "encryptionAtRest", "pitrArchiveBindings", "storage", "restoreDamage", "restoreOfflineFence", "restoreReclones")
 	}
 	return fields
 }
@@ -541,8 +544,8 @@ func (r *resetter) clearMFGStatusFields(ctx context.Context, names []string) err
 	// The request annotation too: status.plannedFailover goes below, and a
 	// surviving request (a Deferred one keeps its annotation) would start a
 	// new switchover on the reset cluster.
-	if err := r.clearPlannedFailoverRequest(ctx); err != nil {
-		return fmt.Errorf("clear planned-failover request annotation: %w", err)
+	if err := r.clearResetAnnotations(ctx, slices.Contains(names, "restoreDamage")); err != nil {
+		return fmt.Errorf("clear reset annotations: %w", err)
 	}
 	status, err := json.Marshal(mfg.Status)
 	if err != nil {
@@ -569,12 +572,17 @@ func (r *resetter) clearMFGStatusFields(ctx context.Context, names []string) err
 	return r.k.Controller.Status().Patch(ctx, target, client.RawPatch(types.JSONPatchType, body))
 }
 
-// clearPlannedFailoverRequest deletes the planned-failover request
-// annotation. Only a reset does this: the operator keeps a request until it
-// has consumed it.
-func (r *resetter) clearPlannedFailoverRequest(ctx context.Context) error {
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{
-		v1beta1.PlannedFailoverAnnotation: nil}}})
+// clearResetAnnotations deletes the unconsumed failover request. A data
+// wipe also removes annotations that hold or refer to the previous dataset.
+func (r *resetter) clearResetAnnotations(ctx context.Context, wipe bool) error {
+	annotations := map[string]any{v1beta1.PlannedFailoverAnnotation: nil}
+	if wipe {
+		annotations[v1beta1.AwaitingPrimaryObservationAnnotation] = nil
+		annotations[v1beta1.AcknowledgePrimaryObservationAnnotation] = nil
+		annotations[v1beta1.RestoreAcceptDamagedAnnotation] = nil
+		annotations[v1beta1.RestoreDamageAnnotation] = nil
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
 	if err != nil {
 		return err
 	}

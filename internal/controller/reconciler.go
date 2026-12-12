@@ -355,6 +355,10 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, nil
 	}
 
+	if err := r.recoverRestoreDamage(ctx, &fg); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	_, holdClaimed := r.plannedTopologyFacade().HeldHoldClaim(req.NamespacedName)
 	syncPlannedFailoverGroupMetrics(&fg, holdClaimed)
 
@@ -684,6 +688,11 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if inPlaceRequeue, err := r.reconcileInPlaceRestore(ctx, &fg); err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconcile in-place restore: %w", err)
 	} else if inPlaceRequeue > 0 {
+		if fg.Status.RestoreDamage != nil {
+			if err := r.reconcileBackupSchedules(ctx, &fg); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		// A restore in Preflight waits for a planned failover already in
 		// flight, and for a held claim or automation hold
 		// (inPlacePreflight). Keep driving the engine on this pass (its
@@ -2491,7 +2500,7 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 	// maintenance-mode handles the affected schema.
 	if inPlaceRestoreFencesPrimaryService(fg) {
 		for i := range sites {
-			if sites[i].role == "primary" {
+			if sites[i].role == "primary" || (fg.Status.RestoreDamage != nil && sites[i].spec.Name == fg.Status.RestoreDamage.Site) {
 				sites[i].role = "fenced"
 			}
 		}
@@ -2562,7 +2571,7 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 		} else if si.status.State == v1beta1.SiteStateWritable || si.status.State == v1beta1.SiteStateReadOnly {
 			healthy = v1beta1.LabelValueTrue
 		}
-		if restoreWithheld {
+		if restoreWithheld || fg.Status.RestoreDamage != nil {
 			healthy = v1beta1.LabelValueFalse
 		}
 		// A peer the in-place restore has not recloned yet still serves

@@ -713,6 +713,22 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 		upgradePaused := dragonflyUpgradeInFlight(dragonflyUpgradeStatus(fg))
 
 		recreated := live && !sameIncarnation(existing.uid, fg.UID)
+		if live && existing.tm != nil && !recreated && (needsPrimaryObservation(fg) || !existing.cfg.Equal(cfg)) {
+			view := fg.DeepCopy()
+			if r.apiReader != nil {
+				if err := r.apiReader.Get(ctx, nn, view); err != nil {
+					r.logger.Warn("could not check primary observation hold", "fg", nn.String(), "error", err)
+					continue
+				}
+			}
+			if !sameIncarnation(existing.uid, view.UID) {
+				continue
+			}
+			if err := r.armPrimaryObservation(ctx, existing.tm, view); err != nil {
+				r.logger.Warn("could not persist primary observation hold", "fg", nn.String(), "error", err)
+				continue
+			}
+		}
 		if live && existing.cfg.Equal(cfg) && !recreated {
 			existing.tm.SetAutoBootstrapSuppressed(suppress)
 			existing.tm.SetInitRestoreSeed(initRestoreSeedSite(fg))
@@ -1344,6 +1360,35 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		return err
 	}
 
+	if plannedView == nil {
+		// sync verified the predecessor before retiring it. Retain its
+		// hold across a failed second read without arming from the cache.
+		if prev != nil && prev.tm != nil && sameIncarnation(prev.uid, fg.UID) {
+			prev.tm.mu.RLock()
+			tm.awaitingPrimaryObservation = prev.tm.awaitingPrimaryObservation
+			prev.tm.mu.RUnlock()
+		} else {
+			tm.awaitingPrimaryObservation = true
+		}
+	} else if !sameIncarnation(fg.UID, plannedView.UID) {
+		for _, c := range siteMySQL {
+			c.Close()
+		}
+		return fmt.Errorf("group %s was recreated during manager start", nn)
+	}
+	observationView := plannedView
+	if observationView == nil {
+		uid := fg.UID
+		tm.clearPrimaryObservation = func(ctx context.Context, observed bool) (bool, error) {
+			return r.clearPrimaryObservation(ctx, nn, uid, observed)
+		}
+	} else if err := r.BindPrimaryObservation(ctx, tm, observationView); err != nil {
+		for _, c := range siteMySQL {
+			c.Close()
+		}
+		return err
+	}
+
 	r.restoreFailoverState(tm, failoverRestoreSource(fg, plannedView), nn)
 	r.restorePlannedFailoverState(tm, plannedView, nn)
 	if plannedView == nil && prev != nil {
@@ -1694,6 +1739,9 @@ func failoverRestoreSource(fg, view *v1beta1.MysqlFailoverGroup) *v1beta1.MysqlF
 // RestoreFailoverStateForSim.
 func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, logger *slog.Logger) {
 	tm.topologyGeneration = fg.Status.TopologyGeneration
+	if fg.Status.ActiveSite != "" {
+		tm.topologyGeneration = max(1, tm.topologyGeneration)
+	}
 	tm.deploymentActiveSite = fg.Status.ActiveSite
 	// Observed, not named: this process did not make that site primary.
 	tm.lastActiveSite = fg.Status.ActiveSite
@@ -2679,7 +2727,11 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 	// Keyring promotion Events compare in-memory last-seen, so they must
 	// still run here: after an operator restart the CR already carries
 	// the overlay Alert and a DeepEqual skip would otherwise stay silent.
-	unchanged := equality.Semantic.DeepEqual(existingStatus, &freshFG.Status)
+	compared := freshFG
+	compared.Status.Conditions = slices.Clone(freshFG.Status.Conditions)
+	applySafetyConditions(&compared, now, gen)
+	keepConditionTransitionTimes(existingStatus.Conditions, compared.Status.Conditions)
+	unchanged := equality.Semantic.DeepEqual(existingStatus, &compared.Status)
 	if unchanged && len(snap.OwnLossTrail) > 0 {
 		// A report made and ended since the last write can leave the
 		// status as it was. Its Events are submitted only once the API
@@ -2687,7 +2739,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		// from the informer cache, which answers while the API server
 		// does not, and lags a write that committed. A cache that lags
 		// sends the status through the write below.
-		stored, err := r.storedStatusEquals(ctx, nn, &freshFG.Status)
+		stored, err := r.storedStatusEquals(ctx, nn, &compared.Status)
 		if apierrors.IsNotFound(err) {
 			r.logger.Warn("CR deleted, skipping status update", "fg", nn)
 			return nil
@@ -2699,6 +2751,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		unchanged = stored
 	}
 	if unchanged {
+		freshFG = compared
 		r.logger.Debug("status unchanged, skipping update", "fg", nn)
 		r.emitKeyringPromotionEvents(&freshFG, snap)
 		r.announceOwnLoss(origin, &freshFG, existingStatus, snap)
@@ -2718,10 +2771,19 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 	// transition this write persisted (not one another writer persisted).
 	var persistedActiveFrom string
 	if err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
-		// Re-fetch the CR to get the latest resource version.
 		var fresh v1beta1.MysqlFailoverGroup
 		if err := r.client.Get(ctx, nn, &fresh); err != nil {
 			return err
+		}
+
+		if origin != nil && !sameIncarnation(origin.uid, fresh.UID) {
+			superseded = true
+			return nil
+		}
+		if origin != nil {
+			if err := r.armPrimaryObservation(ctx, origin.tm, &fresh); err != nil {
+				return err
+			}
 		}
 		pitrArchivePrev = pitrArchiveCondition(&fresh.Status)
 		persistedActiveFrom = fresh.Status.ActiveSite
@@ -2776,6 +2838,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		restore := fresh.Status.RestoreInPlace
 		reclones := fresh.Status.RestoreReclones
 		offlineFence := fresh.Status.RestoreOfflineFence
+		damage := fresh.Status.RestoreDamage
 		pitr := fresh.Status.PITR
 		// status.rollout belongs to the rollout pacer and the write path's
 		// start latch: freshFG's copy can be from before the latch.
@@ -2812,6 +2875,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		fresh.Status.RestoreInPlace = restore
 		fresh.Status.RestoreReclones = reclones
 		fresh.Status.RestoreOfflineFence = offlineFence
+		fresh.Status.RestoreDamage = damage
 		fresh.Status.EncryptionAtRest = encryption
 		fresh.Status.PITRArchiveBindings = pitrBindings
 		fresh.Status.Storage = siteStorage
@@ -2833,7 +2897,9 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		} else {
 			removeCondition(&fresh.Status.Conditions, v1beta1.ConditionPITRArchiveReady)
 		}
+		applySafetyConditions(&fresh, now, gen)
 		r.applyPITRArchiveStatus(ctx, nn, &fresh)
+		keepConditionTransitionTimes(live.Conditions, fresh.Status.Conditions)
 		sentLost := statusLostGtid(&fresh.Status)
 		if err := r.client.Status().Update(ctx, &fresh); err != nil {
 			// A CRD from before this operator's enum values refuses the
@@ -4134,7 +4200,7 @@ func conditionBool(v bool) metav1.ConditionStatus {
 // copy, which would undo a concurrent reconciler write.
 // AutomaticFailoverHeld is the planned-failover automation hold: a runner
 // status write must never drop it.
-var reconcilerOwnedConditions = []string{v1beta1.ConditionEncryptionAtRestReady, v1beta1.ConditionS3CredentialsReady, v1beta1.ConditionPITRMysqlConfAccepted, v1beta1.ConditionPITRArchiveBindingReady, v1beta1.ConditionAutomaticFailoverHeld}
+var reconcilerOwnedConditions = []string{v1beta1.ConditionRestoreInPlaceDamagedPrimaryFenced, v1beta1.ConditionEncryptionAtRestReady, v1beta1.ConditionS3CredentialsReady, v1beta1.ConditionPITRMysqlConfAccepted, v1beta1.ConditionPITRArchiveBindingReady, v1beta1.ConditionAutomaticFailoverHeld}
 
 // setCondition sets or updates a condition in the slice, preserving LastTransitionTime
 // if the status has not changed.

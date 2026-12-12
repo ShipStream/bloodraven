@@ -246,7 +246,7 @@ func TestRestoreOfflineFence_ReleasedAfterRestoreEnds(t *testing.T) {
 			tm, mocks := withFenceRunner(r, c, fg)
 			mocks[site].offlineMode = true
 			mocks[site].fenceErr = tc.releaseErr
-			tm.SetRestoreOfflineFence(site, testRestoreConfirm)
+			tm.SetRestoreOfflineFence(site, testRestoreConfirm, false)
 
 			d, err := r.reconcileRestoreOfflineFence(context.Background(), fg)
 			if err != nil {
@@ -280,17 +280,17 @@ func TestTopologyManager_ReassertsRestoreOfflineFence(t *testing.T) {
 	site := fg.Spec.Sites[0].Name
 	tm, mocks := fenceTopologyManager(fg)
 
-	tm.SetRestoreOfflineFence(site, "c1")
+	tm.SetRestoreOfflineFence(site, "c1", false)
 	tm.reassertRestoreOfflineFence(context.Background())
 	if !mocks[site].offlineMode {
 		t.Fatal("the fence was not re-asserted")
 	}
 
 	off := false
-	if err := tm.ReleaseRestoreOfflineFence(context.Background(), site, "c1", &off); err != nil {
+	if err := tm.ReleaseRestoreOfflineFence(context.Background(), site, "c1", &off, ""); err != nil {
 		t.Fatal(err)
 	}
-	tm.SetRestoreOfflineFence(site, "c1") // stale runner sync
+	tm.SetRestoreOfflineFence(site, "c1", false) // stale runner sync
 	tm.reassertRestoreOfflineFence(context.Background())
 	if mocks[site].offlineMode {
 		t.Fatal("a released fence was re-armed")
@@ -650,7 +650,7 @@ func TestTopologyManager_PollReassertsRestoreOfflineFence(t *testing.T) {
 	site := fg.Spec.Sites[0].Name
 	tm, mocks := fenceTopologyManager(fg)
 	tm.SetTopologyFrozen(true)
-	tm.SetRestoreOfflineFence(site, "run-1")
+	tm.SetRestoreOfflineFence(site, "run-1", false)
 	tm.Poll(context.Background())
 	if !mocks[site].offlineMode {
 		t.Fatal("Poll did not re-assert the restore offline_mode fence")

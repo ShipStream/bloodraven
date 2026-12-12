@@ -2,6 +2,7 @@ package component
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +11,9 @@ import (
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // A-89 (R11): the status fields marked Durable carry state the operator
@@ -207,5 +211,51 @@ func TestDurableStatus_RestoreSeedIsMadeWritable(t *testing.T) {
 	}
 	if got := h.tm.Status().ActiveSite; got != "dc1" {
 		t.Fatalf("active site = %q, want the seed dc1", got)
+	}
+}
+
+func TestDurableStatus_ProductionStatusWriterPreservesObservationHold(t *testing.T) {
+	ctx := context.Background()
+	dc1, dc2 := runningGroupSites()
+	dc1.setError(errDown)
+	h := newBootstrapHarness(t, dc1, dc2)
+	fg := durableTestGroup(lostStatusAnnotations(t, h.clock.Now(), "dc1"))
+	scheme := runtime.NewScheme()
+	if err := v1beta1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(fg).WithObjects(fg).Build()
+	r := controller.NewTopologyManagerRunner(c, nil, nil, nil, slog.New(slog.DiscardHandler))
+	r.SetAPIReader(c)
+	nn := client.ObjectKeyFromObject(fg)
+	bind := func() {
+		t.Helper()
+		if err := c.Get(ctx, nn, fg); err != nil {
+			t.Fatal(err)
+		}
+		r.SetManagerForTest(nn, h.tm)
+		if err := r.BindPrimaryObservation(ctx, h.tm, fg); err != nil {
+			t.Fatal(err)
+		}
+		h.tm.RestoreFailoverStateForSim(fg, noopRecorder())
+		h.tm.StatusCallback = func(snap controller.TopologySnapshot) {
+			if err := r.WriteStatusForTest(ctx, nn, snap); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	bind()
+	h.pollN(6)
+	h = newBootstrapHarness(t, dc1, dc2)
+	bind()
+	h.pollN(6)
+	if !dc2.isReadOnly() {
+		t.Fatal("the replacement promoted without observing a primary")
+	}
+	if err := c.Get(ctx, nn, fg); err != nil {
+		t.Fatal(err)
+	}
+	if controller.DeploymentUnstableReason(fg) != v1beta1.ReasonAwaitingPrimaryObservation {
+		t.Fatalf("leases lost their observation hold after the status writes: %+v", fg.Status)
 	}
 }

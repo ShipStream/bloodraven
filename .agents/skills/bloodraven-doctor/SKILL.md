@@ -100,6 +100,10 @@ Consult [references/troubleshooting_playbooks.md](./references/troubleshooting_p
 Sections 4, 5 and 10 keep their symptoms, probes, hard stops and actions here. Their signal-by-signal interpretation is in [references/dragonfly_signals.md](./references/dragonfly_signals.md) and [references/backup_pitr_signals.md](./references/backup_pitr_signals.md), one bullet per signal, each naming the reason tokens, Events and log lines that identify it, what is normal, and its playbook. Read the matching bullet before you interpret a signal from those areas or propose any change to them. When you hold an exact reason token, Event name, log message or metric name, search `references/` for it: that finds the bullet, the alert-matrix row and the playbook that explain it.
 
 ### 1. Topology & Split-Brain Triage
+
+Safety guards can take precedence in Degraded. Check per-site state, recent Events and the deployment API reason to identify concurrent incidents.
+
+- `AwaitingPrimaryObservation`: after status loss, confirm live MySQL roles and GTID sets. Automatic promotions and deployment leases wait for a unique writable primary candidate. Keep the observation annotation while investigating.
 - **Symptom**: `NoPrimary` (both sites read-only) or multiple sites accepting writes (`read_only=OFF`).
 - **Not a symptom**: `Ready`/`Degraded` `False` with reason `PlannedWritePause`. A maintenance handoff or a planned failover has fenced the active site and not promoted the other one yet; `status.activeSite` is empty meanwhile. It ends without anyone acting. If the operation ends with no writable site, the group reports `NoPrimary` (see the alert matrix).
 - **Not a symptom**: `Ready`/`Degraded` `Unknown` with reason `Initializing` right after an operator restart or leader change. The operator has not confirmed the primary's writable answer yet; it clears on the next poll and nothing is promoted or fenced meanwhile (see the alert matrix).
@@ -172,6 +176,10 @@ Sections 4, 5 and 10 keep their symptoms, probes, hard stops and actions here. T
 - **Action**: Refer to [Dragonfly Degraded Playbook](./references/troubleshooting_playbooks.md#4-dragonfly-cache--session-degradation).
 
 ### 5. Backups, PITR Archiver & Verification
+
+- **Damaged primary** (`status.restoreDamage`, `RestoreInPlaceDamagedPrimaryFenced`) is indexed in [backup and restore signals](./references/backup_pitr_signals.md#5-backups-pitr-archiver--verification).
+
+**Hard stop:** while `status.restoreDamage` exists, leave `offline_mode`, `event_scheduler`, and the peer replication holds in place. See the damaged-primary recovery instructions in [playbook 22](./references/troubleshooting_playbooks.md#22-full-instance-restore-stuck-in-fencing-or-applications-locked-out-after-a-restore-offline_mode).
 - **Symptom**: `BloodravenBackupStale`, failed backup Job, or stale backup verification.
 - **Signals**: [references/backup_pitr_signals.md](./references/backup_pitr_signals.md) interprets each of these (the bold text is each bullet's own title, so it can be searched for):
   - PITR archive readiness and content: **`PITRArchiveReady=False` with pods Ready** (`ArchiveStoreInitFailed`, `ArchiverError`, `ArchiverDisabled`, `SidecarUnreachable`, `SidecarOutdated`, `Unknown`/`AwaitingRollout`); **Archive identity refusals** (`ArchiveForeign`, `ArchiveCopy`, `ArchiveLegacy`, `ArchiveDescriptorMissing`, `ArchiveEncryptionMismatch`, `ArchiveKeyMismatch`, `ArchiveVersionUnsupported`, `ArchiveStoreUnsupported`); **Unsafe history marker** (`ArchiveUnsafeHistory`, `PITRMysqlConfRefused`); **Divergent rows are evidence, not a failure** (`divergentRows`, `reissuableGtids`); **Reissue risk** (`PITRArchiveReissueRiskDetected`).

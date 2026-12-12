@@ -559,6 +559,11 @@ type TopologyManager struct {
 	// operator history a fence stays for a human. Both protected by mu.
 	lastActiveSite      string
 	lastActiveSiteNamed bool
+
+	primaryObservationMu       sync.Mutex
+	awaitingPrimaryObservation bool
+	clearPrimaryObservation    func(context.Context, bool) (bool, error)
+
 	// plannedFencedSource (planned failover, F2) binds a source a planned
 	// run named to the server its fence intent names; see
 	// planned_failover_claim.go. Protected by mu.
@@ -1016,6 +1021,7 @@ type TopologyManager struct {
 	// runner sync cannot re-arm it. restoreFenceMu (not mu) guards them and
 	// serializes enforce, re-assert and release, which run SQL.
 	restoreFenceMu       sync.Mutex
+	restoreFenceEvents   bool
 	restoreFenceSite     string
 	restoreFenceOwner    string
 	restoreFenceReleased string
@@ -2127,6 +2133,8 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	}
 	tm.mu.Unlock()
 
+	tm.reconcilePrimaryObservation(ctx)
+
 	// Apply per-site transitions (outside the lock).
 	anyTransition := false
 	for i := range tm.sites {
@@ -3182,7 +3190,11 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 
 	tm.mu.RLock()
 	lastFailoverTarget := tm.lastFailoverTarget
+	awaitingPrimary := tm.awaitingPrimaryObservation
 	tm.mu.RUnlock()
+	if awaitingPrimary {
+		return
+	}
 
 	// In-place restore is mutating the cluster right now; every
 	// cross-site decision (promotion, fencing a "returning" primary,
@@ -5399,6 +5411,7 @@ func (tm *TopologyManager) retryFreshDeployBootstrap(ctx context.Context, action
 // every post-failover write. A site with user schemas (or a non-empty GTID
 // set when the schema check is unavailable) is never part of a fresh deploy.
 func (tm *TopologyManager) isFreshDeploy(ctx context.Context) bool {
+
 	for i := range tm.sites {
 		if st := tm.sites[i].state; st != state.StateWritable && st != state.StateReadOnly {
 			return false
@@ -5759,6 +5772,12 @@ func (tm *TopologyManager) startBootstrap(ctx context.Context) {
 // seed as the active site. It returns the seed's name, or "" when it did
 // not complete (logged; the next poll retries). Caller must hold no locks.
 func (tm *TopologyManager) seedFreshDeploy(ctx context.Context) string {
+	tm.mu.RLock()
+	blocked := tm.awaitingPrimaryObservation || tm.topologyFrozen
+	tm.mu.RUnlock()
+	if blocked {
+		return ""
+	}
 	seed := tm.selectSeedSite()
 	if seed == "" {
 		err := fmt.Errorf("no primary-candidate site available to seed")
@@ -6594,6 +6613,10 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	}
 
 	tm.mu.RLock()
+	if tm.awaitingPrimaryObservation {
+		tm.mu.RUnlock()
+		return false
+	}
 	target, authority := tm.lastFailoverTarget, "lastFailoverTarget"
 	named := true
 	restoreSeed := false

@@ -504,6 +504,12 @@ func (pl *plannedHarness) restoreManager(tm *controller.TopologyManager, rec con
 	cached := pl.store.Object()
 	tm.RestoreFailoverStateForSim(cached, rec)
 	tm.RestorePlannedFailoverStateForSim(view)
+	if pl.r.observeLostStatus {
+		runner := controller.NewTopologyManagerRunner(pl.oobClient, nil, nil, nil, pl.r.logger)
+		if err := runner.BindPrimaryObservation(context.Background(), tm, cached); err != nil {
+			panic(fmt.Sprintf("arm simulated status loss: %v", err))
+		}
+	}
 	eff, _, _ := controller.EffectiveFailoverRecord(cached, pl.r.clk.Now())
 	return eff
 }
@@ -553,6 +559,8 @@ func (pl *plannedHarness) applyDueOps(p int) {
 func (pl *plannedHarness) applyOp(op Op, poll int) {
 	r := pl.r
 	switch op.Kind {
+	case OpLoseGroupStatus:
+		r.applyOp(op, poll)
 	case OpPlannedFailover:
 		pl.store.SetRequest(op.Site)
 	case OpOrderedUpdate:

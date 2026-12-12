@@ -345,3 +345,46 @@ func TestEnvtest_StatusWrite_CurrentCRDKeepsRecloneRequired(t *testing.T) {
 		t.Fatalf("Degraded = %+v, then %+v: lastTransitionTime moved without a transition", before, after)
 	}
 }
+
+func TestEnvtest_TopologySnapshotPreservesRestoreDamage(t *testing.T) {
+	ns := "envtest-restore-damage"
+	ensureNamespace(t, ns)
+	fg := newTestFG(ns)
+	if err := k8sClient.Create(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	nn := client.ObjectKeyFromObject(fg)
+	runner := controller.NewTopologyManagerRunner(k8sClient, nil, nil, nil, slog.New(slog.DiscardHandler))
+	snap := controller.TopologySnapshot{ActiveSite: "dc1", DegradedReason: v1beta1.ReasonHealthy,
+		Sites: []controller.SiteSnapshot{
+			{Name: "dc1", Role: state.SiteRolePrimaryCandidate, State: state.StateWritable},
+			{Name: "dc2", Role: state.SiteRolePrimaryCandidate, State: state.StateReadOnly},
+		}}
+
+	fg.Status.RestoreDamage = &v1beta1.RestoreDamageStatus{
+		OriginRunID: "original-run", RunID: "repair-run", Site: "dc1", Since: metav1.Now(),
+	}
+	apimeta.SetStatusCondition(&fg.Status.Conditions, metav1.Condition{
+		Type: v1beta1.ConditionRestoreInPlaceDamagedPrimaryFenced, Status: metav1.ConditionTrue,
+		Reason: v1beta1.ReasonRestoreFailedAfterJob, Message: "Possible partial restore",
+	})
+	if err := k8sClient.Status().Update(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.WriteStatusForTest(ctx, nn, snap); err != nil {
+		t.Fatal(err)
+	}
+	var got v1beta1.MysqlFailoverGroup
+	if err := k8sClient.Get(ctx, nn, &got); err != nil {
+		t.Fatal(err)
+	}
+	if d := got.Status.RestoreDamage; d == nil || d.OriginRunID != "original-run" || d.RunID != "repair-run" {
+		t.Fatalf("topology status write changed restoreDamage: %+v", d)
+	}
+	if c := apimeta.FindStatusCondition(got.Status.Conditions, v1beta1.ConditionRestoreInPlaceDamagedPrimaryFenced); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("topology status write removed the damage condition: %+v", c)
+	}
+	if c := apimeta.FindStatusCondition(got.Status.Conditions, v1beta1.ConditionReady); c == nil || c.Status != metav1.ConditionFalse || c.Reason != v1beta1.ReasonRestoreDamagedPrimary {
+		t.Fatalf("Ready does not reflect restore damage: %+v", c)
+	}
+}
