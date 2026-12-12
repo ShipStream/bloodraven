@@ -226,6 +226,10 @@ type Trial struct {
 	// rollout trial; with it enabled the trial is a rollout trial and the
 	// failover fields above are unused.
 	Rollout RolloutPlan
+
+	// RestoreGuard is the full-instance restore crash-table schedule
+	// (restore_guard_schedule.go, Proposal 21). The zero value disables it.
+	RestoreGuard RestoreGuardPlan
 }
 
 // ActiveOps returns the ops not masked out by Skip.
@@ -252,6 +256,12 @@ func (t Trial) String() string {
 		fmt.Fprintf(&b, "seed=%s rollout groups=%d warmup=%d healAt=%d polls=%d\n",
 			seed, len(t.Rollout.Groups), t.WarmupPolls, t.HealAt, t.Polls)
 		b.WriteString(t.Rollout.String())
+		return b.String()
+	}
+	if t.RestoreGuard.Enabled {
+		fmt.Fprintf(&b, "seed=%s restoreGuard sites=%v warmup=%d healAt=%d polls=%d\n",
+			seed, t.RestoreGuard.Sites, t.WarmupPolls, t.HealAt, t.Polls)
+		b.WriteString(t.RestoreGuard.String())
 		return b.String()
 	}
 	fmt.Fprintf(&b, "seed=%s sites=%d roles=%v priorities=%v cooldown=%ds history=%v warmup=%d healAt=%d polls=%d\n",

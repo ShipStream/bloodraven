@@ -122,3 +122,56 @@ func TestFullRestoreRepairReachesLoaderAfterPrimaryBootsReadOnly(t *testing.T) {
 		t.Fatalf("repair did not reach the loader with the primary fenced: %+v", fg.Status)
 	}
 }
+
+// DST regression: if the operator crashes between writing status.restoreDamage
+// (jobCreating write-ahead) and patching the durable RestoreDamageAnnotation,
+// the next reconcile's recoverRestoreDamage must persist the missing marker so
+// a subsequent status loss still recovers both status.restoreDamage and the
+// original PriorOfflineMode / PriorEventScheduler.
+func TestRecoverRestoreDamagePersistsMissingMarkerAfterWriteAheadCrash(t *testing.T) {
+	ctx := context.Background()
+	fg := fgInPlaceRestore("")
+	site := fg.Spec.Sites[0].Name
+	offline := false
+	fg.Status.RestoreOfflineFence = &v1beta1.RestoreOfflineFenceStatus{
+		Site:                site,
+		RunID:               "run-crash",
+		ConfirmToken:        fg.Spec.RestoreInPlace.Confirm,
+		PriorOfflineMode:    &offline,
+		PriorEventScheduler: "ON",
+		SessionsEvicted:     true,
+	}
+	fg.Status.RestoreDamage = &v1beta1.RestoreDamageStatus{
+		Site:        site,
+		OriginRunID: "run-crash",
+		RunID:       "run-crash",
+		Since:       metav1.Now(),
+	}
+	// RestoreDamageAnnotation is absent (simulating crash before marker patch).
+	r, c := newReconciler(fg, succeededSeedBackup(), operatorCredsSecret(), primaryFencedPod(fg.Name, site))
+
+	if err := r.recoverRestoreDamage(ctx, fg); err != nil {
+		t.Fatalf("recoverRestoreDamage: %v", err)
+	}
+	if restoreDamageFromMetadata(getFG(t, c, fg)) == nil {
+		t.Fatal("recoverRestoreDamage did not persist the missing durable marker")
+	}
+
+	// Now lose the entire status subresource and recover from the durable marker.
+	fresh := getFG(t, c, fg)
+	fresh.Status = v1beta1.MysqlFailoverGroupStatus{}
+	if err := c.Status().Update(ctx, fresh); err != nil {
+		t.Fatalf("wipe status: %v", err)
+	}
+	fresh = getFG(t, c, fg)
+	if err := r.recoverRestoreDamage(ctx, fresh); err != nil {
+		t.Fatalf("recoverRestoreDamage after status loss: %v", err)
+	}
+	if fresh.Status.RestoreDamage == nil || fresh.Status.RestoreDamage.OriginRunID != "run-crash" {
+		t.Fatalf("damage not recovered after status loss: %+v", fresh.Status.RestoreDamage)
+	}
+	if fresh.Status.RestoreOfflineFence == nil || fresh.Status.RestoreOfflineFence.PriorOfflineMode == nil ||
+		*fresh.Status.RestoreOfflineFence.PriorOfflineMode || fresh.Status.RestoreOfflineFence.PriorEventScheduler != "ON" {
+		t.Fatalf("prior fence values not recovered after status loss: %+v", fresh.Status.RestoreOfflineFence)
+	}
+}

@@ -42,6 +42,10 @@ type CampaignConfig struct {
 	// Rollout runs the paced-rollout trials (GenerateRolloutTrial) and
 	// shrinks over their ops. It takes precedence over Planned.
 	Rollout bool
+	// RestoreGuard runs the restore-guard crash-table trials
+	// (GenerateRestoreGuardTrial) and shrinks over their ops. It takes
+	// precedence over Rollout and Planned.
+	RestoreGuard bool
 }
 
 // Failure is one distinct failure fingerprint with a shrunk reproduction.
@@ -239,6 +243,9 @@ func RunCampaign(cfg CampaignConfig, progress func(string)) CampaignResult {
 
 // generate is the campaign's trial generator.
 func (cfg CampaignConfig) generate() func(uint64) Trial {
+	if cfg.RestoreGuard {
+		return GenerateRestoreGuardTrial
+	}
 	if cfg.Rollout {
 		return GenerateRolloutTrial
 	}
@@ -284,6 +291,9 @@ func ShrinkTrial(trial Trial, wantFingerprint string) (Trial, []Violation) {
 	if trial.Rollout.Enabled {
 		trial.Rollout.Skip = make([]bool, len(trial.Rollout.Ops))
 	}
+	if trial.RestoreGuard.Enabled {
+		trial.RestoreGuard.Skip = make([]bool, len(trial.RestoreGuard.Ops))
+	}
 
 	still := func(t Trial) ([]Violation, bool) {
 		r := RunTrial(t, false, nil)
@@ -301,7 +311,7 @@ func ShrinkTrial(trial Trial, wantFingerprint string) (Trial, []Violation) {
 	// pass removes none.
 	for changed := true; changed; {
 		changed = false
-		for _, mask := range [][]bool{trial.Skip, trial.Actors.Skip, trial.Rollout.Skip} {
+		for _, mask := range [][]bool{trial.Skip, trial.Actors.Skip, trial.Rollout.Skip, trial.RestoreGuard.Skip} {
 			for i := range mask {
 				if mask[i] {
 					continue
