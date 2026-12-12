@@ -243,8 +243,12 @@ func s05VerifyNoLeaseExpirySelfFence() runner.Step {
 				if err != nil {
 					return fmt.Errorf("get sidecar tailer for %s: %w", site, err)
 				}
-				if hit, line := firstMatchSince(tail, env.StartTime,
-					pglogs.Substring("SELF-FENCING: Bloodraven and every peer unreachable beyond lease timeout")); hit {
+				leaseFencePred := func(line string) bool {
+					return pglogs.Substring("SELF-FENCING: Bloodraven and every peer unreachable beyond lease timeout")(line) ||
+						pglogs.Substring("SELF-FENCING: no operator answer naming this site active within the lease timeout")(line) ||
+						pglogs.Structured("SELF-FENCING: watchdog setting super_read_only=ON", map[string]string{"reason": "operatorLeaseExpired"})(line)
+				}
+				if hit, line := firstMatchSince(tail, env.StartTime, leaseFencePred); hit {
 					return fmt.Errorf("sidecar %s exhausted its authority lease during operator-kill failover window: %s", site, line)
 				}
 			}

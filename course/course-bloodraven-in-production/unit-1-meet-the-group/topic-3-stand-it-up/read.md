@@ -109,11 +109,14 @@ And `.role` is not there at all. Role lives in `spec.sites[].role`. To tell whic
 
 `NotApplicable` and a blank lag column on the `iad` row. That is the point.
 
-## Conditions and the five reasons
+## Conditions and topology reasons
 
-The group carries a `Ready` condition — true when a site is writable and replication is healthy —
-and a `Degraded` condition with a `reason` string. Five reasons come from the decision table.
-Each describes a *shape*, not an action:
+The group carries a `Ready` condition — `True` when a site is writable and replication is healthy,
+`Unknown/Initializing` before the operator has classified all primary-candidates on startup —
+and a `Degraded` condition with a `reason` string. Five steady-state topology reasons come from
+the decision table (plus `Initializing` before the first settled topology, and runner overlays on
+`Degraded` for replication issues, divergence, bootstrap failure, or `PlannedWritePause`). Each
+topology reason describes a *shape*, not an action:
 
 | Reason | The shape it describes |
 | --- | --- |
@@ -122,10 +125,11 @@ Each describes a *shape*, not an action:
 | `SplitBrain` | More than one core site is writable at the same time. |
 | `NoPrimary` | No core site is writable and none is unreachable — every one of them is read-only. |
 | `TotalLoss` | Every core site is unreachable. |
+| `Initializing` | No core site confirmed writable and at least one primary-candidate not yet classified after operator start (`Ready=Unknown`, `Degraded=Unknown`). |
 
-Two surprises. There is no `Failover` reason: the topology one promotion away from recovery
-reports `SiteUnhealthy`. And **`role: ReadOnly` sites are excluded from those tallies** — a dead
-reader never reads as `TotalLoss`.
+Two surprises. There is no `Failover` reason on `Degraded`: the topology one promotion away from
+recovery reports `SiteUnhealthy`. And **`role: ReadOnly` sites are excluded from those tallies** —
+a dead reader never reads as `TotalLoss`.
 
 What the operator *does* about each shape is Unit 2. Here, you only read them.
 

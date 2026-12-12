@@ -94,21 +94,25 @@ type managedTopology struct {
 	// lastFenceWaitSeq is the Seq of the last
 	// FailoverAwaitingOldPrimaryFence Event emitted.
 	lastFenceWaitSeq uint64
+	// eventOutboxMu guards eventAnnouncedSeq and ownLossAnnounced. Status is
+	// written from the poll loop and from an ordered update's goroutine, so
+	// they have a lock of their own.
+	//
+	// eventAnnouncedSeq is the Seq of the newest topology event outbox entry
+	// announced (TopologyEvents).
+	//
 	// ownLossAnnounced is, by site, the own-loss report the last status
-	// write announced (emitOwnLossEvents). It takes the place of the
+	// write announced (emitTopologyOutboxEvents). It takes the place of the
 	// stored status for the comparison once a write has happened: an
 	// installed CRD from before status.sites[].lostGtid existed prunes the
 	// field, and a comparison with the stored status would then announce
 	// the same report on every write and never resolve it. In memory, so
 	// with such a CRD a report is announced once more after a restart.
-	// Status is written from the poll loop and from an ordered update's
-	// goroutine, so the map has a lock of its own. ownLossAnnouncedSeq is
-	// the Seq of the newest own-loss change announced (OwnLossTrail),
-	// under the same lock. A replacement of this manager starts with a
-	// copy of both, with the trail it takes over (startManager).
-	ownLossAnnouncedMu  sync.Mutex
-	ownLossAnnounced    map[string]ownLossAnnouncement
-	ownLossAnnouncedSeq uint64
+	// A replacement of this manager starts with a copy of both, with the
+	// outbox it takes over (startManager).
+	eventOutboxMu     sync.Mutex
+	eventAnnouncedSeq uint64
+	ownLossAnnounced  map[string]ownLossAnnouncement
 	// crdDegraded is until when status writes are made with the values
 	// the installed CRD accepted (degradeStatusForOlderCRD), without
 	// trying the current ones first; crdDegradedLogged says the condition
@@ -194,13 +198,13 @@ type TopologyManagerRunner struct {
 	// (FailoverSequencer), with the UID of the CR incarnation it numbers.
 	// Guarded by mu; removed with the group's claim slot.
 	failoverSequencers map[types.NamespacedName]failoverSequencerEntry
-	// retiredOwnLoss is the last retired manager of each group, kept until
-	// a replacement registers, so a replacement that starts only on a
+	// retiredTopologyState is the last retired manager of each group, kept
+	// until a replacement registers, so a replacement that starts only on a
 	// later sync pass (its first start failed) still takes over the
-	// own-loss reports and the trail of changes no status write announced
+	// own-loss reports and the unacknowledged topology event outbox
 	// (carryOwnLossReports). Guarded by mu; removed when a manager
 	// registers or the group is deleted.
-	retiredOwnLoss map[types.NamespacedName]*managedTopology
+	retiredTopologyState map[types.NamespacedName]*managedTopology
 	// incarnations is the CR UID each group's claim slot and retired record
 	// belong to. Guarded by mu; removed with the group's claim slot.
 	incarnations map[types.NamespacedName]types.UID
@@ -832,9 +836,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			stopping = append(stopping, mt)
 		}
 	}
-	for nn := range r.retiredOwnLoss {
+	for nn := range r.retiredTopologyState {
 		if _, ok := seen[nn]; !ok && r.managers[nn] == nil {
-			delete(r.retiredOwnLoss, nn)
+			delete(r.retiredTopologyState, nn)
 		}
 	}
 	for nn := range r.plannedClaims {
@@ -1447,26 +1451,27 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 			"detectedBy", site.DivergenceDetectedBy, "comparedTo", site.DivergenceComparedTo)
 	}
 	// A manager replaced in this process (a spec or credential change)
-	// hands over its own-loss reports: they are newer than the status read
-	// above and carry their kind, and with them how often the automatic
-	// reclone of a reported site has failed, so the replacement does not
-	// clone again at once. Also the changes no status write announced, and
-	// what was announced, so they are announced once. A replacement that
-	// starts on a later pass (its first start failed) takes them from the
-	// retired manager of the same incarnation.
-	ownLossFrom := prev
-	if ownLossFrom == nil {
+	// hands over its own-loss reports and unacknowledged topology event
+	// outbox: they are newer than the status read above and carry their
+	// kind, and with them how often the automatic reclone of a reported
+	// site has failed, so the replacement does not clone again at once.
+	// Also the transitions no status write announced, and what was
+	// announced, so they are announced once. A replacement that starts on
+	// a later pass (its first start failed) takes them from the retired
+	// manager of the same incarnation.
+	carryFrom := prev
+	if carryFrom == nil {
 		r.mu.RLock()
-		if old := r.retiredOwnLoss[nn]; old != nil && sameIncarnation(old.uid, fg.UID) {
-			ownLossFrom = old
+		if old := r.retiredTopologyState[nn]; old != nil && sameIncarnation(old.uid, fg.UID) {
+			carryFrom = old
 		}
 		r.mu.RUnlock()
 	}
 	var ownLossAnnounced map[string]ownLossAnnouncement
-	var ownLossAnnouncedSeq uint64
-	if ownLossFrom != nil {
-		tm.carryOwnLossReports(ownLossFrom.tm)
-		ownLossAnnounced, ownLossAnnouncedSeq = ownLossFrom.ownLossAnnouncedCopy()
+	var eventAnnouncedSeq uint64
+	if carryFrom != nil {
+		tm.carryOwnLossReports(carryFrom.tm)
+		ownLossAnnounced, eventAnnouncedSeq = carryFrom.eventAnnouncedCopy()
 	}
 
 	tmCtx, cancel := context.WithCancel(ctx)
@@ -1593,8 +1598,8 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		archiverDone: archiverDone,
 		dragonfly:    dfMgr,
 
-		ownLossAnnounced:    ownLossAnnounced,
-		ownLossAnnouncedSeq: ownLossAnnouncedSeq,
+		ownLossAnnounced:  ownLossAnnounced,
+		eventAnnouncedSeq: eventAnnouncedSeq,
 	})
 
 	go func() {
@@ -1988,10 +1993,10 @@ func (r *TopologyManagerRunner) retireManagerLocked(nn types.NamespacedName, mt 
 	}
 	r.retiring[nn] = append(r.retiring[nn], mt)
 	r.stashRetiredFailoverLocked(nn, mt)
-	if r.retiredOwnLoss == nil {
-		r.retiredOwnLoss = make(map[types.NamespacedName]*managedTopology)
+	if r.retiredTopologyState == nil {
+		r.retiredTopologyState = make(map[types.NamespacedName]*managedTopology)
 	}
-	r.retiredOwnLoss[nn] = mt
+	r.retiredTopologyState[nn] = mt
 	// A clone-hold sweep that was releasing a site when the manager
 	// retired may still be writing that site's keyring status; its guard
 	// against admitting a clone into the site is this manager's only.
@@ -2112,7 +2117,7 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 	}
 	WireRegisteredManager(mt.tm, w)
 	r.managers[nn] = mt
-	delete(r.retiredOwnLoss, nn)
+	delete(r.retiredTopologyState, nn)
 }
 
 // stashRetiredFailoverLocked keeps the newer of nn's stashed record and
@@ -2732,20 +2737,20 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 	applySafetyConditions(&compared, now, gen)
 	keepConditionTransitionTimes(existingStatus.Conditions, compared.Status.Conditions)
 	unchanged := equality.Semantic.DeepEqual(existingStatus, &compared.Status)
-	if unchanged && len(snap.OwnLossTrail) > 0 {
-		// A report made and ended since the last write can leave the
-		// status as it was. Its Events are submitted only once the API
+	if unchanged && len(snap.TopologyEvents) > 0 {
+		// A transition that started and ended since the last write can leave
+		// the status as it was. Its Events are submitted only once the API
 		// server confirms that status is stored: the read above can come
-		// from the informer cache, which answers while the API server
-		// does not, and lags a write that committed. A cache that lags
-		// sends the status through the write below.
+		// from the informer cache, which answers while the API server does
+		// not, and lags a write that committed. A cache that lags sends the
+		// status through the write below.
 		stored, err := r.storedStatusEquals(ctx, nn, &compared.Status)
 		if apierrors.IsNotFound(err) {
 			r.logger.Warn("CR deleted, skipping status update", "fg", nn)
 			return nil
 		}
 		if err != nil {
-			r.logger.Error("confirm stored status before own-loss events", "fg", nn, "error", err)
+			r.logger.Error("confirm stored status before topology events", "fg", nn, "error", err)
 			return err
 		}
 		unchanged = stored
@@ -2754,7 +2759,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		freshFG = compared
 		r.logger.Debug("status unchanged, skipping update", "fg", nn)
 		r.emitKeyringPromotionEvents(&freshFG, snap)
-		r.announceOwnLoss(origin, &freshFG, existingStatus, snap)
+		r.announceTopologyEvents(origin, &freshFG, existingStatus, snap)
 		if r.deploymentLeases != nil {
 			r.deploymentLeases.confirmTopology(&freshFG, snap.DeploymentEpoch)
 		}
@@ -3237,27 +3242,30 @@ func (r *TopologyManagerRunner) populatePITRStatusFor(nn types.NamespacedName, f
 	fg.Status.PITR = out
 }
 
-// emitFailoverEvents fires Kubernetes Events when significant failover or
-// recovery state transitions occur. It compares the existing persisted status
-// against the snapshot being written to detect one-shot transitions.
+// emitFailoverEvents fires Kubernetes Events when significant failover,
+// divergence, recovery, or own-loss transitions occur.
 //
-// The own-loss Events come from origin's trail (announceOwnLoss), which
-// is acknowledged also without a recorder.
+// Snapshots built by a TopologyManager carry a sequenced outbox
+// (HasTopologyEventOutbox / TopologyEvents, topology_event_outbox.go); their
+// Events come from the outbox in Seq order and are acknowledged on origin
+// also without a recorder. Bare snapshots built directly by unit tests
+// without an outbox fall back to comparing existingStatus against snap.
 func (r *TopologyManagerRunner) emitFailoverEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot, origin *managedTopology) {
+	if snap.HasTopologyEventOutbox || len(snap.TopologyEvents) > 0 {
+		r.announceTopologyEvents(origin, fg, existingStatus, snap)
+		return
+	}
 	if r.recorder == nil {
-		r.announceOwnLoss(origin, fg, existingStatus, snap)
 		return
 	}
 
-	// Failover executed: new failover target differs from previously persisted target.
+	// Legacy fallback for unit tests constructing bare TopologySnapshots
+	// without a TopologyManager event outbox.
 	if snap.LastFailoverTarget != "" && snap.LastFailoverTarget != existingStatus.LastFailoverTarget() {
 		r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventFailoverExecuted,
 			"Failover completed: %s promoted as new primary", snap.LastFailoverTarget)
 	}
 
-	// Per-site recovery transitions: compare the previously persisted state
-	// against the new snapshot for each site independently, since multiple
-	// sites can be in recovery at once.
 	oldState := make(map[string]v1beta1.SiteRecoveryState, len(existingStatus.Sites))
 	oldDivergentCount := make(map[string]int64, len(existingStatus.Sites))
 	oldDetectedBy := make(map[string]v1beta1.DivergenceDetector, len(existingStatus.Sites))
@@ -3274,33 +3282,18 @@ func (r *TopologyManagerRunner) emitFailoverEvents(fg *v1beta1.MysqlFailoverGrou
 	recoveryActive := func(st v1beta1.SiteRecoveryState) bool {
 		return st == v1beta1.RecoveryStateInProgress || st == v1beta1.RecoveryStateBlocked
 	}
-	r.announceOwnLoss(origin, fg, existingStatus, snap)
+	r.emitTopologyOutboxEvents(fg, existingStatus, snap, origin)
 	for _, s := range snap.Sites {
-		// Data loss detected: RecoveryBlocked appeared where it wasn't before,
-		// or the periodic re-verification found the divergent set has CHANGED
-		// while the site stayed blocked (it respawned writable, took writes,
-		// and was re-fenced). Re-emitting on a changed count keeps the Event
-		// stream in step with status.sites[].divergentTransactionCount — an admin who
-		// extracts only the first-reported set would lose the rest. An
-		// unchanged count is not re-emitted, and a status that never recorded
-		// a count is treated as unchanged rather than as a new report.
 		countChanged := false
 		if prev, ok := oldDivergentCount[s.Name]; ok && prev != s.DivergentTxnCount {
 			countChanged = true
 		}
-		// The same count can hide a different set (one extra reconciled
-		// while another appeared) or a comparison against another primary;
-		// both are new evidence. A field the old status never recorded
-		// (written before provenance existed) is not.
 		evidenceChanged := oldState[s.Name] == v1beta1.RecoveryStateBlocked &&
 			((oldSet[s.Name] != "" && oldSet[s.Name] != s.DivergentGtid) ||
 				(oldComparedTo[s.Name] != "" && s.DivergenceComparedTo != "" && oldComparedTo[s.Name] != s.DivergenceComparedTo))
 		if s.RecoveryState == v1beta1.RecoveryStateBlocked &&
 			(oldState[s.Name] != v1beta1.RecoveryStateBlocked || countChanged || evidenceChanged) {
 			if s.DivergenceDetectedBy == divergenceDetectedByAudit {
-				// A replica, usually replicating normally, holds history
-				// the primary lacks; "did not replicate before failover"
-				// would send the reader to the wrong playbook.
 				r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventDivergentReplicaDetected,
 					"%d transactions on %s are missing from the primary%s (%s); ordered updates and planned failovers will not promote it. Reclone it or make the primary contain them",
 					s.DivergentTxnCount, s.Name, comparedToSuffix(s.DivergenceComparedTo), truncateGtidHint(s.DivergentGtid))
@@ -3310,12 +3303,6 @@ func (r *TopologyManagerRunner) emitFailoverEvents(fg *v1beta1.MysqlFailoverGrou
 					s.DivergentTxnCount, s.Name)
 			}
 		}
-		// Recovery complete: RecoveryInProgress/RecoveryBlocked cleared. A
-		// marker cleared because the site became WRITABLE (promotion or
-		// re-assert) is not a recovery completion — the site did not rejoin
-		// as a replica — so no Normal event is emitted for it.
-		// Nor is a rejoin that turned into a reclone: the site lacks
-		// transactions it issued, and OwnTransactionsLost says so above.
 		if recoveryActive(oldState[s.Name]) && !recoveryActive(s.RecoveryState) && s.State != state.StateWritable &&
 			s.RecoveryState != v1beta1.RecoveryStateRecloneRequired {
 			if oldState[s.Name] == v1beta1.RecoveryStateBlocked && oldDetectedBy[s.Name] == divergenceDetectedByAudit {
@@ -3339,30 +3326,23 @@ type ownLossAnnouncement struct {
 	failures int
 }
 
-// emitOwnLossEvents announces a site that lacks transactions it issued
-// itself when the report appears and when its set changes, and closes it
-// when it is gone, with the cause. A report that ends with the site
-// writable was not repaired: the site was made the primary as it is.
-//
-// The changes are taken from the trail of the manager that built the
-// snapshot (snap.OwnLossTrail, own_transactions_lost_trail.go) in the
-// order they were made, then from the snapshot's sites: a report made and
-// ended between two status writes is announced and resolved although
-// neither status shows it. A change that opens a report is compared with
-// what this manager announced only, never with the stored status: no
-// write announced it, and a write that stored it may have committed
-// without its Events (a timeout). A change that ends a report closes it
-// whatever was announced: the manager had the report.
-//
-// What was announced last is remembered per manager (ownLossAnnounced,
-// carried to a replacement); the stored status is the baseline only for
-// the first write of a manager, because an installed CRD that predates
-// status.sites[].lostGtid prunes the field. A snapshot without a trail
-// (one built by a test) is compared site by site as before, unless a
-// write has announced a change already: its OwnLossSeq of 0 then reads as
-// a snapshot older than that one, and announces nothing. mt is the
-// manager the snapshot came from; nil keeps no memory between calls.
+// emitOwnLossEvents is a convenience alias for emitTopologyOutboxEvents used
+// by unit tests focused on own-loss Event formatting and deduplication.
 func (r *TopologyManagerRunner) emitOwnLossEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot, mt *managedTopology) {
+	r.emitTopologyOutboxEvents(fg, existingStatus, snap, mt)
+}
+
+// emitTopologyOutboxEvents drains snap.TopologyEvents in Seq order and emits
+// the corresponding Kubernetes Events (FailoverExecuted, DataLossDetected,
+// DivergentReplicaDetected, DivergenceResolved, OldPrimaryRecovered,
+// OwnTransactionsLost, OwnTransactionsLostResolved,
+// OwnTransactionsLostSitePromoted), then reconciles per-site own-loss
+// announcement state (and OwnTransactionsLostRecloneFailing).
+//
+// Each entry with Seq <= mt.eventAnnouncedSeq is skipped so retries,
+// concurrent status writers, and older snapshots do not duplicate Events.
+// mt is the manager the snapshot came from; nil keeps no memory between calls.
+func (r *TopologyManagerRunner) emitTopologyOutboxEvents(fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot, mt *managedTopology) {
 	stored := make(map[string]string, len(existingStatus.Sites))
 	for _, s := range existingStatus.Sites {
 		stored[s.Name] = s.LostGtid
@@ -3370,12 +3350,12 @@ func (r *TopologyManagerRunner) emitOwnLossEvents(fg *v1beta1.MysqlFailoverGroup
 	announced := map[string]ownLossAnnouncement{}
 	var announcedSeq uint64
 	if mt != nil {
-		mt.ownLossAnnouncedMu.Lock()
-		defer mt.ownLossAnnouncedMu.Unlock()
+		mt.eventOutboxMu.Lock()
+		defer mt.eventOutboxMu.Unlock()
 		if mt.ownLossAnnounced == nil {
 			mt.ownLossAnnounced = map[string]ownLossAnnouncement{}
 		}
-		announced, announcedSeq = mt.ownLossAnnounced, mt.ownLossAnnouncedSeq
+		announced, announcedSeq = mt.ownLossAnnounced, mt.eventAnnouncedSeq
 	}
 	prevOf := func(site string) ownLossAnnouncement {
 		if a, ok := announced[site]; ok {
@@ -3387,51 +3367,82 @@ func (r *TopologyManagerRunner) emitOwnLossEvents(fg *v1beta1.MysqlFailoverGroup
 	for _, s := range snap.Sites {
 		current[s.Name] = s
 	}
-	last := make(map[string]int, len(snap.OwnLossTrail))
-	for i, t := range snap.OwnLossTrail {
-		last[t.Site] = i
+	lastOwnLoss := make(map[string]int, len(snap.TopologyEvents))
+	for i, e := range snap.TopologyEvents {
+		if e.Kind == TopologyEventOwnLoss && e.OwnLoss != nil {
+			lastOwnLoss[e.OwnLoss.Site] = i
+		}
 	}
-	for i, t := range snap.OwnLossTrail {
-		if t.Seq <= announcedSeq {
+	for i, e := range snap.TopologyEvents {
+		if e.Seq <= announcedSeq {
 			// Announced by an earlier write.
 			continue
 		}
-		s := t.siteView()
-		prev, known := announced[t.Site]
-		ends := t.LostGtid == ""
-		if ends {
-			if !known {
-				prev = ownLossAnnouncement{lostGtid: stored[t.Site]}
+		switch e.Kind {
+		case TopologyEventFailoverExecuted:
+			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventFailoverExecuted,
+				"Failover completed: %s promoted as new primary", e.Site)
+		case TopologyEventDivergenceDetected:
+			if e.DivergenceDetectedBy == divergenceDetectedByAudit {
+				// A replica, usually replicating normally, holds history
+				// the primary lacks; "did not replicate before failover"
+				// would send the reader to the wrong playbook.
+				r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventDivergentReplicaDetected,
+					"%d transactions on %s are missing from the primary%s (%s); ordered updates and planned failovers will not promote it. Reclone it or make the primary contain them",
+					e.DivergentTxnCount, e.Site, comparedToSuffix(e.DivergenceComparedTo), truncateGtidHint(e.DivergentGtid))
+			} else {
+				r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventDataLossDetected,
+					"%d divergent transactions on %s did not replicate before failover",
+					e.DivergentTxnCount, e.Site)
 			}
-			if prev.lostGtid == "" {
-				prev.lostGtid = t.EndedGtid
+		case TopologyEventDivergenceResolved:
+			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventDivergenceResolved,
+				"Replica %s no longer holds transactions the primary lacks", e.Site)
+		case TopologyEventOldPrimaryRecovered:
+			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventOldPrimaryRecovered,
+				"Old primary %s recovered and is now replicating", e.Site)
+		case TopologyEventOwnLoss:
+			if e.OwnLoss == nil {
+				continue
 			}
-		} else {
-			if !known {
-				prev = ownLossAnnouncement{}
+			t := *e.OwnLoss
+			s := t.siteView()
+			prev, known := announced[t.Site]
+			ends := t.LostGtid == ""
+			if ends {
+				if !known {
+					prev = ownLossAnnouncement{lostGtid: stored[t.Site]}
+				}
+				if prev.lostGtid == "" {
+					prev.lostGtid = t.EndedGtid
+				}
+			} else {
+				if !known {
+					prev = ownLossAnnouncement{}
+				}
+				if cur, ok := current[t.Site]; ok && lastOwnLoss[t.Site] == i && cur.LostGtid == t.LostGtid {
+					// The site's newest change, and the report still stands:
+					// announce it as the snapshot shows it (holder, count, a
+					// divergence block recorded since). An earlier change of
+					// the same set keeps its own details.
+					s = cur
+				}
 			}
-			if cur, ok := current[t.Site]; ok && last[t.Site] == i && cur.LostGtid == t.LostGtid {
-				// The site's newest change, and the report still stands:
-				// announce it as the snapshot shows it (holder, count, a
-				// divergence block recorded since). An earlier change of
-				// the same set keeps its own details.
-				s = cur
+			r.announceOwnLossChange(fg, prev, s, ends)
+			next := ownLossAnnouncement{lostGtid: t.LostGtid}
+			if t.LostGtid != "" && t.LostGtid == prev.lostGtid {
+				next.failures = prev.failures
 			}
+			announced[t.Site] = next
 		}
-		r.announceOwnLossChange(fg, prev, s, ends)
-		next := ownLossAnnouncement{lostGtid: t.LostGtid}
-		if t.LostGtid != "" && t.LostGtid == prev.lostGtid {
-			next.failures = prev.failures
-		}
-		announced[t.Site] = next
 	}
-	if snap.OwnLossSeq < announcedSeq {
+	if snap.TopologyEventSeq < announcedSeq {
 		// Built before a snapshot whose write announced newer changes:
 		// its sites show an older state, not a change.
 		return
 	}
 	if mt != nil {
-		mt.ownLossAnnouncedSeq = snap.OwnLossSeq
+		mt.eventAnnouncedSeq = snap.TopologyEventSeq
 	}
 	for _, s := range snap.Sites {
 		prev := prevOf(s.Name)
@@ -3450,12 +3461,12 @@ func (r *TopologyManagerRunner) emitOwnLossEvents(fg *v1beta1.MysqlFailoverGroup
 	}
 }
 
-// ownLossAnnouncedCopy returns what mt's status writes announced, for a
-// manager that takes its trail over.
-func (mt *managedTopology) ownLossAnnouncedCopy() (map[string]ownLossAnnouncement, uint64) {
-	mt.ownLossAnnouncedMu.Lock()
-	defer mt.ownLossAnnouncedMu.Unlock()
-	return maps.Clone(mt.ownLossAnnounced), mt.ownLossAnnouncedSeq
+// eventAnnouncedCopy returns what mt's status writes announced, for a
+// manager that takes its event outbox over.
+func (mt *managedTopology) eventAnnouncedCopy() (map[string]ownLossAnnouncement, uint64) {
+	mt.eventOutboxMu.Lock()
+	defer mt.eventOutboxMu.Unlock()
+	return maps.Clone(mt.ownLossAnnounced), mt.eventAnnouncedSeq
 }
 
 // announceOwnLossChange emits the Event for the change of site s's report
@@ -3497,16 +3508,16 @@ func (r *TopologyManagerRunner) announceOwnLossChange(fg *v1beta1.MysqlFailoverG
 	}
 }
 
-// announceOwnLoss submits the own-loss Events of a status write that
-// succeeded (or found its status stored) and acknowledges origin's trail
-// up to the snapshot, so origin's later snapshots, and a manager that
-// takes its trail over, do not carry the changes again.
-func (r *TopologyManagerRunner) announceOwnLoss(origin *managedTopology, fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
+// announceTopologyEvents submits the topology outbox Events of a status
+// write that succeeded (or found its status stored) and acknowledges
+// origin's outbox up to the snapshot, so origin's later snapshots, and a
+// manager that takes its outbox over, do not carry the transitions again.
+func (r *TopologyManagerRunner) announceTopologyEvents(origin *managedTopology, fg *v1beta1.MysqlFailoverGroup, existingStatus *v1beta1.MysqlFailoverGroupStatus, snap TopologySnapshot) {
 	if r.recorder != nil {
-		r.emitOwnLossEvents(fg, existingStatus, snap, origin)
+		r.emitTopologyOutboxEvents(fg, existingStatus, snap, origin)
 	}
 	if origin != nil {
-		origin.tm.ackOwnLossTrail(snap.OwnLossSeq)
+		origin.tm.ackTopologyEventOutbox(snap.TopologyEventSeq)
 	}
 }
 

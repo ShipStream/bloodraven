@@ -94,7 +94,13 @@ func (r *MysqlFailoverGroupReconciler) writeRestoreDamageMarker(ctx context.Cont
 }
 
 func (r *MysqlFailoverGroupReconciler) recoverRestoreDamage(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) error {
-	if fg.Status.RestoreDamage != nil || effectiveRestoreDamage(fg) == nil {
+	if fg.Status.RestoreDamage != nil {
+		if fg.Status.RestoreOfflineFence != nil && fg.Status.RestoreOfflineFence.PriorOfflineMode != nil && restoreDamageFromMetadata(fg) == nil {
+			return r.writeRestoreDamageMarker(ctx, fg, false)
+		}
+		return nil
+	}
+	if effectiveRestoreDamage(fg) == nil {
 		return nil
 	}
 	nn := client.ObjectKeyFromObject(fg)

@@ -35,6 +35,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -90,6 +91,13 @@ const (
 
 	mysqlPort   = 3306
 	sidecarPort = 8080
+
+	// DefaultMaxConcurrentReconciles is the default worker concurrency for
+	// MysqlFailoverGroupReconciler. Distinct MysqlFailoverGroup keys reconcile
+	// concurrently so one group's planned-failover pass or slow API call does
+	// not stall other groups; controller-runtime's workqueue still serializes
+	// reconciles for the same NamespacedName.
+	DefaultMaxConcurrentReconciles = 4
 )
 
 func defaultOperatorEndpoint(fg *v1beta1.MysqlFailoverGroup) string {
@@ -121,6 +129,10 @@ type MysqlFailoverGroupReconciler struct {
 	// the reconciler directly may leave it nil; the cached client is used in
 	// that case.
 	APIReader client.Reader
+
+	// MaxConcurrentReconciles overrides DefaultMaxConcurrentReconciles when
+	// positive. Configure before SetupWithManager.
+	MaxConcurrentReconciles int
 
 	// rolloutWaitTimeout overrides how long ReconcileSiteDeployment waits
 	// for a site's rollout (default 5 minutes). Tests shorten it.
@@ -834,9 +846,14 @@ func (r *MysqlFailoverGroupReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
 	}
+	maxConcurrent := r.MaxConcurrentReconciles
+	if maxConcurrent <= 0 {
+		maxConcurrent = DefaultMaxConcurrentReconciles
+	}
 	InitPlannedFailoverMetrics()
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1beta1.MysqlFailoverGroup{}).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.Service{}).
@@ -1840,12 +1857,22 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 			sidecarSecurityContext = &corev1.SecurityContext{}
 		}
 		if sidecarSecurityContext.RunAsUser == nil {
-			uid := mysqlDataUID
-			sidecarSecurityContext.RunAsUser = &uid
+			if fg.Spec.PodSecurityContext != nil && fg.Spec.PodSecurityContext.RunAsUser != nil {
+				uid := *fg.Spec.PodSecurityContext.RunAsUser
+				sidecarSecurityContext.RunAsUser = &uid
+			} else {
+				uid := mysqlDataUID
+				sidecarSecurityContext.RunAsUser = &uid
+			}
 		}
 		if sidecarSecurityContext.RunAsGroup == nil {
-			gid := mysqlDataGID
-			sidecarSecurityContext.RunAsGroup = &gid
+			if fg.Spec.PodSecurityContext != nil && fg.Spec.PodSecurityContext.RunAsGroup != nil {
+				gid := *fg.Spec.PodSecurityContext.RunAsGroup
+				sidecarSecurityContext.RunAsGroup = &gid
+			} else {
+				gid := mysqlDataGID
+				sidecarSecurityContext.RunAsGroup = &gid
+			}
 		}
 		sidecarContainer := corev1.Container{
 			Name:  sidecarContainerName,

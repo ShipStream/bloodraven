@@ -416,7 +416,8 @@ func (r *MysqlFailoverGroupReconciler) enforceRestoreOfflineFence(ctx context.Co
 		}
 		if msg != "" {
 			r.noteRestorePrivilegeCheck(fg, fg.Spec.RestoreInPlace, true)
-			r.stampTerminalFailure(ctx, fg, cur.TargetSite, cur.Scope, cur.ConfirmTokenUsed, msg, v1beta1.EventRestoreInPlaceRejected)
+			runConfirm, backupRef := r.bindUnusedConfirmBackupRef(ctx, fg, cur)
+			r.stampTerminalFailureWithBinding(ctx, fg, cur.TargetSite, cur.Scope, cur.ConfirmTokenUsed, runConfirm, backupRef, msg, v1beta1.EventRestoreInPlaceRejected)
 			return "", errInPlaceRunEnded
 		}
 		if waitErr != nil {
