@@ -45,9 +45,9 @@
 
 ---
 
-**Front:** The five Reason strings that actually reach status.conditions
+**Front:** The topology Reason strings from EvalCrossSite
 
-**Back:** Healthy, SiteUnhealthy, SplitBrain, NoPrimary, TotalLoss. "Failover" is not among them.
+**Back:** Five steady-state reasons — `Healthy`, `SiteUnhealthy`, `SplitBrain`, `NoPrimary`, `TotalLoss` — plus `Initializing` before the first settled topology (`Ready=Unknown/Initializing`, `Degraded=Unknown/Initializing`). `Failover` is not among them.
 
 ---
 

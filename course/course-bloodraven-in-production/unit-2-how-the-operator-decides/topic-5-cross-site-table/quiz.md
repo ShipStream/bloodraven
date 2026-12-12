@@ -52,7 +52,7 @@ The failover row needs three conjuncts and one of them is missing: there is no u
 
 **Explanation:**
 
-One writable plus at least one unreachable hits the primary-up-peer-down row: Reason "SiteUnhealthy", alert `<site> unreachable while <site> is primary`. "Failover" is the most dangerous distractor because the published docs table does name that outcome — but no code path emits it; the only five reasons that reach status.conditions are Healthy, SiteUnhealthy, SplitBrain, NoPrimary and TotalLoss, so an alert rule matching a `Failover` reason never fires. "Healthy" requires exactly one writable AND zero unreachable, and the second clause fails. "NoPrimary" requires zero writable, and `iad` is still writable. (objective 4)
+One writable plus at least one unreachable hits the primary-up-peer-down row: Reason "SiteUnhealthy", alert `<site> unreachable while <site> is primary`. "Failover" is the most dangerous distractor because the published docs table does name that outcome — but no code path emits it on `Degraded`; `EvalCrossSite` emits five steady-state topology reasons (`Healthy`, `SiteUnhealthy`, `SplitBrain`, `NoPrimary`, `TotalLoss`) plus `Initializing`, and `runner.go` layers `Degraded` overlay reasons on top, so an alert rule matching `Degraded` with a `Failover` reason never fires. "Healthy" requires exactly one writable AND zero unreachable, and the second clause fails. "NoPrimary" requires zero writable, and `iad` is still writable. (objective 4)
 
 ## Question 4
 

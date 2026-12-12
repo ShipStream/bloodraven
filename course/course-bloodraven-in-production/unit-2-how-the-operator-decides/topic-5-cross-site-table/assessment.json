@@ -36,8 +36,8 @@
       "orderIndex": 6
     },
     {
-      "front": "The five Reason strings that actually reach status.conditions",
-      "back": "Healthy, SiteUnhealthy, SplitBrain, NoPrimary, TotalLoss. \"Failover\" is not among them.",
+      "front": "The topology Reason strings from EvalCrossSite",
+      "back": "Five steady-state reasons — `Healthy`, `SiteUnhealthy`, `SplitBrain`, `NoPrimary`, `TotalLoss` — plus `Initializing` before the first settled topology (`Ready=Unknown/Initializing`, `Degraded=Unknown/Initializing`). `Failover` is not among them.",
       "orderIndex": 7
     },
     {
@@ -99,7 +99,7 @@
         "\"NoPrimary\", because the group has lost its promotion target"
       ],
       "correctOptionIndex": 1,
-      "explanation": "One writable plus at least one unreachable hits the primary-up-peer-down row: Reason \"SiteUnhealthy\", alert `<site> unreachable while <site> is primary`. \"Failover\" is the most dangerous distractor because the published docs table does name that outcome — but no code path emits it; the only five reasons that reach status.conditions are Healthy, SiteUnhealthy, SplitBrain, NoPrimary and TotalLoss, so an alert rule matching a `Failover` reason never fires. \"Healthy\" requires exactly one writable AND zero unreachable, and the second clause fails. \"NoPrimary\" requires zero writable, and `iad` is still writable. (objective 4)"
+      "explanation": "One writable plus at least one unreachable hits the primary-up-peer-down row: Reason \"SiteUnhealthy\", alert `<site> unreachable while <site> is primary`. \"Failover\" is the most dangerous distractor because the published docs table does name that outcome — but no code path emits it on `Degraded`; `EvalCrossSite` emits five steady-state topology reasons (`Healthy`, `SiteUnhealthy`, `SplitBrain`, `NoPrimary`, `TotalLoss`) plus `Initializing`, and `runner.go` layers `Degraded` overlay reasons on top, so an alert rule matching `Degraded` with a `Failover` reason never fires. \"Healthy\" requires exactly one writable AND zero unreachable, and the second clause fails. \"NoPrimary\" requires zero writable, and `iad` is still writable. (objective 4)"
     },
     {
       "question": "Because `DisasterRecovery` sites are non-promotable, EvalCrossSite excludes them from `coreCount` and from the writable/read-only/unreachable tallies, exactly as it excludes `role: ReadOnly` sites. True or false?",
