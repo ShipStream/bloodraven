@@ -76,10 +76,13 @@ a measure of lag.</p>
 pdx	ReadOnly	Healthy	0
 reader	ReadOnly	Healthy	0</code></pre></div><div class="wx-line" data-line="2"><div class="wx-line__cmd"><span class="wx-prompt" aria-hidden="true"><span class="wx-prompt__sigil">$</span></span><code>kubectl -n bloodraven-playground get mysqlfailovergroup playground -o jsonpath='{.status.conditions[?(@.type==&quot;Degraded&quot;)].reason}{&quot;\n&quot;}'</code><button class="wx-run" type="button" hidden>Run</button></div><pre class="wx-line__out"><code>Healthy</code></pre></div></div></div><figcaption class="wx__cap">Recorded output. <strong>Run</strong> reveals what is already on the page — nothing executes, and no cluster is contacted.</figcaption></figure>
 <p><code>NotApplicable</code> and a blank lag column on the <code>iad</code> row. That is the point.</p>
-<h2 id="conditions-and-the-five-reasons">Conditions and the five reasons</h2>
-<p>The group carries a <code>Ready</code> condition — true when a site is writable and replication is healthy —
-and a <code>Degraded</code> condition with a <code>reason</code> string. Five reasons come from the decision table.
-Each describes a <em>shape</em>, not an action:</p>
+<h2 id="conditions-and-topology-reasons">Conditions and topology reasons</h2>
+<p>The group carries a <code>Ready</code> condition — <code>True</code> when a site is writable and replication is healthy,
+<code>Unknown/Initializing</code> before the operator has classified all primary-candidates on startup —
+and a <code>Degraded</code> condition with a <code>reason</code> string. Five steady-state topology reasons come from
+the decision table (plus <code>Initializing</code> before the first settled topology, and runner overlays on
+<code>Degraded</code> for replication issues, divergence, bootstrap failure, or <code>PlannedWritePause</code>). Each
+topology reason describes a <em>shape</em>, not an action:</p>
 
 
 
@@ -109,10 +112,14 @@ Each describes a <em>shape</em>, not an action:</p>
 
 
 
-<table><thead><tr><th>Reason</th><th>The shape it describes</th></tr></thead><tbody><tr><td><code>Healthy</code></td><td>Exactly one core site writable, none unreachable. <code>Degraded</code> is <code>False</code>.</td></tr><tr><td><code>SiteUnhealthy</code></td><td>Anything short of healthy that is not one of the three below — a live primary with an unreachable peer, or a writable non-promotable site awaiting fencing.</td></tr><tr><td><code>SplitBrain</code></td><td>More than one core site is writable at the same time.</td></tr><tr><td><code>NoPrimary</code></td><td>No core site is writable and none is unreachable — every one of them is read-only.</td></tr><tr><td><code>TotalLoss</code></td><td>Every core site is unreachable.</td></tr></tbody></table>
-<p>Two surprises. There is no <code>Failover</code> reason: the topology one promotion away from recovery
-reports <code>SiteUnhealthy</code>. And <strong><code>role: ReadOnly</code> sites are excluded from those tallies</strong> — a dead
-reader never reads as <code>TotalLoss</code>.</p>
+
+
+
+
+<table><thead><tr><th>Reason</th><th>The shape it describes</th></tr></thead><tbody><tr><td><code>Healthy</code></td><td>Exactly one core site writable, none unreachable. <code>Degraded</code> is <code>False</code>.</td></tr><tr><td><code>SiteUnhealthy</code></td><td>Anything short of healthy that is not one of the three below — a live primary with an unreachable peer, or a writable non-promotable site awaiting fencing.</td></tr><tr><td><code>SplitBrain</code></td><td>More than one core site is writable at the same time.</td></tr><tr><td><code>NoPrimary</code></td><td>No core site is writable and none is unreachable — every one of them is read-only.</td></tr><tr><td><code>TotalLoss</code></td><td>Every core site is unreachable.</td></tr><tr><td><code>Initializing</code></td><td>No core site confirmed writable and at least one primary-candidate not yet classified after operator start (<code>Ready=Unknown</code>, <code>Degraded=Unknown</code>).</td></tr></tbody></table>
+<p>Two surprises. There is no <code>Failover</code> reason on <code>Degraded</code>: the topology one promotion away from
+recovery reports <code>SiteUnhealthy</code>. And <strong><code>role: ReadOnly</code> sites are excluded from those tallies</strong> —
+a dead reader never reads as <code>TotalLoss</code>.</p>
 <p>What the operator <em>does</em> about each shape is Unit 2. Here, you only read them.</p>
 <h2 id="watch-a-write-land-on-both-sides">Watch a write land on both sides</h2>
 <pre class="astro-code astro-code-themes github-light github-dark-dimmed" style="background-color:#fff;--shiki-dark-bg:#22272e;color:#24292e;--shiki-dark:#adbac7; overflow-x: auto;" tabindex="0" data-language="bash"><code><span class="line"><span style="color:#6F42C1;--shiki-dark:#F69D50">kubectl</span><span style="color:#005CC5;--shiki-dark:#6CB6FF"> -n</span><span style="color:#032F62;--shiki-dark:#96D0FF"> bloodraven-playground</span><span style="color:#032F62;--shiki-dark:#96D0FF"> port-forward</span><span style="color:#032F62;--shiki-dark:#96D0FF"> svc/dashboard</span><span style="color:#032F62;--shiki-dark:#96D0FF"> 8091:8091</span></span>

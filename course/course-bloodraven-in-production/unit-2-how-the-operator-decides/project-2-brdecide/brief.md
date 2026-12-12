@@ -102,8 +102,9 @@ brdecide — bloodraven-playground/playground at 2026-08-12T12:04:16Z
 
 - `evaluate_cross_site()` stays pure. No clock, no history, no cooldown — the real `EvalCrossSite`
   never consults any of them, and a test asserts yours does not either.
-- Use only the five reason strings the operator actually emits: `Healthy`, `SiteUnhealthy`, `SplitBrain`,
-  `NoPrimary`, `TotalLoss`. The docs name a sixth, `Failover`. It does not exist.
+- Use only the five steady-state topology reason strings this subset of `EvalCrossSite` emits: `Healthy`,
+  `SiteUnhealthy`, `SplitBrain`, `NoPrimary`, `TotalLoss` (the full operator also emits `Initializing`
+  on startup and `Degraded` overlay reasons, never `Failover`). The docs name `Failover`; it does not exist.
 - Alert strings are verbatim, including the comma-space joins.
 - Standard library only. Do not edit `tests/`.
 

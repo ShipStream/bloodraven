@@ -237,7 +237,7 @@ Six units started from a group somebody else's script created. This one builds o
 **The card you keep** — Every default, reason string, promotion step, Service selector and metric label set on one screen — plus a glossary, and a rule for which facts belong in the dated appendix instead.
 
   10. Recall any shipped default and its playground override from one page
-  11. Name the five condition reasons, which promotion steps proceed, wait or refuse, and the four Service kinds without looking them up
+  11. Name the topology condition reasons (five steady-state plus `Initializing`) and `Degraded` overlays, which promotion steps proceed, wait or refuse, and the four Service kinds without looking them up
   12. Use the version appendix to decide whether a fact you remember is still true
 
 *Unit test — Day 0 and day 2* (10 questions, pass at 70%). Quick check: can you build a group from an empty namespace, design a certificate every client can verify against, and roll a MySQL upgrade without turning it into an incident?

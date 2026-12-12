@@ -78,8 +78,9 @@ verdict — sometimes stale by design. Do not read your answer out of it.</p>
 <ul>
 <li><code>evaluate_cross_site()</code> stays pure. No clock, no history, no cooldown — the real <code>EvalCrossSite</code>
 never consults any of them, and a test asserts yours does not either.</li>
-<li>Use only the five reason strings the operator actually emits: <code>Healthy</code>, <code>SiteUnhealthy</code>, <code>SplitBrain</code>,
-<code>NoPrimary</code>, <code>TotalLoss</code>. The docs name a sixth, <code>Failover</code>. It does not exist.</li>
+<li>Use only the five steady-state topology reason strings this subset of <code>EvalCrossSite</code> emits: <code>Healthy</code>,
+<code>SiteUnhealthy</code>, <code>SplitBrain</code>, <code>NoPrimary</code>, <code>TotalLoss</code> (the full operator also emits <code>Initializing</code>
+on startup and <code>Degraded</code> overlay reasons, never <code>Failover</code>). The docs name <code>Failover</code>; it does not exist.</li>
 <li>Alert strings are verbatim, including the comma-space joins.</li>
 <li>Standard library only. Do not edit <code>tests/</code>.</li>
 </ul>
