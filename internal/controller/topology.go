@@ -6679,19 +6679,21 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	}
 	if target == "" {
 		target, authority, named = tm.lastActiveSite, "lastActiveSite", tm.lastActiveSiteNamed
-		if !named && target != "" && tm.demotionPending() == target {
-			// The operator itself demoted this observed primary, so its
-			// sidecar set super_read_only=ON. Allow re-assert (subject to
-			// full GTID-completeness checks below) if SQL healed before
-			// any candidate was promoted, avoiding an indefinite NO PRIMARY wedge.
-			named = true
-		}
 	}
 	promotedSite := tm.promotedSite
 	lastReassert := tm.lastReassert
 	promotionGtidStr := tm.promotionGtidExecuted
 	tm.mu.RUnlock()
 
+	// demotionPending takes tm.mu.RLock itself. A queued writer would
+	// block a second read lock while waiting for the first to be released.
+	if !named && target != "" && tm.demotionPending() == target {
+		// The operator itself demoted this observed primary, so its
+		// sidecar set super_read_only=ON. Allow re-assert (subject to
+		// full GTID-completeness checks below) if SQL healed before
+		// any candidate was promoted, avoiding an indefinite NO PRIMARY wedge.
+		named = true
+	}
 	if target == "" {
 		return false
 	}
