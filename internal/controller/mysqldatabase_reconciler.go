@@ -2815,6 +2815,9 @@ func mdbSecretNames(o client.Object) []string {
 //     simultaneous first claim: each CR's write-ahead stamp wakes the
 //     other, which then sees both records and yields to the older CR.
 func (r *MysqlDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1beta1.MysqlFailoverGroup{}, mdbReservedSecretsIndex, mdbReservedSecrets); err != nil {
+		return fmt.Errorf("index failover group credential secrets: %w", err)
+	}
 	// Index CRs by every Secret they reference — the owner's and each
 	// users[] entry's — so the Secret watch maps with an O(1) cache lookup.
 	// Secrets are the churniest resource in most clusters (Helm releases,
@@ -2849,6 +2852,12 @@ func (r *MysqlDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
+const mdbReservedSecretsIndex = ".mysqldatabase.reservedSecrets"
+
+func mdbReservedSecrets(o client.Object) []string {
+	return reservedSecretNames(o.(*v1beta1.MysqlFailoverGroup))
+}
+
 // mdbSecretNamesIndex is the cache index key for every Secret a
 // MysqlDatabase references: spec.owner.secretName plus each
 // spec.users[].secretName.
@@ -2868,8 +2877,8 @@ const mdbFailoverGroupRefIndex = ".spec.failoverGroupRef.name"
 //
 //   - The informer's periodic resync (old and new are the same object, same
 //     resourceVersion). A Ready CR has no requeue, and the resync is the
-//     backstop that re-runs the gates ahead of the hash skip — reserved
-//     group usernames above all, whose Secrets no watch maps to tenants.
+//     backstop that re-runs the gates ahead of the hash skip,
+//     including the reserved username check if a watch event was missed.
 //   - Any update of a live CR that lacks the finalizer, so a finalizer
 //     stripped by hand or by a client that replaced metadata is restored
 //     before a later delete could skip the deletionPolicy cleanup.
@@ -2961,7 +2970,7 @@ func secretDataChangedPredicate() predicate.Predicate {
 
 // groupActiveSiteChangedPredicate narrows the group watch to the transitions
 // a MysqlDatabase actually cares about: the primary moved, or the group
-// entered/left a fenced state. Without it, every heartbeat status write on a
+// entered/left a fenced state, or its credential references changed. Without it, every heartbeat status write on a
 // busy MysqlFailoverGroup would fan out to every tenant CR in the namespace.
 func groupActiveSiteChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{
@@ -2971,7 +2980,7 @@ func groupActiveSiteChangedPredicate() predicate.Predicate {
 			if !okOld || !okNew {
 				return false
 			}
-			if oldFG.Status.ActiveSite != newFG.Status.ActiveSite {
+			if oldFG.Status.ActiveSite != newFG.Status.ActiveSite || !slices.Equal(reservedSecretNames(oldFG), reservedSecretNames(newFG)) {
 				return true
 			}
 			oldReason, _, oldFenced := groupFenced(oldFG)
@@ -3011,6 +3020,16 @@ func (r *MysqlDatabaseReconciler) mapSecretToDatabases(ctx context.Context, obj 
 		reqs = append(reqs, reconcile.Request{
 			NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name},
 		})
+	}
+	// Ready tenants have no scheduled retry. Recheck their claims when a
+	// group credential changes, even if their own Secrets are unchanged.
+	var groups v1beta1.MysqlFailoverGroupList
+	if err := r.List(ctx, &groups, client.InNamespace(obj.GetNamespace()), client.MatchingFields{mdbReservedSecretsIndex: obj.GetName()}); err != nil {
+		log.FromContext(ctx).Error(err, "list groups for credential watch mapping", "namespace", obj.GetNamespace())
+		return reqs
+	}
+	for i := range groups.Items {
+		reqs = append(reqs, r.mapGroupToDatabases(ctx, &groups.Items[i])...)
 	}
 	return reqs
 }
