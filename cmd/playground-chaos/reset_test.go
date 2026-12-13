@@ -187,7 +187,7 @@ func TestMFGStatusFieldsToClear(t *testing.T) {
 	// engines write must be cleared by both passes: a leftover
 	// plannedFailoverHold is hydrated as an automation hold on the fresh
 	// cluster (O-m2).
-	for _, f := range []string{"activeSite", "sites", "conditions", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"} {
+	for _, f := range []string{"activeSite", "sites", "conditions", "topologyProblems", "bootstrapFailure", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"} {
 		if !slices.Contains(wipe, f) || !slices.Contains(normalize, f) {
 			t.Errorf("status field %q must be cleared by both passes (wipe %v, normalize %v)", f, wipe, normalize)
 		}

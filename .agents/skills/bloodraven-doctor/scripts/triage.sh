@@ -353,6 +353,18 @@ fi
 if [[ "$DEGRADED" == *DivergentTransactions* ]]; then
     echo "  A site holds transactions the primary lacks (replication may still be running). Ordered updates and planned failovers will not promote it: run gtid-audit.sh and see playbook 33."
 fi
+# status.topologyProblems (#366): every cause behind Degraded,
+# RecoveryPending and Bootstrapping, including the ones a higher-ranked
+# reason hides, by site ("(group)" for a cause of the whole group).
+PROBLEMS=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{range .status.topologyProblems.items[*]}{.condition}{"/"}{.reason}{"@"}{.site}{"\n"}{end}' 2>/dev/null || true)
+if [[ -n "$PROBLEMS" ]]; then
+    echo "Attributed causes (status.topologyProblems; the conditions show only the highest-ranked one):"
+    printf '%s\n' "$PROBLEMS" | sed -e '/^$/d' -e 's/@$/@(group)/' -e 's/^/  /'
+fi
+BOOTSTRAP_FAILURE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.bootstrapFailure.site}{" ("}{.status.bootstrapFailure.source}{", "}{.status.bootstrapFailure.failedAt}{"): "}{.status.bootstrapFailure.message}' 2>/dev/null || true)
+if [[ -n "$BOOTSTRAP_FAILURE" && "$BOOTSTRAP_FAILURE" != " (, ): " ]]; then
+    echo "Standing clone failure (status.bootstrapFailure, kept across operator restarts): $BOOTSTRAP_FAILURE"
+fi
 DIVERGENT_PROMOTION=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.conditions[?(@.type=="DivergentPromotion")].message}' 2>/dev/null || true)
 if [[ -n "$DIVERGENT_PROMOTION" ]]; then
     echo "DivergentPromotion: $DIVERGENT_PROMOTION (see playbook 33)"

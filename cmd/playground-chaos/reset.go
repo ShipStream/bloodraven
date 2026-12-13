@@ -445,11 +445,14 @@ func (r *resetter) reapplyMysqlSecret(ctx context.Context, _ []v1beta1.SiteSpec)
 // only the live normalization pass.
 // plannedFailoverHold must go with plannedFailover: a hold left behind is
 // hydrated by the restarted operator and keeps emergency failover,
-// bootstrap and DNS reconcile held on the fresh cluster.
+// bootstrap and DNS reconcile held on the fresh cluster. bootstrapFailure
+// goes with the sites it describes: left behind, the restarted operator
+// restores a clone failure of the reset cluster. topologyProblems
+// attributes the conditions and sites the reset removes.
 // TestMFGStatusFieldsToClear classifies every status field, so a new one
 // must be added here or to its kept list.
 func mfgStatusFieldsToClear(keepEncryption bool) []string {
-	fields := []string{"activeSite", "sites", "conditions", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"}
+	fields := []string{"activeSite", "sites", "conditions", "topologyProblems", "bootstrapFailure", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"}
 	if !keepEncryption {
 		fields = append(fields, "encryptionAtRest", "pitrArchiveBindings", "storage", "restoreDamage", "restoreOfflineFence", "restoreReclones")
 	}

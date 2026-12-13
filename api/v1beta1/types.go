@@ -875,6 +875,26 @@ type MysqlFailoverGroupStatus struct {
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
+	// TopologyProblems attributes every cause behind the Degraded,
+	// RecoveryPending and Bootstrapping conditions to the site it belongs
+	// to, or to the whole group, including causes a higher-ranked reason
+	// hides in a condition. The topology manager writes it in the same
+	// status write as those conditions and binds it to them with a digest.
+	// Absent until the first status write of an operator that writes it.
+	// The conditions stay the human summary and keep their ranking.
+	// +optional
+	TopologyProblems *TopologyProblemsStatus `json:"topologyProblems,omitempty"`
+
+	// BootstrapFailure is the clone (fresh-deploy bootstrap, reclone or
+	// auto-clone) that failed last, while its failure stands: its target
+	// has neither replicated nor been the writable primary since, and no
+	// later clone has started. Absent otherwise.
+	// Durable: a restarted operator restores the failure from it, so
+	// Degraded and Bootstrapping keep reporting BootstrapFailed for the
+	// same target.
+	// +optional
+	BootstrapFailure *BootstrapFailureStatus `json:"bootstrapFailure,omitempty"`
+
 	// LastFailover is the record of the most recent failover: when it was
 	// recorded, the site it promoted and that site's GTID set at promotion.
 	// Durable: the topology manager restores the failover cooldown and the
@@ -1175,6 +1195,111 @@ type SiteStatus struct {
 	// SourceConvergenceState.
 	// +optional
 	SourceConvergenceReason SourceConvergenceReason `json:"sourceConvergenceReason,omitempty"`
+}
+
+// TopologyProblemsVersion is the layout of status.topologyProblems this
+// operator writes: what its digest covers. A consumer that finds another
+// version treats the attribution as unknown.
+const TopologyProblemsVersion int32 = 1
+
+// MaxTopologyProblems bounds status.topologyProblems.items.
+const MaxTopologyProblems = 200
+
+// TopologyProblemsStatus is status.topologyProblems.
+type TopologyProblemsStatus struct {
+	// Version is the layout of this block and of what Digest covers.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	Version int32 `json:"version"`
+
+	// ObservedGeneration is the .metadata.generation the topology manager
+	// had applied when it wrote the block: the observedGeneration of the
+	// conditions it attributes.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Digest is a SHA-256 over this block's items and the status fields
+	// they describe: activeSite, topologyGeneration, status.sites,
+	// status.bootstrapFailure and the Ready, Degraded, RecoveryPending and
+	// Bootstrapping conditions (type, status, reason, message and
+	// observedGeneration). A write that changes any of those without
+	// writing this block (an operator from before it, the bootstrap-only
+	// condition write) leaves a digest that no longer matches, and the
+	// attribution is then unknown.
+	// +required
+	// +kubebuilder:validation:MaxLength=71
+	Digest string `json:"digest"`
+
+	// Truncated says that more causes stood than items holds: the
+	// attribution is incomplete.
+	// +optional
+	Truncated bool `json:"truncated,omitempty"`
+
+	// Items lists every cause, sorted by condition, site and reason. An
+	// empty list with a matching digest says that nothing stands.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=200
+	Items []TopologyProblem `json:"items,omitempty"`
+}
+
+// TopologyProblem is one cause behind a topology condition.
+type TopologyProblem struct {
+	// Condition is the condition the cause belongs to: Degraded,
+	// RecoveryPending or Bootstrapping.
+	// +required
+	// +kubebuilder:validation:Enum=Degraded;RecoveryPending;Bootstrapping
+	Condition string `json:"condition"`
+
+	// Reason is the reason the condition carries when this cause is the
+	// highest-ranked one.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Reason string `json:"reason"`
+
+	// Site is the site the cause belongs to. Empty for a cause of the
+	// whole group (a topology alert, a refusal, a fence that protects the
+	// primary, a clone that failed before it chose a target).
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	Site string `json:"site,omitempty"`
+}
+
+// BootstrapFailureStatus is status.bootstrapFailure.
+type BootstrapFailureStatus struct {
+	// Site is the clone's target. Empty when the clone failed before it
+	// chose one.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	Site string `json:"site,omitempty"`
+
+	// Source is what started the clone: fresh-deploy, reclone or
+	// auto-clone.
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	Source string `json:"source,omitempty"`
+
+	// Message is the clone's error, at most 1024 bytes.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Message string `json:"message,omitempty"`
+
+	// FailedAt is when the clone failed.
+	// +optional
+	FailedAt *metav1.Time `json:"failedAt,omitempty"`
+
+	// ServerUUID is the target's server_uuid as the failed attempt last
+	// knew it: the one a clone the attempt installed gave the target, when
+	// the attempt failed after the clone. A failed clone keeps the
+	// target's; a site that later reports another one was cloned or
+	// rebuilt since, and the failure no longer stands. Empty when the
+	// attempt could not know it; such a failure ends only when the target
+	// replicates, becomes the primary, or a new clone starts.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	ServerUUID string `json:"serverUUID,omitempty"`
 }
 
 // SiteProbeAnswer is what a site answered a probe.

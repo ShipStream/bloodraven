@@ -7320,6 +7320,48 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              bootstrapFailure:
+                description: |-
+                  BootstrapFailure is the clone (fresh-deploy bootstrap, reclone or
+                  auto-clone) that failed last, while its failure stands: its target
+                  has neither replicated nor been the writable primary since, and no
+                  later clone has started. Absent otherwise.
+                  Durable: a restarted operator restores the failure from it, so
+                  Degraded and Bootstrapping keep reporting BootstrapFailed for the
+                  same target.
+                properties:
+                  failedAt:
+                    description: FailedAt is when the clone failed.
+                    format: date-time
+                    type: string
+                  message:
+                    description: Message is the clone's error, at most 1024 bytes.
+                    maxLength: 1024
+                    type: string
+                  serverUUID:
+                    description: |-
+                      ServerUUID is the target's server_uuid as the failed attempt last
+                      knew it: the one a clone the attempt installed gave the target, when
+                      the attempt failed after the clone. A failed clone keeps the
+                      target's; a site that later reports another one was cloned or
+                      rebuilt since, and the failure no longer stands. Empty when the
+                      attempt could not know it; such a failure ends only when the target
+                      replicates, becomes the primary, or a new clone starts.
+                    maxLength: 64
+                    type: string
+                  site:
+                    description: |-
+                      Site is the clone's target. Empty when the clone failed before it
+                      chose one.
+                    maxLength: 63
+                    type: string
+                  source:
+                    description: |-
+                      Source is what started the clone: fresh-deploy, reclone or
+                      auto-clone.
+                    maxLength: 32
+                    type: string
+                type: object
               conditions:
                 description: Conditions represent the latest available observations.
                 items:
@@ -9947,6 +9989,89 @@ spec:
                 format: int64
                 minimum: 0
                 type: integer
+              topologyProblems:
+                description: |-
+                  TopologyProblems attributes every cause behind the Degraded,
+                  RecoveryPending and Bootstrapping conditions to the site it belongs
+                  to, or to the whole group, including causes a higher-ranked reason
+                  hides in a condition. The topology manager writes it in the same
+                  status write as those conditions and binds it to them with a digest.
+                  Absent until the first status write of an operator that writes it.
+                  The conditions stay the human summary and keep their ranking.
+                properties:
+                  digest:
+                    description: |-
+                      Digest is a SHA-256 over this block's items and the status fields
+                      they describe: activeSite, topologyGeneration, status.sites,
+                      status.bootstrapFailure and the Ready, Degraded, RecoveryPending and
+                      Bootstrapping conditions (type, status, reason, message and
+                      observedGeneration). A write that changes any of those without
+                      writing this block (an operator from before it, the bootstrap-only
+                      condition write) leaves a digest that no longer matches, and the
+                      attribution is then unknown.
+                    maxLength: 71
+                    type: string
+                  items:
+                    description: |-
+                      Items lists every cause, sorted by condition, site and reason. An
+                      empty list with a matching digest says that nothing stands.
+                    items:
+                      description: TopologyProblem is one cause behind a topology
+                        condition.
+                      properties:
+                        condition:
+                          description: |-
+                            Condition is the condition the cause belongs to: Degraded,
+                            RecoveryPending or Bootstrapping.
+                          enum:
+                          - Degraded
+                          - RecoveryPending
+                          - Bootstrapping
+                          type: string
+                        reason:
+                          description: |-
+                            Reason is the reason the condition carries when this cause is the
+                            highest-ranked one.
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        site:
+                          description: |-
+                            Site is the site the cause belongs to. Empty for a cause of the
+                            whole group (a topology alert, a refusal, a fence that protects the
+                            primary, a clone that failed before it chose a target).
+                          maxLength: 63
+                          type: string
+                      required:
+                      - condition
+                      - reason
+                      type: object
+                    maxItems: 200
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  observedGeneration:
+                    description: |-
+                      ObservedGeneration is the .metadata.generation the topology manager
+                      had applied when it wrote the block: the observedGeneration of the
+                      conditions it attributes.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  truncated:
+                    description: |-
+                      Truncated says that more causes stood than items holds: the
+                      attribution is incomplete.
+                    type: boolean
+                  version:
+                    description: Version is the layout of this block and of what Digest
+                      covers.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                required:
+                - digest
+                - version
+                type: object
               updatePhase:
                 description: |-
                   UpdatePhase is the current phase of an ordered update. Absent when
@@ -17385,6 +17510,48 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              bootstrapFailure:
+                description: |-
+                  BootstrapFailure is the clone (fresh-deploy bootstrap, reclone or
+                  auto-clone) that failed last, while its failure stands: its target
+                  has neither replicated nor been the writable primary since, and no
+                  later clone has started. Absent otherwise.
+                  Durable: a restarted operator restores the failure from it, so
+                  Degraded and Bootstrapping keep reporting BootstrapFailed for the
+                  same target.
+                properties:
+                  failedAt:
+                    description: FailedAt is when the clone failed.
+                    format: date-time
+                    type: string
+                  message:
+                    description: Message is the clone's error, at most 1024 bytes.
+                    maxLength: 1024
+                    type: string
+                  serverUUID:
+                    description: |-
+                      ServerUUID is the target's server_uuid as the failed attempt last
+                      knew it: the one a clone the attempt installed gave the target, when
+                      the attempt failed after the clone. A failed clone keeps the
+                      target's; a site that later reports another one was cloned or
+                      rebuilt since, and the failure no longer stands. Empty when the
+                      attempt could not know it; such a failure ends only when the target
+                      replicates, becomes the primary, or a new clone starts.
+                    maxLength: 64
+                    type: string
+                  site:
+                    description: |-
+                      Site is the clone's target. Empty when the clone failed before it
+                      chose one.
+                    maxLength: 63
+                    type: string
+                  source:
+                    description: |-
+                      Source is what started the clone: fresh-deploy, reclone or
+                      auto-clone.
+                    maxLength: 32
+                    type: string
+                type: object
               conditions:
                 description: Conditions represent the latest available observations.
                 items:
@@ -20012,6 +20179,89 @@ spec:
                 format: int64
                 minimum: 0
                 type: integer
+              topologyProblems:
+                description: |-
+                  TopologyProblems attributes every cause behind the Degraded,
+                  RecoveryPending and Bootstrapping conditions to the site it belongs
+                  to, or to the whole group, including causes a higher-ranked reason
+                  hides in a condition. The topology manager writes it in the same
+                  status write as those conditions and binds it to them with a digest.
+                  Absent until the first status write of an operator that writes it.
+                  The conditions stay the human summary and keep their ranking.
+                properties:
+                  digest:
+                    description: |-
+                      Digest is a SHA-256 over this block's items and the status fields
+                      they describe: activeSite, topologyGeneration, status.sites,
+                      status.bootstrapFailure and the Ready, Degraded, RecoveryPending and
+                      Bootstrapping conditions (type, status, reason, message and
+                      observedGeneration). A write that changes any of those without
+                      writing this block (an operator from before it, the bootstrap-only
+                      condition write) leaves a digest that no longer matches, and the
+                      attribution is then unknown.
+                    maxLength: 71
+                    type: string
+                  items:
+                    description: |-
+                      Items lists every cause, sorted by condition, site and reason. An
+                      empty list with a matching digest says that nothing stands.
+                    items:
+                      description: TopologyProblem is one cause behind a topology
+                        condition.
+                      properties:
+                        condition:
+                          description: |-
+                            Condition is the condition the cause belongs to: Degraded,
+                            RecoveryPending or Bootstrapping.
+                          enum:
+                          - Degraded
+                          - RecoveryPending
+                          - Bootstrapping
+                          type: string
+                        reason:
+                          description: |-
+                            Reason is the reason the condition carries when this cause is the
+                            highest-ranked one.
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                        site:
+                          description: |-
+                            Site is the site the cause belongs to. Empty for a cause of the
+                            whole group (a topology alert, a refusal, a fence that protects the
+                            primary, a clone that failed before it chose a target).
+                          maxLength: 63
+                          type: string
+                      required:
+                      - condition
+                      - reason
+                      type: object
+                    maxItems: 200
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  observedGeneration:
+                    description: |-
+                      ObservedGeneration is the .metadata.generation the topology manager
+                      had applied when it wrote the block: the observedGeneration of the
+                      conditions it attributes.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  truncated:
+                    description: |-
+                      Truncated says that more causes stood than items holds: the
+                      attribution is incomplete.
+                    type: boolean
+                  version:
+                    description: Version is the layout of this block and of what Digest
+                      covers.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                required:
+                - digest
+                - version
+                type: object
               updatePhase:
                 description: |-
                   UpdatePhase is the current phase of an ordered update. Absent when

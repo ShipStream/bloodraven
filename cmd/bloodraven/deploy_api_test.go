@@ -960,6 +960,18 @@ func TestDeployAPINonActiveRecovery(t *testing.T) {
 	if err := f.client.Update(context.Background(), f.group); err != nil {
 		t.Fatal(err)
 	}
+	// The waiver needs the operator's attribution (status.topologyProblems)
+	// for the generation that turned the policy on.
+	response = f.request(t, "GET", deployTestPath, "", "", 200)
+	if response["stable"] != false || response["unstableReason"] != v1beta1.ReasonDivergentTransactions {
+		t.Fatalf("policy on, no attribution: %v", response)
+	}
+	controller.StampTopologyProblemsForTest(f.group,
+		v1beta1.TopologyProblem{Condition: v1beta1.ConditionDegraded, Reason: v1beta1.ReasonDivergentTransactions, Site: "pdx"},
+		v1beta1.TopologyProblem{Condition: v1beta1.ConditionRecoveryPending, Reason: v1beta1.ReasonDivergentTransactions, Site: "pdx"})
+	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
+		t.Fatal(err)
+	}
 	response = f.request(t, "GET", deployTestPath, "", "", 200)
 	if response["stable"] != true || response["unstableReason"] != "" {
 		t.Fatalf("policy on: %v", response)
@@ -984,6 +996,7 @@ func TestDeployAPINonActiveRecovery(t *testing.T) {
 		{Type: v1beta1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonHealthy, LastTransitionTime: metav1.NewTime(f.now)},
 		{Type: v1beta1.ConditionDegraded, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonSiteUnhealthy, LastTransitionTime: metav1.NewTime(f.now)},
 	}
+	controller.StampTopologyProblemsForTest(f.group, v1beta1.TopologyProblem{Condition: v1beta1.ConditionDegraded, Reason: v1beta1.ReasonSiteUnhealthy, Site: "pdx"})
 	if err := f.client.Status().Update(context.Background(), f.group); err != nil {
 		t.Fatal(err)
 	}
