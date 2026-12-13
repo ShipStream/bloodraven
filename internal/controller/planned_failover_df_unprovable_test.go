@@ -210,6 +210,26 @@ func TestPlannedFailoverDragonflySync_SourceRestartRereadsThePositionOnce(t *tes
 	}
 }
 
+func TestPlannedFailoverDragonflySync_RetryRestartRead(t *testing.T) {
+	source := syncProofMaster("a", 24, 28)
+	target := syncProofReplica("a", 1, 1)
+	r, nn := pfSyncFixture(t, "Fail", source, target)
+	source.info.MasterReplID, source.position = "b", &dragonfly.Position{Role: "master", Flows: []int64{3, 4}, ReplID: "b"}
+	target.info.MasterReplID, target.position = "b", &dragonfly.Position{Role: "slave", Flows: []int64{3, 4}, ReplID: "b"}
+	source.positionErr = context.DeadlineExceeded
+	pfDFPass(t, r, nn)
+	before := fetchFG(t, r, nn).Status.PlannedFailover
+	if before.Phase != v1beta1.PlannedFailoverPhaseWaitingForDragonflySync {
+		t.Fatalf("phase after failed read = %s", before.Phase)
+	}
+	source.positionErr = nil
+	pfDFPass(t, r, nn)
+	after := fetchFG(t, r, nn).Status.PlannedFailover
+	if after.Phase != v1beta1.PlannedFailoverPhasePromotingDragonfly || !after.Dragonfly.SyncWaitStartTime.Equal(before.Dragonfly.SyncWaitStartTime) {
+		t.Fatalf("expected promotion within original wait, got %+v", after)
+	}
+}
+
 // The re-read happens once per run: a target that keeps following
 // something else does not keep the wait reading the source, and the
 // wait's deadline does not move.

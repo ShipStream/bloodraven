@@ -429,9 +429,10 @@ func (e *PlannedFailoverEngine) dragonflySyncStep(ctx context.Context, fg *v1bet
 		// and the target has synced from the new one: the goal belongs to
 		// an instance that is gone. Read the source again, once; the
 		// wait's deadline does not move.
-		m.dragonfly.sourceReread = true
 		pos, perr := e.dragonfly.CaptureSourceOffset(ctx, fg, pf.SourceSite)
 		if perr == nil {
+			// A transient read failure leaves the old position in place. Retry within the original wait.
+			m.dragonfly.sourceReread = true
 			log.FromContext(ctx).Info("dragonfly: source restarted during the sync wait; position read again",
 				"site", pf.SourceSite, "target", pf.TargetSite, "offset", pos.Total())
 			m.dragonfly.source = &pos
