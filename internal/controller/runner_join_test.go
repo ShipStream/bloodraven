@@ -67,7 +67,9 @@ func TestRunnerStopAllJoinsManagerWork(t *testing.T) {
 	live, _, _ := newTestTopologyManager(&mockMySQL{readOnly: false}, &mockMySQL{readOnly: true})
 	runDone := make(chan struct{})
 	live.updateWorkers.Add(1) // an ordered update in flight when the stop came
+	r.mu.Lock()
 	r.managers[nn] = &managedTopology{tm: live, done: runDone, cancel: func() { close(runDone) }}
+	r.mu.Unlock()
 
 	stopped := make(chan struct{})
 	go func() {
