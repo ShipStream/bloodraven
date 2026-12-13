@@ -980,6 +980,17 @@ func TestUpdateActor_PrimaryLossWhileParkedAtApplyYieldDoesNotDeadlock(t *testin
 		t.Fatalf("actor did not park at %s: state=%v lastYield=%q", YieldUpdateApply, a.state, lastYield)
 	}
 
+	// Wait for primaryWatch to park before advancing fake time. The
+	// updater can reach its yield before the watch goroutine arms its timer.
+	watchDeadline := time.After(5 * time.Second)
+	for !a.clk.hasDueWatchTimer(r.clk.Now().Add(time.Minute)) {
+		select {
+		case <-a.clk.watchParked:
+		case <-watchDeadline:
+			t.Fatal("primaryWatch did not arm its timer while the updater was parked")
+		}
+	}
+
 	// Kill the active primary and advance the fake clock past primaryWatch's
 	// loss window so the next due watch timer triggers errActivePrimaryLost
 	// while the actor is still parked at YieldUpdateApply.

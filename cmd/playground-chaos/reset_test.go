@@ -179,6 +179,9 @@ func TestMFGStatusFieldsToClear(t *testing.T) {
 			t.Fatalf("only a wipe clears %s, which protects the stored MySQL dataset", field)
 		}
 	}
+	if slices.Contains(wipe, "binlogSeal") || slices.Contains(normalize, "binlogSeal") {
+		t.Fatal("keep the seal receipt so a retained annotation cannot replay after a reset")
+	}
 	if len(wipe) != len(normalize)+6 {
 		t.Fatalf("unexpected difference between wipe fields %v and normalization fields %v", wipe, normalize)
 	}
@@ -203,6 +206,7 @@ func TestMFGStatusFieldsToClear(t *testing.T) {
 		"backupSchedules":     "backup scheduling state",
 		"lastBackupTime":      "backup scheduling state",
 		"pitr":                "backup/PITR state",
+		"binlogSeal":          "historical receipt and request watermark for the retained annotation",
 		"storage":             "cleared on wipe because the claim UIDs and capacities describe the removed volumes",
 		"encryptionAtRest":    "cleared by the wipe pass only (asserted above)",
 		"pitrArchiveBindings": "cleared by the wipe pass only (asserted above)",
