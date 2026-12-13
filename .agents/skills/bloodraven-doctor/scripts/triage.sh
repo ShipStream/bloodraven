@@ -151,6 +151,11 @@ if [[ -n "$PITR_ARCHIVE" ]]; then
         echo "  A site refused the archive's identity and uploads nothing: see playbook 39."
     fi
 fi
+PITR_SEAL=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.binlogSeal.request.id}' 2>/dev/null || true)
+if [[ -n "$PITR_SEAL" ]]; then
+    PITR_SEAL_DETAIL=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.binlogSeal.request.phase}{" site="}{.status.binlogSeal.request.site}{" file="}{.status.binlogSeal.request.file}{" archiveID="}{.status.binlogSeal.request.archiveID}{" message="}{.status.binlogSeal.request.message}' 2>/dev/null || true)
+    echo "PITR binlog seal $PITR_SEAL: $PITR_SEAL_DETAIL"
+fi
 # The archive identity the sidecars observed at the active PITR destination.
 # The descriptor holds no secret; destination is the normalized s3:// or pvc:// form.
 PITR_ARCHIVE_ID=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.pitr.archive.state}{" "}{.status.pitr.archive.reason}{" archiveID="}{.status.pitr.archive.archiveID}{" encryption="}{.status.pitr.archive.encryptionMode}{" destination="}{.status.pitr.archive.destination}{" observed="}{.status.pitr.archive.observedTime}' 2>/dev/null || true)

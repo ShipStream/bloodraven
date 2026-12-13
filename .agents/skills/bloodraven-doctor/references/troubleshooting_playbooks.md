@@ -2123,3 +2123,8 @@ The old primary did not answer the operator's fence, so nothing the operator sen
 - Do not make the replica writable by hand while the old primary may still take writes: that is the dual-writable window the wait exists to prevent, and every transaction the old primary commits meanwhile becomes divergent.
 - Do not lower `sidecar.leaseTimeout` mid-incident to shorten the wait: the sidecars apply the new value only when their pods roll.
 - Do not restart or kill the old primary's sidecar: it is the agent that fences it.
+
+
+## PITR binlog seal waiting or failed
+
+Read the latest seal using `kubectl bloodraven seal-binlog <group> -n <namespace> --status -o json`. Compare `status.request.id` with the submitted UUIDv7 before interpreting the phase. For `Pending`, check the current writable site's identity, `PITRArchiveBindingReady`, the sidecar version, and `status.lastAttemptAt`. For `AwaitingArchive`, check archive identity and backlog on the named site. Use the failure message to investigate primary churn, an ambiguous rotation, or an upload that could not be verified. Submit a fresh ID after resolving the cause. Use the normal restore verification flow to assess a target time.

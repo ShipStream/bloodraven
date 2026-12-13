@@ -8,20 +8,23 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/metrics"
+	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
 // Server is the sidecar HTTP server.
 type Server struct {
-	mysql      mysqlQuerier
-	logger     *slog.Logger
-	httpServer *http.Server
-	archiver   ArchiverStatusSource
-	topology   *TopologyCache
-	keyring    *KeyringAgent
+	mysql                mysqlQuerier
+	logger               *slog.Logger
+	httpServer           *http.Server
+	archiver             ArchiverStatusSource
+	sealRead             atomic.Bool
+	topology             *TopologyCache
+	keyring              *KeyringAgent
 	fencing              *FencingMonitor
 	safetyNetConnRefused bool
 }
@@ -39,6 +42,7 @@ func NewServer(mysql mysqlQuerier, listenAddr string, logger *slog.Logger) *Serv
 	mux.HandleFunc("GET /status", s.instrument("/status", s.handleStatus))
 	mux.HandleFunc("GET /peer/ping", s.instrument("/peer/ping", s.handlePeerPing))
 	mux.HandleFunc("GET /peer/active-site", s.instrument("/peer/active-site", s.handlePeerActiveSite))
+	mux.HandleFunc("GET /archiver/seal-evidence", s.instrument("/archiver/seal-evidence", s.handleBinlogSealEvidence))
 	mux.HandleFunc("GET /archiver/status", s.instrument("/archiver/status", s.handleArchiverStatus))
 	mux.HandleFunc("GET /keyring/status", s.instrument("/keyring/status", s.handleKeyringStatus))
 
@@ -71,6 +75,8 @@ type sidecarStatusRecorder struct {
 	http.ResponseWriter
 	status int
 }
+
+func (r *sidecarStatusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func (r *sidecarStatusRecorder) WriteHeader(code int) {
 	r.status = code
@@ -445,4 +451,39 @@ func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAn
 	default:
 		return ActiveSiteAnswer{}, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
+}
+
+func (s *Server) handleBinlogSealEvidence(w http.ResponseWriter, r *http.Request) {
+	source, ok := s.archiver.(interface {
+		BinlogSealEvidence(context.Context, string, string) (*mysql.BinlogSealEvidence, error)
+	})
+	if !ok {
+		http.Error(w, "seal evidence unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	name, token := r.URL.Query().Get("file"), r.URL.Query().Get("token")
+	if (name == "") != (token == "") || len(name) > 255 || len(token) > 128 || (name != "" && !isPlainFileName(name)) {
+		http.Error(w, "invalid file or token", http.StatusBadRequest)
+		return
+	}
+	if !s.sealRead.CompareAndSwap(false, true) {
+		http.Error(w, "seal evidence read in progress", http.StatusTooManyRequests)
+		return
+	}
+	defer s.sealRead.Store(false)
+	timeout := 2 * time.Second
+	if name != "" {
+		timeout = mysql.BinlogSealEvidenceTimeout
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + time.Second))
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	evidence, err := source.BinlogSealEvidence(ctx, name, token)
+	if err != nil {
+		s.logger.Debug("binlog seal evidence unavailable", "file", name, "error", err)
+		http.Error(w, "seal evidence unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(evidence)
 }
