@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1991,24 +1992,53 @@ func parseDumpCompleteLine(line string) (dumpCompletionMetadata, bool) {
 	return backupmeta.ParseDumpComplete(line)
 }
 
+// jobCompletionLog is what the producing container's log tail says about a
+// finished dump: the completion sentinel and, after it, the schema
+// inventory line for the same location (issue #373).
+type jobCompletionLog struct {
+	complete dumpCompletionMetadata
+	found    bool
+	// schemas is the last inventory line after the last completion
+	// sentinel whose location equals the sentinel's; nil when none was
+	// parsed, and schemasNote then says what the log held instead.
+	schemas     *backupmeta.DumpSchemas
+	schemasNote string
+}
+
+// Bounds of the completion log read: the last completionLogTailLines lines,
+// at most completionLogReadLimit bytes of them, no line over
+// completionLogMaxLine. The inventory line is bounded well below the line
+// limit (backupmeta.MaxInventoryEncodedBytes). Output over a bound costs
+// only what it hides: a completion sentinel already read stands.
+const (
+	completionLogTailLines = 50
+	completionLogReadLimit = 256 * 1024
+	completionLogMaxLine   = 128 * 1024
+)
+
 // tailJobCompletion distinguishes unavailable logs from a successfully read
 // log without a usable sentinel. Only the producing main container of the
 // newest Succeeded pod owned by job is read: the backup label is shared by the
 // artifact-cleanup Job's pods and by a recreated same-name backup's pods.
 func (r *MysqlBackupReconciler) tailJobCompletion(ctx context.Context, backup *v1beta1.MysqlBackup, job *batchv1.Job) (dumpCompletionMetadata, bool, error) {
+	l, err := r.readJobCompletionLog(ctx, backup, job)
+	return l.complete, l.found, err
+}
+
+func (r *MysqlBackupReconciler) readJobCompletionLog(ctx context.Context, backup *v1beta1.MysqlBackup, job *batchv1.Job) (jobCompletionLog, error) {
 	if r.Clientset == nil {
-		return dumpCompletionMetadata{}, false, fmt.Errorf("pod log client unavailable")
+		return jobCompletionLog{}, fmt.Errorf("pod log client unavailable")
 	}
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods,
 		client.InNamespace(job.Namespace),
 		client.MatchingLabels{v1beta1.MysqlBackupLabel: backup.Name},
 	); err != nil {
-		return dumpCompletionMetadata{}, false, fmt.Errorf("list backup pods: %w", err)
+		return jobCompletionLog{}, fmt.Errorf("list backup pods: %w", err)
 	}
 	pod := newestSucceededJobPod(pods.Items, job)
 	if pod == nil {
-		return dumpCompletionMetadata{}, false, fmt.Errorf("completed backup pod not visible")
+		return jobCompletionLog{}, fmt.Errorf("completed backup pod not visible")
 	}
 	if container := backupJobMainContainer(job); container != nil {
 		return r.tailOneContainer(ctx, job.Namespace, pod.Name, container.Name)
@@ -2016,7 +2046,7 @@ func (r *MysqlBackupReconciler) tailJobCompletion(ctx context.Context, backup *v
 	if len(pod.Spec.Containers) > 0 {
 		return r.tailOneContainer(ctx, job.Namespace, pod.Name, pod.Spec.Containers[0].Name)
 	}
-	return dumpCompletionMetadata{}, false, fmt.Errorf("completed backup pod has no containers")
+	return jobCompletionLog{}, fmt.Errorf("completed backup pod has no containers")
 }
 
 // newestSucceededJobPod returns the most recently created Succeeded pod that
@@ -2035,34 +2065,115 @@ func newestSucceededJobPod(pods []corev1.Pod, job *batchv1.Job) *corev1.Pod {
 	return chosen
 }
 
-func (r *MysqlBackupReconciler) tailOneContainer(ctx context.Context, namespace, podName, container string) (dumpCompletionMetadata, bool, error) {
+func (r *MysqlBackupReconciler) tailOneContainer(ctx context.Context, namespace, podName, container string) (jobCompletionLog, error) {
 	req := r.Clientset.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{
 		Container: container,
-		TailLines: ptr64(50),
+		TailLines: ptr64(completionLogTailLines),
 	})
 	stream, err := req.Stream(ctx)
 	if err != nil {
-		return dumpCompletionMetadata{}, false, fmt.Errorf("read backup completion logs: %w", err)
+		return jobCompletionLog{}, fmt.Errorf("read backup completion logs: %w", err)
 	}
 	defer func() { _ = stream.Close() }()
-	var last dumpCompletionMetadata
-	found := false
-	bounded := &io.LimitedReader{R: stream, N: 64*1024 + 1}
-	sc := bufio.NewScanner(bounded)
-	sc.Buffer(make([]byte, 4096), 64*1024+1)
-	for sc.Scan() {
-		if meta, hit := parseDumpCompleteLine(sc.Text()); hit {
-			last = meta
-			found = true
+	return scanJobCompletionLog(stream)
+}
+
+// scanJobCompletionLog parses a completion log tail within the read bounds.
+// An inventory line is kept only after a completion sentinel and only for
+// its location, so a line is never matched to another completion.
+//
+// The completion sentinel and the inventory are independent records: a
+// line over completionLogMaxLine is skipped, and the read stops at
+// completionLogReadLimit, but a sentinel parsed before that stands, and
+// only the inventory it hid is reported as not read (schemasNote). Without
+// a sentinel, output over a bound is an error, because the sentinel may be
+// in what was not read. A stream that breaks is an error either way: the
+// read is retried.
+func scanJobCompletionLog(stream io.Reader) (jobCompletionLog, error) {
+	var out jobCompletionLog
+	br := bufio.NewReaderSize(&io.LimitedReader{R: stream, N: completionLogReadLimit + 1}, 4096)
+	var overLine, overRead bool
+	consumed := 0
+	for eof := false; !eof; {
+		line, n, tooLong, err := readBoundedLine(br, completionLogMaxLine)
+		if err != nil && err != io.EOF {
+			return jobCompletionLog{}, fmt.Errorf("scan backup completion logs: %w", err)
+		}
+		eof = err == io.EOF
+		if consumed += n; consumed > completionLogReadLimit {
+			// The limit cut this line, or it lies past the limit.
+			overRead = true
+			break
+		}
+		if tooLong {
+			overLine = true
+			if out.found {
+				out.schemasNote = "a log line after the completion sentinel was over the read bound"
+			}
+			continue
+		}
+		text := string(line)
+		if meta, hit := parseDumpCompleteLine(text); hit {
+			out.complete, out.found, out.schemas, out.schemasNote = meta, true, nil, ""
+			continue
+		}
+		if !out.found || !backupmeta.IsDumpSchemasLine(text) {
+			continue
+		}
+		switch inv, hit := backupmeta.ParseDumpSchemas(text); {
+		case !hit:
+			out.schemasNote = "the schema inventory line after the completion sentinel was malformed"
+		case inv.Location != out.complete.Location:
+			out.schemasNote = "the schema inventory line after the completion sentinel names another location"
+		default:
+			out.schemas, out.schemasNote = &inv, ""
 		}
 	}
-	if err := sc.Err(); err != nil {
-		return dumpCompletionMetadata{}, false, fmt.Errorf("scan backup completion logs: %w", err)
+	switch {
+	case out.found:
+		// The record was read whole; what follows it cannot unmake it.
+		if overRead && out.schemas == nil {
+			out.schemasNote = "the log after the completion sentinel was over the read limit"
+		}
+		return out, nil
+	case overRead:
+		return jobCompletionLog{}, fmt.Errorf("backup completion logs exceeded read limit")
+	case overLine:
+		return jobCompletionLog{}, fmt.Errorf("scan backup completion logs: a line exceeded %d bytes", completionLogMaxLine)
 	}
-	if bounded.N == 0 {
-		return dumpCompletionMetadata{}, false, fmt.Errorf("backup completion logs exceeded read limit")
+	return out, nil
+}
+
+// readBoundedLine reads one line without its terminator. A line longer
+// than limit is consumed to its end and reported as tooLong, without its
+// bytes. The last line of the stream is returned with io.EOF. n is the
+// number of bytes consumed.
+func readBoundedLine(br *bufio.Reader, limit int) (line []byte, n int, tooLong bool, err error) {
+	for {
+		var chunk []byte
+		chunk, err = br.ReadSlice('\n')
+		n += len(chunk)
+		if !tooLong {
+			// One byte over the limit is kept for the terminator.
+			if len(line)+len(chunk) > limit+2 {
+				tooLong, line = true, nil
+			} else {
+				line = append(line, chunk...)
+			}
+		}
+		switch {
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case err != nil && err != io.EOF:
+			return nil, n, false, err
+		}
+		if !tooLong {
+			if line = bytes.TrimRight(line, "\r\n"); len(line) > limit {
+				tooLong, line = true, nil
+			}
+		}
+		return line, n, tooLong, err
 	}
-	return last, found, nil
 }
 
 func ptr64(v int64) *int64 { return &v }

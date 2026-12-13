@@ -50,6 +50,14 @@ spec:
       name: Size
       priority: 1
       type: string
+    - jsonPath: .status.dump.schemaCount
+      name: Schemas
+      priority: 1
+      type: integer
+    - jsonPath: .status.dump.inventory
+      name: Inventory
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -350,6 +358,98 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              dump:
+                description: |-
+                  Dump describes what the producing dump contains: the schema filters
+                  it ran with, the consistency mode mysqlsh reported, and the schema
+                  inventory its own metadata lists. It is recorded once the backup
+                  succeeded, from the producing Job and the metadata of the attempt
+                  that produced the artifact; absent on a backup
+                  that did not succeed or that completed before the field existed,
+                  which means unknown. Read coverage from it, not from the profile's
+                  current dump settings, which may have been edited since.
+                properties:
+                  consistent:
+                    description: |-
+                      Consistent is the consistent flag mysqlsh recorded in the dump's
+                      @.json: the consistency mode the dump ran with (mysqlsh's
+                      consistent option, on by default). It reports the mode mysqlsh used,
+                      not a verification of the result; see GtidExecutedInconsistent.
+                      Absent when unknown.
+                    type: boolean
+                  filters:
+                    description: |-
+                      Filters are the schema filters the producing Job dumped with: the
+                      ones in the backup stamp it pinned (which the artifact's stamp
+                      records), as its containers received them, and only when they agree
+                      with the options the Job handed mysqlsh. Present with both lists
+                      empty for a dump of every schema. Absent means unknown: the Job
+                      pinned no stamp, its filters depend on environment the operator
+                      cannot reconstruct, or the stamp and the dump options disagree.
+                    properties:
+                      excludeSchemas:
+                        description: ExcludeSchemas is the dump's excludeSchemas;
+                          empty for none.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      includeSchemas:
+                        description: IncludeSchemas is the dump's includeSchemas;
+                          empty for none.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
+                  gtidExecutedInconsistent:
+                    description: |-
+                      GtidExecutedInconsistent is the gtidExecutedInconsistent flag
+                      mysqlsh recorded in the dump's @.json: true when mysqlsh could not
+                      guarantee that the gtidExecuted it recorded matches the dumped
+                      data. It is a separate observation from Consistent, and a dump can
+                      carry both as true; a point-in-time restore refuses a dump with it
+                      set (PITRBackupInconsistent). Absent when unknown.
+                    type: boolean
+                  inventory:
+                    description: |-
+                      Inventory says how much of the dump's schema list Schemas holds:
+                      Complete (every schema the dump contains), Truncated (the first
+                      names in byte order of a list over the bounds; a schema not listed
+                      may still be in the dump) or Unknown (the list could not be read or
+                      could not be tied to the producing attempt; InventoryMessage says
+                      why).
+                    enum:
+                    - Complete
+                    - Truncated
+                    - Unknown
+                    type: string
+                  inventoryMessage:
+                    description: InventoryMessage explains an Unknown inventory.
+                    maxLength: 1024
+                    type: string
+                  schemaCount:
+                    description: |-
+                      SchemaCount is the number of schemas the dump contains, also when
+                      Schemas is truncated. Absent when the inventory is Unknown.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  schemas:
+                    description: |-
+                      Schemas lists the schemas the dump's own metadata (mysqlsh's @.json
+                      of the attempt that produced the artifact) says it contains, sorted
+                      by byte order. Only an Inventory of Complete proves that a schema missing
+                      from it is not in the dump.
+                    items:
+                      maxLength: 64
+                      type: string
+                    maxItems: 1000
+                    type: array
+                    x-kubernetes-list-type: atomic
+                required:
+                - inventory
+                type: object
               encryption:
                 description: |-
                   Encryption attributes the artifact's encryption: Passphrase when the
@@ -503,6 +603,14 @@ spec:
       type: string
     - jsonPath: .status.size
       name: Size
+      priority: 1
+      type: string
+    - jsonPath: .status.dump.schemaCount
+      name: Schemas
+      priority: 1
+      type: integer
+    - jsonPath: .status.dump.inventory
+      name: Inventory
       priority: 1
       type: string
     - jsonPath: .metadata.creationTimestamp
@@ -807,6 +915,98 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              dump:
+                description: |-
+                  Dump describes what the producing dump contains: the schema filters
+                  it ran with, the consistency mode mysqlsh reported, and the schema
+                  inventory its own metadata lists. It is recorded once the backup
+                  succeeded, from the producing Job and the metadata of the attempt
+                  that produced the artifact; absent on a backup
+                  that did not succeed or that completed before the field existed,
+                  which means unknown. Read coverage from it, not from the profile's
+                  current dump settings, which may have been edited since.
+                properties:
+                  consistent:
+                    description: |-
+                      Consistent is the consistent flag mysqlsh recorded in the dump's
+                      @.json: the consistency mode the dump ran with (mysqlsh's
+                      consistent option, on by default). It reports the mode mysqlsh used,
+                      not a verification of the result; see GtidExecutedInconsistent.
+                      Absent when unknown.
+                    type: boolean
+                  filters:
+                    description: |-
+                      Filters are the schema filters the producing Job dumped with: the
+                      ones in the backup stamp it pinned (which the artifact's stamp
+                      records), as its containers received them, and only when they agree
+                      with the options the Job handed mysqlsh. Present with both lists
+                      empty for a dump of every schema. Absent means unknown: the Job
+                      pinned no stamp, its filters depend on environment the operator
+                      cannot reconstruct, or the stamp and the dump options disagree.
+                    properties:
+                      excludeSchemas:
+                        description: ExcludeSchemas is the dump's excludeSchemas;
+                          empty for none.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      includeSchemas:
+                        description: IncludeSchemas is the dump's includeSchemas;
+                          empty for none.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    type: object
+                  gtidExecutedInconsistent:
+                    description: |-
+                      GtidExecutedInconsistent is the gtidExecutedInconsistent flag
+                      mysqlsh recorded in the dump's @.json: true when mysqlsh could not
+                      guarantee that the gtidExecuted it recorded matches the dumped
+                      data. It is a separate observation from Consistent, and a dump can
+                      carry both as true; a point-in-time restore refuses a dump with it
+                      set (PITRBackupInconsistent). Absent when unknown.
+                    type: boolean
+                  inventory:
+                    description: |-
+                      Inventory says how much of the dump's schema list Schemas holds:
+                      Complete (every schema the dump contains), Truncated (the first
+                      names in byte order of a list over the bounds; a schema not listed
+                      may still be in the dump) or Unknown (the list could not be read or
+                      could not be tied to the producing attempt; InventoryMessage says
+                      why).
+                    enum:
+                    - Complete
+                    - Truncated
+                    - Unknown
+                    type: string
+                  inventoryMessage:
+                    description: InventoryMessage explains an Unknown inventory.
+                    maxLength: 1024
+                    type: string
+                  schemaCount:
+                    description: |-
+                      SchemaCount is the number of schemas the dump contains, also when
+                      Schemas is truncated. Absent when the inventory is Unknown.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  schemas:
+                    description: |-
+                      Schemas lists the schemas the dump's own metadata (mysqlsh's @.json
+                      of the attempt that produced the artifact) says it contains, sorted
+                      by byte order. Only an Inventory of Complete proves that a schema missing
+                      from it is not in the dump.
+                    items:
+                      maxLength: 64
+                      type: string
+                    maxItems: 1000
+                    type: array
+                    x-kubernetes-list-type: atomic
+                required:
+                - inventory
+                type: object
               encryption:
                 description: |-
                   Encryption attributes the artifact's encryption: Passphrase when the

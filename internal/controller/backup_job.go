@@ -301,7 +301,11 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 	if err != nil {
 		return nil, fmt.Errorf("backup job: marshal stamp template: %w", err)
 	}
-	stampEnv := corev1.EnvVar{Name: "BLOODRAVEN_BACKUP_STAMP", Value: string(stampJSON)}
+	// Schema names may hold "$": the kubelet expands EnvVar.Value, so the
+	// JSON is escaped to reach the stamp, mysqlsh and status.dump.filters
+	// as the profile wrote it (backupJobDumpFilters reads it back).
+	stampEnv := corev1.EnvVar{Name: "BLOODRAVEN_BACKUP_STAMP", Value: literalArtifactEnvValue(string(stampJSON))}
+	dumpOptsEnv := corev1.EnvVar{Name: "BLOODRAVEN_DUMP_OPTIONS", Value: literalArtifactEnvValue(dumpOptsJSON)}
 	toolVolume := corev1.Volume{
 		Name:         "bloodraven-tools",
 		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
@@ -354,7 +358,7 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		envVars = append(envVars, corev1.EnvVar{Name: "HOME", Value: mysqlshHomeMountPath})
 		envVars = append(envVars, corev1.EnvVar{Name: "BLOODRAVEN_OUTPUT_URL", Value: outputURL})
 		envVars = append(envVars, storageEnv...)
-		envVars = append(envVars, corev1.EnvVar{Name: "BLOODRAVEN_DUMP_OPTIONS", Value: dumpOptsJSON})
+		envVars = append(envVars, dumpOptsEnv)
 		if awsCredsMount != nil {
 			envVars = append(envVars, corev1.EnvVar{
 				Name: "BLOODRAVEN_AWS_CREDS_DIR", Value: backupAWSCredsMountPath,
@@ -367,6 +371,10 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 			corev1.EnvVar{Name: "TZ", Value: "UTC"},
 			stampEnv,
 			corev1.EnvVar{Name: "BLOODRAVEN_STAMP_TOOL", Value: backupStampToolMountPath + "/bloodraven"},
+			// The installed tool reports the schema inventory with its
+			// end step (issue #373). dump.py is shared with Jobs built
+			// by earlier releases, whose tool does not know the flags.
+			corev1.EnvVar{Name: "BLOODRAVEN_DUMP_INVENTORY", Value: "1"},
 		)
 		stampContainer.Env = append(stampContainer.Env, corev1.EnvVar{Name: "BLOODRAVEN_STAMP_TOOL_DIR", Value: backupStampToolMountPath})
 		stampContainer.VolumeMounts = append(stampContainer.VolumeMounts, corev1.VolumeMount{Name: "bloodraven-tools", MountPath: backupStampToolMountPath})
@@ -439,7 +447,7 @@ func BuildBackupJob(in BackupJobInputs) (*batchv1.Job, error) {
 		dumpEnv := append([]corev1.EnvVar{}, baseEnv...)
 		dumpEnv = append(dumpEnv,
 			corev1.EnvVar{Name: "HOME", Value: mysqlshHomeMountPath},
-			corev1.EnvVar{Name: "BLOODRAVEN_DUMP_OPTIONS", Value: dumpOptsJSON},
+			dumpOptsEnv,
 			// Override to a local staging path; the uploader reads
 			// from here and does the actual storage write.
 			corev1.EnvVar{Name: "BLOODRAVEN_STORAGE_TYPE", Value: "PVC"},
