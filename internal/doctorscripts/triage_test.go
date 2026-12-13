@@ -480,3 +480,29 @@ func TestTriageShowsPromotionWatermarkReference(t *testing.T) {
 		})
 	}
 }
+
+// TestTriageReportsAttributedCauses pins that triage.sh lists
+// status.topologyProblems (#366), naming a cause of the whole group, and
+// the standing clone failure from status.bootstrapFailure.
+func TestTriageReportsAttributedCauses(t *testing.T) {
+	e := newRuleEnv(t)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", "{}", false)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath=*topologyProblems*",
+		"Degraded/SplitBrain@\nDegraded/ReplicationError@dc2\n", false)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath=*bootstrapFailure*",
+		"dc2 (reclone, 2026-12-12T10:00:00Z): clone plugin error", false)
+	out, err := e.run(t, scriptPath("triage.sh"), "-n", "orders", "lion")
+	if err != nil {
+		t.Fatalf("triage.sh failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"Attributed causes (status.topologyProblems",
+		"  Degraded/SplitBrain@(group)",
+		"  Degraded/ReplicationError@dc2",
+		"Standing clone failure (status.bootstrapFailure, kept across operator restarts): dc2 (reclone, 2026-12-12T10:00:00Z): clone plugin error",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("triage output lacks %q:\n%s", want, out)
+		}
+	}
+}

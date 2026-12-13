@@ -63,6 +63,14 @@ kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jso
     # lists candidates with the fields the waiver reads; the deployment
     # API GET (stable, unstableReason, nonActiveRecovery) is the answer.
     admitDuringNonActiveRecovery: (.spec.deployment.admitDuringNonActiveRecovery // false),
+    # The waiver reads the attribution of every cause by the operator (#366).
+    # It waives nothing while the block is absent, truncated, older than
+    # metadata.generation or no longer matches its digest; the GET answers.
+    generation: .metadata.generation,
+    topologyProblems: (.status.topologyProblems // null),
+    bootstrapFailure: (.status.bootstrapFailure // null),
+    cloneAttemptsWithoutOutcome: ((.metadata.annotations // {})["bloodraven.shipstream.io/clone-server-uuid"] // null
+        | if . == null then [] else (try (fromjson | keys) catch ["<unreadable>"]) end),
     nonActiveSites: (.status.activeSite as $active | (.status.restoreReclones.pending // []) as $reclone |
         [.status.sites[]? | select(.name != $active) | {name, state, lastProbeAnswer, replication, replicationError, recoveryState,
             divergenceDetectedBy, divergentGtid, lostComparedTo, sourceConvergenceState, sourceConvergenceReason,
@@ -72,8 +80,8 @@ kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jso
 echo "Degraded reason RestoreReclonePending (restoreReclones.pending non-empty) keeps the deployment API unstable until the post-restore reclones finish or a Held queue is resolved (playbook 20)."
 echo "A non-terminal plannedFailover phase, a planned-failover claim, or a hold (plannedHold non-null: automaticFailoverHeld status=True, status.plannedFailoverHold, or a ManualRecoveryRequired terminal marker) keeps it unstable: unstableReason PlannedFailover for a run in flight or its claim, AutomaticFailoverHeld for a hold; a hold needs a human acknowledgement (playbook 38)."
 echo "AwaitingPrimaryObservation holds deployment leases until the operator observes a unique writer or an administrator acknowledges the exact marker. RestoreDamagedPrimary requires repair or explicit acceptance (playbook 22). The deployment API remains authoritative for lease admission."
-echo "Degraded reason BootstrapFailed (a failed clone whose target does not replicate yet) keeps it unstable (unstableReason BootstrapFailed) until the site replicates or a new clone starts."
-echo "With admitDuringNonActiveRecovery=true, the deployment API GET (stable, unstableReason, nonActiveRecovery) is the authoritative answer; nonActiveSites lists candidates. A site is waived only when every default check it fails is waivable (unreachable, not replicating, an old primary's divergence or attributed own loss, being reattached, sourceConvergenceReason ProbeFailed, MutationFailed, GTIDDiverged or OwnTransactionsLost), its lastProbeAnswer is ReadOnly, and a divergentGtid it carries holds none of the active site's server_uuids. Still gating: a writable, Unknown or writable-answering site, restoreReclonePending, SourceMismatch, RestorePeerHold or ActiveProbeFailed, a replicationError on a core follower that is not waived, a clone (bootstrapping True) or BootstrapFailed, and any recovery on the active site (playbook 6)."
+echo "Degraded reason BootstrapFailed (a failed clone whose target does not replicate yet) keeps it unstable (unstableReason BootstrapFailed) until the site replicates, reports another server_uuid, or a new clone starts. bootstrapFailure records it and survives operator restarts."
+echo "With admitDuringNonActiveRecovery=true, the deployment API GET (stable, unstableReason, nonActiveRecovery) is the authoritative answer; nonActiveSites lists candidates. A site is waived only when every default check it fails is waivable (unreachable, not replicating, an old primary's divergence or attributed own loss, being reattached, sourceConvergenceReason ProbeFailed, MutationFailed, GTIDDiverged or OwnTransactionsLost), its lastProbeAnswer is ReadOnly, and a divergentGtid it carries holds none of the active site's server_uuids. Every cause in topologyProblems.items must be lag, a divergence report, or a waivable reason on a waived site; a cause with no site (the whole group), on the active site or on a site that is not waived refuses. Nothing is waived while topologyProblems is absent, truncated, older than generation or stale (the GET then answers with the default reason). Still gating: a writable, Unknown or writable-answering site, restoreReclonePending, SourceMismatch, RestorePeerHold or ActiveProbeFailed, a clone (bootstrapping True), BootstrapFailed, a site listed in cloneAttemptsWithoutOutcome, and any recovery on the active site (playbook 6)."
 
 echo "--- Declared deployment callers ---"
 kubectl get mysqldatabases.shipstream.io -n "$NAMESPACE" -o json | jq --arg group "$MFG_NAME" '
