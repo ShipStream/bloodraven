@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -468,5 +469,45 @@ func TestResetToleratesLocalPathHelperBeforeTakingAnythingDown(t *testing.T) {
 	phases := r.resetPhases()
 	if phases[0].name != "make local-path helper pod tolerate taints" {
 		t.Fatalf("first reset phase = %q, want the local-path helper change before anything is scaled down or deleted", phases[0].name)
+	}
+}
+
+func TestRetryResetStartupFence(t *testing.T) {
+	fenced := &mysqldriver.MySQLError{Number: 1290, Message: "The MySQL server is running with the --super-read-only option so it cannot execute this statement"}
+	otherOption := &mysqldriver.MySQLError{Number: 1290, Message: "The MySQL server is running with the --secure-file-priv option"}
+	denied := &mysqldriver.MySQLError{Number: 1045, Message: "Access denied"}
+	for _, tc := range []struct {
+		name          string
+		first, second error
+		cancel        bool
+		calls         int
+		want          error
+	}{
+		{"success", nil, nil, false, 1, nil},
+		{"startup fence", fenced, nil, false, 2, nil},
+		{"persistent fence", fenced, fenced, false, 2, fenced},
+		{"retry failed", fenced, denied, false, 2, denied},
+		{"other option", otherOption, nil, false, 1, otherOption},
+		{"other error", denied, nil, false, 1, denied},
+		{"cancelled", fenced, nil, true, 1, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			err := retryResetStartupFence(ctx, func() error {
+				calls++
+				if calls == 1 {
+					if tc.cancel {
+						cancel()
+					}
+					return tc.first
+				}
+				return tc.second
+			})
+			if calls != tc.calls || !errors.Is(err, tc.want) {
+				t.Fatalf("calls=%d err=%v, want %d and %v", calls, err, tc.calls, tc.want)
+			}
+		})
 	}
 }
