@@ -440,3 +440,47 @@ func TestMysqlBackupNameRefusesStampSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestPITRBinlogSealSchema(t *testing.T) {
+	ns := "pitr-binlog-seal"
+	ensureNamespace(t, ns)
+	for i, tc := range []struct {
+		age time.Duration
+		ok  bool
+	}{
+		{0, true}, {time.Minute, true}, {168 * time.Hour, true},
+		{59 * time.Second, false}, {169 * time.Hour, false},
+	} {
+		fg := newVerificationFG(ns)
+		fg.Name = fmt.Sprintf("seal-%d", i)
+		fg.Spec.Backup.PITR = &v1beta1.PITRSpec{Enabled: true, ProfileName: "nightly-s3"}
+		if tc.age != 0 {
+			fg.Spec.Backup.PITR.MaxBinlogAge = &metav1.Duration{Duration: tc.age}
+		}
+		err := k8sClient.Create(ctx, fg)
+		if (err == nil) != tc.ok || (!tc.ok && !strings.Contains(err.Error(), "maxBinlogAge")) {
+			t.Fatalf("age %v: create = %v, valid = %v", tc.age, err, tc.ok)
+		}
+		if !tc.ok {
+			continue
+		}
+		now := metav1.Now()
+		fg.Status.BinlogSeal = &v1beta1.BinlogSealStatus{
+			LastAttemptAt: &now,
+			Request: &v1beta1.BinlogSealRequestStatus{
+				ID: "01900000-0000-7000-8000-000000000001", Phase: "AwaitingArchive",
+				StartedAt: now, Site: "iad", File: "mysql-bin.000001", FileToken: "local-token",
+			},
+		}
+		if err := k8sClient.Status().Update(ctx, fg); err != nil {
+			t.Fatal(err)
+		}
+		got := &v1beta1.MysqlFailoverGroup{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: fg.Name}, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.BinlogSeal == nil || got.Status.BinlogSeal.Request == nil || got.Status.BinlogSeal.Request.FileToken != "local-token" {
+			t.Fatalf("seal claim did not round-trip: %+v", got.Status.BinlogSeal)
+		}
+	}
+}

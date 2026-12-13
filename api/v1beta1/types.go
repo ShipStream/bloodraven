@@ -834,6 +834,10 @@ type CredentialsSpec struct {
 
 // MysqlFailoverGroupStatus defines the observed state of MysqlFailoverGroup.
 type MysqlFailoverGroupStatus struct {
+	// BinlogSeal holds the durable on-demand PITR seal receipt and rotation throttle.
+	// +optional
+	BinlogSeal *BinlogSealStatus `json:"binlogSeal,omitempty"`
+
 	// ObservedGeneration is the .metadata.generation the topology manager
 	// has applied: the generation its configuration was built from, or the
 	// newest generation an unchanged configuration was resynchronised
