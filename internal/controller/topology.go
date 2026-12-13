@@ -545,7 +545,24 @@ type TopologyManager struct {
 	// promotion. All protected by mu once running.
 	lastFailoverSequence int64
 	sequencer            *FailoverSequencer
-	cooldownAnchor       time.Time
+	// lastFailoverNameOnly: the record's target was replaced without a
+	// promotion being recorded (namePlannedTargetUnconfirmed: a planned
+	// failover names a target it could not confirm beside the record's
+	// time, watermark and number). The durable copies then hold the same
+	// number and second with the previous target until the status write
+	// lands, by design; renumberAboveForeignFailover does not take that
+	// for another process's record. Cleared when a record is set.
+	// Protected by mu.
+	lastFailoverNameOnly bool
+	// readDurableGroup reads the group uncached for
+	// checkForeignFailover: nil with a nil error when this process does
+	// not lead or the object is another incarnation. Set at startup,
+	// before Run; nil in tests and the simulator.
+	readDurableGroup func(ctx context.Context) (*v1beta1.MysqlFailoverGroup, error)
+	// foreignFailoverChecked is when checkForeignFailover last read the
+	// group (zero: read at the next poll). Protected by mu.
+	foreignFailoverChecked time.Time
+	cooldownAnchor         time.Time
 
 	// lastActiveSite is the last site this process saw or made the group's
 	// unique writable primary-candidate, restored from status.activeSite at
@@ -603,6 +620,31 @@ type TopologyManager struct {
 	promotedSite          string // empty = no pending promotion
 	promotedAt            time.Time
 	promotionGtidExecuted string // GTID set at last promotion
+	// promotionWatermarkUnavailable is why the watermark of the restored
+	// failover record is unknown, "" when it is known: the out-of-band
+	// record names it by reference and the ConfigMap that holds it could
+	// not be read or does not match (failover_watermark_store.go). While
+	// set, promotionGtidExecuted is empty and nothing is promoted
+	// automatically: an older event's watermark must not stand in for it.
+	// promotionWatermarkEvent is the record it belongs to. Cleared when the
+	// watermark is read (retryPromotionWatermark) or a later promotion is
+	// recorded. Protected by mu.
+	promotionWatermarkUnavailable string
+	promotionWatermarkEvent       FailoverRecord
+	// resolvePromotionWatermark re-reads the watermark of event from the
+	// group's durable copies: ok=false with a nil error when the group now
+	// records another event. Set at startup, before Run.
+	resolvePromotionWatermark func(ctx context.Context, event FailoverRecord) (watermark string, ok bool, err error)
+	// promotionWatermarkLogged is when the hold was last logged.
+	promotionWatermarkLogged time.Time
+	// rehydrationRequested is why the manager must be started again from
+	// the group, "" when it need not: the group records another failover
+	// than the one the watermark hold is for, or is another incarnation,
+	// so nothing this manager could read would settle its hold
+	// (retryPromotionWatermark). The runner's sync reads it and restarts
+	// the manager; it is never cleared, the replacement starts without
+	// it. Protected by mu.
+	rehydrationRequested string
 	// groupHasData is sticky once any site is seen with a non-empty GTID
 	// set. It lets the failover picker refuse a wiped (empty) candidate
 	// even when the group has never failed over. Protected by mu.
@@ -1433,28 +1475,111 @@ func (tm *TopologyManager) sequencerLocked() *FailoverSequencer {
 	return tm.sequencer
 }
 
-// renumberAboveForeignFailover handles a number fg holds that this process
-// never gave or saw (FailoverSequenceFloor above the group's sequencer): an
-// operator process that led before this one numbered it, and its write
-// landed after this process restored (a leader that lost its lease with a
-// write in flight). That process's promotions came before this leader's,
-// but its number can be the higher, and every writer would then keep its
-// record over this process's newer one. When the manager's record is one
-// this process recorded (lastFailoverLocal), it takes the next number
-// above and both copies are written again; otherwise the number is only
-// observed, so the next promotion numbers above it. Returns whether it
-// renumbered. Called after a status write, only while this process leads.
-func (tm *TopologyManager) renumberAboveForeignFailover(fg *v1beta1.MysqlFailoverGroup) bool {
-	foreign := FailoverSequenceFloor(fg)
+// foreignFailoverCheckInterval paces checkForeignFailover's uncached read
+// of the group between status writes.
+const foreignFailoverCheckInterval = 10 * time.Second
+
+// checkForeignFailover reads the group uncached and settles a failover
+// record of another operator process that its durable copies would keep
+// over this manager's own (renumberAboveForeignFailover). It runs on every
+// poll, at most once per foreignFailoverCheckInterval, and at once after a
+// status write (force): the late write it looks for can land at any time,
+// also while this manager has nothing to write and no status changes, and
+// the informer cache may not show it yet when a status write returns. A
+// read that fails is tried again at the next poll.
+func (tm *TopologyManager) checkForeignFailover(ctx context.Context, force bool) bool {
+	read := tm.readDurableGroup
+	if read == nil {
+		return false
+	}
 	tm.mu.Lock()
-	seq := tm.sequencerLocked()
-	if foreign <= seq.highest() {
+	if !force && !tm.foreignFailoverChecked.IsZero() && tm.clock.Since(tm.foreignFailoverChecked) < foreignFailoverCheckInterval {
 		tm.mu.Unlock()
 		return false
 	}
-	seq.observe(foreign)
+	tm.foreignFailoverChecked = tm.clock.Now()
+	tm.mu.Unlock()
+	readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
+	defer cancel()
+	fg, err := read(readCtx)
+	if err != nil {
+		tm.mu.Lock()
+		tm.foreignFailoverChecked = time.Time{}
+		tm.mu.Unlock()
+		tm.logger.Debug("could not read the group to check for another process's failover record; retrying at the next poll",
+			"fg", tm.cfg.Name, "error", err)
+		return false
+	}
+	if fg == nil {
+		return false
+	}
+	return tm.renumberAboveForeignFailover(fg)
+}
+
+// renumberAboveForeignFailover settles, for the leader, a failover record
+// of another operator process that the durable copies would keep over this
+// process's own. Three cases, all the work of a process that led before
+// this one and whose write landed after this process restored (a leader
+// that lost its lease with a write in flight):
+//
+//   - fg holds a number this process never gave or saw
+//     (FailoverSequenceFloor above the group's sequencer). That process's
+//     promotions came before this leader's, but its number can be the
+//     higher.
+//   - a durable copy of fg holds another event than the manager's and
+//     orders above it: it carries the same number (each process missed the
+//     other's record) and the later stamp. Equal numbers are ordered by
+//     their stamps, that is by two clocks, and every writer would keep the
+//     other record.
+//   - a durable copy holds another event with the same number and the same
+//     second (another target). Neither is newer by any rule: a reader
+//     takes the status copy, the annotation writer takes whichever was
+//     written last, and so the other process's late write stands in the
+//     copy it reached. Only a strictly higher number settles it.
+//
+// Each copy is judged by itself (safeFailoverRecordCopies): the late write
+// may have reached one of them only, and the record the two copies select
+// together (EffectiveFailoverRecord) can then still be this manager's.
+//
+// The one tie that is not another process's is the manager's own: a
+// planned failover that names a target it could not confirm keeps the
+// record's time, watermark and number (lastFailoverNameOnly), and the
+// copies hold the previous target until the status write lands. It is left
+// alone.
+//
+// When the manager's record is one this process recorded
+// (lastFailoverLocal), it takes the next number above and both copies are
+// written again: the leader's promotion is the latest by definition, and a
+// strictly higher number says so to every reader, whatever the stamps.
+// Otherwise (a restored record, which the late one may well be newer than)
+// the number is only observed, so the next promotion numbers above it. A
+// durable record without a number is left to the time order: a number
+// cannot outrank it (compareFailoverRecords), so renumbering would repeat
+// without effect. Returns whether it renumbered. Called with an uncached
+// read of the group, only while this process leads (checkForeignFailover).
+func (tm *TopologyManager) renumberAboveForeignFailover(fg *v1beta1.MysqlFailoverGroup) bool {
+	foreign := FailoverSequenceFloor(fg)
+	statusRecord, oobRecord, _ := safeFailoverRecordCopies(fg, tm.clock.Now())
+	tm.mu.Lock()
+	seq := tm.sequencerLocked()
 	current := tm.inMemoryFailoverRecordLocked()
-	if !tm.lastFailoverLocal || current.IsZero() {
+	unseen := foreign > seq.highest()
+	seq.observe(foreign)
+	nameOnly := tm.lastFailoverNameOnly
+	conflictsWith := func(durable FailoverRecord) bool {
+		if durable.IsZero() || durable.Sequence == 0 || current.IsZero() || durable.sameEvent(current) {
+			return false
+		}
+		switch c := compareFailoverRecords(durable, current); {
+		case c > 0:
+			return true
+		case c == 0:
+			return durable.Sequence == current.Sequence && !nameOnly
+		}
+		return false
+	}
+	conflict := conflictsWith(statusRecord) || conflictsWith(oobRecord)
+	if (!unseen && !conflict) || !tm.lastFailoverLocal || current.IsZero() {
 		tm.mu.Unlock()
 		return false
 	}
@@ -1477,8 +1602,109 @@ func (tm *TopologyManager) renumberAboveForeignFailover(fg *v1beta1.MysqlFailove
 	tm.mu.Unlock()
 	tm.logger.Warn("renumbered the failover record above a number another operator process gave",
 		"fg", tm.cfg.Name, "target", current.LastFailoverTarget, "lastFailover", current.LastFailover,
-		"sequence", n, "foreignSequence", foreign)
+		"sequence", n, "foreignSequence", max(foreign, statusRecord.Sequence, oobRecord.Sequence))
 	return true
+}
+
+// failoverSequenceFor returns the number of the manager's failover record
+// when it names target, else 0 (no record for target, or an unnumbered
+// one). Must not be called with mu held.
+func (tm *TopologyManager) failoverSequenceFor(target string) int64 {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	if target == "" || tm.lastFailoverTarget != target || tm.lastFailover.IsZero() {
+		return 0
+	}
+	return tm.lastFailoverSequence
+}
+
+// PromotionWatermarkUnavailable returns why the watermark of the restored
+// failover record is unknown and automatic promotion is held, "" when it
+// is not.
+func (tm *TopologyManager) PromotionWatermarkUnavailable() string {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.promotionWatermarkUnavailable
+}
+
+// promotionWatermarkHoldLogInterval paces the log line of a standing
+// watermark hold.
+const promotionWatermarkHoldLogInterval = 5 * time.Minute
+
+// RehydrationRequested returns why the manager asks to be started again
+// from the group's durable state, "" when it does not.
+func (tm *TopologyManager) RehydrationRequested() string {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.rehydrationRequested
+}
+
+// retryPromotionWatermark reads the watermark again while it is
+// unavailable (once per poll). The hold ends here in one way only: the
+// group still records the event the hold is for, and its watermark is
+// read, or no copy carries or names one any more (an administrator removed
+// the reference of that event; resolvePromotionWatermark). The watermark
+// read is then the manager's.
+//
+// Everything else keeps the hold. A read that fails keeps it. A group that
+// records another event, or that is another incarnation, keeps it too:
+// that the hold's event is no longer the recorded one says nothing about
+// which history a candidate must hold, and the manager's authority is the
+// old event's. The manager then asks to be started again from the group
+// (RehydrationRequested), and the restart installs the authority and the
+// watermark of the record the group holds now, or a hold for it. So does a
+// manager whose own record moved on without a watermark (a carried or
+// planned record that had none) while the group still records the held
+// event: the hold stays until the group records what the manager holds.
+func (tm *TopologyManager) retryPromotionWatermark(ctx context.Context) {
+	tm.mu.RLock()
+	why, event, resolve := tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent, tm.resolvePromotionWatermark
+	tm.mu.RUnlock()
+	if why == "" || resolve == nil {
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
+	defer cancel()
+	watermark, ok, err := resolve(readCtx, event)
+	tm.mu.Lock()
+	if tm.promotionWatermarkUnavailable == "" || !tm.promotionWatermarkEvent.sameEvent(event) {
+		tm.mu.Unlock()
+		return
+	}
+	held := func(reason string, err error) {
+		// mu is held; it is released here.
+		logNow := tm.clock.Since(tm.promotionWatermarkLogged) >= promotionWatermarkHoldLogInterval
+		if logNow {
+			tm.promotionWatermarkLogged = tm.clock.Now()
+		}
+		tm.mu.Unlock()
+		if logNow {
+			tm.logger.Error("promotion watermark unavailable; automatic promotion is held",
+				"fg", tm.cfg.Name, "target", event.LastFailoverTarget, "lastFailover", event.LastFailover, "reason", reason, "error", err)
+		}
+	}
+	if err != nil {
+		held(why, err)
+		return
+	}
+	if !ok || !tm.inMemoryFailoverRecordLocked().sameEvent(event) {
+		reason := "the group no longer records the failover whose promotion watermark is unavailable; the manager is started again from the group"
+		if ok {
+			reason = "the manager's failover record is not the one whose promotion watermark is unavailable, and the group does not record it yet"
+		} else if tm.rehydrationRequested == "" {
+			tm.rehydrationRequested = reason
+		}
+		held(reason, errors.New(reason))
+		return
+	}
+	tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = "", FailoverRecord{}
+	tm.promotionGtidExecuted = watermark
+	tm.groupHasData = true
+	// The status copy takes the watermark with the next write.
+	tm.statusWriteFailed = true
+	tm.mu.Unlock()
+	tm.logger.Info("promotion watermark available again; automatic promotion is no longer held for it",
+		"fg", tm.cfg.Name, "target", event.LastFailoverTarget, "lastFailover", event.LastFailover, "installed", true)
 }
 
 // SetFailoverStateRecorder wires the out-of-band anti-flap store. Call once
@@ -1509,10 +1735,6 @@ func (tm *TopologyManager) recordFailover(ctx context.Context, now time.Time, ta
 // exhausted).
 func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, target, promotionGtid, fencedSource string) int64 {
 	rec := FailoverRecord{LastFailover: now, LastFailoverTarget: target, PromotionGtidExecuted: promotionGtid}
-	if len(promotionGtid) > maxPromotionGtidAnnotationBytes {
-		tm.logger.Error("promotion watermark too large for the out-of-band failover record; only the status copy carries it",
-			"fg", tm.cfg.Name, "target", target, "bytes", len(promotionGtid))
-	}
 
 	tm.mu.Lock()
 	tm.authorityEpoch++
@@ -1523,6 +1745,8 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 	tm.nameActiveSiteLocked(target, true)
 	tm.deploymentAuthorityLocked(target)
 	tm.promotionGtidExecuted = promotionGtid
+	// This promotion's watermark replaces the one that could not be read.
+	tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = "", FailoverRecord{}
 	if strings.TrimSpace(promotionGtid) != "" {
 		tm.groupHasData = true
 	}
@@ -1560,6 +1784,7 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 		}
 		tm.lastFailover = now
 		tm.lastFailoverTarget = target
+		tm.lastFailoverNameOnly = false
 		tm.lastFailoverSequence = rec.Sequence
 		tm.lastFailoverLocal = true
 		tm.cooldownAnchor = time.Time{}
@@ -1637,6 +1862,17 @@ func (tm *TopologyManager) flushFailoverState(ctx context.Context, wait bool) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
 	defer cancel()
 	err := tm.failoverState.RecordFailoverState(writeCtx, write)
+	if errors.Is(err, errFailoverWatermarkTooLarge) {
+		// The rest of the record is written, with a reference that says a
+		// watermark exists. Retrying cannot store it, so the write is
+		// done; the status copy is the only durable one, a planned
+		// failover keeps its claim through a status stall
+		// (maybeStallFinish), and a restart that finds the status copy
+		// without it holds promotion.
+		tm.logger.Error("promotion watermark too large for the out-of-band failover record; only the status copy carries it",
+			"fg", tm.cfg.Name, "target", write.LastFailoverTarget, "bytes", len(write.PromotionGtidExecuted))
+		err = nil
+	}
 	if err != nil {
 		tm.logger.Error("out-of-band anti-flap state write failed; retrying every poll",
 			"target", write.LastFailoverTarget, "lastFailover", write.LastFailover, "error", err)
@@ -2442,6 +2678,10 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	// separate admission chains, so one can be denied while the other is
 	// healthy, and each has to heal on its own cadence.
 	tm.flushFailoverState(ctx, false)
+	tm.retryPromotionWatermark(ctx)
+	// Another operator process's late failover record: looked for on the
+	// poll's own cadence, whether or not anything else changed.
+	tm.checkForeignFailover(ctx, false)
 
 	// A new server_uuid is a status change; a moving set is not.
 	identityChanged := awaitSiteSamples()
@@ -3984,7 +4224,18 @@ func (tm *TopologyManager) pickFreshestCandidate(ctx context.Context, candidates
 	tm.mu.RLock()
 	lastPromotionRaw := tm.promotionGtidExecuted
 	groupHasData := tm.groupHasData
+	watermarkUnavailable := tm.promotionWatermarkUnavailable
 	tm.mu.RUnlock()
+	if watermarkUnavailable != "" {
+		// Which candidates hold the last promotion's history cannot be
+		// judged without its watermark, and an older one would pass a
+		// candidate that lacks it.
+		tm.logger.Error("failover picker: refusing every candidate: the last promotion's watermark is unavailable",
+			"fg", tm.cfg.Name, "reason", watermarkUnavailable)
+		for i := range infos {
+			infos[i].ok = false
+		}
+	}
 	for i := range infos {
 		if !infos[i].ok {
 			continue
@@ -6683,8 +6934,14 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	promotedSite := tm.promotedSite
 	lastReassert := tm.lastReassert
 	promotionGtidStr := tm.promotionGtidExecuted
+	watermarkUnavailable := tm.promotionWatermarkUnavailable
 	tm.mu.RUnlock()
 
+	// Without the last promotion's watermark we cannot prove that the
+	// target still has the transactions needed to reopen it for writes.
+	if watermarkUnavailable != "" {
+		return false
+	}
 	// demotionPending takes tm.mu.RLock itself. A queued writer would
 	// block a second read lock while waiting for the first to be released.
 	if !named && target != "" && tm.demotionPending() == target {

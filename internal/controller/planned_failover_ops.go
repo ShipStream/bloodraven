@@ -1261,6 +1261,12 @@ func (p *runnerPlannedTopology) NameUnconfirmedTarget(ref PlannedRunRef) error {
 func (tm *TopologyManager) namePlannedTargetUnconfirmed(target string) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
+	if tm.lastFailoverTarget != target {
+		// The record keeps its time, watermark and number and names another
+		// site: beside the durable copies it is a tie by design, not
+		// another process's record (renumberAboveForeignFailover).
+		tm.lastFailoverNameOnly = true
+	}
 	tm.lastFailoverTarget = target
 	tm.statusWriteFailed = true
 	// The retry replays statusRetrySnapshot, which refreshes the failover
@@ -1319,7 +1325,49 @@ func ownFailoverRecord(fg *v1beta1.MysqlFailoverGroup, rec FailoverRecord, pf *v
 	if !recordNamesRunPromotion(rec, pf) {
 		return false
 	}
-	return sameGTIDText(recordWatermark(fg, rec), *pf.Fence.GtidSet)
+	return recordCarriesWatermark(fg, rec, *pf.Fence.GtidSet) == watermarkSame
+}
+
+// watermarkMatch is how a durable record's watermark compares with a set.
+type watermarkMatch int
+
+const (
+	watermarkNone  watermarkMatch = iota // the record carries no watermark
+	watermarkSame                        // it carries the set
+	watermarkOther                       // it carries another set
+)
+
+// recordCarriesWatermark compares the watermark of the selected record rec
+// with want. A watermark a copy carries inline is compared by value
+// (recordWatermark). One the out-of-band record names by reference
+// (PromotionGtidExecutedRefAnnotation, a set too large for the annotation)
+// is compared by the reference's length and SHA-256 against want's text:
+// the run records its fenced set verbatim, so its own record names exactly
+// that text, and no read of the watermark ConfigMap is needed.
+//
+// A matching reference identifies the record (whose it is, and a mismatch
+// to report); it is not evidence that the watermark is durable. The
+// reference is written also when no object holds the set (a ConfigMap of
+// that name that is not the group's, a set the ConfigMap cannot hold), and
+// the object can be deleted after it was written. What ends a run on the
+// strength of a durable watermark asks runRecordDurable, with the payload
+// read.
+func recordCarriesWatermark(fg *v1beta1.MysqlFailoverGroup, rec FailoverRecord, want string) watermarkMatch {
+	if w := recordWatermark(fg, rec); w != "" {
+		if sameGTIDText(w, want) {
+			return watermarkSame
+		}
+		return watermarkOther
+	}
+	ref, ok, err := failoverWatermarkRefFromAnnotations(fg.GetAnnotations())
+	if err != nil || !ok || ref.Binding != failoverWatermarkBinding(rec.LastFailover, rec.LastFailoverTarget) {
+		return watermarkNone
+	}
+	if ref == newFailoverWatermarkRef(FailoverRecord{LastFailover: rec.LastFailover, LastFailoverTarget: rec.LastFailoverTarget,
+		PromotionGtidExecuted: want}) {
+		return watermarkSame
+	}
+	return watermarkOther
 }
 
 // recordNamesRunPromotion reports whether rec could be the run's own
@@ -1333,9 +1381,10 @@ func recordNamesRunPromotion(rec FailoverRecord, pf *v1beta1.PlannedFailoverStat
 }
 
 // recordWatermark is the watermark of the selected record rec: its own, or,
-// when the selected copy carries none (the §5.3 size guard, or a status
-// write that tied with the annotation but predates its watermark), the
-// other copy's if that copy is the same event.
+// when the selected copy carries none (a set the annotations name by
+// reference, or a status write that tied with the annotation but predates
+// its watermark), the other copy's if that copy is the same event. "" also
+// for a watermark only a reference names: see recordCarriesWatermark.
 func recordWatermark(fg *v1beta1.MysqlFailoverGroup, rec FailoverRecord) string {
 	if rec.PromotionGtidExecuted != "" {
 		return rec.PromotionGtidExecuted
@@ -1367,13 +1416,19 @@ func plannedRecordWatermarkMismatch(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.
 	if !recordedAt.IsZero() && rec.LastFailover.UTC().Truncate(time.Second).After(recordedAt.UTC().Truncate(time.Second)) {
 		return false
 	}
-	w := recordWatermark(fg, rec)
-	return w != "" && !sameGTIDText(w, *pf.Fence.GtidSet)
+	return recordCarriesWatermark(fg, rec, *pf.Fence.GtidSet) == watermarkOther
 }
 
 // runRecordDurable reports whether the run's own failover record
-// {confirmedAt, target, F} is the durable record of fg (read uncached):
-// the selected record is the same event and carries F.
+// {confirmedAt, target, F} is the durable record of fg, watermark
+// included: the selected record is the same event, and a copy of that
+// event holds F itself. fg must be an uncached read, and a watermark its
+// annotations name by reference must have been read from its ConfigMap and
+// placed in fg (failoverWatermarkStore.Resolve, also uncached) by the
+// caller: a reference alone, however well its digest matches F, is not
+// counted (recordCarriesWatermark), so the answer is evidence that a
+// restart finds the watermark: in status beside the same event, inline in
+// the annotations, or in the ConfigMap as it was just read.
 func runRecordDurable(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus, confirmedAt time.Time, now time.Time) bool {
 	if fg == nil || pf == nil || confirmedAt.IsZero() {
 		return false
@@ -1383,7 +1438,11 @@ func runRecordDurable(fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailove
 		return false
 	}
 	want := FailoverRecord{LastFailover: confirmedAt.UTC().Truncate(time.Second), LastFailoverTarget: pf.TargetSite}
-	return rec.sameEvent(want) && ownFailoverRecord(fg, rec, pf)
+	if !rec.sameEvent(want) || !recordNamesRunPromotion(rec, pf) {
+		return false
+	}
+	w := recordWatermark(fg, rec)
+	return w != "" && sameGTIDText(w, *pf.Fence.GtidSet)
 }
 
 // sameGTIDText compares two GTID sets by value, falling back to the text.

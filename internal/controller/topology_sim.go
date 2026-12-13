@@ -408,7 +408,7 @@ func (e *PlannedFailoverEngine) SetRunIDSourceForSim(fn func() string) { e.runID
 // fg exactly as restoreFailoverState does. Call before the first Poll.
 func (tm *TopologyManager) RestoreFailoverStateForSim(fg *v1beta1.MysqlFailoverGroup, rec FailoverStateRecorder) {
 	tm.SetFailoverStateRecorder(rec)
-	tm.restoreFailoverRecordFrom(fg, types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, tm.logger)
+	tm.restoreFailoverRecordFrom(fg, types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, tm.logger, nil)
 }
 
 // RestorePlannedFailoverStateForSim is startManager's planned-failover

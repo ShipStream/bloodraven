@@ -76,10 +76,6 @@ const (
 	// plannedFailoverMarkerRetryInterval paces the retries of a marked
 	// run's terminal status record.
 	plannedFailoverMarkerRetryInterval = 10 * time.Second
-	// plannedFailoverWatermarkAnnotationLimit is the out-of-band watermark's
-	// size guard: a run whose fenced set is larger has no durable watermark
-	// outside status, so the stall release is not available to it.
-	plannedFailoverWatermarkAnnotationLimit = 64 * 1024
 
 	// Pass wall-time bounds (§2.4 step 8), measured from before the pass's
 	// uncached load: the load and every phase step share one budget.
@@ -153,6 +149,13 @@ type PlannedFailoverEngine struct {
 	// Production: the D-46 PITR archive reissue warning
 	// (emitPITRArchiveReissueRisk), which fires only when the two differ.
 	activeSitePersisted func(committed *v1beta1.MysqlFailoverGroup, from string)
+
+	// resolveWatermark returns fg (an uncached read) with the promotion
+	// watermark its out-of-band record names by reference read from its
+	// ConfigMap, uncached, and placed inline (ResolveFailoverWatermark);
+	// fg unchanged, with an error, when it cannot be. nil: a watermark
+	// only a reference names is never counted as durable.
+	resolveWatermark func(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (*v1beta1.MysqlFailoverGroup, error)
 
 	// runIDSource mints run IDs; nil is uuid.NewUUID. The simulator sets
 	// a deterministic one (SetRunIDSourceForSim).
@@ -3426,6 +3429,62 @@ func (e *PlannedFailoverEngine) releaseZombie(ctx context.Context, nn types.Name
 
 // ---------- status stall (§6.4) ----------
 
+// SetFailoverWatermarkResolver gives the engine the read of a promotion
+// watermark that the out-of-band record names by reference: resolve
+// returns its argument with the watermark placed inline, read uncached
+// (ResolveFailoverWatermark). Call before the first Step.
+func (e *PlannedFailoverEngine) SetFailoverWatermarkResolver(resolve func(context.Context, *v1beta1.MysqlFailoverGroup) (*v1beta1.MysqlFailoverGroup, error)) {
+	e.resolveWatermark = resolve
+}
+
+// stallReleaseProven reports whether a Succeeded run may be ended by the
+// terminal marker on base, the uncached read the marker's conditioned write
+// is about to be based on. The marker retires the live block, which until
+// then is itself a record of the promotion and its fenced set (a restart
+// re-derives the confirmation from a Promoting block and records it again),
+// so it is written only on evidence that a restart finds the watermark
+// elsewhere:
+//
+//   - base's failover record is the run's own, and a copy of that event
+//     holds the fenced set itself: status beside the same event, the
+//     annotation inline, or the watermark ConfigMap as read now, uncached,
+//     and proved against the reference (runRecordDurable). A reference
+//     whose digest matches is not that evidence: it may name an object
+//     that was never written or has been deleted.
+//   - or, for a run whose Publishing record is in status, base's failover
+//     record is a later failover (failoverRecordedAfterRun): the run was
+//     released, another promotion replaced its record, and that record's
+//     watermark, not the run's, is what a restart needs.
+//
+// It is asked again for every base: the read before the first attempt and
+// the one after each conflict, because the write that conflicted may be
+// the one that replaced the record or the reference.
+func (e *PlannedFailoverEngine) stallReleaseProven(ctx context.Context, base *v1beta1.MysqlFailoverGroup, cur *v1beta1.PlannedFailoverStatus,
+	confirmedAt time.Time) bool {
+	if base == nil {
+		return false
+	}
+	now := e.clk.Now()
+	if cur.Phase == v1beta1.PlannedFailoverPhasePublishing {
+		if confirmedAt.IsZero() && cur.Promotion != nil && cur.Promotion.ConfirmationTime != nil {
+			confirmedAt = cur.Promotion.ConfirmationTime.Time
+		}
+		// Without the run's confirmation time its own record cannot be told
+		// from a later one, so nothing is concluded from "later".
+		if rec, _, err := EffectiveFailoverRecord(base, now); !confirmedAt.IsZero() && (err == nil || !rec.IsZero()) &&
+			failoverRecordedAfterRun(rec, cur) && !rec.sameEvent(FailoverRecord{LastFailover: confirmedAt, LastFailoverTarget: cur.TargetSite}) {
+			return true
+		}
+	}
+	view := base
+	if e.resolveWatermark != nil {
+		if resolved, err := e.resolveWatermark(ctx, base); err == nil && resolved != nil {
+			view = resolved
+		}
+	}
+	return runRecordDurable(view, cur, confirmedAt, now)
+}
+
 // maybeStallFinish ends the run with a terminal marker once its status
 // writes have failed for plannedFailoverStatusStallDeadline from the
 // durable stall-since time. done=false: keep retrying the status write.
@@ -3454,7 +3513,10 @@ func (e *PlannedFailoverEngine) maybeStallFinish(ctx context.Context, fg *v1beta
 	if m.stallSince.IsZero() || e.clk.Now().Sub(m.stallSince) < deadline || fresh == nil {
 		return 0, false
 	}
-	if len(plannedFenceSet(pf)) > plannedFailoverWatermarkAnnotationLimit {
+	if !failoverWatermarkStorable(plannedFenceSet(pf)) {
+		// The out-of-band record cannot carry this watermark: neither the
+		// annotation (64 KiB) nor the watermark ConfigMap holds it, so the
+		// run has no durable watermark outside status.
 		if m.oversizedLogged {
 			return 0, false
 		}
@@ -3477,24 +3539,29 @@ func (e *PlannedFailoverEngine) maybeStallFinish(ctx context.Context, fg *v1beta
 			end.confirmedAt = p.Promotion.ConfirmationTime.Time
 		}
 	}
-	if end.outcome == v1beta1.PlannedFailoverOutcomeSucceeded && cur.Phase != v1beta1.PlannedFailoverPhasePublishing {
-		// A confirmed run whose Publishing record never committed is ended
-		// by the marker only once its failover record, watermark included,
-		// is durable outside this process (the out-of-band annotation or
-		// the status copy, read back uncached): the marker ends the run, and
-		// a restart restores the watermark only from a durable record.
-		// Until then the live Promoting block is the record: a restart
-		// re-derives the confirmation from it (§7.1 Writable) and records
-		// it again, so status writes simply keep retrying.
+	// A confirmed run is ended by the marker only on evidence that its
+	// failover record, watermark included, is durable outside this process
+	// and outside the block the marker retires (stallReleaseProven): the
+	// marker ends the run, and a restart restores the watermark only from
+	// a durable record. Until then the live block is the record: a restart
+	// re-derives the confirmation from a Promoting block (§7.1 Writable)
+	// and records it again, so status writes simply keep retrying. The
+	// evidence is read for the very object each marker attempt is
+	// conditioned on, the retries after a conflict included.
+	succeeded := end.outcome == v1beta1.PlannedFailoverOutcomeSucceeded
+	notProven := func(check *v1beta1.MysqlFailoverGroup) (time.Duration, bool) {
+		e.noteWatermarkMismatch(ctx, check, cur)
+		if !m.recordWaitLogged {
+			m.recordWaitLogged = true
+			log.FromContext(ctx).Info("planned failover: status stalled, but the promotion's failover record is not durable yet; retrying",
+				"fg", nn.String(), "runId", cur.RunID)
+		}
+		return 0, false
+	}
+	if succeeded {
 		check := e.reload(sctx, fresh)
-		if check == nil || !runRecordDurable(check, cur, end.confirmedAt, e.clk.Now()) {
-			e.noteWatermarkMismatch(ctx, check, cur)
-			if !m.recordWaitLogged {
-				m.recordWaitLogged = true
-				log.FromContext(ctx).Info("planned failover: status stalled, but the promotion's failover record is not durable yet; retrying",
-					"fg", nn.String(), "runId", cur.RunID)
-			}
-			return 0, false
+		if !e.stallReleaseProven(sctx, check, cur, end.confirmedAt) {
+			return notProven(check)
 		}
 		fresh = check
 	}
@@ -3512,6 +3579,10 @@ func (e *PlannedFailoverEngine) maybeStallFinish(ctx context.Context, fg *v1beta
 		}
 		if base = e.reload(sctx, base); base == nil {
 			return plannedRequeueBackoff, true
+		}
+		if succeeded && !e.stallReleaseProven(sctx, base, cur, end.confirmedAt) {
+			m.attemptedMarker = nil
+			return notProven(base)
 		}
 	}
 	if out != WriteCommitted {

@@ -247,6 +247,9 @@ func (r *MysqlFailoverGroupReconciler) plannedFailoverEngine() *PlannedFailoverE
 			reconcilerPlannedSink{r: r}, clk, SimHooks{})
 		e.dragonfly = reconcilerDragonflyOps{r: r}
 		e.admission = leaseAdmissionGuard{r: r}
+		e.SetFailoverWatermarkResolver(func(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (*v1beta1.MysqlFailoverGroup, error) {
+			return ResolveFailoverWatermark(ctx, r.Client, r.APIReader, fg)
+		})
 		if r.Runner != nil {
 			// D-46 on the planned path: when the run's Succeeded write is
 			// the one that moved status.activeSite, the topology status

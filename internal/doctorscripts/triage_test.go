@@ -418,3 +418,65 @@ func TestTriageReportsSealedFirstBootRefusal(t *testing.T) {
 		})
 	}
 }
+
+// A promotion watermark the annotations name by reference is shown with
+// the ConfigMap that holds it, found by the group's UID label and the
+// set's digest. A missing ConfigMap, and one that is not the operator's own
+// copy (not immutable, or not controlled by this group), are called out:
+// both hold automatic promotion (PromotionWatermarkUnavailable). The
+// ConfigMaps the group keeps are counted: the operator deletes none.
+func TestTriageShowsPromotionWatermarkReference(t *testing.T) {
+	const digest = "9f2c0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7"
+	const otherDigest = "1111111111111111111111111111111111111111111111111111111111111111"
+	const uid = "0b9d5d52-3f0e-4f2f-9d0a-6f1f0a3c7e11"
+	const name = "lion-failover-watermark-5c1d2e3f4a5b6c7d8e9f0a1b"
+	const ref = "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath=*promotion-gtid-executed-ref}"
+	const record = "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.lastFailover.time}*failover-sequence}"
+	const list = "get configmap -n orders -l bloodraven.shipstream.io/resource=failover-watermark,bloodraven.shipstream.io/failover-group-uid=" + uid + " -o jsonpath=*"
+	older := "lion-failover-watermark-000000000000000000000000|" + otherDigest + "|true|" + uid + "\n"
+	for _, c := range []struct {
+		name       string
+		refValue   string
+		configMaps string
+		want, deny []string
+	}{
+		{"ConfigMap present", "sha256:" + digest + " 181240 2026-11-05T10:00:00Z dc2", older + name + "|" + digest + "|true|" + uid + "\n",
+			[]string{"Promotion watermark: by reference, 181240 bytes for the failover 2026-11-05T10:00:00Z dc2 (ConfigMap " + name + ")",
+				"Watermark ConfigMaps: 2 kept for this group"},
+			[]string{"cannot be read", "another failover", "not the operator's own copy"}},
+		{"ConfigMap missing", "sha256:" + digest + " 181240 2026-11-05T10:00:00Z dc2", older,
+			[]string{"(ConfigMap not found)", "holds the set sha256:" + digest, "PromotionWatermarkUnavailable", "Watermark ConfigMaps: 1 kept"},
+			[]string{"not the operator's own copy"}},
+		{"ConfigMap not immutable", "sha256:" + digest + " 181240 2026-11-05T10:00:00Z dc2", name + "|" + digest + "||" + uid + "\n",
+			[]string{"ConfigMap " + name + " is not the operator's own copy (immutable=unset", "PromotionWatermarkUnavailable"}, []string{"cannot be read"}},
+		{"ConfigMap controlled by another object", "sha256:" + digest + " 181240 2026-11-05T10:00:00Z dc2", name + "|" + digest + "|true|someone-else\n",
+			[]string{"ConfigMap " + name + " is not the operator's own copy (immutable=true, controller owner uid=someone-else"}, []string{"cannot be read"}},
+		{"reference of an earlier failover", "sha256:" + digest + " 181240 2026-11-04T10:00:00Z dc1", "",
+			[]string{"names another failover than the annotations record"}, []string{"cannot be read", "Watermark ConfigMaps:"}},
+		{"no reference", "", older, []string{"Watermark ConfigMaps: 1 kept"}, []string{"Promotion watermark:"}},
+		{"no reference, no ConfigMaps", "", "", nil, []string{"Promotion watermark:", "Watermark ConfigMaps:"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newRuleEnv(t)
+			e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", "{}", false)
+			e.rule(t, record, "|||2026-11-05T10:00:00Z|dc2|1 2026-11-05T10:00:00Z dc2", false)
+			e.rule(t, ref, c.refValue, false)
+			e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.metadata.uid}", uid, false)
+			e.rule(t, list, c.configMaps, false)
+			out, err := e.run(t, scriptPath("triage.sh"), "-n", "orders", "lion")
+			if err != nil {
+				t.Fatalf("triage.sh failed: %v\n%s", err, out)
+			}
+			for _, want := range c.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("triage output lacks %q:\n%s", want, out)
+				}
+			}
+			for _, deny := range c.deny {
+				if strings.Contains(out, deny) {
+					t.Errorf("triage output has %q:\n%s", deny, out)
+				}
+			}
+		})
+	}
+}
