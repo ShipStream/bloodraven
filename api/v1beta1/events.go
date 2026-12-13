@@ -244,6 +244,15 @@ const (
 	// runs the launcher ([Server identity after a
 	// clone](/docs/operations/operations#server-identity-after-a-clone)).
 	EventCloneServerUUIDNotRotated = "CloneServerUUIDNotRotated"
+	// The out-of-band failover record names its promotion watermark by
+	// reference (`bloodraven.shipstream.io/promotion-gtid-executed-ref`)
+	// and the ConfigMap that holds it is missing, does not match the
+	// reference, or is not the group's own immutable copy. The operator
+	// promotes no site automatically and does not re-assert a primary
+	// until the watermark can be read again or a planned failover records
+	// a new one. See [The promotion watermark
+	// ConfigMap](/docs/operations/failover#the-promotion-watermark-configmap).
+	EventPromotionWatermarkUnavailable = "PromotionWatermarkUnavailable"
 	// The group's sidecar image (a `spec.sidecar.image` pin, or the
 	// operator's default `BLOODRAVEN_SIDECAR_IMAGE` when it pins none) is
 	// tagged with a different release than the running operator. The two share a rendering contract and are
@@ -633,6 +642,17 @@ const (
 	// the cause clears. No site's image moves meanwhile; the render rolls
 	// out the other settings, keeping each site's image.
 	EventDragonflyUpgradeDeferred = "DragonflyUpgradeDeferred"
+	// A snapshot-restore upgrade run in flight is held and changes nothing
+	// in Dragonfly: with no topology manager naming the active site, the
+	// failover record carries the very sequence the run started with
+	// (`status.dragonfly.upgrade.failoverSequence`) but is not the record
+	// it started with (`failoverBaseline`) and names another site than the
+	// one the run retained. Two operator processes numbered different
+	// failovers alike, so the number does not say which is the later. The
+	// run continues, or is abandoned as `ActiveSiteChanged`, once the
+	// topology manager names the active site or renumbers its record.
+	// Emitted when the cause changes; the run is retried every 2 seconds.
+	EventDragonflyUpgradeHeld = "DragonflyUpgradeHeld"
 )
 
 // Events: Encryption at rest. On: MysqlFailoverGroup.

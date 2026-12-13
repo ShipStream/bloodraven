@@ -7494,6 +7494,18 @@ spec:
                       this field, and sites can run different images while an upgrade
                       runs or after one stopped part way (status.dragonfly.upgrade).
                     type: string
+                  lastPromotionSequence:
+                    description: |-
+                      LastPromotionSequence is the number of the promotion attempt
+                      lastPromotionTime and lastPromotionTarget describe. Every attempt
+                      the operator records takes the stored number plus one, in a write
+                      conditioned on the stored one, so the records are ordered without
+                      comparing the clocks of the operator processes that wrote them.
+                      Absent on a record an operator release from before the field wrote.
+                    format: int64
+                    maximum: 9007199254740991
+                    minimum: 0
+                    type: integer
                   lastPromotionTarget:
                     description: |-
                       LastPromotionTarget is the site promoted in the most recent
@@ -7635,6 +7647,41 @@ spec:
                         description: CompletionTime is set on Succeeded or Failed.
                         format: date-time
                         type: string
+                      failoverBaseline:
+                        description: |-
+                          FailoverBaseline identifies the failover record (the newer of
+                          status.lastFailover and the out-of-band annotations) when the run
+                          started; without a time and a target, there was none. A record with
+                          the sequence failoverSequence is the one the run started with only
+                          when it is this record: two operator processes that each missed the
+                          other's record can give two failovers the same sequence, and a
+                          record with that sequence, another time or target and another site
+                          than activeSite is then neither before nor after the run by its
+                          number. The run changes nothing in Dragonfly while that lasts
+                          (until the topology manager names the active site or renumbers its
+                          record). Absent on a run an operator release from before the field
+                          started; that run compares such a record's time with startTime.
+                        properties:
+                          sequence:
+                            description: |-
+                              Sequence is the failover's number. Every promotion takes the next
+                              number above the highest the group's failover records have held, so
+                              two numbered records are ordered by it, not by the clocks of the
+                              operator processes that stamped them. Absent on a record an operator
+                              release from before the field wrote; such a record is ordered by
+                              time.
+                            format: int64
+                            maximum: 9007199254740991
+                            minimum: 0
+                            type: integer
+                          target:
+                            description: Target is the site the failover promoted.
+                            type: string
+                          time:
+                            description: Time is when the failover was recorded.
+                            format: date-time
+                            type: string
+                        type: object
                       failoverSequence:
                         description: |-
                           FailoverSequence is the highest failover record sequence either
@@ -7661,6 +7708,31 @@ spec:
                         - Succeeded
                         - Failed
                         type: string
+                      promotionBaseline:
+                        description: |-
+                          PromotionBaseline is the Dragonfly promotion record
+                          (status.dragonfly.lastPromotion*) when the run started. Another
+                          record there, for a successful promotion to another site than
+                          activeSite, supersedes the run. Absent on a run an operator release
+                          from before the field started; that run compares lastPromotionTime
+                          with startTime instead.
+                        properties:
+                          sequence:
+                            description: |-
+                              Sequence is status.dragonfly.lastPromotionSequence; absent for a
+                              record an operator release from before that field wrote.
+                            format: int64
+                            maximum: 9007199254740991
+                            minimum: 0
+                            type: integer
+                          target:
+                            description: Target is status.dragonfly.lastPromotionTarget.
+                            type: string
+                          time:
+                            description: Time is status.dragonfly.lastPromotionTime.
+                            format: date-time
+                            type: string
+                        type: object
                       reason:
                         description: Reason is a machine-readable terminal reason.
                         maxLength: 1024
@@ -8329,6 +8401,31 @@ spec:
                             - ReplicaOfNoOne
                             - Skipped
                             type: string
+                          promotionBaseline:
+                            description: |-
+                              PromotionBaseline is the Dragonfly promotion record
+                              (status.dragonfly.lastPromotion*) when the takeover was intended.
+                              Another record there, for a successful promotion to another site
+                              than the run's target, means Dragonfly has moved since the takeover.
+                              Absent on a record an operator release from before the field wrote;
+                              that record compares lastPromotionTime with completionTime instead.
+                            properties:
+                              sequence:
+                                description: |-
+                                  Sequence is status.dragonfly.lastPromotionSequence; absent for a
+                                  record an operator release from before that field wrote.
+                                format: int64
+                                maximum: 9007199254740991
+                                minimum: 0
+                                type: integer
+                              target:
+                                description: Target is status.dragonfly.lastPromotionTarget.
+                                type: string
+                              time:
+                                description: Time is status.dragonfly.lastPromotionTime.
+                                format: date-time
+                                type: string
+                            type: object
                           state:
                             description: DragonflyTakeoverState is the state of the
                               target Dragonfly's takeover.
@@ -17653,6 +17750,18 @@ spec:
                       this field, and sites can run different images while an upgrade
                       runs or after one stopped part way (status.dragonfly.upgrade).
                     type: string
+                  lastPromotionSequence:
+                    description: |-
+                      LastPromotionSequence is the number of the promotion attempt
+                      lastPromotionTime and lastPromotionTarget describe. Every attempt
+                      the operator records takes the stored number plus one, in a write
+                      conditioned on the stored one, so the records are ordered without
+                      comparing the clocks of the operator processes that wrote them.
+                      Absent on a record an operator release from before the field wrote.
+                    format: int64
+                    maximum: 9007199254740991
+                    minimum: 0
+                    type: integer
                   lastPromotionTarget:
                     description: |-
                       LastPromotionTarget is the site promoted in the most recent
@@ -17794,6 +17903,41 @@ spec:
                         description: CompletionTime is set on Succeeded or Failed.
                         format: date-time
                         type: string
+                      failoverBaseline:
+                        description: |-
+                          FailoverBaseline identifies the failover record (the newer of
+                          status.lastFailover and the out-of-band annotations) when the run
+                          started; without a time and a target, there was none. A record with
+                          the sequence failoverSequence is the one the run started with only
+                          when it is this record: two operator processes that each missed the
+                          other's record can give two failovers the same sequence, and a
+                          record with that sequence, another time or target and another site
+                          than activeSite is then neither before nor after the run by its
+                          number. The run changes nothing in Dragonfly while that lasts
+                          (until the topology manager names the active site or renumbers its
+                          record). Absent on a run an operator release from before the field
+                          started; that run compares such a record's time with startTime.
+                        properties:
+                          sequence:
+                            description: |-
+                              Sequence is the failover's number. Every promotion takes the next
+                              number above the highest the group's failover records have held, so
+                              two numbered records are ordered by it, not by the clocks of the
+                              operator processes that stamped them. Absent on a record an operator
+                              release from before the field wrote; such a record is ordered by
+                              time.
+                            format: int64
+                            maximum: 9007199254740991
+                            minimum: 0
+                            type: integer
+                          target:
+                            description: Target is the site the failover promoted.
+                            type: string
+                          time:
+                            description: Time is when the failover was recorded.
+                            format: date-time
+                            type: string
+                        type: object
                       failoverSequence:
                         description: |-
                           FailoverSequence is the highest failover record sequence either
@@ -17820,6 +17964,31 @@ spec:
                         - Succeeded
                         - Failed
                         type: string
+                      promotionBaseline:
+                        description: |-
+                          PromotionBaseline is the Dragonfly promotion record
+                          (status.dragonfly.lastPromotion*) when the run started. Another
+                          record there, for a successful promotion to another site than
+                          activeSite, supersedes the run. Absent on a run an operator release
+                          from before the field started; that run compares lastPromotionTime
+                          with startTime instead.
+                        properties:
+                          sequence:
+                            description: |-
+                              Sequence is status.dragonfly.lastPromotionSequence; absent for a
+                              record an operator release from before that field wrote.
+                            format: int64
+                            maximum: 9007199254740991
+                            minimum: 0
+                            type: integer
+                          target:
+                            description: Target is status.dragonfly.lastPromotionTarget.
+                            type: string
+                          time:
+                            description: Time is status.dragonfly.lastPromotionTime.
+                            format: date-time
+                            type: string
+                        type: object
                       reason:
                         description: Reason is a machine-readable terminal reason.
                         maxLength: 1024
@@ -18488,6 +18657,31 @@ spec:
                             - ReplicaOfNoOne
                             - Skipped
                             type: string
+                          promotionBaseline:
+                            description: |-
+                              PromotionBaseline is the Dragonfly promotion record
+                              (status.dragonfly.lastPromotion*) when the takeover was intended.
+                              Another record there, for a successful promotion to another site
+                              than the run's target, means Dragonfly has moved since the takeover.
+                              Absent on a record an operator release from before the field wrote;
+                              that record compares lastPromotionTime with completionTime instead.
+                            properties:
+                              sequence:
+                                description: |-
+                                  Sequence is status.dragonfly.lastPromotionSequence; absent for a
+                                  record an operator release from before that field wrote.
+                                format: int64
+                                maximum: 9007199254740991
+                                minimum: 0
+                                type: integer
+                              target:
+                                description: Target is status.dragonfly.lastPromotionTarget.
+                                type: string
+                              time:
+                                description: Time is status.dragonfly.lastPromotionTime.
+                                format: date-time
+                                type: string
+                            type: object
                           state:
                             description: DragonflyTakeoverState is the state of the
                               target Dragonfly's takeover.

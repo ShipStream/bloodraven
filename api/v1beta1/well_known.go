@@ -186,7 +186,8 @@ const (
 	// PromotionGtidExecutedAnnotation is the out-of-band copy of the
 	// promotion watermark (status.lastFailover.promotionGtidExecuted),
 	// written with LastFailoverAnnotation and LastFailoverTargetAnnotation.
-	// Omitted above 64 KiB. Ignored unless
+	// A watermark above 64 KiB is stored in a ConfigMap instead and named
+	// by PromotionGtidExecutedRefAnnotation. Ignored unless
 	// PromotionGtidExecutedForAnnotation names the event the other two keys
 	// record.
 	//
@@ -207,6 +208,35 @@ const (
 	// example `2026-11-04T10:00:00Z iad`.
 	// Stability: Operator-owned read-only.
 	PromotionGtidExecutedForAnnotation = "bloodraven.shipstream.io/promotion-gtid-executed-for"
+
+	// PromotionGtidExecutedRefAnnotation names the ConfigMap that holds a
+	// promotion watermark too large for PromotionGtidExecutedAnnotation
+	// (above 64 KiB), with the SHA-256 and length of the GTID set and the
+	// failover event it belongs to. The ConfigMap is immutable, controlled
+	// by the group (its controller owner reference carries the group's
+	// UID) and named `<group>-failover-watermark-<24 hex digits>`, the
+	// digits being the start of the SHA-256 of `<group UID>/<SHA-256 of
+	// the set>`; find it by the labels ResourceLabel=`failover-watermark`
+	// and FailoverGroupUIDLabel and its `sha256` data key. It holds the
+	// set gzip-compressed under binaryData `promotion-gtid-executed.gz`.
+	// Written and deleted in the same patch as LastFailoverAnnotation and
+	// LastFailoverTargetAnnotation, after the ConfigMap exists. A
+	// reference whose event is not the one those two keys record is no
+	// watermark. While the ConfigMap a valid reference names cannot be
+	// read, or is not immutable or not controlled by the group, the
+	// operator promotes no site automatically
+	// (PromotionWatermarkUnavailable); that includes a set the ConfigMap
+	// cannot hold, whose reference is written without one. The operator
+	// never deletes a watermark ConfigMap: one that no reference names any
+	// more stays until Kubernetes garbage-collects it with the group.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: `sha256:<hex> <bytes> <last-failover> <last-failover-target>`
+	// (one space each), for example
+	// `sha256:9f2c…e1 181240 2026-11-04T10:00:00Z iad`.
+	// Stability: Operator-owned read-only.
+	PromotionGtidExecutedRefAnnotation = "bloodraven.shipstream.io/promotion-gtid-executed-ref"
 
 	// FailoverSequenceAnnotation is the out-of-band copy of the failover
 	// record's sequence (status.lastFailover.sequence), bound to its
@@ -656,13 +686,15 @@ const (
 	// Stability: Public.
 	BackupScheduleLabel = "bloodraven.shipstream.io/backup-schedule"
 
-	// ResourceLabel classifies an operator-created Job, CronJob or Secret.
+	// ResourceLabel classifies an operator-created Job, CronJob, Secret or
+	// ConfigMap.
 	//
-	// On: operator-created Jobs, CronJobs and Secrets.
+	// On: operator-created Jobs, CronJobs, Secrets and the failover
+	// watermark ConfigMap.
 	// Writer: operator.
 	// Value: `backup`, `backup-cleanup`, `backup-schedule`, `restore`,
-	// `backup-verification`, `backup-verification-schedule` or
-	// `pitr-archive-check`.
+	// `backup-verification`, `backup-verification-schedule`,
+	// `pitr-archive-check` or `failover-watermark`.
 	// Stability: Operator-owned read-only.
 	ResourceLabel = "bloodraven.shipstream.io/resource"
 

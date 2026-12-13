@@ -188,12 +188,15 @@ func PacedRolloutAuxGroups(namespace, zone string) ([]*v1beta1.MysqlFailoverGrou
 }
 
 // pacedCreateAuxGroups creates the auxiliary groups in zone.
-func pacedCreateAuxGroups(ctx context.Context, env *runner.Env, zone string) error {
+func pacedCreateAuxGroups(ctx context.Context, env *runner.Env, zone string, leaseOverride time.Duration) error {
 	groups, err := PacedRolloutAuxGroups(env.Namespace, zone)
 	if err != nil {
 		return err
 	}
 	for _, fg := range groups {
+		if leaseOverride > 0 {
+			fg.Spec.Sidecar.LeaseTimeout = &metav1.Duration{Duration: leaseOverride}
+		}
 		if err := env.Kube.Controller.Create(ctx, fg); err != nil {
 			return fmt.Errorf("create auxiliary group %s: %w", fg.Name, err)
 		}

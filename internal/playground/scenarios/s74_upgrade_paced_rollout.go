@@ -206,7 +206,7 @@ func s74Prepare(ctx context.Context, env *runner.Env, run *s74Run) error {
 	if err != nil {
 		return err
 	}
-	if err := pacedCreateAuxGroups(ctx, env, zone); err != nil {
+	if err := pacedCreateAuxGroups(ctx, env, zone, 0); err != nil {
 		return err
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 8*time.Minute)

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand"
 	"slices"
 	"strings"
 	"sync"
@@ -1497,9 +1498,11 @@ func TestPF_RestartedUnconfirmedRunNeverNamesOverNewerFailover(t *testing.T) {
 	}
 }
 
-// A run whose watermark exceeds the 64 KiB annotation limit keeps the claim
-// through a status stall: the marker release is not available to it.
-func TestPF_OversizedWatermarkKeepsClaimOnStall(t *testing.T) {
+// A run whose fenced set exceeds the 64 KiB an annotation carries inline is
+// not kept out of the stall release any more (#248): the out-of-band record
+// stores such a watermark in a ConfigMap, so the run ends by the terminal
+// marker like any other and releases its claim.
+func TestPF_LargeWatermarkUsesStallRelease(t *testing.T) {
 	h := newPFHarness(t, pfOpts{})
 	var parts []string
 	for i := range 1800 {
@@ -1511,18 +1514,48 @@ func TestPF_OversizedWatermarkKeepsClaimOnStall(t *testing.T) {
 	h.request("dc2")
 	h.runUntil(30, inPhase(v1beta1.PlannedFailoverPhaseWaitingForLag))
 	if pf := h.pf(); pf.Fence == nil || pf.Fence.GtidSet == nil || len(*pf.Fence.GtidSet) <= 64*1024 {
-		t.Fatalf("setup: watermark is not oversized (%d bytes)", len(*h.pf().Fence.GtidSet))
+		t.Fatalf("setup: watermark is not above the inline limit (%d bytes)", len(*h.pf().Fence.GtidSet))
 	}
+	runID := h.pf().RunID
+	h.store.DenyStatus(1 << 20)
+	for range 10 {
+		h.clk.Advance(30 * time.Second)
+		h.pass()
+	}
+	if id, _, ok := h.held(); ok && id == runID {
+		t.Fatal("a run with a large fenced set kept its claim through a status stall")
+	}
+	if !strings.Contains(h.store.Object().GetAnnotations()[v1beta1.PlannedFailoverTerminalAnnotation], runID) {
+		t.Fatal("a run with a large fenced set did not end with a terminal marker")
+	}
+}
+
+// Only a fenced set that fits neither the annotation nor the watermark
+// ConfigMap (about 900 KiB compressed) keeps the claim through a status
+// stall: such a run has no durable watermark outside status.
+func TestPF_UnstorableWatermarkKeepsClaimOnStall(t *testing.T) {
+	h := newPFHarness(t, pfOpts{})
+	r := rand.New(rand.NewSource(248))
+	parts := make([]string, 0, 70000)
+	for range 70000 {
+		parts = append(parts, fmt.Sprintf("%08x-%04x-%04x-%04x-%012x:1-%d", r.Uint32(), r.Intn(1<<16), r.Intn(1<<16), r.Intn(1<<16),
+			r.Int63n(1<<48), r.Intn(1<<30)+2))
+	}
+	huge := strings.Join(parts, ",")
+	h.src.setGtidExecuted(huge)
+	h.tgt.setGtidExecuted(pfUUIDA + ":1-1") // lags: the run waits in WaitingForLag
+	h.request("dc2")
+	h.runUntil(30, inPhase(v1beta1.PlannedFailoverPhaseWaitingForLag))
 	h.store.DenyStatus(1 << 20)
 	for range 10 {
 		h.clk.Advance(30 * time.Second)
 		h.pass()
 	}
 	if id, _, ok := h.held(); !ok || id != h.pf().RunID {
-		t.Fatal("an oversized-watermark run released its claim on a status stall")
+		t.Fatal("a run whose watermark has no durable out-of-band copy released its claim on a status stall")
 	}
 	if strings.Contains(h.store.Object().GetAnnotations()[v1beta1.PlannedFailoverTerminalAnnotation], h.pf().RunID) {
-		t.Fatal("an oversized-watermark run ended with a terminal marker")
+		t.Fatal("a run whose watermark has no durable out-of-band copy ended with a terminal marker")
 	}
 }
 

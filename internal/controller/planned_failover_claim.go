@@ -634,6 +634,11 @@ func CarryRetiredFailoverRecord(tm, old *TopologyManager) bool {
 type RetiredFailoverRecord struct {
 	FailoverRecord
 	Local bool
+	// WatermarkUnavailable is why the record's promotion watermark is
+	// unknown (TopologyManager.promotionWatermarkUnavailable), "" when it
+	// is known or the record has none: the manager that takes the record
+	// takes the hold with it.
+	WatermarkUnavailable string
 }
 
 // KeepNewerRetiredFailover replaces *stash with rec when rec is newer by the
@@ -647,6 +652,9 @@ func KeepNewerRetiredFailover(stash **RetiredFailoverRecord, rec RetiredFailover
 	}
 	cur := **stash
 	cur.FailoverRecord = mergeFailoverRecord(cur.FailoverRecord, rec.FailoverRecord, tieKeepsStored)
+	if cur.PromotionGtidExecuted != "" {
+		cur.WatermarkUnavailable = ""
+	}
 	*stash = &cur
 }
 
@@ -658,7 +666,11 @@ func (tm *TopologyManager) retiredFailoverRecord() (RetiredFailoverRecord, bool)
 	if tm.lastFailover.IsZero() || tm.lastFailoverTarget == "" {
 		return RetiredFailoverRecord{}, false
 	}
-	return RetiredFailoverRecord{FailoverRecord: tm.inMemoryFailoverRecordLocked(), Local: tm.lastFailoverLocal}, true
+	rec := RetiredFailoverRecord{FailoverRecord: tm.inMemoryFailoverRecordLocked(), Local: tm.lastFailoverLocal}
+	if rec.PromotionGtidExecuted == "" && tm.promotionWatermarkEvent.sameEvent(rec.FailoverRecord) {
+		rec.WatermarkUnavailable = tm.promotionWatermarkUnavailable
+	}
+	return rec, true
 }
 
 // failoverRecordSnapshot is tm's in-memory failover record.
@@ -707,6 +719,7 @@ func (tm *TopologyManager) carryFailoverRecord(rec RetiredFailoverRecord) bool {
 		return false
 	}
 	tm.lastFailover, tm.lastFailoverTarget = rec.LastFailover, rec.LastFailoverTarget
+	tm.lastFailoverNameOnly = false
 	tm.lastFailoverSequence = rec.Sequence
 	tm.lastFailoverLocal = rec.Local
 	tm.cooldownAnchor = time.Time{}
@@ -714,6 +727,16 @@ func (tm *TopologyManager) carryFailoverRecord(rec RetiredFailoverRecord) bool {
 	if rec.PromotionGtidExecuted != "" {
 		tm.promotionGtidExecuted = rec.PromotionGtidExecuted
 		tm.groupHasData = true
+		// A newer record with its own watermark replaces the one that
+		// could not be read.
+		tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = "", FailoverRecord{}
+	} else if rec.WatermarkUnavailable != "" {
+		// The retired manager did not know this record's watermark either:
+		// the watermark this manager restored is another event's, and must
+		// not stand in for it.
+		tm.promotionGtidExecuted = ""
+		tm.groupHasData = true
+		tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = rec.WatermarkUnavailable, rec.FailoverRecord
 	}
 	tm.deploymentAuthorityLocked(rec.LastFailoverTarget)
 	desired := rec.FailoverRecord
@@ -775,10 +798,14 @@ func (tm *TopologyManager) applyPlannedPromotionLocked(confirmedAt time.Time, ta
 		tm.lastFailoverSequence = seq
 	}
 	tm.lastFailover, tm.lastFailoverTarget = run.LastFailover, target
+	tm.lastFailoverNameOnly = false
 	tm.nameActiveSiteLocked(target, true)
 	if watermark != "" {
 		tm.promotionGtidExecuted = watermark
 		tm.groupHasData = true
+		// The run's own watermark: either the same event's, now known, or
+		// a newer event's.
+		tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = "", FailoverRecord{}
 	}
 	return true
 }
