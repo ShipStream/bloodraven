@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
@@ -262,4 +263,34 @@ func (c *SidecarClient) GetKeyringStatus(ctx context.Context) (*KeyringStatus, e
 		return nil, fmt.Errorf("decode keyring status: %w", err)
 	}
 	return &status, nil
+}
+
+// BinlogSealEvidenceTimeout bounds verification of the local and remote streams.
+const BinlogSealEvidenceTimeout = 2 * time.Minute
+
+// GetBinlogSealEvidence reads active-file identity or verifies a sealed file.
+func (c *SidecarClient) GetBinlogSealEvidence(ctx context.Context, file, token string) (*BinlogSealEvidence, error) {
+	target := c.baseURL + "/archiver/seal-evidence"
+	hc := *c.httpClient
+	if file != "" {
+		target += "?" + url.Values{"file": {file}, "token": {token}}.Encode()
+		hc.Timeout = BinlogSealEvidenceTimeout + 2*time.Second
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("seal evidence returned status %d", resp.StatusCode)
+	}
+	var result BinlogSealEvidence
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&result); err != nil {
+		return nil, err
+	}
+	return &result, nil
 }

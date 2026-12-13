@@ -36,6 +36,7 @@ Commands:
   reclone        Trigger a re-clone of a divergent site via annotation
   ack-planned-failover-hold
                  Acknowledge a planned-failover automation hold via annotation
+  seal-binlog    Request a PITR binlog seal or read its JSON receipt
   backup         Create an on-demand MysqlBackup CR for a profile
   keep-backup    Exempt a MysqlBackup from its profile's retention (--release undoes it)
   verify-backup  Create an on-demand MysqlBackupVerification CR
@@ -90,6 +91,8 @@ func run(args []string, stdout, stderr *os.File) error {
 		return runReclone(args[1:], stdout, stderr)
 	case "ack-planned-failover-hold":
 		return runAckPlannedFailoverHold(args[1:], stdout, stderr)
+	case "seal-binlog":
+		return runSealBinlog(args[1:], stdout, stderr)
 	case "backup":
 		return runBackup(args[1:], stdout, stderr)
 	case "keep-backup":
