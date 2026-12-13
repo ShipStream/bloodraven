@@ -200,6 +200,10 @@ type MysqlFailoverGroupReconciler struct {
 	// every retry.
 	dragonflyUpgradeDeferMu   sync.Mutex
 	dragonflyUpgradeDeferNote map[types.NamespacedName]string
+	// dragonflyUpgradeAmbiguityNote is the same for an in-flight upgrade
+	// held on an ambiguous failover record
+	// (noteDragonflyUpgradeAmbiguity). Guarded by dragonflyUpgradeDeferMu.
+	dragonflyUpgradeAmbiguityNote map[types.NamespacedName]string
 
 	// Logger is the operational slog stream. Nil is treated as discard
 	// so existing tests that construct the reconciler without a logger

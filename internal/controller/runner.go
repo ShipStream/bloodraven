@@ -331,8 +331,28 @@ func (r *TopologyManagerRunner) EnqueueDragonflyFollowUp(nn types.NamespacedName
 	if df == nil {
 		return false
 	}
-	df.Enqueue(activeSite, previousSite)
+	// Ordered by the number of the record that names activeSite, when the
+	// manager holds one: a later failover elsewhere then supersedes the
+	// follow-up whatever the clocks say.
+	var seq int64
+	r.mu.RLock()
+	mt := r.managers[nn]
+	r.mu.RUnlock()
+	if mt != nil && mt.tm != nil {
+		seq = mt.tm.failoverSequenceFor(activeSite)
+	}
+	df.EnqueueFor(activeSite, previousSite, seq)
 	return true
+}
+
+// noteDragonflyPromotion tells the group's Dragonfly manager of a promotion
+// record another writer of this process stored (the planned failover's
+// takeover), so its next request does not count that record as made after
+// it.
+func (r *TopologyManagerRunner) noteDragonflyPromotion(nn types.NamespacedName, ref v1beta1.DragonflyPromotionRef) {
+	if df := r.dragonflyManager(nn); df != nil {
+		df.notePromotionRecord(ref)
+	}
 }
 
 // ClaimPlannedFailover asks the group's topology manager for the
@@ -717,6 +737,10 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 		upgradePaused := dragonflyUpgradeInFlight(dragonflyUpgradeStatus(fg))
 
 		recreated := live && !sameIncarnation(existing.uid, fg.UID)
+		// The group records another failover than the one the manager holds
+		// a watermark hold for (retryPromotionWatermark): the manager is
+		// started again from the group, as after a configuration change.
+		rehydrate := live && existing.tm != nil && existing.tm.RehydrationRequested() != ""
 		if live && existing.tm != nil && !recreated && (needsPrimaryObservation(fg) || !existing.cfg.Equal(cfg)) {
 			view := fg.DeepCopy()
 			if r.apiReader != nil {
@@ -733,7 +757,7 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 				continue
 			}
 		}
-		if live && existing.cfg.Equal(cfg) && !recreated {
+		if live && existing.cfg.Equal(cfg) && !recreated && !rehydrate {
 			existing.tm.SetAutoBootstrapSuppressed(suppress)
 			existing.tm.SetInitRestoreSeed(initRestoreSeedSite(fg))
 			if initRestoreReadyStale(fg) {
@@ -766,6 +790,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			case recreated:
 				r.logger.Info("group recreated, restarting topology manager", "fg", nn,
 					"previousUid", string(existing.uid), "uid", string(fg.UID))
+			case rehydrate && existing.cfg.Equal(cfg):
+				r.logger.Warn("the group's failover record is not the one the topology manager holds; restarting the manager from the group",
+					"fg", nn, "reason", existing.tm.RehydrationRequested())
 			case live:
 				r.logger.Info("config changed, restarting topology manager", "fg", nn)
 			default:
@@ -1393,7 +1420,12 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		return err
 	}
 
-	r.restoreFailoverState(tm, failoverRestoreSource(fg, plannedView), nn)
+	if err := r.restoreFailoverStateFrom(ctx, tm, failoverRestoreSource(fg, plannedView), nn); err != nil {
+		for _, c := range siteMySQL {
+			c.Close()
+		}
+		return err
+	}
 	r.restorePlannedFailoverState(tm, plannedView, nn)
 	if plannedView == nil && prev != nil {
 		// The uncached read failed, so nothing re-derived the planned
@@ -1507,12 +1539,27 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		tm.mu.Lock()
 		tm.statusWriteFailed = err != nil || tm.deploymentEpoch != snap.DeploymentEpoch || tm.topologyGeneration != snap.TopologyGeneration
 		tm.mu.Unlock()
-		if r.LeaderContext().Err() == nil {
-			var fresh v1beta1.MysqlFailoverGroup
-			if r.client.Get(tmCtx, nn, &fresh) == nil {
-				tm.renumberAboveForeignFailover(&fresh)
-			}
+		// The write may have landed beside another process's record.
+		tm.checkForeignFailover(tmCtx, true)
+	}
+	managerUID := fg.UID
+	tm.readDurableGroup = func(ctx context.Context) (*v1beta1.MysqlFailoverGroup, error) {
+		if r.LeaderContext().Err() != nil {
+			return nil, nil
 		}
+		// Uncached: the informer may not have the late write yet.
+		var reader client.Reader = r.client
+		if r.apiReader != nil {
+			reader = r.apiReader
+		}
+		var fresh v1beta1.MysqlFailoverGroup
+		if err := reader.Get(ctx, nn, &fresh); err != nil {
+			return nil, err
+		}
+		if !sameIncarnation(managerUID, fresh.UID) {
+			return nil, nil
+		}
+		return &fresh, nil
 	}
 	// BootstrapStatusCallback updates only the Bootstrapping condition and
 	// status.bootstrapFailure so that unrelated conditions set by the most
@@ -1574,10 +1621,12 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 	// executes it between Ticks, so a stalled old master (a takeover, then
 	// a fallback that waits behind it) never holds up the MySQL poll.
 	if dfMgr != nil {
-		tm.EmergencyFailoverCallback = emergencyDragonflyCallback(dfMgr)
+		tm.EmergencyFailoverCallback = emergencyDragonflyCallback(dfMgr, tm)
 	}
 
-	archiver := r.newPITRArchiverPoller(ctx, fg, nn, buildSidecarClients(fg), prev)
+	sidecars := buildSidecarClients(fg)
+	archiver := r.newPITRArchiverPoller(ctx, fg, nn, sidecars, prev)
+	sealer := r.newBinlogSealWorker(fg, tm, siteMySQL, sidecars)
 	archiver.awaitingRollout = tm.SitesAwaitingRollout
 	archiver.rolloutKnown = tm.specDriftComputed
 	// A reclone waits, bounded, for its recipient's sidecar to archive the
@@ -1637,7 +1686,10 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 
 	go func() {
 		defer close(archiverDone)
+		var workers sync.WaitGroup
+		workers.Go(func() { sealer.run(tmCtx) })
 		archiver.Run(tmCtx)
+		workers.Wait()
 	}()
 
 	if dfMgr != nil {
@@ -1717,9 +1769,17 @@ func (r *TopologyManagerRunner) newPITRArchiverPoller(ctx context.Context, fg *v
 // the Dragonfly manager to follow a MySQL emergency failover. It only
 // queues the request (DragonflyManager.Enqueue, which never blocks), so the
 // MySQL poll never waits for the cache.
-func emergencyDragonflyCallback(dfMgr *DragonflyManager) func(context.Context, string, string) {
+//
+// The request carries the number of the failover record the manager has
+// just recorded for target, so the Dragonfly manager orders it against
+// later decisions by number (supersededPromotionRequest).
+func emergencyDragonflyCallback(dfMgr *DragonflyManager, tm *TopologyManager) func(context.Context, string, string) {
 	return func(_ context.Context, target, oldPrimary string) {
-		dfMgr.Enqueue(target, oldPrimary)
+		var seq int64
+		if tm != nil {
+			seq = tm.failoverSequenceFor(target)
+		}
+		dfMgr.EnqueueFor(target, oldPrimary, seq)
 	}
 }
 
@@ -1737,6 +1797,22 @@ func emergencyDragonflyCallback(dfMgr *DragonflyManager) func(context.Context, s
 // status is exactly the CooldownViolated(restart) window the simulator
 // reproduces.
 func (r *TopologyManagerRunner) restoreFailoverState(tm *TopologyManager, fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName) {
+	ctx, cancel := context.WithTimeout(context.Background(), failoverStateWriteTimeout)
+	defer cancel()
+	if err := r.restoreFailoverStateFrom(ctx, tm, fg, nn); err != nil {
+		r.logger.Error("failover record not restored", "fg", nn.String(), "error", err)
+	}
+}
+
+// restoreFailoverStateFrom is restoreFailoverState with the start's
+// context. A watermark the out-of-band record names by reference is read
+// from its ConfigMap first: a read the API server failed is an error (the
+// start is retried, since restoring without the watermark would judge
+// candidates by an older one), and a ConfigMap that is missing or does not
+// match holds automatic promotion (restoreFailoverRecordFrom) and is
+// announced with a PromotionWatermarkUnavailable Warning.
+func (r *TopologyManagerRunner) restoreFailoverStateFrom(ctx context.Context, tm *TopologyManager, fg *v1beta1.MysqlFailoverGroup,
+	nn types.NamespacedName) error {
 	tm.deploymentLeases = r.deploymentLeases
 	// Wire the store before anything can promote. The annotations it writes
 	// are the second durable copy of the record below, on an API path that
@@ -1745,9 +1821,70 @@ func (r *TopologyManagerRunner) restoreFailoverState(tm *TopologyManager, fg *v1
 	if reader == nil {
 		reader = r.client
 	}
-	tm.SetFailoverStateRecorder(NewAnnotationFailoverStateRecorder(r.client, reader, nn))
+	// Bound to the incarnation the manager is started for: a manager that
+	// outlives its group never writes its record to a group created again
+	// under the name.
+	tm.SetFailoverStateRecorder(NewAnnotationFailoverStateRecorderFor(r.client, reader, nn, fg.UID, tm.clock))
 	tm.SetFailoverSequencer(r.failoverSequencerFor(nn, fg.UID))
-	tm.restoreFailoverRecordFrom(fg, nn, r.logger)
+	view, watermarkErr := fg, error(nil)
+	if r.client != nil {
+		store := newFailoverWatermarkStore(r.client, reader)
+		readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
+		view, watermarkErr = store.Resolve(readCtx, fg)
+		cancel()
+		if watermarkErr != nil && !errors.Is(watermarkErr, errFailoverWatermarkUnavailable) {
+			return fmt.Errorf("read the promotion watermark of %s: %w", nn, watermarkErr)
+		}
+		uid := fg.UID
+		tm.resolvePromotionWatermark = func(ctx context.Context, event FailoverRecord) (string, bool, error) {
+			return resolvePromotionWatermark(ctx, reader, store, nn, uid, event, tm.clock.Now())
+		}
+	}
+	tm.restoreFailoverRecordFrom(view, nn, r.logger, watermarkErr)
+	if why := tm.PromotionWatermarkUnavailable(); why != "" && r.recorder != nil {
+		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventPromotionWatermarkUnavailable,
+			"The promotion watermark of the last failover (to %s) cannot be read: %s. No site is promoted automatically until it can be, "+
+				"or until a planned failover records a new one", tm.promotionWatermarkEvent.LastFailoverTarget, why)
+	}
+	return nil
+}
+
+// resolvePromotionWatermark reads the group uncached and returns the
+// watermark of event from its durable copies: the watermark and ok=true
+// when the group still records event (an empty watermark when no copy
+// carries or names one any more, which is how an administrator gives a
+// lost watermark up: the status copy's then stands in, as for a record
+// that never had one); an error while the reference event's record names
+// cannot be honoured.
+//
+// ok=false with a nil error says the manager's record is not the group's
+// any more: the object of that name is another incarnation (uid), or it
+// records another event. That answers nothing about a watermark: the
+// caller keeps its hold and has the manager started again from the group
+// (retryPromotionWatermark), which installs the authority and the
+// watermark, or the hold, of the record the group holds now.
+func resolvePromotionWatermark(ctx context.Context, reader client.Reader, store *failoverWatermarkStore, nn types.NamespacedName,
+	uid types.UID, event FailoverRecord, now time.Time) (string, bool, error) {
+	var cur v1beta1.MysqlFailoverGroup
+	if err := reader.Get(ctx, nn, &cur); err != nil {
+		return "", false, err
+	}
+	if uid != "" && cur.UID != uid {
+		return "", false, nil
+	}
+	view, resolveErr := store.Resolve(ctx, &cur)
+	statusRecord, oobRecord, _ := safeFailoverRecordCopies(view, now)
+	rec := NewerFailoverRecord(statusRecord, oobRecord)
+	if !rec.sameEvent(event) {
+		return "", false, nil
+	}
+	if rec.PromotionGtidExecuted != "" {
+		return rec.PromotionGtidExecuted, true, nil
+	}
+	if resolveErr != nil {
+		return "", true, resolveErr
+	}
+	return cur.Status.PromotionGtidExecuted(), true, nil
 }
 
 // failoverRestoreSource is the object the failover record is restored
@@ -1767,7 +1904,15 @@ func failoverRestoreSource(fg, view *v1beta1.MysqlFailoverGroup) *v1beta1.MysqlF
 // the observed authority, the watermark and the newer failover record of
 // fg's two durable copies. The simulator calls it through
 // RestoreFailoverStateForSim.
-func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, logger *slog.Logger) {
+//
+// watermarkErr is why the watermark the out-of-band record names by
+// reference could not be placed in fg (failoverWatermarkStore.Resolve), nil
+// when fg carries it or names none. When the restored record is that event
+// and no copy carries its watermark, the watermark is unknown rather than
+// absent: the manager keeps none and holds automatic promotion
+// (promotionWatermarkUnavailable) instead of judging candidates by an
+// older event's.
+func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, logger *slog.Logger, watermarkErr error) {
 	tm.topologyGeneration = fg.Status.TopologyGeneration
 	if fg.Status.ActiveSite != "" {
 		tm.topologyGeneration = max(1, tm.topologyGeneration)
@@ -1860,6 +2005,16 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 	if fromAnnotations && failoverRecord.PromotionGtidExecuted != "" {
 		tm.promotionGtidExecuted = failoverRecord.PromotionGtidExecuted
 		tm.groupHasData = true
+	}
+	if watermarkErr != nil && !oobRecord.IsZero() && failoverRecord.sameEvent(oobRecord) && failoverRecord.PromotionGtidExecuted == "" {
+		tm.promotionGtidExecuted = ""
+		tm.groupHasData = true
+		tm.promotionWatermarkUnavailable = watermarkErr.Error()
+		tm.promotionWatermarkEvent = failoverRecord
+		tm.promotionWatermarkLogged = now
+		logger.Error("promotion watermark unavailable; automatic promotion is held",
+			"fg", nn.String(), "target", failoverRecord.LastFailoverTarget, "lastFailover", failoverRecord.LastFailover,
+			"reason", watermarkErr.Error(), "error", watermarkErr)
 	}
 	if fromAnnotations && !failoverRecord.sameEvent(statusRecord) {
 		// A promotion survived in annotations but its generation did not reach
@@ -2968,6 +3123,7 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 		fresh.Status.RestoreDamage = damage
 		fresh.Status.EncryptionAtRest = encryption
 		fresh.Status.PITRArchiveBindings = pitrBindings
+		fresh.Status.BinlogSeal = live.BinlogSeal
 		fresh.Status.Storage = siteStorage
 		fresh.Status.Dragonfly = dragonfly
 		fresh.Status.Rollout = rollout

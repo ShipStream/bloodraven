@@ -99,6 +99,47 @@ if [[ -n "$LAST_FAILOVER" || -n "$OOB_TIME" || -n "$OOB_TARGET" || -n "$OOB_SEQU
     echo "Failover record:     status: ${LF_TIME:-none} target=${LF_TARGET:-none} sequence=${LF_SEQUENCE:-none}; annotations: ${OOB_TIME:-none} target=${OOB_TARGET:-none} sequence=${OOB_SEQUENCE:-none}"
     echo "                     (the higher sequence is the newer record; the annotation's sequence counts only when its time and target match the annotation's)"
 fi
+# A promotion watermark above 64 KiB lives in a ConfigMap the annotations
+# name: `sha256:<hex> <bytes> <last-failover> <target>`. The ConfigMap's
+# name follows from the group's UID and the digest, so it is looked up by
+# its labels and its `sha256` key rather than computed here. The operator
+# accepts it only when it is immutable and controlled by this group (the
+# controller owner reference carries the group's UID). A reference whose
+# ConfigMap is gone or is not that object holds automatic promotion
+# (PromotionWatermarkUnavailable). The operator never deletes these
+# ConfigMaps (Kubernetes removes them with the group), so every distinct
+# watermark above 64 KiB the group has recorded is still listed.
+WATERMARK_REF=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.metadata.annotations.bloodraven\.shipstream\.io/promotion-gtid-executed-ref}' 2>/dev/null || true)
+MFG_UID=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+WATERMARK_CMS=""
+if [[ -n "$MFG_UID" ]]; then
+    # One line per ConfigMap: name|sha256|immutable|controller owner UID.
+    WATERMARK_CMS=$(kubectl get configmap -n "$NAMESPACE" -l "bloodraven.shipstream.io/resource=failover-watermark,bloodraven.shipstream.io/failover-group-uid=$MFG_UID" -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.data.sha256}{"|"}{.immutable}{"|"}{.metadata.ownerReferences[?(@.controller==true)].uid}{"\n"}{end}' 2>/dev/null || true)
+fi
+WATERMARK_CM_COUNT=0
+if [[ -n "$WATERMARK_CMS" ]]; then WATERMARK_CM_COUNT=$(printf '%s\n' "$WATERMARK_CMS" | grep -c '|' || true); fi
+if [[ -n "$WATERMARK_REF" ]]; then
+    read -r WM_DIGEST WM_BYTES WM_EVENT <<<"$WATERMARK_REF"
+    WM_HEX="${WM_DIGEST#sha256:}"
+    WM_LINE=$(printf '%s\n' "$WATERMARK_CMS" | awk -F'|' -v sum="$WM_HEX" '$2 == sum { print; exit }')
+    IFS='|' read -r WM_NAME _ WM_IMMUTABLE WM_OWNER <<<"$WM_LINE"
+    echo "Promotion watermark: by reference, ${WM_BYTES:-?} bytes for the failover ${WM_EVENT:-?} (ConfigMap ${WM_NAME:-not found})"
+    if [[ "$WM_EVENT" != "$OOB_TIME $OOB_TARGET" ]]; then
+        echo "  The reference names another failover than the annotations record (an older operator advanced them); it is not in use."
+    elif [[ -z "$WM_NAME" ]]; then
+        echo "  🔴 No failover watermark ConfigMap of this group (uid ${MFG_UID:-unknown}) holds the set sha256:$WM_HEX: the last promotion's watermark cannot be read."
+        echo "     Unless status.lastFailover carries the same failover with its promotionGtidExecuted, the operator promotes no site automatically"
+        echo "     (Event PromotionWatermarkUnavailable). Restore the ConfigMap or run a planned failover. Do not delete the reference to get failover back"
+        echo "     unless the primary is verified healthy: that gives the watermark up."
+    elif [[ "$WM_IMMUTABLE" != "true" || "$WM_OWNER" != "$MFG_UID" ]]; then
+        echo "  🔴 ConfigMap $WM_NAME is not the operator's own copy (immutable=${WM_IMMUTABLE:-unset}, controller owner uid=${WM_OWNER:-none}, group uid=$MFG_UID):"
+        echo "     the operator does not read a watermark from an object that is not immutable or that this group does not control, and holds"
+        echo "     automatic promotion (Event PromotionWatermarkUnavailable). Do not edit it into place: restore the original object or run a planned failover."
+    fi
+fi
+if [[ "$WATERMARK_CM_COUNT" -gt 0 ]]; then
+    echo "Watermark ConfigMaps: $WATERMARK_CM_COUNT kept for this group (one per distinct promotion watermark above 64 KiB; the operator deletes none, Kubernetes removes them with the group)"
+fi
 # status.observedGeneration is the metadata.generation the topology manager
 # has applied; the topology conditions carry the same value. Lower than
 # metadata.generation means the last spec edit is not applied yet and those
@@ -150,6 +191,11 @@ if [[ -n "$PITR_ARCHIVE" ]]; then
     elif [[ "$PITR_ARCHIVE" == *" Archive"[A-Z]* && "$PITR_ARCHIVE" != *ArchiveStoreInitFailed* ]]; then
         echo "  A site refused the archive's identity and uploads nothing: see playbook 39."
     fi
+fi
+PITR_SEAL=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.binlogSeal.request.id}' 2>/dev/null || true)
+if [[ -n "$PITR_SEAL" ]]; then
+    PITR_SEAL_DETAIL=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.binlogSeal.request.phase}{" site="}{.status.binlogSeal.request.site}{" file="}{.status.binlogSeal.request.file}{" archiveID="}{.status.binlogSeal.request.archiveID}{" message="}{.status.binlogSeal.request.message}' 2>/dev/null || true)
+    echo "PITR binlog seal $PITR_SEAL: $PITR_SEAL_DETAIL"
 fi
 # The archive identity the sidecars observed at the active PITR destination.
 # The descriptor holds no secret; destination is the normalized s3:// or pvc:// form.
@@ -448,7 +494,7 @@ echo ""
 echo "--- 8. Backup Completion Metadata ---"
 kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o 'jsonpath={range .status.backupSchedules[*]}Schedule: {.name}{"\t"}RetryConflict: {.retryConflict}{"\n"}{end}' 2>/dev/null || echo "Backup schedule status unavailable."
 # Project public fields only; never dump credential or passphrase env/volumes.
-kubectl get mysqlbackups -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME" -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,PHASE:.status.phase,ATTEMPT:.status.attempt,LAUNCH_ATTEMPT:.metadata.annotations.bloodraven\.shipstream\.io/backup-attempt,RETRY_OF:.metadata.labels.bloodraven\.shipstream\.io/backup-retry-of,ROOT:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root,ROOT_UID:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root-uid,JOB:.status.jobName,LOCATION:.status.artifactStorage.location,FG_UID:.status.failoverGroupUID,PITR_ARCHIVE_ID:.status.pitrArchiveID,METADATA:.status.conditions[?(@.type=="MetadataComplete")].status,REASON:.status.conditions[?(@.type=="MetadataComplete")].reason,RETENTION:.spec.retentionPolicy,KEPT_PAST_RETENTION:.status.conditions[?(@.type=="KeptPastRetention")].status' 2>/dev/null || echo "Backup status unavailable."
+kubectl get mysqlbackups -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME" -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,PHASE:.status.phase,ATTEMPT:.status.attempt,LAUNCH_ATTEMPT:.metadata.annotations.bloodraven\.shipstream\.io/backup-attempt,RETRY_OF:.metadata.labels.bloodraven\.shipstream\.io/backup-retry-of,ROOT:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root,ROOT_UID:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root-uid,JOB:.status.jobName,LOCATION:.status.artifactStorage.location,FG_UID:.status.failoverGroupUID,PITR_ARCHIVE_ID:.status.pitrArchiveID,METADATA:.status.conditions[?(@.type=="MetadataComplete")].status,REASON:.status.conditions[?(@.type=="MetadataComplete")].reason,INVENTORY:.status.dump.inventory,SCHEMAS:.status.dump.schemaCount,RETENTION:.spec.retentionPolicy,KEPT_PAST_RETENTION:.status.conditions[?(@.type=="KeptPastRetention")].status' 2>/dev/null || echo "Backup status unavailable."
 kubectl get jobs -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME,bloodraven.shipstream.io/resource=backup" -o 'custom-columns=NAME:.metadata.name,OWNER_UID:.metadata.ownerReferences[*].uid,SUCCEEDED:.status.succeeded,CONTAINERS:.spec.template.spec.containers[*].name,STORAGE:.spec.template.spec.containers[*].env[?(@.name=="BLOODRAVEN_STORAGE_TYPE")].value,OUTPUT:.spec.template.spec.containers[*].env[?(@.name=="BLOODRAVEN_OUTPUT_URL")].value,BUCKET:.spec.template.spec.containers[*].env[?(@.name=="BLOODRAVEN_S3_BUCKET")].value' 2>/dev/null || echo "Backup Job inputs unavailable."
 echo "Artifact cleanup (Terminating backups show DELETING; CLEANUP is the ArtifactCleanup reason):"
 kubectl get mysqlbackups -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME" -o 'custom-columns=NAME:.metadata.name,DELETING:.metadata.deletionTimestamp,POLICY:.spec.deletionPolicy,CLEANUP_START:.status.cleanupStartTime,LOCATION:.status.artifactStorage.location,BUCKET:.status.artifactStorage.bucket,CLAIM:.status.artifactStorage.claimName,CLEANUP:.status.conditions[?(@.type=="ArtifactCleanup")].reason,MESSAGE:.status.conditions[?(@.type=="ArtifactCleanup")].message' 2>/dev/null || echo "Artifact cleanup status unavailable."

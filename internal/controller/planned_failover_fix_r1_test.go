@@ -556,7 +556,7 @@ func TestFixR1_UpgradeSupersedeFallsBackBeforeFirstPoll(t *testing.T) {
 	if site, ok := r.Runner.ActiveSite(nn); !ok || site != "" {
 		t.Fatalf("setup: active site %q (%v), want a registered manager naming none", site, ok)
 	}
-	if why, active := r.dragonflyUpgradeSupersededByMySQL(during, during.Status.Dragonfly.Upgrade); why == "" || active != "dc2" {
+	if why, active, _ := r.dragonflyUpgradeSupersededByMySQL(during, during.Status.Dragonfly.Upgrade); why == "" || active != "dc2" {
 		t.Fatalf("the durable emergency failover did not supersede the upgrade (why %q, active %q)", why, active)
 	}
 }

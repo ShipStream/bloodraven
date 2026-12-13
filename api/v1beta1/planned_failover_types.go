@@ -691,6 +691,14 @@ type DragonflyTakeoverRecord struct {
 	// when the target gave none.
 	// +optional
 	TargetOffset *int64 `json:"targetOffset,omitempty"`
+	// PromotionBaseline is the Dragonfly promotion record
+	// (status.dragonfly.lastPromotion*) when the takeover was intended.
+	// Another record there, for a successful promotion to another site
+	// than the run's target, means Dragonfly has moved since the takeover.
+	// Absent on a record an operator release from before the field wrote;
+	// that record compares lastPromotionTime with completionTime instead.
+	// +optional
+	PromotionBaseline *DragonflyPromotionRef `json:"promotionBaseline,omitempty"`
 }
 
 // PlannedFailoverDragonflyStatus records the Dragonfly side of a planned

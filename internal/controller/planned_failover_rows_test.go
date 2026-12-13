@@ -74,11 +74,11 @@ func TestPF_I28_DragonflyUpgradeSupersededByMySQLAuthority(t *testing.T) {
 	r := &MysqlFailoverGroupReconciler{}
 
 	during := upgradeDuringEmergency(v1beta1.DragonflyUpgradePhaseSavingSnapshot, start, start.Add(10*time.Second))
-	if why, active := r.dragonflyUpgradeSupersededByMySQL(during, during.Status.Dragonfly.Upgrade); why == "" || active != "dc2" {
+	if why, active, _ := r.dragonflyUpgradeSupersededByMySQL(during, during.Status.Dragonfly.Upgrade); why == "" || active != "dc2" {
 		t.Fatalf("a failover during the upgrade did not supersede it (why %q, active %q)", why, active)
 	}
 	before := upgradeDuringEmergency(v1beta1.DragonflyUpgradePhaseSavingSnapshot, start, start.Add(-10*time.Second))
-	if why, _ := r.dragonflyUpgradeSupersededByMySQL(before, before.Status.Dragonfly.Upgrade); why != "" {
+	if why, _, _ := r.dragonflyUpgradeSupersededByMySQL(before, before.Status.Dragonfly.Upgrade); why != "" {
 		t.Fatalf("a failover from before the upgrade superseded it: %q", why)
 	}
 
@@ -94,13 +94,13 @@ func TestPF_I28_DragonflyUpgradeSupersededByMySQLAuthority(t *testing.T) {
 	if site, ok := r.Runner.ActiveSite(nn); !ok || site != "dc2" {
 		t.Fatalf("setup: the manager's active site is %q (%v), want dc2", site, ok)
 	}
-	if why, active := r.dragonflyUpgradeSupersededByMySQL(idle, idle.Status.Dragonfly.Upgrade); why == "" || active != "dc2" {
+	if why, active, _ := r.dragonflyUpgradeSupersededByMySQL(idle, idle.Status.Dragonfly.Upgrade); why == "" || active != "dc2" {
 		t.Fatalf("the live manager authority did not supersede the upgrade (why %q, active %q)", why, active)
 	}
 	f.tm.mu.Lock()
 	f.tm.sites[0].state, f.tm.sites[1].state = state.StateWritable, state.StateReadOnly
 	f.tm.mu.Unlock()
-	if why, _ := r.dragonflyUpgradeSupersededByMySQL(idle, idle.Status.Dragonfly.Upgrade); why != "" {
+	if why, _, _ := r.dragonflyUpgradeSupersededByMySQL(idle, idle.Status.Dragonfly.Upgrade); why != "" {
 		t.Fatalf("the upgrade's own active site superseded it: %q", why)
 	}
 }

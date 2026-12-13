@@ -56,6 +56,7 @@ import (
 //
 //	BLOODRAVEN_DUMP_COMPLETE v=2 location=<url> sizeBytes=<int> size=<human> \
 //	                         gtidExecuted=... binlogFile=... binlogPos=...
+//	BLOODRAVEN_DUMP_SCHEMAS v=2 location=<url> state=Complete|Truncated|Unknown ...
 //
 // Exit codes:
 //
@@ -166,6 +167,16 @@ func runEncryptUpload(args []string) {
 	printlnf("BLOODRAVEN_ENCRYPT_METRICS stage=encrypt result=success duration=%.3f bytes=%d ciphertext=%d files=%d",
 		time.Since(runStart).Seconds(), totalPlaintext, totalCiphertext, files)
 
+	// The schema inventory (issue #373) comes from the staged @.json and
+	// @.done.json this run uploaded: local files, checked against the
+	// digests of the upload, so it describes this attempt's objects. It
+	// is built here, before the stamp is finished, and needs no storage
+	// access; once the stamp is finished only the two sentinel lines are
+	// printed. A problem is an Unknown inventory, never a failed backup.
+	// It is logged now so that the two sentinel lines are adjacent.
+	inv := stagedDumpInventory(srcDir, digests, locationDisplay)
+	logger.Info("dump schema inventory", "state", string(inv.State), "count", inv.Count, "listed", len(inv.Schemas), "reason", inv.Reason)
+
 	// Write the encryption manifest next to the objects so a reader
 	// can discover that the prefix holds ciphertext even without the
 	// MysqlBackup CR. The restore side falls back to this file when
@@ -205,6 +216,7 @@ func runEncryptUpload(args []string) {
 		GtidExecuted: meta.GTIDExecuted, BinlogFile: meta.BinlogFile, BinlogPos: meta.BinlogPos,
 		CiphertextBytes: totalCiphertext, Files: files, Encrypted: true, EncryptionAlgorithm: algorithm,
 	}))
+	printlnf("%s", backupmeta.FormatDumpSchemas(inv))
 }
 
 // encryptUploadStoreConfig is the store config for encrypt-upload, which

@@ -25,6 +25,7 @@
 # container reads that JSON and re-emits the fields on its own
 # BLOODRAVEN_DUMP_COMPLETE sentinel, so the operator log-tail parser
 # sees the same surface whether the Job is encrypted or not.
+import datetime
 import json
 import os
 import ssl
@@ -287,23 +288,45 @@ def _check_stamp():
             "backup-stamp --check exited {}".format(res.returncode))
 
 
-def _finish_stamp(output, end):
+def _finish_stamp(output, end, dump_began):
     """Add serverClock.end to the backup stamp. A plaintext Job runs the
     bloodraven binary the backup-stamp init container installed
     (BLOODRAVEN_STAMP_TOOL); an encrypted Job's uploader finishes the stamp
-    after the upload, so the end travels in BLOODRAVEN_DUMP_META.json."""
+    after the upload, so the end travels in BLOODRAVEN_DUMP_META.json.
+
+    Returns (end_in_meta, inventory): inventory is the schema inventory
+    line (issue #373) to print after the completion sentinel, or None when
+    this Job reports none here (an encrypted Job's uploader reports it, and
+    a Job built before the inventory existed installed a tool that does not
+    know the flags, so BLOODRAVEN_DUMP_INVENTORY gates them). The tool reads
+    the inventory beside the end step it has to run anyway and never waits
+    for it, so the inventory costs the Job no time and cannot fail it."""
     tool = os.environ.get("BLOODRAVEN_STAMP_TOOL")
     if tool:
-        res = subprocess.run([tool, "backup-stamp", "--end", end])
+        argv = [tool, "backup-stamp", "--end", end]
+        if not _bool("BLOODRAVEN_DUMP_INVENTORY"):
+            res = subprocess.run(argv)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    "backup-stamp --end exited {}".format(res.returncode))
+            return False, None
+        argv.append("--inventory")
+        if dump_began:
+            argv += ["--dump-began", dump_began]
+        res = subprocess.run(argv, stdout=subprocess.PIPE)
+        inventory = _split_inventory(res.stdout)
         if res.returncode != 0:
             raise RuntimeError(
                 "backup-stamp --end exited {}".format(res.returncode))
-        return False
+        if inventory is None:
+            inventory = _format_unknown_inventory(
+                output, "backup-stamp --end --inventory printed no inventory")
+        return False, inventory
     if output.startswith("s3://") or not os.path.isdir(output):
         raise RuntimeError(
             "BLOODRAVEN_STAMP_TOOL is unset and the dump is not staged "
             "locally; nothing can finish the backup stamp")
-    return True
+    return True, None
 
 
 def _dump_size_bytes(output, opts):
@@ -357,6 +380,40 @@ def _format_dump_complete(output, size_bytes, human, meta):
         "binlogPos={}".format(int(meta.get("binlogPos", 0) or 0)),
     ]
     return "BLOODRAVEN_DUMP_COMPLETE " + " ".join(tokens)
+
+
+_SCHEMAS_PREFIX = "BLOODRAVEN_DUMP_SCHEMAS"
+
+
+def _format_unknown_inventory(output, reason):
+    return "{} v=2 location={} state=Unknown reason={}".format(
+        _SCHEMAS_PREFIX, _escape_token(output), _escape_token(reason[:512]))
+
+
+def _split_inventory(stdout):
+    """Forward the end step's captured output, except its inventory line,
+    which is returned so it can be printed right after the completion
+    sentinel. Nothing here may fail the backup: on any problem the output is
+    passed through as it is and no inventory is returned."""
+    try:
+        line = None
+        for raw in stdout.decode("utf-8", "replace").splitlines():
+            if raw.startswith(_SCHEMAS_PREFIX + " "):
+                line = raw
+            elif raw:
+                print(raw, flush=True)
+        return line
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _utc_now():
+    """The pod's clock in the stamp's wire layout; None if unreadable."""
+    try:
+        return datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.%fZ")
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ----------------------------------------------------------------------
@@ -415,6 +472,10 @@ def main():
               file=sys.stderr, flush=True)
         sys.exit(2)
 
+    # The dumping process's clock just before the dump: mysqlsh writes the
+    # dump's begin and end with the same clock, which ties the metadata the
+    # inventory is read from to this attempt.
+    dump_began = _utc_now()
     try:
         mysqlsh.globals.util.dump_instance(output, opts)
     except Exception as e:  # noqa: BLE001
@@ -427,7 +488,8 @@ def main():
     # every later PITR refuses, so it fails the backup too.
     try:
         server_clock_end = _server_clock_after_dump(conn, server_uuid)
-        end_in_meta = _finish_stamp(output, server_clock_end)
+        end_in_meta, inventory = _finish_stamp(
+            output, server_clock_end, dump_began)
     except Exception as e:  # noqa: BLE001
         print("BLOODRAVEN_DUMP_FAILED: backup stamp: {}".format(e),
               file=sys.stderr, flush=True)
@@ -464,6 +526,12 @@ def main():
 
     # Versioned percent encoding preserves identity and whitespace in values.
     print(_format_dump_complete(output, size_bytes, human, meta), flush=True)
+
+    # The schema inventory goes on its own line right after the completion
+    # sentinel, so that however large it is it cannot cost the sentinel. It
+    # was collected with the stamp's end step; nothing runs here.
+    if inventory:
+        print(inventory, flush=True)
 
 
 if __name__ == "__main__":

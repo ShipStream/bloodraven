@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/record"
 	k8sretry "k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -104,6 +105,11 @@ type DragonflyManager struct {
 	// logged state of a take-back that waits for its target. Guarded by mu.
 	replaced   dragonflyReplacedMaster
 	followWait dragonflyFollowWait
+
+	// seenPromotion is the Dragonfly promotion record this process last
+	// read or wrote for the group (notePromotionRecord), nil before the
+	// first. A request is made with it as its baseline.
+	seenPromotion atomic.Pointer[v1beta1.DragonflyPromotionRef]
 	// now is the clock the miss count, the sightings, the cut-off records
 	// and the take-back delay are timed with; a field so tests can set it.
 	now func() time.Time
@@ -454,6 +460,7 @@ func (m *DragonflyManager) Tick(ctx context.Context) {
 		m.logger.Debug("dragonfly tick: get fg", "error", err)
 		return
 	}
+	m.notePromotionRecord(dragonflyPromotionRef(fg.Status.Dragonfly))
 	if !dragonflyEnabled(&fg) {
 		return
 	}
@@ -1038,6 +1045,7 @@ func buildDragonflyStatus(fg *v1beta1.MysqlFailoverGroup, snaps []DragonflySiteS
 	if fg.Status.Dragonfly != nil {
 		st.LastPromotionTime = fg.Status.Dragonfly.LastPromotionTime
 		st.LastPromotionTarget = fg.Status.Dragonfly.LastPromotionTarget
+		st.LastPromotionSequence = fg.Status.Dragonfly.LastPromotionSequence
 		st.Upgrade = fg.Status.Dragonfly.Upgrade
 		// The reconciler observes the image from the StatefulSets.
 		st.Image = fg.Status.Dragonfly.Image
@@ -2287,16 +2295,79 @@ func (m *DragonflyManager) applyReplicaOf(ctx context.Context, fg *v1beta1.Mysql
 
 // dragonflyPromotionRequest is a queued emergency promotion: the target to
 // promote, the site it takes over from, and when it was requested.
+//
+// A request is ordered against what the group records by numbers, not by
+// the clocks of the processes that stamped the records:
+//   - failoverSequence is the number of the MySQL failover record the
+//     request follows (0: unknown, or an unnumbered record). A failover
+//     record numbered above it, or a planned failover whose claim baseline
+//     is numbered at or above it, was recorded after the request's
+//     decision.
+//   - promotionBaseline is the Dragonfly promotion record the manager had
+//     last read when the request was made (nil: none read yet). Another
+//     record was written after it.
+//
+// issued, this process's clock, orders only against records without those
+// numbers (an older operator's).
 type dragonflyPromotionRequest struct {
 	target    string
 	oldSource string
 	issued    time.Time
+
+	failoverSequence  int64
+	promotionBaseline *v1beta1.DragonflyPromotionRef
 }
 
-// promotedSince reports whether df's last promotion was stamped at or after
-// the request's second (status times have one-second resolution).
+// promotedSince reports whether df records a promotion made after the
+// request: another record than the one the request's baseline names, or,
+// without a baseline, one stamped at or after the request's second (status
+// times have one-second resolution).
 func (req *dragonflyPromotionRequest) promotedSince(df *v1beta1.DragonflyStatus) bool {
-	return df.LastPromotionTime != nil && !df.LastPromotionTime.Time.Before(req.issued.Truncate(time.Second))
+	return dragonflyPromotedSince(df, req.promotionBaseline, req.issued)
+}
+
+// dragonflyPromotionRef is the identity of the promotion record df holds
+// (the zero ref: none).
+func dragonflyPromotionRef(df *v1beta1.DragonflyStatus) v1beta1.DragonflyPromotionRef {
+	if df == nil {
+		return v1beta1.DragonflyPromotionRef{}
+	}
+	ref := v1beta1.DragonflyPromotionRef{Sequence: df.LastPromotionSequence, Target: df.LastPromotionTarget}
+	if df.LastPromotionTime != nil {
+		t := metav1.NewTime(df.LastPromotionTime.Time.UTC().Truncate(time.Second))
+		ref.Time = &t
+	}
+	return ref
+}
+
+// dragonflyPromotedSince reports whether df records a Dragonfly promotion
+// made after base was read: df's record is not base. Every record the
+// operator writes takes the next number (stampDragonflyPromotionStatus), so
+// two numbered records with different numbers are different records. With
+// equal numbers, or when either has no number (an operator release from
+// before the number wrote it, or its status write dropped the number), the
+// stamp and the target tell them apart: a number that has reached
+// v1beta1.MaxFailoverSequence is repeated by every later record. Without a baseline (base nil: a record or a
+// request from before baselines) the answer is the older rule: df's stamp
+// is not before since.
+func dragonflyPromotedSince(df *v1beta1.DragonflyStatus, base *v1beta1.DragonflyPromotionRef, since time.Time) bool {
+	if df == nil || df.LastPromotionTime == nil {
+		return false
+	}
+	if base == nil {
+		return !df.LastPromotionTime.Time.Before(since.Truncate(time.Second))
+	}
+	cur := dragonflyPromotionRef(df)
+	if cur.Sequence > 0 && base.Sequence > 0 && cur.Sequence != base.Sequence {
+		return true
+	}
+	if cur.Sequence > 0 && base.Sequence == 0 {
+		return true // numbered after an unnumbered baseline
+	}
+	// Equal numbers too: at v1beta1.MaxFailoverSequence every later record
+	// keeps that number (stampDragonflyPromotionStatus), and only the stamp
+	// and the target tell them apart.
+	return base.Time == nil || !cur.Time.Time.Equal(base.Time.Time.UTC().Truncate(time.Second)) || cur.Target != base.Target
 }
 
 // Enqueue asks the manager to promote target, taking over from oldSource,
@@ -2307,11 +2378,19 @@ func (req *dragonflyPromotionRequest) promotedSince(df *v1beta1.DragonflyStatus)
 // emergency failover calls this, so the MySQL poll never waits for the
 // cache. Requests made while the manager is stopping are dropped.
 func (m *DragonflyManager) Enqueue(target, oldSource string) {
+	m.EnqueueFor(target, oldSource, 0)
+}
+
+// EnqueueFor is Enqueue for the MySQL failover record numbered
+// failoverSequence (0: unknown), so the request is ordered against later
+// decisions by that number rather than by clocks
+// (supersededPromotionRequest).
+func (m *DragonflyManager) EnqueueFor(target, oldSource string, failoverSequence int64) {
 	if m.stopping.Load() {
 		m.logger.Info("dragonfly promotion: manager stopping; request dropped", "site", target, "fg", m.fgKey.String())
 		return
 	}
-	req := &dragonflyPromotionRequest{target: target, oldSource: oldSource, issued: time.Now()}
+	req := m.newRequest(target, oldSource, failoverSequence)
 	m.pendingMu.Lock()
 	prev := m.pending
 	m.pending = req
@@ -2363,6 +2442,37 @@ func (m *DragonflyManager) runPending(ctx context.Context) {
 	m.executeRequest(context.WithoutCancel(ctx), req)
 }
 
+// newRequest is a request made now: stamped with this process's clock and
+// carrying the Dragonfly promotion record the manager last read.
+func (m *DragonflyManager) newRequest(target, oldSource string, failoverSequence int64) *dragonflyPromotionRequest {
+	if !validFailoverSequence(failoverSequence) {
+		failoverSequence = 0
+	}
+	return &dragonflyPromotionRequest{target: target, oldSource: oldSource, issued: time.Now(),
+		failoverSequence: failoverSequence, promotionBaseline: m.seenPromotion.Load()}
+}
+
+// notePromotionRecord remembers the Dragonfly promotion record df holds as
+// the latest this process has read or written: a request made from now on
+// counts only other records as made after it. The manager calls it with
+// every group it reads and every record it writes, and the planned
+// failover's takeover with the record it writes.
+func (m *DragonflyManager) notePromotionRecord(ref v1beta1.DragonflyPromotionRef) {
+	if ref.Time == nil && ref.Sequence == 0 && ref.Target == "" {
+		return
+	}
+	for {
+		prev := m.seenPromotion.Load()
+		if prev != nil && ref.Sequence > 0 && prev.Sequence > ref.Sequence {
+			return // an older read arriving late
+		}
+		cp := ref
+		if m.seenPromotion.CompareAndSwap(prev, &cp) {
+			return
+		}
+	}
+}
+
 func (m *DragonflyManager) peekPending() *dragonflyPromotionRequest {
 	m.pendingMu.Lock()
 	defer m.pendingMu.Unlock()
@@ -2388,7 +2498,7 @@ func (m *DragonflyManager) takePending() *dragonflyPromotionRequest {
 // usually unreachable or stalled, and a long takeover only delays the
 // REPLICAOF NO ONE fallback. See promoteLocked for the sequence.
 func (m *DragonflyManager) TryEmergencyPromote(ctx context.Context, target, oldSource string) bool {
-	req := &dragonflyPromotionRequest{target: target, oldSource: oldSource, issued: time.Now()}
+	req := m.newRequest(target, oldSource, 0)
 	if m.stopping.Load() {
 		return false
 	}
@@ -2413,6 +2523,9 @@ func (m *DragonflyManager) executeRequest(ctx context.Context, req *dragonflyPro
 	if !dragonflyEnabled(&fg) {
 		return false
 	}
+	// Read after the request was made: it does not move the request's own
+	// baseline, only that of requests made from now on.
+	defer m.notePromotionRecord(dragonflyPromotionRef(fg.Status.Dragonfly))
 	if m.paused() || m.plannedOwnsDragonfly(&fg) || dragonflyUpgradeInFlight(dragonflyUpgradeStatus(&fg)) {
 		// A planned failover or snapshot upgrade owns Dragonfly. During an
 		// upgrade nothing is stored for later: the upgrade reconcile
@@ -2563,12 +2676,22 @@ func rolloutPromotionBlocked(fg *v1beta1.MysqlFailoverGroup, target, oldSource s
 //   - a planned failover claimed at or after the request (a run that is
 //     only waiting has decided nothing);
 //   - a MySQL failover to another site recorded at or after the request;
-//   - a successful Dragonfly promotion to another site stamped at or after
-//     the request's second (status times have one-second resolution),
-//     while MySQL does not name the request's target as its active site.
-//     Once MySQL has published the target, the request is its latest
-//     published decision: a newer unpublished one would already have
-//     replaced it in the slot, and a newer published one is caught above.
+//   - a successful Dragonfly promotion to another site recorded after the
+//     request, while MySQL does not name the request's target as its
+//     active site. Once MySQL has published the target, the request is its
+//     latest published decision: a newer unpublished one would already
+//     have replaced it in the slot, and a newer published one is caught
+//     above.
+//
+// "After the request" is decided by numbers where the records carry them,
+// so the clocks of the processes that stamped them do not matter: a
+// failover record of either durable copy numbered above the request's, a
+// planned run whose claim baseline is numbered at or above it (the run
+// claimed with the request's own record, or a later one, in force), and a
+// Dragonfly promotion record other than the one the request was made
+// against (dragonflyPromotedSince). A record or a request without a
+// number, an older operator's, is compared by time at second precision as
+// before.
 //
 // The callback runs before MySQL publishes its own decision, so a status
 // still naming the old source is not by itself a reason to drop it.
@@ -2577,17 +2700,44 @@ func rolloutPromotionBlocked(fg *v1beta1.MysqlFailoverGroup, target, oldSource s
 func supersededPromotionRequest(fg *v1beta1.MysqlFailoverGroup, req *dragonflyPromotionRequest) string {
 	issued := req.issued.Truncate(time.Second)
 	if pf := fg.Status.PlannedFailover; pf != nil {
-		if at := pf.ClaimTime; at != nil && !at.Time.Before(issued) {
-			return fmt.Sprintf("planned failover to %q claimed the group after the request", pf.TargetSite)
+		if at := pf.ClaimTime; at != nil {
+			claimedAfter := !at.Time.Before(issued)
+			if base := pf.ClaimBaseline; req.failoverSequence > 0 && base != nil && validFailoverSequence(base.Sequence) {
+				claimedAfter = base.Sequence >= req.failoverSequence
+			}
+			if claimedAfter {
+				return fmt.Sprintf("planned failover to %q claimed the group after the request", pf.TargetSite)
+			}
 		}
 	}
-	if t := fg.Status.LastFailoverTarget(); t != "" && t != req.target && fg.Status.LastFailoverTime() != nil && !fg.Status.LastFailoverTime().Time.Before(issued) {
-		return fmt.Sprintf("MySQL failed over to %q after the request", t)
+	// Either durable copy: the status write of a later failover may still
+	// be on its way while its out-of-band record has landed.
+	if rec, _, _ := EffectiveFailoverRecord(fg, time.Now()); rec.LastFailoverTarget != "" && rec.LastFailoverTarget != req.target &&
+		!rec.LastFailover.IsZero() {
+		recordedAfter := !rec.LastFailover.Before(issued)
+		if req.failoverSequence > 0 && rec.Sequence > 0 {
+			if rec.Sequence == req.failoverSequence {
+				// The request follows a record with this number for its
+				// own target, and rec names another site: two operator
+				// processes numbered different failovers alike, each
+				// without the other's record. The number does not say
+				// which is the later, and the stamps are two clocks'.
+				// Nothing is promoted on it: the leader's manager numbers
+				// its own record above the other (checkForeignFailover)
+				// and publishes its active site, and the drift tick then
+				// promotes the site MySQL names.
+				return fmt.Sprintf("the failover record names %q with the request's own sequence %d: it is ambiguous which failover is the later",
+					rec.LastFailoverTarget, rec.Sequence)
+			}
+			recordedAfter = rec.Sequence > req.failoverSequence
+		}
+		if recordedAfter {
+			return fmt.Sprintf("MySQL failed over to %q after the request", rec.LastFailoverTarget)
+		}
 	}
 	if df := fg.Status.Dragonfly; df != nil && df.LastPromotionTime != nil && df.LastPromotionTarget != "" &&
 		df.LastPromotionTarget != req.target && df.ActiveSite == df.LastPromotionTarget {
-		stamped := df.LastPromotionTime.Time
-		if fg.Status.ActiveSite != req.target && !stamped.Before(issued) {
+		if fg.Status.ActiveSite != req.target && req.promotedSince(df) {
 			return fmt.Sprintf("Dragonfly was promoted to %q after the request", df.LastPromotionTarget)
 		}
 	}
@@ -3165,16 +3315,34 @@ func (m *DragonflyManager) setTrafficLabel(ctx context.Context, fg *v1beta1.Mysq
 // promotion status.
 func (m *DragonflyManager) stampPromotion(ctx context.Context, target string, success bool) {
 	now := metav1.Now()
-	if err := stampDragonflyPromotionStatus(ctx, m.authority(), m.client, m.fgKey, target, now, success); err != nil {
+	ref, err := stampDragonflyPromotionStatus(ctx, m.authority(), m.client, m.fgKey, target, now, success)
+	if err != nil {
 		m.logger.Warn("stampPromotion: status patch", "error", err)
+		return
 	}
+	m.notePromotionRecord(ref)
 }
+
+// dragonflyPromotionStampRetry paces the stamp's retries on a conflict.
+// The write is conditioned on the group's resourceVersion and the group's
+// status is written often (every topology change), so it allows more
+// attempts than k8sretry.DefaultRetry: about 2.5s in all.
+var dragonflyPromotionStampRetry = wait.Backoff{Steps: 8, Duration: 20 * time.Millisecond, Factor: 2, Jitter: 0.1}
 
 // stampDragonflyPromotionStatus reads the group through reader (uncached
 // in production, so the merge patch is computed against current status)
-// and patches it through c.
-func stampDragonflyPromotionStatus(ctx context.Context, reader client.Reader, c client.Client, nn types.NamespacedName, target string, when metav1.Time, success bool) error {
-	return k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
+// and patches it through c. It returns the record it wrote.
+//
+// The record takes the stored lastPromotionSequence plus one, in a patch
+// conditioned on the resourceVersion it read: two attempts never share a
+// number, also when two operator processes record at once, so "recorded
+// after" (dragonflyPromotedSince) is decided by the numbers and not by the
+// stamps of two clocks. A sequence at v1beta1.MaxFailoverSequence stays
+// there; the stamp and target then tell the records apart.
+func stampDragonflyPromotionStatus(ctx context.Context, reader client.Reader, c client.Client, nn types.NamespacedName, target string,
+	when metav1.Time, success bool) (v1beta1.DragonflyPromotionRef, error) {
+	var ref v1beta1.DragonflyPromotionRef
+	err := k8sretry.RetryOnConflict(dragonflyPromotionStampRetry, func() error {
 		var fg v1beta1.MysqlFailoverGroup
 		if err := reader.Get(ctx, nn, &fg); err != nil {
 			return err
@@ -3191,8 +3359,16 @@ func stampDragonflyPromotionStatus(ctx context.Context, reader client.Reader, c 
 		}
 		fg.Status.Dragonfly.LastPromotionTime = &when
 		fg.Status.Dragonfly.LastPromotionTarget = target
-		return c.Status().Patch(ctx, &fg, client.MergeFrom(base))
+		if seq := fg.Status.Dragonfly.LastPromotionSequence; seq >= 0 && seq < v1beta1.MaxFailoverSequence {
+			fg.Status.Dragonfly.LastPromotionSequence = seq + 1
+		}
+		ref = dragonflyPromotionRef(fg.Status.Dragonfly)
+		return c.Status().Patch(ctx, &fg, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	})
+	if err != nil {
+		return v1beta1.DragonflyPromotionRef{}, err
+	}
+	return ref, nil
 }
 
 // restateDragonflyStatusForPromotion takes a promotion that moves
@@ -3273,7 +3449,7 @@ func dragonflyStatusEqual(a, b *v1beta1.DragonflyStatus) bool {
 	if a.LastPromotionTime != nil && b.LastPromotionTime != nil && !a.LastPromotionTime.Equal(b.LastPromotionTime) {
 		return false
 	}
-	if a.LastPromotionTarget != b.LastPromotionTarget {
+	if a.LastPromotionTarget != b.LastPromotionTarget || a.LastPromotionSequence != b.LastPromotionSequence {
 		return false
 	}
 	if !boolPtrEqual(a.ReplTakeoverSupported, b.ReplTakeoverSupported) {
@@ -3318,4 +3494,13 @@ func dragonflyLastIOSecondsAgo(info dragonfly.ReplicationInfo) *int64 {
 	}
 	v := int64(info.MasterLastIOSecondsAgo)
 	return &v
+}
+
+// RecordDragonflyPromotion writes a Dragonfly promotion record to
+// status.dragonfly as the operator does after every promotion attempt
+// (stampDragonflyPromotionStatus) and returns the record written, with the
+// number it took.
+func RecordDragonflyPromotion(ctx context.Context, reader client.Reader, c client.Client, nn types.NamespacedName, target string,
+	when metav1.Time, success bool) (v1beta1.DragonflyPromotionRef, error) {
+	return stampDragonflyPromotionStatus(ctx, reader, c, nn, target, when, success)
 }

@@ -65,11 +65,13 @@ func plannedDragonflyTakeoverSucceeded(fg *v1beta1.MysqlFailoverGroup) bool {
 //     it: until the run's terminal record lands, the block is the only
 //     record that the target took the Dragonfly master (its promotion stamp
 //     is best-effort), and nothing has moved Dragonfly since;
-//   - no successful Dragonfly promotion to another site was stamped at or
-//     after the takeover completed. Once the run releases its claim (its
-//     promotion is recorded) an emergency follow-up may legitimately move
-//     the master while status still reads Promoting; its stamp supersedes
-//     the run's takeover.
+//   - no successful Dragonfly promotion to another site was recorded after
+//     the takeover: the promotion record is not the one the takeover's
+//     intent saw (promotionBaseline), or, for a takeover an older operator
+//     recorded, it is stamped at or after the takeover completed. Once the
+//     run releases its claim (its promotion is recorded) an emergency
+//     follow-up may legitimately move the master while status still reads
+//     Promoting; its record supersedes the run's takeover.
 func plannedTakeoverMasterSite(fg *v1beta1.MysqlFailoverGroup) string {
 	pf := fg.Status.PlannedFailover
 	if pf == nil || pf.RunID == "" || pf.TargetSite == "" || pf.Dragonfly == nil || pf.Dragonfly.Takeover == nil ||
@@ -91,7 +93,7 @@ func plannedTakeoverMasterSite(fg *v1beta1.MysqlFailoverGroup) string {
 	}
 	if df := fg.Status.Dragonfly; df != nil && df.LastPromotionTime != nil && df.LastPromotionTarget != "" &&
 		df.LastPromotionTarget != pf.TargetSite && df.ActiveSite == df.LastPromotionTarget &&
-		!df.LastPromotionTime.Time.Before(completed.Truncate(time.Second)) {
+		dragonflyPromotedSince(df, tk.PromotionBaseline, completed) {
 		return ""
 	}
 	return pf.TargetSite
@@ -193,10 +195,18 @@ func (m *pfDragonflyMemo) wroteIntent(tk *v1beta1.DragonflyTakeoverRecord) bool 
 
 // newTakeoverIntent is a takeover intent stamped now, remembered as this
 // process's own.
-func (e *PlannedFailoverEngine) newTakeoverIntent(runID string) *v1beta1.DragonflyTakeoverRecord {
+//
+// The intent carries the Dragonfly promotion record fg holds
+// (PromotionBaseline): the write that stores the intent is conditioned on
+// fg, so every promotion recorded after the takeover differs from it, and
+// "Dragonfly has moved since the takeover" (plannedTakeoverMasterSite)
+// needs no timestamps of two processes.
+func (e *PlannedFailoverEngine) newTakeoverIntent(fg *v1beta1.MysqlFailoverGroup, runID string) *v1beta1.DragonflyTakeoverRecord {
 	now := e.clk.Now()
 	e.runMemo(runID).dragonfly.intent = now
-	return &v1beta1.DragonflyTakeoverRecord{State: v1beta1.DragonflyTakeoverIntended, IntentTime: metav1.NewTime(now)}
+	base := dragonflyPromotionRef(fg.Status.Dragonfly)
+	return &v1beta1.DragonflyTakeoverRecord{State: v1beta1.DragonflyTakeoverIntended, IntentTime: metav1.NewTime(now),
+		PromotionBaseline: &base}
 }
 
 // pfTakeoverOutcome is an established takeover result.
@@ -448,7 +458,7 @@ func (e *PlannedFailoverEngine) dragonflySyncStep(ctx context.Context, fg *v1bet
 	}
 	if err == nil && ready {
 		secs := int64(elapsed.Seconds())
-		intent := e.newTakeoverIntent(pf.RunID)
+		intent := e.newTakeoverIntent(fg, pf.RunID)
 		out, werr := e.advance(ctx, fg, pf, func(next *v1beta1.PlannedFailoverStatus) {
 			next.Phase = v1beta1.PlannedFailoverPhasePromotingDragonfly
 			d := plannedDragonflyBlock(next)
@@ -493,7 +503,7 @@ func (e *PlannedFailoverEngine) dragonflySyncByLink(ctx context.Context, fg *v1b
 		log.FromContext(ctx).Info("dragonfly: sync could not be proven by position; relying on REPLTAKEOVER",
 			"source", pf.SourceSite, "target", pf.TargetSite, "error", cause)
 		secs := int64(elapsed.Seconds())
-		intent := e.newTakeoverIntent(pf.RunID)
+		intent := e.newTakeoverIntent(fg, pf.RunID)
 		out, werr := e.advance(ctx, fg, pf, func(next *v1beta1.PlannedFailoverStatus) {
 			next.Phase = v1beta1.PlannedFailoverPhasePromotingDragonfly
 			d := plannedDragonflyBlock(next)
@@ -531,7 +541,7 @@ func (e *PlannedFailoverEngine) dragonflySyncTimeout(ctx context.Context, fg *v1
 		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonDragonflySyncTimeout)
 	}
 	secs := int64(elapsed.Seconds())
-	intent := e.newTakeoverIntent(pf.RunID)
+	intent := e.newTakeoverIntent(fg, pf.RunID)
 	out, werr := e.advance(ctx, fg, pf, func(next *v1beta1.PlannedFailoverStatus) {
 		next.Phase = v1beta1.PlannedFailoverPhasePromotingDragonfly
 		d := plannedDragonflyBlock(next)
@@ -574,7 +584,7 @@ func (e *PlannedFailoverEngine) dragonflyTakeoverStep(ctx context.Context, fg *v
 		return e.skipDragonfly(ctx, fg, pf, ref)
 	}
 	if tk == nil {
-		intent := e.newTakeoverIntent(pf.RunID)
+		intent := e.newTakeoverIntent(fg, pf.RunID)
 		out, werr := e.advance(ctx, fg, pf, func(next *v1beta1.PlannedFailoverStatus) {
 			plannedDragonflyBlock(next).Takeover = intent.DeepCopy()
 		})
@@ -1093,7 +1103,12 @@ func (r *MysqlFailoverGroupReconciler) bestEffortRecreateTakeoverSource(ctx cont
 // doesn't silently drop the planned-failover promotion stamp.
 func (r *MysqlFailoverGroupReconciler) stampDragonflyLastPromotion(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, target string, when metav1.Time) {
 	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
-	if err := stampDragonflyPromotionStatus(ctx, r.authorityReader(), r.Client, nn, target, when, true); err != nil {
+	ref, err := stampDragonflyPromotionStatus(ctx, r.authorityReader(), r.Client, nn, target, when, true)
+	if err != nil {
 		log.FromContext(ctx).Error(err, "stampDragonflyLastPromotion: status patch")
+		return
+	}
+	if r.Runner != nil {
+		r.Runner.noteDragonflyPromotion(nn, ref)
 	}
 }
