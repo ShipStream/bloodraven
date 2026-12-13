@@ -730,10 +730,11 @@ type pacedWorkload struct {
 // the group, so a record that does not admit the group proves that no
 // paced roll had touched the pods listed.
 type pacedGroupSample struct {
-	Group      string
-	ActiveSite string
-	Ready      bool
-	Rollout    *v1beta1.RolloutStatus
+	StatusObservedAt time.Time
+	Group            string
+	ActiveSite       string
+	Ready            bool
+	Rollout          *v1beta1.RolloutStatus
 	// Pods and Workloads are by site name.
 	Pods      map[string][]pacedPod
 	Workloads map[string]pacedWorkload
@@ -795,6 +796,7 @@ func pacedReadGroup(ctx context.Context, k *pgkube.Client, namespace, group stri
 	if err != nil {
 		return out, err
 	}
+	out.StatusObservedAt = time.Now()
 	out.ActiveSite = fg.Status.ActiveSite
 	out.Ready = pgkube.ReadyCondition(fg) == "True"
 	out.Rollout = fg.Status.Rollout.DeepCopy()
