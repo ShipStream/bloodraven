@@ -1720,7 +1720,7 @@ Before the archiver could decrypt, this stopped at the archiver's readiness: not
 **Injection**: A release is a change of the operator's default sidecar image (`BLOODRAVEN_SIDECAR_IMAGE` on the operator Deployment), which changes the renderer identity and the spec hash of every group that does not pin `spec.sidecar.image`.
 
 1. Bad release: the default becomes `bloodraven-sidecar:playground-s73-missing`, a tag no node or registry has, with `BLOODRAVEN_ROLLOUT_STALL_AFTER=45s` and `BLOODRAVEN_ROLLOUT_SOAK=10s`.
-2. The operator pod is killed while the rollout is halted.
+2. The operator pod is killed while the rollout is halted. The auxiliary groups use a one-minute sidecar lease because the broken follower cannot relay authority during leader election. After the 30-second observation window, the original primary must still be active.
 3. Good release: the default becomes `bloodraven-sidecar:playground-next`, the same sidecar build under a second tag (`setup.sh`, `rebuild.sh sidecar` and `make e2e-images` tag and load it), with `stallAfter` back at 30m.
 
 **Verify**:
