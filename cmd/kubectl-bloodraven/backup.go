@@ -244,6 +244,7 @@ func waitForBackup(stdout, stderr io.Writer, cl client.Client, ns, name string, 
 				location = b.Status.ArtifactStorage.Location
 			}
 			fmt.Fprintf(stdout, "Backup succeeded: %s (size: %s)\n", emptyDash(location), emptyDash(b.Status.Size))
+			fmt.Fprintf(stdout, "Schemas: %s\n", describeDumpContent(b.Status.Dump))
 			return nil
 		case v1beta1.BackupPhaseFailed:
 			fmt.Fprintf(stderr, "Backup failed: %s\n", b.Status.Message)
@@ -255,4 +256,52 @@ func waitForBackup(stdout, stderr io.Writer, cl client.Client, ns, name string, 
 		case <-tick.C:
 		}
 	}
+}
+
+// describeDumpContent summarizes status.dump (issue #373): how many
+// schemas the dump holds, whether the inventory lists all of them, and the
+// filters it ran with. The list itself is in status.dump.schemas.
+func describeDumpContent(d *v1beta1.BackupDumpStatus) string {
+	if d == nil {
+		return "unknown (not recorded)"
+	}
+	var out string
+	switch d.Inventory {
+	case v1beta1.BackupSchemaInventoryComplete:
+		out = fmt.Sprintf("%d (complete inventory in status.dump.schemas)", schemaCount(d))
+	case v1beta1.BackupSchemaInventoryTruncated:
+		out = fmt.Sprintf("%d (inventory truncated: %d listed in status.dump.schemas)", schemaCount(d), len(d.Schemas))
+	default:
+		out = "unknown"
+		if d.InventoryMessage != "" {
+			out += " (" + d.InventoryMessage + ")"
+		}
+	}
+	switch {
+	case d.Filters == nil:
+		out += "; filters unknown"
+	case len(d.Filters.IncludeSchemas) == 0 && len(d.Filters.ExcludeSchemas) == 0:
+		out += "; no schema filters"
+	default:
+		if len(d.Filters.IncludeSchemas) > 0 {
+			out += "; includeSchemas " + strings.Join(d.Filters.IncludeSchemas, ",")
+		}
+		if len(d.Filters.ExcludeSchemas) > 0 {
+			out += "; excludeSchemas " + strings.Join(d.Filters.ExcludeSchemas, ",")
+		}
+	}
+	if d.Consistent != nil && !*d.Consistent {
+		out += "; dumped with consistent: false"
+	}
+	if d.GtidExecutedInconsistent != nil && *d.GtidExecutedInconsistent {
+		out += "; mysqlsh marked gtidExecuted inconsistent"
+	}
+	return out
+}
+
+func schemaCount(d *v1beta1.BackupDumpStatus) int {
+	if d.SchemaCount != nil {
+		return int(*d.SchemaCount)
+	}
+	return len(d.Schemas)
 }

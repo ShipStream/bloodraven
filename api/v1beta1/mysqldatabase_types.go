@@ -13,6 +13,7 @@ import (
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Policy",type=string,JSONPath=`.spec.deletionPolicy`,priority=1
+// +kubebuilder:printcolumn:name="Schema Created",type=date,JSONPath=`.status.databaseCreatedTime`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // MysqlDatabase declares one tenant database on a MysqlFailoverGroup, the
@@ -531,6 +532,28 @@ type MysqlDatabaseStatus struct {
 	// Durable: a lost record makes deletion leave the database behind.
 	// +optional
 	DatabaseCreated bool `json:"databaseCreated,omitempty"`
+
+	// DatabaseCreatedTime is a time by which the schema MySQL currently
+	// holds existed on the primary. It is observed, not proven authorship:
+	// an apply that verified the schema absent ran CREATE DATABASE IF NOT
+	// EXISTS, and the time is the operator's clock once that statement
+	// returned success, rounded up to the next whole second. If another
+	// client created the schema between the check and the statement, the
+	// statement still succeeds, and the time is still one by which the
+	// schema existed. It describes the current schema, not the first one
+	// this CR created: re-applies that find the schema in place (after a
+	// spec change, an owner Secret change or a failover) keep it, an
+	// apply that finds the schema missing removes it, and the apply that
+	// re-creates the schema sets a new one. Absent means unknown: a
+	// schema created by a release without the field, one whose CREATE
+	// DATABASE outcome was ambiguous (the connection broke), or one not
+	// yet created. It is the operator's clock, which a backup's
+	// status.startTime does not share, and a dump can be taken from a
+	// replica that lags the primary, so comparing the two is a heuristic
+	// and proves nothing about a backup's content: status.dump.schemas
+	// of the backup, where its inventory is Complete, is the answer.
+	// +optional
+	DatabaseCreatedTime *metav1.Time `json:"databaseCreatedTime,omitempty"`
 
 	// OwnerUser is the username echoed from the referenced Secret,
 	// recorded once the admin connection is open so cleanup covers partial

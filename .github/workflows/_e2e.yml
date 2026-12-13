@@ -252,6 +252,7 @@ jobs:
         if: inputs.scenario != ''
         env:
           E2E_SCENARIOS: ${{ inputs.scenario }}
+          BLOODRAVEN_UPGRADE_FROM: ${{ inputs.upgrade-from }}
         run: |
           set -euo pipefail
           printf '%s\n' "$E2E_SCENARIOS" > "$RUNNER_TEMP/e2e-planned.txt"
@@ -276,6 +277,16 @@ jobs:
         if: always()
         run: python3 .github/scripts/e2e-summary.py "E2E $E2E_LABEL" "$E2E_JUNIT_OUT" "$RUNNER_TEMP/e2e-planned.txt" >> "$GITHUB_STEP_SUMMARY"
         continue-on-error: true
+
+      - name: Upload upgrade client report
+        if: always() && inputs.upgrade-from != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-${{ env.E2E_LABEL }}-client-writes
+          path: playground/chaos-results/*/74-upgrade-paced-rollout/upgrade-client.json
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 30
 
       - name: Upload JUnit results
         if: always()

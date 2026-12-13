@@ -1599,7 +1599,9 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		tm.EmergencyFailoverCallback = emergencyDragonflyCallback(dfMgr, tm)
 	}
 
-	archiver := r.newPITRArchiverPoller(ctx, fg, nn, buildSidecarClients(fg), prev)
+	sidecars := buildSidecarClients(fg)
+	archiver := r.newPITRArchiverPoller(ctx, fg, nn, sidecars, prev)
+	sealer := r.newBinlogSealWorker(fg, tm, siteMySQL, sidecars)
 	archiver.awaitingRollout = tm.SitesAwaitingRollout
 	archiver.rolloutKnown = tm.specDriftComputed
 	// A reclone waits, bounded, for its recipient's sidecar to archive the
@@ -1659,7 +1661,10 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 
 	go func() {
 		defer close(archiverDone)
+		var workers sync.WaitGroup
+		workers.Go(func() { sealer.run(tmCtx) })
 		archiver.Run(tmCtx)
+		workers.Wait()
 	}()
 
 	if dfMgr != nil {
@@ -3033,6 +3038,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		fresh.Status.RestoreDamage = damage
 		fresh.Status.EncryptionAtRest = encryption
 		fresh.Status.PITRArchiveBindings = pitrBindings
+		fresh.Status.BinlogSeal = live.BinlogSeal
 		fresh.Status.Storage = siteStorage
 		fresh.Status.Dragonfly = dragonfly
 		fresh.Status.Rollout = rollout

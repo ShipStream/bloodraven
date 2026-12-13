@@ -70,6 +70,14 @@ const (
 	// Stability: Public.
 	PlannedFailoverAnnotation = "bloodraven.shipstream.io/planned-failover"
 
+	// BinlogSealAnnotation requests a single PITR binlog seal on the primary.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: user (kubectl bloodraven seal-binlog).
+	// Value: canonical UUIDv7, ordered after the latest accepted request.
+	// Stability: Public.
+	BinlogSealAnnotation = "bloodraven.shipstream.io/seal-binlog"
+
 	// AcknowledgePlannedFailoverHoldAnnotation acknowledges an automation
 	// hold. An operator-minted run id cannot match another group, so the
 	// value needs no confirm= or uid= pair. The operator removes it after
