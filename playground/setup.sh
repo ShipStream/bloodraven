@@ -305,7 +305,10 @@ elif [[ "$CURRENT_CTX" == kind-* ]]; then
     fail "kubectl context '$CURRENT_CTX' names kind cluster '$KIND_CLUSTER', which kind does not list"
   fi
   load_kind "$KIND_CLUSTER"
-elif [[ "$CURRENT_CTX" == minikube* ]] && command -v minikube >/dev/null 2>&1 && minikube status >/dev/null 2>&1; then
+elif [[ "$CURRENT_CTX" == minikube* ]]; then
+  if ! command -v minikube >/dev/null 2>&1 || ! minikube status >/dev/null 2>&1; then
+    fail "kubectl context '$CURRENT_CTX' is a minikube context, but minikube is not running"
+  fi
   info "Minikube detected — images should already be built in minikube's docker."
   info "If not, run: eval \$(minikube docker-env) and re-run this script."
 elif command -v k3d >/dev/null 2>&1 && [[ "$(k3d cluster list --no-headers 2>/dev/null | wc -l)" -eq 1 ]]; then
