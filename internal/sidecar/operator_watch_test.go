@@ -638,7 +638,7 @@ func TestReportTokenOnlyAfterLearningTheDemotion(t *testing.T) {
 	rig.db.readOnly, rig.db.superReadOnly = true, true
 	rig.setOperator(activeIs("pdx"))
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
-	rig.fm.noteFenceState(FenceStateFenced) // fenced long before any demotion
+	rig.fm.noteFenceState(FenceStateFenced, rig.fm.generation()) // fenced long before any demotion
 	rig.tick()
 
 	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol})
@@ -917,7 +917,7 @@ func TestStaleFenceIsReconfirmedOnDemotion(t *testing.T) {
 			killer := &recordingKiller{n: 1}
 			rig.fm.WithKiller(killer)
 			rig.db.readOnly, rig.db.superReadOnly = true, true
-			rig.fm.noteFenceState(FenceStateFenced) // self-fenced earlier
+			rig.fm.noteFenceState(FenceStateFenced, rig.fm.generation()) // self-fenced earlier
 
 			// The operator promoted this site; no tick has seen it yet.
 			rig.db.readOnly, rig.db.superReadOnly = false, false
@@ -960,4 +960,154 @@ func TestRecheckGoneWakesTheWatch(t *testing.T) {
 	default:
 		t.Fatal("a re-confirmed kill did not wake the operator watch")
 	}
+}
+
+// The exception for a mysqld that started after a kill holds only under the
+// publication the kill was made for (review 4, item 2). Under a new
+// publication a running mysqld may have been made writable since (the
+// operator reasserted the site in between), so killed no longer stands and
+// a fresh fence is required.
+func TestKillExceptionHoldsOnlyUnderItsPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		lease bool // the kill was for a lease expiry, before any demotion
+	}{
+		{"kill under an earlier publication", false},
+		{"kill under a lease expiry", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newFenceRig(t)
+			procs := &procTable{procs: []MySQLDProcess{{PID: 100, StartTime: 5000}}}
+			rig.fm.WithKiller(procs)
+			rig.setOperator(activeIs("iad"))
+			rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
+			rig.tick() // writable primary
+
+			rig.db.down, rig.db.downErr = true, fmt.Errorf("dial: %w", syscall.ECONNREFUSED)
+			if tc.lease {
+				rig.setOperator(nil)
+				rig.tick()
+				rig.clk.Advance(30 * time.Second) // past the lease
+			} else {
+				rig.setOperator(demoteIad("t1"))
+				rig.tick()
+			}
+			rig.fm.WatchdogCheck(context.Background())
+			if procs.killCount() != 1 {
+				t.Fatalf("kills %d, want 1", procs.killCount())
+			}
+			// The container restarts mysqld; under the same publication it
+			// is not killed again.
+			procs.set(MySQLDProcess{PID: 100, StartTime: 9000})
+			rig.tick()
+			rig.fm.WatchdogCheck(context.Background())
+			if procs.killCount() != 1 {
+				t.Fatalf("killed again under the same publication (%d)", procs.killCount())
+			}
+
+			// A new publication: the running mysqld must be fenced afresh.
+			rig.setOperator(demoteIad("t2"))
+			rig.clk.Advance(time.Second)
+			rig.fm.checkActiveSite(context.Background())
+			rig.fm.recheckGone()
+			if r := rig.fm.Report(); r.Fence.State.Proves() || r.DemoteToken != "" {
+				t.Fatalf("report %+v: the kill under an earlier publication proves the new one while a mysqld runs", r)
+			}
+			rig.fm.WatchdogCheck(context.Background())
+			if procs.killCount() != 2 {
+				t.Fatalf("kills %d: the restarted mysqld was not fenced afresh under the new publication", procs.killCount())
+			}
+			if r := rig.fm.Report(); r.Fence.State != FenceStateKilled || r.DemoteToken != "t2" {
+				t.Fatalf("report %+v: want the fresh kill with token t2", r)
+			}
+		})
+	}
+}
+
+// hookMysql runs onSet inside SetSuperReadOnly, before it returns: the
+// write's answer is delayed while the operator withdraws the demotion and
+// publishes a new one.
+type hookMysql struct {
+	*netMysql
+	onSet func()
+}
+
+func (m *hookMysql) SetSuperReadOnly(ctx context.Context) error {
+	if m.onSet != nil {
+		m.onSet()
+	}
+	return m.netMysql.SetSuperReadOnly(ctx)
+}
+
+// hookKiller runs onKill inside the kill.
+type hookKiller struct {
+	*procTable
+	onKill func()
+}
+
+func (k *hookKiller) KillMySQLDProcesses() ([]MySQLDProcess, error) {
+	if k.onKill != nil {
+		k.onKill()
+	}
+	return k.procTable.KillMySQLDProcesses()
+}
+
+// A proving operation started under one publication and completing after a
+// newer one was learned does not answer the newer token (review 4, item 3):
+// the state holds, the token waits for a re-confirmation under the current
+// publication, which the watchdog makes at once.
+func TestAProofOvertakenByANewPublicationIsReconfirmed(t *testing.T) {
+	republish := func(fm *FencingMonitor, clk *clock.FakeClock) {
+		// D1 withdrawn (the operator restored writes), then D2 published,
+		// both learned while the operation runs.
+		fm.applyOperatorAnswer(fm.nextViewSeq(), *activeIs("iad"), clk.Now(), false)
+		fm.applyOperatorAnswer(fm.nextViewSeq(), *demoteIad("t2"), clk.Now(), false)
+	}
+	t.Run("watchdog fence write", func(t *testing.T) {
+		clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+		db := &hookMysql{netMysql: &netMysql{}}
+		fm := newTopologyFencingMonitor(db, clk, &TopologyCache{}, nil)
+		fm.SeedStartupGrace(clk.Now())
+		fm.observeMySQL(false)
+		fm.applyOperatorAnswer(fm.nextViewSeq(), *demoteIad("t1"), clk.Now(), false)
+		db.onSet = func() { db.onSet = nil; republish(fm, clk) }
+
+		fm.WatchdogCheck(context.Background())
+		if !db.superReadOnly {
+			t.Fatal("the watchdog did not fence")
+		}
+		if r := fm.Report(); r.Fence.State != FenceStateFenced || r.DemoteToken != "" {
+			t.Fatalf("report %+v: a write begun under t1 answers t2", r)
+		}
+		select {
+		case <-fm.wdWake:
+		default:
+			t.Fatal("the watchdog was not woken to re-confirm")
+		}
+		fm.WatchdogCheck(context.Background()) // re-confirms super_read_only
+		if r := fm.Report(); r.DemoteToken != "t2" {
+			t.Fatalf("report %+v after the re-confirmation: want token t2", r)
+		}
+	})
+	t.Run("kill", func(t *testing.T) {
+		rig := newFenceRig(t)
+		killer := &hookKiller{procTable: &procTable{procs: []MySQLDProcess{{PID: 1, StartTime: 1}}}}
+		rig.fm.WithKiller(killer)
+		rig.fm.observeMySQL(false)
+		rig.db.down = true
+		rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *demoteIad("t1"), rig.clk.Now(), false)
+		killer.onKill = func() { killer.onKill = nil; republish(rig.fm, rig.clk) }
+
+		rig.fm.WatchdogCheck(context.Background()) // the write fails; it kills
+		if r := rig.fm.Report(); r.Fence.State != FenceStateKilled || r.DemoteToken != "" {
+			t.Fatalf("report %+v: a kill begun under t1 answers t2", r)
+		}
+		rig.fm.WatchdogCheck(context.Background()) // re-confirms by a /proc scan
+		if r := rig.fm.Report(); r.Fence.State != FenceStateKilled || r.DemoteToken != "t2" {
+			t.Fatalf("report %+v after the re-confirmation: want killed with t2", r)
+		}
+		if killer.killCount() != 1 {
+			t.Fatalf("kills %d, want 1 (nothing runs any more)", killer.killCount())
+		}
+	})
 }

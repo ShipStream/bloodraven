@@ -536,3 +536,40 @@ func TestProcKillerNamesProcessesByStartTime(t *testing.T) {
 		t.Fatalf("no mysqld to kill: %+v, %v", killed, err)
 	}
 }
+
+// A terminating sidecar's report that mysqld stopped echoes the demotion's
+// token once it learned the demotion of its site (review 4, item 4): the
+// termination scan after learning refreshes the proof under the new
+// publication, so the operator can accept it on the token. Reports from
+// before the publication carry none.
+func TestTerminationReportEchoesTheDemotionToken(t *testing.T) {
+	rig := newFenceRig(t)
+	rig.fm.WithPod(testPod)
+	procs := &procTable{procs: []MySQLDProcess{{PID: 100, StartTime: 7}}}
+	rig.fm.WithKiller(procs)
+	rig.setOperator(activeIs("iad"))
+	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
+	rig.tick()
+	before := len(rig.reports(t))
+
+	rig.fm.BeginTermination()
+	procs.set() // mysqld exits with the pod
+	rig.db.down = true
+	rig.setOperator(&ActiveSiteAnswer{Protocol: FenceProtocol})
+	for range 3 {
+		rig.watch()
+	}
+	rig.setOperator(&ActiveSiteAnswer{Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol})
+	rig.watch() // its answer brings the publication
+	rig.watch() // this report answers it
+	reports := rig.reports(t)[before:]
+	for i, r := range reports[:len(reports)-2] {
+		if r.DemoteToken != "" {
+			t.Fatalf("report %d %+v carries a token before the publication", i, r)
+		}
+	}
+	last := reports[len(reports)-1]
+	if !last.Terminating || last.Fence.State != FenceStateAbsent || last.DemoteToken != "t1" || last.Pod != testPod {
+		t.Fatalf("report after the publication %+v: want terminating, absent, token t1", last)
+	}
+}

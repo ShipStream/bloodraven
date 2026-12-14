@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -104,7 +105,7 @@ func TestFenceGate_PodProof(t *testing.T) {
 	}{
 		{
 			name:   "terminated pod",
-			steps:  []step{report(terminated(oldPod))},
+			steps:  []step{withToken(terminated(oldPod))},
 			proven: true,
 			reason: "its pod " + oldPod + " reported mysqld stopped during its termination",
 		},
@@ -117,13 +118,13 @@ func TestFenceGate_PodProof(t *testing.T) {
 		{
 			name:   "termination reported before the demotion and again after it",
 			before: []step{report(terminated(oldPod))},
-			steps:  []step{report(terminated(oldPod))},
+			steps:  []step{withToken(terminated(oldPod))},
 			proven: true,
 			reason: "its pod " + oldPod + " reported mysqld stopped during its termination",
 		},
 		{
 			name:   "killed during termination",
-			steps:  []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateKilled, terminating: true})},
+			steps:  []step{withToken(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateKilled, terminating: true})},
 			proven: true,
 		},
 		{
@@ -163,13 +164,13 @@ func TestFenceGate_PodProof(t *testing.T) {
 		},
 		{
 			name:   "one pod terminated, its replacement fenced on the demotion",
-			steps:  []step{report(terminated(oldPod)), withToken(fenced(newPod))},
+			steps:  []step{withToken(terminated(oldPod)), withToken(fenced(newPod))},
 			proven: true,
 			reason: "its sidecar on " + newPod + " fenced it after the demotion; its pod " + oldPod + " reported mysqld stopped during its termination",
 		},
 		{
 			name: "replacement read-only, nothing from it after the demotion",
-			steps: []step{report(terminated(oldPod)),
+			steps: []step{withToken(terminated(oldPod)),
 				report(podReport{site: "dc1", pod: newPod, state: sidecar.FenceStateReadOnly})},
 		},
 		{
@@ -195,7 +196,7 @@ func TestFenceGate_PodProof(t *testing.T) {
 			// Review O2: the pod-kill case. The pod exited; its peer still
 			// relays its last state, writable, confirmed before the exit.
 			name: "a peer's stale relay of a terminated pod",
-			steps: []step{report(terminated(oldPod)), advance(30 * time.Second),
+			steps: []step{withToken(terminated(oldPod)), advance(30 * time.Second),
 				report(podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly,
 					peers: []sidecar.PeerFenceReport{{Site: "dc1", Pod: oldPod, Fence: sidecar.FenceReport{State: sidecar.FenceStateWritable, AgeMs: 31000}}}})},
 			proven: true,
@@ -207,39 +208,39 @@ func TestFenceGate_PodProof(t *testing.T) {
 		},
 		{
 			name: "a container restart reuses the terminated pod's name",
-			steps: []step{report(terminated(oldPod)), advance(3 * time.Second),
+			steps: []step{withToken(terminated(oldPod)), advance(3 * time.Second),
 				report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateReadOnly})},
 		},
 		{
 			name: "a restarted container that has no state yet",
-			steps: []step{report(terminated(oldPod)), advance(3 * time.Second),
+			steps: []step{withToken(terminated(oldPod)), advance(3 * time.Second),
 				report(podReport{site: "dc1", pod: oldPod})},
 		},
 		{
 			// Review O2: a request sent before the termination report may
 			// arrive after it, within the request timeout.
 			name: "a non-proving report within the request timeout of the termination",
-			steps: []step{report(terminated(oldPod)), advance(time.Second),
+			steps: []step{withToken(terminated(oldPod)), advance(time.Second),
 				report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateReadOnly})},
 			proven: true,
 		},
 		{
 			name: "a protocol 2 sidecar of the site is heard in the window",
-			steps: []step{report(terminated(oldPod)),
+			steps: []step{withToken(terminated(oldPod)),
 				report(podReport{site: "dc1", protocol: sidecar.FenceProtocolLease, state: sidecar.FenceStateFenced})},
 		},
 		{
 			name:  "a protocol 3 report without a pod name",
-			steps: []step{report(terminated(oldPod)), report(podReport{site: "dc1", state: sidecar.FenceStateFenced})},
+			steps: []step{withToken(terminated(oldPod)), report(podReport{site: "dc1", state: sidecar.FenceStateFenced})},
 		},
 		{
 			name: "a peer relays the site without a pod name",
-			steps: []step{report(terminated(oldPod)), report(podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly,
+			steps: []step{withToken(terminated(oldPod)), report(podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly,
 				peers: []sidecar.PeerFenceReport{{Site: "dc1", Fence: sidecar.FenceReport{State: sidecar.FenceStateFenced}}}})},
 		},
 		{
 			name: "a request without a report",
-			steps: []step{report(terminated(oldPod)), func(_ *testing.T, tm *TopologyManager, _ string) {
+			steps: []step{withToken(terminated(oldPod)), func(_ *testing.T, tm *TopologyManager, _ string) {
 				tm.SidecarActiveSite(nil)
 			}},
 		},
@@ -275,7 +276,7 @@ func TestFenceGate_PodProof(t *testing.T) {
 			// Review O3: a pod's failure is lifted by its own later proof.
 			name: "a failure, then the pod's termination",
 			steps: []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFailed}), advance(3 * time.Second),
-				report(terminated(oldPod))},
+				withToken(terminated(oldPod))},
 			proven: true,
 		},
 		{
@@ -287,12 +288,12 @@ func TestFenceGate_PodProof(t *testing.T) {
 		{
 			name: "a failure, then a proof that may predate it",
 			steps: []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFailed}), advance(time.Second),
-				report(terminated(oldPod))},
+				withToken(terminated(oldPod))},
 		},
 		{
 			name: "another pod's failure is not lifted by this pod's proof",
 			steps: []step{report(podReport{site: "dc1", pod: newPod, state: sidecar.FenceStateFailed}), advance(3 * time.Second),
-				report(terminated(oldPod))},
+				withToken(terminated(oldPod))},
 		},
 		{
 			name:   "a fence older than a later read-only does not prove, a newer one does",
@@ -324,15 +325,17 @@ func TestFenceGate_PodProof(t *testing.T) {
 }
 
 // The answer to a termination report names the pod, so its sidecar stops
-// lingering, only when the report counted: it arrived while a demotion of
-// the pod's site is published (round 5). Before that, and for any other
-// report, no answer acknowledges, and the sidecar keeps reporting.
+// lingering, only when the report counted: a demotion of the pod's site is
+// published and the report was observed under it, by echoing its token or
+// by having been confirmed after it by the request-timeout margin (review
+// 4, item 4). Before that, and for any other report, no answer
+// acknowledges, and the sidecar keeps reporting.
 func TestFenceGate_AcknowledgesTermination(t *testing.T) {
-	tm, _, _, _ := newGateTopologyManager(t)
+	tm, _, _, clk := newGateTopologyManager(t)
 	pollN(tm, 2)
 	cases := []struct {
 		r            podReport
-		before, want string // without, and with, the demotion of dc1
+		before, want string // without, and with, the demotion of dc1 (echoing its token)
 	}{
 		{podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true}, "", oldPod},
 		{podReport{site: "dc1", pod: newPod, state: sidecar.FenceStateKilled, terminating: true}, "", newPod},
@@ -349,10 +352,33 @@ func TestFenceGate_AcknowledgesTermination(t *testing.T) {
 		}
 	}
 	tm.publishDemotion("dc1", "dc2")
+	token := currentToken(t, tm)
 	for _, tc := range cases {
-		if got := tc.r.ask(tm).AckTerminated; got != tc.want {
-			t.Errorf("dc1 demoted, report %+v: AckTerminated %q, want %q", tc.r, got, tc.want)
+		r := tc.r
+		r.token = token
+		if got := r.ask(tm).AckTerminated; got != tc.want {
+			t.Errorf("dc1 demoted, report %+v: AckTerminated %q, want %q", r, got, tc.want)
 		}
+	}
+
+	// A report in flight when the demotion was published: no token, and
+	// confirmed (at its earliest) before the publication. Not counted.
+	inFlight := podReport{site: "dc1", pod: "p8", state: sidecar.FenceStateAbsent, terminating: true}
+	if got := inFlight.ask(tm).AckTerminated; got != "" {
+		t.Errorf("an in-flight report without the token was acknowledged: %q", got)
+	}
+	if p := tm.oldPrimaryFenceProof("dc1"); p.proven {
+		t.Errorf("an in-flight report proved the fence: %+v", p)
+	}
+	// The same pod's next report, confirmed after the publication by the
+	// request timeout, counts without the token (the site-keyed rule).
+	clk.Advance(gateTiming.RequestTimeout() + time.Second)
+	if got := inFlight.ask(tm).AckTerminated; got != "p8" {
+		t.Errorf("a report confirmed after the publication was not acknowledged: %q", got)
+	}
+	// A token of another publication does not count by itself.
+	if got := (podReport{site: "dc1", pod: "p9", state: sidecar.FenceStateAbsent, terminating: true, token: "other.1.1", ageMs: 5000}).ask(tm).AckTerminated; got != "" {
+		t.Errorf("a report echoing another publication's token was acknowledged: %q", got)
 	}
 }
 
@@ -410,8 +436,8 @@ func TestFenceGate_PodTrackingIsBounded(t *testing.T) {
 	}
 	clk.Advance(tm.fenceGateWindow() + time.Minute)
 	loseOldPrimary(t, tm, site0, clk)
-	currentToken(t, tm)
-	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
+	token := currentToken(t, tm)
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true, token: token}.ask(tm)
 	tm.fence.mu.Lock()
 	n = len(tm.fence.pods["dc1"])
 	tm.fence.mu.Unlock()
@@ -460,7 +486,8 @@ func (s *gtidSpy) GetGtidExecuted(ctx context.Context) (string, error) {
 // Issue #389, the pod-gone failover. The old primary's pod reported its
 // termination before the operator lost it; that report proves nothing (it
 // was not acknowledged) until the lingering sidecar reports again after
-// the demotion, a second later, and then the failover goes ahead at once.
+// the demotion, a second later and echoing its token, and then the
+// failover goes ahead at once.
 func TestFenceGate_TerminatedPodFailsOverOnceItReportsAfterTheDemotion(t *testing.T) {
 	tm, site0, site1, clk := newGateTopologyManager(t)
 	pollN(tm, 2)
@@ -479,7 +506,10 @@ func TestFenceGate_TerminatedPodFailsOverOnceItReportsAfterTheDemotion(t *testin
 	if promoted(site1) {
 		t.Fatal("dc2 promoted on a termination reported before the demotion")
 	}
+	// The sidecar's 1s watch learned the demotion and its token, and its
+	// termination scan confirmed mysqld gone after that.
 	clk.Advance(time.Second)
+	terminated.token = currentToken(t, tm)
 	if a := terminated.ask(tm); a.AckTerminated != oldPod {
 		t.Fatalf("answer %+v, want the termination acknowledged", a)
 	}
@@ -734,33 +764,87 @@ func TestFenceGate_PodProofReasonNamesEveryPod(t *testing.T) {
 	loseOldPrimary(t, tm, site0, clk)
 	token := currentToken(t, tm)
 	podReport{site: "dc1", pod: "b", state: sidecar.FenceStateFenced, token: token}.ask(tm)
-	podReport{site: "dc1", pod: "a", state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
+	podReport{site: "dc1", pod: "a", state: sidecar.FenceStateAbsent, terminating: true, token: token}.ask(tm)
 	p := tm.oldPrimaryFenceProof("dc1")
 	if !p.proven || !strings.Contains(p.reason, "pod a ") || !strings.Contains(p.reason, "sidecar on b ") || strings.Index(p.reason, "pod a") > strings.Index(p.reason, "on b") {
 		t.Fatalf("proof %+v, want both pods in name order", p)
 	}
 }
 
-// The "served the demotion itself" deadline holds only for pods that were
-// served: a demotion served to the replacement says nothing about the old
-// pod, which then has the lease deadline.
-func TestFenceGate_ServedDeadlinePerPod(t *testing.T) {
-	for _, oldHeard := range []bool{false, true} {
-		tm, _, _, clk := newGateTopologyManager(t)
-		pollN(tm, 2)
-		if oldHeard {
+// Review 4, item 1, the lost response. The demotion is published early,
+// when the operator's first probe fails; during its own fence write the
+// old pod's sidecar asks and is served the demotion, but the answer is
+// lost and the sidecar is then cut off. A protocol 3 pod gets no "served"
+// deadline: it proves its fence with the token within about a second of
+// learning it, and without that proof the gate waits for the lease. A
+// protocol 2 site (pods unknown) keeps the served deadline, and for it the
+// demotion is not published early (TestFenceGate_NoEarlyDemotionWithUnnamedContacts).
+func TestFenceGate_NoServedDeadlineForPods(t *testing.T) {
+	served := 2*gateTiming.RequestTimeout() + gateTiming.FenceBudget() + fenceGateSlack + gateTiming.CheckInterval
+	lease := gateTiming.RequestTimeout() + gateTiming.LeaseTimeout + gateTiming.FenceBudget() + fenceGateSlack
+	for _, protocol := range []int{sidecar.FenceProtocol, sidecar.FenceProtocolLease} {
+		t.Run(fmt.Sprintf("protocol %d", protocol), func(t *testing.T) {
+			tm, _, _, clk := newGateTopologyManager(t)
+			pollN(tm, 2)
+			since, _ := tm.publishDemotion("dc1", "dc2")
+			currentToken(t, tm)
+			// The old pod's request, served the demotion; its answer is lost.
+			podReport{site: "dc1", pod: oldPod, protocol: protocol, state: sidecar.FenceStateWritable}.ask(tm)
+			step := func(until time.Duration) {
+				for clk.Now().Sub(since) < until {
+					clk.Advance(time.Second)
+					tm.publishDemotion("dc1", "dc2")
+					currentToken(t, tm)
+				}
+			}
+			step(served + time.Second)
+			p := tm.oldPrimaryFenceProof("dc1")
+			if wantServed := protocol < sidecar.FenceProtocolPodEvidence; p.proven != wantServed {
+				t.Fatalf("proof %+v %s after the publication, want proven=%v (served deadline only for protocol 2)", p, clk.Now().Sub(since), wantServed)
+			}
+			step(lease + time.Second)
+			if p := tm.oldPrimaryFenceProof("dc1"); !p.proven {
+				t.Fatalf("proof %+v after the lease deadline, want proven", p)
+			}
+		})
+	}
+}
+
+// Review 4, item 1: with a report of the old site that names no pod heard
+// recently (protocol 2), the demotion is not published when the first
+// probe fails; it is published where main publishes it, after the fence
+// write fails, so a request that arrives during the write is not served
+// the demotion.
+func TestFenceGate_NoEarlyDemotionWithUnnamedContacts(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ask   func(tm *TopologyManager)
+		early bool
+	}{
+		{name: "protocol 3 pod", ask: func(tm *TopologyManager) {
 			podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateWritable}.ask(tm)
-		}
-		tm.publishDemotion("dc1", "dc2")
-		currentToken(t, tm)
-		podReport{site: "dc1", pod: newPod, state: sidecar.FenceStateReadOnly}.ask(tm)
-		served := gateTiming.RequestTimeout()*2 + gateTiming.FenceBudget() + fenceGateSlack + gateTiming.CheckInterval
-		clk.Advance(served + time.Second)
-		tm.publishDemotion("dc1", "dc2")
-		p := tm.oldPrimaryFenceProof("dc1")
-		if p.proven == oldHeard {
-			t.Errorf("old pod heard=%v: proof %+v after the served deadline, want proven=%v", oldHeard, p, !oldHeard)
-		}
+		}, early: true},
+		{name: "protocol 2 sidecar", ask: func(tm *TopologyManager) {
+			podReport{site: "dc1", pod: oldPod, protocol: sidecar.FenceProtocolLease, state: sidecar.FenceStateWritable}.ask(tm)
+		}},
+		{name: "protocol 3 report without a pod", ask: func(tm *TopologyManager) {
+			podReport{site: "dc1", state: sidecar.FenceStateWritable}.ask(tm)
+		}},
+		{name: "a request without a report", ask: func(tm *TopologyManager) { tm.SidecarActiveSite(nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, _, _, _ := newGateTopologyManager(t)
+			pollN(tm, 2)
+			tc.ask(tm)
+			tm.mu.Lock()
+			tm.sites[0].state = state.StateUnreachable
+			tm.mu.Unlock()
+			early, _ := tm.earlyDemotion("dc1", "dc2")
+			early()
+			if got := tm.demotionPending() == "dc1"; got != tc.early {
+				t.Fatalf("published after the failed probe: %v, want %v", got, tc.early)
+			}
+		})
 	}
 }
 
@@ -1106,6 +1190,7 @@ func TestFenceGate_CascadeTerminationReportedAroundTheDemotion(t *testing.T) {
 		t.Fatalf("proof %+v, want a wait naming the pod", p)
 	}
 	clk.Advance(time.Second)
+	iad.token = currentToken(t, tm)
 	if a := iad.ask(tm); a.AckTerminated != "mysql-dc1-h6kc5" {
 		t.Fatalf("answer %+v, want the termination acknowledged", a)
 	}

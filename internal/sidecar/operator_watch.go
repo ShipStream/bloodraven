@@ -218,7 +218,6 @@ func (f *FencingMonitor) syncDemotionLocked() {
 		return
 	}
 	snap := f.topology.Snapshot()
-	now := f.clock.Now()
 	if snap.DemoteToken == "" {
 		f.cachedDemote, f.cachedDemoteToken = "", ""
 	} else if snap.Demote != f.cachedDemote || snap.DemoteToken != f.cachedDemoteToken {
@@ -228,9 +227,13 @@ func (f *FencingMonitor) syncDemotionLocked() {
 	f.mu.Lock()
 	learned := false
 	if snap.Demote != f.mySite {
-		f.demoteKnown, f.demoteToken, f.demoteLearnedAt = false, "", time.Time{}
+		if f.demoteKnown {
+			f.demoteKnown, f.demoteToken = false, ""
+			f.demoteGen++
+		}
 	} else if !f.demoteKnown || f.demoteToken != snap.DemoteToken {
-		f.demoteKnown, f.demoteToken, f.demoteLearnedAt = true, snap.DemoteToken, now
+		f.demoteKnown, f.demoteToken = true, snap.DemoteToken
+		f.demoteGen++
 		learned = true
 	}
 	f.mu.Unlock()
@@ -252,7 +255,7 @@ func (f *FencingMonitor) syncDemotionLocked() {
 // a failed probe for the kill-at-once rule.
 func (f *FencingMonitor) reconfirmProof(ctx context.Context) {
 	f.mu.Lock()
-	need := f.demoteKnown && f.fenceState.Proves() && f.proofAt.Before(f.demoteLearnedAt)
+	need := f.demoteKnown && f.fenceState.Proves() && f.proofGen != f.demoteGen
 	state := f.fenceState
 	f.mu.Unlock()
 	if !need {
@@ -268,6 +271,7 @@ func (f *FencingMonitor) reconfirmProof(ctx context.Context) {
 		return
 	}
 	defer f.writeMu.Unlock()
+	gen := f.generation()
 	pctx, cancel := context.WithTimeout(ctx, watchdogFenceTimeout)
 	superReadOnly, err := f.mysql.IsSuperReadOnly(pctx)
 	cancel()
@@ -276,7 +280,7 @@ func (f *FencingMonitor) reconfirmProof(ctx context.Context) {
 		still := f.fenceState == FenceStateFenced
 		f.mu.Unlock()
 		if still {
-			f.noteFenceState(FenceStateFenced)
+			f.noteFenceState(FenceStateFenced, gen)
 		}
 		return
 	}

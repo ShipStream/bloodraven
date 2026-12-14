@@ -239,3 +239,42 @@ func TestFenceGatePods_Protocol2SidecarKeepsTheSiteRule(t *testing.T) {
 		t.Fatal("dc2 not promoted on a protocol 2 sidecar's fence report")
 	}
 }
+
+// Review 4, item 4: a termination report in flight when the demotion is
+// published (confirmed 0.5s before, arriving just after) proves nothing and
+// is not acknowledged, even as the only known pod of the old site; the
+// lingering sidecar's next report, echoing the demotion's token, does.
+func TestFenceGatePods_InFlightTerminationReportDoesNotCount(t *testing.T) {
+	h := newFenceGateHarness(t)
+	h.demoted()
+	h.dc1MySQL.setError(errDown)
+	var token string
+	for i := 0; i < 6 && token == ""; i++ {
+		h.tick()
+		token = h.demoted().DemoteToken
+	}
+	if token == "" {
+		t.Fatal("no demotion published")
+	}
+	report := func(token string, ageMs int64) sidecar.ActiveSiteAnswer {
+		return h.tm.SidecarActiveSite(&sidecar.SidecarReport{
+			Site: "dc1", Protocol: sidecar.FenceProtocol, ReachableForMs: time.Hour.Milliseconds(),
+			Fence: sidecar.FenceReport{State: sidecar.FenceStateAbsent, AgeMs: ageMs},
+			Pod:   "mysql-dc1-b", DemoteToken: token, Terminating: true,
+		})
+	}
+	h.clock.Advance(100 * time.Millisecond)
+	if a := report("", 600); a.AckTerminated != "" {
+		t.Fatalf("answer %+v acknowledges an in-flight report", a)
+	}
+	if h.tm.ServeFenceWakeForSim(context.Background()) || h.dc2Granted() {
+		t.Fatal("dc2 promoted on a report confirmed before the demotion")
+	}
+	h.clock.Advance(time.Second)
+	if a := report(token, 0); a.AckTerminated != "mysql-dc1-b" {
+		t.Fatalf("answer %+v, want the token-bound report acknowledged", a)
+	}
+	if !h.tm.ServeFenceWakeForSim(context.Background()) || !h.dc2Granted() {
+		t.Fatal("dc2 not promoted on the token-bound termination report")
+	}
+}
