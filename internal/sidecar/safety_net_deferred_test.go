@@ -16,7 +16,9 @@ import (
 // call fails, as a hung or restarting mysqld does once the caller's
 // timeout fires), and records the writes the monitor issues.
 type netMysql struct {
-	down          bool
+	down bool
+	// downErr is what a down mysqld's calls return; nil means errMysqlDown.
+	downErr       error
 	readOnly      bool
 	superReadOnly bool
 	setErr        error
@@ -28,16 +30,23 @@ type netMysql struct {
 
 var errMysqlDown = errors.New("context deadline exceeded (mysqld not answering)")
 
+func (m *netMysql) downError() error {
+	if m.downErr != nil {
+		return m.downErr
+	}
+	return errMysqlDown
+}
+
 func (m *netMysql) IsReadOnly(context.Context) (bool, error) {
 	if m.down {
-		return false, errMysqlDown
+		return false, m.downError()
 	}
 	return m.readOnly, nil
 }
 
 func (m *netMysql) IsSuperReadOnly(context.Context) (bool, error) {
 	if m.down {
-		return false, errMysqlDown
+		return false, m.downError()
 	}
 	return m.superReadOnly, nil
 }
@@ -45,7 +54,7 @@ func (m *netMysql) IsSuperReadOnly(context.Context) (bool, error) {
 func (m *netMysql) SetSuperReadOnly(context.Context) error {
 	m.sets++
 	if m.down {
-		return errMysqlDown
+		return m.downError()
 	}
 	if m.setErr != nil {
 		return m.setErr
@@ -57,7 +66,7 @@ func (m *netMysql) SetSuperReadOnly(context.Context) error {
 func (m *netMysql) ClearSuperReadOnly(context.Context) error {
 	m.clears++
 	if m.down {
-		return errMysqlDown
+		return m.downError()
 	}
 	if m.clearErr != nil {
 		return m.clearErr

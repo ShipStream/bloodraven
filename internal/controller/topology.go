@@ -1106,6 +1106,13 @@ type TopologyManager struct {
 	// crossSiteRetryNotBefore has passed. Protected by mu.
 	crossSiteRetry          bool
 	crossSiteRetryNotBefore time.Time
+	// crossSiteRetryReason is the reason the retry was last armed for;
+	// a fence-gate wake acts only on a retry the gate armed.
+	crossSiteRetryReason CrossSiteRetryReason
+	// fenceWake (capacity 1) wakes Run when a sidecar's report may have
+	// proven the fence of an old primary the emergency path waits for
+	// (old_primary_fence.go: decideOnFenceWake).
+	fenceWake chan struct{}
 	// onCrossSiteRetry, when set (DST/tests), observes every attributed
 	// cross-site retry decision (K177), called outside tm.mu.
 	onCrossSiteRetry func(CrossSiteRetryReason)
@@ -1432,6 +1439,7 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 		recovery:            make(map[string]*siteRecovery),
 		gtidAudit:           make(map[string]*gtidAuditSchedule),
 		gtidAuditSourceUUID: make(map[string]string),
+		fenceWake:           make(chan struct{}, 1),
 	}
 	tm.followerMutationGate.clock = clk
 	if updater != nil {
@@ -2192,14 +2200,20 @@ func (tm *TopologyManager) Run(ctx context.Context) {
 	// stays down is per site (see siteProbeInterval): a shared backoff
 	// let one dead reader or DR site slow detection of the primary's loss
 	// from ~6s to ~90s.
+	timer := tm.clock.NewTimer(base)
 	for {
-		timer := tm.clock.NewTimer(base)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C():
 			tm.poll(ctx, true)
+			timer = tm.clock.NewTimer(base)
+		case <-tm.fenceWake:
+			// A sidecar's report may have proven the fence the emergency
+			// path waits for. The poll timer keeps running: wakes, which
+			// come with every proving report, never hold polls back.
+			tm.decideOnFenceWake(ctx)
 		}
 	}
 }
@@ -2246,6 +2260,25 @@ func (tm *TopologyManager) Poll(ctx context.Context) {
 // poll is Poll, optionally skipping sites whose probe backoff has not
 // elapsed (see siteProbeInterval).
 func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
+	tm.pollWith(ctx, pollOptions{backoff: backoff})
+}
+
+// pollOptions adjusts one poll.
+type pollOptions struct {
+	// backoff skips sites whose probe backoff has not elapsed.
+	backoff bool
+	// skipProbe names a site this poll does not probe, as if it were in
+	// probe backoff: a fence-gate wake skips the Unreachable old primary
+	// (decideOnFenceWake).
+	skipProbe string
+	// retryNow runs an armed cross-site retry whose guards are released
+	// without waiting for its time bound (crossSiteRetryNotBefore).
+	retryNow bool
+}
+
+// pollWith is one poll cycle with opts.
+func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
+	backoff := opts.backoff
 	type pollResult struct {
 		readOnly bool
 		err      error
@@ -2281,7 +2314,7 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	results := make([]pollResult, len(tm.sites))
 	var wg sync.WaitGroup
 	for i := range tm.sites {
-		if next := tm.sites[i].nextProbe; backoff && !next.IsZero() && probeStart.Before(next) {
+		if next := tm.sites[i].nextProbe; (backoff && !next.IsZero() && probeStart.Before(next)) || tm.sites[i].name == opts.skipProbe {
 			results[i] = pollResult{deferred: true, err: errProbeDeferred}
 			continue
 		}
@@ -2458,7 +2491,7 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	// A decision swallowed while an update/bootstrap/planned failover held
 	// the cross-site path is retried once the holder has let go; without
 	// this an unchanged unreachable primary supplies no further transition.
-	retryDeferred := tm.crossSiteRetryReady()
+	retryDeferred := tm.crossSiteRetryReady(opts.retryNow)
 	action := state.EvalCrossSite(tm.observations(), tm.cfg.SitePriorities)
 	alertMsg := action.Alert
 	if tm.plannedWritePause(action) != "" {
@@ -3762,7 +3795,8 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		if tm.deferAfterCatchUpRefusal(ctx, candidate.name, oldPrimaryName, oldPrimaryChecker, splitBrainWinner) {
 			return
 		}
-		if tm.awaitOldPrimaryFence(oldPrimaryName, candidate.name) {
+		waitFence, oldPrimaryGone := tm.awaitOldPrimaryFence(oldPrimaryName, candidate.name)
+		if waitFence {
 			return
 		}
 
@@ -3808,9 +3842,25 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				BeforeOldPrimaryRelease: func() {
 					tm.withdrawDemotion(oldPrimaryName, "the failover was refused and the old primary keeps its writes")
 				},
+				OldPrimaryGone: oldPrimaryGone,
 			})
 		if refusal := (*CandidateNotCaughtUpError)(nil); errors.As(err, &refusal) {
 			tm.recordCatchUpRefusal(refusal)
+			return
+		}
+		if notFenced := (*OldPrimaryNotFencedError)(nil); errors.As(err, &notFenced) {
+			// The old primary answers writable and keeps its writes: its
+			// sidecar must not fence it on a demotion an earlier attempt
+			// published.
+			tm.withdrawDemotion(oldPrimaryName, "the old primary answers writable and the failover was refused")
+		}
+		if again := (*OldPrimaryRunningAgainError)(nil); errors.As(err, &again) {
+			// Nothing was promoted. Decide again now: the gate no longer
+			// says mysqld is stopped, so the next attempt fences the old
+			// primary and catches up with it.
+			tm.logger.Warn("emergency failover: the old primary's mysqld may be running again; retrying with the operator's own fence",
+				"oldPrimary", oldPrimaryName, "candidate", candidate.name)
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, tm.clock.Now())
 			return
 		}
 		if wait := (*OldPrimaryFenceUnprovenError)(nil); errors.As(err, &wait) {
@@ -4853,6 +4903,7 @@ func (tm *TopologyManager) armCrossSiteRetryForAfter(reason CrossSiteRetryReason
 	if notBefore.After(tm.crossSiteRetryNotBefore) {
 		tm.crossSiteRetryNotBefore = notBefore
 	}
+	tm.crossSiteRetryReason = reason
 	obs := tm.onCrossSiteRetry
 	tm.mu.Unlock()
 	if obs != nil && reason != "" {
@@ -4864,6 +4915,7 @@ func (tm *TopologyManager) clearCrossSiteRetry() {
 	tm.mu.Lock()
 	tm.crossSiteRetry = false
 	tm.crossSiteRetryNotBefore = time.Time{}
+	tm.crossSiteRetryReason = ""
 	tm.mu.Unlock()
 }
 
@@ -4871,12 +4923,15 @@ func (tm *TopologyManager) clearCrossSiteRetry() {
 // waiting and every guard that deferred it has been released. While a guard
 // is still held the flag stays armed and nothing is re-evaluated, so a long
 // update does not log a suppression on every poll.
-func (tm *TopologyManager) crossSiteRetryReady() bool {
+//
+// now skips the time bound: a fence-gate wake runs the retry the gate
+// armed as soon as a sidecar's report proves the fence.
+func (tm *TopologyManager) crossSiteRetryReady(now bool) bool {
 	tm.mu.RLock()
 	armed := tm.crossSiteRetry
 	notBefore := tm.crossSiteRetryNotBefore
 	tm.mu.RUnlock()
-	if !armed || tm.clock.Now().Before(notBefore) {
+	if !armed || !now && tm.clock.Now().Before(notBefore) {
 		return false
 	}
 	return !tm.isTopologyFrozen() && !tm.plannedClaimHeld() &&

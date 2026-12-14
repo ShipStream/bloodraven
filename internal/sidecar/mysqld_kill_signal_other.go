@@ -10,3 +10,5 @@ var errProcessGone = errors.New("process exited")
 var errKillUnsupported = errors.New("killing mysqld is not supported on this platform")
 
 func sigkill(int) error { return errKillUnsupported }
+
+func isESRCH(error) bool { return false }

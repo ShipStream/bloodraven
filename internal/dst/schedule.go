@@ -167,6 +167,9 @@ func (o Op) String() string {
 	if o.Kind == OpRegressBoot {
 		s += fmt.Sprintf(" bootFenced=%v", o.Fenced)
 	}
+	if o.Kind == OpTerminatePod || o.Kind == OpGhostPod || o.Kind == OpBootReplacement {
+		s += fmt.Sprintf(" bootFenced=%v", o.Fenced)
+	}
 	if o.Kind == OpCrash {
 		s += fmt.Sprintf(" bootFenced=%v", o.Fenced)
 		if o.BootWritable {
@@ -537,6 +540,7 @@ func GenerateTrial(seed uint64) Trial {
 	ops = append(ops, flushFaults(seed, names, warmup, faultWindow)...)
 	ops = append(ops, ownLossFaults(seed, names, warmup, faultWindow, healAt)...)
 	ops = append(ops, ownLossEvidenceFaults(seed, names, warmup, faultWindow, healAt)...)
+	ops = append(ops, podFaults(seed, names, warmup, faultWindow, healAt)...)
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].At < ops[j].At })
 
 	return Trial{
