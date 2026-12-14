@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +22,7 @@ import (
 	"k8s.io/client-go/tools/remotecommand"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	brmysql "github.com/shipstream/bloodraven/internal/mysql"
 	pgmysql "github.com/shipstream/bloodraven/internal/playground/mysql"
 	"github.com/shipstream/bloodraven/internal/playground/runner"
 )
@@ -77,8 +80,10 @@ type s74Attempt struct {
 
 type s74Writer struct {
 	id, pod, host string
-	attempts      []s74Attempt
-	stopped       bool
+
+	mu       sync.Mutex
+	attempts []s74Attempt
+	stopped  bool
 }
 
 func s74StartWriter(ctx context.Context, env *runner.Env, run *s74Run) error {
@@ -123,12 +128,46 @@ func s74StartWriter(ctx context.Context, env *runner.Env, run *s74Run) error {
 }
 
 func (w *s74Writer) hasAckAfter(at time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	for _, a := range w.attempts {
 		if a.Outcome == "ack" && !a.Start.Before(at) {
 			return true
 		}
 	}
 	return false
+}
+
+func (w *s74Writer) maxSeq() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.attempts) == 0 {
+		return 0
+	}
+	return w.attempts[len(w.attempts)-1].Sequence
+}
+
+func (w *s74Writer) ackSeqAfter(minSeq int) (int, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, a := range w.attempts {
+		if a.Outcome == "ack" && a.Sequence > minSeq {
+			return a.Sequence, true
+		}
+	}
+	return 0, false
+}
+
+func (w *s74Writer) isStopped() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stopped
+}
+
+func (w *s74Writer) snapshot() ([]s74Attempt, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]s74Attempt(nil), w.attempts...), w.stopped
 }
 
 func (w *s74Writer) wait(ctx context.Context, env *runner.Env, ready func() bool) error {
@@ -153,9 +192,11 @@ func (w *s74Writer) read(ctx context.Context, env *runner.Env) error {
 		return err
 	}
 	attempts, stopped, err := s74ParseJournal(string(raw))
+	w.mu.Lock()
 	if len(attempts) >= len(w.attempts) {
 		w.attempts, w.stopped = attempts, stopped && err == nil
 	}
+	w.mu.Unlock()
 	return err
 }
 
@@ -220,7 +261,7 @@ func (w *s74Writer) stop(ctx context.Context, env *runner.Env) error {
 	if err := executor.StreamWithContext(stopCtx, remotecommand.StreamOptions{Stderr: &stderr}); err != nil {
 		return fmt.Errorf("stop writer %s: %w (%s)", w.pod, err, stderr.String())
 	}
-	return w.wait(ctx, env, func() bool { return w.stopped })
+	return w.wait(ctx, env, func() bool { return w.isStopped() })
 }
 
 func s74VerifyWrites(ctx context.Context, env *runner.Env, run *s74Run) error {
@@ -231,12 +272,13 @@ func s74VerifyWrites(ctx context.Context, env *runner.Env, run *s74Run) error {
 	if err := w.stop(ctx, env); err != nil {
 		return err
 	}
-	coverageErr := s74CheckWriteCoverage(w.attempts, run.observer.Samples(), env.FG, run.base.Groups[env.FG].ActiveSite, run.upgradeAt, run.healthyAt)
+	attempts, _ := w.snapshot()
+	coverageErr := s74CheckWriteCoverage(attempts, run.observer.Samples(), env.FG, run.base.Groups[env.FG].ActiveSite, run.upgradeAt, run.healthyAt)
 	dataErr := s74CheckReplicatedWrites(ctx, env, run)
 	if err := errors.Join(coverageErr, dataErr); err != nil {
 		return err
 	}
-	env.Capture.Measure(fmt.Sprintf("upgrade client acknowledged %d writes, all present at every site; longest gap between ACKs %s", len(s74AckIDs(w.attempts)), s74MaxAckGap(w.attempts)))
+	env.Capture.Measure(fmt.Sprintf("upgrade client acknowledged %d writes, all present at every site with identical GTID sets and zero errant GTIDs; longest gap between ACKs %s", len(s74AckIDs(attempts)), s74MaxAckGap(attempts)))
 	return nil
 }
 
@@ -314,22 +356,67 @@ func s74MaxAckGap(attempts []s74Attempt) time.Duration {
 	return longest
 }
 
+type s74SiteConvergence struct {
+	Site                  string `json:"site"`
+	Role                  string `json:"role"`
+	ServerUUID            string `json:"serverUUID,omitempty"`
+	GtidExecuted          string `json:"gtidExecuted,omitempty"`
+	MissingTransactions   int64  `json:"missingTransactions"`
+	ErrantTransactions    int64  `json:"errantTransactions"`
+	MissingGtid           string `json:"missingGtid,omitempty"`
+	ErrantGtid            string `json:"errantGtid,omitempty"`
+	RowCount              int    `json:"rowCount"`
+	MissingAckIDs         []int  `json:"missingAckIDs,omitempty"`
+	MissingRunIDs         []int  `json:"missingRunIDs,omitempty"`
+	ExtraRunIDs           []int  `json:"extraRunIDs,omitempty"`
+	SourceDelaySeconds    int64  `json:"sourceDelaySeconds"`
+	DelayMeasured         bool   `json:"delayMeasured,omitempty"`
+	ReplicaReadOnly       bool   `json:"replicaReadOnly,omitempty"`
+	ReplicaHasChannel     bool   `json:"replicaHasChannel,omitempty"`
+	DivergentGtid         string `json:"divergentGtid,omitempty"`
+	DivergentTransactions int64  `json:"divergentTransactions,omitempty"`
+	RecoveryState         string `json:"recoveryState,omitempty"`
+	Error                 string `json:"error,omitempty"`
+}
+
 func s74CheckReplicatedWrites(ctx context.Context, env *runner.Env, run *s74Run) error {
-	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	fg, err := env.Kube.GetMFGNamed(checkCtx, env.Namespace, env.FG)
 	if err != nil {
 		return err
 	}
 	active := fg.Status.ActiveSite
+	if fg.Status.LastFailover != nil {
+		run.promotionTarget = fg.Status.LastFailover.Target
+		run.promotionGtid = fg.Status.LastFailover.PromotionGtidExecuted
+	} else {
+		run.promotionTarget = ""
+		run.promotionGtid = ""
+	}
 	clients := make(map[string]*pgmysql.SiteClient, len(fg.Spec.Sites))
+	var openProblems []error
 	for _, site := range fg.Spec.Sites {
 		c, err := pgmysql.Open(checkCtx, env.Kube, env.Namespace, env.FG, site.Name, env.Creds)
 		if err != nil {
-			return fmt.Errorf("open final site %s: %w", site.Name, err)
+			openProblems = append(openProblems, fmt.Errorf("open final site %s: %w", site.Name, err))
+			continue
 		}
 		defer func() { _ = c.Close() }()
 		clients[site.Name] = c
+	}
+	if clients[active] == nil || len(fg.Spec.Sites) < 2 {
+		return errors.Join(append(openProblems, fmt.Errorf("need final writer and at least one replica, active=%q, open=%d/%d", active, len(clients), len(fg.Spec.Sites)))...)
+	}
+
+	var problems []error
+	problems = append(problems, openProblems...)
+
+	for _, site := range fg.Spec.Sites {
+		c := clients[site.Name]
+		if c == nil {
+			continue
+		}
 		query := "SELECT @@global.read_only AND @@global.super_read_only"
 		role := "fenced replica"
 		if site.Name == active {
@@ -338,36 +425,297 @@ func s74CheckReplicatedWrites(ctx context.Context, env *runner.Env, run *s74Run)
 		}
 		valid, err := c.ScalarInt(checkCtx, query)
 		if err != nil {
-			return fmt.Errorf("check final site %s is a %s: %w", site.Name, role, err)
+			problems = append(problems, fmt.Errorf("check final site %s is a %s: %w", site.Name, role, err))
+		} else if valid != 1 {
+			problems = append(problems, fmt.Errorf("final site %s did not have the MySQL flags of a %s", site.Name, role))
 		}
-		if valid != 1 {
-			return fmt.Errorf("final site %s did not have the MySQL flags of a %s", site.Name, role)
+	}
+
+	attempts, _ := run.writer.snapshot()
+	ackIDs := s74AckIDs(attempts)
+	sourceHost := playgroundInternalSiteHost(env.FG, active, env.Namespace)
+
+	// Take a quiescent snapshot across all sites; retry briefly if the writer's
+	// barrier moves between the initial read and the post-replica recheck.
+	var (
+		writerBarrier string
+		writerUUID    string
+		writerIDs     map[int]bool
+		siteSnaps     map[string]s74SiteConvergence
+		siteIDMaps    map[string]map[int]bool
+		replicaErrs   map[string]error
+	)
+	retryDeadline := time.Now().Add(30 * time.Second)
+	for {
+		gtid, err := clients[active].GtidExecuted(checkCtx)
+		if err != nil || gtid == "" {
+			return errors.Join(append(problems, fmt.Errorf("read final writer %s GTID barrier: set=%q, error=%v", active, gtid, err))...)
+		}
+		wUUID, err := s74QueryServerUUID(checkCtx, clients[active])
+		if err != nil {
+			return errors.Join(append(problems, fmt.Errorf("read final writer %s server_uuid: %w", active, err))...)
+		}
+		wIDs, err := s74QueryRunIDs(checkCtx, clients[active], run.writer.id)
+		if err != nil {
+			return errors.Join(append(problems, fmt.Errorf("read final writer %s run IDs: %w", active, err))...)
+		}
+
+		// Wait on all replicas concurrently so two replicas do not exhaust the
+		// shared context budget sequentially.
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		snaps := map[string]s74SiteConvergence{
+			active: {
+				Site:         active,
+				Role:         "writable primary",
+				ServerUUID:   wUUID,
+				GtidExecuted: strings.ReplaceAll(strings.TrimSpace(gtid), "\n", ""),
+				RowCount:     len(wIDs),
+			},
+		}
+		idMaps := map[string]map[int]bool{active: wIDs}
+		rErrs := map[string]error{}
+
+		for _, site := range fg.Spec.Sites {
+			if site.Name == active {
+				continue
+			}
+			c := clients[site.Name]
+			if c == nil {
+				continue
+			}
+			wg.Add(1)
+			go func(siteName string, c *pgmysql.SiteClient) {
+				defer wg.Done()
+				sc := s74SiteConvergence{Site: siteName, Role: "fenced replica"}
+				var rErrsLocal []error
+				if bErr := s74CheckReplicaBarrier(checkCtx, c, sourceHost, gtid); bErr != nil {
+					rErrsLocal = append(rErrsLocal, bErr)
+				}
+				if u, err := s74QueryServerUUID(checkCtx, c); err == nil && u != "" {
+					sc.ServerUUID = u
+				} else {
+					rErrsLocal = append(rErrsLocal, fmt.Errorf("read server_uuid: %v", err))
+				}
+				if g, err := c.GtidExecuted(checkCtx); err == nil && strings.TrimSpace(g) != "" {
+					sc.GtidExecuted = strings.ReplaceAll(strings.TrimSpace(g), "\n", "")
+				} else {
+					rErrsLocal = append(rErrsLocal, fmt.Errorf("read gtid_executed (set=%q): %v", g, err))
+				}
+				if ro, hasCh, delay, err := s70ReplicaDelay(checkCtx, c); err == nil {
+					sc.DelayMeasured = true
+					sc.ReplicaReadOnly = ro
+					sc.ReplicaHasChannel = hasCh
+					sc.SourceDelaySeconds = delay
+				} else {
+					rErrsLocal = append(rErrsLocal, fmt.Errorf("read SOURCE_DELAY: %w", err))
+				}
+				ids, idErr := s74QueryRunIDs(checkCtx, c, run.writer.id)
+				if idErr == nil {
+					sc.RowCount = len(ids)
+				} else {
+					rErrsLocal = append(rErrsLocal, fmt.Errorf("read run IDs: %w", idErr))
+				}
+				joined := errors.Join(rErrsLocal...)
+				if joined != nil {
+					sc.Error = joined.Error()
+				}
+				mu.Lock()
+				snaps[siteName] = sc
+				if idErr == nil {
+					idMaps[siteName] = ids
+				}
+				if joined != nil {
+					rErrs[siteName] = joined
+				}
+				mu.Unlock()
+			}(site.Name, c)
+		}
+		wg.Wait()
+
+		// Recheck the writer's GTID after reading every replica so a moving
+		// writer barrier never falsely flags a replica as holding errant GTIDs.
+		gtidAfter, errAfter := clients[active].GtidExecuted(checkCtx)
+		wUUIDAfter, uErrAfter := s74QueryServerUUID(checkCtx, clients[active])
+		sameBarrier := errAfter == nil && uErrAfter == nil && wUUIDAfter == wUUID
+		if sameBarrier {
+			sameBarrier, _ = s74GTIDEqual(gtid, gtidAfter)
+		}
+
+		writerBarrier, writerUUID, writerIDs = gtid, wUUID, wIDs
+		siteSnaps, siteIDMaps, replicaErrs = snaps, idMaps, rErrs
+		if sameBarrier || time.Now().After(retryDeadline) || checkCtx.Err() != nil {
+			if !sameBarrier {
+				problems = append(problems, fmt.Errorf("final writer %s GTID barrier moved during convergence check (%q -> %q)", active, gtid, gtidAfter))
+			}
+			break
+		}
+		select {
+		case <-checkCtx.Done():
+			break
+		case <-time.After(time.Second):
 		}
 	}
-	if clients[active] == nil || len(clients) < 2 {
-		return fmt.Errorf("need final writer and at least one replica, active=%q, sites=%d", active, len(clients))
+
+	run.finalWriter, run.barrier = active, writerBarrier
+	_ = writerUUID
+
+	// Read fresh CR status to verify zero divergence reported on every site.
+	freshFG, fgErr := env.Kube.GetMFGNamed(checkCtx, env.Namespace, env.FG)
+	if fgErr != nil {
+		problems = append(problems, fmt.Errorf("read fresh %s status: %w", env.FG, fgErr))
+		freshFG = fg
+	} else {
+		problems = append(problems, s74CheckCRConvergence(freshFG, active))
+		if freshFG.Status.LastFailover != nil {
+			run.promotionTarget = freshFG.Status.LastFailover.Target
+			run.promotionGtid = freshFG.Status.LastFailover.PromotionGtidExecuted
+		} else {
+			run.promotionTarget = ""
+			run.promotionGtid = ""
+		}
 	}
-	gtid, err := clients[active].GtidExecuted(checkCtx)
-	if err != nil || gtid == "" {
-		return fmt.Errorf("read final writer %s GTID barrier: set=%q, error=%v", active, gtid, err)
+
+	crBySite := map[string]v1beta1.SiteStatus{}
+	for _, st := range freshFG.Status.Sites {
+		crBySite[st.Name] = st
 	}
-	run.finalWriter, run.barrier = active, gtid
-	ids := s74AckIDs(run.writer.attempts)
-	var problems []error
-	if err := s74CheckSiteIDs(checkCtx, clients[active], run.writer.id, ids); err != nil {
-		problems = append(problems, fmt.Errorf("final writer %s: %w", active, err))
-	}
+
+	convergence := make([]s74SiteConvergence, 0, len(fg.Spec.Sites))
 	for _, site := range fg.Spec.Sites {
-		if site.Name == active {
+		sc, ok := siteSnaps[site.Name]
+		if !ok {
+			sc = s74SiteConvergence{Site: site.Name, Error: "client unavailable"}
+		}
+		if st, exists := crBySite[site.Name]; exists {
+			sc.DivergentGtid = st.DivergentGtid
+			if st.DivergentTransactionCount != nil {
+				sc.DivergentTransactions = *st.DivergentTransactionCount
+			}
+			sc.RecoveryState = string(st.RecoveryState)
+		}
+		if rErr := replicaErrs[site.Name]; rErr != nil {
+			problems = append(problems, fmt.Errorf("final replica %s: %w", site.Name, rErr))
+		}
+		if site.Name != active {
+			if err := s74ValidateReplicaConvergence(sc); err != nil {
+				problems = append(problems, fmt.Errorf("final replica %s: %w", site.Name, err))
+			}
+		}
+		if sc.GtidExecuted == "" {
+			problems = append(problems, fmt.Errorf("site %s returned empty gtid_executed", site.Name))
+		} else {
+			missingTx, missingGtid, errantTx, errantGtid, gErr := s74CompareGTIDSets(writerBarrier, sc.GtidExecuted)
+			if gErr != nil {
+				problems = append(problems, fmt.Errorf("compare GTIDs for %s: %w", site.Name, gErr))
+			} else {
+				sc.MissingTransactions, sc.MissingGtid = missingTx, missingGtid
+				sc.ErrantTransactions, sc.ErrantGtid = errantTx, errantGtid
+				if missingTx > 0 {
+					problems = append(problems, fmt.Errorf("site %s is missing %d transactions relative to final writer %s (%s)", site.Name, missingTx, active, missingGtid))
+				}
+				if errantTx > 0 {
+					problems = append(problems, fmt.Errorf("site %s holds %d errant transactions absent from final writer %s (%s)", site.Name, errantTx, active, errantGtid))
+				}
+			}
+		}
+		if ids, have := siteIDMaps[site.Name]; have {
+			if missingAck := s74MissingIDs(ackIDs, ids); len(missingAck) > 0 {
+				sc.MissingAckIDs = missingAck
+				problems = append(problems, fmt.Errorf("site %s: run %s is missing %d acknowledged IDs (first: %v)", site.Name, run.writer.id, len(missingAck), missingAck[:min(20, len(missingAck))]))
+			}
+			if site.Name != active {
+				missingRun, extraRun := s74DiffRunIDs(writerIDs, ids)
+				sc.MissingRunIDs, sc.ExtraRunIDs = missingRun, extraRun
+				if len(missingRun) > 0 || len(extraRun) > 0 {
+					problems = append(problems, fmt.Errorf("site %s run %s ID set diverges from final writer %s (missing=%d first=%v, extra=%d first=%v)",
+						site.Name, run.writer.id, active, len(missingRun), missingRun[:min(20, len(missingRun))], len(extraRun), extraRun[:min(20, len(extraRun))]))
+				}
+			}
+		}
+		convergence = append(convergence, sc)
+	}
+	run.convergence = convergence
+	return errors.Join(problems...)
+}
+
+func s74ValidateReplicaConvergence(sc s74SiteConvergence) error {
+	var problems []error
+	if sc.ServerUUID == "" {
+		problems = append(problems, errors.New("server_uuid measurement missing"))
+	}
+	if !sc.DelayMeasured {
+		problems = append(problems, errors.New("SOURCE_DELAY measurement missing"))
+	} else {
+		if !sc.ReplicaReadOnly || !sc.ReplicaHasChannel {
+			problems = append(problems, fmt.Errorf("expected read-only configured replica (readOnly=%t hasChannel=%t)", sc.ReplicaReadOnly, sc.ReplicaHasChannel))
+		}
+		if sc.SourceDelaySeconds != 0 {
+			problems = append(problems, fmt.Errorf("still has SOURCE_DELAY=%d (want 0)", sc.SourceDelaySeconds))
+		}
+	}
+	return errors.Join(problems...)
+}
+
+func s74CompareGTIDSets(writerRaw, siteRaw string) (missingTx int64, missingGtid string, errantTx int64, errantGtid string, err error) {
+	writerSet, err := brmysql.ParseGTIDSet(strings.ReplaceAll(writerRaw, "\n", ""))
+	if err != nil {
+		return 0, "", 0, "", fmt.Errorf("parse writer GTID %q: %w", writerRaw, err)
+	}
+	siteSet, err := brmysql.ParseGTIDSet(strings.ReplaceAll(siteRaw, "\n", ""))
+	if err != nil {
+		return 0, "", 0, "", fmt.Errorf("parse site GTID %q: %w", siteRaw, err)
+	}
+	missing := writerSet.Subtract(siteSet)
+	errant := siteSet.Subtract(writerSet)
+	return missing.TransactionCount(), missing.String(), errant.TransactionCount(), errant.String(), nil
+}
+
+func s74DiffRunIDs(writerIDs, siteIDs map[int]bool) (missing, extra []int) {
+	for id := range writerIDs {
+		if !siteIDs[id] {
+			missing = append(missing, id)
+		}
+	}
+	for id := range siteIDs {
+		if !writerIDs[id] {
+			extra = append(extra, id)
+		}
+	}
+	sort.Ints(missing)
+	sort.Ints(extra)
+	return missing, extra
+}
+
+func s74CheckCRConvergence(fg *v1beta1.MysqlFailoverGroup, active string) error {
+	var problems []error
+	if fg.Status.ActiveSite != active {
+		problems = append(problems, fmt.Errorf("CR status.activeSite=%q, want %q", fg.Status.ActiveSite, active))
+	}
+	byName := make(map[string]v1beta1.SiteStatus, len(fg.Status.Sites))
+	for _, st := range fg.Status.Sites {
+		byName[st.Name] = st
+	}
+	for _, specSite := range fg.Spec.Sites {
+		st, ok := byName[specSite.Name]
+		if !ok {
+			problems = append(problems, fmt.Errorf("CR status.sites missing spec site %s", specSite.Name))
 			continue
 		}
-		c := clients[site.Name]
-		if err := s74CheckReplicaBarrier(checkCtx, c, playgroundInternalSiteHost(env.FG, active, env.Namespace), gtid); err != nil {
-			problems = append(problems, fmt.Errorf("final replica %s: %w", site.Name, err))
-			continue
+		var divCount int64
+		if st.DivergentTransactionCount != nil {
+			divCount = *st.DivergentTransactionCount
 		}
-		if err := s74CheckSiteIDs(checkCtx, c, run.writer.id, ids); err != nil {
-			problems = append(problems, fmt.Errorf("final replica %s: %w", site.Name, err))
+		if st.DivergentGtid != "" || divCount > 0 {
+			problems = append(problems, fmt.Errorf("CR status reports divergence on site %s (%d tx: %s)", specSite.Name, divCount, st.DivergentGtid))
+		}
+		if st.RecoveryState == v1beta1.RecoveryStateBlocked {
+			problems = append(problems, fmt.Errorf("CR status reports site %s in RecoveryBlocked", specSite.Name))
+		}
+	}
+	for _, c := range fg.Status.Conditions {
+		if c.Type == v1beta1.ConditionDegraded && c.Status == metav1.ConditionTrue && c.Reason == v1beta1.ReasonDivergentTransactions {
+			problems = append(problems, fmt.Errorf("CR condition Degraded=True with reason %s (%s)", c.Reason, c.Message))
 		}
 	}
 	return errors.Join(problems...)
@@ -393,29 +741,6 @@ func s74CheckReplicaBarrier(ctx context.Context, c *pgmysql.SiteClient, source, 
 		case <-time.After(time.Second):
 		}
 	}
-}
-
-func s74CheckSiteIDs(ctx context.Context, c *pgmysql.SiteClient, runID string, expected []int) error {
-	rows, err := c.DB.QueryContext(ctx, "SELECT attempt FROM "+s74WriteTable+" WHERE run_id = ?", runID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	seen := map[int]bool{}
-	for rows.Next() {
-		var id int
-		if err := rows.Scan(&id); err != nil {
-			return err
-		}
-		seen[id] = true
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if missing := s74MissingIDs(expected, seen); len(missing) > 0 {
-		return fmt.Errorf("run %s is missing %d acknowledged IDs (first: %v)", runID, len(missing), missing[:min(20, len(missing))])
-	}
-	return nil
 }
 
 func s74MissingIDs(expected []int, seen map[int]bool) []int {
@@ -461,6 +786,8 @@ func s74WriteReport(env *runner.Env, run *s74Run, failure error) error {
 		RunID, ServiceHost, Failure, JournalError                             string
 		ClientPauseSeconds, ClientTimeoutSeconds, ObserverCadenceSeconds      float64
 		Handoff                                                               *s74Handoff
+		LagHandoff                                                            *s74LagReport        `json:",omitempty"`
+		SiteConvergence                                                       []s74SiteConvergence `json:",omitempty"`
 		LongestAckGapMilliseconds                                             int64
 		AcknowledgedWrites, ObserverReadFailures                              int
 		ObserverLastError                                                     string
@@ -476,14 +803,23 @@ func s74WriteReport(env *runner.Env, run *s74Run, failure error) error {
 		ClientPauseSeconds: 0.5, ClientTimeoutSeconds: 4, ObserverCadenceSeconds: 1,
 		JournalError: run.journalError, Source: run.base,
 		FinalWriter: run.finalWriter, GTIDBarrier: run.barrier,
+		SiteConvergence: run.convergence,
 	}
 	if failure != nil {
 		report.Failure = failure.Error()
 	}
+	var ackIDs []int
 	if w := run.writer; w != nil {
-		report.RunID, report.ServiceHost, report.Attempts, report.JournalStopped = w.id, w.host, w.attempts, w.stopped
-		report.AcknowledgedWrites = len(s74AckIDs(w.attempts))
-		report.LongestAckGapMilliseconds = s74MaxAckGap(w.attempts).Milliseconds()
+		attempts, stopped := w.snapshot()
+		ackIDs = s74AckIDs(attempts)
+		report.RunID, report.ServiceHost, report.Attempts, report.JournalStopped = w.id, w.host, attempts, stopped
+		report.AcknowledgedWrites = len(ackIDs)
+		report.LongestAckGapMilliseconds = s74MaxAckGap(attempts).Milliseconds()
+	}
+	if run.lag != nil {
+		snap := run.lag.Snapshot()
+		s74FinalizeLagReport(&snap, ackIDs, run.promotionTarget, run.promotionGtid)
+		report.LagHandoff = &snap
 	}
 	if run.observer != nil {
 		report.Samples = run.observer.Samples()

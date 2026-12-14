@@ -43,8 +43,12 @@ type s74Run struct {
 	upgradeAt                time.Time
 	healthyAt                time.Time
 	writer                   *s74Writer
+	lag                      *s74LagController
 	sourceImage, targetImage string
 	finalWriter, barrier     string
+	promotionTarget          string
+	promotionGtid            string
+	convergence              []s74SiteConvergence
 	journalError             string
 	// ownerRefs are the dependents that named their owner through
 	// shipstream.io/v1alpha1 before the upgrade (#300).
@@ -92,7 +96,7 @@ func scenario74UpgradePacedRollout() runner.Scenario {
 		Title: "Upgrade from the previous release: every group rolls, one at a time",
 		Hypothesis: "Upgrading the operator from v1.7.0 changes the pod template of every failover group. The groups are rolled one at a time: no two groups hold an unfinished admission in any sample, " +
 			"a group keeps its pods until every group admitted before it has a completedTime, the admission order matches admittedTime, and at the end every site Deployment carries the new rendered-by value and a new spec hash, on new pods, with every group Ready. " +
-			"A tenant writes through the primary Service across handoff and every acknowledged ID survives on the final writer and replicas. " +
+			"A tenant writes continuously through the primary Service while the promotable standby is deliberately lagged with two-stage SOURCE_DELAY (45s then 10s): the ordered update refuses pre-fence without fencing when lag exceeds the catch-up budget, later waits after fencing until the lagging candidate catches up to the frozen source GTID set, and every acknowledged ID survives on the final writer and replicas with identical GTID sets and zero errant GTIDs. " +
 			"The upgraded operator rewrites the owner references v1.7.0 wrote through shipstream.io/v1alpha1 on every object it owns, the ones it only creates included (#300).",
 		Risk:    "medium",
 		DocLink: "playground/chaos-scenarios.md#74-upgrade-paced-rollout",
@@ -127,7 +131,11 @@ func s74Step(phase runner.Phase, name string, do func(context.Context, *runner.E
 			if err != nil {
 				dumpCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				if run.writer != nil && !run.writer.stopped {
+				if run.lag != nil {
+					run.lag.DrainLogs(dumpCtx)
+					run.lag.Stop()
+				}
+				if run.writer != nil && !run.writer.isStopped() {
 					if stopErr := run.writer.stop(dumpCtx, env); stopErr != nil {
 						run.journalError = stopErr.Error()
 					}
@@ -144,7 +152,7 @@ func s74Step(phase runner.Phase, name string, do func(context.Context, *runner.E
 				}
 				// A stalled rollout is precisely when the surviving writes
 				// matter. Preserve the original failure even if checks succeed.
-				if run.writer != nil && run.writer.stopped && run.barrier == "" {
+				if run.writer != nil && run.writer.isStopped() && run.barrier == "" {
 					checkCtx, stop := context.WithTimeout(context.Background(), 90*time.Second)
 					err = errors.Join(err, s74CheckReplicatedWrites(checkCtx, env, run))
 					stop()
@@ -260,6 +268,9 @@ func s74Upgrade(ctx context.Context, env *runner.Env, run *s74Run) error {
 	if err := s74StartWriter(ctx, env, run); err != nil {
 		return err
 	}
+	if err := s74ArmLag(ctx, env, run); err != nil {
+		return err
+	}
 	run.observer = pacedStartObserver(env.Kube, env.Namespace, run.groups)
 	run.upgradeAt = time.Now()
 
@@ -284,6 +295,9 @@ func s74Upgrade(ctx context.Context, env *runner.Env, run *s74Run) error {
 	if err != nil {
 		return err
 	}
+	if run.lag != nil {
+		run.lag.Start()
+	}
 	env.Capture.Measure(fmt.Sprintf("operator upgraded in %s", time.Since(run.upgradeAt).Round(time.Second)))
 	return s73RefreshMetrics(ctx, env)
 }
@@ -295,6 +309,11 @@ func s74ObserveAllComplete(ctx context.Context, env *runner.Env, run *s74Run) er
 	lastLog := started
 	done := map[string]bool{}
 	for {
+		if run.lag != nil {
+			if lagErr := run.lag.Err(); lagErr != nil {
+				return lagErr
+			}
+		}
 		var state []string
 		for _, name := range run.groups {
 			fg, err := env.Kube.GetMFGNamed(waitCtx, env.Namespace, name)
@@ -313,6 +332,10 @@ func s74ObserveAllComplete(ctx context.Context, env *runner.Env, run *s74Run) er
 			}
 		}
 		if len(done) == len(run.groups) {
+			if run.lag != nil {
+				run.lag.DrainLogs(waitCtx)
+				run.lag.Stop()
+			}
 			return nil
 		}
 		if time.Since(lastLog) >= 15*time.Second {
@@ -335,20 +358,39 @@ func s74VerifyFinal(ctx context.Context, env *runner.Env, run *s74Run) error {
 	}
 	run.healthyAt = time.Now()
 	writeErr := s74VerifyWrites(ctx, env, run)
+	var lagErr error
+	if run.lag != nil {
+		var ackIDs []int
+		if run.writer != nil {
+			attempts, _ := run.writer.snapshot()
+			ackIDs = s74AckIDs(attempts)
+		}
+		lagSnap := run.lag.Snapshot()
+		s74FinalizeLagReport(&lagSnap, ackIDs, run.promotionTarget, run.promotionGtid)
+		lagErr = s74VerifyLagHandoff(lagSnap)
+		if lagErr == nil && lagSnap.CausalFenceSample != nil {
+			caughtUpMs := int64(-1)
+			if lagSnap.FencedToCaughtUpMs != nil {
+				caughtUpMs = *lagSnap.FencedToCaughtUpMs
+			}
+			env.Capture.Measure(fmt.Sprintf("lagging-follower handoff verified: pre-fence refusal observed (%d), post-fence deficit >= %d tx (%d witness ACKed IDs) on %s, fenced->caught-up %dms, zero errant GTIDs",
+				len(lagSnap.PreFenceRefusals), lagSnap.CausalFenceSample.MissingTransactions, len(lagSnap.CausalFenceSample.WitnessAckIDs), lagSnap.CandidateSite, caughtUpMs))
+		}
+	}
 	final, err := pacedReadGroups(ctx, env.Kube, env.Namespace, run.groups)
 	if err != nil {
-		return errors.Join(writeErr, err)
+		return errors.Join(writeErr, lagErr, err)
 	}
 	samples := run.observer.Stop()
 	if n, lastErr := run.observer.Failures(); n > 0 {
 		env.Capture.Note(fmt.Sprintf("%d of %d samples could not be read (last: %v)", n, n+len(samples), lastErr))
 	}
 	if len(samples) < 30 {
-		return errors.Join(writeErr, fmt.Errorf("only %d samples were taken; the invariants need the whole rollout", len(samples)))
+		return errors.Join(writeErr, lagErr, fmt.Errorf("only %d samples were taken; the invariants need the whole rollout", len(samples)))
 	}
 	env.Capture.Note("timeline:\n  " + strings.Join(pacedTimeline(samples, run.groups), "\n  "))
 
-	problems := []error{writeErr}
+	problems := []error{writeErr, lagErr}
 	problems = append(problems, pacedCheckOneAtATime(samples))
 	problems = append(problems, pacedCheckHeldGroupsKeepPods(run.base, samples, run.groups))
 
@@ -532,8 +574,12 @@ func s74Cleanup(ctx context.Context, env *runner.Env) error {
 	run := s74Runs[env]
 	delete(s74Runs, env)
 	s74Mu.Unlock()
-	var writerErr error
+	var writerErr, lagErr error
 	if run != nil {
+		if run.lag != nil {
+			run.lag.Stop()
+			lagErr = s74CleanupLag(ctx, env, run)
+		}
 		if run.observer != nil {
 			run.observer.Stop()
 		}
@@ -541,7 +587,7 @@ func s74Cleanup(ctx context.Context, env *runner.Env) error {
 			writerErr = env.Kube.DeletePodByName(ctx, env.Namespace, run.writer.pod)
 		}
 	}
-	return errors.Join(writerErr, s74RestoreCluster(ctx, env))
+	return errors.Join(writerErr, lagErr, s74RestoreCluster(ctx, env))
 }
 
 // s74RestoreCluster removes the auxiliary groups and the spare node's zone
