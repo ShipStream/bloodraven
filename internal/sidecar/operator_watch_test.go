@@ -491,6 +491,78 @@ func TestADemotionLessAnswerSentBeforeLearningCannotClearIt(t *testing.T) {
 	}
 }
 
+// The same holds for another site's demotion this sidecar relays (review
+// F2-4): an answer to a tick request sent before the watch's demotion was
+// learned must not clear it, or the demoted site's sidecar would count this
+// peer as attesting an operator outage again.
+func TestAnOlderAnswerCannotClearAnotherSitesDemotion(t *testing.T) {
+	pdx := ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t9", Protocol: FenceProtocol}
+	for _, tc := range []struct {
+		name  string
+		stale ActiveSiteAnswer
+	}{
+		{"demotion-less", ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocol}},
+		{"demoting another site", ActiveSiteAnswer{Demote: "dfw", DemoteToken: "t1", Protocol: FenceProtocol}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newFenceRig(t)
+			watchSeq := rig.fm.nextViewSeq()
+			tickSeq := rig.fm.nextViewSeq()
+			if !rig.fm.applyOperatorAnswer(watchSeq, pdx, rig.clk.Now(), true) {
+				t.Fatal("the watch's demotion of pdx was not applied")
+			}
+			if rig.fm.applyOperatorAnswer(tickSeq, tc.stale, rig.clk.Now(), false) {
+				t.Fatal("an answer to a request sent before the demotion was learned replaced it")
+			}
+			if ping := rig.fm.PeerPing(); ping.View == nil || ping.View.Demote != "pdx" || ping.View.DemoteToken != "t9" {
+				t.Fatalf("PeerPing view %+v: the demotion of pdx is no longer relayed", ping.View)
+			}
+			// A new publication, and an answer sent after the demotion was
+			// learned, are applied.
+			if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t10", Protocol: FenceProtocol}, rig.clk.Now(), false) {
+				t.Fatal("a new publication of pdx was not applied")
+			}
+			if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), tc.stale, rig.clk.Now(), false) {
+				t.Fatal("an answer sent after the demotion was learned was not applied")
+			}
+		})
+	}
+}
+
+// The overlap end to end: the tick's request is in flight, answered without
+// a demotion; the watch learns the demotion of pdx; the tick's late answer
+// neither clears it nor counts as the tick's operator answer, and PeerPing
+// keeps relaying it.
+func TestTickInFlightKeepsAnotherSitesDemotionRelayed(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+	db := &netMysql{readOnly: true}
+	op := &gatedOperator{answer: *activeIs("iad"), gate: make(chan struct{}), received: make(chan struct{})}
+	fm := newTopologyFencingMonitor(db, clk, &TopologyCache{}, []routingRoute{
+		{"/active-site", op.handle},
+		{"/peer/ping", jsonResponse(http.StatusOK, PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: false})},
+	})
+	fm.SeedStartupGrace(clk.Now())
+	fm.noteProbeFailed(context.DeadlineExceeded) // the watch runs
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fm.Check(context.Background())
+	}()
+	<-op.received
+	op.set(ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t9", Protocol: FenceProtocol})
+	fm.OperatorWatchCheck(context.Background())
+	close(op.gate)
+	<-done
+
+	if fm.operatorAnswered {
+		t.Error("the stale answer counted as this tick's operator answer")
+	}
+	if ping := fm.PeerPing(); ping.View == nil || ping.View.Demote != "pdx" || ping.View.DemoteToken != "t9" {
+		t.Fatalf("PeerPing view %+v: the tick's stale answer cleared the relayed demotion of pdx", ping.View)
+	}
+}
+
 // The safety net re-checks, under the write lock, that no demotion of this
 // site arrived since the tick's answer before it clears super_read_only.
 func TestSafetyNetDoesNotClearAfterADemotionArrived(t *testing.T) {

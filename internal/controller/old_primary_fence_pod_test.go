@@ -384,6 +384,7 @@ func TestFenceGate_PodTrackingIsBounded(t *testing.T) {
 	}
 	clk.Advance(tm.fenceGateWindow() + time.Minute)
 	loseOldPrimary(t, tm, site0, clk)
+	currentToken(t, tm)
 	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
 	tm.fence.mu.Lock()
 	n = len(tm.fence.pods["dc1"])
@@ -436,6 +437,9 @@ func (s *gtidSpy) GetGtidExecuted(ctx context.Context) (string, error) {
 func TestFenceGate_TerminatedPodFailsOverWithoutWaiting(t *testing.T) {
 	tm, site0, site1, clk := newGateTopologyManager(t)
 	pollN(tm, 2)
+	// dc2's sidecar is in touch (review F2-3: a silent peer keeps the pod
+	// proof off).
+	sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
 	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
 	loseSite(site0)
 	start := clk.Now()
@@ -642,6 +646,15 @@ func TestFenceGate_RunWakes(t *testing.T) {
 	tm, site0, site1, clk := newGateTopologyManager(t)
 	loseOldPrimary(t, tm, site0, clk)
 	token := currentToken(t, tm)
+	// Run's first poll ends before the report (reviews O6, F2-5): the
+	// baseline is taken before Run starts, and the poll's end is the
+	// moment it records lastPollTime, which comes after its cross-site
+	// decision. The promotion below is then the wake's, with the fake
+	// clock standing still.
+	tm.mu.Lock()
+	before := tm.pollSeq
+	tm.lastPollTime = time.Time{}
+	tm.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -652,17 +665,12 @@ func TestFenceGate_RunWakes(t *testing.T) {
 		cancel()
 		<-done
 	}()
-	// Run's first poll ends before the report (review O6): the promotion
-	// below is the wake's, with the fake clock standing still.
-	tm.mu.RLock()
-	before := tm.pollSeq
-	tm.mu.RUnlock()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		tm.mu.RLock()
-		seq := tm.pollSeq
+		seq, polled := tm.pollSeq, !tm.lastPollTime.IsZero()
 		tm.mu.RUnlock()
-		if seq > before {
+		if seq > before && polled {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -670,7 +678,6 @@ func TestFenceGate_RunWakes(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	time.Sleep(20 * time.Millisecond)
 	if promoted(site1) {
 		t.Fatal("dc2 promoted by Run's first poll, before any proof")
 	}
@@ -773,28 +780,46 @@ func TestFenceGate_PodCensus(t *testing.T) {
 		name         string
 		trackedFor   time.Duration // how long before the publication the manager started
 		peerAnswered time.Duration // dc2's sidecar's run of answered requests
+		peerSilent   time.Duration // how long dc2's sidecar has not been heard since
+		peerNever    bool          // dc2's sidecar was never heard
+		peerProtocol int           // dc2's sidecar's protocol (default 3)
 		proven       bool
 	}{
 		{name: "complete", trackedFor: time.Hour, peerAnswered: time.Hour, proven: true},
 		{name: "the manager started inside the window", trackedFor: 10 * time.Second, peerAnswered: time.Hour},
 		{name: "a peer may have attested inside the window", trackedFor: time.Hour, peerAnswered: 10 * time.Second},
+		// Review F2-3: a peer that is not heard may be attesting now.
+		{name: "a peer never heard", trackedFor: time.Hour, peerNever: true},
+		{name: "a peer silent for longer than an attestation lasts", trackedFor: time.Hour, peerAnswered: time.Hour,
+			peerSilent: gateTiming.AttestationTTL() + time.Second},
+		{name: "a peer silent for less than an attestation lasts", trackedFor: time.Hour, peerAnswered: time.Hour,
+			peerSilent: gateTiming.AttestationTTL() - time.Second, proven: true},
+		{name: "a peer that predates protocol 2", trackedFor: time.Hour, peerAnswered: time.Hour, peerProtocol: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tm, _, _, clk := newGateTopologyManager(t)
 			pollN(tm, 2)
 			tm.fence.mu.Lock()
-			tm.fence.trackingStart = clk.Now().Add(-tc.trackedFor)
+			tm.fence.trackingStart = clk.Now().Add(-tc.trackedFor - tc.peerSilent)
 			tm.fence.mu.Unlock()
+			if !tc.peerNever {
+				protocol := tc.peerProtocol
+				if protocol == 0 {
+					protocol = sidecar.FenceProtocol
+				}
+				tm.SidecarActiveSite(&sidecar.SidecarReport{Site: "dc2", Protocol: protocol,
+					ReachableForMs: tc.peerAnswered.Milliseconds(), Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}})
+				clk.Advance(tc.peerSilent)
+			}
 			tm.publishDemotion("dc1", "dc2")
-			sidecarAsks(tm, "dc2", tc.peerAnswered, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
 			podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
 			p := tm.oldPrimaryFenceProof("dc1")
 			if p.proven != tc.proven {
 				t.Fatalf("proof %+v, want proven=%v", p, tc.proven)
 			}
-			if !tc.proven && !strings.Contains(p.reason, "waiting until") {
-				t.Errorf("reason %q, want the deadline", p.reason)
+			if !tc.proven && strings.Contains(p.reason, "its pod") {
+				t.Errorf("reason %q rests on the pod proof", p.reason)
 			}
 		})
 	}
@@ -888,5 +913,162 @@ func TestFenceGate_GoneProofSkipsTheOldPrimary(t *testing.T) {
 				t.Error("a fenced (running) old primary was not sent the operator's own fence")
 			}
 		})
+	}
+}
+
+// Review F2-1: a peer's stale relay of a failure the pod's own later proof
+// already lifted (and the operator acknowledged) does not block the gate
+// again.
+func TestFenceGate_StaleRelayedFailureAfterTheProof(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	tm.publishDemotion("dc1", "dc2")
+	currentToken(t, tm)
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFailed}.ask(tm)
+	failedAt := clk.Now()
+	clk.Advance(3 * time.Second)
+	if a := (podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateKilled, terminating: true}).ask(tm); a.AckTerminated != oldPod {
+		t.Fatalf("answer %+v, want the termination acknowledged", a)
+	}
+	clk.Advance(time.Second)
+	// dc2's sidecar relays what it last heard of the old pod: the failure.
+	podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly,
+		peers: []sidecar.PeerFenceReport{{Site: "dc1", Pod: oldPod,
+			Fence: sidecar.FenceReport{State: sidecar.FenceStateFailed, AgeMs: clk.Now().Sub(failedAt).Milliseconds()}}}}.ask(tm)
+	if p := tm.oldPrimaryFenceProof("dc1"); !p.proven {
+		t.Fatalf("proof %+v: a stale relayed failure blocked the gate again", p)
+	}
+	// A failure certainly confirmed after the proof still counts.
+	clk.Advance(5 * time.Second)
+	podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly,
+		peers: []sidecar.PeerFenceReport{{Site: "dc1", Pod: oldPod, Fence: sidecar.FenceReport{State: sidecar.FenceStateFailed}}}}.ask(tm)
+	if p := tm.oldPrimaryFenceProof("dc1"); !p.blocked {
+		t.Fatalf("proof %+v, want blocked on a failure confirmed after the proof", p)
+	}
+}
+
+// Review F2-2: a proof that mysqld stopped no longer says so once a state
+// saying it runs (fenced) was confirmed after it for certain.
+func TestFenceGate_GoneOnlyWhileNothingRunsAfter(t *testing.T) {
+	cases := []struct {
+		name    string
+		advance time.Duration
+		later   sidecar.FenceState
+		gone    bool
+	}{
+		{name: "nothing after", gone: true},
+		// The latest token-bound report is the pod's token proof, and it
+		// says fenced: not taken as stopped (the conservative side).
+		{name: "fenced, possibly older", advance: time.Second, later: sidecar.FenceStateFenced},
+		{name: "fenced, certainly after", advance: 3 * time.Second, later: sidecar.FenceStateFenced},
+		{name: "killed again", advance: 3 * time.Second, later: sidecar.FenceStateKilled, gone: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, _, _, clk := newGateTopologyManager(t)
+			pollN(tm, 2)
+			tm.publishDemotion("dc1", "dc2")
+			token := currentToken(t, tm)
+			podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateKilled, token: token}.ask(tm)
+			if tc.later != "" {
+				clk.Advance(tc.advance)
+				podReport{site: "dc1", pod: oldPod, state: tc.later, token: token}.ask(tm)
+			}
+			p := tm.oldPrimaryFenceProof("dc1")
+			if !p.proven || p.mysqldGone != tc.gone {
+				t.Fatalf("proof %+v, want proven with mysqldGone=%v", p, tc.gone)
+			}
+		})
+	}
+}
+
+// drainHook runs a function while the candidate drains its relay log,
+// between the gate's two checks.
+type drainHook struct {
+	*mockMySQL
+	during func()
+}
+
+func (d *drainHook) WaitForRelayLogDrain(ctx context.Context, timeout time.Duration) error {
+	if d.during != nil {
+		d.during()
+	}
+	return d.mockMySQL.WaitForRelayLogDrain(ctx, timeout)
+}
+
+// Review F2-2: an attempt that left the old primary alone because its
+// mysqld was proven stopped stops before promoting when the gate no longer
+// says so, before touching the candidate or after the drain; the next
+// attempt fences the old primary itself.
+func TestExecuteWithOptions_GoneProofRecheckedBeforePromoting(t *testing.T) {
+	for _, when := range []string{"before", "afterDrain"} {
+		t.Run(when, func(t *testing.T) {
+			old := &mockMySQL{}
+			loseSite(old)
+			cand := &mockMySQL{readOnly: true}
+			fc := NewFailoverController(testLogger())
+			gone := when == "afterDrain"
+			_, err := fc.ExecuteWithOptions(t.Context(), &drainHook{mockMySQL: cand, during: func() { gone = false }}, old, "dc2", FailoverOptions{
+				OldPrimarySite:      "dc1",
+				OldPrimaryGone:      true,
+				OldPrimaryFenceGate: func() fenceProof { return fenceProof{proven: true, mysqldGone: gone} },
+			})
+			var again *OldPrimaryRunningAgainError
+			if !errors.As(err, &again) {
+				t.Fatalf("err %v, want an OldPrimaryRunningAgainError", err)
+			}
+			if !cand.readOnly || cand.stopReplicaCalls != 0 {
+				t.Fatal("the candidate was promoted or stopped")
+			}
+			old.mu.Lock()
+			calls := old.superReadOnlyCalls + old.checkReadOnlyCalls
+			old.mu.Unlock()
+			if calls != 0 {
+				t.Errorf("the old primary was contacted %d times", calls)
+			}
+		})
+	}
+}
+
+// Review F2-2, end to end: the woken attempt skips the old primary on a
+// killed proof; while it drains the candidate the pod reports a fence
+// confirmed after the kill (a mysqld that runs again). The attempt stops
+// without promoting, and the next one fences the old primary itself.
+func TestFenceGate_RunningAgainFallsBackToTheOwnFence(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	token := currentToken(t, tm)
+	cand := &drainHook{mockMySQL: site1}
+	cand.during = func() {
+		cand.during = nil
+		clk.Advance(3 * time.Second)
+		podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFenced, token: token}.ask(tm)
+	}
+	tm.sites[1].mysql = cand
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateKilled, token: token}.ask(tm)
+	site0.mu.Lock()
+	fencesBefore := site0.superReadOnlyCalls
+	site0.mu.Unlock()
+	if !tm.ServeFenceWakeForSim(context.Background()) {
+		t.Fatal("the killed report did not wake the failover")
+	}
+	if promoted(site1) {
+		t.Fatal("dc2 promoted although the old pod reported its mysqld running again")
+	}
+	site0.mu.Lock()
+	fences := site0.superReadOnlyCalls
+	site0.mu.Unlock()
+	if fences != fencesBefore {
+		t.Fatal("the attempt on a killed proof sent the old primary a fence write")
+	}
+	pollFor(tm, clk, tm.cfg.PollIntervalDuration())
+	site0.mu.Lock()
+	fences = site0.superReadOnlyCalls
+	site0.mu.Unlock()
+	if fences == fencesBefore {
+		t.Fatal("the next attempt did not send the operator's own fence")
+	}
+	if !promoted(site1) {
+		t.Fatal("dc2 not promoted by the next attempt (the fenced proof holds)")
 	}
 }

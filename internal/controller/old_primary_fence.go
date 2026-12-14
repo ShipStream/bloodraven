@@ -103,6 +103,8 @@ type sidecarContact struct {
 	intentServedAt  time.Time
 	intentAttestEnd time.Time
 	fence           fenceObservation
+	// heard is when the sidecar's latest request arrived.
+	heard time.Time
 }
 
 // podContact is what the operator knows of one pod's sidecar from the
@@ -142,6 +144,13 @@ type podContact struct {
 	// none, or a proof confirmed after it for certain lifted it.
 	failedSeen time.Time
 	failedAt   time.Time
+	// proofAt is the latest lower bound of a proving observation of the
+	// pod: a failure confirmed no later than it is ignored.
+	proofAt time.Time
+	// runningAt is the latest lower bound of an observation whose state
+	// says mysqld runs (anything but killed or absent): a proof that
+	// mysqld stopped, confirmed before it for certain, no longer says so.
+	runningAt time.Time
 	// intentSince is the publication of the demotion this pod's sidecar
 	// was first served, in its own request, at intentServedAt.
 	intentSince    time.Time
@@ -156,7 +165,13 @@ func (p *podContact) observe(obs fenceObservation) {
 	if !obs.seen.Before(p.fence.seen) {
 		p.fence = obs
 	}
+	if !stopsMySQLD(obs.state) && obs.at.After(p.runningAt) {
+		p.runningAt = obs.at
+	}
 	if obs.state.Proves() {
+		if obs.at.After(p.proofAt) {
+			p.proofAt = obs.at
+		}
 		if !p.failedSeen.IsZero() && obs.at.After(p.failedSeen) {
 			p.failedSeen, p.failedAt = time.Time{}, time.Time{}
 		}
@@ -165,7 +180,10 @@ func (p *podContact) observe(obs fenceObservation) {
 	if obs.at.After(p.nonProvingAt) {
 		p.nonProvingAt = obs.at
 	}
-	if obs.state == sidecar.FenceStateFailed && obs.seen.After(p.failedSeen) {
+	// A failure confirmed no later than a proof of the pod was certainly
+	// confirmed (a peer's stale relay, a late request) is history the
+	// proof superseded, not a new failure.
+	if obs.state == sidecar.FenceStateFailed && obs.seen.After(p.failedSeen) && obs.seen.After(p.proofAt) {
 		p.failedSeen, p.failedAt = obs.seen, obs.at
 	}
 	if !p.tokenSeen.IsZero() && obs.at.After(p.tokenSeen) {
@@ -499,6 +517,7 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 		c.attestableUntil = now.Add(rtt - time.Duration(r.ReachableForMs)*time.Millisecond)
 	}
 	c.protocol = r.Protocol
+	c.heard = now
 	if demote != "" && !c.intentSince.Equal(tm.fence.intent.since) {
 		c.intentSince = tm.fence.intent.since
 		c.intentServedAt = now
@@ -711,19 +730,32 @@ type podVerdict struct {
 }
 
 // podCensusIncompleteLocked reports whether the pods heard of in the window
-// starting at from may miss one that runs the site's mysqld: this manager
-// did not track pods for the whole window (it started later, so a pod
-// heard only by its predecessor is unknown), or a peer's sidecar may have
-// told its peers in the window that the operator is down for it too (its
-// attestableUntil is after from), which keeps an old primary writable
-// past its lease without the operator hearing of it. Callers hold
-// tm.fence.mu.
-func (tm *TopologyManager) podCensusIncompleteLocked(site string, from time.Time) bool {
+// starting at from may miss one that runs the site's mysqld at now: this
+// manager did not track pods for the whole window (it started later, so a
+// pod heard only by its predecessor is unknown), or some other site's
+// sidecar may have told its peers in the window, or may be telling them
+// now, that the operator is down for it too, which keeps an old primary
+// writable past its lease without the operator hearing of it. Only a
+// protocol 2 or later sidecar of every other site of the group, heard
+// within the last AttestationTTL (an attestation it made before then has
+// lapsed) and answered without a break since before from (its
+// attestableUntil), rules that out. A site whose sidecar is silent or dead
+// therefore keeps the pod proof off: its failover takes the lease path.
+// Callers hold tm.fence.mu.
+func (tm *TopologyManager) podCensusIncompleteLocked(site string, from, now time.Time) bool {
 	if tm.fence.trackingStart.After(from) {
 		return true
 	}
-	for name, c := range tm.fence.contacts {
-		if name != site && c.protocol >= sidecar.FenceProtocolLease && c.attestableUntil.After(from) {
+	ttl := tm.cfg.SidecarFence.AttestationTTL()
+	// The sites' names never change after the manager is built, so they
+	// are read without tm.mu, which must not be taken under fence.mu.
+	for i := range tm.sites {
+		name := tm.sites[i].name
+		if name == site {
+			continue
+		}
+		c := tm.fence.contacts[name]
+		if c == nil || c.protocol < sidecar.FenceProtocolLease || now.Sub(c.heard) > ttl || c.attestableUntil.After(from) {
 			return true
 		}
 	}
@@ -756,7 +788,7 @@ func (tm *TopologyManager) podFenceProofLocked(site string, in demotionIntent, n
 	sort.Strings(names)
 	v := podVerdict{known: true, gone: true}
 	v.legacy = !tm.fence.legacyHeard[site].Before(from) || !tm.fence.legacyAnyHeard.Before(from)
-	v.incomplete = tm.podCensusIncompleteLocked(site, from)
+	v.incomplete = tm.podCensusIncompleteLocked(site, from, now)
 	proven := !v.legacy && !v.incomplete
 	var reasons []string
 	for _, name := range names {
@@ -766,18 +798,22 @@ func (tm *TopologyManager) podFenceProofLocked(site string, in demotionIntent, n
 			v.failed, proven = true, false
 			continue
 		}
+		// Each proof also says whether mysqld is stopped: only when its
+		// state is killed or absent and no state saying mysqld runs was
+		// confirmed after it for certain (a mysqld that started again).
 		switch {
 		case p.proofStands(p.terminatedSeen):
 			reasons = append(reasons, fmt.Sprintf("its pod %s reported mysqld stopped during its termination", name))
+			v.gone = v.gone && !p.runningAt.After(p.terminatedSeen)
 		case in.token != "" && p.tokenProof == in.token && p.proofStands(p.tokenSeen):
 			reasons = append(reasons, fmt.Sprintf("its sidecar on %s fenced it after the demotion", name))
-			v.gone = v.gone && stopsMySQLD(p.tokenState)
+			v.gone = v.gone && stopsMySQLD(p.tokenState) && !p.runningAt.After(p.tokenSeen)
 		case p.fence.state.Proves() && !p.fence.at.Before(in.since):
 			// The earlier rule, bound to the pod: its latest state, own or
 			// relayed, proves the fence and was confirmed after the
 			// publication even at the earliest the request timeouts allow.
 			reasons = append(reasons, fmt.Sprintf("its sidecar on %s reports it %s", name, p.fence.state))
-			v.gone = v.gone && stopsMySQLD(p.fence.state)
+			v.gone = v.gone && stopsMySQLD(p.fence.state) && !p.runningAt.After(p.fence.seen)
 		default:
 			proven = false
 		}

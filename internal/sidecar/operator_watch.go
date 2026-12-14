@@ -98,10 +98,15 @@ func (f *FencingMonitor) nextViewSeq() uint64 {
 //
 //   - an answer to a request sent before one whose answer was already
 //     written is dropped;
-//   - an answer that does not carry the cached tokened demotion of this site
-//     never clears it unless its request was sent after the monitor learned
-//     that demotion, so an answer the operator served before publishing it
-//     cannot erase it, whichever request went out first.
+//   - an answer that does not carry the cached tokened demotion (of any
+//     site) never clears it unless its request was sent after the monitor
+//     learned that demotion, so an answer the operator served before
+//     publishing it cannot erase it, whichever request went out first. For
+//     this site that keeps the fence; for another site it keeps the relay
+//     that tells the demoted site's sidecar this peer no longer attests an
+//     operator outage. An answer demoting another site is held back the
+//     same way (it is as old); a new publication of the same site (another
+//     token) is not.
 func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer, now time.Time, watchOnly bool) bool {
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
@@ -109,7 +114,7 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 		return false
 	}
 	cur := f.topology.Snapshot()
-	if cur.Demote == f.mySite && cur.DemoteToken != "" && answer.Demote != f.mySite && seq <= f.demoteLearnedSeq {
+	if cur.Demote != "" && cur.DemoteToken != "" && answer.Demote != cur.Demote && seq <= f.cachedDemoteSeq {
 		return false
 	}
 	view := TopologySnapshot{
@@ -198,6 +203,12 @@ func (f *FencingMonitor) syncDemotionLocked() {
 	}
 	snap := f.topology.Snapshot()
 	now := f.clock.Now()
+	if snap.DemoteToken == "" {
+		f.cachedDemote, f.cachedDemoteToken = "", ""
+	} else if snap.Demote != f.cachedDemote || snap.DemoteToken != f.cachedDemoteToken {
+		// Requests numbered after this were sent after the monitor knew.
+		f.cachedDemote, f.cachedDemoteToken, f.cachedDemoteSeq = snap.Demote, snap.DemoteToken, f.viewSeq
+	}
 	f.mu.Lock()
 	learned := false
 	if snap.Demote != f.mySite {
@@ -205,8 +216,6 @@ func (f *FencingMonitor) syncDemotionLocked() {
 	} else if !f.demoteKnown || f.demoteToken != snap.DemoteToken {
 		f.demoteKnown, f.demoteToken, f.demoteLearnedAt = true, snap.DemoteToken, now
 		learned = true
-		// Requests numbered after this were sent after the monitor knew.
-		f.demoteLearnedSeq = f.viewSeq
 	}
 	f.mu.Unlock()
 	if learned {

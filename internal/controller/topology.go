@@ -3858,6 +3858,15 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			// published.
 			tm.withdrawDemotion(oldPrimaryName, "the old primary answers writable and the failover was refused")
 		}
+		if again := (*OldPrimaryRunningAgainError)(nil); errors.As(err, &again) {
+			// Nothing was promoted. Decide again now: the gate no longer
+			// says mysqld is stopped, so the next attempt fences the old
+			// primary and catches up with it.
+			tm.logger.Warn("emergency failover: the old primary's mysqld may be running again; retrying with the operator's own fence",
+				"oldPrimary", oldPrimaryName, "candidate", candidate.name)
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, tm.clock.Now())
+			return
+		}
 		if wait := (*OldPrimaryFenceUnprovenError)(nil); errors.As(err, &wait) {
 			// Nothing was sent to the candidate. The demotion stays
 			// published; the next attempt runs when the verdict may change.

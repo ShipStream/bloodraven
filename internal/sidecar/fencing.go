@@ -163,9 +163,13 @@ type FencingMonitor struct {
 	viewMu      sync.Mutex
 	viewSeq     uint64
 	viewApplied uint64
-	// demoteLearnedSeq is viewSeq when the monitor learned the cached
-	// demotion of this site (guarded by viewMu).
-	demoteLearnedSeq uint64
+	// cachedDemote and cachedDemoteToken are the tokened demotion (of any
+	// site) the cache holds, and cachedDemoteSeq is viewSeq when the
+	// monitor first saw that publication there: requests numbered after it
+	// were sent after the monitor knew of it. Guarded by viewMu.
+	cachedDemote      string
+	cachedDemoteToken string
+	cachedDemoteSeq   uint64
 
 	// pod is this sidecar's pod name (WithPod), reported with protocol 3.
 	pod string
