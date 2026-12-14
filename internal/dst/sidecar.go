@@ -123,6 +123,7 @@ func (r *trialRunner) tickSidecars(ctx context.Context) {
 		r.sidecars[i].monitor.WatchdogCheck(ctx)
 	}
 	r.tickGhosts()
+	r.tickTerminations(r.cluster.Poll())
 }
 
 // podName is the name of site's current pod: the same across container

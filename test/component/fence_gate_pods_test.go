@@ -56,11 +56,6 @@ func newFenceGateHarness(t *testing.T) *testHarness {
 	if got := h.tm.Status().ActiveSite; got != "dc1" {
 		t.Fatalf("active site %q before the fault, want dc1", got)
 	}
-	// The manager has tracked the pods for longer than a publication's
-	// window before the fault: a manager that started inside it applies no
-	// pod proof (its census may miss the old pod).
-	h.clock.Advance(2 * time.Minute)
-	h.pollN(1)
 	return h
 }
 
@@ -98,18 +93,29 @@ func (h *testHarness) demoted() sidecar.ActiveSiteAnswer {
 func TestFenceGatePods_PodGoneFailsOverAtDetection(t *testing.T) {
 	h := newFenceGateHarness(t)
 	h.demoted() // dc2's sidecar is in touch
-	if a := h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateAbsent, "", true); a.AckTerminated != "mysql-dc1-a" {
-		t.Fatalf("answer %+v does not acknowledge the termination", a)
+	// The termination is reported before the operator loses dc1: no
+	// demotion stands yet, so it is not acknowledged and proves nothing;
+	// the sidecar keeps reporting it every second.
+	if a := h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateAbsent, "", true); a.AckTerminated != "" {
+		t.Fatalf("answer %+v acknowledges a termination with no demotion", a)
 	}
 	h.dc1MySQL.setError(errDown)
 	start := h.clock.Now()
-	for i := 0; i < 5 && !h.dc2Granted(); i++ {
+	acked := false
+	for i := 0; i < 8 && !h.dc2Granted(); i++ {
 		h.tick()
+		if !acked {
+			acked = h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateAbsent, "", true).AckTerminated == "mysql-dc1-a"
+		}
+		h.tm.ServeFenceWakeForSim(context.Background())
+	}
+	if !acked {
+		t.Fatal("the termination reported after the demotion was not acknowledged")
 	}
 	if !h.dc2Granted() {
 		t.Fatal("dc2 not promoted within the failure threshold")
 	}
-	if took := h.clock.Now().Sub(start); took > 3*2*time.Second {
+	if took := h.clock.Now().Sub(start); took > 4*2*time.Second {
 		t.Errorf("the failover took %s, more than detection", took)
 	}
 }

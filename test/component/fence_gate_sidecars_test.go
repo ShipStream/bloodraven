@@ -188,9 +188,7 @@ func newSidecarGate(t *testing.T) *sidecarGate {
 	t.Cleanup(g.srv.Close)
 	g.dc1 = g.newPod(t, "dc1", "mysql-lion-dc1-a", false)
 	g.dc2 = g.newPod(t, "dc2", "mysql-lion-dc2-a", true)
-	// The sidecars learn the topology and run long enough answered that
-	// none of them can have attested the operator down in a publication's
-	// window (the operator's pod census is complete).
+	// The sidecars learn the topology.
 	for i := 0; i < 3; i++ {
 		g.checkAll()
 		g.tick()
@@ -253,18 +251,36 @@ func (g *sidecarGate) watchAll() {
 // acknowledges, and the failover follows detection.
 func TestFenceGateSidecars_DeletedPodFailsOverAtDetection(t *testing.T) {
 	g := newSidecarGate(t)
+	g.deletePrimaryPod(t)
+}
+
+// deletePrimaryPod deletes dc1's pod: mysqld exits on SIGTERM, the
+// sidecar's 1s watch reports the termination, and the operator's 2s polls
+// detect the loss and publish the demotion. Only a report after the
+// demotion is acknowledged and proves the fence; the failover follows
+// detection.
+func (g *sidecarGate) deletePrimaryPod(t *testing.T) {
+	t.Helper()
 	g.dc1.fm.BeginTermination()
 	g.dc1.procs.exit()
 	g.dc1.db.mu.Lock()
 	g.dc1.db.down = true
 	g.dc1.db.mu.Unlock()
 	g.dc1MySQL.setError(errDown)
-	for i := 0; i < 5 && !g.dc1.terminated(); i++ {
+	start := g.clock.Now()
+	for i := 0; i < 16 && !g.dc2Granted(); i++ {
 		g.watchAll()
+		g.tm.ServeFenceWakeForSim(context.Background())
 		g.clock.Advance(time.Second)
+		if i%2 == 1 {
+			g.tm.Poll(context.Background())
+		}
 	}
-	if !g.dc1.terminated() {
-		t.Fatal("dc1's sidecar did not end its termination")
+	if !g.dc2Granted() {
+		t.Fatal("dc2 not promoted within the failure threshold: the gate waited for the lease")
+	}
+	if took := g.clock.Now().Sub(start); took > 4*2*time.Second {
+		t.Errorf("the failover took %s after the termination, more than detection", took)
 	}
 	g.mu.Lock()
 	acked := g.acks[g.dc1.pod]
@@ -272,16 +288,12 @@ func TestFenceGateSidecars_DeletedPodFailsOverAtDetection(t *testing.T) {
 	if acked == 0 {
 		t.Fatal("the operator never acknowledged dc1's termination")
 	}
-	start := g.clock.Now()
-	for i := 0; i < 5 && !g.dc2Granted(); i++ {
-		g.tick()
+	for i := 0; i < 3 && !g.dc1.terminated(); i++ {
 		g.watchAll()
+		g.clock.Advance(time.Second)
 	}
-	if !g.dc2Granted() {
-		t.Fatal("dc2 not promoted within the failure threshold")
-	}
-	if took := g.clock.Now().Sub(start); took > 4*2*time.Second {
-		t.Errorf("the failover took %s after the termination, more than detection", took)
+	if !g.dc1.terminated() {
+		t.Fatal("dc1's sidecar did not end its termination once acknowledged")
 	}
 }
 
@@ -372,12 +384,10 @@ func TestFenceGateSidecars_SidecarOnlyRestartKillsNothing(t *testing.T) {
 	}
 }
 
-// Review round 3: the peer site's pod was replaced shortly before the old
-// primary's pod is deleted (a rollout, or the cascade after an earlier
-// failover). The replaced peer pod reported its termination, and the new
-// one's requests have all been answered since its process started, so
-// neither may have told the old primary that the operator is down: the
-// failover still takes the pod proof at detection, not the lease.
+// The peer site's pod was replaced shortly before the old primary's pod is
+// deleted (a rollout, or the cascade after an earlier failover). With the
+// pod census gone (round 5) the peer's restart does not matter: the
+// failover takes the pod proof at detection, not the lease.
 func TestFenceGateSidecars_PeerPodRestartedJustBefore(t *testing.T) {
 	g := newSidecarGate(t)
 	// dc2's pod is deleted: its mysqld (read-only) exits, its sidecar
@@ -401,29 +411,5 @@ func TestFenceGateSidecars_PeerPodRestartedJustBefore(t *testing.T) {
 		g.checkAll()
 		g.clock.Advance(5 * time.Second)
 	}
-	if r := g.dc2.fm.Report(); !r.ReachableSinceStart {
-		t.Fatalf("the new dc2 sidecar's report %+v is not reachable since its start", r)
-	}
-
-	g.dc1.fm.BeginTermination()
-	g.dc1.procs.exit()
-	g.dc1.db.mu.Lock()
-	g.dc1.db.down = true
-	g.dc1.db.mu.Unlock()
-	g.dc1MySQL.setError(errDown)
-	for i := 0; i < 5 && !g.dc1.terminated(); i++ {
-		g.watchAll()
-		g.clock.Advance(time.Second)
-	}
-	start := g.clock.Now()
-	for i := 0; i < 5 && !g.dc2Granted(); i++ {
-		g.tick()
-		g.watchAll()
-	}
-	if !g.dc2Granted() {
-		t.Fatal("dc2 not promoted within the failure threshold: the gate waited for the lease")
-	}
-	if took := g.clock.Now().Sub(start); took > 4*2*time.Second {
-		t.Errorf("the failover took %s after the termination, more than detection", took)
-	}
+	g.deletePrimaryPod(t)
 }

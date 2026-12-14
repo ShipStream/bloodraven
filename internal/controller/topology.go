@@ -1442,7 +1442,6 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 		fenceWake:           make(chan struct{}, 1),
 	}
 	tm.followerMutationGate.clock = clk
-	tm.fence.trackingStart = clk.Now()
 	if updater != nil {
 		updater.SetReplicaStartGate(tm.withReplicaStartGate)
 		updater.SetReplicaRejoinCheck(tm.refuseRejoinWithoutOwnTransactions)

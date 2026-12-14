@@ -961,16 +961,19 @@ trusts to a pod: each sidecar names its pod, echoes the demotion's token
 with a fence it confirmed after learning it, and reports its pod's
 termination once mysqld is gone. The gate proves the old primary's fence
 only when every pod of the site heard of in the lease window proves its
-own, and only once the manager has tracked the pods for a whole window. The
-pod faults (`pod_faults.go`) drive that evidence against the real gate:
+own with evidence observed after the demotion (a termination counts only
+when reported, and acknowledged, while the demotion stands). The pod
+faults (`pod_faults.go`) drive that evidence against the real gate:
 
 - **`terminatePod site bootFenced`** deletes the site's pod. Its sidecar,
-  if it still reaches the operator, sends its last request: mysqld absent,
-  terminating, under its pod's name. The site is down until
+  while it reaches the operator, reports mysqld absent, terminating, under
+  its pod's name: every poll until the operator acknowledges it (only once
+  a demotion of the site is published) or the 30-poll linger cap passes if
+  the site was writable, once otherwise. The site is down until
   **`bootReplacementPod`** boots the replacement under the next pod name.
-  The real sidecar sends that request from its termination linger, which
+  The real sidecar sends these requests from its termination linger, which
   needs a mysqld process check the model does not have, so the harness
-  sends it in its place. In one trial in five, on the first site three
+  sends them in its place. In one trial in five, on the first site three
   times in four, with the replacement 1–15 polls later.
 - **`ghostPod site n bootFenced`** replaces the site's pod while the old one
   keeps running, writable, on a node cut off from the operator for `n`

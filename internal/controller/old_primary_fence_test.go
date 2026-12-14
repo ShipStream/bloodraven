@@ -25,10 +25,6 @@ func newGateTopologyManager(t *testing.T) (*TopologyManager, *mockMySQL, *mockMy
 	tm := NewTopologyManagerWithClock(cfg, []mysql.Checker{site0, site1}, NewFailoverControllerWithClock(testLogger(), clk),
 		nil, nil, BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), clk)
 	tm.failoverCooldown = 0
-	// The manager has tracked pods for longer than any publication's
-	// window (the pod census is complete); TestFenceGate_PodCensus covers
-	// a manager that started inside it.
-	tm.fence.trackingStart = clk.Now().Add(-time.Hour)
 	return tm, site0, site1, clk
 }
 

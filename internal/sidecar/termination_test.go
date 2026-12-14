@@ -104,7 +104,7 @@ func TestTermination(t *testing.T) {
 			}
 			rig.setOperator(tc.operator)
 			var doneAt time.Duration
-			for i := 0; i < 30 && !rig.terminated(); i++ {
+			for i := 0; i < 40 && !rig.terminated(); i++ {
 				since := rig.clk.Now().Sub(start)
 				if tc.mysqldEnd > 0 && since >= tc.mysqldEnd {
 					procs.set()
@@ -183,6 +183,73 @@ func TestTerminatingReportsStoppedOnlyWhenNoMySQLDRuns(t *testing.T) {
 	}
 }
 
+// A pod writable at SIGTERM keeps reporting that its mysqld stopped, every
+// second, until the operator acknowledges it. The operator acknowledges only
+// once it has published a demotion of this site, after it detected the loss,
+// so the first reports go unacknowledged. A follower stops after one report.
+func TestTerminationRepeatsTheReportUntilAcknowledged(t *testing.T) {
+	const ackFrom = 12 * time.Second // the operator publishes the demotion then
+	for _, writable := range []bool{true, false} {
+		t.Run(fmt.Sprintf("writable=%v", writable), func(t *testing.T) {
+			rig := newFenceRig(t)
+			rig.fm.WithPod(testPod)
+			procs := &procTable{procs: []MySQLDProcess{{PID: 100, StartTime: 7}}}
+			rig.fm.WithKiller(procs)
+			rig.db.readOnly = !writable
+			rig.setOperator(activeIs("iad"))
+			if !writable {
+				rig.setOperator(activeIs("pdx"))
+			}
+			rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
+			rig.tick()
+			before := len(rig.reports(t))
+
+			start := rig.clk.Now()
+			rig.fm.BeginTermination()
+			procs.set() // mysqld exits with the pod
+			rig.db.down = true
+			noAck := &ActiveSiteAnswer{ActiveSite: "", Demote: "", Protocol: FenceProtocol}
+			ack := &ActiveSiteAnswer{Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol, AckTerminated: testPod}
+			var doneAt time.Duration
+			for i := 0; i < 40 && !rig.terminated(); i++ {
+				since := rig.clk.Now().Sub(start)
+				if since >= ackFrom {
+					rig.setOperator(ack)
+				} else {
+					rig.setOperator(noAck)
+				}
+				rig.fm.OperatorWatchCheck(context.Background())
+				if rig.terminated() {
+					doneAt = since
+					break
+				}
+				rig.clk.Advance(time.Second)
+			}
+			gone := 0
+			for _, r := range rig.reports(t)[before:] {
+				if r.Terminating && r.Fence.State == FenceStateAbsent && r.Pod == testPod {
+					gone++
+				}
+			}
+			rig.fm.mu.Lock()
+			why := rig.fm.term.reason
+			rig.fm.mu.Unlock()
+			if writable {
+				if doneAt != ackFrom || why != terminationDoneAcknowledged {
+					t.Fatalf("ended %s after SIGTERM for %q, want %s for %q", doneAt, why, ackFrom, terminationDoneAcknowledged)
+				}
+				if want := int(ackFrom/time.Second) + 1; gone != want {
+					t.Fatalf("%d reports that mysqld stopped, want one a second until the ack (%d)", gone, want)
+				}
+				return
+			}
+			if doneAt != 0 || why != terminationDoneNotWritable || gone != 1 {
+				t.Fatalf("follower: ended %s after SIGTERM for %q after %d reports, want at once after one", doneAt, why, gone)
+			}
+		})
+	}
+}
+
 // An acknowledgement ends the termination only while no mysqld runs, and only
 // as the answer to a report that said so: a mysqld found again undoes what
 // was reported and acknowledged.
@@ -230,7 +297,7 @@ func TestTerminationSidecarOnlyRestart(t *testing.T) {
 	rig.tick()
 	rig.fm.BeginTermination()
 	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocol, AckTerminated: testPod})
-	for i := 1; i <= 25 && !rig.terminated(); i++ {
+	for i := 1; i <= 40 && !rig.terminated(); i++ {
 		rig.watch()
 		if i%5 == 0 {
 			rig.fm.Check(context.Background()) // the tick: mysqld answers, writable

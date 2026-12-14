@@ -2,12 +2,10 @@ package sidecar
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -121,13 +119,12 @@ func (r *fenceRig) lastReport(t *testing.T) SidecarReport {
 
 func TestSidecarReportProtocol3RoundTrip(t *testing.T) {
 	in := SidecarReport{
-		Site:                "iad",
-		Protocol:            FenceProtocol,
-		Pod:                 testPod,
-		DemoteToken:         "op-1:1734150000000",
-		Terminating:         true,
-		ReachableSinceStart: true,
-		Fence:               FenceReport{State: FenceStateAbsent, AgeMs: 12},
+		Site:        "iad",
+		Protocol:    FenceProtocol,
+		Pod:         testPod,
+		DemoteToken: "op-1:1734150000000",
+		Terminating: true,
+		Fence:       FenceReport{State: FenceStateAbsent, AgeMs: 12},
 		Peers: []PeerFenceReport{
 			{Site: "pdx", Pod: "orders-pdx-1", Fence: FenceReport{State: FenceStateFenced, AgeMs: 300}},
 			{Site: "dfw", Fence: FenceReport{State: FenceStateReadOnly, AgeMs: 5}}, // a protocol 2 peer
@@ -148,9 +145,6 @@ func TestSidecarReportProtocol3RoundTrip(t *testing.T) {
 	// A protocol 2 operator (its parser, frozen as released) records the
 	// protocol 3 report instead of rejecting it.
 	v2, ok := parseSidecarReportV2(q)
-	if q.Get("reachableSinceStart") != "1" {
-		t.Errorf("reachableSinceStart not encoded: %v", q)
-	}
 	if !ok || v2.Site != "iad" || v2.Fence.State != FenceStateAbsent || len(v2.Peers) != 2 {
 		t.Fatalf("the protocol 2 parser does not accept the protocol 3 encoding: %+v (ok %v)", v2, ok)
 	}
@@ -179,10 +173,9 @@ func TestSidecarReportProtocol3RoundTrip(t *testing.T) {
 	}
 
 	for name, mutate := range map[string]func(url.Values){
-		"terminating":         func(q url.Values) { q.Set("terminating", "yes") },
-		"reachableSinceStart": func(q url.Values) { q.Set("reachableSinceStart", "true") },
-		"peerPod":             func(q url.Values) { q.Set("peerPod", "pdx") },
-		"peerPod pod":         func(q url.Values) { q.Set("peerPod", "pdx:") },
+		"terminating": func(q url.Values) { q.Set("terminating", "yes") },
+		"peerPod":     func(q url.Values) { q.Set("peerPod", "pdx") },
+		"peerPod pod": func(q url.Values) { q.Set("peerPod", "pdx:") },
 	} {
 		bad := ActiveSiteQuery("ns", "fg", &in)
 		mutate(bad)
@@ -966,126 +959,5 @@ func TestRecheckGoneWakesTheWatch(t *testing.T) {
 	case <-rig.fm.watchWake:
 	default:
 		t.Fatal("a re-confirmed kill did not wake the operator watch")
-	}
-}
-
-// A report says its run of answered /active-site requests began at process
-// start until one request of this process fails, and never again after:
-// from then on the process may have reported the operator down to a peer.
-func TestReportReachableSinceStart(t *testing.T) {
-	rig := newFenceRig(t)
-	if r := rig.fm.Report(); !r.ReachableSinceStart {
-		t.Fatalf("a fresh process does not report reachableSinceStart: %+v", r)
-	}
-	rig.setOperator(activeIs("iad"))
-	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
-	rig.tick()
-	rig.tick()
-	if r := rig.lastReport(t); !r.ReachableSinceStart || r.ReachableForMs < 5_000 {
-		t.Fatalf("report %+v: want reachableSinceStart with the run from start", r)
-	}
-
-	// The operator watch's failed requests are not the tick's: they do not
-	// change what the process reported to peers.
-	rig.fm.noteProbeFailed(errors.New("refused"))
-	rig.setOperator(nil)
-	rig.watch()
-	if r := rig.fm.Report(); !r.ReachableSinceStart {
-		t.Fatal("a failed operator-watch request ended reachableSinceStart")
-	}
-
-	rig.tick() // the tick's request fails
-	if r := rig.fm.Report(); r.ReachableSinceStart || r.ReachableForMs != 0 {
-		t.Fatalf("report %+v after a failed request", r)
-	}
-	rig.setOperator(activeIs("iad"))
-	rig.tick()
-	rig.tick()
-	if r := rig.lastReport(t); r.ReachableSinceStart || r.ReachableForMs < 5_000 {
-		t.Fatalf("report %+v: a new run after a failure is not since start", r)
-	}
-}
-
-// The startup safety net's request is the process's first: it says so.
-func TestStartupRequestReportsReachableSinceStart(t *testing.T) {
-	var mu sync.Mutex
-	var got SidecarReport
-	op := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		got, _ = ParseSidecarReport(r.URL.Query())
-		mu.Unlock()
-		_ = json.NewEncoder(w).Encode(ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol})
-	}))
-	defer op.Close()
-	srv := NewServer(&mockMysqlQuerier{connectable: true}, ":0", testLogger())
-	cfg := safetyNetConfig(op.Listener.Addr().String(), "iad")
-	cfg.PodName = testPod
-	srv.RunSafetyNet(context.Background(), cfg)
-	mu.Lock()
-	defer mu.Unlock()
-	if !got.ReachableSinceStart || got.Pod != testPod {
-		t.Fatalf("startup report %+v: want reachableSinceStart from %s", got, testPod)
-	}
-}
-
-// An answer that demotes this site is applied whatever arrived before it
-// (fixed review 2, item 3): the operator counted it as served, so this
-// sidecar must fence on it even when an answer to a later request, or one
-// relaying another site's demotion, was written first.
-func TestALateAnswerDemotingThisSiteIsApplied(t *testing.T) {
-	t.Run("after a later demotion-less answer", func(t *testing.T) {
-		rig := newFenceRig(t)
-		older := rig.fm.nextViewSeq()
-		newer := rig.fm.nextViewSeq()
-		if !rig.fm.applyOperatorAnswer(newer, *activeIs("pdx"), rig.clk.Now(), false) {
-			t.Fatal("the newer answer was not applied")
-		}
-		if !rig.fm.applyOperatorAnswer(older, *demoteIad("t1"), rig.clk.Now(), false) {
-			t.Fatal("a demotion of this site was dropped as older")
-		}
-		if got := rig.fm.topology.Snapshot(); got.Demote != "iad" || got.DemoteToken != "t1" {
-			t.Fatalf("view %+v, want the demotion of iad", got)
-		}
-	})
-	t.Run("after another site's demotion", func(t *testing.T) {
-		rig := newFenceRig(t)
-		older := rig.fm.nextViewSeq()
-		watch := rig.fm.nextViewSeq()
-		pdx := ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t9", Protocol: FenceProtocol}
-		if !rig.fm.applyOperatorAnswer(watch, pdx, rig.clk.Now(), true) {
-			t.Fatal("the other site's demotion was not applied")
-		}
-		if !rig.fm.applyOperatorAnswer(older, *demoteIad("t10"), rig.clk.Now(), false) {
-			t.Fatal("a demotion of this site was held back by another site's")
-		}
-		if got := rig.fm.topology.Snapshot(); got.Demote != "iad" {
-			t.Fatalf("view %+v, want the demotion of iad", got)
-		}
-	})
-	t.Run("a withdrawn publication is not applied again", func(t *testing.T) {
-		rig := newFenceRig(t)
-		late := rig.fm.nextViewSeq()
-		if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *demoteIad("t1"), rig.clk.Now(), false) {
-			t.Fatal("the demotion was not applied")
-		}
-		if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *activeIs("iad"), rig.clk.Now(), false) {
-			t.Fatal("the withdrawal was not applied")
-		}
-		if rig.fm.applyOperatorAnswer(late, *demoteIad("t1"), rig.clk.Now(), false) {
-			t.Fatal("a late answer re-applied a withdrawn demotion")
-		}
-		if got := rig.fm.topology.Snapshot(); got.Demote != "" {
-			t.Fatalf("view %+v after the withdrawal", got)
-		}
-	})
-}
-
-// Before its first /active-site request the sidecar does not tell a peer
-// that the operator is down (fixed review 2, item 1): the HTTP server
-// starts before the safety net seeds the lease.
-func TestPeerPingBeforeTheFirstRequestDoesNotAttest(t *testing.T) {
-	fm := NewFencingMonitor(newMockFencer(false), "op:8080", []string{"peer:8080"}, time.Second, 20*time.Second, testLogger())
-	if !fm.PeerPing().OperatorReachable {
-		t.Fatal("an unstarted sidecar attests an operator outage")
 	}
 }

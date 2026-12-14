@@ -17,9 +17,10 @@ import (
 //
 // OpTerminatePod deletes Site's pod: its sidecar, still reaching the
 // operator, reports mysqld stopped during its termination (state absent,
-// Terminating) as its last request, and the site's MySQL is down until an
-// OpBootReplacement boots its replacement, which reports under the next pod
-// name.
+// Terminating), every poll until the operator acknowledges it (only once a
+// demotion of the site is published) or the 30s linger cap passes, once
+// for a follower; the site's MySQL is down until an OpBootReplacement boots
+// its replacement, which reports under the next pod name.
 // The real sidecar sends that report from its termination linger
 // (sidecar.FencingMonitor.BeginTermination), which needs a mysqld process
 // check the simulated site does not have; the harness sends the same
@@ -79,25 +80,72 @@ func podFaults(seed uint64, names []string, warmup, faultWindow, healAt int) []O
 	return ops
 }
 
-// terminatePod applies OpTerminatePod.
-func (r *trialRunner) terminatePod(op Op) {
+// terminationLingerPolls is the sidecar's termination linger cap
+// (30s) in polls.
+const terminationLingerPolls = 30
+
+// lingeringPod is a deleted pod whose sidecar keeps reporting that its
+// mysqld stopped until the operator acknowledges it or the cap passes.
+type lingeringPod struct {
+	site, pod string
+	until     int
+}
+
+// terminatePod applies OpTerminatePod at poll. The sidecar of a pod whose
+// MySQL was writable keeps reporting its termination every poll (its 1s
+// watch) until acknowledged; a follower's reports once.
+func (r *trialRunner) terminatePod(op Op, poll int) {
 	if r.cluster.SiteCrashed(op.Site) {
 		return
 	}
 	pod := r.podName(op.Site)
-	t := &simTransport{r: r, from: op.Site}
-	if r.trial.SidecarTopology && r.tm != nil && t.operatorReachable() {
-		r.tm.SidecarActiveSite(&sidecar.SidecarReport{
-			Site:        op.Site,
-			Protocol:    sidecar.FenceProtocol,
-			Fence:       sidecar.FenceReport{State: sidecar.FenceStateAbsent},
-			Pod:         pod,
-			Terminating: true,
-		})
-	}
+	writable := r.cluster.SiteWritable(op.Site)
 	r.cluster.Crash(op.Site)
 	r.replacePodName(op.Site)
 	r.cluster.NoteEvent(op.Site, EvPodTerminated, pod, "")
+	l := &lingeringPod{site: op.Site, pod: pod, until: poll + terminationLingerPolls}
+	if !writable {
+		l.until = poll + 1
+	}
+	if acked := r.reportTermination(l); !acked && writable {
+		r.lingering = append(r.lingering, l)
+	}
+}
+
+// reportTermination sends l's termination report when the operator is
+// reachable from its node, and reports whether it was acknowledged.
+func (r *trialRunner) reportTermination(l *lingeringPod) bool {
+	if !r.trial.SidecarTopology || r.tm == nil {
+		return false
+	}
+	c := r.cluster
+	c.mu.Lock()
+	reachable := !c.operatorDead && !c.opLinkDown[l.site]
+	c.mu.Unlock()
+	if !reachable {
+		return false
+	}
+	a := r.tm.SidecarActiveSite(&sidecar.SidecarReport{
+		Site:        l.site,
+		Protocol:    sidecar.FenceProtocol,
+		Fence:       sidecar.FenceReport{State: sidecar.FenceStateAbsent},
+		Pod:         l.pod,
+		Terminating: true,
+	})
+	return a.AckTerminated == l.pod
+}
+
+// tickTerminations sends the lingering pods' reports for poll p and drops
+// the ones acknowledged or past the cap.
+func (r *trialRunner) tickTerminations(p int) {
+	kept := r.lingering[:0]
+	for _, l := range r.lingering {
+		if p >= l.until || r.reportTermination(l) {
+			continue
+		}
+		kept = append(kept, l)
+	}
+	r.lingering = kept
 }
 
 // startGhost applies OpGhostPod at poll. Only a writable primary leaves a
@@ -189,9 +237,8 @@ func (r *trialRunner) ghostRelays(site string) []sidecar.PeerFenceReport {
 // fail over without fencing the old primary at all, so without consulting
 // the gate (review "not fixed here"). A grant is exempt only when the
 // process granting it never tried to fence the ghost's site since it
-// started. A restarted process that does fence it goes through the gate,
-// whose pod proof stays off until that process has tracked the pods for a
-// whole window (review O1), and is judged like any other.
+// started. A restarted process that does fence it goes through the gate
+// and is judged like any other.
 func (r *trialRunner) checkGhosts(p int, events []Event) {
 	for _, site := range r.trial.SiteNames {
 		g := r.ghosts[site]

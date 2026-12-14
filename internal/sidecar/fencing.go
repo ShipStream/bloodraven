@@ -108,10 +108,6 @@ type FencingMonitor struct {
 	// failure, or the process's start.
 	operatorReachable bool
 	reachableSince    time.Time
-	// operatorFailedOnce is set by the first /active-site request of the
-	// tick that fails, and never cleared: until then the run of answered
-	// requests began at process start (SidecarReport.ReachableSinceStart).
-	operatorFailedOnce bool
 	// lastSeenWritable is true when the latest answered probe said
 	// read_only=OFF. A failed probe leaves it as it was: a mysqld that hung
 	// while writable may still commit. killArmed allows one kill until
@@ -869,7 +865,6 @@ func (f *FencingMonitor) Report() SidecarReport {
 		r.Fence, r.DemoteToken = FenceReport{State: FenceStateUnknown}, ""
 	}
 	if f.operatorReachable && !f.reachableSince.IsZero() {
-		r.ReachableSinceStart = !f.operatorFailedOnce
 		if ms := now.Sub(f.reachableSince).Milliseconds(); ms > 0 {
 			r.ReachableForMs = ms
 		}
@@ -962,9 +957,6 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	f.mu.Lock()
 	if ok && !f.operatorReachable {
 		f.reachableSince = f.clock.Now()
-	}
-	if !ok {
-		f.operatorFailedOnce = true
 	}
 	f.operatorReachable = ok
 	f.mu.Unlock()

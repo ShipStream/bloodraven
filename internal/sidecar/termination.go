@@ -18,12 +18,16 @@ const (
 	terminatingKillAfter = 5 * time.Second
 
 	// terminationLingerCap bounds how long the sidecar keeps running after
-	// SIGTERM to report that its mysqld stopped. The plan bounds it by
-	// min(20s, terminationGracePeriod-5s); no setting gives the sidecar the
-	// pod's grace period, so it uses 20s, and a shorter grace period ends
-	// it with the kubelet's SIGKILL instead (the report is then simply cut
-	// short, as for a force delete).
-	terminationLingerCap = 20 * time.Second
+	// SIGTERM to report that its mysqld stopped. The operator counts (and
+	// acknowledges) a termination report only once it has published a
+	// demotion of this site, which follows its detection of the lost
+	// primary (failureThreshold x pollInterval, about 6s by default); the
+	// cap leaves room for a slower detection. No setting gives the sidecar
+	// the pod's grace period (60s by default); a grace period under
+	// cap + terminationStopMargin ends the linger with the kubelet's SIGKILL
+	// instead, and the failover then waits for the lease, as for a force
+	// delete.
+	terminationLingerCap = 30 * time.Second
 
 	// terminationStopMargin is how much longer than terminationLingerCap
 	// the daemon waits for the monitor before it stops regardless.
@@ -83,10 +87,15 @@ type terminationState struct {
 //     killed) with Terminating, which the operator takes as proof that this
 //     pod's mysqld stopped for good. A killed or absent state from before
 //     SIGTERM is not reported as that proof;
-//   - ends (TerminationDone) when, with no mysqld running, the operator
-//     acknowledges that report, or answers without protocol 3, or, if MySQL
-//     was not writable at SIGTERM, after one attempt to report it; and in
-//     any case after terminationLingerCap.
+//   - if MySQL may have been writable at SIGTERM, repeats that report every
+//     second until the operator acknowledges it (AckTerminated naming this
+//     pod) or answers without protocol 3. The operator acknowledges it only
+//     once it has published a demotion of this site, so the first reports
+//     usually go unacknowledged while it detects the loss;
+//   - ends (TerminationDone) when, with no mysqld running, that
+//     acknowledgement or protocol 2 answer arrives, or, if MySQL was not
+//     writable at SIGTERM (a follower), after one attempt to report it; and
+//     in any case after terminationLingerCap.
 //
 // Without an operator lease (no operator or no site identity) or a killer
 // that can see mysqld's processes, nothing can be proven, and it ends at

@@ -138,6 +138,9 @@ type trialRunner struct {
 	// fenceWakes counts the fence-gate wakes that ran a decision
 	// (ServeFenceWakeForSim).
 	fenceWakes int
+	// lingering are the deleted pods whose sidecars still report their
+	// termination (OpTerminatePod).
+	lingering []*lingeringPod
 
 	promotionPolls []int
 	// promotionSpans is the fake-clock window of each promotion's poll in
@@ -843,7 +846,7 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 	case OpCrash:
 		r.cluster.Crash(op.Site)
 	case OpTerminatePod:
-		r.terminatePod(op)
+		r.terminatePod(op, poll)
 	case OpGhostPod:
 		r.startGhost(op, poll)
 	case OpRecover:
