@@ -36,12 +36,27 @@ func (f *FencingMonitor) RunOperatorWatch(ctx context.Context) {
 }
 
 // operatorWatchWanted reports whether the operator watch should ask now:
-// the latest MySQL probe failed, the operator demotes this site, or the
-// sidecar is terminating.
+// the operator's latest answer spoke protocol 3, and the latest MySQL probe
+// failed, the operator demotes this site, or the sidecar is terminating. An
+// operator before protocol 3 never gets the watch's requests: it would
+// count them as this sidecar having been served its view, which starts its
+// shorter served deadline; with it the sidecar asks at the tick's cadence
+// only, as before.
 func (f *FencingMonitor) operatorWatchWanted() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.operatorProtocol < FenceProtocolPodEvidence {
+		return false
+	}
 	return f.probeFailed || f.demoteKnown || f.term.active
+}
+
+// noteOperatorProtocol records the protocol of an operator answer the
+// monitor did not receive itself (the startup safety net's).
+func (f *FencingMonitor) noteOperatorProtocol(p int) {
+	f.mu.Lock()
+	f.operatorProtocol = p
+	f.mu.Unlock()
 }
 
 // OperatorWatchCheck is one round of the operator watch: while it is wanted,
@@ -72,6 +87,7 @@ func (f *FencingMonitor) OperatorWatchCheck(ctx context.Context) {
 	answer, sent, ok := f.queryOperator(ctx)
 	f.noteTerminationReport(sent)
 	if ok {
+		f.noteOperatorProtocol(answer.Protocol)
 		f.applyOperatorAnswer(sent.seq, answer, f.clock.Now(), true)
 		f.noteTerminationAnswer(sent, answer)
 	}
@@ -271,7 +287,7 @@ func (f *FencingMonitor) reconfirmProof(ctx context.Context) {
 		return
 	}
 	defer f.writeMu.Unlock()
-	gen := f.generation()
+	st := f.proofStart()
 	pctx, cancel := context.WithTimeout(ctx, watchdogFenceTimeout)
 	superReadOnly, err := f.mysql.IsSuperReadOnly(pctx)
 	cancel()
@@ -280,7 +296,7 @@ func (f *FencingMonitor) reconfirmProof(ctx context.Context) {
 		still := f.fenceState == FenceStateFenced
 		f.mu.Unlock()
 		if still {
-			f.noteFenceState(FenceStateFenced, gen)
+			f.noteFenceState(FenceStateFenced, st)
 		}
 		return
 	}

@@ -145,10 +145,26 @@ type FencingMonitor struct {
 	// killGen is the demotion generation the kill was made under: the
 	// exception for a mysqld started after the kill holds only while that
 	// publication stands.
-	killedProcs  []MySQLDProcess
-	killTracked  bool
-	killGen      uint64
-	restartNoted bool
+	//
+	// restartedAfterKill is set while such a mysqld runs (and has not
+	// answered): it disarms the watchdog and the kill, so the restarted
+	// mysqld is not killed again under the same publication, but it is no
+	// evidence: the report says unknown until the restarted mysqld answers
+	// and is fenced, or no mysqld runs. killState is the state the kill
+	// reported (killed or absent), restored when no mysqld runs any more.
+	killedProcs        []MySQLDProcess
+	killTracked        bool
+	killGen            uint64
+	killState          FenceState
+	restartedAfterKill bool
+	restartNoted       bool
+
+	// operatorProtocol is the FenceProtocol of the latest operator answer
+	// (the startup request's, the tick's or the operator watch's); 0 before
+	// the first. The operator watch runs only for an operator that speaks
+	// protocol 3: an older one would count its extra requests as the
+	// sidecar having been served the operator's view (its served deadline).
+	operatorProtocol int
 
 	// demoteKnown is whether the cached view demotes this site, with
 	// demoteToken its token ("" from an operator before protocol 3).
@@ -965,6 +981,9 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	if ok && !f.operatorReachable {
 		f.reachableSince = f.clock.Now()
 	}
+	if ok {
+		f.operatorProtocol = answer.Protocol
+	}
 	f.operatorReachable = ok
 	f.mu.Unlock()
 	if !ok {
@@ -1109,14 +1128,20 @@ func (f *FencingMonitor) latestPeerSeenLocked() time.Time {
 // reported as fenced only once super_read_only is confirmed
 // (confirmFenceForReport, the safety net, a fence write).
 func (f *FencingMonitor) observeMySQL(readOnly bool) {
-	now := f.clock.Now()
+	f.observeMySQLAt(readOnly, f.clock.Now())
+}
+
+// observeMySQLAt is observeMySQL for a probe that started at at: the state
+// it confirms is dated from the probe's start.
+func (f *FencingMonitor) observeMySQLAt(readOnly bool, at time.Time) {
+	now := at
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastSeenWritable = !readOnly
 	f.killArmed = !readOnly
 	f.probeFailed, f.probeTimedOut = false, false
 	// The mysqld answering is not one a kill left behind.
-	f.killedProcs, f.killTracked = nil, false
+	f.killedProcs, f.killTracked, f.restartedAfterKill = nil, false, false
 	if readOnly {
 		// Preserve an already-proven FenceStateFenced rather than
 		// downgrading it to FenceStateReadOnly before confirmFenceForReport.
@@ -1134,30 +1159,44 @@ func (f *FencingMonitor) observeMySQL(readOnly bool) {
 	f.fenceStateAt = now
 }
 
-// generation is the current demotion generation. A proving operation reads
-// it before it starts and hands it to noteFenceState with its result.
-func (f *FencingMonitor) generation() uint64 {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.demoteGen
+// proofStamp is what a proving operation reads before it starts: the
+// demotion generation and the time. Its result is bound to both: it answers
+// a demotion's token only if the generation is still current when it
+// completes, and its state is dated from the operation's start, so an
+// operation that straddles a publication cannot pass the operator's
+// timestamp rule (at >= the publication) either.
+type proofStamp struct {
+	gen uint64
+	at  time.Time
 }
 
-// noteFenceState records a confirmed fence state. gen is the demotion
-// generation read before the operation that confirmed it began; a proving
-// state from an operation that a newer publication overtook still holds as
-// a state, but does not answer that publication's token: the watchdog
-// re-confirms it (reconfirmProof), and is woken for that.
-func (f *FencingMonitor) noteFenceState(s FenceState, gen uint64) {
+// proofStart is the stamp of a proving operation about to start.
+func (f *FencingMonitor) proofStart() proofStamp {
+	now := f.clock.Now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return proofStamp{gen: f.demoteGen, at: now}
+}
+
+// noteFenceState records a confirmed fence state. st is the stamp read
+// before the operation that confirmed it began (zero for a state that does
+// not prove, which is dated now). A proving state from an operation that a
+// newer publication overtook still holds as a state, but does not answer
+// that publication's token: the watchdog re-confirms it (reconfirmProof),
+// and is woken for that.
+func (f *FencingMonitor) noteFenceState(s FenceState, st proofStamp) {
 	now := f.clock.Now()
 	f.mu.Lock()
 	f.fenceState = s
 	f.fenceStateAt = now
 	stale := false
 	if s.Proves() {
+		f.fenceStateAt = st.at
 		f.lastSeenWritable = false
 		f.killArmed = false
-		f.proofGen = gen
-		stale = gen != f.demoteGen
+		f.restartedAfterKill = false
+		f.proofGen = st.gen
+		stale = st.gen != f.demoteGen
 	}
 	f.mu.Unlock()
 	if s.Proves() {
@@ -1205,6 +1244,7 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 	defer cancel()
 
 	// Only the primary should self-fence. If MySQL is already read-only, skip.
+	probeStart := f.clock.Now()
 	readOnly, err := f.probeReadOnly(ctx)
 	if err != nil {
 		f.noteProbeFailed(err)
@@ -1215,14 +1255,14 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 		return
 	}
 	f.noteMySQLReachable()
-	f.observeMySQL(readOnly)
+	f.observeMySQLAt(readOnly, probeStart)
 	promoted := f.sawReadOnly && !readOnly
 	f.sawReadOnly = readOnly
 	if f.SafetyNetPending() && f.resolveSafetyNet(ctx, readOnly) {
 		return
 	}
 	if f.fencePending {
-		gen := f.generation()
+		st := f.proofStart()
 		superReadOnly, probeErr := f.probeSuperReadOnly(ctx)
 		if probeErr != nil {
 			f.logger.Warn("fencing: could not resolve pending super_read_only write", "error", probeErr)
@@ -1231,7 +1271,7 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 		f.fencePending = false
 		if superReadOnly {
 			f.fenced.Store(true)
-			f.noteFenceState(FenceStateFenced, gen)
+			f.noteFenceState(FenceStateFenced, st)
 			f.logger.Warn("SELF-FENCING: previously unconfirmed super_read_only write is now confirmed")
 			f.logger.Error("SELF-FENCED: super_read_only=ON has been set, only Bloodraven can restore")
 			return
@@ -1342,12 +1382,12 @@ func (f *FencingMonitor) confirmFenceForReport(ctx context.Context) {
 	if f.fenceReason(f.clock.Now()) == "" {
 		return
 	}
-	gen := f.generation()
+	st := f.proofStart()
 	superReadOnly, err := f.probeSuperReadOnly(ctx)
 	if err != nil || !superReadOnly {
 		return
 	}
-	f.noteFenceState(FenceStateFenced, gen)
+	f.noteFenceState(FenceStateFenced, st)
 }
 
 // WatchdogCheck fences or kills a writable mysqld that must be fenced. It
@@ -1383,6 +1423,12 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 	// read-only sample when mysqld may have been promoted and hung before
 	// the next local probe, unless this monitor already proved a fence/kill.
 	armed := f.lastSeenWritable || f.killArmed || (demoted && !f.fenceState.Proves())
+	if f.restartSuppressedLocked() {
+		// A mysqld the container started after this publication's kill:
+		// it booted read_only=ON and does not answer yet. Neither write to
+		// it nor kill it again; the safety net fences it once it answers.
+		armed = false
+	}
 	hung := f.probeFailed && f.probeTimedOut
 	f.mu.Unlock()
 	if !armed {
@@ -1421,13 +1467,13 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 
 	f.logger.Error("SELF-FENCING: watchdog setting super_read_only=ON",
 		"site", f.mySite, "reason", reason)
-	gen := f.generation()
+	st := f.proofStart()
 	wctx, cancel := context.WithTimeout(ctx, watchdogFenceTimeout)
 	err := f.mysql.SetSuperReadOnly(wctx)
 	cancel()
 	if err == nil {
 		f.fenced.Store(true)
-		f.noteFenceState(FenceStateFenced, gen)
+		f.noteFenceState(FenceStateFenced, st)
 		f.logger.Error("SELF-FENCED: super_read_only=ON has been set, only Bloodraven can restore")
 		return
 	}
@@ -1448,21 +1494,22 @@ func (f *FencingMonitor) kill(reason string) {
 	f.killMu.Lock()
 	defer f.killMu.Unlock()
 	f.mu.Lock()
-	armed := f.lastSeenWritable || f.killArmed || (f.demotedLocked(reason) && !f.fenceState.Proves())
+	armed := (f.lastSeenWritable || f.killArmed || (f.demotedLocked(reason) && !f.fenceState.Proves())) &&
+		!f.restartSuppressedLocked()
 	f.mu.Unlock()
 	if !armed {
 		return
 	}
 	if f.killer == nil {
-		f.noteFenceState(FenceStateFailed, 0)
+		f.noteFenceState(FenceStateFailed, proofStamp{})
 		f.logger.Error("SELF-FENCING FAILED: the fence did not land and this sidecar cannot kill mysqld",
 			"site", f.mySite, "reason", reason)
 		return
 	}
-	gen := f.generation()
+	st := f.proofStart()
 	n, procs, tracked, err := f.killMySQLD()
 	if err != nil {
-		f.noteFenceState(FenceStateFailed, 0)
+		f.noteFenceState(FenceStateFailed, proofStamp{})
 		f.logger.Error("SELF-FENCING FAILED: could not kill mysqld",
 			"site", f.mySite, "reason", reason, "processes", n, "error", err)
 		return
@@ -1472,15 +1519,15 @@ func (f *FencingMonitor) kill(reason string) {
 		state = FenceStateAbsent
 	}
 	f.fenced.Store(true)
-	now := f.clock.Now()
 	f.mu.Lock()
 	f.fenceState = state
-	f.fenceStateAt = now
-	f.proofGen = gen
-	stale := gen != f.demoteGen
+	f.fenceStateAt = st.at
+	f.proofGen = st.gen
+	stale := st.gen != f.demoteGen
 	f.lastSeenWritable = false
 	f.killArmed = false
-	f.killedProcs, f.killTracked, f.killGen, f.restartNoted = procs, tracked, gen, false
+	f.killedProcs, f.killTracked, f.killGen, f.killState = procs, tracked, st.gen, state
+	f.restartedAfterKill, f.restartNoted = false, false
 	f.mu.Unlock()
 	f.proofChanged()
 	if stale {
@@ -1549,42 +1596,54 @@ func (f *FencingMonitor) demotedLocked(reason string) bool {
 // isGone reports whether s says mysqld is not running (killed or absent).
 func isGone(s FenceState) bool { return s == FenceStateKilled || s == FenceStateAbsent }
 
-// recheckGone re-verifies a killed/absent state. It stays only if no mysqld
-// process is running, or, after a kill that named its processes, if every
-// mysqld running is not one it killed: that one started after the kill and
-// booted read_only=ON, and killing it again under the same demotion would
-// only loop. A terminating sidecar does not allow that exception: its
-// report of a stopped mysqld must mean no mysqld runs. If the killer can
-// inspect /proc, the state is cleared when a mysqld it cannot account for
-// runs or absence cannot be verified; without that, fenceStateAt is
-// refreshed as before, and the proof is not.
+// recheckGone re-verifies a killed/absent state, and follows a mysqld the
+// container started after the kill.
+//
+//   - No mysqld runs: the kill's state stands (restored if a restarted
+//     mysqld had made it unknown), dated from the scan's start.
+//   - After a kill that named its processes, under the same publication,
+//     every running mysqld is not one it killed: that one started after the
+//     kill and booted read_only=ON. It is not killed again
+//     (restartedAfterKill disarms the watchdog), but the report says
+//     unknown: a mysqld runs, and only its fence (the safety net, once it
+//     answers) or its absence is evidence. A terminating sidecar does not
+//     allow this exception, nor does a new publication: a mysqld that runs
+//     then needs a fresh fence (it may have been made writable since).
+//   - Otherwise (a killed process survives, or the scan is incomplete) the
+//     state is unknown and the watchdog arms.
+//
+// Without a /proc view of the processes, fenceStateAt is refreshed as
+// before, and the proof is not.
 func (f *FencingMonitor) recheckGone() {
+	st := f.proofStart()
 	f.mu.Lock()
-	wasGone := isGone(f.fenceState)
+	pending := isGone(f.fenceState) || f.restartedAfterKill
 	tracked, killed, terminating := f.killTracked, f.killedProcs, f.term.active
-	gen := f.demoteGen
-	// The exception for a mysqld started after the kill holds only under
-	// the publication the kill was made for: under a new one, a mysqld
-	// that runs needs a fresh fence (it may have been made writable since).
-	sameDemotion := f.killGen == gen
+	sameDemotion := f.killGen == st.gen
 	f.mu.Unlock()
-	if !wasGone {
+	if !pending {
 		return
 	}
-	verified, restarted := false, []MySQLDProcess(nil)
+	const (
+		unverified = iota
+		gone
+		restartedAfter
+	)
+	outcome, restarted := unverified, []MySQLDProcess(nil)
 	switch k := f.killer.(type) {
 	case MySQLDProcessLister:
 		procs, err := k.MySQLDProcesses()
 		switch {
 		case err != nil:
 		case len(procs) == 0:
-			verified = true
+			outcome = gone
 		case tracked && !terminating && sameDemotion && noneKilled(procs, killed):
-			verified, restarted = true, procs
+			outcome, restarted = restartedAfter, procs
 		}
 	case MySQLDProcessChecker:
-		running, err := k.MySQLDRunning()
-		verified = err == nil && !running
+		if running, err := k.MySQLDRunning(); err == nil && !running {
+			outcome = gone
+		}
 	default:
 		f.mu.Lock()
 		if isGone(f.fenceState) {
@@ -1593,27 +1652,42 @@ func (f *FencingMonitor) recheckGone() {
 		f.mu.Unlock()
 		return
 	}
-	now := f.clock.Now()
 	f.mu.Lock()
-	if !isGone(f.fenceState) {
+	if !isGone(f.fenceState) && !f.restartedAfterKill {
 		f.mu.Unlock()
 		return
 	}
-	if !verified {
-		f.fenceState = FenceStateUnknown
-		f.fenceStateAt = time.Time{}
-		f.mu.Unlock()
-		return
-	}
-	f.fenceStateAt = now
-	f.proofGen = gen
-	stale := gen != f.demoteGen
-	logRestart := restarted != nil && !f.restartNoted
-	if logRestart {
+	stale, logRestart, proved := false, false, false
+	switch outcome {
+	case gone:
+		if !isGone(f.fenceState) {
+			f.fenceState = f.killState
+			if !isGone(f.fenceState) {
+				f.fenceState = FenceStateKilled
+			}
+		}
+		f.restartedAfterKill = false
+		f.fenceStateAt = st.at
+		f.proofGen = st.gen
+		stale = st.gen != f.demoteGen
+		proved = true
+	case restartedAfter:
+		if isGone(f.fenceState) {
+			f.fenceState, f.fenceStateAt = FenceStateUnknown, time.Time{}
+		}
+		f.restartedAfterKill = true
+		logRestart = !f.restartNoted
 		f.restartNoted = true
+	default:
+		if isGone(f.fenceState) {
+			f.fenceState, f.fenceStateAt = FenceStateUnknown, time.Time{}
+		}
+		f.restartedAfterKill = false
 	}
 	f.mu.Unlock()
-	f.proofChanged()
+	if proved {
+		f.proofChanged()
+	}
 	if stale {
 		wake(f.wdWake)
 	}
@@ -1621,6 +1695,13 @@ func (f *FencingMonitor) recheckGone() {
 		f.logger.Info("fencing: mysqld restarted after the kill; it booted read-only and is not killed again",
 			"site", f.mySite, "pids", processPIDs(restarted))
 	}
+}
+
+// restartSuppressedLocked reports whether a mysqld started after this
+// publication's kill runs and has not answered: the watchdog and the kill
+// leave it alone.
+func (f *FencingMonitor) restartSuppressedLocked() bool {
+	return f.restartedAfterKill && f.killGen == f.demoteGen
 }
 
 // noneKilled reports whether no process in running is one of killed. The
@@ -1698,7 +1779,7 @@ func (f *FencingMonitor) noteMySQLReachable() {
 // The safety net never clears a fence this monitor set itself. Once a
 // self-fence is in place, only the operator lifts it.
 func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bool {
-	gen := f.generation()
+	st := f.proofStart()
 	superReadOnly, err := f.probeSuperReadOnly(ctx)
 	if err != nil {
 		f.logger.Warn("safety net: could not read super_read_only; will retry", "error", err)
@@ -1751,7 +1832,7 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 
 	if superReadOnly {
 		f.setSafetyNetPending(false)
-		f.noteFenceState(FenceStateFenced, gen)
+		f.noteFenceState(FenceStateFenced, st)
 		f.logger.Info("safety net: super_read_only=ON confirmed; staying fenced",
 			"site", f.mySite, "activeSite", f.operatorActiveSite, "operatorAnswered", f.operatorAnswered)
 		return true
@@ -1780,7 +1861,7 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 		}
 	}
 	f.setSafetyNetPending(false)
-	f.noteFenceState(FenceStateFenced, gen)
+	f.noteFenceState(FenceStateFenced, st)
 	f.logger.Info("safety net: set super_read_only=ON after MySQL became reachable",
 		"site", f.mySite, "activeSite", f.operatorActiveSite, "operatorAnswered", f.operatorAnswered)
 	return true
@@ -1806,7 +1887,7 @@ const fenceProbeTimeout = 5 * time.Second
 // worse than losing this attempt: a fence that times out is retried on the
 // next tick (or ends in a kill), whereas a wedged loop never fences again.
 func (f *FencingMonitor) doFence(ctx context.Context) bool {
-	gen := f.generation()
+	st := f.proofStart()
 	writeCtx, cancelWrite := context.WithTimeout(ctx, fenceWriteTimeout)
 	err := f.mysql.SetSuperReadOnly(writeCtx)
 	cancelWrite()
@@ -1839,7 +1920,7 @@ func (f *FencingMonitor) doFence(ctx context.Context) bool {
 		// holds — the same surviving-session cost documented below for a
 		// partial eviction, with the same bound (reads only).
 		f.fenced.Store(true)
-		f.noteFenceState(FenceStateFenced, gen)
+		f.noteFenceState(FenceStateFenced, st)
 		f.logger.Warn("SELF-FENCING: super_read_only write failed but the fence is in place; skipping connection eviction",
 			"error", err)
 		f.logger.Error("SELF-FENCED: super_read_only=ON has been set, only Bloodraven can restore")
@@ -1850,7 +1931,7 @@ func (f *FencingMonitor) doFence(ctx context.Context) bool {
 	// cleanup on a fence that already holds — a site draining a slow KILL
 	// would otherwise report self_fenced=false while demonstrably fenced.
 	f.fenced.Store(true)
-	f.noteFenceState(FenceStateFenced, gen)
+	f.noteFenceState(FenceStateFenced, st)
 
 	// KillConnections reports a partial eviction as (killed>0, err): the
 	// sessions it could identify are gone, but it could not enumerate or

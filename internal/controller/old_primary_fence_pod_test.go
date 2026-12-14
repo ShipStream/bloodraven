@@ -469,20 +469,6 @@ func TestFenceGate_PodWritablePastTheDeadlineBlocks(t *testing.T) {
 	}
 }
 
-// gtidSpy calls onRead before each GTID read of the wrapped server: the
-// catch-up gate starts with one of the fenced old primary.
-type gtidSpy struct {
-	*mockMySQL
-	onRead func()
-}
-
-func (s *gtidSpy) GetGtidExecuted(ctx context.Context) (string, error) {
-	if s.onRead != nil {
-		s.onRead()
-	}
-	return s.mockMySQL.GetGtidExecuted(ctx)
-}
-
 // Issue #389, the pod-gone failover. The old primary's pod reported its
 // termination before the operator lost it; that report proves nothing (it
 // was not acknowledged) until the lingering sidecar reports again after
@@ -515,114 +501,6 @@ func TestFenceGate_TerminatedPodFailsOverOnceItReportsAfterTheDemotion(t *testin
 	}
 	if !tm.ServeFenceWakeForSim(context.Background()) || !promoted(site1) {
 		t.Fatal("dc2 not promoted on the termination reported after the demotion")
-	}
-}
-
-// The demotion is published as soon as the first probe of an old primary
-// tracked Unreachable fails, before the fence write, and only then. When
-// the operator's own fence holds, the publication this attempt made is
-// withdrawn before the catch-up gate; a sidecar report arriving during the
-// catch-up (killed, echoing the withdrawn token) then changes nothing: no
-// demotion is served and nothing wakes the gate. A publication an earlier
-// attempt made stands (review O4).
-func TestExecuteWithOptions_EarlyDemotionAndOwnFenceWithdrawal(t *testing.T) {
-	cases := []struct {
-		name        string
-		probeErr    error
-		fenceErr    error
-		readOnly    bool
-		unreachable bool
-		published   bool // a demotion stands from an earlier attempt
-		want        []string
-		wantPending bool // after the failed probe
-	}{
-		{name: "probe and fence fail, tracked unreachable", probeErr: errDown, fenceErr: errDown, unreachable: true,
-			want: []string{"probeFailed"}, wantPending: true},
-		{name: "probe and fence fail, not tracked unreachable", probeErr: errDown, fenceErr: errDown,
-			want: []string{"probeFailed"}},
-		{name: "probe fails, the fence lands", probeErr: errDown, unreachable: true,
-			want: []string{"probeFailed", "fenced", "catchUp"}, wantPending: true},
-		{name: "probe answers, the fence lands", unreachable: true, published: true,
-			want: []string{"fenced", "catchUp"}},
-		{name: "probe answers read-only, the fence fails", fenceErr: errDown, readOnly: true, unreachable: true, published: true,
-			want: []string{"fenced", "catchUp"}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tm, site0, site1, clk := newGateTopologyManager(t)
-			tm.failover.SetCatchUpSleepForSim(func(_ context.Context, d time.Duration) error {
-				clk.Advance(d)
-				return nil
-			})
-			pollN(tm, 2)
-			if tc.unreachable {
-				tm.mu.Lock()
-				tm.sites[0].state = state.StateUnreachable
-				tm.mu.Unlock()
-			}
-			var token string
-			if tc.published {
-				tm.publishDemotion("dc1", "dc2")
-				token = currentToken(t, tm)
-			}
-			site0.mu.Lock()
-			site0.err = tc.probeErr
-			site0.superReadOnlyErr = tc.fenceErr
-			site0.readOnly = tc.readOnly
-			site0.mu.Unlock()
-			var order []string
-			early, fenced := tm.earlyDemotion("dc1", "dc2")
-			old := &gtidSpy{mockMySQL: site0, onRead: func() {
-				if len(order) > 0 && order[len(order)-1] == "catchUp" {
-					return
-				}
-				order = append(order, "catchUp")
-				if tc.published {
-					return
-				}
-				a := podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateKilled, token: token}.ask(tm)
-				if a.Demote != "" || a.DemoteToken != "" {
-					t.Errorf("answer %+v demotes during the catch-up", a)
-				}
-			}}
-			_, _ = tm.failover.ExecuteWithOptions(context.Background(), site1, old, "dc2", FailoverOptions{
-				OldPrimarySite: "dc1",
-				OnOldPrimaryProbeFailed: func() {
-					order = append(order, "probeFailed")
-					early()
-					got := tm.demotionPending()
-					if (got == "dc1") != tc.wantPending {
-						t.Errorf("demotion pending %q after the failed probe, want published=%v", got, tc.wantPending)
-					}
-					if got != "" {
-						token = currentToken(t, tm)
-					}
-				},
-				OnOldPrimaryFenced: func() {
-					order = append(order, "fenced")
-					fenced()
-				},
-				// Hold an unfenced promotion: only the hooks are under test.
-				OldPrimaryFenceGate: func() fenceProof { return fenceProof{reason: "test"} },
-			})
-			if strings.Join(order, ",") != strings.Join(tc.want, ",") {
-				t.Fatalf("hooks %v, want %v", order, tc.want)
-			}
-			if tc.published {
-				if got := tm.demotionPending(); got != "dc1" {
-					t.Errorf("demotion pending %q: the own fence withdrew an earlier attempt's publication", got)
-				}
-			} else if len(tc.want) > 1 {
-				if got := tm.demotionPending(); got != "" {
-					t.Errorf("demotion of %q still published after the operator's own fence", got)
-				}
-				select {
-				case <-tm.fenceWake:
-					t.Error("a report after the withdrawal woke the gate")
-				default:
-				}
-			}
-		})
 	}
 }
 
@@ -771,14 +649,12 @@ func TestFenceGate_PodProofReasonNamesEveryPod(t *testing.T) {
 	}
 }
 
-// Review 4, item 1, the lost response. The demotion is published early,
-// when the operator's first probe fails; during its own fence write the
-// old pod's sidecar asks and is served the demotion, but the answer is
-// lost and the sidecar is then cut off. A protocol 3 pod gets no "served"
+// Review 4, item 1, the lost response. The old pod's sidecar asks and is
+// served the demotion, but the answer is lost and the sidecar is then cut
+// off. A protocol 3 pod gets no "served"
 // deadline: it proves its fence with the token within about a second of
 // learning it, and without that proof the gate waits for the lease. A
-// protocol 2 site (pods unknown) keeps the served deadline, and for it the
-// demotion is not published early (TestFenceGate_NoEarlyDemotionWithUnnamedContacts).
+// protocol 2 site (pods unknown) keeps the served deadline, as on main.
 func TestFenceGate_NoServedDeadlineForPods(t *testing.T) {
 	served := 2*gateTiming.RequestTimeout() + gateTiming.FenceBudget() + fenceGateSlack + gateTiming.CheckInterval
 	lease := gateTiming.RequestTimeout() + gateTiming.LeaseTimeout + gateTiming.FenceBudget() + fenceGateSlack
@@ -805,44 +681,6 @@ func TestFenceGate_NoServedDeadlineForPods(t *testing.T) {
 			step(lease + time.Second)
 			if p := tm.oldPrimaryFenceProof("dc1"); !p.proven {
 				t.Fatalf("proof %+v after the lease deadline, want proven", p)
-			}
-		})
-	}
-}
-
-// Review 4, item 1: with a report of the old site that names no pod heard
-// recently (protocol 2), the demotion is not published when the first
-// probe fails; it is published where main publishes it, after the fence
-// write fails, so a request that arrives during the write is not served
-// the demotion.
-func TestFenceGate_NoEarlyDemotionWithUnnamedContacts(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		ask   func(tm *TopologyManager)
-		early bool
-	}{
-		{name: "protocol 3 pod", ask: func(tm *TopologyManager) {
-			podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateWritable}.ask(tm)
-		}, early: true},
-		{name: "protocol 2 sidecar", ask: func(tm *TopologyManager) {
-			podReport{site: "dc1", pod: oldPod, protocol: sidecar.FenceProtocolLease, state: sidecar.FenceStateWritable}.ask(tm)
-		}},
-		{name: "protocol 3 report without a pod", ask: func(tm *TopologyManager) {
-			podReport{site: "dc1", state: sidecar.FenceStateWritable}.ask(tm)
-		}},
-		{name: "a request without a report", ask: func(tm *TopologyManager) { tm.SidecarActiveSite(nil) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tm, _, _, _ := newGateTopologyManager(t)
-			pollN(tm, 2)
-			tc.ask(tm)
-			tm.mu.Lock()
-			tm.sites[0].state = state.StateUnreachable
-			tm.mu.Unlock()
-			early, _ := tm.earlyDemotion("dc1", "dc2")
-			early()
-			if got := tm.demotionPending() == "dc1"; got != tc.early {
-				t.Fatalf("published after the failed probe: %v, want %v", got, tc.early)
 			}
 		})
 	}
@@ -1196,5 +1034,82 @@ func TestFenceGate_CascadeTerminationReportedAroundTheDemotion(t *testing.T) {
 	}
 	if !tm.ServeFenceWakeForSim(context.Background()) || !promoted(dbs[1]) {
 		t.Fatal("dc2 not promoted on the termination reported after the demotion")
+	}
+}
+
+// fenceSpy runs onFence before the operator's fence write reaches the
+// wrapped server, and onRead before each GTID read of it.
+type fenceSpy struct {
+	*mockMySQL
+	onFence func()
+	onRead  func()
+}
+
+func (f *fenceSpy) SetSuperReadOnly(ctx context.Context, on bool) error {
+	if on && f.onFence != nil {
+		f.onFence()
+	}
+	return f.mockMySQL.SetSuperReadOnly(ctx, on)
+}
+
+func (f *fenceSpy) GetGtidExecuted(ctx context.Context) (string, error) {
+	if f.onRead != nil {
+		f.onRead()
+	}
+	return f.mockMySQL.GetGtidExecuted(ctx)
+}
+
+// Review 5: the demotion is published where main publishes it, by the gate
+// after the operator's own fence write failed, never before it: no request
+// served during the write is served the demotion. When the write lands the
+// demotion is never published at all.
+func TestFenceGate_PublishedOnlyAfterTheOwnFenceWriteFails(t *testing.T) {
+	for _, writeLands := range []bool{false, true} {
+		t.Run(fmt.Sprintf("write lands %v", writeLands), func(t *testing.T) {
+			tm, site0, site1, clk := newGateTopologyManager(t)
+			tm.failover.SetCatchUpSleepForSim(func(_ context.Context, d time.Duration) error {
+				clk.Advance(d)
+				return nil
+			})
+			pollN(tm, 2)
+			demoted := func() string {
+				return podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly}.ask(tm).Demote
+			}
+			fences := 0
+			spy := &fenceSpy{mockMySQL: site0}
+			spy.onFence = func() {
+				fences++
+				if d := demoted(); d != "" {
+					t.Errorf("the demotion of %q was served during the operator's own fence write", d)
+				}
+			}
+			spy.onRead = func() {
+				if d := demoted(); d != "" {
+					t.Errorf("the demotion of %q was served during the catch-up after the write landed", d)
+				}
+			}
+			tm.sites[0].mysql = spy
+			site0.mu.Lock()
+			site0.err = errors.New("connection refused")
+			if !writeLands {
+				site0.superReadOnlyErr = site0.err
+			}
+			site0.mu.Unlock()
+			for i := 0; i < 6 && fences == 0; i++ {
+				pollFor(tm, clk, tm.cfg.PollIntervalDuration())
+			}
+			if fences == 0 {
+				t.Fatal("the failover never sent the operator's fence")
+			}
+			if writeLands {
+				if !promoted(site1) {
+					t.Fatal("dc2 not promoted after the operator's own fence landed")
+				}
+				return
+			}
+			if got := demoted(); got != "dc1" {
+				t.Fatalf("demotion %q after the fence write failed, want dc1", got)
+			}
+		})
 	}
 }

@@ -67,8 +67,10 @@ func TestTermination(t *testing.T) {
 			wantState: FenceStateAbsent, wantDone: terminationLingerCap, wantWhy: terminationDoneCap},
 		{name: "writable, operator unreachable", writable: true, operator: nil, mysqldEnd: time.Second,
 			wantState: FenceStateAbsent, wantDone: terminationLingerCap, wantWhy: terminationDoneCap},
+		// A protocol 2 operator never gets the operator watch's requests:
+		// the tick (every 5s) carries the report, and its answer ends it.
 		{name: "writable, protocol 2 operator", writable: true, operator: legacy, mysqldEnd: 3 * time.Second,
-			wantState: FenceStateAbsent, wantDone: 3 * time.Second, wantWhy: terminationDoneLegacy},
+			wantState: FenceStateAbsent, wantDone: 5 * time.Second, wantWhy: terminationDoneLegacy},
 		{name: "not writable, one report attempt", writable: false, operator: nil, mysqldEnd: 3 * time.Second,
 			wantState: FenceStateAbsent, wantDone: 3 * time.Second, wantWhy: terminationDoneNotWritable},
 		{name: "not writable, mysqld outlives the cap, not killed", writable: false, operator: noAck,
@@ -87,6 +89,9 @@ func TestTermination(t *testing.T) {
 			if !tc.writable {
 				rig.setOperator(activeIs("pdx"))
 			}
+			if tc.operator == legacy {
+				rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocolLease})
+			}
 			rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 			rig.tick()
 			if tc.demoted {
@@ -104,11 +109,15 @@ func TestTermination(t *testing.T) {
 			}
 			rig.setOperator(tc.operator)
 			var doneAt time.Duration
+			sigtermReports := len(rig.reports(t))
 			for i := 0; i < 40 && !rig.terminated(); i++ {
 				since := rig.clk.Now().Sub(start)
 				if tc.mysqldEnd > 0 && since >= tc.mysqldEnd {
 					procs.set()
 					rig.db.down = true
+				}
+				if tc.operator == legacy && since > 0 && since%(5*time.Second) == 0 {
+					rig.fm.Check(context.Background()) // the tick
 				}
 				rig.fm.OperatorWatchCheck(context.Background())
 				if rig.terminated() {
@@ -119,6 +128,9 @@ func TestTermination(t *testing.T) {
 			}
 			if !rig.terminated() {
 				t.Fatal("termination never ended")
+			}
+			if n := len(rig.reports(t)) - sigtermReports; tc.operator == legacy && n != 1 {
+				t.Errorf("%d requests to the protocol 2 operator since SIGTERM, want the tick's one", n)
 			}
 			if doneAt != tc.wantDone {
 				t.Errorf("ended %s after SIGTERM, want %s", doneAt, tc.wantDone)
@@ -164,8 +176,8 @@ func TestTerminatingReportsStoppedOnlyWhenNoMySQLDRuns(t *testing.T) {
 	rig.fm.WatchdogCheck(context.Background()) // killed
 	procs.set(MySQLDProcess{PID: 200, StartTime: 9})
 	rig.tick()
-	if got := rig.fm.Report().Fence.State; got != FenceStateKilled {
-		t.Fatalf("state %q, want killed (restarted after the kill)", got)
+	if got := rig.fm.Report().Fence.State; got.Proves() {
+		t.Fatalf("state %q while a restarted mysqld runs", got)
 	}
 
 	rig.fm.BeginTermination()

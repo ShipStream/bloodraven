@@ -2,10 +2,12 @@ package sidecar
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -265,12 +267,21 @@ func TestReportCarriesPods(t *testing.T) {
 // MySQL probe failed, this site is demoted, or the sidecar terminates. A
 // healthy writable primary does not run it.
 func TestOperatorWatchRunsOnlyWhenNeeded(t *testing.T) {
+	protocol := func(p int) func(r *fenceRig) { return func(r *fenceRig) { r.fm.noteOperatorProtocol(p) } }
+	failedProbe := func(r *fenceRig) {
+		r.fm.observeMySQL(false)
+		r.fm.noteProbeFailed(context.DeadlineExceeded)
+	}
 	cases := []struct {
 		name  string
 		setup func(r *fenceRig)
 		want  bool
 	}{
 		{"read-only replica", func(r *fenceRig) { r.fm.observeMySQL(true) }, false},
+		// Review 5 item 6: an operator before protocol 3 (or one not heard
+		// yet) gets no extra requests, whatever the sidecar needs.
+		{"probe failed, protocol 2 operator", func(r *fenceRig) { failedProbe(r); protocol(FenceProtocolLease)(r) }, false},
+		{"probe failed, no operator answer yet", func(r *fenceRig) { failedProbe(r); protocol(0)(r) }, false},
 		{"nothing observed yet", func(*fenceRig) {}, false},
 		{"healthy writable primary", func(r *fenceRig) { r.fm.observeMySQL(false) }, false},
 		{"writable primary whose probe failed", func(r *fenceRig) {
@@ -299,6 +310,7 @@ func TestOperatorWatchRunsOnlyWhenNeeded(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newFenceRig(t)
 			rig.setOperator(activeIs("pdx"))
+			rig.fm.noteOperatorProtocol(FenceProtocol) // a protocol 3 operator answered
 			tc.setup(rig)
 			before := rig.queries()
 			rig.watch()
@@ -431,6 +443,7 @@ func TestAnOlderTickAnswerCannotEraseANewerDemotion(t *testing.T) {
 				fm.observeMySQL(false)
 			}
 			fm.noteProbeFailed(context.DeadlineExceeded) // the watch runs
+			fm.noteOperatorProtocol(FenceProtocol)
 
 			done := make(chan struct{})
 			go func() {
@@ -543,6 +556,7 @@ func TestTickInFlightKeepsAnotherSitesDemotionRelayed(t *testing.T) {
 	})
 	fm.SeedStartupGrace(clk.Now())
 	fm.noteProbeFailed(context.DeadlineExceeded) // the watch runs
+	fm.noteOperatorProtocol(FenceProtocol)
 
 	done := make(chan struct{})
 	go func() {
@@ -592,6 +606,7 @@ func TestOperatorWatchRelaysADemotionOfAnotherSite(t *testing.T) {
 	rig.setOperator(nil)
 	rig.tick() // its tick cannot reach the operator
 	rig.fm.noteProbeFailed(errors.New("refused"))
+	rig.fm.noteOperatorProtocol(FenceProtocol) // its startup request was answered
 
 	rig.setOperator(&ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t9", Protocol: FenceProtocol})
 	rig.watch()
@@ -638,7 +653,7 @@ func TestReportTokenOnlyAfterLearningTheDemotion(t *testing.T) {
 	rig.db.readOnly, rig.db.superReadOnly = true, true
 	rig.setOperator(activeIs("pdx"))
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
-	rig.fm.noteFenceState(FenceStateFenced, rig.fm.generation()) // fenced long before any demotion
+	rig.fm.noteFenceState(FenceStateFenced, rig.fm.proofStart()) // fenced long before any demotion
 	rig.tick()
 
 	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol})
@@ -755,6 +770,7 @@ func TestWatchdogWakesOnALearnedDemotion(t *testing.T) {
 	fm.SeedStartupGrace(clk.Now())
 	fm.observeMySQL(false)
 	fm.noteProbeFailed(errors.New("refused")) // the watch runs
+	fm.noteOperatorProtocol(FenceProtocol)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -870,11 +886,38 @@ func TestKilledMySQLDThatRestartsIsNotKilledAgain(t *testing.T) {
 			if got := procs.killCount(); got != tc.wantKills {
 				t.Errorf("kills: %d, want %d", got, tc.wantKills)
 			}
-			if tc.wantState == FenceStateKilled {
-				r := rig.fm.Report()
-				if r.Fence.State != FenceStateKilled || r.DemoteToken != "t1" {
-					t.Errorf("report %+v: want killed with token t1", r)
+			if tc.wantState != FenceStateKilled {
+				return
+			}
+			// Review 5 item 3: a mysqld runs, so the kill is no evidence
+			// any more; it is only not killed again.
+			sets := rig.db.sets
+			for range 3 {
+				rig.tick()
+				rig.fm.WatchdogCheck(context.Background())
+				if r := rig.fm.Report(); r.Fence.State.Proves() || r.DemoteToken != "" {
+					t.Fatalf("report %+v proves while a restarted mysqld runs", r)
 				}
+			}
+			if rig.db.sets != sets {
+				t.Errorf("the watchdog wrote to the restarted mysqld that does not answer (%d writes)", rig.db.sets-sets)
+			}
+			// It exits again: the kill's evidence stands, dated from that scan.
+			procs.set()
+			rig.tick()
+			if r := rig.fm.Report(); r.Fence.State != FenceStateKilled || r.DemoteToken != "t1" {
+				t.Fatalf("report %+v once no mysqld runs: want killed with t1", r)
+			}
+			// Restarted again, it answers read-only: the safety net fences it.
+			procs.set(MySQLDProcess{PID: 100, StartTime: 9500})
+			rig.tick()
+			rig.db.down, rig.db.readOnly, rig.db.superReadOnly = false, true, false
+			rig.tick()
+			if r := rig.fm.Report(); r.Fence.State != FenceStateFenced || r.DemoteToken != "t1" || !rig.db.superReadOnly {
+				t.Fatalf("report %+v after the restarted mysqld answered: want fenced with t1", r)
+			}
+			if got := procs.killCount(); got != 1 {
+				t.Errorf("kills: %d, want 1", got)
 			}
 		})
 	}
@@ -917,7 +960,7 @@ func TestStaleFenceIsReconfirmedOnDemotion(t *testing.T) {
 			killer := &recordingKiller{n: 1}
 			rig.fm.WithKiller(killer)
 			rig.db.readOnly, rig.db.superReadOnly = true, true
-			rig.fm.noteFenceState(FenceStateFenced, rig.fm.generation()) // self-fenced earlier
+			rig.fm.noteFenceState(FenceStateFenced, rig.fm.proofStart()) // self-fenced earlier
 
 			// The operator promoted this site; no tick has seen it yet.
 			rig.db.readOnly, rig.db.superReadOnly = false, false
@@ -1029,7 +1072,15 @@ func TestKillExceptionHoldsOnlyUnderItsPublication(t *testing.T) {
 // publishes a new one.
 type hookMysql struct {
 	*netMysql
-	onSet func()
+	onSet  func()
+	onRead func()
+}
+
+func (m *hookMysql) IsSuperReadOnly(ctx context.Context) (bool, error) {
+	if m.onRead != nil {
+		m.onRead()
+	}
+	return m.netMysql.IsSuperReadOnly(ctx)
 }
 
 func (m *hookMysql) SetSuperReadOnly(ctx context.Context) error {
@@ -1043,6 +1094,14 @@ func (m *hookMysql) SetSuperReadOnly(ctx context.Context) error {
 type hookKiller struct {
 	*procTable
 	onKill func()
+	onScan func()
+}
+
+func (k *hookKiller) MySQLDRunning() (bool, error) {
+	if k.onScan != nil {
+		k.onScan()
+	}
+	return k.procTable.MySQLDRunning()
 }
 
 func (k *hookKiller) KillMySQLDProcesses() ([]MySQLDProcess, error) {
@@ -1108,6 +1167,124 @@ func TestAProofOvertakenByANewPublicationIsReconfirmed(t *testing.T) {
 		}
 		if killer.killCount() != 1 {
 			t.Fatalf("kills %d, want 1 (nothing runs any more)", killer.killCount())
+		}
+	})
+}
+
+// The operator watch sends its extra requests only to an operator whose
+// latest answer spoke protocol 3 (review 5, item 6): a protocol 2 operator
+// counts any request as served, which starts its shorter deadline.
+func TestOperatorWatchFollowsTheOperatorsProtocol(t *testing.T) {
+	rig := newFenceRig(t)
+	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocolLease})
+	rig.tick()
+	rig.fm.noteProbeFailed(errors.New("refused"))
+	asked := func() bool {
+		before := rig.queries()
+		rig.watch()
+		return rig.queries() > before
+	}
+	if asked() {
+		t.Fatal("the watch asked a protocol 2 operator")
+	}
+	rig.setOperator(activeIs("iad")) // the operator is upgraded
+	rig.tick()
+	rig.fm.noteProbeFailed(errors.New("refused"))
+	if !asked() {
+		t.Fatal("the watch did not ask a protocol 3 operator")
+	}
+	// The watch's own answer says protocol 2 (a rollback): it stops.
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocolLease})
+	asked()
+	if asked() {
+		t.Fatal("the watch kept asking after a protocol 2 answer")
+	}
+}
+
+// The startup request's answer tells the monitor the operator's protocol
+// before its first tick.
+func TestStartupAnswerSeedsTheOperatorProtocol(t *testing.T) {
+	op := fakeOperatorAnswer(ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol})
+	defer op.Close()
+	cfg := safetyNetConfig(op.Listener.Addr().String(), "iad")
+	srv := NewServer(&mockMysqlQuerier{connectable: true}, ":0", testLogger())
+	clk := clock.NewFakeClock(time.Now())
+	fm := newTopologyFencingMonitor(&netMysql{}, clk, &TopologyCache{}, nil)
+	srv.SetFencing(fm)
+	srv.RunSafetyNet(context.Background(), cfg)
+	fm.mu.Lock()
+	defer fm.mu.Unlock()
+	if fm.operatorProtocol != FenceProtocol {
+		t.Fatalf("operator protocol %d after the startup answer, want %d", fm.operatorProtocol, FenceProtocol)
+	}
+}
+
+func fakeOperatorAnswer(a ActiveSiteAnswer) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(a)
+	}))
+}
+
+// A proving operation's state is dated from the operation's start, not its
+// completion (review 5, item 4): an operation that straddles a publication
+// must not pass the operator's timestamp rule either.
+func TestProofsAreDatedFromTheOperationStart(t *testing.T) {
+	const took = 2 * time.Second
+	ageAtLeast := func(t *testing.T, fm *FencingMonitor, state FenceState) {
+		t.Helper()
+		r := fm.Report()
+		if r.Fence.State != state || r.Fence.AgeMs < took.Milliseconds() {
+			t.Fatalf("report %+v: want %s dated from the operation's start (age >= %s)", r.Fence, state, took)
+		}
+	}
+	t.Run("watchdog fence write", func(t *testing.T) {
+		clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+		db := &hookMysql{netMysql: &netMysql{}}
+		fm := newTopologyFencingMonitor(db, clk, &TopologyCache{}, nil)
+		fm.SeedStartupGrace(clk.Now())
+		fm.observeMySQL(false)
+		fm.applyOperatorAnswer(fm.nextViewSeq(), *demoteIad("t1"), clk.Now(), false)
+		db.onSet = func() { clk.Advance(took) }
+		fm.WatchdogCheck(context.Background())
+		ageAtLeast(t, fm, FenceStateFenced)
+	})
+	t.Run("reconfirm read", func(t *testing.T) {
+		clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+		db := &hookMysql{netMysql: &netMysql{readOnly: true, superReadOnly: true}}
+		fm := newTopologyFencingMonitor(db, clk, &TopologyCache{}, nil)
+		fm.SeedStartupGrace(clk.Now())
+		fm.noteFenceState(FenceStateFenced, fm.proofStart())
+		fm.applyOperatorAnswer(fm.nextViewSeq(), *demoteIad("t1"), clk.Now(), false)
+		db.onRead = func() { clk.Advance(took) }
+		fm.WatchdogCheck(context.Background())
+		ageAtLeast(t, fm, FenceStateFenced)
+		if fm.Report().DemoteToken != "t1" {
+			t.Fatal("the re-confirmation did not answer t1")
+		}
+	})
+	t.Run("kill", func(t *testing.T) {
+		rig := newFenceRig(t)
+		killer := &hookKiller{procTable: &procTable{procs: []MySQLDProcess{{PID: 1, StartTime: 1}}}}
+		rig.fm.WithKiller(killer)
+		rig.fm.observeMySQL(false)
+		rig.db.down = true
+		rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *demoteIad("t1"), rig.clk.Now(), false)
+		killer.onKill = func() { rig.clk.Advance(took) }
+		rig.fm.WatchdogCheck(context.Background())
+		ageAtLeast(t, rig.fm, FenceStateKilled)
+	})
+	t.Run("termination scan", func(t *testing.T) {
+		rig := newFenceRig(t)
+		killer := &hookKiller{procTable: &procTable{}}
+		rig.fm.WithKiller(killer)
+		rig.fm.BeginTermination()
+		killer.onScan = func() { rig.clk.Advance(took) }
+		rig.fm.terminationStep()
+		killer.onScan = nil
+		r := rig.fm.Report()
+		if !r.Terminating || r.Fence.State != FenceStateAbsent || r.Fence.AgeMs < took.Milliseconds() {
+			t.Fatalf("report %+v: want absent dated from the scan's start", r)
 		}
 	})
 }

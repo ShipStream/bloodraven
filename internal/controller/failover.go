@@ -166,14 +166,11 @@ func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate m
 			}
 		}
 	} else if oldPrimary != nil {
-		wasWritable, fenced, err := f.fenceOldPrimary(ctx, oldPrimary, opts.OldPrimarySite, opts.OnOldPrimaryProbeFailed)
+		wasWritable, fenced, err := f.fenceOldPrimary(ctx, oldPrimary, opts.OldPrimarySite)
 		if err != nil {
 			return "", err
 		}
 		oldPrimaryFenced = fenced
-		if fenced && opts.OnOldPrimaryFenced != nil {
-			opts.OnOldPrimaryFenced()
-		}
 		if fenced {
 			var killed int
 			if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {

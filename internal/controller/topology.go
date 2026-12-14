@@ -3834,7 +3834,6 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		// granting it writes so its sidecar does not immediately re-fence.
 		tm.withdrawDemotion(candidate.name, "the site is being promoted")
 
-		onProbeFailed, onFenced := tm.earlyDemotion(oldPrimaryName, candidate.name)
 		promotionGtid, err := tm.failover.ExecuteWithOptions(ctx, candidate.mysql, oldPrimaryChecker, candidate.name,
 			FailoverOptions{
 				OldPrimarySite:           oldPrimaryName,
@@ -3843,9 +3842,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				BeforeOldPrimaryRelease: func() {
 					tm.withdrawDemotion(oldPrimaryName, "the failover was refused and the old primary keeps its writes")
 				},
-				OnOldPrimaryProbeFailed: onProbeFailed,
-				OnOldPrimaryFenced:      onFenced,
-				OldPrimaryGone:          oldPrimaryGone,
+				OldPrimaryGone: oldPrimaryGone,
 			})
 		if refusal := (*CandidateNotCaughtUpError)(nil); errors.As(err, &refusal) {
 			tm.recordCatchUpRefusal(refusal)

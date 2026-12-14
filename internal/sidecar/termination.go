@@ -218,14 +218,14 @@ func (f *FencingMonitor) terminationStep() bool {
 	// a publication does not answer that publication's token; the next
 	// round (one second later, or right after the answer that brought the
 	// publication) scans again under it.
-	gen := f.generation()
+	st := f.proofStart()
 	running, err := checker.MySQLDRunning()
 	f.mu.Lock()
 	killDue := f.terminationKillDueLocked()
 	f.mu.Unlock()
 	if err == nil && running && t.wasWritable && !t.killTried && now.Sub(t.start) >= terminatingKillAfter && killDue {
 		f.killForTermination(now.Sub(t.start))
-		gen = f.generation()
+		st = f.proofStart()
 		running, err = checker.MySQLDRunning()
 	}
 	gone := err == nil && !running
@@ -248,7 +248,8 @@ func (f *FencingMonitor) terminationStep() bool {
 			}
 		}
 		state = f.fenceState
-		f.fenceStateAt, f.proofGen = now, gen
+		f.fenceStateAt, f.proofGen = st.at, st.gen
+		f.restartedAfterKill = false
 		f.lastSeenWritable, f.killArmed = false, false
 	} else if isGone(f.fenceState) {
 		// A mysqld runs (or cannot be verified absent): a terminating
@@ -302,7 +303,10 @@ func (f *FencingMonitor) killForTermination(waited time.Duration) {
 	}
 	f.mu.Lock()
 	f.term.killed = n > 0
-	f.killedProcs, f.killTracked, f.killGen = procs, tracked, gen
+	f.killedProcs, f.killTracked, f.killGen, f.killState = procs, tracked, gen, FenceStateKilled
+	if n == 0 {
+		f.killState = FenceStateAbsent
+	}
 	f.mu.Unlock()
 	f.logger.Error("sidecar terminating: killed mysqld still running after SIGTERM",
 		"site", f.mySite, "reason", "terminating", "processes", n, "waited", waited)

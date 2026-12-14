@@ -377,18 +377,9 @@ func (tm *TopologyManager) resetTokenProofsLocked() {
 // withdrawDemotion ends a published demotion of site, before the operator
 // gives that site its writes back or keeps it as the primary.
 func (tm *TopologyManager) withdrawDemotion(site, why string) {
-	tm.withdrawDemotionPublishedAt(site, time.Time{}, why)
-}
-
-// withdrawDemotionPublishedAt is withdrawDemotion limited to the
-// publication made at since (any publication when since is zero).
-func (tm *TopologyManager) withdrawDemotionPublishedAt(site string, since time.Time, why string) {
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
 	if tm.fence.intent.site == "" || tm.fence.intent.site != site {
-		return
-	}
-	if !since.IsZero() && !tm.fence.intent.since.Equal(since) {
 		return
 	}
 	tm.fence.intent = demotionIntent{}
@@ -1119,62 +1110,4 @@ func (tm *TopologyManager) ServeFenceWakeForSim(ctx context.Context) bool {
 	default:
 		return false
 	}
-}
-
-// unnamedContactRecently reports whether a report of site that names no
-// pod (a sidecar before protocol 3, or a request without a report) was
-// heard in the gate's window before now. Such a site is judged by the
-// site-level served deadline, which counts from the answer that served
-// the demotion; publishing early would let a request that arrived during
-// the operator's own fence write, its answer lost, start that deadline
-// (review 4, item 1). The demotion is then published where main publishes
-// it, after the fence write fails.
-func (tm *TopologyManager) unnamedContactRecently(site string) bool {
-	now := tm.clock.Now()
-	from := now.Add(-tm.fenceGateWindow())
-	tm.fence.mu.Lock()
-	defer tm.fence.mu.Unlock()
-	if c := tm.fence.contacts[site]; c != nil && c.protocol < sidecar.FenceProtocolPodEvidence {
-		return true
-	}
-	return !tm.fence.legacyHeard[site].Before(from) || !tm.fence.legacyAnyHeard.Before(from)
-}
-
-// earlyDemotion returns FailoverOptions.OnOldPrimaryProbeFailed and
-// OnOldPrimaryFenced for one emergency failover attempt from oldPrimary,
-// nil when the gate is disabled.
-//
-// The first publishes the demotion as soon as the fence's first probe
-// fails, instead of after the fence write fails too, when the topology
-// manager already tracks the old primary as Unreachable and no report of
-// it naming no pod was heard recently (unnamedContactRecently): its sidecar then
-// starts fencing one fence write earlier (up to a probe timeout, issue
-// #389). The second withdraws that publication when the operator's own
-// fence holds after all, so the sidecar does not kill a mysqld the
-// catch-up gate still reads from. It withdraws only the publication this
-// attempt made: one an earlier attempt made stands, because the server
-// this attempt fenced need not be the pod that publication waits for.
-func (tm *TopologyManager) earlyDemotion(oldPrimary, candidate string) (onProbeFailed, onFenced func()) {
-	if oldPrimary == "" || !tm.fenceGateEnabled() {
-		return nil, nil
-	}
-	var made time.Time
-	onProbeFailed = func() {
-		tm.mu.RLock()
-		site := tm.getSite(oldPrimary)
-		unreachable := site != nil && site.state == state.StateUnreachable
-		tm.mu.RUnlock()
-		if !unreachable || tm.unnamedContactRecently(oldPrimary) {
-			return
-		}
-		if since, fresh := tm.publishDemotion(oldPrimary, candidate); fresh {
-			made = since
-		}
-	}
-	onFenced = func() {
-		if !made.IsZero() {
-			tm.withdrawDemotionPublishedAt(oldPrimary, made, "the operator fenced the old primary itself")
-		}
-	}
-	return onProbeFailed, onFenced
 }
