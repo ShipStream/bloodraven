@@ -630,6 +630,13 @@ func TestContainmentAnchorsAreOff(t *testing.T) {
 			return err
 		}
 		if d.IsDir() {
+			// Linked worktrees have their own copy of witness.go and are
+			// checked independently. Keep scanning this checkout's files.
+			if path != root {
+				if info, err := os.Stat(filepath.Join(path, ".git")); err == nil && info.Mode().IsRegular() {
+					return filepath.SkipDir
+				}
+			}
 			switch d.Name() {
 			case ".git", "node_modules", "site", "bin":
 				return filepath.SkipDir

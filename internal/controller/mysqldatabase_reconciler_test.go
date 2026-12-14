@@ -99,6 +99,7 @@ func newMdbReconciler(t *testing.T, objs ...client.Object) (*MysqlDatabaseReconc
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{}).
+		WithIndex(&v1beta1.MysqlFailoverGroup{}, mdbReservedSecretsIndex, mdbReservedSecrets).
 		WithIndex(&v1beta1.MysqlDatabase{}, mdbSecretNamesIndex, mdbSecretNames).
 		WithIndex(&v1beta1.MysqlDatabase{}, mdbFailoverGroupRefIndex, func(o client.Object) []string {
 			return []string{o.(*v1beta1.MysqlDatabase).Spec.FailoverGroupRef.Name}
@@ -584,6 +585,12 @@ func TestGroupActiveSiteChangedPredicate(t *testing.T) {
 		t.Fatal("predicate fired on unrelated group status churn")
 	}
 
+	changed := base.DeepCopy()
+	changed.Spec.Credentials.AppSecretName = "new-app"
+	if !p.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: changed}) {
+		t.Fatal("group credential reference change must wake tenants")
+	}
+
 	movedPrimary := base.DeepCopy()
 	movedPrimary.Status.ActiveSite = "dc2"
 	if !p.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: movedPrimary}) {
@@ -730,6 +737,11 @@ func TestMysqlDatabaseWatchMapping(t *testing.T) {
 	got := r.mapGroupToDatabases(ctx, mdbTestGroup())
 	if len(got) != 1 || got[0].Name != "tenant-acme" {
 		t.Fatalf("mapGroupToDatabases() = %v, want just tenant-acme", got)
+	}
+
+	groupSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "mysql-operator", Namespace: mdbTestNamespace}}
+	if got := r.mapSecretToDatabases(ctx, groupSecret); len(got) != 1 || got[0].Name != "tenant-acme" {
+		t.Fatalf("group credential mapped to %v, want just tenant-acme", got)
 	}
 
 	got = r.mapSecretToDatabases(ctx, mdbTestOwnerSecret())

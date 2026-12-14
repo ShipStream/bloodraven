@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -472,6 +473,19 @@ func adminCredentials(ctx context.Context, c ctrlclient.Client, fg *v1beta1.Mysq
 	return string(secret.Data["username"]), string(secret.Data["password"]), rootPassword, nil
 }
 
+// reservedSecretNames drives both the tenant ownership check and its watches.
+func reservedSecretNames(fg *v1beta1.MysqlFailoverGroup) []string {
+	names := []string{
+		fg.Spec.Credentials.OperatorSecretName,
+		fg.Spec.Credentials.AppSecretName,
+		fg.Spec.Credentials.ReadOnlySecretName,
+		fg.Spec.Credentials.MonitorSecretName,
+		fg.Spec.Credentials.BackupSecretName,
+	}
+
+	return slices.DeleteFunc(names, func(name string) bool { return name == "" })
+}
+
 // reservedGroupUsernames returns the MySQL account names that belong to the
 // MysqlFailoverGroup itself: root, the replication user, and every principal
 // named by spec.credentials.
@@ -518,18 +532,7 @@ func reservedGroupUsernames(ctx context.Context, c ctrlclient.Client, fg *v1beta
 		}
 	}
 
-	names := []string{
-		fg.Spec.Credentials.OperatorSecretName,
-		fg.Spec.Credentials.AppSecretName,
-		fg.Spec.Credentials.ReadOnlySecretName,
-		fg.Spec.Credentials.MonitorSecretName,
-		fg.Spec.Credentials.BackupSecretName,
-	}
-
-	for _, name := range names {
-		if name == "" {
-			continue
-		}
+	for _, name := range reservedSecretNames(fg) {
 		var secret corev1.Secret
 		if err := c.Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: name}, &secret); err != nil {
 			return nil, fmt.Errorf("read group credential secret %s/%s: %w", fg.Namespace, name, err)
