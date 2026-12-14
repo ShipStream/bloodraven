@@ -43,6 +43,9 @@ type TrialResult struct {
 	// SelfFenced are the sites whose sidecar monitors ended the trial
 	// believing they had self-fenced.
 	SelfFenced []string
+	// FenceWakes counts the fence-gate wakes that ran a decision
+	// (TopologyManager.ServeFenceWakeForSim).
+	FenceWakes int
 	Events     []Event // populated only in capture mode
 	// Planned is the planned-failover actors' report; nil when the trial's
 	// actors are disabled.
@@ -125,6 +128,19 @@ type trialRunner struct {
 	// races are sampled from every site first, rather than permanently
 	// privileging declaration order.
 	sidecarTick int
+	// podGen numbers each site's pods (fence protocol 3 reports the pod's
+	// name): a restarted container keeps its pod's name, a replaced pod
+	// (OpTerminatePod, OpGhostPod) gets the next one.
+	podGen map[string]int
+	// ghosts are the old pods that still run writable after their site's
+	// pod was replaced (OpGhostPod), by site; see sidecar.go.
+	ghosts map[string]*ghostPod
+	// fenceWakes counts the fence-gate wakes that ran a decision
+	// (ServeFenceWakeForSim).
+	fenceWakes int
+	// lingering are the deleted pods whose sidecars still report their
+	// termination (OpTerminatePod).
+	lingering []*lingeringPod
 
 	promotionPolls []int
 	// promotionSpans is the fake-clock window of each promotion's poll in
@@ -612,6 +628,7 @@ func (r *trialRunner) run() {
 			r.healAll()
 		}
 		r.driveRecloneWait(p)
+		r.driveGhosts(p)
 
 		// A process killed mid-Execute is replaced at the start of the poll
 		// its down window expires in — before that poll's sidecar ticks, so
@@ -624,6 +641,7 @@ func (r *trialRunner) run() {
 
 		if !r.trial.SidecarAfterPoll {
 			r.tickSidecars(ctx)
+			r.serveFenceWake(ctx)
 		}
 		if !r.cluster.OperatorDead() {
 			if r.pl != nil {
@@ -642,6 +660,7 @@ func (r *trialRunner) run() {
 		}
 		if r.trial.SidecarAfterPoll {
 			r.tickSidecars(ctx)
+			r.serveFenceWake(ctx)
 		}
 
 		if r.pl != nil {
@@ -650,6 +669,7 @@ func (r *trialRunner) run() {
 		st := r.tm.Status()
 		events := r.cluster.PollEvents()
 		r.checkPoll(p, st, events)
+		r.checkGhosts(p, events)
 		r.clk.Advance(simPollInterval)
 
 		if p == r.trial.WarmupPolls-1 {
@@ -825,8 +845,14 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 	switch op.Kind {
 	case OpCrash:
 		r.cluster.Crash(op.Site)
+	case OpTerminatePod:
+		r.terminatePod(op, poll)
+	case OpGhostPod:
+		r.startGhost(op, poll)
 	case OpRecover:
 		r.cluster.Recover(op.Site, op.Fenced, op.BootWritable)
+	case OpBootReplacement:
+		r.cluster.Recover(op.Site, op.Fenced, false)
 	case OpPartOpSite:
 		r.cluster.SetOperatorLink(op.Site, true)
 	case OpHealOpSite:
@@ -924,7 +950,7 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 func (r *trialRunner) healAll() {
 	boot := make(map[string]Op)
 	for _, op := range r.trial.ActiveOps() {
-		if op.Kind == OpCrash {
+		if op.Kind == OpCrash || op.Kind == OpTerminatePod || op.Kind == OpGhostPod {
 			boot[op.Site] = op
 		}
 	}
@@ -1000,6 +1026,7 @@ func (r *trialRunner) finish() TrialResult {
 	}
 	if r.sidecars != nil {
 		res.SelfFenced = r.selfFencedSites()
+		res.FenceWakes = r.fenceWakes
 	}
 	if r.tm != nil {
 		res.FinalStatus = r.tm.Status()

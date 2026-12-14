@@ -138,19 +138,39 @@ func s57VerifyFencedAfterThaw(st *s57State) runner.Step {
 			if err != nil {
 				return err
 			}
-			// A fresh connection, opened after the thaw: the handshake
+			// Fresh connections, opened after the thaw: the handshake
 			// would block on a stopped mysqld, and a cached client's
-			// port-forward may have broken during the hang.
-			client, err := pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, st.original, env.Creds)
-			if err != nil {
-				return fmt.Errorf("open %s: %w", st.original, err)
-			}
-			defer func() { _ = client.Close() }()
+			// port-forward may have broken during the hang. The sidecar
+			// may have killed the hung mysqld (its fence when the
+			// super_read_only write cannot land), so the server can be
+			// restarting at the thaw: the connection is retried within the
+			// budget too, and a restarted server must come back read-only.
+			var client *pgmysql.SiteClient
+			defer func() {
+				if client != nil {
+					_ = client.Close()
+				}
+			}()
 			deadline := thawedAt.Add(s57FenceBudget)
 			for {
-				qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				ro, err := client.SuperReadOnly(qctx)
-				cancel()
+				var ro bool
+				var err error
+				if client == nil {
+					client, err = pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, st.original, env.Creds)
+					if err != nil {
+						client = nil
+						err = fmt.Errorf("open %s: %w", st.original, err)
+					}
+				}
+				if client != nil {
+					qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+					ro, err = client.SuperReadOnly(qctx)
+					cancel()
+					if err != nil {
+						_ = client.Close()
+						client = nil
+					}
+				}
 				if err == nil && ro {
 					env.Capture.Note(fmt.Sprintf("old primary %s super_read_only=ON %s after thaw",
 						st.original, time.Since(thawedAt).Round(100*time.Millisecond)))

@@ -12,14 +12,14 @@ import (
 
 // mockMysqlQuerier implements mysqlQuerier for testing.
 type mockMysqlQuerier struct {
-	connectable       bool
-	readOnly          bool
-	superReadOnly     bool
-	status            *StatusInfo
-	statusErr         error
-	readOnlyErr       error
-	setReadOnlyErr    error
-	clearReadOnlyErr  error
+	connectable         bool
+	readOnly            bool
+	superReadOnly       bool
+	status              *StatusInfo
+	statusErr           error
+	readOnlyErr         error
+	setReadOnlyErr      error
+	clearReadOnlyErr    error
 	setReadOnlyCalled   bool
 	clearReadOnlyCalled bool
 }
@@ -32,12 +32,12 @@ func (m *mockMysqlQuerier) queryStatus(_ context.Context) (*StatusInfo, error) {
 		return m.status, nil
 	}
 	return &StatusInfo{
-		Role:         "primary",
-		ReadOnly:     false,
+		Role:          "primary",
+		ReadOnly:      false,
 		SuperReadOnly: false,
-		ServerID:     101,
-		GtidExecuted: "uuid:1-100",
-		Uptime:       3600,
+		ServerID:      101,
+		GtidExecuted:  "uuid:1-100",
+		Uptime:        3600,
 	}, nil
 }
 

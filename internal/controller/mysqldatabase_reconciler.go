@@ -2,19 +2,18 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -32,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -185,6 +185,25 @@ type MysqlDatabaseReconciler struct {
 	// Component tests substitute an in-memory MySQL model so they exercise
 	// the real reconciler against fake SQL rather than a fake reconciler.
 	OpenDB openMySQLFunc
+
+	// MaxConcurrentReconciles is the number of tenant CRs reconciled in
+	// parallel (--mysqldatabase-max-concurrent-reconciles). Zero selects
+	// mysqlDatabaseMaxConcurrentReconciles.
+	MaxConcurrentReconciles int
+
+	// peers is the peer MysqlDatabase watch and its deferral guard (see
+	// mdbPeerHandler). SetupWithManager sets it; nil (tests that call
+	// Reconcile directly) skips the guard's bookkeeping.
+	peers *mdbPeerHandler
+
+	// Now is the reconciler's clock (verification receipts, the
+	// verification bound and ceiling); nil means time.Now. Tests inject it.
+	Now func() time.Time
+
+	// verify is the in-memory verification state (group snapshots, the
+	// unverified sets, first sight of each epoch); see state().
+	verifyOnce sync.Once
+	verify     *mdbVerifyState
 }
 
 // The operator gets no create and no delete on mysqldatabases: it never
@@ -197,7 +216,9 @@ type MysqlDatabaseReconciler struct {
 // +kubebuilder:rbac:groups=shipstream.io,resources=mysqldatabases/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=shipstream.io,resources=mysqldatabases/finalizers,verbs=update
 
-func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+// reconcileTenant is one reconcile of a MysqlDatabase; Reconcile wraps it
+// for the peer watch's deferral guard.
+func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx).WithValues("mysqldatabase", req.NamespacedName)
 
 	var mdb v1beta1.MysqlDatabase
@@ -209,6 +230,7 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if !mdb.DeletionTimestamp.IsZero() {
+		r.state().forgetTenant(logger, &mdb)
 		return r.reconcileDelete(ctx, &mdb)
 	}
 
@@ -227,6 +249,7 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	fgKey := types.NamespacedName{Namespace: mdb.Namespace, Name: mdb.Spec.FailoverGroupRef.Name}
 	if err := r.Get(ctx, fgKey, &fg); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.state().forgetGroup(fgKey.Namespace, fgKey.Name, "")
 			return r.pending(ctx, &mdb, v1beta1.ReasonGroupNotYetCreated,
 				fmt.Sprintf("MysqlFailoverGroup %q not found in namespace %s", fgKey.Name, mdb.Namespace))
 		}
@@ -241,16 +264,27 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			fmt.Sprintf("MysqlFailoverGroup %q is being deleted; not applying new tenant DDL", fg.Name))
 	}
 
-	// Gate on an active site, mirroring reconcileCredentials.
-	if fg.Status.ActiveSite == "" {
+	// Gate on an active site, mirroring reconcileCredentials. A planned
+	// write pause (a planned failover holding the sites, or an ordered
+	// update's maintenance handoff) publishes no active site either, but it
+	// is bounded maintenance the operator ends itself: like the planned
+	// fence it only gates SQL (plannedReason below), so a Ready tenant
+	// keeps Ready through it rather than going Pending/NoActiveSite and
+	// taking the full apply afterwards.
+	plannedReason, plannedMsg, planned := groupPlannedWritePause(&fg)
+	if fg.Status.ActiveSite == "" && !planned {
 		return r.pending(ctx, &mdb, v1beta1.ReasonNoActiveSite,
 			fmt.Sprintf("MysqlFailoverGroup %q has no active site yet", fg.Name))
 	}
 
-	// In-place restore and planned failover both fence the primary. Backing
-	// off to Pending is deliberate: erroring here would surface a red CR for
-	// a maintenance window that is working as designed.
-	if reason, msg, fenced := groupFenced(&fg); fenced {
+	// An initFromBackup or in-place restore fences the primary: its dataset
+	// is being replaced, so nothing is applied or verified. Backing off to
+	// Pending is deliberate: erroring here would surface a red CR for a
+	// maintenance window that is working as designed. The planned-failover
+	// fence and the planned write pause are checked after the skip below:
+	// they only gate SQL, so a tenant that is current, or only needs
+	// verification, stays Ready through them.
+	if reason, msg, fenced := groupRestoreFenced(&fg); fenced {
 		return r.pending(ctx, &mdb, reason, msg)
 	}
 
@@ -361,6 +395,12 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	switch {
 	case conflict.failReason != "":
 		if conflict.siblingRecord {
+			// Retiring opens MySQL and drops: never inside the planned
+			// failover's fence (the fence used to gate this branch by
+			// running first).
+			if planned && hasAbandonedTargets(&mdb.Status, ownerUser, users) {
+				return r.pending(ctx, &mdb, plannedReason, plannedMsg)
+			}
 			if res, done, err := r.retireAbandonedTargets(ctx, &mdb, &fg, reserved, ownerUser, users); done {
 				return res, err
 			}
@@ -389,30 +429,14 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// hash, because the one that yields may have set its password last.
 	contested := conflict.contested
 	if len(users) > 0 {
-		var siblings v1beta1.MysqlDatabaseList
-		if err := r.List(ctx, &siblings, client.InNamespace(mdb.Namespace)); err != nil {
-			return ctrl.Result{}, fmt.Errorf("list mysqldatabases for users[] claim guard: %w", err)
+		verdict, err := r.usersClaimConflict(ctx, &mdb, users)
+		if err != nil {
+			return ctrl.Result{}, err
 		}
-		for _, u := range users {
-			if ownNameRecorded(&mdb.Status, u.username) {
-				if referrer, how, claimed := outrankingRecordedClaimIn(&siblings, &mdb, u.username); claimed {
-					return r.fail(ctx, &mdb, v1beta1.ReasonUserClaimedBySibling, fmt.Sprintf(
-						"spec.users[] Secret %q names user %q, which the older MysqlDatabase %q has also recorded (%s); "+
-							"a users[] principal belongs to exactly one MysqlDatabase and the older record wins — share a group-level principal through spec.grants[] instead",
-						u.entry.SecretName, u.username, referrer, how))
-				}
-				if _, _, claimed := siblingRecordedClaimIn(&siblings, &mdb, u.username); claimed {
-					contested = true
-				}
-				continue
-			}
-			if referrer, how, claimed := siblingPrincipalClaimIn(&siblings, mdb.Name, mdb.Spec.FailoverGroupRef.Name, u.username); claimed {
-				return r.fail(ctx, &mdb, v1beta1.ReasonUserClaimedBySibling, fmt.Sprintf(
-					"spec.users[] Secret %q names user %q, which MysqlDatabase %q already claims (%s); "+
-						"a users[] principal belongs to exactly one MysqlDatabase — share a group-level principal through spec.grants[] instead",
-					u.entry.SecretName, u.username, referrer, how))
-			}
+		if verdict.failMessage != "" {
+			return r.fail(ctx, &mdb, v1beta1.ReasonUserClaimedBySibling, verdict.failMessage)
 		}
+		contested = contested || verdict.contested
 	}
 
 	currentHash, err := computeDatabaseHash(&mdb, &ownerSecret, users, &fg)
@@ -420,15 +444,96 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, fmt.Errorf("compute database hash: %w", err)
 	}
 
-	// Skip if nothing that matters changed. The active site and the group's
-	// identity are part of the hash, so a failover — or a recreated group,
-	// or a completed in-place restore — invalidates it and forces a
-	// re-apply, which is why the group watch is correct rather than merely
-	// helpful.
-	if !contested && mdb.Status.Phase == v1beta1.MysqlDatabasePhaseReady &&
-		mdb.Status.LastAppliedHash == currentHash &&
-		mdb.Status.ObservedGeneration == mdb.Generation {
+	// The three-way skip. The inputs hash says whether anything an apply
+	// depends on changed; the receipt (status.verifiedEpoch) says whether
+	// the applied state was applied or verified on the group's current
+	// primary incarnation (tenantAuthority). Unchanged inputs and a
+	// current receipt: nothing to do. Unchanged inputs and a stale receipt
+	// (a failover, a reclone, a restore, an upgrade from a release without
+	// receipts): verify against the group snapshot, read-only when nothing
+	// drifted. Anything else: the full apply.
+	authority := computeTenantAuthority(&fg, r.now())
+	legacySite, legacy, err := legacyHashMatch(&mdb, &ownerSecret, users, &fg)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("compute legacy database hash: %w", err)
+	}
+	mode := fullPathApply
+	var verifyFindings []string
+	switch tenantSkip(&mdb.Status, mdb.Generation, contested, currentHash, legacy, authority) {
+	case skipCurrent:
+		// A tenant seeded into the epoch's sweep from a cohort List that
+		// predates its own receipt resolves here (a no-op otherwise).
+		r.state().books.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepVerified)
 		return ctrl.Result{}, nil
+	case skipVerify:
+		step := r.verifyPath(ctx, &mdb, &fg, authority, plannedMsg, verifyInputs{
+			hash: currentHash, legacy: legacy, legacySite: legacySite,
+			desired: newTenantDesired(&mdb, ownerUser, ownerPass, ownerHosts, users),
+		})
+		if step.done {
+			return step.res, step.err
+		}
+		mode, verifyFindings = step.mode, step.findings
+		if step.enabler {
+			// Other tenants wait on this reconcile while it enables
+			// partial_revokes; whatever happens, release them when it ends.
+			defer r.state().snapshots.partialRevokesEnablerDone(step.enablerKey, step.enablerAttempt)
+		}
+		// The verdict sends the tenant to the full path, which writes. The
+		// group and the tenant were read before the snapshot, which can
+		// take up to tenantSnapshotDeadline for the caller that runs it: a
+		// planned failover or an in-place restore that entered its fence
+		// meanwhile keeps the server_uuid the session check below compares,
+		// so only a fresh read of the group can see it. Re-read both, and
+		// write nothing unless the authority is still the settled one the
+		// verdict was reached under and the tenant's inputs did not move.
+		inputsMoved := func(fresh *v1beta1.MysqlFailoverGroup) (bool, error) {
+			freshReserved, err := reservedGroupUsernames(ctx, r.Client, fresh)
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			} else if err != nil {
+				return false, fmt.Errorf("re-resolve reserved group usernames: %w", err)
+			}
+			if !maps.Equal(freshReserved, reserved) {
+				return true, nil
+			}
+			secrets := []*corev1.Secret{&ownerSecret}
+			for _, u := range users {
+				secrets = append(secrets, u.secret)
+			}
+			for _, before := range secrets {
+				var now corev1.Secret
+				if err := r.Get(ctx, client.ObjectKeyFromObject(before), &now); apierrors.IsNotFound(err) {
+					return true, nil
+				} else if err != nil {
+					return false, fmt.Errorf("re-read secret %q: %w", before.Name, err)
+				}
+				if now.UID != before.UID || now.ResourceVersion != before.ResourceVersion {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+		freshFG, res, done, err := r.recheckAfterVerification(ctx, &mdb, &fg, authority, verifyInputs{legacy: legacy, legacySite: legacySite}, inputsMoved)
+		if done {
+			return res, err
+		}
+		fg = *freshFG
+	default:
+		// A tenant whose repair of a proven drift failed transiently comes
+		// back through the apply path; it is still unrepaired.
+		r.state().books.leaveUnlessDrifted(log.FromContext(ctx), mdb.UID)
+		if planned {
+			return r.pending(ctx, &mdb, plannedReason, plannedMsg)
+		}
+	}
+	// A verify-outcome tenant whose full path cannot run for weather keeps
+	// Ready and waits under the verification bound, like any other wait.
+	// Only a tenant whose re-apply is presentation only (inconclusive) does
+	// so; a drift repair reports its weather as today.
+	waitInstead := func(cause string) (ctrl.Result, error) {
+		step := r.verifyWait(ctx, &mdb, &fg, authority, verifyInputs{legacy: legacy, legacySite: legacySite}, cause)
+		return step.res, step.err
 	}
 
 	// Snapshot the write-ahead record as it stood before this reconcile.
@@ -445,24 +550,88 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	sqlCtx, cancel := context.WithTimeout(ctx, mysqlDatabaseReconcileBudget)
 	defer cancel()
 
-	db, err := openAdminConnection(sqlCtx, r.Client, &fg, r.dialer())
+	adminDB, err := openAdminConnection(sqlCtx, r.Client, &fg, r.dialer())
 	if err != nil {
 		// Connectivity is transient by nature; stay Pending and let the
 		// controller back off rather than declaring the tenant broken.
 		logger.V(1).Info("admin connection unavailable", "error", err)
+		if mode == fullPathInconclusive {
+			return waitInstead(fmt.Sprintf("cannot reach the primary: %v", err))
+		}
+		return r.pending(ctx, &mdb, v1beta1.ReasonPrimaryUnavailable,
+			fmt.Sprintf("cannot reach the primary of group %q: %v", fg.Name, err))
+	}
+	defer adminDB.Close()
+	// Every statement of this reconcile runs on one session, so the
+	// server_uuid read before the first statement and before the Ready
+	// stamp names the server that executed all of them.
+	db, err := adminDB.Conn(sqlCtx)
+	if err != nil {
+		logger.V(1).Info("admin session unavailable", "error", err)
+		if mode == fullPathInconclusive {
+			return waitInstead(fmt.Sprintf("cannot reach the primary: %v", err))
+		}
 		return r.pending(ctx, &mdb, v1beta1.ReasonPrimaryUnavailable,
 			fmt.Sprintf("cannot reach the primary of group %q: %v", fg.Name, err))
 	}
 	defer db.Close()
 
+	// Bind the apply to the authority: with a settled authority the
+	// session must reach the server the group reports for its active site.
+	// Entered from verification, a mismatch is a wait; from the apply
+	// outcome it is PrimaryUnavailable, as a dial failure is. With an
+	// unsettled authority the apply proceeds as it always has (the active
+	// site is set) and stamps Ready without a receipt; once the authority
+	// settles, the next reconcile is a cheap verification.
+	bound := authority.settled
+	authorityKey := tenantSnapshotKey{group: fg.UID, epoch: authority.epoch, serverUUID: authority.serverUUID}
+	if bound {
+		startUUID, err := readTenantServerUUID(sqlCtx, db)
+		if err == nil && startUUID != authority.serverUUID {
+			err = fmt.Errorf("the primary answers as server %s, not the server %s the group reports for site %s", startUUID, authority.serverUUID, authority.site)
+			// The primary contradicts the snapshot of this authority: no
+			// other tenant may be certified from it, and they wait (a
+			// short cached failure) rather than read it again at once.
+			r.state().snapshots.contradicted(authorityKey,
+				snapshotWait(snapshotOutcomeServerUUIDMismatch, true, "%s", err.Error()))
+		}
+		if err != nil {
+			if mode.fromVerify() {
+				return waitInstead(err.Error())
+			}
+			return r.pending(ctx, &mdb, v1beta1.ReasonPrimaryUnavailable,
+				fmt.Sprintf("cannot bind the apply to the primary of group %q: %v", fg.Name, err))
+		}
+	}
+
+	// Any statement this path issues from here on (successful or not)
+	// invalidates every group snapshot that started before it, for this
+	// tenant. Not earlier: a reconcile that stops at the server_uuid check
+	// above wrote nothing, and must not cost the tenant its cheap
+	// verification on the next attempt. requirePartialRevokes can write
+	// (SET GLOBAL), so it is after the mark.
+	defer func() { r.state().snapshots.noteMutation(mdb.UID, r.now()) }()
+
 	if err := requirePartialRevokes(sqlCtx, db); err != nil {
 		if transientSQLError(err) {
+			if mode == fullPathInconclusive {
+				return waitInstead(fmt.Sprintf("transient MySQL error checking partial_revokes: %v", err))
+			}
 			return r.pending(ctx, &mdb, v1beta1.ReasonPrimaryUnavailable,
 				fmt.Sprintf("transient MySQL error checking partial_revokes on the primary of group %q: %v", fg.Name, err))
+		}
+		if bound {
+			// partial_revokes is OFF (or unreadable) and cannot be enabled
+			// on the authority's server: the snapshot that saw it ON
+			// certifies nobody any more; the next read finds it OFF.
+			r.state().snapshots.contradicted(authorityKey, nil)
 		}
 		message := fmt.Sprintf("cannot confirm partial_revokes=ON on the primary of group %q; tenant changes are deferred: %v", fg.Name, err)
 		r.Recorder.Event(&mdb, corev1.EventTypeWarning, v1beta1.ReasonPartialRevokesOff, message)
 		return r.pending(ctx, &mdb, v1beta1.ReasonPartialRevokesOff, message)
+	}
+	if bound {
+		r.state().snapshots.partialRevokesConfirmed(authorityKey)
 	}
 	r.repairTenantRestrictions(sqlCtx, db, &mdb)
 
@@ -485,6 +654,9 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// to trust.
 	verified, err := preflightAdoption(sqlCtx, db, &mdb, ownerUser, ownerHosts, users, prior)
 	if err != nil {
+		if mode == fullPathInconclusive && transientSQLError(err) {
+			return waitInstead(err.Error())
+		}
 		return r.applyFailed(ctx, &mdb, &fg, err)
 	}
 
@@ -495,7 +667,7 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// username rotation the previous name stays recorded until its account
 	// is actually dropped; the new one is recorded as pending, each with
 	// its own hosts.
-	if err := r.stampStatus(ctx, &mdb, func(st *v1beta1.MysqlDatabaseStatus) {
+	writeAhead := func(st *v1beta1.MysqlDatabaseStatus) {
 		st.Phase = v1beta1.MysqlDatabasePhaseApplying
 		st.ObservedGeneration = mdb.Generation
 		st.DatabaseCreated = true
@@ -519,8 +691,31 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			Reason:             v1beta1.ReasonApplying,
 			Message:            st.Message,
 		})
-	}); err != nil {
-		return ctrl.Result{}, err
+	}
+	// An inconclusive verification re-applies a tenant whose records
+	// already cover every account and the schema the apply touches. When
+	// the preflight found every one of them present and the stamp would
+	// change only how the tenant is presented (phase, message,
+	// observedGeneration, the Ready condition), it is skipped so the
+	// tenant stays Ready through the re-apply. Crash safety: the receipt
+	// has not advanced, so a crash mid-apply is verified again on the next
+	// reconcile. Any record change is stamped ahead, as always. A recorded
+	// account the preflight proved absent (or a missing schema) is not
+	// presentation: the apply is about to create it, and a transient
+	// failure before it does must withdraw the record (withdrawUnexecuted)
+	// rather than leave the status attributing an account that does not
+	// exist. Such a tenant takes the ordinary stamp; Applying is honest
+	// then, because something is missing.
+	writeAheadSkipped := false
+	if mode == fullPathInconclusive && verified.dbExists && len(verified.absent) == 0 {
+		probe := mdb.Status.DeepCopy()
+		writeAhead(probe)
+		writeAheadSkipped = writeAheadIsPresentationOnly(&mdb.Status, probe)
+	}
+	if !writeAheadSkipped {
+		if err := r.stampStatus(ctx, &mdb, writeAhead); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	// Mirror the stamp's withdrawal into the snapshot: the removal path
 	// below drops what prior.appliedUsers names, and a record the stamp
@@ -528,6 +723,11 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	withdrawRemovedLedgerEntries(prior, &mdb.Spec, verified)
 
 	appliedGrants, progress, err := applyDatabase(sqlCtx, db, &mdb, ownerUser, ownerPass, ownerHosts, users, prior, verified.dbExists)
+	if err != nil && writeAheadSkipped && transientSQLError(err) {
+		// The status still says Ready and records nothing new: wait for
+		// the primary under the verification bound.
+		return waitInstead(err.Error())
+	}
 	if err != nil {
 		// Records written ahead for a principal none of whose statements
 		// executed describe nothing this CR touched: withdraw them, or the
@@ -693,19 +893,38 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 	}
 
+	// The receipt advances only when the session that executed this
+	// reconcile still answers as the authority's server and the group's
+	// authority has not moved meanwhile. Otherwise the tenant is stamped
+	// Ready without a receipt and the next reconcile verifies it: a moved
+	// authority wakes it through the group watch, and a failed read (the
+	// end server_uuid, the group re-read) is retried by the requeue below,
+	// since nothing else would wake a Ready tenant.
+	advance := false
+	if bound {
+		endUUID, err := readTenantServerUUID(sqlCtx, db)
+		var fresh v1beta1.MysqlFailoverGroup
+		if err == nil && endUUID == authority.serverUUID && r.Get(ctx, fgKey, &fresh) == nil {
+			fa := computeTenantAuthority(&fresh, r.now())
+			advance = fa.settled && fa.epoch == authority.epoch
+		}
+	}
+	stampedAt := metav1.NewTime(r.now())
+
 	message := fmt.Sprintf("database %s ready on site %s", mdb.Spec.DatabaseName, fg.Status.ActiveSite)
 	if err := r.stampStatus(ctx, &mdb, func(st *v1beta1.MysqlDatabaseStatus) {
 		st.Phase = v1beta1.MysqlDatabasePhaseReady
 		st.ObservedGeneration = mdb.Generation
-		st.DatabaseCreated = true
-		st.OwnerUser = ownerUser
-		st.OwnerHosts = unionHosts(nil, ownerHosts)
-		st.PendingOwnerUser = ""
-		st.PendingOwnerHosts = nil
-		st.AppliedGrants = appliedGrants
-		st.AppliedUsers = readyAppliedUsers(users)
+		stampReadyRecords(st, ownerUser, ownerHosts, appliedGrants, readyAppliedUsers(users))
 		st.ActiveSite = fg.Status.ActiveSite
 		st.LastAppliedHash = currentHash
+		if advance {
+			st.VerifiedEpoch = authority.epoch
+			st.VerifiedTime = &stampedAt
+		} else {
+			st.VerifiedEpoch = ""
+			st.VerifiedTime = nil
+		}
 		st.Message = message
 		setCondition(&st.Conditions, metav1.Condition{
 			Type:               v1beta1.ConditionReady,
@@ -721,6 +940,38 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	logger.Info("reconciled tenant database",
 		"database", mdb.Spec.DatabaseName, "group", fg.Name, "site", fg.Status.ActiveSite)
+	st := r.state()
+	// A proven drift is announced by the apply that repaired it, once: in
+	// this reconcile when it was entered from the drift verdict, or in a
+	// later one when the first repair attempt hit weather.
+	findings, repaired := st.books.announceDrift(fg.UID, authority.epoch, mdb.UID)
+	if !repaired && mode == fullPathDrift {
+		findings, repaired = verifyFindings, true
+	}
+	if repaired {
+		r.eventTenantRepairedAfterFailover(&mdb, fg.Status.ActiveSite, findings)
+	}
+	if bound && !advance {
+		// Applied but not bound to the authority: no receipt. The next
+		// reconcile is a verification (the inputs hash matches, the
+		// receipt is stale), which resolves the tenant's sweep entry; until
+		// then it stays unverified. Back off like any verification wait.
+		return ctrl.Result{RequeueAfter: st.clock.nextWait(mdb.UID)}, nil
+	}
+	st.clock.clearWait(mdb.UID)
+	// The receipt for the epoch is stamped: the tenant's outcome on it is
+	// final whatever the mode, also for an ordinary apply (a spec or
+	// Secret change) that a cohort List from before its departure may have
+	// put back into the sweep.
+	switch {
+	case !bound:
+	case repaired:
+		st.books.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepRepaired)
+	case mode == fullPathInconclusive:
+		st.books.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepInconclusive)
+	default:
+		st.books.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepApplied)
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -981,20 +1232,28 @@ func (r *MysqlDatabaseReconciler) deleteScope(ctx context.Context, mdb *v1beta1.
 		}
 	}
 
+	// The delete path resolves claims across the whole group: it runs once
+	// per deletion, so a group-indexed List costs O(group) only then.
+	// Siblings are visited in rank order so the events name the same
+	// claimant whatever order the cache lists them in.
 	var list v1beta1.MysqlDatabaseList
-	if err := r.List(ctx, &list, client.InNamespace(mdb.Namespace)); err != nil {
+	if err := r.List(ctx, &list, client.InNamespace(mdb.Namespace),
+		client.MatchingFields{mdbFailoverGroupRefIndex: mdb.Spec.FailoverGroupRef.Name}); err != nil {
 		return false, nil, fmt.Errorf("list mysqldatabases for delete guard: %w", err)
 	}
+	siblings := make([]*v1beta1.MysqlDatabase, 0, len(list.Items))
 	for i := range list.Items {
 		other := &list.Items[i]
 		if other.Name == mdb.Name || !other.DeletionTimestamp.IsZero() ||
 			other.Spec.FailoverGroupRef.Name != mdb.Spec.FailoverGroupRef.Name {
 			continue
 		}
+		siblings = append(siblings, other)
 		if other.Spec.DatabaseName == mdb.Spec.DatabaseName {
 			dropDB = false
 		}
 	}
+	sortByRank(siblings)
 	if !dropDB {
 		r.Recorder.Eventf(mdb, corev1.EventTypeWarning, v1beta1.EventDatabaseDropRefused,
 			"another MysqlDatabase still declares database %q; not dropping it", mdb.Spec.DatabaseName)
@@ -1033,7 +1292,7 @@ func (r *MysqlDatabaseReconciler) deleteScope(ctx context.Context, mdb *v1beta1.
 				"owner user %q is a group-level principal of %q; not dropping it", candidate, mdb.Spec.FailoverGroupRef.Name)
 			continue
 		}
-		if referrer, claimed := siblingGrantsClaimIn(&list, mdb.Name, mdb.Spec.FailoverGroupRef.Name, candidate); claimed {
+		if referrer, claimed := siblingGrantsClaimIn(siblings, mdb.Name, mdb.Spec.FailoverGroupRef.Name, candidate); claimed {
 			r.Recorder.Eventf(mdb, corev1.EventTypeWarning, v1beta1.EventOwnerUserDropSkipped,
 				"owner user %q is listed in MysqlDatabase %q's spec.grants[]; not dropping it", candidate, referrer)
 			continue
@@ -1045,7 +1304,7 @@ func (r *MysqlDatabaseReconciler) deleteScope(ctx context.Context, mdb *v1beta1.
 		// (PreExistingOwnerUser), so keeping the account would only strand
 		// it and park the sibling. Dropped, the name is free for the sibling
 		// to create.
-		if referrer, how, claimed := siblingPrincipalClaimIn(&list, mdb.Name, mdb.Spec.FailoverGroupRef.Name, candidate); claimed {
+		if referrer, how, claimed := siblingPrincipalClaimIn(siblings, mdb.Name, mdb.Spec.FailoverGroupRef.Name, candidate); claimed {
 			r.Recorder.Eventf(mdb, corev1.EventTypeWarning, v1beta1.EventOwnerUserDropSkipped,
 				"owner user %q is still claimed by MysqlDatabase %q (%s); not dropping it", candidate, referrer, how)
 			continue
@@ -1082,7 +1341,7 @@ func (r *MysqlDatabaseReconciler) deleteScope(ctx context.Context, mdb *v1beta1.
 					"users[] principal %q is a group-level principal of %q; not dropping it", name, mdb.Spec.FailoverGroupRef.Name)
 				continue
 			}
-			if referrer, how, claimed := siblingPrincipalClaimIn(&list, mdb.Name, mdb.Spec.FailoverGroupRef.Name, name); claimed {
+			if referrer, how, claimed := siblingPrincipalClaimIn(siblings, mdb.Name, mdb.Spec.FailoverGroupRef.Name, name); claimed {
 				r.Recorder.Eventf(mdb, corev1.EventTypeWarning, v1beta1.EventUserDropSkipped,
 					"users[] principal %q is still claimed by MysqlDatabase %q (%s); not dropping it", name, referrer, how)
 				continue
@@ -1097,9 +1356,8 @@ func (r *MysqlDatabaseReconciler) deleteScope(ctx context.Context, mdb *v1beta1.
 // siblingGrantsClaimIn reports whether any live CR on groupName — other than
 // selfName, and excluding CRs being deleted — lists username in
 // spec.grants[], returning the first referrer's name.
-func siblingGrantsClaimIn(list *v1beta1.MysqlDatabaseList, selfName, groupName, username string) (string, bool) {
-	for i := range list.Items {
-		other := &list.Items[i]
+func siblingGrantsClaimIn(list []*v1beta1.MysqlDatabase, selfName, groupName, username string) (string, bool) {
+	for _, other := range list {
 		if other.Name == selfName || !other.DeletionTimestamp.IsZero() ||
 			other.Spec.FailoverGroupRef.Name != groupName {
 			continue
@@ -1185,28 +1443,47 @@ type ownershipVerdict struct {
 // pending verdict is returned, so one sibling's missing Secret cannot hide
 // another sibling's recorded claim.
 func (r *MysqlDatabaseReconciler) ownershipConflict(ctx context.Context, mdb *v1beta1.MysqlDatabase, ownerUser string) (ownershipVerdict, error) {
-	var list v1beta1.MysqlDatabaseList
-	if err := r.List(ctx, &list, client.InNamespace(mdb.Namespace)); err != nil {
-		return ownershipVerdict{}, fmt.Errorf("list mysqldatabases for conflict check: %w", err)
-	}
-	siblings := make([]*v1beta1.MysqlDatabase, 0, len(list.Items))
-	for i := range list.Items {
-		other := &list.Items[i]
-		if other.Name == mdb.Name || !other.DeletionTimestamp.IsZero() ||
-			other.Spec.FailoverGroupRef.Name != mdb.Spec.FailoverGroupRef.Name {
-			continue
-		}
-		siblings = append(siblings, other)
-	}
-	slices.SortFunc(siblings, func(a, b *v1beta1.MysqlDatabase) int {
-		if mdbOutranks(a, b) {
-			return -1
-		}
-		return 1
-	})
-
-	selfRecorded := ownNameRecorded(&mdb.Status, ownerUser)
 	group := mdb.Spec.FailoverGroupRef.Name
+	selfRecorded := ownNameRecorded(&mdb.Status, ownerUser)
+	// Only a sibling sharing the database name, the owner Secret or a
+	// record of the owner name can trip the first pass; the second pass
+	// (intentions) judges the siblings without a recorded owner.
+	//
+	// A CR that has recorded its owner (every tenant of a sweep) needs
+	// only the first pass, served from three exact-match index lookups.
+	// One that has not runs both passes, and both must read one view of
+	// the group: from two Lists, a sibling whose write-ahead record lands
+	// (or is withdrawn) between them moves from one class to the other and
+	// is missed by both passes. So it reads the group's tenants once and
+	// splits them with the predicates the indexes express. That costs one
+	// group List per reconcile of a new or failing tenant (what every
+	// reconcile cost before the indexes).
+	var siblings, unrecorded []*v1beta1.MysqlDatabase
+	if selfRecorded {
+		var err error
+		siblings, err = r.lookupSiblings(ctx, mdb,
+			mdbIndexLookup{mdbGroupDatabaseNameIndex, mdbIndexKey(group, mdb.Spec.DatabaseName)},
+			mdbIndexLookup{mdbGroupOwnerSecretIndex, mdbIndexKey(group, mdb.Spec.Owner.SecretName)},
+			recordedClaimLookup(group, ownerUser))
+		if err != nil {
+			return ownershipVerdict{}, fmt.Errorf("conflict check: %w", err)
+		}
+	} else {
+		all, err := r.lookupSiblings(ctx, mdb, mdbIndexLookup{mdbFailoverGroupRefIndex, group})
+		if err != nil {
+			return ownershipVerdict{}, fmt.Errorf("conflict check: %w", err)
+		}
+		for _, other := range all {
+			if other.Spec.DatabaseName == mdb.Spec.DatabaseName || other.Spec.Owner.SecretName == mdb.Spec.Owner.SecretName ||
+				slices.Contains(recordedUsernames(&other.Status), ownerUser) {
+				siblings = append(siblings, other)
+			}
+			if other.Status.OwnerUser == "" {
+				unrecorded = append(unrecorded, other)
+			}
+		}
+	}
+
 	contested := false
 	for _, other := range siblings {
 		outranked := mdbOutranks(other, mdb)
@@ -1239,7 +1516,7 @@ func (r *MysqlDatabaseReconciler) ownershipConflict(ctx context.Context, mdb *v1
 	// Intentions: a higher-ranked peer that has not recorded an owner yet
 	// is judged by the username its Secret resolves to.
 	var pending ownershipVerdict
-	for _, other := range siblings {
+	for _, other := range unrecorded {
 		if !mdbOutranks(other, mdb) || other.Status.OwnerUser != "" {
 			continue
 		}
@@ -1628,7 +1905,40 @@ func readyAppliedUsers(users []tenantUserInput) []v1beta1.MysqlDatabaseUserState
 	}
 	out := make([]v1beta1.MysqlDatabaseUserState, len(users))
 	for i, u := range users {
-		out[i] = v1beta1.MysqlDatabaseUserState{SecretName: u.entry.SecretName, Username: u.username, Hosts: unionHosts(nil, u.hosts)}
+		out[i] = readyUserState(u.entry.SecretName, u.username, u.hosts)
+	}
+	return out
+}
+
+// readyUserState is the ledger entry a Ready stamp records for one users[]
+// entry. Verification's settled-records check builds its expectation with
+// it too, so the two cannot drift apart.
+func readyUserState(secretName, username string, hosts []string) v1beta1.MysqlDatabaseUserState {
+	return v1beta1.MysqlDatabaseUserState{SecretName: secretName, Username: username, Hosts: unionHosts(nil, hosts)}
+}
+
+// stampReadyRecords sets the records a successful apply's Ready stamp
+// leaves: the schema, the owner on its declared hosts with no rotation in
+// flight, the applied grants (appliedGrantsFor) and the users[] ledger
+// (readyAppliedUsers). tenantRecordsUnsettled compares against the same
+// helpers.
+func stampReadyRecords(st *v1beta1.MysqlDatabaseStatus, ownerUser string, ownerHosts []string, appliedGrants []string, users []v1beta1.MysqlDatabaseUserState) {
+	st.DatabaseCreated = true
+	st.OwnerUser = ownerUser
+	st.OwnerHosts = unionHosts(nil, ownerHosts)
+	st.PendingOwnerUser = ""
+	st.PendingOwnerHosts = nil
+	st.AppliedGrants = appliedGrants
+	st.AppliedUsers = users
+}
+
+// appliedGrantsFor is status.appliedGrants after a successful apply: the
+// owner first, then every spec.grants[] username in order.
+func appliedGrantsFor(ownerUser string, grants []v1beta1.MysqlDatabaseGrant) []string {
+	out := make([]string, 0, len(grants)+1)
+	out = append(out, ownerUser)
+	for _, g := range grants {
+		out = append(out, g.Username)
 	}
 	return out
 }
@@ -1648,7 +1958,7 @@ func readyAppliedUsers(users []tenantUserInput) []v1beta1.MysqlDatabaseUserState
 // own grants[] now names is vetoed with the usual event and forgotten.
 // Every clear of a pending name clears its pending hosts too. done reports
 // that the reconcile must end with res/err.
-func (r *MysqlDatabaseReconciler) dropStaleRotationTargets(ctx, sqlCtx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup,
+func (r *MysqlDatabaseReconciler) dropStaleRotationTargets(ctx, sqlCtx context.Context, db sqlQuerier, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup,
 	reserved map[string]bool, claims map[string]principalClaim, ownerUser string, users []tenantUserInput, prior *v1beta1.MysqlDatabaseStatus) (res ctrl.Result, done bool, err error) {
 	logger := log.FromContext(ctx)
 
@@ -1802,7 +2112,7 @@ type retirement struct {
 // CR's own spec.grants[] declares it (grants[] manages exactly that account);
 // the drop is vetoed when the name is now a group-level principal or a live
 // sibling claims it. done reports that the reconcile must end with res/err.
-func (r *MysqlDatabaseReconciler) retirePrincipal(ctx, sqlCtx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup,
+func (r *MysqlDatabaseReconciler) retirePrincipal(ctx, sqlCtx context.Context, db sqlQuerier, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup,
 	reserved map[string]bool, claims map[string]principalClaim, rt retirement) (ctrl.Result, bool, error) {
 	logger := log.FromContext(ctx)
 	end := func(res ctrl.Result, err error) (ctrl.Result, bool, error) { return res, true, err }
@@ -1850,11 +2160,11 @@ func (r *MysqlDatabaseReconciler) retirePrincipal(ctx, sqlCtx context.Context, d
 			"%s %q is a group-level principal of %q; not dropping it %s", noun, rt.username, fg.Name, rt.why)
 		return ctrl.Result{}, false, nil
 	}
-	var list v1beta1.MysqlDatabaseList
-	if err := r.List(ctx, &list, client.InNamespace(mdb.Namespace)); err != nil {
-		return end(ctrl.Result{}, fmt.Errorf("list mysqldatabases for drop guard: %w", err))
+	referrer, how, claimed, err := r.siblingPrincipalClaim(ctx, mdb, rt.username)
+	if err != nil {
+		return end(ctrl.Result{}, fmt.Errorf("drop guard: %w", err))
 	}
-	if referrer, how, claimed := siblingPrincipalClaimIn(&list, mdb.Name, mdb.Spec.FailoverGroupRef.Name, rt.username); claimed {
+	if claimed {
 		r.Recorder.Eventf(mdb, corev1.EventTypeWarning, skipReason,
 			"%s %q is still claimed by MysqlDatabase %q (%s); not dropping it %s", noun, rt.username, referrer, how, rt.why)
 		return ctrl.Result{}, false, nil
@@ -1882,7 +2192,7 @@ func (r *MysqlDatabaseReconciler) retirePrincipal(ctx, sqlCtx context.Context, d
 // vetted like every other drop, because a sibling may have created and
 // recorded a same-named account on that host since this CR's record was
 // written (a Ready stamp that failed after an earlier host removal, say).
-func (r *MysqlDatabaseReconciler) dropUndeclaredHosts(ctx, sqlCtx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup,
+func (r *MysqlDatabaseReconciler) dropUndeclaredHosts(ctx, sqlCtx context.Context, db sqlQuerier, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup,
 	reserved map[string]bool, kind principalKind, username string, desired []string, prior *v1beta1.MysqlDatabaseStatus, dropped func(removed []string)) (ctrl.Result, bool, error) {
 	removed := diffHosts(ownHostsFor(prior, username), desired)
 	if len(removed) == 0 {
@@ -1915,11 +2225,11 @@ func (r *MysqlDatabaseReconciler) dropUndeclaredHosts(ctx, sqlCtx context.Contex
 			"%s %q is a group-level principal of %q; not dropping it %s", noun, username, fg.Name, why)
 		return ctrl.Result{}, false, nil
 	}
-	var list v1beta1.MysqlDatabaseList
-	if err := r.List(ctx, &list, client.InNamespace(mdb.Namespace)); err != nil {
-		return end(ctrl.Result{}, fmt.Errorf("list mysqldatabases for drop guard: %w", err))
+	referrer, how, claimed, err := r.siblingPrincipalClaim(ctx, mdb, username)
+	if err != nil {
+		return end(ctrl.Result{}, fmt.Errorf("drop guard: %w", err))
 	}
-	if referrer, how, claimed := siblingPrincipalClaimIn(&list, mdb.Name, mdb.Spec.FailoverGroupRef.Name, username); claimed {
+	if claimed {
 		r.Recorder.Eventf(mdb, corev1.EventTypeWarning, skipReason,
 			"%s %q is still claimed by MysqlDatabase %q (%s); not dropping it %s", noun, username, referrer, how, why)
 		return ctrl.Result{}, false, nil
@@ -1947,9 +2257,8 @@ func (r *MysqlDatabaseReconciler) dropUndeclaredHosts(ctx, sqlCtx context.Contex
 // owner, a spec.grants[] entry, or a users[] ledger record. It is the
 // union-of-claims check every apply-path drop shares; the delete path's owner
 // candidates additionally resolve sibling owner Secrets (claimedBySibling).
-func siblingPrincipalClaimIn(list *v1beta1.MysqlDatabaseList, selfName, groupName, username string) (referrer, how string, claimed bool) {
-	for i := range list.Items {
-		other := &list.Items[i]
+func siblingPrincipalClaimIn(list []*v1beta1.MysqlDatabase, selfName, groupName, username string) (referrer, how string, claimed bool) {
+	for _, other := range list {
 		if other.Name == selfName || !other.DeletionTimestamp.IsZero() ||
 			other.Spec.FailoverGroupRef.Name != groupName {
 			continue
@@ -2000,9 +2309,8 @@ func recordedPrincipalClaim(st *v1beta1.MysqlDatabaseStatus, username string) (h
 
 // siblingRecordedClaimIn reports a live sibling on self's group, of any rank,
 // that has recorded username in its status.
-func siblingRecordedClaimIn(list *v1beta1.MysqlDatabaseList, self *v1beta1.MysqlDatabase, username string) (referrer, how string, claimed bool) {
-	for i := range list.Items {
-		other := &list.Items[i]
+func siblingRecordedClaimIn(list []*v1beta1.MysqlDatabase, self *v1beta1.MysqlDatabase, username string) (referrer, how string, claimed bool) {
+	for _, other := range list {
 		if other.Name == self.Name || !other.DeletionTimestamp.IsZero() ||
 			other.Spec.FailoverGroupRef.Name != self.Spec.FailoverGroupRef.Name {
 			continue
@@ -2018,10 +2326,9 @@ func siblingRecordedClaimIn(list *v1beta1.MysqlDatabaseList, self *v1beta1.Mysql
 // group that outranks self and has recorded username in its status. It is
 // the tie-break for a name both CRs have recorded (a cache race on a first
 // claim, or state written by an older operator): the older CR keeps it.
-func outrankingRecordedClaimIn(list *v1beta1.MysqlDatabaseList, self *v1beta1.MysqlDatabase, username string) (referrer, how string, claimed bool) {
+func outrankingRecordedClaimIn(list []*v1beta1.MysqlDatabase, self *v1beta1.MysqlDatabase, username string) (referrer, how string, claimed bool) {
 	var best *v1beta1.MysqlDatabase
-	for i := range list.Items {
-		other := &list.Items[i]
+	for _, other := range list {
 		if other.Name == self.Name || !other.DeletionTimestamp.IsZero() ||
 			other.Spec.FailoverGroupRef.Name != self.Spec.FailoverGroupRef.Name ||
 			!mdbOutranks(other, self) {
@@ -2055,7 +2362,7 @@ type preflightResult struct {
 // Stopping at the first refusal is safe because nothing has been stamped.
 // The result tells the apply whether the schema exists, and the withdrawal
 // which accounts were verified absent.
-func preflightAdoption(ctx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, ownerUser string, ownerHosts []string, users []tenantUserInput, prior *v1beta1.MysqlDatabaseStatus) (preflightResult, error) {
+func preflightAdoption(ctx context.Context, db sqlQuerier, mdb *v1beta1.MysqlDatabase, ownerUser string, ownerHosts []string, users []tenantUserInput, prior *v1beta1.MysqlDatabaseStatus) (preflightResult, error) {
 	res := preflightResult{absent: map[mysqlAccount]bool{}}
 	dbExists, err := schemaExists(ctx, db, mdb.Spec.DatabaseName)
 	if err != nil {
@@ -2166,7 +2473,7 @@ func withdrawRemovedLedgerEntries(st *v1beta1.MysqlDatabaseStatus, spec *v1beta1
 // revokeAllOnDatabase revokes username's explicit schema grants on database
 // over hosts, in every grantDatabaseSpellings spelling. renderErr reports a
 // value that does not render, before any revoke ran; err a MySQL failure.
-func revokeAllOnDatabase(ctx context.Context, db *sql.DB, kind, database, username string, hosts []string) (renderErr, err error) {
+func revokeAllOnDatabase(ctx context.Context, db sqlQuerier, kind, database, username string, hosts []string) (renderErr, err error) {
 	forms := grantDatabaseSpellings(database)
 	plans, rerr := planSchemaRevokes(kind, forms, username, hosts, nil)
 	if rerr != nil {
@@ -2199,7 +2506,7 @@ func revokeAllOnDatabase(ctx context.Context, db *sql.DB, kind, database, userna
 // first and only the surplus revoked afterwards, so a failure mid-sequence
 // leaves the principal over-granted for one requeue interval rather than
 // with zero privileges on its own live database.
-func applyDatabase(ctx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, ownerUser, ownerPass string, ownerHosts []string, users []tenantUserInput, prior *v1beta1.MysqlDatabaseStatus, dbExists bool) ([]string, applyProgress, error) {
+func applyDatabase(ctx context.Context, db sqlQuerier, mdb *v1beta1.MysqlDatabase, ownerUser, ownerPass string, ownerHosts []string, users []tenantUserInput, prior *v1beta1.MysqlDatabaseStatus, dbExists bool) ([]string, applyProgress, error) {
 	spec := &mdb.Spec
 	progress := applyProgress{users: make(map[string]bool, len(users))}
 
@@ -2369,7 +2676,6 @@ func applyDatabase(ctx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, 
 		}
 	}
 
-	applied := []string{ownerUser}
 	for i, g := range spec.Grants {
 		exists, err := mysqlAccountExists(ctx, db, g.Username, tenantUserHost)
 		if err != nil {
@@ -2386,7 +2692,6 @@ func applyDatabase(ctx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, 
 				return nil, progress, err
 			}
 		}
-		applied = append(applied, g.Username)
 	}
 
 	for _, plan := range removedRevokes {
@@ -2395,7 +2700,7 @@ func applyDatabase(ctx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, 
 		}
 	}
 
-	return applied, progress, nil
+	return appliedGrantsFor(ownerUser, spec.Grants), progress, nil
 }
 
 // dropDatabase is the deletionPolicy: Delete path. It revokes before it
@@ -2404,7 +2709,7 @@ func applyDatabase(ctx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, 
 // shared and this CRD did not create them. dropDB and dropOwners come from
 // deleteScope — the schema drop is suppressed when another live CR still
 // declares the database, and each owner username is individually vetted.
-func dropDatabase(ctx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, dropDB bool, dropOwners []managedPrincipal) error {
+func dropDatabase(ctx context.Context, db sqlQuerier, mdb *v1beta1.MysqlDatabase, dropDB bool, dropOwners []managedPrincipal) error {
 	spec := &mdb.Spec
 
 	stmts := make([]string, 0, len(dropOwners)+1)
@@ -2507,7 +2812,7 @@ func dropDatabase(ctx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, d
 
 // mysqlAccountExists answers the existence checks with a parameterized
 // query — user and host are compared, never rendered.
-func mysqlAccountExists(ctx context.Context, db *sql.DB, username, host string) (bool, error) {
+func mysqlAccountExists(ctx context.Context, db sqlQuerier, username, host string) (bool, error) {
 	var one int
 	err := db.QueryRowContext(ctx, grantUserExistsQuery, username, host).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2625,7 +2930,7 @@ func ledgerHostsForName(state v1beta1.MysqlDatabaseUserState, username string) [
 
 // schemaExists answers the adoption gate with a parameterized query — the
 // schema name is compared, never rendered.
-func schemaExists(ctx context.Context, db *sql.DB, database string) (bool, error) {
+func schemaExists(ctx context.Context, db sqlQuerier, database string) (bool, error) {
 	var one int
 	err := db.QueryRowContext(ctx, schemaExistsQuery, database).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2652,86 +2957,27 @@ func schemaExists(ctx context.Context, db *sql.DB, database string) (bool, error
 // only waiting (or a provisional grant) leaves the source writable, so it
 // does not fence.
 func groupFenced(fg *v1beta1.MysqlFailoverGroup) (reason, message string, fenced bool) {
-	// An initFromBackup restore (a point-in-time one proves the target's
-	// exact gtid_executed, review F004) must not see tenant DDL in the
-	// middle of its load or replay.
-	if restoreInFlight(fg) {
-		phase := "requested"
-		if fg.Status.Restore != nil && fg.Status.Restore.Phase != "" {
-			phase = string(fg.Status.Restore.Phase)
-		}
-		return v1beta1.ReasonRestoreInProgress,
-			fmt.Sprintf("group %q has not finished its initFromBackup restore (phase %s)", fg.Name, phase), true
+	if reason, message, fenced := groupRestoreFenced(fg); fenced {
+		return reason, message, true
 	}
-	if damage := effectiveRestoreDamage(fg); damage != nil {
-		return v1beta1.ReasonRestoreDamagedPrimary, restoreDamageMessage(damage), true
-	}
-	if inPlaceRestoreInFlight(fg) {
-		phase := "requested" // spec set, status not yet observed
-		if fg.Status.RestoreInPlace != nil {
-			phase = string(fg.Status.RestoreInPlace.Phase)
-		}
-		return v1beta1.ReasonRestoreInProgress,
-			fmt.Sprintf("group %q is mid in-place restore (phase %s)", fg.Name, phase), true
-	}
-	if plannedFailoverOwnsSites(fg) {
-		return v1beta1.ReasonPlannedFailoverInProgress,
-			fmt.Sprintf("group %q is mid planned failover (phase %s)", fg.Name, fg.Status.PlannedFailover.Phase), true
-	}
-	return "", "", false
+	return plannedFailoverFenced(fg)
 }
 
-// computeDatabaseHash fingerprints everything an apply depends on: the
-// spec, the owner Secret's revision, the active site, and the group's
-// identity.
-//
-// The Secret contributes its UID and resourceVersion, never a digest of
-// its bytes: status is caller-readable without Secret access, and a
-// content digest would let a status reader offline-check password guesses
-// against the hash. A revision changes exactly when the bytes do, so the
-// skip check loses nothing.
-//
-// The group's UID and its latest completed restore are included so a
-// recreated group — or a same-site in-place restore whose fence transitions
-// were missed while the operator was down — cannot leave a CR falsely Ready
-// on an unchanged spec+Secret hash.
-//
-// Including the active site is what makes "re-run after failover" and
-// "skip if unchanged" coexist: without it, the skip check would swallow the
-// very re-apply the failover watch exists to trigger.
-// databaseRenderVersion is mixed into computeDatabaseHash so a change to
-// the rendered grant/revoke SQL re-applies every Ready MysqlDatabase once
-// after an operator upgrade. Bump it whenever that SQL changes.
+// databaseRenderVersion is mixed into the inputs hash so a change to the
+// rendered grant/revoke SQL re-applies every Ready MysqlDatabase once after
+// an operator upgrade. Bump it whenever that SQL changes.
 const databaseRenderVersion = "5"
 
+// computeDatabaseHash is status.lastAppliedHash for the current inputs: see
+// computeTenantInputsHash. It no longer covers the active site; the
+// receipt (status.verifiedEpoch) says which primary the state is on.
 func computeDatabaseHash(mdb *v1beta1.MysqlDatabase, ownerSecret *corev1.Secret, users []tenantUserInput, fg *v1beta1.MysqlFailoverGroup) (string, error) {
-	h := sha256.New()
-	fmt.Fprintf(h, "render=%s\n", databaseRenderVersion)
-
-	specJSON, err := json.Marshal(mdb.Spec)
-	if err != nil {
-		return "", fmt.Errorf("marshal spec: %w", err)
-	}
-	fmt.Fprintf(h, "spec=%s\n", specJSON)
-	fmt.Fprintf(h, "activeSite=%s\n", fg.Status.ActiveSite)
-	fmt.Fprintf(h, "secret=%s/%s\n", ownerSecret.UID, ownerSecret.ResourceVersion)
-	// users[] Secrets contribute revisions under the same
-	// no-content-digest rule as the owner Secret; iteration follows spec
-	// order, which the list-map key keeps stable.
-	for _, u := range users {
-		fmt.Fprintf(h, "userSecret=%s=%s/%s\n", u.entry.SecretName, u.secret.UID, u.secret.ResourceVersion)
-	}
-	fmt.Fprintf(h, "group=%s\n", fg.UID)
-	if fg.Status.RestoreInPlace != nil {
-		fmt.Fprintf(h, "restore=%s\n", fg.Status.RestoreInPlace.ConfirmTokenUsed)
-	}
-
-	return hex.EncodeToString(h.Sum(nil))[:16], nil
+	return computeTenantInputsHash(mdb, ownerSecret, users, fg)
 }
 
-func (r *MysqlDatabaseReconciler) dialer() openMySQLFunc {
+func (r *MysqlDatabaseReconciler) dialer() openMySQLContextFunc {
 	if r.OpenDB != nil {
-		return r.OpenDB
+		return r.OpenDB.withContext()
 	}
 	return openMySQL
 }
@@ -2758,6 +3004,16 @@ func (r *MysqlDatabaseReconciler) pending(ctx context.Context, mdb *v1beta1.Mysq
 		})
 	}); err != nil {
 		return ctrl.Result{}, err
+	}
+	noteOutcome(ctx, v1beta1.MysqlDatabasePhasePending, reason)
+	switch reason {
+	case v1beta1.ReasonPrimaryNotVerified:
+		// Still unverified: stays in the sweep.
+	case v1beta1.ReasonPrimaryUnavailable:
+		// Weather: a drift repair that hit it is still owed.
+		r.state().books.leaveUnlessDrifted(log.FromContext(ctx), mdb.UID)
+	default:
+		r.state().books.leave(log.FromContext(ctx), mdb.UID)
 	}
 	return ctrl.Result{RequeueAfter: pendingRequeueDelay()}, nil
 }
@@ -2799,6 +3055,8 @@ func (r *MysqlDatabaseReconciler) fail(ctx context.Context, mdb *v1beta1.MysqlDa
 	}); err != nil {
 		return ctrl.Result{}, err
 	}
+	noteOutcome(ctx, v1beta1.MysqlDatabasePhaseFailed, reason)
+	r.state().books.leave(log.FromContext(ctx), mdb.UID)
 	return ctrl.Result{RequeueAfter: mysqlDatabaseFailedRequeue}, nil
 }
 
@@ -2856,48 +3114,71 @@ func mdbSecretNames(o client.Object) []string {
 //   - The peer MysqlDatabase watch is what makes ownership arbitration
 //     converge: a peer appearing, leaving, changing its spec, or changing
 //     the usernames its status records must re-run the arbitration of every
-//     other CR on the group, including ones already Ready. Recorded names
-//     decide arbitration whatever the CRs' ranks, so a peer's status write
-//     that records or releases one wakes its siblings; its other status
-//     writes (phase, message, conditions) do not. This is also what heals a
-//     simultaneous first claim: each CR's write-ahead stamp wakes the
-//     other, which then sees both records and yields to the older CR.
+//     other CR whose verdict that change can move, including ones already
+//     Ready. Recorded names decide arbitration whatever the CRs' ranks, so a
+//     peer's status write that records or releases one wakes the siblings
+//     that share the name; its other status writes (phase, message,
+//     conditions) do not. This is also what heals a simultaneous first
+//     claim: the second write-ahead stamp wakes both CRs, which then see
+//     both records and yield to the older CR. mdbPeerHandler holds the
+//     fan-out rules and the deferral guard that keeps failing peers from
+//     waking each other past their backoff.
 func (r *MysqlDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1beta1.MysqlFailoverGroup{}, mdbReservedSecretsIndex, mdbReservedSecrets); err != nil {
-		return fmt.Errorf("index failover group credential secrets: %w", err)
-	}
 	// Index CRs by every Secret they reference — the owner's and each
 	// users[] entry's — so the Secret watch maps with an O(1) cache lookup.
 	// Secrets are the churniest resource in most clusters (Helm releases,
 	// cert renewals, token rotation); the map func runs for every one of
 	// those events and must not List-and-scan each time. The multi-value
 	// index is also what makes users[] rotation a Secret write and nothing
-	// else.
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1beta1.MysqlDatabase{},
-		mdbSecretNamesIndex, mdbSecretNames); err != nil {
-		return fmt.Errorf("index mysqldatabase secret names: %w", err)
+	// else. The failoverGroupRef index maps the group watch to exactly the
+	// matching tenants, and the group-scoped arbitration indexes serve
+	// ownership arbitration and the peer watch (see mysqldatabase_indexes.go).
+	if err := RegisterMysqlDatabaseIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return err
 	}
-	// Index CRs by failoverGroupRef.name so the group watch and the peer watch map
-	// to exactly the matching tenants instead of scanning the namespace.
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1beta1.MysqlDatabase{},
-		mdbFailoverGroupRefIndex, func(o client.Object) []string {
-			return []string{o.(*v1beta1.MysqlDatabase).Spec.FailoverGroupRef.Name}
-		}); err != nil {
-		return fmt.Errorf("index mysqldatabase group ref: %w", err)
+	r.peers = newMdbPeerHandler(r.Client)
+	// Sweep bookkeeping the tenant's own reconcile cannot do: a receipt
+	// patch does not reconcile its tenant (mysqlDatabaseChangedPredicate),
+	// and a deleted tenant has no reconcile left.
+	r.peers.receipt = r.observeReceipt
+	r.peers.deleted = r.tenantGone
+	// Group snapshots hold salted password hashes: zero them when the
+	// manager stops (they are also evicted on TTL and when a sweep drains),
+	// and cancel a read in flight, which runs detached from the reconcile
+	// that started it.
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		<-ctx.Done()
+		r.state().shutdown()
+		return nil
+	})); err != nil {
+		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		WithOptions(controller.Options{MaxConcurrentReconciles: mysqlDatabaseMaxConcurrentReconciles}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.maxConcurrentReconciles()}).
 		For(&v1beta1.MysqlDatabase{}, builder.WithPredicates(mysqlDatabaseChangedPredicate())).
 		Watches(&v1beta1.MysqlFailoverGroup{},
 			handler.EnqueueRequestsFromMapFunc(r.mapGroupToDatabases),
-			builder.WithPredicates(groupActiveSiteChangedPredicate())).
+			builder.WithPredicates(r.groupWatchPredicate())).
 		Watches(&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.mapSecretToDatabases),
 			builder.WithPredicates(secretDataChangedPredicate())).
-		Watches(&v1beta1.MysqlDatabase{},
-			handler.EnqueueRequestsFromMapFunc(r.mapDatabaseToPeers),
-			builder.WithPredicates(mysqlDatabasePeerPredicate())).
+		Watches(&v1beta1.MysqlDatabase{}, r.peers).
 		Complete(r)
+}
+
+// observeReceipt is the peer watch's receipt hook (see mdbPeerHandler). It
+// runs on the informer's goroutine, whose logger does not carry the
+// tenant's namespace the way a reconcile's does, so a sweep summary logged
+// from here adds it (the log schema documents `namespace` on it).
+func (r *MysqlDatabaseReconciler) observeReceipt(ctx context.Context, m *v1beta1.MysqlDatabase) {
+	logger := log.FromContext(ctx).WithValues("namespace", m.Namespace)
+	r.state().books.observeReceipt(logger, m.Namespace, m.Spec.FailoverGroupRef.Name, m.UID, m.Status.VerifiedEpoch)
+}
+
+// tenantGone is the peer watch's deletion hook; see observeReceipt for the
+// logger.
+func (r *MysqlDatabaseReconciler) tenantGone(ctx context.Context, m *v1beta1.MysqlDatabase) {
+	r.state().forgetTenant(log.FromContext(ctx).WithValues("namespace", m.Namespace), m)
 }
 
 const mdbReservedSecretsIndex = ".mysqldatabase.reservedSecrets"
@@ -2953,31 +3234,6 @@ func mysqlDatabaseChangedPredicate() predicate.Predicate {
 	)
 }
 
-// mysqlDatabasePeerPredicate passes the peer events that can change another
-// CR's arbitration: creates, deletes, spec changes (generation), and status
-// writes that change the set of usernames the CR records (owner, pending
-// owner, and every users[] ledger name and rotation target). Phase, message
-// and condition writes are dropped, as are resyncs, so a busy tenant does not
-// fan out to the whole group on every status write.
-func mysqlDatabasePeerPredicate() predicate.Predicate {
-	return predicate.Or[client.Object](
-		predicate.GenerationChangedPredicate{},
-		predicate.Funcs{
-			CreateFunc:  func(event.CreateEvent) bool { return false },
-			DeleteFunc:  func(event.DeleteEvent) bool { return false },
-			GenericFunc: func(event.GenericEvent) bool { return false },
-			UpdateFunc: func(e event.UpdateEvent) bool {
-				oldMdb, okOld := e.ObjectOld.(*v1beta1.MysqlDatabase)
-				newMdb, okNew := e.ObjectNew.(*v1beta1.MysqlDatabase)
-				if !okOld || !okNew {
-					return false
-				}
-				return !slices.Equal(recordedUsernames(&oldMdb.Status), recordedUsernames(&newMdb.Status))
-			},
-		},
-	)
-}
-
 // recordedUsernames is the sorted, de-duplicated set of usernames a CR's
 // status records: the claims recordedPrincipalClaim matches against.
 func recordedUsernames(st *v1beta1.MysqlDatabaseStatus) []string {
@@ -3012,28 +3268,6 @@ func secretDataChangedPredicate() predicate.Predicate {
 				return false
 			}
 			return !reflect.DeepEqual(oldSecret.Data, newSecret.Data)
-		},
-	}
-}
-
-// groupActiveSiteChangedPredicate narrows the group watch to the transitions
-// a MysqlDatabase actually cares about: the primary moved, or the group
-// entered/left a fenced state, or its credential references changed. Without it, every heartbeat status write on a
-// busy MysqlFailoverGroup would fan out to every tenant CR in the namespace.
-func groupActiveSiteChangedPredicate() predicate.Predicate {
-	return predicate.Funcs{
-		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldFG, okOld := e.ObjectOld.(*v1beta1.MysqlFailoverGroup)
-			newFG, okNew := e.ObjectNew.(*v1beta1.MysqlFailoverGroup)
-			if !okOld || !okNew {
-				return false
-			}
-			if oldFG.Status.ActiveSite != newFG.Status.ActiveSite || !slices.Equal(reservedSecretNames(oldFG), reservedSecretNames(newFG)) {
-				return true
-			}
-			oldReason, _, oldFenced := groupFenced(oldFG)
-			newReason, _, newFenced := groupFenced(newFG)
-			return oldFenced != newFenced || oldReason != newReason
 		},
 	}
 }
@@ -3078,35 +3312,6 @@ func (r *MysqlDatabaseReconciler) mapSecretToDatabases(ctx context.Context, obj 
 	}
 	for i := range groups.Items {
 		reqs = append(reqs, r.mapGroupToDatabases(ctx, &groups.Items[i])...)
-	}
-	return reqs
-}
-
-// mapDatabaseToPeers enqueues every other MysqlDatabase on the same group
-// when a CR's spec or its recorded usernames change (or it is created or
-// deleted; see mysqlDatabasePeerPredicate). This is the
-// convergence mechanism for ownership arbitration: the CR that gains or
-// loses a claim does not need to be the one that re-runs — its peers do.
-func (r *MysqlDatabaseReconciler) mapDatabaseToPeers(ctx context.Context, obj client.Object) []reconcile.Request {
-	mdb, ok := obj.(*v1beta1.MysqlDatabase)
-	if !ok {
-		return nil
-	}
-	var list v1beta1.MysqlDatabaseList
-	if err := r.List(ctx, &list, client.InNamespace(mdb.Namespace),
-		client.MatchingFields{mdbFailoverGroupRefIndex: mdb.Spec.FailoverGroupRef.Name}); err != nil {
-		log.FromContext(ctx).Error(err, "list mysqldatabases for peer watch mapping", "namespace", mdb.Namespace)
-		return nil
-	}
-	var reqs []reconcile.Request
-	for i := range list.Items {
-		item := &list.Items[i]
-		if item.Name == mdb.Name {
-			continue
-		}
-		reqs = append(reqs, reconcile.Request{
-			NamespacedName: types.NamespacedName{Namespace: item.Namespace, Name: item.Name},
-		})
 	}
 	return reqs
 }

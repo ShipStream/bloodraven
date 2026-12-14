@@ -301,8 +301,8 @@ func TestComputeDatabaseHashStability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("computeDatabaseHash() error = %v", err)
 	}
-	if len(base) != 16 {
-		t.Fatalf("computeDatabaseHash() = %q, want a 16-character digest", base)
+	if len(base) != 32 {
+		t.Fatalf("computeDatabaseHash() = %q, want a 32-character digest (never a 16-digit legacy value)", base)
 	}
 
 	again, err := computeDatabaseHash(mdb, secret, nil, fg)
@@ -323,12 +323,13 @@ func TestComputeDatabaseHashStability(t *testing.T) {
 		t.Fatalf("computeDatabaseHash() after rotation = %q (err %v), want a different digest", h, err)
 	}
 
-	// A failover must change the hash, or the group watch would re-enqueue
-	// every CR only for the skip check to swallow the re-apply.
+	// A failover does not change the inputs hash: which primary the state
+	// is on is the receipt's job (status.verifiedEpoch), so a failover
+	// leads to a verification of unchanged inputs, not a re-apply.
 	failedOver := fg.DeepCopy()
 	failedOver.Status.ActiveSite = "dc2"
-	if h, err := computeDatabaseHash(mdb, secret, nil, failedOver); err != nil || h == base {
-		t.Fatalf("computeDatabaseHash() after failover = %q (err %v), want a different digest", h, err)
+	if h, err := computeDatabaseHash(mdb, secret, nil, failedOver); err != nil || h != base {
+		t.Fatalf("computeDatabaseHash() after failover = %q (err %v), want the same digest", h, err)
 	}
 
 	// A recreated group (new UID) must invalidate every Ready hash, or a

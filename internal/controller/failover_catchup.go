@@ -64,6 +64,13 @@ type FailoverOptions struct {
 	// BeforeOldPrimaryRelease runs before a refused failover gives the old
 	// primary its writes back.
 	BeforeOldPrimaryRelease func()
+	// OldPrimaryGone: the fence gate already proved, before this attempt,
+	// that no mysqld of the old primary's site runs (every pod terminated,
+	// killed or absent). Nothing is sent to the old primary: no probe,
+	// fence write, connection kill or catch-up, each of which could only
+	// wait out its timeout. OldPrimaryFenceGate is still asked before the
+	// candidate is touched and again after the relay-log drain.
+	OldPrimaryGone bool
 }
 
 // OldPrimaryFenceUnprovenError is an emergency failover held back because
@@ -141,6 +148,19 @@ func (e *CandidateNotCaughtUpError) Error() string {
 }
 
 func (e *CandidateNotCaughtUpError) Unwrap() error { return e.Err }
+
+// OldPrimaryRunningAgainError is an emergency failover attempt that left
+// the old primary alone (FailoverOptions.OldPrimaryGone) and stopped,
+// before promoting anything, because the fence gate no longer proves its
+// mysqld stopped: a newer report says it may run. The next attempt fences
+// it itself and, if it answers, waits for the candidate to catch up.
+type OldPrimaryRunningAgainError struct {
+	OldPrimarySite string
+}
+
+func (e *OldPrimaryRunningAgainError) Error() string {
+	return fmt.Sprintf("emergency failover stopped: the old primary %s's mysqld may be running again; the next attempt fences it", e.OldPrimarySite)
+}
 
 // OldPrimaryNotFencedError is an emergency failover refused because the
 // old primary answered writable after its fence failed: promoting the

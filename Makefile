@@ -1,7 +1,7 @@
 CONTROLLER_GEN ?= go run sigs.k8s.io/controller-tools/cmd/controller-gen
 GOLANGCI_LINT_VERSION := v2.14.0
 
-.PHONY: help generate manifests events-doc well-known-doc build build-bloodraven build-sidecar build-playground-chaos build-kubectl-plugin install-kubectl-plugin test test-unit test-component test-envtest test-e2e test-e2e-smoke test-integration test-license-roundtrip dst dst-repro fmt vet install-lint golangci-lint-version lint docker-build e2e-images chaos-list chaos-check chaos-run chaos-run-all chaos-run-all-profile course course-build course-verify course-verify-only course-check course-drift
+.PHONY: help generate manifests events-doc well-known-doc build build-bloodraven build-sidecar build-playground-chaos build-kubectl-plugin install-kubectl-plugin test test-unit test-component test-envtest bench-tenant-sweep test-e2e test-e2e-smoke test-integration test-license-roundtrip dst dst-repro fmt vet install-lint golangci-lint-version lint docker-build e2e-images chaos-list chaos-check chaos-run chaos-run-all chaos-run-all-profile course course-build course-verify course-verify-only course-check course-drift
 
 ##@ General
 
@@ -118,6 +118,19 @@ test-license-roundtrip: ## Sign a throwaway token in Node and verify it with the
 test-envtest: ## Run envtest controller tests (real API server, no cluster)
 	go test -race -tags envtest ./test/envtest/
 
+# The tenant-sweep benchmark (issue #390): envtest plus the real
+# MysqlDatabase reconciler plus the in-memory MySQL of
+# internal/testing/fakemysql. Opt-in and slow; neither `make test` nor CI
+# runs it. Knobs and output: test/TENANT_SWEEP_BENCH.md.
+bench-tenant-sweep: ## Run the tenant-sweep benchmark (needs KUBEBUILDER_ASSETS; BENCH_TENANTS, BENCH_SCENARIOS, BENCH_REPS, BENCH_LATENCY, BENCH_OUT; see test/TENANT_SWEEP_BENCH.md)
+	@if [ -z "$${KUBEBUILDER_ASSETS}" ]; then \
+		echo 'KUBEBUILDER_ASSETS is unset. Download the envtest binaries with setup-envtest and point it at them:' >&2; \
+		echo '  export KUBEBUILDER_ASSETS="$$("$$(go env GOPATH)/bin/setup-envtest" use 1.36.2 -p path)"' >&2; \
+		echo '(install setup-envtest with: go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest)' >&2; \
+		exit 2; \
+	fi
+	go test -tags tenantbench -run '^TestTenantSweepBench$$' -timeout 8h -count=1 -v ./internal/controller/
+
 E2E_PROFILE ?= release
 E2E_JUNIT_OUT ?= playground/chaos-results/e2e-$(E2E_PROFILE)-junit.xml
 E2E_ARGS ?=
@@ -146,8 +159,9 @@ dst-repro: ## Replay one DST seed with events + operator logs (DST_SEED=<n> [DST
 fmt: ## Format Go source files
 	gofmt -w .
 
-vet: ## Run go vet
+vet: ## Run go vet (and the build-tagged tenant-sweep benchmark, so it cannot rot)
 	go vet ./...
+	go vet -tags tenantbench ./internal/controller/
 
 install-lint: ## Install the pinned golangci-lint into bin/ (also used by CI)
 	GOBIN="$(CURDIR)/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)

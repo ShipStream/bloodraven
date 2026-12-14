@@ -23,9 +23,9 @@ import (
 // dropDatabase removes a schema behind the reconciler's back (a manual DROP,
 // or a restore of a dump without it).
 func (s *fakeSQLServer) dropDatabase(name string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.databases, name)
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	delete(s.Databases, name)
 }
 
 func (h *mdbHarness) setCreatedTime(t *metav1.Time) {
@@ -43,7 +43,12 @@ func (h *mdbHarness) setActiveSite(site string) {
 	if err := h.client.Get(context.Background(), types.NamespacedName{Namespace: mdbNamespace, Name: mdbGroupName}, &fg); err != nil {
 		h.t.Fatalf("get failover group: %v", err)
 	}
+	// Published as the operator's poll would after a promotion: the next
+	// topology generation, the site Writable with the identity of the
+	// server that answers there (single-server mode: always h.server).
 	fg.Status.ActiveSite = site
+	fg.Status.TopologyGeneration++
+	fg.Status.Sites = []v1beta1.SiteStatus{{Name: site, State: v1beta1.SiteStateWritable, ServerUUID: h.server.ServerUUID}}
 	if err := h.client.Status().Update(context.Background(), &fg); err != nil {
 		h.t.Fatalf("update failover group status: %v", err)
 	}
@@ -51,7 +56,7 @@ func (h *mdbHarness) setActiveSite(site string) {
 
 func TestMysqlDatabaseCreatedTimeStampedOnCreate(t *testing.T) {
 	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-	h.server.partialRevokes = true
+	h.server.PartialRevokes = true
 	before := time.Now()
 	h.reconcile()
 	after := time.Now()
@@ -66,8 +71,8 @@ func TestMysqlDatabaseCreatedTimeStampedOnCreate(t *testing.T) {
 		t.Fatalf("databaseCreatedTime %s outside [%s, %s+1s]", got, before, after)
 	}
 
-	// A re-apply that finds the schema (a failover moves the hash) keeps
-	// the recorded time.
+	// A failover leads to a verification that finds the schema; the
+	// recorded time is kept.
 	old := metav1.NewTime(time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC))
 	h.setCreatedTime(&old)
 	h.setActiveSite("dc2")
@@ -76,7 +81,7 @@ func TestMysqlDatabaseCreatedTimeStampedOnCreate(t *testing.T) {
 		t.Fatalf("re-apply moved databaseCreatedTime to %v", mdb.Status.DatabaseCreatedTime)
 	}
 	if mdb := h.get(); mdb.Status.ActiveSite != "dc2" {
-		t.Fatalf("test premise broken: no re-apply (active site %q)", mdb.Status.ActiveSite)
+		t.Fatalf("test premise broken: not verified on the new site (active site %q)", mdb.Status.ActiveSite)
 	}
 
 	// The schema vanished: the re-apply re-creates it and records the new
@@ -98,7 +103,7 @@ func TestMysqlDatabaseCreatedTimeStampedOnCreate(t *testing.T) {
 // the next apply, which finds the schema, does not invent one.
 func TestMysqlDatabaseCreatedTimeUnknownAfterAmbiguousCreate(t *testing.T) {
 	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-	h.server.partialRevokes = true
+	h.server.PartialRevokes = true
 	h.server.failStatements("CREATE DATABASE", mysqldriver.ErrInvalidConn, true)
 	h.reconcile()
 	mdb := h.get()
@@ -123,7 +128,7 @@ func TestMysqlDatabaseCreatedTimeUnknownAfterAmbiguousCreate(t *testing.T) {
 // missing.
 func TestMysqlDatabaseCreatedTimeWithdrawnWhenSchemaMissing(t *testing.T) {
 	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-	h.server.partialRevokes = true
+	h.server.PartialRevokes = true
 	h.reconcile()
 	h.requireReady()
 	h.server.dropDatabase(mdbDatabase)
@@ -141,7 +146,7 @@ func TestMysqlDatabaseCreatedTimeWithdrawnWhenSchemaMissing(t *testing.T) {
 // still knows when it was created.
 func TestMysqlDatabaseCreatedTimeSurvivesLaterFailure(t *testing.T) {
 	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-	h.server.partialRevokes = true
+	h.server.PartialRevokes = true
 	h.server.failStatements("CREATE USER IF NOT EXISTS '"+mdbOwnerUser+"'",
 		&mysqldriver.MySQLError{Number: 1290, Message: "The MySQL server is running with the --super-read-only option"}, false)
 	h.reconcile()
@@ -164,20 +169,20 @@ func TestMysqlDatabaseCreatedTimeSurvivesLaterFailure(t *testing.T) {
 // the field promises; the schema the other client made is the one kept.
 func TestMysqlDatabaseCreatedTimeIsAnObservationUnderAConcurrentCreate(t *testing.T) {
 	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-	h.server.partialRevokes = true
+	h.server.PartialRevokes = true
 	var existedAt time.Time
-	h.server.mu.Lock()
-	h.server.statementFault = func(stmt string) (bool, error) {
+	h.server.Mu.Lock()
+	h.server.StatementFault = func(stmt string) (bool, error) {
 		if strings.HasPrefix(stmt, "CREATE DATABASE") && existedAt.IsZero() {
 			// The concurrent creator wins the race, with its own charset.
-			h.server.mu.Lock()
-			h.server.databases[mdbDatabase] = "latin1/latin1_swedish_ci"
-			h.server.mu.Unlock()
+			h.server.Mu.Lock()
+			h.server.Databases[mdbDatabase] = "latin1/latin1_swedish_ci"
+			h.server.Mu.Unlock()
 			existedAt = time.Now()
 		}
 		return false, nil
 	}
-	h.server.mu.Unlock()
+	h.server.Mu.Unlock()
 	h.reconcile()
 	mdb := h.requireReady()
 	if existedAt.IsZero() {

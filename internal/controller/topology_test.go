@@ -3454,7 +3454,7 @@ func TestDeferredFailoverRetriedAfterUpdateGuardReleased(t *testing.T) {
 func TestCrossSiteRetryNotArmedWithoutSuppression(t *testing.T) {
 	tm, _, _ := newTestTopologyManager(&mockMySQL{readOnly: false}, &mockMySQL{readOnly: true})
 	pollN(tm, 3)
-	if tm.crossSiteRetryReady() {
+	if tm.crossSiteRetryReady(false) {
 		t.Fatal("retry armed without any suppressed decision")
 	}
 }

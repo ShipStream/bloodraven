@@ -99,3 +99,98 @@ func TestShapeA_CrashedOldPrimaryIsFailedOverFromAfterItsLease(t *testing.T) {
 		t.Errorf("violation: %s", v)
 	}
 }
+
+// Issue #389, the pod-gone failover: the old primary's pod is deleted, and
+// its sidecar keeps reporting mysqld stopped during the pod's termination.
+// The report before the demotion proves nothing and is not acknowledged;
+// the next one after it is the fence: the promotion follows detection
+// instead of waiting out the operator lease.
+func TestPodTermination_FailsOverWithoutWaitingTheLease(t *testing.T) {
+	const (
+		termAt = 10
+		lease  = 20
+		healAt = 70
+	)
+	trial := twoSiteHandTrial(lease, true, healAt,
+		Op{At: termAt, Kind: OpTerminatePod, Site: "alpha", Fenced: true},
+		Op{At: termAt + 40, Kind: OpBootReplacement, Site: "alpha", Fenced: true},
+	)
+	r := RunTrial(trial, true, nil)
+	grants := grantPolls(r.Events, "beta")
+	if len(grants) == 0 {
+		t.Fatalf("beta was never promoted\nevents:\n%s", formatEvents(r.Events))
+	}
+	if grants[0] >= termAt+lease/2 {
+		t.Errorf("beta was promoted at poll %d, %d polls after alpha's pod terminated: the gate waited for the lease", grants[0], grants[0]-termAt)
+	}
+	for _, v := range r.Violations {
+		t.Errorf("violation: %s", v)
+	}
+}
+
+// The pod-replacement hole the per-pod proof closes: alpha's old pod keeps
+// running writable, heard only through beta's relays, while its replacement
+// fences on the demotion and echoes the token. A gate keyed by site takes
+// the replacement's fence for alpha's and promotes beta at once; the per-pod
+// gate waits for the old pod's lease (GhostPodPromoted).
+func TestGhostPod_ReplacementFenceDoesNotPromote(t *testing.T) {
+	const (
+		ghostAt = 10
+		lease   = 8
+		healAt  = 70
+	)
+	trial := twoSiteHandTrial(lease, true, healAt,
+		Op{At: ghostAt, Kind: OpGhostPod, Site: "alpha", N: 40},
+	)
+	r := RunTrial(trial, true, nil)
+	if len(eventsOfKind(r.Events, EvGhostPod)) == 0 {
+		t.Fatal("the ghost pod never started")
+	}
+	grants := grantPolls(r.Events, "beta")
+	if len(grants) == 0 {
+		t.Fatalf("beta was never promoted\nevents:\n%s", formatEvents(r.Events))
+	}
+	if grants[0] < ghostAt+lease {
+		t.Errorf("beta was promoted at poll %d, inside the old pod's %d-poll lease from %d", grants[0], lease, ghostAt)
+	}
+	for _, v := range r.Violations {
+		t.Errorf("violation: %s", v)
+	}
+}
+
+// An operator restart during the ghost's window. beta's sidecar still
+// relays the old pod, so the new process hears of it, and the
+// replacement's fence does not prove the site: beta waits for the old pod's
+// lease. With a failover history the restarted process knows alpha as the
+// old primary, fences it and goes through the gate, so GhostPodPromoted
+// judges it (no exemption).
+func TestGhostPod_OperatorRestartDoesNotLoseTheOldPod(t *testing.T) {
+	const (
+		ghostAt = 70
+		lease   = 8
+		healAt  = 130
+	)
+	trial := twoSiteHandTrial(lease, true, healAt,
+		Op{At: ghostAt, Kind: OpGhostPod, Site: "alpha", N: 40},
+		Op{At: ghostAt + 3, Kind: OpRestartOperator},
+	)
+	trial.SeedHistory = true
+	r := RunTrial(trial, true, nil)
+	grants := grantPolls(r.Events, "beta")
+	if len(grants) == 0 {
+		t.Fatalf("beta was never promoted\nevents:\n%s", formatEvents(r.Events))
+	}
+	if grants[0] < ghostAt+lease {
+		t.Errorf("beta was promoted at poll %d, inside the old pod's %d-poll lease from %d", grants[0], lease, ghostAt)
+	}
+	tried := false
+	for _, e := range r.Events {
+		tried = tried || (e.Kind == EvSetSuperRO && e.Site == "alpha" && e.Poll >= ghostAt+3 && e.Poll <= grants[0])
+	}
+	if !tried {
+		t.Error("the restarted process never tried to fence alpha: the trial does not reach the gate")
+	}
+	for _, v := range r.Violations {
+		t.Errorf("violation: %s", v)
+	}
+}

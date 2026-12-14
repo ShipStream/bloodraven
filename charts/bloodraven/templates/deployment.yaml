@@ -69,6 +69,7 @@ spec:
             # A missing key is what `helm upgrade --reuse-values` from a
             # release before v1.8.0 renders with.
             - --crd-check={{ .Values.crdCheck | default "enforce" }}
+            - --mysqldatabase-max-concurrent-reconciles={{ include "bloodraven.mysqlDatabaseMaxConcurrentReconciles" . }}
           ports:
             - name: metrics
               containerPort: 8080

@@ -80,7 +80,7 @@ func (r *trialRunner) newSidecar(site string) *simSidecar {
 		&http.Client{Transport: &simTransport{r: r, from: site}},
 	)
 	if r.trial.SidecarTopology {
-		s.monitor = s.monitor.WithTopology(site, "sim", "sim", s.cache)
+		s.monitor = s.monitor.WithTopology(site, "sim", "sim", s.cache).WithPod(r.podName(site))
 	}
 
 	// Run seeds the lease timestamps before its first tick; the harness
@@ -121,6 +121,36 @@ func (r *trialRunner) tickSidecars(ctx context.Context) {
 		}
 		r.sidecars[i].monitor.Check(ctx)
 		r.sidecars[i].monitor.WatchdogCheck(ctx)
+	}
+	r.tickGhosts()
+	r.tickTerminations(r.cluster.Poll())
+}
+
+// podName is the name of site's current pod: the same across container
+// restarts (a crash and its recovery), the next one once the pod was
+// replaced (replacePodName).
+func (r *trialRunner) podName(site string) string {
+	return fmt.Sprintf("mysql-%s-%d", site, r.podGen[site])
+}
+
+// replacePodName gives site's next pod a new name.
+func (r *trialRunner) replacePodName(site string) {
+	if r.podGen == nil {
+		r.podGen = make(map[string]int)
+	}
+	r.podGen[site]++
+}
+
+// serveFenceWake runs the operator's fence-gate wake, as Run's select would
+// right after the sidecars' requests that signalled it. Only the plain
+// emergency harness drives it: the actor harnesses poll their managers
+// themselves.
+func (r *trialRunner) serveFenceWake(ctx context.Context) {
+	if r.pl != nil || r.cluster.OperatorDead() || r.tm == nil {
+		return
+	}
+	if r.tm.ServeFenceWakeForSim(ctx) {
+		r.fenceWakes++
 	}
 }
 
@@ -343,6 +373,9 @@ func (t *simTransport) serveOperator(w *simResponse, u *url.URL) error {
 		}
 		var report *sidecar.SidecarReport
 		if rep, ok := sidecar.ParseSidecarReport(q); ok {
+			// A ghost pod (OpGhostPod) is reached by its peers' sidecars
+			// only; they relay it.
+			rep.Peers = append(rep.Peers, t.r.ghostRelays(rep.Site)...)
 			report = &rep
 		}
 		return json.NewEncoder(w).Encode(t.r.tm.SidecarActiveSite(report))

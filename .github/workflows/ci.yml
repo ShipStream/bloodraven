@@ -226,7 +226,9 @@ jobs:
   # in the data directory, so this is where an upstream change shows.
   # And the native own-loss lag proof test: the position proof that tells a
   # replica that lost its own transactions from one that is behind, against
-  # two real servers.
+  # two real servers. And the native tenant verification tests: the
+  # caching_sha2_password vectors, the verifier's equivalence with a full
+  # apply, and a lossy failover between two real servers.
   test-pitr-native:
     needs: changes
     if: needs.changes.outputs.pitr == 'true'
@@ -258,6 +260,10 @@ jobs:
         env:
           BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
         run: go test ./internal/controller -run 'TestOwnLossLagProofNative' -v -timeout 10m
+      - name: Run native tenant verification tests
+        env:
+          BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
+        run: go test ./internal/controller -run 'TestTenantVerifyNative|TestTenantFailoverVerifyNative|TestTenantPasswordPolicyNative' -v -timeout 15m
       - name: Run native InnoDB master key test
         env:
           BLOODRAVEN_MYSQL_NATIVE_TEST: "1"

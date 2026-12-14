@@ -649,6 +649,71 @@ var UpdateAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Help: "1 when a newer Bloodraven release exists; latest_version names it. Absent when current or when usage reporting is off.",
 }, []string{"latest_version"})
 
+// Tenant failover sweep (MysqlDatabase verification). Labels are the
+// group's namespace and name; no tenant name is a label, so the series
+// count is bounded by the number of groups.
+var (
+	// MysqlDatabaseVerificationsTotal counts tenant verification outcomes:
+	// verified (read-only, nothing drifted), drift (repaired by a full
+	// apply), inconclusive (re-applied because the state could not be
+	// judged), wait (the primary could not be read yet) and error.
+	MysqlDatabaseVerificationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bloodraven_mysqldatabase_verifications_total",
+		Help: "Tenant verifications after a primary change by result: verified, drift, inconclusive, wait or error.",
+	}, []string{"namespace", "group", "result"})
+
+	// MysqlDatabaseUnverified is the number of tenants this operator
+	// process has seen with a receipt for an older primary and not yet
+	// verified or repaired on the current one. It is this leader's view.
+	MysqlDatabaseUnverified = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "bloodraven_mysqldatabase_unverified",
+		Help: "Tenants seen with a stale verification receipt and not yet verified on the group's current primary (this operator process's view).",
+	}, []string{"namespace", "group"})
+
+	// MysqlDatabaseSnapshotDurationSeconds is the duration of each group
+	// snapshot read, successful or not.
+	MysqlDatabaseSnapshotDurationSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "bloodraven_mysqldatabase_snapshot_duration_seconds",
+		Help:    "Duration of tenant verification snapshot reads per group.",
+		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 45},
+	}, []string{"namespace", "group"})
+
+	// MysqlDatabaseSnapshotRows is the size of the group's last
+	// successful snapshot by kind: schemas, accounts and privileges
+	// (retained) and scanned (SCHEMA_PRIVILEGES rows read).
+	MysqlDatabaseSnapshotRows = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "bloodraven_mysqldatabase_snapshot_rows",
+		Help: "Rows of the last tenant verification snapshot per group by kind: schemas, accounts, privileges (retained) and scanned.",
+	}, []string{"namespace", "group", "kind"})
+
+	// MysqlDatabasePeerWakesDeferredTotal counts peer-originated wakes of a
+	// tenant that were deferred to its retry deadline because its last
+	// reconcile ended Failed or Pending for a non-arbitration reason.
+	MysqlDatabasePeerWakesDeferredTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bloodraven_mysqldatabase_peer_wakes_deferred_total",
+		Help: "Peer-originated MysqlDatabase wakes deferred to the tenant's retry deadline.",
+	}, []string{"namespace", "group"})
+)
+
+// SetMysqlDatabaseSnapshotRows records the size of a group's snapshot.
+func SetMysqlDatabaseSnapshotRows(namespace, group string, schemas, accounts, privileges, scanned int) {
+	MysqlDatabaseSnapshotRows.WithLabelValues(namespace, group, "schemas").Set(float64(schemas))
+	MysqlDatabaseSnapshotRows.WithLabelValues(namespace, group, "accounts").Set(float64(accounts))
+	MysqlDatabaseSnapshotRows.WithLabelValues(namespace, group, "privileges").Set(float64(privileges))
+	MysqlDatabaseSnapshotRows.WithLabelValues(namespace, group, "scanned").Set(float64(scanned))
+}
+
+// DeleteMysqlDatabaseGroup removes the tenant-sweep series of a group
+// that is gone.
+func DeleteMysqlDatabaseGroup(namespace, group string) {
+	labels := prometheus.Labels{"namespace": namespace, "group": group}
+	MysqlDatabaseVerificationsTotal.DeletePartialMatch(labels)
+	MysqlDatabaseUnverified.DeletePartialMatch(labels)
+	MysqlDatabaseSnapshotDurationSeconds.DeletePartialMatch(labels)
+	MysqlDatabaseSnapshotRows.DeletePartialMatch(labels)
+	MysqlDatabasePeerWakesDeferredTotal.DeletePartialMatch(labels)
+}
+
 // SiteIdentity is the shared identity of a site-scoped gauge series.
 // Extra labels (role, state, thread) are not included so callers can
 // DeletePartialMatch without knowing the last emitted role.
@@ -715,7 +780,9 @@ func Register(reg prometheus.Registerer) {
 		EncryptionCoverageGaps, EncryptionCoverageFlag,
 		LicenseInfo, LicenseUpdatesExpiry, UpdateAvailable,
 		RolloutGroups, RolloutGroupPhase, RolloutAdmissionsTotal, RolloutDeferralsTotal,
-		RolloutStallsTotal, RolloutCompletionsTotal, RolloutRecordNotStored)
+		RolloutStallsTotal, RolloutCompletionsTotal, RolloutRecordNotStored,
+		MysqlDatabaseVerificationsTotal, MysqlDatabaseUnverified, MysqlDatabaseSnapshotDurationSeconds,
+		MysqlDatabaseSnapshotRows, MysqlDatabasePeerWakesDeferredTotal)
 }
 
 // SetAutomaticFailoverHeld records a standing hold on the group.

@@ -629,7 +629,7 @@ func TestSiblingPrincipalClaimIn(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			list := &v1beta1.MysqlDatabaseList{Items: []v1beta1.MysqlDatabase{tc.item}}
+			list := []*v1beta1.MysqlDatabase{&tc.item}
 			referrer, how, claimed := siblingPrincipalClaimIn(list, "tenant-acme", "main", "acme_support")
 			if claimed != tc.want {
 				t.Fatalf("claimed = %v (referrer %q, how %q), want %v", claimed, referrer, how, tc.want)
@@ -642,7 +642,7 @@ func TestSiblingPrincipalClaimIn(t *testing.T) {
 
 	t.Run("self is never a claimant", func(t *testing.T) {
 		self := mdbTestCR(func(m *v1beta1.MysqlDatabase) { m.Status.OwnerUser = "acme_support" })
-		list := &v1beta1.MysqlDatabaseList{Items: []v1beta1.MysqlDatabase{*self}}
+		list := []*v1beta1.MysqlDatabase{self}
 		if _, _, claimed := siblingPrincipalClaimIn(list, self.Name, "main", "acme_support"); claimed {
 			t.Fatal("a CR claimed its own principal")
 		}

@@ -24,9 +24,9 @@ import (
 
 func requireNoTenantRestrictions(t *testing.T, server *fakeSQLServer, username string) {
 	t.Helper()
-	server.mu.Lock()
-	defer server.mu.Unlock()
-	for database, accounts := range server.restrictions {
+	server.Mu.Lock()
+	defer server.Mu.Unlock()
+	for database, accounts := range server.Restrictions {
 		if privileges := accounts[accountKey(username, "%")]; len(privileges) != 0 {
 			t.Fatalf("%s acquired restrictions on %s: %v", username, database, privileges)
 		}
@@ -63,8 +63,8 @@ func TestMysqlDatabaseGlobalGrantsSurviveCleanupRetries(t *testing.T) {
 			if username != "operator" {
 				h.server.addUser(username, "shared-pw")
 			}
-			h.server.partialRevokes = true
-			h.server.globalPrivileges[accountKey(username, "%")] = []string{"SELECT", "INSERT", "CREATE"}
+			h.server.PartialRevokes = true
+			h.server.GlobalPrivileges[accountKey(username, "%")] = []string{"SELECT", "INSERT", "CREATE"}
 			h.reconcile()
 			h.requireReady()
 			requireNoTenantRestrictions(t, h.server, username)
@@ -118,7 +118,7 @@ func TestMysqlDatabaseSchemaGrantReadFailureNeverBlindlyRevokes(t *testing.T) {
 	h.requireReady()
 	h.server.seedGrantRow(mdbDatabase, mdbSupportUser, "%", "SELECT", "DELETE")
 	h.update(func(m *v1beta1.MysqlDatabase) {})
-	h.server.queryFault = func(query string, _ []driver.NamedValue) error {
+	h.server.QueryFault = func(query string, _ []driver.NamedValue) error {
 		if strings.HasPrefix(query, "SELECT PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES ") {
 			return &mysqldriver.MySQLError{Number: 2013, Message: "injected schema grant read failure"}
 		}
@@ -147,12 +147,12 @@ func TestMysqlDatabaseRepairsOnlyIdentifiableLegacyRestrictions(t *testing.T) {
 		m.Spec.Grants = []v1beta1.MysqlDatabaseGrant{{Username: "cdc", Privileges: []v1beta1.MysqlPrivilege{v1beta1.PrivilegeSelect}}}
 	}), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
 	h.server.addUser("cdc", "shared-pw")
-	h.server.globalPrivileges["cdc@%"] = []string{"SELECT", "INSERT"}
+	h.server.GlobalPrivileges["cdc@%"] = []string{"SELECT", "INSERT"}
 	h.reconcile()
 	h.requireReady()
-	h.server.restrictions[`acme\_wms`] = map[string][]string{"cdc@%": {"SELECT", "INSERT"}, "operator@%": {"SELECT"}}
-	h.server.restrictions[mdbDatabase] = map[string][]string{"cdc@%": {"SELECT", "INSERT"}}
-	h.server.restrictions["other_tenant"] = map[string][]string{"cdc@%": {"INSERT"}}
+	h.server.Restrictions[`acme\_wms`] = map[string][]string{"cdc@%": {"SELECT", "INSERT"}, "operator@%": {"SELECT"}}
+	h.server.Restrictions[mdbDatabase] = map[string][]string{"cdc@%": {"SELECT", "INSERT"}}
+	h.server.Restrictions["other_tenant"] = map[string][]string{"cdc@%": {"INSERT"}}
 	mdb := h.get()
 	var owner corev1.Secret
 	if err := h.client.Get(context.Background(), types.NamespacedName{Namespace: mdbNamespace, Name: mdbOwnerSecretName}, &owner); err != nil {
@@ -170,22 +170,22 @@ func TestMysqlDatabaseRepairsOnlyIdentifiableLegacyRestrictions(t *testing.T) {
 	}
 	h.reconcile()
 	h.requireReady()
-	if len(h.server.restrictions[`acme\_wms`]["cdc@%"]) == 0 || h.sawEvent("PartialRevokeLifted") {
+	if len(h.server.Restrictions[`acme\_wms`]["cdc@%"]) == 0 || h.sawEvent("PartialRevokeLifted") {
 		t.Fatal("restricted grantor must leave the inert cdc restriction intact")
 	}
-	if !slices.Equal(h.server.restrictions[mdbDatabase]["cdc@%"], []string{"INSERT"}) || !h.sawEvent("TenantPrivilegeRestriction") {
+	if !slices.Equal(h.server.Restrictions[mdbDatabase]["cdc@%"], []string{"INSERT"}) || !h.sawEvent("TenantPrivilegeRestriction") {
 		t.Fatal("restriction outside the desired grant was silently lifted or not reported")
 	}
-	if len(h.server.restrictions["other_tenant"]["cdc@%"]) != 1 || len(h.server.restrictions[`acme\_wms`]["operator@%"]) != 1 {
+	if len(h.server.Restrictions["other_tenant"]["cdc@%"]) != 1 || len(h.server.Restrictions[`acme\_wms`]["operator@%"]) != 1 {
 		t.Fatal("repair touched an unrelated schema or unrecorded account")
 	}
 	// Once a separate administrator restores the grantor, a later apply can
 	// repair the identifiable artifact without lifting real-schema surplus.
-	delete(h.server.restrictions[`acme\_wms`], "operator@%")
+	delete(h.server.Restrictions[`acme\_wms`], "operator@%")
 	h.update(func(m *v1beta1.MysqlDatabase) {})
 	h.reconcile()
 	h.requireReady()
-	if len(h.server.restrictions[`acme\_wms`]["cdc@%"]) != 0 || !h.sawEvent("PartialRevokeLifted") {
+	if len(h.server.Restrictions[`acme\_wms`]["cdc@%"]) != 0 || !h.sawEvent("PartialRevokeLifted") {
 		t.Fatal("unrestricted grantor did not repair the identifiable artifact")
 	}
 }
@@ -198,8 +198,8 @@ func TestMysqlDatabaseHostGrantRowsAreReadSeparately(t *testing.T) {
 	h.requireReady()
 	h.server.seedGrantRow(mdbDatabase, mdbSupportUser, hostA, "SELECT", "DELETE")
 	h.server.seedGrantRow(mdbDatabase, mdbSupportUser, hostB, "SELECT", "CREATE ROUTINE")
-	h.server.globalPrivileges[accountKey(mdbSupportUser, hostA)] = []string{"CREATE ROUTINE"}
-	h.server.globalPrivileges[accountKey(mdbSupportUser, hostB)] = []string{"DELETE"}
+	h.server.GlobalPrivileges[accountKey(mdbSupportUser, hostA)] = []string{"CREATE ROUTINE"}
+	h.server.GlobalPrivileges[accountKey(mdbSupportUser, hostB)] = []string{"DELETE"}
 	h.update(func(m *v1beta1.MysqlDatabase) {})
 	h.reconcile()
 	h.requireReady()
@@ -207,7 +207,7 @@ func TestMysqlDatabaseHostGrantRowsAreReadSeparately(t *testing.T) {
 		if privileges, _ := h.server.grantRow(mdbDatabase, mdbSupportUser, host); !slices.Equal(privileges, []string{"SELECT"}) {
 			t.Fatalf("host %s retains surplus: %v", host, privileges)
 		}
-		if len(h.server.restrictions[mdbDatabase][accountKey(mdbSupportUser, host)]) != 0 {
+		if len(h.server.Restrictions[mdbDatabase][accountKey(mdbSupportUser, host)]) != 0 {
 			t.Fatalf("host %s acquired a restriction from another host's row", host)
 		}
 	}

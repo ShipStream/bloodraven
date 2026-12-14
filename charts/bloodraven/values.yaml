@@ -131,6 +131,16 @@ extraVolumes: []
 # check that is wrong about a cluster, not a way to skip a CRD upgrade.
 crdCheck: enforce
 
+mysqlDatabase:
+  # -- Number of MysqlDatabase (tenant) CRs the operator reconciles in
+  # parallel, 1-64. After a failover every tenant of the group is checked on
+  # the new primary. More workers shorten a sweep that has to repair many
+  # tenants, but each one holds an admin connection to the primary and the
+  # repairs contend on MySQL's ACL lock, so past a few workers a repair-heavy
+  # sweep gets little faster while the primary does more work at once. Read-only
+  # verification hashes passwords on at most one core whatever this is set to.
+  maxConcurrentReconciles: 4
+
 # Leader election ensures safe single-writer semantics.
 leaderElection:
   # -- Enable leader election (strongly recommended). With it the Deployment

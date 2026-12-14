@@ -506,3 +506,62 @@ func TestTriageReportsAttributedCauses(t *testing.T) {
 		}
 	}
 }
+
+// TestTriageReportsTenantReceipts pins the tenant section of triage.sh: a
+// Ready MysqlDatabase whose receipt (status.activeSite, status.verifiedTime)
+// lags the group's active site or its last failover is listed as not yet
+// verified, PrimaryNotVerified tenants are listed, tenants of other groups
+// are not read, and a current tenant is not listed.
+func TestTriageReportsTenantReceipts(t *testing.T) {
+	e := newRuleEnv(t)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", "{}", false)
+	e.rule(t, `get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.activeSite}{"|"}{.status.lastFailover.time}`,
+		"dc2|2026-12-14T10:00:00Z", false)
+	// The jsonpath filter's brackets would be a glob bracket expression:
+	// match around them.
+	e.rule(t, `get mysqldatabases.shipstream.io -n orders -o jsonpath=*.spec.failoverGroupRef.name=="lion"*.status.verifiedTime}*`, strings.Join([]string{
+		"current|Ready|DatabaseReconciled|dc2|2026-12-14T10:00:07Z",
+		"old-site|Ready|DatabaseReconciled|dc1|2026-12-14T09:00:00Z",
+		"before-failover|Ready|DatabaseReconciled|dc2|2026-12-14T09:59:59Z",
+		"no-receipt|Ready|DatabaseReconciled|dc2|",
+		"waiting|Pending|PrimaryNotVerified|dc1|2026-12-14T09:00:00Z",
+		"refused|Failed|OwnerConflict||",
+	}, "\n")+"\n", false)
+	out, err := e.run(t, scriptPath("triage.sh"), "-n", "orders", "lion")
+	if err != nil {
+		t.Fatalf("triage.sh failed: %v\n%s", err, out)
+	}
+	section := out[strings.Index(out, "--- 10. Tenant Databases ---"):]
+	for _, want := range []string{
+		"MysqlDatabases: 6 (4 Ready)",
+		"Pending/PrimaryNotVerified",
+		"  waiting\n",
+		"Ready but not yet verified on the active site dc2 (last failover 2026-12-14T10:00:00Z): 3",
+		"  old-site activeSite=dc1 verifiedTime=2026-12-14T09:00:00Z",
+		"  before-failover activeSite=dc2 verifiedTime=2026-12-14T09:59:59Z",
+		"  no-receipt activeSite=dc2 verifiedTime=none",
+		"playbook 59",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("tenant section lacks %q:\n%s", want, section)
+		}
+	}
+	for _, notWant := range []string{"  current ", "  refused"} {
+		if strings.Contains(section, notWant) {
+			t.Errorf("tenant section lists %q:\n%s", notWant, section)
+		}
+	}
+}
+
+// Without tenants on the group the section says so and lists nothing.
+func TestTriageReportsNoTenants(t *testing.T) {
+	e := newRuleEnv(t)
+	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o json", "{}", false)
+	out, err := e.run(t, scriptPath("triage.sh"), "-n", "orders", "lion")
+	if err != nil {
+		t.Fatalf("triage.sh failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "--- 10. Tenant Databases ---\nNo MysqlDatabase on this group.") {
+		t.Errorf("tenant section without tenants:\n%s", out)
+	}
+}

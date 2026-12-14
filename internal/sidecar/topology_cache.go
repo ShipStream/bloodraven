@@ -37,6 +37,9 @@ type TopologySnapshot struct {
 	// from; 0 when it predates protocol 2, or was relayed by a peer that
 	// does. Only a protocol 2 view says anything by not demoting a site.
 	Protocol int `json:"protocol,omitempty"`
+	// DemoteToken is the ActiveSiteAnswer.DemoteToken of Demote (protocol
+	// 3); empty when Demote is, or when the answer predates protocol 3.
+	DemoteToken string `json:"demoteToken,omitempty"`
 	// AgeMs is set on the wire only: how long before the response the view
 	// was observed, on the sender's clock. Receivers prefer it to
 	// ObservedAt, which another node's clock skews.
