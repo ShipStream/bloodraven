@@ -78,9 +78,13 @@ type benchConfig struct {
 	Latency   string
 	Profile   fakemysql.Latency
 	Workers   int
-	Out       string
-	Seed      uint64
-	Timeout   time.Duration
+	// Outage is how long S9 keeps the new primary failing every query;
+	// StormWindow how long S10 counts reconciles of the failing tenants.
+	Outage      time.Duration
+	StormWindow time.Duration
+	Out         string
+	Seed        uint64
+	Timeout     time.Duration
 }
 
 func benchEnv(name, def string) string {
@@ -135,9 +139,15 @@ func benchLoadConfig(t *testing.T) benchConfig {
 	if cfg.Workers, err = strconv.Atoi(benchEnv("BENCH_WORKERS", strconv.Itoa(mysqlDatabaseMaxConcurrentReconciles))); err != nil {
 		t.Fatalf("BENCH_WORKERS=%q", os.Getenv("BENCH_WORKERS"))
 	}
-	if cfg.Workers != mysqlDatabaseMaxConcurrentReconciles {
-		t.Fatalf("BENCH_WORKERS=%d: the reconciler on this commit always runs %d workers (mysqlDatabaseMaxConcurrentReconciles) and has no setting to change it",
-			cfg.Workers, mysqlDatabaseMaxConcurrentReconciles)
+	if cfg.Workers < MysqlDatabaseConcurrentReconcilesMin || cfg.Workers > MysqlDatabaseConcurrentReconcilesMax {
+		t.Fatalf("BENCH_WORKERS=%d: want %d-%d (--mysqldatabase-max-concurrent-reconciles)",
+			cfg.Workers, MysqlDatabaseConcurrentReconcilesMin, MysqlDatabaseConcurrentReconcilesMax)
+	}
+	if cfg.Outage, err = time.ParseDuration(benchEnv("BENCH_OUTAGE", "6m")); err != nil {
+		t.Fatalf("BENCH_OUTAGE: %v", err)
+	}
+	if cfg.StormWindow, err = time.ParseDuration(benchEnv("BENCH_STORM_WINDOW", "60s")); err != nil {
+		t.Fatalf("BENCH_STORM_WINDOW: %v", err)
 	}
 	seed, err := strconv.ParseUint(benchEnv("BENCH_SEED", "1"), 10, 64)
 	if err != nil {
@@ -159,22 +169,25 @@ type benchMeta struct {
 	// path but tests, internal/testing, test/, Makefile, AGENTS.md,
 	// .gitignore); HarnessSHA the last commit that changed the harness;
 	// MeasuredSHA is HEAD.
-	ProductionSHA     string   `json:"productionSHA"`
-	HarnessSHA        string   `json:"harnessSHA"`
-	MeasuredSHA       string   `json:"measuredSHA"`
-	ProductionDirty   bool     `json:"productionTreeDirty"`
-	HarnessDirty      bool     `json:"harnessTreeDirty"`
-	GoVersion         string   `json:"goVersion"`
-	GOMAXPROCS        int      `json:"gomaxprocs"`
-	NumCPU            int      `json:"numCPU"`
-	KubeAPIServer     string   `json:"kubeAPIServer"`
-	Etcd              string   `json:"etcd"`
-	LatencyProfile    string   `json:"latencyProfile"`
-	DialDelayMs       float64  `json:"dialDelayMs"`
-	StatementDelayMs  float64  `json:"statementDelayMs"`
-	QueryDelayMs      float64  `json:"queryDelayMs"`
-	ACLSerialized     bool     `json:"aclStatementsSerialized"`
-	Workers           int      `json:"workers"`
+	ProductionSHA    string  `json:"productionSHA"`
+	HarnessSHA       string  `json:"harnessSHA"`
+	MeasuredSHA      string  `json:"measuredSHA"`
+	ProductionDirty  bool    `json:"productionTreeDirty"`
+	HarnessDirty     bool    `json:"harnessTreeDirty"`
+	GoVersion        string  `json:"goVersion"`
+	GOMAXPROCS       int     `json:"gomaxprocs"`
+	NumCPU           int     `json:"numCPU"`
+	KubeAPIServer    string  `json:"kubeAPIServer"`
+	Etcd             string  `json:"etcd"`
+	LatencyProfile   string  `json:"latencyProfile"`
+	DialDelayMs      float64 `json:"dialDelayMs"`
+	StatementDelayMs float64 `json:"statementDelayMs"`
+	QueryDelayMs     float64 `json:"queryDelayMs"`
+	ACLSerialized    bool    `json:"aclStatementsSerialized"`
+	Workers          int     `json:"workers"`
+	// CPUQuota is the BENCH_CPU_QUOTA profile the case ran under, empty
+	// without one.
+	CPUQuota          string   `json:"cpuQuota,omitempty"`
 	FixtureSeed       uint64   `json:"fixtureSeed"`
 	LoadAverageAtCase []string `json:"loadAverageAtCase,omitempty"`
 	CPUPressureAtCase string   `json:"cpuPressureAtCase,omitempty"`
@@ -280,15 +293,24 @@ type benchScenario struct {
 	ID   string
 	Name string
 	Run  func(c *benchCase) error
+	// Workers overrides BENCH_WORKERS for the scenario (0: BENCH_WORKERS).
+	Workers int
+	// Legacy seeds the Ready status a release without receipts wrote.
+	Legacy bool
 }
 
 var benchScenarios = []benchScenario{
-	{"S1", "startup over N Ready tenants", benchRunStartup},
-	{"S2", "unplanned lossless failover", func(c *benchCase) error { return benchRunFailover(c, false, false) }},
-	{"S3", "planned failover", benchRunPlanned},
-	{"S4", "lossy failover", func(c *benchCase) error { return benchRunFailover(c, true, false) }},
-	{"S5", "operator restart mid-sweep", func(c *benchCase) error { return benchRunFailover(c, false, true) }},
-	{"S6", "one tenant edit", benchRunEdit},
+	{ID: "S1", Name: "startup over N Ready tenants", Run: benchRunStartup},
+	{ID: "S2", Name: "unplanned lossless failover", Run: func(c *benchCase) error { return benchRunFailover(c, false, false) }},
+	{ID: "S3", Name: "planned failover", Run: benchRunPlanned},
+	{ID: "S4", Name: "lossy failover", Run: func(c *benchCase) error { return benchRunFailover(c, true, false) }},
+	{ID: "S5", Name: "operator restart mid-sweep", Run: func(c *benchCase) error { return benchRunFailover(c, false, true) }},
+	{ID: "S6", Name: "one tenant edit", Run: benchRunEdit},
+	{ID: "S7", Name: "upgrade over N legacy Ready tenants", Run: benchRunUpgrade, Legacy: true},
+	{ID: "S8", Name: "lossy failover at 8 workers", Run: func(c *benchCase) error { return benchRunFailover(c, true, false) }, Workers: 8},
+	{ID: "S8U", Name: "upgrade at 8 workers", Run: benchRunUpgrade, Legacy: true, Workers: 8},
+	{ID: "S9", Name: "failover with a 6-minute primary outage", Run: benchRunOutage},
+	{ID: "S10", Name: "shared-principal failure storm", Run: benchRunStorm},
 }
 
 func benchScenarioByID(id string) *benchScenario {
@@ -309,10 +331,16 @@ func TestTenantSweepBench(t *testing.T) {
 			`KUBEBUILDER_ASSETS="$("$(go env GOPATH)/bin/setup-envtest" use 1.36.2 -p path)"`)
 	}
 	cfg := benchLoadConfig(t)
+	reexeced, quotaNote := benchCPUQuota(t)
+	if reexeced {
+		return
+	}
 	// The operator's logs are encoded as in production (JSON, Info) and
 	// discarded, so their cost is in the window without their volume.
 	log.SetLogger(zap.New(zap.WriteTo(io.Discard), zap.UseDevMode(false)))
 	meta := benchCollectMeta(cfg)
+	meta.CPUQuota = quotaNote
+	meta.GOMAXPROCS = runtime.GOMAXPROCS(0)
 	out := benchOutDir(t, meta)
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		t.Fatal(err)
@@ -378,6 +406,7 @@ type benchCase struct {
 	opCancel    context.CancelFunc
 	opDone      chan error
 	depthOffset float64
+	workers     int
 }
 
 func benchRunCase(t *testing.T, cfg benchConfig, meta benchMeta, outDir string, sc *benchScenario, n, rep int) *benchResult {
@@ -399,7 +428,12 @@ func benchRunCase(t *testing.T, cfg benchConfig, meta benchMeta, outDir string, 
 		t: t, ctx: ctx, cfg: cfg, scenario: sc, n: n, res: res, outDir: outDir,
 		restCfg: restCfg, ns: "bench", rng: mathrand.New(mathrand.NewPCG(cfg.Seed, uint64(rep))),
 		api: benchNewAPICounter(), clientStats: benchNewClientStats(), obs: benchNewObserver(),
+		workers: cfg.Workers,
 	}
+	if sc.Workers != 0 {
+		c.workers = sc.Workers
+	}
+	res.Workers = c.workers
 	defer func() {
 		if err := c.stopOperator(); err != nil && res.Error == "" {
 			res.Error = "stop operator: " + err.Error()
@@ -529,6 +563,9 @@ func (c *benchCase) seed() error {
 				return err
 			}
 		}
+		// The real servers computed every stored hash when the password
+		// was set; the fake does it now, outside the window.
+		s.PrecomputeAuthStrings()
 	}
 	return nil
 }
@@ -550,7 +587,11 @@ func (c *benchCase) createTenant(tn *benchTenant, ready bool) error {
 	if !ready {
 		return nil
 	}
-	st, err := seedReadyStatus(cr, secrets[tn.OwnerSecret], secrets, c.fg, metav1.NewTime(time.Now()))
+	seed := seedReadyStatus
+	if c.scenario.Legacy {
+		seed = seedLegacyReadyStatus
+	}
+	st, err := seed(cr, secrets[tn.OwnerSecret], secrets, c.fg, metav1.NewTime(time.Now()))
 	if err != nil {
 		return err
 	}
@@ -593,6 +634,8 @@ func (c *benchCase) startOperator() error {
 		Scheme:   mgr.GetScheme(),
 		Recorder: mgr.GetEventRecorderFor("bloodraven-database"),
 		OpenDB:   c.cluster.Dialer(),
+
+		MaxConcurrentReconciles: c.workers,
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		return err
@@ -647,6 +690,8 @@ type benchWindow struct {
 	proc     benchProcessSample
 	profPath string
 	profFile *os.File
+	verify   benchVerifyCounts
+	heap     *benchHeapSampler
 }
 
 // openWindow starts every measurement immediately before the trigger.
@@ -671,6 +716,8 @@ func (c *benchCase) openWindow(expected []string, complete func(*v1beta1.MysqlDa
 		return nil, err
 	}
 	w.proc = benchSampleProcess()
+	w.verify = c.verifyCounts()
+	w.heap = benchStartHeapSampler()
 	w.start = time.Now()
 	w.expected = len(expected)
 	c.obs.start(w.start, expected, complete)
@@ -680,6 +727,8 @@ func (c *benchCase) openWindow(expected []string, complete func(*v1beta1.MysqlDa
 // closeWindow stops every measurement and fills the result.
 func (c *benchCase) closeWindow(w *benchWindow, end time.Time) {
 	proc := benchSampleProcess()
+	c.res.PeakHeapBytes = w.heap.stop()
+	c.res.Verify = c.verifyCounts().sub(w.verify)
 	pprof.StopCPUProfile()
 	_ = w.profFile.Close()
 	res := c.res
@@ -1249,6 +1298,19 @@ type benchResult struct {
 	Incorrect        int      `json:"incorrectFinalStates"`
 	IncorrectSamples []string `json:"incorrectSamples,omitempty"`
 
+	// Workers is the reconciler's MaxConcurrentReconciles for the case.
+	Workers int `json:"workers"`
+	// PeakHeapBytes is the largest live-heap sample (every 100 ms) in the
+	// window: operator, fake MySQL and harness together, so an upper bound
+	// on the operator's own peak.
+	PeakHeapBytes uint64 `json:"peakHeapBytes"`
+	// Verify are the tenant-verification counters over the window.
+	Verify benchVerifyCounts `json:"verification"`
+	// StormTenants is S10's number of failing tenants, and
+	// StormReconcilesPerTenant their reconciles each in the window.
+	StormTenants             int     `json:"stormTenants,omitempty"`
+	StormReconcilesPerTenant float64 `json:"stormReconcilesPerTenant,omitempty"`
+
 	LostStatements        int     `json:"lostStatements,omitempty"`
 	LossyTouchedTenants   int     `json:"lossyTouchedTenants,omitempty"`
 	RestartAfterCompleted int     `json:"restartAfterCompleted,omitempty"`
@@ -1306,13 +1368,17 @@ func benchWriteSummary(dir string) error {
 		meta := newest.Meta
 		fmt.Fprintf(&sb, "- Production SHA: `%s` (dirty: %t)\n- Harness SHA: `%s` (dirty: %t)\n- Measured SHA: `%s`\n",
 			meta.ProductionSHA, meta.ProductionDirty, meta.HarnessSHA, meta.HarnessDirty, meta.MeasuredSHA)
-		fmt.Fprintf(&sb, "- Go %s, GOMAXPROCS %d, %d CPUs; %s; %s\n- Workers %d; fixture seed %d\n\n",
+		fmt.Fprintf(&sb, "- Go %s, GOMAXPROCS %d, %d CPUs; %s; %s\n- Workers %d (BENCH_WORKERS; S8/S8U run 8); fixture seed %d\n",
 			meta.GoVersion, meta.GOMAXPROCS, meta.NumCPU, meta.KubeAPIServer, meta.Etcd, meta.Workers, meta.FixtureSeed)
+		if meta.CPUQuota != "" {
+			fmt.Fprintf(&sb, "- CPU quota: %s\n", meta.CPUQuota)
+		}
+		sb.WriteString("\n")
 	}
 	sb.WriteString("Each cell is the median across reps, with [min–max] when there is more than one rep. ")
 	sb.WriteString("See test/TENANT_SWEEP_BENCH.md for what every column includes and excludes.\n\n")
-	sb.WriteString("| Scenario | N | Latency | Reps | Wall s | p50 / p95 / p99 s | Left Ready | Max not Ready | API requests | Status patches | NS-wide Lists | List items | SQL mutations (target) | Dials (target) | Old-primary writes | CPU s | Operator CPU s | Alloc MB | Incorrect | Errors |\n")
-	sb.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	sb.WriteString("| Scenario | N | Latency | Workers | Reps | Wall s | p50 / p95 / p99 s | Left Ready | Max not Ready | API requests | Status patches | NS-wide Lists | List items | SQL mutations (target) | Dials (target) | Old-primary writes | CPU s | Operator CPU s | Alloc MB | Peak heap MB | Snapshots | Verified / drift / inconclusive / wait | Deferred peer wakes | Incorrect | Errors |\n")
+	sb.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, k := range keys {
 		rs := groups[k]
 		sort.Slice(rs, func(i, j int) bool { return rs[i].Rep < rs[j].Rep })
@@ -1330,8 +1396,12 @@ func benchWriteSummary(dir string) error {
 		if len(ok) > 0 && ok[0].OldPrimaryMutations != nil {
 			oldPrimary = col(func(r *benchResult) float64 { return float64(*r.OldPrimaryMutations) }, 0)
 		}
-		fmt.Fprintf(&sb, "| %s | %d | %s | %d | %s | %s / %s / %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %d |\n",
-			k.scenario, k.n, k.latency, len(rs),
+		workers := 0
+		if len(rs) > 0 {
+			workers = rs[0].Workers
+		}
+		fmt.Fprintf(&sb, "| %s | %d | %s | %d | %d | %s | %s / %s / %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s / %s / %s / %s | %s | %s | %d |\n",
+			k.scenario, k.n, k.latency, workers, len(rs),
 			col(func(r *benchResult) float64 { return r.WallSeconds }, 1),
 			col(func(r *benchResult) float64 { return r.Status.CompletionP50 }, 1),
 			col(func(r *benchResult) float64 { return r.Status.CompletionP95 }, 1),
@@ -1348,6 +1418,13 @@ func benchWriteSummary(dir string) error {
 			col(func(r *benchResult) float64 { return r.CPUSeconds }, 1),
 			col(func(r *benchResult) float64 { return r.Profile.OperatorSeconds }, 1),
 			col(func(r *benchResult) float64 { return float64(r.AllocBytes) / (1 << 20) }, 0),
+			col(func(r *benchResult) float64 { return float64(r.PeakHeapBytes) / (1 << 20) }, 0),
+			col(func(r *benchResult) float64 { return r.Verify.Snapshots }, 0),
+			col(func(r *benchResult) float64 { return r.Verify.Verified }, 0),
+			col(func(r *benchResult) float64 { return r.Verify.Drift }, 0),
+			col(func(r *benchResult) float64 { return r.Verify.Inconclusive }, 0),
+			col(func(r *benchResult) float64 { return r.Verify.Wait }, 0),
+			col(func(r *benchResult) float64 { return r.Verify.DeferredPeerWakes }, 0),
 			col(func(r *benchResult) float64 { return float64(r.Incorrect) }, 0),
 			errs)
 	}

@@ -609,30 +609,80 @@ func openAdminConnection(
 	return db, nil
 }
 
+// mysqlDialOptions are the connection settings of one kind of admin
+// session. Credentials and the address always come from
+// openAdminConnection; only timeouts and pool sizes differ.
+type mysqlDialOptions struct {
+	// connectTimeout bounds the TCP/TLS/auth handshake.
+	connectTimeout time.Duration
+	// readTimeout and writeTimeout bound one network read or write: a
+	// result set that streams for longer than readTimeout between packets
+	// is cut.
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+	maxOpen      int
+	maxIdle      int
+	maxLifetime  time.Duration
+}
+
+// interactiveDialOptions are the settings of every admin session except the
+// tenant verification snapshot: short statements, a small pool.
+var interactiveDialOptions = mysqlDialOptions{
+	connectTimeout: 5 * time.Second,
+	readTimeout:    5 * time.Second,
+	writeTimeout:   5 * time.Second,
+	maxOpen:        2,
+	maxIdle:        1,
+	maxLifetime:    30 * time.Second,
+}
+
+// bulkReadDialOptions are the settings of the tenant verification snapshot:
+// one session that streams SCHEMA_PRIVILEGES and mysql.user for a whole
+// group (hundreds of thousands of rows at 5,000 tenants), which today's 5 s
+// read timeout would cut. The statements themselves are bounded by their
+// own context deadlines.
+var bulkReadDialOptions = mysqlDialOptions{
+	connectTimeout: 5 * time.Second,
+	readTimeout:    30 * time.Second,
+	writeTimeout:   5 * time.Second,
+	maxOpen:        1,
+	maxIdle:        1,
+	maxLifetime:    60 * time.Second,
+}
+
+// openMySQLWith returns a dialer with opts. openAdminConnection takes it
+// like any other openMySQLFunc, so the credential assembly stays in one
+// place.
+func openMySQLWith(opts mysqlDialOptions) openMySQLFunc {
+	return func(user, password, addr, tlsConfigName string) (*sql.DB, error) {
+		cfg := mysqldriver.NewConfig()
+		cfg.User = user
+		cfg.Passwd = password
+		cfg.Net = "tcp"
+		cfg.Addr = addr
+		cfg.Timeout = opts.connectTimeout
+		cfg.ReadTimeout = opts.readTimeout
+		cfg.WriteTimeout = opts.writeTimeout
+		if tlsConfigName != "" {
+			cfg.TLSConfig = tlsConfigName
+		}
+		db, err := sql.Open("mysql", cfg.FormatDSN())
+		if err != nil {
+			return nil, err
+		}
+		db.SetMaxOpenConns(opts.maxOpen)
+		db.SetMaxIdleConns(opts.maxIdle)
+		db.SetConnMaxLifetime(opts.maxLifetime)
+		if err := db.Ping(); err != nil {
+			db.Close()
+			return nil, err
+		}
+		return db, nil
+	}
+}
+
 func openMySQL(user, password, addr, tlsConfigName string) (*sql.DB, error) {
-	cfg := mysqldriver.NewConfig()
-	cfg.User = user
-	cfg.Passwd = password
-	cfg.Net = "tcp"
-	cfg.Addr = addr
-	cfg.Timeout = 5 * time.Second
-	cfg.ReadTimeout = 5 * time.Second
-	cfg.WriteTimeout = 5 * time.Second
-	if tlsConfigName != "" {
-		cfg.TLSConfig = tlsConfigName
-	}
-	db, err := sql.Open("mysql", cfg.FormatDSN())
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(2)
-	db.SetMaxIdleConns(1)
-	db.SetConnMaxLifetime(30 * time.Second)
-	if err := db.Ping(); err != nil {
-		db.Close()
-		return nil, err
-	}
-	return db, nil
+	return openMySQLWith(interactiveDialOptions)(user, password, addr, tlsConfigName)
 }
 
 func escapeSingleQuotes(s string) string {

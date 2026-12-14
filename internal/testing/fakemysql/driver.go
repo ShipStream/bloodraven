@@ -161,6 +161,7 @@ func (c *conn) query(ctx context.Context, query string, args []driver.NamedValue
 			return nil, err
 		}
 	}
+	c.computeHashes(query, args)
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	return c.answerLocked(query, args)
@@ -168,6 +169,9 @@ func (c *conn) query(ctx context.Context, query string, args []driver.NamedValue
 
 func (c *conn) answerLocked(query string, args []driver.NamedValue) (*valueRows, error) {
 	s := c.server
+	if rows, ok, err := c.answerSnapshotLocked(query, args); ok {
+		return rows, err
+	}
 	connUser, connHost := splitAccountKey(c.account)
 	if strings.HasPrefix(query, "SELECT User, Host, COALESCE(JSON_EXTRACT(User_attributes, '$.Restrictions')") {
 		raw, err := s.restrictionsJSONLocked(c.account)

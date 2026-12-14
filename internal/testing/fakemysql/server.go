@@ -70,6 +70,21 @@ type Server struct {
 	ReadOnly                   bool
 	LowerCaseTableNames        int64
 	DefaultCollationForUTF8MB4 string
+	// DefaultPasswordLifetime is @@GLOBAL.default_password_lifetime in
+	// days (0: passwords never expire by age).
+	DefaultPasswordLifetime int64
+	// GlobalSQLMode and SessionSQLMode are @@GLOBAL.sql_mode and the
+	// @@SESSION.sql_mode every session starts with; empty means
+	// DefaultSQLMode. Under NO_BACKSLASH_ESCAPES a password literal's
+	// backslashes are stored as written.
+	GlobalSQLMode  string
+	SessionSQLMode string
+	// HashRounds is caching_sha2_password_digest_rounds; 0 means
+	// DefaultHashRounds.
+	HashRounds int
+	// Now is the server's clock (UNIX_TIMESTAMP(), password_last_changed);
+	// nil means time.Now.
+	Now func() time.Time
 
 	// StatementFault, when set, is consulted for every statement: a
 	// non-nil err is returned to the caller, after applying the statement
@@ -101,6 +116,10 @@ type Server struct {
 	// holding a privilege list for it, so DROP USER does not scan every
 	// row.
 	grantRowsByAccount map[string]map[string]struct{}
+	// accountMeta holds each account's mysql.user columns besides the
+	// password (verify.go).
+	accountMeta map[string]*accountMeta
+	saltCounter uint64
 
 	// statements records every statement executed, in order, across all
 	// connections, while retainStatements is set. statementTotal counts
@@ -239,6 +258,7 @@ func splitAccountKey(key string) (user, host string) {
 
 func (s *Server) setUserLocked(key, password string) {
 	s.users[key] = password
+	s.passwordSetLocked(key)
 	user, host := splitAccountKey(key)
 	hosts := s.accountsByUser[user]
 	if hosts == nil {
@@ -250,6 +270,7 @@ func (s *Server) setUserLocked(key, password string) {
 
 func (s *Server) deleteUserLocked(key string) {
 	delete(s.users, key)
+	delete(s.accountMeta, key)
 	user, host := splitAccountKey(key)
 	if hosts := s.accountsByUser[user]; hosts != nil {
 		delete(hosts, host)

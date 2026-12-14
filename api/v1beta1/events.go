@@ -1601,6 +1601,21 @@ const (
 	// step failed. Normal tenant reconciliation continues; see the
 	// privilege restriction recovery playbook.
 	EventTenantPrivilegeRestriction = "TenantPrivilegeRestriction"
+	// After a failover the tenant's state on the new primary did not
+	// match its declared state, and the operator re-applied it. The
+	// message names the failed post-conditions (schema, account, password,
+	// password age, limits, restriction, privileges) and the accounts,
+	// never a value. Once per repaired tenant per primary; a lossy
+	// failover is the usual cause, see the lossy failover playbook.
+	EventTenantRepairedAfterFailover = "TenantRepairedAfterFailover"
+	// A password contains a backslash and the primary's `sql_mode`
+	// includes `NO_BACKSLASH_ESCAPES`, under which the operator's
+	// rendering stores a different password than the Secret's. The
+	// tenant is re-applied at every failover and the stored password
+	// stays wrong; remove `NO_BACKSLASH_ESCAPES` from the global
+	// `sql_mode` or use a password without a backslash. Once per tenant
+	// per primary.
+	EventTenantPasswordUnverifiable = "TenantPasswordUnverifiable"
 	// The spec failed validation at reconcile time (for example an
 	// identifier or a username from a Secret that does not match the
 	// allowed pattern, or a MySQL system schema as `databaseName`). The CR

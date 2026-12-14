@@ -43,7 +43,12 @@ func (h *mdbHarness) setActiveSite(site string) {
 	if err := h.client.Get(context.Background(), types.NamespacedName{Namespace: mdbNamespace, Name: mdbGroupName}, &fg); err != nil {
 		h.t.Fatalf("get failover group: %v", err)
 	}
+	// Published as the operator's poll would after a promotion: the next
+	// topology generation, the site Writable with the identity of the
+	// server that answers there (single-server mode: always h.server).
 	fg.Status.ActiveSite = site
+	fg.Status.TopologyGeneration++
+	fg.Status.Sites = []v1beta1.SiteStatus{{Name: site, State: v1beta1.SiteStateWritable, ServerUUID: h.server.ServerUUID}}
 	if err := h.client.Status().Update(context.Background(), &fg); err != nil {
 		h.t.Fatalf("update failover group status: %v", err)
 	}
@@ -66,8 +71,8 @@ func TestMysqlDatabaseCreatedTimeStampedOnCreate(t *testing.T) {
 		t.Fatalf("databaseCreatedTime %s outside [%s, %s+1s]", got, before, after)
 	}
 
-	// A re-apply that finds the schema (a failover moves the hash) keeps
-	// the recorded time.
+	// A failover leads to a verification that finds the schema; the
+	// recorded time is kept.
 	old := metav1.NewTime(time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC))
 	h.setCreatedTime(&old)
 	h.setActiveSite("dc2")
@@ -76,7 +81,7 @@ func TestMysqlDatabaseCreatedTimeStampedOnCreate(t *testing.T) {
 		t.Fatalf("re-apply moved databaseCreatedTime to %v", mdb.Status.DatabaseCreatedTime)
 	}
 	if mdb := h.get(); mdb.Status.ActiveSite != "dc2" {
-		t.Fatalf("test premise broken: no re-apply (active site %q)", mdb.Status.ActiveSite)
+		t.Fatalf("test premise broken: not verified on the new site (active site %q)", mdb.Status.ActiveSite)
 	}
 
 	// The schema vanished: the re-apply re-creates it and records the new

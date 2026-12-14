@@ -507,43 +507,9 @@ func TestMysqlDatabaseDeletePolicyDropsDatabaseButNotSharedUsers(t *testing.T) {
 	}
 }
 
-// TestMysqlDatabaseReappliesAfterFailover is the reason the group watch
-// exists: grants replicate, but a CR must not report Ready against a stale
-// primary.
-func TestMysqlDatabaseReappliesAfterFailover(t *testing.T) {
-	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-
-	h.reconcile()
-	h.requireReady()
-	if addr := h.server.lastDialedAddr(); !strings.Contains(addr, "dc1") {
-		t.Fatalf("first apply dialed %q, want the dc1 primary", addr)
-	}
-	before := h.server.statementCount()
-
-	// Promote dc2.
-	var fg v1beta1.MysqlFailoverGroup
-	key := types.NamespacedName{Namespace: mdbNamespace, Name: mdbGroupName}
-	if err := h.client.Get(context.Background(), key, &fg); err != nil {
-		t.Fatalf("get failover group: %v", err)
-	}
-	fg.Status.ActiveSite = "dc2"
-	if err := h.client.Status().Update(context.Background(), &fg); err != nil {
-		t.Fatalf("update failover group status: %v", err)
-	}
-
-	h.reconcile()
-
-	mdb := h.requireReady()
-	if mdb.Status.ActiveSite != "dc2" {
-		t.Fatalf("status.activeSite = %q, want dc2", mdb.Status.ActiveSite)
-	}
-	if addr := h.server.lastDialedAddr(); !strings.Contains(addr, "dc2") {
-		t.Fatalf("re-apply dialed %q, want the dc2 primary", addr)
-	}
-	if extra := h.server.statementsSince(before); len(extra) == 0 {
-		t.Fatal("failover did not trigger a re-apply against the new primary")
-	}
-}
+// The failover behaviour (verification on the new primary, repair of a
+// lossy one) is covered in mysqldatabase_verify_test.go, starting with
+// TestMysqlDatabaseVerifiesAfterFailover.
 
 // TestMysqlDatabasePendingDuringPlannedFailover proves the fencing back-off
 // is Pending, not an error, and that it does not dial the fenced primary.

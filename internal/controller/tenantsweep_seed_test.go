@@ -295,17 +295,49 @@ func benchSiteAddr(ns, site string) string {
 
 // seedReadyStatus returns the status the reconciler's Ready stamp writes
 // for mdb on this commit: the full-path stamp after a successful apply on
-// fg's active site. ownerSecret and userSecrets must be the stored objects
-// (their UID and resourceVersion are hashed); userSecrets is keyed by
-// Secret name. createdAt stands in for status.databaseCreatedTime, which
-// the reconciler takes from the clock.
+// fg's active site, with the receipt (verifiedEpoch, verifiedTime) of fg's
+// authority when it is settled. ownerSecret and userSecrets must be the
+// stored objects (their UID and resourceVersion are hashed); userSecrets
+// is keyed by Secret name. createdAt stands in for
+// status.databaseCreatedTime and status.verifiedTime, which the reconciler
+// takes from the clock.
 func seedReadyStatus(mdb *v1beta1.MysqlDatabase, ownerSecret *corev1.Secret, userSecrets map[string]*corev1.Secret,
 	fg *v1beta1.MysqlFailoverGroup, createdAt metav1.Time) (v1beta1.MysqlDatabaseStatus, error) {
+	st, users, err := seedReadyStatusBase(mdb, ownerSecret, userSecrets, fg, createdAt)
+	if err != nil {
+		return st, err
+	}
+	if st.LastAppliedHash, err = computeDatabaseHash(mdb, ownerSecret, users, fg); err != nil {
+		return st, err
+	}
+	if a := computeTenantAuthority(fg, createdAt.Time); a.settled {
+		st.VerifiedEpoch = a.epoch
+		verified := createdAt
+		st.VerifiedTime = &verified
+	}
+	return st, nil
+}
+
+// seedLegacyReadyStatus is the Ready stamp of a release before verified
+// sweeps (render version 5): the 16-digit hash that includes the active
+// site, and no receipt. The upgrade scenario (S7) seeds it.
+func seedLegacyReadyStatus(mdb *v1beta1.MysqlDatabase, ownerSecret *corev1.Secret, userSecrets map[string]*corev1.Secret,
+	fg *v1beta1.MysqlFailoverGroup, createdAt metav1.Time) (v1beta1.MysqlDatabaseStatus, error) {
+	st, users, err := seedReadyStatusBase(mdb, ownerSecret, userSecrets, fg, createdAt)
+	if err != nil {
+		return st, err
+	}
+	st.LastAppliedHash, err = computeLegacyDatabaseHashV5(mdb, ownerSecret, users, fg, fg.Status.ActiveSite)
+	return st, err
+}
+
+func seedReadyStatusBase(mdb *v1beta1.MysqlDatabase, ownerSecret *corev1.Secret, userSecrets map[string]*corev1.Secret,
+	fg *v1beta1.MysqlFailoverGroup, createdAt metav1.Time) (v1beta1.MysqlDatabaseStatus, []tenantUserInput, error) {
 	users := make([]tenantUserInput, 0, len(mdb.Spec.Users))
 	for _, entry := range mdb.Spec.Users {
 		secret := userSecrets[entry.SecretName]
 		if secret == nil {
-			return v1beta1.MysqlDatabaseStatus{}, fmt.Errorf("users[] Secret %q not supplied", entry.SecretName)
+			return v1beta1.MysqlDatabaseStatus{}, nil, fmt.Errorf("users[] Secret %q not supplied", entry.SecretName)
 		}
 		users = append(users, tenantUserInput{
 			entry:    entry,
@@ -314,10 +346,6 @@ func seedReadyStatus(mdb *v1beta1.MysqlDatabase, ownerSecret *corev1.Secret, use
 			hosts:    entry.EffectiveHosts(),
 			secret:   secret,
 		})
-	}
-	hash, err := computeDatabaseHash(mdb, ownerSecret, users, fg)
-	if err != nil {
-		return v1beta1.MysqlDatabaseStatus{}, err
 	}
 	ownerUser := string(ownerSecret.Data["username"])
 	applied := []string{ownerUser}
@@ -336,7 +364,6 @@ func seedReadyStatus(mdb *v1beta1.MysqlDatabase, ownerSecret *corev1.Secret, use
 		AppliedGrants:       applied,
 		AppliedUsers:        readyAppliedUsers(users),
 		ActiveSite:          fg.Status.ActiveSite,
-		LastAppliedHash:     hash,
 		Message:             message,
 		Conditions: []metav1.Condition{{
 			Type:               v1beta1.ConditionReady,
@@ -346,7 +373,7 @@ func seedReadyStatus(mdb *v1beta1.MysqlDatabase, ownerSecret *corev1.Secret, use
 			Reason:             v1beta1.ReasonDatabaseReconciled,
 			Message:            message,
 		}},
-	}, nil
+	}, users, nil
 }
 
 // benchStatusWithoutTimes blanks the clock-derived fields of a status, the
@@ -355,6 +382,9 @@ func benchStatusWithoutTimes(st v1beta1.MysqlDatabaseStatus) v1beta1.MysqlDataba
 	out := *st.DeepCopy()
 	if out.DatabaseCreatedTime != nil {
 		out.DatabaseCreatedTime = &metav1.Time{}
+	}
+	if out.VerifiedTime != nil {
+		out.VerifiedTime = &metav1.Time{}
 	}
 	for i := range out.Conditions {
 		out.Conditions[i].LastTransitionTime = metav1.Time{}
@@ -392,8 +422,16 @@ func TestTenantSweepSeedFidelity(t *testing.T) {
 	if err := v1beta1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	cluster := fakemysql.NewCluster()
+	applied := benchNewServer(cluster, "applied")
+	cluster.Route(benchSiteAddr(ns, benchSiteA), applied)
+
+	// A settled authority, so the reconciled tenants carry receipts and
+	// the seeded ones must too.
 	fg := benchGroup(ns)
 	fg.Status.ActiveSite = benchSiteA
+	fg.Status.TopologyGeneration = 1
+	fg.Status.Sites = []v1beta1.SiteStatus{{Name: benchSiteA, State: v1beta1.SiteStateWritable, ServerUUID: applied.ServerUUID}}
 	objs := []client.Object{fg, benchOperatorSecret(ns)}
 	for _, tn := range tenants {
 		cr := tn.CR(ns)
@@ -409,9 +447,6 @@ func TestTenantSweepSeedFidelity(t *testing.T) {
 		WithObjects(objs...).
 		Build()
 
-	cluster := fakemysql.NewCluster()
-	applied := benchNewServer(cluster, "applied")
-	cluster.Route(benchSiteAddr(ns, benchSiteA), applied)
 	r := &MysqlDatabaseReconciler{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(1024), OpenDB: cluster.Dialer()}
 
 	ctx := context.Background()
@@ -456,6 +491,9 @@ func TestTenantSweepSeedFidelity(t *testing.T) {
 		want, err := seedReadyStatus(&got, secrets[tn.OwnerSecret], secrets, &storedFG, now)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if got.Status.VerifiedEpoch == "" {
+			t.Errorf("%s: the reconciled tenant has no receipt; the fidelity check would not cover it", tn.Name)
 		}
 		if gotNorm, wantNorm := benchStatusWithoutTimes(got.Status), benchStatusWithoutTimes(want); !reflect.DeepEqual(gotNorm, wantNorm) {
 			t.Errorf("%s (%s): seeded status differs from the reconciled one\nreconciled: %+v\nseeded:     %+v", tn.Name, tn.Kind, gotNorm, wantNorm)

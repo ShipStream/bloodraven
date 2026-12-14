@@ -381,12 +381,18 @@ const (
 	ReasonPlannedFailoverInProgress = "PlannedFailoverInProgress"
 	ReasonPreExistingOwnerUser      = "PreExistingOwnerUser"
 	ReasonPreExistingUser           = "PreExistingUser"
-	ReasonPrimaryUnavailable        = "PrimaryUnavailable"
-	ReasonRestoreInProgress         = "RestoreInProgress"
-	ReasonUserClaimedBySibling      = "UserClaimedBySibling"
-	ReasonUserReserved              = "UserReserved"
-	ReasonUserSecretIncomplete      = "UserSecretIncomplete"
-	ReasonUserSecretMissing         = "UserSecretMissing"
+	// ReasonPrimaryNotVerified keeps a MysqlDatabase Pending when its
+	// applied state could not be verified on a new primary within the
+	// verification bound after a failover (the primary stayed unreachable,
+	// read-only or unsettled). Only the verification bound and ceiling set
+	// it, so it is distinguishable from an apply-time PrimaryUnavailable.
+	ReasonPrimaryNotVerified   = "PrimaryNotVerified"
+	ReasonPrimaryUnavailable   = "PrimaryUnavailable"
+	ReasonRestoreInProgress    = "RestoreInProgress"
+	ReasonUserClaimedBySibling = "UserClaimedBySibling"
+	ReasonUserReserved         = "UserReserved"
+	ReasonUserSecretIncomplete = "UserSecretIncomplete"
+	ReasonUserSecretMissing    = "UserSecretMissing"
 )
 
 // MysqlStandbyCluster condition reasons.

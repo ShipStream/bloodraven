@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/metrics"
 )
 
 // mdbPeerHandler is the peer MysqlDatabase watch: when one CR's claims
@@ -124,6 +125,7 @@ func symmetricDifference(a, b []string) []string {
 type peerWakes struct {
 	ns     string
 	self   string
+	group  string
 	reader client.Reader
 	ctx    context.Context
 	wake   map[string]bool // name -> exempt
@@ -225,7 +227,7 @@ func (w *peerWakes) change(o, n mdbPeerKeys) {
 }
 
 func (h *mdbPeerHandler) newWakes(ctx context.Context, m *v1beta1.MysqlDatabase) *peerWakes {
-	return &peerWakes{ctx: ctx, ns: m.Namespace, self: m.Name, reader: h.reader, wake: map[string]bool{}}
+	return &peerWakes{ctx: ctx, ns: m.Namespace, self: m.Name, group: m.Spec.FailoverGroupRef.Name, reader: h.reader, wake: map[string]bool{}}
 }
 
 // Create implements handler.TypedEventHandler.
@@ -331,6 +333,7 @@ func (h *mdbPeerHandler) dispatch(ctx context.Context, q workqueue.TypedRateLimi
 			if at, ok := h.retryAt[key]; ok && at.After(now) {
 				log.FromContext(ctx).V(1).Info("deferred peer wake to the tenant's retry time",
 					"mysqldatabase", key, "after", at.Sub(now).Round(time.Millisecond))
+				metrics.MysqlDatabasePeerWakesDeferredTotal.WithLabelValues(w.ns, w.group).Inc()
 				q.AddAfter(req, at.Sub(now))
 				continue
 			}

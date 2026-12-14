@@ -215,7 +215,7 @@ func (s *Server) applyLocked(stmt string) error {
 	case reCreateDatabase.MatchString(stmt):
 		m := reCreateDatabase.FindStringSubmatch(stmt)
 		if _, exists := s.Databases[m[1]]; !exists {
-			s.Databases[m[1]] = m[2] + "/" + Collation(m[2], m[3])
+			s.Databases[m[1]] = m[2] + "/" + s.collationLocked(m[2], m[3])
 		}
 		return nil
 
@@ -224,12 +224,12 @@ func (s *Server) applyLocked(stmt string) error {
 		if _, exists := s.Databases[m[1]]; !exists {
 			return fmt.Errorf("fake mysql: ALTER DATABASE on nonexistent database %q", m[1])
 		}
-		s.Databases[m[1]] = m[2] + "/" + Collation(m[2], m[3])
+		s.Databases[m[1]] = m[2] + "/" + s.collationLocked(m[2], m[3])
 		return nil
 
 	case reCreateUser.MatchString(stmt):
 		m := reCreateUser.FindStringSubmatch(stmt)
-		accounts, err := ParseAccountAuthList(m[1])
+		accounts, err := s.parseAccountAuthListLocked(m[1])
 		if err != nil {
 			return err
 		}
@@ -243,7 +243,7 @@ func (s *Server) applyLocked(stmt string) error {
 
 	case reAlterUserWith.MatchString(stmt):
 		m := reAlterUserWith.FindStringSubmatch(stmt)
-		accounts, err := ParseAccountAuthList(m[1])
+		accounts, err := s.parseAccountAuthListLocked(m[1])
 		if err != nil {
 			return err
 		}
@@ -259,7 +259,7 @@ func (s *Server) applyLocked(stmt string) error {
 
 	case reAlterUser.MatchString(stmt):
 		m := reAlterUser.FindStringSubmatch(stmt)
-		accounts, err := ParseAccountAuthList(m[1])
+		accounts, err := s.parseAccountAuthListLocked(m[1])
 		if err != nil {
 			return err
 		}
@@ -425,6 +425,21 @@ func (s *Server) restrictionsJSONLocked(key string) ([]byte, error) {
 		}
 	}
 	return json.Marshal(restrictions)
+}
+
+// parseAccountAuthListLocked is ParseAccountAuthList under the session's
+// sql_mode: with NO_BACKSLASH_ESCAPES a backslash in a password literal is
+// stored as written, so the reconciler's doubled backslashes stay doubled.
+func (s *Server) parseAccountAuthListLocked(list string) ([]Account, error) {
+	accounts, err := ParseAccountAuthList(list)
+	if err != nil || !sqlModeHas(s.sqlModeLocked(true), "NO_BACKSLASH_ESCAPES") {
+		return accounts, err
+	}
+	raw := reAccountAuth.FindAllStringSubmatch(list, -1)
+	for i := range accounts {
+		accounts[i].Password = strings.ReplaceAll(raw[i][3], "''", "'")
+	}
+	return accounts, nil
 }
 
 // unescape reverses the reconciler's escapeSingleQuotes so the model
