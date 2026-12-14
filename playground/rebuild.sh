@@ -164,7 +164,15 @@ if command -v k3d >/dev/null 2>&1 && k3d cluster list 2>/dev/null | grep -q .; t
 elif command -v minikube >/dev/null 2>&1 && minikube status >/dev/null 2>&1; then
   info "Minikube detected — images should already be in minikube's docker."
 elif command -v kind >/dev/null 2>&1 && kind get clusters 2>/dev/null | grep -q .; then
-  KIND_CLUSTER=$(kind get clusters 2>/dev/null | head -1)
+  # Prefer the cluster kubectl is currently pointing at (kind contexts are
+  # named "kind-<cluster>"), as for k3d above: on a host with several kind
+  # clusters the first one listed is usually someone else's.
+  KIND_CTX=$(kubectl config current-context 2>/dev/null || echo "")
+  if [[ "$KIND_CTX" == kind-* ]] && kind get clusters 2>/dev/null | grep -qx "${KIND_CTX#kind-}"; then
+    KIND_CLUSTER="${KIND_CTX#kind-}"
+  else
+    KIND_CLUSTER=$(kind get clusters 2>/dev/null | head -1)
+  fi
   info "Loading ${#IMAGES[@]} image(s) into kind cluster '$KIND_CLUSTER'..."
   if [[ "$RUNTIME" == "podman" ]]; then
     podman_save
