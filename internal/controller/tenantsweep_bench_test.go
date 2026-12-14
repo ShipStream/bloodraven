@@ -31,10 +31,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -44,7 +47,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -85,6 +87,12 @@ type benchConfig struct {
 	Out         string
 	Seed        uint64
 	Timeout     time.Duration
+	// CPUQuota is BENCH_CPU_QUOTA (a systemd CPUQuota= value such as
+	// 50%), empty without one.
+	CPUQuota string
+	// OnlyRep, when not 0, runs only that rep (benchOnlyRepEnv, set for a
+	// CPU-quota child).
+	OnlyRep int
 }
 
 func benchEnv(name, def string) string {
@@ -157,7 +165,22 @@ func benchLoadConfig(t *testing.T) benchConfig {
 	if cfg.Timeout, err = time.ParseDuration(benchEnv("BENCH_CASE_TIMEOUT", "45m")); err != nil {
 		t.Fatalf("BENCH_CASE_TIMEOUT: %v", err)
 	}
+	cfg.CPUQuota = benchEnv("BENCH_CPU_QUOTA", "")
+	if v := benchEnv(benchOnlyRepEnv, ""); v != "" {
+		if cfg.OnlyRep, err = strconv.Atoi(v); err != nil || cfg.OnlyRep < 1 {
+			t.Fatalf("%s=%q", benchOnlyRepEnv, v)
+		}
+	}
 	return cfg
+}
+
+// benchCaseName is the base name of a case's result and profile files.
+func benchCaseName(id string, n int, latency, quota string, rep int) string {
+	name := fmt.Sprintf("%s-n%d-%s", id, n, latency)
+	if quota != "" {
+		name += "-quota" + strings.TrimSuffix(quota, "%")
+	}
+	return fmt.Sprintf("%s-rep%d", name, rep)
 }
 
 // ---------------------------------------------------------------------------
@@ -185,9 +208,12 @@ type benchMeta struct {
 	QueryDelayMs     float64 `json:"queryDelayMs"`
 	ACLSerialized    bool    `json:"aclStatementsSerialized"`
 	Workers          int     `json:"workers"`
-	// CPUQuota is the BENCH_CPU_QUOTA profile the case ran under, empty
-	// without one.
+	// CPUQuota is the BENCH_CPU_QUOTA the case ran under, empty without
+	// one, and CPUMax the cgroup v2 cpu.max of the scope it ran in. The
+	// quota holds the operator, the in-process fake MySQL and the harness;
+	// the API server and etcd run outside it.
 	CPUQuota          string   `json:"cpuQuota,omitempty"`
+	CPUMax            string   `json:"cpuMax,omitempty"`
 	FixtureSeed       uint64   `json:"fixtureSeed"`
 	LoadAverageAtCase []string `json:"loadAverageAtCase,omitempty"`
 	CPUPressureAtCase string   `json:"cpuPressureAtCase,omitempty"`
@@ -313,6 +339,17 @@ var benchScenarios = []benchScenario{
 	{ID: "S10", Name: "shared-principal failure storm", Run: benchRunStorm},
 }
 
+// benchScenarioOrder is the scenario's position in benchScenarios (S2
+// before S10), or past the end for an id this harness does not know.
+func benchScenarioOrder(id string) int {
+	for i := range benchScenarios {
+		if benchScenarios[i].ID == id {
+			return i
+		}
+	}
+	return len(benchScenarios)
+}
+
 func benchScenarioByID(id string) *benchScenario {
 	for i := range benchScenarios {
 		if benchScenarios[i].ID == id {
@@ -331,26 +368,33 @@ func TestTenantSweepBench(t *testing.T) {
 			`KUBEBUILDER_ASSETS="$("$(go env GOPATH)/bin/setup-envtest" use 1.36.2 -p path)"`)
 	}
 	cfg := benchLoadConfig(t)
-	reexeced, quotaNote := benchCPUQuota(t)
-	if reexeced {
-		return
-	}
-	// The operator's logs are encoded as in production (JSON, Info) and
-	// discarded, so their cost is in the window without their volume.
-	log.SetLogger(zap.New(zap.WriteTo(io.Discard), zap.UseDevMode(false)))
 	meta := benchCollectMeta(cfg)
-	meta.CPUQuota = quotaNote
-	meta.GOMAXPROCS = runtime.GOMAXPROCS(0)
 	out := benchOutDir(t, meta)
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("tenant-sweep bench: sizes %v, scenarios %v, %d rep(s), latency %s, output %s", cfg.Sizes, cfg.Scenarios, cfg.Reps, cfg.Latency, out)
+	if cfg.CPUQuota != "" && os.Getenv(benchQuotaChildEnv) == "" {
+		benchRunUnderQuota(t, cfg, out)
+		return
+	}
+	if cfg.CPUQuota != "" {
+		meta.CPUQuota, meta.CPUMax = cfg.CPUQuota, benchQuotaInEffect(t, cfg.CPUQuota)
+	}
+	// The operator's logs are encoded as in production (JSON, Info) and
+	// discarded, so their cost is in the window without their volume;
+	// benchLogSink counts the snapshot records on the way.
+	log.SetLogger(logr.New(benchLogSink{zap.New(zap.WriteTo(io.Discard), zap.UseDevMode(false)).GetSink()}))
+	t.Logf("tenant-sweep bench: sizes %v, scenarios %v, %d rep(s), latency %s, GOMAXPROCS %d, output %s",
+		cfg.Sizes, cfg.Scenarios, cfg.Reps, cfg.Latency, meta.GOMAXPROCS, out)
+	firstRep, lastRep := 1, cfg.Reps
+	if cfg.OnlyRep != 0 {
+		firstRep, lastRep = cfg.OnlyRep, cfg.OnlyRep
+	}
 	for _, n := range cfg.Sizes {
 		for _, id := range cfg.Scenarios {
-			for rep := 1; rep <= cfg.Reps; rep++ {
+			for rep := firstRep; rep <= lastRep; rep++ {
 				res := benchRunCase(t, cfg, meta, out, benchScenarioByID(id), n, rep)
-				path := filepath.Join(out, fmt.Sprintf("%s-n%d-%s-rep%d.json", id, n, cfg.Latency, rep))
+				path := filepath.Join(out, benchCaseName(id, n, cfg.Latency, cfg.CPUQuota, rep)+".json")
 				raw, err := json.MarshalIndent(res, "", "  ")
 				if err != nil {
 					t.Fatal(err)
@@ -390,9 +434,12 @@ type benchCase struct {
 	scheme  *k8sruntime.Scheme
 	// fx is the fixture client: seeding, triggers and the scenario's
 	// writes. It has its own transport and is not counted.
-	fx      client.Client
-	ns      string
+	fx client.Client
+	ns string
+	// fg is the group as the harness last wrote it (setGroup), and epoch
+	// its authority epoch: the receipt a converged tenant carries.
 	fg      *v1beta1.MysqlFailoverGroup
+	epoch   atomic.Value
 	tenants []*benchTenant
 	rng     *mathrand.Rand
 
@@ -415,11 +462,7 @@ func benchRunCase(t *testing.T, cfg benchConfig, meta benchMeta, outDir string, 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout)
 	defer cancel()
 
-	env := &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
-		ErrorIfCRDPathMissing: true,
-	}
-	restCfg, err := env.Start()
+	restCfg, stopControlPlane, err := benchControlPlane()
 	if err != nil {
 		res.Error = "start envtest: " + err.Error()
 		return res
@@ -438,7 +481,7 @@ func benchRunCase(t *testing.T, cfg benchConfig, meta benchMeta, outDir string, 
 		if err := c.stopOperator(); err != nil && res.Error == "" {
 			res.Error = "stop operator: " + err.Error()
 		}
-		if err := env.Stop(); err != nil {
+		if err := stopControlPlane(); err != nil {
 			t.Logf("stop envtest: %v", err)
 		}
 	}()
@@ -549,10 +592,11 @@ func (c *benchCase) seed() error {
 		},
 		LastFailover: &v1beta1.FailoverRecord{FailoverRecordRef: v1beta1.FailoverRecordRef{Time: &now, Target: benchSiteA, Sequence: 1}},
 	}
+	benchSetGroupReady(&fg.Status, metav1.ConditionTrue, v1beta1.ReasonHealthy, "healthy")
 	if err := c.fx.Status().Update(ctx, fg); err != nil {
 		return fmt.Errorf("group status: %w", err)
 	}
-	c.fg = fg
+	c.setGroup(fg)
 	c.tenants = benchFixtures(c.n, c.cfg.Seed)
 	if err := benchParallel(len(c.tenants), 32, func(i int) error { return c.createTenant(c.tenants[i], true) }); err != nil {
 		return err
@@ -695,14 +739,17 @@ type benchWindow struct {
 }
 
 // openWindow starts every measurement immediately before the trigger.
-func (c *benchCase) openWindow(expected []string, complete func(*v1beta1.MysqlDatabase) bool) (*benchWindow, error) {
+// complete is the scenario's convergence predicate; readyOn, when not nil,
+// the 5f0aca8f harness's predicate for the same scenario (see
+// benchObserver.start).
+func (c *benchCase) openWindow(expected []string, complete, readyOn func(*v1beta1.MysqlDatabase) bool) (*benchWindow, error) {
 	runtime.GC()
 	w := &benchWindow{
 		api:    c.api.snapshot(),
 		client: c.clientStats.snapshot(),
 		sql:    map[string]fakemysql.Counters{benchSiteA: c.a.Counters(), benchSiteB: c.b.Counters()},
 	}
-	w.profPath = filepath.Join(c.outDir, fmt.Sprintf("%s-n%d-%s-rep%d.cpu.pprof", c.scenario.ID, c.n, c.cfg.Latency, c.res.Rep))
+	w.profPath = filepath.Join(c.outDir, benchCaseName(c.scenario.ID, c.n, c.cfg.Latency, c.cfg.CPUQuota, c.res.Rep)+".cpu.pprof")
 	f, err := os.Create(w.profPath)
 	if err != nil {
 		return nil, err
@@ -720,7 +767,7 @@ func (c *benchCase) openWindow(expected []string, complete func(*v1beta1.MysqlDa
 	w.heap = benchStartHeapSampler()
 	w.start = time.Now()
 	w.expected = len(expected)
-	c.obs.start(w.start, expected, complete)
+	c.obs.start(w.start, expected, complete, readyOn)
 	return w, nil
 }
 
@@ -835,8 +882,25 @@ func (c *benchCase) desired() []fakemysql.Tenant {
 	return out
 }
 
+// benchReadyOn is the convergence predicate of the harness that measured
+// the "before" commit (5f0aca8f, which had no receipts): Ready with
+// status.activeSite on site. It is kept as each window's readyOn, so
+// before and after compare (benchStatusStats.ReadyWithoutReceipt).
 func benchReadyOn(site string) func(*v1beta1.MysqlDatabase) bool {
 	return func(m *v1beta1.MysqlDatabase) bool { return benchIsReady(m) && m.Status.ActiveSite == site }
+}
+
+// readyWithReceipt is the convergence predicate (plan 6.3 step 6): Ready
+// on site with the receipt of the authority the harness last published
+// (status.verifiedEpoch equal to computeTenantAuthority's epoch of the
+// group as last written). A tenant stamped Ready without that receipt has
+// not converged.
+func (c *benchCase) readyWithReceipt(site string) func(*v1beta1.MysqlDatabase) bool {
+	ready := benchReadyOn(site)
+	return func(m *v1beta1.MysqlDatabase) bool {
+		e := c.targetEpoch()
+		return ready(m) && e != "" && m.Status.VerifiedEpoch == e
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -853,9 +917,27 @@ func (c *benchCase) updateGroupStatus(mutate func(st *v1beta1.MysqlFailoverGroup
 		if err := c.fx.Status().Update(c.ctx, &fg); err != nil {
 			return err
 		}
-		c.fg = &fg
+		c.setGroup(&fg)
 		return nil
 	})
+}
+
+// setGroup records fg as the group the harness last wrote. Its authority
+// epoch becomes the receipt converged tenants must carry; when it changes,
+// tenants whose latest state already carries it are completed now
+// (benchObserver.recheck).
+func (c *benchCase) setGroup(fg *v1beta1.MysqlFailoverGroup) {
+	c.fg = fg
+	epoch := computeTenantAuthority(fg, time.Now()).epoch
+	if prev, _ := c.epoch.Load().(string); prev != epoch {
+		c.epoch.Store(epoch)
+		c.obs.recheck()
+	}
+}
+
+func (c *benchCase) targetEpoch() string {
+	e, _ := c.epoch.Load().(string)
+	return e
 }
 
 func benchSetSite(st *v1beta1.MysqlFailoverGroupStatus, name string, state v1beta1.SiteState, uuid string) {
@@ -868,6 +950,12 @@ func benchSetSite(st *v1beta1.MysqlFailoverGroupStatus, name string, state v1bet
 			return
 		}
 	}
+}
+
+// benchSetGroupReady sets the group's Ready condition as the topology
+// manager's poll writes it.
+func benchSetGroupReady(st *v1beta1.MysqlFailoverGroupStatus, status metav1.ConditionStatus, reason, message string) {
+	meta.SetStatusCondition(&st.Conditions, metav1.Condition{Type: v1beta1.ConditionReady, Status: status, Reason: reason, Message: message})
 }
 
 // promoteRecord applies the topology manager's record of a promotion of B:
@@ -888,7 +976,7 @@ func benchPromoteRecord(st *v1beta1.MysqlFailoverGroupStatus, at metav1.Time) {
 // ---------------------------------------------------------------------------
 
 func benchRunStartup(c *benchCase) error {
-	w, err := c.openWindow(c.names(), benchReadyOn(benchSiteA))
+	w, err := c.openWindow(c.names(), c.readyWithReceipt(benchSiteA), benchReadyOn(benchSiteA))
 	if err != nil {
 		return err
 	}
@@ -922,7 +1010,7 @@ func benchRunFailover(c *benchCase, lossy, restart bool) error {
 			return err
 		}
 	}
-	w, err := c.openWindow(c.names(), benchReadyOn(benchSiteB))
+	w, err := c.openWindow(c.names(), c.readyWithReceipt(benchSiteB), benchReadyOn(benchSiteB))
 	if err != nil {
 		return err
 	}
@@ -1075,7 +1163,7 @@ func benchRunPlanned(c *benchCase) error {
 	if err := c.baseline(); err != nil {
 		return err
 	}
-	w, err := c.openWindow(c.names(), benchReadyOn(benchSiteB))
+	w, err := c.openWindow(c.names(), c.readyWithReceipt(benchSiteB), benchReadyOn(benchSiteB))
 	if err != nil {
 		return err
 	}
@@ -1125,6 +1213,19 @@ func benchRunPlanned(c *benchCase) error {
 		return fail("Fencing", err)
 	}
 	c.a.SetSuperReadOnly(true)
+	// The topology manager's next poll publishes the planned write pause:
+	// the fenced source ReadOnly, no active site, and the group Ready
+	// False with reason PlannedWritePause (runner.go). Tenants must stay
+	// Ready through it without SQL.
+	if err := c.updateGroupStatus(func(st *v1beta1.MysqlFailoverGroupStatus) {
+		st.ActiveSite = ""
+		benchSetSite(st, benchSiteA, v1beta1.SiteStateReadOnly, "")
+		benchSetSite(st, benchSiteB, v1beta1.SiteStateReadOnly, "")
+		benchSetGroupReady(st, metav1.ConditionFalse, v1beta1.ReasonPlannedWritePause,
+			fmt.Sprintf("planned failover %s from %s to %s", runID, benchSiteA, benchSiteB))
+	}); err != nil {
+		return fail("write pause", err)
+	}
 	time.Sleep(benchPlannedStep)
 
 	// Draining: the fence is applied; application connections are killed.
@@ -1164,8 +1265,13 @@ func benchRunPlanned(c *benchCase) error {
 	}
 	time.Sleep(benchPlannedStep)
 	c.b.SetSuperReadOnly(false)
+	// The poll publishes the target under the fence: a site is writable
+	// again, so the group's Ready returns to Healthy, while the
+	// planned-failover fence (Promoting, then Publishing) still holds
+	// until Succeeded lifts it.
 	promoted := ts()
 	if err := c.updateGroupStatus(func(st *v1beta1.MysqlFailoverGroupStatus) {
+		benchSetGroupReady(st, metav1.ConditionTrue, v1beta1.ReasonHealthy, "healthy")
 		benchPromoteRecord(st, promoted)
 		benchSetSite(st, benchSiteA, v1beta1.SiteStateReadOnly, "")
 		benchSetSite(st, benchSiteB, v1beta1.SiteStateWritable, c.b.ServerUUID)
@@ -1221,9 +1327,10 @@ func benchRunEdit(c *benchCase) error {
 		return err
 	}
 	wantGen := current.Generation + 1
-	w, err := c.openWindow([]string{tn.Name}, func(m *v1beta1.MysqlDatabase) bool {
-		return m.Generation >= wantGen && benchIsReady(m) && m.Status.ActiveSite == benchSiteA
-	})
+	ready, readyOn := c.readyWithReceipt(benchSiteA), benchReadyOn(benchSiteA)
+	w, err := c.openWindow([]string{tn.Name},
+		func(m *v1beta1.MysqlDatabase) bool { return m.Generation >= wantGen && ready(m) },
+		func(m *v1beta1.MysqlDatabase) bool { return m.Generation >= wantGen && readyOn(m) })
 	if err != nil {
 		return err
 	}
@@ -1300,10 +1407,10 @@ type benchResult struct {
 
 	// Workers is the reconciler's MaxConcurrentReconciles for the case.
 	Workers int `json:"workers"`
-	// PeakHeapBytes is the largest live-heap sample (every 100 ms) in the
-	// window: operator, fake MySQL and harness together, so an upper bound
-	// on the operator's own peak.
-	PeakHeapBytes uint64 `json:"peakHeapBytes"`
+	// PeakHeapBytes is the largest live-heap sample (every 100 ms) of the
+	// test process in the window: operator, fake MySQL and harness
+	// together, so an upper bound on the operator's own peak.
+	PeakHeapBytes uint64 `json:"processPeakHeapBytes"`
 	// Verify are the tenant-verification counters over the window.
 	Verify benchVerifyCounts `json:"verification"`
 	// StormTenants is S10's number of failing tenants, and
@@ -1328,6 +1435,7 @@ func benchWriteSummary(dir string) error {
 		scenario string
 		n        int
 		latency  string
+		quota    string
 	}
 	groups := map[key][]*benchResult{}
 	// The header describes the newest result; every JSON file keeps its own.
@@ -1341,7 +1449,7 @@ func benchWriteSummary(dir string) error {
 		if err := json.Unmarshal(raw, &r); err != nil {
 			return fmt.Errorf("%s: %w", p, err)
 		}
-		k := key{r.Scenario, r.Tenants, r.Latency}
+		k := key{r.Scenario, r.Tenants, r.Latency, r.Meta.CPUQuota}
 		groups[k] = append(groups[k], &r)
 		if newest == nil || r.StartedAt.After(newest.StartedAt) {
 			newest = &r
@@ -1356,8 +1464,11 @@ func benchWriteSummary(dir string) error {
 		if a.latency != b.latency {
 			return a.latency < b.latency
 		}
+		if a.quota != b.quota {
+			return a.quota < b.quota
+		}
 		if a.scenario != b.scenario {
-			return a.scenario < b.scenario
+			return benchScenarioOrder(a.scenario) < benchScenarioOrder(b.scenario)
 		}
 		return a.n < b.n
 	})
@@ -1371,14 +1482,15 @@ func benchWriteSummary(dir string) error {
 		fmt.Fprintf(&sb, "- Go %s, GOMAXPROCS %d, %d CPUs; %s; %s\n- Workers %d (BENCH_WORKERS; S8/S8U run 8); fixture seed %d\n",
 			meta.GoVersion, meta.GOMAXPROCS, meta.NumCPU, meta.KubeAPIServer, meta.Etcd, meta.Workers, meta.FixtureSeed)
 		if meta.CPUQuota != "" {
-			fmt.Fprintf(&sb, "- CPU quota: %s\n", meta.CPUQuota)
+			fmt.Fprintf(&sb, "- CPU quota: CPUQuota=%s (cgroup cpu.max %s) on the operator, the in-process fake MySQL and the harness; the API server and etcd run outside it\n",
+				meta.CPUQuota, meta.CPUMax)
 		}
 		sb.WriteString("\n")
 	}
 	sb.WriteString("Each cell is the median across reps, with [min–max] when there is more than one rep. ")
 	sb.WriteString("See test/TENANT_SWEEP_BENCH.md for what every column includes and excludes.\n\n")
-	sb.WriteString("| Scenario | N | Latency | Workers | Reps | Wall s | p50 / p95 / p99 s | Left Ready | Max not Ready | API requests | Status patches | NS-wide Lists | List items | SQL mutations (target) | Dials (target) | Old-primary writes | CPU s | Operator CPU s | Alloc MB | Peak heap MB | Snapshots | Verified / drift / inconclusive / wait | Deferred peer wakes | Incorrect | Errors |\n")
-	sb.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	sb.WriteString("| Scenario | N | Latency | CPU quota | Workers | Reps | Wall s | p50 / p95 / p99 s | Ready w/o receipt | Left Ready | Max not Ready | API requests | Status patches | NS-wide Lists | List items | SQL mutations (target) | Dials (target) | Old-primary writes | CPU s | Operator CPU s | Fake MySQL CPU s / statements | Alloc MB | Process peak heap MB | Snapshots ok / attempts | Verified / drift / inconclusive / wait | Deferred peer wakes | Incorrect | Errors |\n")
+	sb.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, k := range keys {
 		rs := groups[k]
 		sort.Slice(rs, func(i, j int) bool { return rs[i].Rep < rs[j].Rep })
@@ -1400,12 +1512,17 @@ func benchWriteSummary(dir string) error {
 		if len(rs) > 0 {
 			workers = rs[0].Workers
 		}
-		fmt.Fprintf(&sb, "| %s | %d | %s | %d | %d | %s | %s / %s / %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s / %s / %s / %s | %s | %s | %d |\n",
-			k.scenario, k.n, k.latency, workers, len(rs),
+		quota := k.quota
+		if quota == "" {
+			quota = "none"
+		}
+		fmt.Fprintf(&sb, "| %s | %d | %s | %s | %d | %d | %s | %s / %s / %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s / %s | %s | %s | %s / %s | %s / %s / %s / %s | %s | %s | %d |\n",
+			k.scenario, k.n, k.latency, quota, workers, len(rs),
 			col(func(r *benchResult) float64 { return r.WallSeconds }, 1),
 			col(func(r *benchResult) float64 { return r.Status.CompletionP50 }, 1),
 			col(func(r *benchResult) float64 { return r.Status.CompletionP95 }, 1),
 			col(func(r *benchResult) float64 { return r.Status.CompletionP99 }, 1),
+			col(func(r *benchResult) float64 { return float64(r.Status.ReadyWithoutReceipt) }, 0),
 			col(func(r *benchResult) float64 { return float64(r.Status.LeftReadyUnique) }, 0),
 			col(func(r *benchResult) float64 { return float64(r.Status.MaxNotReady) }, 0),
 			col(func(r *benchResult) float64 { return float64(r.APITotals.Requests) }, 0),
@@ -1417,9 +1534,12 @@ func benchWriteSummary(dir string) error {
 			oldPrimary,
 			col(func(r *benchResult) float64 { return r.CPUSeconds }, 1),
 			col(func(r *benchResult) float64 { return r.Profile.OperatorSeconds }, 1),
+			col(func(r *benchResult) float64 { return r.Profile.FakeSeconds }, 1),
+			col(func(r *benchResult) float64 { return float64(benchStatementsServed(r.SQL)) }, 0),
 			col(func(r *benchResult) float64 { return float64(r.AllocBytes) / (1 << 20) }, 0),
 			col(func(r *benchResult) float64 { return float64(r.PeakHeapBytes) / (1 << 20) }, 0),
-			col(func(r *benchResult) float64 { return r.Verify.Snapshots }, 0),
+			col(func(r *benchResult) float64 { return r.Verify.SnapshotsOK }, 0),
+			col(func(r *benchResult) float64 { return r.Verify.SnapshotAttempts }, 0),
 			col(func(r *benchResult) float64 { return r.Verify.Verified }, 0),
 			col(func(r *benchResult) float64 { return r.Verify.Drift }, 0),
 			col(func(r *benchResult) float64 { return r.Verify.Inconclusive }, 0),
@@ -1429,6 +1549,18 @@ func benchWriteSummary(dir string) error {
 			errs)
 	}
 	return os.WriteFile(filepath.Join(dir, "summary.md"), []byte(sb.String()), 0o644)
+}
+
+// benchStatementsServed is every query and statement the fake servers
+// answered in the window (both sites): the work behind the fake's CPU
+// share, which runs in the operator's process and, under BENCH_CPU_QUOTA,
+// inside its quota.
+func benchStatementsServed(sql map[string]fakemysql.Counters) int64 {
+	var n int64
+	for _, c := range sql {
+		n += c.Queries + c.ExecAttempts
+	}
+	return n
 }
 
 // benchStat renders the median of f over rs, with [min–max] for several.

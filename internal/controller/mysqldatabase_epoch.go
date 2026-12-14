@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -204,21 +205,52 @@ func plannedFailoverFenced(fg *v1beta1.MysqlFailoverGroup) (reason, message stri
 	return "", "", false
 }
 
+// groupPlannedWritePause reports a planned write pause: a window with no
+// writable site that the operator made itself and ends itself (see
+// write_pause.go). It is the planned-failover fence (the run holds the
+// sites), or the group's Ready condition reporting PlannedWritePause,
+// which also covers the maintenance handoff of an ordered update. During a
+// pause the poll publishes status.activeSite "" (the fenced source is
+// read-only), so the pause, not NoActiveSite, is what a tenant reports:
+// like the planned fence it only gates SQL, and a Ready tenant has nothing
+// to do in it.
+func groupPlannedWritePause(fg *v1beta1.MysqlFailoverGroup) (reason, message string, paused bool) {
+	if reason, message, fenced := plannedFailoverFenced(fg); fenced {
+		return reason, message, true
+	}
+	if c := meta.FindStatusCondition(fg.Status.Conditions, v1beta1.ConditionReady); c != nil && c.Reason == v1beta1.ReasonPlannedWritePause {
+		what := c.Message
+		if what == "" {
+			what = "the operator paused writes"
+		}
+		return v1beta1.ReasonPlannedWritePause,
+			fmt.Sprintf("group %q is in a planned write pause (%s)", fg.Name, what), true
+	}
+	return "", "", false
+}
+
 // tenantAuthorityChangedPredicate narrows the group watch to the
 // transitions a MysqlDatabase acts on. It fires when:
 //   - the epoch or the published state changes (both from
 //     computeTenantAuthority, the same function the reconciler uses, so
-//     the watch cannot miss a change the reconciler would see);
+//     the watch cannot miss a change the reconciler would see), except
+//     while the new group is in a planned write pause;
 //   - the group's reserved credential Secret names change;
 //   - a restore-type fence is entered or left, or changes reason;
 //   - the planned-failover fence is left.
 //
-// It does not fire when the planned-failover fence is entered: a tenant
-// has nothing to do then (current tenants stay Ready, others wait for the
-// fence to lift), and waking every tenant of a 5,000-tenant group for that
-// would cost a reconcile each. Heartbeat-only status writes change none of
-// the inputs and do not fire. Annotation updates (the out-of-band failover
-// record) are updates of the object, so they are seen.
+// It does not fire when the planned-failover fence is entered, nor for the
+// epoch and published changes inside a planned write pause (the fenced
+// source publishing no active site, the target published under the
+// fence): a tenant has nothing to do then (current tenants stay Ready,
+// others wait for the pause to end), and waking every tenant of a
+// 5,000-tenant group for that would cost a reconcile each. The end of a
+// pause always fires: a planned run's fence lifts, and a handoff ends with
+// the promoted site published outside the pause, a new epoch. Every tenant
+// that is waiting meanwhile has its own requeue. Heartbeat-only status
+// writes change none of the inputs and do not fire. Annotation updates
+// (the out-of-band failover record) are updates of the object, so they
+// are seen.
 func tenantAuthorityChangedPredicate(now func() time.Time) predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
@@ -232,16 +264,43 @@ func tenantAuthorityChangedPredicate(now func() time.Time) predicate.Predicate {
 	}
 }
 
+// groupWatchPredicate is tenantAuthorityChangedPredicate plus the group's
+// deletion, which still wakes the group's tenants (they report
+// GroupNotYetCreated) and also drops what this process holds for the
+// group: its sweep, snapshot and every tenant-sweep metric series.
+func (r *MysqlDatabaseReconciler) groupWatchPredicate() predicate.Predicate {
+	p := tenantAuthorityChangedPredicate(r.now)
+	return predicate.Funcs{
+		CreateFunc:  p.Create,
+		UpdateFunc:  p.Update,
+		GenericFunc: p.Generic,
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			if fg, ok := e.Object.(*v1beta1.MysqlFailoverGroup); ok {
+				r.state().forgetGroup(fg.Namespace, fg.Name, fg.UID)
+			}
+			return p.Delete(e)
+		},
+	}
+}
+
 func tenantAuthorityChanged(oldFG, newFG *v1beta1.MysqlFailoverGroup, now time.Time) bool {
 	if !slices.Equal(reservedSecretNames(oldFG), reservedSecretNames(newFG)) {
 		return true
 	}
 	o, n := computeTenantAuthority(oldFG, now), computeTenantAuthority(newFG, now)
 	if o.epoch != n.epoch || o.published != n.published {
-		return true
+		if _, _, paused := groupPlannedWritePause(newFG); !paused {
+			return true
+		}
 	}
 	if o.restoreFence != n.restoreFence {
 		return true
 	}
 	return o.plannedFence && !n.plannedFence
+}
+
+// TenantEpochForTest is the group's current tenant epoch as the reconciler
+// computes it, for component tests that check a receipt names it.
+func TenantEpochForTest(fg *v1beta1.MysqlFailoverGroup, now time.Time) string {
+	return computeTenantAuthority(fg, now).epoch
 }

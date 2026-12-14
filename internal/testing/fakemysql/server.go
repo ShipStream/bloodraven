@@ -341,6 +341,14 @@ func (s *Server) RemoveUser(username string) {
 	}
 }
 
+// RemoveAccount deletes the one account 'username'@'host', as a hand-run
+// DROP USER would, without the statement.
+func (s *Server) RemoveAccount(username, host string) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.dropAccountLocked(AccountKey(username, host))
+}
+
 // HasUser reports whether username exists on any host.
 func (s *Server) HasUser(username string) bool {
 	return len(s.HostsOf(username)) > 0

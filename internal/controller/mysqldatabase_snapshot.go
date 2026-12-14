@@ -45,7 +45,11 @@ const (
 	tenantSnapshotTTL = 60 * time.Second
 	// tenantSnapshotErrorTTL caches a wait-class failure (dial, read-only,
 	// server_uuid mismatch) so 5,000 tenants do not each dial a primary
-	// that just refused one of them.
+	// that just refused one of them. A read that broke mid-stream is
+	// cached for it too, doubled per consecutive such failure of the group
+	// up to tenantVerifyWaitMax: a primary that cannot serve the bulk read
+	// in time is retried by one caller at a time, ever less often, rather
+	// than by every requeue (the tenants reach the verification bound).
 	tenantSnapshotErrorTTL = 2 * time.Second
 	// tenantSnapshotDeadline bounds one whole snapshot read, independent of
 	// the caller that started it.
@@ -84,21 +88,27 @@ const (
 
 var (
 	// errSnapshotTooLarge: the group exceeds a retention cap. Verification
-	// treats it as inconclusive.
+	// treats it as inconclusive. It is deterministic for the epoch, so it
+	// is cached for tenantSnapshotTTL like a snapshot: the group is read
+	// once per TTL, not once per tenant.
 	errSnapshotTooLarge = errors.New("tenant verification snapshot exceeds its size limits")
-	// errSnapshotPartialRevokesOff: the primary has partial_revokes=0. It
-	// is never cached: the caller whose read saw it takes the full path,
+	// errSnapshotPartialRevokesOff: the primary has partial_revokes=0. No
+	// snapshot is kept: the caller whose read saw it takes the full path,
 	// whose requirePartialRevokes enables the setting; callers that shared
-	// the result wait, so one tenant per attempt enables it instead of
-	// every tenant of the group re-applying.
+	// the result wait. The error alone is then held for
+	// tenantSnapshotErrorTTL, so the callers of later flights wait too
+	// while that one tenant enables it (instead of each flight sending one
+	// more tenant down the full path), and it is dropped as soon as the
+	// enabling reconcile has confirmed partial_revokes=ON.
 	errSnapshotPartialRevokesOff = errors.New("partial_revokes is OFF on the primary")
 )
 
 // snapshotWaitError is a wait-class snapshot failure: the primary cannot be
 // read as the authority requires right now. It is never negative evidence.
 // cached reports whether it is held for tenantSnapshotErrorTTL (dial
-// failures, read-only and server_uuid mismatches are; a read that broke
-// mid-stream is retried by the next caller).
+// failures, read-only and server_uuid mismatches are); a read that broke
+// mid-stream is not, and is held for the group's back-off instead
+// (tenantSnapshotCache.store).
 type snapshotWaitError struct {
 	outcome string
 	cached  bool
@@ -243,8 +253,13 @@ type tenantSnapshot struct {
 	globalSQLMode           string
 	sessionSQLMode          string
 	defaultPasswordLifetime int64
-	// serverNow is UNIX_TIMESTAMP() on the server, for password age.
+	// serverNow is UNIX_TIMESTAMP() on the server, for password age. It is
+	// read by Q0, the read's first statement, so it is the server's time at
+	// startedAt (passwordAgeNow carries it forward).
 	serverNow int64
+	// now is the local clock passwordAgeNow measures the snapshot's age
+	// with; nil means time.Now. readGroupSnapshot sets the reconciler's.
+	now func() time.Time
 
 	charsetDefaults map[string]string
 	// schemas is keyed by schemaKey (folded on lower_case_table_names
@@ -311,6 +326,24 @@ func (s *tenantSnapshot) zero() {
 	}
 }
 
+// passwordAgeNow is the server time a password's age is judged at: the
+// server's clock at the read plus the time since (rounded up), plus one
+// snapshot TTL of margin. A snapshot certifies tenants for up to a TTL
+// after its read, so judging every password at the read's own instant would
+// certify one that reaches its lifetime in that window instead of letting
+// the apply renew it; the margin errs toward a repair.
+func (s *tenantSnapshot) passwordAgeNow() int64 {
+	now := time.Now
+	if s.now != nil {
+		now = s.now
+	}
+	elapsed := now().Sub(s.startedAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return s.serverNow + int64(math.Ceil(elapsed.Seconds())) + int64(tenantSnapshotTTL/time.Second)
+}
+
 func (s *tenantSnapshot) schemaKey(name string) string {
 	if s.lowerCaseTableNames != 0 {
 		return strings.ToLower(name)
@@ -362,7 +395,10 @@ const (
 	snapshotGrantedAccountsPrefix = "SELECT User, Host, " +
 		"COALESCE(JSON_EXTRACT(User_attributes, '$.Restrictions'), JSON_ARRAY()) " +
 		"FROM mysql.user WHERE User IN ("
-	snapshotPrivilegesQuery = "SELECT GRANTEE, TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES"
+	// snapshotPrivilegesQuery is bounded on the server: one row past the
+	// scan cap is enough to know the cap tripped, and a capped read must
+	// not stream (or drain on close) millions of rows it will not keep.
+	snapshotPrivilegesQuery = "SELECT GRANTEE, TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES LIMIT ?"
 )
 
 // readTenantSnapshot reads the group's snapshot over q, which must be one
@@ -500,7 +536,7 @@ func (s *tenantSnapshot) readSchemata(ctx context.Context, q sqlQuerier) error {
 			continue
 		}
 		if len(s.schemas) >= tenantSnapshotLimits.schemas {
-			return errSnapshotTooLarge
+			return tooLarge(cancel)
 		}
 		s.schemas[key] = snapshotSchema{characterSet: charset, collation: collation}
 	}
@@ -583,7 +619,7 @@ func (s *tenantSnapshot) readAccountChunk(ctx context.Context, q sqlQuerier, pre
 		}
 		if len(s.accounts) >= tenantSnapshotLimits.accounts {
 			clear(a.authString)
-			return errSnapshotTooLarge
+			return tooLarge(cancel)
 		}
 		s.accounts[key] = a
 	}
@@ -616,7 +652,7 @@ func (s *tenantSnapshot) readPrivileges(ctx context.Context, q sqlQuerier) error
 
 	qctx, cancel := snapshotQueryContext(ctx)
 	defer cancel()
-	rows, err := q.QueryContext(qctx, snapshotPrivilegesQuery)
+	rows, err := q.QueryContext(qctx, snapshotPrivilegesQuery, tenantSnapshotLimits.scannedPrivilegeRows+1)
 	if err != nil {
 		return fmt.Errorf("read schema privileges: %w", err)
 	}
@@ -630,7 +666,7 @@ func (s *tenantSnapshot) readPrivileges(ctx context.Context, q sqlQuerier) error
 		}
 		s.stats.scanned++
 		if s.stats.scanned > tenantSnapshotLimits.scannedPrivilegeRows {
-			return errSnapshotTooLarge
+			return tooLarge(cancel)
 		}
 		aid, ok := s.granteeIDs[string(grantee)]
 		if !ok || !spellings[string(schema)] {
@@ -643,7 +679,7 @@ func (s *tenantSnapshot) readPrivileges(ctx context.Context, q sqlQuerier) error
 		}
 		key := [2]int32{aid, sid}
 		if _, seen := s.privileges[key]; !seen && len(s.privileges) >= tenantSnapshotLimits.privilegeKeys {
-			return errSnapshotTooLarge
+			return tooLarge(cancel)
 		}
 		held := s.privileges[key]
 		if err := collectSchemaPrivilege(&held, string(privilege)); err != nil {
@@ -656,6 +692,17 @@ func (s *tenantSnapshot) readPrivileges(ctx context.Context, q sqlQuerier) error
 		return fmt.Errorf("read schema privileges: %w", err)
 	}
 	return nil
+}
+
+// tooLarge ends a read loop on a cap: it cancels the statement's context
+// before the deferred rows.Close runs (defers run last-in first-out, so
+// Close would otherwise come first), because closing an unfinished result
+// set makes the driver read the rest of it, which is exactly the volume the
+// cap exists to avoid. Cancelling makes the driver abandon the session
+// instead; the snapshot's session is not reused after a failed read.
+func tooLarge(cancel context.CancelFunc) error {
+	cancel()
+	return errSnapshotTooLarge
 }
 
 // parseUnixSeconds reads a UNIX_TIMESTAMP() value, which MySQL returns as
@@ -697,6 +744,15 @@ type tenantSnapshotFailure struct {
 	key tenantSnapshotKey
 	err error
 	at  time.Time
+	// ttl is how long the failure is held from at.
+	ttl time.Duration
+}
+
+// tenantSnapshotStreak counts a group's consecutive mid-stream read
+// failures for one key, for the back-off.
+type tenantSnapshotStreak struct {
+	key tenantSnapshotKey
+	n   int
 }
 
 type tenantEpochKey struct {
@@ -713,17 +769,26 @@ type tenantSnapshotCache struct {
 	errTTL    time.Duration
 	now       func() time.Time
 	afterFunc func(time.Duration, func()) func() bool
+	// life is the reconciler's lifetime: a read in flight is cancelled
+	// when it ends (the manager is stopping), so a slow read does not hold
+	// a worker, and the leader lease, past the graceful-shutdown budget.
+	life context.Context
 
 	flights singleflight.Group
 
 	mu        sync.Mutex
 	entries   map[types.UID]*tenantSnapshotEntry
 	failures  map[types.UID]tenantSnapshotFailure
+	streaks   map[types.UID]tenantSnapshotStreak
 	attempted map[tenantEpochKey]bool
 	// lastMutation is when a full apply last issued a statement for a
 	// tenant (successful or not). A snapshot that started before it is not
 	// used for that tenant.
 	lastMutation map[types.UID]time.Time
+	// nextPrune is when noteMutation may next scan lastMutation for
+	// expired entries; prunes counts the scans (tests).
+	nextPrune time.Time
+	prunes    int
 }
 
 func newTenantSnapshotCache(now func() time.Time) *tenantSnapshotCache {
@@ -737,8 +802,10 @@ func newTenantSnapshotCache(now func() time.Time) *tenantSnapshotCache {
 		afterFunc: func(d time.Duration, f func()) func() bool {
 			return time.AfterFunc(d, f).Stop
 		},
+		life:         context.Background(),
 		entries:      make(map[types.UID]*tenantSnapshotEntry),
 		failures:     make(map[types.UID]tenantSnapshotFailure),
+		streaks:      make(map[types.UID]tenantSnapshotStreak),
 		attempted:    make(map[tenantEpochKey]bool),
 		lastMutation: make(map[types.UID]time.Time),
 	}
@@ -751,7 +818,8 @@ func newTenantSnapshotCache(now func() time.Time) *tenantSnapshotCache {
 //
 // fill runs with context.WithoutCancel(ctx) bounded by
 // tenantSnapshotDeadline, so one caller's cancellation cannot fail the
-// others that share the read.
+// others that share the read; it keeps ctx's values (the reconcile's
+// logger). It is cancelled when the cache's lifetime ends.
 func (c *tenantSnapshotCache) get(ctx context.Context, key tenantSnapshotKey, fill func(context.Context) (*tenantSnapshot, error)) (snap *tenantSnapshot, ran bool, err error) {
 	if snap, err, ok := c.lookup(key); ok {
 		return snap, false, err
@@ -763,6 +831,8 @@ func (c *tenantSnapshotCache) get(ctx context.Context, key tenantSnapshotKey, fi
 		ran = true
 		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tenantSnapshotDeadline)
 		defer cancel()
+		stop := context.AfterFunc(c.life, cancel)
+		defer stop()
 		snap, err := fill(fctx)
 		c.store(key, snap, err)
 		return snap, err
@@ -771,9 +841,9 @@ func (c *tenantSnapshotCache) get(ctx context.Context, key tenantSnapshotKey, fi
 	return snap, ran, err
 }
 
-// lookup returns a cached snapshot or cached wait-class failure for key.
-// A cached entry for another epoch or server of the group is evicted: it
-// can certify nothing any more.
+// lookup returns a cached snapshot, or a cached failure (wait-class, or
+// errSnapshotTooLarge) for key. A cached entry for another epoch or server
+// of the group is evicted: it can certify nothing any more.
 func (c *tenantSnapshotCache) lookup(key tenantSnapshotKey) (*tenantSnapshot, error, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -787,7 +857,7 @@ func (c *tenantSnapshotCache) lookup(key tenantSnapshotKey) (*tenantSnapshot, er
 		}
 	}
 	if f, ok := c.failures[key.group]; ok {
-		if f.key == key && now.Sub(f.at) < c.errTTL {
+		if f.key == key && now.Sub(f.at) < f.ttl {
 			return nil, f.err, true
 		}
 		delete(c.failures, key.group)
@@ -802,11 +872,40 @@ func (c *tenantSnapshotCache) store(key tenantSnapshotKey, snap *tenantSnapshot,
 	c.attempted[tenantEpochKey{group: key.group, epoch: key.epoch}] = true
 	if err != nil {
 		var wait *snapshotWaitError
-		if errors.As(err, &wait) && wait.cached {
-			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now}
+		switch {
+		case errors.Is(err, errSnapshotTooLarge):
+			// Deterministic for the epoch: held as long as a snapshot
+			// would be. No partial snapshot and no auth bytes are kept.
+			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: c.ttl}
+		case errors.Is(err, errSnapshotPartialRevokesOff):
+			// Held for the callers of later flights, who get it with
+			// ran == false and wait (see errSnapshotPartialRevokesOff).
+			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: c.errTTL}
+		case errors.As(err, &wait) && wait.cached:
+			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: c.errTTL}
+		case errors.As(err, &wait):
+			// Broke mid-stream: never negative evidence, but a primary that
+			// cannot serve the read in time is not read again by every
+			// caller. Back off per group: errTTL, doubled per consecutive
+			// failure, capped at tenantVerifyWaitMax.
+			streak := c.streaks[key.group]
+			if streak.key != key {
+				streak = tenantSnapshotStreak{key: key}
+			}
+			streak.n++
+			c.streaks[key.group] = streak
+			ttl := c.errTTL
+			for range streak.n - 1 {
+				if ttl *= 2; ttl >= tenantVerifyWaitMax {
+					ttl = tenantVerifyWaitMax
+					break
+				}
+			}
+			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: ttl}
 		}
 		return
 	}
+	delete(c.streaks, key.group)
 	if snap == nil {
 		return
 	}
@@ -853,6 +952,40 @@ func (c *tenantSnapshotCache) evict(group types.UID) {
 	defer c.mu.Unlock()
 	c.evictLocked(group)
 	delete(c.failures, group)
+	delete(c.streaks, group)
+}
+
+// partialRevokesConfirmed drops a held errSnapshotPartialRevokesOff of the
+// group: a reconcile has just confirmed (or enabled) partial_revokes=ON on
+// its primary, so the next caller reads again at once.
+func (c *tenantSnapshotCache) partialRevokesConfirmed(group types.UID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f, ok := c.failures[group]; ok && errors.Is(f.err, errSnapshotPartialRevokesOff) {
+		delete(c.failures, group)
+	}
+}
+
+// forgetGroup drops everything held for a deleted group: its snapshot
+// (zeroed), cached failures, back-off and per-epoch attempt records.
+func (c *tenantSnapshotCache) forgetGroup(group types.UID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.evictLocked(group)
+	delete(c.failures, group)
+	delete(c.streaks, group)
+	for k := range c.attempted {
+		if k.group == group {
+			delete(c.attempted, k)
+		}
+	}
+}
+
+// forgetTenant drops a deleted tenant's mutation record.
+func (c *tenantSnapshotCache) forgetTenant(tenant types.UID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.lastMutation, tenant)
 }
 
 // evictAll drops every snapshot; the manager is shutting down.
@@ -863,6 +996,7 @@ func (c *tenantSnapshotCache) evictAll() {
 		c.evictLocked(group)
 	}
 	clear(c.failures)
+	clear(c.streaks)
 }
 
 // snapshotAttempted reports whether this process completed at least one
@@ -875,14 +1009,19 @@ func (c *tenantSnapshotCache) snapshotAttempted(group types.UID, epoch string) b
 }
 
 // noteMutation records that a full apply of the tenant issued a statement
-// at t. Entries older than the TTL can no longer veto any snapshot and are
-// pruned.
+// at t. Entries older than twice the TTL can no longer veto any snapshot
+// and are pruned, at most once per TTL: during a repair wave every entry is
+// young, and scanning the whole map on each call would cost O(N^2) under
+// the cache lock.
 func (c *tenantSnapshotCache) noteMutation(tenant types.UID, t time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastMutation[tenant] = t
-	if len(c.lastMutation) > 1024 {
-		cutoff := c.now().Add(-2 * c.ttl)
+	now := c.now()
+	if len(c.lastMutation) > 1024 && !now.Before(c.nextPrune) {
+		c.nextPrune = now.Add(c.ttl)
+		c.prunes++
+		cutoff := now.Add(-2 * c.ttl)
 		for uid, at := range c.lastMutation {
 			if at.Before(cutoff) {
 				delete(c.lastMutation, uid)
@@ -919,9 +1058,9 @@ func sortedSetKeys(m map[string]bool) []string {
 // bulkDialer is the snapshot's dialer: OpenDB in tests (the same seam the
 // full path uses), otherwise openMySQL with bulk-read timeouts. Credentials
 // still come only from openAdminConnection.
-func (r *MysqlDatabaseReconciler) bulkDialer() openMySQLFunc {
+func (r *MysqlDatabaseReconciler) bulkDialer() openMySQLContextFunc {
 	if r.OpenDB != nil {
-		return r.OpenDB
+		return r.OpenDB.withContext()
 	}
 	return openMySQLWith(bulkReadDialOptions)
 }
@@ -984,6 +1123,9 @@ func (r *MysqlDatabaseReconciler) readGroupSnapshot(ctx context.Context, fg *v1b
 	}
 	defer conn.Close()
 	snap, err = readTenantSnapshot(ctx, conn, cohort, fg.UID, a.epoch, a.serverUUID, startedAt)
+	if snap != nil {
+		snap.now = now
+	}
 	if err != nil && snapshotOutcome(err) == snapshotOutcomeError {
 		// A read that broke mid-stream is weather, like a dial failure,
 		// but it is not cached: the next caller retries.

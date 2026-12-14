@@ -10,6 +10,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/testing/fakemysql"
 )
 
 // contestedAbandonedFixture: tenant-acme's owner Secret now names a user an
@@ -108,5 +109,42 @@ func TestTenantSkipOutcomes(t *testing.T) {
 		if got := tenantSkip(tc.st, 1, tc.contested, tc.hash, tc.legacy, a); got != tc.want {
 			t.Errorf("%s: outcome %d, want %d", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestStartUUIDMismatchIsNoMutation (V20): a full path that stops at the
+// bound server_uuid check issued no statement, so it must not mark the
+// tenant's group snapshots unusable (which would turn its next cheap
+// verification into a re-apply). A path that gets past the check does.
+func TestStartUUIDMismatchIsNoMutation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		groupUUID func(server string) string
+		marked    bool
+	}{
+		{"another server answers", func(string) string { return "11111111-2222-3333-4444-555555555555" }, false},
+		{"the bound server answers", func(server string) string { return server }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := fakemysql.NewServer("dc1")
+			server.AddUser("operator", "op-pw")
+			server.PartialRevokes = true
+			fg := mdbTestGroup()
+			fg.UID = "g-uid"
+			fg.Status.Sites = []v1beta1.SiteStatus{{Name: "dc1", State: v1beta1.SiteStateWritable, ServerUUID: tc.groupUUID(server.ServerUUID)}}
+			cr := mdbTestCR(func(m *v1beta1.MysqlDatabase) { m.UID = "t-uid" })
+			r, _, _ := newMdbReconciler(t, cr, fg, mdbTestOwnerSecret(), mdbTestOperatorSecret())
+			r.OpenDB = server.Dialer()
+			if _, err := r.Reconcile(context.Background(), mdbRequest()); err != nil {
+				t.Fatal(err)
+			}
+			st := r.state()
+			st.snapshots.mu.Lock()
+			_, marked := st.snapshots.lastMutation["t-uid"]
+			st.snapshots.mu.Unlock()
+			if marked != tc.marked {
+				t.Fatalf("mutation recorded = %v, want %v", marked, tc.marked)
+			}
+		})
 	}
 }

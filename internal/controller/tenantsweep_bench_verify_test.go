@@ -4,24 +4,31 @@ package controller
 
 // Scenarios and measurements of the tenant-sweep benchmark added with
 // verified failover sweeps (plan 6.5): the upgrade (S7, S8U), the outage
-// recovery (S9), the shared-principal failure storm (S10), peak heap,
-// the verification counters, and the CPU-quota profile.
+// recovery (S9), the shared-principal failure storm (S10), process peak
+// heap, the verification counters, and the CPU-quota profile.
 
 import (
 	"database/sql/driver"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
-	"runtime"
+	"path/filepath"
 	"runtime/metrics"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	opmetrics "github.com/shipstream/bloodraven/internal/metrics"
@@ -29,20 +36,86 @@ import (
 
 // benchVerifyCounts are the verification counters of the bench group.
 type benchVerifyCounts struct {
-	Snapshots         float64 `json:"snapshots"`
-	Verified          float64 `json:"verified"`
-	Drift             float64 `json:"drift"`
-	Inconclusive      float64 `json:"inconclusive"`
-	Wait              float64 `json:"wait"`
-	DeferredPeerWakes float64 `json:"deferredPeerWakes"`
+	// SnapshotAttempts is the snapshot duration histogram's sample count:
+	// every bulk read, successful or not (read-only, identity mismatch,
+	// too large, partial_revokes off, error).
+	SnapshotAttempts float64 `json:"snapshotAttempts"`
+	// SnapshotOutcomes counts the operator's `tenant verification
+	// snapshot` log records by their outcome field (the log schema's
+	// contract); SnapshotsOK is its "ok" count, the reads tenants were
+	// verified against.
+	SnapshotOutcomes  map[string]float64 `json:"snapshotOutcomes,omitempty"`
+	SnapshotsOK       float64            `json:"snapshotsOK"`
+	Verified          float64            `json:"verified"`
+	Drift             float64            `json:"drift"`
+	Inconclusive      float64            `json:"inconclusive"`
+	Wait              float64            `json:"wait"`
+	DeferredPeerWakes float64            `json:"deferredPeerWakes"`
 }
 
 func (a benchVerifyCounts) sub(b benchVerifyCounts) benchVerifyCounts {
+	outcomes := map[string]float64{}
+	for k, v := range a.SnapshotOutcomes {
+		if d := v - b.SnapshotOutcomes[k]; d != 0 {
+			outcomes[k] = d
+		}
+	}
 	return benchVerifyCounts{
-		Snapshots: a.Snapshots - b.Snapshots, Verified: a.Verified - b.Verified, Drift: a.Drift - b.Drift,
+		SnapshotAttempts: a.SnapshotAttempts - b.SnapshotAttempts, SnapshotOutcomes: outcomes,
+		SnapshotsOK: outcomes[snapshotOutcomeOK],
+		Verified:    a.Verified - b.Verified, Drift: a.Drift - b.Drift,
 		Inconclusive: a.Inconclusive - b.Inconclusive, Wait: a.Wait - b.Wait,
 		DeferredPeerWakes: a.DeferredPeerWakes - b.DeferredPeerWakes,
 	}
+}
+
+// benchSnapshotLogMsg is the operator's record of each snapshot read
+// (site/content/docs/8.observability/7.log-schema.md).
+const benchSnapshotLogMsg = "tenant verification snapshot"
+
+// benchSnapshotLog counts benchSnapshotLogMsg records by outcome, across
+// managers; windows take differences.
+var benchSnapshotLog = struct {
+	mu       sync.Mutex
+	outcomes map[string]float64
+}{outcomes: map[string]float64{}}
+
+func benchSnapshotOutcomes() map[string]float64 {
+	benchSnapshotLog.mu.Lock()
+	defer benchSnapshotLog.mu.Unlock()
+	return maps.Clone(benchSnapshotLog.outcomes)
+}
+
+// benchLogSink passes every record to the production-encoded sink and
+// counts benchSnapshotLogMsg records of the bench group by outcome.
+type benchLogSink struct{ logr.LogSink }
+
+func (s benchLogSink) Info(level int, msg string, kv ...any) {
+	if msg == benchSnapshotLogMsg {
+		var group, outcome string
+		for i := 0; i+1 < len(kv); i += 2 {
+			switch kv[i] {
+			case "group":
+				group, _ = kv[i+1].(string)
+			case "outcome":
+				outcome, _ = kv[i+1].(string)
+			}
+		}
+		if group == benchGroupName {
+			benchSnapshotLog.mu.Lock()
+			benchSnapshotLog.outcomes[outcome]++
+			benchSnapshotLog.mu.Unlock()
+		}
+	}
+	s.LogSink.Info(level, msg, kv...)
+}
+
+func (s benchLogSink) WithValues(kv ...any) logr.LogSink {
+	return benchLogSink{s.LogSink.WithValues(kv...)}
+}
+
+func (s benchLogSink) WithName(name string) logr.LogSink {
+	return benchLogSink{s.LogSink.WithName(name)}
 }
 
 func benchMetricValue(m prometheus.Metric) *dto.Metric {
@@ -59,8 +132,11 @@ func (c *benchCase) verifyCounts() benchVerifyCounts {
 		return benchMetricValue(opmetrics.MysqlDatabaseVerificationsTotal.WithLabelValues(ns, g, r)).GetCounter().GetValue()
 	}
 	hist := opmetrics.MysqlDatabaseSnapshotDurationSeconds.WithLabelValues(ns, g).(prometheus.Metric)
+	outcomes := benchSnapshotOutcomes()
 	return benchVerifyCounts{
-		Snapshots:         float64(benchMetricValue(hist).GetHistogram().GetSampleCount()),
+		SnapshotAttempts:  float64(benchMetricValue(hist).GetHistogram().GetSampleCount()),
+		SnapshotOutcomes:  outcomes,
+		SnapshotsOK:       outcomes[snapshotOutcomeOK],
 		Verified:          result("verified"),
 		Drift:             result("drift"),
 		Inconclusive:      result("inconclusive"),
@@ -70,7 +146,8 @@ func (c *benchCase) verifyCounts() benchVerifyCounts {
 }
 
 // benchHeapSampler samples the live heap (runtime/metrics
-// /memory/classes/heap/objects:bytes) every 100 ms.
+// /memory/classes/heap/objects:bytes) every 100 ms. It is the test
+// process's heap: operator, fake MySQL and harness together.
 type benchHeapSampler struct {
 	stopCh chan struct{}
 	wg     sync.WaitGroup
@@ -120,12 +197,14 @@ func (h *benchHeapSampler) stop() uint64 {
 
 // benchRunUpgrade starts the operator over tenants seeded as a release
 // without receipts left them (16-digit hash including the site, no
-// receipt). Converged: every tenant Ready with the current epoch's receipt.
+// receipt). Converged: every tenant Ready with the current epoch's receipt
+// and the 32-digit inputs hash. There is no "before" to compare with, so
+// the window has no readyOn predicate.
 func benchRunUpgrade(c *benchCase) error {
-	epoch := computeTenantAuthority(c.fg, time.Now()).epoch
+	ready := c.readyWithReceipt(benchSiteA)
 	w, err := c.openWindow(c.names(), func(m *v1beta1.MysqlDatabase) bool {
-		return benchIsReady(m) && m.Status.VerifiedEpoch == epoch && len(m.Status.LastAppliedHash) == 32
-	})
+		return ready(m) && len(m.Status.LastAppliedHash) == 32
+	}, nil)
 	if err != nil {
 		return err
 	}
@@ -151,7 +230,7 @@ func benchRunOutage(c *benchCase) error {
 	if err := c.baseline(); err != nil {
 		return err
 	}
-	w, err := c.openWindow(c.names(), benchReadyOn(benchSiteB))
+	w, err := c.openWindow(c.names(), c.readyWithReceipt(benchSiteB), benchReadyOn(benchSiteB))
 	if err != nil {
 		return err
 	}
@@ -220,7 +299,7 @@ func benchRunStorm(c *benchCase) error {
 	for i, tn := range storm {
 		names[i] = tn.Name
 	}
-	w, err := c.openWindow(names, func(*v1beta1.MysqlDatabase) bool { return false })
+	w, err := c.openWindow(names, func(*v1beta1.MysqlDatabase) bool { return false }, nil)
 	if err != nil {
 		return err
 	}
@@ -246,29 +325,146 @@ func benchRunStorm(c *benchCase) error {
 // CPU-quota profile
 // ---------------------------------------------------------------------------
 
-// benchCPUQuota implements BENCH_CPU_QUOTA (for example 50%): the test
-// re-executes itself under `systemd-run --user --scope -p CPUQuota=<q>`
-// so the whole process (operator and fake alike) runs under the chart's
-// CPU limit, and returns true when it did (the caller returns). Without
-// systemd-run it falls back to GOMAXPROCS=1 and records the note.
-func benchCPUQuota(t *testing.T) (reexeced bool, note string) {
-	q := strings.TrimSpace(os.Getenv("BENCH_CPU_QUOTA"))
-	if q == "" {
-		return false, ""
+// The environment a CPU-quota child runs with. They are set by
+// benchRunUnderQuota, not by hand.
+const (
+	// benchQuotaChildEnv marks a test process re-executed inside the
+	// quota's scope.
+	benchQuotaChildEnv = "BENCH_IN_CPU_QUOTA"
+	// benchExistingAPIServerEnv is the path of a kubeconfig for a running
+	// control plane with the CRDs installed: the case uses it instead of
+	// starting envtest, and does not stop it.
+	benchExistingAPIServerEnv = "BENCH_EXISTING_APISERVER"
+	// benchOnlyRepEnv runs only that rep of the configured cases.
+	benchOnlyRepEnv = "BENCH_ONLY_REP"
+)
+
+// benchRunUnderQuota implements BENCH_CPU_QUOTA (for example 50%). For
+// each case it starts a fresh envtest control plane in this process,
+// outside any quota, and runs the case in a re-executed test process
+// inside `systemd-run --user --scope -p CPUQuota=<q>`, which connects to
+// that control plane (benchExistingAPIServerEnv). The quota therefore
+// holds what runs in the operator's pod in production (the reconciler,
+// its manager, cache and client) plus what this harness cannot move out
+// of the operator's process: the in-memory fake MySQL and the harness's
+// own observer and samplers. The API server and etcd run outside it, as
+// they do in production. Every result records the fake's share
+// (cpuProfile.fakeMySQLSeconds, and the statements it served).
+//
+// There is no fallback: without systemd-run, or when the scope does not
+// get a CPU limit (benchQuotaInEffect), the run fails rather than measure
+// a different constraint.
+func benchRunUnderQuota(t *testing.T, cfg benchConfig, out string) {
+	systemdRun, err := exec.LookPath("systemd-run")
+	if err != nil {
+		t.Fatalf("BENCH_CPU_QUOTA=%s needs systemd-run and a systemd user session with the cpu controller delegated: %v", cfg.CPUQuota, err)
 	}
-	if os.Getenv("BENCH_IN_CPU_QUOTA") != "" {
-		return false, "CPUQuota=" + q + " (systemd-run scope)"
-	}
-	if path, err := exec.LookPath("systemd-run"); err == nil {
-		args := append([]string{"--user", "--scope", "--quiet", "-p", "CPUQuota=" + q, "--"}, os.Args...)
-		cmd := exec.Command(path, args...)
-		cmd.Env = append(os.Environ(), "BENCH_IN_CPU_QUOTA=1")
-		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("benchmark under CPUQuota=%s: %v", q, err)
+	t.Logf("tenant-sweep bench under CPUQuota=%s: sizes %v, scenarios %v, %d rep(s), output %s", cfg.CPUQuota, cfg.Sizes, cfg.Scenarios, cfg.Reps, out)
+	for _, n := range cfg.Sizes {
+		for _, id := range cfg.Scenarios {
+			for rep := 1; rep <= cfg.Reps; rep++ {
+				if err := benchRunQuotaCase(t, systemdRun, cfg, out, id, n, rep); err != nil {
+					t.Errorf("%s n=%d rep %d under CPUQuota=%s: %v", id, n, rep, cfg.CPUQuota, err)
+				}
+			}
 		}
-		return true, ""
 	}
-	runtime.GOMAXPROCS(1)
-	return false, "GOMAXPROCS=1 (systemd-run unavailable; BENCH_CPU_QUOTA=" + q + " approximated)"
+}
+
+// benchRunQuotaCase runs one case in a child inside the quota's scope,
+// against a control plane this process starts for it and stops after.
+// The child writes the case's JSON result and regenerates summary.md.
+func benchRunQuotaCase(t *testing.T, systemdRun string, cfg benchConfig, out, id string, n, rep int) error {
+	restCfg, stop, err := benchControlPlane()
+	if err != nil {
+		return fmt.Errorf("start envtest: %w", err)
+	}
+	defer func() {
+		if err := stop(); err != nil {
+			t.Logf("stop envtest: %v", err)
+		}
+	}()
+	dir, err := os.MkdirTemp("", "tenant-sweep-bench-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	kubeconfig := filepath.Join(dir, "kubeconfig")
+	if err := benchWriteKubeconfig(restCfg, kubeconfig); err != nil {
+		return fmt.Errorf("write kubeconfig: %w", err)
+	}
+	args := append([]string{"--user", "--scope", "--quiet", "-p", "CPUQuota=" + cfg.CPUQuota, "--"}, os.Args...)
+	cmd := exec.Command(systemdRun, args...)
+	// Later entries win over the inherited ones.
+	cmd.Env = append(os.Environ(),
+		benchQuotaChildEnv+"=1",
+		benchExistingAPIServerEnv+"="+kubeconfig,
+		benchOnlyRepEnv+"="+strconv.Itoa(rep),
+		"BENCH_TENANTS="+strconv.Itoa(n),
+		"BENCH_SCENARIOS="+id,
+		"BENCH_OUT="+out,
+	)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
+// benchQuotaInEffect, in a CPU-quota child, reads the CPU limit of the
+// cgroup the process runs in (cgroup v2 cpu.max) and fails the test when
+// there is none: a scope without the cpu controller would silently
+// measure an unconstrained run.
+func benchQuotaInEffect(t *testing.T, quota string) string {
+	raw, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		t.Fatalf("BENCH_CPU_QUOTA=%s: read /proc/self/cgroup: %v", quota, err)
+	}
+	var path string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if rest, ok := strings.CutPrefix(line, "0::"); ok {
+			path = rest
+		}
+	}
+	raw, err = os.ReadFile(filepath.Join("/sys/fs/cgroup", path, "cpu.max"))
+	if err != nil {
+		t.Fatalf("BENCH_CPU_QUOTA=%s: cgroup %s has no cpu.max (is the cpu controller delegated to the user session?): %v", quota, path, err)
+	}
+	limit := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(limit, "max") {
+		t.Fatalf("BENCH_CPU_QUOTA=%s: cgroup %s has no CPU limit (cpu.max %q)", quota, path, limit)
+	}
+	return limit
+}
+
+// benchControlPlane starts a fresh envtest (fresh etcd) with the CRDs
+// installed, or, in a CPU-quota child, connects to the one the parent
+// started for this case. stop stops what it started.
+func benchControlPlane() (cfg *rest.Config, stop func() error, err error) {
+	if path := os.Getenv(benchExistingAPIServerEnv); path != "" {
+		cfg, err := clientcmd.BuildConfigFromFlags("", path)
+		return cfg, func() error { return nil }, err
+	}
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+	}
+	if cfg, err = env.Start(); err != nil {
+		return nil, nil, err
+	}
+	return cfg, env.Stop, nil
+}
+
+// benchWriteKubeconfig writes cfg's endpoint and credentials (envtest's
+// admin user) as a kubeconfig, mode 0600.
+func benchWriteKubeconfig(cfg *rest.Config, path string) error {
+	kc := clientcmdapi.NewConfig()
+	kc.Clusters["bench"] = &clientcmdapi.Cluster{
+		Server: cfg.Host, CertificateAuthority: cfg.CAFile, CertificateAuthorityData: cfg.CAData,
+	}
+	kc.AuthInfos["bench"] = &clientcmdapi.AuthInfo{
+		ClientCertificate: cfg.CertFile, ClientCertificateData: cfg.CertData,
+		ClientKey: cfg.KeyFile, ClientKeyData: cfg.KeyData,
+		Token: cfg.BearerToken, Username: cfg.Username, Password: cfg.Password,
+	}
+	kc.Contexts["bench"] = &clientcmdapi.Context{Cluster: "bench", AuthInfo: "bench"}
+	kc.CurrentContext = "bench"
+	return clientcmd.WriteToFile(*kc, path)
 }

@@ -52,6 +52,17 @@ type vfServer struct {
 	// failOn makes any statement containing it fail with failErr.
 	failOn  string
 	failErr error
+
+	// privLimits records the LIMIT argument of each privileges read;
+	// ignorePrivLimit streams every row regardless (a server-side bound
+	// that did not hold), so the client-side cap and the close path are
+	// what is tested.
+	privLimits      []int64
+	ignorePrivLimit bool
+	// drained counts rows a result set's Close read past the last Next,
+	// as go-sql-driver does when an unfinished result set is closed on a
+	// live session (a cancelled one is abandoned instead).
+	drained atomic.Int64
 }
 
 type vfUser struct {
@@ -115,7 +126,7 @@ func (c vfConn) ExecContext(_ context.Context, q string, _ []driver.NamedValue) 
 	return driver.RowsAffected(0), nil
 }
 
-func (c vfConn) QueryContext(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+func (c vfConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	s := c.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -171,7 +182,14 @@ func (c vfConn) QueryContext(_ context.Context, q string, args []driver.NamedVal
 		for _, p := range s.privs {
 			rows = append(rows, []driver.Value{p[0], p[1], p[2]})
 		}
-		return vfRows("a,b,c", rows), nil
+		limit := args[0].Value.(int64)
+		s.privLimits = append(s.privLimits, limit)
+		if !s.ignorePrivLimit && int64(len(rows)) > limit {
+			rows = rows[:limit]
+		}
+		r := vfRows("a,b,c", rows)
+		r.ctx, r.drained = ctx, &s.drained
+		return r, nil
 	case q == tenantGrantorRestrictionsQuery:
 		return vfRows("a,b,c", [][]driver.Value{{s.grantorUser, s.grantorHost, []byte(s.grantorRestrictions)}}), nil
 	case q == "SELECT @@GLOBAL.lower_case_table_names":
@@ -215,6 +233,10 @@ type vfResultRows struct {
 	cols []string
 	data [][]driver.Value
 	i    int
+	// ctx and drained model the driver's close of an unfinished result
+	// set (see vfServer.drained); nil for result sets that do not.
+	ctx     context.Context
+	drained *atomic.Int64
 }
 
 func vfRows(cols string, data [][]driver.Value) *vfResultRows {
@@ -222,7 +244,13 @@ func vfRows(cols string, data [][]driver.Value) *vfResultRows {
 }
 
 func (r *vfResultRows) Columns() []string { return r.cols }
-func (r *vfResultRows) Close() error      { return nil }
+func (r *vfResultRows) Close() error {
+	if r.drained != nil && r.ctx.Err() == nil {
+		r.drained.Add(int64(len(r.data) - r.i))
+		r.i = len(r.data)
+	}
+	return nil
+}
 func (r *vfResultRows) Next(dest []driver.Value) error {
 	if r.i >= len(r.data) {
 		return io.EOF
@@ -619,7 +647,8 @@ func TestSnapshotCacheSingleflightTTLEviction(t *testing.T) {
 		t.Fatal("the old epoch's snapshot was kept")
 	}
 
-	// Only wait-class dial/read-only/uuid errors are cached, for 2 s.
+	// Dial/read-only/uuid wait errors are cached for 2 s (the oversized
+	// and mid-stream classes: TestSnapshotCacheTooLargeAndBackOff).
 	key3 := tenantSnapshotKey{group: "g3", epoch: "e1", serverUUID: "u1"}
 	var calls int
 	failing := func(err error) func(context.Context) (*tenantSnapshot, error) {
@@ -635,15 +664,6 @@ func TestSnapshotCacheSingleflightTTLEviction(t *testing.T) {
 	if calls != 2 {
 		t.Fatal("wait error cached past its TTL")
 	}
-	for _, err := range []error{errSnapshotTooLarge, &snapshotWaitError{outcome: snapshotOutcomeError, err: errors.New("reset")}} {
-		k := tenantSnapshotKey{group: types.UID("g-" + err.Error()), epoch: "e", serverUUID: "u"}
-		calls = 0
-		_, _, _ = c.get(ctx, k, failing(err))
-		_, _, _ = c.get(ctx, k, failing(err))
-		if calls != 2 {
-			t.Fatalf("%v was cached", err)
-		}
-	}
 
 	// Shutdown evicts everything.
 	snap, _, _ = c.get(ctx, tenantSnapshotKey{group: "g4", epoch: "e", serverUUID: "u"}, func(context.Context) (*tenantSnapshot, error) { return testSnap(clock), nil })
@@ -653,7 +673,113 @@ func TestSnapshotCacheSingleflightTTLEviction(t *testing.T) {
 	}
 }
 
-func TestSnapshotPartialRevokesOffNotCached(t *testing.T) {
+// TestSnapshotCacheTooLargeAndBackOff (V3): an oversized group is read once
+// per TTL, not once per flight, and a read that keeps breaking mid-stream
+// is retried by one caller per back-off window (2 s doubling to 30 s), not
+// by every requeue; success or another key resets the back-off.
+func TestSnapshotCacheTooLargeAndBackOff(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	c, _ := newTestSnapshotCache(clock)
+	ctx := context.Background()
+	var fills int
+	failing := func(err error) func(context.Context) (*tenantSnapshot, error) {
+		return func(context.Context) (*tenantSnapshot, error) { fills++; return nil, err }
+	}
+
+	// (a) Two sequential, non-overlapping flights: one fill, both too large.
+	big := tenantSnapshotKey{group: "g-big", epoch: "e", serverUUID: "u"}
+	for i := range 2 {
+		if _, _, err := c.get(ctx, big, failing(errSnapshotTooLarge)); !errors.Is(err, errSnapshotTooLarge) {
+			t.Fatalf("flight %d: %v", i, err)
+		}
+		clock.add(10 * time.Second)
+	}
+	if fills != 1 {
+		t.Fatalf("an oversized group was read %d times inside the TTL", fills)
+	}
+	clock.add(tenantSnapshotTTL)
+	_, _, _ = c.get(ctx, big, failing(errSnapshotTooLarge))
+	if fills != 2 {
+		t.Fatal("the oversized verdict outlived the TTL")
+	}
+
+	// (b) Mid-stream failures back off per group.
+	k := tenantSnapshotKey{group: "g-slow", epoch: "e", serverUUID: "u"}
+	broke := &snapshotWaitError{outcome: snapshotOutcomeError, err: errors.New("read schema privileges: i/o timeout")}
+	fills = 0
+	get := func() error { _, _, err := c.get(ctx, k, failing(broke)); return err }
+	for i, window := range []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second} {
+		if err := get(); !errors.Is(err, broke) {
+			t.Fatalf("failure %d: %v", i, err)
+		}
+		if fills != i+1 {
+			t.Fatalf("failure %d: %d fills", i, fills)
+		}
+		// Callers inside the window do not read.
+		clock.add(window - time.Millisecond)
+		if err := get(); !errors.Is(err, broke) || fills != i+1 {
+			t.Fatalf("failure %d: a caller inside the %v back-off read again (fills %d)", i, window, fills)
+		}
+		clock.add(time.Millisecond)
+	}
+	// A success resets the streak: the next failure is held 2 s again.
+	if _, _, err := c.get(ctx, k, func(context.Context) (*tenantSnapshot, error) { return testSnap(clock), nil }); err != nil {
+		t.Fatal(err)
+	}
+	c.evict(k.group)
+	fills = 0
+	_ = get()
+	clock.add(tenantSnapshotErrorTTL)
+	_ = get()
+	if fills != 2 {
+		t.Fatalf("the back-off survived a successful read: fills %d", fills)
+	}
+	// Another epoch starts its own streak.
+	_ = get() // streak 2 on e: 4 s
+	k2 := tenantSnapshotKey{group: "g-slow", epoch: "e2", serverUUID: "u"}
+	fills = 0
+	_, _, _ = c.get(ctx, k2, failing(broke))
+	clock.add(tenantSnapshotErrorTTL)
+	_, _, _ = c.get(ctx, k2, failing(broke))
+	if fills != 2 {
+		t.Fatalf("a new epoch inherited the old epoch's back-off: fills %d", fills)
+	}
+}
+
+// TestSnapshotCappedReadDoesNotDrain (V3): the privileges read is bounded on
+// the server (LIMIT cap+1), and a read that trips a cap cancels its
+// statement before closing it, so the driver abandons the rest of the
+// result set instead of reading it.
+func TestSnapshotCappedReadDoesNotDrain(t *testing.T) {
+	saved := tenantSnapshotLimits
+	t.Cleanup(func() { tenantSnapshotLimits = saved })
+	tenantSnapshotLimits.scannedPrivilegeRows = 5
+
+	s := newVFServer()
+	s.schemas = [][3]string{{"db1", "utf8mb4", "utf8mb4_0900_ai_ci"}}
+	s.users = []vfUser{{user: "app1", host: "%", plugin: "caching_sha2_password", auth: vfAuth("pw", 5000), expired: "N"}}
+	for i := range 50 {
+		s.grant(fmt.Sprintf("other%d", i), "%", "otherdb", "SELECT")
+	}
+	if _, err := readVF(t, s, cohortTenant("t1", "db1", "app1")); !errors.Is(err, errSnapshotTooLarge) {
+		t.Fatalf("err = %v, want too large", err)
+	}
+	if !slices.Equal(s.privLimits, []int64{6}) {
+		t.Fatalf("LIMIT arguments %v, want [6] (cap + 1)", s.privLimits)
+	}
+
+	// A server that ignores the bound: the cap still trips client-side, and
+	// closing the capped result set drains nothing.
+	s.ignorePrivLimit = true
+	if _, err := readVF(t, s, cohortTenant("t1", "db1", "app1")); !errors.Is(err, errSnapshotTooLarge) {
+		t.Fatalf("err = %v, want too large", err)
+	}
+	if n := s.drained.Load(); n != 0 {
+		t.Fatalf("%d rows drained after the cap tripped", n)
+	}
+}
+
+func TestSnapshotPartialRevokesOffHeldNotCached(t *testing.T) {
 	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
 	c, _ := newTestSnapshotCache(clock)
 	key := tenantSnapshotKey{group: "g1", epoch: "e1", serverUUID: "u1"}
@@ -687,10 +813,27 @@ func TestSnapshotPartialRevokesOffNotCached(t *testing.T) {
 	if owners.Load() != 1 || waiters.Load() != 5 || fills.Load() != 1 {
 		t.Fatalf("owners=%d waiters=%d fills=%d: exactly one caller takes the full path", owners.Load(), waiters.Load(), fills.Load())
 	}
-	// Never cached: the next caller reads again (and sees ON after the
-	// owner's requirePartialRevokes).
+	// No snapshot is kept, but the error is held (V22): a later flight
+	// inside the error TTL waits instead of sending another tenant down
+	// the full path while the owner enables the setting.
+	clock.add(time.Second)
+	if _, ran, err := c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) {
+		t.Fatal("a later flight read again while the owner enables partial_revokes")
+		return nil, nil
+	}); ran || !errors.Is(err, errSnapshotPartialRevokesOff) {
+		t.Fatalf("later flight: ran=%v err=%v, want the held error and no ownership", ran, err)
+	}
+	// Once the owner confirmed ON, the next caller reads at once.
+	c.partialRevokesConfirmed("g1")
 	if _, ran, err := c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return testSnap(clock), nil }); !ran || err != nil {
-		t.Fatalf("partial_revokes=0 result was cached: ran=%v err=%v", ran, err)
+		t.Fatalf("after the owner confirmed ON: ran=%v err=%v", ran, err)
+	}
+	// Without a confirmation the hold ends after the error TTL.
+	c.evict("g1")
+	_, _, _ = c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return nil, errSnapshotPartialRevokesOff })
+	clock.add(tenantSnapshotErrorTTL)
+	if _, ran, _ := c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return testSnap(clock), nil }); !ran {
+		t.Fatal("the held error outlived its TTL")
 	}
 }
 
@@ -778,5 +921,67 @@ func TestReadGroupSnapshotThroughAdminConnection(t *testing.T) {
 	var wait *snapshotWaitError
 	if !errors.As(err, &wait) || !wait.cached {
 		t.Fatalf("dial failure must be a cached wait: %v", err)
+	}
+}
+
+// TestSnapshotReadEndsWithTheReconciler (V18): a read runs detached from
+// the reconcile that started it, but not past the reconciler's lifetime:
+// shutdown cancels it instead of letting it hold a worker for up to the
+// 45 s snapshot deadline.
+func TestSnapshotReadEndsWithTheReconciler(t *testing.T) {
+	r := &MysqlDatabaseReconciler{}
+	st := r.state()
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	go func() {
+		_, _, err := st.snapshots.get(reqCtx, tenantSnapshotKey{group: "g", epoch: "e", serverUUID: "u"}, func(fctx context.Context) (*tenantSnapshot, error) {
+			close(started)
+			<-fctx.Done()
+			return nil, fctx.Err()
+		})
+		done <- err
+	}()
+	<-started
+	reqCancel() // the caller's own cancellation does not end the shared read
+	select {
+	case err := <-done:
+		t.Fatalf("the read ended with its caller: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	start := time.Now()
+	st.shutdown()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want the read cancelled", err)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("the read outlived shutdown by %v", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not cancel the read")
+	}
+}
+
+// TestNoteMutationPrunesOncePerTTL (V25): a repair wave of 5,000 tenants
+// inside one TTL scans the mutation map once, not on every call, and
+// expired entries are still pruned on the next scan.
+func TestNoteMutationPrunesOncePerTTL(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	c, _ := newTestSnapshotCache(clock)
+	for i := range 5000 {
+		c.noteMutation(types.UID(fmt.Sprintf("t%d", i)), clock.now())
+		if i%100 == 0 {
+			clock.add(time.Second / 10) // 5 s in all, inside one TTL
+		}
+	}
+	if c.prunes != 1 {
+		t.Fatalf("%d prunes for one wave inside a TTL, want 1", c.prunes)
+	}
+	clock.add(3 * tenantSnapshotTTL)
+	c.noteMutation("late", clock.now())
+	if c.prunes != 2 || len(c.lastMutation) != 1 {
+		t.Fatalf("prunes %d, %d entries left; want the expired wave pruned", c.prunes, len(c.lastMutation))
 	}
 }

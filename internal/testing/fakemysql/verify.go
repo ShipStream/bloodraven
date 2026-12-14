@@ -38,7 +38,7 @@ const (
 	snapshotGrantedAccountsPrefix = "SELECT User, Host, " +
 		"COALESCE(JSON_EXTRACT(User_attributes, '$.Restrictions'), JSON_ARRAY()) " +
 		"FROM mysql.user WHERE User IN ("
-	snapshotPrivilegesQuery = "SELECT GRANTEE, TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES"
+	snapshotPrivilegesQuery = "SELECT GRANTEE, TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES LIMIT ?"
 
 	// DefaultHashRounds is caching_sha2_password_digest_rounds on MySQL
 	// 9.7: authentication strings are $A$00A$...
@@ -334,6 +334,16 @@ func (c *conn) answerSnapshotLocked(query string, args []driver.NamedValue) (*va
 				}
 			}
 		}
+		if len(args) != 1 {
+			return nil, true, fmt.Errorf("fakemysql: %q takes one LIMIT argument, got %d", query, len(args))
+		}
+		limit, err := limitArg(args[0].Value)
+		if err != nil {
+			return nil, true, err
+		}
+		if int64(len(rows.values)) > limit {
+			rows.values = rows.values[:limit]
+		}
 		return rows, true, nil
 	}
 	return nil, false, nil
@@ -467,4 +477,22 @@ func (s *Server) PrecomputeAuthStrings() {
 			m.auth, m.authFor, m.rounds = hashes[i], h.password, h.rounds
 		}
 	}
+}
+
+// limitArg reads a LIMIT placeholder's value as MySQL does: a non-negative
+// integer.
+func limitArg(v driver.Value) (int64, error) {
+	var n int64
+	switch x := v.(type) {
+	case int64:
+		n = x
+	case int:
+		n = int64(x)
+	default:
+		return 0, fmt.Errorf("fakemysql: LIMIT argument %v (%T) is not an integer", v, v)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("fakemysql: negative LIMIT %d", n)
+	}
+	return n, nil
 }

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,6 +30,9 @@ type mdbVerifyState struct {
 	clock     *tenantVerifyClock
 	sweeps    *tenantSweepTracker
 
+	// stop ends the lifetime of the snapshot reads (shutdown).
+	stop context.CancelFunc
+
 	mu           sync.Mutex
 	unverifiable map[types.UID]string
 }
@@ -43,7 +47,10 @@ func (r *MysqlDatabaseReconciler) now() time.Time {
 func (r *MysqlDatabaseReconciler) state() *mdbVerifyState {
 	r.verifyOnce.Do(func() {
 		snapshots := newTenantSnapshotCache(r.now)
+		life, stop := context.WithCancel(context.Background())
+		snapshots.life = life
 		r.verify = &mdbVerifyState{
+			stop:         stop,
 			snapshots:    snapshots,
 			clock:        newTenantVerifyClock(),
 			sweeps:       newTenantSweepTracker(r.now, snapshots.evict),
@@ -63,6 +70,39 @@ func (s *mdbVerifyState) firstPasswordUnverifiable(tenant types.UID, epoch strin
 	}
 	s.unverifiable[tenant] = epoch
 	return true
+}
+
+// shutdown cancels the snapshot reads in flight and zeroes every snapshot:
+// the manager is stopping.
+func (s *mdbVerifyState) shutdown() {
+	s.stop()
+	s.snapshots.evictAll()
+}
+
+// forgetTenant drops a deleted tenant from every in-memory map: its sweep
+// entry (counted in no column), its password-unverifiable mark, its wait
+// counter and its mutation record.
+func (s *mdbVerifyState) forgetTenant(log logr.Logger, tenant types.UID) {
+	s.sweeps.leave(log, tenant)
+	s.clock.clearWait(tenant)
+	s.snapshots.forgetTenant(tenant)
+	s.mu.Lock()
+	delete(s.unverifiable, tenant)
+	s.mu.Unlock()
+}
+
+// forgetGroup drops a deleted group's sweep, snapshot (zeroed), cached
+// failures, epoch records and every tenant-sweep metric series. A zero
+// group UID (the group was found missing by name) matches the sweep by
+// namespace and name; the snapshot and epoch records are keyed by UID and
+// then expire on their own.
+func (s *mdbVerifyState) forgetGroup(namespace, name string, group types.UID) {
+	s.sweeps.forget(namespace, name, group)
+	if group != "" {
+		s.snapshots.forgetGroup(group)
+		s.clock.forgetGroup(group)
+	}
+	metrics.DeleteMysqlDatabaseGroup(namespace, name)
 }
 
 // tenantSkipOutcome is the three-way skip of a reconcile (plan 4.2).
@@ -137,16 +177,24 @@ func verifyDone(res ctrl.Result, err error) verifyStep {
 
 // verifyPath is outcome 2 of the skip: check the tenant against the group
 // snapshot and stamp the receipt with no SQL, or send it to the full path.
-func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup, a tenantAuthority, planned bool, in verifyInputs) verifyStep {
+// pause is the message of a planned write pause (groupPlannedWritePause), empty
+// without one: the tenant then waits, Ready kept, whatever the authority.
+func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup, a tenantAuthority, pause string, in verifyInputs) verifyStep {
 	logger := log.FromContext(ctx)
 	st := r.state()
 	count := func(result string) {
 		metrics.MysqlDatabaseVerificationsTotal.WithLabelValues(fg.Namespace, fg.Name, result).Inc()
 	}
-	if !a.settled || planned {
+	if a.epoch != "" {
+		// Every tenant that needs verification on the epoch is unverified
+		// until it is resolved, whether or not a snapshot gets read: one
+		// waiting on an unsettled authority is counted too.
+		st.sweeps.enter(logger, fg.Namespace, fg.Name, fg.UID, a.epoch, mdb.UID)
+	}
+	if !a.settled || pause != "" {
 		cause := a.why
-		if cause == "" {
-			cause = "the group is fenced by a planned failover"
+		if pause != "" {
+			cause = pause
 		}
 		count("wait")
 		return r.verifyWait(ctx, mdb, fg, a, in, cause)
@@ -196,6 +244,9 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 	case verdictDrift:
 		logger.Info("tenant drifted from its declared state on the new primary; re-applying",
 			"database", mdb.Spec.DatabaseName, "group", fg.Name, "site", a.site, "findings", res.findings)
+		// Remembered until the repair succeeds, so a repair that hits
+		// weather first is still announced (and counted) when it lands.
+		st.sweeps.markDrift(logger, fg.Namespace, fg.Name, fg.UID, a.epoch, mdb.UID, res.findings)
 		return verifyStep{mode: fullPathDrift, findings: res.findings}
 	case verdictInconclusive:
 		logger.V(1).Info("tenant verification inconclusive; re-applying",
@@ -233,6 +284,47 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 	st.sweeps.resolve(logger, fg.UID, a.epoch, mdb.UID, sweepVerified)
 	logger.V(1).Info("tenant verified", "database", mdb.Spec.DatabaseName, "group", fg.Name, "site", a.site, "epoch", a.epoch)
 	return verifyDone(ctrl.Result{}, nil)
+}
+
+// recheckAfterVerification re-reads the group and the tenant after a
+// verdict that sends the tenant to the full path (drift or inconclusive).
+// The full path may run only when the group's authority is still the
+// settled one the verdict was reached under (no planned write pause or
+// restore fence entered, no promotion published meanwhile) and the
+// tenant's generation and applied hash did not move: the snapshot can take
+// tenantSnapshotDeadline, and the full path's own server_uuid check does
+// not see a fence on the same server. A moved authority is a verification
+// wait (no write, no SQL); a moved tenant is a plain requeue, since its
+// desired inputs were resolved before the snapshot. It returns the fresh
+// group for the rest of the reconcile.
+func (r *MysqlDatabaseReconciler) recheckAfterVerification(ctx context.Context, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup, a tenantAuthority, in verifyInputs) (*v1beta1.MysqlFailoverGroup, ctrl.Result, bool, error) {
+	var fresh v1beta1.MysqlFailoverGroup
+	if err := r.Get(ctx, client.ObjectKeyFromObject(fg), &fresh); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, ctrl.Result{Requeue: true}, true, nil
+		}
+		return nil, ctrl.Result{}, true, fmt.Errorf("re-read failover group: %w", err)
+	}
+	if fa := computeTenantAuthority(&fresh, r.now()); !fa.settled || fa.epoch != a.epoch {
+		cause := "the group changed during verification"
+		if fa.why != "" {
+			cause += ": " + fa.why
+		}
+		step := r.verifyWait(ctx, mdb, fg, a, in, cause)
+		return nil, step.res, true, step.err
+	}
+	var current v1beta1.MysqlDatabase
+	if err := r.Get(ctx, client.ObjectKeyFromObject(mdb), &current); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, ctrl.Result{}, true, nil
+		}
+		return nil, ctrl.Result{}, true, fmt.Errorf("re-read mysqldatabase: %w", err)
+	}
+	if current.Generation != mdb.Generation || current.Status.LastAppliedHash != mdb.Status.LastAppliedHash ||
+		!current.DeletionTimestamp.IsZero() {
+		return nil, ctrl.Result{Requeue: true}, true, nil
+	}
+	return &fresh, ctrl.Result{}, false, nil
 }
 
 // stampVerified writes the receipt of a verified tenant in one
@@ -274,14 +366,21 @@ func (r *MysqlDatabaseReconciler) verifyWait(ctx context.Context, mdb *v1beta1.M
 	anchor := tenantVerificationAnchor(&mdb.Status, a, in.legacy, in.legacySite, firstSeen)
 	overdue, byCeiling := tenantVerificationOverdue(now, anchor, firstSeen, st.snapshots.snapshotAttempted(fg.UID, a.epoch))
 	wait := st.clock.nextWait(mdb.UID)
+	c := meta.FindStatusCondition(mdb.Status.Conditions, v1beta1.ConditionReady)
+	parked := mdb.Status.Phase == v1beta1.MysqlDatabasePhasePending && c != nil && c.Reason == v1beta1.ReasonPrimaryNotVerified
+	if parked {
+		// The tenant ends this reconcile Pending/PrimaryNotVerified as it
+		// began it, retrying at wait: the peer watch's deferral guard must
+		// see that retry time, as it does when pending() first parks it.
+		noteOutcome(ctx, v1beta1.MysqlDatabasePhasePending, v1beta1.ReasonPrimaryNotVerified)
+	}
 	if !overdue {
 		log.FromContext(ctx).V(1).Info("tenant verification waiting", "database", mdb.Spec.DatabaseName,
 			"group", fg.Name, "after", wait, "cause", cause)
 		return verifyDone(ctrl.Result{RequeueAfter: wait}, nil)
 	}
 	st.sweeps.resolve(log.FromContext(ctx), fg.UID, a.epoch, mdb.UID, sweepNotVerified)
-	if c := meta.FindStatusCondition(mdb.Status.Conditions, v1beta1.ConditionReady); mdb.Status.Phase == v1beta1.MysqlDatabasePhasePending &&
-		c != nil && c.Reason == v1beta1.ReasonPrimaryNotVerified {
+	if parked {
 		// Already reported: keep the message (and the status) as it is
 		// rather than rewrite it for every new cause.
 		return verifyDone(ctrl.Result{RequeueAfter: wait}, nil)

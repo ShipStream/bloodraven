@@ -364,6 +364,9 @@ type benchObserver struct {
 	mu     sync.Mutex
 	byUID  map[types.UID]*benchTrack
 	byName map[string]types.UID
+	// latest is the last object each tenant's informer event carried (the
+	// cache's own, never mutated), for recheck.
+	latest map[string]*v1beta1.MysqlDatabase
 
 	measuring   bool
 	windowStart time.Time
@@ -372,6 +375,14 @@ type benchObserver struct {
 	expected map[string]bool
 	complete func(*v1beta1.MysqlDatabase) bool
 	done     map[string]time.Time
+	// readyOn is the convergence predicate of the harness that measured
+	// the "before" commit (5f0aca8f): Ready on the target site, without a
+	// receipt. readyOnDone records when each expected tenant first met it,
+	// and readyOnly the (tenant, receipt) pairs where it held and complete
+	// did not, judged at close against the final predicate.
+	readyOn     func(*v1beta1.MysqlDatabase) bool
+	readyOnDone map[string]time.Time
+	readyOnly   map[string]*v1beta1.MysqlDatabase
 
 	notReady              int
 	maxNotReady           int
@@ -382,7 +393,8 @@ type benchObserver struct {
 }
 
 func benchNewObserver() *benchObserver {
-	return &benchObserver{byUID: map[types.UID]*benchTrack{}, byName: map[string]types.UID{}, phaseTransitions: map[string]int{}}
+	return &benchObserver{byUID: map[types.UID]*benchTrack{}, byName: map[string]types.UID{}, latest: map[string]*v1beta1.MysqlDatabase{},
+		phaseTransitions: map[string]int{}}
 }
 
 // handler is the informer event handler.
@@ -452,9 +464,49 @@ func (o *benchObserver) benchObserve(obj any) {
 		tr.ready, tr.phase = ready, mdb.Status.Phase
 	}
 	tr.activeSite, tr.message = mdb.Status.ActiveSite, mdb.Status.Message
-	if o.measuring && o.expected[mdb.Name] && tr.completedAt.IsZero() && o.complete(mdb) {
+	o.latest[mdb.Name] = mdb
+	if !o.measuring || !o.expected[mdb.Name] {
+		return
+	}
+	complete := o.complete(mdb)
+	if tr.completedAt.IsZero() && complete {
 		tr.completedAt = now
 		o.done[mdb.Name] = now
+	}
+	if o.readyOn != nil && o.readyOn(mdb) {
+		if _, seen := o.readyOnDone[mdb.Name]; !seen {
+			o.readyOnDone[mdb.Name] = now
+		}
+		// Keep the first such object, unless the one kept has since
+		// turned out to meet the predicate (the recheck race).
+		if prev, kept := o.readyOnly[mdb.Name]; !complete && (!kept || o.complete(prev)) {
+			o.readyOnly[mdb.Name] = mdb
+		}
+	}
+}
+
+// recheck evaluates the completion predicate again on every expected
+// tenant's latest object, after an input of the predicate the objects do
+// not carry changed (the target receipt, set after a group status write).
+// A tenant that already met it is recorded as completing now: at most the
+// time between the write's acknowledgement and this call late.
+func (o *benchObserver) recheck() {
+	now := time.Now()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.measuring {
+		return
+	}
+	for name := range o.expected {
+		if _, ok := o.done[name]; ok {
+			continue
+		}
+		if mdb := o.latest[name]; mdb != nil && o.complete(mdb) {
+			o.done[name] = now
+			if tr := o.byUID[mdb.UID]; tr != nil {
+				tr.completedAt = now
+			}
+		}
 	}
 }
 
@@ -474,7 +526,11 @@ func benchLater(a, b time.Time) time.Time {
 
 // start opens the measured window: every tenant's current Ready state is
 // its starting state, and the scenario's expected tenants are reset.
-func (o *benchObserver) start(at time.Time, expected []string, complete func(*v1beta1.MysqlDatabase) bool) {
+//
+// readyOn, when set, is the 5f0aca8f harness's weaker convergence predicate
+// for the same scenario; the window reports when it was met and whether
+// it ever held without complete, so before and after compare.
+func (o *benchObserver) start(at time.Time, expected []string, complete, readyOn func(*v1beta1.MysqlDatabase) bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.measuring, o.windowStart = true, at
@@ -482,8 +538,9 @@ func (o *benchObserver) start(at time.Time, expected []string, complete func(*v1
 	for _, name := range expected {
 		o.expected[name] = true
 	}
-	o.complete = complete
+	o.complete, o.readyOn = complete, readyOn
 	o.done = map[string]time.Time{}
+	o.readyOnDone, o.readyOnly = map[string]time.Time{}, map[string]*v1beta1.MysqlDatabase{}
 	o.readyFalseTransitions, o.leftReadyUnique, o.notReadyTotal = 0, 0, 0
 	o.phaseTransitions = map[string]int{}
 	o.maxNotReady = o.notReady
@@ -569,6 +626,18 @@ type benchStatusStats struct {
 	NotReadySeconds       float64        `json:"tenantSecondsNotReady"`
 	NotReadyAtEnd         int            `json:"notReadyAtEnd"`
 	PhaseTransitions      map[string]int `json:"phaseTransitions"`
+	// ReadyOnSiteLastSeconds is when the last expected tenant first met
+	// the 5f0aca8f harness's predicate (Ready on the target site, receipt
+	// not required); 0 when the scenario has none. ReadyWithoutReceipt
+	// counts expected tenants observed meeting it while their receipt was
+	// not the final authority's: 0 means both predicates were met in the
+	// same informer event for every tenant, so times compare directly with
+	// the "before" results.
+	ReadyOnSiteLastSeconds float64 `json:"readyOnSiteLastSeconds,omitempty"`
+	ReadyWithoutReceipt    int     `json:"readyWithoutReceipt"`
+	// ReadyWithoutReceiptSamples names up to 10 of them with the receipt
+	// they carried.
+	ReadyWithoutReceiptSamples []string `json:"readyWithoutReceiptSamples,omitempty"`
 }
 
 // stop closes the window at end and returns its statistics.
@@ -589,6 +658,19 @@ func (o *benchObserver) stop(end time.Time) benchStatusStats {
 			notReadyTotal += end.Sub(benchLater(tr.notReadySince, o.windowStart))
 		}
 	}
+	var readyOnLast time.Time
+	for _, at := range o.readyOnDone {
+		readyOnLast = benchLater(at, readyOnLast)
+	}
+	// A pair recorded while the target receipt was still being published
+	// (the recheck race) meets the final predicate and is not counted.
+	var readyOnly []string
+	for name, mdb := range o.readyOnly {
+		if !o.complete(mdb) {
+			readyOnly = append(readyOnly, fmt.Sprintf("%s (verifiedEpoch %q)", name, mdb.Status.VerifiedEpoch))
+		}
+	}
+	slices.Sort(readyOnly)
 	st := benchStatusStats{
 		Expected:              len(o.expected),
 		Completed:             len(o.done),
@@ -602,7 +684,12 @@ func (o *benchObserver) stop(end time.Time) benchStatusStats {
 		NotReadySeconds:       notReadyTotal.Seconds(),
 		NotReadyAtEnd:         notReadyAtEnd,
 		PhaseTransitions:      o.phaseTransitions,
+		ReadyWithoutReceipt:   len(readyOnly),
 	}
+	if !readyOnLast.IsZero() {
+		st.ReadyOnSiteLastSeconds = readyOnLast.Sub(o.windowStart).Seconds()
+	}
+	st.ReadyWithoutReceiptSamples = readyOnly[:min(len(readyOnly), 10)]
 	return st
 }
 

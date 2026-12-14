@@ -260,7 +260,11 @@ const (
 	// site and not promoted the standby yet, or a planned failover has
 	// fenced its source and not promoted its target yet. The pause is
 	// bounded and ends without anyone acting; the message names the
-	// operation. The same topology from any other cause is NoPrimary.
+	// operation. The same topology from any other cause is NoPrimary. It is
+	// also the Pending reason of a MysqlDatabase with something to apply
+	// while its group is in such a pause (an ordered update's handoff; a
+	// planned failover reports PlannedFailoverInProgress); a Ready tenant
+	// keeps Ready through the pause.
 	ReasonPlannedWritePause = "PlannedWritePause"
 	// ReasonOwnTransactionsLost is the RecoveryPending and Degraded reason,
 	// and the Warning Event reason, for a site that lacks transactions it

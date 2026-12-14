@@ -75,17 +75,30 @@ type mdbPeerHandler struct {
 	// wakes that arrived for them meanwhile.
 	inFlight    map[types.NamespacedName]bool
 	pendingWake map[types.NamespacedName]bool
+	// claimChanged marks in-flight CRs during whose reconcile a peer's
+	// claims changed in their namespace. A CR that was not selected for a
+	// wake (it was not arbitration-blocked yet in the cache) may still be
+	// ending with a verdict that change released: end re-queues it at once
+	// when its outcome is an arbitration reason.
+	claimChanged map[types.NamespacedName]bool
+
+	// receipt is called when a CR's status.verifiedEpoch changes, and
+	// deleted when a CR is gone: the reconciler's sweep bookkeeping (see
+	// SetupWithManager). nil in tests that do not need them.
+	receipt func(ctx context.Context, m *v1beta1.MysqlDatabase)
+	deleted func(ctx context.Context, m *v1beta1.MysqlDatabase)
 }
 
 var _ handler.TypedEventHandler[client.Object, reconcile.Request] = (*mdbPeerHandler)(nil)
 
 func newMdbPeerHandler(reader client.Reader) *mdbPeerHandler {
 	return &mdbPeerHandler{
-		reader:      reader,
-		now:         time.Now,
-		retryAt:     map[types.NamespacedName]time.Time{},
-		inFlight:    map[types.NamespacedName]bool{},
-		pendingWake: map[types.NamespacedName]bool{},
+		reader:       reader,
+		now:          time.Now,
+		retryAt:      map[types.NamespacedName]time.Time{},
+		inFlight:     map[types.NamespacedName]bool{},
+		pendingWake:  map[types.NamespacedName]bool{},
+		claimChanged: map[types.NamespacedName]bool{},
 	}
 }
 
@@ -250,6 +263,9 @@ func (h *mdbPeerHandler) Update(ctx context.Context, e event.TypedUpdateEvent[cl
 	if !okOld || !okNew {
 		return
 	}
+	if h.receipt != nil && n.Status.VerifiedEpoch != "" && n.Status.VerifiedEpoch != o.Status.VerifiedEpoch {
+		h.receipt(ctx, n)
+	}
 	w := h.newWakes(ctx, n)
 	ok, nk := peerKeysOf(o), peerKeysOf(n)
 	switch {
@@ -283,6 +299,9 @@ func (h *mdbPeerHandler) Delete(ctx context.Context, e event.TypedDeleteEvent[cl
 		delete(h.pendingWake, key)
 	}
 	h.mu.Unlock()
+	if h.deleted != nil {
+		h.deleted(ctx, m)
+	}
 	w := h.newWakes(ctx, m)
 	w.presence(peerKeysOf(m))
 	h.dispatch(ctx, q, w)
@@ -306,12 +325,17 @@ func (h *mdbPeerHandler) dispatch(ctx context.Context, q workqueue.TypedRateLimi
 	if w.err != nil {
 		// A cache index read failed: fall back to waking the whole group,
 		// as the watch did before it was narrowed, rather than lose a
-		// release. Every wake here is still subject to the guard.
+		// release. Every wake here is still subject to the guard. If even
+		// the group's List fails, the namespace is the last resort.
 		log.FromContext(ctx).Error(w.err, "peer watch index lookup failed; waking the group", "namespace", w.ns)
 		var list v1beta1.MysqlDatabaseList
-		if err := h.reader.List(ctx, &list, client.InNamespace(w.ns)); err != nil {
+		if err := h.reader.List(ctx, &list, client.InNamespace(w.ns), client.MatchingFields{mdbFailoverGroupRefIndex: w.group}); err != nil {
 			log.FromContext(ctx).Error(err, "list mysqldatabases for peer watch fallback", "namespace", w.ns)
-			return
+			list = v1beta1.MysqlDatabaseList{}
+			if err := h.reader.List(ctx, &list, client.InNamespace(w.ns)); err != nil {
+				log.FromContext(ctx).Error(err, "list mysqldatabases for peer watch fallback", "namespace", w.ns)
+				return
+			}
 		}
 		for i := range list.Items {
 			if list.Items[i].Name != w.self {
@@ -321,6 +345,11 @@ func (h *mdbPeerHandler) dispatch(ctx context.Context, q workqueue.TypedRateLimi
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	for key := range h.inFlight {
+		if key.Namespace == w.ns && key.Name != w.self {
+			h.claimChanged[key] = true
+		}
+	}
 	now := h.now()
 	for name, exempt := range w.wake {
 		key := types.NamespacedName{Namespace: w.ns, Name: name}
@@ -355,11 +384,21 @@ func (h *mdbPeerHandler) end(key types.NamespacedName, o *mdbOutcome, res ctrl.R
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.inFlight, key)
+	claimChanged := h.claimChanged[key]
+	delete(h.claimChanged, key)
 	now := h.now()
 	if err == nil && res.RequeueAfter > 0 && o.deferrable() {
 		h.retryAt[key] = now.Add(res.RequeueAfter)
 	} else {
 		delete(h.retryAt, key)
+	}
+	if claimChanged && o != nil && isArbitrationReason(o.reason) && h.queue != nil {
+		// A peer's claims changed while this CR reached an arbitration
+		// verdict, possibly on the claims as they stood before: re-check
+		// now rather than at the blocked CR's slow retry. Never deferred.
+		delete(h.pendingWake, key)
+		h.queue.Add(reconcile.Request{NamespacedName: key})
+		return
 	}
 	if !h.pendingWake[key] {
 		return

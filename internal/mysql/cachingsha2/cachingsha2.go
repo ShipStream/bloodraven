@@ -22,6 +22,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 const (
@@ -58,6 +59,12 @@ var cryptAlphabetIndex = func() [256]bool {
 	}
 	return in
 }()
+
+// finalDigestChars is the alphabet of the digest's last character. The last
+// group encodes 16 bits in three characters (encodeDigest), so the third
+// carries only the top 4 bits: its index is below 16, and a string ending in
+// any other character was not written by MySQL.
+var finalDigestChars = cryptAlphabet[:16]
 
 // parsed is a well-formed authentication string split into its fields. The
 // slices alias the caller's input.
@@ -108,6 +115,9 @@ func parse(authString []byte) (parsed, error) {
 		if !cryptAlphabetIndex[c] {
 			return parsed{}, ErrUnsupportedFormat
 		}
+	}
+	if !strings.ContainsRune(finalDigestChars, rune(digest[DigestLength-1])) {
+		return parsed{}, ErrUnsupportedFormat
 	}
 	return parsed{rounds: rounds, salt: salt, digest: digest}, nil
 }

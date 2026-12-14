@@ -182,11 +182,45 @@ func TestTenantAuthorityChangedPredicate(t *testing.T) {
 	planned := func(fg *v1beta1.MysqlFailoverGroup) {
 		fg.Status.PlannedFailover = &v1beta1.PlannedFailoverStatus{Phase: v1beta1.PlannedFailoverPhaseFencing}
 	}
+	// The poll's view of a planned write pause: the fenced source is
+	// read-only, so no site is writable and no active site is published,
+	// and Ready says why.
+	paused := func(fg *v1beta1.MysqlFailoverGroup) {
+		fg.Status.ActiveSite = ""
+		for i := range fg.Status.Sites {
+			fg.Status.Sites[i].State = v1beta1.SiteStateReadOnly
+		}
+		fg.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse,
+			Reason: v1beta1.ReasonPlannedWritePause, Message: "maintenance handoff"}}
+	}
+	both := func(fs ...func(*v1beta1.MysqlFailoverGroup)) func(*v1beta1.MysqlFailoverGroup) {
+		return func(fg *v1beta1.MysqlFailoverGroup) {
+			for _, f := range fs {
+				f(fg)
+			}
+		}
+	}
+	promoted := func(fg *v1beta1.MysqlFailoverGroup) { setActive(fg, "pdx", 8, 4, epochTestNow.Add(-time.Minute)) }
+	healthy := func(fg *v1beta1.MysqlFailoverGroup) {
+		fg.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonHealthy}}
+	}
+	outage := func(fg *v1beta1.MysqlFailoverGroup) {
+		fg.Status.ActiveSite = ""
+		fg.Status.Sites[0].State = v1beta1.SiteStateUnreachable
+		fg.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse, Reason: v1beta1.ReasonNoWritablePrimary}}
+	}
 	cases := []struct {
 		name     string
 		old, new func(*v1beta1.MysqlFailoverGroup)
 		fire     bool
 	}{
+		{"handoff pause entered (no active site)", nil, paused, false},
+		{"planned run's source fenced (no active site)", planned, both(planned, paused), false},
+		{"target published under the planned fence", both(planned, paused), both(planned, paused, promoted), false},
+		{"planned fence lifted with the target published", both(planned, paused, promoted), both(promoted, healthy), true},
+		{"handoff pause ended on the promoted site", paused, both(promoted, healthy), true},
+		{"handoff pause ended on the same site", paused, healthy, true},
+		{"outage: active site lost without a pause", nil, outage, true},
 		{"heartbeat only", nil, func(fg *v1beta1.MysqlFailoverGroup) {
 			now := metav1.NewTime(epochTestNow)
 			fg.Status.Sites[0].LastSeenTime = &now

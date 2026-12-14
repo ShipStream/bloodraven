@@ -55,6 +55,9 @@ check controller-go 'internal/controller/runner.go'   true  false false false fa
 check tenant-reconciler 'internal/controller/mysqldatabase_reconciler.go' true false false true false
 check tenant-verifier 'internal/controller/mysqldatabase_verify.go' true false false true false
 check tenant-vectors 'internal/controller/cachingsha2_vectors_native_test.go' true false false true false
+# The admin dial (openAdminConnection, the bulk-read dial options) the native
+# tenant verification tests exercise; also the workload gate's credentials.
+check tenant-dial 'internal/controller/credentials.go' true false false true false true
 check cachingsha2 'internal/mysql/cachingsha2/cachingsha2.go' true false false true false true
 check gtid-sets 'internal/mysql/gtid.go'              true  false false true  false true
 check archive-crypto 'internal/backupcrypto/stream.go' true false false true false

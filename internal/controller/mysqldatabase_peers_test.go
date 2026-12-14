@@ -695,3 +695,129 @@ func arbStaticSecretUser(m *v1beta1.MysqlDatabase) (string, error) {
 	}
 	return u, nil
 }
+
+// TestPeerReleaseDuringArbitrationRequeues (V17): a CR that is reconciling
+// when a peer's claims change, and ends with an arbitration verdict, is
+// re-queued at once even though the change did not select it (it was not
+// arbitration-blocked in the cache yet): its verdict may rest on the claims
+// as they stood before.
+func TestPeerReleaseDuringArbitrationRequeues(t *testing.T) {
+	trigger := peerCR("trigger", "t_app")
+	bystander := peerCR("bystander", "b_app") // shares no key with trigger
+	f := newPeerFixture(trigger, bystander)
+	f.h.capture(f.q)
+	key := client2key(bystander)
+	f.h.begin(key)
+	next := trigger.DeepCopy()
+	next.Status.OwnerUser = "released_app"
+	f.update(trigger, next)
+	if len(f.q.woken()) != 0 {
+		t.Fatalf("test premise broken: the change selected %v", f.q.woken())
+	}
+	f.h.end(key, &mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonOwnerConflict}, ctrl.Result{RequeueAfter: mysqlDatabaseFailedRequeue}, nil)
+	if !slices.Equal(f.q.added, []string{"bystander"}) || len(f.q.after) != 0 {
+		t.Fatalf("added %v, deferred %v; want an immediate re-check", f.q.added, f.q.after)
+	}
+	// A later reconcile with no claim change meanwhile is not re-queued.
+	f.q.reset()
+	f.h.begin(key)
+	f.h.end(key, &mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonOwnerConflict}, ctrl.Result{RequeueAfter: mysqlDatabaseFailedRequeue}, nil)
+	if len(f.q.woken()) != 0 {
+		t.Fatalf("re-queued without a claim change: %v", f.q.woken())
+	}
+	// A non-arbitration outcome keeps its own retry.
+	f.h.begin(key)
+	f.update(next, trigger)
+	f.h.end(key, &mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonMySQLError}, ctrl.Result{RequeueAfter: mysqlDatabaseFailedRequeue}, nil)
+	if slices.Contains(f.q.added, "bystander") {
+		t.Fatalf("a non-arbitration outcome was re-queued at once: %v", f.q.added)
+	}
+}
+
+// failFirstIndexReader fails the first indexed List, as a cache whose index
+// is missing would.
+type failFirstIndexReader struct {
+	client.Reader
+	failed bool
+}
+
+func (r *failFirstIndexReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	lo := (&client.ListOptions{}).ApplyOptions(opts)
+	if !r.failed && lo.FieldSelector != nil && !lo.FieldSelector.Empty() {
+		r.failed = true
+		return fmt.Errorf("index not found")
+	}
+	return r.Reader.List(ctx, list, opts...)
+}
+
+// TestPeerFallbackWakesTheGroup (V24): when an index lookup fails, the
+// fallback wakes the changed CR's group, not the whole namespace.
+func TestPeerFallbackWakesTheGroup(t *testing.T) {
+	trigger := peerCR("trigger", "t_app")
+	sibling := peerCR("sibling", "s_app")
+	other := peerCR("other-group", "o_app", func(m *v1beta1.MysqlDatabase) { m.Spec.FailoverGroupRef.Name = "second" })
+	f := newPeerFixture(trigger, sibling, other)
+	f.h.reader = &failFirstIndexReader{Reader: f.c}
+	next := trigger.DeepCopy()
+	next.Status.OwnerUser = "renamed_app"
+	f.update(trigger, next)
+	if got := f.q.woken(); !slices.Equal(got, []string{"sibling"}) {
+		t.Fatalf("woken %v, want the group's other tenant only", got)
+	}
+}
+
+// TestPeerHandlerSweepHooks: a receipt landing and a CR's deletion reach
+// the reconciler's sweep bookkeeping.
+func TestPeerHandlerSweepHooks(t *testing.T) {
+	tenant := peerCR("tenant", "t_app")
+	f := newPeerFixture(tenant)
+	var receipts, deletes []string
+	f.h.receipt = func(_ context.Context, m *v1beta1.MysqlDatabase) { receipts = append(receipts, m.Status.VerifiedEpoch) }
+	f.h.deleted = func(_ context.Context, m *v1beta1.MysqlDatabase) { deletes = append(deletes, m.Name) }
+	next := tenant.DeepCopy()
+	next.Status.VerifiedEpoch = "e2"
+	f.update(tenant, next)
+	f.update(next, next.DeepCopy()) // unchanged receipt
+	f.remove(next)
+	if !slices.Equal(receipts, []string{"e2"}) || !slices.Equal(deletes, []string{"tenant"}) {
+		t.Fatalf("receipts %v deletes %v", receipts, deletes)
+	}
+}
+
+// TestParkedVerificationWaitKeepsRetryTime (V16): a tenant parked
+// Pending/PrimaryNotVerified whose next reconciles wait again (inside the
+// startup grace, and past the bound once already reported) still records
+// its outcome, so the deferral guard defers a claim-changing peer's wake
+// to its retry time instead of dropping the retry time.
+func TestParkedVerificationWaitKeepsRetryTime(t *testing.T) {
+	trigger := peerCR("trigger", "t_app")
+	peer := peerCR("peer", "p_app", grants("contested"), func(m *v1beta1.MysqlDatabase) {
+		m.Status.Phase = v1beta1.MysqlDatabasePhasePending
+		m.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse, Reason: v1beta1.ReasonPrimaryNotVerified}}
+	})
+	f := newPeerFixture(trigger, peer)
+	now := f.clock
+	r := &MysqlDatabaseReconciler{Now: func() time.Time { return now }}
+	fg := &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Namespace: arbNamespace, Name: "main", UID: "g"}}
+	a := tenantAuthority{epoch: "e2", site: "dc2"}
+	key := client2key(peer)
+	for i, step := range []time.Duration{0, 6 * time.Minute} {
+		now = now.Add(step)
+		f.clock = now
+		o := &mdbOutcome{}
+		f.h.begin(key)
+		st := r.verifyWait(context.WithValue(context.Background(), mdbOutcomeKey{}, o), peer, fg, a, verifyInputs{}, "the primary is still read-only")
+		f.h.end(key, o, st.res, st.err)
+		if o.phase != v1beta1.MysqlDatabasePhasePending || o.reason != v1beta1.ReasonPrimaryNotVerified || st.res.RequeueAfter == 0 {
+			t.Fatalf("wait %d: outcome %+v result %+v", i, o, st.res)
+		}
+		f.q.reset()
+		next := trigger.DeepCopy()
+		next.Status.PendingOwnerUser = "contested"
+		f.update(trigger, next)
+		f.update(next, trigger)
+		if slices.Contains(f.q.added, "peer") || f.q.after["peer"] == 0 {
+			t.Fatalf("wait %d: added %v, deferred %v; want the wake deferred to the retry time", i, f.q.added, f.q.after)
+		}
+	}
+}

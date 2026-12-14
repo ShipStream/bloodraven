@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
@@ -27,9 +28,13 @@ import (
 )
 
 // Native tests of tenant verification (opt-in, BLOODRAVEN_MYSQL_NATIVE_TEST=1,
-// docker). They drive the real reconciler against real mysql:9.7 servers:
-// the operator's dial seam (OpenDB) is the only substitution, routing each
-// site's Service address to a container. The caching_sha2_password side
+// docker). They drive the real reconciler against real mysql:9.7 servers
+// through its production dialers (OpenDB is nil): the interactive dial
+// settings for the apply and the bulk-read settings (30 s read timeout, one
+// pooled session) for the verification snapshot. The only substitution is
+// the network address: a dial to a site's internal Service address is
+// routed to that site's container (routeServiceAddresses). The
+// caching_sha2_password side
 // (real logins against the stored hashes, wrong-password pairing, special
 // characters, two hosts, 5k and 10k rounds) is
 // TestTenantVerifyNativeCachingSHA2Vectors.
@@ -86,19 +91,33 @@ func newVerifyNative(t *testing.T, sites ...string) *verifyNative {
 	v.c = withMysqlDatabaseIndexes(fake.NewClientBuilder().WithScheme(scheme).
 		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{})).
 		WithObjects(fg, op).Build()
-	v.r = &MysqlDatabaseReconciler{Client: v.c, Scheme: scheme, Recorder: record.NewFakeRecorder(1024), OpenDB: v.dial}
+	// OpenDB stays nil: the reconciler dials with openMySQL and
+	// bulkDialer's openMySQLWith(bulkReadDialOptions), as in production.
+	v.r = &MysqlDatabaseReconciler{Client: v.c, Scheme: scheme, Recorder: record.NewFakeRecorder(1024)}
+	v.routeServiceAddresses()
 	v.publish(sites[0], 1)
 	return v
 }
 
-// dial routes a site's internal Service address to its container.
-func (v *verifyNative) dial(user, password, addr, _ string) (*sql.DB, error) {
+// routeServiceAddresses makes the MySQL driver's "tcp" dials to a site's
+// internal Service address (the address openAdminConnection dials) reach
+// that site's container, so the production dialers run unchanged with
+// every dial option they set. Any other address is dialed as the driver
+// would dial it. The registration is process-wide and removed when the
+// test ends; tests that build a verifyNative must not run in parallel.
+func (v *verifyNative) routeServiceAddresses() {
+	routes := map[string]string{}
 	for site, a := range v.addrs {
-		if strings.Contains(addr, internalSiteServiceName(verifyNativeGroup, site)+".") {
-			return openMySQLWith(interactiveDialOptions)(user, password, a, "")
-		}
+		routes[fmt.Sprintf("%s:%d", internalSiteServiceHost(verifyNativeGroup, site, "ns"), mysqlPort)] = a
 	}
-	return nil, fmt.Errorf("verify native: no server for %s", addr)
+	mysqldriver.RegisterDialContext("tcp", func(ctx context.Context, addr string) (net.Conn, error) {
+		if to, ok := routes[addr]; ok {
+			addr = to
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", addr)
+	})
+	v.t.Cleanup(func() { mysqldriver.DeregisterDialContext("tcp") })
 }
 
 // publish makes site the settled active site with the identity its server
@@ -142,7 +161,9 @@ func verifyNativeTenantN(i int) verifyNativeTenant {
 	}
 }
 
-func (v *verifyNative) create(tn verifyNativeTenant, site string) {
+// create creates tn's Secrets and CR, with spec applied to the spec when
+// set, and reconciles it to Ready on site.
+func (v *verifyNative) create(tn verifyNativeTenant, site string, spec ...func(*v1beta1.MysqlDatabaseSpec)) {
 	v.t.Helper()
 	ctx := context.Background()
 	s := v.servers[site]
@@ -165,6 +186,9 @@ func (v *verifyNative) create(tn verifyNativeTenant, site string) {
 				Grants: []v1beta1.MysqlDatabaseGrant{{Username: tn.grantee, Privileges: []v1beta1.MysqlPrivilege{v1beta1.PrivilegeSelect}}},
 			},
 		},
+	}
+	for _, f := range spec {
+		f(&objs[2].(*v1beta1.MysqlDatabase).Spec)
 	}
 	for _, o := range objs {
 		if err := v.c.Create(ctx, o); err != nil {
@@ -238,9 +262,12 @@ func (v *verifyNative) verdict(tn verifyNativeTenant, site string) verifyResult 
 }
 
 // digest is the tenant's normalised ACL/DD state: schema defaults, every
-// account row's plugin, expiry, limits and restrictions, and every explicit
-// schema privilege on any spelling. Stored hashes are excluded (every
-// IDENTIFIED BY salts anew) and so is password age (checked separately).
+// account row's plugin, expiry, limits and restrictions, whether its
+// password is past its lifetime (the account's password_lifetime, or
+// @@default_password_lifetime when it has none), and every explicit schema
+// privilege on any spelling. Stored hashes and password_last_changed are
+// excluded: every IDENTIFIED BY salts anew and renews the age, also when
+// nothing the contract covers changes.
 func (v *verifyNative) digest(tn verifyNativeTenant, site string) string {
 	v.t.Helper()
 	s := v.servers[site]
@@ -270,7 +297,10 @@ func (v *verifyNative) digest(tn verifyNativeTenant, site string) string {
 	}
 	rows("SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?", tn.db)
 	rows("SELECT User, Host, plugin, password_expired, max_user_connections, max_questions, "+
-		"COALESCE(JSON_EXTRACT(User_attributes, '$.Restrictions'), JSON_ARRAY()) FROM mysql.user WHERE User IN (?, ?, ?) ORDER BY User, Host",
+		"COALESCE(JSON_EXTRACT(User_attributes, '$.Restrictions'), JSON_ARRAY()), "+
+		"COALESCE(password_last_changed <= NOW() - INTERVAL COALESCE(password_lifetime, @@GLOBAL.default_password_lifetime) DAY "+
+		"AND COALESCE(password_lifetime, @@GLOBAL.default_password_lifetime) > 0, 0) AS aged "+
+		"FROM mysql.user WHERE User IN (?, ?, ?) ORDER BY User, Host",
 		tn.owner, tn.user, tn.grantee)
 	rows("SELECT GRANTEE, TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES WHERE TABLE_SCHEMA IN (?, ?) ORDER BY 1, 2, 3",
 		tn.db, strings.ReplaceAll(tn.db, "_", `\_`))
@@ -316,23 +346,39 @@ func writesBetween(before, after map[string]int64) int64 {
 	return n
 }
 
-// TestTenantVerifyNativeEquivalence runs the verifier's fault catalogue
+// TestTenantVerifyNativeEquivalence runs its own list of single faults
 // against a real server: for every case the verdict must match what a full
-// apply does. verified => the apply changes nothing (normalised state
-// unchanged, the Secret's password already logs in); a fault the apply
-// repairs => not verified. It also pins the server facts the verifier rests
-// on: GRANT ALL ON db.* yields the 18 privileges, a schema without a
-// collation gets @@default_collation_for_utf8mb4, re-verification after
-// ALTER USER (a new salt) still proves the password, password age under
-// default_password_lifetime, and the legacy-restriction mirror.
+// apply does, in both directions. verified => the apply changes nothing
+// (normalised state unchanged, the Secret's password already logs in);
+// drift => the apply changes something (a drift verdict the apply leaves
+// unchanged would be repaired again at every failover). It also pins the
+// server facts the verifier rests on: GRANT ALL ON db.* yields the 18
+// privileges, a schema without a collation gets
+// @@default_collation_for_utf8mb4, `utf8` (and a `utf8_*` collation) is
+// stored as utf8mb3, re-verification after ALTER USER (a new salt) still
+// proves the password, password age under default_password_lifetime, the
+// legacy-restriction mirror, and that a restriction on the real schema is
+// left alone by both.
 func TestTenantVerifyNativeEquivalence(t *testing.T) {
 	v := newVerifyNative(t, "iad")
 	s := v.servers["iad"]
 	type fault struct {
-		name   string
-		apply  func(tn verifyNativeTenant)
-		repair bool // the full apply changes state the contract covers
-		undo   func()
+		name  string
+		spec  func(*v1beta1.MysqlDatabaseSpec) // the tenant's spec, when not the default
+		apply func(tn verifyNativeTenant)
+		// premise, when set, checks after apply that the server is in
+		// the state the case describes.
+		premise func(tn verifyNativeTenant) error
+		repair  bool // the full apply changes state the contract covers
+		undo    func()
+	}
+	schemaDefault := func(column string, want string) func(verifyNativeTenant) error {
+		return func(tn verifyNativeTenant) error {
+			if got := s.query(fmt.Sprintf("SELECT %s FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '%s'", column, tn.db)); got != want {
+				return fmt.Errorf("%s is %q, want %q", column, got, want)
+			}
+			return nil
+		}
 	}
 	q := func(format string, args ...any) { s.exec(fmt.Sprintf(format, args...)) }
 	cases := []fault{
@@ -382,11 +428,35 @@ func TestTenantVerifyNativeEquivalence(t *testing.T) {
 			q("UPDATE mysql.user SET password_last_changed = NOW() - INTERVAL 2 DAY WHERE User = '%s'", tn.owner)
 			q("FLUSH PRIVILEGES")
 		}, undo: func() { q("SET GLOBAL default_password_lifetime = 0") }},
+		// MySQL stores the utf8 alias as utf8mb3 and utf8_* collations as
+		// utf8mb3_*; the apply's ALTER DATABASE stores the same again, so
+		// the verifier must not call it drift.
+		{name: "utf8 stored as utf8mb3", spec: func(s *v1beta1.MysqlDatabaseSpec) { s.CharacterSet = "utf8" },
+			apply: func(verifyNativeTenant) {}, premise: schemaDefault("DEFAULT_CHARACTER_SET_NAME", "utf8mb3")},
+		{name: "utf8_general_ci stored as utf8mb3_general_ci",
+			spec:  func(s *v1beta1.MysqlDatabaseSpec) { s.CharacterSet, s.Collation = "utf8", "utf8_general_ci" },
+			apply: func(verifyNativeTenant) {}, premise: schemaDefault("DEFAULT_COLLATION_NAME", "utf8mb3_general_ci")},
+		// A partial revoke on the tenant's real schema has no provenance:
+		// the repair leaves it to its privilege owner (it only lifts
+		// legacy escaped spellings), so the verifier must not flag it.
+		{name: "real-schema restriction the repair leaves", apply: func(tn verifyNativeTenant) {
+			q("GRANT UPDATE ON *.* TO '%s'@'%%'", tn.user)
+			q("REVOKE UPDATE ON `%s`.* FROM '%s'@'%%'", tn.db, tn.user)
+		}, premise: func(tn verifyNativeTenant) error {
+			if got := s.query(fmt.Sprintf("SELECT JSON_EXTRACT(User_attributes, '$.Restrictions[0].Database') FROM mysql.user WHERE User = '%s' AND Host = '%%'", tn.user)); got != `"`+tn.db+`"` {
+				return fmt.Errorf("the account's first restriction is on %s, want the real schema %s", got, tn.db)
+			}
+			return nil
+		}},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tn := verifyNativeTenantN(i)
-			v.create(tn, "iad")
+			if tc.spec != nil {
+				v.create(tn, "iad", tc.spec)
+			} else {
+				v.create(tn, "iad")
+			}
 			if i == 0 {
 				// Server facts the verifier rests on.
 				if got := s.query(fmt.Sprintf("SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE = '''%s''@''%%''' AND TABLE_SCHEMA = '%s'", tn.owner, tn.db)); got != "18" {
@@ -400,6 +470,11 @@ func TestTenantVerifyNativeEquivalence(t *testing.T) {
 			tc.apply(tn)
 			if tc.undo != nil {
 				defer tc.undo()
+			}
+			if tc.premise != nil {
+				if err := tc.premise(tn); err != nil {
+					t.Fatalf("test premise: %v", err)
+				}
 			}
 			res := v.verdict(tn, "iad")
 			before := v.digest(tn, "iad")
@@ -422,6 +497,8 @@ func TestTenantVerifyNativeEquivalence(t *testing.T) {
 				t.Fatal("an aged password was verified")
 			case tc.repair && res.verdict != verdictDrift:
 				t.Fatalf("a fault the apply repairs was %s, want drift", res.verdict)
+			case res.verdict == verdictDrift && !applyChanged:
+				t.Fatalf("PERPETUAL DRIFT: drift verdict %q but the apply changed nothing, so every failover would repair it again\nstate:\n%s", res.findings, after)
 			case !tc.repair && res.verdict != verdictVerified:
 				t.Fatalf("a healthy tenant was %s: %q", res.verdict, res.findings)
 			}

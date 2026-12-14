@@ -16,8 +16,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/mysql/cachingsha2"
 )
 
@@ -142,9 +144,25 @@ func TestVerifyTenantChecks(t *testing.T) {
 			f.mdb.Spec.CharacterSet = "latin1"
 			f.s.schemas[0] = [3]string{"app_db", "latin1", "latin1_bin"}
 		}, verdictDrift, checkSchemaCollation},
+		// MySQL stores the utf8 alias as utf8mb3 (and utf8_* collations as
+		// utf8mb3_*): the apply changes nothing, so neither is drift (V9).
 		{"utf8 alias stored as utf8mb3", func(f *vfTenant) {
 			f.mdb.Spec.CharacterSet = "utf8"
 			f.s.schemas[0] = [3]string{"app_db", "utf8mb3", "utf8mb3_general_ci"}
+		}, verdictVerified, ""},
+		{"utf8_general_ci stored as utf8mb3_general_ci", func(f *vfTenant) {
+			f.mdb.Spec.CharacterSet = "utf8"
+			f.mdb.Spec.Collation = "utf8_general_ci"
+			f.s.schemas[0] = [3]string{"app_db", "utf8mb3", "utf8mb3_general_ci"}
+		}, verdictVerified, ""},
+		{"utf8_bin stored as utf8mb3_general_ci", func(f *vfTenant) {
+			f.mdb.Spec.CharacterSet = "utf8"
+			f.mdb.Spec.Collation = "utf8_bin"
+			f.s.schemas[0] = [3]string{"app_db", "utf8mb3", "utf8mb3_general_ci"}
+		}, verdictDrift, checkSchemaCollation},
+		{"utf8 stored as latin1", func(f *vfTenant) {
+			f.mdb.Spec.CharacterSet = "utf8"
+			f.s.schemas[0] = [3]string{"app_db", "latin1", "latin1_swedish_ci"}
 		}, verdictDrift, checkSchemaCharacterSet},
 		{"owner host missing", func(f *vfTenant) { f.s.users = slices.Delete(f.s.users, 1, 2) }, verdictDrift, checkAccountPresent},
 		{"other plugin", func(f *vfTenant) { f.user("app", "%").plugin = "sha256_password" }, verdictInconclusive, checkAccountPlugin},
@@ -528,6 +546,41 @@ func TestClassifyTenantStatement(t *testing.T) {
 			t.Errorf("%q classified as %q", unknown, shape)
 		}
 	}
+
+	// V10: a new clause on a registered statement is a new post-condition
+	// the verifier does not check, so it must be unmapped, not classified
+	// by its prefix. Malformed statements are unmapped, never a panic.
+	ownerStmts := must(renderOwnerUserStatements("app", "p", hosts))
+	userStmts := must(renderTenantUserStatements("k", "rw", "p", hosts, nil))
+	grant := want[shapeGrantSchema][0]
+	revoke := want[shapeRevokeSchema][0]
+	for _, extended := range []string{
+		ownerStmts[0] + " REQUIRE SSL",
+		ownerStmts[0] + " PASSWORD EXPIRE NEVER",
+		ownerStmts[1] + " ACCOUNT UNLOCK",
+		ownerStmts[1] + " PASSWORD EXPIRE NEVER",
+		userStmts[1] + " ACCOUNT LOCK",
+		grant + " WITH GRANT OPTION",
+		want[shapeLiftRestriction][0] + " WITH GRANT OPTION",
+		revoke + " AND MORE",
+		want[shapeCreateDatabase][0] + " ENCRYPTION 'Y'",
+		want[shapeAlterDatabase][0] + " READ ONLY 1",
+		want[shapeDropUser][0] + ", root",
+		"GRANT SELECT ON *.* TO 'rw'@'%'",
+		"GRANT SUPER ON `app_db`.* TO 'rw'@'%'",
+		"GRANT SELECT,.* TO 'x'",        // GRANT without ON: panicked before
+		"GRANT SELECT ON `app_db`.* TO", // no account
+		"ALTER USER 'app'@'%' IDENTIFIED BY 'unterminated",
+		"CREATE USER IF NOT EXISTS 'app'@'%'",
+	} {
+		if shape, ok := classifyTenantStatement(extended); ok {
+			t.Errorf("%q classified as %q; a statement with an unregistered clause must be unmapped", extended, shape)
+		}
+	}
+	// TenantStatementCoverage reports an unmapped statement, never panics.
+	if _, _, ok := TenantStatementCoverage("GRANT SELECT,.* TO 'x'"); ok {
+		t.Error("malformed GRANT covered")
+	}
 }
 
 func TestWriteAheadIsPresentationOnly(t *testing.T) {
@@ -669,8 +722,8 @@ func TestTenantSweepTracker(t *testing.T) {
 		t.Fatalf("sweep %+v", tr.sweeps["g1"])
 	}
 	tr.resolve(log, "g1", "e1", "b", sweepVerified)
-	if !slices.Equal(drained, []string{"g1"}) || tr.sweeps["g1"] != nil {
-		t.Fatalf("drain: %v", drained)
+	if s := tr.sweeps["g1"]; !slices.Equal(drained, []string{"g1"}) || s == nil || !s.summarized || len(s.pending) != 0 {
+		t.Fatalf("drain: %v %+v", drained, s)
 	}
 	// A newer epoch supersedes an undrained sweep.
 	tr.seed(log, "ns", "g", "g1", "e2", []types.UID{"a"})
@@ -687,5 +740,318 @@ func TestTenantSweepTracker(t *testing.T) {
 	tr.forget("ns", "g", "g1")
 	if tr.sweeps["g1"] != nil {
 		t.Fatal("forget")
+	}
+}
+
+// sweepGauge records what a tracker publishes.
+type sweepGauge struct {
+	mu   sync.Mutex
+	last map[string]int
+}
+
+func (g *sweepGauge) publish(namespace, name string, n int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.last == nil {
+		g.last = map[string]int{}
+	}
+	g.last[namespace+"/"+name] = n
+}
+
+func (g *sweepGauge) get(key string) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.last[key]
+}
+
+// countSummaries is a logr sink that counts `tenant failover sweep complete`.
+type countSummaries struct {
+	logr.LogSink
+	n *atomic.Int32
+}
+
+func (c countSummaries) Enabled(int) bool { return true }
+func (c countSummaries) Info(_ int, msg string, _ ...any) {
+	if msg == "tenant failover sweep complete" {
+		c.n.Add(1)
+	}
+}
+func (c countSummaries) WithValues(...any) logr.LogSink { return c }
+func (c countSummaries) WithName(string) logr.LogSink   { return c }
+func (c countSummaries) Init(logr.RuntimeInfo)          {}
+func (c countSummaries) Error(error, string, ...any)    {}
+
+func newCountingLogger() (logr.Logger, *atomic.Int32) {
+	n := &atomic.Int32{}
+	return logr.New(countSummaries{n: n}), n
+}
+
+// TestTenantSweepTrackerAccounting (V7, V8, V15): a deleted tenant leaves
+// its sweep; a drained epoch is not re-seeded from a lagging cohort and is
+// summarised once; a tenant waiting on an unsettled authority is counted;
+// a drift whose repair hit weather stays unverified and resolves as
+// repaired.
+func TestTenantSweepTrackerAccounting(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+
+	t.Run("deleted tenant leaves", func(t *testing.T) {
+		g := &sweepGauge{}
+		tr := newTenantSweepTracker(clock.now, nil)
+		tr.publish = g.publish
+		log, summaries := newCountingLogger()
+		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b"})
+		tr.leave(log, "b") // forgetTenant on deletion
+		tr.resolve(log, "g1", "e1", "a", sweepVerified)
+		if g.get("ns/g") != 0 || summaries.Load() != 1 {
+			t.Fatalf("gauge %d, summaries %d; want 0 and 1", g.get("ns/g"), summaries.Load())
+		}
+	})
+
+	t.Run("drained epoch is not re-seeded", func(t *testing.T) {
+		g := &sweepGauge{}
+		tr := newTenantSweepTracker(clock.now, nil)
+		tr.publish = g.publish
+		log, summaries := newCountingLogger()
+		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b"})
+		tr.resolve(log, "g1", "e1", "a", sweepVerified)
+		tr.resolve(log, "g1", "e1", "b", sweepInconclusive)
+		// A later read of the same epoch from a cache that has not seen
+		// a's and b's receipts yet, plus a new stale tenant c.
+		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b", "c"})
+		if g.get("ns/g") != 1 {
+			t.Fatalf("gauge %d, want 1 (only c)", g.get("ns/g"))
+		}
+		tr.resolve(log, "g1", "e1", "c", sweepVerified)
+		if g.get("ns/g") != 0 || summaries.Load() != 1 {
+			t.Fatalf("gauge %d, summaries %d; want 0 and one summary per epoch", g.get("ns/g"), summaries.Load())
+		}
+		// A receipt seen by the peer watch resolves a tenant seeded late.
+		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"d"})
+		tr.observeReceipt(log, "ns", "g", "d", "e1")
+		if g.get("ns/g") != 0 {
+			t.Fatal("observeReceipt did not resolve")
+		}
+	})
+
+	t.Run("unsettled waits are counted", func(t *testing.T) {
+		g := &sweepGauge{}
+		tr := newTenantSweepTracker(clock.now, nil)
+		tr.publish = g.publish
+		log := logr.Discard()
+		for _, uid := range []types.UID{"a", "b", "c", "a"} {
+			tr.enter(log, "ns", "g", "g1", "e1", uid)
+		}
+		tr.resolve(log, "g1", "e1", "b", sweepNotVerified)
+		if g.get("ns/g") != 3 {
+			t.Fatalf("gauge %d, want 3", g.get("ns/g"))
+		}
+	})
+
+	t.Run("drift owed through weather", func(t *testing.T) {
+		g := &sweepGauge{}
+		tr := newTenantSweepTracker(clock.now, nil)
+		tr.publish = g.publish
+		log := logr.Discard()
+		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a"})
+		tr.markDrift(log, "ns", "g", "g1", "e1", "a", []string{"password: x"})
+		tr.leaveUnlessDrifted(log, "a")
+		if s := tr.sweeps["g1"]; g.get("ns/g") != 1 || !s.pending["a"] || s.drift["a"] == nil {
+			t.Fatal("a drifted tenant left the sweep on weather")
+		}
+		if f, ok := tr.announceDrift("g1", "e1", "a"); !ok || !slices.Equal(f, []string{"password: x"}) {
+			t.Fatalf("announce %v %v", f, ok)
+		}
+		if _, ok := tr.announceDrift("g1", "e1", "a"); ok {
+			t.Fatal("announced twice")
+		}
+		tr.resolve(log, "g1", "e1", "a", sweepVerified) // verified after an unbound repair
+		if s := tr.sweeps["g1"]; s.repaired != 1 || s.verified != 0 || g.get("ns/g") != 0 {
+			t.Fatalf("sweep %+v", s)
+		}
+	})
+}
+
+// TestTenantSweepGaugeLastWriteWins (V7): the last two tenants resolved
+// concurrently leave the gauge at 0, even when the first publication is
+// slow: publications happen under the tracker's lock.
+func TestTenantSweepGaugeLastWriteWins(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	for range 1000 {
+		tr := newTenantSweepTracker(clock.now, nil)
+		g := &sweepGauge{}
+		var slow atomic.Bool
+		tr.publish = func(namespace, name string, n int) {
+			if n == 1 && slow.CompareAndSwap(false, true) {
+				time.Sleep(50 * time.Microsecond)
+			}
+			g.publish(namespace, name, n)
+		}
+		log := logr.Discard()
+		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b"})
+		var wg sync.WaitGroup
+		for _, uid := range []types.UID{"a", "b"} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tr.resolve(log, "g1", "e1", uid, sweepVerified)
+			}()
+		}
+		wg.Wait()
+		if got := g.get("ns/g"); got != 0 {
+			t.Fatalf("gauge ended at %d with the sweep drained", got)
+		}
+	}
+}
+
+// TestGroupDeletionForgetsSweepState (V7): deleting a group drops its
+// sweep, its snapshot (zeroed) and every tenant-sweep metric series, and
+// still wakes its tenants.
+func TestGroupDeletionForgetsSweepState(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	r := &MysqlDatabaseReconciler{Now: clock.now}
+	st := r.state()
+	fg := &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Namespace: "ns-del", Name: "g-del", UID: "uid-g-del"}}
+	st.sweeps.seed(logr.Discard(), fg.Namespace, fg.Name, fg.UID, "e1", []types.UID{"a"})
+	snap := testSnap(clock)
+	st.snapshots.afterFunc = func(time.Duration, func()) func() bool { return func() bool { return true } }
+	st.snapshots.store(tenantSnapshotKey{group: fg.UID, epoch: "e1", serverUUID: "u"}, snap, nil)
+	st.clock.epochFirstSeen(fg.UID, "e1", clock.now())
+	metrics.MysqlDatabaseVerificationsTotal.WithLabelValues(fg.Namespace, fg.Name, "verified").Inc()
+	metrics.MysqlDatabaseSnapshotDurationSeconds.WithLabelValues(fg.Namespace, fg.Name).Observe(1)
+	metrics.SetMysqlDatabaseSnapshotRows(fg.Namespace, fg.Name, 1, 1, 1, 1)
+	metrics.MysqlDatabasePeerWakesDeferredTotal.WithLabelValues(fg.Namespace, fg.Name).Inc()
+
+	if !r.groupWatchPredicate().Delete(event.DeleteEvent{Object: fg}) {
+		t.Fatal("a group deletion must still wake its tenants")
+	}
+	if len(st.sweeps.sweeps) != 0 || !snap.evicted || len(st.clock.firstSeen) != 0 {
+		t.Fatalf("state kept: sweeps %d, snapshot evicted %v, firstSeen %d", len(st.sweeps.sweeps), snap.evicted, len(st.clock.firstSeen))
+	}
+	labels := map[string]string{"namespace": fg.Namespace, "group": fg.Name}
+	for name, n := range map[string]int{
+		"verifications": metrics.MysqlDatabaseVerificationsTotal.DeletePartialMatch(labels),
+		"unverified":    metrics.MysqlDatabaseUnverified.DeletePartialMatch(labels),
+		"duration":      metrics.MysqlDatabaseSnapshotDurationSeconds.DeletePartialMatch(labels),
+		"rows":          metrics.MysqlDatabaseSnapshotRows.DeletePartialMatch(labels),
+		"deferred":      metrics.MysqlDatabasePeerWakesDeferredTotal.DeletePartialMatch(labels),
+	} {
+		if n != 0 {
+			t.Errorf("%d %s series left for the deleted group", n, name)
+		}
+	}
+}
+
+// TestReadyStampSettlesRecords (V11): the records a successful apply's Ready
+// stamp writes are exactly what verification calls settled, for an owner
+// on several hosts (one mixed case), users[] entries and grants[]. If the
+// two drifted apart, every such tenant would be inconclusive (re-applied)
+// at every failover while staying Ready, which no other test would see.
+func TestReadyStampSettlesRecords(t *testing.T) {
+	mdb := &v1beta1.MysqlDatabase{}
+	mdb.Spec.DatabaseName = "app_db"
+	mdb.Spec.Grants = []v1beta1.MysqlDatabaseGrant{{Username: "maester", Privileges: []v1beta1.MysqlPrivilege{v1beta1.PrivilegeSelect}}}
+	ownerHosts := []string{"%", "FE80::1", "%"}
+	users := []tenantUserInput{
+		{entry: v1beta1.MysqlDatabaseUser{SecretName: "rw"}, username: "app_rw", password: "p", hosts: []string{"%", "10.0.0.%"}},
+		{entry: v1beta1.MysqlDatabaseUser{SecretName: "ro"}, username: "app_ro", password: "q", hosts: []string{"%"}},
+	}
+	stampReadyRecords(&mdb.Status, "app", ownerHosts, appliedGrantsFor("app", mdb.Spec.Grants), readyAppliedUsers(users))
+	in := newTenantDesired(mdb, "app", "pw", ownerHosts, users)
+	if why := tenantRecordsUnsettled(in); why != "" {
+		t.Fatalf("a Ready stamp's records are unsettled: %s", why)
+	}
+
+	// The checks still bite: a host whose case differs from the spec is
+	// work for the apply's retirement paths, which compare exactly.
+	for name, mutate := range map[string]func(st *v1beta1.MysqlDatabaseStatus){
+		"host case":       func(st *v1beta1.MysqlDatabaseStatus) { st.OwnerHosts[1] = "fe80::1" },
+		"extra grant":     func(st *v1beta1.MysqlDatabaseStatus) { st.AppliedGrants = append(st.AppliedGrants, "other") },
+		"pending ledger":  func(st *v1beta1.MysqlDatabaseStatus) { st.AppliedUsers[0].PendingUsername = "app_rw2" },
+		"ledger host":     func(st *v1beta1.MysqlDatabaseStatus) { st.AppliedUsers[1].Hosts = []string{"%", "h"} },
+		"owner rotation":  func(st *v1beta1.MysqlDatabaseStatus) { st.PendingOwnerUser = "app2" },
+		"schema unrecord": func(st *v1beta1.MysqlDatabaseStatus) { st.DatabaseCreated = false },
+	} {
+		m := mdb.DeepCopy()
+		mutate(&m.Status)
+		if why := tenantRecordsUnsettled(newTenantDesired(m, "app", "pw", ownerHosts, users)); why == "" {
+			t.Errorf("%s: records called settled", name)
+		}
+	}
+}
+
+// TestPasswordAgeJudgedAtVerificationTime (V19): a snapshot certifies
+// tenants for up to a TTL after its read, so password age is judged at the
+// read's server time carried forward plus a TTL of margin: a password that
+// reaches its lifetime 30 s after the read is drift (the apply renews it),
+// also when the verification runs right at the read; one with more than
+// the margin left is verified.
+func TestPasswordAgeJudgedAtVerificationTime(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		expiresIn   time.Duration // after the read
+		verifyAfter time.Duration
+		want        tenantVerdict
+	}{
+		{"expires 30 s after the read, verified at once", 30 * time.Second, 0, verdictDrift},
+		{"expires 30 s after the read, verified 40 s later", 30 * time.Second, 40 * time.Second, verdictDrift},
+		{"expires in 5 minutes, verified at once", 5 * time.Minute, 0, verdictVerified},
+		{"expires in 2 minutes, verified 90 s later", 2 * time.Minute, 90 * time.Second, verdictDrift},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newVFTenant()
+			f.s.defaultLife = 1 // one day
+			expiry := f.s.now + int64(tc.expiresIn/time.Second)
+			for i := range f.s.users {
+				f.s.users[i].lastChanged = expiry - 86400
+			}
+			snap, err := readVF(t, f.s, *f.mdb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readAt := snap.startedAt
+			snap.now = func() time.Time { return readAt.Add(tc.verifyAfter) }
+			if !snap.acquire() {
+				t.Fatal("evicted")
+			}
+			res, err := verifyTenant(context.Background(), snap, newTenantDesired(f.mdb, "app", f.pass, f.hosts, f.users))
+			snap.release()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.verdict != tc.want {
+				t.Fatalf("verdict %v (%v), want %v", res.verdict, res.findings, tc.want)
+			}
+		})
+	}
+}
+
+// TestOverlongPasswordIsNotHashed (V21): a password over MySQL's 256-byte
+// caching_sha2_password limit is inconclusive without a hash computation
+// (whose cost grows with the square of its length, under the one slot).
+func TestOverlongPasswordIsNotHashed(t *testing.T) {
+	var calls atomic.Int32
+	saved := tenantPasswordVerifier
+	tenantPasswordVerifier = func(auth []byte, password string) (bool, error) {
+		calls.Add(1)
+		return saved(auth, password)
+	}
+	t.Cleanup(func() { tenantPasswordVerifier = saved })
+
+	f := newVFTenant()
+	f.users[0].password = strings.Repeat("x", tenantMaxVerifiedPasswordLen+1)
+	res := f.verify(t)
+	if res.verdict != verdictInconclusive || !slices.ContainsFunc(res.findings, func(s string) bool {
+		return strings.HasPrefix(s, string(checkPassword)+" (inconclusive)") && strings.Contains(s, "app_rw")
+	}) {
+		t.Fatalf("verdict %v %q, want inconclusive on app_rw's password", res.verdict, res.findings)
+	}
+	// The owner's two accounts are hashed; app_rw's is not.
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d hash computations, want 2 (the owner's accounts only)", n)
+	}
+	f.users[0].password = strings.Repeat("x", tenantMaxVerifiedPasswordLen)
+	calls.Store(0)
+	if res := f.verify(t); res.verdict != verdictDrift || calls.Load() != 3 {
+		t.Fatalf("a 256-byte password: verdict %v after %d hashes, want drift (wrong password) after 3", res.verdict, calls.Load())
 	}
 }

@@ -385,8 +385,12 @@ func TestMysqlDatabaseVerificationWaitsWithoutWrites(t *testing.T) {
 	if mdb := h.requireReady(); mdb.Status.ActiveSite != "dc1" {
 		t.Fatalf("a wait advanced the receipt to %q", mdb.Status.ActiveSite)
 	}
-	if first.RequeueAfter < 2*time.Second || first.RequeueAfter >= 5*time.Second || second.RequeueAfter <= first.RequeueAfter {
-		t.Fatalf("waits %v then %v, want [2s,5s) then longer", first.RequeueAfter, second.RequeueAfter)
+	// Each wait draws its own jitter, so only the documented ranges are
+	// pinned here (the exact doubling is pinned with an injected jitter in
+	// TestTenantVerificationBound): [2s,5s), then [4s,10s).
+	if first.RequeueAfter < 2*time.Second || first.RequeueAfter >= 5*time.Second ||
+		second.RequeueAfter < 4*time.Second || second.RequeueAfter >= 10*time.Second {
+		t.Fatalf("waits %v then %v, want [2s,5s) then [4s,10s)", first.RequeueAfter, second.RequeueAfter)
 	}
 	if n := h.servers["dc2"].StatementCount(); n != 0 {
 		t.Fatalf("%d statements on a read-only primary", n)
@@ -534,43 +538,208 @@ func TestMysqlDatabaseStaleRecordDoesNotFireCeiling(t *testing.T) {
 	}
 }
 
+// pauseWrites publishes what the poll publishes once the source of a
+// planned write pause is fenced: no writable site, so no active site, and
+// Ready False/PlannedWritePause naming the operation.
+func (h *mdbVerifyHarness) pauseWrites(source, what string, mutate func(*v1beta1.MysqlFailoverGroup)) {
+	h.t.Helper()
+	h.servers[source].SetSuperReadOnly(true)
+	fg := h.group()
+	if mutate != nil {
+		mutate(fg)
+	}
+	fg.Status.ActiveSite = ""
+	for i := range fg.Status.Sites {
+		fg.Status.Sites[i].State = v1beta1.SiteStateReadOnly
+	}
+	meta.SetStatusCondition(&fg.Status.Conditions, metav1.Condition{
+		Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse,
+		Reason: v1beta1.ReasonPlannedWritePause, Message: what,
+	})
+	h.writeGroup(fg)
+}
+
+// resumeWrites publishes the end of a pause: the promoted site Writable
+// (promote), Ready True again.
+func (h *mdbVerifyHarness) resumeWrites(target string, mutate func(*v1beta1.MysqlFailoverGroup)) {
+	h.t.Helper()
+	h.promote(target)
+	fg := h.group()
+	if mutate != nil {
+		mutate(fg)
+	}
+	meta.SetStatusCondition(&fg.Status.Conditions, metav1.Condition{
+		Type: v1beta1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonHealthy, Message: "healthy",
+	})
+	h.writeGroup(fg)
+}
+
 // TestMysqlDatabaseStaysReadyThroughPlannedFailover drives a planned
-// switchover's status sequence: the fence goes up (the tenant is current:
-// nothing), the promotion is published under the fence (a wait), the fence
-// lifts (one verification). Zero Ready=False transitions, one patch.
+// switchover's real status sequence: the run enters Fencing, the poll
+// publishes the fenced source ReadOnly and no active site with the group
+// Ready False/PlannedWritePause, the run promotes, the poll publishes the
+// target Writable with a new identity, generation and record, the run
+// succeeds. The tenant is reconciled at every step (as a resync would). It
+// stays Ready throughout with its receipt intact until the fence lifts,
+// writes one status patch (the receipt on the new epoch), and runs no SQL
+// statement on either server: nothing is even dialled while the pause
+// holds. The ordered update's maintenance handoff (no planned-failover
+// status, only the group's PlannedWritePause) behaves the same.
 func TestMysqlDatabaseStaysReadyThroughPlannedFailover(t *testing.T) {
+	planned := func(phase v1beta1.PlannedFailoverPhase) func(*v1beta1.MysqlFailoverGroup) {
+		return func(fg *v1beta1.MysqlFailoverGroup) {
+			if fg.Status.PlannedFailover == nil {
+				fg.Status.PlannedFailover = &v1beta1.PlannedFailoverStatus{}
+			}
+			fg.Status.PlannedFailover.Phase = phase
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		what      string
+		enter     func(*v1beta1.MysqlFailoverGroup) // before the poll fences the source
+		promoting func(*v1beta1.MysqlFailoverGroup) // still inside the pause
+		exit      func(*v1beta1.MysqlFailoverGroup) // with the target published
+	}{
+		{"planned failover", "planned failover run-1 from dc1 to dc2",
+			planned(v1beta1.PlannedFailoverPhaseFencing), planned(v1beta1.PlannedFailoverPhasePromoting),
+			planned(v1beta1.PlannedFailoverPhaseSucceeded)},
+		{"maintenance handoff", "maintenance handoff of dc1 to dc2", nil, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMdbVerifyHarness(t, verifyObjects()...)
+			before := h.readyAndApplied()
+			h.resetPatches()
+			dc1, dc2 := h.servers["dc1"], h.servers["dc2"]
+			base1, base2 := dc1.Counters(), dc2.Counters()
+			stmts1, stmts2 := dc1.StatementCount(), dc2.StatementCount()
+
+			requireUntouched := func(step string) {
+				t.Helper()
+				mdb := h.requireReady()
+				if mdb.Status.VerifiedEpoch != before.Status.VerifiedEpoch || mdb.Status.ActiveSite != "dc1" {
+					t.Fatalf("%s: receipt moved to %q on %q", step, mdb.Status.VerifiedEpoch, mdb.Status.ActiveSite)
+				}
+				if got := h.patchPhases(); len(got) != 0 {
+					t.Fatalf("%s: status patches %v, want none inside the pause", step, got)
+				}
+				if d1, d2 := dc1.Counters().Sub(base1), dc2.Counters().Sub(base2); d1.Dials != 0 || d2.Dials != 0 {
+					t.Fatalf("%s: dialled MySQL inside the pause: dc1 %+v dc2 %+v", step, d1, d2)
+				}
+			}
+
+			if tc.enter != nil {
+				fg := h.group()
+				tc.enter(fg)
+				h.writeGroup(fg)
+				if res := h.reconcile(); res.RequeueAfter != 0 {
+					t.Fatalf("a current tenant inside the fence requeued: %+v", res)
+				}
+				requireUntouched("fence entered")
+			}
+
+			h.pauseWrites("dc1", tc.what, nil)
+			if res := h.reconcile(); res.RequeueAfter == 0 {
+				t.Fatal("a tenant waiting out the pause scheduled no retry")
+			}
+			requireUntouched("source fenced, no active site")
+			h.clock.advance(10 * time.Second)
+			h.reconcile()
+			requireUntouched("pause continues")
+
+			if tc.promoting != nil {
+				// The target is published under the fence.
+				h.promote("dc2")
+				fg := h.group()
+				tc.promoting(fg)
+				meta.SetStatusCondition(&fg.Status.Conditions, metav1.Condition{
+					Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse,
+					Reason: v1beta1.ReasonPlannedWritePause, Message: tc.what,
+				})
+				h.writeGroup(fg)
+				h.reconcile()
+				requireUntouched("target published under the fence")
+				fg = h.group()
+				tc.exit(fg)
+				meta.SetStatusCondition(&fg.Status.Conditions, metav1.Condition{
+					Type: v1beta1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonHealthy, Message: "healthy",
+				})
+				h.writeGroup(fg)
+			} else {
+				h.resumeWrites("dc2", tc.exit)
+			}
+			h.reconcile()
+
+			mdb := h.requireReady()
+			if mdb.Status.ActiveSite != "dc2" || mdb.Status.VerifiedEpoch == "" || mdb.Status.VerifiedEpoch == before.Status.VerifiedEpoch {
+				t.Fatalf("not verified on the new primary after the pause: site %q epoch %q", mdb.Status.ActiveSite, mdb.Status.VerifiedEpoch)
+			}
+			if c := meta.FindStatusCondition(mdb.Status.Conditions, v1beta1.ConditionReady); c == nil ||
+				!c.LastTransitionTime.Equal(&meta.FindStatusCondition(before.Status.Conditions, v1beta1.ConditionReady).LastTransitionTime) {
+				t.Fatal("Ready transitioned during the planned pause")
+			}
+			if got := h.patchPhases(); !slices.Equal(got, []string{"Ready"}) {
+				t.Fatalf("patches %v, want exactly one Ready patch", got)
+			}
+			if n1, n2 := dc1.StatementCount()-stmts1, dc2.StatementCount()-stmts2; n1 != 0 || n2 != 0 {
+				t.Fatalf("SQL statements through a planned pause: dc1 %d, dc2 %d", n1, n2)
+			}
+			if d := dc2.Counters().Sub(base2); d.ExecAttempts != 0 || d.Dials != 1 {
+				t.Fatalf("dc2 %+v, want one snapshot session and no writes", d)
+			}
+		})
+	}
+}
+
+// TestMysqlDatabaseNoActiveSiteWithoutPauseGoesPending: the same empty
+// active site without a planned write pause is an outage, not
+// maintenance: the tenant reports Pending/NoActiveSite, as before.
+func TestMysqlDatabaseNoActiveSiteWithoutPauseGoesPending(t *testing.T) {
 	h := newMdbVerifyHarness(t, verifyObjects()...)
 	h.readyAndApplied()
-	h.resetPatches()
-	base := h.servers["dc2"].Counters()
-
+	h.servers["dc1"].SetSuperReadOnly(true)
 	fg := h.group()
-	fg.Status.PlannedFailover = &v1beta1.PlannedFailoverStatus{Phase: v1beta1.PlannedFailoverPhaseFencing}
+	fg.Status.ActiveSite = ""
+	fg.Status.Sites[0].State = v1beta1.SiteStateUnreachable
+	meta.SetStatusCondition(&fg.Status.Conditions, metav1.Condition{
+		Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse,
+		Reason: v1beta1.ReasonNoWritablePrimary, Message: "No site is writable",
+	})
 	h.writeGroup(fg)
+	h.reconcile()
+	mdb := h.get()
+	if c := meta.FindStatusCondition(mdb.Status.Conditions, v1beta1.ConditionReady); mdb.Status.Phase != v1beta1.MysqlDatabasePhasePending ||
+		c == nil || c.Reason != v1beta1.ReasonNoActiveSite {
+		t.Fatalf("phase %s reason %+v, want Pending/NoActiveSite", mdb.Status.Phase, c)
+	}
+}
+
+// TestMysqlDatabaseSpecChangeDuringHandoffPauseWaits: a tenant with real
+// work inside a maintenance handoff's pause goes Pending/PlannedWritePause
+// and runs no SQL, then applies once the pause ends.
+func TestMysqlDatabaseSpecChangeDuringHandoffPauseWaits(t *testing.T) {
+	h := newMdbVerifyHarness(t, verifyObjects()...)
+	h.readyAndApplied()
+	h.pauseWrites("dc1", "maintenance handoff of dc1 to dc2", nil)
+	h.update(func(m *v1beta1.MysqlDatabase) { m.Spec.Collation = "utf8mb4_bin" })
+	dc1, dc2 := h.servers["dc1"], h.servers["dc2"]
+	n1, n2 := dc1.StatementCount(), dc2.StatementCount()
+	if res := h.reconcile(); res.RequeueAfter == 0 {
+		t.Fatal("no retry scheduled")
+	}
+	mdb := h.get()
+	if c := meta.FindStatusCondition(mdb.Status.Conditions, v1beta1.ConditionReady); mdb.Status.Phase != v1beta1.MysqlDatabasePhasePending ||
+		c == nil || c.Reason != v1beta1.ReasonPlannedWritePause || !strings.Contains(c.Message, "maintenance handoff") {
+		t.Fatalf("phase %s reason %+v, want Pending/PlannedWritePause naming the handoff", mdb.Status.Phase, c)
+	}
+	if dc1.StatementCount() != n1 || dc2.StatementCount() != n2 {
+		t.Fatal("SQL inside the pause")
+	}
+	h.resumeWrites("dc2", nil)
 	h.reconcile()
 	h.requireReady()
-
-	h.promote("dc2")
-	fg = h.group()
-	fg.Status.PlannedFailover.Phase = v1beta1.PlannedFailoverPhasePromoting
-	h.writeGroup(fg)
-	h.reconcile()
-	h.requireReady()
-
-	fg = h.group()
-	fg.Status.PlannedFailover.Phase = v1beta1.PlannedFailoverPhaseSucceeded
-	h.writeGroup(fg)
-	h.reconcile()
-
-	mdb := h.requireReady()
-	if mdb.Status.ActiveSite != "dc2" {
-		t.Fatal("not verified after the fence lifted")
-	}
-	if got := h.patchPhases(); !slices.Equal(got, []string{"Ready"}) {
-		t.Fatalf("patches %v, want one Ready patch", got)
-	}
-	if d := h.servers["dc2"].Counters().Sub(base); d.ExecAttempts != 0 {
-		t.Fatalf("SQL writes during a planned switchover: %+v", d)
+	if got, _ := dc2.Database(mdbDatabase); got != "utf8mb4/utf8mb4_bin" {
+		t.Fatalf("spec change not applied after the pause: %q", got)
 	}
 }
 
@@ -715,10 +884,13 @@ func TestMysqlDatabaseFullApplyBindsServerUUID(t *testing.T) {
 		return false, nil
 	}
 	h.update(func(m *v1beta1.MysqlDatabase) { m.Spec.Collation = "utf8mb4_bin" })
-	h.reconcile()
+	res := h.reconcile()
 	mdb := h.requireReady()
 	if mdb.Status.VerifiedEpoch != "" {
 		t.Fatal("the receipt advanced although the session answered as another server")
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("result %+v: a Ready tenant without a receipt must requeue itself", res)
 	}
 	dc1.StatementFault = nil
 	h.settle()
@@ -914,6 +1086,10 @@ func TestApplyStatementsCoveredByVerifier(t *testing.T) {
 	h.setOwnerPassword("owner-pw-9")
 	h.reconcile()
 	h.requireReady()
+	// Removing the users[] entry revokes and drops its account.
+	h.update(func(m *v1beta1.MysqlDatabase) { m.Spec.Users = nil })
+	h.reconcile()
+	h.requireReady()
 
 	seen := map[string]bool{}
 	for _, stmt := range dc1.Statements() {
@@ -927,7 +1103,14 @@ func TestApplyStatementsCoveredByVerifier(t *testing.T) {
 			t.Errorf("%q maps to shape %q with no check", stmt, shape)
 		}
 	}
-	for _, want := range []string{"CREATE DATABASE", "ALTER DATABASE", "GRANT ... ON db.*", "REVOKE IF EXISTS ... ON db.*", "SET GLOBAL partial_revokes = ON"} {
+	for _, want := range []string{
+		"CREATE DATABASE", "ALTER DATABASE",
+		"CREATE USER IF NOT EXISTS ... IDENTIFIED BY",
+		"ALTER USER ... IDENTIFIED BY",
+		"ALTER USER ... IDENTIFIED BY ... WITH MAX_USER_CONNECTIONS ... MAX_QUERIES_PER_HOUR",
+		"GRANT ... ON db.*", "GRANT ... ON legacy spelling (restriction lift)",
+		"REVOKE IF EXISTS ... ON db.*", "SET GLOBAL partial_revokes = ON", "DROP USER IF EXISTS",
+	} {
 		if !seen[want] {
 			t.Errorf("the matrix never exercised %q; seen %v", want, seen)
 		}

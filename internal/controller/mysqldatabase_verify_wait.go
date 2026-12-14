@@ -69,7 +69,10 @@ func newTenantVerifyClock() *tenantVerifyClock {
 
 // epochFirstSeen returns when this process first computed the group's
 // epoch, recording now on the first call. Older epochs of the group are
-// forgotten, so the map is bounded by the number of groups.
+// forgotten, so the map is bounded by the number of groups (two entries at
+// most: the empty epoch of a planned write pause does not forget the
+// epoch the pause interrupted, so a pause that ends on the same primary
+// does not restart that epoch's bound).
 func (c *tenantVerifyClock) epochFirstSeen(group types.UID, epoch string, now time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -78,7 +81,7 @@ func (c *tenantVerifyClock) epochFirstSeen(group types.UID, epoch string, now ti
 		return t
 	}
 	for k := range c.firstSeen {
-		if k.group == group {
+		if epoch != "" && k.group == group {
 			delete(c.firstSeen, k)
 		}
 	}
@@ -104,8 +107,19 @@ func (c *tenantVerifyClock) nextWait(tenant types.UID) time.Duration {
 	return min(d, tenantVerifyWaitMax)
 }
 
-// clearWait resets the tenant's wait count: it verified, applied, or left
-// the verify path.
+// forgetGroup drops a deleted group's first-seen records.
+func (c *tenantVerifyClock) forgetGroup(group types.UID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.firstSeen {
+		if k.group == group {
+			delete(c.firstSeen, k)
+		}
+	}
+}
+
+// clearWait resets the tenant's wait count: it verified, applied, left
+// the verify path, or was deleted.
 func (c *tenantVerifyClock) clearWait(tenant types.UID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

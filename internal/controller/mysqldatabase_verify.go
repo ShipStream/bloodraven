@@ -140,11 +140,71 @@ var tenantVerifierChecks = map[tenantStatementShape][]tenantVerifierCheck{
 // server that executed the apply.
 const tenantServerIdentityQuery = "SELECT @@server_uuid"
 
-var alterUserLimitsSuffix = regexp.MustCompile(`' WITH MAX_USER_CONNECTIONS [0-9]+ MAX_QUERIES_PER_HOUR [0-9]+$`)
+// The statement grammars of the apply's writes, anchored on both ends and
+// built from the renderers' own quoting: an account is
+// escapeSingleQuotes'd user and host in single quotes, a literal is an
+// escapeSingleQuotes'd password, an identifier is a backticked
+// [A-Za-z0-9_] name (a legacy grant spelling adds backslashes), and a
+// privilege list holds only names the renderers accept. A statement that
+// adds anything (REQUIRE SSL, PASSWORD EXPIRE NEVER, ACCOUNT UNLOCK, WITH
+// GRANT OPTION, another clause) matches no grammar and is unmapped, so a
+// renderer change cannot keep a registered shape while establishing a
+// post-condition the verifier does not check.
+var tenantStatementGrammars = func() []struct {
+	shape tenantStatementShape
+	re    *regexp.Regexp
+} {
+	const (
+		quoted  = `'(?:[^'\\]|''|\\\\)*'`
+		ident   = "`[A-Za-z0-9_]{1,64}`"
+		grantDB = "`[A-Za-z0-9_\\\\]{1,128}`"
+		name    = `[A-Za-z0-9_]{1,64}`
+	)
+	account := quoted + `@` + quoted
+	accounts := account + `(?:, ` + account + `)*`
+	identified := account + ` IDENTIFIED BY ` + quoted
+	identifiedList := identified + `(?:, ` + identified + `)*`
+	privNames := append([]string{"ALL PRIVILEGES"}, schemaPrivilegeNames...)
+	// Longest first, so a name that prefixes another is tried last.
+	slices.SortStableFunc(privNames, func(a, b string) int { return len(b) - len(a) })
+	priv := `(?:` + strings.Join(privNames, `|`) + `)`
+	privs := priv + `(?:, ` + priv + `)*`
+	options := `CHARACTER SET ` + name + `(?: COLLATE ` + name + `)?`
+	g := func(shape tenantStatementShape, expr string) struct {
+		shape tenantStatementShape
+		re    *regexp.Regexp
+	} {
+		return struct {
+			shape tenantStatementShape
+			re    *regexp.Regexp
+		}{shape, regexp.MustCompile(`^` + expr + `$`)}
+	}
+	return []struct {
+		shape tenantStatementShape
+		re    *regexp.Regexp
+	}{
+		g(shapeCreateDatabase, `CREATE DATABASE IF NOT EXISTS `+ident+` `+options),
+		g(shapeAlterDatabase, `ALTER DATABASE `+ident+` `+options),
+		g(shapeCreateUser, `CREATE USER IF NOT EXISTS `+identifiedList),
+		// A limits statement ends in digits and a password statement in a
+		// literal's closing quote, so a password that spells the limits
+		// clause cannot make one look like the other.
+		g(shapeAlterUserLimits, `ALTER USER `+identifiedList+` WITH MAX_USER_CONNECTIONS [0-9]+ MAX_QUERIES_PER_HOUR [0-9]+`),
+		g(shapeAlterUserPassword, `ALTER USER `+identifiedList),
+		// forms[0] never contains a backslash (identifiers are
+		// [A-Za-z0-9_]); only a legacy escaped spelling does, and only the
+		// restriction repair GRANTs on it, to one account.
+		g(shapeGrantSchema, `GRANT `+privs+` ON `+ident+`\.\* TO `+accounts),
+		g(shapeLiftRestriction, `GRANT `+privs+` ON `+"`[A-Za-z0-9_]*\\\\[A-Za-z0-9_\\\\]*`"+`\.\* TO `+account),
+		g(shapeRevokeSchema, `REVOKE IF EXISTS `+privs+` ON `+grantDB+`\.\* FROM `+accounts+` IGNORE UNKNOWN USER`),
+		g(shapeDropUser, `DROP USER IF EXISTS `+accounts),
+	}
+}()
 
 // classifyTenantStatement maps one statement of the tenant apply path to
 // its shape. Reads are matched exactly against the queries the code
-// issues, so a new read is a deliberate registry entry too.
+// issues, so a new read is a deliberate registry entry too; writes must
+// match one of tenantStatementGrammars in full.
 func classifyTenantStatement(stmt string) (tenantStatementShape, bool) {
 	s := strings.TrimSpace(stmt)
 	switch s {
@@ -167,34 +227,10 @@ func classifyTenantStatement(stmt string) (tenantStatementShape, bool) {
 	case "SET GLOBAL partial_revokes = ON":
 		return shapeEnablePartialRevokes, true
 	}
-	switch {
-	case strings.HasPrefix(s, "CREATE DATABASE IF NOT EXISTS `"):
-		return shapeCreateDatabase, true
-	case strings.HasPrefix(s, "ALTER DATABASE `"):
-		return shapeAlterDatabase, true
-	case strings.HasPrefix(s, "CREATE USER IF NOT EXISTS '") && strings.Contains(s, " IDENTIFIED BY '"):
-		return shapeCreateUser, true
-	case strings.HasPrefix(s, "ALTER USER '") && strings.Contains(s, " IDENTIFIED BY '"):
-		// Passwords are escaped single-quoted literals, so a password can
-		// contain the clause's text; the real WITH clause is the end of
-		// the statement, after the last account's closing quote.
-		if alterUserLimitsSuffix.MatchString(s) {
-			return shapeAlterUserLimits, true
+	for _, g := range tenantStatementGrammars {
+		if g.re.MatchString(s) {
+			return g.shape, true
 		}
-		return shapeAlterUserPassword, true
-	case strings.HasPrefix(s, "GRANT ") && strings.Contains(s, ".* TO '"):
-		// forms[0] never contains a backslash (identifiers are
-		// [A-Za-z0-9_]); only a legacy escaped spelling does, and only the
-		// restriction repair GRANTs on it.
-		on := s[strings.Index(s, " ON `"):]
-		if strings.Contains(on[:strings.Index(on, ".* TO ")], `\`) {
-			return shapeLiftRestriction, true
-		}
-		return shapeGrantSchema, true
-	case strings.HasPrefix(s, "REVOKE IF EXISTS ") && strings.HasSuffix(s, " IGNORE UNKNOWN USER"):
-		return shapeRevokeSchema, true
-	case strings.HasPrefix(s, "DROP USER IF EXISTS '"):
-		return shapeDropUser, true
 	}
 	return "", false
 }
@@ -228,6 +264,14 @@ var tenantPasswordVerifier = cachingsha2.Verify
 // what today's sweep costs, and an operator with a 500m limit does not
 // spend seconds per account.
 const tenantMaxVerifiedRounds = 50_000
+
+// tenantMaxVerifiedPasswordLen bounds the password length the operator
+// hashes: SHA-256-crypt's cost grows with the square of it, under the one
+// process-wide hash slot. MySQL's caching_sha2_password refuses longer
+// passwords (CACHING_SHA2_PASSWORD_MAX_PASSWORD_LENGTH), so a longer one
+// cannot be what the server stored; it is inconclusive (the apply reports
+// MySQL's own error) rather than hashed.
+const tenantMaxVerifiedPasswordLen = 256
 
 // tenantDesiredPrincipal is one owner or users[] principal as the apply
 // renders it. It never prints its password.
@@ -399,47 +443,52 @@ func (v *verification) inCohort() bool {
 // when the records are exactly what a successful Ready stamp writes for
 // the desired state. Only then do the retirement and removed-grant paths
 // issue nothing, so only then can verification speak for the whole
-// reconcile.
+// reconcile. The expectation is built with the Ready stamp's own helpers
+// (stampReadyRecords, appliedGrantsFor, readyUserState), so a change to
+// what the stamp records cannot leave every such tenant inconclusive (or,
+// worse, certified) at each failover; TestReadyStampSettlesRecords pins
+// the agreement. Hosts compare as the apply's retirement paths compare
+// them: exact strings, order aside.
 func tenantRecordsUnsettled(in tenantDesired) string {
 	st := in.status
+	want := &v1beta1.MysqlDatabaseStatus{}
+	users := make([]v1beta1.MysqlDatabaseUserState, 0, len(in.users))
+	for _, u := range in.users {
+		users = append(users, readyUserState(u.secretName, u.username, u.hosts))
+	}
+	stampReadyRecords(want, in.owner.username, in.owner.hosts, appliedGrantsFor(in.owner.username, in.grants), users)
 	switch {
 	case !st.DatabaseCreated:
 		return "the schema is not recorded as created by this CR"
-	case st.OwnerUser != in.owner.username:
+	case st.OwnerUser != want.OwnerUser:
 		return "the recorded owner is not the declared owner"
 	case st.PendingOwnerUser != "" || len(st.PendingOwnerHosts) > 0:
 		return "an owner rotation is recorded in flight"
-	case !sameHostSet(recordedOwnerHosts(st), in.owner.hosts):
+	case !sameHostSet(recordedOwnerHosts(st), want.OwnerHosts):
 		return "the recorded owner hosts are not the declared hosts"
-	}
-	want := make([]string, 0, len(in.grants)+1)
-	want = append(want, in.owner.username)
-	for _, g := range in.grants {
-		want = append(want, g.Username)
-	}
-	if !slices.Equal(st.AppliedGrants, want) {
+	case !slices.Equal(st.AppliedGrants, want.AppliedGrants):
 		return "the recorded grants are not the declared grants"
-	}
-	if len(st.AppliedUsers) != len(in.users) {
+	case len(st.AppliedUsers) != len(want.AppliedUsers):
 		return "the users[] ledger is not the declared users[]"
 	}
-	for i, u := range in.users {
+	for i, w := range want.AppliedUsers {
 		state := st.AppliedUsers[i]
-		if state.SecretName != u.secretName || state.Username != u.username ||
+		if state.SecretName != w.SecretName || state.Username != w.Username ||
 			state.PendingUsername != "" || len(state.PendingHosts) > 0 ||
-			!sameHostSet(ledgerHosts(state), u.hosts) {
+			!sameHostSet(ledgerHosts(state), w.Hosts) {
 			return "the users[] ledger is not the declared users[]"
 		}
 	}
 	return ""
 }
 
+// sameHostSet compares two host lists as sets of exact strings. MySQL
+// matches account hosts case-insensitively, but the apply's attribution
+// and retirement compare records exactly, so a record whose case differs
+// from the spec is work for the full path, not a verified state.
 func sameHostSet(a, b []string) bool {
 	norm := func(hs []string) []string {
-		out := make([]string, len(hs))
-		for i, h := range hs {
-			out[i] = strings.ToLower(h)
-		}
+		out := slices.Clone(hs)
 		slices.Sort(out)
 		return slices.Compact(out)
 	}
@@ -453,13 +502,13 @@ func (v *verification) checkSchema() {
 		v.driftf(checkSchemaPresent, "schema %s is missing", v.in.databaseName)
 		return
 	}
-	if !strings.EqualFold(schema.characterSet, v.in.characterSet) {
+	if mysqlCharsetAlias(schema.characterSet) != mysqlCharsetAlias(v.in.characterSet) {
 		v.driftf(checkSchemaCharacterSet, "schema %s has another character set", v.in.databaseName)
 		return
 	}
 	want := v.in.collation
 	if want == "" {
-		cs := strings.ToLower(v.in.characterSet)
+		cs := mysqlCharsetAlias(v.in.characterSet)
 		if cs == "utf8mb4" {
 			want = s.defaultCollationUTF8MB4
 		} else {
@@ -470,9 +519,34 @@ func (v *verification) checkSchema() {
 			return
 		}
 	}
-	if !strings.EqualFold(schema.collation, want) {
+	if mysqlCollationAlias(schema.collation) != mysqlCollationAlias(want) {
 		v.driftf(checkSchemaCollation, "schema %s has another collation", v.in.databaseName)
 	}
+}
+
+// mysqlCharsetAlias is the name MySQL 8 and 9 store for a character set
+// name, lowercased: the server resolves the deprecated alias utf8 to
+// utf8mb3 when it creates or alters a schema, so information_schema
+// reports utf8mb3 for a schema declared utf8. Comparing the declared name
+// as written would make every such tenant drift at every failover although
+// the apply changes nothing (TestTenantVerifyNativeEquivalence's utf8 case
+// pins the server behaviour; a server that maps utf8 differently fails it).
+func mysqlCharsetAlias(name string) string {
+	n := strings.ToLower(name)
+	if n == "utf8" {
+		return "utf8mb3"
+	}
+	return n
+}
+
+// mysqlCollationAlias is mysqlCharsetAlias for collation names: utf8_* is
+// stored as utf8mb3_*.
+func mysqlCollationAlias(name string) string {
+	n := strings.ToLower(name)
+	if rest, ok := strings.CutPrefix(n, "utf8_"); ok {
+		return "utf8mb3_" + rest
+	}
+	return n
 }
 
 func (v *verification) checkPrincipal(ctx context.Context, p tenantDesiredPrincipal) error {
@@ -521,6 +595,10 @@ func (v *verification) checkPassword(ctx context.Context, a *snapshotAccount, p 
 		v.backslash = append(v.backslash, name)
 		return nil
 	}
+	if len(p.password) > tenantMaxVerifiedPasswordLen {
+		v.unsuref(checkPassword, "the Secret's password for %s is longer than %d bytes", name, tenantMaxVerifiedPasswordLen)
+		return nil
+	}
 	rounds, err := cachingsha2.Rounds(a.authString)
 	if err != nil {
 		v.unsuref(checkPassword, "%s has a stored hash the operator does not parse", name)
@@ -548,6 +626,8 @@ func (v *verification) checkPassword(ctx context.Context, a *snapshotAccount, p 
 // With an effective lifetime (the account's password_lifetime, else
 // @@default_password_lifetime) above zero, a password at or past it is
 // drift (the re-apply would renew it) and an unknown age is inconclusive.
+// "Now" is passwordAgeNow: the read's server time carried forward, with a
+// TTL of margin toward drift.
 func (v *verification) checkPasswordAge(a *snapshotAccount, name string) {
 	lifetime := v.snap.defaultPasswordLifetime
 	if a.passwordLifetimeSet {
@@ -560,7 +640,7 @@ func (v *verification) checkPasswordAge(a *snapshotAccount, name string) {
 		v.unsuref(checkPasswordAge, "%s has no known password age under a password lifetime", name)
 		return
 	}
-	if v.snap.serverNow-a.lastChanged >= lifetime*86400 {
+	if v.snap.passwordAgeNow()-a.lastChanged >= lifetime*86400 {
 		v.driftf(checkPasswordAge, "%s has a password at or past its lifetime", name)
 	}
 }
@@ -671,10 +751,12 @@ func (v *verification) checkPrivileges(ctx context.Context) {
 // requires the stamp, as today.
 //
 // It applies only to a full apply entered from verification with an
-// inconclusive verdict: the records already cover every account and the
-// schema the apply will touch, and the receipt has not advanced, so a crash
-// mid-apply is verified again on the next reconcile. Keeping the stamp off
-// keeps the tenant Ready through the re-apply.
+// inconclusive verdict whose preflight found the schema and every recorded
+// account present (the caller checks that first): the records then cover
+// everything the apply will touch, nothing needs withdrawing if the apply
+// fails, and the receipt has not advanced, so a crash mid-apply is
+// verified again on the next reconcile. Keeping the stamp off keeps the
+// tenant Ready through the re-apply.
 func writeAheadIsPresentationOnly(before, after *v1beta1.MysqlDatabaseStatus) bool {
 	probe := after.DeepCopy()
 	probe.Phase = before.Phase
