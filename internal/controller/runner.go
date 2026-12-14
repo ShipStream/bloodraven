@@ -331,8 +331,28 @@ func (r *TopologyManagerRunner) EnqueueDragonflyFollowUp(nn types.NamespacedName
 	if df == nil {
 		return false
 	}
-	df.Enqueue(activeSite, previousSite)
+	// Ordered by the number of the record that names activeSite, when the
+	// manager holds one: a later failover elsewhere then supersedes the
+	// follow-up whatever the clocks say.
+	var seq int64
+	r.mu.RLock()
+	mt := r.managers[nn]
+	r.mu.RUnlock()
+	if mt != nil && mt.tm != nil {
+		seq = mt.tm.failoverSequenceFor(activeSite)
+	}
+	df.EnqueueFor(activeSite, previousSite, seq)
 	return true
+}
+
+// noteDragonflyPromotion tells the group's Dragonfly manager of a promotion
+// record another writer of this process stored (the planned failover's
+// takeover), so its next request does not count that record as made after
+// it.
+func (r *TopologyManagerRunner) noteDragonflyPromotion(nn types.NamespacedName, ref v1beta1.DragonflyPromotionRef) {
+	if df := r.dragonflyManager(nn); df != nil {
+		df.notePromotionRecord(ref)
+	}
 }
 
 // ClaimPlannedFailover asks the group's topology manager for the
@@ -717,6 +737,10 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 		upgradePaused := dragonflyUpgradeInFlight(dragonflyUpgradeStatus(fg))
 
 		recreated := live && !sameIncarnation(existing.uid, fg.UID)
+		// The group records another failover than the one the manager holds
+		// a watermark hold for (retryPromotionWatermark): the manager is
+		// started again from the group, as after a configuration change.
+		rehydrate := live && existing.tm != nil && existing.tm.RehydrationRequested() != ""
 		if live && existing.tm != nil && !recreated && (needsPrimaryObservation(fg) || !existing.cfg.Equal(cfg)) {
 			view := fg.DeepCopy()
 			if r.apiReader != nil {
@@ -733,7 +757,7 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 				continue
 			}
 		}
-		if live && existing.cfg.Equal(cfg) && !recreated {
+		if live && existing.cfg.Equal(cfg) && !recreated && !rehydrate {
 			existing.tm.SetAutoBootstrapSuppressed(suppress)
 			existing.tm.SetInitRestoreSeed(initRestoreSeedSite(fg))
 			if initRestoreReadyStale(fg) {
@@ -766,6 +790,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			case recreated:
 				r.logger.Info("group recreated, restarting topology manager", "fg", nn,
 					"previousUid", string(existing.uid), "uid", string(fg.UID))
+			case rehydrate && existing.cfg.Equal(cfg):
+				r.logger.Warn("the group's failover record is not the one the topology manager holds; restarting the manager from the group",
+					"fg", nn, "reason", existing.tm.RehydrationRequested())
 			case live:
 				r.logger.Info("config changed, restarting topology manager", "fg", nn)
 			default:
@@ -1393,7 +1420,12 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		return err
 	}
 
-	r.restoreFailoverState(tm, failoverRestoreSource(fg, plannedView), nn)
+	if err := r.restoreFailoverStateFrom(ctx, tm, failoverRestoreSource(fg, plannedView), nn); err != nil {
+		for _, c := range siteMySQL {
+			c.Close()
+		}
+		return err
+	}
 	r.restorePlannedFailoverState(tm, plannedView, nn)
 	if plannedView == nil && prev != nil {
 		// The uncached read failed, so nothing re-derived the planned
@@ -1473,6 +1505,23 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		tm.carryOwnLossReports(carryFrom.tm)
 		ownLossAnnounced, eventAnnouncedSeq = carryFrom.eventAnnouncedCopy()
 	}
+	// A clone failure that still stands keeps standing: a manager replaced
+	// in this process hands over its own (newer than the status read
+	// above, and absent when it resolved the failure); a new process
+	// restores status.bootstrapFailure from the same uncached view as
+	// failover state. The informer can predate a bootstrap-only write.
+	if carryFrom != nil {
+		if tm.carryBootstrapFailure(carryFrom.tm) {
+			r.logger.Info("carried the standing bootstrap failure over to the new topology manager", "fg", nn)
+		}
+	} else if rec := failoverRestoreSource(fg, plannedView).Status.BootstrapFailure; rec != nil {
+		if tm.RestoreBootstrapFailure(rec) {
+			r.logger.Info("restored bootstrap failure from CR status", "fg", nn, "site", rec.Site, "source", rec.Source)
+		} else {
+			r.logger.Info("did not restore the recorded bootstrap failure: its target is no longer configured",
+				"fg", nn, "site", rec.Site)
+		}
+	}
 
 	tmCtx, cancel := context.WithCancel(ctx)
 	// Set the status callback to update the CR status subresource on state
@@ -1490,19 +1539,42 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		tm.mu.Lock()
 		tm.statusWriteFailed = err != nil || tm.deploymentEpoch != snap.DeploymentEpoch || tm.topologyGeneration != snap.TopologyGeneration
 		tm.mu.Unlock()
-		if r.LeaderContext().Err() == nil {
-			var fresh v1beta1.MysqlFailoverGroup
-			if r.client.Get(tmCtx, nn, &fresh) == nil {
-				tm.renumberAboveForeignFailover(&fresh)
-			}
-		}
+		// The write may have landed beside another process's record.
+		tm.checkForeignFailover(tmCtx, true)
 	}
-	// BootstrapStatusCallback updates only the Bootstrapping condition so that
-	// unrelated conditions set by the most recent Poll cycle (Degraded,
-	// ReplicationBroken, Updating, ...) are not clobbered by a partially
-	// populated snapshot from the async bootstrap goroutine.
-	tm.BootstrapStatusCallback = func(phase, errMsg, source string) {
-		r.updateBootstrappingCondition(ctx, nn, tm.AppliedGeneration(), phase, errMsg, source)
+	managerUID := fg.UID
+	tm.readDurableGroup = func(ctx context.Context) (*v1beta1.MysqlFailoverGroup, error) {
+		if r.LeaderContext().Err() != nil {
+			return nil, nil
+		}
+		// Uncached: the informer may not have the late write yet.
+		var reader client.Reader = r.client
+		if r.apiReader != nil {
+			reader = r.apiReader
+		}
+		var fresh v1beta1.MysqlFailoverGroup
+		if err := reader.Get(ctx, nn, &fresh); err != nil {
+			return nil, err
+		}
+		if !sameIncarnation(managerUID, fresh.UID) {
+			return nil, nil
+		}
+		return &fresh, nil
+	}
+	// BootstrapStatusCallback updates only the Bootstrapping condition and
+	// status.bootstrapFailure so that unrelated conditions set by the most
+	// recent Poll cycle (Degraded, ReplicationBroken, Updating, ...) are
+	// not clobbered by a partially populated snapshot from the async
+	// bootstrap goroutine. A manager that is no longer the group's writes
+	// nothing: its successor carried its standing failure over.
+	tm.BootstrapStatusCallback = func(view BootstrapView) error {
+		r.mu.RLock()
+		current := r.managers[nn]
+		r.mu.RUnlock()
+		if current == nil || current.tm != tm {
+			return errBootstrapWriterRetired
+		}
+		return r.updateBootstrappingCondition(ctx, nn, current, tm.AppliedGeneration(), view)
 	}
 	tm.RecloneCompleteCallback = func(completeCtx context.Context, site string, outcome RecloneOutcome) error {
 		// Record the outcome on the restore queue first: once the
@@ -1549,10 +1621,12 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 	// executes it between Ticks, so a stalled old master (a takeover, then
 	// a fallback that waits behind it) never holds up the MySQL poll.
 	if dfMgr != nil {
-		tm.EmergencyFailoverCallback = emergencyDragonflyCallback(dfMgr)
+		tm.EmergencyFailoverCallback = emergencyDragonflyCallback(dfMgr, tm)
 	}
 
-	archiver := r.newPITRArchiverPoller(ctx, fg, nn, buildSidecarClients(fg), prev)
+	sidecars := buildSidecarClients(fg)
+	archiver := r.newPITRArchiverPoller(ctx, fg, nn, sidecars, prev)
+	sealer := r.newBinlogSealWorker(fg, tm, siteMySQL, sidecars)
 	archiver.awaitingRollout = tm.SitesAwaitingRollout
 	archiver.rolloutKnown = tm.specDriftComputed
 	// A reclone waits, bounded, for its recipient's sidecar to archive the
@@ -1612,7 +1686,10 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 
 	go func() {
 		defer close(archiverDone)
+		var workers sync.WaitGroup
+		workers.Go(func() { sealer.run(tmCtx) })
 		archiver.Run(tmCtx)
+		workers.Wait()
 	}()
 
 	if dfMgr != nil {
@@ -1692,9 +1769,17 @@ func (r *TopologyManagerRunner) newPITRArchiverPoller(ctx context.Context, fg *v
 // the Dragonfly manager to follow a MySQL emergency failover. It only
 // queues the request (DragonflyManager.Enqueue, which never blocks), so the
 // MySQL poll never waits for the cache.
-func emergencyDragonflyCallback(dfMgr *DragonflyManager) func(context.Context, string, string) {
+//
+// The request carries the number of the failover record the manager has
+// just recorded for target, so the Dragonfly manager orders it against
+// later decisions by number (supersededPromotionRequest).
+func emergencyDragonflyCallback(dfMgr *DragonflyManager, tm *TopologyManager) func(context.Context, string, string) {
 	return func(_ context.Context, target, oldPrimary string) {
-		dfMgr.Enqueue(target, oldPrimary)
+		var seq int64
+		if tm != nil {
+			seq = tm.failoverSequenceFor(target)
+		}
+		dfMgr.EnqueueFor(target, oldPrimary, seq)
 	}
 }
 
@@ -1712,6 +1797,22 @@ func emergencyDragonflyCallback(dfMgr *DragonflyManager) func(context.Context, s
 // status is exactly the CooldownViolated(restart) window the simulator
 // reproduces.
 func (r *TopologyManagerRunner) restoreFailoverState(tm *TopologyManager, fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName) {
+	ctx, cancel := context.WithTimeout(context.Background(), failoverStateWriteTimeout)
+	defer cancel()
+	if err := r.restoreFailoverStateFrom(ctx, tm, fg, nn); err != nil {
+		r.logger.Error("failover record not restored", "fg", nn.String(), "error", err)
+	}
+}
+
+// restoreFailoverStateFrom is restoreFailoverState with the start's
+// context. A watermark the out-of-band record names by reference is read
+// from its ConfigMap first: a read the API server failed is an error (the
+// start is retried, since restoring without the watermark would judge
+// candidates by an older one), and a ConfigMap that is missing or does not
+// match holds automatic promotion (restoreFailoverRecordFrom) and is
+// announced with a PromotionWatermarkUnavailable Warning.
+func (r *TopologyManagerRunner) restoreFailoverStateFrom(ctx context.Context, tm *TopologyManager, fg *v1beta1.MysqlFailoverGroup,
+	nn types.NamespacedName) error {
 	tm.deploymentLeases = r.deploymentLeases
 	// Wire the store before anything can promote. The annotations it writes
 	// are the second durable copy of the record below, on an API path that
@@ -1720,9 +1821,70 @@ func (r *TopologyManagerRunner) restoreFailoverState(tm *TopologyManager, fg *v1
 	if reader == nil {
 		reader = r.client
 	}
-	tm.SetFailoverStateRecorder(NewAnnotationFailoverStateRecorder(r.client, reader, nn))
+	// Bound to the incarnation the manager is started for: a manager that
+	// outlives its group never writes its record to a group created again
+	// under the name.
+	tm.SetFailoverStateRecorder(NewAnnotationFailoverStateRecorderFor(r.client, reader, nn, fg.UID, tm.clock))
 	tm.SetFailoverSequencer(r.failoverSequencerFor(nn, fg.UID))
-	tm.restoreFailoverRecordFrom(fg, nn, r.logger)
+	view, watermarkErr := fg, error(nil)
+	if r.client != nil {
+		store := newFailoverWatermarkStore(r.client, reader)
+		readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
+		view, watermarkErr = store.Resolve(readCtx, fg)
+		cancel()
+		if watermarkErr != nil && !errors.Is(watermarkErr, errFailoverWatermarkUnavailable) {
+			return fmt.Errorf("read the promotion watermark of %s: %w", nn, watermarkErr)
+		}
+		uid := fg.UID
+		tm.resolvePromotionWatermark = func(ctx context.Context, event FailoverRecord) (string, bool, error) {
+			return resolvePromotionWatermark(ctx, reader, store, nn, uid, event, tm.clock.Now())
+		}
+	}
+	tm.restoreFailoverRecordFrom(view, nn, r.logger, watermarkErr)
+	if why := tm.PromotionWatermarkUnavailable(); why != "" && r.recorder != nil {
+		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventPromotionWatermarkUnavailable,
+			"The promotion watermark of the last failover (to %s) cannot be read: %s. No site is promoted automatically until it can be, "+
+				"or until a planned failover records a new one", tm.promotionWatermarkEvent.LastFailoverTarget, why)
+	}
+	return nil
+}
+
+// resolvePromotionWatermark reads the group uncached and returns the
+// watermark of event from its durable copies: the watermark and ok=true
+// when the group still records event (an empty watermark when no copy
+// carries or names one any more, which is how an administrator gives a
+// lost watermark up: the status copy's then stands in, as for a record
+// that never had one); an error while the reference event's record names
+// cannot be honoured.
+//
+// ok=false with a nil error says the manager's record is not the group's
+// any more: the object of that name is another incarnation (uid), or it
+// records another event. That answers nothing about a watermark: the
+// caller keeps its hold and has the manager started again from the group
+// (retryPromotionWatermark), which installs the authority and the
+// watermark, or the hold, of the record the group holds now.
+func resolvePromotionWatermark(ctx context.Context, reader client.Reader, store *failoverWatermarkStore, nn types.NamespacedName,
+	uid types.UID, event FailoverRecord, now time.Time) (string, bool, error) {
+	var cur v1beta1.MysqlFailoverGroup
+	if err := reader.Get(ctx, nn, &cur); err != nil {
+		return "", false, err
+	}
+	if uid != "" && cur.UID != uid {
+		return "", false, nil
+	}
+	view, resolveErr := store.Resolve(ctx, &cur)
+	statusRecord, oobRecord, _ := safeFailoverRecordCopies(view, now)
+	rec := NewerFailoverRecord(statusRecord, oobRecord)
+	if !rec.sameEvent(event) {
+		return "", false, nil
+	}
+	if rec.PromotionGtidExecuted != "" {
+		return rec.PromotionGtidExecuted, true, nil
+	}
+	if resolveErr != nil {
+		return "", true, resolveErr
+	}
+	return cur.Status.PromotionGtidExecuted(), true, nil
 }
 
 // failoverRestoreSource is the object the failover record is restored
@@ -1742,7 +1904,15 @@ func failoverRestoreSource(fg, view *v1beta1.MysqlFailoverGroup) *v1beta1.MysqlF
 // the observed authority, the watermark and the newer failover record of
 // fg's two durable copies. The simulator calls it through
 // RestoreFailoverStateForSim.
-func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, logger *slog.Logger) {
+//
+// watermarkErr is why the watermark the out-of-band record names by
+// reference could not be placed in fg (failoverWatermarkStore.Resolve), nil
+// when fg carries it or names none. When the restored record is that event
+// and no copy carries its watermark, the watermark is unknown rather than
+// absent: the manager keeps none and holds automatic promotion
+// (promotionWatermarkUnavailable) instead of judging candidates by an
+// older event's.
+func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGroup, nn types.NamespacedName, logger *slog.Logger, watermarkErr error) {
 	tm.topologyGeneration = fg.Status.TopologyGeneration
 	if fg.Status.ActiveSite != "" {
 		tm.topologyGeneration = max(1, tm.topologyGeneration)
@@ -1835,6 +2005,16 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 	if fromAnnotations && failoverRecord.PromotionGtidExecuted != "" {
 		tm.promotionGtidExecuted = failoverRecord.PromotionGtidExecuted
 		tm.groupHasData = true
+	}
+	if watermarkErr != nil && !oobRecord.IsZero() && failoverRecord.sameEvent(oobRecord) && failoverRecord.PromotionGtidExecuted == "" {
+		tm.promotionGtidExecuted = ""
+		tm.groupHasData = true
+		tm.promotionWatermarkUnavailable = watermarkErr.Error()
+		tm.promotionWatermarkEvent = failoverRecord
+		tm.promotionWatermarkLogged = now
+		logger.Error("promotion watermark unavailable; automatic promotion is held",
+			"fg", nn.String(), "target", failoverRecord.LastFailoverTarget, "lastFailover", failoverRecord.LastFailover,
+			"reason", watermarkErr.Error(), "error", watermarkErr)
 	}
 	if fromAnnotations && !failoverRecord.sameEvent(statusRecord) {
 		// A promotion survived in annotations but its generation did not reach
@@ -2384,7 +2564,46 @@ func (r *TopologyManagerRunner) updateCRStatus(ctx context.Context, nn types.Nam
 // write admitted before origin was retired still settles its own trail,
 // so the replacement, which takes over what is not acknowledged, does not
 // announce it again. nil announces with no memory of earlier writes.
+//
+// The bootstrap state the write reports is origin's live one, not the
+// snapshot's: the bootstrap goroutine changes it, and writes it with its
+// own short write (updateBootstrappingCondition), between polls. A write
+// whose inputs move while it is computed or retried (that state, or the
+// restore-reclone queue the conditions and the topology problems were
+// computed from) is computed again from the start, so a full status
+// write never stores an older bootstrap failure, phase or attribution
+// over a newer one, nor a digest that binds an attribution to a queue it
+// was not computed from.
 func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.NamespacedName, snap TopologySnapshot, origin *managedTopology) error {
+	for attempt := 1; ; attempt++ {
+		if origin != nil && origin.tm != nil {
+			snap.SetBootstrapView(origin.tm.BootstrapView())
+		}
+		err := r.writeCRStatus(ctx, nn, snap, origin)
+		if !errors.Is(err, errStatusInputsMoved) {
+			return err
+		}
+		if attempt >= maxStatusRecomputes {
+			r.logger.Warn("status write not made: its inputs kept changing while it was computed; the next poll writes it",
+				"fg", nn, "attempts", attempt)
+			if origin != nil && origin.tm != nil {
+				origin.tm.RequestStatusRefresh()
+			}
+			return err
+		}
+	}
+}
+
+// maxStatusRecomputes bounds how often updateCRStatusFor computes one
+// write again because its inputs moved.
+const maxStatusRecomputes = 4
+
+// errStatusInputsMoved: an input of a full status write changed between
+// the computation and the write.
+var errStatusInputsMoved = errors.New("the status write's inputs changed while it was computed")
+
+// writeCRStatus is one computation and write of updateCRStatusFor.
+func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.NamespacedName, snap TopologySnapshot, origin *managedTopology) error {
 	// Fetch the CR to get the latest resourceVersion and generation for the status update.
 	var freshFG v1beta1.MysqlFailoverGroup
 	if err := r.client.Get(ctx, nn, &freshFG); err != nil {
@@ -2707,6 +2926,13 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		})
 	}
 
+	// Every cause behind the conditions above, attributed to its site
+	// (#366), from the same snapshot and object; stamped below with the
+	// digest that binds it to the written status. The standing clone
+	// failure is persisted beside it so a restarted operator restores it.
+	causes := topologyProblemCauses(snap, &freshFG, r.refusalReasons(nn))
+	freshFG.Status.BootstrapFailure = snap.BootstrapFailure
+
 	// Populate status.pitr and PITRArchiveReady from the archiver
 	// poller's cache. The poller's own writer (updatePITRArchiveStatus)
 	// also sets them after every poll round; both derive them from the
@@ -2736,6 +2962,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 	compared.Status.Conditions = slices.Clone(freshFG.Status.Conditions)
 	applySafetyConditions(&compared, now, gen)
 	keepConditionTransitionTimes(existingStatus.Conditions, compared.Status.Conditions)
+	stampTopologyProblems(&compared, causes, gen)
 	unchanged := equality.Semantic.DeepEqual(existingStatus, &compared.Status)
 	if unchanged && len(snap.TopologyEvents) > 0 {
 		// A transition that started and ended since the last write can leave
@@ -2802,6 +3029,19 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		if snapshotSupersededByAppliedGeneration(&fresh.Status, snap) {
 			superseded = true
 			return nil
+		}
+		// The bootstrap state and the restore-reclone queue must still be
+		// what the conditions and status.topologyProblems were computed
+		// from: the bootstrap goroutine may have stored a newer failure or
+		// phase (updateBootstrappingCondition), and the reconciler a newer
+		// queue, since. Checked on every attempt, after the read whose
+		// resourceVersion the write is conditioned on, so a change stored
+		// after this check makes the write conflict and come back here.
+		if origin != nil && origin.tm != nil && !origin.tm.BootstrapView().Equal(snap.BootstrapView()) {
+			return errStatusInputsMoved
+		}
+		if !equality.Semantic.DeepEqual(fresh.Status.RestoreReclones, freshFG.Status.RestoreReclones) {
+			return errStatusInputsMoved
 		}
 		// Apply status changes to the freshly-fetched object.
 		//
@@ -2883,6 +3123,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		fresh.Status.RestoreDamage = damage
 		fresh.Status.EncryptionAtRest = encryption
 		fresh.Status.PITRArchiveBindings = pitrBindings
+		fresh.Status.BinlogSeal = live.BinlogSeal
 		fresh.Status.Storage = siteStorage
 		fresh.Status.Dragonfly = dragonfly
 		fresh.Status.Rollout = rollout
@@ -2905,6 +3146,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		applySafetyConditions(&fresh, now, gen)
 		r.applyPITRArchiveStatus(ctx, nn, &fresh)
 		keepConditionTransitionTimes(live.Conditions, fresh.Status.Conditions)
+		stampTopologyProblems(&fresh, causes, gen)
 		sentLost := statusLostGtid(&fresh.Status)
 		if err := r.client.Status().Update(ctx, &fresh); err != nil {
 			// A CRD from before this operator's enum values refuses the
@@ -2914,6 +3156,7 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 			if !degraded {
 				return err
 			}
+			stampTopologyProblems(&fresh, causes, gen)
 			if retryErr := r.client.Status().Update(ctx, &fresh); retryErr != nil {
 				return retryErr
 			}
@@ -2930,6 +3173,9 @@ func (r *TopologyManagerRunner) updateCRStatusFor(ctx context.Context, nn types.
 		if apierrors.IsNotFound(err) {
 			r.logger.Warn("CR deleted during status update, skipping", "fg", nn)
 			return nil
+		}
+		if errors.Is(err, errStatusInputsMoved) {
+			return err
 		}
 		r.logger.Error("update fg status", "fg", nn, "error", err)
 		return err
@@ -4126,18 +4372,45 @@ func bootstrapLabel(source string) string {
 }
 
 // updateBootstrappingCondition updates ONLY the Bootstrapping condition on the
-// CR, stamped with generation (the manager's applied generation). It is
-// invoked from the bootstrap goroutine on phase transitions; using a
-// dedicated path (rather than updateCRStatus with a partially populated
-// TopologySnapshot) prevents inadvertently clearing unrelated conditions.
-func (r *TopologyManagerRunner) updateBootstrappingCondition(ctx context.Context, nn types.NamespacedName, generation int64, phase, errMsg, source string) {
+// CR, stamped with generation (the manager's applied generation), and
+// status.bootstrapFailure (failure, nil while none stands), so a failure
+// is durable from the first write that reports it. It is invoked from the
+// bootstrap goroutine on phase transitions; using a dedicated path (rather
+// than updateCRStatus with a partially populated TopologySnapshot)
+// prevents inadvertently clearing unrelated conditions. It does not write
+// status.topologyProblems: the changed condition no longer matches its
+// digest, so the attribution reads as unknown until the full status write
+// the phase change requests.
+//
+// view is the manager's bootstrap state, sampled in one critical section,
+// and origin the manager that sampled it. Every attempt, conflict retries
+// included, re-checks after reading the object that origin is still the
+// group's manager, that the object is the incarnation it was started for,
+// and that view is still origin's: a view the manager has moved past is
+// not written (errBootstrapViewMoved), because the newer one is written by
+// its own call or by the full status write, and writing the older one
+// after it would undo it. A write that the API server accepts after such
+// a change is not possible: the change's own write reads the object after
+// this one is stored, or makes this one conflict. It returns nil once
+// view is stored.
+func (r *TopologyManagerRunner) updateBootstrappingCondition(ctx context.Context, nn types.NamespacedName, origin *managedTopology, generation int64, view BootstrapView) error {
+	// An unchanged status counts as proof that a failed clone has been
+	// recorded before its identity annotation is removed. Read it live.
+	reader := r.apiReader
+	if reader == nil {
+		reader = r.client
+	}
 	err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
 		var fresh v1beta1.MysqlFailoverGroup
-		if err := r.client.Get(ctx, nn, &fresh); err != nil {
+		if err := reader.Get(ctx, nn, &fresh); err != nil {
+			return err
+		}
+		if err := r.bootstrapWriterCurrent(nn, origin, &fresh, view); err != nil {
 			return err
 		}
 		before := fresh.Status.DeepCopy()
-		setBootstrappingCondition(&fresh.Status.Conditions, generation, metav1.Now(), BootstrapPhase(phase), errMsg, source)
+		setBootstrappingCondition(&fresh.Status.Conditions, generation, metav1.Now(), BootstrapPhase(view.Phase), view.Error, view.Source)
+		fresh.Status.BootstrapFailure = view.Failure
 		if equality.Semantic.DeepEqual(before, &fresh.Status) {
 			return nil
 		}
@@ -4146,10 +4419,42 @@ func (r *TopologyManagerRunner) updateBootstrappingCondition(ctx context.Context
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			r.logger.Warn("CR deleted during bootstrapping condition update, skipping", "fg", nn)
-			return
+			return err
+		}
+		if errors.Is(err, errBootstrapViewMoved) || errors.Is(err, errBootstrapWriterRetired) {
+			r.logger.Debug("bootstrapping condition update skipped", "fg", nn, "reason", err)
+			return err
 		}
 		r.logger.Error("update bootstrapping condition", "fg", nn, "error", err)
 	}
+	return err
+}
+
+// errBootstrapViewMoved: the bootstrap state a status write was computed
+// from is no longer the manager's.
+var errBootstrapViewMoved = errors.New("the manager's bootstrap state changed since the write was computed")
+
+// errBootstrapWriterRetired: the manager that would write is no longer the
+// group's, or the group is another incarnation.
+var errBootstrapWriterRetired = errors.New("the topology manager is no longer the group's")
+
+// bootstrapWriterCurrent checks, on an object just read for a write, that
+// origin is still nn's manager for that incarnation and that view is still
+// its bootstrap state.
+func (r *TopologyManagerRunner) bootstrapWriterCurrent(nn types.NamespacedName, origin *managedTopology, fresh *v1beta1.MysqlFailoverGroup, view BootstrapView) error {
+	if origin == nil {
+		return nil
+	}
+	r.mu.RLock()
+	current := r.managers[nn]
+	r.mu.RUnlock()
+	if current != origin || origin.tm == nil || !sameIncarnation(origin.uid, fresh.UID) {
+		return errBootstrapWriterRetired
+	}
+	if !origin.tm.BootstrapView().Equal(view) {
+		return errBootstrapViewMoved
+	}
+	return nil
 }
 
 // siteStatusFromSnapshot is the status.sites[] entry of one site snapshot.

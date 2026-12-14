@@ -13,6 +13,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -264,6 +265,12 @@ type TopologySnapshot struct {
 	// Bootstrapping keeps reporting the last clone's outcome. A new
 	// bootstrap or a new failure resets it.
 	BootstrapFailureResolved bool
+	// BootstrapFailure is status.bootstrapFailure: the failed bootstrap
+	// while its failure stands, nil otherwise.
+	BootstrapFailure *v1beta1.BootstrapFailureStatus
+	// BootstrapRecipient is the site a running bootstrap clones into
+	// ("" when none runs or it has not chosen one).
+	BootstrapRecipient string
 	// AppliedGeneration is the .metadata.generation the manager has
 	// applied: the one its configuration was built from, or a newer one
 	// whose unchanged configuration the runner resynchronised. The status
@@ -545,7 +552,24 @@ type TopologyManager struct {
 	// promotion. All protected by mu once running.
 	lastFailoverSequence int64
 	sequencer            *FailoverSequencer
-	cooldownAnchor       time.Time
+	// lastFailoverNameOnly: the record's target was replaced without a
+	// promotion being recorded (namePlannedTargetUnconfirmed: a planned
+	// failover names a target it could not confirm beside the record's
+	// time, watermark and number). The durable copies then hold the same
+	// number and second with the previous target until the status write
+	// lands, by design; renumberAboveForeignFailover does not take that
+	// for another process's record. Cleared when a record is set.
+	// Protected by mu.
+	lastFailoverNameOnly bool
+	// readDurableGroup reads the group uncached for
+	// checkForeignFailover: nil with a nil error when this process does
+	// not lead or the object is another incarnation. Set at startup,
+	// before Run; nil in tests and the simulator.
+	readDurableGroup func(ctx context.Context) (*v1beta1.MysqlFailoverGroup, error)
+	// foreignFailoverChecked is when checkForeignFailover last read the
+	// group (zero: read at the next poll). Protected by mu.
+	foreignFailoverChecked time.Time
+	cooldownAnchor         time.Time
 
 	// lastActiveSite is the last site this process saw or made the group's
 	// unique writable primary-candidate, restored from status.activeSite at
@@ -603,6 +627,31 @@ type TopologyManager struct {
 	promotedSite          string // empty = no pending promotion
 	promotedAt            time.Time
 	promotionGtidExecuted string // GTID set at last promotion
+	// promotionWatermarkUnavailable is why the watermark of the restored
+	// failover record is unknown, "" when it is known: the out-of-band
+	// record names it by reference and the ConfigMap that holds it could
+	// not be read or does not match (failover_watermark_store.go). While
+	// set, promotionGtidExecuted is empty and nothing is promoted
+	// automatically: an older event's watermark must not stand in for it.
+	// promotionWatermarkEvent is the record it belongs to. Cleared when the
+	// watermark is read (retryPromotionWatermark) or a later promotion is
+	// recorded. Protected by mu.
+	promotionWatermarkUnavailable string
+	promotionWatermarkEvent       FailoverRecord
+	// resolvePromotionWatermark re-reads the watermark of event from the
+	// group's durable copies: ok=false with a nil error when the group now
+	// records another event. Set at startup, before Run.
+	resolvePromotionWatermark func(ctx context.Context, event FailoverRecord) (watermark string, ok bool, err error)
+	// promotionWatermarkLogged is when the hold was last logged.
+	promotionWatermarkLogged time.Time
+	// rehydrationRequested is why the manager must be started again from
+	// the group, "" when it need not: the group records another failover
+	// than the one the watermark hold is for, or is another incarnation,
+	// so nothing this manager could read would settle its hold
+	// (retryPromotionWatermark). The runner's sync reads it and restarts
+	// the manager; it is never cleared, the replacement starts without
+	// it. Protected by mu.
+	rehydrationRequested string
 	// groupHasData is sticky once any site is seen with a non-empty GTID
 	// set. It lets the failover picker refuse a wiped (empty) candidate
 	// even when the group has never failed over. Protected by mu.
@@ -680,10 +729,26 @@ type TopologyManager struct {
 	// bootstrapPhase is Failed. Protected by mu.
 	bootstrapFailedTarget string
 	// bootstrapFailureResolved latches that bootstrapFailedTarget has been
-	// seen replicating or writable since the failure
+	// seen replicating or writable since the failure, or reported another
+	// server_uuid than bootstrapFailedServerUUID
 	// (TopologySnapshot.BootstrapFailureResolved). Cleared whenever
 	// bootstrapPhase leaves Failed or fails again. Protected by mu.
 	bootstrapFailureResolved bool
+	// bootstrapFailedAt is when the failure was recorded, and
+	// bootstrapFailedServerUUID the target's server_uuid the manager last
+	// saw then ("" when unknown): status.bootstrapFailure. Read only
+	// while bootstrapPhase is Failed. Protected by mu.
+	bootstrapFailedAt         time.Time
+	bootstrapFailedServerUUID string
+	// bootstrapAttemptSite is the recipient runBootstrap is working on,
+	// and bootstrapAttemptServerUUID the server_uuid that attempt last
+	// observed on it ("" when it cannot know it: from the moment CLONE
+	// INSTANCE is issued until the attempt reads the installed identity).
+	// A failure of the attempt records this, never the poll's cached
+	// value, which can predate a clone the attempt installed
+	// (markBootstrapFailedLocked). Protected by mu.
+	bootstrapAttemptSite       string
+	bootstrapAttemptServerUUID string
 
 	// Recovery state for old primaries after failover, per site. More than
 	// one site can need recovery at once (e.g. two former primaries after
@@ -1143,10 +1208,14 @@ type TopologyManager struct {
 
 	// BootstrapStatusCallback is invoked from the bootstrap goroutine when the
 	// bootstrap phase changes. Unlike StatusCallback it pushes only the
-	// Bootstrapping condition so that unrelated conditions (Degraded,
-	// ReplicationBroken, Updating, ...) are not inadvertently cleared by a
-	// partially-populated TopologySnapshot during an async bootstrap run.
-	BootstrapStatusCallback func(phase, errMsg, source string)
+	// Bootstrapping condition and status.bootstrapFailure, so that
+	// unrelated conditions (Degraded, ReplicationBroken, Updating, ...) are
+	// not inadvertently cleared by a partially-populated TopologySnapshot
+	// during an async bootstrap run. view is the manager's bootstrap state,
+	// sampled in one critical section. It returns nil once that view is
+	// stored, and an error when it is not (the write failed, or the view
+	// is no longer the manager's and was not written).
+	BootstrapStatusCallback func(view BootstrapView) error
 
 	// RecloneCompleteCallback durably consumes the reclone annotation
 	// after the requested bootstrap attempt completes. Keeping it until
@@ -1433,28 +1502,111 @@ func (tm *TopologyManager) sequencerLocked() *FailoverSequencer {
 	return tm.sequencer
 }
 
-// renumberAboveForeignFailover handles a number fg holds that this process
-// never gave or saw (FailoverSequenceFloor above the group's sequencer): an
-// operator process that led before this one numbered it, and its write
-// landed after this process restored (a leader that lost its lease with a
-// write in flight). That process's promotions came before this leader's,
-// but its number can be the higher, and every writer would then keep its
-// record over this process's newer one. When the manager's record is one
-// this process recorded (lastFailoverLocal), it takes the next number
-// above and both copies are written again; otherwise the number is only
-// observed, so the next promotion numbers above it. Returns whether it
-// renumbered. Called after a status write, only while this process leads.
-func (tm *TopologyManager) renumberAboveForeignFailover(fg *v1beta1.MysqlFailoverGroup) bool {
-	foreign := FailoverSequenceFloor(fg)
+// foreignFailoverCheckInterval paces checkForeignFailover's uncached read
+// of the group between status writes.
+const foreignFailoverCheckInterval = 10 * time.Second
+
+// checkForeignFailover reads the group uncached and settles a failover
+// record of another operator process that its durable copies would keep
+// over this manager's own (renumberAboveForeignFailover). It runs on every
+// poll, at most once per foreignFailoverCheckInterval, and at once after a
+// status write (force): the late write it looks for can land at any time,
+// also while this manager has nothing to write and no status changes, and
+// the informer cache may not show it yet when a status write returns. A
+// read that fails is tried again at the next poll.
+func (tm *TopologyManager) checkForeignFailover(ctx context.Context, force bool) bool {
+	read := tm.readDurableGroup
+	if read == nil {
+		return false
+	}
 	tm.mu.Lock()
-	seq := tm.sequencerLocked()
-	if foreign <= seq.highest() {
+	if !force && !tm.foreignFailoverChecked.IsZero() && tm.clock.Since(tm.foreignFailoverChecked) < foreignFailoverCheckInterval {
 		tm.mu.Unlock()
 		return false
 	}
-	seq.observe(foreign)
+	tm.foreignFailoverChecked = tm.clock.Now()
+	tm.mu.Unlock()
+	readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
+	defer cancel()
+	fg, err := read(readCtx)
+	if err != nil {
+		tm.mu.Lock()
+		tm.foreignFailoverChecked = time.Time{}
+		tm.mu.Unlock()
+		tm.logger.Debug("could not read the group to check for another process's failover record; retrying at the next poll",
+			"fg", tm.cfg.Name, "error", err)
+		return false
+	}
+	if fg == nil {
+		return false
+	}
+	return tm.renumberAboveForeignFailover(fg)
+}
+
+// renumberAboveForeignFailover settles, for the leader, a failover record
+// of another operator process that the durable copies would keep over this
+// process's own. Three cases, all the work of a process that led before
+// this one and whose write landed after this process restored (a leader
+// that lost its lease with a write in flight):
+//
+//   - fg holds a number this process never gave or saw
+//     (FailoverSequenceFloor above the group's sequencer). That process's
+//     promotions came before this leader's, but its number can be the
+//     higher.
+//   - a durable copy of fg holds another event than the manager's and
+//     orders above it: it carries the same number (each process missed the
+//     other's record) and the later stamp. Equal numbers are ordered by
+//     their stamps, that is by two clocks, and every writer would keep the
+//     other record.
+//   - a durable copy holds another event with the same number and the same
+//     second (another target). Neither is newer by any rule: a reader
+//     takes the status copy, the annotation writer takes whichever was
+//     written last, and so the other process's late write stands in the
+//     copy it reached. Only a strictly higher number settles it.
+//
+// Each copy is judged by itself (safeFailoverRecordCopies): the late write
+// may have reached one of them only, and the record the two copies select
+// together (EffectiveFailoverRecord) can then still be this manager's.
+//
+// The one tie that is not another process's is the manager's own: a
+// planned failover that names a target it could not confirm keeps the
+// record's time, watermark and number (lastFailoverNameOnly), and the
+// copies hold the previous target until the status write lands. It is left
+// alone.
+//
+// When the manager's record is one this process recorded
+// (lastFailoverLocal), it takes the next number above and both copies are
+// written again: the leader's promotion is the latest by definition, and a
+// strictly higher number says so to every reader, whatever the stamps.
+// Otherwise (a restored record, which the late one may well be newer than)
+// the number is only observed, so the next promotion numbers above it. A
+// durable record without a number is left to the time order: a number
+// cannot outrank it (compareFailoverRecords), so renumbering would repeat
+// without effect. Returns whether it renumbered. Called with an uncached
+// read of the group, only while this process leads (checkForeignFailover).
+func (tm *TopologyManager) renumberAboveForeignFailover(fg *v1beta1.MysqlFailoverGroup) bool {
+	foreign := FailoverSequenceFloor(fg)
+	statusRecord, oobRecord, _ := safeFailoverRecordCopies(fg, tm.clock.Now())
+	tm.mu.Lock()
+	seq := tm.sequencerLocked()
 	current := tm.inMemoryFailoverRecordLocked()
-	if !tm.lastFailoverLocal || current.IsZero() {
+	unseen := foreign > seq.highest()
+	seq.observe(foreign)
+	nameOnly := tm.lastFailoverNameOnly
+	conflictsWith := func(durable FailoverRecord) bool {
+		if durable.IsZero() || durable.Sequence == 0 || current.IsZero() || durable.sameEvent(current) {
+			return false
+		}
+		switch c := compareFailoverRecords(durable, current); {
+		case c > 0:
+			return true
+		case c == 0:
+			return durable.Sequence == current.Sequence && !nameOnly
+		}
+		return false
+	}
+	conflict := conflictsWith(statusRecord) || conflictsWith(oobRecord)
+	if (!unseen && !conflict) || !tm.lastFailoverLocal || current.IsZero() {
 		tm.mu.Unlock()
 		return false
 	}
@@ -1477,8 +1629,109 @@ func (tm *TopologyManager) renumberAboveForeignFailover(fg *v1beta1.MysqlFailove
 	tm.mu.Unlock()
 	tm.logger.Warn("renumbered the failover record above a number another operator process gave",
 		"fg", tm.cfg.Name, "target", current.LastFailoverTarget, "lastFailover", current.LastFailover,
-		"sequence", n, "foreignSequence", foreign)
+		"sequence", n, "foreignSequence", max(foreign, statusRecord.Sequence, oobRecord.Sequence))
 	return true
+}
+
+// failoverSequenceFor returns the number of the manager's failover record
+// when it names target, else 0 (no record for target, or an unnumbered
+// one). Must not be called with mu held.
+func (tm *TopologyManager) failoverSequenceFor(target string) int64 {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	if target == "" || tm.lastFailoverTarget != target || tm.lastFailover.IsZero() {
+		return 0
+	}
+	return tm.lastFailoverSequence
+}
+
+// PromotionWatermarkUnavailable returns why the watermark of the restored
+// failover record is unknown and automatic promotion is held, "" when it
+// is not.
+func (tm *TopologyManager) PromotionWatermarkUnavailable() string {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.promotionWatermarkUnavailable
+}
+
+// promotionWatermarkHoldLogInterval paces the log line of a standing
+// watermark hold.
+const promotionWatermarkHoldLogInterval = 5 * time.Minute
+
+// RehydrationRequested returns why the manager asks to be started again
+// from the group's durable state, "" when it does not.
+func (tm *TopologyManager) RehydrationRequested() string {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.rehydrationRequested
+}
+
+// retryPromotionWatermark reads the watermark again while it is
+// unavailable (once per poll). The hold ends here in one way only: the
+// group still records the event the hold is for, and its watermark is
+// read, or no copy carries or names one any more (an administrator removed
+// the reference of that event; resolvePromotionWatermark). The watermark
+// read is then the manager's.
+//
+// Everything else keeps the hold. A read that fails keeps it. A group that
+// records another event, or that is another incarnation, keeps it too:
+// that the hold's event is no longer the recorded one says nothing about
+// which history a candidate must hold, and the manager's authority is the
+// old event's. The manager then asks to be started again from the group
+// (RehydrationRequested), and the restart installs the authority and the
+// watermark of the record the group holds now, or a hold for it. So does a
+// manager whose own record moved on without a watermark (a carried or
+// planned record that had none) while the group still records the held
+// event: the hold stays until the group records what the manager holds.
+func (tm *TopologyManager) retryPromotionWatermark(ctx context.Context) {
+	tm.mu.RLock()
+	why, event, resolve := tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent, tm.resolvePromotionWatermark
+	tm.mu.RUnlock()
+	if why == "" || resolve == nil {
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
+	defer cancel()
+	watermark, ok, err := resolve(readCtx, event)
+	tm.mu.Lock()
+	if tm.promotionWatermarkUnavailable == "" || !tm.promotionWatermarkEvent.sameEvent(event) {
+		tm.mu.Unlock()
+		return
+	}
+	held := func(reason string, err error) {
+		// mu is held; it is released here.
+		logNow := tm.clock.Since(tm.promotionWatermarkLogged) >= promotionWatermarkHoldLogInterval
+		if logNow {
+			tm.promotionWatermarkLogged = tm.clock.Now()
+		}
+		tm.mu.Unlock()
+		if logNow {
+			tm.logger.Error("promotion watermark unavailable; automatic promotion is held",
+				"fg", tm.cfg.Name, "target", event.LastFailoverTarget, "lastFailover", event.LastFailover, "reason", reason, "error", err)
+		}
+	}
+	if err != nil {
+		held(why, err)
+		return
+	}
+	if !ok || !tm.inMemoryFailoverRecordLocked().sameEvent(event) {
+		reason := "the group no longer records the failover whose promotion watermark is unavailable; the manager is started again from the group"
+		if ok {
+			reason = "the manager's failover record is not the one whose promotion watermark is unavailable, and the group does not record it yet"
+		} else if tm.rehydrationRequested == "" {
+			tm.rehydrationRequested = reason
+		}
+		held(reason, errors.New(reason))
+		return
+	}
+	tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = "", FailoverRecord{}
+	tm.promotionGtidExecuted = watermark
+	tm.groupHasData = true
+	// The status copy takes the watermark with the next write.
+	tm.statusWriteFailed = true
+	tm.mu.Unlock()
+	tm.logger.Info("promotion watermark available again; automatic promotion is no longer held for it",
+		"fg", tm.cfg.Name, "target", event.LastFailoverTarget, "lastFailover", event.LastFailover, "installed", true)
 }
 
 // SetFailoverStateRecorder wires the out-of-band anti-flap store. Call once
@@ -1509,10 +1762,6 @@ func (tm *TopologyManager) recordFailover(ctx context.Context, now time.Time, ta
 // exhausted).
 func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, target, promotionGtid, fencedSource string) int64 {
 	rec := FailoverRecord{LastFailover: now, LastFailoverTarget: target, PromotionGtidExecuted: promotionGtid}
-	if len(promotionGtid) > maxPromotionGtidAnnotationBytes {
-		tm.logger.Error("promotion watermark too large for the out-of-band failover record; only the status copy carries it",
-			"fg", tm.cfg.Name, "target", target, "bytes", len(promotionGtid))
-	}
 
 	tm.mu.Lock()
 	tm.authorityEpoch++
@@ -1523,6 +1772,8 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 	tm.nameActiveSiteLocked(target, true)
 	tm.deploymentAuthorityLocked(target)
 	tm.promotionGtidExecuted = promotionGtid
+	// This promotion's watermark replaces the one that could not be read.
+	tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = "", FailoverRecord{}
 	if strings.TrimSpace(promotionGtid) != "" {
 		tm.groupHasData = true
 	}
@@ -1560,6 +1811,7 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 		}
 		tm.lastFailover = now
 		tm.lastFailoverTarget = target
+		tm.lastFailoverNameOnly = false
 		tm.lastFailoverSequence = rec.Sequence
 		tm.lastFailoverLocal = true
 		tm.cooldownAnchor = time.Time{}
@@ -1637,6 +1889,17 @@ func (tm *TopologyManager) flushFailoverState(ctx context.Context, wait bool) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
 	defer cancel()
 	err := tm.failoverState.RecordFailoverState(writeCtx, write)
+	if errors.Is(err, errFailoverWatermarkTooLarge) {
+		// The rest of the record is written, with a reference that says a
+		// watermark exists. Retrying cannot store it, so the write is
+		// done; the status copy is the only durable one, a planned
+		// failover keeps its claim through a status stall
+		// (maybeStallFinish), and a restart that finds the status copy
+		// without it holds promotion.
+		tm.logger.Error("promotion watermark too large for the out-of-band failover record; only the status copy carries it",
+			"fg", tm.cfg.Name, "target", write.LastFailoverTarget, "bytes", len(write.PromotionGtidExecuted))
+		err = nil
+	}
 	if err != nil {
 		tm.logger.Error("out-of-band anti-flap state write failed; retrying every poll",
 			"target", write.LastFailoverTarget, "lastFailover", write.LastFailover, "error", err)
@@ -2442,6 +2705,10 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	// separate admission chains, so one can be denied while the other is
 	// healthy, and each has to heal on its own cadence.
 	tm.flushFailoverState(ctx, false)
+	tm.retryPromotionWatermark(ctx)
+	// Another operator process's late failover record: looked for on the
+	// poll's own cadence, whether or not anything else changed.
+	tm.checkForeignFailover(ctx, false)
 
 	// A new server_uuid is a status change; a moving set is not.
 	identityChanged := awaitSiteSamples()
@@ -2487,10 +2754,7 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 					snapshot.UpdatePhase = tm.updater.Phase()
 				}
 				snapshot.UpdateStalled = tm.updateStall
-				snapshot.BootstrapPhase = string(tm.bootstrapPhase)
-				snapshot.BootstrapSource = tm.bootstrapSource
-				snapshot.BootstrapTarget = tm.bootstrapTargetLocked()
-				snapshot.BootstrapFailureResolved = tm.bootstrapFailureResolvedLocked()
+				snapshot.SetBootstrapView(tm.bootstrapViewLocked())
 				snapshot.AppliedGeneration = tm.appliedGeneration
 				// A note acknowledged since the snapshot was built must not
 				// be written again: an administrator may have removed it.
@@ -2498,10 +2762,6 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 				if p := tm.pendingDivergentPromotion; p != nil {
 					note := *p
 					snapshot.DivergentPromotion = &note
-				}
-				snapshot.BootstrapError = ""
-				if tm.bootstrapErr != nil {
-					snapshot.BootstrapError = tm.bootstrapErr.Error()
 				}
 				if snapshot.HasTopologyEventOutbox || len(tm.eventOutbox.entries) > 0 || tm.eventOutbox.seq > 0 {
 					snapshot.HasTopologyEventOutbox = true
@@ -2924,9 +3184,6 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		WritePause:              writePause,
 		UpdatePhase:             updatePhase,
 		UpdateStalled:           tm.updateStall,
-		BootstrapPhase:          string(tm.bootstrapPhase),
-		BootstrapSource:         tm.bootstrapSource,
-		BootstrapTarget:         tm.bootstrapTargetLocked(),
 		AppliedGeneration:       tm.appliedGeneration,
 		PromotionGtidExecuted:   tm.promotionGtidExecuted,
 		MaxLagSeconds:           tm.cfg.MaxLagSeconds,
@@ -2936,8 +3193,8 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		RestoreReclonePromotionRefused: append([]string(nil), tm.restoreReclonePromotionRefused...),
 		OwnLossPromotionRefused:        append([]string(nil), tm.ownLossPromotionRefused...),
 		BootstrapRefusedRestoreHold:    tm.bootstrapRefusedSite,
-		BootstrapFailureResolved:       tm.bootstrapFailureResolvedLocked(),
 	}
+	snap.SetBootstrapView(tm.bootstrapViewLocked())
 	if w := tm.fenceWait; w != nil {
 		cp := *w
 		snap.OldPrimaryFenceWait = &cp
@@ -2988,9 +3245,6 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 	if p := tm.pendingDivergentPromotion; p != nil {
 		note := *p
 		snap.DivergentPromotion = &note
-	}
-	if tm.bootstrapErr != nil {
-		snap.BootstrapError = tm.bootstrapErr.Error()
 	}
 	return snap
 }
@@ -3984,7 +4238,18 @@ func (tm *TopologyManager) pickFreshestCandidate(ctx context.Context, candidates
 	tm.mu.RLock()
 	lastPromotionRaw := tm.promotionGtidExecuted
 	groupHasData := tm.groupHasData
+	watermarkUnavailable := tm.promotionWatermarkUnavailable
 	tm.mu.RUnlock()
+	if watermarkUnavailable != "" {
+		// Which candidates hold the last promotion's history cannot be
+		// judged without its watermark, and an older one would pass a
+		// candidate that lacks it.
+		tm.logger.Error("failover picker: refusing every candidate: the last promotion's watermark is unavailable",
+			"fg", tm.cfg.Name, "reason", watermarkUnavailable)
+		for i := range infos {
+			infos[i].ok = false
+		}
+	}
 	for i := range infos {
 		if !infos[i].ok {
 			continue
@@ -5809,10 +6074,7 @@ func (tm *TopologyManager) startBootstrap(ctx context.Context) {
 	if recipient == "" {
 		err := fmt.Errorf("no recipient site available for bootstrap")
 		tm.mu.Lock()
-		tm.bootstrapPhase = BootstrapPhaseFailed
-		tm.bootstrapFailureResolved = false
-		tm.bootstrapErr = err
-		tm.bootstrapFailedTarget = ""
+		tm.markBootstrapFailedLocked("", "", err)
 		tm.mu.Unlock()
 		tm.emitBootstrapStatus()
 		return
@@ -5836,10 +6098,7 @@ func (tm *TopologyManager) seedFreshDeploy(ctx context.Context) string {
 	if seed == "" {
 		err := fmt.Errorf("no primary-candidate site available to seed")
 		tm.mu.Lock()
-		tm.bootstrapPhase = BootstrapPhaseFailed
-		tm.bootstrapFailureResolved = false
-		tm.bootstrapErr = err
-		tm.bootstrapFailedTarget = ""
+		tm.markBootstrapFailedLocked("", "", err)
 		tm.mu.Unlock()
 		tm.emitBootstrapStatus()
 		return ""
@@ -6005,10 +6264,9 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 	if donorSite.host == "" {
 		err := fmt.Errorf("bootstrap: donor host not configured for site %s", donor)
 		tm.mu.Lock()
-		tm.bootstrapPhase = BootstrapPhaseFailed
-		tm.bootstrapFailureResolved = false
-		tm.bootstrapErr = err
-		tm.bootstrapFailedTarget = recipient
+		// Nothing was done to the recipient: its identity is the one the
+		// poll last read.
+		tm.markBootstrapFailedLocked(recipient, tm.cachedServerUUIDLocked(recipient), err)
 		tm.mu.Unlock()
 		tm.emitBootstrapStatus()
 		return false
@@ -6090,6 +6348,12 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 	tm.detachedWork.Add(1)
 	go func() {
 		defer tm.detachedWork.Done()
+		// Until runBootstrap observes the recipient, a failure of this
+		// attempt records the poll's cached server_uuid: nothing has been
+		// done to the site yet.
+		tm.mu.Lock()
+		tm.bootstrapAttemptSite, tm.bootstrapAttemptServerUUID = "", ""
+		tm.mu.Unlock()
 		allowSkipClone := source != "reclone"
 		var err error
 		if source != "fresh-deploy" {
@@ -6159,10 +6423,7 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 			return
 		}
 		if err != nil {
-			tm.bootstrapPhase = BootstrapPhaseFailed
-			tm.bootstrapFailureResolved = false
-			tm.bootstrapErr = err
-			tm.bootstrapFailedTarget = recipient
+			tm.markBootstrapFailedLocked(recipient, tm.attemptServerUUIDLocked(recipient), err)
 			// The operator asks again for a site that lacks its own
 			// transactions, later each time (ownLossRecloneBackoff).
 			tm.noteOwnLossCloneFailedLocked(recipient)
@@ -6189,6 +6450,12 @@ func (tm *TopologyManager) runBootstrap(ctx context.Context, primary, replica my
 	// server_uuid check now, before this attempt skips the clone or
 	// issues another.
 	tm.settleCloneIdentity(ctx, replica, replicaSite)
+	// Nothing has been done to the recipient yet: its identity is the one
+	// the poll last read.
+	tm.mu.Lock()
+	tm.bootstrapAttemptSite = replicaSite
+	tm.bootstrapAttemptServerUUID = tm.cachedServerUUIDLocked(replicaSite)
+	tm.mu.Unlock()
 
 	// Check if the clone already completed (e.g. prior bootstrap succeeded at
 	// CLONE but failed at SetupReplication). If the primary's GTID set contains
@@ -6196,7 +6463,15 @@ func (tm *TopologyManager) runBootstrap(ctx context.Context, primary, replica my
 	// replication setup.
 	if allowSkipClone && tm.canSkipClone(ctx, primary, replica, replicaSite) {
 		tm.logger.Info("replica already has primary data (prior clone detected), skipping clone phase")
+		// The prior clone may have installed since the poll last read the
+		// recipient's server_uuid: a failure from here records the one
+		// read now, or none.
+		installed, readErr := readServerUUID(ctx, replica)
+		if readErr != nil {
+			installed = ""
+		}
 		tm.mu.Lock()
+		tm.bootstrapAttemptServerUUID = installed
 		tm.bootstrapPhase = BootstrapPhaseSetupRepl
 		tm.mu.Unlock()
 		tm.emitBootstrapStatus()
@@ -6222,9 +6497,19 @@ func (tm *TopologyManager) runBootstrap(ctx context.Context, primary, replica my
 	// manager is gone, and the check must still be made; and a volume
 	// that later comes back from before this clone must be recognised by
 	// the server_uuid recorded now.
+	tm.mu.Lock()
+	tm.bootstrapAttemptServerUUID = uuidBefore
+	tm.mu.Unlock()
 	if err := tm.recordCloneIdentity(ctx, replicaSite, uuidBefore, prevClone, prevErr); err != nil {
 		return fmt.Errorf("clone not started: %w", err)
 	}
+
+	// From here the clone may install, and with it a new server_uuid,
+	// whatever this attempt sees of it: the identity is unknown until the
+	// attempt reads the installed one.
+	tm.mu.Lock()
+	tm.bootstrapAttemptServerUUID = ""
+	tm.mu.Unlock()
 
 	// Phase 1: Clone from primary.
 	err := tm.bootstrap.BootstrapReplica(ctx, BootstrapOpts{
@@ -6269,7 +6554,10 @@ func (tm *TopologyManager) runBootstrap(ctx context.Context, primary, replica my
 		}
 		return fmt.Errorf("clone: %w", verifyErr)
 	}
-	tm.cloneCompletedInProcess(ctx, replica, replicaSite, uuidBefore)
+	installed := tm.cloneCompletedInProcess(ctx, replica, replicaSite, uuidBefore)
+	tm.mu.Lock()
+	tm.bootstrapAttemptServerUUID = installed
+	tm.mu.Unlock()
 	// The recipient is a copy of the donor now: whatever it lacked of its
 	// own transactions it holds again.
 	tm.clearOwnLossAfterClone(replicaSite)
@@ -6683,8 +6971,14 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	promotedSite := tm.promotedSite
 	lastReassert := tm.lastReassert
 	promotionGtidStr := tm.promotionGtidExecuted
+	watermarkUnavailable := tm.promotionWatermarkUnavailable
 	tm.mu.RUnlock()
 
+	// Without the last promotion's watermark we cannot prove that the
+	// target still has the transactions needed to reopen it for writes.
+	if watermarkUnavailable != "" {
+		return false
+	}
 	// demotionPending takes tm.mu.RLock itself. A queued writer would
 	// block a second read lock while waiting for the first to be released.
 	if !named && target != "" && tm.demotionPending() == target {
@@ -8104,21 +8398,94 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 // It uses a dedicated BootstrapStatusCallback so that only the Bootstrapping
 // condition is updated on the CR.
 func (tm *TopologyManager) emitBootstrapStatus() {
-	// Degraded=BootstrapFailed is recomputed from the phase on a full
-	// status write, so every phase change asks the next Poll for one.
+	if err := tm.persistBootstrapStatus(); err != nil {
+		tm.logger.Warn("bootstrap status not written; the next status write carries it", "error", err)
+	}
+}
+
+// persistBootstrapStatus writes the manager's bootstrap state through
+// BootstrapStatusCallback and reports whether it is stored. Degraded=
+// BootstrapFailed is recomputed from the phase on a full status write, so
+// it also asks the next Poll for one. Without a callback (a manager no
+// runner drives) there is nothing to store it in, and it reports nil.
+func (tm *TopologyManager) persistBootstrapStatus() error {
 	tm.RequestStatusRefresh()
 	if tm.BootstrapStatusCallback == nil {
-		return
+		return nil
 	}
-	tm.mu.RLock()
-	phase := string(tm.bootstrapPhase)
-	errMsg := ""
+	return tm.BootstrapStatusCallback(tm.BootstrapView())
+}
+
+// BootstrapView is the manager's bootstrap state as status reports it:
+// the Bootstrapping condition's inputs, status.bootstrapFailure, and what
+// the topology problems attribute to a clone. The status writers compare
+// the view they write with the manager's live one (bootstrapView.equal),
+// so a write computed from an older view never replaces a newer one.
+type BootstrapView struct {
+	Phase           string
+	Error           string
+	Source          string
+	Target          string
+	Recipient       string
+	FailureResolved bool
+	Failure         *v1beta1.BootstrapFailureStatus
+}
+
+// Equal reports whether v and o are the same bootstrap state.
+func (v BootstrapView) Equal(o BootstrapView) bool {
+	if v.Phase != o.Phase || v.Error != o.Error || v.Source != o.Source || v.Target != o.Target ||
+		v.Recipient != o.Recipient || v.FailureResolved != o.FailureResolved || (v.Failure == nil) != (o.Failure == nil) {
+		return false
+	}
+	if v.Failure == nil {
+		return true
+	}
+	a, b := *v.Failure, *o.Failure
+	if (a.FailedAt == nil) != (b.FailedAt == nil) || a.FailedAt != nil && !a.FailedAt.Equal(b.FailedAt) {
+		return false
+	}
+	a.FailedAt, b.FailedAt = nil, nil
+	return a == b
+}
+
+// bootstrapViewLocked samples BootstrapView. Caller holds mu.
+func (tm *TopologyManager) bootstrapViewLocked() BootstrapView {
+	v := BootstrapView{
+		Phase:           string(tm.bootstrapPhase),
+		Source:          tm.bootstrapSource,
+		Target:          tm.bootstrapTargetLocked(),
+		Recipient:       tm.bootstrapRecipientLocked(),
+		FailureResolved: tm.bootstrapFailureResolvedLocked(),
+		Failure:         tm.bootstrapFailureLocked(),
+	}
 	if tm.bootstrapErr != nil {
-		errMsg = tm.bootstrapErr.Error()
+		v.Error = tm.bootstrapErr.Error()
 	}
-	source := tm.bootstrapSource
-	tm.mu.RUnlock()
-	tm.BootstrapStatusCallback(phase, errMsg, source)
+	return v
+}
+
+// BootstrapView returns the manager's bootstrap state, sampled in one
+// critical section.
+func (tm *TopologyManager) BootstrapView() BootstrapView {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.bootstrapViewLocked()
+}
+
+// SetBootstrapView puts v in the snapshot's bootstrap fields.
+func (s *TopologySnapshot) SetBootstrapView(v BootstrapView) {
+	s.BootstrapPhase, s.BootstrapError, s.BootstrapSource = v.Phase, v.Error, v.Source
+	s.BootstrapTarget, s.BootstrapRecipient = v.Target, v.Recipient
+	s.BootstrapFailureResolved, s.BootstrapFailure = v.FailureResolved, v.Failure
+}
+
+// BootstrapView returns the bootstrap state the snapshot carries.
+func (s TopologySnapshot) BootstrapView() BootstrapView {
+	return BootstrapView{
+		Phase: s.BootstrapPhase, Error: s.BootstrapError, Source: s.BootstrapSource,
+		Target: s.BootstrapTarget, Recipient: s.BootstrapRecipient,
+		FailureResolved: s.BootstrapFailureResolved, Failure: s.BootstrapFailure,
+	}
 }
 
 // bootstrapTargetLocked is TopologySnapshot.BootstrapTarget. Caller holds
@@ -8128,6 +8495,16 @@ func (tm *TopologyManager) bootstrapTargetLocked() string {
 		return ""
 	}
 	return tm.bootstrapFailedTarget
+}
+
+// bootstrapRecipientLocked is TopologySnapshot.BootstrapRecipient. Caller
+// holds mu.
+func (tm *TopologyManager) bootstrapRecipientLocked() string {
+	switch tm.bootstrapPhase {
+	case BootstrapPhaseCloning, BootstrapPhaseRestarting, BootstrapPhaseSetupRepl:
+		return tm.bootstrapRecipient
+	}
+	return ""
 }
 
 // bootstrapFailureResolvedLocked is TopologySnapshot.BootstrapFailureResolved.
@@ -8148,9 +8525,152 @@ func (tm *TopologyManager) latchBootstrapFailureResolutionLocked() bool {
 		return false
 	}
 	site := tm.getSite(tm.bootstrapFailedTarget)
-	if site == nil || !(site.state == state.StateWritable || site.replicationState.Running()) {
+	if site == nil {
+		return false
+	}
+	// A target that reports another server_uuid than it had at the
+	// failure was cloned (or rebuilt) since: the failure is over, whatever
+	// the site does now. A failed clone keeps its server_uuid.
+	rebuilt := tm.bootstrapFailedServerUUID != "" && site.serverUUID != "" &&
+		normalizeServerUUID(site.serverUUID) != normalizeServerUUID(tm.bootstrapFailedServerUUID)
+	if !rebuilt && !(site.state == state.StateWritable || site.replicationState.Running()) {
 		return false
 	}
 	tm.bootstrapFailureResolved = true
 	return true
+}
+
+// maxBootstrapFailureMessageBytes bounds status.bootstrapFailure.message
+// (the CRD's maxLength).
+const maxBootstrapFailureMessageBytes = 1024
+
+// markBootstrapFailedLocked records a failed bootstrap into target (""
+// when it failed before choosing one). serverUUID is the target's identity
+// as the failed attempt last knew it, "" when it cannot know it: a later
+// sample that reports another one proves the site was rebuilt since and
+// resolves the failure, so a value from before a clone the attempt itself
+// installed would resolve the failure as soon as the poll read the
+// clone's identity (attemptServerUUIDLocked). Caller holds mu.
+func (tm *TopologyManager) markBootstrapFailedLocked(target, serverUUID string, err error) {
+	tm.bootstrapPhase = BootstrapPhaseFailed
+	tm.bootstrapFailureResolved = false
+	tm.bootstrapErr = err
+	tm.bootstrapFailedTarget = target
+	tm.bootstrapFailedAt = tm.clock.Now()
+	tm.bootstrapFailedServerUUID = ""
+	if target != "" {
+		tm.bootstrapFailedServerUUID = serverUUID
+	}
+}
+
+// cachedServerUUIDLocked is site's server_uuid as the poll last read it
+// ("" when unknown). Caller holds mu.
+func (tm *TopologyManager) cachedServerUUIDLocked(site string) string {
+	if s := tm.getSite(site); s != nil {
+		return s.serverUUID
+	}
+	return ""
+}
+
+// attemptServerUUIDLocked is the server_uuid a failed bootstrap attempt
+// into site records: what runBootstrap last observed on it ("" from the
+// moment a clone was issued until the attempt read the installed
+// identity), or the poll's cached value when runBootstrap never worked on
+// the site (nothing was done to it). Caller holds mu.
+func (tm *TopologyManager) attemptServerUUIDLocked(site string) string {
+	if tm.bootstrapAttemptSite == site {
+		return tm.bootstrapAttemptServerUUID
+	}
+	return tm.cachedServerUUIDLocked(site)
+}
+
+// bootstrapFailureLocked is TopologySnapshot.BootstrapFailure: the failed
+// bootstrap while its failure stands (not resolved, and its target still
+// configured), or nil. Caller holds mu.
+func (tm *TopologyManager) bootstrapFailureLocked() *v1beta1.BootstrapFailureStatus {
+	if tm.bootstrapPhase != BootstrapPhaseFailed || tm.bootstrapFailureResolved {
+		return nil
+	}
+	if tm.bootstrapFailedTarget != "" && tm.getSite(tm.bootstrapFailedTarget) == nil {
+		return nil
+	}
+	rec := &v1beta1.BootstrapFailureStatus{
+		Site:       tm.bootstrapFailedTarget,
+		Source:     tm.bootstrapSource,
+		ServerUUID: tm.bootstrapFailedServerUUID,
+	}
+	if tm.bootstrapErr != nil {
+		rec.Message = truncateUTF8(tm.bootstrapErr.Error(), maxBootstrapFailureMessageBytes)
+	}
+	if !tm.bootstrapFailedAt.IsZero() {
+		t := metav1.NewTime(tm.bootstrapFailedAt.UTC().Truncate(time.Second))
+		rec.FailedAt = &t
+	}
+	return rec
+}
+
+// BootstrapFailure returns status.bootstrapFailure as the manager holds it
+// now (nil while no failure stands), for the bootstrap-only status write.
+func (tm *TopologyManager) BootstrapFailure() *v1beta1.BootstrapFailureStatus {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.bootstrapFailureLocked()
+}
+
+// RestoreBootstrapFailure restores a failed bootstrap recorded in
+// status.bootstrapFailure by an earlier operator, so the failure keeps
+// standing across the restart. It restores nothing, and reports false,
+// when a bootstrap has started or finished in this manager since (its
+// phase is not None), or this manager already holds a failure, or the
+// target is no longer configured.
+//
+// The stored status.sites[].serverUUID is not evidence against the
+// record: the bootstrap-only status write that stored the failure (with
+// the identity the attempt observed, possibly one its own clone
+// installed) can be newer than the full write that stored the sites. Only
+// a live sample decides: a restored failure is held to the same rules as
+// one this manager saw, so the first poll that finds the target
+// replicating, writable, or under another server_uuid than the recorded
+// one resolves it, and the next bootstrap replaces it.
+func (tm *TopologyManager) RestoreBootstrapFailure(rec *v1beta1.BootstrapFailureStatus) bool {
+	if rec == nil {
+		return false
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if tm.bootstrapPhase != BootstrapPhaseNone {
+		return false
+	}
+	if rec.Site != "" && tm.getSite(rec.Site) == nil {
+		return false
+	}
+	tm.bootstrapPhase = BootstrapPhaseFailed
+	tm.bootstrapFailureResolved = false
+	tm.bootstrapSource = rec.Source
+	tm.bootstrapFailedTarget = rec.Site
+	tm.bootstrapFailedServerUUID = rec.ServerUUID
+	tm.bootstrapFailedAt = time.Time{}
+	if rec.FailedAt != nil {
+		tm.bootstrapFailedAt = rec.FailedAt.Time
+	}
+	tm.bootstrapErr = nil
+	if rec.Message != "" {
+		tm.bootstrapErr = errors.New(rec.Message)
+	}
+	return true
+}
+
+// carryBootstrapFailure takes over the standing bootstrap failure of the
+// manager this one replaces in the same process (a spec or credential
+// change), which is newer than the status this manager was started from.
+// It reports whether prev held one to carry.
+func (tm *TopologyManager) carryBootstrapFailure(prev *TopologyManager) bool {
+	if prev == nil || prev == tm {
+		return false
+	}
+	rec := prev.BootstrapFailure()
+	if rec == nil {
+		return false
+	}
+	return tm.RestoreBootstrapFailure(rec)
 }

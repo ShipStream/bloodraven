@@ -191,9 +191,12 @@ func TestRunBootstrap_CloneServerUUIDNotVerified(t *testing.T) {
 		wantAfterReads int
 	}{
 		{
+			// No verdict, but the installed identity is still read: a
+			// failure later in the attempt records it (#366).
 			name:      "identity unreadable before the clone",
 			mutate:    func(f *cloneIdentityFixture) { f.replica.beforeErr = errors.New("connection refused") },
 			wantLevel: "INFO", wantWhy: "before the clone is unknown",
+			wantAfterReads: 1,
 		},
 		{
 			name:      "identity unreadable after the clone",

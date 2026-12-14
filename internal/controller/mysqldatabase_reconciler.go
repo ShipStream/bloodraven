@@ -499,6 +499,12 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		st.Phase = v1beta1.MysqlDatabasePhaseApplying
 		st.ObservedGeneration = mdb.Generation
 		st.DatabaseCreated = true
+		if !verified.dbExists {
+			// The schema the recorded time described is gone (dropped
+			// by hand, or a restore of a dump without it): the time is
+			// unknown until this apply re-creates it.
+			st.DatabaseCreatedTime = nil
+		}
 		materializeLegacyPendingHosts(st)
 		withdrawRemovedLedgerEntries(st, &mdb.Spec, verified)
 		carried := replacedPendingHosts(st, ownerUser, users)
@@ -532,7 +538,15 @@ func (r *MysqlDatabaseReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// before trusting anything (see the known gaps for the window).
 		return r.applyFailed(ctx, &mdb, &fg, err, func(st *v1beta1.MysqlDatabaseStatus) {
 			withdrawUnexecuted(st, prior, progress, verified, users)
-		})
+		}, recordSchemaCreated(progress))
+	}
+	// A schema this apply created is recorded at once: the retirement
+	// steps below can end the reconcile before the Ready stamp, and the
+	// next apply finds the schema in place and could no longer date it.
+	if progress.schemaCreatedAt != nil {
+		if err := r.stampStatus(ctx, &mdb, recordSchemaCreated(progress)); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// A rotated owner username means the previously-recorded account is
@@ -1371,8 +1385,41 @@ func stampUsersWriteAhead(st *v1beta1.MysqlDatabaseStatus, users []tenantUserInp
 // execute (or possibly execute) during applyDatabase.
 type applyProgress struct {
 	schema bool
-	owner  bool
-	users  map[string]bool // by secretName
+	// schemaCreatedAt is set when this apply's CREATE DATABASE IF NOT
+	// EXISTS of a schema verified absent returned success: the time it
+	// returned, rounded up to a whole second (see schemaCreatedTime). It
+	// is a time by which the schema existed. A concurrent creator can win
+	// between the check and the statement, which then succeeds without
+	// creating anything, so it is not proof that this apply created it.
+	schemaCreatedAt *metav1.Time
+	owner           bool
+	users           map[string]bool // by secretName
+}
+
+// schemaCreatedTime is status.databaseCreatedTime for a CREATE DATABASE
+// that returned success at now. metav1.Time serializes whole seconds and
+// would truncate, so the time is rounded up instead: on the operator's
+// clock the recorded time is never before the schema existed. Rounding
+// covers the serialization only, not the difference between this clock and
+// any other (a backup's start is read on other clocks).
+func schemaCreatedTime(now time.Time) *metav1.Time {
+	t := now.UTC()
+	if r := t.Truncate(time.Second); !r.Equal(t) {
+		t = r.Add(time.Second)
+	}
+	mt := metav1.NewTime(t)
+	return &mt
+}
+
+// recordSchemaCreated carries an apply's schema creation into status. It
+// is applied to every status write after the apply, so a creation survives
+// an apply that then failed on a later statement.
+func recordSchemaCreated(progress applyProgress) func(*v1beta1.MysqlDatabaseStatus) {
+	return func(st *v1beta1.MysqlDatabaseStatus) {
+		if progress.schemaCreatedAt != nil {
+			st.DatabaseCreatedTime = progress.schemaCreatedAt.DeepCopy()
+		}
+	}
 }
 
 // statementExecuted reports whether a statement that returned err may have
@@ -2277,6 +2324,7 @@ func applyDatabase(ctx context.Context, db *sql.DB, mdb *v1beta1.MysqlDatabase, 
 		if err := exec(&progress.schema, createDB); err != nil {
 			return nil, progress, err
 		}
+		progress.schemaCreatedAt = schemaCreatedTime(time.Now())
 	}
 	// characterSet/collation are mutable desired state; CREATE DATABASE IF
 	// NOT EXISTS would never apply an edit to an existing schema, so the

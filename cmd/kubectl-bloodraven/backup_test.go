@@ -184,3 +184,29 @@ func TestGroupHasBackupProfile(t *testing.T) {
 		t.Errorf("nil backup spec should never match")
 	}
 }
+
+func TestDescribeDumpContent(t *testing.T) {
+	two, five := int32(2), int32(5)
+	no, yes := false, true
+	for _, tc := range []struct {
+		dump *v1beta1.BackupDumpStatus
+		want string
+	}{
+		{nil, "unknown (not recorded)"},
+		{&v1beta1.BackupDumpStatus{Inventory: v1beta1.BackupSchemaInventoryComplete, Schemas: []string{"a", "b"}, SchemaCount: &two,
+			Filters: &v1beta1.BackupDumpFilters{}}, "2 (complete inventory in status.dump.schemas); no schema filters"},
+		{&v1beta1.BackupDumpStatus{Inventory: v1beta1.BackupSchemaInventoryTruncated, Schemas: []string{"a", "b"}, SchemaCount: &five,
+			Filters: &v1beta1.BackupDumpFilters{IncludeSchemas: []string{"a", "b", "c"}, ExcludeSchemas: []string{"z"}}, Consistent: &no},
+			"5 (inventory truncated: 2 listed in status.dump.schemas); includeSchemas a,b,c; excludeSchemas z; dumped with consistent: false"},
+		{&v1beta1.BackupDumpStatus{Inventory: v1beta1.BackupSchemaInventoryUnknown, InventoryMessage: "logs gone"}, "unknown (logs gone); filters unknown"},
+		// consistent is the mode mysqlsh ran with; its GTID observation
+		// is reported beside it, also when the mode was on.
+		{&v1beta1.BackupDumpStatus{Inventory: v1beta1.BackupSchemaInventoryComplete, Schemas: []string{"a", "b"}, SchemaCount: &two,
+			Filters: &v1beta1.BackupDumpFilters{}, Consistent: &yes, GtidExecutedInconsistent: &yes},
+			"2 (complete inventory in status.dump.schemas); no schema filters; mysqlsh marked gtidExecuted inconsistent"},
+	} {
+		if got := describeDumpContent(tc.dump); got != tc.want {
+			t.Errorf("describeDumpContent(%+v) = %q, want %q", tc.dump, got, tc.want)
+		}
+	}
+}

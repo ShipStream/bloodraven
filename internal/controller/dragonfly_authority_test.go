@@ -246,7 +246,7 @@ func TestPromoteDragonflyForRollout_ReadsAuthorityUncached(t *testing.T) {
 func TestPromoteDragonflyForRollout_RevalidatesSourceUnderGate(t *testing.T) {
 	mgr, c, _ := newEmergencyManagerWithPods(t)
 	chosenFrom := getFGByKey(t, c, mgr.fgKey) // the rollout's read: dc1 active
-	if err := stampDragonflyPromotionStatus(context.Background(), c, c, mgr.fgKey, "dc2", metav1.Now(), true); err != nil {
+	if _, err := stampDragonflyPromotionStatus(context.Background(), c, c, mgr.fgKey, "dc2", metav1.Now(), true); err != nil {
 		t.Fatal(err)
 	}
 	r := &MysqlFailoverGroupReconciler{Client: c, APIReader: c, Runner: &TopologyManagerRunner{}, Recorder: record.NewFakeRecorder(64)}
@@ -656,7 +656,7 @@ func TestReconcileDragonflyResources_HoldsReplicaRestartOfNewMaster(t *testing.T
 
 	stale := getFGByKey(t, c, fgNN(fg)) // the reconcile's read: dc1 active
 	stale.Spec.Dragonfly.Image = "docker.dragonflydb.io/dragonflydb/dragonfly:v1.39.0"
-	if err := stampDragonflyPromotionStatus(ctx, c, c, fgNN(fg), "dc2", metav1.Now(), true); err != nil {
+	if _, err := stampDragonflyPromotionStatus(ctx, c, c, fgNN(fg), "dc2", metav1.Now(), true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.reconcileDragonflyResources(ctx, stale); err != nil {

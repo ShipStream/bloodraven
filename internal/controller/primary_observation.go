@@ -58,6 +58,7 @@ func needsPrimaryObservation(fg *v1beta1.MysqlFailoverGroup) bool {
 	for _, key := range []string{
 		v1beta1.LastFailoverAnnotation, v1beta1.LastFailoverTargetAnnotation,
 		v1beta1.PromotionGtidExecutedAnnotation, v1beta1.PromotionGtidExecutedForAnnotation,
+		v1beta1.PromotionGtidExecutedRefAnnotation,
 		v1beta1.FailoverSequenceAnnotation,
 	} {
 		if _, ok := fg.Annotations[key]; ok {

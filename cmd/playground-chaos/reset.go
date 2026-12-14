@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -445,11 +445,14 @@ func (r *resetter) reapplyMysqlSecret(ctx context.Context, _ []v1beta1.SiteSpec)
 // only the live normalization pass.
 // plannedFailoverHold must go with plannedFailover: a hold left behind is
 // hydrated by the restarted operator and keeps emergency failover,
-// bootstrap and DNS reconcile held on the fresh cluster.
+// bootstrap and DNS reconcile held on the fresh cluster. bootstrapFailure
+// goes with the sites it describes: left behind, the restarted operator
+// restores a clone failure of the reset cluster. topologyProblems
+// attributes the conditions and sites the reset removes.
 // TestMFGStatusFieldsToClear classifies every status field, so a new one
 // must be added here or to its kept list.
 func mfgStatusFieldsToClear(keepEncryption bool) []string {
-	fields := []string{"activeSite", "sites", "conditions", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"}
+	fields := []string{"activeSite", "sites", "conditions", "topologyProblems", "bootstrapFailure", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"}
 	if !keepEncryption {
 		fields = append(fields, "encryptionAtRest", "pitrArchiveBindings", "storage", "restoreDamage", "restoreOfflineFence", "restoreReclones")
 	}
@@ -976,8 +979,26 @@ func (r *resetter) loadReplicationCredentials(ctx context.Context) (struct{ root
 func (r *resetter) createReplicationUser(ctx context.Context, db *sql.DB, replUser, replPassword string) error {
 	stmt := fmt.Sprintf("SET GLOBAL super_read_only=OFF; SET GLOBAL read_only=OFF; SET SESSION sql_log_bin=0; CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s'; GRANT REPLICATION SLAVE, REPLICATION CLIENT, BACKUP_ADMIN, CLONE_ADMIN ON *.* TO '%s'@'%%'; FLUSH PRIVILEGES; SET SESSION sql_log_bin=1;",
 		escapeSQLString(replUser), escapeSQLString(replPassword), escapeSQLString(replUser))
-	_, err := db.ExecContext(ctx, stmt)
-	return err
+	return retryResetStartupFence(ctx, func() error {
+		_, err := db.ExecContext(ctx, stmt)
+		return err
+	})
+}
+
+// The sidecar's one-time startup fence can land between the reset's
+// SET GLOBAL and CREATE USER or GRANT. Only during fresh playground setup,
+// with the operator stopped, retry the whole idempotent batch once so
+// sql_log_bin is disabled on whichever connection executes the retry.
+func retryResetStartupFence(ctx context.Context, run func() error) error {
+	err := run()
+	var serverErr *mysqldriver.MySQLError
+	if !errors.As(err, &serverErr) || serverErr.Number != 1290 || !strings.Contains(serverErr.Message, "--super-read-only") {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return run()
 }
 
 func escapeSQLString(s string) string {

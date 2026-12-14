@@ -32,6 +32,11 @@ const (
 	s73BadStallAfter  = "45s"
 	s73GoodStallAfter = "30m"
 
+	// During the forced operator restart the deliberately broken follower
+	// has no sidecar to relay authority. Allow for leader election plus
+	// the checks on either side of it without injecting a lease expiry.
+	s73AuxLease = time.Minute
+
 	// s73HaltHold is how long the halted rollout is watched after the
 	// operator restarted and its pacer ran: six pacer passes.
 	s73HaltHold = 30 * time.Second
@@ -218,7 +223,7 @@ func s73Prepare(ctx context.Context, env *runner.Env, run *s73Run) error {
 	}
 	env.Capture.Note(fmt.Sprintf("group %s pinned to sidecar image %s; auxiliary groups %v go to zone %s (the active site %s)",
 		env.FG, image, run.groups, zone, fg.Status.ActiveSite))
-	if err := pacedCreateAuxGroups(ctx, env, zone); err != nil {
+	if err := pacedCreateAuxGroups(ctx, env, zone, s73AuxLease); err != nil {
 		return err
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 8*time.Minute)
@@ -511,6 +516,11 @@ func s73VerifyHaltSurvivesRestart(ctx context.Context, env *runner.Env, run *s73
 	fg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, run.first)
 	if err != nil {
 		return err
+	}
+	// A brief empty active site is normal during startup. By the end
+	// of the hold the original primary must be serving again.
+	if want := run.base.Groups[run.first].ActiveSite; fg.Status.ActiveSite == "" || fg.Status.ActiveSite != want {
+		return fmt.Errorf("after the operator restart and %s halt, %s active site = %q, want original primary %q", s73HaltHold, run.first, fg.Status.ActiveSite, want)
 	}
 	r := fg.Status.Rollout
 	if r == nil || !r.StartedTime.Equal(run.started.StartedTime) || !r.StalledTime.Equal(run.started.StalledTime) || !r.AdmittedTime.Equal(run.started.AdmittedTime) {

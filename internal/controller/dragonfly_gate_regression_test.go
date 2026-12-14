@@ -77,7 +77,7 @@ func TestDragonflySnapshotUpgrade_SaveUnderGateDoesNotWedgeManager(t *testing.T)
 
 	go mgr.Run(context.Background())
 	returnsWithin(t, "MySQL emergency callback during SAVE", func() {
-		emergencyDragonflyCallback(mgr)(context.Background(), "dc2", "dc1")
+		emergencyDragonflyCallback(mgr, nil)(context.Background(), "dc2", "dc1")
 	})
 	waitUntil(t, "Run to wait for the gate", mgr.gate.contended)
 
@@ -280,7 +280,7 @@ func TestDragonflyManager_PublishedMySQLFollowSurvivesInFlightTickPromotion(t *t
 	if err := mgr.client.Status().Update(context.Background(), live); err != nil {
 		t.Fatal(err)
 	}
-	emergencyDragonflyCallback(mgr)(context.Background(), "dc1", "dc2")
+	emergencyDragonflyCallback(mgr, nil)(context.Background(), "dc1", "dc2")
 	// Tick's promotion takes long enough to stamp in the next second.
 	next := time.Now().Truncate(time.Second).Add(time.Second + 50*time.Millisecond)
 	time.Sleep(time.Until(next))
