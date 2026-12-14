@@ -14,6 +14,11 @@
 #     are installed.
 #     Set BLOODRAVEN_SETUP_TLS=1 to configure MySQL and the keyring
 #     escrow listener with TLS before the failover group is created.
+#     Set SKIP_IMAGE_BUILD=1 to use images built beforehand, and
+#     SKIP_IMAGE_LOAD=1 when they are already in the cluster's nodes.
+#     Images are loaded into the cluster of the current kubectl context
+#     (k3d-<name> or kind-<name>), so other clusters on the host are left
+#     alone.
 #     Set BLOODRAVEN_SETUP_TOPOLOGY=3site to create the group from
 #     manifests/failovergroup-3site.yaml (iad, pdx, fra) instead of
 #     manifests/failovergroup.yaml (iad, pdx, reader). Sites cannot be
@@ -252,7 +257,9 @@ podman_save() {
   podman save --multi-image-archive -o "$TARFILE" "${IMAGES[@]}"
 }
 
-if command -v k3d >/dev/null 2>&1 && k3d cluster list 2>/dev/null | grep -q .; then
+if [[ -n "${SKIP_IMAGE_LOAD:-}" ]]; then
+  info "SKIP_IMAGE_LOAD is set — skipping image loading (images already in the cluster's nodes)"
+elif command -v k3d >/dev/null 2>&1 && k3d cluster list 2>/dev/null | grep -q .; then
   # Prefer the cluster kubectl is currently pointing at (k3d contexts are
   # named "k3d-<cluster>"), so multiple coexisting k3d clusters don't end
   # up importing images into the wrong one. Falls back to the first
@@ -281,7 +288,15 @@ elif command -v minikube >/dev/null 2>&1 && minikube status >/dev/null 2>&1; the
   info "Minikube detected — images should already be built in minikube's docker."
   info "If not, run: eval \$(minikube docker-env) and re-run this script."
 elif command -v kind >/dev/null 2>&1 && kind get clusters 2>/dev/null | grep -q .; then
-  KIND_CLUSTER=$(kind get clusters 2>/dev/null | head -1)
+  # Prefer the cluster kubectl points at (kind contexts are named
+  # "kind-<cluster>"), so a host with several kind clusters never loads
+  # images into another one. Falls back to the first cluster listed.
+  KIND_CTX=$(kubectl config current-context 2>/dev/null || echo "")
+  if [[ "$KIND_CTX" == kind-* ]] && kind get clusters 2>/dev/null | grep -qx "${KIND_CTX#kind-}"; then
+    KIND_CLUSTER="${KIND_CTX#kind-}"
+  else
+    KIND_CLUSTER=$(kind get clusters 2>/dev/null | head -1)
+  fi
   info "Loading images into kind cluster '$KIND_CLUSTER'..."
   if [[ "$RUNTIME" == "podman" ]]; then
     podman_save
