@@ -828,12 +828,33 @@ func TestSnapshotPartialRevokesOffHeldNotCached(t *testing.T) {
 	if _, ran, err := c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return testSnap(clock), nil }); !ran || err != nil {
 		t.Fatalf("after the owner confirmed ON: ran=%v err=%v", ran, err)
 	}
-	// Without a confirmation the hold ends after the error TTL.
+	// Without a confirmation the hold lasts while the enabler's reconcile
+	// can run (round 2: not a fixed 2 s), then errTTL after it ends.
 	c.evict("g1")
 	_, _, _ = c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return nil, errSnapshotPartialRevokesOff })
-	clock.add(tenantSnapshotErrorTTL)
+	notRead := func(context.Context) (*tenantSnapshot, error) {
+		t.Fatal("read while the enabler runs")
+		return nil, nil
+	}
+	clock.add(10 * time.Second)
+	if _, ran, err := c.get(context.Background(), key, notRead); ran || !errors.Is(err, errSnapshotPartialRevokesOff) {
+		t.Fatalf("hold ended while the enabler runs: ran=%v err=%v", ran, err)
+	}
+	c.partialRevokesEnablerDone("g1") // the enabler failed (SET GLOBAL refused)
+	clock.add(tenantSnapshotErrorTTL - time.Millisecond)
+	if _, ran, _ := c.get(context.Background(), key, notRead); ran {
+		t.Fatal("no short hold after a failed enabler")
+	}
+	clock.add(time.Millisecond)
 	if _, ran, _ := c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return testSnap(clock), nil }); !ran {
-		t.Fatal("the held error outlived its TTL")
+		t.Fatal("the hold outlived errTTL after its enabler ended")
+	}
+	// A hold whose enabler never reports ends at the reconcile budget.
+	c.evict("g1")
+	_, _, _ = c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return nil, errSnapshotPartialRevokesOff })
+	clock.add(mysqlDatabaseReconcileBudget)
+	if _, ran, _ := c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return testSnap(clock), nil }); !ran {
+		t.Fatal("the hold outlived the reconcile budget")
 	}
 }
 
@@ -983,5 +1004,30 @@ func TestNoteMutationPrunesOncePerTTL(t *testing.T) {
 	c.noteMutation("late", clock.now())
 	if c.prunes != 2 || len(c.lastMutation) != 1 {
 		t.Fatalf("prunes %d, %d entries left; want the expired wave pruned", c.prunes, len(c.lastMutation))
+	}
+}
+
+// TestSnapshotGetAfterReadsFresh (round 2): a caller that wrote after the
+// cached read started gets a fresh read; other callers keep the cache
+// until the fresh read replaces it.
+func TestSnapshotGetAfterReadsFresh(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	c, _ := newTestSnapshotCache(clock)
+	key := tenantSnapshotKey{group: "g", epoch: "e", serverUUID: "u"}
+	fills := 0
+	fill := func(context.Context) (*tenantSnapshot, error) { fills++; return testSnap(clock), nil }
+	first, _, _ := c.get(context.Background(), key, fill)
+	clock.add(2 * time.Second)
+	wrote := clock.now()
+	if s, ran, _ := c.get(context.Background(), key, fill); s != first || ran {
+		t.Fatal("another tenant did not get the cached read")
+	}
+	clock.add(3 * time.Second)
+	fresh, ran, err := c.getAfter(context.Background(), key, wrote, fill)
+	if err != nil || !ran || fresh == first || !fresh.startedAt.After(wrote) || fills != 2 {
+		t.Fatalf("ran %v fills %d err %v: want a fresh read for the writer", ran, fills, err)
+	}
+	if s, ran, _ := c.getAfter(context.Background(), key, wrote, fill); s != fresh || ran {
+		t.Fatal("the fresh read was not reused")
 	}
 }

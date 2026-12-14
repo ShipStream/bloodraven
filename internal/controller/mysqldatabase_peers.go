@@ -47,6 +47,10 @@ import (
 //   - A name entering R that a sibling also records wakes the CR itself
 //     too: of a simultaneous first claim, whichever stamps second wakes
 //     both, and the pair settles on the older CR.
+//   - A CR whose own status turns arbitration-blocked wakes itself once,
+//     never deferred: a release that landed before its verdict reached
+//     the cache could not select it (it was not in the blocked index yet),
+//     and every later release does. Staying blocked wakes nothing.
 //
 // Deferral guard. A failing tenant flips its write-ahead records on every
 // attempt (stamped, then withdrawn when MySQL refuses the account), and
@@ -75,12 +79,6 @@ type mdbPeerHandler struct {
 	// wakes that arrived for them meanwhile.
 	inFlight    map[types.NamespacedName]bool
 	pendingWake map[types.NamespacedName]bool
-	// claimChanged marks in-flight CRs during whose reconcile a peer's
-	// claims changed in their namespace. A CR that was not selected for a
-	// wake (it was not arbitration-blocked yet in the cache) may still be
-	// ending with a verdict that change released: end re-queues it at once
-	// when its outcome is an arbitration reason.
-	claimChanged map[types.NamespacedName]bool
 
 	// receipt is called when a CR's status.verifiedEpoch changes, and
 	// deleted when a CR is gone: the reconciler's sweep bookkeeping (see
@@ -93,12 +91,11 @@ var _ handler.TypedEventHandler[client.Object, reconcile.Request] = (*mdbPeerHan
 
 func newMdbPeerHandler(reader client.Reader) *mdbPeerHandler {
 	return &mdbPeerHandler{
-		reader:       reader,
-		now:          time.Now,
-		retryAt:      map[types.NamespacedName]time.Time{},
-		inFlight:     map[types.NamespacedName]bool{},
-		pendingWake:  map[types.NamespacedName]bool{},
-		claimChanged: map[types.NamespacedName]bool{},
+		reader:      reader,
+		now:         time.Now,
+		retryAt:     map[types.NamespacedName]time.Time{},
+		inFlight:    map[types.NamespacedName]bool{},
+		pendingWake: map[types.NamespacedName]bool{},
 	}
 }
 
@@ -263,7 +260,12 @@ func (h *mdbPeerHandler) Update(ctx context.Context, e event.TypedUpdateEvent[cl
 	if !okOld || !okNew {
 		return
 	}
-	if h.receipt != nil && n.Status.VerifiedEpoch != "" && n.Status.VerifiedEpoch != o.Status.VerifiedEpoch {
+	if h.receipt != nil && n.Status.VerifiedEpoch != "" && n.Status.VerifiedEpoch != o.Status.VerifiedEpoch && !h.reconciling(client.ObjectKeyFromObject(n)) {
+		// A receipt that lands while its tenant is being reconciled was
+		// written by that reconcile, which resolves the tenant itself with
+		// the right outcome (repaired, inconclusive) and announces a
+		// repair; resolving it here first would count it as verified and
+		// drop the repair's findings.
 		h.receipt(ctx, n)
 	}
 	w := h.newWakes(ctx, n)
@@ -279,8 +281,20 @@ func (h *mdbPeerHandler) Update(ctx context.Context, e event.TypedUpdateEvent[cl
 		w.presence(nk)
 	case o.Generation != n.Generation || !slices.Equal(ok.recorded, nk.recorded):
 		w.change(ok, nk)
+	case !mdbArbitrationBlocked(o) && mdbArbitrationBlocked(n):
+		// Handled below: the CR's own verdict landed.
 	default:
 		return
+	}
+	if !mdbArbitrationBlocked(o) && mdbArbitrationBlocked(n) {
+		// The CR's arbitration verdict has just reached the cache. A
+		// sibling's release that landed before it did not select this CR
+		// (it was not in the blocked index yet), and the verdict may rest
+		// on the claims as they stood before that release. Re-check once,
+		// now: the cache holds every write ordered before this status, and
+		// any later release finds the CR in the blocked index. A blocked CR
+		// that stays blocked does not wake itself again.
+		w.add(n.Name, true)
 	}
 	h.dispatch(ctx, q, w)
 }
@@ -345,11 +359,6 @@ func (h *mdbPeerHandler) dispatch(ctx context.Context, q workqueue.TypedRateLimi
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for key := range h.inFlight {
-		if key.Namespace == w.ns && key.Name != w.self {
-			h.claimChanged[key] = true
-		}
-	}
 	now := h.now()
 	for name, exempt := range w.wake {
 		key := types.NamespacedName{Namespace: w.ns, Name: name}
@@ -371,6 +380,13 @@ func (h *mdbPeerHandler) dispatch(ctx context.Context, q workqueue.TypedRateLimi
 	}
 }
 
+// reconciling reports whether key is being reconciled now.
+func (h *mdbPeerHandler) reconciling(key types.NamespacedName) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.inFlight[key]
+}
+
 // begin marks key in flight. The Reconcile wrapper calls it on entry.
 func (h *mdbPeerHandler) begin(key types.NamespacedName) {
 	h.mu.Lock()
@@ -384,21 +400,11 @@ func (h *mdbPeerHandler) end(key types.NamespacedName, o *mdbOutcome, res ctrl.R
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.inFlight, key)
-	claimChanged := h.claimChanged[key]
-	delete(h.claimChanged, key)
 	now := h.now()
 	if err == nil && res.RequeueAfter > 0 && o.deferrable() {
 		h.retryAt[key] = now.Add(res.RequeueAfter)
 	} else {
 		delete(h.retryAt, key)
-	}
-	if claimChanged && o != nil && isArbitrationReason(o.reason) && h.queue != nil {
-		// A peer's claims changed while this CR reached an arbitration
-		// verdict, possibly on the claims as they stood before: re-check
-		// now rather than at the blocked CR's slow retry. Never deferred.
-		delete(h.pendingWake, key)
-		h.queue.Add(reconcile.Request{NamespacedName: key})
-		return
 	}
 	if !h.pendingWake[key] {
 		return

@@ -173,6 +173,38 @@ func TestMysqlDatabaseVerifyRechecksGroupBeforeFullPath(t *testing.T) {
 		{"spec change", func(h *mdbVerifyHarness) {
 			h.update(func(m *v1beta1.MysqlDatabase) { m.Spec.Collation = "utf8mb4_bin" })
 		}, false},
+		// Round 2: the gates before the skip ran on the reads before the
+		// snapshot; a terminating group or moved inputs restart them.
+		{"group terminating", func(h *mdbVerifyHarness) {
+			fg := h.group()
+			fg.Finalizers = []string{"test.bloodraven/hold"}
+			if err := h.client.Update(context.Background(), fg); err != nil {
+				h.t.Fatal(err)
+			}
+			if err := h.client.Delete(context.Background(), h.group()); err != nil {
+				h.t.Fatal(err)
+			}
+		}, false},
+		{"reserved username moved", func(h *mdbVerifyHarness) {
+			var op corev1.Secret
+			if err := h.client.Get(context.Background(), types.NamespacedName{Namespace: mdbNamespace, Name: "mysql-operator"}, &op); err != nil {
+				h.t.Fatal(err)
+			}
+			op.Data["username"] = []byte(mdbOwnerUser) // the operator credential now names the tenant's owner
+			if err := h.client.Update(context.Background(), &op); err != nil {
+				h.t.Fatal(err)
+			}
+		}, false},
+		{"owner Secret rotated", func(h *mdbVerifyHarness) {
+			var owner corev1.Secret
+			if err := h.client.Get(context.Background(), types.NamespacedName{Namespace: mdbNamespace, Name: mdbOwnerSecretName}, &owner); err != nil {
+				h.t.Fatal(err)
+			}
+			owner.Data["password"] = []byte("rotated-during-verification")
+			if err := h.client.Update(context.Background(), &owner); err != nil {
+				h.t.Fatal(err)
+			}
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newMdbVerifyHarness(t, verifyObjects()...)
@@ -259,11 +291,22 @@ func TestMysqlDatabaseUnadvancedReceiptRequeues(t *testing.T) {
 		t.Fatalf("unverified gauge %v, want 1 until the tenant has a receipt", g)
 	}
 
-	// Past the snapshot TTL: inside it, the snapshot that predates the
-	// repair cannot certify this tenant (overlapping mutation), and the
-	// retry is an inconclusive re-apply with Ready kept instead.
+	// The retry runs at the delay it asked for, well inside the snapshot
+	// TTL. The cached snapshot predates the repair, so the retry reads a
+	// fresh one (round 2) instead of re-applying on old evidence: under a
+	// password-reuse policy (password_history), the re-apply's
+	// ALTER USER ... IDENTIFIED BY with the unchanged password would be
+	// refused (ER 3638) and turn the repaired tenant Failed.
 	dc2.ClearFaults()
-	h.clock.advance(61 * time.Second)
+	dc2.Mu.Lock()
+	dc2.StatementFault = func(stmt string) (bool, error) {
+		if strings.HasPrefix(stmt, "ALTER USER") {
+			return false, &mysqldriver.MySQLError{Number: 3638, Message: "Cannot use these credentials for 'acme_app@%' because they contradict the password history policy"}
+		}
+		return false, nil
+	}
+	dc2.Mu.Unlock()
+	h.clock.advance(res.RequeueAfter)
 	base := dc2.Counters()
 	h.reconcile()
 	mdb = h.requireReady()
@@ -788,7 +831,8 @@ func TestMysqlDatabaseReadyTransitions(t *testing.T) {
 
 // TestMysqlDatabasePartialRevokesEnablerPerEpoch (V22): while the tenant
 // whose snapshot saw partial_revokes=0 is still enabling it (its SET
-// GLOBAL is slow), another tenant's later flight waits instead of taking
+// GLOBAL is slow, here longer than the error TTL), another tenant's later
+// flight waits instead of taking
 // the full path too: exactly one full path, one SET GLOBAL.
 func TestMysqlDatabasePartialRevokesEnablerPerEpoch(t *testing.T) {
 	objs, names := threeTenantObjects()
@@ -824,7 +868,9 @@ func TestMysqlDatabasePartialRevokesEnablerPerEpoch(t *testing.T) {
 		}
 	}()
 	<-entered
-	h.clock.advance(time.Second)
+	// Well past the 2 s error TTL: the hold lasts as long as the enabler's
+	// reconcile, not a fixed window (round 2).
+	h.clock.advance(10 * time.Second)
 	before := dc2.StatementCount()
 	res := h.reconcileName(names[1])
 	if res.RequeueAfter == 0 {
@@ -846,5 +892,32 @@ func TestMysqlDatabasePartialRevokesEnablerPerEpoch(t *testing.T) {
 	}
 	if d := dc2.Counters().Sub(base); d.ExecAttempts != 0 {
 		t.Fatalf("the second tenant re-applied: %+v", d)
+	}
+}
+
+// TestMysqlDatabaseSecondPauseStartsItsOwnBound (round 2, Opus N1): the
+// first sight of one planned write pause does not carry into the next.
+// After a pause in which the tenant waited, and an exit it verified without
+// waiting, a second pause minutes later keeps the tenant Ready.
+func TestMysqlDatabaseSecondPauseStartsItsOwnBound(t *testing.T) {
+	h := newMdbVerifyHarness(t, verifyObjects()...)
+	h.readyAndApplied()
+	h.pauseWrites("dc1", "maintenance handoff of dc1 to dc2", nil)
+	h.reconcile() // waits: the pause's first sight is recorded
+	h.clock.advance(30 * time.Second)
+	h.servers["dc1"].SetSuperReadOnly(false)
+	h.resumeWrites("dc2", nil)
+	h.reconcile() // verified at once, no wait
+	if mdb := h.requireReady(); mdb.Status.ActiveSite != "dc2" {
+		t.Fatal("not verified after the first pause")
+	}
+	h.replicate("dc2", "dc1")
+
+	h.clock.advance(10 * time.Minute)
+	h.pauseWrites("dc2", "maintenance handoff of dc2 to dc1", nil)
+	h.reconcile()
+	mdb := h.get()
+	if c := meta.FindStatusCondition(mdb.Status.Conditions, v1beta1.ConditionReady); mdb.Status.Phase != v1beta1.MysqlDatabasePhaseReady {
+		t.Fatalf("phase %s %+v: the second pause inherited the first one's bound", mdb.Status.Phase, c)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"reflect"
@@ -473,6 +474,11 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 			return step.res, step.err
 		}
 		mode, verifyFindings = step.mode, step.findings
+		if step.enabler {
+			// Other tenants wait on this reconcile while it enables
+			// partial_revokes; whatever happens, release them when it ends.
+			defer r.state().snapshots.partialRevokesEnablerDone(fg.UID)
+		}
 		// The verdict sends the tenant to the full path, which writes. The
 		// group and the tenant were read before the snapshot, which can
 		// take up to tenantSnapshotDeadline for the caller that runs it: a
@@ -481,7 +487,34 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 		// so only a fresh read of the group can see it. Re-read both, and
 		// write nothing unless the authority is still the settled one the
 		// verdict was reached under and the tenant's inputs did not move.
-		freshFG, res, done, err := r.recheckAfterVerification(ctx, &mdb, &fg, authority, verifyInputs{legacy: legacy, legacySite: legacySite})
+		inputsMoved := func(fresh *v1beta1.MysqlFailoverGroup) (bool, error) {
+			freshReserved, err := reservedGroupUsernames(ctx, r.Client, fresh)
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			} else if err != nil {
+				return false, fmt.Errorf("re-resolve reserved group usernames: %w", err)
+			}
+			if !maps.Equal(freshReserved, reserved) {
+				return true, nil
+			}
+			secrets := []*corev1.Secret{&ownerSecret}
+			for _, u := range users {
+				secrets = append(secrets, u.secret)
+			}
+			for _, before := range secrets {
+				var now corev1.Secret
+				if err := r.Get(ctx, client.ObjectKeyFromObject(before), &now); apierrors.IsNotFound(err) {
+					return true, nil
+				} else if err != nil {
+					return false, fmt.Errorf("re-read secret %q: %w", before.Name, err)
+				}
+				if now.UID != before.UID || now.ResourceVersion != before.ResourceVersion {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+		freshFG, res, done, err := r.recheckAfterVerification(ctx, &mdb, &fg, authority, verifyInputs{legacy: legacy, legacySite: legacySite}, inputsMoved)
 		if done {
 			return res, err
 		}
@@ -3086,12 +3119,8 @@ func (r *MysqlDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Sweep bookkeeping the tenant's own reconcile cannot do: a receipt
 	// patch does not reconcile its tenant (mysqlDatabaseChangedPredicate),
 	// and a deleted tenant has no reconcile left.
-	r.peers.receipt = func(ctx context.Context, m *v1beta1.MysqlDatabase) {
-		r.state().sweeps.observeReceipt(log.FromContext(ctx), m.Namespace, m.Spec.FailoverGroupRef.Name, m.UID, m.Status.VerifiedEpoch)
-	}
-	r.peers.deleted = func(ctx context.Context, m *v1beta1.MysqlDatabase) {
-		r.state().forgetTenant(log.FromContext(ctx), m.UID)
-	}
+	r.peers.receipt = r.observeReceipt
+	r.peers.deleted = r.tenantGone
 	// Group snapshots hold salted password hashes: zero them when the
 	// manager stops (they are also evicted on TTL and when a sweep drains),
 	// and cancel a read in flight, which runs detached from the reconcile
@@ -3114,6 +3143,21 @@ func (r *MysqlDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(secretDataChangedPredicate())).
 		Watches(&v1beta1.MysqlDatabase{}, r.peers).
 		Complete(r)
+}
+
+// observeReceipt is the peer watch's receipt hook (see mdbPeerHandler). It
+// runs on the informer's goroutine, whose logger does not carry the
+// tenant's namespace the way a reconcile's does, so a sweep summary logged
+// from here adds it (the log schema documents `namespace` on it).
+func (r *MysqlDatabaseReconciler) observeReceipt(ctx context.Context, m *v1beta1.MysqlDatabase) {
+	logger := log.FromContext(ctx).WithValues("namespace", m.Namespace)
+	r.state().sweeps.observeReceipt(logger, m.Namespace, m.Spec.FailoverGroupRef.Name, m.UID, m.Status.VerifiedEpoch)
+}
+
+// tenantGone is the peer watch's deletion hook; see observeReceipt for the
+// logger.
+func (r *MysqlDatabaseReconciler) tenantGone(ctx context.Context, m *v1beta1.MysqlDatabase) {
+	r.state().forgetTenant(log.FromContext(ctx).WithValues("namespace", m.Namespace), m.UID)
 }
 
 const mdbReservedSecretsIndex = ".mysqldatabase.reservedSecrets"

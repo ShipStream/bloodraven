@@ -83,7 +83,7 @@ func (s *mdbVerifyState) shutdown() {
 // entry (counted in no column), its password-unverifiable mark, its wait
 // counter and its mutation record.
 func (s *mdbVerifyState) forgetTenant(log logr.Logger, tenant types.UID) {
-	s.sweeps.leave(log, tenant)
+	s.sweeps.gone(log, tenant)
 	s.clock.clearWait(tenant)
 	s.snapshots.forgetTenant(tenant)
 	s.mu.Lock()
@@ -169,6 +169,9 @@ type verifyStep struct {
 	err      error
 	mode     fullPathMode
 	findings []string
+	// enabler: this caller's read found partial_revokes OFF and its full
+	// path enables it; the reconcile ends the cache's hold when it ends.
+	enabler bool
 }
 
 func verifyDone(res ctrl.Result, err error) verifyStep {
@@ -202,7 +205,12 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 	st.snapshots.forgetOtherEpochs(fg.UID, a.epoch)
 
 	key := tenantSnapshotKey{group: fg.UID, epoch: a.epoch, serverUUID: a.serverUUID}
-	snap, ran, err := st.snapshots.get(ctx, key, func(fctx context.Context) (*tenantSnapshot, error) {
+	// A tenant whose own full path wrote recently (a repair whose receipt
+	// did not advance, retried seconds later) needs a read that started
+	// after that write: a cached older one cannot certify it, and
+	// re-applying on its strength would repeat statements a password-reuse
+	// policy can refuse.
+	snap, ran, err := st.snapshots.getAfter(ctx, key, st.snapshots.mutatedAt(mdb.UID), func(fctx context.Context) (*tenantSnapshot, error) {
 		return r.readGroupSnapshot(fctx, fg, a, r.now, func(c *tenantSnapshotCohort) {
 			st.sweeps.seed(logger, fg.Namespace, fg.Name, fg.UID, a.epoch, c.stale)
 		})
@@ -215,14 +223,17 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 		// This caller read it: its full path's requirePartialRevokes
 		// enables the setting, and the next snapshot sees ON.
 		count("inconclusive")
-		return verifyStep{mode: fullPathInconclusive, findings: []string{"partialRevokes (inconclusive): partial_revokes is OFF on the primary"}}
+		return verifyStep{mode: fullPathInconclusive, enabler: true, findings: []string{"partialRevokes (inconclusive): partial_revokes is OFF on the primary"}}
 	case err != nil:
 		count("wait")
 		return r.verifyWait(ctx, mdb, fg, a, in, err.Error())
 	}
 	if !st.snapshots.usableFor(snap, mdb.UID) {
-		count("inconclusive")
-		return verifyStep{mode: fullPathInconclusive, findings: []string{"cohort (inconclusive): the tenant was re-applied during the group snapshot"}}
+		// The read was already in flight when this tenant's last full path
+		// wrote (getAfter joined it). Wait for a newer one rather than
+		// re-apply on evidence that predates the tenant's own write.
+		count("wait")
+		return r.verifyWait(ctx, mdb, fg, a, in, "the group snapshot started before this tenant's last apply")
 	}
 	if !snap.acquire() {
 		count("wait")
@@ -294,10 +305,14 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 // tenant's generation and applied hash did not move: the snapshot can take
 // tenantSnapshotDeadline, and the full path's own server_uuid check does
 // not see a fence on the same server. A moved authority is a verification
-// wait (no write, no SQL); a moved tenant is a plain requeue, since its
-// desired inputs were resolved before the snapshot. It returns the fresh
-// group for the rest of the reconcile.
-func (r *MysqlDatabaseReconciler) recheckAfterVerification(ctx context.Context, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup, a tenantAuthority, in verifyInputs) (*v1beta1.MysqlFailoverGroup, ctrl.Result, bool, error) {
+// wait under the fresh authority (no write, no SQL). A group that started
+// terminating, a moved tenant, or moved inputs (inputsMoved: the group's
+// reserved usernames or the tenant's Secrets, which every gate before the
+// skip resolved from the reads before the snapshot) is a plain requeue:
+// the next reconcile re-runs those gates. It returns the fresh group for
+// the rest of the reconcile.
+func (r *MysqlDatabaseReconciler) recheckAfterVerification(ctx context.Context, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup, a tenantAuthority, in verifyInputs,
+	inputsMoved func(fresh *v1beta1.MysqlFailoverGroup) (bool, error)) (*v1beta1.MysqlFailoverGroup, ctrl.Result, bool, error) {
 	var fresh v1beta1.MysqlFailoverGroup
 	if err := r.Get(ctx, client.ObjectKeyFromObject(fg), &fresh); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -305,12 +320,18 @@ func (r *MysqlDatabaseReconciler) recheckAfterVerification(ctx context.Context, 
 		}
 		return nil, ctrl.Result{}, true, fmt.Errorf("re-read failover group: %w", err)
 	}
+	if !fresh.DeletionTimestamp.IsZero() {
+		return nil, ctrl.Result{Requeue: true}, true, nil
+	}
 	if fa := computeTenantAuthority(&fresh, r.now()); !fa.settled || fa.epoch != a.epoch {
 		cause := "the group changed during verification"
 		if fa.why != "" {
 			cause += ": " + fa.why
 		}
-		step := r.verifyWait(ctx, mdb, fg, a, in, cause)
+		// Wait under the authority as it is now: the bound, the sweep and
+		// the message belong to the current epoch, not the one the
+		// snapshot was read for.
+		step := r.verifyWait(ctx, mdb, &fresh, fa, in, cause)
 		return nil, step.res, true, step.err
 	}
 	var current v1beta1.MysqlDatabase
@@ -322,6 +343,11 @@ func (r *MysqlDatabaseReconciler) recheckAfterVerification(ctx context.Context, 
 	}
 	if current.Generation != mdb.Generation || current.Status.LastAppliedHash != mdb.Status.LastAppliedHash ||
 		!current.DeletionTimestamp.IsZero() {
+		return nil, ctrl.Result{Requeue: true}, true, nil
+	}
+	if moved, err := inputsMoved(&fresh); err != nil {
+		return nil, ctrl.Result{}, true, err
+	} else if moved {
 		return nil, ctrl.Result{Requeue: true}, true, nil
 	}
 	return &fresh, ctrl.Result{}, false, nil
@@ -362,7 +388,11 @@ func (r *MysqlDatabaseReconciler) stampVerified(ctx context.Context, mdb *v1beta
 func (r *MysqlDatabaseReconciler) verifyWait(ctx context.Context, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup, a tenantAuthority, in verifyInputs, cause string) verifyStep {
 	st := r.state()
 	now := r.now()
-	firstSeen := st.clock.epochFirstSeen(fg.UID, a.epoch, now)
+	clockKey := a.epoch
+	if clockKey == "" {
+		clockKey = pauseClockKey(fg)
+	}
+	firstSeen := st.clock.epochFirstSeen(fg.UID, clockKey, now)
 	anchor := tenantVerificationAnchor(&mdb.Status, a, in.legacy, in.legacySite, firstSeen)
 	overdue, byCeiling := tenantVerificationOverdue(now, anchor, firstSeen, st.snapshots.snapshotAttempted(fg.UID, a.epoch))
 	wait := st.clock.nextWait(mdb.UID)

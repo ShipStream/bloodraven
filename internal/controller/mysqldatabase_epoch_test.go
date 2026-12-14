@@ -221,6 +221,11 @@ func TestTenantAuthorityChangedPredicate(t *testing.T) {
 		{"handoff pause ended on the promoted site", paused, both(promoted, healthy), true},
 		{"handoff pause ended on the same site", paused, healthy, true},
 		{"outage: active site lost without a pause", nil, outage, true},
+		// A handoff that publishes the promoted site inside the pause and
+		// clears the pause in a separate write: the first write does not
+		// fire, the second must (it changes neither epoch nor published).
+		{"handoff publishes the target inside the pause", paused, both(paused, promoted), false},
+		{"handoff clears the pause after publishing the target", both(paused, promoted), both(promoted, healthy), true},
 		{"heartbeat only", nil, func(fg *v1beta1.MysqlFailoverGroup) {
 			now := metav1.NewTime(epochTestNow)
 			fg.Status.Sites[0].LastSeenTime = &now

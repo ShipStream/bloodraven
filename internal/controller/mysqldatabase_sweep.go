@@ -39,8 +39,9 @@ type tenantSweep struct {
 	epoch           string
 	started         time.Time
 	pending         map[types.UID]bool
-	// resolved holds every tenant resolved on this epoch (any outcome but
-	// sweepNotVerified): a seed or enter never adds them again.
+	// resolved holds every tenant resolved on this epoch as verified,
+	// repaired or inconclusive: a seed or enter never adds them again. A
+	// tenant that left (sweepLeft) is not in it.
 	resolved     map[types.UID]bool
 	verified     int
 	repaired     int
@@ -91,14 +92,23 @@ type tenantSweepTracker struct {
 
 	mu     sync.Mutex
 	sweeps map[types.UID]*tenantSweep
+	// retired holds, per group, the last sweptEpochHistory epochs a newer
+	// epoch replaced. An epoch never comes back (every promotion, reclone
+	// and restore makes a new one, A->B->A included), so a call for a
+	// retired epoch is a worker that computed its authority before the
+	// change: it must not replace the newer sweep and lose its counts.
+	retired map[types.UID][]string
 }
+
+// sweptEpochHistory bounds the retired epochs kept per group.
+const sweptEpochHistory = 8
 
 func newTenantSweepTracker(now func() time.Time, onDrain func(types.UID)) *tenantSweepTracker {
 	if now == nil {
 		now = time.Now
 	}
 	return &tenantSweepTracker{
-		now: now, onDrain: onDrain, sweeps: make(map[types.UID]*tenantSweep),
+		now: now, onDrain: onDrain, sweeps: make(map[types.UID]*tenantSweep), retired: make(map[types.UID][]string),
 		publish: func(namespace, name string, n int) {
 			metrics.MysqlDatabaseUnverified.WithLabelValues(namespace, name).Set(float64(n))
 		},
@@ -107,8 +117,12 @@ func newTenantSweepTracker(now func() time.Time, onDrain func(types.UID)) *tenan
 
 // sweepFor returns the group's sweep for epoch, creating it (and replacing
 // a sweep of another epoch, which is summarised as partial when it had not
-// drained) when needed. Called with t.mu held.
+// drained) when needed. It returns nil for a retired epoch. Called with
+// t.mu held.
 func (t *tenantSweepTracker) sweepFor(namespace, name string, group types.UID, epoch string) (*tenantSweep, *tenantSweepSummary) {
+	if slices.Contains(t.retired[group], epoch) {
+		return nil, nil
+	}
 	s := t.sweeps[group]
 	var superseded *tenantSweepSummary
 	if s != nil && s.epoch != epoch {
@@ -116,6 +130,11 @@ func (t *tenantSweepTracker) sweepFor(namespace, name string, group types.UID, e
 			sum := s.summary(t.now(), true)
 			superseded = &sum
 		}
+		r := append(t.retired[group], s.epoch)
+		if len(r) > sweptEpochHistory {
+			r = r[len(r)-sweptEpochHistory:]
+		}
+		t.retired[group] = r
 		s = nil
 	}
 	if s == nil {
@@ -148,6 +167,10 @@ func (s *tenantSweep) add(tenants ...types.UID) {
 func (t *tenantSweepTracker) seed(log logr.Logger, namespace, name string, group types.UID, epoch string, tenants []types.UID) {
 	t.mu.Lock()
 	s, superseded := t.sweepFor(namespace, name, group, epoch)
+	if s == nil {
+		t.mu.Unlock()
+		return
+	}
 	s.add(tenants...)
 	t.publish(namespace, name, len(s.pending))
 	t.mu.Unlock()
@@ -170,6 +193,10 @@ func (t *tenantSweepTracker) enter(log logr.Logger, namespace, name string, grou
 func (t *tenantSweepTracker) markDrift(log logr.Logger, namespace, name string, group types.UID, epoch string, tenant types.UID, findings []string) {
 	t.mu.Lock()
 	s, superseded := t.sweepFor(namespace, name, group, epoch)
+	if s == nil {
+		t.mu.Unlock()
+		return
+	}
 	s.add(tenant)
 	if d := s.drift[tenant]; d == nil || d.announced {
 		s.drift[tenant] = &tenantDrift{findings: slices.Clone(findings)}
@@ -219,9 +246,16 @@ func (t *tenantSweepTracker) resolve(log logr.Logger, group types.UID, epoch str
 		t.mu.Unlock()
 		return
 	}
-	s.resolved[tenant] = true
+	if outcome != sweepLeft {
+		// Only an outcome on the epoch is final; a tenant that left (an
+		// apply-path change, a Secret briefly missing) and comes back to
+		// verification on the same epoch is counted again.
+		s.resolved[tenant] = true
+	}
 	if !s.pending[tenant] {
-		delete(s.drift, tenant)
+		if outcome != sweepLeft {
+			delete(s.drift, tenant)
+		}
 		t.mu.Unlock()
 		return
 	}
@@ -262,6 +296,19 @@ func (t *tenantSweepTracker) leave(log logr.Logger, tenant types.UID) {
 	t.leaveIf(log, tenant, false)
 }
 
+// gone takes a deleted tenant out of every sweep for good: unlike a tenant
+// that left, it is marked resolved, so a cohort List from a cache that has
+// not seen the deletion cannot add it back (nothing would ever resolve it).
+func (t *tenantSweepTracker) gone(log logr.Logger, tenant types.UID) {
+	t.leave(log, tenant)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, s := range t.sweeps {
+		s.resolved[tenant] = true
+		delete(s.drift, tenant)
+	}
+}
+
 // leaveUnlessDrifted is leave, except for a tenant whose drift on the
 // sweep's epoch is not repaired yet: a repair that failed transiently (or
 // is being retried through the apply path) leaves the tenant unverified,
@@ -299,8 +346,10 @@ func (t *tenantSweepTracker) forget(namespace, name string, group types.UID) {
 	for g, s := range t.sweeps {
 		if g == group || (group == "" && s.namespace == namespace && s.name == name) {
 			delete(t.sweeps, g)
+			delete(t.retired, g)
 		}
 	}
+	delete(t.retired, group)
 	metrics.MysqlDatabaseUnverified.DeleteLabelValues(namespace, name)
 }
 
@@ -316,7 +365,9 @@ func (t *tenantSweepTracker) observeReceipt(log logr.Logger, namespace, name str
 	var group types.UID
 	found := false
 	for g, s := range t.sweeps {
-		if s.namespace == namespace && s.name == name && s.epoch == epoch && s.pending[tenant] {
+		// A drift whose repair is unannounced is the repairing reconcile's
+		// to resolve: it announces the repair with the findings.
+		if s.namespace == namespace && s.name == name && s.epoch == epoch && s.pending[tenant] && s.drift[tenant] == nil {
 			group, found = g, true
 			break
 		}

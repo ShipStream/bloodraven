@@ -279,7 +279,8 @@ func FuzzCachingSHA2(f *testing.F) {
 	f.Add("pässwörd", "passwörd", []byte("\x80\xff$\x00"), uint8(3), bytes.Repeat([]byte{'$'}, 70))
 	f.Add("it's", "it''s", []byte("q'\"\\"), uint8(0), []byte("$A$FFF$aaaaaaaaaaaaaaaaaaaa..........................................."))
 	f.Add("x", "x\x00", []byte("x"), uint8(1), []byte("$5$abcdefghij0123456789$..........................................."))
-	f.Add("p", "p", []byte("s"), uint8(0), []byte("$A$005$abcdefghij0123456789.........................................z"))
+	// A well-formed string but for its final character (index > 15).
+	f.Add("p", "p", []byte("s"), uint8(0), []byte("$A$005$abcdefghij0123456789..........................................z"))
 	f.Fuzz(func(t *testing.T, p, q string, saltSeed []byte, roundsSel uint8, raw []byte) {
 		salt := fuzzSalt(saltSeed)
 		rounds := cachingsha2.MinRounds + int(roundsSel%2)*cachingsha2.RoundsMultiplier

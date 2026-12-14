@@ -265,8 +265,11 @@ Correctness:
 
 - `incorrectFinalStates` (summary: Incorrect): tenants whose final MySQL
   state fails the contract oracle `fakemysql.Server.AssertTenant` on the
-  target server, plus expected tenants that never completed or were not
-  Ready when the window closed (a tenant can count twice). It must be 0.
+  target server, plus expected tenants that never completed or whose
+  latest state no longer met the completion predicate when the window
+  closed (not Ready, or Ready without the final receipt; a tenant can
+  count twice). It must be 0. `TestBenchObserverJudgesTheFinalState`
+  (`-tags tenantbench`, no cluster) pins that check.
   The oracle checks the schema and its defaults; for the owner and every
   `users[]` principal an account on exactly the declared hosts, with the
   declared password, exactly the declared privileges and the declared

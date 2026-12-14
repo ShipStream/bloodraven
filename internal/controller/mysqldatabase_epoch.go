@@ -237,7 +237,10 @@ func groupPlannedWritePause(fg *v1beta1.MysqlFailoverGroup) (reason, message str
 //     while the new group is in a planned write pause;
 //   - the group's reserved credential Secret names change;
 //   - a restore-type fence is entered or left, or changes reason;
-//   - the planned-failover fence is left.
+//   - the planned-failover fence is left;
+//   - a planned write pause ends, whatever else that write changes (a
+//     handoff can publish the promoted site inside the pause and clear the
+//     pause in a later write that changes nothing else).
 //
 // It does not fire when the planned-failover fence is entered, nor for the
 // epoch and published changes inside a planned write pause (the fenced
@@ -287,11 +290,17 @@ func tenantAuthorityChanged(oldFG, newFG *v1beta1.MysqlFailoverGroup, now time.T
 	if !slices.Equal(reservedSecretNames(oldFG), reservedSecretNames(newFG)) {
 		return true
 	}
+	_, _, wasPaused := groupPlannedWritePause(oldFG)
+	_, _, paused := groupPlannedWritePause(newFG)
+	if wasPaused && !paused {
+		// Every exit from a pause fires, also one whose last write only
+		// changes the group's Ready reason (the promoted site was already
+		// published, inside the pause, by an earlier write that did not).
+		return true
+	}
 	o, n := computeTenantAuthority(oldFG, now), computeTenantAuthority(newFG, now)
-	if o.epoch != n.epoch || o.published != n.published {
-		if _, _, paused := groupPlannedWritePause(newFG); !paused {
-			return true
-		}
+	if (o.epoch != n.epoch || o.published != n.published) && !paused {
+		return true
 	}
 	if o.restoreFence != n.restoreFence {
 		return true

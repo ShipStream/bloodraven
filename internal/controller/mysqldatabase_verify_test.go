@@ -1055,3 +1055,74 @@ func TestOverlongPasswordIsNotHashed(t *testing.T) {
 		t.Fatalf("a 256-byte password: verdict %v after %d hashes, want drift (wrong password) after 3", res.verdict, calls.Load())
 	}
 }
+
+// TestTenantSweepIgnoresRetiredEpochs (round 2): a worker that computed its
+// authority before a promotion and calls in for the old epoch afterwards
+// (its snapshot finished late) does not replace the newer sweep: its
+// pending tenants, drift findings and single summary are kept.
+func TestTenantSweepIgnoresRetiredEpochs(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	tr := newTenantSweepTracker(clock.now, nil)
+	g := &sweepGauge{}
+	tr.publish = g.publish
+	log, summaries := newCountingLogger()
+	tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a"})
+	tr.seed(log, "ns", "g", "g1", "e2", []types.UID{"a", "b"}) // e1 superseded (one partial summary)
+	tr.markDrift(log, "ns", "g", "g1", "e2", "b", []string{"password: b"})
+	before := summaries.Load()
+
+	tr.markDrift(log, "ns", "g", "g1", "e1", "a", []string{"stale"})
+	tr.enter(log, "ns", "g", "g1", "e1", "c")
+	tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"d"})
+	s := tr.sweeps["g1"]
+	if s.epoch != "e2" || len(s.pending) != 2 || s.drift["b"] == nil || g.get("ns/g") != 2 || summaries.Load() != before {
+		t.Fatalf("a retired epoch replaced the sweep: epoch %s pending %v drift %v gauge %d summaries %d->%d",
+			s.epoch, s.pending, s.drift, g.get("ns/g"), before, summaries.Load())
+	}
+	if f, ok := tr.announceDrift("g1", "e2", "b"); !ok || f[0] != "password: b" {
+		t.Fatal("the newer sweep's drift findings were lost")
+	}
+}
+
+// TestEpochFirstSeenIgnoresRetiredEpochs (round 2): a late wait under an
+// epoch a newer one replaced does not reset the newer epoch's first sight.
+func TestEpochFirstSeenIgnoresRetiredEpochs(t *testing.T) {
+	c := newTenantVerifyClock()
+	t0 := time.Unix(1_800_000_000, 0)
+	c.epochFirstSeen("g", "e1", t0)
+	c.epochFirstSeen("g", "e2", t0.Add(time.Minute))
+	if got := c.epochFirstSeen("g", "e1", t0.Add(4*time.Minute)); !got.Equal(t0.Add(4 * time.Minute)) {
+		t.Fatalf("a retired epoch got %v", got)
+	}
+	if got := c.epochFirstSeen("g", "e2", t0.Add(5*time.Minute)); !got.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("the current epoch's first sight moved to %v", got)
+	}
+}
+
+// TestTenantSweepLeftTenantComesBack (round 2, Opus N3): a tenant that left
+// the sweep (its Secret briefly missing) and returns to verification on the
+// same epoch is unverified again; only a final outcome keeps it out.
+func TestTenantSweepLeftTenantComesBack(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	tr := newTenantSweepTracker(clock.now, nil)
+	g := &sweepGauge{}
+	tr.publish = g.publish
+	log := logr.Discard()
+	tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b"})
+	tr.leave(log, "a")
+	tr.enter(log, "ns", "g", "g1", "e1", "a")
+	if g.get("ns/g") != 2 {
+		t.Fatalf("gauge %d, want 2: the returning tenant is unverified again", g.get("ns/g"))
+	}
+	tr.resolve(log, "g1", "e1", "b", sweepVerified)
+	tr.enter(log, "ns", "g", "g1", "e1", "b")
+	if g.get("ns/g") != 1 {
+		t.Fatalf("gauge %d, want 1: a verified tenant is not re-added", g.get("ns/g"))
+	}
+	// A deleted tenant is gone for good: a lagging cohort cannot re-add it.
+	tr.gone(log, "a")
+	tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a"})
+	if g.get("ns/g") != 0 {
+		t.Fatalf("gauge %d, want 0: a deleted tenant came back", g.get("ns/g"))
+	}
+}

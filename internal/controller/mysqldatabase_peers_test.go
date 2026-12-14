@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -696,41 +697,55 @@ func arbStaticSecretUser(m *v1beta1.MysqlDatabase) (string, error) {
 	return u, nil
 }
 
-// TestPeerReleaseDuringArbitrationRequeues (V17): a CR that is reconciling
-// when a peer's claims change, and ends with an arbitration verdict, is
-// re-queued at once even though the change did not select it (it was not
-// arbitration-blocked in the cache yet): its verdict may rest on the claims
-// as they stood before.
-func TestPeerReleaseDuringArbitrationRequeues(t *testing.T) {
+// TestPeerReleaseBeforeVerdictLandsIsRechecked (V17, round 2): a sibling
+// releases a name before this CR's arbitration verdict reached the cache,
+// so the release did not select it (it was not in the blocked index yet).
+// When the CR's own blocked status lands it wakes itself once, at once,
+// whenever its reconcile ended relative to the release (the round-1 mark of
+// in-flight CRs missed a reconcile that ended between the release's index
+// reads and the mark). Staying blocked does not wake it again, and a
+// change of an unrelated CR does not wake it at all.
+func TestPeerReleaseBeforeVerdictLandsIsRechecked(t *testing.T) {
 	trigger := peerCR("trigger", "t_app")
 	bystander := peerCR("bystander", "b_app") // shares no key with trigger
-	f := newPeerFixture(trigger, bystander)
+	other := peerCR("other-group", "o_app", func(m *v1beta1.MysqlDatabase) { m.Spec.FailoverGroupRef.Name = "second" })
+	f := newPeerFixture(trigger, bystander, other)
 	f.h.capture(f.q)
 	key := client2key(bystander)
+
+	// The release lands while nothing selects the bystander.
 	f.h.begin(key)
 	next := trigger.DeepCopy()
 	next.Status.OwnerUser = "released_app"
 	f.update(trigger, next)
-	if len(f.q.woken()) != 0 {
-		t.Fatalf("test premise broken: the change selected %v", f.q.woken())
-	}
 	f.h.end(key, &mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonOwnerConflict}, ctrl.Result{RequeueAfter: mysqlDatabaseFailedRequeue}, nil)
+	if len(f.q.woken()) != 0 {
+		t.Fatalf("test premise broken: the release selected %v", f.q.woken())
+	}
+	// The bystander's own verdict reaches the cache.
+	blocked := bystander.DeepCopy()
+	blockedBy(v1beta1.ReasonOwnerConflict)(blocked)
+	f.update(bystander, blocked)
 	if !slices.Equal(f.q.added, []string{"bystander"}) || len(f.q.after) != 0 {
 		t.Fatalf("added %v, deferred %v; want an immediate re-check", f.q.added, f.q.after)
 	}
-	// A later reconcile with no claim change meanwhile is not re-queued.
+	// Staying blocked (a new message) wakes nothing.
 	f.q.reset()
-	f.h.begin(key)
-	f.h.end(key, &mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonOwnerConflict}, ctrl.Result{RequeueAfter: mysqlDatabaseFailedRequeue}, nil)
+	again := blocked.DeepCopy()
+	again.Status.Message = "still blocked"
+	f.update(blocked, again)
 	if len(f.q.woken()) != 0 {
-		t.Fatalf("re-queued without a claim change: %v", f.q.woken())
+		t.Fatalf("a blocked CR woke itself again: %v", f.q.woken())
 	}
-	// A non-arbitration outcome keeps its own retry.
+	// An unrelated CR's change, while the bystander is in flight, does
+	// not re-queue it (the round-1 namespace-wide mark did).
 	f.h.begin(key)
-	f.update(next, trigger)
-	f.h.end(key, &mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonMySQLError}, ctrl.Result{RequeueAfter: mysqlDatabaseFailedRequeue}, nil)
-	if slices.Contains(f.q.added, "bystander") {
-		t.Fatalf("a non-arbitration outcome was re-queued at once: %v", f.q.added)
+	n2 := other.DeepCopy()
+	n2.Status.OwnerUser = "renamed_app"
+	f.update(other, n2)
+	f.h.end(key, &mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonOwnerConflict}, ctrl.Result{RequeueAfter: mysqlDatabaseFailedRequeue}, nil)
+	if slices.Contains(f.q.woken(), "bystander") {
+		t.Fatalf("an unrelated change re-queued the blocked CR: %v", f.q.woken())
 	}
 }
 
@@ -819,5 +834,83 @@ func TestParkedVerificationWaitKeepsRetryTime(t *testing.T) {
 		if slices.Contains(f.q.added, "peer") || f.q.after["peer"] == 0 {
 			t.Fatalf("wait %d: added %v, deferred %v; want the wake deferred to the retry time", i, f.q.added, f.q.after)
 		}
+	}
+}
+
+// TestPeerReceiptWhileReconcilingIsTheReconcilesToResolve (round 2): a
+// receipt that lands while its tenant is in flight was written by that
+// reconcile, which resolves the tenant (repaired, inconclusive) and
+// announces a repair itself; the peer hook must not resolve it first.
+func TestPeerReceiptWhileReconcilingIsTheReconcilesToResolve(t *testing.T) {
+	tenant := peerCR("tenant", "t_app")
+	f := newPeerFixture(tenant)
+	var receipts []string
+	f.h.receipt = func(_ context.Context, m *v1beta1.MysqlDatabase) { receipts = append(receipts, m.Status.VerifiedEpoch) }
+	key := client2key(tenant)
+	next := tenant.DeepCopy()
+	next.Status.VerifiedEpoch = "e2"
+	f.h.begin(key)
+	f.update(tenant, next)
+	f.h.end(key, &mdbOutcome{}, ctrl.Result{}, nil)
+	if len(receipts) != 0 {
+		t.Fatalf("receipt observed during its own reconcile: %v", receipts)
+	}
+	later := next.DeepCopy()
+	later.Status.VerifiedEpoch = "e3"
+	f.update(next, later)
+	if !slices.Equal(receipts, []string{"e3"}) {
+		t.Fatalf("receipts %v, want e3 observed outside a reconcile", receipts)
+	}
+}
+
+// summaryFieldsSink records the key/values of `tenant failover sweep
+// complete`.
+type summaryFieldsSink struct {
+	logr.LogSink
+	kv   []any
+	seen *[]map[string]any
+}
+
+func (s summaryFieldsSink) Enabled(int) bool             { return true }
+func (s summaryFieldsSink) Init(logr.RuntimeInfo)        {}
+func (s summaryFieldsSink) Error(error, string, ...any)  {}
+func (s summaryFieldsSink) WithName(string) logr.LogSink { return s }
+func (s summaryFieldsSink) WithValues(kv ...any) logr.LogSink {
+	s.kv = append(slices.Clone(s.kv), kv...)
+	return s
+}
+func (s summaryFieldsSink) Info(_ int, msg string, kv ...any) {
+	if msg != "tenant failover sweep complete" {
+		return
+	}
+	m := map[string]any{}
+	all := append(slices.Clone(s.kv), kv...)
+	for i := 0; i+1 < len(all); i += 2 {
+		m[fmt.Sprint(all[i])] = all[i+1]
+	}
+	*s.seen = append(*s.seen, m)
+}
+
+// TestReceiptObservedSummaryNamesNamespace (round 2): a sweep summary that
+// the peer watch's receipt hook triggers (the informer's context, whose
+// logger has no namespace) carries the documented `namespace` field, and a
+// tenant whose drift repair is unannounced is left to its reconcile.
+func TestReceiptObservedSummaryNamesNamespace(t *testing.T) {
+	r := &MysqlDatabaseReconciler{}
+	var seen []map[string]any
+	ctx := logr.NewContext(context.Background(), logr.New(summaryFieldsSink{seen: &seen}))
+	st := r.state()
+	st.sweeps.seed(logr.Discard(), arbNamespace, "main", "g1", "e2", []types.UID{"a", "b"})
+	st.sweeps.markDrift(logr.Discard(), arbNamespace, "main", "g1", "e2", "b", []string{"password: b"})
+	a := peerCR("a", "a_app", func(m *v1beta1.MysqlDatabase) { m.UID = "a"; m.Status.VerifiedEpoch = "e2" })
+	b := peerCR("b", "b_app", func(m *v1beta1.MysqlDatabase) { m.UID = "b"; m.Status.VerifiedEpoch = "e2" })
+	r.observeReceipt(ctx, b)
+	if s := st.sweeps.sweeps["g1"]; !s.pending["b"] || s.drift["b"] == nil {
+		t.Fatal("the receipt hook resolved a tenant whose repair is unannounced")
+	}
+	st.sweeps.resolve(logr.Discard(), "g1", "e2", "b", sweepRepaired)
+	r.observeReceipt(ctx, a)
+	if len(seen) != 1 || seen[0]["namespace"] != arbNamespace {
+		t.Fatalf("summaries %v, want one naming namespace %q", seen, arbNamespace)
 	}
 }

@@ -555,6 +555,7 @@ func (h *mdbVerifyHarness) pauseWrites(source, what string, mutate func(*v1beta1
 	meta.SetStatusCondition(&fg.Status.Conditions, metav1.Condition{
 		Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse,
 		Reason: v1beta1.ReasonPlannedWritePause, Message: what,
+		LastTransitionTime: metav1.NewTime(h.clock.now()),
 	})
 	h.writeGroup(fg)
 }
@@ -894,9 +895,16 @@ func TestMysqlDatabaseFullApplyBindsServerUUID(t *testing.T) {
 	}
 	dc1.StatementFault = nil
 	h.settle()
+	// The retry comes after the apply (its requeue): the read it takes then
+	// started after the apply's last statement, so it can certify it.
+	h.clock.advance(res.RequeueAfter)
+	base := dc1.Counters()
 	h.reconcile()
 	if mdb := h.requireReady(); mdb.Status.VerifiedEpoch == "" {
 		t.Fatal("the next reconcile did not verify")
+	}
+	if d := dc1.Counters().Sub(base); d.ExecAttempts != 0 {
+		t.Fatalf("the next reconcile re-applied instead of verifying: %+v", d)
 	}
 }
 

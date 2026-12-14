@@ -148,3 +148,45 @@ func TestStartUUIDMismatchIsNoMutation(t *testing.T) {
 		})
 	}
 }
+
+// TestRecheckWaitsUnderTheFreshAuthority (round 2, N2): when a promotion
+// lands while a snapshot is read, the tenant waits under the group's
+// current epoch. Waiting under the snapshot's old epoch re-recorded that
+// epoch's first sight and dropped the current one's, restarting the
+// current epoch's bound for every waiting tenant.
+func TestRecheckWaitsUnderTheFreshAuthority(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	old := mdbTestGroup()
+	old.UID = "g-uid"
+	old.Status.Sites = []v1beta1.SiteStatus{
+		{Name: "dc1", State: v1beta1.SiteStateWritable, ServerUUID: "u1"},
+		{Name: "dc2", State: v1beta1.SiteStateReadOnly, ServerUUID: "u2"},
+	}
+	fresh := old.DeepCopy()
+	fresh.Status.ActiveSite = "dc2"
+	fresh.Status.TopologyGeneration++
+	fresh.Status.Sites[0].State, fresh.Status.Sites[1].State = v1beta1.SiteStateReadOnly, v1beta1.SiteStateWritable
+	cr := mdbTestCR(func(m *v1beta1.MysqlDatabase) { m.UID = "t-uid" })
+	r, _, _ := newMdbReconciler(t, cr, fresh, mdbTestOwnerSecret(), mdbTestOperatorSecret())
+	r.Now = func() time.Time { return now }
+	a := computeTenantAuthority(old, now)
+	fa := computeTenantAuthority(fresh, now)
+	if a.epoch == fa.epoch || !fa.settled {
+		t.Fatal("test premise broken")
+	}
+	st := r.state()
+	st.clock.epochFirstSeen(fresh.UID, fa.epoch, now.Add(-4*time.Minute)) // others have waited on it for 4 minutes
+	_, res, done, err := r.recheckAfterVerification(context.Background(), cr, old, a, verifyInputs{},
+		func(*v1beta1.MysqlFailoverGroup) (bool, error) { return false, nil })
+	if err != nil || !done || res.RequeueAfter == 0 {
+		t.Fatalf("done %v res %+v err %v, want a wait", done, res, err)
+	}
+	st.clock.mu.Lock()
+	defer st.clock.mu.Unlock()
+	if got, ok := st.clock.firstSeen[tenantEpochKey{group: fresh.UID, epoch: fa.epoch}]; !ok || !got.Equal(now.Add(-4*time.Minute)) {
+		t.Fatalf("the current epoch's first sight was reset: %v %v", got, ok)
+	}
+	if _, ok := st.clock.firstSeen[tenantEpochKey{group: fresh.UID, epoch: a.epoch}]; ok {
+		t.Fatal("the wait was recorded under the snapshot's old epoch")
+	}
+}

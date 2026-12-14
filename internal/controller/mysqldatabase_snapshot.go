@@ -95,11 +95,12 @@ var (
 	// errSnapshotPartialRevokesOff: the primary has partial_revokes=0. No
 	// snapshot is kept: the caller whose read saw it takes the full path,
 	// whose requirePartialRevokes enables the setting; callers that shared
-	// the result wait. The error alone is then held for
-	// tenantSnapshotErrorTTL, so the callers of later flights wait too
-	// while that one tenant enables it (instead of each flight sending one
-	// more tenant down the full path), and it is dropped as soon as the
-	// enabling reconcile has confirmed partial_revokes=ON.
+	// the result wait. The error alone is then held while that one tenant's
+	// reconcile runs (bounded by mysqlDatabaseReconcileBudget), so the
+	// callers of later flights wait too instead of each flight sending one
+	// more tenant down the full path: it is dropped as soon as the enabling
+	// reconcile has confirmed partial_revokes=ON, and cut to
+	// tenantSnapshotErrorTTL when that reconcile ends without doing so.
 	errSnapshotPartialRevokesOff = errors.New("partial_revokes is OFF on the primary")
 )
 
@@ -821,11 +822,20 @@ func newTenantSnapshotCache(now func() time.Time) *tenantSnapshotCache {
 // others that share the read; it keeps ctx's values (the reconcile's
 // logger). It is cancelled when the cache's lifetime ends.
 func (c *tenantSnapshotCache) get(ctx context.Context, key tenantSnapshotKey, fill func(context.Context) (*tenantSnapshot, error)) (snap *tenantSnapshot, ran bool, err error) {
-	if snap, err, ok := c.lookup(key); ok {
+	return c.getAfter(ctx, key, time.Time{}, fill)
+}
+
+// getAfter is get for a caller that needs a snapshot whose read started
+// after notBefore (zero: any): a tenant whose own full path wrote at
+// notBefore cannot be certified by an older read (usableFor), so a cached
+// one is not used for it and a fresh read is started instead. The cached
+// entry stays for the other tenants until the fresh read replaces it.
+func (c *tenantSnapshotCache) getAfter(ctx context.Context, key tenantSnapshotKey, notBefore time.Time, fill func(context.Context) (*tenantSnapshot, error)) (snap *tenantSnapshot, ran bool, err error) {
+	if snap, err, ok := c.lookup(key, notBefore); ok {
 		return snap, false, err
 	}
 	v, err, _ := c.flights.Do(key.flight(), func() (any, error) {
-		if snap, err, ok := c.lookup(key); ok {
+		if snap, err, ok := c.lookup(key, notBefore); ok {
 			return snap, err
 		}
 		ran = true
@@ -841,10 +851,11 @@ func (c *tenantSnapshotCache) get(ctx context.Context, key tenantSnapshotKey, fi
 	return snap, ran, err
 }
 
-// lookup returns a cached snapshot, or a cached failure (wait-class, or
+// lookup returns a cached snapshot (one whose read started after
+// notBefore, when that is set), or a cached failure (wait-class, or
 // errSnapshotTooLarge) for key. A cached entry for another epoch or server
 // of the group is evicted: it can certify nothing any more.
-func (c *tenantSnapshotCache) lookup(key tenantSnapshotKey) (*tenantSnapshot, error, bool) {
+func (c *tenantSnapshotCache) lookup(key tenantSnapshotKey, notBefore time.Time) (*tenantSnapshot, error, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
@@ -852,6 +863,8 @@ func (c *tenantSnapshotCache) lookup(key tenantSnapshotKey) (*tenantSnapshot, er
 		switch {
 		case e.key != key || now.Sub(e.snap.startedAt) >= c.ttl:
 			c.evictLocked(key.group)
+		case !notBefore.IsZero() && !e.snap.startedAt.After(notBefore):
+			// Too old for this caller; still good for the others.
 		default:
 			return e.snap, nil, true
 		}
@@ -879,8 +892,10 @@ func (c *tenantSnapshotCache) store(key tenantSnapshotKey, snap *tenantSnapshot,
 			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: c.ttl}
 		case errors.Is(err, errSnapshotPartialRevokesOff):
 			// Held for the callers of later flights, who get it with
-			// ran == false and wait (see errSnapshotPartialRevokesOff).
-			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: c.errTTL}
+			// ran == false and wait (see errSnapshotPartialRevokesOff),
+			// for as long as the enabling reconcile can run: it ends the
+			// hold itself (partialRevokesConfirmed, partialRevokesEnablerDone).
+			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: mysqlDatabaseReconcileBudget}
 		case errors.As(err, &wait) && wait.cached:
 			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: c.errTTL}
 		case errors.As(err, &wait):
@@ -966,6 +981,19 @@ func (c *tenantSnapshotCache) partialRevokesConfirmed(group types.UID) {
 	}
 }
 
+// partialRevokesEnablerDone ends the enabling reconcile's hold. Whatever
+// it achieved, the error is then held only for errTTL from now: a primary
+// that refuses SET GLOBAL partial_revokes is retried by one tenant per
+// errTTL, not one per flight; a confirmed ON has dropped the hold already.
+func (c *tenantSnapshotCache) partialRevokesEnablerDone(group types.UID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f, ok := c.failures[group]; ok && errors.Is(f.err, errSnapshotPartialRevokesOff) {
+		f.at, f.ttl = c.now(), c.errTTL
+		c.failures[group] = f
+	}
+}
+
 // forgetGroup drops everything held for a deleted group: its snapshot
 // (zeroed), cached failures, back-off and per-epoch attempt records.
 func (c *tenantSnapshotCache) forgetGroup(group types.UID) {
@@ -1028,6 +1056,14 @@ func (c *tenantSnapshotCache) noteMutation(tenant types.UID, t time.Time) {
 			}
 		}
 	}
+}
+
+// mutatedAt is when a full apply of the tenant last issued a statement, zero
+// when none is remembered.
+func (c *tenantSnapshotCache) mutatedAt(tenant types.UID) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastMutation[tenant]
 }
 
 // usableFor reports whether snap may certify the tenant: no full apply of

@@ -594,10 +594,13 @@ func (o *benchObserver) incomplete(limit int) []string {
 	return out
 }
 
-// expectedNotReady counts the expected tenants whose latest observed state
-// is not Ready: a tenant that completed and then left Ready again ends the
-// window incorrect.
-func (o *benchObserver) expectedNotReady() int {
+// expectedRelapsed counts the expected tenants that completed during the
+// window but whose latest observed object no longer meets the completion
+// predicate (evaluated again now, with its final inputs): one that left
+// Ready again, or stayed Ready but lost its receipt, ends the window
+// incorrect. Completion times stay historical; correctness at the close is
+// judged on the latest state only.
+func (o *benchObserver) expectedRelapsed() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	n := 0
@@ -605,7 +608,7 @@ func (o *benchObserver) expectedNotReady() int {
 		if _, done := o.done[name]; !done {
 			continue // counted as never completed
 		}
-		if tr := o.byUID[o.byName[name]]; tr == nil || !tr.ready {
+		if mdb := o.latest[name]; mdb == nil || !o.complete(mdb) {
 			n++
 		}
 	}
