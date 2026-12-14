@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
 // InnoDBMasterKeyPrefix starts the keyring data_id of every InnoDB master
@@ -237,8 +239,14 @@ var ErrFenceNotRestored = errors.New("super_read_only could not be restored")
 
 // FollowerFenceRestoreTimeout bounds each detached attempt to restore
 // super_read_only after the key statement: one on the pinned connection
-// and, when that fails, one on a fresh pooled connection.
+// and, when that fails, one on a fresh pooled connection. The same bound
+// applies to ending the pinned session after a lift whose outcome is
+// unknown.
 const FollowerFenceRestoreTimeout = 2 * time.Second
+
+// followerFenceRestoreTimeout is FollowerFenceRestoreTimeout; tests
+// shorten it.
+var followerFenceRestoreTimeout = FollowerFenceRestoreTimeout
 
 // followerMasterKeyLockWaitSeconds is the session lock_wait_timeout of
 // the key statement: ALTER INSTANCE ROTATE INNODB MASTER KEY waits for
@@ -252,21 +260,34 @@ const followerMasterKeyLockWaitSeconds = 2
 //  1. read the evidence (identity, both read-only flags, keyring status);
 //     no-op when a key is usable, ErrFollowerWritable on a writable
 //     server, ErrKeyringSealed on a sealed keyring;
-//  2. lift super_read_only if it is ON (read_only stays ON, so only
+//  2. read the session's CONNECTION_ID(), then SET SESSION sql_log_bin=0
+//     (the key is per instance and must not replicate, and the statement
+//     then writes no GTID) and a short lock_wait_timeout;
+//  3. lift super_read_only if it is ON (read_only stays ON, so only
 //     SUPER/CONNECTION_ADMIN sessions could write meanwhile);
-//  3. SET SESSION sql_log_bin=0 (the key is per instance and must not
-//     replicate, and the statement then writes no GTID) and a short
-//     lock_wait_timeout, then ALTER INSTANCE ROTATE INNODB MASTER KEY,
-//     then restore both session values;
-//  4. restore super_read_only and read it back, under a context detached
-//     from ctx's cancellation; when that fails on the pinned connection
-//     (a broken connection cannot restore anything), once more on a fresh
-//     pooled connection.
+//  4. ALTER INSTANCE ROTATE INNODB MASTER KEY;
+//  5. restore super_read_only and read it back right away, under a
+//     context detached from ctx's cancellation: on the pinned connection,
+//     then, when that fails (a broken connection cannot restore
+//     anything), once more on a fresh pooled connection.
+//
+// The session's variables are never set back: the pinned connection is
+// discarded instead, so the fence is down only for the lift and the key
+// statement, and no cleanup round trip delays the caller.
+//
+// A lift that returned an error may still run on the server after it: the
+// client gave up, not the server. Its session is then KILLed from a fresh
+// connection, and only once it is gone from PROCESSLIST is a fresh
+// super_read_only=ON read back taken as final; otherwise the result is
+// ErrFenceNotRestored (the caller keeps re-fencing).
 //
 // ALTER INSTANCE ROTATE INNODB MASTER KEY is refused under
-// super_read_only=ON (ERROR 1290), which is why step 2 exists. The caller
+// super_read_only=ON (ERROR 1290), which is why step 3 exists. The caller
 // must serialize this with everything else that changes super_read_only on
-// the server (the topology manager's follower-mutation gate).
+// the server (the topology manager's follower-mutation gate). The caller's
+// ctx bounds steps 1 to 4; step 5 takes at most two
+// FollowerFenceRestoreTimeout attempts, as does a lift of unknown outcome
+// (ending the session, then one restore).
 func (m *checker) EnsureFollowerInnoDBMasterKey(ctx context.Context) (FollowerMasterKeyResult, error) {
 	conn, err := m.db.Conn(ctx)
 	if err != nil {
@@ -283,8 +304,8 @@ type pinnedConn interface {
 }
 
 // ensureFollowerInnoDBMasterKey runs EnsureFollowerInnoDBMasterKey on
-// conn. pool, the connection pool conn came from, serves the second fence
-// restore attempt.
+// conn. pool, the connection pool conn came from, serves the fresh
+// connections.
 func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn, pool sqlRunner) (FollowerMasterKeyResult, error) {
 	ev, err := ReadInnoDBMasterKeyEvidence(ctx, conn)
 	if err != nil {
@@ -301,46 +322,37 @@ func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn, pool sq
 		return res, ErrKeyringSealed
 	}
 
+	var connID uint64
+	if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connID); err != nil {
+		return res, fmt.Errorf("read the session's connection id: %w", err)
+	}
+	// From here on the session's state may differ from the pool's: it
+	// never goes back to the pool, where a later statement would silently
+	// stop replicating. Discarding it after the fence restore below keeps
+	// the restore's own use of it.
+	defer func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }()
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION sql_log_bin = 0, lock_wait_timeout = %d", followerMasterKeyLockWaitSeconds)); err != nil {
+		return res, fmt.Errorf("disable binary logging for the master key: %w", err)
+	}
+
 	if ev.SuperReadOnly {
 		if err := setSuperReadOnly(ctx, conn, false); err != nil {
-			// The statement's outcome is unknown: the fence may be down.
+			// The statement's outcome is unknown, and it may still run
+			// after any restore read back ON.
 			res.FenceLifted = true
-			return res, errors.Join(err, restoreFollowerFence(ctx, conn, pool, &res))
+			return res, errors.Join(err, restoreAfterUnknownLift(ctx, pool, connID, &res))
 		}
 		res.FenceLifted = true
 	}
 
 	var keyErr error
-	// sessionUnsafe: the session may still have sql_log_bin=0 (or the
-	// short lock_wait_timeout), so it must not go back to the pool, where
-	// a later statement would silently stop replicating.
-	sessionUnsafe := false
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION sql_log_bin = 0, lock_wait_timeout = %d", followerMasterKeyLockWaitSeconds)); err != nil {
-		// The outcome of a failed SET is unknown.
-		sessionUnsafe = true
-		keyErr = fmt.Errorf("disable binary logging for the master key: %w", err)
+	if _, err := conn.ExecContext(ctx, "ALTER INSTANCE ROTATE INNODB MASTER KEY"); err != nil {
+		keyErr = fmt.Errorf("alter instance rotate innodb master key: %w", err)
 	} else {
-		if _, err := conn.ExecContext(ctx, "ALTER INSTANCE ROTATE INNODB MASTER KEY"); err != nil {
-			keyErr = fmt.Errorf("alter instance rotate innodb master key: %w", err)
-		} else {
-			res.Created = true
-		}
-		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), FollowerFenceRestoreTimeout)
-		if _, err := conn.ExecContext(restoreCtx, "SET SESSION sql_log_bin = 1, lock_wait_timeout = DEFAULT"); err != nil {
-			sessionUnsafe = true
-			keyErr = errors.Join(keyErr, fmt.Errorf("restore sql_log_bin: %w", err))
-		}
-		cancel()
+		res.Created = true
 	}
 	if res.FenceLifted {
-		// Before the connection is discarded: discarding closes it, and
-		// a restore attempted after that could only fail. SET GLOBAL is
-		// not binary logged, so the session's sql_log_bin does not
-		// matter to it.
 		keyErr = errors.Join(keyErr, restoreFollowerFence(ctx, conn, pool, &res))
-	}
-	if sessionUnsafe {
-		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 	}
 	return res, keyErr
 }
@@ -367,10 +379,63 @@ func restoreFollowerFence(ctx context.Context, conn, pool sqlRunner, res *Follow
 	return fmt.Errorf("%w: on the pinned connection: %w; on a fresh connection: %w", ErrFenceNotRestored, pinnedErr, freshErr)
 }
 
+// restoreAfterUnknownLift handles a SET GLOBAL super_read_only=OFF that
+// returned an error: the server may still execute it, also after a
+// restore read back ON. From a fresh connection it KILLs the pinned
+// session (connID) and waits until PROCESSLIST no longer lists it, then
+// sets super_read_only ON and reads it back. Only both together restore
+// the fence; the ON is still attempted when the session cannot be shown
+// gone, but the result is then ErrFenceNotRestored.
+func restoreAfterUnknownLift(ctx context.Context, pool sqlRunner, connID uint64, res *FollowerMasterKeyResult) error {
+	if pool == nil {
+		return fmt.Errorf("%w: no connection to end the lifting session from", ErrFenceNotRestored)
+	}
+	goneErr := endSession(ctx, pool, connID)
+	restoreErr := confirmFenceRestored(ctx, pool)
+	if goneErr == nil && restoreErr == nil {
+		res.FenceRestored = true
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrFenceNotRestored, errors.Join(goneErr, restoreErr))
+}
+
+// endSession KILLs session connID and waits, bounded by
+// followerFenceRestoreTimeout and detached from ctx's cancellation, until
+// information_schema.PROCESSLIST no longer lists it.
+func endSession(ctx context.Context, pool sqlRunner, connID uint64) error {
+	kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), followerFenceRestoreTimeout)
+	defer cancel()
+	if _, err := pool.ExecContext(kctx, fmt.Sprintf("KILL CONNECTION %d", connID)); err != nil && !isNoSuchThread(err) {
+		return fmt.Errorf("kill session %d: %w", connID, err)
+	}
+	for {
+		var listed int64
+		err := pool.QueryRowContext(kctx, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ?", connID).Scan(&listed)
+		if err == nil && listed == 0 {
+			return nil
+		}
+		select {
+		case <-kctx.Done():
+			if err == nil {
+				err = kctx.Err()
+			}
+			return fmt.Errorf("session %d not shown gone after KILL: %w", connID, err)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// isNoSuchThread reports MySQL's ER_NO_SUCH_THREAD (1094): the session a
+// KILL names is already gone.
+func isNoSuchThread(err error) bool {
+	var myErr *mysqldriver.MySQLError
+	return errors.As(err, &myErr) && myErr.Number == 1094
+}
+
 // confirmFenceRestored is one bounded, detached attempt to set
 // super_read_only ON and read it back ON through r.
 func confirmFenceRestored(ctx context.Context, r sqlRunner) error {
-	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), FollowerFenceRestoreTimeout)
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), followerFenceRestoreTimeout)
 	defer cancel()
 	setErr := setSuperReadOnly(restoreCtx, r, true)
 	on, readErr := checkSuperReadOnly(restoreCtx, r)

@@ -52,6 +52,13 @@ type fakeKeyringMySQL struct {
 	serverUUID string
 	uuidErr    error
 	uuidCalls  atomic.Int32
+	// anchors are the durable encryption anchors MasterKeyIdentity
+	// reports; nil takes them from coverage, which sets the same flags.
+	anchors *KeyringCoverage
+	// identityAfterCoverage records an identity read made after the
+	// coverage sample in the same tick.
+	coverageRead          atomic.Bool
+	identityAfterCoverage atomic.Bool
 	// keyringPath is the agent's keyring file: a successful rotation
 	// stores INNODBKey-<serverUUID>-<n> there, as MySQL does, unless
 	// rotateStoresNoKey is set.
@@ -69,6 +76,7 @@ func (f *fakeKeyringMySQL) KeyringComponentStatus(context.Context) (*KeyringComp
 
 func (f *fakeKeyringMySQL) EncryptionCoverage(context.Context) (*KeyringCoverage, error) {
 	f.coverageCalls.Add(1)
+	f.coverageRead.Store(true)
 	return f.coverage, f.coverageErr
 }
 
@@ -84,12 +92,23 @@ func (f *fakeKeyringMySQL) RotateInnoDBMasterKey(ctx context.Context) error {
 	return err
 }
 
-func (f *fakeKeyringMySQL) ServerUUID(context.Context) (string, error) {
+func (f *fakeKeyringMySQL) MasterKeyIdentity(context.Context) (masterKeyIdentity, error) {
 	f.uuidCalls.Add(1)
-	if f.uuidErr != nil {
-		return "", f.uuidErr
+	if f.coverageRead.Load() {
+		f.identityAfterCoverage.Store(true)
 	}
-	return f.serverUUID, nil
+	if f.uuidErr != nil {
+		return masterKeyIdentity{}, f.uuidErr
+	}
+	id := masterKeyIdentity{ServerUUID: f.serverUUID}
+	src := f.anchors
+	if src == nil {
+		src = f.coverage
+	}
+	if src != nil {
+		id.RedoLogEncrypted, id.UndoLogEncrypted, id.SystemTablespaceEncrypted = src.RedoLogEncrypted, src.UndoLogEncrypted, src.SystemTablespaceEncrypted
+	}
+	return id, nil
 }
 
 func (f *fakeKeyringMySQL) EncryptSystemTablespace(ctx context.Context) error {

@@ -476,8 +476,8 @@ func TestKeyringAgent_EncryptsSystemTablespaceOnSealedKeyringWithUsableKey(t *te
 
 // --- the verdict's inputs (F2, F8) ----------------------------------
 
-// The verdict rests on reads the tick makes anyway plus SELECT
-// @@server_uuid: one of each per tick, no evidence scan of its own.
+// The verdict adds one cheap read per tick (identity and anchors, no
+// tablespace count) to the reads the tick makes anyway.
 func TestKeyringAgent_MasterKeyVerdictAddsOnlyTheIdentityRead(t *testing.T) {
 	f := newAgentFixture(t, nil)
 	f.mysql.readOnly = true
@@ -490,8 +490,9 @@ func TestKeyringAgent_MasterKeyVerdictAddsOnlyTheIdentityRead(t *testing.T) {
 	}
 }
 
-// The anchor comes from the coverage the tick reads: the mysql
-// tablespace, the redo log or the undo log encrypted. A key of the
+// The anchor comes from the identity read (the fake takes its flags from
+// the coverage fixture): the mysql tablespace, the redo log or the undo
+// log encrypted. A key of the
 // server's own identity is usable whatever the anchors; without one, an
 // unknown anchor leaves the verdict unknown.
 func TestKeyringAgent_MasterKeyVerdictFromCoverage(t *testing.T) {
@@ -529,18 +530,6 @@ func TestKeyringAgent_MasterKeyVerdictFromCoverage(t *testing.T) {
 			}
 		})
 	}
-	t.Run("coverage read fails", func(t *testing.T) {
-		f := newAgentFixture(t, nil)
-		f.mysql.readOnly = true
-		f.mysql.coverageErr = errors.New("timeout")
-		if err := os.WriteFile(f.keyring, donor, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		f.agent.tick(context.Background())
-		if got := f.agent.Snapshot().InnoDBMasterKey; got != nil {
-			t.Fatalf("InnoDBMasterKey = %v without the coverage, want unknown", *got)
-		}
-	})
 }
 
 func fmtVerdict(v *bool) string {
@@ -619,5 +608,52 @@ func TestKeyringAgent_BootstrapLatchResetsOnceTheKeyIsUsable(t *testing.T) {
 	f.agent.tick(context.Background())
 	if got := f.mysql.rotateCalls.Load(); got != 2 {
 		t.Fatalf("rotate calls = %d after the key went missing again, want 2", got)
+	}
+}
+
+// --- review round 2 (R4, R10) ----------------------------------------
+
+// R4: the verdict's identity and anchors come from their own read, made
+// first: a coverage sample that times out (a slow tenant-tablespace count
+// on a large instance) no longer leaves the verdict unknown.
+func TestKeyringAgent_MasterKeyVerdictSurvivesASlowCoverageSample(t *testing.T) {
+	donor := keyringDocument(append(binlogKeys(testServerUUID), innodbKey(testPreviousUUID))...)
+	f := newAgentFixture(t, nil)
+	f.mysql.readOnly = true
+	f.mysql.anchors = noAnchorCoverage(true) // the mysql tablespace is encrypted
+	f.mysql.coverageErr = context.DeadlineExceeded
+	if err := os.WriteFile(f.keyring, donor, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.agent.tick(context.Background())
+	st := f.agent.Snapshot()
+	if st.InnoDBMasterKey == nil || !*st.InnoDBMasterKey || st.ServerUUID != testServerUUID {
+		t.Fatalf("with the coverage sample failing: InnoDBMasterKey=%s ServerUUID=%q, want true and the identity",
+			fmtVerdict(st.InnoDBMasterKey), st.ServerUUID)
+	}
+	if f.mysql.identityAfterCoverage.Load() {
+		t.Fatal("the identity was read after the coverage sample")
+	}
+}
+
+// R10: a failed bootstrap's backoff belongs to the identity it was
+// attempted for: a new server_uuid (a clone) that is still keyless is
+// bootstrapped at once, not after the old identity's retry interval.
+func TestKeyringAgent_BootstrapBackoffResetsOnANewServerUUID(t *testing.T) {
+	f := primaryFixture(t, keyringDocument(binlogKeys(testServerUUID)...))
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	f.agent.now = func() time.Time { return now }
+	f.mysql.rotateErr = errors.New("ERROR 1290")
+	f.agent.tick(context.Background())
+	f.agent.tick(context.Background())
+	if got := f.mysql.rotateCalls.Load(); got != 1 {
+		t.Fatalf("rotate calls = %d within the backoff, want 1", got)
+	}
+	f.mysql.serverUUID = testPreviousUUID
+	f.mysql.rotateErr = nil
+	now = now.Add(time.Second)
+	f.agent.tick(context.Background())
+	if got := f.mysql.rotateCalls.Load(); got != 2 {
+		t.Fatalf("rotate calls = %d after server_uuid changed, want 2", got)
 	}
 }

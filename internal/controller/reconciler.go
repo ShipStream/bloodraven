@@ -1611,7 +1611,10 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 	specHash := ComputeSpecHash(fg, site, secretContentDigest(digestKey, secretInputs), pitr.inputs)
 	pitrCanonical := pitr.inputs.Canonical()
 
-	mutate := func() error {
+	// render renders into deploy. write is false for the paced rollout's
+	// dry run (deploymentTemplateWouldChange), which must not change
+	// anything outside deploy.
+	render := func(write bool) error {
 		// The selector is immutable: a live Deployment with another one
 		// is refused, not updated (workload_selector.go).
 		if mismatch := deploymentSelectorMismatch(deploy, fg, site.Name); mismatch != nil {
@@ -2106,34 +2109,95 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// the ordered update, Recreate and a storage restart). With an
 		// unsealed keyring the new pod starts from the escrow the status
 		// records, so it must hold every key the running pod's does.
-		if running != nil && !equality.Semantic.DeepEqual(running.Spec.Template, deploy.Spec.Template) {
-			// The operator's follower key creation stores a key in that
-			// writable keyring: withdraw the site's request, and wait out
-			// a creation in flight, before the guard samples the running
-			// keyring, so no key appears between the sample and the
-			// write. The encryption reconciler requests it again once the
-			// Deployment is ready on the new template.
-			if fg.Spec.EncryptionEnabled() && deploymentRendersUnsealedKeyring(running) && r.Runner != nil {
-				wctx, cancel := context.WithTimeout(ctx, followerMasterKeyWithdrawTimeout)
-				err := r.Runner.WithdrawFollowerMasterKey(wctx, types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, site.Name)
-				cancel()
-				if err != nil {
-					return &KeyringRollRefusedError{Site: site.Name, Reason: err.Error()}
-				}
-			}
-			if err := r.keyringRollRefusal(ctx, fg, site.Name, running, siteEscrowSecretName(fg, site.Name)); err != nil {
-				return err
-			}
+		if running != nil {
+			return r.guardSiteRoll(ctx, fg, site.Name, running, deploy, write)
 		}
 		return nil
 	}
+	mutate := func() error { return render(true) }
 	// A Deployment another operator release rendered is written only once
 	// the group is admitted to the paced rollout (rollout.go).
-	if done, err := r.gateDeploymentRollout(ctx, fg, site, deploy, mutate, specHash, pitrCanonical, pitr, storageRestart); err != nil || done {
+	if done, err := r.gateDeploymentRollout(ctx, fg, site, deploy, func() error { return render(false) }, specHash, pitrCanonical, pitr, storageRestart); err != nil || done {
 		return err
 	}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, deploy, mutate)
 	return err
+}
+
+// guardSiteRoll decides whether writing next over running, site's
+// Deployment as it is, may go ahead (keyringRollRefusal), and, for a real
+// write (write) that replaces the pod, keeps the operator's follower key
+// creation from storing a key in the running keyring between that decision
+// and the write.
+//
+// The guard runs first, on any template difference. Only when it allows a
+// write that replaces the pod by the operator's own inputs
+// (podReplacingWrite; API-server defaulting makes the live template
+// differ from every render, so a template comparison would call every
+// Recreate pass a roll) is the site's key creation withdrawn and drained,
+// and the guard run again, since a key created before the drain changed
+// the running keyring. A refused roll, a no-op write and the paced
+// rollout's dry run withdraw nothing. The encryption reconciler requests
+// the site again once its Deployment is ready on the new template.
+func (r *MysqlFailoverGroupReconciler) guardSiteRoll(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string,
+	running, next *appsv1.Deployment, write bool) error {
+	replacing := podReplacingWrite(running, next)
+	if !replacing && equality.Semantic.DeepEqual(running.Spec.Template, next.Spec.Template) {
+		return nil
+	}
+	seed := siteEscrowSecretName(fg, site)
+	if err := r.keyringRollRefusal(ctx, fg, site, running, seed); err != nil {
+		return err
+	}
+	if !write || !replacing || !fg.Spec.EncryptionEnabled() || !deploymentRendersUnsealedKeyring(running) || r.Runner == nil {
+		return nil
+	}
+	wctx, cancel := context.WithTimeout(ctx, followerMasterKeyWithdrawTimeout)
+	err := r.Runner.WithdrawFollowerMasterKey(wctx, types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, site)
+	cancel()
+	if err != nil {
+		return &KeyringRollRefusedError{Site: site, Reason: err.Error()}
+	}
+	return r.keyringRollRefusal(ctx, fg, site, running, seed)
+}
+
+// podReplacingWrite reports whether writing next over running replaces
+// the site's pod, judged by the inputs the operator owns: the pod
+// template's spec hash and storage-restart token, the Deployment's PITR
+// render, and the keyring volumes. The template as a whole is not
+// compared: the API server defaults fields the render leaves unset.
+func podReplacingWrite(running, next *appsv1.Deployment) bool {
+	rt, nt := running.Spec.Template.Annotations, next.Spec.Template.Annotations
+	for _, k := range []string{v1beta1.SpecHashAnnotation, v1beta1.StorageRestartAnnotation} {
+		if rt[k] != nt[k] {
+			return true
+		}
+	}
+	if running.Annotations[v1beta1.PITRRenderAnnotation] != next.Annotations[v1beta1.PITRRenderAnnotation] {
+		return true
+	}
+	return keyringVolumeRendering(&running.Spec.Template.Spec) != keyringVolumeRendering(&next.Spec.Template.Spec)
+}
+
+// keyringVolumeRendering summarizes a pod's keyring and keyring-seed
+// volumes: their kind and the escrow Secret each names.
+func keyringVolumeRendering(spec *corev1.PodSpec) string {
+	var out []string
+	for _, v := range spec.Volumes {
+		if v.Name != keyringVolumeName && v.Name != keyringSeedVolumeName {
+			continue
+		}
+		switch {
+		case v.Secret != nil:
+			out = append(out, v.Name+"=secret:"+v.Secret.SecretName)
+		case v.EmptyDir != nil:
+			out = append(out, v.Name+"=emptyDir")
+		default:
+			out = append(out, v.Name+"=other")
+		}
+	}
+	slices.Sort(out)
+	return strings.Join(out, ",")
 }
 
 // mysqlPodImagePullSecrets returns spec.imagePullSecrets as a site's pod

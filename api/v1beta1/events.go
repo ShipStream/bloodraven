@@ -676,7 +676,9 @@ const (
 	// keys. The site is escrowed and sealed again after the clone.
 	EventKeyringUnsealed = "KeyringUnsealed"
 	// A site's keyring was not escrowed within `keyring.escrowTimeout`
-	// (default `10m`) of being unsealed, and the site goes `Failed`. The
+	// (default `10m`) of being unsealed, and the site goes `Failed` (or
+	// stays `Unsealed`, with the timeout in its message, when it records an
+	// earlier escrow and has no unseal reason). The
 	// site stays unsealed and the operator keeps retrying; the message
 	// carries the last reason. See [Keyring not
 	// sealed](/docs/operations/runbooks#keyring-not-sealed).

@@ -10,6 +10,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/state"
@@ -291,8 +292,8 @@ func confirmSuperReadOnly(ctx context.Context, c mysql.Checker) error {
 // followerMasterKeyWindow reports whether this poll leaves room for key
 // creation: exactly one site observed writable, healthy (its last probe
 // answered, no failure counted) and the recorded active site, and no
-// failover, split-brain, fence, re-assert or old-primary recovery decision
-// pending. action is this poll's cross-site evaluation and reasserted
+// failover, split-brain, fence, re-assert or old-primary recovery in
+// progress. action is this poll's cross-site evaluation and reasserted
 // whether it re-asserted the primary.
 func (tm *TopologyManager) followerMasterKeyWindow(action state.CrossSiteAction, reasserted bool) bool {
 	if reasserted || action.SplitBrain || len(action.PromotionCandidates) > 0 || len(action.FenceSites) > 0 {
@@ -326,8 +327,12 @@ func (tm *TopologyManager) followerMasterKeyWindow(action state.CrossSiteAction,
 	if writable != 1 {
 		return false
 	}
+	// An old-primary recovery in progress is a decision still being made
+	// for the group. A settled one (RecoveryBlocked, RecloneRequired)
+	// waits on an administrator or a reclone and excludes only its own
+	// site (followerMasterKeyOwnedElsewhereLocked), not every follower.
 	for _, rec := range tm.recovery {
-		if rec != nil && rec.state != "" {
+		if rec != nil && rec.state == v1beta1.RecoveryStateInProgress {
 			return false
 		}
 	}
@@ -445,13 +450,6 @@ func (tm *TopologyManager) recordFollowerMasterKeyOutcome(name string, res mysql
 	if keyFailed {
 		metrics.KeyringInnoDBMasterKeyCreationsTotal.WithLabelValues(ns, group, name, "failure").Inc()
 		tm.logger.Warn("could not create innodb master key on follower", "site", name, "error", err, "fg", group)
-	}
-	if err != nil && res.Created && !fenceLost {
-		// The key exists, but restoring the session afterwards failed
-		// (the connection was discarded, so nothing leaks): not a failed
-		// creation, and not silent either.
-		tm.logger.Warn("created innodb master key on follower, but the session cleanup failed",
-			"site", name, "error", err, "fg", group)
 	}
 	if fenceLost {
 		tm.logger.Warn("follower super_read_only not restored after master key creation", "site", name, "error", err, "fg", group)

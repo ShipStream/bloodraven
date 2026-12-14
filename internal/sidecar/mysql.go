@@ -583,15 +583,29 @@ func (m *LiveMysql) EncryptSystemTablespace(ctx context.Context) error {
 	return nil
 }
 
-// ServerUUID reads @@server_uuid: with the encryption coverage and the
-// keyring file, all the keyring agent needs for its InnoDB master key
-// verdict.
-func (m *LiveMysql) ServerUUID(ctx context.Context) (string, error) {
+// MasterKeyIdentity reads, in one statement, what the keyring agent's
+// InnoDB master key verdict needs besides the keyring file: the server's
+// identity and its durable encryption anchors (the redo and undo log
+// settings and the `mysql` tablespace's ENCRYPTION, read by name). It
+// never counts tablespaces, so it stays cheap on an instance with many.
+func (m *LiveMysql) MasterKeyIdentity(ctx context.Context) (masterKeyIdentity, error) {
 	var uuid string
-	if err := m.db.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&uuid); err != nil {
-		return "", fmt.Errorf("query server_uuid: %w", err)
+	var redo, undo, sys sql.NullString
+	if err := m.db.QueryRowContext(ctx,
+		"SELECT @@server_uuid, @@innodb_redo_log_encrypt, @@innodb_undo_log_encrypt, "+
+			"(SELECT ENCRYPTION FROM information_schema.INNODB_TABLESPACES WHERE NAME = 'mysql')",
+	).Scan(&uuid, &redo, &undo, &sys); err != nil {
+		return masterKeyIdentity{}, fmt.Errorf("query server identity and encryption anchors: %w", err)
 	}
-	return strings.TrimSpace(uuid), nil
+	id := masterKeyIdentity{
+		ServerUUID:       strings.TrimSpace(uuid),
+		RedoLogEncrypted: mysqlOptionalBool(redo),
+		UndoLogEncrypted: mysqlOptionalBool(undo),
+	}
+	if sys.Valid {
+		id.SystemTablespaceEncrypted = tablespaceEncrypted(sys.String)
+	}
+	return id, nil
 }
 
 // Close closes the underlying database connection.

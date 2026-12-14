@@ -77,13 +77,14 @@ type KeyringAgent struct {
 	// The InnoDB master key bootstrap on the primary (refreshMySQLView).
 	// Only the tick goroutine touches these.
 	//
-	// bootstrapRotated: this process already rotated once to bootstrap
-	// the key of server bootstrapUUID. It does not rotate again for that
-	// identity: a rotation that did not give the server a usable key will
-	// not do so when repeated, and every rotation rewraps the primary's
-	// tablespace keys. The latch (and the backoff) resets when the server
-	// has a usable key or another server_uuid (a clone), each of which
-	// makes a later need a new one.
+	// bootstrapUUID is the server_uuid of the last bootstrap attempt,
+	// failed or not. bootstrapRotated: this process already rotated once
+	// to bootstrap that identity's key. It does not rotate again for it: a
+	// rotation that did not give the server a usable key will not do so
+	// when repeated, and every rotation rewraps the primary's tablespace
+	// keys. Another server_uuid (a clone) resets the latch and the backoff
+	// of a failed attempt, since its need is a new one; a usable key
+	// resets the latch.
 	bootstrapRotated bool
 	bootstrapUUID    string
 	// bootstrapErr is the last failed attempt and bootstrapAttemptAt its
@@ -104,12 +105,13 @@ type KeyringAgent struct {
 // masterKeyEvidence is what the agent knows about the server's InnoDB
 // master key apart from the keyring file: its identity and whether a
 // durable encryption anchor exists (internalmysql.InnoDBMasterKeyUsable).
-// Both come from reads the tick makes anyway, plus SELECT @@server_uuid:
-// no scan of its own.
+// Both come from one cheap read (MasterKeyIdentity), made first in each
+// tick under its own bound, so the coverage sample (which counts every
+// tenant's tablespaces) cannot starve it.
 type masterKeyEvidence struct {
 	serverUUID string
 	// anchor: the `mysql` tablespace, the redo log or the undo log is
-	// encrypted. Nil when the coverage read failed or is incomplete.
+	// encrypted. Nil when the server did not report the log settings.
 	anchor *bool
 	// at is when the tick read it. A verdict paired with evidence older
 	// than masterKeyEvidenceMaxAge polls is not reported: a restart since
@@ -248,8 +250,23 @@ type keyringQuerier interface {
 	RotateInnoDBMasterKey(ctx context.Context) error
 	EncryptSystemTablespace(ctx context.Context) error
 	IsReadOnly(ctx context.Context) (bool, error)
-	ServerUUID(ctx context.Context) (string, error)
+	MasterKeyIdentity(ctx context.Context) (masterKeyIdentity, error)
 }
+
+// masterKeyIdentity is the one read the InnoDB master key verdict needs
+// from MySQL besides the keyring file: the server's identity and the
+// durable encryption anchors (internalmysql.InnoDBMasterKeyEvidence's
+// EncryptionInUse). A flag is nil when MySQL did not report it; a missing
+// `mysql` tablespace row is not encrypted.
+type masterKeyIdentity struct {
+	ServerUUID                string
+	RedoLogEncrypted          *bool
+	UndoLogEncrypted          *bool
+	SystemTablespaceEncrypted *bool
+}
+
+// masterKeyIdentityTimeout bounds MasterKeyIdentity on its own.
+const masterKeyIdentityTimeout = 2 * time.Second
 
 // escrowRequest is the POST body the agent sends to the operator.
 // Wire-compatible with controller.KeyringEscrowRequest.
@@ -387,35 +404,31 @@ func (a *KeyringAgent) observeKeyringFileLocked(raw []byte, err error) string {
 	return digest
 }
 
-// storeEvidenceLocked records what this tick read about the server: its
-// identity (uuidErr is that read's failure) and the encryption coverage
-// (nil when it could not be read). A failed identity read forgets the
-// evidence and the reported server_uuid: the server may have restarted
-// with another server_uuid (a clone does that), so the verdict becomes
-// unknown instead of resting on the old identity. Callers hold a.mu.
-func (a *KeyringAgent) storeEvidenceLocked(uuid string, uuidErr error, cov *KeyringCoverage) {
-	if uuidErr != nil || uuid == "" {
+// storeEvidenceLocked records what this tick read about the server
+// (MasterKeyIdentity, err its failure). A failed read forgets the evidence
+// and the reported server_uuid: the server may have restarted with
+// another server_uuid (a clone does that), so the verdict becomes unknown
+// instead of resting on the old identity. Callers hold a.mu.
+func (a *KeyringAgent) storeEvidenceLocked(id masterKeyIdentity, err error) {
+	if err != nil || id.ServerUUID == "" {
 		a.evidence = nil
 		a.status.ServerUUID = ""
 		return
 	}
-	a.evidence = &masterKeyEvidence{serverUUID: uuid, anchor: durableEncryptionAnchor(cov), at: a.clock()}
-	a.status.ServerUUID = uuid
+	a.evidence = &masterKeyEvidence{serverUUID: id.ServerUUID, anchor: durableEncryptionAnchor(id), at: a.clock()}
+	a.status.ServerUUID = id.ServerUUID
 }
 
-// durableEncryptionAnchor reports whether the coverage shows a durable
+// durableEncryptionAnchor reports whether the server has a durable
 // encryption anchor (the `mysql` tablespace, the redo log or the undo log
 // encrypted; internalmysql.InnoDBMasterKeyEvidence.EncryptionInUse). Nil
 // when it cannot tell. A missing `mysql` tablespace row counts as not
-// encrypted, as EncryptionCoverage reports it.
-func durableEncryptionAnchor(cov *KeyringCoverage) *bool {
-	if cov == nil {
-		return nil
-	}
-	if isTrue(cov.SystemTablespaceEncrypted) || isTrue(cov.RedoLogEncrypted) || isTrue(cov.UndoLogEncrypted) {
+// encrypted.
+func durableEncryptionAnchor(id masterKeyIdentity) *bool {
+	if isTrue(id.SystemTablespaceEncrypted) || isTrue(id.RedoLogEncrypted) || isTrue(id.UndoLogEncrypted) {
 		return new(true)
 	}
-	if cov.RedoLogEncrypted == nil || cov.UndoLogEncrypted == nil {
+	if id.RedoLogEncrypted == nil || id.UndoLogEncrypted == nil {
 		return nil
 	}
 	return new(false)
@@ -577,6 +590,18 @@ func (a *KeyringAgent) refreshMySQLView(ctx context.Context) error {
 	if a.mysql == nil {
 		return nil
 	}
+	// The InnoDB master key verdict's own read comes first, under its own
+	// bound: identity and durable anchors in one cheap query. The keyring
+	// file then says whether the server's own key is there. Reading it
+	// after the coverage sample, under the same deadline, let a slow
+	// tenant-tablespace count leave the verdict unknown on every tick.
+	idCtx, idCancel := context.WithTimeout(ctx, masterKeyIdentityTimeout)
+	id, idErr := a.mysql.MasterKeyIdentity(idCtx)
+	idCancel()
+	if idErr != nil {
+		idErr = fmt.Errorf("innodb master key evidence: %w", idErr)
+	}
+
 	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -590,26 +615,19 @@ func (a *KeyringAgent) refreshMySQLView(ctx context.Context) error {
 		cov = nil
 	}
 
-	// The InnoDB master key verdict needs only the server's identity on
-	// top of what was just read: the coverage says whether a durable
-	// anchor exists, and the keyring file says whether the server's own
-	// key is there.
-	uuid, uuidErr := a.mysql.ServerUUID(qCtx)
-	if uuidErr != nil {
-		uuidErr = fmt.Errorf("innodb master key evidence: %w", uuidErr)
-	}
-
 	a.mu.Lock()
 	a.status.Component = comp
 	a.status.Coverage = cov
-	a.storeEvidenceLocked(uuid, uuidErr, cov)
+	a.storeEvidenceLocked(id, idErr)
 	a.mu.Unlock()
 	masterKey := a.readMasterKeyVerdict()
-	viewErr := errors.Join(err, coverageErr, uuidErr)
+	viewErr := errors.Join(idErr, err, coverageErr)
 
-	// The bootstrap latch is per server identity and per need: a usable
-	// key or another server_uuid (a clone) makes a later need new.
-	if a.bootstrapRotated && ((masterKey != nil && *masterKey) || (uuid != "" && uuid != a.bootstrapUUID)) {
+	// The bootstrap state is per server identity: another server_uuid (a
+	// clone) starts it over, whether the last attempt rotated or failed.
+	// A usable key ends the need, so a later one is new.
+	if (id.ServerUUID != "" && a.bootstrapUUID != "" && id.ServerUUID != a.bootstrapUUID) ||
+		(a.bootstrapRotated && masterKey != nil && *masterKey) {
 		a.bootstrapRotated = false
 		a.bootstrapUUID = ""
 		a.bootstrapErr = nil
@@ -708,6 +726,11 @@ func (a *KeyringAgent) bootstrapInnoDBMasterKey(ctx context.Context) error {
 		return a.bootstrapErr
 	}
 	a.bootstrapAttemptAt = a.clock()
+	a.mu.Lock()
+	if a.evidence != nil {
+		a.bootstrapUUID = a.evidence.serverUUID
+	}
+	a.mu.Unlock()
 	writeCtx, writeCancel := context.WithTimeout(ctx, 30*time.Second)
 	err := a.mysql.RotateInnoDBMasterKey(writeCtx)
 	writeCancel()
@@ -718,11 +741,6 @@ func (a *KeyringAgent) bootstrapInnoDBMasterKey(ctx context.Context) error {
 	}
 	a.bootstrapErr = nil
 	a.bootstrapRotated = true
-	a.mu.Lock()
-	if a.evidence != nil {
-		a.bootstrapUUID = a.evidence.serverUUID
-	}
-	a.mu.Unlock()
 
 	// The post-condition, read again from the file: a rotation changes
 	// neither the identity nor the anchors. An unknown answer is judged

@@ -461,16 +461,19 @@ func (r *MysqlFailoverGroupReconciler) advanceUnsealedSite(
 	}
 	if !ready {
 		site.Message = "waiting for the Deployment to roll onto the writable keyring rendering"
+		keepEscrowTimeout(fg, site, prior)
 		return true, nil
 	}
 
 	live, err := fetch(ctx, fg, site.Name)
 	if err != nil {
 		site.Message = fmt.Sprintf("waiting for sidecar: %v", err)
+		keepEscrowTimeout(fg, site, prior)
 		return true, nil
 	}
 	if !live.Enabled {
 		site.Message = "sidecar reports encryption disabled; waiting for the pod to roll onto the encrypted rendering"
+		keepEscrowTimeout(fg, site, prior)
 		return true, nil
 	}
 	if live.Digest == "" {
@@ -656,12 +659,20 @@ func (r *MysqlFailoverGroupReconciler) advanceEscrowedSite(
 			// (RotateDone), which stores a key of the server's own
 			// identity, and rewinding it would wait for a rotation away
 			// from the escrow it has just recorded.
-			if err == nil && live.Enabled && site.UnsealReason != v1beta1.UnsealReasonRotation {
+			// Without a sidecar to ask (no live pod, a probe that
+			// fails), the recorded escrow is judged on its bytes alone,
+			// as for a sidecar that predates the verdict: sealing must
+			// not wait for a probe to be skipped.
+			if site.UnsealReason != v1beta1.UnsealReasonRotation {
+				gateLive := live
+				if err != nil || !live.Enabled {
+					gateLive = &mysql.KeyringStatus{}
+				}
 				escrowed, err := r.escrowedKeyringBytes(ctx, fg.Namespace, site.KeyringSecret)
 				if err != nil {
 					return false, err
 				}
-				if ok, why := innodbMasterKeyGate(live, escrowed); !ok {
+				if ok, why := innodbMasterKeyGate(gateLive, escrowed); !ok {
 					if site.Name != fg.Status.ActiveSite {
 						pass.requestFollowerKey(site.Name)
 					}
@@ -842,6 +853,19 @@ func (r *MysqlFailoverGroupReconciler) escrowedKeyringBytes(ctx context.Context,
 // escrowTimedOutPrefix starts the message of a site past
 // keyring.escrowTimeout (checkEscrowDeadline).
 const escrowTimedOutPrefix = "keyring not escrowed within "
+
+// keepEscrowTimeout keeps the timeout marker on a site the deadline kept
+// Unsealed (checkEscrowDeadline) through a waiting message that does not
+// check the deadline (a Deployment rolling, a sidecar briefly
+// unreachable): escrowDeadline dedupes its Warning on that marker, so
+// losing it for one pass would raise the same timeout again.
+func keepEscrowTimeout(fg *v1beta1.MysqlFailoverGroup, site *v1beta1.SiteEncryptionStatus, prior string) {
+	if site.Phase == v1beta1.KeyringPhaseFailed || !strings.HasPrefix(prior, escrowTimedOutPrefix) ||
+		strings.HasPrefix(site.Message, escrowTimedOutPrefix) {
+		return
+	}
+	site.Message = fmt.Sprintf(escrowTimedOutPrefix+"%s: %s", fg.Spec.EscrowTimeout(), site.Message)
+}
 
 // escrowDeadline applies checkEscrowDeadline and records the Warning
 // KeyringEscrowTimedOut once per timeout: when it flips the site to

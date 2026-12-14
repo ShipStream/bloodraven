@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const (
@@ -215,6 +216,14 @@ type mkServer struct {
 
 	// fail injects an error for a statement (nil: run it).
 	fail func(stmt string) error
+	// failAfter injects an error after the statement took effect, as a
+	// statement whose client gave up while the server ran it.
+	failAfter func(stmt string) error
+	// alive lists the open sessions by id; a KILL ends one unless
+	// killIgnored. nextID numbers new sessions from 1.
+	alive       map[uint64]bool
+	nextID      uint64
+	killIgnored bool
 	// onExec runs before a statement executes, with its context.
 	onExec func(ctx context.Context, stmt string)
 
@@ -262,20 +271,33 @@ func (s *mkServer) conn(t *testing.T) (*sql.DB, *sql.Conn) {
 
 type mkConnector struct{ s *mkServer }
 
-func (c mkConnector) Connect(context.Context) (driver.Conn, error) { return &mkConn{s: c.s}, nil }
-func (c mkConnector) Driver() driver.Driver                        { return mkDriver{} }
+func (c mkConnector) Connect(context.Context) (driver.Conn, error) {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	c.s.nextID++
+	if c.s.alive == nil {
+		c.s.alive = map[uint64]bool{}
+	}
+	c.s.alive[c.s.nextID] = true
+	return &mkConn{s: c.s, id: c.s.nextID}, nil
+}
+func (c mkConnector) Driver() driver.Driver { return mkDriver{} }
 
 type mkDriver struct{}
 
 func (mkDriver) Open(string) (driver.Conn, error) { return nil, errors.New("use the connector") }
 
-type mkConn struct{ s *mkServer }
+type mkConn struct {
+	s  *mkServer
+	id uint64
+}
 
 func (c *mkConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unexpected Prepare") }
 func (c *mkConn) Begin() (driver.Tx, error)           { return nil, errors.New("unexpected Begin") }
 func (c *mkConn) Close() error {
 	c.s.mu.Lock()
 	c.s.connsClosed++
+	delete(c.s.alive, c.id)
 	c.s.mu.Unlock()
 	return nil
 }
@@ -309,8 +331,6 @@ func (c *mkConn) ExecContext(ctx context.Context, stmt string, _ []driver.NamedV
 		s.superReadOnly = false
 	case mkDisableLogging:
 		s.sqlLogBin = false
-	case mkRestoreLogging:
-		s.sqlLogBin = true
 	case "ALTER INSTANCE ROTATE INNODB MASTER KEY":
 		if s.superReadOnly {
 			return nil, errors.New("Error 1290 (HY000): The MySQL server is running with the --super-read-only option")
@@ -320,7 +340,19 @@ func (c *mkConn) ExecContext(ctx context.Context, stmt string, _ []driver.NamedV
 		}
 		s.ownKeys++
 	default:
+		var id uint64
+		if _, err := fmt.Sscanf(stmt, "KILL CONNECTION %d", &id); err == nil {
+			if !s.killIgnored {
+				delete(s.alive, id)
+			}
+			break
+		}
 		return nil, fmt.Errorf("unexpected statement %q", stmt)
+	}
+	if s.failAfter != nil {
+		if err := s.failAfter(stmt); err != nil {
+			return nil, err
+		}
 	}
 	return driver.RowsAffected(0), nil
 }
@@ -364,6 +396,19 @@ func (c *mkConn) QueryContext(ctx context.Context, q string, args []driver.Named
 		return &mkRows{cols: 1, rows: [][]driver.Value{{s.ownKeys}}}, nil
 	case q == "SELECT @@super_read_only":
 		return &mkRows{cols: 1, rows: [][]driver.Value{{b(s.superReadOnly)}}}, nil
+	case q == "SELECT CONNECTION_ID()":
+		return &mkRows{cols: 1, rows: [][]driver.Value{{int64(c.id)}}}, nil
+	case strings.Contains(q, "information_schema.PROCESSLIST"):
+		var id uint64
+		if len(args) == 1 {
+			switch v := args[0].Value.(type) {
+			case int64:
+				id = uint64(v)
+			case uint64:
+				id = v
+			}
+		}
+		return &mkRows{cols: 1, rows: [][]driver.Value{{b(s.alive[id])}}}, nil
 	}
 	return nil, fmt.Errorf("unexpected query %q", q)
 }
@@ -483,14 +528,15 @@ func connDiscarded(s *mkServer, conn *sql.Conn) bool {
 // and a short lock wait, then both restored.
 const (
 	mkDisableLogging = "SET SESSION sql_log_bin = 0, lock_wait_timeout = 2"
-	mkRestoreLogging = "SET SESSION sql_log_bin = 1, lock_wait_timeout = DEFAULT"
 )
 
+// The session is prepared before the fence comes down, the fence is
+// restored right after the key statement, and the session is never set
+// back: its connection is discarded (R3).
 var mkCreateUnderFence = []string{
-	"SET GLOBAL super_read_only = OFF",
 	mkDisableLogging,
+	"SET GLOBAL super_read_only = OFF",
 	"ALTER INSTANCE ROTATE INNODB MASTER KEY",
-	mkRestoreLogging,
 	"SET GLOBAL super_read_only = ON",
 }
 
@@ -517,8 +563,8 @@ func TestEnsureFollowerInnoDBMasterKey_LiftsAndRestoresTheFence(t *testing.T) {
 	if !s.superReadOnly || !s.readOnly || s.ownKeys != 1 {
 		t.Errorf("server after: sro=%v ro=%v keys=%d", s.superReadOnly, s.readOnly, s.ownKeys)
 	}
-	if connDiscarded(s, conn) {
-		t.Error("a connection with sql_log_bin restored was discarded")
+	if !connDiscarded(s, conn) {
+		t.Error("the session left at sql_log_bin=0 went back to the pool")
 	}
 }
 
@@ -531,7 +577,7 @@ func TestEnsureFollowerInnoDBMasterKey_NoFenceToLift(t *testing.T) {
 	if err != nil || !res.Created || res.FenceLifted || res.FenceRestored {
 		t.Fatalf("result = %+v, %v", res, err)
 	}
-	want := []string{mkDisableLogging, "ALTER INSTANCE ROTATE INNODB MASTER KEY", mkRestoreLogging}
+	want := []string{mkDisableLogging, "ALTER INSTANCE ROTATE INNODB MASTER KEY"}
 	if got := s.writes(); !slices.Equal(got, want) {
 		t.Fatalf("statements = %q, want %q", got, want)
 	}
@@ -573,7 +619,7 @@ func TestEnsureFollowerInnoDBMasterKey_WritesNothing(t *testing.T) {
 	}
 }
 
-// A failed rotation still restores sql_log_bin and the fence.
+// A failed rotation still restores the fence.
 func TestEnsureFollowerInnoDBMasterKey_RotationFailureRestores(t *testing.T) {
 	s := newMKServer()
 	s.fail = func(stmt string) error {
@@ -592,8 +638,8 @@ func TestEnsureFollowerInnoDBMasterKey_RotationFailureRestores(t *testing.T) {
 	if got := s.writes(); !slices.Equal(got, mkCreateUnderFence) {
 		t.Fatalf("statements = %q", got)
 	}
-	if connDiscarded(s, conn) {
-		t.Error("connection discarded although sql_log_bin was restored")
+	if !connDiscarded(s, conn) {
+		t.Error("the session left at sql_log_bin=0 went back to the pool")
 	}
 }
 
@@ -608,12 +654,12 @@ func TestEnsureFollowerInnoDBMasterKey_CancelledContextStillRestores(t *testing.
 			cancel()
 		}
 	}
-	res, err, _ := runEnsure(t, s, ctx)
+	res, err, conn := runEnsure(t, s, ctx)
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrFenceNotRestored) {
 		t.Fatalf("err = %v", err)
 	}
-	if !res.FenceRestored || !s.superReadOnly || !s.sqlLogBin {
-		t.Fatalf("result = %+v; server sro=%v sql_log_bin=%v", res, s.superReadOnly, s.sqlLogBin)
+	if !res.FenceRestored || !s.superReadOnly || !connDiscarded(s, conn) {
+		t.Fatalf("result = %+v; server sro=%v", res, s.superReadOnly)
 	}
 }
 
@@ -676,58 +722,110 @@ func mkCount(stmts []string, want string) int {
 	return n
 }
 
-// A failed lift may still have landed: the fence is restored, and
-// nothing else runs.
-func TestEnsureFollowerInnoDBMasterKey_LiftFailureRestores(t *testing.T) {
+// R2: a lift that returned an error may have landed, and may still land
+// after a restore read back ON. The lifting session is KILLed from a
+// fresh connection and shown gone before super_read_only is set ON and
+// read back; no key statement runs.
+func TestEnsureFollowerInnoDBMasterKey_UnknownLiftEndsTheSessionFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		applied bool
+	}{{"the lift never ran", false}, {"the lift ran and the client gave up", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newMKServer()
+			lift := func(stmt string) error {
+				if stmt == "SET GLOBAL super_read_only = OFF" {
+					return errors.New("i/o timeout")
+				}
+				return nil
+			}
+			if tc.applied {
+				s.failAfter = lift
+			} else {
+				s.fail = lift
+			}
+			res, err, conn := runEnsure(t, s, context.Background())
+			if err == nil || errors.Is(err, ErrFenceNotRestored) {
+				t.Fatalf("err = %v, want the lift's error with the fence restored", err)
+			}
+			if res.Created || !res.FenceLifted || !res.FenceRestored || !s.superReadOnly {
+				t.Fatalf("result = %+v, sro=%v", res, s.superReadOnly)
+			}
+			want := []string{mkDisableLogging, "SET GLOBAL super_read_only = OFF", "KILL CONNECTION 1", "SET GLOBAL super_read_only = ON"}
+			if got := s.writes(); !slices.Equal(got, want) {
+				t.Fatalf("statements = %q, want %q", got, want)
+			}
+			stmts := s.statements()
+			kill, check, on := slices.Index(stmts, "KILL CONNECTION 1"), -1, slices.Index(stmts, "SET GLOBAL super_read_only = ON")
+			for i, st := range stmts {
+				if strings.Contains(st, "PROCESSLIST") {
+					check = i
+				}
+			}
+			if !(kill < check && check < on) {
+				t.Fatalf("statements = %q, want KILL, then the PROCESSLIST check, then ON", stmts)
+			}
+			if !connDiscarded(s, conn) {
+				t.Error("the lifting session went back to the pool")
+			}
+		})
+	}
+}
+
+// R2: when the lifting session cannot be shown gone, a restore that reads
+// ON is not final: ErrFenceNotRestored keeps the caller's obligation. The
+// ON is still attempted.
+func TestEnsureFollowerInnoDBMasterKey_UnknownLiftSessionNotGone(t *testing.T) {
+	restore := followerFenceRestoreTimeout
+	followerFenceRestoreTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { followerFenceRestoreTimeout = restore })
 	s := newMKServer()
-	s.fail = func(stmt string) error {
+	s.killIgnored = true
+	s.failAfter = func(stmt string) error {
 		if stmt == "SET GLOBAL super_read_only = OFF" {
-			return errors.New("timeout")
+			return errors.New("i/o timeout")
 		}
 		return nil
 	}
 	res, err, _ := runEnsure(t, s, context.Background())
-	if err == nil || errors.Is(err, ErrFenceNotRestored) {
-		t.Fatalf("err = %v", err)
+	if !errors.Is(err, ErrFenceNotRestored) || res.FenceRestored {
+		t.Fatalf("result = %+v, err = %v; want ErrFenceNotRestored", res, err)
 	}
-	if res.Created || !res.FenceLifted || !res.FenceRestored {
-		t.Fatalf("result = %+v", res)
-	}
-	want := []string{"SET GLOBAL super_read_only = OFF", "SET GLOBAL super_read_only = ON"}
-	if got := s.writes(); !slices.Equal(got, want) {
-		t.Fatalf("statements = %q, want %q", got, want)
+	if !s.superReadOnly {
+		t.Error("super_read_only was not set back ON at all")
 	}
 }
 
-// A session whose sql_log_bin could not be restored must not go back to
-// the pool, where a later statement would silently stop replicating. The
-// fence is restored on it first: discarding the connection closes it, and
-// a restore attempted after that could only fail.
-func TestEnsureFollowerInnoDBMasterKey_SQLLogBinRestoreFailure(t *testing.T) {
+// R3: the fence is restored right after the key statement and the
+// session is not set back, so a server that answers nothing delays the
+// caller by its own bound plus two restore attempts at most.
+func TestEnsureFollowerInnoDBMasterKey_ElapsedBudget(t *testing.T) {
+	const unit = 200 * time.Millisecond
+	restore := followerFenceRestoreTimeout
+	followerFenceRestoreTimeout = unit
+	t.Cleanup(func() { followerFenceRestoreTimeout = restore })
 	s := newMKServer()
-	s.fail = func(stmt string) error {
-		if stmt == mkRestoreLogging {
-			return errors.New("Error 1227")
+	s.onExec = func(ctx context.Context, stmt string) {
+		if stmt == "ALTER INSTANCE ROTATE INNODB MASTER KEY" || stmt == "SET GLOBAL super_read_only = ON" || strings.HasPrefix(stmt, "SET SESSION") && stmt != mkDisableLogging {
+			<-ctx.Done()
 		}
-		return nil
 	}
-	res, err, conn := runEnsure(t, s, context.Background())
-	if err == nil || !strings.Contains(err.Error(), "restore sql_log_bin") {
-		t.Fatalf("err = %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), unit)
+	defer cancel()
+	start := time.Now()
+	res, err, _ := runEnsure(t, s, ctx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, ErrFenceNotRestored) || res.Created {
+		t.Fatalf("result = %+v, err = %v", res, err)
 	}
-	if errors.Is(err, ErrFenceNotRestored) || !res.FenceRestored || !s.superReadOnly {
-		t.Fatalf("fence not restored: result %+v, err %v, sro=%v", res, err, s.superReadOnly)
-	}
-	if !res.Created {
-		t.Errorf("result = %+v, want Created", res)
-	}
-	if !connDiscarded(s, conn) {
-		t.Error("the connection left at sql_log_bin=0 was kept for reuse")
+	if budget := 3*unit + unit*3/5; elapsed > budget {
+		t.Fatalf("took %v, want at most %v (the caller's bound and two restore attempts)", elapsed, budget)
 	}
 }
 
 // A failure to turn binary logging off leaves the session state unknown:
-// the rotation does not run and the connection is discarded.
+// the fence is never lowered, the rotation does not run, and the
+// connection is discarded.
 func TestEnsureFollowerInnoDBMasterKey_SQLLogBinDisableFailure(t *testing.T) {
 	s := newMKServer()
 	s.fail = func(stmt string) error {
@@ -737,11 +835,11 @@ func TestEnsureFollowerInnoDBMasterKey_SQLLogBinDisableFailure(t *testing.T) {
 		return nil
 	}
 	res, err, conn := runEnsure(t, s, context.Background())
-	if err == nil || res.Created || !res.FenceRestored {
-		t.Fatalf("result = %+v, err = %v", res, err)
+	if err == nil || res.Created || res.FenceLifted || !s.superReadOnly {
+		t.Fatalf("result = %+v, err = %v, sro=%v", res, err, s.superReadOnly)
 	}
-	if slices.Contains(s.writes(), "ALTER INSTANCE ROTATE INNODB MASTER KEY") {
-		t.Fatal("rotated with binary logging possibly on")
+	if got := s.writes(); !slices.Equal(got, []string{mkDisableLogging}) {
+		t.Fatalf("statements = %q, want only the failed SET", got)
 	}
 	if !connDiscarded(s, conn) {
 		t.Error("the connection with an unknown sql_log_bin was kept for reuse")

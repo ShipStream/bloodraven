@@ -331,8 +331,8 @@ func (m *daemonFakeMySQL) EncryptionCoverage(context.Context) (*KeyringCoverage,
 func (m *daemonFakeMySQL) KeyringComponentStatus(context.Context) (*KeyringComponentStatus, error) {
 	return &KeyringComponentStatus{}, nil
 }
-func (m *daemonFakeMySQL) ServerUUID(context.Context) (string, error) {
-	return "", nil
+func (m *daemonFakeMySQL) MasterKeyIdentity(context.Context) (masterKeyIdentity, error) {
+	return masterKeyIdentity{}, nil
 }
 
 func daemonGet(t *testing.T, base, path string) (int, []byte) {
