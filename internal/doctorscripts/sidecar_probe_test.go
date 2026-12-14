@@ -46,6 +46,60 @@ func TestSidecarProbeKeyringCoverageAbsentIsNotReported(t *testing.T) {
 	}
 }
 
+// sidecar-probe.sh keyring summarizes the InnoDB master key verdict
+// (#175). A status without it (the sidecar could not tell, or predates the
+// field) is "not-reported", never false; a false verdict on a sealed site
+// points at the repair, on an unsealed one at the seal gate.
+func TestSidecarProbeKeyringInnoDBMasterKey(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not on PATH")
+	}
+	for _, tc := range []struct {
+		name, body, want, reject string
+	}{
+		{
+			name: "usable",
+			body: `{"enabled":true,"present":true,"serverUUID":"uuid-a","innodbMasterKey":true,"component":{"readOnly":true}}`,
+			want: "innodbMasterKey: true serverUUID=uuid-a\n",
+		},
+		{
+			name:   "sealed without a key",
+			body:   `{"enabled":true,"present":true,"serverUUID":"uuid-a","innodbMasterKey":false,"component":{"readOnly":true}}`,
+			want:   "innodbMasterKey: false serverUUID=uuid-a (sealed without a usable InnoDB master key",
+			reject: "not sealed until",
+		},
+		{
+			name:   "held unsealed without a key",
+			body:   `{"enabled":true,"present":true,"serverUUID":"uuid-a","innodbMasterKey":false,"component":{"readOnly":false}}`,
+			want:   "innodbMasterKey: false serverUUID=uuid-a (not sealed until it has one",
+			reject: "sealed without a usable",
+		},
+		{
+			name:   "not reported",
+			body:   `{"enabled":true,"present":true,"component":{"readOnly":true}}`,
+			want:   "innodbMasterKey: not-reported serverUUID=not-reported\n",
+			reject: "innodbMasterKey: false",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRuleEnv(t)
+			e.rule(t, "get pods -n orders -l app.kubernetes.io/instance=lion -o jsonpath=*", "mysql-lion-dc1-0", false)
+			e.rule(t, "get pod mysql-lion-dc1-0 -n orders -o jsonpath=*", "sidecar", false)
+			e.rule(t, "exec -n orders mysql-lion-dc1-0 -c sidecar -- wget *", tc.body, false)
+			out, err := e.run(t, scriptPath("sidecar-probe.sh"), "-n", "orders", "lion", "keyring")
+			if err != nil {
+				t.Fatalf("sidecar-probe.sh failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("output lacks %q:\n%s", tc.want, out)
+			}
+			if tc.reject != "" && strings.Contains(out, tc.reject) {
+				t.Errorf("output contains %q:\n%s", tc.reject, out)
+			}
+		})
+	}
+}
+
 // sidecar-probe.sh archiver prints the raw /archiver/status and summarizes
 // its tail block (#264). A status without the block (no scan has read the
 // binlog index yet, or an older sidecar) is "not reported", never Drained.

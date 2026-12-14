@@ -85,6 +85,23 @@ spec:
               MySQL only encrypts data written after default_table_encryption takes effect;
               pre-existing tables need ALTER TABLE ... ENCRYPTION='Y'.
             runbook_url: https://bloodraven.dev/docs/configuration/encryption-at-rest#coverage
+        - alert: BloodravenKeyringMissingInnoDBMasterKey
+          # A sealed site without a usable InnoDB master key: its first
+          # encrypted DDL fails (ERROR 3185 on a primary, a stopped applier
+          # with error 1533 on a replica). Only possible with
+          # coverage.redoLog and coverage.undoLog both off, on a site
+          # sealed before the operator checked for the key.
+          expr: max by (namespace, group, site) (bloodraven_keyring_innodb_master_key_missing) == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Bloodraven site {{ $labels.site }} is sealed without an InnoDB master key
+            description: >-
+              Site {{ $labels.site }} of {{ $labels.namespace }}/{{ $labels.group }} cannot store an
+              InnoDB master key in its sealed keyring, so the first encrypted DDL there fails. Rotate
+              its keyring (replicas first, then a planned failover and the former primary).
+            runbook_url: https://bloodraven.dev/docs/configuration/encryption-at-rest#sealed-site-without-an-innodb-master-key
         # --- paced rollouts ----------------------------------------------
         # Paced rollout of a pod change that an operator release causes
         # (chart value rollout.pacing). The rules are inert while nothing

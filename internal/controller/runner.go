@@ -220,6 +220,11 @@ type TopologyManagerRunner struct {
 	// registration. Taken before mu. See ReserveKeyringRotation.
 	reservationMu        sync.Mutex
 	rotationReservations map[types.NamespacedName][]string
+	// followerMasterKeySites is each group's set of followers the
+	// encryption reconciler holds unsealed for a missing InnoDB master key
+	// (SetFollowerMasterKeySites), handed to every manager the group
+	// starts. Guarded by mu; removed when the group is deleted.
+	followerMasterKeySites map[types.NamespacedName][]string
 	// startFailures tracks groups whose topology manager failed to start,
 	// and lastStartWarning when each was last warned about; both drive the
 	// rate-limited TopologyManagerStartFailed Event. Guarded by mu.
@@ -866,6 +871,11 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 	for nn := range r.retiredTopologyState {
 		if _, ok := seen[nn]; !ok && r.managers[nn] == nil {
 			delete(r.retiredTopologyState, nn)
+		}
+	}
+	for nn := range r.followerMasterKeySites {
+		if _, ok := seen[nn]; !ok {
+			delete(r.followerMasterKeySites, nn)
 		}
 	}
 	for nn := range r.plannedClaims {
@@ -2296,6 +2306,7 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 		}
 	}
 	WireRegisteredManager(mt.tm, w)
+	mt.tm.SetFollowerMasterKeySites(r.followerMasterKeySites[nn])
 	r.managers[nn] = mt
 	delete(r.retiredTopologyState, nn)
 }

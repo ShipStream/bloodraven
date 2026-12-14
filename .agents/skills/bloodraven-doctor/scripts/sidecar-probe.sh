@@ -151,6 +151,31 @@ summarize_keyring_coverage() {
         end' 2>/dev/null || true
 }
 
+# The /keyring/status innodbMasterKey verdict: whether MySQL has an InnoDB
+# master key it can keep using once the keyring is sealed (issue #175), and
+# serverUUID, the server it was computed for. Absent when the sidecar could
+# not tell (MySQL never answered, unreadable keyring file) or predates the
+# field: "not reported", never false.
+summarize_keyring_master_key() {
+    command -v jq >/dev/null 2>&1 || return 0
+    local body
+    body=$(printf '%s\n' "$1" | sed '/^(HTTP [0-9]*)$/d')
+    printf '%s\n' "$body" | jq -r '
+        if type != "object" then empty
+        elif .enabled != true then empty
+        else "   innodbMasterKey: "
+            + (if has("innodbMasterKey") then (.innodbMasterKey | tostring) else "not-reported" end)
+            + " serverUUID=" + (.serverUUID // "not-reported")
+            + (if .innodbMasterKey == false then
+                (if (.component.readOnly // false) then
+                    " (sealed without a usable InnoDB master key: the first encrypted DDL fails here; see playbook 3, \"Sealed site without an InnoDB master key\")"
+                 else
+                    " (not sealed until it has one: the sidecar creates it on the primary, the operator on a replica)"
+                 end)
+               else "" end)
+        end' 2>/dev/null || true
+}
+
 # The /archiver/status tail block says what the last scan decided about the
 # sealed binlogs the site still has to archive: Drained, Pending or Blocked
 # (with a reason). A read-only site archives only the tail of its last
@@ -233,6 +258,7 @@ for pod in $PODS; do
         echo "$RESULT"
         if [[ "$ENDPOINT" == "keyring" ]]; then
             summarize_keyring_coverage "$RESULT"
+            summarize_keyring_master_key "$RESULT"
         fi
         if [[ "$ENDPOINT" == "archiver" ]]; then
             summarize_archiver_tail "$RESULT"

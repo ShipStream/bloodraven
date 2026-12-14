@@ -53,6 +53,25 @@ func liveKeyring(digest string, readOnly bool) *internalmysql.KeyringStatus {
 	}
 }
 
+// defaultCoverageKeyring is a component_keyring_file document as a site
+// under the default coverage holds it from its first start: redo and undo
+// log encryption make InnoDB create INNODBKey-<server_uuid>-1, and binary
+// log encryption adds the replication key. tag stands in for the
+// server_uuid and makes documents distinct.
+func defaultCoverageKeyring(tag string) []byte {
+	return []byte(`{"version":"1.0","elements":[` +
+		`{"user":"","data_id":"INNODBKey-` + tag + `-1","data_type":"AES","data":"00"},` +
+		`{"user":"","data_id":"MySQLReplicationKey_` + tag + `_1","data_type":"AES","data":"00"}]}`)
+}
+
+// binlogOnlyKeyring is the document of a site whose coverage has redoLog
+// and undoLog off: binary log encryption stores its replication key, and
+// nothing creates an InnoDB master key (issue #175).
+func binlogOnlyKeyring(tag string) []byte {
+	return []byte(`{"version":"1.0","elements":[` +
+		`{"user":"","data_id":"MySQLReplicationKey_` + tag + `_1","data_type":"AES","data":"00"}]}`)
+}
+
 // encReconciler builds a reconciler with a scripted keyring fetcher.
 func encReconciler(t *testing.T, fetch keyringStatusFetcher, objs ...client.Object) (*MysqlFailoverGroupReconciler, client.Client) {
 	t.Helper()
@@ -191,7 +210,7 @@ func TestReconcileEncryption_RefusesToSealOnDigestMismatch(t *testing.T) {
 
 func TestReconcileEncryption_AdvancesToEscrowedOnDigestMatch(t *testing.T) {
 	fg := encTestFG()
-	raw := []byte("real-keyring")
+	raw := defaultCoverageKeyring("real")
 	r, c := encReconciler(t, scriptedKeyring(map[string]*internalmysql.KeyringStatus{
 		"dc1": liveKeyring(keyringDigest(raw), false),
 		"dc2": liveKeyring(keyringDigest(raw), false),
@@ -889,7 +908,7 @@ func TestRequestKeyringUnseal(t *testing.T) {
 
 func TestReconcileEncryption_CloneHoldDoesNotAdvanceToEscrowed(t *testing.T) {
 	fg := encTestFG()
-	raw := []byte("real-keyring")
+	raw := defaultCoverageKeyring("real")
 	digest := keyringDigest(raw)
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{
 		Sites: []v1beta1.SiteEncryptionStatus{
@@ -954,7 +973,7 @@ func TestNotifyCloneComplete_ReleasesHoldThenReseals(t *testing.T) {
 	ctx := context.Background()
 	nn := types.NamespacedName{Namespace: "shared-lion", Name: "lion"}
 	fg := encTestFG()
-	raw := []byte("real-keyring")
+	raw := defaultCoverageKeyring("real")
 	digest := keyringDigest(raw)
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{
 		Sites: []v1beta1.SiteEncryptionStatus{

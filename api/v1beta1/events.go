@@ -706,6 +706,16 @@ const (
 	// and matches the recorded digest, and MySQL confirms it runs that
 	// keyring.
 	EventKeyringRecovered = "KeyringRecovered"
+	// A `Sealed` site's MySQL has no usable InnoDB master key, and its
+	// read-only keyring cannot store one: the first encrypted DDL there
+	// fails (`ERROR 3185` on a primary, a replica's applier stops with
+	// error 1533). Possible only with `coverage.redoLog` and
+	// `coverage.undoLog` both off, on a site sealed by an operator release
+	// that did not yet check for the key. The site stays `Sealed`; the
+	// message names the remedy.
+	// See [Sealed site without an InnoDB master
+	// key](/docs/configuration/encryption-at-rest#sealed-site-without-an-innodb-master-key).
+	EventKeyringMissingInnoDBMasterKey = "KeyringMissingInnoDBMasterKey"
 	// A `rotate-keyring` request was refused. For the active primary the
 	// annotation is removed: rotate the replicas, run a planned failover,
 	// then rotate the former primary. Any other refusal (an ordered
