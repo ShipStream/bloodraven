@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/metrics"
+	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 )
 
 // KeyringAgent escrows the local MySQL keyring file to the operator.
@@ -64,10 +65,48 @@ type KeyringAgent struct {
 
 	// topology is the operator-authoritative active-site cache shared
 	// with the fencing monitor. Replicated DDL (system tablespace
-	// encryption) and empty-keyring master-key bootstrap must run only
-	// on that site. Nil means "unknown" and fail-closes those writes.
+	// encryption) and the InnoDB master key bootstrap must run only on
+	// that site. Nil means "unknown" and fail-closes those writes.
 	topology *TopologyCache
+
+	// evidence is the last InnoDBMasterKeyEvidence MySQL returned, nil
+	// before it first answers and after a read fails. Guarded by mu.
+	evidence *internalmysql.InnoDBMasterKeyEvidence
+
+	// The InnoDB master key bootstrap on the primary (refreshMySQLView).
+	// Only the tick goroutine touches these.
+	//
+	// bootstrapRotated: this process already rotated once to bootstrap
+	// the key. It never rotates again for that: a rotation that did not
+	// give the server a usable key will not do so when repeated, and
+	// every rotation rewraps the primary's tablespace keys.
+	bootstrapRotated bool
+	// bootstrapErr is the last failed attempt and bootstrapAttemptAt its
+	// time: a failure is retried at most once per
+	// masterKeyBootstrapRetryInterval.
+	bootstrapErr       error
+	bootstrapAttemptAt time.Time
+	// bootstrapUnusableLogged and systemTablespaceSkipLogged log each of
+	// these persistent conditions once until it clears.
+	bootstrapUnusableLogged    bool
+	systemTablespaceSkipLogged bool
+
+	// now is the clock of the bootstrap backoff; nil is time.Now.
+	now func() time.Time
 }
+
+// masterKeyBootstrapRetryInterval bounds how often a failed InnoDB master
+// key bootstrap is retried on the primary.
+const masterKeyBootstrapRetryInterval = time.Minute
+
+// errBootstrapNoUsableKey is reported while the bootstrap rotation
+// succeeded but the server still has no usable InnoDB master key.
+var errBootstrapNoUsableKey = errors.New("bootstrap rotated but no usable InnoDB master key appeared")
+
+// errSystemTablespaceNoUsableKey is reported instead of running ALTER
+// TABLESPACE mysql ENCRYPTION='Y' against a sealed keyring that holds no
+// usable InnoDB master key: the statement needs a key it cannot store.
+var errSystemTablespaceNoUsableKey = errors.New("system tablespace encryption skipped: the keyring is sealed and the server has no usable InnoDB master key")
 
 // KeyringConfig is the operator-supplied keyring wiring, parsed from
 // environment variables. Nil when encryption-at-rest is disabled for the
@@ -105,8 +144,10 @@ type KeyringConfig struct {
 	// default_table_encryption does not cover the `mysql` tablespace, so
 	// without this the data dictionary — every schema, table, and column
 	// name — stays readable on a stolen PVC even though the row data is
-	// encrypted. The statement reuses the existing master key, so it is
-	// safe against a sealed, read-only keyring.
+	// encrypted. The statement needs a usable InnoDB master key: with one
+	// it works against a sealed, read-only keyring; without one InnoDB
+	// must create a key, which a sealed keyring refuses (error 1533,
+	// issue #175), so the agent skips it there.
 	EncryptSystemTablespace bool
 
 	// PollInterval is how often the agent re-checks the keyring file.
@@ -155,6 +196,16 @@ type KeyringStatus struct {
 
 	Component *KeyringComponentStatus `json:"component,omitempty"`
 	Coverage  *KeyringCoverage        `json:"coverage,omitempty"`
+
+	// ServerUUID is the server's @@server_uuid when the agent last
+	// reached it.
+	ServerUUID string `json:"serverUUID,omitempty"`
+	// InnoDBMasterKey reports whether the server has an InnoDB master key
+	// it can keep using once the keyring is sealed
+	// (internalmysql.InnoDBMasterKeyUsable), computed from the same
+	// keyring bytes as Digest. Nil when unknown: MySQL has not answered
+	// (or its last answer failed), or the file is not a keyring document.
+	InnoDBMasterKey *bool `json:"innodbMasterKey,omitempty"`
 }
 
 // keyringQuerier is the MySQL surface the keyring agent needs. Kept
@@ -166,6 +217,7 @@ type keyringQuerier interface {
 	RotateInnoDBMasterKey(ctx context.Context) error
 	EncryptSystemTablespace(ctx context.Context) error
 	IsReadOnly(ctx context.Context) (bool, error)
+	InnoDBMasterKeyEvidence(ctx context.Context) (internalmysql.InnoDBMasterKeyEvidence, error)
 }
 
 // escrowRequest is the POST body the agent sends to the operator.
@@ -275,12 +327,14 @@ func (a *KeyringAgent) Snapshot() KeyringStatus {
 
 // observeKeyringFileLocked records the result of reading the keyring file
 // and returns its digest ("" when there is none or it holds no keys).
-// Callers hold a.mu.
+// InnoDBMasterKey is computed from the same bytes, so the operator never
+// pairs a digest with a verdict about other bytes. Callers hold a.mu.
 func (a *KeyringAgent) observeKeyringFileLocked(raw []byte, err error) string {
 	if err != nil {
 		a.status.Present = false
 		a.status.Size = 0
 		a.status.Digest = ""
+		a.status.InnoDBMasterKey = nil
 		if !errors.Is(err, os.ErrNotExist) {
 			a.status.LastError = fmt.Sprintf("read keyring: %v", err)
 		} else {
@@ -296,7 +350,60 @@ func (a *KeyringAgent) observeKeyringFileLocked(raw []byte, err error) string {
 	a.status.Present = true
 	a.status.Size = int64(len(raw))
 	a.status.Digest = digest
+	a.status.InnoDBMasterKey = innoDBMasterKeyUsable(raw, a.evidence)
 	return digest
+}
+
+// storeEvidenceLocked records the result of reading the master key
+// evidence. A failed read forgets the last evidence: the server may have
+// restarted with another server_uuid (a clone does that), so the verdict
+// becomes unknown instead of resting on the old identity. ServerUUID keeps
+// the last identity the agent reached. Callers hold a.mu.
+func (a *KeyringAgent) storeEvidenceLocked(ev internalmysql.InnoDBMasterKeyEvidence, err error) {
+	if err != nil {
+		a.evidence = nil
+		return
+	}
+	a.evidence = &ev
+	a.status.ServerUUID = ev.ServerUUID
+}
+
+// innoDBMasterKeyUsable is the InnoDBMasterKey status of a keyring
+// document given the server's evidence: nil when either is unknown.
+func innoDBMasterKeyUsable(raw []byte, ev *internalmysql.InnoDBMasterKeyEvidence) *bool {
+	if ev == nil {
+		return nil
+	}
+	usable, known := internalmysql.InnoDBMasterKeyUsable(raw, ev.ServerUUID, ev.EncryptionInUse)
+	if !known {
+		return nil
+	}
+	return &usable
+}
+
+// readMasterKeyView reads the evidence and the keyring file, records the
+// evidence, and returns the InnoDBMasterKey verdict for the file's bytes.
+func (a *KeyringAgent) readMasterKeyView(ctx context.Context) (*bool, error) {
+	ev, evErr := a.mysql.InnoDBMasterKeyEvidence(ctx)
+	raw, readErr := os.ReadFile(a.cfg.Path)
+	a.mu.Lock()
+	a.storeEvidenceLocked(ev, evErr)
+	evidence := a.evidence
+	a.mu.Unlock()
+	if evErr != nil {
+		return nil, fmt.Errorf("innodb master key evidence: %w", evErr)
+	}
+	if readErr != nil {
+		return nil, nil
+	}
+	return innoDBMasterKeyUsable(raw, evidence), nil
+}
+
+func (a *KeyringAgent) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }
 
 // Run drives the agent until ctx is cancelled.
@@ -418,29 +525,34 @@ func (a *KeyringAgent) refreshMySQLView(ctx context.Context) error {
 	a.status.Component = comp
 	a.status.Coverage = cov
 	a.mu.Unlock()
-	viewErr := errors.Join(err, coverageErr)
+	masterKey, evidenceErr := a.readMasterKeyView(qCtx)
+	viewErr := errors.Join(err, coverageErr, evidenceErr)
 
-	needWrite := false
-	emptyKeyring := false
-	if a.cfg.EscrowArmed && comp != nil && comp.Status == "Active" && !comp.ReadOnly {
-		if raw, readErr := os.ReadFile(a.cfg.Path); readErr == nil && emptyKeyringDocument(raw) {
-			emptyKeyring = true
-			needWrite = true
-		}
+	// The primary bootstraps its InnoDB master key when its keyring is
+	// writable and the server is known to have no usable one. Without it
+	// the site could not be sealed (the operator's seal gate), and once
+	// sealed the first encrypted DDL would fail (issue #175). An empty
+	// document is one case; a document holding only binary log keys
+	// (redoLog and undoLog coverage off) is another.
+	bootstrap := a.cfg.EscrowArmed && comp != nil && comp.Status == "Active" && !comp.ReadOnly &&
+		masterKey != nil && !*masterKey
+	if !bootstrap {
+		a.bootstrapErr = nil
+		a.bootstrapUnusableLogged = false
 	}
-	if a.cfg.EncryptSystemTablespace && cov != nil && !isTrue(cov.SystemTablespaceEncrypted) {
-		needWrite = true
-	}
-	if !needWrite {
+	encryptSystem := a.cfg.EncryptSystemTablespace && cov != nil && !isTrue(cov.SystemTablespaceEncrypted)
+	if !bootstrap && !encryptSystem {
 		return viewErr
 	}
 
 	// Only the operator-authoritative primary may create keys or
-	// rewrite tablespaces. Replicas wait for the primary's binlog (or
-	// for promotion). IsReadOnly() alone is not enough: MySQL does not
-	// persist read_only across a pod replacement, so a just-rolled
-	// replica is writable until fencing finishes. Issuing ALTER
-	// TABLESPACE there plants a GTID the real primary does not have.
+	// rewrite tablespaces. Replicas get their key from the operator,
+	// which creates it on the read-only follower without binary logging,
+	// and the system tablespace from the primary's binlog. IsReadOnly()
+	// alone is not enough: MySQL does not persist read_only across a pod
+	// replacement, so a just-rolled replica is writable until fencing
+	// finishes. Issuing ALTER TABLESPACE there plants a GTID the real
+	// primary does not have.
 	if !a.isAuthoritativePrimary() {
 		return viewErr
 	}
@@ -452,28 +564,32 @@ func (a *KeyringAgent) refreshMySQLView(ctx context.Context) error {
 		return viewErr
 	}
 
-	// Bootstrap: an empty component_keyring_file document has no master
-	// key, so ALTER TABLESPACE ENCRYPTION fails with Error 3185.
-	// binlog/redo encryption usually seeds the keyring at startup, but
-	// on some adoption paths the keyring stays empty until something
-	// creates a key. ROTATE INNODB MASTER KEY is the explicit
-	// create-if-missing path and is safe on a writable keyring.
-	if emptyKeyring {
-		writeCtx, writeCancel := context.WithTimeout(ctx, 30*time.Second)
-		err := a.mysql.RotateInnoDBMasterKey(writeCtx)
-		writeCancel()
-		if err != nil {
-			a.logger.Warn("could not bootstrap innodb master key", "error", err, "site", a.site)
-			return errors.Join(viewErr, fmt.Errorf("bootstrap innodb master key: %w", err))
+	if bootstrap {
+		if err := a.bootstrapInnoDBMasterKey(ctx); err != nil {
+			// The system tablespace waits for the key: on this writable
+			// keyring ALTER TABLESPACE would create one implicitly, but
+			// as replicated DDL issued around a failing bootstrap.
+			return errors.Join(viewErr, err)
 		}
-		a.logger.Info("bootstrapped innodb master key into empty keyring", "site", a.site)
 	}
 
 	// Close the one coverage gap that default_table_encryption cannot:
 	// the `mysql` system tablespace holding the data dictionary. This is
 	// replicated DDL, so running it on the primary carries it to the
 	// replicas.
-	if a.cfg.EncryptSystemTablespace && cov != nil && !isTrue(cov.SystemTablespaceEncrypted) {
+	if encryptSystem {
+		// With a sealed keyring and no usable master key the statement
+		// can only fail (error 1533): InnoDB would have to store a new
+		// key. Skip it instead of failing on every tick.
+		if comp != nil && comp.ReadOnly && masterKey != nil && !*masterKey {
+			if !a.systemTablespaceSkipLogged {
+				a.systemTablespaceSkipLogged = true
+				a.logger.Error("not encrypting the mysql system tablespace: the keyring is sealed and has no usable innodb master key",
+					"site", a.site)
+			}
+			return errors.Join(viewErr, errSystemTablespaceNoUsableKey)
+		}
+		a.systemTablespaceSkipLogged = false
 		writeCtx, writeCancel := context.WithTimeout(ctx, 30*time.Second)
 		err := a.mysql.EncryptSystemTablespace(writeCtx)
 		writeCancel()
@@ -484,6 +600,57 @@ func (a *KeyringAgent) refreshMySQLView(ctx context.Context) error {
 		a.logger.Info("encrypted the mysql system tablespace", "site", a.site)
 	}
 	return viewErr
+}
+
+// bootstrapInnoDBMasterKey gives the writable primary an InnoDB master key
+// with an unlogged ALTER INSTANCE ROTATE INNODB MASTER KEY (the key is per
+// instance and must not replicate). It rotates at most once per process,
+// retries a failed attempt at most once per
+// masterKeyBootstrapRetryInterval, and checks afterwards that the server
+// has a usable key. It is not an admin rotation and is not counted in
+// KeyringRotationsTotal.
+func (a *KeyringAgent) bootstrapInnoDBMasterKey(ctx context.Context) error {
+	if a.bootstrapRotated {
+		// Still needed after the rotation: rotating again cannot help.
+		a.reportBootstrapUnusable()
+		return errBootstrapNoUsableKey
+	}
+	if a.bootstrapErr != nil && a.clock().Sub(a.bootstrapAttemptAt) < masterKeyBootstrapRetryInterval {
+		return a.bootstrapErr
+	}
+	a.bootstrapAttemptAt = a.clock()
+	writeCtx, writeCancel := context.WithTimeout(ctx, 30*time.Second)
+	err := a.mysql.RotateInnoDBMasterKey(writeCtx)
+	writeCancel()
+	if err != nil {
+		a.bootstrapErr = fmt.Errorf("bootstrap innodb master key: %w", err)
+		a.logger.Warn("could not bootstrap innodb master key", "error", err, "site", a.site)
+		return a.bootstrapErr
+	}
+	a.bootstrapErr = nil
+	a.bootstrapRotated = true
+
+	// The post-condition, read again from the server and the file. An
+	// unknown answer is judged on the next tick, which never rotates
+	// again.
+	checkCtx, checkCancel := context.WithTimeout(ctx, 5*time.Second)
+	usable, checkErr := a.readMasterKeyView(checkCtx)
+	checkCancel()
+	if usable != nil && !*usable {
+		a.reportBootstrapUnusable()
+		return errBootstrapNoUsableKey
+	}
+	a.logger.Info("bootstrapped innodb master key", "site", a.site)
+	return checkErr
+}
+
+func (a *KeyringAgent) reportBootstrapUnusable() {
+	if a.bootstrapUnusableLogged {
+		return
+	}
+	a.bootstrapUnusableLogged = true
+	a.logger.Error("innodb master key bootstrap rotated but the server still has no usable master key; not rotating again",
+		"site", a.site)
 }
 
 // push sends the keyring to the operator and records the confirmed

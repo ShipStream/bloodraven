@@ -571,14 +571,22 @@ func (m *LiveMysql) RotateInnoDBMasterKey(ctx context.Context) error {
 	return rotateErr
 }
 
-// EncryptSystemTablespace encrypts the `mysql` tablespace. It reuses the
-// existing master key rather than creating one, so it is safe to run
-// against a sealed, read-only keyring.
+// EncryptSystemTablespace encrypts the `mysql` tablespace. With a usable
+// InnoDB master key (internalmysql.InnoDBMasterKeyUsable) it reuses that
+// key and works against a sealed, read-only keyring too. Without one
+// InnoDB must create a key first: a writable keyring stores it, a sealed
+// one cannot and the statement fails with error 1533 (issue #175).
 func (m *LiveMysql) EncryptSystemTablespace(ctx context.Context) error {
 	if _, err := m.db.ExecContext(ctx, "ALTER TABLESPACE mysql ENCRYPTION='Y'"); err != nil {
 		return fmt.Errorf("alter tablespace mysql encryption: %w", err)
 	}
 	return nil
+}
+
+// InnoDBMasterKeyEvidence reads what the server says about its InnoDB
+// master key (internalmysql.ReadInnoDBMasterKeyEvidence).
+func (m *LiveMysql) InnoDBMasterKeyEvidence(ctx context.Context) (internalmysql.InnoDBMasterKeyEvidence, error) {
+	return internalmysql.ReadInnoDBMasterKeyEvidence(ctx, m.db)
 }
 
 // Close closes the underlying database connection.

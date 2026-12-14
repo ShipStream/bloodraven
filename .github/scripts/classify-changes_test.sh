@@ -65,6 +65,11 @@ check controller-restore-go 'internal/controller/restore.go' true false false fa
 check mysql-launcher 'internal/controller/mysql_launcher.go' true false false true false
 check mysql-launcher-native-test 'internal/controller/mysql_launcher_native_test.go' true false false true false
 check encryption-launcher-steps 'internal/controller/encryption.go' true false false true false
+check innodb-master-key-native-test 'internal/controller/innodb_master_key_native_test.go' true false false true false
+check keyring-seal-gate 'internal/controller/encryption_reconcile.go' true false false true false
+check follower-master-key 'internal/controller/follower_master_key.go' true false false true false
+check follower-master-key-test 'internal/controller/follower_master_key_test.go' true false false true false
+check innodb-master-key-fixture 'internal/mysql/testdata/innodb-master-key/own-key.keyring' true false false true false true
 check controller-reconciler 'internal/controller/reconciler.go' true false false false false true
 # Go tests read the E2E workflows (shard matrix, job timeouts, scenario
 # lists, where arm64 runs), so editing one runs the Go jobs; other

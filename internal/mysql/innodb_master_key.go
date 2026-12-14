@@ -278,7 +278,13 @@ func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn) (Follow
 	}
 
 	var keyErr error
+	// sessionUnsafe: the session may still have sql_log_bin=0, so it must
+	// not go back to the pool, where a later statement would silently
+	// stop replicating.
+	sessionUnsafe := false
 	if _, err := conn.ExecContext(ctx, "SET SESSION sql_log_bin = 0"); err != nil {
+		// The outcome of a failed SET is unknown.
+		sessionUnsafe = true
 		keyErr = fmt.Errorf("disable binary logging for the master key: %w", err)
 	} else {
 		if _, err := conn.ExecContext(ctx, "ALTER INSTANCE ROTATE INNODB MASTER KEY"); err != nil {
@@ -288,15 +294,20 @@ func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn) (Follow
 		}
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), followerFenceRestoreTimeout)
 		if _, err := conn.ExecContext(restoreCtx, "SET SESSION sql_log_bin = 1"); err != nil {
-			// A session left at sql_log_bin=0 must not go back to the
-			// pool.
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			sessionUnsafe = true
 			keyErr = errors.Join(keyErr, fmt.Errorf("restore sql_log_bin: %w", err))
 		}
 		cancel()
 	}
 	if res.FenceLifted {
+		// Before the connection is discarded: discarding closes it, and
+		// a restore attempted after that could only fail. SET GLOBAL is
+		// not binary logged, so the session's sql_log_bin does not
+		// matter to it.
 		keyErr = errors.Join(keyErr, restoreFollowerFence(ctx, conn, &res))
+	}
+	if sessionUnsafe {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 	}
 	return res, keyErr
 }

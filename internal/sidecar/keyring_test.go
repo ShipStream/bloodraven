@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 )
 
 func discardLogger() *slog.Logger {
@@ -46,6 +48,15 @@ type fakeKeyringMySQL struct {
 	readOnlyErr    error
 	encryptSysErr  error
 	encryptSysFunc func(context.Context) error
+
+	evidence      internalmysql.InnoDBMasterKeyEvidence
+	evidenceErr   error
+	evidenceCalls atomic.Int32
+	// keyringPath is the agent's keyring file: a successful rotation
+	// stores INNODBKey-<evidence.ServerUUID>-<n> there, as MySQL does,
+	// unless rotateStoresNoKey is set.
+	keyringPath       string
+	rotateStoresNoKey bool
 }
 
 func (f *fakeKeyringMySQL) KeyringComponentStatus(context.Context) (*KeyringComponentStatus, error) {
@@ -62,11 +73,23 @@ func (f *fakeKeyringMySQL) EncryptionCoverage(context.Context) (*KeyringCoverage
 }
 
 func (f *fakeKeyringMySQL) RotateInnoDBMasterKey(ctx context.Context) error {
-	f.rotateCalls.Add(1)
+	n := f.rotateCalls.Add(1)
+	err := f.rotateErr
 	if f.rotateFunc != nil {
-		return f.rotateFunc(ctx)
+		err = f.rotateFunc(ctx)
 	}
-	return f.rotateErr
+	if err == nil && !f.rotateStoresNoKey && f.keyringPath != "" {
+		addKeyringElement(f.keyringPath, fmt.Sprintf("%s%s-%d", internalmysql.InnoDBMasterKeyPrefix, f.evidence.ServerUUID, n))
+	}
+	return err
+}
+
+func (f *fakeKeyringMySQL) InnoDBMasterKeyEvidence(context.Context) (internalmysql.InnoDBMasterKeyEvidence, error) {
+	f.evidenceCalls.Add(1)
+	if f.evidenceErr != nil {
+		return internalmysql.InnoDBMasterKeyEvidence{}, f.evidenceErr
+	}
+	return f.evidence, nil
 }
 
 func (f *fakeKeyringMySQL) EncryptSystemTablespace(ctx context.Context) error {
@@ -178,8 +201,10 @@ func newAgentFixture(t *testing.T, mutate func(*KeyringConfig)) *agentFixture {
 		mutate(cfg)
 	}
 	my := &fakeKeyringMySQL{
-		component: &KeyringComponentStatus{Name: "component_keyring_file", Status: "Active"},
-		coverage:  &KeyringCoverage{SystemTablespaceEncrypted: new(true)},
+		component:   &KeyringComponentStatus{Name: "component_keyring_file", Status: "Active"},
+		coverage:    &KeyringCoverage{SystemTablespaceEncrypted: new(true)},
+		evidence:    internalmysql.InnoDBMasterKeyEvidence{ServerUUID: testServerUUID},
+		keyringPath: keyring,
 	}
 	agent, err := NewKeyringAgent(cfg, &Config{
 		PodNamespace:  "shared-lion",
@@ -252,6 +277,9 @@ func TestKeyringAgent_EscrowEligibility(t *testing.T) {
 		{
 			name: "empty bootstrap document is not escrowed",
 			setup: func(t *testing.T, f *agentFixture) {
+				// A replica: nothing bootstraps a key into the document
+				// (on the primary the master key bootstrap would).
+				f.mysql.readOnly = true
 				if err := os.WriteFile(f.keyring, emptyDoc, 0o600); err != nil {
 					t.Fatalf("write: %v", err)
 				}

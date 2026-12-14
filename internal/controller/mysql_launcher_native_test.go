@@ -100,6 +100,10 @@ type launcherNativeEnv struct {
 	user    string
 	fg      *v1beta1.MysqlFailoverGroup
 	network string
+	// publish publishes each server's 3306 on a random 127.0.0.1 port, for
+	// tests that drive the production Go code over a real connection
+	// (launcherNativeServer.hostDSN).
+	publish bool
 }
 
 type launcherNativeServer struct {
@@ -204,6 +208,9 @@ func (s *launcherNativeServer) runContainerKeyring(configReadOnly, mountReadOnly
 		// The test's root logs in over TCP; the Docker Official Image
 		// creates root@'%' by default, Oracle's image only on request.
 		"-e", "MYSQL_ROOT_HOST=%", "-e", "TZ=UTC"}
+	if e.publish {
+		run = append(run, "-p", "127.0.0.1::3306")
+	}
 	if e.user != "" {
 		// The hardened rendering the docs give for the image: a non-root
 		// user, no capabilities, no privilege escalation.
