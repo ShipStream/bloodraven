@@ -97,6 +97,7 @@ func (h *testHarness) demoted() sidecar.ActiveSiteAnswer {
 // wait, where it used to wait out the lease (about 30s).
 func TestFenceGatePods_PodGoneFailsOverAtDetection(t *testing.T) {
 	h := newFenceGateHarness(t)
+	h.demoted() // dc2's sidecar is in touch
 	if a := h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateAbsent, "", true); a.AckTerminated != "mysql-dc1-a" {
 		t.Fatalf("answer %+v does not acknowledge the termination", a)
 	}
