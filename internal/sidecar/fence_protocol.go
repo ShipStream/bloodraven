@@ -224,6 +224,12 @@ type SidecarReport struct {
 	// site that the sidecar learned before it last confirmed Fence; set only
 	// when Fence.State.Proves() (protocol 3).
 	DemoteToken string
+	// ReachableSinceStart is true while no /active-site request of this
+	// sidecar process has failed (protocol 3): its run of answered requests
+	// (ReachableForMs) began when the process started, so this process has
+	// never reported the operator unreachable to a peer, and has never
+	// attested an operator outage.
+	ReachableSinceStart bool
 	// Terminating is true once the sidecar received SIGTERM (protocol 3).
 	// With Fence.State absent or killed it reports that the pod's mysqld
 	// stopped and the pod will not start it again.
@@ -244,6 +250,7 @@ const (
 	queryPeerPod    = "peerPod"
 	queryToken      = "demoteToken"
 	queryTerminate  = "terminating"
+	querySinceStart = "reachableSinceStart"
 )
 
 // ActiveSiteQuery encodes the /active-site request parameters.
@@ -276,6 +283,9 @@ func ActiveSiteQuery(namespace, group string, r *SidecarReport) url.Values {
 	}
 	if r.Terminating {
 		q.Set(queryTerminate, "1")
+	}
+	if r.ReachableSinceStart {
+		q.Set(querySinceStart, "1")
 	}
 	return q
 }
@@ -348,12 +358,23 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 	}
 	r.Pod = q.Get(queryPod)
 	r.DemoteToken = q.Get(queryToken)
-	switch q.Get(queryTerminate) {
-	case "":
-	case "1":
-		r.Terminating = true
-	default:
+	var ok bool
+	if r.Terminating, ok = parseFlag(q.Get(queryTerminate)); !ok {
+		return SidecarReport{}, false
+	}
+	if r.ReachableSinceStart, ok = parseFlag(q.Get(querySinceStart)); !ok {
 		return SidecarReport{}, false
 	}
 	return r, true
+}
+
+// parseFlag reads a boolean query value: absent, or "1".
+func parseFlag(v string) (set, ok bool) {
+	switch v {
+	case "":
+		return false, true
+	case "1":
+		return true, true
+	}
+	return false, false
 }

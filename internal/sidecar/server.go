@@ -428,7 +428,9 @@ func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAn
 
 	// The startup request reports this sidecar's identity, so the operator
 	// counts it as the site's contact like the monitor's requests.
-	report := &SidecarReport{Site: cfg.MySite, Protocol: FenceProtocol, Pod: reportedPod(cfg)}
+	// It is this process's first request, so the run of answered requests
+	// (if this one is answered) began at its start.
+	report := &SidecarReport{Site: cfg.MySite, Protocol: FenceProtocol, Pod: reportedPod(cfg), ReachableSinceStart: true}
 	url := activeSiteURL(cfg.BloodravenAddress, cfg.PodNamespace, cfg.FailoverGroup, report)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {

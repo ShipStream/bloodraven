@@ -155,6 +155,51 @@ type podContact struct {
 	// was first served, in its own request, at intentServedAt.
 	intentSince    time.Time
 	intentServedAt time.Time
+	// directHeard is when the pod's own latest request arrived (zero when
+	// it was only relayed).
+	directHeard time.Time
+	// attestableUntil is the latest time a sidecar process of this pod may
+	// have told its peers that the operator is down (pod-level
+	// sidecarContact.attestableUntil). A process whose every request was
+	// answered since it started (SidecarReport.ReachableSinceStart) never
+	// did: it adds nothing. sinceStart and processStart describe the
+	// process of the latest request (processStart is the start of its run
+	// of answered requests plus the request timeout), so the next request
+	// can tell a new process of the same pod (a container restart).
+	attestableUntil time.Time
+	sinceStart      bool
+	processStart    time.Time
+}
+
+// noteAttestation records the attestation window of the pod's own request
+// at now: runStart is the start of the sidecar's run of answered requests
+// plus the request timeout (sidecarContact.attestableUntil's formula).
+func (p *podContact) noteAttestation(r *sidecar.SidecarReport, runStart time.Time, rtt time.Duration) {
+	first := p.directHeard.IsZero()
+	if !r.ReachableSinceStart {
+		// The run began after a failed request: the process may have
+		// reported the operator down until then.
+		if runStart.After(p.attestableUntil) {
+			p.attestableUntil = runStart
+		}
+		p.sinceStart, p.processStart = false, runStart
+		return
+	}
+	sameProcess := p.sinceStart && !first && absDuration(runStart.Sub(p.processStart)) <= 2*rtt
+	if !first && !sameProcess && runStart.After(p.attestableUntil) {
+		// A new process of a pod already heard of (a container restart):
+		// the process before it may have reported the operator down at
+		// any time up to this one's start.
+		p.attestableUntil = runStart
+	}
+	p.sinceStart, p.processStart = true, runStart
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
 }
 
 // observe records a fence observation of the pod.
@@ -535,6 +580,8 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 		if now.After(pod.heard) {
 			pod.heard = now
 		}
+		pod.noteAttestation(r, c.attestableUntil, rtt)
+		pod.directHeard = now
 		if demote != "" && !pod.intentSince.Equal(tm.fence.intent.since) {
 			pod.intentSince = tm.fence.intent.since
 			pod.intentServedAt = now
@@ -732,21 +779,30 @@ type podVerdict struct {
 // podCensusIncompleteLocked reports whether the pods heard of in the window
 // starting at from may miss one that runs the site's mysqld at now: this
 // manager did not track pods for the whole window (it started later, so a
-// pod heard only by its predecessor is unknown), or some other site's
-// sidecar may have told its peers in the window, or may be telling them
-// now, that the operator is down for it too, which keeps an old primary
-// writable past its lease without the operator hearing of it. Only a
-// protocol 2 or later sidecar of every other site of the group, heard
-// within the last AttestationTTL (an attestation it made before then has
-// lapsed) and answered without a break since before from (its
-// attestableUntil), rules that out. A site whose sidecar is silent or dead
-// therefore keeps the pod proof off: its failover takes the lease path.
-// Callers hold tm.fence.mu.
+// pod heard only by its predecessor is unknown), or some sidecar of another
+// site may have told its peers in the window, or may be telling them now,
+// that the operator is down for it too, which keeps an old primary writable
+// past its lease without the operator hearing of it.
+//
+// For every other site of the group, each protocol 3 pod heard of in the
+// window must be terminated (its termination report recorded), or heard
+// in its own request within the last AttestationTTL (an attestation it
+// made before then has lapsed) with its attestation window ending no later
+// than from; a process whose requests have all been answered since it
+// started never attested (podContact.noteAttestation). At least one pod of
+// the site must have been heard within AttestationTTL. A site with no
+// protocol 3 pod in the window, or whose sidecar sent a report naming no
+// pod in it (protocol < 3), is judged by its site-level contact: protocol
+// 2 or later, heard within AttestationTTL, answered without a break since
+// before from. A site whose sidecar is silent or dead therefore keeps the
+// pod proof off, and its failover takes the lease path. Callers hold
+// tm.fence.mu.
 func (tm *TopologyManager) podCensusIncompleteLocked(site string, from, now time.Time) bool {
 	if tm.fence.trackingStart.After(from) {
 		return true
 	}
 	ttl := tm.cfg.SidecarFence.AttestationTTL()
+	recent := func(t time.Time) bool { return !t.IsZero() && now.Sub(t) <= ttl }
 	// The sites' names never change after the manager is built, so they
 	// are read without tm.mu, which must not be taken under fence.mu.
 	for i := range tm.sites {
@@ -755,7 +811,32 @@ func (tm *TopologyManager) podCensusIncompleteLocked(site string, from, now time
 			continue
 		}
 		c := tm.fence.contacts[name]
-		if c == nil || c.protocol < sidecar.FenceProtocolLease || now.Sub(c.heard) > ttl || c.attestableUntil.After(from) {
+		var pods []*podContact
+		for _, p := range tm.fence.pods[name] {
+			if !p.heard.Before(from) {
+				pods = append(pods, p)
+			}
+		}
+		unnamed := !tm.fence.legacyHeard[name].Before(from) || (c != nil && c.protocol < sidecar.FenceProtocolPodEvidence)
+		if len(pods) == 0 || unnamed {
+			if c == nil || c.protocol < sidecar.FenceProtocolLease || !recent(c.heard) || c.attestableUntil.After(from) {
+				return true
+			}
+			if len(pods) == 0 {
+				continue
+			}
+		}
+		live := false
+		for _, p := range pods {
+			if p.proofStands(p.terminatedSeen) {
+				continue
+			}
+			if !recent(p.directHeard) || p.attestableUntil.After(from) {
+				return true
+			}
+			live = true
+		}
+		if !live {
 			return true
 		}
 	}

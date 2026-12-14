@@ -25,6 +25,10 @@ type podReport struct {
 	token       string
 	terminating bool
 	peers       []sidecar.PeerFenceReport
+	// reachableFor is the sidecar's run of answered requests (default an
+	// hour); sinceStart: that run began when its process started.
+	reachableFor time.Duration
+	sinceStart   bool
 }
 
 func (r podReport) ask(tm *TopologyManager) sidecar.ActiveSiteAnswer {
@@ -32,15 +36,20 @@ func (r podReport) ask(tm *TopologyManager) sidecar.ActiveSiteAnswer {
 	if protocol == 0 {
 		protocol = sidecar.FenceProtocol
 	}
+	reachableFor := r.reachableFor
+	if reachableFor == 0 {
+		reachableFor = time.Hour
+	}
 	return tm.SidecarActiveSite(&sidecar.SidecarReport{
-		Site:           r.site,
-		Protocol:       protocol,
-		ReachableForMs: time.Hour.Milliseconds(),
-		Fence:          sidecar.FenceReport{State: r.state, AgeMs: r.ageMs},
-		Peers:          r.peers,
-		Pod:            r.pod,
-		DemoteToken:    r.token,
-		Terminating:    r.terminating,
+		Site:                r.site,
+		Protocol:            protocol,
+		ReachableSinceStart: r.sinceStart,
+		ReachableForMs:      reachableFor.Milliseconds(),
+		Fence:               sidecar.FenceReport{State: r.state, AgeMs: r.ageMs},
+		Peers:               r.peers,
+		Pod:                 r.pod,
+		DemoteToken:         r.token,
+		Terminating:         r.terminating,
 	})
 }
 
@@ -1070,5 +1079,69 @@ func TestFenceGate_RunningAgainFallsBackToTheOwnFence(t *testing.T) {
 	}
 	if !promoted(site1) {
 		t.Fatal("dc2 not promoted by the next attempt (the fenced proof holds)")
+	}
+}
+
+// Review round 3: a peer site's pods are judged one by one. A peer pod that
+// restarted shortly before the fault (a replacement, or the returning old
+// primary) and whose requests have all been answered since its process
+// started never attested, so it does not turn the pod proof off; an older
+// pod of the peer site that went silent without a termination report may
+// still attest, until it ages out of the window; one that reported its
+// termination does not.
+func TestFenceGate_PodCensusPerPeerPod(t *testing.T) {
+	const peerOld, peerNew = "mysql-dc2-old", "mysql-dc2-new"
+	type step func(tm *TopologyManager)
+	ask := func(r podReport) step { return func(tm *TopologyManager) { r.ask(tm) } }
+	advance := func(d time.Duration) step {
+		return func(tm *TopologyManager) { tm.clock.(interface{ Advance(time.Duration) }).Advance(d) }
+	}
+	peer := func(pod string, reachableFor time.Duration, sinceStart bool) podReport {
+		return podReport{site: "dc2", pod: pod, state: sidecar.FenceStateReadOnly, reachableFor: reachableFor, sinceStart: sinceStart}
+	}
+	cases := []struct {
+		name   string
+		steps  []step
+		proven bool
+	}{
+		{name: "a long-running peer pod", steps: []step{ask(peer(peerOld, time.Hour, false))}, proven: true},
+		{name: "a peer pod started 10s ago, every request answered",
+			steps: []step{ask(peer(peerNew, 10*time.Second, true))}, proven: true},
+		{name: "a peer pod whose run began 10s ago after a failed request",
+			steps: []step{ask(peer(peerNew, 10*time.Second, false))}},
+		{name: "the replaced peer pod reported its termination",
+			steps: []step{ask(podReport{site: "dc2", pod: peerOld, state: sidecar.FenceStateAbsent, terminating: true}),
+				advance(10 * time.Second), ask(peer(peerNew, 5*time.Second, true))},
+			proven: true},
+		{name: "the replaced peer pod went silent without a termination report",
+			steps: []step{ask(peer(peerOld, time.Hour, false)), advance(gateTiming.AttestationTTL() + time.Second),
+				ask(peer(peerNew, 5*time.Second, true))}},
+		{name: "the silent replaced peer pod aged out of the window",
+			steps: []step{ask(peer(peerOld, time.Hour, false)), func(tm *TopologyManager) {
+				advance(tm.fenceGateWindow() + time.Minute)(tm)
+			}, ask(peer(peerNew, 5*time.Second, true))},
+			proven: true},
+		{name: "a container restart of a peer pod that may have attested before it",
+			steps: []step{ask(peer(peerOld, 5*time.Second, false)), advance(3 * time.Second), ask(peer(peerOld, time.Second, true))}},
+		{name: "the same peer process asking again",
+			steps:  []step{ask(peer(peerNew, 10*time.Second, true)), advance(time.Second), ask(peer(peerNew, 11*time.Second, true))},
+			proven: true},
+		{name: "every peer pod terminated, none in touch",
+			steps: []step{ask(podReport{site: "dc2", pod: peerOld, state: sidecar.FenceStateAbsent, terminating: true})}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, _, _, _ := newGateTopologyManager(t)
+			pollN(tm, 2)
+			for _, s := range tc.steps {
+				s(tm)
+			}
+			tm.publishDemotion("dc1", "dc2")
+			podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
+			p := tm.oldPrimaryFenceProof("dc1")
+			if p.proven != tc.proven {
+				t.Fatalf("proof %+v, want proven=%v", p, tc.proven)
+			}
+		})
 	}
 }

@@ -200,6 +200,14 @@ func newSidecarGate(t *testing.T) *sidecarGate {
 
 func (g *sidecarGate) newPod(t *testing.T, site, pod string, readOnly bool) *podSidecar {
 	t.Helper()
+	p := g.newPodProcess(t, site, pod, readOnly)
+	p.fm.SetRunningSinceForSim(g.clock.Now().Add(-time.Hour))
+	return p
+}
+
+// newPodProcess is a pod whose sidecar process starts now.
+func (g *sidecarGate) newPodProcess(t *testing.T, site, pod string, readOnly bool) *podSidecar {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})).With("site", site)
 	p := &podSidecar{
 		pod:   pod,
@@ -218,7 +226,6 @@ func (g *sidecarGate) newPod(t *testing.T, site, pod string, readOnly bool) *pod
 		WithPod(pod).
 		WithKiller(p.procs)
 	p.fm.SeedStartupGrace(g.clock.Now())
-	p.fm.SetRunningSinceForSim(g.clock.Now().Add(-time.Hour))
 	return p
 }
 
@@ -362,5 +369,61 @@ func TestFenceGateSidecars_SidecarOnlyRestartKillsNothing(t *testing.T) {
 	}
 	if g.dc2Granted() {
 		t.Fatal("dc2 promoted")
+	}
+}
+
+// Review round 3: the peer site's pod was replaced shortly before the old
+// primary's pod is deleted (a rollout, or the cascade after an earlier
+// failover). The replaced peer pod reported its termination, and the new
+// one's requests have all been answered since its process started, so
+// neither may have told the old primary that the operator is down: the
+// failover still takes the pod proof at detection, not the lease.
+func TestFenceGateSidecars_PeerPodRestartedJustBefore(t *testing.T) {
+	g := newSidecarGate(t)
+	// dc2's pod is deleted: its mysqld (read-only) exits, its sidecar
+	// reports that once and ends.
+	old := g.dc2
+	old.fm.BeginTermination()
+	old.procs.exit()
+	old.db.mu.Lock()
+	old.db.down = true
+	old.db.mu.Unlock()
+	for i := 0; i < 5 && !old.terminated(); i++ {
+		old.fm.OperatorWatchCheck(context.Background())
+		g.clock.Advance(time.Second)
+	}
+	if !old.terminated() {
+		t.Fatal("the replaced dc2 pod's sidecar did not end its termination")
+	}
+	// Its replacement starts and runs for 10s before dc1's pod goes.
+	g.dc2 = g.newPodProcess(t, "dc2", "mysql-lion-dc2-b", true)
+	for i := 0; i < 2; i++ {
+		g.checkAll()
+		g.clock.Advance(5 * time.Second)
+	}
+	if r := g.dc2.fm.Report(); !r.ReachableSinceStart {
+		t.Fatalf("the new dc2 sidecar's report %+v is not reachable since its start", r)
+	}
+
+	g.dc1.fm.BeginTermination()
+	g.dc1.procs.exit()
+	g.dc1.db.mu.Lock()
+	g.dc1.db.down = true
+	g.dc1.db.mu.Unlock()
+	g.dc1MySQL.setError(errDown)
+	for i := 0; i < 5 && !g.dc1.terminated(); i++ {
+		g.watchAll()
+		g.clock.Advance(time.Second)
+	}
+	start := g.clock.Now()
+	for i := 0; i < 5 && !g.dc2Granted(); i++ {
+		g.tick()
+		g.watchAll()
+	}
+	if !g.dc2Granted() {
+		t.Fatal("dc2 not promoted within the failure threshold: the gate waited for the lease")
+	}
+	if took := g.clock.Now().Sub(start); took > 4*2*time.Second {
+		t.Errorf("the failover took %s after the termination, more than detection", took)
 	}
 }
