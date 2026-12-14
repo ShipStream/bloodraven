@@ -494,8 +494,13 @@ const (
 	// MysqlDatabasePhaseApplying means the reconciler is applying DDL: the
 	// first creation, and every later change or credential rotation.
 	MysqlDatabasePhaseApplying MysqlDatabasePhase = "Applying"
-	// MysqlDatabasePhaseReady means the database, owner and grants are
-	// applied on the current active primary.
+	// MysqlDatabasePhaseReady means the database, owner and grants were
+	// applied or verified on the primary named by status.activeSite, the
+	// incarnation identified by status.verifiedEpoch. After a failover a
+	// Ready tenant stays Ready while the operator verifies it on the new
+	// primary (read-only when nothing drifted); it leaves Ready only for a
+	// repair, a refusal, a restore fence, or when verification cannot
+	// complete within its bound (Ready=False/PrimaryNotVerified).
 	MysqlDatabasePhaseReady MysqlDatabasePhase = "Ready"
 	// MysqlDatabasePhaseFailed means reconciliation hit a terminal-shaped
 	// problem: an invalid identifier, a privilege outside the allowlist,
@@ -633,24 +638,43 @@ type MysqlDatabaseStatus struct {
 	// +listMapKey=secretName
 	AppliedUsers []MysqlDatabaseUserState `json:"appliedUsers,omitempty"`
 
-	// ActiveSite is the site whose MySQL received the most recent
-	// successful apply. Grants replicate, but a MysqlDatabase must not be
-	// considered Ready against a stale primary, so this is stamped
-	// alongside the hash and re-applied when the group flips.
+	// ActiveSite is the site whose primary the applied state was last
+	// applied or verified on. Grants replicate, but a MysqlDatabase must
+	// not be considered Ready against a stale primary, so this is stamped
+	// with verifiedEpoch when the tenant is applied or verified there.
 	// +optional
 	ActiveSite string `json:"activeSite,omitempty"`
 
 	// LastAppliedHash fingerprints the inputs of the most recent
-	// successful apply — spec, the owner Secret's revision, the active
-	// site, and the group's identity. When it matches, reconciliation
-	// issues zero MySQL statements; this is what keeps a tenant-dense
-	// cluster from hammering the primary.
+	// successful apply — spec, the owner and users[] Secrets' revisions,
+	// and the group's identity. When it matches and verifiedEpoch is the
+	// current primary's, reconciliation issues zero MySQL statements; this
+	// is what keeps a tenant-dense cluster from hammering the primary.
+	// Which primary the state was applied on is verifiedEpoch's job, not
+	// this hash's.
 	//
 	// The Secret contributes its UID and resourceVersion, never a digest
 	// of its bytes: status is caller-readable, and a content digest would
 	// let a status reader offline-check password guesses against it.
 	// +optional
 	LastAppliedHash string `json:"lastAppliedHash,omitempty"`
+
+	// VerifiedEpoch is an opaque identity of the primary incarnation the
+	// applied state was last applied or verified on: it changes with every
+	// promotion, reclone, restore and recreated group. A Ready tenant whose
+	// verifiedEpoch is not the group's current one is verified against the
+	// new primary (read-only when nothing drifted) and repaired when it
+	// drifted. It is not credential material and not GTID history. Empty
+	// on a tenant last applied by an operator without the field, or
+	// applied while the group's primary was not yet settled.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	VerifiedEpoch string `json:"verifiedEpoch,omitempty"`
+
+	// VerifiedTime is when the tenant was last applied or verified on the
+	// primary named by verifiedEpoch.
+	// +optional
+	VerifiedTime *metav1.Time `json:"verifiedTime,omitempty"`
 
 	// Message is a human-readable status message.
 	// +optional

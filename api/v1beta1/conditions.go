@@ -260,7 +260,11 @@ const (
 	// site and not promoted the standby yet, or a planned failover has
 	// fenced its source and not promoted its target yet. The pause is
 	// bounded and ends without anyone acting; the message names the
-	// operation. The same topology from any other cause is NoPrimary.
+	// operation. The same topology from any other cause is NoPrimary. It is
+	// also the Pending reason of a MysqlDatabase with something to apply
+	// while its group is in such a pause (an ordered update's handoff; a
+	// planned failover reports PlannedFailoverInProgress); a Ready tenant
+	// keeps Ready through the pause.
 	ReasonPlannedWritePause = "PlannedWritePause"
 	// ReasonOwnTransactionsLost is the RecoveryPending and Degraded reason,
 	// and the Warning Event reason, for a site that lacks transactions it
@@ -381,12 +385,18 @@ const (
 	ReasonPlannedFailoverInProgress = "PlannedFailoverInProgress"
 	ReasonPreExistingOwnerUser      = "PreExistingOwnerUser"
 	ReasonPreExistingUser           = "PreExistingUser"
-	ReasonPrimaryUnavailable        = "PrimaryUnavailable"
-	ReasonRestoreInProgress         = "RestoreInProgress"
-	ReasonUserClaimedBySibling      = "UserClaimedBySibling"
-	ReasonUserReserved              = "UserReserved"
-	ReasonUserSecretIncomplete      = "UserSecretIncomplete"
-	ReasonUserSecretMissing         = "UserSecretMissing"
+	// ReasonPrimaryNotVerified keeps a MysqlDatabase Pending when its
+	// applied state could not be verified on a new primary within the
+	// verification bound after a failover (the primary stayed unreachable,
+	// read-only or unsettled). Only the verification bound and ceiling set
+	// it, so it is distinguishable from an apply-time PrimaryUnavailable.
+	ReasonPrimaryNotVerified   = "PrimaryNotVerified"
+	ReasonPrimaryUnavailable   = "PrimaryUnavailable"
+	ReasonRestoreInProgress    = "RestoreInProgress"
+	ReasonUserClaimedBySibling = "UserClaimedBySibling"
+	ReasonUserReserved         = "UserReserved"
+	ReasonUserSecretIncomplete = "UserSecretIncomplete"
+	ReasonUserSecretMissing    = "UserSecretMissing"
 )
 
 // MysqlStandbyCluster condition reasons.

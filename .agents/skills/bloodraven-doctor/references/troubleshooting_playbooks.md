@@ -2129,3 +2129,91 @@ The old primary did not answer the operator's fence, so nothing the operator sen
 ## PITR binlog seal waiting or failed
 
 Read the latest seal using `kubectl bloodraven seal-binlog <group> -n <namespace> --status -o json`. Compare `status.request.id` with the submitted UUIDv7 before interpreting the phase. For `Pending`, check the current writable site's identity, `PITRArchiveBindingReady`, the sidecar version, and `status.lastAttemptAt`. For `AwaitingArchive`, check archive identity and backlog on the named site. Use the failure message to investigate primary churn, an ambiguous rotation, or an upload that could not be verified. Submit a fresh ID after resolving the cause. Use the normal restore verification flow to assess a target time.
+
+## 59. Tenant databases not verified, stalled, or repaired after a failover
+
+After every change of primary (failover, planned failover, reclone of the primary, in-place restore), the operator checks each `Ready` `MysqlDatabase` on the new primary with one bulk, read-only query set per group, and repairs a tenant only when it drifted. Tenants stay `Ready` while that runs. `status.verifiedEpoch`, `status.verifiedTime` and `status.activeSite` are a tenant's receipt for the primary it was last applied or verified on. See [Tenant databases: Failover](https://bloodraven.dev/docs/configuration/tenant-databases#failover).
+
+### Symptoms
+- `MysqlDatabase` `Pending` with `Ready=False/PrimaryNotVerified`: the message reads `cannot verify database <name> on the primary of group <group> (site <site>) since <time>: <cause>`.
+- `bloodraven_mysqldatabase_unverified{namespace,group}` above `0` for more than 10 minutes (alert `BloodravenTenantSweepStalled`).
+- A `Ready` tenant whose `status.activeSite` is not the group's, or whose `status.verifiedTime` is empty or older than the group's `status.lastFailover.time`, more than 5 minutes after the failover. `triage.sh` lists them under `Tenant databases`.
+- Normal Event `TenantRepairedAfterFailover`, or `bloodraven_mysqldatabase_verifications_total{result="drift"}` rising (alert `BloodravenTenantRepairedAfterFailover`).
+- Warning Event `TenantPasswordUnverifiable`.
+- Tenants re-applied after every failover: `bloodraven_mysqldatabase_verifications_total{result="inconclusive"}` rises with each one.
+
+### Diagnostic steps
+1. Run `./.agents/skills/bloodraven-doctor/scripts/triage.sh -n <namespace> <group>` and read `Tenant databases`. Then read the group's primary as the tenants see it:
+   ```bash
+   kubectl get mysqlfailovergroups.shipstream.io <group> -n <namespace> -o jsonpath='{.status.activeSite}{" lastFailover="}{.status.lastFailover.time}{"\n"}{range .status.sites[*]}{.name}{" "}{.state}{" serverUUID="}{.serverUUID}{"\n"}{end}'
+   ```
+   Nothing is verified until the active site is `Writable` with a `serverUUID`, the newest failover record is published in status, no restore fences the group and no planned write pause holds it (a planned failover, or an ordered update's handoff: the group's `Ready` is `False/PlannedWritePause` and `activeSite` is empty). A tenant waits through all of that while it stays `Ready`; only a tenant with a spec or Secret change goes `Pending` (`PlannedFailoverInProgress` or `PlannedWritePause`) until the pause ends. An empty `activeSite` without `PlannedWritePause` is an outage, and tenants report `Pending/NoActiveSite`.
+2. Read the operator's bulk reads for the group (the operator Deployment's namespace and name may differ in your install):
+   ```bash
+   kubectl logs -n <operator-namespace> deploy/bloodraven --since=30m | grep '"tenant verification snapshot"' | grep '"group":"<group>"'
+   ```
+   Route by `outcome`:
+   - `readOnly`: the promoted site still has `super_read_only` on. This is a failover or fencing problem of the group, not a tenant problem: follow the group's `Ready`/`Degraded` reasons.
+   - `serverUUIDMismatch`: the connection reached another server than `status.sites[].serverUUID` names for the active site. Usually seconds after a reclone or a promotion, before the operator's next poll; if it persists, check the primary Service's endpoints.
+   - `error`: the session or a query failed; `error` says why (connection, credentials of the operator account, a query over its 20-second deadline, the whole read over 45 seconds). Compare `bloodraven_mysqldatabase_snapshot_duration_seconds`. A read that keeps failing part-way is retried after 2 seconds, doubling to 30 seconds between attempts; waiting tenants reach `PrimaryNotVerified` after the bound.
+   - `tooLarge`: the read passed its limits (100,000 accounts, 200,000 schemas, 200,000 kept privilege entries, 3,000,000 scanned privilege rows). Tenants are not stuck: they are re-applied, as before verified sweeps. The verdict is held for 60 seconds, so expect about one line a minute while tenants re-apply.
+   - `partialRevokesOff`: `partial_revokes` is off on the new primary. One tenant re-applies and enables it; the next read sees it on. If it stays off, see [playbook 9](#tenant-pending-with-partialrevokesoff-or-ready-with-escaped-grants).
+   - No line for the group since the failover: the primary is not settled yet (step 1), or no tenant needed verification.
+3. Read the sweep summary: `tenant failover sweep complete` with `verified`, `repaired`, `inconclusive`, `notVerified` and `partial` (`true`: a newer primary superseded the sweep). Only the process that ran the sweep logs it, and the `bloodraven_mysqldatabase_unverified` gauge is that leader's view too: after a leader change it counts only the tenants the new leader has seen.
+4. For a repaired tenant, read the Event: it names the failed checks (`schema`, `characterSet`, `collation`, `account`, `plugin`, `password`, `passwordExpired`, `passwordAge`, `limits`, `restriction`, `grantPrincipal`, `privilegesMissing`, `privilegesSurplus`) and the accounts, never a value. Then decide why the new primary differed: a lossy failover (the group's `OwnTransactionsLost` or `DivergentPromotion` condition: continue with [playbook 60](#60-lossy-failover-check-for-resurrected-tenant-credentials-and-grants)), or a change made directly in MySQL.
+5. For a tenant re-applied at every failover, check its accounts' authentication format on the primary through an approved admin connection. The first seven characters of `authentication_string` are only the format and the rounds, not the hash:
+   ```sql
+   SELECT User, Host, plugin, LEFT(authentication_string, 7) AS format, password_lifetime, password_last_changed
+   FROM mysql.user WHERE User IN ('<owner>', '<users[] username>');
+   ```
+   Verification judges only `caching_sha2_password` with `$A$` and at most 50,000 rounds (`$A$032$` is 50,000; MySQL 9.7 writes `$A$00A$`, 10,000). Another plugin, more rounds, or an unknown password age under a password lifetime is inconclusive, so the tenant is re-applied: correct, only slower.
+6. `TenantPasswordUnverifiable`: the global `sql_mode` includes `NO_BACKSLASH_ESCAPES` and a tenant password contains a backslash. MySQL stores a different password than the Secret's (the backslashes doubled), so that account's clients cannot log in with the Secret's password. The tenant reports drift and is re-applied at every failover, which does not fix it.
+
+### Safe remediation
+1. A tenant `Pending` with `PrimaryNotVerified` recovers by itself once the primary answers: it is verified on each retry and goes back to `Ready` without a re-apply unless it drifted. Fix the group's primary, not the tenant.
+2. **Never patch `status.verifiedEpoch`, `status.verifiedTime` or `status.lastAppliedHash`.** A forged receipt makes the operator skip verification and report `Ready` for a primary nobody checked. To force a full apply of a tenant, rotate its owner Secret or edit its spec; a metadata-only edit does not run SQL.
+3. `TenantPasswordUnverifiable`: remove `NO_BACKSLASH_ESCAPES` from the group's global `sql_mode` (with approval: it changes how the server parses every client's string literals), then force a full apply of each affected tenant (step 2) so the stored password becomes the Secret's. Otherwise, use passwords without a backslash.
+4. Repeated re-applies because of another plugin or high rounds need no action. To make such tenants verifiable, the accounts must use `caching_sha2_password` at the server's default rounds; changing `caching_sha2_password_digest_rounds` affects only passwords set afterwards.
+
+---
+
+## 60. Lossy failover: check for resurrected tenant credentials and grants
+
+A lossy failover can bring back what a tenant's completed apply had removed, because the removal was among the lost transactions and the CR no longer records it: `Ready` forgot the name. Verification checks only the declared state, so it does not remove these again. Five classes: a rotated-away owner or `users[]` username, a removed `users[]` entry's account, an account on a removed host, a removed `grants[]` entry's privileges, and a whole tenant (schema and accounts) deleted under `deletionPolicy: Delete`. A rotation done because a credential leaked is exactly what can come back. See [Tenant databases: Known gaps](https://bloodraven.dev/docs/configuration/tenant-databases#known-gaps).
+
+### Symptoms
+- The group's `OwnTransactionsLost` or `DivergentPromotion` condition after a failover, `status.sites[].lostGtid` on the old primary, or `TenantRepairedAfterFailover` Events: the failover lost transactions, tenant writes possibly among them.
+
+### Diagnostic steps
+1. **Bound the window.** The lost transactions are the old primary's `lostGtid` set or the `DivergentPromotion` set. If the old primary's binary logs still exist (on its volume before its automatic reclone, or in the PITR archive if it archived them; the old primary's recovery is [playbook 48](#48-a-site-lacks-transactions-it-issued-itself-owntransactionslost-recoverystate-reclonerequired)), decode that set with `mysqlbinlog --include-gtids=<set>` and read the `DROP USER`, `REVOKE` and `DROP DATABASE` statements directly: that is exact evidence. Never reclone or wipe a site only to read this. Without the binary logs, treat every tenant retirement that completed in the hour before the failover (longer if the group showed replication lag) as suspect.
+2. **List the retirements in the window from durable history**, not from the cluster: Kubernetes Events expire after about an hour, a removed `grants[]` entry's revoke emits no Event, and `status` forgets a retired name once the tenant is `Ready` again.
+   - The `MysqlDatabase` specs' history in GitOps or the Kubernetes API audit log: removed `users[]` entries, removed hosts, removed `grants[]` entries, tenants deleted under `deletionPolicy: Delete`.
+   - The secret store's version history (for example the OpenBao or External Secrets source): earlier usernames of owner and `users[]` Secrets, i.e. rotations.
+   - Events still present on the tenants: `OwnerUserRotated`, `UserRotated`, `UserRemoved`, `OwnerHostsRemoved`, `UserHostsRemoved`, `DatabaseDropped`.
+   When none of that history is available, a retired name cannot be reconstructed. Fall back to listing the primary's accounts and schema privileges on the group's tenant databases, and review every account no tenant record and no group credential explains with the tenants' owners. Do not drop on that basis alone.
+3. **Check each candidate on the current primary** through an approved admin connection (read-only):
+   ```sql
+   -- rotated-away names, removed users[] entries, removed hosts
+   SELECT User, Host FROM mysql.user WHERE User IN ('<old or removed username>', ...);
+   -- compare each name's hosts with the hosts the tenant declares now
+
+   -- removed grants[] entries: explicit privileges on the database, literal and legacy escaped spelling
+   SELECT GRANTEE, TABLE_SCHEMA, PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES
+   WHERE TABLE_SCHEMA IN ('<database>', REPLACE('<database>', '_', '\\_'));
+   -- any GRANTEE that is not the owner, a users[] account or a grants[] principal the tenant declares is suspect
+
+   -- tenants deleted under deletionPolicy: Delete
+   SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '<database>';
+   ```
+4. **Before removing anything, confirm nothing else claims the name.** A name is claimed when any live `MysqlDatabase` on the group records it or grants on it:
+   ```bash
+   kubectl get mysqldatabases.shipstream.io -n <namespace> -o jsonpath='{range .items[?(@.spec.failoverGroupRef.name=="<group>")]}{.metadata.name}{" owner="}{.status.ownerUser}{" pendingOwner="}{.status.pendingOwnerUser}{" users="}{.status.appliedUsers[*].username}{" pendingUsers="}{.status.appliedUsers[*].pendingUsername}{" grants="}{.spec.grants[*].username}{" db="}{.spec.databaseName}{"\n"}{end}'
+   ```
+   and when it is a group-level principal: `root`, `replicator`, `mysql.sys`, `mysql.session`, `mysql.infoschema`, or the username of a Secret named in the group's `spec.credentials` (read only the Secret's `username` key). A schema is claimed when a live `MysqlDatabase` on the group declares it as `spec.databaseName`. A claimed name is not resurrected, it is in use: leave it.
+
+### Safe remediation
+Each step changes MySQL on the primary and replicates to every site. State the root cause, the accounts and grants affected, and the blast radius (clients still using a resurrected credential lose access), and get approval for each statement.
+1. A resurrected account no live tenant and no group credential claims: `DROP USER IF EXISTS '<user>'@'<host>';`, one `user@host` at a time.
+2. Resurrected privileges of a removed `grants[]` entry: revoke exactly the privileges step 3 listed, on the exact `TABLE_SCHEMA` spelling it showed, for example ``REVOKE IF EXISTS SELECT, INSERT ON `<schema>`.* FROM '<user>'@'%';``. Never use a blind `REVOKE ALL` on the schema: with `partial_revokes=ON` it can deny the principal's independent global access (see [playbook 10](#10-shared-principal-loses-global-access-to-a-tenant-schema)). Never drop a `grants[]` principal: it is shared.
+3. A resurrected schema of a deleted tenant holds data again. Back it up first, and drop it only once its owners confirm it is not wanted (`DROP DATABASE`, then its owner and `users[]` accounts per step 1).
+4. Record what you removed. If a credential that leaked came back, treat the window in which it was usable as exposure.

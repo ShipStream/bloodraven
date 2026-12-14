@@ -1,0 +1,681 @@
+{
+  "comment": "Captured from a real server by TestTenantVerifyNativeCachingSHA2Vectors (internal/controller/cachingsha2_vectors_native_test.go). Regenerate, never edit: see README.md.",
+  "image": "mysql:9.7",
+  "mysqlVersion": "9.7.4",
+  "vectors": [
+    {
+      "name": "plain",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 5000,
+      "password": "Plain-Password-1",
+      "authString": "JEEkMDA1JEk4GU88fGQ9byZzQ2pCPH8IRFU1YmJ5Ry9KeWlSZEZVMDZoTHg2blJLZmwxWlBYVG1iQW5MUDAyOFU0amUxNA==",
+      "wrongPasswords": [
+        "Plain-Password-1x",
+        "",
+        "Plain-Password-",
+        "Qlain-Password-1"
+      ]
+    },
+    {
+      "name": "plain",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "Plain-Password-1",
+      "authString": "JEEkMDA1JDAKUW4rfVhtUVBZdyh0K04BLyM0Y1FTQUliYnB3LjZzL2p5b3VleFV6alc0SVNTYjdJNU5pL2MvdW9RdWtrNg==",
+      "wrongPasswords": [
+        "Plain-Password-1x",
+        "",
+        "Plain-Password-",
+        "Qlain-Password-1"
+      ]
+    },
+    {
+      "name": "one byte",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 5000,
+      "password": "x",
+      "authString": "JEEkMDA1JGEvGCAQBSI2DGNKTU4ZfVNSd2dJaFJBMmFGM0hwRnJhdzQueXVpMTlDSEdSeUVmVlk0eGFmNXRveHhXRXZtOA==",
+      "wrongPasswords": [
+        "xx",
+        "",
+        "y"
+      ]
+    },
+    {
+      "name": "one byte",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "x",
+      "authString": "JEEkMDA1JH1SXA5hD1E5JUYeMkIlZ2BXLw9UMkppZmdUQlBrVzNOYlVHRTVwSmpCUXVjcFl1cnVHVGlxRW8xRmpvRnRTQg==",
+      "wrongPasswords": [
+        "xx",
+        "",
+        "y"
+      ]
+    },
+    {
+      "name": "256 bytes",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 5000,
+      "password": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "authString": "JEEkMDA1JCM7TAY/XA02CVIOWRYOIwQiE2scMnV5ZGpMblhhTDc3TS9DZjA0cTVrczlwMjZ0OU1HN1IzcWhSd1QvdFhuMw==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefx",
+        "",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+        "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      ]
+    },
+    {
+      "name": "256 bytes",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "authString": "JEEkMDA1JHh/OBx8fjQhQmgdFy4SQDklQAU4T1V5S3dBOTE2VW16NVJJRHlmR0F1YVZJZDl0ZGRWTC9QNDhhYlYzSUUzNw==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefx",
+        "",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+        "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      ]
+    },
+    {
+      "name": "32 bytes",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 5000,
+      "password": "0123456789abcdef0123456789abcdef",
+      "authString": "JEEkMDA1JCpYDX4fB2xSDS56ZUtZXSkrOxB6dGhqSHlSQ2FTbXRkU3hYSnJTLk1EaUJ3Z0dsLnFMLm9JalVvTThDTUJkMA==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdefx",
+        "",
+        "0123456789abcdef0123456789abcde",
+        "1123456789abcdef0123456789abcdef"
+      ]
+    },
+    {
+      "name": "32 bytes",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "0123456789abcdef0123456789abcdef",
+      "authString": "JEEkMDA1JEZRUTphbAduFTdoFwcCN2ceLzQYMnRNVVBuVGVTb2syeldRVjI0cTZPUmRPRHg1WEVSSk1hR1R6Ui4vRVdDMA==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdefx",
+        "",
+        "0123456789abcdef0123456789abcde",
+        "1123456789abcdef0123456789abcdef"
+      ]
+    },
+    {
+      "name": "33 bytes",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 5000,
+      "password": "0123456789abcdef0123456789abcdef0",
+      "authString": "JEEkMDA1JHIQJUEDYy9sfnkwaBZbSCkTei57T3lFQkN3bzl0QjR2WGxmbENZQ1E1MkpVUmNmaW1vYk9teWNPZDhKcEZKMQ==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0x",
+        "",
+        "0123456789abcdef0123456789abcdef",
+        "1123456789abcdef0123456789abcdef0"
+      ]
+    },
+    {
+      "name": "33 bytes",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "0123456789abcdef0123456789abcdef0",
+      "authString": "JEEkMDA1JEg+GA4ZVX4FUAtQQHlhWUIBewRrOXlnczMzS3JRUzdJQnY1YUxUTHJNbE14WGlPLlZ6VTI1ZEpHMkVOMko4Mw==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0x",
+        "",
+        "0123456789abcdef0123456789abcdef",
+        "1123456789abcdef0123456789abcdef0"
+      ]
+    },
+    {
+      "name": "65 bytes",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 5000,
+      "password": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+      "authString": "JEEkMDA1JCMqdyFnRwEYZ1xmIAJkAS14K3UKVGsvaENCUDNuZUF5T3YuZG56WUFuelZFM0hveHd3MFQuL3BqLmtpdk5mLw==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0x",
+        "",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+      ]
+    },
+    {
+      "name": "65 bytes",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+      "authString": "JEEkMDA1JFxSICAJSQEbTlNzCz9/RBNKOTxmdDJJdTdUN0xOV1hVaG5wQnc2Ym51eDQySlhMTXJYY2N5WGh3bWt5N0tDQg==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0x",
+        "",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+      ]
+    },
+    {
+      "name": "single quotes",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 5000,
+      "password": "it's 'quoted'' twice",
+      "authString": "JEEkMDA1JHopKDUmQXMFLEpdZUg9XAdgXkoqLi9PVXl4dUoyMThwRzQ0djlGT1BuT3FmbE1yY1F5MGFRaE51czM3VTRUNA==",
+      "wrongPasswords": [
+        "it's 'quoted'' twicex",
+        "",
+        "it's 'quoted'' twic",
+        "ht's 'quoted'' twice"
+      ]
+    },
+    {
+      "name": "single quotes",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "it's 'quoted'' twice",
+      "authString": "JEEkMDA1JEQMOil8LxxDfm8YESAYEk91R2IhcjR6NUNuVkg2SlFNeVROV2Uvdm9hUjRzM3VMYlhwaG1IdFQvYnlybjhXOA==",
+      "wrongPasswords": [
+        "it's 'quoted'' twicex",
+        "",
+        "it's 'quoted'' twic",
+        "ht's 'quoted'' twice"
+      ]
+    },
+    {
+      "name": "double quotes",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 5000,
+      "password": "say \"hi\" \"\"",
+      "authString": "JEEkMDA1JA4MThseMjk1DCEJfQgfUiEZUzJ4VzcuQWJGOWFLdjVsaldUNUxCdENobzJRRnFKc2d3RmNwTVZhNzRGLmEzNA==",
+      "wrongPasswords": [
+        "say \"hi\" \"\"x",
+        "",
+        "say \"hi\" \"",
+        "ray \"hi\" \"\""
+      ]
+    },
+    {
+      "name": "double quotes",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "say \"hi\" \"\"",
+      "authString": "JEEkMDA1JD5BLltEb3wbMQRHR2EJRlNOalBDUjYxQ2EyZ2FoaVlVZzBrckdKZmlrWWQudURXR2xRYnAzQVpmb3hQQ1pHNQ==",
+      "wrongPasswords": [
+        "say \"hi\" \"\"x",
+        "",
+        "say \"hi\" \"",
+        "ray \"hi\" \"\""
+      ]
+    },
+    {
+      "name": "backslashes",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 5000,
+      "password": "back\\slash \\\\ \\' \\n end\\",
+      "authString": "JEEkMDA1JDEEQVFPWz1JAw4ydDAlLH4qLx4teUZvS1c0MHZzUjdCQ2NqcnhMa3I0MmNQZkk5dmFBZS5PMnBaUzAzUmFjQQ==",
+      "wrongPasswords": [
+        "back\\slash \\\\ \\' \\n end\\x",
+        "",
+        "back\\slash \\\\ \\' \\n end",
+        "cack\\slash \\\\ \\' \\n end\\"
+      ]
+    },
+    {
+      "name": "backslashes",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "back\\slash \\\\ \\' \\n end\\",
+      "authString": "JEEkMDA1JFAoaTc/MEQWDgtgXRFdDRdSRCIxT2VzNC9DMW85Z2hwcnFCZEV5cXZqbjFjZEdpNnMyYjJqT0pUQXg5a21SMg==",
+      "wrongPasswords": [
+        "back\\slash \\\\ \\' \\n end\\x",
+        "",
+        "back\\slash \\\\ \\' \\n end",
+        "cack\\slash \\\\ \\' \\n end\\"
+      ]
+    },
+    {
+      "name": "non-ASCII",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 5000,
+      "password": "pässwörd-日本語-🔑",
+      "authString": "JEEkMDA1JHtaS2BgbWgTVXVpNSYCKwFRVyV7RXJTYlNVN0NZZWYyMnJqWWRIeW9iYnZQVEJtQmxLTFpqTlJYTi9OUXNmQQ==",
+      "wrongPasswords": [
+        "pässwörd-日本語-🔑x",
+        "",
+        "pässwörd-日本語-���",
+        "qässwörd-日本語-🔑"
+      ]
+    },
+    {
+      "name": "non-ASCII",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "pässwörd-日本語-🔑",
+      "authString": "JEEkMDA1JBNBKAIsH3FkRS1mKSAJXzUUJV14a3oxZ2xabFBibE5HU3B6ZUdkOVovNE54a2thay9zQTV3OFJlTDA4MzE4Nw==",
+      "wrongPasswords": [
+        "pässwörd-日本語-🔑x",
+        "",
+        "pässwörd-日本語-���",
+        "qässwörd-日本語-🔑"
+      ]
+    },
+    {
+      "name": "SQL punctuation",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 5000,
+      "password": "%_;--#/*`$A$005$",
+      "authString": "JEEkMDA1JDY8TB4dcANveANiWVFxGxgyW20xNWVDQ2gydkhPLjdtZjJsVkIvdDc3dDFaR1dwVGpOZnh1cGk0RGNudS9hQQ==",
+      "wrongPasswords": [
+        "%_;--#/*`$A$005$x",
+        "",
+        "%_;--#/*`$A$005",
+        "$_;--#/*`$A$005$"
+      ]
+    },
+    {
+      "name": "SQL punctuation",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "%_;--#/*`$A$005$",
+      "authString": "JEEkMDA1JGplF3tRNj85c1VBJWclGBVeMRcNWGVxMTBqZjg1YU9uMlBDaVlJa0lCSlVPVjFSWHJKbmxnZkFuSTlNVUZaQg==",
+      "wrongPasswords": [
+        "%_;--#/*`$A$005$x",
+        "",
+        "%_;--#/*`$A$005",
+        "$_;--#/*`$A$005$"
+      ]
+    },
+    {
+      "name": "spaces",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 5000,
+      "password": "  leading and trailing  ",
+      "authString": "JEEkMDA1JEchKDF+UA93FlpjSCZ/fwEmEAotZHo4UUFISGQ3WVlGajhQRzE3ejNPaHdnTXdsYVp5a3dvSUVjN0Q1N3JWOQ==",
+      "wrongPasswords": [
+        "  leading and trailing  x",
+        "",
+        "  leading and trailing ",
+        "! leading and trailing  "
+      ]
+    },
+    {
+      "name": "spaces",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 5000,
+      "password": "  leading and trailing  ",
+      "authString": "JEEkMDA1JENMWiMCS1QtVGwcJwcYNXlsI0osVlhETVgwMHM2VWxLZzZsdHdxMnltdGxqT1J2VUwxZktpcGFqTjJQSW9jNg==",
+      "wrongPasswords": [
+        "  leading and trailing  x",
+        "",
+        "  leading and trailing ",
+        "! leading and trailing  "
+      ]
+    },
+    {
+      "name": "plain",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 10000,
+      "password": "Plain-Password-1",
+      "authString": "JEEkMDBBJBowdz9JS3kjewEHLFBuWlQTLD0hTmwvQ0JyVG5KSVRIZ3JvWEkxdkh4cFJEWFp2SnEyRk8ud2RyaFdSc3pkOA==",
+      "wrongPasswords": [
+        "Plain-Password-1x",
+        "",
+        "Plain-Password-",
+        "Qlain-Password-1"
+      ]
+    },
+    {
+      "name": "plain",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "Plain-Password-1",
+      "authString": "JEEkMDBBJARiKl8yXjcZUykjGzwoXxsXaGNLLzRKaldVaXBSNEN2V2FvZWxhRkNmSWt6bEVZLmdaS2NDZzUyS0hrbUZFOA==",
+      "wrongPasswords": [
+        "Plain-Password-1x",
+        "",
+        "Plain-Password-",
+        "Qlain-Password-1"
+      ]
+    },
+    {
+      "name": "one byte",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 10000,
+      "password": "x",
+      "authString": "JEEkMDBBJDBFdy8GQjs7EitnDz8maRtTNlIreU8vdUoyeExRZlJXSEJMMG03LnlzbEQwUnlsLlhzQktJdzh0aG0vL05RQw==",
+      "wrongPasswords": [
+        "xx",
+        "",
+        "y"
+      ]
+    },
+    {
+      "name": "one byte",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "x",
+      "authString": "JEEkMDBBJAUBNCczT2sSOFJDKjMEfQVKRjhhZjNINWxEaEhBVFBvQ3ZXa3Y1Wk9UeWVxM0VkZ2lZN2hOSlVOS3B0eGcuQw==",
+      "wrongPasswords": [
+        "xx",
+        "",
+        "y"
+      ]
+    },
+    {
+      "name": "256 bytes",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 10000,
+      "password": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "authString": "JEEkMDBBJD5ELy8Hc3QBMh0wX34yHFlOKER2L2tlclYwcEU5TGdoN3hQSngvZ3NTV2d2cEpMQVkzYm9tNkZpbXZXcVpCLw==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefx",
+        "",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+        "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      ]
+    },
+    {
+      "name": "256 bytes",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "authString": "JEEkMDBBJEcfZjYNTndkNxYtDFUoZXFiViYTa2twaFVreVVUalJoSVpHN2pUNVJyQ3p2WEVVNkdvdm81dWVjTG5yTGhiNw==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefx",
+        "",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+        "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      ]
+    },
+    {
+      "name": "32 bytes",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 10000,
+      "password": "0123456789abcdef0123456789abcdef",
+      "authString": "JEEkMDBBJAV7Qx9RO2kWeX9bbUtlXWRADi44NGpSOGZnMWZYdnRsa2pIaDlycFZ6Y0Z5cmswaGpiZjFEY1c0N0U4TlpVQQ==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdefx",
+        "",
+        "0123456789abcdef0123456789abcde",
+        "1123456789abcdef0123456789abcdef"
+      ]
+    },
+    {
+      "name": "32 bytes",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "0123456789abcdef0123456789abcdef",
+      "authString": "JEEkMDBBJCteEgRaOz4oBUcyPloxXAYWCQE2SU9aTFFPSXREQkowMTNsNE00UTRvRmR1RXdtVzVVZnE1YzMwZHYySnphQQ==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdefx",
+        "",
+        "0123456789abcdef0123456789abcde",
+        "1123456789abcdef0123456789abcdef"
+      ]
+    },
+    {
+      "name": "33 bytes",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 10000,
+      "password": "0123456789abcdef0123456789abcdef0",
+      "authString": "JEEkMDBBJHZ6H1FkVm8veFMMLDgoBm8vGCkGcG9hODdZVzNkSnFaZVBZTC9WQWtaT1c1MG83bS9ZcnJuVS5jVERmcnNNLw==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0x",
+        "",
+        "0123456789abcdef0123456789abcdef",
+        "1123456789abcdef0123456789abcdef0"
+      ]
+    },
+    {
+      "name": "33 bytes",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "0123456789abcdef0123456789abcdef0",
+      "authString": "JEEkMDBBJHk8VnlhK0B/RkExTSNmFAoIYEASdENPbGpLMU9IRWxnUnB3MzJJSEpSdzRrQUJDd0FqcHN4Z3VGWTlwVjUzLg==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0x",
+        "",
+        "0123456789abcdef0123456789abcdef",
+        "1123456789abcdef0123456789abcdef0"
+      ]
+    },
+    {
+      "name": "65 bytes",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 10000,
+      "password": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+      "authString": "JEEkMDBBJFY3AQZHDExfYEU2HVpyLDt+AQFpRE4vYlh5MzdJajNRU3liRWtLU3NVMlhSYU8uZFN4V1UuT1hOQnc0OU5aQg==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0x",
+        "",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+      ]
+    },
+    {
+      "name": "65 bytes",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+      "authString": "JEEkMDBBJDV8GgdSdTcIGyYfJTgBaXJYLmEISmNhRVBIN2dpZkovZUp4aGlaWTRHeXJqbkY0R1dUdVh4Unl1Mmx5a25LQg==",
+      "wrongPasswords": [
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0x",
+        "",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+      ]
+    },
+    {
+      "name": "single quotes",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 10000,
+      "password": "it's 'quoted'' twice",
+      "authString": "JEEkMDBBJAxLO1VNbX8yXVdHP1B/Bh9QGQxGZnlwZW1KbzgvYkFvVlkyRklWUUJpRHh4d3hpd2N4TnRwZm9yYXJVUjFDMw==",
+      "wrongPasswords": [
+        "it's 'quoted'' twicex",
+        "",
+        "it's 'quoted'' twic",
+        "ht's 'quoted'' twice"
+      ]
+    },
+    {
+      "name": "single quotes",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "it's 'quoted'' twice",
+      "authString": "JEEkMDBBJG5ZbzxhPiVhI2JBLXJtQFJcfWNdVUYzdVVKVVQ3YW94Ny9xbzlRV29MbXBEYTl1NjFLcGFUT0RZNnp1Z0dWQw==",
+      "wrongPasswords": [
+        "it's 'quoted'' twicex",
+        "",
+        "it's 'quoted'' twic",
+        "ht's 'quoted'' twice"
+      ]
+    },
+    {
+      "name": "double quotes",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 10000,
+      "password": "say \"hi\" \"\"",
+      "authString": "JEEkMDBBJGlkdAd4ClVkFy8WcHZfInMhD0I+WDFsRjBIU09McDRwMzd1MGNNcFFPaUZIVG9WWmZRRHBFMk0vQjkyazdEOA==",
+      "wrongPasswords": [
+        "say \"hi\" \"\"x",
+        "",
+        "say \"hi\" \"",
+        "ray \"hi\" \"\""
+      ]
+    },
+    {
+      "name": "double quotes",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "say \"hi\" \"\"",
+      "authString": "JEEkMDBBJDcwGVEOW1sBH1h0AVwjfi5nOy90NUgxWHFXaTB4bElRSEllS05lM0ZFenFpMUJVMzNiejlIRGdrd1BsS28xMg==",
+      "wrongPasswords": [
+        "say \"hi\" \"\"x",
+        "",
+        "say \"hi\" \"",
+        "ray \"hi\" \"\""
+      ]
+    },
+    {
+      "name": "backslashes",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 10000,
+      "password": "back\\slash \\\\ \\' \\n end\\",
+      "authString": "JEEkMDBBJG0gClhbez80bgZdF1gVMh8ESwcvbmIycVI3WUUyRDdJeEZWMTMvb2lBc3FlSVRucFpoOHFydDJWcGhGSnl0MQ==",
+      "wrongPasswords": [
+        "back\\slash \\\\ \\' \\n end\\x",
+        "",
+        "back\\slash \\\\ \\' \\n end",
+        "cack\\slash \\\\ \\' \\n end\\"
+      ]
+    },
+    {
+      "name": "backslashes",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "back\\slash \\\\ \\' \\n end\\",
+      "authString": "JEEkMDBBJHw6MBA7Eg4tAxUBCEdcIhYmejM5c3lLVVhwNkRhMDZDdG80US83RnJVT3Y0OWlWSjhMU3VMTzNDM1Bhc05RNg==",
+      "wrongPasswords": [
+        "back\\slash \\\\ \\' \\n end\\x",
+        "",
+        "back\\slash \\\\ \\' \\n end",
+        "cack\\slash \\\\ \\' \\n end\\"
+      ]
+    },
+    {
+      "name": "non-ASCII",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 10000,
+      "password": "pässwörd-日本語-🔑",
+      "authString": "JEEkMDBBJA1zcU1rLWUTWDVgHSVvN2FVCXVoM0JMQWVSMmVYZlNFYXJGS2JUM0ZaY0E4RXQ1QnNXZy5vRlZUemFBYkdoMA==",
+      "wrongPasswords": [
+        "pässwörd-日本語-🔑x",
+        "",
+        "pässwörd-日本語-���",
+        "qässwörd-日本語-🔑"
+      ]
+    },
+    {
+      "name": "non-ASCII",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "pässwörd-日本語-🔑",
+      "authString": "JEEkMDBBJF03LHceGE1aMyhHSRldKiw4eEtlQjJTaGZ3RERsL0FGLktBeWd5TUJFc0o4UElSMUUvelBsZ3NDZldKMzRyNA==",
+      "wrongPasswords": [
+        "pässwörd-日本語-🔑x",
+        "",
+        "pässwörd-日本語-���",
+        "qässwörd-日本語-🔑"
+      ]
+    },
+    {
+      "name": "SQL punctuation",
+      "renderer": "owner",
+      "host": "%",
+      "rounds": 10000,
+      "password": "%_;--#/*`$A$005$",
+      "authString": "JEEkMDBBJDl/cVcfJSs6RikhbGtzGA5sNUgOazUybDNMeFF1ZUdRS2ZoVDJrRlBJMUNVVzQ2cmhhVnAzZzJoMjkyV3BYNA==",
+      "wrongPasswords": [
+        "%_;--#/*`$A$005$x",
+        "",
+        "%_;--#/*`$A$005",
+        "$_;--#/*`$A$005$"
+      ]
+    },
+    {
+      "name": "SQL punctuation",
+      "renderer": "owner",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "%_;--#/*`$A$005$",
+      "authString": "JEEkMDBBJFN0J010eEYlR2YFWmQaMFcuCCpUZy9aYXc1YTY2NXZhV0ZTNm4veDN3T0hTVHQ3eEg3T2FMZkswclFFWEp4MA==",
+      "wrongPasswords": [
+        "%_;--#/*`$A$005$x",
+        "",
+        "%_;--#/*`$A$005",
+        "$_;--#/*`$A$005$"
+      ]
+    },
+    {
+      "name": "spaces",
+      "renderer": "users",
+      "host": "%",
+      "rounds": 10000,
+      "password": "  leading and trailing  ",
+      "authString": "JEEkMDBBJEsgEQM4QTUJJyhbdQJxP2QmXyppazgwNGdCc0l3b1hOcTB0SnZ0ZjQwWHZISGlaRlJ6dEpTSGRQeFQwODdrNA==",
+      "wrongPasswords": [
+        "  leading and trailing  x",
+        "",
+        "  leading and trailing ",
+        "! leading and trailing  "
+      ]
+    },
+    {
+      "name": "spaces",
+      "renderer": "users",
+      "host": "10.%",
+      "rounds": 10000,
+      "password": "  leading and trailing  ",
+      "authString": "JEEkMDBBJGwEdwl3SmAvTF0JQxAjH18hOCkMM2E3YkhGQnF2dElXLnJpbGMycUdHSnNVMExRUUlyZVY0cGNwb2xMZWs1Mg==",
+      "wrongPasswords": [
+        "  leading and trailing  x",
+        "",
+        "  leading and trailing ",
+        "! leading and trailing  "
+      ]
+    }
+  ],
+  "otherPlugins": [
+    {
+      "plugin": "sha256_password",
+      "authString": "JDUkGDBGJxQJIQQCDxgpfzAgTRBbYiAkTnlrblE1a253bk11b3hvV1BGUEsxeEU3Vkpzd1c2T1JZaGNmek5KdXZ5Ng=="
+    }
+  ]
+}

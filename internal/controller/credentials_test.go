@@ -9,8 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -129,7 +133,7 @@ func TestOpenAdminConnectionRootFallback(t *testing.T) {
 				return &sql.DB{}, nil
 			}
 
-			db, err := openAdminConnection(context.Background(), c, fg, open)
+			db, err := openAdminConnection(context.Background(), c, fg, openMySQLFunc(open).withContext())
 
 			if len(attempts) != len(tc.wantAttempts) {
 				t.Fatalf("dial attempts = %v, want %v", attempts, tc.wantAttempts)
@@ -504,5 +508,76 @@ func TestAppSystemSchemaRevokeCoversWritePrivileges(t *testing.T) {
 	}
 	for p := range got {
 		t.Errorf("revoke lists %q, which appGlobalPrivileges does not grant", p)
+	}
+}
+
+// TestAdminDialHonoursContext (V18): a primary that accepts the TCP
+// connection and never sends its handshake holds the dial only until the
+// caller's context ends, not for the driver's read timeout (30 s for the
+// bulk dialer), and a dial cut short by the context does not go on to try
+// root.
+func TestAdminDialHonoursContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var held []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, c) // never answer
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range held {
+			c.Close()
+		}
+	})
+
+	for _, opts := range []mysqlDialOptions{interactiveDialOptions, bulkReadDialOptions} {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		start := time.Now()
+		_, err := openMySQLWith(opts)(ctx, "u", "p", ln.Addr().String(), "")
+		cancel()
+		if err == nil {
+			t.Fatal("a dial to a silent server succeeded")
+		}
+		// The bound is the context's 100 ms; the slack is for a loaded host,
+		// far below the 5 s connect and 30 s read timeouts.
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("dial held for %v after a 100 ms context (read timeout %v)", elapsed, opts.readTimeout)
+		}
+	}
+
+	// openAdminConnection stops at the operator attempt once ctx is done.
+	fg := &v1beta1.MysqlFailoverGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "g", Namespace: "ns"},
+		Spec: v1beta1.MysqlFailoverGroupSpec{
+			Credentials: v1beta1.CredentialsSpec{OperatorSecretName: "op"},
+			Sites:       []v1beta1.SiteSpec{{Name: "dc1", ServerID: 1, Role: v1beta1.SiteRolePrimaryCandidate}},
+		},
+	}
+	fg.Status.ActiveSite = "dc1"
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "op", Namespace: "ns"},
+		Data: map[string][]byte{"username": []byte("operator"), "password": []byte("pw"), "MYSQL_ROOT_PASSWORD": []byte("root-pw")}}
+	c := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(fg, secret).Build()
+	var attempts []string
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err = openAdminConnection(ctx, c, fg, func(ctx context.Context, user, _, _, _ string) (*sql.DB, error) {
+		attempts = append(attempts, user)
+		cancel() // the caller gives up during the operator's handshake
+		return nil, ctx.Err()
+	})
+	if err == nil || !slices.Equal(attempts, []string{"operator"}) {
+		t.Fatalf("attempts %v err %v; want only the operator attempt", attempts, err)
 	}
 }

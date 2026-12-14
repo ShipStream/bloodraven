@@ -28,9 +28,9 @@ func newGrantReviewHarness(t *testing.T, backend string, funcs interceptor.Funcs
 	}
 	h := newMdbHarnessWithInterceptor(t, funcs, mdbCR(mutate...), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
 	if backend == "fake" {
-		h.server.partialRevokes = true
+		h.server.PartialRevokes = true
 		h.server.addUser("cdc", "cdc-pw")
-		h.server.globalPrivileges["cdc@%"] = []string{"SELECT", "INSERT"}
+		h.server.GlobalPrivileges["cdc@%"] = []string{"SELECT", "INSERT"}
 		return h, nil
 	}
 	connect := func(user, password string) (*sql.DB, error) {
@@ -84,7 +84,7 @@ func TestMysqlDatabaseRestrictedGrantorDoesNotBlockTenant(t *testing.T) {
 			h.reconcile()
 			h.requireReady()
 			if admin == nil {
-				h.server.restrictions[`acme\_wms`] = map[string][]string{"operator@%": {"SELECT"}, "cdc@%": {"SELECT"}}
+				h.server.Restrictions[`acme\_wms`] = map[string][]string{"operator@%": {"SELECT"}, "cdc@%": {"SELECT"}}
 			} else {
 				grantReviewExec(t, admin, "REVOKE SELECT ON `acme\\_wms`.* FROM 'operator'@'%', 'cdc'@'%'")
 			}
@@ -119,7 +119,7 @@ func TestMysqlDatabaseLiteralGrantorRestrictionWarnsForEachAccount(t *testing.T)
 	h.requireReady()
 	// INSERT restrictions do not prevent this SELECT-only apply. They must
 	// still be reported for both the grantor and the recorded shared account.
-	h.server.restrictions[mdbDatabase] = map[string][]string{"operator@%": {"INSERT"}, "cdc@%": {"INSERT"}}
+	h.server.Restrictions[mdbDatabase] = map[string][]string{"operator@%": {"INSERT"}, "cdc@%": {"INSERT"}}
 	h.update(func(m *v1beta1.MysqlDatabase) {})
 	h.reconcile()
 	h.requireReady()
@@ -137,7 +137,7 @@ func TestMysqlDatabaseLiteralGrantorRestrictionWarnsForEachAccount(t *testing.T)
 		t.Fatalf("expected accurate real-schema warnings for both accounts, got %q", h.seenEvents)
 	}
 	for _, username := range []string{"operator@%", "cdc@%"} {
-		if !slices.Equal(h.server.restrictions[mdbDatabase][username], []string{"INSERT"}) {
+		if !slices.Equal(h.server.Restrictions[mdbDatabase][username], []string{"INSERT"}) {
 			t.Fatalf("reporting lifted %s's independent INSERT restriction", username)
 		}
 	}
@@ -152,9 +152,9 @@ func TestMysqlDatabaseLegacyRepairFailureIsBestEffort(t *testing.T) {
 			})
 			h.reconcile()
 			h.requireReady()
-			h.server.restrictions[`acme\_wms`] = map[string][]string{"cdc@%": {"SELECT"}}
+			h.server.Restrictions[`acme\_wms`] = map[string][]string{"cdc@%": {"SELECT"}}
 			if step == "metadata read" {
-				h.server.queryFault = func(query string, _ []driver.NamedValue) error {
+				h.server.QueryFault = func(query string, _ []driver.NamedValue) error {
 					if strings.Contains(query, "'$.Restrictions'") {
 						return errors.New("injected restriction metadata read failure")
 					}
@@ -248,7 +248,7 @@ func TestMysqlDatabaseMixedCaseIPv6GrantCleanup(t *testing.T) {
 
 func TestMysqlDatabaseFakeRejectsRestrictedGrantorStatements(t *testing.T) {
 	h, _ := newGrantReviewHarness(t, "fake", interceptor.Funcs{})
-	h.server.restrictions[`acme\_wms`] = map[string][]string{"operator@%": {"SELECT"}, "cdc@%": {"SELECT"}}
+	h.server.Restrictions[`acme\_wms`] = map[string][]string{"operator@%": {"SELECT"}, "cdc@%": {"SELECT"}}
 	db, err := h.server.dialer()("operator", "op-pw", "primary", "")
 	if err != nil {
 		t.Fatal(err)
@@ -309,7 +309,7 @@ func TestMysqlDatabaseGrantOnlyRowsSurviveCleanupRetry(t *testing.T) {
 				h.reconcile()
 				h.requireReady()
 				if admin == nil {
-					h.server.grantOptions[mdbDatabase] = map[string]bool{"cdc@%": true}
+					h.server.GrantOptions[mdbDatabase] = map[string]bool{"cdc@%": true}
 				} else {
 					grantReviewExec(t, admin, "GRANT SELECT ON `acme_wms`.* TO 'cdc'@'%' WITH GRANT OPTION")
 				}
@@ -331,7 +331,7 @@ func TestMysqlDatabaseGrantOnlyRowsSurviveCleanupRetry(t *testing.T) {
 					requireGrantReviewDeleted(t, h)
 				}
 				if admin == nil {
-					if !h.server.grantOptions[mdbDatabase]["cdc@%"] {
+					if !h.server.GrantOptions[mdbDatabase]["cdc@%"] {
 						t.Fatal("tenant cleanup changed independently managed GRANT OPTION")
 					}
 				} else {

@@ -513,6 +513,53 @@ echo "Verification point-in-time results (status.pointInTime):"
 kubectl get mysqlbackupverifications -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME" -o 'custom-columns=NAME:.metadata.name,MODE:.status.pointInTime.mode,OUTCOME:.status.pointInTime.outcome,STOP:.status.pointInTime.stopTime,NEWEST:.status.pointInTime.newestReplayedCommitTime,ARCHIVE:.status.pointInTime.archive.archiveID,SITES:.status.pointInTime.replaySites,TXNS:.status.pointInTime.replayedTransactionCount,DIVERGENT_EXCLUDED:.status.pointInTime.excludedDivergentTransactionCount,ON_HISTORY:.status.pointInTime.onHistoryExclusionCount,GTID_EXECUTED:.status.pointInTime.gtidExecuted' 2>/dev/null || echo "Verification point-in-time results unavailable."
 kubectl get jobs -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME,bloodraven.shipstream.io/resource=backup-verification" -o 'custom-columns=NAME:.metadata.name,OWNER_UID:.metadata.ownerReferences[*].uid,SNAPSHOT:.spec.template.metadata.annotations.bloodraven\.shipstream\.io/verification-backup,INPUT:.spec.template.spec.containers[*].env[?(@.name=="BLOODRAVEN_INPUT_URL")].value,DECRYPT_STORAGE:.spec.template.spec.initContainers[?(@.name=="decrypt-download")].env[?(@.name=="BLOODRAVEN_STORAGE_TYPE")].value,DECRYPT_PREFIX:.spec.template.spec.initContainers[?(@.name=="decrypt-download")].env[?(@.name=="BLOODRAVEN_SOURCE_PREFIX")].value,DECRYPT_BUCKET:.spec.template.spec.initContainers[?(@.name=="decrypt-download")].env[?(@.name=="BLOODRAVEN_S3_BUCKET")].value' 2>/dev/null || echo "Verification Job inputs unavailable."
 echo ""
+echo "--- 10. Tenant Databases ---"
+# After a change of primary every Ready MysqlDatabase is verified on the new
+# primary and stays Ready meanwhile; status.verifiedTime and
+# status.activeSite are its receipt. A Ready tenant whose receipt lags the
+# group's active site or its last failover is not verified there yet:
+# normal for seconds to a few minutes after a failover, a stalled sweep past
+# 5 minutes. Status fields only; tenant Secrets are never read.
+TENANT_GROUP_REF=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.activeSite}{"|"}{.status.lastFailover.time}' 2>/dev/null || true)
+TENANT_ACTIVE="${TENANT_GROUP_REF%%|*}"
+TENANT_FAILOVER_TIME="${TENANT_GROUP_REF#*|}"
+[[ "$TENANT_GROUP_REF" == *"|"* ]] || TENANT_FAILOVER_TIME=""
+TENANTS=$(kubectl get mysqldatabases.shipstream.io -n "$NAMESPACE" -o jsonpath="{range .items[?(@.spec.failoverGroupRef.name==\"$MFG_NAME\")]}{.metadata.name}{\"|\"}{.status.phase}{\"|\"}{.status.conditions[?(@.type==\"Ready\")].reason}{\"|\"}{.status.activeSite}{\"|\"}{.status.verifiedTime}{\"\n\"}{end}" 2>/dev/null || true)
+TENANT_TOTAL=0
+TENANT_READY=0
+TENANT_STALE=()
+TENANT_NOT_VERIFIED=()
+while IFS='|' read -r t_name t_phase t_reason t_site t_verified; do
+    [[ -n "$t_name" ]] || continue
+    TENANT_TOTAL=$((TENANT_TOTAL + 1))
+    if [[ "$t_reason" == "PrimaryNotVerified" ]]; then
+        TENANT_NOT_VERIFIED+=("$t_name")
+    fi
+    [[ "$t_phase" == "Ready" ]] || continue
+    TENANT_READY=$((TENANT_READY + 1))
+    # RFC 3339 UTC times in whole seconds compare as strings.
+    if [[ -n "$TENANT_ACTIVE" && "$t_site" != "$TENANT_ACTIVE" ]] || [[ -z "$t_verified" ]] ||
+        [[ -n "$TENANT_FAILOVER_TIME" && "$t_verified" < "$TENANT_FAILOVER_TIME" ]]; then
+        TENANT_STALE+=("$t_name activeSite=${t_site:-none} verifiedTime=${t_verified:-none}")
+    fi
+done <<<"$TENANTS"
+if [[ "$TENANT_TOTAL" -eq 0 ]]; then
+    echo "No MysqlDatabase on this group."
+else
+    echo "MysqlDatabases: $TENANT_TOTAL ($TENANT_READY Ready)"
+    if [[ ${#TENANT_NOT_VERIFIED[@]} -gt 0 ]]; then
+        echo "🟡 Pending/PrimaryNotVerified (not verified on the group's primary within 5 minutes, 15 at the latest; recovers once the primary answers, see playbook 59): ${#TENANT_NOT_VERIFIED[@]}"
+        printf '  %s\n' "${TENANT_NOT_VERIFIED[@]:0:20}"
+        [[ ${#TENANT_NOT_VERIFIED[@]} -le 20 ]] || echo "  ... and $(( ${#TENANT_NOT_VERIFIED[@]} - 20 )) more"
+    fi
+    if [[ ${#TENANT_STALE[@]} -gt 0 ]]; then
+        echo "Ready but not yet verified on the active site ${TENANT_ACTIVE:-unknown} (last failover ${TENANT_FAILOVER_TIME:-none}): ${#TENANT_STALE[@]}"
+        echo "  Normal for a few minutes after a failover or an operator upgrade. Past 5 minutes, read the operator log 'tenant verification snapshot' for this group: see playbook 59."
+        printf '  %s\n' "${TENANT_STALE[@]:0:20}"
+        [[ ${#TENANT_STALE[@]} -le 20 ]] || echo "  ... and $(( ${#TENANT_STALE[@]} - 20 )) more"
+    fi
+fi
+echo ""
 echo "======================================================================="
 echo "✅ Triage scan completed."
 echo "======================================================================="

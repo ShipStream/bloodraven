@@ -134,6 +134,7 @@ func main() {
 	licenseToken := fs.String("license", os.Getenv("BLOODRAVEN_LICENSE"), "optional organization license JWT (public assertion, not a secret)")
 	telemetryDefault, telemetryEnvErr := envBool("BLOODRAVEN_TELEMETRY", true)
 	telemetryEnabled := fs.Bool("telemetry", telemetryDefault, "send the daily anonymous usage report (install ID, version, group, site and node counts); default from BLOODRAVEN_TELEMETRY. DO_NOT_TRACK=1 also turns it off. See https://bloodraven.dev/docs/configuration/usage-reporting")
+	mysqlDatabaseWorkers := registerMysqlDatabaseConcurrencyFlag(fs)
 	crdCheck := fs.String("crd-check", crdCheckEnforce, `what to do when the installed CRDs are older than this operator needs or a stored object does not fit them: "enforce" (exit) or "warn" (log and start; break-glass only)`)
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "parse flags: %v\n", err)
@@ -313,6 +314,8 @@ func main() {
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Recorder: mgr.GetEventRecorderFor("bloodraven-database"),
+
+		MaxConcurrentReconciles: mysqlDatabaseWorkers.value,
 	}
 	if err := databaseReconciler.SetupWithManager(mgr); err != nil {
 		logger.Error("unable to create database controller", "error", err)

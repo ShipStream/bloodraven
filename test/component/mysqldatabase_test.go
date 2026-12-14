@@ -69,9 +69,15 @@ func newMdbHarnessWithInterceptor(t *testing.T, funcs interceptor.Funcs, objs ..
 	// to authenticate — Bloodraven holds it; the caller never does.
 	server.addUser("operator", "op-pw")
 
-	c := fake.NewClientBuilder().
+	builder := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{}).
+		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{})
+	// The reconciler reads arbitration through cache indexes; register
+	// exactly the set SetupWithManager registers.
+	if err := controller.RegisterMysqlDatabaseIndexes(context.Background(), fakeBuilderIndexer{builder}); err != nil {
+		t.Fatal(err)
+	}
+	c := builder.
 		WithObjects(objs...).
 		WithInterceptorFuncs(funcs).
 		Build()
@@ -89,6 +95,14 @@ func newMdbHarnessWithInterceptor(t *testing.T, funcs interceptor.Funcs, objs ..
 			OpenDB:   server.dialer(),
 		},
 	}
+}
+
+// fakeBuilderIndexer adapts a fake client builder to client.FieldIndexer.
+type fakeBuilderIndexer struct{ b *fake.ClientBuilder }
+
+func (i fakeBuilderIndexer) IndexField(_ context.Context, obj client.Object, field string, fn client.IndexerFunc) error {
+	i.b.WithIndex(obj, field, fn)
+	return nil
 }
 
 func (h *mdbHarness) reconcile() ctrl.Result {
@@ -493,43 +507,9 @@ func TestMysqlDatabaseDeletePolicyDropsDatabaseButNotSharedUsers(t *testing.T) {
 	}
 }
 
-// TestMysqlDatabaseReappliesAfterFailover is the reason the group watch
-// exists: grants replicate, but a CR must not report Ready against a stale
-// primary.
-func TestMysqlDatabaseReappliesAfterFailover(t *testing.T) {
-	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-
-	h.reconcile()
-	h.requireReady()
-	if addr := h.server.lastDialedAddr(); !strings.Contains(addr, "dc1") {
-		t.Fatalf("first apply dialed %q, want the dc1 primary", addr)
-	}
-	before := h.server.statementCount()
-
-	// Promote dc2.
-	var fg v1beta1.MysqlFailoverGroup
-	key := types.NamespacedName{Namespace: mdbNamespace, Name: mdbGroupName}
-	if err := h.client.Get(context.Background(), key, &fg); err != nil {
-		t.Fatalf("get failover group: %v", err)
-	}
-	fg.Status.ActiveSite = "dc2"
-	if err := h.client.Status().Update(context.Background(), &fg); err != nil {
-		t.Fatalf("update failover group status: %v", err)
-	}
-
-	h.reconcile()
-
-	mdb := h.requireReady()
-	if mdb.Status.ActiveSite != "dc2" {
-		t.Fatalf("status.activeSite = %q, want dc2", mdb.Status.ActiveSite)
-	}
-	if addr := h.server.lastDialedAddr(); !strings.Contains(addr, "dc2") {
-		t.Fatalf("re-apply dialed %q, want the dc2 primary", addr)
-	}
-	if extra := h.server.statementsSince(before); len(extra) == 0 {
-		t.Fatal("failover did not trigger a re-apply against the new primary")
-	}
-}
+// The failover behaviour (verification on the new primary, repair of a
+// lossy one) is covered in mysqldatabase_verify_test.go, starting with
+// TestMysqlDatabaseVerifiesAfterFailover.
 
 // TestMysqlDatabasePendingDuringPlannedFailover proves the fencing back-off
 // is Pending, not an error, and that it does not dial the fenced primary.
@@ -832,7 +812,7 @@ func TestMysqlDatabaseRefusesPreExistingSchema(t *testing.T) {
 // create, and deletion must never drop it.
 func TestMysqlDatabaseRefusesPreExistingOwnerUser(t *testing.T) {
 	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-	h.server.partialRevokes = true
+	h.server.PartialRevokes = true
 	// Someone else's account, same name as the owner the Secret declares.
 	h.server.addUser(mdbOwnerUser, "foreign-password")
 
@@ -1049,7 +1029,7 @@ func TestMysqlDatabaseGrantRowIsLiteral(t *testing.T) {
 	h.reconcile()
 	h.requireReady()
 
-	if !h.server.partialRevokes {
+	if !h.server.PartialRevokes {
 		t.Fatal("reconciler granted without turning partial_revokes ON")
 	}
 	stmts := h.server.statementsSince(0)
@@ -1074,7 +1054,7 @@ func TestMysqlDatabaseGrantRowIsLiteral(t *testing.T) {
 // names the schema unescaped and nothing is changed globally.
 func TestMysqlDatabaseGrantRowPartialRevokes(t *testing.T) {
 	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-	h.server.partialRevokes = true
+	h.server.PartialRevokes = true
 
 	h.reconcile()
 	h.requireReady()

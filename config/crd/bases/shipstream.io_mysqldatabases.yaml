@@ -579,10 +579,10 @@ spec:
             properties:
               activeSite:
                 description: |-
-                  ActiveSite is the site whose MySQL received the most recent
-                  successful apply. Grants replicate, but a MysqlDatabase must not be
-                  considered Ready against a stale primary, so this is stamped
-                  alongside the hash and re-applied when the group flips.
+                  ActiveSite is the site whose primary the applied state was last
+                  applied or verified on. Grants replicate, but a MysqlDatabase must
+                  not be considered Ready against a stale primary, so this is stamped
+                  with verifiedEpoch when the tenant is applied or verified there.
                 type: string
               appliedGrants:
                 description: |-
@@ -771,10 +771,12 @@ spec:
               lastAppliedHash:
                 description: |-
                   LastAppliedHash fingerprints the inputs of the most recent
-                  successful apply — spec, the owner Secret's revision, the active
-                  site, and the group's identity. When it matches, reconciliation
-                  issues zero MySQL statements; this is what keeps a tenant-dense
-                  cluster from hammering the primary.
+                  successful apply — spec, the owner and users[] Secrets' revisions,
+                  and the group's identity. When it matches and verifiedEpoch is the
+                  current primary's, reconciliation issues zero MySQL statements; this
+                  is what keeps a tenant-dense cluster from hammering the primary.
+                  Which primary the state was applied on is verifiedEpoch's job, not
+                  this hash's.
 
                   The Secret contributes its UID and resourceVersion, never a digest
                   of its bytes: status is caller-readable, and a content digest would
@@ -854,6 +856,24 @@ spec:
                 - Ready
                 - Failed
                 - Deleting
+                type: string
+              verifiedEpoch:
+                description: |-
+                  VerifiedEpoch is an opaque identity of the primary incarnation the
+                  applied state was last applied or verified on: it changes with every
+                  promotion, reclone, restore and recreated group. A Ready tenant whose
+                  verifiedEpoch is not the group's current one is verified against the
+                  new primary (read-only when nothing drifted) and repaired when it
+                  drifted. It is not credential material and not GTID history. Empty
+                  on a tenant last applied by an operator without the field, or
+                  applied while the group's primary was not yet settled.
+                maxLength: 64
+                type: string
+              verifiedTime:
+                description: |-
+                  VerifiedTime is when the tenant was last applied or verified on the
+                  primary named by verifiedEpoch.
+                format: date-time
                 type: string
             type: object
         required:
@@ -1424,10 +1444,10 @@ spec:
             properties:
               activeSite:
                 description: |-
-                  ActiveSite is the site whose MySQL received the most recent
-                  successful apply. Grants replicate, but a MysqlDatabase must not be
-                  considered Ready against a stale primary, so this is stamped
-                  alongside the hash and re-applied when the group flips.
+                  ActiveSite is the site whose primary the applied state was last
+                  applied or verified on. Grants replicate, but a MysqlDatabase must
+                  not be considered Ready against a stale primary, so this is stamped
+                  with verifiedEpoch when the tenant is applied or verified there.
                 type: string
               appliedGrants:
                 description: |-
@@ -1616,10 +1636,12 @@ spec:
               lastAppliedHash:
                 description: |-
                   LastAppliedHash fingerprints the inputs of the most recent
-                  successful apply — spec, the owner Secret's revision, the active
-                  site, and the group's identity. When it matches, reconciliation
-                  issues zero MySQL statements; this is what keeps a tenant-dense
-                  cluster from hammering the primary.
+                  successful apply — spec, the owner and users[] Secrets' revisions,
+                  and the group's identity. When it matches and verifiedEpoch is the
+                  current primary's, reconciliation issues zero MySQL statements; this
+                  is what keeps a tenant-dense cluster from hammering the primary.
+                  Which primary the state was applied on is verifiedEpoch's job, not
+                  this hash's.
 
                   The Secret contributes its UID and resourceVersion, never a digest
                   of its bytes: status is caller-readable, and a content digest would
@@ -1699,6 +1721,24 @@ spec:
                 - Ready
                 - Failed
                 - Deleting
+                type: string
+              verifiedEpoch:
+                description: |-
+                  VerifiedEpoch is an opaque identity of the primary incarnation the
+                  applied state was last applied or verified on: it changes with every
+                  promotion, reclone, restore and recreated group. A Ready tenant whose
+                  verifiedEpoch is not the group's current one is verified against the
+                  new primary (read-only when nothing drifted) and repaired when it
+                  drifted. It is not credential material and not GTID history. Empty
+                  on a tenant last applied by an operator without the field, or
+                  applied while the group's primary was not yet settled.
+                maxLength: 64
+                type: string
+              verifiedTime:
+                description: |-
+                  VerifiedTime is when the tenant was last applied or verified on the
+                  primary named by verifiedEpoch.
+                format: date-time
                 type: string
             type: object
         required:
