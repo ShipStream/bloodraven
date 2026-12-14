@@ -49,12 +49,12 @@ type fakeKeyringMySQL struct {
 	encryptSysErr  error
 	encryptSysFunc func(context.Context) error
 
-	evidence      internalmysql.InnoDBMasterKeyEvidence
-	evidenceErr   error
-	evidenceCalls atomic.Int32
+	serverUUID string
+	uuidErr    error
+	uuidCalls  atomic.Int32
 	// keyringPath is the agent's keyring file: a successful rotation
-	// stores INNODBKey-<evidence.ServerUUID>-<n> there, as MySQL does,
-	// unless rotateStoresNoKey is set.
+	// stores INNODBKey-<serverUUID>-<n> there, as MySQL does, unless
+	// rotateStoresNoKey is set.
 	keyringPath       string
 	rotateStoresNoKey bool
 }
@@ -79,17 +79,17 @@ func (f *fakeKeyringMySQL) RotateInnoDBMasterKey(ctx context.Context) error {
 		err = f.rotateFunc(ctx)
 	}
 	if err == nil && !f.rotateStoresNoKey && f.keyringPath != "" {
-		addKeyringElement(f.keyringPath, fmt.Sprintf("%s%s-%d", internalmysql.InnoDBMasterKeyPrefix, f.evidence.ServerUUID, n))
+		addKeyringElement(f.keyringPath, fmt.Sprintf("%s%s-%d", internalmysql.InnoDBMasterKeyPrefix, f.serverUUID, n))
 	}
 	return err
 }
 
-func (f *fakeKeyringMySQL) InnoDBMasterKeyEvidence(context.Context) (internalmysql.InnoDBMasterKeyEvidence, error) {
-	f.evidenceCalls.Add(1)
-	if f.evidenceErr != nil {
-		return internalmysql.InnoDBMasterKeyEvidence{}, f.evidenceErr
+func (f *fakeKeyringMySQL) ServerUUID(context.Context) (string, error) {
+	f.uuidCalls.Add(1)
+	if f.uuidErr != nil {
+		return "", f.uuidErr
 	}
-	return f.evidence, nil
+	return f.serverUUID, nil
 }
 
 func (f *fakeKeyringMySQL) EncryptSystemTablespace(ctx context.Context) error {
@@ -195,7 +195,8 @@ func newAgentFixture(t *testing.T, mutate func(*KeyringConfig)) *agentFixture {
 		TokenFile:    tokenFile,
 		EscrowURL:    es.url(),
 		EscrowCAFile: caFile,
-		PollInterval: time.Millisecond,
+		// tick is driven directly; the interval only ages the evidence.
+		PollInterval: time.Minute,
 	}
 	if mutate != nil {
 		mutate(cfg)
@@ -203,7 +204,7 @@ func newAgentFixture(t *testing.T, mutate func(*KeyringConfig)) *agentFixture {
 	my := &fakeKeyringMySQL{
 		component:   &KeyringComponentStatus{Name: "component_keyring_file", Status: "Active"},
 		coverage:    &KeyringCoverage{SystemTablespaceEncrypted: new(true)},
-		evidence:    internalmysql.InnoDBMasterKeyEvidence{ServerUUID: testServerUUID},
+		serverUUID:  testServerUUID,
 		keyringPath: keyring,
 	}
 	agent, err := NewKeyringAgent(cfg, &Config{

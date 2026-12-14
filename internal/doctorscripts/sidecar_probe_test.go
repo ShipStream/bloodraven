@@ -47,8 +47,8 @@ func TestSidecarProbeKeyringCoverageAbsentIsNotReported(t *testing.T) {
 }
 
 // sidecar-probe.sh keyring summarizes the InnoDB master key verdict
-// (#175). A status without it (the sidecar could not tell, or predates the
-// field) is "not-reported", never false; a false verdict on a sealed site
+// (#175). A status without it is "unknown" from a sidecar that reports the
+// verdict and "not-reported" from one that predates it, never false; a false verdict on a sealed site
 // points at the repair, on an unsealed one at the seal gate.
 func TestSidecarProbeKeyringInnoDBMasterKey(t *testing.T) {
 	if _, err := exec.LookPath("jq"); err != nil {
@@ -78,6 +78,13 @@ func TestSidecarProbeKeyringInnoDBMasterKey(t *testing.T) {
 			name:   "not reported",
 			body:   `{"enabled":true,"present":true,"component":{"readOnly":true}}`,
 			want:   "innodbMasterKey: not-reported serverUUID=not-reported\n",
+			reject: "innodbMasterKey: false",
+		},
+		{
+			// A current sidecar that cannot tell right now.
+			name:   "reported unknown",
+			body:   `{"enabled":true,"present":true,"innodbMasterKeyReported":true,"component":{"readOnly":false}}`,
+			want:   "innodbMasterKey: unknown serverUUID=not-reported\n",
 			reject: "innodbMasterKey: false",
 		},
 	} {

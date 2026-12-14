@@ -69,18 +69,23 @@ type KeyringAgent struct {
 	// that site. Nil means "unknown" and fail-closes those writes.
 	topology *TopologyCache
 
-	// evidence is the last InnoDBMasterKeyEvidence MySQL returned, nil
-	// before it first answers and after a read fails. Guarded by mu.
-	evidence *internalmysql.InnoDBMasterKeyEvidence
+	// evidence is what the last tick learned about the server's InnoDB
+	// master key, nil before MySQL first answers and after its identity
+	// read fails. Guarded by mu.
+	evidence *masterKeyEvidence
 
 	// The InnoDB master key bootstrap on the primary (refreshMySQLView).
 	// Only the tick goroutine touches these.
 	//
 	// bootstrapRotated: this process already rotated once to bootstrap
-	// the key. It never rotates again for that: a rotation that did not
-	// give the server a usable key will not do so when repeated, and
-	// every rotation rewraps the primary's tablespace keys.
+	// the key of server bootstrapUUID. It does not rotate again for that
+	// identity: a rotation that did not give the server a usable key will
+	// not do so when repeated, and every rotation rewraps the primary's
+	// tablespace keys. The latch (and the backoff) resets when the server
+	// has a usable key or another server_uuid (a clone), each of which
+	// makes a later need a new one.
 	bootstrapRotated bool
+	bootstrapUUID    string
 	// bootstrapErr is the last failed attempt and bootstrapAttemptAt its
 	// time: a failure is retried at most once per
 	// masterKeyBootstrapRetryInterval.
@@ -91,9 +96,30 @@ type KeyringAgent struct {
 	bootstrapUnusableLogged    bool
 	systemTablespaceSkipLogged bool
 
-	// now is the clock of the bootstrap backoff; nil is time.Now.
+	// now is the clock of the bootstrap backoff and of the evidence's
+	// age; nil is time.Now.
 	now func() time.Time
 }
+
+// masterKeyEvidence is what the agent knows about the server's InnoDB
+// master key apart from the keyring file: its identity and whether a
+// durable encryption anchor exists (internalmysql.InnoDBMasterKeyUsable).
+// Both come from reads the tick makes anyway, plus SELECT @@server_uuid:
+// no scan of its own.
+type masterKeyEvidence struct {
+	serverUUID string
+	// anchor: the `mysql` tablespace, the redo log or the undo log is
+	// encrypted. Nil when the coverage read failed or is incomplete.
+	anchor *bool
+	// at is when the tick read it. A verdict paired with evidence older
+	// than masterKeyEvidenceMaxAge polls is not reported: a restart since
+	// may have changed server_uuid.
+	at time.Time
+}
+
+// masterKeyEvidenceMaxAge is how many poll intervals the evidence stays
+// usable for the InnoDBMasterKey verdict.
+const masterKeyEvidenceMaxAge = 3
 
 // masterKeyBootstrapRetryInterval bounds how often a failed InnoDB master
 // key bootstrap is retried on the primary.
@@ -197,15 +223,20 @@ type KeyringStatus struct {
 	Component *KeyringComponentStatus `json:"component,omitempty"`
 	Coverage  *KeyringCoverage        `json:"coverage,omitempty"`
 
-	// ServerUUID is the server's @@server_uuid when the agent last
-	// reached it.
+	// ServerUUID is the server's @@server_uuid as the last tick read it;
+	// empty before it answers and after that read fails.
 	ServerUUID string `json:"serverUUID,omitempty"`
 	// InnoDBMasterKey reports whether the server has an InnoDB master key
 	// it can keep using once the keyring is sealed
 	// (internalmysql.InnoDBMasterKeyUsable), computed from the same
-	// keyring bytes as Digest. Nil when unknown: MySQL has not answered
-	// (or its last answer failed), or the file is not a keyring document.
+	// keyring bytes as Digest. Nil when unknown: MySQL has not answered,
+	// its last answer failed or is older than masterKeyEvidenceMaxAge
+	// polls, or the file is not a keyring document.
 	InnoDBMasterKey *bool `json:"innodbMasterKey,omitempty"`
+	// InnoDBMasterKeyReported is always true from an agent that reports
+	// InnoDBMasterKey, so the operator can tell "unknown" (nil from this
+	// agent) from a sidecar that predates the verdict (field absent).
+	InnoDBMasterKeyReported bool `json:"innodbMasterKeyReported"`
 }
 
 // keyringQuerier is the MySQL surface the keyring agent needs. Kept
@@ -217,7 +248,7 @@ type keyringQuerier interface {
 	RotateInnoDBMasterKey(ctx context.Context) error
 	EncryptSystemTablespace(ctx context.Context) error
 	IsReadOnly(ctx context.Context) (bool, error)
-	InnoDBMasterKeyEvidence(ctx context.Context) (internalmysql.InnoDBMasterKeyEvidence, error)
+	ServerUUID(ctx context.Context) (string, error)
 }
 
 // escrowRequest is the POST body the agent sends to the operator.
@@ -260,6 +291,8 @@ func NewKeyringAgent(cfg *KeyringConfig, sidecarCfg *Config, mysql keyringQuerie
 			Path:            cfg.Path,
 			EscrowArmed:     cfg.EscrowArmed,
 			RotateRequested: cfg.Rotate,
+
+			InnoDBMasterKeyReported: true,
 		},
 	}, nil
 }
@@ -350,53 +383,93 @@ func (a *KeyringAgent) observeKeyringFileLocked(raw []byte, err error) string {
 	a.status.Present = true
 	a.status.Size = int64(len(raw))
 	a.status.Digest = digest
-	a.status.InnoDBMasterKey = innoDBMasterKeyUsable(raw, a.evidence)
+	a.status.InnoDBMasterKey = a.masterKeyVerdictLocked(raw)
 	return digest
 }
 
-// storeEvidenceLocked records the result of reading the master key
-// evidence. A failed read forgets the last evidence: the server may have
-// restarted with another server_uuid (a clone does that), so the verdict
-// becomes unknown instead of resting on the old identity. ServerUUID keeps
-// the last identity the agent reached. Callers hold a.mu.
-func (a *KeyringAgent) storeEvidenceLocked(ev internalmysql.InnoDBMasterKeyEvidence, err error) {
-	if err != nil {
+// storeEvidenceLocked records what this tick read about the server: its
+// identity (uuidErr is that read's failure) and the encryption coverage
+// (nil when it could not be read). A failed identity read forgets the
+// evidence and the reported server_uuid: the server may have restarted
+// with another server_uuid (a clone does that), so the verdict becomes
+// unknown instead of resting on the old identity. Callers hold a.mu.
+func (a *KeyringAgent) storeEvidenceLocked(uuid string, uuidErr error, cov *KeyringCoverage) {
+	if uuidErr != nil || uuid == "" {
 		a.evidence = nil
+		a.status.ServerUUID = ""
 		return
 	}
-	a.evidence = &ev
-	a.status.ServerUUID = ev.ServerUUID
+	a.evidence = &masterKeyEvidence{serverUUID: uuid, anchor: durableEncryptionAnchor(cov), at: a.clock()}
+	a.status.ServerUUID = uuid
 }
 
-// innoDBMasterKeyUsable is the InnoDBMasterKey status of a keyring
-// document given the server's evidence: nil when either is unknown.
-func innoDBMasterKeyUsable(raw []byte, ev *internalmysql.InnoDBMasterKeyEvidence) *bool {
-	if ev == nil {
+// durableEncryptionAnchor reports whether the coverage shows a durable
+// encryption anchor (the `mysql` tablespace, the redo log or the undo log
+// encrypted; internalmysql.InnoDBMasterKeyEvidence.EncryptionInUse). Nil
+// when it cannot tell. A missing `mysql` tablespace row counts as not
+// encrypted, as EncryptionCoverage reports it.
+func durableEncryptionAnchor(cov *KeyringCoverage) *bool {
+	if cov == nil {
 		return nil
 	}
-	usable, known := internalmysql.InnoDBMasterKeyUsable(raw, ev.ServerUUID, ev.EncryptionInUse)
+	if isTrue(cov.SystemTablespaceEncrypted) || isTrue(cov.RedoLogEncrypted) || isTrue(cov.UndoLogEncrypted) {
+		return new(true)
+	}
+	if cov.RedoLogEncrypted == nil || cov.UndoLogEncrypted == nil {
+		return nil
+	}
+	return new(false)
+}
+
+// masterKeyVerdictLocked is the InnoDBMasterKey status of the keyring
+// document raw given the stored evidence: nil when the evidence is
+// missing or older than masterKeyEvidenceMaxAge polls, or the verdict is
+// unknown. Without the anchor it is still known at both ends: a key of
+// the server's own server_uuid is usable whatever the anchor says, and a
+// document with no InnoDB master key at all has none. Callers hold a.mu.
+func (a *KeyringAgent) masterKeyVerdictLocked(raw []byte) *bool {
+	ev := a.evidence
+	if ev == nil || a.clock().Sub(ev.at) > masterKeyEvidenceMaxAge*a.pollInterval() {
+		return nil
+	}
+	if ev.anchor == nil {
+		anyKey, ok := internalmysql.KeyringDocumentHasInnoDBKey(raw, "")
+		own, _ := internalmysql.KeyringDocumentHasInnoDBKey(raw, ev.serverUUID)
+		switch {
+		case !ok:
+			return nil
+		case own:
+			return new(true)
+		case !anyKey:
+			return new(false)
+		}
+		return nil
+	}
+	usable, known := internalmysql.InnoDBMasterKeyUsable(raw, ev.serverUUID, *ev.anchor)
 	if !known {
 		return nil
 	}
 	return &usable
 }
 
-// readMasterKeyView reads the evidence and the keyring file, records the
-// evidence, and returns the InnoDBMasterKey verdict for the file's bytes.
-func (a *KeyringAgent) readMasterKeyView(ctx context.Context) (*bool, error) {
-	ev, evErr := a.mysql.InnoDBMasterKeyEvidence(ctx)
-	raw, readErr := os.ReadFile(a.cfg.Path)
+// readMasterKeyVerdict reads the keyring file and returns its
+// InnoDBMasterKey verdict with the stored evidence (nil when unknown or
+// the file cannot be read).
+func (a *KeyringAgent) readMasterKeyVerdict() *bool {
+	raw, err := os.ReadFile(a.cfg.Path)
+	if err != nil {
+		return nil
+	}
 	a.mu.Lock()
-	a.storeEvidenceLocked(ev, evErr)
-	evidence := a.evidence
-	a.mu.Unlock()
-	if evErr != nil {
-		return nil, fmt.Errorf("innodb master key evidence: %w", evErr)
+	defer a.mu.Unlock()
+	return a.masterKeyVerdictLocked(raw)
+}
+
+func (a *KeyringAgent) pollInterval() time.Duration {
+	if a.cfg.PollInterval > 0 {
+		return a.cfg.PollInterval
 	}
-	if readErr != nil {
-		return nil, nil
-	}
-	return innoDBMasterKeyUsable(raw, evidence), nil
+	return 5 * time.Second
 }
 
 func (a *KeyringAgent) clock() time.Time {
@@ -408,11 +481,7 @@ func (a *KeyringAgent) clock() time.Time {
 
 // Run drives the agent until ctx is cancelled.
 func (a *KeyringAgent) Run(ctx context.Context) {
-	interval := a.cfg.PollInterval
-	if interval <= 0 {
-		interval = 5 * time.Second
-	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(a.pollInterval())
 	defer ticker.Stop()
 
 	a.tick(ctx)
@@ -521,12 +590,32 @@ func (a *KeyringAgent) refreshMySQLView(ctx context.Context) error {
 		cov = nil
 	}
 
+	// The InnoDB master key verdict needs only the server's identity on
+	// top of what was just read: the coverage says whether a durable
+	// anchor exists, and the keyring file says whether the server's own
+	// key is there.
+	uuid, uuidErr := a.mysql.ServerUUID(qCtx)
+	if uuidErr != nil {
+		uuidErr = fmt.Errorf("innodb master key evidence: %w", uuidErr)
+	}
+
 	a.mu.Lock()
 	a.status.Component = comp
 	a.status.Coverage = cov
+	a.storeEvidenceLocked(uuid, uuidErr, cov)
 	a.mu.Unlock()
-	masterKey, evidenceErr := a.readMasterKeyView(qCtx)
-	viewErr := errors.Join(err, coverageErr, evidenceErr)
+	masterKey := a.readMasterKeyVerdict()
+	viewErr := errors.Join(err, coverageErr, uuidErr)
+
+	// The bootstrap latch is per server identity and per need: a usable
+	// key or another server_uuid (a clone) makes a later need new.
+	if a.bootstrapRotated && ((masterKey != nil && *masterKey) || (uuid != "" && uuid != a.bootstrapUUID)) {
+		a.bootstrapRotated = false
+		a.bootstrapUUID = ""
+		a.bootstrapErr = nil
+		a.bootstrapAttemptAt = time.Time{}
+		a.bootstrapUnusableLogged = false
+	}
 
 	// The primary bootstraps its InnoDB master key when its keyring is
 	// writable and the server is known to have no usable one. Without it
@@ -629,19 +718,21 @@ func (a *KeyringAgent) bootstrapInnoDBMasterKey(ctx context.Context) error {
 	}
 	a.bootstrapErr = nil
 	a.bootstrapRotated = true
+	a.mu.Lock()
+	if a.evidence != nil {
+		a.bootstrapUUID = a.evidence.serverUUID
+	}
+	a.mu.Unlock()
 
-	// The post-condition, read again from the server and the file. An
-	// unknown answer is judged on the next tick, which never rotates
-	// again.
-	checkCtx, checkCancel := context.WithTimeout(ctx, 5*time.Second)
-	usable, checkErr := a.readMasterKeyView(checkCtx)
-	checkCancel()
-	if usable != nil && !*usable {
+	// The post-condition, read again from the file: a rotation changes
+	// neither the identity nor the anchors. An unknown answer is judged
+	// on the next tick, which does not rotate again for this identity.
+	if usable := a.readMasterKeyVerdict(); usable != nil && !*usable {
 		a.reportBootstrapUnusable()
 		return errBootstrapNoUsableKey
 	}
 	a.logger.Info("bootstrapped innodb master key", "site", a.site)
-	return checkErr
+	return nil
 }
 
 func (a *KeyringAgent) reportBootstrapUnusable() {

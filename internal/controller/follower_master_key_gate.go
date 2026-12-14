@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +21,15 @@ type keyringPass struct {
 	followerKeySites []string
 }
 
+// requestFollowerKey asks the topology manager to create site's InnoDB
+// master key. Nil-safe (tests drive single sites without a pass).
+func (p *keyringPass) requestFollowerKey(site string) {
+	if p == nil || slices.Contains(p.followerKeySites, site) {
+		return
+	}
+	p.followerKeySites = append(p.followerKeySites, site)
+}
+
 // masterKeyGateMarker is the fixed part of the message of a site the seal
 // gate holds.
 const masterKeyGateMarker = "not sealing until it has an InnoDB master key"
@@ -31,21 +41,24 @@ const masterKeyGateMarker = "not sealing until it has an InnoDB master key"
 // a server without one fails the first encrypted DDL: ERROR 3185 to a
 // client, error 1533 in a replica's applier (issue #175).
 //
-// The sidecar's verdict (InnoDBMasterKey) is required when it reports one,
-// and then the escrowed bytes must hold at least one InnoDB master key too,
-// since a usable key always lives in the keyring that is sealed. A sidecar
-// without a verdict (one that predates it, or one whose MySQL has not
-// answered) falls back to the bytes alone: a key of the server's own
-// server_uuid when the sidecar reports it, else any InnoDB master key.
+// A sidecar that reports the verdict (InnoDBMasterKeyReported) must say
+// usable: nil from it means it cannot tell right now (MySQL not answering,
+// evidence too old), and that blocks. The escrowed bytes must then hold at
+// least one InnoDB master key too, since a usable key always lives in the
+// keyring that is sealed. A sidecar that predates the verdict falls back
+// to the bytes alone, any InnoDB master key: it cannot tell a key of a
+// previous identity (a clone recipient's) from its own, a residual of the
+// upgrade window that ends when the operator upgrade rolls the sidecars.
 // Bytes that are not a keyring document block (fail closed).
 func innodbMasterKeyGate(live *mysql.KeyringStatus, escrowed []byte) (ok bool, why string) {
 	const unreadable = "the escrowed keyring cannot be read as a keyring document"
-	if live.InnoDBMasterKey != nil {
-		if !*live.InnoDBMasterKey {
-			return false, "MySQL has no usable InnoDB master key"
-		}
-		has, parsed := mysql.KeyringDocumentHasInnoDBKey(escrowed, "")
+	has, parsed := mysql.KeyringDocumentHasInnoDBKey(escrowed, "")
+	if live.InnoDBMasterKeyReported {
 		switch {
+		case live.InnoDBMasterKey == nil:
+			return false, "waiting for the sidecar to determine whether MySQL has a usable InnoDB master key"
+		case !*live.InnoDBMasterKey:
+			return false, "MySQL has no usable InnoDB master key"
 		case !parsed:
 			return false, unreadable
 		case !has:
@@ -53,16 +66,19 @@ func innodbMasterKeyGate(live *mysql.KeyringStatus, escrowed []byte) (ok bool, w
 		}
 		return true, ""
 	}
-	has, parsed := mysql.KeyringDocumentHasInnoDBKey(escrowed, live.ServerUUID)
 	switch {
 	case !parsed:
 		return false, unreadable
-	case !has && live.ServerUUID != "":
-		return false, fmt.Sprintf("the escrowed keyring holds no InnoDB master key of server %s", live.ServerUUID)
 	case !has:
 		return false, "the escrowed keyring holds no InnoDB master key"
 	}
 	return true, ""
+}
+
+// knownKeyless reports whether the sidecar says, with a verdict, that the
+// server has no usable InnoDB master key.
+func knownKeyless(live *mysql.KeyringStatus) bool {
+	return live != nil && live.InnoDBMasterKeyReported && live.InnoDBMasterKey != nil && !*live.InnoDBMasterKey
 }
 
 // masterKeyGateMessage is the status message of a site the seal gate
@@ -124,11 +140,17 @@ func missingMasterKeySuffix(msg string) string {
 // master key: the sidecar's verdict when it reports one, else (a sidecar
 // that predates it) whether the sealed bytes hold no InnoDB master key at
 // all. known is false when it cannot tell: no live view (an unreachable
-// sidecar keeps the previous verdict), or bytes that are not a keyring
-// document.
+// sidecar keeps the previous verdict), a sidecar that reports the verdict
+// as unknown right now, or bytes that are not a keyring document.
 func sealedSiteKeyless(escrowed []byte, live *mysql.KeyringStatus) (keyless, known bool) {
 	if live == nil {
 		return false, false
+	}
+	if live.InnoDBMasterKeyReported {
+		if live.InnoDBMasterKey == nil {
+			return false, false
+		}
+		return !*live.InnoDBMasterKey, true
 	}
 	if live.InnoDBMasterKey != nil {
 		return !*live.InnoDBMasterKey, true

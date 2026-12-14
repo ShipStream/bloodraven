@@ -2642,10 +2642,11 @@ func (tm *TopologyManager) poll(ctx context.Context, backoff bool) {
 	// the wedge heals even without further state transitions).
 	reasserted := tm.checkPrimaryReassert(ctx)
 
-	// Give each follower the encryption reconciler holds unsealed for a
+	// Give a follower the encryption reconciler holds unsealed for a
 	// missing InnoDB master key its own key (issue #175). After recovery
-	// and re-assert, so this poll's decisions about the sites are made.
-	tm.ensureFollowerMasterKeys(ctx)
+	// and re-assert, so this poll's decisions about the sites are made,
+	// and only when none is pending (followerMasterKeyWindow).
+	tm.ensureFollowerMasterKeys(ctx, action, reasserted)
 
 	// Steer DNS at the current active site. Poll-driven and idempotent, so a
 	// promotion-time flip that was rejected (e.g. an RBAC-denied DNSEndpoint

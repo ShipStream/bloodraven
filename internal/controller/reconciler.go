@@ -2107,6 +2107,20 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// unsealed keyring the new pod starts from the escrow the status
 		// records, so it must hold every key the running pod's does.
 		if running != nil && !equality.Semantic.DeepEqual(running.Spec.Template, deploy.Spec.Template) {
+			// The operator's follower key creation stores a key in that
+			// writable keyring: withdraw the site's request, and wait out
+			// a creation in flight, before the guard samples the running
+			// keyring, so no key appears between the sample and the
+			// write. The encryption reconciler requests it again once the
+			// Deployment is ready on the new template.
+			if fg.Spec.EncryptionEnabled() && deploymentRendersUnsealedKeyring(running) && r.Runner != nil {
+				wctx, cancel := context.WithTimeout(ctx, followerMasterKeyWithdrawTimeout)
+				err := r.Runner.WithdrawFollowerMasterKey(wctx, types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, site.Name)
+				cancel()
+				if err != nil {
+					return &KeyringRollRefusedError{Site: site.Name, Reason: err.Error()}
+				}
+			}
 			if err := r.keyringRollRefusal(ctx, fg, site.Name, running, siteEscrowSecretName(fg, site.Name)); err != nil {
 				return err
 			}

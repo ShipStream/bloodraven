@@ -1,9 +1,11 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +16,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/metrics"
@@ -30,30 +34,60 @@ func TestInnoDBMasterKeyGate(t *testing.T) {
 	ownUUID := []byte(`{"version":"1.0","elements":[{"data_id":"INNODBKey-uuid-b-1"}]}`)
 	tests := []struct {
 		name     string
+		reported bool
 		verdict  *bool
 		uuid     string
 		escrowed []byte
 		want     bool
 		why      string
 	}{
-		{"default coverage, usable", yes, "uuid-b", defaultCoverageKeyring("uuid-b"), true, ""},
-		{"binlog key only, sidecar says not usable", no, "uuid-b", binlogOnlyKeyring("uuid-b"), false, "no usable InnoDB master key"},
-		{"sidecar says not usable although bytes hold a key", no, "uuid-b", otherUUID, false, "no usable InnoDB master key"},
-		{"usable verdict but the escrow holds no key", yes, "uuid-b", binlogOnlyKeyring("uuid-b"), false, "escrowed keyring holds none"},
-		{"usable verdict, clone recipient with a donor-uuid key", yes, "uuid-b", otherUUID, true, ""},
-		{"usable verdict, unparseable escrow", yes, "uuid-b", []byte("not json"), false, "cannot be read"},
-		{"no verdict, own-uuid key", nil, "uuid-b", ownUUID, true, ""},
-		{"no verdict, only another uuid's key", nil, "uuid-b", otherUUID, false, "no InnoDB master key of server uuid-b"},
-		{"no verdict and no uuid (old sidecar), any key", nil, "", otherUUID, true, ""},
-		{"no verdict and no uuid (old sidecar), binlog key only", nil, "", binlogOnlyKeyring("x"), false, "holds no InnoDB master key"},
-		{"no verdict, unparseable escrow", nil, "", []byte("real-keyring"), false, "cannot be read"},
+		{"default coverage, usable", true, yes, "uuid-b", defaultCoverageKeyring("uuid-b"), true, ""},
+		{"binlog key only, sidecar says not usable", true, no, "uuid-b", binlogOnlyKeyring("uuid-b"), false, "no usable InnoDB master key"},
+		{"sidecar says not usable although bytes hold a key", true, no, "uuid-b", otherUUID, false, "no usable InnoDB master key"},
+		{"usable verdict but the escrow holds no key", true, yes, "uuid-b", binlogOnlyKeyring("uuid-b"), false, "escrowed keyring holds none"},
+		{"usable verdict, clone recipient with a donor-uuid key", true, yes, "uuid-b", otherUUID, true, ""},
+		{"usable verdict, unparseable escrow", true, yes, "uuid-b", []byte("not json"), false, "cannot be read"},
+		// F2: a sidecar that reports the verdict and cannot tell right
+		// now blocks, whatever the bytes hold: a previous identity's key
+		// is exactly what a bytes check would wrongly accept.
+		{"reported unknown, previous identity's key", true, nil, "", otherUUID, false, "waiting for the sidecar to determine"},
+		{"reported unknown, own key", true, nil, "uuid-b", ownUUID, false, "waiting for the sidecar to determine"},
+		// A sidecar that predates the verdict: any InnoDB master key in
+		// the bytes (the documented upgrade-window residual).
+		{"old sidecar, any key", false, nil, "", otherUUID, true, ""},
+		{"old sidecar, binlog key only", false, nil, "", binlogOnlyKeyring("x"), false, "holds no InnoDB master key"},
+		{"old sidecar, unparseable escrow", false, nil, "", []byte("real-keyring"), false, "cannot be read"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			live := &mysql.KeyringStatus{InnoDBMasterKey: tt.verdict, ServerUUID: tt.uuid}
+			live := &mysql.KeyringStatus{InnoDBMasterKey: tt.verdict, ServerUUID: tt.uuid, InnoDBMasterKeyReported: tt.reported}
 			ok, why := innodbMasterKeyGate(live, tt.escrowed)
 			if ok != tt.want || !strings.Contains(why, tt.why) {
 				t.Fatalf("gate = %v, %q; want %v with %q", ok, why, tt.want, tt.why)
+			}
+		})
+	}
+}
+
+func TestSealedSiteKeyless(t *testing.T) {
+	keyless, keyed := binlogOnlyKeyring("dc2"), defaultCoverageKeyring("dc2")
+	for _, tc := range []struct {
+		name                string
+		live                *mysql.KeyringStatus
+		bytes               []byte
+		wantKeyless, wantOK bool
+	}{
+		{"no live view", nil, keyless, false, false},
+		{"reported unknown", &mysql.KeyringStatus{InnoDBMasterKeyReported: true}, keyless, false, false},
+		{"reported keyless", &mysql.KeyringStatus{InnoDBMasterKeyReported: true, InnoDBMasterKey: new(false)}, keyed, true, true},
+		{"reported usable", &mysql.KeyringStatus{InnoDBMasterKeyReported: true, InnoDBMasterKey: new(true)}, keyless, false, true},
+		{"old sidecar, no key in bytes", &mysql.KeyringStatus{}, keyless, true, true},
+		{"old sidecar, key in bytes", &mysql.KeyringStatus{}, keyed, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k, ok := sealedSiteKeyless(tc.bytes, tc.live)
+			if k != tc.wantKeyless || ok != tc.wantOK {
+				t.Fatalf("sealedSiteKeyless = %v, %v; want %v, %v", k, ok, tc.wantKeyless, tc.wantOK)
 			}
 		})
 	}
@@ -66,8 +100,13 @@ func TestInnoDBMasterKeyGate(t *testing.T) {
 func keyLive(raw []byte, readOnly bool, usable *bool) *mysql.KeyringStatus {
 	s := liveKeyring(keyringDigest(raw), readOnly)
 	s.InnoDBMasterKey = usable
+	s.InnoDBMasterKeyReported = usable != nil
 	return s
 }
+
+// healthyPoll is the cross-site evaluation of a poll that observed one
+// healthy writable primary: key creation's window is open.
+var healthyPoll = state.CrossSiteAction{Reason: state.ReasonHealthy}
 
 // gateRunner returns a runner with a registered manager for fg.
 func gateRunner(t *testing.T, fg *v1beta1.MysqlFailoverGroup) (*TopologyManagerRunner, *TopologyManager) {
@@ -246,6 +285,8 @@ func TestReconcileEncryption_SealGateExemptsCloneAbandoned(t *testing.T) {
 	r, c := encReconciler(t, scriptedKeyring(map[string]*mysql.KeyringStatus{
 		"dc2": keyLive(keyless, false, new(false)),
 	}), fg, unsealedDeployment(fg, "dc2"))
+	runner, tm := gateRunner(t, fg)
+	r.Runner = runner
 	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
 	if _, err := store.put(ctx, fg, "dc2", keyless); err != nil {
 		t.Fatal(err)
@@ -255,6 +296,21 @@ func TestReconcileEncryption_SealGateExemptsCloneAbandoned(t *testing.T) {
 	}
 	if s := siteStatus(fg, "dc2"); s.Phase != v1beta1.KeyringPhaseEscrowed {
 		t.Fatalf("dc2 = %s (%s), want Escrowed: CloneAbandoned is exempt", s.Phase, s.Message)
+	}
+	// F12: exempt from the seal, but the follower still gets its key
+	// before the ordered update reseals it, and keeps the request while
+	// Escrowed with its pod on the writable keyring.
+	if got := requestedFollowerKeys(tm); !slices.Equal(got, []string{"dc2"}) {
+		t.Fatalf("follower key requests = %v, want [dc2]", got)
+	}
+	if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	if s := siteStatus(fg, "dc2"); s.Phase != v1beta1.KeyringPhaseEscrowed {
+		t.Fatalf("dc2 = %s (%s) on the second pass, want Escrowed", s.Phase, s.Message)
+	}
+	if got := requestedFollowerKeys(tm); !slices.Equal(got, []string{"dc2"}) {
+		t.Fatalf("follower key requests on the Escrowed pass = %v, want [dc2]", got)
 	}
 }
 
@@ -495,6 +551,10 @@ type keyMySQL struct {
 	gateHeld []bool
 	sroSetsB []int
 	results  []keyResult
+	// bounds records how long each call's context had left.
+	bounds []time.Duration
+	// hook, when set, runs inside each call (still in the gate).
+	hook func()
 }
 
 type keyResult struct {
@@ -507,13 +567,21 @@ func (k *keyMySQL) EnsureFollowerInnoDBMasterKey(ctx context.Context) (mysql.Fol
 	sroSets := k.mockMySQL.superReadOnlyCalls
 	k.mockMySQL.mu.Unlock()
 	k.mu.Lock()
+	hook := k.hook
+	k.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.calls++
 	k.gateHeld = append(k.gateHeld, k.tm != nil && k.tm.followerMutationGate.busy())
 	k.sroSetsB = append(k.sroSetsB, sroSets)
-	if _, ok := ctx.Deadline(); !ok {
+	deadline, ok := ctx.Deadline()
+	if !ok {
 		return mysql.FollowerMasterKeyResult{}, errors.New("unbounded call")
 	}
+	k.bounds = append(k.bounds, time.Until(deadline))
 	if len(k.results) == 0 {
 		return mysql.FollowerMasterKeyResult{ServerUUID: "uuid-dc2", Created: true, FenceLifted: true, FenceRestored: true}, nil
 	}
@@ -637,14 +705,14 @@ func TestEnsureFollowerMasterKeys_StaysOutOfOtherFlows(t *testing.T) {
 			tm.mu.Lock()
 			tc.set(tm)
 			tm.mu.Unlock()
-			tm.ensureFollowerMasterKeys(context.Background())
+			tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 			if got := dc2.callCount(); got != 0 {
 				t.Fatalf("key creations while %s = %d, want 0", tc.name, got)
 			}
 			tm.mu.Lock()
 			tc.clear(tm)
 			tm.mu.Unlock()
-			tm.ensureFollowerMasterKeys(context.Background())
+			tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 			if got := dc2.callCount(); got != 1 {
 				t.Fatalf("key creations once %s ended = %d, want 1", tc.name, got)
 			}
@@ -656,7 +724,7 @@ func TestEnsureFollowerMasterKeys_StaysOutOfOtherFlows(t *testing.T) {
 func TestEnsureFollowerMasterKeys_NeverOnTheActivePrimary(t *testing.T) {
 	tm, dc1, _ := masterKeyTopology(t)
 	tm.SetFollowerMasterKeySites([]string{"dc1"})
-	tm.ensureFollowerMasterKeys(context.Background())
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 	if got := dc1.callCount(); got != 0 {
 		t.Fatalf("key creations on the active primary = %d, want 0", got)
 	}
@@ -668,8 +736,8 @@ func TestEnsureFollowerMasterKeys_FailureBacksOff(t *testing.T) {
 	tm, _, dc2 := masterKeyTopology(t)
 	dc2.results = []keyResult{{err: mysql.ErrKeyringSealed}}
 	tm.SetFollowerMasterKeySites([]string{"dc2"})
-	tm.ensureFollowerMasterKeys(context.Background())
-	tm.ensureFollowerMasterKeys(context.Background())
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 	if got := dc2.callCount(); got != 1 {
 		t.Fatalf("attempts within the retry delay = %d, want 1", got)
 	}
@@ -682,7 +750,7 @@ func TestEnsureFollowerMasterKeys_FailureBacksOff(t *testing.T) {
 	tm.mu.Lock()
 	tm.followerMasterKey.retryAt["dc2"] = time.Time{}
 	tm.mu.Unlock()
-	tm.ensureFollowerMasterKeys(context.Background())
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 	if got := dc2.callCount(); got != 2 {
 		t.Fatalf("attempts after the retry delay = %d, want 2", got)
 	}
@@ -757,7 +825,7 @@ func TestEnsureFollowerMasterKeys_SkipsCheckersWithoutTheMethod(t *testing.T) {
 	tm.sites[0].state, tm.sites[1].state = state.StateWritable, state.StateReadOnly
 	tm.mu.Unlock()
 	tm.SetFollowerMasterKeySites([]string{"dc2"})
-	tm.ensureFollowerMasterKeys(context.Background())
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 	if tm.followerMutationGate.busy() {
 		t.Fatal("the gate was left held")
 	}
@@ -794,5 +862,660 @@ func TestRunner_FollowerMasterKeySitesReachEveryManager(t *testing.T) {
 	}
 	if _, lastErr := runner.FollowerMasterKeyState(nn, "dc2"); lastErr != "" {
 		t.Fatalf("a withdrawn site keeps its last error %q", lastErr)
+	}
+}
+
+// --- review round 1 (F1-F14) -----------------------------------------
+
+func countWarnings(events []string, reason string) int {
+	n := 0
+	for _, e := range events {
+		if strings.HasPrefix(e, "Warning "+reason+" ") {
+			n++
+		}
+	}
+	return n
+}
+
+// F1: a clone recipient after NotifyCloneComplete (Unsealed, no reason,
+// its pre-clone escrow recorded) that the seal gate holds past
+// keyring.escrowTimeout must not go Failed: Failed with a KeyringSecret
+// and no reason renders the sealed keyring, against the stale pre-clone
+// escrow, and drops the site out of the follower key requests. It reports
+// the timeout once, keeps its writable rendering and its request, and
+// seals once its key appears.
+func TestReconcileEncryption_SealGateTimeoutKeepsAPostCloneSiteWritable(t *testing.T) {
+	ctx := context.Background()
+	fg := encTestFG()
+	fg.Status.ActiveSite = "dc1"
+	fg.Spec.EncryptionAtRest.Keyring = &v1beta1.KeyringSpec{EscrowTimeout: &metav1.Duration{Duration: time.Second}}
+	preClone := defaultCoverageKeyring("previous-uuid")
+	old := metav1.NewTime(time.Now().Add(-time.Hour))
+	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{{
+		Name: "dc2", Phase: v1beta1.KeyringPhaseUnsealed, UnsealTime: &old, Message: "clone bootstrap finished; resealing",
+		KeyringSecret: v1beta1.KeyringSecretName(fg.Name, "dc2", 1), KeyringVersion: 1, KeyringDigest: keyringDigest(preClone),
+	}}}
+	keyless := binlogOnlyKeyring("dc2")
+	live := map[string]*mysql.KeyringStatus{"dc2": keyLive(keyless, false, new(false))}
+	r, c := encReconciler(t, scriptedKeyring(live), fg, unsealedDeployment(fg, "dc2"))
+	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+	for _, raw := range [][]byte{preClone, keyless} {
+		if _, err := store.put(ctx, fg, "dc2", raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner, tm := gateRunner(t, fg)
+	r.Runner = runner
+	rec := record.NewFakeRecorder(50)
+	r.Recorder = rec
+
+	for pass := 1; pass <= 2; pass++ {
+		if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
+			t.Fatal(err)
+		}
+		s := siteStatus(fg, "dc2")
+		if s.Phase != v1beta1.KeyringPhaseUnsealed || fg.SiteKeyringSealed("dc2") {
+			t.Fatalf("pass %d: dc2 = %s (%s), sealed rendering %v; want Unsealed on the writable keyring",
+				pass, s.Phase, s.Message, fg.SiteKeyringSealed("dc2"))
+		}
+		if !strings.HasPrefix(s.Message, escrowTimedOutPrefix) || !strings.Contains(s.Message, masterKeyGateMarker) {
+			t.Fatalf("pass %d: dc2 message = %q, want the timeout and the missing key", pass, s.Message)
+		}
+		if got := requestedFollowerKeys(tm); !slices.Equal(got, []string{"dc2"}) {
+			t.Fatalf("pass %d: follower key requests = %v, want [dc2]", pass, got)
+		}
+	}
+	if n := countWarnings(drainEvents(rec), v1beta1.EventKeyringEscrowTimedOut); n != 1 {
+		t.Fatalf("%s Events over two passes = %d, want 1", v1beta1.EventKeyringEscrowTimedOut, n)
+	}
+
+	withKey := defaultCoverageKeyring("dc2")
+	cur, err := store.put(ctx, fg, "dc2", withKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live["dc2"] = keyLive(withKey, false, new(true))
+	if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	if s := siteStatus(fg, "dc2"); s.Phase != v1beta1.KeyringPhaseEscrowed || s.KeyringSecret != cur.Name {
+		t.Fatalf("dc2 = %s against %s (%s), want Escrowed against %s", s.Phase, s.KeyringSecret, s.Message, cur.Name)
+	}
+}
+
+// F1, the predicate: a site that would render sealed if Failed keeps its
+// phase; any other site still goes Failed.
+func TestCheckEscrowDeadline_NeverFailsASiteIntoTheSealedRendering(t *testing.T) {
+	fg := encTestFG()
+	fg.Spec.EncryptionAtRest.Keyring = &v1beta1.KeyringSpec{EscrowTimeout: &metav1.Duration{Duration: time.Second}}
+	old := metav1.NewTime(time.Now().Add(-time.Hour))
+	for _, tc := range []struct {
+		name   string
+		secret string
+		reason v1beta1.KeyringUnsealReason
+		want   v1beta1.SiteKeyringPhase
+	}{
+		{"recorded escrow, no reason", "mysql-lion-dc2-keyring-v1", "", v1beta1.KeyringPhaseUnsealed},
+		{"recorded escrow, bootstrap", "mysql-lion-dc2-keyring-v1", v1beta1.UnsealReasonBootstrap, v1beta1.KeyringPhaseFailed},
+		{"recorded escrow, rotation", "mysql-lion-dc2-keyring-v1", v1beta1.UnsealReasonRotation, v1beta1.KeyringPhaseFailed},
+		{"no escrow, no reason", "", "", v1beta1.KeyringPhaseFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &v1beta1.SiteEncryptionStatus{Name: "dc2", Phase: v1beta1.KeyringPhaseUnsealed, UnsealTime: &old,
+				KeyringSecret: tc.secret, UnsealReason: tc.reason, Message: "waiting"}
+			checkEscrowDeadline(fg, s)
+			if s.Phase != tc.want || !strings.HasPrefix(s.Message, escrowTimedOutPrefix) {
+				t.Fatalf("phase %s (%s), want %s with the timeout", s.Phase, s.Message, tc.want)
+			}
+		})
+	}
+}
+
+// F2: the Escrowed rewind before the seal roll runs the seal gate on the
+// escrow it would seal, not only on an explicit "no key": a sidecar that
+// predates the verdict is judged on the bytes, and one that cannot tell
+// right now holds the seal too.
+func TestReconcileEncryption_EscrowedRewindRunsTheSealGateOnTheRecordedEscrow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		escrow  []byte
+		live    func(raw []byte) *mysql.KeyringStatus
+		rewinds bool
+	}{
+		{"old sidecar, binlog keys only", binlogOnlyKeyring("dc2"), func(raw []byte) *mysql.KeyringStatus { return keyLive(raw, false, nil) }, true},
+		{"old sidecar, InnoDB key", defaultCoverageKeyring("dc2"), func(raw []byte) *mysql.KeyringStatus { return keyLive(raw, false, nil) }, false},
+		{"sidecar cannot tell yet", defaultCoverageKeyring("dc2"), func(raw []byte) *mysql.KeyringStatus {
+			s := keyLive(raw, false, nil)
+			s.InnoDBMasterKeyReported = true
+			return s
+		}, true},
+		{"sidecar says usable", defaultCoverageKeyring("dc2"), func(raw []byte) *mysql.KeyringStatus { return keyLive(raw, false, new(true)) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fg := encTestFG()
+			fg.Status.ActiveSite = "dc1"
+			fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{
+				{Name: "dc2", Phase: v1beta1.KeyringPhaseEscrowed, UnsealReason: v1beta1.UnsealReasonBootstrap,
+					KeyringSecret: v1beta1.KeyringSecretName(fg.Name, "dc2", 1), KeyringVersion: 1, KeyringDigest: keyringDigest(tc.escrow)},
+			}}
+			r, c := encReconciler(t, scriptedKeyring(map[string]*mysql.KeyringStatus{"dc2": tc.live(tc.escrow)}), fg, unsealedDeployment(fg, "dc2"))
+			store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+			if _, err := store.put(ctx, fg, "dc2", tc.escrow); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
+				t.Fatal(err)
+			}
+			s := siteStatus(fg, "dc2")
+			if got := s.Phase == v1beta1.KeyringPhaseUnsealed; got != tc.rewinds {
+				t.Fatalf("dc2 = %s (%s); rewound %v, want %v", s.Phase, s.Message, got, tc.rewinds)
+			}
+		})
+	}
+}
+
+// A rotation that reached Escrowed is not rewound by the seal gate while
+// its sidecar cannot tell (its rotation stored the server's own key):
+// rewound, it would wait for a rotation away from the escrow it has just
+// recorded, forever.
+func TestReconcileEncryption_EscrowedRotationIsNotRewoundByTheSealGate(t *testing.T) {
+	ctx := context.Background()
+	fg := encTestFG()
+	fg.Status.ActiveSite = "dc1"
+	rotated := defaultCoverageKeyring("dc2")
+	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{
+		{Name: "dc2", Phase: v1beta1.KeyringPhaseEscrowed, UnsealReason: v1beta1.UnsealReasonRotation,
+			KeyringSecret: v1beta1.KeyringSecretName(fg.Name, "dc2", 1), KeyringVersion: 1, KeyringDigest: keyringDigest(rotated)},
+	}}
+	live := keyLive(rotated, false, nil)
+	live.InnoDBMasterKeyReported, live.RotateDone = true, true
+	r, c := encReconciler(t, scriptedKeyring(map[string]*mysql.KeyringStatus{"dc2": live}), fg, unsealedDeployment(fg, "dc2"))
+	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+	if _, err := store.put(ctx, fg, "dc2", rotated); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	if s := siteStatus(fg, "dc2"); s.Phase != v1beta1.KeyringPhaseEscrowed {
+		t.Fatalf("dc2 = %s (%s), want Escrowed kept", s.Phase, s.Message)
+	}
+}
+
+// F5: a follower whose coverage writes no key at start keeps an empty
+// keyring, which is never escrowed: it is asked for its key from the
+// empty-digest wait. The primary is its sidecar's.
+func TestReconcileEncryption_EmptyKeyringFollowerIsAskedForItsKey(t *testing.T) {
+	ctx := context.Background()
+	fg := encTestFG()
+	fg.Status.ActiveSite = "dc1"
+	bootstrapping(fg, "dc1", "dc2")
+	empty := func() *mysql.KeyringStatus {
+		s := liveKeyring("", false)
+		s.InnoDBMasterKeyReported, s.InnoDBMasterKey = true, new(false)
+		return s
+	}
+	r, _ := encReconciler(t, scriptedKeyring(map[string]*mysql.KeyringStatus{"dc1": empty(), "dc2": empty()}),
+		fg, unsealedDeployment(fg, "dc1"), unsealedDeployment(fg, "dc2"))
+	runner, tm := gateRunner(t, fg)
+	r.Runner = runner
+	if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	if got := requestedFollowerKeys(tm); !slices.Equal(got, []string{"dc2"}) {
+		t.Fatalf("follower key requests = %v, want [dc2]", got)
+	}
+	if s := siteStatus(fg, "dc2"); s.Phase != v1beta1.KeyringPhaseUnsealed || !strings.Contains(s.Message, "has no InnoDB master key") {
+		t.Fatalf("dc2 = %s (%s)", s.Phase, s.Message)
+	}
+}
+
+// F6: a sidecar that predates the verdict cannot bootstrap a non-empty
+// keyring, and the operator upgrade's roll brings the one that can. While
+// the gate holds such a site, the verified escrow is recorded (the next
+// writable rendering is seeded from it, so the roll guard lets the roll
+// through), the phase stays Unsealed, and nothing renders sealed, also
+// past the deadline. A rotation keeps the escrow it rotates away from.
+func TestReconcileEncryption_GateHoldOnAnOldSidecarRecordsTheVerifiedEscrow(t *testing.T) {
+	for _, reason := range []v1beta1.KeyringUnsealReason{v1beta1.UnsealReasonBootstrap, v1beta1.UnsealReasonRotation} {
+		t.Run(string(reason), func(t *testing.T) {
+			ctx := context.Background()
+			fg := encTestFG()
+			fg.Status.ActiveSite = "dc1"
+			fg.Spec.EncryptionAtRest.Keyring = &v1beta1.KeyringSpec{EscrowTimeout: &metav1.Duration{Duration: time.Second}}
+			old := metav1.NewTime(time.Now().Add(-time.Hour))
+			site := v1beta1.SiteEncryptionStatus{Name: "dc1", Phase: v1beta1.KeyringPhaseUnsealed, UnsealReason: reason, UnsealTime: &old}
+			var escrows [][]byte
+			if reason == v1beta1.UnsealReasonRotation {
+				prev := defaultCoverageKeyring("dc1-before")
+				escrows = append(escrows, prev)
+				site.KeyringSecret, site.KeyringVersion, site.KeyringDigest = v1beta1.KeyringSecretName(fg.Name, "dc1", 1), 1, keyringDigest(prev)
+			}
+			fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{site}}
+			keyless := binlogOnlyKeyring("dc1")
+			escrows = append(escrows, keyless)
+			live := keyLive(keyless, false, nil) // an old sidecar: no verdict, no report flag
+			live.RotateDone = true
+			r, c := encReconciler(t, scriptedKeyring(map[string]*mysql.KeyringStatus{"dc1": live}), fg, unsealedDeployment(fg, "dc1"))
+			store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+			var cur escrowVersion
+			for _, raw := range escrows {
+				var err error
+				if cur, err = store.put(ctx, fg, "dc1", raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := siteStatus(fg, "dc1")
+			if !strings.Contains(s.Message, masterKeyGateMarker) || fg.SiteKeyringSealed("dc1") {
+				t.Fatalf("dc1 = %s (%s), sealed rendering %v; want held on the writable keyring", s.Phase, s.Message, fg.SiteKeyringSealed("dc1"))
+			}
+			if reason == v1beta1.UnsealReasonRotation {
+				if s.KeyringSecret == cur.Name {
+					t.Fatalf("a rotation's previous escrow was replaced by %s", cur.Name)
+				}
+				return
+			}
+			if s.Phase != v1beta1.KeyringPhaseUnsealed && s.Phase != v1beta1.KeyringPhaseFailed {
+				t.Fatalf("dc1 = %s, want Unsealed or Failed (both render the writable keyring)", s.Phase)
+			}
+			if s.KeyringSecret != cur.Name || s.KeyringDigest != keyringDigest(keyless) || s.LastEscrowTime == nil ||
+				siteEscrowSecretName(fg, "dc1") != cur.Name {
+				t.Fatalf("dc1 escrow = %s %s (seed %q), want the verified %s recorded", s.KeyringSecret, s.KeyringDigest,
+					siteEscrowSecretName(fg, "dc1"), cur.Name)
+			}
+		})
+	}
+}
+
+// F14: a keyless sealed site that detours through Failed (a digest
+// mismatch) and recovers keeps the missing-key note, so the Event is not
+// raised a second time.
+func TestReconcileEncryption_MissingKeyNoteSurvivesAFailedDetour(t *testing.T) {
+	ctx := context.Background()
+	fg := encTestFG()
+	fg.Status.ActiveSite = "dc1"
+	keyless := binlogOnlyKeyring("dc2")
+	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{
+		{Name: "dc2", Phase: v1beta1.KeyringPhaseSealed, KeyringSecret: "mysql-lion-dc2-keyring-v1",
+			KeyringVersion: 1, KeyringDigest: keyringDigest(keyless)},
+	}}
+	live := map[string]*mysql.KeyringStatus{"dc2": keyLive(keyless, true, new(false))}
+	r, c := encReconciler(t, scriptedKeyring(live), fg, sealedDeployment(fg, "dc2", "mysql-lion-dc2-keyring-v1"))
+	rec := record.NewFakeRecorder(50)
+	r.Recorder = rec
+	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+	if _, err := store.put(ctx, fg, "dc2", keyless); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { metrics.DeleteKeyringSiteMetrics(fg.Namespace, fg.Name, "dc2") })
+	reconcile := func() {
+		t.Helper()
+		if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile()
+	live["dc2"] = keyLive(binlogOnlyKeyring("other"), true, new(false))
+	reconcile()
+	if s := siteStatus(fg, "dc2"); s.Phase != v1beta1.KeyringPhaseFailed || !siteMissingInnoDBMasterKey(s) {
+		t.Fatalf("dc2 = %s (%s), want Failed keeping the note", s.Phase, s.Message)
+	}
+	live["dc2"] = keyLive(keyless, true, new(false))
+	reconcile()
+	s := siteStatus(fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseSealed || !siteMissingInnoDBMasterKey(s) {
+		t.Fatalf("dc2 = %s (%s), want Sealed again with the note", s.Phase, s.Message)
+	}
+	if n := countWarnings(drainEvents(rec), v1beta1.EventKeyringMissingInnoDBMasterKey); n != 1 {
+		t.Fatalf("%s Events = %d over the detour, want 1", v1beta1.EventKeyringMissingInnoDBMasterKey, n)
+	}
+}
+
+// F4: withdrawing a site's request waits for a creation already admitted
+// on it, and the next poll does not attempt it.
+func TestWithdrawFollowerMasterKey_WaitsForAnAdmittedCreation(t *testing.T) {
+	tm, _, dc2 := masterKeyTopology(t)
+	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
+	runner := NewTopologyManagerRunner(nil, nil, nil, nil, testLogger())
+	runner.registerManager(nn, &managedTopology{tm: tm})
+	runner.SetFollowerMasterKeySites(nn, []string{"dc2"})
+
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	dc2.mu.Lock()
+	dc2.hook = func() { close(entered); <-unblock }
+	dc2.mu.Unlock()
+	polled := make(chan struct{})
+	go func() {
+		defer close(polled)
+		tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
+	}()
+	<-entered
+	dc2.mu.Lock()
+	dc2.hook = nil
+	dc2.mu.Unlock()
+
+	// A bounded withdrawal gives up while the creation runs.
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	if err := runner.WithdrawFollowerMasterKey(short, nn, "dc2"); err == nil {
+		t.Fatal("the withdrawal returned while a creation was still running on dc2")
+	}
+	cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- runner.WithdrawFollowerMasterKey(context.Background(), nn, "dc2") }()
+	select {
+	case err := <-done:
+		t.Fatalf("the withdrawal returned (%v) while a creation was still running on dc2", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(unblock)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the withdrawal did not return after the creation ended")
+	}
+	<-polled
+
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
+	if got := dc2.callCount(); got != 1 {
+		t.Fatalf("key creations after the withdrawal = %d, want 1", got)
+	}
+	runner.mu.RLock()
+	kept := runner.followerMasterKeySites[nn]
+	runner.mu.RUnlock()
+	if len(kept) != 0 {
+		t.Fatalf("the runner still hands %v to new managers", kept)
+	}
+}
+
+// F4: a section that copied the request list before the withdrawal skips
+// the site inside the gate.
+func TestEnsureFollowerMasterKeys_RechecksTheRequestInsideTheGate(t *testing.T) {
+	tm, _, dc2 := masterKeyTopology(t)
+	tm.SetFollowerMasterKeySites([]string{"dc2"})
+	tm.mu.Lock()
+	target := tm.followerMasterKeyTargetLocked("dc2")
+	tm.mu.Unlock()
+	if target == nil {
+		t.Fatal("dc2 is not a target before the withdrawal")
+	}
+	if err := tm.withdrawFollowerMasterKey(context.Background(), "dc2"); err != nil {
+		t.Fatal(err)
+	}
+	tm.mu.Lock()
+	target = tm.followerMasterKeyTargetLocked("dc2")
+	tm.mu.Unlock()
+	if target != nil || dc2.callCount() != 0 {
+		t.Fatal("a withdrawn site is still a target")
+	}
+}
+
+// F4, the reconciler: a direct Deployment write (Recreate) that replaces
+// a pod on the writable keyring waits for a key creation in flight on it
+// before the roll guard samples the running keyring.
+func TestReconcile_RecreateWaitsForAFollowerKeyCreationBeforeTheRollGuard(t *testing.T) {
+	ctx := context.Background()
+	fg := encTestFG()
+	fg.Spec.UpdateStrategy.Type = v1beta1.UpdateStrategyRecreate
+	fg.Status.ActiveSite = "dc1"
+	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{
+		{Name: "dc1", Phase: v1beta1.KeyringPhaseUnsealed, UnsealReason: v1beta1.UnsealReasonBootstrap},
+		{Name: "dc2", Phase: v1beta1.KeyringPhaseUnsealed, UnsealReason: v1beta1.UnsealReasonBootstrap},
+	}}
+	r, c := newReconciler(fg)
+	sim := newKeyringPodSim(t, c, fg)
+	r.keyringStatus = sim.fetch
+	reconcileOnce(t, r)
+	sim.startPod("dc1")
+	sim.startPod("dc2")
+	sim.setLive("dc1", []byte(emptyKeyringDocument+"\n"), false)
+	sim.setLive("dc2", []byte(emptyKeyringDocument+"\n"), false)
+
+	nn := client.ObjectKeyFromObject(fg)
+	tm, _, _ := newTestTopologyManager(&mockMySQL{}, &mockMySQL{readOnly: true})
+	runner := NewTopologyManagerRunner(nil, nil, nil, nil, testLogger())
+	runner.registerManager(nn, &managedTopology{tm: tm})
+	r.Runner = runner
+	// A key creation on dc2 is in flight: admitted and marked.
+	release, ok := tm.beginFollowerMutation()
+	if !ok {
+		t.Fatal("could not admit the stand-in creation")
+	}
+	tm.mu.Lock()
+	tm.followerMasterKey.creating = "dc2"
+	tm.mu.Unlock()
+
+	fresh := freshGroup(t, c, fg)
+	fresh.Spec.PodAnnotations = map[string]string{"example.com/roll": "1"}
+	if err := c.Update(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: nn})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("reconcile returned (%v) while a key creation ran on dc2", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if got := siteDeployment(t, c, fg, "dc2").Spec.Template.Annotations["example.com/roll"]; got != "" {
+		t.Fatal("dc2 was rolled while a key creation ran on it")
+	}
+	tm.mu.Lock()
+	tm.followerMasterKey.creating = ""
+	tm.mu.Unlock()
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("reconcile did not finish after the creation ended")
+	}
+	if got := siteDeployment(t, c, fg, "dc2").Spec.Template.Annotations["example.com/roll"]; got != "1" {
+		t.Fatal("dc2 was not rolled once the creation ended")
+	}
+}
+
+// masterKeyTopology3 is masterKeyTopology with a second follower, dc3.
+func masterKeyTopology3(t *testing.T) (*TopologyManager, *keyMySQL, *keyMySQL) {
+	t.Helper()
+	healthy := &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "mysql-dc1"}
+	dc1 := &keyMySQL{mockMySQL: &mockMySQL{readOnly: false}}
+	dc2 := &keyMySQL{mockMySQL: &mockMySQL{readOnly: true, superReadOnly: true, replicaStatusVal: healthy}}
+	dc3 := &keyMySQL{mockMySQL: &mockMySQL{readOnly: true, superReadOnly: true, replicaStatusVal: healthy}}
+	cfg := testTopologyConfig()
+	cfg.Namespace = "keys-" + strings.ReplaceAll(strings.ToLower(t.Name()), "/", "-")
+	cfg.Sites = append(cfg.Sites, SiteTopologyConfig{Name: "dc3", Zone: "lion-dc3", LoadBalancerIP: "3.3.3.3",
+		Role: state.SiteRolePrimaryCandidate, TaintSelector: taintSelector("dc3"), Host: "mysql-dc3"})
+	tm := NewTopologyManager(cfg, []mysql.Checker{dc1, dc2, dc3}, NewFailoverController(testLogger()), nil, nil, BootstrapConfig{},
+		newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger())
+	tm.failoverCooldown = 0
+	dc1.tm, dc2.tm, dc3.tm = tm, tm, tm
+	now := tm.clock.Now()
+	tm.mu.Lock()
+	tm.sites[0].state, tm.sites[0].lastSeen = state.StateWritable, now
+	for i := 1; i < 3; i++ {
+		tm.sites[i].state, tm.sites[i].lastSeen = state.StateReadOnly, now
+		tm.sites[i].sourceConvergenceState = sourceConvergenceConverged
+	}
+	tm.lastActiveSite = "dc1"
+	tm.mu.Unlock()
+	t.Cleanup(func() {
+		metrics.KeyringInnoDBMasterKeyCreationsTotal.DeletePartialMatch(map[string]string{"namespace": cfg.Namespace})
+	})
+	return tm, dc2, dc3
+}
+
+// F9: at most one site per poll, in turn, and each creation bounded by
+// followerMasterKeyStatementTimeout.
+func TestEnsureFollowerMasterKeys_OneSitePerPollInTurn(t *testing.T) {
+	tm, dc2, dc3 := masterKeyTopology3(t)
+	// Both keep answering "no-op" (the reconciler has not withdrawn
+	// them yet): neither may starve the other.
+	for _, k := range []*keyMySQL{dc2, dc3} {
+		k.results = []keyResult{{res: mysql.FollowerMasterKeyResult{ServerUUID: "u"}}, {res: mysql.FollowerMasterKeyResult{ServerUUID: "u"}}}
+	}
+	tm.SetFollowerMasterKeySites([]string{"dc2", "dc3"})
+	var got []int
+	for range 4 {
+		tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
+		got = append(got, dc2.callCount()+dc3.callCount())
+	}
+	if !slices.Equal(got, []int{1, 2, 3, 4}) || dc2.callCount() != 2 || dc3.callCount() != 2 {
+		t.Fatalf("attempts after each poll = %v (dc2 %d, dc3 %d), want one per poll, in turn", got, dc2.callCount(), dc3.callCount())
+	}
+	for _, b := range append(append([]time.Duration(nil), dc2.bounds...), dc3.bounds...) {
+		if b > followerMasterKeyStatementTimeout {
+			t.Fatalf("a creation had %v, want at most %v", b, followerMasterKeyStatementTimeout)
+		}
+	}
+}
+
+// F9: key creation is maintenance: it stays out of every poll with a
+// failover, recovery or re-assert decision, or without exactly one
+// healthy writable active site.
+func TestEnsureFollowerMasterKeys_OnlyInAQuietPoll(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		action     state.CrossSiteAction
+		reasserted bool
+		set        func(tm *TopologyManager)
+	}{
+		{name: "promotion warranted", action: state.CrossSiteAction{Reason: state.ReasonNoPrimary, PromotionCandidates: []string{"dc2"}}},
+		{name: "no primary", action: state.CrossSiteAction{Reason: state.ReasonNoPrimary}},
+		{name: "split brain", action: state.CrossSiteAction{Reason: state.ReasonSplitBrain, SplitBrain: true}},
+		{name: "fence pending", action: state.CrossSiteAction{Reason: state.ReasonHealthy, FenceSites: []string{"dc3"}}},
+		{name: "re-asserted this poll", action: healthyPoll, reasserted: true},
+		{name: "deferred cross-site decision", action: healthyPoll, set: func(tm *TopologyManager) { tm.crossSiteRetry = true }},
+		{name: "primary's last probe failed", action: healthyPoll, set: func(tm *TopologyManager) { tm.sites[0].probeFailed = true }},
+		{name: "primary failing", action: healthyPoll, set: func(tm *TopologyManager) { tm.sites[0].failCount = 1 }},
+		{name: "old primary under recovery", action: healthyPoll, set: func(tm *TopologyManager) {
+			tm.recovery["dc9"] = &siteRecovery{state: v1beta1.RecoveryStateInProgress}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, _, dc2 := masterKeyTopology(t)
+			tm.SetFollowerMasterKeySites([]string{"dc2"})
+			if tc.set != nil {
+				tm.mu.Lock()
+				tc.set(tm)
+				tm.mu.Unlock()
+			}
+			tm.ensureFollowerMasterKeys(context.Background(), tc.action, tc.reasserted)
+			if got := dc2.callCount(); got != 0 {
+				t.Fatalf("key creations = %d, want 0", got)
+			}
+		})
+	}
+}
+
+// hangingFence is a follower whose super_read_only writes do not return
+// before their context ends.
+type hangingFence struct {
+	*keyMySQL
+	sets int
+}
+
+func (h *hangingFence) SetSuperReadOnly(ctx context.Context, _ bool) error {
+	h.sets++
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (h *hangingFence) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(h), nil
+}
+
+// F9: an owed fence restore that times out is bounded and backs off
+// instead of costing every poll its bound.
+func TestRestoreOwedFollowerFences_BacksOffATimedOutRestore(t *testing.T) {
+	tm, _, dc2 := masterKeyTopology(t)
+	h := &hangingFence{keyMySQL: dc2}
+	tm.mu.Lock()
+	tm.sites[1].mysql = h
+	tm.followerMasterKey.fenceOwed = map[string]struct{}{"dc2": {}}
+	tm.mu.Unlock()
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	tm.restoreOwedFollowerFences(expired)
+	tm.restoreOwedFollowerFences(expired)
+	if h.sets != 1 || !tm.followerFenceOwed("dc2") {
+		t.Fatalf("restore attempts = %d, owed %v; want 1 attempt within the back-off and the fence still owed", h.sets, tm.followerFenceOwed("dc2"))
+	}
+	tm.mu.Lock()
+	tm.followerMasterKey.fenceRetryAt["dc2"] = time.Time{}
+	tm.mu.Unlock()
+	tm.restoreOwedFollowerFences(expired)
+	if h.sets != 2 {
+		t.Fatalf("restore attempts after the back-off = %d, want 2", h.sets)
+	}
+}
+
+// F3: a lost fence is owed before the follower-mutation gate is released,
+// so a handoff admitted right after the section already sees it.
+func TestEnsureFollowerMasterKeys_OwesALostFenceBeforeReleasingTheGate(t *testing.T) {
+	tm, _, dc2 := masterKeyTopology(t)
+	dc2.results = []keyResult{{res: mysql.FollowerMasterKeyResult{Created: true, FenceLifted: true},
+		err: fmt.Errorf("%w: connection reset", mysql.ErrFenceNotRestored)}}
+	tm.SetFollowerMasterKeySites([]string{"dc2"})
+	owedAtHandoff := make(chan bool, 1)
+	waiting := make(chan struct{})
+	dc2.mu.Lock()
+	dc2.hook = func() {
+		go func() {
+			_ = tm.admitTopologyHandoff(context.Background(), func() { owedAtHandoff <- tm.followerFenceOwed("dc2") })
+		}()
+		// Let the handoff park on the gate before the section ends.
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			tm.followerMutationGate.mu.Lock()
+			pending := tm.followerMutationGate.pending
+			tm.followerMutationGate.mu.Unlock()
+			if pending > 0 {
+				break
+			}
+		}
+		close(waiting)
+	}
+	dc2.mu.Unlock()
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
+	<-waiting
+	select {
+	case owed := <-owedAtHandoff:
+		if !owed {
+			t.Fatal("the handoff was admitted before the lost fence was owed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handoff was never admitted")
+	}
+}
+
+// F13: a key created whose session cleanup then failed is not a failed
+// creation, and not silent either.
+func TestRecordFollowerMasterKeyOutcome_WarnsWhenCleanupFailsAfterCreation(t *testing.T) {
+	tm, _, _ := masterKeyTopology(t)
+	var buf bytes.Buffer
+	tm.logger = slog.New(slog.NewTextHandler(&buf, nil))
+	tm.recordFollowerMasterKeyOutcome("dc2", mysql.FollowerMasterKeyResult{ServerUUID: "u", Created: true},
+		errors.New("restore sql_log_bin: Error 1227"))
+	out := buf.String()
+	if !strings.Contains(out, "created innodb master key on follower, but the session cleanup failed") ||
+		!strings.Contains(out, "Error 1227") {
+		t.Fatalf("logs = %s, want the cleanup failure warned", out)
+	}
+	if strings.Contains(out, "could not create innodb master key") || tm.FollowerMasterKeyError("dc2") != "" {
+		t.Fatalf("a created key was reported as a failed creation: %s", out)
 	}
 }

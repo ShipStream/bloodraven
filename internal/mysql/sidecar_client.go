@@ -162,14 +162,19 @@ type KeyringStatus struct {
 	Component *KeyringComponentStatus `json:"component,omitempty"`
 	Coverage  *KeyringCoverage        `json:"coverage,omitempty"`
 
-	// ServerUUID is the server's @@server_uuid when the sidecar last
-	// reached it. Empty from a sidecar that predates it.
+	// ServerUUID is the server's @@server_uuid as the sidecar's last poll
+	// read it; empty when that read failed, and from a sidecar that
+	// predates it.
 	ServerUUID string `json:"serverUUID,omitempty"`
 	// InnoDBMasterKey reports whether the server has an InnoDB master key
 	// it can keep using once the keyring is sealed
 	// (InnoDBMasterKeyUsable), computed from the same keyring bytes as
 	// Digest. Nil when unknown, or from a sidecar that predates it.
 	InnoDBMasterKey *bool `json:"innodbMasterKey,omitempty"`
+	// InnoDBMasterKeyReported is true from every sidecar that reports
+	// InnoDBMasterKey: with it, a nil verdict means "unknown right now";
+	// without it, the sidecar predates the verdict.
+	InnoDBMasterKeyReported bool `json:"innodbMasterKeyReported"`
 }
 
 // SidecarClient is an HTTP client for communicating with a sidecar.

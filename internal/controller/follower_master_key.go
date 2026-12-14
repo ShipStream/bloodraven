@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"time"
@@ -35,18 +36,48 @@ import (
 // reads the server's evidence first and does nothing when a key is
 // usable, so a request the reconciler has not withdrawn yet costs a read.
 //
+// Key creation is maintenance, never failover work: it runs only on a
+// poll that observed exactly one healthy writable active site and no
+// failover, re-assert or recovery decision pending, for at most one site
+// per poll, bounded by followerMasterKeyStatementTimeout (and a
+// lock_wait_timeout of the same length on the statement). The fence
+// restores after it are detached and bounded by
+// mysql.FollowerFenceRestoreTimeout each. While the primary is healthy a
+// poll is therefore delayed by at most about 4 s (6 s when the pinned
+// restore fails and the fresh-connection retry hangs too).
+//
 // A fence that EnsureFollowerInnoDBMasterKey lifted and could not confirm
-// restored is an obligation: every following poll sets super_read_only
-// back ON on that site and reads it back, inside the gate and before any
-// key work, until it is confirmed or the site has become the active
-// primary (a promotion owns its fence then). The obligation is in memory:
-// an operator restart forgets it, and the site keeps mysqld's own boot
-// state for a replica (read_only=ON, super_read_only=OFF), which its
-// sidecar's safety net fences at its next start.
+// restored is an obligation, recorded before the follower-mutation gate is
+// released: every following poll sets super_read_only back ON on that
+// site and reads it back, inside the gate and before any key work, until
+// it is confirmed or the site has become the active primary (a promotion
+// owns its fence then). A restore that times out backs off
+// followerFenceRetryDelay. The obligation is in memory: an operator
+// restart forgets it, and the site keeps mysqld's own boot state for a
+// replica (read_only=ON, super_read_only=OFF), which its sidecar's safety
+// net fences at its next start.
+//
+// A site's request is withdrawn synchronously before anything replaces
+// its pod directly (WithdrawFollowerMasterKey): a key created between the
+// roll guard's look at the running keyring and the Deployment write would
+// be lost with the pod.
 
 // followerMasterKeyRetryDelay is how long a site whose key creation failed
 // waits before the next attempt.
 const followerMasterKeyRetryDelay = 30 * time.Second
+
+// followerMasterKeyStatementTimeout bounds one key creation's evidence
+// reads and key statement.
+const followerMasterKeyStatementTimeout = 2 * time.Second
+
+// followerFenceRetryDelay is how long an owed fence restore that timed out
+// waits before the next attempt.
+const followerFenceRetryDelay = 10 * time.Second
+
+// followerMasterKeyWithdrawTimeout bounds how long a direct pod
+// replacement waits for an admitted follower mutation to finish before it
+// is refused and retried.
+const followerMasterKeyWithdrawTimeout = 10 * time.Second
 
 // followerMasterKeyCreator is the optional checker method that creates a
 // follower's InnoDB master key. The production checker implements it;
@@ -67,8 +98,15 @@ type followerMasterKeyState struct {
 	// site's keyring status message.
 	lastError map[string]string
 	// fenceOwed holds the sites whose lifted super_read_only was not
-	// confirmed restored.
-	fenceOwed map[string]struct{}
+	// confirmed restored, and fenceRetryAt holds back one whose last
+	// restore timed out.
+	fenceOwed    map[string]struct{}
+	fenceRetryAt map[string]time.Time
+	// creating is the site an admitted section is creating a key on now
+	// (WithdrawFollowerMasterKey waits for it), and lastAttempted the
+	// site of the last attempt: the next poll starts after it.
+	creating      string
+	lastAttempted string
 }
 
 // SetFollowerMasterKeySites replaces the set of followers that need an
@@ -136,10 +174,13 @@ func (tm *TopologyManager) followerMasterKeyOwnedElsewhereLocked(name string) bo
 	return tm.ownLoss[name] != nil
 }
 
-// followerMasterKeyTargetLocked returns the tracker of site when this poll
-// observed it as a reachable read-only follower that no other flow owns,
-// else nil. Must hold tm.mu.
+// followerMasterKeyTargetLocked returns the tracker of site when it is
+// still requested and this poll observed it as a reachable read-only
+// follower that no other flow owns, else nil. Must hold tm.mu.
 func (tm *TopologyManager) followerMasterKeyTargetLocked(name string) *siteTracker {
+	if !slices.Contains(tm.followerMasterKey.requested, name) {
+		return nil
+	}
 	for i := range tm.sites {
 		s := &tm.sites[i]
 		if s.name != name {
@@ -161,11 +202,16 @@ func (tm *TopologyManager) followerMasterKeyTargetLocked(name string) *siteTrack
 func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 	tm.mu.Lock()
 	var owed []string
+	now := tm.clock.Now()
 	for site := range tm.followerMasterKey.fenceOwed {
 		if site == tm.activeSiteLocked() || site == tm.promotedSite {
 			delete(tm.followerMasterKey.fenceOwed, site)
+			delete(tm.followerMasterKey.fenceRetryAt, site)
 			tm.logger.Info("follower super_read_only restore dropped: the site is now the primary",
 				"site", site, "fg", tm.cfg.Name)
+			continue
+		}
+		if now.Before(tm.followerMasterKey.fenceRetryAt[site]) {
 			continue
 		}
 		owed = append(owed, site)
@@ -192,17 +238,30 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 			release()
 			continue
 		}
-		err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
-			return confirmSuperReadOnly(c, site.mysql)
-		})
+		c, cancel := context.WithTimeout(ctx, mysql.FollowerFenceRestoreTimeout)
+		err := confirmSuperReadOnly(c, site.mysql)
+		timedOut := errors.Is(c.Err(), context.DeadlineExceeded)
+		cancel()
 		release()
 		if err != nil {
+			if timedOut {
+				// A server that does not answer within the bound is not
+				// asked again on every poll: each try delays failure
+				// detection by the bound.
+				tm.mu.Lock()
+				if tm.followerMasterKey.fenceRetryAt == nil {
+					tm.followerMasterKey.fenceRetryAt = make(map[string]time.Time)
+				}
+				tm.followerMasterKey.fenceRetryAt[name] = tm.clock.Now().Add(followerFenceRetryDelay)
+				tm.mu.Unlock()
+			}
 			tm.logger.Warn("follower super_read_only not restored after master key creation",
 				"site", name, "error", err, "fg", tm.cfg.Name)
 			continue
 		}
 		tm.mu.Lock()
 		delete(tm.followerMasterKey.fenceOwed, name)
+		delete(tm.followerMasterKey.fenceRetryAt, name)
 		tm.mu.Unlock()
 		tm.logger.Info("follower super_read_only restored after master key creation", "site", name, "fg", tm.cfg.Name)
 	}
@@ -229,14 +288,68 @@ func confirmSuperReadOnly(ctx context.Context, c mysql.Checker) error {
 	return nil
 }
 
-// ensureFollowerMasterKeys gives each requested follower an InnoDB master
-// key, one admitted follower-mutation section per site. A site is skipped
-// while it is not a reachable read-only follower, while another flow owns
-// it, while its fence is owed a restore, during its retry delay, and when
-// its checker cannot create keys.
-func (tm *TopologyManager) ensureFollowerMasterKeys(ctx context.Context) {
+// followerMasterKeyWindow reports whether this poll leaves room for key
+// creation: exactly one site observed writable, healthy (its last probe
+// answered, no failure counted) and the recorded active site, and no
+// failover, split-brain, fence, re-assert or old-primary recovery decision
+// pending. action is this poll's cross-site evaluation and reasserted
+// whether it re-asserted the primary.
+func (tm *TopologyManager) followerMasterKeyWindow(action state.CrossSiteAction, reasserted bool) bool {
+	if reasserted || action.SplitBrain || len(action.PromotionCandidates) > 0 || len(action.FenceSites) > 0 {
+		return false
+	}
+	switch action.Reason {
+	case state.ReasonHealthy, state.ReasonSiteUnhealthy:
+	default:
+		return false
+	}
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	if tm.crossSiteRetry || tm.promotedSite != "" || tm.promotionAwaitingPoll != "" {
+		return false
+	}
+	active := tm.activeSiteLocked()
+	if active == "" || active != tm.lastActiveSite {
+		return false
+	}
+	writable := 0
+	for i := range tm.sites {
+		s := &tm.sites[i]
+		if s.state != state.StateWritable {
+			continue
+		}
+		writable++
+		if s.name == active && (s.probeFailed || s.failCount > 0) {
+			return false
+		}
+	}
+	if writable != 1 {
+		return false
+	}
+	for _, rec := range tm.recovery {
+		if rec != nil && rec.state != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// ensureFollowerMasterKeys gives one requested follower an InnoDB master
+// key, in one admitted follower-mutation section, when the poll leaves
+// room for it (followerMasterKeyWindow). Requests are taken in turn after
+// the last attempted site. A site is skipped while it is not a reachable
+// read-only follower, while another flow owns it, while its fence is owed
+// a restore, during its retry delay, and when its checker cannot create
+// keys.
+func (tm *TopologyManager) ensureFollowerMasterKeys(ctx context.Context, action state.CrossSiteAction, reasserted bool) {
+	if !tm.followerMasterKeyWindow(action, reasserted) {
+		return
+	}
 	tm.mu.RLock()
 	requested := append([]string(nil), tm.followerMasterKey.requested...)
+	if i := slices.Index(requested, tm.followerMasterKey.lastAttempted); i >= 0 {
+		requested = append(requested[i+1:], requested[:i+1]...)
+	}
 	tm.mu.RUnlock()
 
 	for _, name := range requested {
@@ -256,33 +369,43 @@ func (tm *TopologyManager) ensureFollowerMasterKeys(ctx context.Context) {
 			return
 		}
 		// Decided again inside the gate: nothing that changes ownership
-		// can have been admitted since, but this poll's own steps can.
-		tm.mu.RLock()
+		// can have been admitted since, but this poll's own steps can,
+		// and a withdrawal (WithdrawFollowerMasterKey) can have removed
+		// the request. creating is set with that decision, under the same
+		// lock, so a withdrawal either sees it or the site is skipped.
+		tm.mu.Lock()
 		site := tm.followerMasterKeyTargetLocked(name)
-		tm.mu.RUnlock()
+		var creator followerMasterKeyCreator
+		if site != nil {
+			var ok bool
+			if creator, ok = site.mysql.(followerMasterKeyCreator); ok {
+				tm.followerMasterKey.creating = name
+				tm.followerMasterKey.lastAttempted = name
+			}
+		}
+		tm.mu.Unlock()
 		if site == nil {
 			release()
 			continue
 		}
-		creator, ok := site.mysql.(followerMasterKeyCreator)
-		if !ok {
+		if creator == nil {
 			release()
 			tm.logger.Debug("site's checker cannot create an innodb master key; skipping", "site", name, "fg", tm.cfg.Name)
 			continue
 		}
-		var res mysql.FollowerMasterKeyResult
-		err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
-			var err error
-			res, err = creator.EnsureFollowerInnoDBMasterKey(c)
-			return err
-		})
-		release()
+		c, cancel := context.WithTimeout(ctx, followerMasterKeyStatementTimeout)
+		res, err := creator.EnsureFollowerInnoDBMasterKey(c)
+		cancel()
+		// Recorded before the gate is released: a lost fence is owed
+		// before any other follower flow can be admitted to the site.
 		tm.recordFollowerMasterKeyOutcome(name, res, err)
+		release()
+		return
 	}
 }
 
 // recordFollowerMasterKeyOutcome logs, counts and remembers one key
-// creation attempt on site.
+// creation attempt on site, and ends it (creating).
 func (tm *TopologyManager) recordFollowerMasterKeyOutcome(name string, res mysql.FollowerMasterKeyResult, err error) {
 	ns, group := tm.cfg.Namespace, tm.cfg.Name
 	fenceLost := errors.Is(err, mysql.ErrFenceNotRestored)
@@ -290,6 +413,9 @@ func (tm *TopologyManager) recordFollowerMasterKeyOutcome(name string, res mysql
 
 	tm.mu.Lock()
 	fk := &tm.followerMasterKey
+	if fk.creating == name {
+		fk.creating = ""
+	}
 	if fenceLost {
 		if fk.fenceOwed == nil {
 			fk.fenceOwed = make(map[string]struct{})
@@ -320,9 +446,39 @@ func (tm *TopologyManager) recordFollowerMasterKeyOutcome(name string, res mysql
 		metrics.KeyringInnoDBMasterKeyCreationsTotal.WithLabelValues(ns, group, name, "failure").Inc()
 		tm.logger.Warn("could not create innodb master key on follower", "site", name, "error", err, "fg", group)
 	}
+	if err != nil && res.Created && !fenceLost {
+		// The key exists, but restoring the session afterwards failed
+		// (the connection was discarded, so nothing leaks): not a failed
+		// creation, and not silent either.
+		tm.logger.Warn("created innodb master key on follower, but the session cleanup failed",
+			"site", name, "error", err, "fg", group)
+	}
 	if fenceLost {
 		tm.logger.Warn("follower super_read_only not restored after master key creation", "site", name, "error", err, "fg", group)
 	}
+}
+
+// withdrawFollowerMasterKey removes site from the requested set and waits
+// until no admitted section can be creating its key: one already creating
+// it (creating) or, while it was requested, one about to. A section
+// admitted afterwards re-checks the request inside the gate and skips it.
+func (tm *TopologyManager) withdrawFollowerMasterKey(ctx context.Context, site string) error {
+	tm.mu.Lock()
+	fk := &tm.followerMasterKey
+	wasRequested := slices.Contains(fk.requested, site)
+	if wasRequested {
+		fk.requested = slices.DeleteFunc(slices.Clone(fk.requested), func(s string) bool { return s == site })
+		delete(fk.retryAt, site)
+		delete(fk.lastError, site)
+	}
+	inFlight := fk.creating == site
+	tm.mu.Unlock()
+	if !wasRequested && !inFlight {
+		return nil
+	}
+	// A no-op handoff: it returns once every admitted follower mutation
+	// has exited, refusing new ones meanwhile.
+	return tm.admitTopologyHandoff(ctx, func() {})
 }
 
 // SetFollowerMasterKeySites publishes the followers of nn that need an
@@ -348,6 +504,42 @@ func (r *TopologyManagerRunner) SetFollowerMasterKeySites(nn types.NamespacedNam
 	if mt != nil {
 		mt.tm.SetFollowerMasterKeySites(cp)
 	}
+}
+
+// WithdrawFollowerMasterKey withdraws site's follower key request from
+// every manager of nn, current and retiring, and returns once none of
+// them can be creating its key. The reconciler calls it before a direct
+// Deployment write that replaces a pod running the writable keyring, so
+// that a key is never created between the roll guard's look at the running
+// keyring and the write. The encryption reconciler requests the site again
+// only once its Deployment is ready on the new template. An error (ctx
+// ended first) means a creation may still be running: the caller must not
+// replace the pod.
+func (r *TopologyManagerRunner) WithdrawFollowerMasterKey(ctx context.Context, nn types.NamespacedName, site string) error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	if sites, ok := r.followerMasterKeySites[nn]; ok {
+		kept := slices.DeleteFunc(slices.Clone(sites), func(s string) bool { return s == site })
+		if len(kept) == 0 {
+			delete(r.followerMasterKeySites, nn)
+		} else {
+			r.followerMasterKeySites[nn] = kept
+		}
+	}
+	var managers []*managedTopology
+	if mt := r.managers[nn]; mt != nil {
+		managers = append(managers, mt)
+	}
+	managers = append(managers, r.retiring[nn]...)
+	r.mu.Unlock()
+	for _, mt := range managers {
+		if err := mt.tm.withdrawFollowerMasterKey(ctx, site); err != nil {
+			return fmt.Errorf("waiting for the InnoDB master key creation on %s to finish: %w", site, err)
+		}
+	}
+	return nil
 }
 
 // FollowerMasterKeyState reports whether nn has a running topology manager

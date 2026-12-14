@@ -206,7 +206,10 @@ type mkServer struct {
 	superReadOnly   bool
 	keyringReadOnly string // "" means no keyring component row
 	redo, undo      string
-	encrypted       int64
+	// sysTablespace is the `mysql` tablespace's ENCRYPTION ("" means no
+	// row); tenantEncrypted counts the tenants' encrypted tablespaces.
+	sysTablespace   string
+	tenantEncrypted int64
 	ownKeys         int64
 	sqlLogBin       bool
 
@@ -223,7 +226,7 @@ type mkServer struct {
 func newMKServer() *mkServer {
 	return &mkServer{
 		serverUUID: mkUUID, readOnly: true, superReadOnly: true,
-		keyringReadOnly: "No", redo: "0", undo: "0", sqlLogBin: true,
+		keyringReadOnly: "No", redo: "0", undo: "0", sysTablespace: "N", sqlLogBin: true,
 	}
 }
 
@@ -304,9 +307,9 @@ func (c *mkConn) ExecContext(ctx context.Context, stmt string, _ []driver.NamedV
 		s.superReadOnly, s.readOnly = true, true
 	case "SET GLOBAL super_read_only = OFF":
 		s.superReadOnly = false
-	case "SET SESSION sql_log_bin = 0":
+	case mkDisableLogging:
 		s.sqlLogBin = false
-	case "SET SESSION sql_log_bin = 1":
+	case mkRestoreLogging:
 		s.sqlLogBin = true
 	case "ALTER INSTANCE ROTATE INNODB MASTER KEY":
 		if s.superReadOnly {
@@ -343,8 +346,17 @@ func (c *mkConn) QueryContext(ctx context.Context, q string, args []driver.Named
 			return &mkRows{cols: 1}, nil
 		}
 		return &mkRows{cols: 1, rows: [][]driver.Value{{s.keyringReadOnly}}}, nil
-	case strings.Contains(q, "INNODB_TABLESPACES"):
-		return &mkRows{cols: 1, rows: [][]driver.Value{{s.encrypted}}}, nil
+	case strings.Contains(q, "INNODB_TABLESPACES") && strings.Contains(q, "NAME = 'mysql'"):
+		if s.sysTablespace == "" {
+			return &mkRows{cols: 1}, nil
+		}
+		return &mkRows{cols: 1, rows: [][]driver.Value{{s.sysTablespace}}}, nil
+	case strings.Contains(q, "INNODB_TABLESPACES") && strings.Contains(q, "COUNT(*)"):
+		n := s.tenantEncrypted
+		if s.sysTablespace == "Y" {
+			n++
+		}
+		return &mkRows{cols: 1, rows: [][]driver.Value{{n}}}, nil
 	case strings.Contains(q, "keyring_keys"):
 		if len(args) == 1 {
 			s.likeArg = args[0].Value
@@ -406,7 +418,7 @@ func TestReadInnoDBMasterKeyEvidence(t *testing.T) {
 	}{
 		{"redo log encrypted", func(s *mkServer) { s.redo = "1" }},
 		{"undo log encrypted (ON)", func(s *mkServer) { s.undo = "ON" }},
-		{"encrypted tablespace", func(s *mkServer) { s.encrypted = 1 }},
+		{"system tablespace encrypted", func(s *mkServer) { s.sysTablespace = "Y" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newMKServer()
@@ -418,6 +430,27 @@ func TestReadInnoDBMasterKeyEvidence(t *testing.T) {
 			}
 		})
 	}
+	// A tenant's encrypted tablespace is not a durable anchor: it can be
+	// dropped, and a restart with nothing encrypted looks for a key of the
+	// server's own server_uuid (F7).
+	t.Run("only a tenant tablespace encrypted", func(t *testing.T) {
+		s := newMKServer()
+		s.tenantEncrypted = 3
+		db, _ := s.conn(t)
+		ev, err := ReadInnoDBMasterKeyEvidence(context.Background(), db)
+		if err != nil || ev.EncryptionInUse || ev.Usable() {
+			t.Fatalf("evidence = %+v, %v; want no durable anchor and no usable key", ev, err)
+		}
+	})
+	t.Run("no mysql tablespace row", func(t *testing.T) {
+		s := newMKServer()
+		s.sysTablespace = ""
+		db, _ := s.conn(t)
+		ev, err := ReadInnoDBMasterKeyEvidence(context.Background(), db)
+		if err != nil || ev.EncryptionInUse {
+			t.Fatalf("evidence = %+v, %v", ev, err)
+		}
+	})
 	t.Run("no keyring component", func(t *testing.T) {
 		s := newMKServer()
 		s.keyringReadOnly = ""
@@ -432,8 +465,8 @@ func TestReadInnoDBMasterKeyEvidence(t *testing.T) {
 
 func runEnsure(t *testing.T, s *mkServer, ctx context.Context) (FollowerMasterKeyResult, error, *sql.Conn) {
 	t.Helper()
-	_, conn := s.conn(t)
-	res, err := ensureFollowerInnoDBMasterKey(ctx, conn)
+	db, conn := s.conn(t)
+	res, err := ensureFollowerInnoDBMasterKey(ctx, conn, db)
 	return res, err, conn
 }
 
@@ -446,11 +479,18 @@ func connDiscarded(s *mkServer, conn *sql.Conn) bool {
 	return s.connsClosed > 0
 }
 
+// The session statements around the key statement: binary logging off
+// and a short lock wait, then both restored.
+const (
+	mkDisableLogging = "SET SESSION sql_log_bin = 0, lock_wait_timeout = 2"
+	mkRestoreLogging = "SET SESSION sql_log_bin = 1, lock_wait_timeout = DEFAULT"
+)
+
 var mkCreateUnderFence = []string{
 	"SET GLOBAL super_read_only = OFF",
-	"SET SESSION sql_log_bin = 0",
+	mkDisableLogging,
 	"ALTER INSTANCE ROTATE INNODB MASTER KEY",
-	"SET SESSION sql_log_bin = 1",
+	mkRestoreLogging,
 	"SET GLOBAL super_read_only = ON",
 }
 
@@ -491,7 +531,7 @@ func TestEnsureFollowerInnoDBMasterKey_NoFenceToLift(t *testing.T) {
 	if err != nil || !res.Created || res.FenceLifted || res.FenceRestored {
 		t.Fatalf("result = %+v, %v", res, err)
 	}
-	want := []string{"SET SESSION sql_log_bin = 0", "ALTER INSTANCE ROTATE INNODB MASTER KEY", "SET SESSION sql_log_bin = 1"}
+	want := []string{mkDisableLogging, "ALTER INSTANCE ROTATE INNODB MASTER KEY", mkRestoreLogging}
 	if got := s.writes(); !slices.Equal(got, want) {
 		t.Fatalf("statements = %q, want %q", got, want)
 	}
@@ -509,7 +549,7 @@ func TestEnsureFollowerInnoDBMasterKey_WritesNothing(t *testing.T) {
 		wantErr error
 	}{
 		{"own key", func(s *mkServer) { s.ownKeys = 1 }, nil},
-		{"encrypted tablespace", func(s *mkServer) { s.encrypted = 2 }, nil},
+		{"system tablespace encrypted", func(s *mkServer) { s.sysTablespace = "Y" }, nil},
 		{"redo log encrypted", func(s *mkServer) { s.redo = "1" }, nil},
 		// Usable comes first: a sealed site with a key is fine.
 		{"own key, sealed keyring", func(s *mkServer) { s.ownKeys, s.keyringReadOnly = 1, "Yes" }, nil},
@@ -577,8 +617,9 @@ func TestEnsureFollowerInnoDBMasterKey_CancelledContextStillRestores(t *testing.
 	}
 }
 
-// A super_read_only that cannot be confirmed back ON is
-// ErrFenceNotRestored: the caller owes the site a fence.
+// A super_read_only that cannot be confirmed back ON, on the pinned
+// connection or on a fresh one, is ErrFenceNotRestored: the caller owes
+// the site a fence.
 func TestEnsureFollowerInnoDBMasterKey_FenceNotRestored(t *testing.T) {
 	s := newMKServer()
 	s.fail = func(stmt string) error {
@@ -594,6 +635,45 @@ func TestEnsureFollowerInnoDBMasterKey_FenceNotRestored(t *testing.T) {
 	if !res.Created || !res.FenceLifted || res.FenceRestored {
 		t.Fatalf("result = %+v", res)
 	}
+	if n := mkCount(s.writes(), "SET GLOBAL super_read_only = ON"); n != 2 {
+		t.Fatalf("restore attempts = %d, want 2 (pinned, then fresh)", n)
+	}
+}
+
+// A pinned connection that broke during the key statement cannot restore
+// the fence; a fresh pooled connection can (F3).
+func TestEnsureFollowerInnoDBMasterKey_FenceRestoredOnAFreshConnection(t *testing.T) {
+	s := newMKServer()
+	attempts := 0
+	s.fail = func(stmt string) error {
+		if stmt == "SET GLOBAL super_read_only = ON" {
+			attempts++
+			if attempts == 1 {
+				return driver.ErrBadConn
+			}
+		}
+		return nil
+	}
+	res, err, _ := runEnsure(t, s, context.Background())
+	if err != nil {
+		t.Fatalf("err = %v, want the fence restored on a fresh connection", err)
+	}
+	if !res.Created || !res.FenceLifted || !res.FenceRestored || !s.superReadOnly {
+		t.Fatalf("result = %+v, sro=%v", res, s.superReadOnly)
+	}
+	if n := mkCount(s.writes(), "SET GLOBAL super_read_only = ON"); n != 2 {
+		t.Fatalf("restore attempts = %d, want 2", n)
+	}
+}
+
+func mkCount(stmts []string, want string) int {
+	n := 0
+	for _, st := range stmts {
+		if st == want {
+			n++
+		}
+	}
+	return n
 }
 
 // A failed lift may still have landed: the fence is restored, and
@@ -626,7 +706,7 @@ func TestEnsureFollowerInnoDBMasterKey_LiftFailureRestores(t *testing.T) {
 func TestEnsureFollowerInnoDBMasterKey_SQLLogBinRestoreFailure(t *testing.T) {
 	s := newMKServer()
 	s.fail = func(stmt string) error {
-		if stmt == "SET SESSION sql_log_bin = 1" {
+		if stmt == mkRestoreLogging {
 			return errors.New("Error 1227")
 		}
 		return nil
@@ -651,7 +731,7 @@ func TestEnsureFollowerInnoDBMasterKey_SQLLogBinRestoreFailure(t *testing.T) {
 func TestEnsureFollowerInnoDBMasterKey_SQLLogBinDisableFailure(t *testing.T) {
 	s := newMKServer()
 	s.fail = func(stmt string) error {
-		if stmt == "SET SESSION sql_log_bin = 0" {
+		if stmt == mkDisableLogging {
 			return errors.New("timeout")
 		}
 		return nil

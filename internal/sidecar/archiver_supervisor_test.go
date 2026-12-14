@@ -16,8 +16,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 )
 
 // storeInitScript is an ArchiveStoreFactory that fails its first
@@ -333,8 +331,8 @@ func (m *daemonFakeMySQL) EncryptionCoverage(context.Context) (*KeyringCoverage,
 func (m *daemonFakeMySQL) KeyringComponentStatus(context.Context) (*KeyringComponentStatus, error) {
 	return &KeyringComponentStatus{}, nil
 }
-func (m *daemonFakeMySQL) InnoDBMasterKeyEvidence(context.Context) (internalmysql.InnoDBMasterKeyEvidence, error) {
-	return internalmysql.InnoDBMasterKeyEvidence{}, nil
+func (m *daemonFakeMySQL) ServerUUID(context.Context) (string, error) {
+	return "", nil
 }
 
 func daemonGet(t *testing.T, base, path string) (int, []byte) {

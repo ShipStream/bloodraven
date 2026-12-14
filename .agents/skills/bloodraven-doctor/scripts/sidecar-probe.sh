@@ -153,9 +153,11 @@ summarize_keyring_coverage() {
 
 # The /keyring/status innodbMasterKey verdict: whether MySQL has an InnoDB
 # master key it can keep using once the keyring is sealed (issue #175), and
-# serverUUID, the server it was computed for. Absent when the sidecar could
-# not tell (MySQL never answered, unreadable keyring file) or predates the
-# field: "not reported", never false.
+# serverUUID, the server it was computed for. Absent with
+# innodbMasterKeyReported true when the sidecar cannot tell right now
+# (MySQL not answering, evidence too old, unreadable keyring file):
+# "unknown". Absent without the flag when the sidecar predates the field:
+# "not-reported". Neither is false.
 summarize_keyring_master_key() {
     command -v jq >/dev/null 2>&1 || return 0
     local body
@@ -164,7 +166,9 @@ summarize_keyring_master_key() {
         if type != "object" then empty
         elif .enabled != true then empty
         else "   innodbMasterKey: "
-            + (if has("innodbMasterKey") then (.innodbMasterKey | tostring) else "not-reported" end)
+            + (if has("innodbMasterKey") then (.innodbMasterKey | tostring)
+               elif .innodbMasterKeyReported == true then "unknown"
+               else "not-reported" end)
             + " serverUUID=" + (.serverUUID // "not-reported")
             + (if .innodbMasterKey == false then
                 (if (.component.readOnly // false) then

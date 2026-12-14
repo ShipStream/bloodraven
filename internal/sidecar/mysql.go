@@ -583,10 +583,15 @@ func (m *LiveMysql) EncryptSystemTablespace(ctx context.Context) error {
 	return nil
 }
 
-// InnoDBMasterKeyEvidence reads what the server says about its InnoDB
-// master key (internalmysql.ReadInnoDBMasterKeyEvidence).
-func (m *LiveMysql) InnoDBMasterKeyEvidence(ctx context.Context) (internalmysql.InnoDBMasterKeyEvidence, error) {
-	return internalmysql.ReadInnoDBMasterKeyEvidence(ctx, m.db)
+// ServerUUID reads @@server_uuid: with the encryption coverage and the
+// keyring file, all the keyring agent needs for its InnoDB master key
+// verdict.
+func (m *LiveMysql) ServerUUID(ctx context.Context) (string, error) {
+	var uuid string
+	if err := m.db.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&uuid); err != nil {
+		return "", fmt.Errorf("query server_uuid: %w", err)
+	}
+	return strings.TrimSpace(uuid), nil
 }
 
 // Close closes the underlying database connection.

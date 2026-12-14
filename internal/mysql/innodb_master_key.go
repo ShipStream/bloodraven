@@ -67,18 +67,30 @@ func KeyringDocumentHasInnoDBKey(raw []byte, serverUUID string) (has, ok bool) {
 // InnoDB finds its master key at start in one of two ways, both checked
 // against mysql:9.7 by TestInnoDBMasterKeyNative:
 //
-//   - an encrypted InnoDB object (a tablespace, the redo or undo log)
-//     names its key, whatever server_uuid the key carries: a clone
-//     recipient keeps using the donor's key this way;
-//   - with nothing encrypted, InnoDB uses INNODBKey-<server_uuid>-<id> of
+//   - an encrypted InnoDB object names its key, whatever server_uuid the
+//     key carries: a clone recipient keeps using the donor's key this way;
+//   - with nothing encrypted, InnoDB uses INNODBKey-<server_uuid>-1 of
 //     its own server_uuid. A key of an earlier identity (the uuid a clone
 //     recipient had before the clone) is not used, and InnoDB tries to
 //     create a new one.
 //
-// encryptionInUse is the first condition, from the server; the second is
-// read from doc, the bytes that are escrowed and sealed. known is false
-// when doc is not a keyring document or serverUUID is unknown and nothing
-// is encrypted.
+// The second check accepts any id of the server's own uuid. That is too
+// loose in one case TestInnoDBMasterKeyNative pins (case f, a #175
+// follow-up): a clone recipient whose only encrypted object is a tenant
+// table gets its own key at id 2 (the rotation continues the id that
+// table names), which InnoDB no longer uses once the table is dropped.
+//
+// Only a durable anchor counts for the first way: the `mysql` system
+// tablespace encrypted, or the redo or undo log encrypted. None of them
+// can be undone by a tenant. A tenant's encrypted tablespace can: once
+// the last one is dropped, a restart finds no encrypted object, InnoDB
+// looks for a key of its own server_uuid, and on a sealed keyring it
+// cannot create one, so the next encrypted DDL fails.
+//
+// encryptionInUse is that durable anchor, from the server; the second way
+// is read from doc, the bytes that are escrowed and sealed. known is
+// false when doc is not a keyring document or serverUUID is unknown and
+// there is no anchor.
 func InnoDBMasterKeyUsable(doc []byte, serverUUID string, encryptionInUse bool) (usable, known bool) {
 	hasAny, ok := KeyringDocumentHasInnoDBKey(doc, "")
 	if !ok {
@@ -107,9 +119,11 @@ type InnoDBMasterKeyEvidence struct {
 	// KeyringReadOnly is the keyring component's Read_only status: a
 	// sealed site's keyring, where no key can be stored.
 	KeyringReadOnly bool
-	// EncryptionInUse: an encrypted InnoDB tablespace exists, or the redo
-	// or undo log is encrypted. Each makes InnoDB load its master key from
-	// the keyring at every start.
+	// EncryptionInUse: a durable encryption anchor exists, the `mysql`
+	// system tablespace encrypted or the redo or undo log encrypted. Each
+	// makes InnoDB load the master key it names at every start, and no
+	// tenant can remove it. A tenant's encrypted tablespace does not
+	// count: it can be dropped (see InnoDBMasterKeyUsable).
 	EncryptionInUse bool
 	// OwnKeyInKeyring: the keyring holds INNODBKey-<ServerUUID>-<id>.
 	OwnKeyInKeyring bool
@@ -157,13 +171,19 @@ func ReadInnoDBMasterKeyEvidence(ctx context.Context, q RowQuerier) (InnoDBMaste
 	ev.KeyringReadOnly = strings.EqualFold(strings.TrimSpace(keyringRO.String), "yes")
 
 	if !ev.EncryptionInUse {
-		var encrypted int64
-		if err := q.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM information_schema.INNODB_TABLESPACES WHERE ENCRYPTION = 'Y'",
-		).Scan(&encrypted); err != nil {
-			return InnoDBMasterKeyEvidence{}, fmt.Errorf("count encrypted tablespaces: %w", err)
+		// The one tablespace that is a durable anchor, by name: no scan
+		// of every tenant's tablespace.
+		var sysEnc sql.NullString
+		err := q.QueryRowContext(ctx,
+			"SELECT ENCRYPTION FROM information_schema.INNODB_TABLESPACES WHERE NAME = 'mysql'",
+		).Scan(&sysEnc)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return InnoDBMasterKeyEvidence{}, fmt.Errorf("query system tablespace encryption: %w", err)
+		default:
+			ev.EncryptionInUse = strings.EqualFold(strings.TrimSpace(sysEnc.String), "y")
 		}
-		ev.EncryptionInUse = encrypted > 0
 	}
 
 	var own int64
@@ -210,14 +230,21 @@ type FollowerMasterKeyResult struct {
 }
 
 // ErrFenceNotRestored wraps the error of a super_read_only restore that
-// could not be confirmed. The server is left at read_only=ON and
-// super_read_only possibly OFF (mysqld's own boot state for a replica):
-// the caller must re-fence it.
+// could not be confirmed, on the pinned connection or on a fresh one. The
+// server is left at read_only=ON and super_read_only possibly OFF
+// (mysqld's own boot state for a replica): the caller must re-fence it.
 var ErrFenceNotRestored = errors.New("super_read_only could not be restored")
 
-// followerFenceRestoreTimeout bounds the detached restore of
-// super_read_only after the key statement.
-const followerFenceRestoreTimeout = 5 * time.Second
+// FollowerFenceRestoreTimeout bounds each detached attempt to restore
+// super_read_only after the key statement: one on the pinned connection
+// and, when that fails, one on a fresh pooled connection.
+const FollowerFenceRestoreTimeout = 2 * time.Second
+
+// followerMasterKeyLockWaitSeconds is the session lock_wait_timeout of
+// the key statement: ALTER INSTANCE ROTATE INNODB MASTER KEY waits for
+// locks, and with the server default (a year) a statement abandoned by
+// its caller's deadline would run on in the server.
+const followerMasterKeyLockWaitSeconds = 2
 
 // EnsureFollowerInnoDBMasterKey gives a read-only follower an InnoDB master
 // key of its own when it has no usable one, on one pinned connection:
@@ -227,11 +254,14 @@ const followerFenceRestoreTimeout = 5 * time.Second
 //     server, ErrKeyringSealed on a sealed keyring;
 //  2. lift super_read_only if it is ON (read_only stays ON, so only
 //     SUPER/CONNECTION_ADMIN sessions could write meanwhile);
-//  3. SET SESSION sql_log_bin=0 and ALTER INSTANCE ROTATE INNODB MASTER
-//     KEY: the key is per instance and must not replicate, and the
-//     statement then writes no GTID;
+//  3. SET SESSION sql_log_bin=0 (the key is per instance and must not
+//     replicate, and the statement then writes no GTID) and a short
+//     lock_wait_timeout, then ALTER INSTANCE ROTATE INNODB MASTER KEY,
+//     then restore both session values;
 //  4. restore super_read_only and read it back, under a context detached
-//     from ctx's cancellation.
+//     from ctx's cancellation; when that fails on the pinned connection
+//     (a broken connection cannot restore anything), once more on a fresh
+//     pooled connection.
 //
 // ALTER INSTANCE ROTATE INNODB MASTER KEY is refused under
 // super_read_only=ON (ERROR 1290), which is why step 2 exists. The caller
@@ -243,7 +273,7 @@ func (m *checker) EnsureFollowerInnoDBMasterKey(ctx context.Context) (FollowerMa
 		return FollowerMasterKeyResult{}, fmt.Errorf("pin connection: %w", err)
 	}
 	defer conn.Close()
-	return ensureFollowerInnoDBMasterKey(ctx, conn)
+	return ensureFollowerInnoDBMasterKey(ctx, conn, m.db)
 }
 
 // pinnedConn is the *sql.Conn surface ensureFollowerInnoDBMasterKey needs.
@@ -252,7 +282,10 @@ type pinnedConn interface {
 	Raw(f func(driverConn any) error) error
 }
 
-func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn) (FollowerMasterKeyResult, error) {
+// ensureFollowerInnoDBMasterKey runs EnsureFollowerInnoDBMasterKey on
+// conn. pool, the connection pool conn came from, serves the second fence
+// restore attempt.
+func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn, pool sqlRunner) (FollowerMasterKeyResult, error) {
 	ev, err := ReadInnoDBMasterKeyEvidence(ctx, conn)
 	if err != nil {
 		return FollowerMasterKeyResult{}, err
@@ -272,17 +305,17 @@ func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn) (Follow
 		if err := setSuperReadOnly(ctx, conn, false); err != nil {
 			// The statement's outcome is unknown: the fence may be down.
 			res.FenceLifted = true
-			return res, errors.Join(err, restoreFollowerFence(ctx, conn, &res))
+			return res, errors.Join(err, restoreFollowerFence(ctx, conn, pool, &res))
 		}
 		res.FenceLifted = true
 	}
 
 	var keyErr error
-	// sessionUnsafe: the session may still have sql_log_bin=0, so it must
-	// not go back to the pool, where a later statement would silently
-	// stop replicating.
+	// sessionUnsafe: the session may still have sql_log_bin=0 (or the
+	// short lock_wait_timeout), so it must not go back to the pool, where
+	// a later statement would silently stop replicating.
 	sessionUnsafe := false
-	if _, err := conn.ExecContext(ctx, "SET SESSION sql_log_bin = 0"); err != nil {
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION sql_log_bin = 0, lock_wait_timeout = %d", followerMasterKeyLockWaitSeconds)); err != nil {
 		// The outcome of a failed SET is unknown.
 		sessionUnsafe = true
 		keyErr = fmt.Errorf("disable binary logging for the master key: %w", err)
@@ -292,8 +325,8 @@ func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn) (Follow
 		} else {
 			res.Created = true
 		}
-		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), followerFenceRestoreTimeout)
-		if _, err := conn.ExecContext(restoreCtx, "SET SESSION sql_log_bin = 1"); err != nil {
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), FollowerFenceRestoreTimeout)
+		if _, err := conn.ExecContext(restoreCtx, "SET SESSION sql_log_bin = 1, lock_wait_timeout = DEFAULT"); err != nil {
 			sessionUnsafe = true
 			keyErr = errors.Join(keyErr, fmt.Errorf("restore sql_log_bin: %w", err))
 		}
@@ -304,7 +337,7 @@ func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn) (Follow
 		// a restore attempted after that could only fail. SET GLOBAL is
 		// not binary logged, so the session's sql_log_bin does not
 		// matter to it.
-		keyErr = errors.Join(keyErr, restoreFollowerFence(ctx, conn, &res))
+		keyErr = errors.Join(keyErr, restoreFollowerFence(ctx, conn, pool, &res))
 	}
 	if sessionUnsafe {
 		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
@@ -313,16 +346,39 @@ func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn) (Follow
 }
 
 // restoreFollowerFence sets super_read_only back ON and reads it back,
-// detached from ctx's cancellation and bounded on its own. It records the
-// outcome in res and returns ErrFenceNotRestored when it is not confirmed.
-func restoreFollowerFence(ctx context.Context, conn pinnedConn, res *FollowerMasterKeyResult) error {
-	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), followerFenceRestoreTimeout)
-	defer cancel()
-	setErr := setSuperReadOnly(restoreCtx, conn, true)
-	on, readErr := checkSuperReadOnly(restoreCtx, conn)
-	if readErr == nil && on {
+// detached from ctx's cancellation and bounded on its own: on conn first,
+// then, if that is not confirmed, once on a fresh connection from pool
+// (the pinned connection may be what broke). It records the outcome in
+// res and returns ErrFenceNotRestored when neither attempt confirms it.
+func restoreFollowerFence(ctx context.Context, conn, pool sqlRunner, res *FollowerMasterKeyResult) error {
+	pinnedErr := confirmFenceRestored(ctx, conn)
+	if pinnedErr == nil {
 		res.FenceRestored = true
 		return nil
 	}
-	return fmt.Errorf("%w: %w", ErrFenceNotRestored, errors.Join(setErr, readErr))
+	if pool == nil {
+		return fmt.Errorf("%w: %w", ErrFenceNotRestored, pinnedErr)
+	}
+	freshErr := confirmFenceRestored(ctx, pool)
+	if freshErr == nil {
+		res.FenceRestored = true
+		return nil
+	}
+	return fmt.Errorf("%w: on the pinned connection: %w; on a fresh connection: %w", ErrFenceNotRestored, pinnedErr, freshErr)
+}
+
+// confirmFenceRestored is one bounded, detached attempt to set
+// super_read_only ON and read it back ON through r.
+func confirmFenceRestored(ctx context.Context, r sqlRunner) error {
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), FollowerFenceRestoreTimeout)
+	defer cancel()
+	setErr := setSuperReadOnly(restoreCtx, r, true)
+	on, readErr := checkSuperReadOnly(restoreCtx, r)
+	if readErr == nil && on {
+		return nil
+	}
+	if readErr == nil {
+		readErr = errors.New("super_read_only reads OFF")
+	}
+	return errors.Join(setErr, readErr)
 }

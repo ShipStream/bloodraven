@@ -85,12 +85,21 @@ func innodbKey(uuid string) string {
 	return internalmysql.InnoDBMasterKeyPrefix + uuid + "-1"
 }
 
+// noAnchorCoverage is the coverage with redoLog and undoLog off and the
+// system tablespace as given: no durable encryption anchor unless sys.
+func noAnchorCoverage(sys bool) *KeyringCoverage {
+	return &KeyringCoverage{SystemTablespaceEncrypted: new(sys), RedoLogEncrypted: new(false), UndoLogEncrypted: new(false)}
+}
+
 // primaryFixture is an agent on the operator-named primary: writable
-// MySQL, writable (unsealed) keyring, escrow armed.
+// MySQL, writable (unsealed) keyring, escrow armed, and the coverage with
+// which a site starts without an InnoDB master key (redoLog and undoLog
+// off, nothing encrypted yet).
 func primaryFixture(t *testing.T, doc []byte) *agentFixture {
 	t.Helper()
 	f := newAgentFixture(t, nil)
 	f.mysql.readOnly = false
+	f.mysql.coverage = noAnchorCoverage(false)
 	if err := os.WriteFile(f.keyring, doc, 0o600); err != nil {
 		t.Fatalf("write keyring: %v", err)
 	}
@@ -175,24 +184,24 @@ func TestKeyringAgent_NoBootstrapWhenMasterKeyUsable(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		doc      []byte
-		evidence internalmysql.InnoDBMasterKeyEvidence
+		coverage *KeyringCoverage
 	}{
 		{
 			name:     "own key",
 			doc:      keyringDocument(append(binlogKeys(testServerUUID), innodbKey(testServerUUID))...),
-			evidence: internalmysql.InnoDBMasterKeyEvidence{ServerUUID: testServerUUID},
+			coverage: noAnchorCoverage(false),
 		},
 		{
 			// A clone recipient of a donor whose mysql tablespace is
 			// encrypted keeps using the donor's key.
 			name:     "donor key in use",
 			doc:      keyringDocument(append(binlogKeys(testServerUUID), innodbKey(testPreviousUUID))...),
-			evidence: internalmysql.InnoDBMasterKeyEvidence{ServerUUID: testServerUUID, EncryptionInUse: true},
+			coverage: noAnchorCoverage(true),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := primaryFixture(t, tc.doc)
-			f.mysql.evidence = tc.evidence
+			f.mysql.coverage = tc.coverage
 			f.agent.tick(context.Background())
 			if got := f.mysql.rotateCalls.Load(); got != 0 {
 				t.Fatalf("rotate calls = %d, want 0 with a usable key", got)
@@ -219,7 +228,7 @@ func TestKeyringAgent_NoBootstrapOffThePrimary(t *testing.T) {
 		{"component not active", func(f *agentFixture) { f.mysql.component.Status = "Disabled" }},
 		{"escrow disarmed", func(f *agentFixture) { f.agent.cfg.EscrowArmed = false }},
 		{"read_only unknown", func(f *agentFixture) { f.mysql.readOnlyErr = errors.New("gone") }},
-		{"evidence unknown", func(f *agentFixture) { f.mysql.evidenceErr = errors.New("gone") }},
+		{"identity unknown", func(f *agentFixture) { f.mysql.uuidErr = errors.New("gone") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := primaryFixture(t, keyringDocument(binlogKeys(testServerUUID)...))
@@ -238,7 +247,6 @@ func TestKeyringAgent_NoBootstrapOffThePrimary(t *testing.T) {
 func TestKeyringAgent_BootstrapThatGivesNoUsableKeyIsNotRepeated(t *testing.T) {
 	f := primaryFixture(t, keyringDocument(binlogKeys(testServerUUID)...))
 	f.agent.cfg.EncryptSystemTablespace = true
-	f.mysql.coverage = &KeyringCoverage{SystemTablespaceEncrypted: new(false)}
 	f.mysql.rotateStoresNoKey = true
 	logs := captureAgentLogs(f)
 
@@ -366,14 +374,20 @@ func TestKeyringStatus_InnoDBMasterKeyUnknownWithoutEvidence(t *testing.T) {
 	if st := f.agent.Snapshot(); st.InnoDBMasterKey == nil || !*st.InnoDBMasterKey {
 		t.Fatalf("after MySQL answered: InnoDBMasterKey = %v, want true", st.InnoDBMasterKey)
 	}
-	f.mysql.evidenceErr = errors.New("connection refused")
+	f.mysql.uuidErr = errors.New("connection refused")
 	f.agent.tick(context.Background())
 	st := f.agent.Snapshot()
 	if st.InnoDBMasterKey != nil {
 		t.Fatalf("after MySQL stopped answering: InnoDBMasterKey = %v, want unknown", *st.InnoDBMasterKey)
 	}
-	if st.ServerUUID != testServerUUID {
-		t.Errorf("ServerUUID = %q, want the last identity reached", st.ServerUUID)
+	// The identity is forgotten with the verdict: a restart may have
+	// changed it (a clone does), and the operator must not pair the old
+	// one with the new file.
+	if st.ServerUUID != "" {
+		t.Errorf("ServerUUID = %q after the identity read failed, want none", st.ServerUUID)
+	}
+	if !st.InnoDBMasterKeyReported {
+		t.Error("InnoDBMasterKeyReported = false: the operator would take unknown for an old sidecar")
 	}
 	if !strings.Contains(st.LastError, "innodb master key evidence") {
 		t.Errorf("LastError = %q", st.LastError)
@@ -383,7 +397,7 @@ func TestKeyringStatus_InnoDBMasterKeyUnknownWithoutEvidence(t *testing.T) {
 // The two fields keep the operator's wire names.
 func TestKeyringStatus_MasterKeyFieldsDecodeOnTheOperatorSide(t *testing.T) {
 	usable := false
-	raw, err := json.Marshal(KeyringStatus{Enabled: true, ServerUUID: testServerUUID, InnoDBMasterKey: &usable})
+	raw, err := json.Marshal(KeyringStatus{Enabled: true, ServerUUID: testServerUUID, InnoDBMasterKey: &usable, InnoDBMasterKeyReported: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,15 +405,19 @@ func TestKeyringStatus_MasterKeyFieldsDecodeOnTheOperatorSide(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.ServerUUID != testServerUUID || got.InnoDBMasterKey == nil || *got.InnoDBMasterKey {
-		t.Fatalf("decoded %s as ServerUUID=%q InnoDBMasterKey=%v", raw, got.ServerUUID, got.InnoDBMasterKey)
+	if got.ServerUUID != testServerUUID || got.InnoDBMasterKey == nil || *got.InnoDBMasterKey || !got.InnoDBMasterKeyReported {
+		t.Fatalf("decoded %s as %+v", raw, got)
 	}
-	raw, err = json.Marshal(KeyringStatus{Enabled: true})
+	// Unknown from an agent: the verdict is absent and the report flag
+	// still says so.
+	f := newAgentFixture(t, nil)
+	raw, err = json.Marshal(f.agent.Snapshot())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(raw, []byte("innodbMasterKey")) || bytes.Contains(raw, []byte("serverUUID")) {
-		t.Errorf("unknown fields were sent: %s", raw)
+	if bytes.Contains(raw, []byte(`"innodbMasterKey":`)) || bytes.Contains(raw, []byte(`"serverUUID"`)) ||
+		!bytes.Contains(raw, []byte(`"innodbMasterKeyReported":true`)) {
+		t.Errorf("an agent that knows nothing yet sent %s", raw)
 	}
 }
 
@@ -414,7 +432,7 @@ func TestKeyringAgent_SkipsSystemTablespaceOnSealedKeylessKeyring(t *testing.T) 
 		c.EncryptSystemTablespace = true
 	})
 	f.mysql.component.ReadOnly = true
-	f.mysql.coverage = &KeyringCoverage{SystemTablespaceEncrypted: new(false)}
+	f.mysql.coverage = noAnchorCoverage(false)
 	f.mysql.readOnly = false
 	if err := os.WriteFile(f.keyring, keyringDocument(binlogKeys(testServerUUID)...), 0o600); err != nil {
 		t.Fatal(err)
@@ -445,7 +463,7 @@ func TestKeyringAgent_EncryptsSystemTablespaceOnSealedKeyringWithUsableKey(t *te
 		c.EncryptSystemTablespace = true
 	})
 	f.mysql.component.ReadOnly = true
-	f.mysql.coverage = &KeyringCoverage{SystemTablespaceEncrypted: new(false)}
+	f.mysql.coverage = noAnchorCoverage(false)
 	f.mysql.readOnly = false
 	if err := os.WriteFile(f.keyring, keyringDocument(append(binlogKeys(testServerUUID), innodbKey(testServerUUID))...), 0o600); err != nil {
 		t.Fatal(err)
@@ -453,5 +471,153 @@ func TestKeyringAgent_EncryptsSystemTablespaceOnSealedKeyringWithUsableKey(t *te
 	f.agent.tick(context.Background())
 	if got := f.mysql.encryptCalls.Load(); got != 1 {
 		t.Fatalf("encrypt calls = %d, want 1", got)
+	}
+}
+
+// --- the verdict's inputs (F2, F8) ----------------------------------
+
+// The verdict rests on reads the tick makes anyway plus SELECT
+// @@server_uuid: one of each per tick, no evidence scan of its own.
+func TestKeyringAgent_MasterKeyVerdictAddsOnlyTheIdentityRead(t *testing.T) {
+	f := newAgentFixture(t, nil)
+	f.mysql.readOnly = true
+	if err := os.WriteFile(f.keyring, keyringDocument(binlogKeys(testServerUUID)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.agent.tick(context.Background())
+	if c, cov, id := f.mysql.componentCalls.Load(), f.mysql.coverageCalls.Load(), f.mysql.uuidCalls.Load(); c != 1 || cov != 1 || id != 1 {
+		t.Fatalf("per tick: %d component, %d coverage, %d identity reads; want one each", c, cov, id)
+	}
+}
+
+// The anchor comes from the coverage the tick reads: the mysql
+// tablespace, the redo log or the undo log encrypted. A key of the
+// server's own identity is usable whatever the anchors; without one, an
+// unknown anchor leaves the verdict unknown.
+func TestKeyringAgent_MasterKeyVerdictFromCoverage(t *testing.T) {
+	own := keyringDocument(append(binlogKeys(testServerUUID), innodbKey(testServerUUID))...)
+	donor := keyringDocument(append(binlogKeys(testServerUUID), innodbKey(testPreviousUUID))...)
+	binlogOnly := keyringDocument(binlogKeys(testServerUUID)...)
+	yes, no := new(true), new(false)
+	for _, tc := range []struct {
+		name     string
+		doc      []byte
+		coverage *KeyringCoverage
+		want     *bool
+	}{
+		{"donor key, mysql tablespace encrypted", donor, noAnchorCoverage(true), yes},
+		{"donor key, redo log encrypted", donor, &KeyringCoverage{RedoLogEncrypted: new(true)}, yes},
+		{"donor key, undo log encrypted", donor, &KeyringCoverage{UndoLogEncrypted: new(true)}, yes},
+		{"donor key, no anchor", donor, noAnchorCoverage(false), no},
+		{"donor key, no mysql tablespace row", donor, &KeyringCoverage{RedoLogEncrypted: new(false), UndoLogEncrypted: new(false)}, no},
+		{"donor key, redo unknown", donor, &KeyringCoverage{UndoLogEncrypted: new(false)}, nil},
+		{"own key, anchors unknown", own, &KeyringCoverage{}, yes},
+		{"binlog keys only, anchors unknown", binlogOnly, &KeyringCoverage{}, no},
+		{"binlog keys only, mysql tablespace encrypted", binlogOnly, noAnchorCoverage(true), no},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAgentFixture(t, nil)
+			f.mysql.readOnly = true
+			f.mysql.coverage = tc.coverage
+			if err := os.WriteFile(f.keyring, tc.doc, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.agent.tick(context.Background())
+			got := f.agent.Snapshot().InnoDBMasterKey
+			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+				t.Fatalf("InnoDBMasterKey = %v, want %v", fmtVerdict(got), fmtVerdict(tc.want))
+			}
+		})
+	}
+	t.Run("coverage read fails", func(t *testing.T) {
+		f := newAgentFixture(t, nil)
+		f.mysql.readOnly = true
+		f.mysql.coverageErr = errors.New("timeout")
+		if err := os.WriteFile(f.keyring, donor, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.agent.tick(context.Background())
+		if got := f.agent.Snapshot().InnoDBMasterKey; got != nil {
+			t.Fatalf("InnoDBMasterKey = %v without the coverage, want unknown", *got)
+		}
+	})
+}
+
+func fmtVerdict(v *bool) string {
+	if v == nil {
+		return "unknown"
+	}
+	if *v {
+		return "true"
+	}
+	return "false"
+}
+
+// Snapshot pairs the file it reads now with the last tick's evidence;
+// evidence older than three poll intervals is not used (a restart since
+// may have changed server_uuid).
+func TestKeyringStatus_StaleEvidenceIsUnknown(t *testing.T) {
+	f := newAgentFixture(t, nil)
+	f.mysql.readOnly = true
+	now := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	f.agent.now = func() time.Time { return now }
+	if err := os.WriteFile(f.keyring, keyringDocument(append(binlogKeys(testServerUUID), innodbKey(testServerUUID))...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.agent.tick(context.Background())
+	now = now.Add(masterKeyEvidenceMaxAge * f.agent.cfg.PollInterval)
+	if st := f.agent.Snapshot(); st.InnoDBMasterKey == nil || !*st.InnoDBMasterKey {
+		t.Fatalf("evidence %d polls old: InnoDBMasterKey = %s, want true", masterKeyEvidenceMaxAge, fmtVerdict(st.InnoDBMasterKey))
+	}
+	now = now.Add(time.Second)
+	if st := f.agent.Snapshot(); st.InnoDBMasterKey != nil {
+		t.Fatalf("evidence older than %d polls: InnoDBMasterKey = %v, want unknown", masterKeyEvidenceMaxAge, *st.InnoDBMasterKey)
+	}
+	f.agent.tick(context.Background())
+	if st := f.agent.Snapshot(); st.InnoDBMasterKey == nil || !*st.InnoDBMasterKey {
+		t.Fatalf("after a fresh tick: InnoDBMasterKey = %s, want true", fmtVerdict(st.InnoDBMasterKey))
+	}
+}
+
+// --- the bootstrap latch (F11) ---------------------------------------
+
+// The latch is per identity: after a clone (a new server_uuid) that left
+// the primary keyless again, its sidecar bootstraps the new identity's
+// key instead of reporting the old identity's failed bootstrap.
+func TestKeyringAgent_BootstrapLatchResetsOnANewServerUUID(t *testing.T) {
+	f := primaryFixture(t, keyringDocument(binlogKeys(testServerUUID)...))
+	f.mysql.rotateStoresNoKey = true
+	f.agent.tick(context.Background())
+	f.agent.tick(context.Background())
+	if got := f.mysql.rotateCalls.Load(); got != 1 {
+		t.Fatalf("rotate calls = %d, want 1 before the identity changes", got)
+	}
+	f.mysql.serverUUID = testPreviousUUID
+	f.mysql.rotateStoresNoKey = false
+	f.agent.tick(context.Background())
+	if got := f.mysql.rotateCalls.Load(); got != 2 {
+		t.Fatalf("rotate calls = %d after server_uuid changed, want 2", got)
+	}
+	if st := f.agent.Snapshot(); st.InnoDBMasterKey == nil || !*st.InnoDBMasterKey || st.LastError != "" {
+		t.Fatalf("after the new identity's bootstrap: InnoDBMasterKey=%s LastError=%q", fmtVerdict(st.InnoDBMasterKey), st.LastError)
+	}
+}
+
+// A bootstrap that gave the server a usable key releases the latch: a
+// later loss of the key (the keyring reseeded without it) is a new need.
+func TestKeyringAgent_BootstrapLatchResetsOnceTheKeyIsUsable(t *testing.T) {
+	keyless := keyringDocument(binlogKeys(testServerUUID)...)
+	f := primaryFixture(t, keyless)
+	f.agent.tick(context.Background())
+	if got := f.mysql.rotateCalls.Load(); got != 1 {
+		t.Fatalf("rotate calls = %d, want 1", got)
+	}
+	f.agent.tick(context.Background()) // observes the usable key
+	if err := os.WriteFile(f.keyring, keyless, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.agent.tick(context.Background())
+	if got := f.mysql.rotateCalls.Load(); got != 2 {
+		t.Fatalf("rotate calls = %d after the key went missing again, want 2", got)
 	}
 }

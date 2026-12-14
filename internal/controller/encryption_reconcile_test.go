@@ -324,16 +324,23 @@ func TestReconcileEncryption_SealsOnceDeploymentRolled(t *testing.T) {
 
 func TestReconcileEncryption_WaitsForDeploymentRoll(t *testing.T) {
 	fg := encTestFG()
-	digest := keyringDigest([]byte("k"))
+	// The escrow is read before the seal roll (the seal gate, issue
+	// #175), so it is a real keyring document with an InnoDB master key.
+	raw := defaultCoverageKeyring("dc1")
+	digest := keyringDigest(raw)
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{
 		Sites: []v1beta1.SiteEncryptionStatus{{
 			Name: "dc1", Phase: v1beta1.KeyringPhaseEscrowed,
 			KeyringSecret: "mysql-lion-dc1-keyring-v1", KeyringDigest: digest,
 		}},
 	}
-	r, _ := encReconciler(t, scriptedKeyring(map[string]*internalmysql.KeyringStatus{
+	r, c := encReconciler(t, scriptedKeyring(map[string]*internalmysql.KeyringStatus{
 		"dc1": liveKeyring(digest, false),
 	}), fg, unsealedDeployment(fg, "dc1"))
+	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+	if _, err := store.put(context.Background(), fg, "dc1", raw); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := r.reconcileEncryptionAtRest(context.Background(), fg); err != nil {
 		t.Fatalf("reconcile: %v", err)
@@ -1233,7 +1240,7 @@ func TestEscrowDeadline_WarnsOnceWhenTheSiteFails(t *testing.T) {
 		Name: "dc1", Phase: v1beta1.KeyringPhaseUnsealed, UnsealTime: &old,
 		Message: "waiting for the sidecar to escrow the keyring",
 	}
-	r.escrowDeadline(fg, s)
+	r.escrowDeadline(fg, s, s.Message)
 	if s.Phase != v1beta1.KeyringPhaseFailed {
 		t.Fatalf("phase = %q, want Failed", s.Phase)
 	}
@@ -1243,7 +1250,7 @@ func TestEscrowDeadline_WarnsOnceWhenTheSiteFails(t *testing.T) {
 		t.Fatalf("events = %q, want one Warning %s naming dc1", events, v1beta1.EventKeyringEscrowTimedOut)
 	}
 	// Already Failed: no second Warning.
-	r.escrowDeadline(fg, s)
+	r.escrowDeadline(fg, s, s.Message)
 	if events := drainEvents(rec); len(events) != 0 {
 		t.Fatalf("events after the site is already Failed = %q, want none", events)
 	}

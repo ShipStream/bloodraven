@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +27,10 @@ import (
 // connection. Every case asserts with MySQL's own answers.
 //
 // The coverage is redoLog=false, undoLog=false (binary log encryption on):
-// the one with which a site starts without an InnoDB master key.
+// the one with which a site starts without an InnoDB master key. Only a
+// durable anchor (the mysql tablespace, the redo or undo log encrypted)
+// makes a key of another identity usable; a tenant's encrypted table does
+// not (case f).
 //
 // It also writes the keyring documents internal/mysql's unit tests read
 // (internal/mysql/testdata/innodb-master-key/), when
@@ -65,6 +69,7 @@ func TestInnoDBMasterKeyNative(t *testing.T) {
 	run("follower key created unlogged under super_read_only", mkNativeBinlogOnlyFG, mkNativeFollowerKey)
 	run("clone recipient with a previous identity's key", mkNativeBinlogOnlyFG, mkNativeStaleIdentityClone)
 	run("clone recipient of an encrypted donor", mkNativeBinlogOnlyFG, mkNativeEncryptedDonorClone)
+	run("clone recipient whose only encrypted object is a tenant table", mkNativeBinlogOnlyFG, mkNativeTenantAnchorClone)
 	run("default coverage is usable at start", mkNativeDefaultCoverageFG, mkNativeDefaultCoverage)
 }
 
@@ -314,6 +319,72 @@ func mkNativeEncryptedDonorClone(t *testing.T, e *launcherNativeEnv) {
 		t.Fatalf("recipient sealed: evidence %+v", sealed)
 	}
 	mkNativeEncryptedDDLApplies(p, r)
+}
+
+// f. A tenant's encrypted tablespace is not a durable anchor for the
+// donor's key a clone recipient inherits: the tenant can drop it, and a
+// restart with nothing encrypted then looks for a key of the recipient's
+// own server_uuid, which a sealed keyring cannot create. The evidence says
+// not usable while the tenant table is the only encrypted object, and
+// EnsureFollowerInnoDBMasterKey gives the recipient a key of its own.
+//
+// It also pins a limitation that key does not remove (a #175 follow-up):
+// the rotation continues the master key id the tenant table names, so the
+// recipient's key is INNODBKey-<uuid>-2. With nothing encrypted InnoDB
+// uses only INNODBKey-<own uuid>-1, so once the tenant drops the table and
+// the sealed recipient restarts, the first encrypted DDL stops its applier
+// with 1533 although the evidence reports its own key. A fix that makes
+// that DDL apply must change the last assertion.
+func mkNativeTenantAnchorClone(t *testing.T, e *launcherNativeEnv) {
+	p, r := mkNativePair(e)
+	// The primary's sidecar bootstraps its key (unlogged); a tenant then
+	// creates an encrypted table. Nothing else is encrypted.
+	p.sql("SET SESSION sql_log_bin = 0; ALTER INSTANCE ROTATE INNODB MASTER KEY")
+	p.sql("SET SESSION sql_log_bin = 1; CREATE DATABASE tenant; CREATE TABLE tenant.t (id INT PRIMARY KEY) ENCRYPTION='Y'; INSERT INTO tenant.t VALUES (1)")
+
+	r.clone(p)
+	uuid := r.startAgain()
+	r.sql("SET GLOBAL super_read_only = 1")
+	if got := r.sql("SELECT GROUP_CONCAT(CONCAT(NAME, '=', ENCRYPTION) ORDER BY NAME) FROM information_schema.INNODB_TABLESPACES WHERE NAME IN ('mysql', 'tenant/t')"); got != "mysql=N,tenant/t=Y" {
+		t.Fatalf("recipient tablespaces after the clone: %s, want only the tenant's encrypted", got)
+	}
+	ev := mkNativeEvidence(r)
+	if ev.ServerUUID != uuid || ev.EncryptionInUse || ev.OwnKeyInKeyring || ev.Usable() {
+		t.Fatalf("recipient after the clone: evidence %+v, want no durable anchor and no usable key for %s", ev, uuid)
+	}
+	mkNativeFileAgrees(r, ev)
+
+	res, err := mkNativeEnsureFollowerKey(r)
+	if err != nil || !res.Created || res.ServerUUID != uuid {
+		t.Fatalf("EnsureFollowerInnoDBMasterKey on the recipient = %+v, %v", res, err)
+	}
+	if after := mkNativeEvidence(r); !after.Usable() || !after.OwnKeyInKeyring {
+		t.Fatalf("recipient after key creation: evidence %+v", after)
+	}
+
+	r.recreate(true)
+	r.sql("SET GLOBAL super_read_only = 1")
+	mkNativeReplicate(r, p)
+	// The tenant drops its only encrypted table; the sealed recipient
+	// restarts with nothing encrypted at all.
+	p.sql("DROP DATABASE tenant")
+	mkNativeWaitApplied(r, p)
+	r.recreate(true)
+	r.sql("SET GLOBAL super_read_only = 1; START REPLICA")
+	sealed := mkNativeEvidence(r)
+	if sealed.EncryptionInUse || !sealed.OwnKeyInKeyring || !sealed.KeyringReadOnly {
+		t.Fatalf("recipient sealed with nothing encrypted: evidence %+v, want its own key on a sealed keyring", sealed)
+	}
+	mkNativeFileAgrees(r, sealed)
+	raw := mkNativeKeyringFile(r)
+	ids, _ := mysql.KeyringDocumentInnoDBKeys(raw)
+	if !slices.Contains(ids, mysql.InnoDBMasterKeyPrefix+uuid+"-2") || slices.Contains(ids, mysql.InnoDBMasterKeyPrefix+uuid+"-1") {
+		t.Fatalf("recipient InnoDB keys %v, want its own key at id 2 and none at id 1", ids)
+	}
+	p.sql("ALTER TABLESPACE mysql ENCRYPTION='Y'")
+	if msg := mkNativeWaitApplierError(r, 1533); !strings.Contains(msg, "TABLESPACE mysql") {
+		t.Fatalf("recipient applier stopped with %q, want 1533 on ALTER TABLESPACE mysql", msg)
+	}
 }
 
 // e. The default coverage encrypts the redo and undo logs, which creates
