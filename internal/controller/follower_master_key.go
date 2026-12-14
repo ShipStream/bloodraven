@@ -87,6 +87,22 @@ type followerMasterKeyCreator interface {
 	EnsureFollowerInnoDBMasterKey(ctx context.Context) (mysql.FollowerMasterKeyResult, error)
 }
 
+// owedFence is a fence a key creation lowered and could not confirm
+// restored: the server and the session (CONNECTION_ID) that lowered it,
+// whose statement may still be pending (mysql.FollowerMasterKeyResult).
+type owedFence struct {
+	serverUUID string
+	sessionID  uint64
+}
+
+// followerFenceRestorer is the optional checker method that settles an
+// owed fence after showing the lowering session gone. The production
+// checker implements it; fakes and the DST model fall back to a plain
+// set-and-read-back.
+type followerFenceRestorer interface {
+	RestoreFollowerFence(ctx context.Context, serverUUID string, sessionID uint64) error
+}
+
 // followerMasterKeyState is the manager's follower key bookkeeping.
 // Protected by tm.mu.
 type followerMasterKeyState struct {
@@ -101,7 +117,7 @@ type followerMasterKeyState struct {
 	// fenceOwed holds the sites whose lifted super_read_only was not
 	// confirmed restored, and fenceRetryAt holds back one whose last
 	// restore timed out.
-	fenceOwed    map[string]struct{}
+	fenceOwed    map[string]owedFence
 	fenceRetryAt map[string]time.Time
 	// creating is the site an admitted section is creating a key on now
 	// (WithdrawFollowerMasterKey waits for it), and lastAttempted the
@@ -204,7 +220,8 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 	tm.mu.Lock()
 	var owed []string
 	now := tm.clock.Now()
-	for site := range tm.followerMasterKey.fenceOwed {
+	owedBy := make(map[string]owedFence)
+	for site, fence := range tm.followerMasterKey.fenceOwed {
 		if site == tm.activeSiteLocked() || site == tm.promotedSite {
 			delete(tm.followerMasterKey.fenceOwed, site)
 			delete(tm.followerMasterKey.fenceRetryAt, site)
@@ -216,6 +233,7 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 			continue
 		}
 		owed = append(owed, site)
+		owedBy[site] = fence
 	}
 	tm.mu.Unlock()
 	sort.Strings(owed)
@@ -240,8 +258,17 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 			continue
 		}
 		c, cancel := context.WithTimeout(ctx, mysql.FollowerFenceRestoreTimeout)
-		err := confirmSuperReadOnly(c, site.mysql)
-		timedOut := errors.Is(c.Err(), context.DeadlineExceeded)
+		var err error
+		if restorer, ok := site.mysql.(followerFenceRestorer); ok {
+			// The lowering session is shown gone (or KILLed) first: a
+			// read back ON while its statement is still pending is not
+			// final.
+			fence := owedBy[name]
+			err = restorer.RestoreFollowerFence(c, fence.serverUUID, fence.sessionID)
+		} else {
+			err = confirmSuperReadOnly(c, site.mysql)
+		}
+		timedOut := errors.Is(c.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 		cancel()
 		release()
 		if err != nil {
@@ -423,9 +450,9 @@ func (tm *TopologyManager) recordFollowerMasterKeyOutcome(name string, res mysql
 	}
 	if fenceLost {
 		if fk.fenceOwed == nil {
-			fk.fenceOwed = make(map[string]struct{})
+			fk.fenceOwed = make(map[string]owedFence)
 		}
-		fk.fenceOwed[name] = struct{}{}
+		fk.fenceOwed[name] = owedFence{serverUUID: res.ServerUUID, sessionID: res.SessionID}
 	}
 	if keyFailed {
 		if fk.retryAt == nil {
@@ -538,6 +565,30 @@ func (r *TopologyManagerRunner) WithdrawFollowerMasterKey(ctx context.Context, n
 		}
 	}
 	return nil
+}
+
+// FollowerMasterKeyActive reports whether a manager of nn, current or
+// retiring, has site's key creation requested or in flight.
+func (r *TopologyManagerRunner) FollowerMasterKeyActive(nn types.NamespacedName, site string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	var managers []*managedTopology
+	if mt := r.managers[nn]; mt != nil {
+		managers = append(managers, mt)
+	}
+	managers = append(managers, r.retiring[nn]...)
+	r.mu.RUnlock()
+	for _, mt := range managers {
+		mt.tm.mu.RLock()
+		active := slices.Contains(mt.tm.followerMasterKey.requested, site) || mt.tm.followerMasterKey.creating == site
+		mt.tm.mu.RUnlock()
+		if active {
+			return true
+		}
+	}
+	return false
 }
 
 // FollowerMasterKeyState reports whether nn has a running topology manager

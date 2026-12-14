@@ -229,6 +229,11 @@ type FollowerMasterKeyResult struct {
 	// is returned with ErrFenceNotRestored.
 	FenceLifted   bool
 	FenceRestored bool
+	// SessionID is the CONNECTION_ID() of the session that lowered the
+	// fence (0 before it was read). With ErrFenceNotRestored the caller
+	// passes it, and ServerUUID, to RestoreFollowerFence: that session's
+	// lowering may still be pending on the server.
+	SessionID uint64
 }
 
 // ErrFenceNotRestored wraps the error of a super_read_only restore that
@@ -326,6 +331,7 @@ func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn, pool sq
 	if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connID); err != nil {
 		return res, fmt.Errorf("read the session's connection id: %w", err)
 	}
+	res.SessionID = connID
 	// From here on the session's state may differ from the pool's: it
 	// never goes back to the pool, where a later statement would silently
 	// stop replicating. Discarding it after the fence restore below keeps
@@ -423,6 +429,37 @@ func endSession(ctx context.Context, pool sqlRunner, connID uint64) error {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
+
+// RestoreFollowerFence settles a fence EnsureFollowerInnoDBMasterKey owed
+// (ErrFenceNotRestored): the session that lowered super_read_only
+// (sessionID, on the server serverUUID; FollowerMasterKeyResult) may still
+// have that statement pending, and a super_read_only=ON read back before
+// it lands is not final. So the session is first shown gone: a server
+// with another server_uuid has restarted, which ended it; on the same
+// server it is KILLed and PROCESSLIST must stop listing it. Only then is
+// super_read_only set ON and read back. Each step is bounded on its own
+// (FollowerFenceRestoreTimeout; the identity read by ctx). A session that
+// cannot be shown gone is an error, the obligation stays, and ON is still
+// set.
+func (m *checker) RestoreFollowerFence(ctx context.Context, serverUUID string, sessionID uint64) error {
+	return restoreOwedFence(ctx, m.db, serverUUID, sessionID)
+}
+
+func restoreOwedFence(ctx context.Context, pool sqlRunner, serverUUID string, sessionID uint64) error {
+	if sessionID != 0 {
+		var uuid string
+		if err := pool.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&uuid); err != nil {
+			return fmt.Errorf("read the server's identity: %w", err)
+		}
+		if serverUUID == "" || strings.TrimSpace(uuid) == serverUUID {
+			if err := endSession(ctx, pool, sessionID); err != nil {
+				// Not final either way; ON still narrows the window.
+				return errors.Join(err, confirmFenceRestored(ctx, pool))
+			}
+		}
+	}
+	return confirmFenceRestored(ctx, pool)
 }
 
 // isNoSuchThread reports MySQL's ER_NO_SUCH_THREAD (1094): the session a

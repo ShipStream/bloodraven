@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -801,7 +802,7 @@ func TestPoll_RestoresAnUnconfirmedFollowerFenceFirst(t *testing.T) {
 func TestRestoreOwedFollowerFences_DropsAPromotedSite(t *testing.T) {
 	tm, _, dc2 := masterKeyTopology(t)
 	tm.mu.Lock()
-	tm.followerMasterKey.fenceOwed = map[string]struct{}{"dc2": {}}
+	tm.followerMasterKey.fenceOwed = map[string]owedFence{"dc2": {}}
 	tm.sites[0].state = state.StateReadOnly
 	tm.sites[1].state = state.StateWritable
 	tm.mu.Unlock()
@@ -1445,7 +1446,7 @@ func TestRestoreOwedFollowerFences_BacksOffATimedOutRestore(t *testing.T) {
 	h := &hangingFence{keyMySQL: dc2}
 	tm.mu.Lock()
 	tm.sites[1].mysql = h
-	tm.followerMasterKey.fenceOwed = map[string]struct{}{"dc2": {}}
+	tm.followerMasterKey.fenceOwed = map[string]owedFence{"dc2": {}}
 	tm.mu.Unlock()
 	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
@@ -1536,6 +1537,7 @@ func rollGuardHarness(t *testing.T) (*MysqlFailoverGroupReconciler, client.Clien
 // the paced rollout's dry run withdraw nothing.
 func TestGuardSiteRoll_NoWithdrawWithoutAPodReplacingWrite(t *testing.T) {
 	r, c, _, fg, tm := rollGuardHarness(t)
+	r.Client = &dryRunCounter{Client: c} // defaults a dry run, as the API server does
 	running := siteDeployment(t, c, fg, "dc2")
 	running.Spec.Template.Spec.SchedulerName = "default-scheduler" // API-server defaulting
 	running.Spec.Template.Spec.DNSPolicy = corev1.DNSClusterFirst
@@ -1726,5 +1728,186 @@ func TestReconcileEncryption_EscrowedRewindWithoutASidecarJudgesTheEscrow(t *tes
 				t.Fatalf("sealed rendering %v, want %v", fg.SiteKeyringSealed("dc2"), !tc.rewinds)
 			}
 		})
+	}
+}
+
+// --- review round 3 (S1-S6) -----------------------------------------
+
+// S5: an Escrowed site whose Deployment does not exist (a new one would
+// render the sealed keyring at once) is judged on its recorded escrow:
+// no InnoDB master key in it, back to Unsealed. Rotation keeps its
+// exemption.
+func TestReconcileEncryption_EscrowedSiteWithoutADeploymentJudgesTheEscrow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		escrow  []byte
+		reason  v1beta1.KeyringUnsealReason
+		rewinds bool
+	}{
+		{"binlog keys only", binlogOnlyKeyring("dc2"), v1beta1.UnsealReasonBootstrap, true},
+		{"InnoDB master key", defaultCoverageKeyring("dc2"), v1beta1.UnsealReasonBootstrap, false},
+		{"rotation", binlogOnlyKeyring("dc2"), v1beta1.UnsealReasonRotation, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fg := encTestFG()
+			fg.Status.ActiveSite = "dc1"
+			fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{
+				{Name: "dc2", Phase: v1beta1.KeyringPhaseEscrowed, UnsealReason: tc.reason,
+					KeyringSecret: v1beta1.KeyringSecretName(fg.Name, "dc2", 1), KeyringVersion: 1, KeyringDigest: keyringDigest(tc.escrow)},
+			}}
+			r, c := encReconciler(t, scriptedKeyring(map[string]*mysql.KeyringStatus{}), fg)
+			store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+			if _, err := store.put(ctx, fg, "dc2", tc.escrow); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
+				t.Fatal(err)
+			}
+			s := siteStatus(fg, "dc2")
+			if got := s.Phase == v1beta1.KeyringPhaseUnsealed; got != tc.rewinds {
+				t.Fatalf("dc2 = %s (%s); rewound %v, want %v", s.Phase, s.Message, got, tc.rewinds)
+			}
+		})
+	}
+}
+
+// S6: an attempt the deadline kept Unsealed keeps the marker it timed out
+// with when keyring.escrowTimeout changes, and raises its Warning once.
+func TestReconcileEncryption_EscrowTimeoutMarkerOutlivesAChangedTimeout(t *testing.T) {
+	ctx := context.Background()
+	fg := encTestFG()
+	fg.Status.ActiveSite = "dc1"
+	fg.Spec.EncryptionAtRest.Keyring = &v1beta1.KeyringSpec{EscrowTimeout: &metav1.Duration{Duration: time.Second}}
+	preClone := defaultCoverageKeyring("previous-uuid")
+	old := metav1.NewTime(time.Now().Add(-time.Hour))
+	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{{
+		Name: "dc2", Phase: v1beta1.KeyringPhaseUnsealed, UnsealTime: &old,
+		KeyringSecret: v1beta1.KeyringSecretName(fg.Name, "dc2", 1), KeyringVersion: 1, KeyringDigest: keyringDigest(preClone),
+	}}}
+	keyless := binlogOnlyKeyring("dc2")
+	r, c := encReconciler(t, scriptedKeyring(map[string]*mysql.KeyringStatus{"dc2": keyLive(keyless, false, new(false))}),
+		fg, unsealedDeployment(fg, "dc2"))
+	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+	for _, raw := range [][]byte{preClone, keyless} {
+		if _, err := store.put(ctx, fg, "dc2", raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := record.NewFakeRecorder(50)
+	r.Recorder = rec
+	reconcile := func(timeout time.Duration) string {
+		t.Helper()
+		fg.Spec.EncryptionAtRest.Keyring.EscrowTimeout = &metav1.Duration{Duration: timeout}
+		if _, err := r.reconcileEncryptionAtRest(ctx, fg); err != nil {
+			t.Fatal(err)
+		}
+		return siteStatus(fg, "dc2").Message
+	}
+	reconcile(time.Second)
+	if msg := reconcile(2 * time.Hour); !strings.HasPrefix(msg, escrowTimedOutPrefix+"1s: ") {
+		t.Fatalf("message after the timeout was raised = %q, want the attempt's own marker kept", msg)
+	}
+	reconcile(time.Second)
+	if n := countWarnings(drainEvents(rec), v1beta1.EventKeyringEscrowTimedOut); n != 1 {
+		t.Fatalf("%s Events = %d, want 1", v1beta1.EventKeyringEscrowTimedOut, n)
+	}
+}
+
+// dryRunCounter counts the server-side dry-run updates made through it.
+type dryRunCounter struct {
+	client.Client
+	n int
+}
+
+// Update also applies, like the API server, the pod defaults the
+// render leaves unset and the tests strip (schedulerName, dnsPolicy).
+func (d *dryRunCounter) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	uo := &client.UpdateOptions{}
+	uo.ApplyOptions(opts)
+	if len(uo.DryRun) > 0 {
+		d.n++
+	}
+	if dep, ok := obj.(*appsv1.Deployment); ok {
+		spec := &dep.Spec.Template.Spec
+		if spec.SchedulerName == "" {
+			spec.SchedulerName = "default-scheduler"
+		}
+		if spec.DNSPolicy == "" {
+			spec.DNSPolicy = corev1.DNSClusterFirst
+		}
+	}
+	return d.Client.Update(ctx, obj, opts...)
+}
+
+// S1: a Recreate write that changes the template outside the operator's
+// own inputs (an env var, a probe) still replaces the pod. For a site with
+// a key creation requested, a server-side dry run confirms the change and
+// the creation is drained before the write; a site without one makes no
+// extra API call.
+func TestGuardSiteRoll_TemplateOnlyChangeDrainsARequestedSite(t *testing.T) {
+	r, c, _, fg, tm := rollGuardHarness(t)
+	counter := &dryRunCounter{Client: c}
+	r.Client = counter
+	running := siteDeployment(t, c, fg, "dc2")
+	next := running.DeepCopy()
+	next.Spec.Template.Spec.Containers[0].Env = append(next.Spec.Template.Spec.Containers[0].Env,
+		corev1.EnvVar{Name: "NEW_RELEASE_ONLY", Value: "1"})
+	if podReplacingWrite(running, next) {
+		t.Fatal("the test change moves an operator-owned input")
+	}
+	if err := r.guardSiteRoll(context.Background(), fg, "dc2", running, next, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := requestedFollowerKeys(tm); len(got) != 0 || counter.n != 1 {
+		t.Fatalf("requests = %v after %d dry runs; want the request withdrawn after one dry run", got, counter.n)
+	}
+
+	// No request (the reconciler withdrew it above): no dry run at all.
+	if err := r.guardSiteRoll(context.Background(), fg, "dc2", running, next, true); err != nil {
+		t.Fatal(err)
+	}
+	if counter.n != 1 {
+		t.Fatalf("dry runs = %d for a site without a key creation, want none more", counter.n)
+	}
+}
+
+// fenceRestorer is a follower whose checker settles owed fences through
+// RestoreFollowerFence, recording what it was asked.
+type fenceRestorer struct {
+	*keyMySQL
+	asked []owedFence
+	err   error
+}
+
+func (f *fenceRestorer) RestoreFollowerFence(_ context.Context, serverUUID string, sessionID uint64) error {
+	f.asked = append(f.asked, owedFence{serverUUID: serverUUID, sessionID: sessionID})
+	return f.err
+}
+
+// S3: the obligation a lost fence leaves carries the session that
+// lowered it and its server, and is settled only by a restore that first
+// shows that session gone (RestoreFollowerFence). A restore that cannot
+// keeps the obligation.
+func TestRestoreOwedFollowerFences_EndsTheLoweringSessionFirst(t *testing.T) {
+	tm, _, dc2 := masterKeyTopology(t)
+	f := &fenceRestorer{keyMySQL: dc2, err: errors.New("session 42 not shown gone after KILL")}
+	tm.mu.Lock()
+	tm.sites[1].mysql = f
+	tm.mu.Unlock()
+	dc2.results = []keyResult{{res: mysql.FollowerMasterKeyResult{ServerUUID: "uuid-dc2", Created: true, FenceLifted: true, SessionID: 42},
+		err: fmt.Errorf("%w: connection reset", mysql.ErrFenceNotRestored)}}
+	tm.SetFollowerMasterKeySites([]string{"dc2"})
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
+
+	tm.restoreOwedFollowerFences(context.Background())
+	want := owedFence{serverUUID: "uuid-dc2", sessionID: 42}
+	if len(f.asked) != 1 || f.asked[0] != want || !tm.followerFenceOwed("dc2") {
+		t.Fatalf("asked %+v, owed %v; want one restore of %+v and the obligation kept", f.asked, tm.followerFenceOwed("dc2"), want)
+	}
+	f.err = nil
+	tm.restoreOwedFollowerFences(context.Background())
+	if len(f.asked) != 2 || f.asked[1] != want || tm.followerFenceOwed("dc2") {
+		t.Fatalf("asked %+v, owed %v; want the obligation cleared by the second restore", f.asked, tm.followerFenceOwed("dc2"))
 	}
 }

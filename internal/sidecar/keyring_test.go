@@ -50,8 +50,11 @@ type fakeKeyringMySQL struct {
 	encryptSysFunc func(context.Context) error
 
 	serverUUID string
-	uuidErr    error
-	uuidCalls  atomic.Int32
+	// uuidSequence, when set, is the identity each read returns in turn
+	// before serverUUID again (a restart between two reads).
+	uuidSequence []string
+	uuidErr      error
+	uuidCalls    atomic.Int32
 	// anchors are the durable encryption anchors MasterKeyIdentity
 	// reports; nil takes them from coverage, which sets the same flags.
 	anchors *KeyringCoverage
@@ -59,6 +62,9 @@ type fakeKeyringMySQL struct {
 	// coverage sample in the same tick.
 	coverageRead          atomic.Bool
 	identityAfterCoverage atomic.Bool
+	// coverageHangs makes the coverage sample run out its context, as a
+	// slow tenant-tablespace count does.
+	coverageHangs bool
 	// keyringPath is the agent's keyring file: a successful rotation
 	// stores INNODBKey-<serverUUID>-<n> there, as MySQL does, unless
 	// rotateStoresNoKey is set.
@@ -74,9 +80,13 @@ func (f *fakeKeyringMySQL) KeyringComponentStatus(context.Context) (*KeyringComp
 	return f.component, nil
 }
 
-func (f *fakeKeyringMySQL) EncryptionCoverage(context.Context) (*KeyringCoverage, error) {
+func (f *fakeKeyringMySQL) EncryptionCoverage(ctx context.Context) (*KeyringCoverage, error) {
 	f.coverageCalls.Add(1)
 	f.coverageRead.Store(true)
+	if f.coverageHangs {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return f.coverage, f.coverageErr
 }
 
@@ -101,6 +111,9 @@ func (f *fakeKeyringMySQL) MasterKeyIdentity(context.Context) (masterKeyIdentity
 		return masterKeyIdentity{}, f.uuidErr
 	}
 	id := masterKeyIdentity{ServerUUID: f.serverUUID}
+	if len(f.uuidSequence) > 0 {
+		id.ServerUUID, f.uuidSequence = f.uuidSequence[0], f.uuidSequence[1:]
+	}
 	src := f.anchors
 	if src == nil {
 		src = f.coverage
@@ -119,7 +132,10 @@ func (f *fakeKeyringMySQL) EncryptSystemTablespace(ctx context.Context) error {
 	return f.encryptSysErr
 }
 
-func (f *fakeKeyringMySQL) IsReadOnly(context.Context) (bool, error) {
+func (f *fakeKeyringMySQL) IsReadOnly(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	return f.readOnly, f.readOnlyErr
 }
 

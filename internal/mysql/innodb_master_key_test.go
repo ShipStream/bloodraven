@@ -396,6 +396,8 @@ func (c *mkConn) QueryContext(ctx context.Context, q string, args []driver.Named
 		return &mkRows{cols: 1, rows: [][]driver.Value{{s.ownKeys}}}, nil
 	case q == "SELECT @@super_read_only":
 		return &mkRows{cols: 1, rows: [][]driver.Value{{b(s.superReadOnly)}}}, nil
+	case q == "SELECT @@server_uuid":
+		return &mkRows{cols: 1, rows: [][]driver.Value{{s.serverUUID}}}, nil
 	case q == "SELECT CONNECTION_ID()":
 		return &mkRows{cols: 1, rows: [][]driver.Value{{int64(c.id)}}}, nil
 	case strings.Contains(q, "information_schema.PROCESSLIST"):
@@ -549,7 +551,7 @@ func TestEnsureFollowerInnoDBMasterKey_LiftsAndRestoresTheFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := FollowerMasterKeyResult{ServerUUID: mkUUID, Created: true, FenceLifted: true, FenceRestored: true}
+	want := FollowerMasterKeyResult{ServerUUID: mkUUID, Created: true, FenceLifted: true, FenceRestored: true, SessionID: 1}
 	if res != want {
 		t.Fatalf("result = %+v, want %+v", res, want)
 	}
@@ -843,5 +845,47 @@ func TestEnsureFollowerInnoDBMasterKey_SQLLogBinDisableFailure(t *testing.T) {
 	}
 	if !connDiscarded(s, conn) {
 		t.Error("the connection with an unknown sql_log_bin was kept for reuse")
+	}
+}
+
+// S3: an owed fence is settled only once the session that lowered it is
+// shown gone: on the same server it is KILLed and must leave PROCESSLIST
+// before super_read_only is set ON and read back; a server with another
+// server_uuid restarted, which ended it; one still listed keeps the
+// obligation.
+func TestRestoreOwedFence(t *testing.T) {
+	restore := followerFenceRestoreTimeout
+	followerFenceRestoreTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { followerFenceRestoreTimeout = restore })
+	for _, tc := range []struct {
+		name        string
+		serverUUID  string
+		killIgnored bool
+		wantErr     bool
+		wantWrites  []string
+	}{
+		{"same server: killed, then ON", mkUUID, false, false, []string{"KILL CONNECTION 7", "SET GLOBAL super_read_only = ON"}},
+		{"restarted server: ON only", mkOtherUUID, false, false, []string{"SET GLOBAL super_read_only = ON"}},
+		{"session still listed: obligation kept, ON still set", mkUUID, true, true, []string{"KILL CONNECTION 7", "SET GLOBAL super_read_only = ON"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newMKServer()
+			s.superReadOnly = false
+			s.killIgnored = tc.killIgnored
+			db, _ := s.conn(t)
+			s.mu.Lock()
+			s.alive[7] = true // the lifting session
+			s.mu.Unlock()
+			err := restoreOwedFence(context.Background(), db, tc.serverUUID, 7)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want error %v", err, tc.wantErr)
+			}
+			if got := s.writes(); !slices.Equal(got, tc.wantWrites) {
+				t.Fatalf("statements = %q, want %q", got, tc.wantWrites)
+			}
+			if !tc.wantErr && !s.superReadOnly {
+				t.Fatal("super_read_only not restored")
+			}
+		})
 	}
 }

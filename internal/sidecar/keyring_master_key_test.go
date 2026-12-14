@@ -340,9 +340,17 @@ func TestKeyringStatus_InnoDBMasterKeyFollowsTheDigestBytes(t *testing.T) {
 	if err := os.WriteFile(f.keyring, withKey, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	st = f.agent.Snapshot() // no tick in between
+	// Bytes read after the sample are not judged with its identity (they
+	// may come from a restarted server): unknown until the next tick
+	// samples them (S2).
+	st = f.agent.Snapshot()
+	if st.InnoDBMasterKey != nil || st.Digest != digestOf(withKey) {
+		t.Fatalf("after MySQL stored a key, before a tick: InnoDBMasterKey=%s digest=%s, want unknown", fmtVerdict(st.InnoDBMasterKey), st.Digest)
+	}
+	f.agent.tick(context.Background())
+	st = f.agent.Snapshot()
 	if st.InnoDBMasterKey == nil || !*st.InnoDBMasterKey || st.Digest != digestOf(withKey) {
-		t.Fatalf("after MySQL stored a key: InnoDBMasterKey=%v digest=%s", st.InnoDBMasterKey, st.Digest)
+		t.Fatalf("after MySQL stored a key and a tick: InnoDBMasterKey=%s digest=%s", fmtVerdict(st.InnoDBMasterKey), st.Digest)
 	}
 
 	if err := os.WriteFile(f.keyring, []byte("not a keyring document"), 0o600); err != nil {
@@ -476,8 +484,9 @@ func TestKeyringAgent_EncryptsSystemTablespaceOnSealedKeyringWithUsableKey(t *te
 
 // --- the verdict's inputs (F2, F8) ----------------------------------
 
-// The verdict adds one cheap read per tick (identity and anchors, no
-// tablespace count) to the reads the tick makes anyway.
+// The verdict adds two cheap reads per tick (identity and anchors, around
+// the keyring file read; no tablespace count) to the reads the tick makes
+// anyway.
 func TestKeyringAgent_MasterKeyVerdictAddsOnlyTheIdentityRead(t *testing.T) {
 	f := newAgentFixture(t, nil)
 	f.mysql.readOnly = true
@@ -485,8 +494,8 @@ func TestKeyringAgent_MasterKeyVerdictAddsOnlyTheIdentityRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.agent.tick(context.Background())
-	if c, cov, id := f.mysql.componentCalls.Load(), f.mysql.coverageCalls.Load(), f.mysql.uuidCalls.Load(); c != 1 || cov != 1 || id != 1 {
-		t.Fatalf("per tick: %d component, %d coverage, %d identity reads; want one each", c, cov, id)
+	if c, cov, id := f.mysql.componentCalls.Load(), f.mysql.coverageCalls.Load(), f.mysql.uuidCalls.Load(); c != 1 || cov != 1 || id != 2 {
+		t.Fatalf("per tick: %d component, %d coverage, %d identity reads; want 1, 1 and 2", c, cov, id)
 	}
 }
 
@@ -655,5 +664,47 @@ func TestKeyringAgent_BootstrapBackoffResetsOnANewServerUUID(t *testing.T) {
 	f.agent.tick(context.Background())
 	if got := f.mysql.rotateCalls.Load(); got != 2 {
 		t.Fatalf("rotate calls = %d after server_uuid changed, want 2", got)
+	}
+}
+
+// --- review round 3 (S2, S4) ------------------------------------------
+
+// S4: a coverage sample that spends the view's deadline does not leave
+// the primary's read_only probe without one: the bootstrap still runs.
+func TestKeyringAgent_ReadOnlyProbeHasItsOwnBound(t *testing.T) {
+	restore := keyringViewTimeout
+	keyringViewTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { keyringViewTimeout = restore })
+	f := primaryFixture(t, keyringDocument(binlogKeys(testServerUUID)...))
+	f.mysql.anchors = noAnchorCoverage(false)
+	f.mysql.coverageHangs = true
+	f.agent.tick(context.Background())
+	if got := f.mysql.rotateCalls.Load(); got != 1 {
+		t.Fatalf("rotate calls = %d after a coverage sample that timed out, want 1", got)
+	}
+}
+
+// S2: a server that restarts between the identity read and the keyring
+// file read (a clone's restart changes both) is not judged with one
+// identity and the other's keyring: the identity is read again after the
+// file, and a change leaves the verdict and the identity unknown.
+func TestKeyringStatus_IdentityChangeDuringTheSampleIsUnknown(t *testing.T) {
+	f := newAgentFixture(t, nil)
+	f.mysql.readOnly = true
+	if err := os.WriteFile(f.keyring, keyringDocument(append(binlogKeys(testServerUUID), innodbKey(testServerUUID))...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.mysql.uuidSequence = []string{testServerUUID, testPreviousUUID}
+	f.agent.tick(context.Background())
+	st := f.agent.Snapshot()
+	if st.InnoDBMasterKey != nil || st.ServerUUID != "" {
+		t.Fatalf("identity changed during the sample: InnoDBMasterKey=%s ServerUUID=%q, want both unknown", fmtVerdict(st.InnoDBMasterKey), st.ServerUUID)
+	}
+	if !strings.Contains(st.LastError, "identity changed during the sample") {
+		t.Errorf("LastError = %q", st.LastError)
+	}
+	f.agent.tick(context.Background()) // the sequence is spent: the identity is stable again
+	if st := f.agent.Snapshot(); st.InnoDBMasterKey == nil || !*st.InnoDBMasterKey {
+		t.Fatalf("stable identity: InnoDBMasterKey=%s, want true", fmtVerdict(st.InnoDBMasterKey))
 	}
 }

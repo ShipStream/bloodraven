@@ -102,20 +102,25 @@ type KeyringAgent struct {
 	now func() time.Time
 }
 
-// masterKeyEvidence is what the agent knows about the server's InnoDB
-// master key apart from the keyring file: its identity and whether a
-// durable encryption anchor exists (internalmysql.InnoDBMasterKeyUsable).
-// Both come from one cheap read (MasterKeyIdentity), made first in each
-// tick under its own bound, so the coverage sample (which counts every
-// tenant's tablespaces) cannot starve it.
+// masterKeyEvidence is one sample of what the InnoDB master key verdict
+// rests on (sampleMasterKey): the server's identity, whether a durable
+// encryption anchor exists (internalmysql.InnoDBMasterKeyUsable), and the
+// keyring bytes read between two identity reads that agreed. The verdict
+// is reported only for those same bytes: bytes read later may come from a
+// restarted server (a clone's restart changes both server_uuid and the
+// keyring), which the identity read before them does not describe.
 type masterKeyEvidence struct {
 	serverUUID string
 	// anchor: the `mysql` tablespace, the redo log or the undo log is
-	// encrypted. Nil when the server did not report the log settings.
+	// encrypted. Nil when the server did not report the log settings, or
+	// the two reads disagreed.
 	anchor *bool
-	// at is when the tick read it. A verdict paired with evidence older
-	// than masterKeyEvidenceMaxAge polls is not reported: a restart since
-	// may have changed server_uuid.
+	// fileSum is the SHA-256 of the keyring bytes sampled; hasFile is
+	// false when the file could not be read.
+	fileSum [sha256.Size]byte
+	hasFile bool
+	// at is when the sample started. A verdict on evidence older than
+	// masterKeyEvidenceMaxAge polls is not reported.
 	at time.Time
 }
 
@@ -268,6 +273,14 @@ type masterKeyIdentity struct {
 // masterKeyIdentityTimeout bounds MasterKeyIdentity on its own.
 const masterKeyIdentityTimeout = 2 * time.Second
 
+// readOnlyProbeTimeout bounds the primary's read_only probe before a
+// keyring write, on its own.
+const readOnlyProbeTimeout = 2 * time.Second
+
+// keyringViewTimeout bounds the component status and coverage sample of a
+// tick; tests shorten it.
+var keyringViewTimeout = 5 * time.Second
+
 // escrowRequest is the POST body the agent sends to the operator.
 // Wire-compatible with controller.KeyringEscrowRequest.
 type escrowRequest struct {
@@ -404,19 +417,61 @@ func (a *KeyringAgent) observeKeyringFileLocked(raw []byte, err error) string {
 	return digest
 }
 
-// storeEvidenceLocked records what this tick read about the server
-// (MasterKeyIdentity, err its failure). A failed read forgets the evidence
-// and the reported server_uuid: the server may have restarted with
-// another server_uuid (a clone does that), so the verdict becomes unknown
-// instead of resting on the old identity. Callers hold a.mu.
-func (a *KeyringAgent) storeEvidenceLocked(id masterKeyIdentity, err error) {
-	if err != nil || id.ServerUUID == "" {
+// sampleMasterKey takes one bracketed sample of the InnoDB master key
+// evidence: the server's identity, the keyring file, the identity again,
+// each identity read under its own bound (masterKeyIdentityTimeout, off
+// the coverage sample's deadline). It is recorded only when both identity
+// reads succeed and name the same server_uuid; otherwise the evidence and
+// the reported server_uuid are forgotten, so the verdict is unknown
+// rather than pairing one identity with another's keyring. It returns the
+// server_uuid and the verdict for the sampled bytes.
+func (a *KeyringAgent) sampleMasterKey(ctx context.Context) (string, *bool, error) {
+	start := a.clock()
+	readID := func() (masterKeyIdentity, error) {
+		idCtx, cancel := context.WithTimeout(ctx, masterKeyIdentityTimeout)
+		defer cancel()
+		return a.mysql.MasterKeyIdentity(idCtx)
+	}
+	before, beforeErr := readID()
+	var raw []byte
+	var readErr error
+	if beforeErr == nil {
+		raw, readErr = os.ReadFile(a.cfg.Path)
+	}
+	var after masterKeyIdentity
+	var afterErr error
+	if beforeErr == nil {
+		after, afterErr = readID()
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var err error
+	switch {
+	case beforeErr != nil || afterErr != nil:
+		err = fmt.Errorf("innodb master key evidence: %w", errors.Join(beforeErr, afterErr))
+	case before.ServerUUID == "" || before.ServerUUID != after.ServerUUID:
+		err = fmt.Errorf("innodb master key evidence: the server's identity changed during the sample (%q, then %q)",
+			before.ServerUUID, after.ServerUUID)
+	}
+	if err != nil {
 		a.evidence = nil
 		a.status.ServerUUID = ""
-		return
+		return "", nil, err
 	}
-	a.evidence = &masterKeyEvidence{serverUUID: id.ServerUUID, anchor: durableEncryptionAnchor(id), at: a.clock()}
-	a.status.ServerUUID = id.ServerUUID
+	ev := &masterKeyEvidence{serverUUID: before.ServerUUID, at: start}
+	if b, f := durableEncryptionAnchor(before), durableEncryptionAnchor(after); b != nil && f != nil && *b == *f {
+		ev.anchor = b
+	}
+	if readErr == nil {
+		ev.fileSum, ev.hasFile = sha256.Sum256(raw), true
+	}
+	a.evidence = ev
+	a.status.ServerUUID = ev.serverUUID
+	if !ev.hasFile {
+		return ev.serverUUID, nil, nil
+	}
+	return ev.serverUUID, a.masterKeyVerdictLocked(raw), nil
 }
 
 // durableEncryptionAnchor reports whether the server has a durable
@@ -436,13 +491,15 @@ func durableEncryptionAnchor(id masterKeyIdentity) *bool {
 
 // masterKeyVerdictLocked is the InnoDBMasterKey status of the keyring
 // document raw given the stored evidence: nil when the evidence is
-// missing or older than masterKeyEvidenceMaxAge polls, or the verdict is
+// missing, older than masterKeyEvidenceMaxAge polls or about other bytes
+// than raw (the file changed since the sample), or the verdict is
 // unknown. Without the anchor it is still known at both ends: a key of
 // the server's own server_uuid is usable whatever the anchor says, and a
 // document with no InnoDB master key at all has none. Callers hold a.mu.
 func (a *KeyringAgent) masterKeyVerdictLocked(raw []byte) *bool {
 	ev := a.evidence
-	if ev == nil || a.clock().Sub(ev.at) > masterKeyEvidenceMaxAge*a.pollInterval() {
+	if ev == nil || a.clock().Sub(ev.at) > masterKeyEvidenceMaxAge*a.pollInterval() ||
+		!ev.hasFile || sha256.Sum256(raw) != ev.fileSum {
 		return nil
 	}
 	if ev.anchor == nil {
@@ -463,19 +520,6 @@ func (a *KeyringAgent) masterKeyVerdictLocked(raw []byte) *bool {
 		return nil
 	}
 	return &usable
-}
-
-// readMasterKeyVerdict reads the keyring file and returns its
-// InnoDBMasterKey verdict with the stored evidence (nil when unknown or
-// the file cannot be read).
-func (a *KeyringAgent) readMasterKeyVerdict() *bool {
-	raw, err := os.ReadFile(a.cfg.Path)
-	if err != nil {
-		return nil
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.masterKeyVerdictLocked(raw)
 }
 
 func (a *KeyringAgent) pollInterval() time.Duration {
@@ -590,19 +634,14 @@ func (a *KeyringAgent) refreshMySQLView(ctx context.Context) error {
 	if a.mysql == nil {
 		return nil
 	}
-	// The InnoDB master key verdict's own read comes first, under its own
-	// bound: identity and durable anchors in one cheap query. The keyring
-	// file then says whether the server's own key is there. Reading it
-	// after the coverage sample, under the same deadline, let a slow
-	// tenant-tablespace count leave the verdict unknown on every tick.
-	idCtx, idCancel := context.WithTimeout(ctx, masterKeyIdentityTimeout)
-	id, idErr := a.mysql.MasterKeyIdentity(idCtx)
-	idCancel()
-	if idErr != nil {
-		idErr = fmt.Errorf("innodb master key evidence: %w", idErr)
-	}
+	// The InnoDB master key verdict's own sample comes first, under its
+	// own bounds: identity and durable anchors in one cheap query, around
+	// the keyring file read. Reading the identity after the coverage
+	// sample, under the same deadline, let a slow tenant-tablespace count
+	// leave the verdict unknown on every tick.
+	uuid, masterKey, idErr := a.sampleMasterKey(ctx)
 
-	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	qCtx, cancel := context.WithTimeout(ctx, keyringViewTimeout)
 	defer cancel()
 
 	comp, err := a.mysql.KeyringComponentStatus(qCtx)
@@ -618,15 +657,13 @@ func (a *KeyringAgent) refreshMySQLView(ctx context.Context) error {
 	a.mu.Lock()
 	a.status.Component = comp
 	a.status.Coverage = cov
-	a.storeEvidenceLocked(id, idErr)
 	a.mu.Unlock()
-	masterKey := a.readMasterKeyVerdict()
 	viewErr := errors.Join(idErr, err, coverageErr)
 
 	// The bootstrap state is per server identity: another server_uuid (a
 	// clone) starts it over, whether the last attempt rotated or failed.
 	// A usable key ends the need, so a later one is new.
-	if (id.ServerUUID != "" && a.bootstrapUUID != "" && id.ServerUUID != a.bootstrapUUID) ||
+	if (uuid != "" && a.bootstrapUUID != "" && uuid != a.bootstrapUUID) ||
 		(a.bootstrapRotated && masterKey != nil && *masterKey) {
 		a.bootstrapRotated = false
 		a.bootstrapUUID = ""
@@ -663,7 +700,10 @@ func (a *KeyringAgent) refreshMySQLView(ctx context.Context) error {
 	if !a.isAuthoritativePrimary() {
 		return viewErr
 	}
-	readOnly, roErr := a.mysql.IsReadOnly(qCtx)
+	// Its own bound: the coverage sample above can spend the view's.
+	roCtx, roCancel := context.WithTimeout(ctx, readOnlyProbeTimeout)
+	readOnly, roErr := a.mysql.IsReadOnly(roCtx)
+	roCancel()
 	if roErr != nil {
 		return errors.Join(viewErr, fmt.Errorf("query read_only: %w", roErr))
 	}
@@ -742,10 +782,10 @@ func (a *KeyringAgent) bootstrapInnoDBMasterKey(ctx context.Context) error {
 	a.bootstrapErr = nil
 	a.bootstrapRotated = true
 
-	// The post-condition, read again from the file: a rotation changes
-	// neither the identity nor the anchors. An unknown answer is judged
-	// on the next tick, which does not rotate again for this identity.
-	if usable := a.readMasterKeyVerdict(); usable != nil && !*usable {
+	// The post-condition, sampled again: the rotation changed the file.
+	// An unknown answer is judged on the next tick, which does not rotate
+	// again for this identity.
+	if _, usable, _ := a.sampleMasterKey(ctx); usable != nil && !*usable {
 		a.reportBootstrapUnusable()
 		return errBootstrapNoUsableKey
 	}

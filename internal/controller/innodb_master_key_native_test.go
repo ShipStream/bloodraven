@@ -224,6 +224,7 @@ func mkNativeFollowerKey(t *testing.T, e *launcherNativeEnv) {
 	if again, err := mkNativeEnsureFollowerKey(r); err != nil || again.Created || again.FenceLifted {
 		t.Fatalf("second EnsureFollowerInnoDBMasterKey = %+v, %v; want a no-op", again, err)
 	}
+	mkNativeRestoreOwedFence(r, before.ServerUUID)
 
 	r.recreate(true)
 	r.sql("SET GLOBAL super_read_only = 1; START REPLICA")
@@ -567,6 +568,51 @@ func mkNativeEnsureFollowerKey(s *launcherNativeServer) (mysql.FollowerMasterKey
 	res, err := ensurer.EnsureFollowerInnoDBMasterKey(ctx)
 	t.Logf("%s EnsureFollowerInnoDBMasterKey = %+v, %v", s.name, res, err)
 	return res, err
+}
+
+// mkNativeRestoreOwedFence drives the production RestoreFollowerFence
+// against a session that lowered super_read_only and is still open (the
+// case an owed fence guards against): it must KILL that session, see it
+// leave PROCESSLIST, and leave super_read_only ON.
+func mkNativeRestoreOwedFence(s *launcherNativeServer, serverUUID string) {
+	t := s.env.t
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	db, err := sql.Open("mysql", s.hostDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	lowering, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lowering.Close()
+	var id uint64
+	if err := lowering.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lowering.ExecContext(ctx, "SET GLOBAL super_read_only = 0"); err != nil {
+		t.Fatal(err)
+	}
+	c, err := mysql.NewChecker(s.hostDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	restorer, ok := c.(interface {
+		RestoreFollowerFence(context.Context, string, uint64) error
+	})
+	if !ok {
+		t.Fatal("the checker does not implement RestoreFollowerFence")
+	}
+	if err := restorer.RestoreFollowerFence(ctx, serverUUID, id); err != nil {
+		t.Fatalf("RestoreFollowerFence: %v", err)
+	}
+	if got := s.sql(fmt.Sprintf("SELECT CONCAT(@@global.super_read_only, (SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = %d))", id)); got != "10" {
+		t.Fatalf("after RestoreFollowerFence: super_read_only and the lowering session's PROCESSLIST rows = %s, want 1 and 0", got)
+	}
 }
 
 // mkNativeKeyringFile is the keyring file's bytes: what the sidecar

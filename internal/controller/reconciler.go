@@ -2131,14 +2131,18 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 // and the write.
 //
 // The guard runs first, on any template difference. Only when it allows a
-// write that replaces the pod by the operator's own inputs
-// (podReplacingWrite; API-server defaulting makes the live template
-// differ from every render, so a template comparison would call every
-// Recreate pass a roll) is the site's key creation withdrawn and drained,
-// and the guard run again, since a key created before the drain changed
-// the running keyring. A refused roll, a no-op write and the paced
-// rollout's dry run withdraw nothing. The encryption reconciler requests
-// the site again once its Deployment is ready on the new template.
+// write that replaces the pod is the site's key creation withdrawn and
+// drained, and the guard run again, since a key created before the drain
+// changed the running keyring. The write replaces the pod when the
+// operator's own inputs change (podReplacingWrite). A template comparison
+// alone cannot tell: API-server defaulting makes the live template differ
+// from every render, so it would call every Recreate pass a roll. When
+// only the template differs and the site has a key creation requested or
+// in flight, a server-side dry run of the write, which defaults it,
+// decides (templateWriteChanges); a site without one costs no API call. A
+// refused roll, a no-op write and the paced rollout's dry run withdraw
+// nothing. The encryption reconciler requests the site again once its
+// Deployment is ready on the new template.
 func (r *MysqlFailoverGroupReconciler) guardSiteRoll(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string,
 	running, next *appsv1.Deployment, write bool) error {
 	replacing := podReplacingWrite(running, next)
@@ -2149,11 +2153,15 @@ func (r *MysqlFailoverGroupReconciler) guardSiteRoll(ctx context.Context, fg *v1
 	if err := r.keyringRollRefusal(ctx, fg, site, running, seed); err != nil {
 		return err
 	}
-	if !write || !replacing || !fg.Spec.EncryptionEnabled() || !deploymentRendersUnsealedKeyring(running) || r.Runner == nil {
+	if !write || !fg.Spec.EncryptionEnabled() || !deploymentRendersUnsealedKeyring(running) || r.Runner == nil {
+		return nil
+	}
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	if !replacing && (!r.Runner.FollowerMasterKeyActive(nn, site) || !r.templateWriteChanges(ctx, running, next)) {
 		return nil
 	}
 	wctx, cancel := context.WithTimeout(ctx, followerMasterKeyWithdrawTimeout)
-	err := r.Runner.WithdrawFollowerMasterKey(wctx, types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, site)
+	err := r.Runner.WithdrawFollowerMasterKey(wctx, nn, site)
 	cancel()
 	if err != nil {
 		return &KeyringRollRefusedError{Site: site, Reason: err.Error()}

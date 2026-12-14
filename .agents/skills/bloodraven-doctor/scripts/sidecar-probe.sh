@@ -155,7 +155,8 @@ summarize_keyring_coverage() {
 # master key it can keep using once the keyring is sealed (issue #175), and
 # serverUUID, the server it was computed for. Absent with
 # innodbMasterKeyReported true when the sidecar cannot tell right now
-# (MySQL not answering, evidence too old, unreadable keyring file):
+# (MySQL not answering or restarting, evidence too old, a keyring changed
+# since it was sampled, an unreadable keyring file):
 # "unknown". Absent without the flag when the sidecar predates the field:
 # "not-reported". Neither is false.
 summarize_keyring_master_key() {
