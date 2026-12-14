@@ -1,0 +1,697 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+)
+
+// peerTestQueue records what the peer handler enqueues. Only Add and AddAfter
+// are used by the handler; anything else hits the nil embedded interface.
+type peerTestQueue struct {
+	workqueue.TypedRateLimitingInterface[reconcile.Request]
+	mu    sync.Mutex
+	added []string
+	after map[string]time.Duration
+}
+
+func newPeerTestQueue() *peerTestQueue {
+	return &peerTestQueue{after: map[string]time.Duration{}}
+}
+
+func (q *peerTestQueue) Add(r reconcile.Request) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.added = append(q.added, r.Name)
+}
+
+func (q *peerTestQueue) AddAfter(r reconcile.Request, d time.Duration) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.after[r.Name] = d
+}
+
+// woken is every name enqueued, immediately or later.
+func (q *peerTestQueue) woken() []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := slices.Clone(q.added)
+	for n := range q.after {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+func (q *peerTestQueue) reset() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.added = nil
+	q.after = map[string]time.Duration{}
+}
+
+// peerCR is a settled Ready tenant on group main.
+func peerCR(name, owner string, mutate ...func(*v1beta1.MysqlDatabase)) *v1beta1.MysqlDatabase {
+	m := &v1beta1.MysqlDatabase{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: arbNamespace, Generation: 1, ResourceVersion: "1",
+			CreationTimestamp: metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))},
+		Spec: v1beta1.MysqlDatabaseSpec{
+			FailoverGroupRef: v1beta1.LocalFailoverGroupRef{Name: "main"},
+			DatabaseName:     name + "_db",
+			Owner:            v1beta1.MysqlDatabaseOwner{SecretName: name + "-owner"},
+		},
+		Status: v1beta1.MysqlDatabaseStatus{
+			Phase:      v1beta1.MysqlDatabasePhaseReady,
+			OwnerUser:  owner,
+			Conditions: []metav1.Condition{{Type: v1beta1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonDatabaseReconciled}},
+		},
+	}
+	for _, f := range mutate {
+		f(m)
+	}
+	return m
+}
+
+func blockedBy(reason string) func(*v1beta1.MysqlDatabase) {
+	return func(m *v1beta1.MysqlDatabase) {
+		m.Status.Phase = v1beta1.MysqlDatabasePhaseFailed
+		m.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse, Reason: reason}}
+	}
+}
+
+func grants(names ...string) func(*v1beta1.MysqlDatabase) {
+	return func(m *v1beta1.MysqlDatabase) {
+		for _, n := range names {
+			m.Spec.Grants = append(m.Spec.Grants, v1beta1.MysqlDatabaseGrant{Username: n, Privileges: []v1beta1.MysqlPrivilege{v1beta1.PrivilegeSelect}})
+		}
+	}
+}
+
+type peerFixture struct {
+	h     *mdbPeerHandler
+	c     *arbMemClient
+	q     *peerTestQueue
+	clock time.Time
+}
+
+func newPeerFixture(world ...*v1beta1.MysqlDatabase) *peerFixture {
+	f := &peerFixture{c: newArbMemClient(rand.New(rand.NewPCG(1, 2)), world), q: newPeerTestQueue(),
+		clock: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
+	f.h = newMdbPeerHandler(f.c)
+	f.h.now = func() time.Time { return f.clock }
+	return f
+}
+
+// update stores next and delivers the update event, as the informer does
+// (the cache holds the new object when handlers run).
+func (f *peerFixture) update(prev, next *v1beta1.MysqlDatabase) {
+	f.c.put(next)
+	f.h.Update(context.Background(), event.TypedUpdateEvent[client.Object]{ObjectOld: prev, ObjectNew: next}, f.q)
+}
+
+func (f *peerFixture) create(m *v1beta1.MysqlDatabase, initial bool) {
+	f.c.put(m)
+	f.h.Create(context.Background(), event.TypedCreateEvent[client.Object]{Object: m, IsInInitialList: initial}, f.q)
+}
+
+func (f *peerFixture) remove(m *v1beta1.MysqlDatabase) {
+	f.c.remove(m)
+	f.h.Delete(context.Background(), event.TypedDeleteEvent[client.Object]{Object: m}, f.q)
+}
+
+// TestPeerHandlerStatusChurnWakesNothing: a peer's phase, message, condition
+// and host churn, and its resyncs, move no sibling's verdict and wake
+// nothing; recording or releasing a name wakes the sibling that shares it.
+func TestPeerHandlerStatusChurnWakesNothing(t *testing.T) {
+	base := peerCR("tenant-a", "acme_app", func(m *v1beta1.MysqlDatabase) {
+		m.Status.AppliedUsers = []v1beta1.MysqlDatabaseUserState{ledgerState("support", "acme_support", "")}
+	})
+	// tenant-b grants every name tenant-a records or rotates to.
+	sharer := peerCR("tenant-b", "b_app", grants("acme_app", "acme_app_v2", "acme_support", "acme_support_v2"))
+	cases := []struct {
+		name   string
+		mutate func(*v1beta1.MysqlDatabase)
+		want   []string
+	}{
+		{"resync", func(m *v1beta1.MysqlDatabase) {}, nil},
+		{"phase and message", func(m *v1beta1.MysqlDatabase) {
+			m.Status.Phase = v1beta1.MysqlDatabasePhaseFailed
+			m.Status.Message = "MySQL error"
+		}, nil},
+		{"same names, hosts changed", func(m *v1beta1.MysqlDatabase) { m.Status.OwnerHosts = []string{"10.0.0.1"} }, nil},
+		{"owner rotation stamped", func(m *v1beta1.MysqlDatabase) { m.Status.PendingOwnerUser = "acme_app_v2" }, []string{"tenant-b"}},
+		{"owner first recorded", func(m *v1beta1.MysqlDatabase) { m.Status.OwnerUser = "acme_app_v2" }, []string{"tenant-b"}},
+		{"ledger rotation stamped", func(m *v1beta1.MysqlDatabase) {
+			m.Status.AppliedUsers = []v1beta1.MysqlDatabaseUserState{ledgerState("support", "acme_support", "acme_support_v2")}
+		}, []string{"tenant-b"}},
+		{"ledger entry released", func(m *v1beta1.MysqlDatabase) { m.Status.AppliedUsers = nil }, []string{"tenant-b"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPeerFixture(base, sharer)
+			next := base.DeepCopy()
+			tc.mutate(next)
+			f.update(base, next)
+			if got := f.q.woken(); !slices.Equal(got, tc.want) {
+				t.Fatalf("woken = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPeerHandlerIgnoresInitialList: creates from the informer's initial
+// list wake nobody; the primary watch reconciles every CR at startup.
+func TestPeerHandlerIgnoresInitialList(t *testing.T) {
+	var world []*v1beta1.MysqlDatabase
+	for i := range 50 {
+		world = append(world, peerCR(fmt.Sprintf("tenant-%02d", i), "shared", blockedBy(v1beta1.ReasonOwnerConflict)))
+	}
+	f := newPeerFixture()
+	for _, m := range world {
+		f.create(m, true)
+	}
+	if got := f.q.woken(); len(got) != 0 {
+		t.Fatalf("initial-list creates woke %v", got)
+	}
+	if f.c.lists != 0 {
+		t.Fatalf("initial-list creates read the cache %d times", f.c.lists)
+	}
+}
+
+// TestPeerHandlerNarrowedCreate: a real create wakes only the CRs that share
+// one of its keys, the unrecorded-owner CRs (intentions) and the
+// arbitration-blocked CRs.
+func TestPeerHandlerNarrowedCreate(t *testing.T) {
+	world := []*v1beta1.MysqlDatabase{
+		peerCR("same-db", "u_db", func(m *v1beta1.MysqlDatabase) { m.Spec.DatabaseName = "new_db" }),
+		peerCR("same-secret", "u_sec", func(m *v1beta1.MysqlDatabase) { m.Spec.Owner.SecretName = "new-owner" }),
+		peerCR("records-granted", "g1"),
+		peerCR("grants-recorded", "u_gr", grants("new_owner")),
+		peerCR("grants-granted", "u_gg", grants("g1")),
+		// Same creation second, a later name: the new CR outranks it, so
+		// the new CR's Secret is an intention it must be re-judged against.
+		peerCR("unrecorded", "", blockedBy(v1beta1.ReasonPrimaryUnavailable)),
+		// Older: it outranks the new CR, whose intention cannot touch it.
+		peerCR("unrecorded-older", "", blockedBy(v1beta1.ReasonPrimaryUnavailable), func(m *v1beta1.MysqlDatabase) {
+			m.CreationTimestamp = metav1.NewTime(m.CreationTimestamp.Add(-time.Hour))
+		}),
+		peerCR("blocked", "u_bl", blockedBy(v1beta1.ReasonUserClaimedBySibling)),
+		peerCR("unrelated", "u_un", grants("other")),
+		peerCR("other-group", "new_owner", func(m *v1beta1.MysqlDatabase) { m.Spec.FailoverGroupRef.Name = "aux" }),
+	}
+	f := newPeerFixture(world...)
+	created := peerCR("new", "new_owner", grants("g1"), func(m *v1beta1.MysqlDatabase) {
+		m.Spec.DatabaseName = "new_db"
+		m.Spec.Owner.SecretName = "new-owner"
+	})
+	f.create(created, false)
+	want := []string{"blocked", "grants-recorded", "records-granted", "same-db", "same-secret", "unrecorded"}
+	if got := f.q.woken(); !slices.Equal(got, want) {
+		t.Fatalf("woken = %v, want %v (grants-granted shares only a grants[] name: never grants[] -> grants[])", got, want)
+	}
+
+	f.q.reset()
+	f.remove(created)
+	if got := f.q.woken(); !slices.Equal(got, want) {
+		t.Fatalf("delete woke %v, want %v", got, want)
+	}
+}
+
+// TestPeerHandlerSharedGrantPrincipalNoFanOut: 500 tenants grant one shared
+// principal; a failing tenant's write-ahead stamp and its withdrawal wake
+// none of them.
+func TestPeerHandlerSharedGrantPrincipalNoFanOut(t *testing.T) {
+	var world []*v1beta1.MysqlDatabase
+	for i := range 500 {
+		world = append(world, peerCR(fmt.Sprintf("tenant-%03d", i), fmt.Sprintf("owner_%03d", i), grants("cdc_reader")))
+	}
+	f := newPeerFixture(world...)
+	failing := world[7].DeepCopy()
+	failing.Status = v1beta1.MysqlDatabaseStatus{Phase: v1beta1.MysqlDatabasePhaseFailed,
+		Conditions: []metav1.Condition{{Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse, Reason: v1beta1.ReasonMySQLError}}}
+	f.c.put(failing)
+	stamped := failing.DeepCopy()
+	stamped.Status.OwnerUser = "owner_007"
+	stamped.Status.Phase = v1beta1.MysqlDatabasePhaseApplying
+	f.update(failing, stamped)
+	f.update(stamped, failing)
+	if got := f.q.woken(); len(got) != 0 {
+		t.Fatalf("a write-ahead/withdraw cycle woke %d tenants: %v", len(got), got)
+	}
+
+	// A spec edit adding the shared principal to one more tenant's grants
+	// wakes only CRs that record the name (none), not the 499 that grant it.
+	edited := world[3].DeepCopy()
+	edited.Generation++
+	edited.Spec.Grants = append(edited.Spec.Grants, v1beta1.MysqlDatabaseGrant{Username: "metrics", Privileges: []v1beta1.MysqlPrivilege{v1beta1.PrivilegeSelect}})
+	f.update(world[3], edited)
+	if got := f.q.woken(); len(got) != 0 {
+		t.Fatalf("a grants[] edit woke %d tenants: %v", len(got), got)
+	}
+}
+
+// TestPeerHandlerCollisionSelfWake: a CR that records a name a sibling
+// already records is woken itself, undeferred, so a simultaneous first claim
+// settles whichever CR stamped second.
+func TestPeerHandlerCollisionSelfWake(t *testing.T) {
+	first := peerCR("tenant-a", "a_app", func(m *v1beta1.MysqlDatabase) {
+		m.Status.AppliedUsers = []v1beta1.MysqlDatabaseUserState{ledgerState("s", "shared_user", "")}
+	})
+	second := peerCR("tenant-b", "b_app")
+	f := newPeerFixture(first, second)
+	// tenant-b's last reconcile failed: its own retry time is in the future.
+	f.h.begin(client2key(second))
+	f.h.end(client2key(second), &mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonMySQLError}, ctrl.Result{RequeueAfter: time.Minute}, nil)
+
+	stamped := second.DeepCopy()
+	stamped.Status.AppliedUsers = []v1beta1.MysqlDatabaseUserState{ledgerState("s", "shared_user", "")}
+	f.update(second, stamped)
+	if !slices.Contains(f.q.added, "tenant-b") {
+		t.Fatalf("the second claimant was not woken at once: added %v, deferred %v", f.q.added, f.q.after)
+	}
+	if !slices.Contains(f.q.added, "tenant-a") {
+		t.Fatalf("the first claimant was not woken: added %v, deferred %v", f.q.added, f.q.after)
+	}
+}
+
+func client2key(m *v1beta1.MysqlDatabase) types.NamespacedName {
+	return types.NamespacedName{Namespace: m.Namespace, Name: m.Name}
+}
+
+// TestPeerDeferralGuard covers the guard: a peer wake of a CR with a future
+// retry time is deferred to it, never dropped; releases of arbitration-
+// blocked CRs are immediate; a wake arriving mid-reconcile is flushed by the
+// outcome; a Ready or arbitration outcome clears the retry time.
+func TestPeerDeferralGuard(t *testing.T) {
+	trigger := peerCR("trigger", "t_app")
+	setup := func(peer *v1beta1.MysqlDatabase) *peerFixture {
+		return newPeerFixture(trigger, peer)
+	}
+	// claim makes trigger record a name peer grant-references.
+	claim := func(f *peerFixture) {
+		next := trigger.DeepCopy()
+		next.Status.PendingOwnerUser = "contested"
+		f.update(trigger, next)
+	}
+	end := func(f *peerFixture, peer *v1beta1.MysqlDatabase, phase v1beta1.MysqlDatabasePhase, reason string, after time.Duration) {
+		f.h.begin(client2key(peer))
+		f.h.end(client2key(peer), &mdbOutcome{phase: phase, reason: reason}, ctrl.Result{RequeueAfter: after}, nil)
+	}
+
+	t.Run("failed peer is deferred to its retry time", func(t *testing.T) {
+		peer := peerCR("peer", "p_app", grants("contested"), blockedBy(v1beta1.ReasonGrantUserMissing))
+		f := setup(peer)
+		end(f, peer, v1beta1.MysqlDatabasePhaseFailed, v1beta1.ReasonGrantUserMissing, 60*time.Second)
+		f.clock = f.clock.Add(20 * time.Second)
+		claim(f)
+		if len(f.q.added) != 0 || f.q.after["peer"] != 40*time.Second {
+			t.Fatalf("added %v, deferred %v; want peer deferred by the remaining 40s", f.q.added, f.q.after)
+		}
+	})
+	t.Run("pending peer with jitter is deferred to its actual retry", func(t *testing.T) {
+		peer := peerCR("peer", "p_app", grants("contested"))
+		f := setup(peer)
+		end(f, peer, v1beta1.MysqlDatabasePhasePending, v1beta1.ReasonPrimaryUnavailable, 37*time.Second)
+		claim(f)
+		if f.q.after["peer"] != 37*time.Second {
+			t.Fatalf("deferred %v, want 37s", f.q.after)
+		}
+	})
+	t.Run("an expired retry time does not defer", func(t *testing.T) {
+		peer := peerCR("peer", "p_app", grants("contested"))
+		f := setup(peer)
+		end(f, peer, v1beta1.MysqlDatabasePhaseFailed, v1beta1.ReasonMySQLError, 60*time.Second)
+		f.clock = f.clock.Add(61 * time.Second)
+		claim(f)
+		if !slices.Equal(f.q.added, []string{"peer"}) {
+			t.Fatalf("added %v, deferred %v; want an immediate wake", f.q.added, f.q.after)
+		}
+	})
+	t.Run("ready and arbitration outcomes clear the retry time", func(t *testing.T) {
+		for _, o := range []mdbOutcome{{}, {phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonOwnerConflict},
+			{phase: v1beta1.MysqlDatabasePhasePending, reason: v1beta1.ReasonPeerOwnerSecretMissing}} {
+			peer := peerCR("peer", "p_app", grants("contested"))
+			f := setup(peer)
+			end(f, peer, v1beta1.MysqlDatabasePhaseFailed, v1beta1.ReasonMySQLError, 60*time.Second)
+			f.h.begin(client2key(peer))
+			f.h.end(client2key(peer), &o, ctrl.Result{RequeueAfter: 30 * time.Second}, nil)
+			claim(f)
+			if !slices.Equal(f.q.added, []string{"peer"}) {
+				t.Fatalf("outcome %+v: added %v, deferred %v; want an immediate wake", o, f.q.added, f.q.after)
+			}
+		}
+	})
+	t.Run("an error return clears the retry time", func(t *testing.T) {
+		peer := peerCR("peer", "p_app", grants("contested"))
+		f := setup(peer)
+		end(f, peer, v1beta1.MysqlDatabasePhaseFailed, v1beta1.ReasonMySQLError, 60*time.Second)
+		f.h.begin(client2key(peer))
+		f.h.end(client2key(peer), &mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonMySQLError}, ctrl.Result{}, fmt.Errorf("status patch conflict"))
+		claim(f)
+		if !slices.Equal(f.q.added, []string{"peer"}) {
+			t.Fatalf("added %v, deferred %v", f.q.added, f.q.after)
+		}
+	})
+	t.Run("a release of an arbitration-blocked peer is never deferred", func(t *testing.T) {
+		peer := peerCR("peer", "p_app", grants("contested"), blockedBy(v1beta1.ReasonUserClaimedBySibling))
+		f := setup(peer)
+		// Even with a retry time recorded (a stale one from before it was
+		// blocked), the blocked index makes the wake a release.
+		f.h.retryAt[client2key(peer)] = f.clock.Add(time.Minute)
+		claim(f)
+		if !slices.Equal(f.q.added, []string{"peer"}) || len(f.q.after) != 0 {
+			t.Fatalf("added %v, deferred %v; want an immediate wake", f.q.added, f.q.after)
+		}
+	})
+	t.Run("a wake during the reconcile is flushed by its outcome", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			outcome   mdbOutcome
+			after     time.Duration
+			wantAdd   bool
+			wantAfter time.Duration
+		}{
+			{"failed", mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonMySQLError}, 60 * time.Second, false, 60 * time.Second},
+			{"pending", mdbOutcome{phase: v1beta1.MysqlDatabasePhasePending, reason: v1beta1.ReasonPrimaryUnavailable}, 22 * time.Second, false, 22 * time.Second},
+			{"ready", mdbOutcome{}, 0, true, 0},
+			{"arbitration", mdbOutcome{phase: v1beta1.MysqlDatabasePhaseFailed, reason: v1beta1.ReasonOwnerConflict}, 60 * time.Second, true, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				peer := peerCR("peer", "p_app", grants("contested"))
+				f := setup(peer)
+				f.h.begin(client2key(peer))
+				claim(f)
+				if len(f.q.added) != 0 || len(f.q.after) != 0 {
+					t.Fatalf("a wake for an in-flight CR was enqueued at once: %v %v", f.q.added, f.q.after)
+				}
+				f.h.end(client2key(peer), &tc.outcome, ctrl.Result{RequeueAfter: tc.after}, nil)
+				if got := slices.Contains(f.q.added, "peer"); got != tc.wantAdd {
+					t.Fatalf("immediate re-run = %v, want %v (added %v, deferred %v)", got, tc.wantAdd, f.q.added, f.q.after)
+				}
+				if f.q.after["peer"] != tc.wantAfter {
+					t.Fatalf("deferred %v, want %v", f.q.after["peer"], tc.wantAfter)
+				}
+				// A second end without a new wake flushes nothing.
+				f.q.reset()
+				f.h.begin(client2key(peer))
+				f.h.end(client2key(peer), &tc.outcome, ctrl.Result{RequeueAfter: tc.after}, nil)
+				if len(f.q.woken()) != 0 {
+					t.Fatalf("flushed a wake twice: %v", f.q.woken())
+				}
+			})
+		}
+	})
+	t.Run("an exempt wake of an in-flight CR is immediate", func(t *testing.T) {
+		peer := peerCR("peer", "p_app", grants("contested"), blockedBy(v1beta1.ReasonOwnerConflict))
+		f := setup(peer)
+		f.h.begin(client2key(peer))
+		claim(f)
+		if !slices.Equal(f.q.added, []string{"peer"}) {
+			t.Fatalf("added %v; a release must reach the queue (it re-runs after the current reconcile)", f.q.added)
+		}
+	})
+	t.Run("delete forgets the CR", func(t *testing.T) {
+		peer := peerCR("peer", "p_app", grants("contested"))
+		f := setup(peer)
+		end(f, peer, v1beta1.MysqlDatabasePhaseFailed, v1beta1.ReasonMySQLError, 60*time.Second)
+		f.remove(peer)
+		if len(f.h.retryAt) != 0 || len(f.h.pendingWake) != 0 {
+			t.Fatalf("state left behind: retryAt %v pendingWake %v", f.h.retryAt, f.h.pendingWake)
+		}
+	})
+}
+
+// TestMysqlDatabaseReconcileRecordsRetryTime: the Reconcile wrapper records a
+// Pending outcome's actual requeue (jitter included) as the retry time, and
+// clears it once the CR stops failing.
+func TestMysqlDatabaseReconcileRecordsRetryTime(t *testing.T) {
+	cr := mdbTestCR(func(m *v1beta1.MysqlDatabase) { m.Finalizers = []string{v1beta1.MysqlDatabaseFinalizer} })
+	r, c, _ := newMdbReconciler(t, cr, mdbTestOwnerSecret())
+	r.peers = newMdbPeerHandler(c)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	r.peers.now = func() time.Time { return now }
+
+	res, err := r.Reconcile(context.Background(), mdbRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter == 0 {
+		t.Fatalf("want a Pending requeue (no group), got %+v", res)
+	}
+	if got := r.peers.retryAt[mdbRequest().NamespacedName]; !got.Equal(now.Add(res.RequeueAfter)) {
+		t.Fatalf("retryAt = %v, want %v", got, now.Add(res.RequeueAfter))
+	}
+	if len(r.peers.inFlight) != 0 {
+		t.Fatalf("in flight after the reconcile: %v", r.peers.inFlight)
+	}
+
+	// The CR is deleted out from under the next reconcile: NotFound ends it
+	// with no outcome, which clears the retry time.
+	if err := c.Delete(context.Background(), getMdb(t, c)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), mdbRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), mdbRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.peers.retryAt) != 0 {
+		t.Fatalf("retryAt not cleared: %v", r.peers.retryAt)
+	}
+}
+
+// TestPeerHandlerCoversVerdictChanges is the liveness property of the
+// narrowed fan-out: for every change of one CR X (create, delete, start of
+// termination, a status write, a spec edit), every Ready or arbitration-
+// blocked sibling P whose arbitration verdict differs between the world with
+// X's old state and the world with its new state is enqueued. Verdicts are
+// computed by the frozen 7fda38a6 reference, so this holds against the rules
+// as they were, not as the handler reads them.
+//
+// A Ready sibling is generated consistent (it records its owner and every
+// users[] name, no rotation in flight): a Ready CR whose Secrets moved is
+// woken by its own Secret event, not by peers. Other siblings (Pending or
+// Failed for a non-arbitration reason) are woken at their own retry; the
+// property does not cover them.
+func TestPeerHandlerCoversVerdictChanges(t *testing.T) {
+	const worlds = 4000
+	rng := rand.New(rand.NewPCG(390, 175))
+	checked, changed := 0, 0
+	for w := range worlds {
+		world := arbRandomWorld(rng)
+		resolved := map[string]arbResolved{}
+		for _, m := range world {
+			if m.Namespace == arbNamespace {
+				resolved[m.Name] = arbConsistent(rng, m)
+			}
+		}
+		oldX, newX := arbMutation(rng, world)
+		f := newPeerFixture(world...)
+		before := arbWorldWith(world, oldX, newX, false)
+		after := arbWorldWith(world, oldX, newX, true)
+		switch {
+		case oldX == nil:
+			f.create(newX, false)
+		case newX == nil:
+			f.remove(oldX)
+		default:
+			f.update(oldX, newX)
+		}
+		woken := f.q.woken()
+		self := ""
+		if oldX != nil {
+			self = oldX.Name
+		} else {
+			self = newX.Name
+		}
+		for _, p := range after.Items {
+			if p.Name == self || p.Namespace != arbNamespace {
+				continue
+			}
+			if !(p.Status.Phase == v1beta1.MysqlDatabasePhaseReady || mdbArbitrationBlocked(&p)) || !p.DeletionTimestamp.IsZero() {
+				continue
+			}
+			checked++
+			vb := arbVerdict(before, &p, resolved[p.Name])
+			va := arbVerdict(after, &p, resolved[p.Name])
+			if vb == va {
+				continue
+			}
+			changed++
+			if !slices.Contains(woken, p.Name) {
+				t.Fatalf("world %d: %s's verdict moved %+v -> %+v when %s changed, but it was not woken (woken %v)\nX old: %s\nX new: %s\nworld: %s",
+					w, p.Name, vb, va, self, woken, arbDescribeOne(oldX), arbDescribeOne(newX), arbDescribe(world))
+			}
+		}
+	}
+	if changed < 500 {
+		t.Fatalf("only %d verdict changes in %d checks; the generator does not exercise the property", changed, checked)
+	}
+	t.Logf("%d peer checks, %d verdict changes, all woken", checked, changed)
+}
+
+type arbResolved struct {
+	owner string
+	users []tenantUserInput
+}
+
+// arbConsistent makes a Ready CR consistent with its resolved Secrets and
+// returns what its Secrets resolve to.
+func arbConsistent(rng *rand.Rand, m *v1beta1.MysqlDatabase) arbResolved {
+	if m.Status.Phase != v1beta1.MysqlDatabasePhaseReady {
+		owner := arbSecretUsers[m.Spec.Owner.SecretName]
+		if owner == "" {
+			owner = arbPick(rng, arbUsernames)
+		}
+		return arbResolved{owner: owner, users: arbUsersFor(rng, m)}
+	}
+	st := &m.Status
+	if st.OwnerUser == "" {
+		st.OwnerUser = arbPick(rng, arbUsernames)
+	}
+	st.PendingOwnerUser, st.PendingOwnerHosts = "", nil
+	m.Spec.Users = nil
+	var users []tenantUserInput
+	var ledger []v1beta1.MysqlDatabaseUserState
+	for _, s := range st.AppliedUsers {
+		if s.Username == "" {
+			continue
+		}
+		s.PendingUsername, s.PendingHosts = "", nil
+		ledger = append(ledger, s)
+		entry := v1beta1.MysqlDatabaseUser{SecretName: s.SecretName, Privileges: []v1beta1.MysqlPrivilege{v1beta1.PrivilegeSelect}}
+		m.Spec.Users = append(m.Spec.Users, entry)
+		users = append(users, tenantUserInput{entry: entry, username: s.Username, hosts: entry.EffectiveHosts()})
+	}
+	st.AppliedUsers = ledger
+	return arbResolved{owner: st.OwnerUser, users: users}
+}
+
+// arbMutation picks a CR to change and returns its old and new state; nil
+// old is a create, nil new a delete.
+func arbMutation(rng *rand.Rand, world []*v1beta1.MysqlDatabase) (oldX, newX *v1beta1.MysqlDatabase) {
+	var live []*v1beta1.MysqlDatabase
+	for _, m := range world {
+		if m.Namespace == arbNamespace && m.DeletionTimestamp.IsZero() {
+			live = append(live, m)
+		}
+	}
+	kind := rng.IntN(6)
+	if kind == 0 || len(live) == 0 {
+		return nil, arbRandomCR(rng, arbNamespace, "tenant-new")
+	}
+	x := arbPick(rng, live)
+	next := x.DeepCopy()
+	next.ResourceVersion = "2"
+	switch kind {
+	case 1:
+		return x, nil
+	case 2:
+		now := metav1.NewTime(time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC))
+		next.DeletionTimestamp = &now
+		next.Generation++
+	case 3:
+		arbRandomStatus(rng, &next.Status)
+	case 4:
+		next.Generation++
+		next.Spec.Grants = nil
+		for range rng.IntN(3) {
+			next.Spec.Grants = append(next.Spec.Grants, v1beta1.MysqlDatabaseGrant{Username: arbPick(rng, arbUsernames), Privileges: []v1beta1.MysqlPrivilege{v1beta1.PrivilegeSelect}})
+		}
+		if rng.IntN(2) == 0 {
+			next.Spec.Owner.SecretName = arbPick(rng, arbSecrets)
+		}
+	case 5:
+		next.Generation++
+		next.Spec.Owner.SecretName = arbPick(rng, arbSecrets)
+		arbRandomStatus(rng, &next.Status)
+	}
+	return x, next
+}
+
+// arbWorldWith is the namespace's CRs with X in its old or new state.
+func arbWorldWith(world []*v1beta1.MysqlDatabase, oldX, newX *v1beta1.MysqlDatabase, useNew bool) *v1beta1.MysqlDatabaseList {
+	x := oldX
+	if useNew {
+		x = newX
+	}
+	var name string
+	if oldX != nil {
+		name = oldX.Name
+	} else {
+		name = newX.Name
+	}
+	var items []*v1beta1.MysqlDatabase
+	for _, m := range world {
+		if m.Namespace == arbNamespace && m.Name != name {
+			items = append(items, m)
+		}
+	}
+	if x != nil {
+		items = append(items, x)
+	}
+	out := &v1beta1.MysqlDatabaseList{}
+	for _, m := range items {
+		out.Items = append(out.Items, *m.DeepCopy())
+	}
+	return out
+}
+
+// arbPeerVerdict is everything arbitration decides for one CR.
+type arbPeerVerdict struct {
+	owner         ownershipVerdict
+	ownerErr      string
+	usersFail     bool
+	usersContests bool
+}
+
+func arbVerdict(list *v1beta1.MysqlDatabaseList, p *v1beta1.MysqlDatabase, res arbResolved) arbPeerVerdict {
+	v, err := refOwnershipConflict(list, arbStaticSecretUser, p, res.owner)
+	out := arbPeerVerdict{owner: v}
+	// Messages carry names the verdict does not depend on; compare reasons.
+	out.owner.message = ""
+	if err != nil {
+		out.ownerErr = err.Error()
+	}
+	msg, contested := refUsersClaimGuard(list, p, res.users)
+	out.usersFail, out.usersContests = msg != "", contested
+	return out
+}
+
+func arbDescribeOne(m *v1beta1.MysqlDatabase) string {
+	if m == nil {
+		return "<absent>"
+	}
+	return strings.TrimSpace(arbDescribe([]*v1beta1.MysqlDatabase{m}))
+}
+
+// arbStaticSecretUser resolves owner Secrets as arbMemClient serves them.
+func arbStaticSecretUser(m *v1beta1.MysqlDatabase) (string, error) {
+	if m.Spec.Owner.SecretName == arbBrokenSecret {
+		return "", errArbBrokenSecret
+	}
+	u, ok := arbSecretUsers[m.Spec.Owner.SecretName]
+	if !ok {
+		return "", apierrors.NewNotFound(corev1.Resource("secrets"), m.Spec.Owner.SecretName)
+	}
+	return u, nil
+}

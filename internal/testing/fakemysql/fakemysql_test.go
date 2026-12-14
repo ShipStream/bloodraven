@@ -262,3 +262,30 @@ func TestStatementRetentionOff(t *testing.T) {
 		t.Fatalf("retention off: count %d, statements %v, dialed %v", s.StatementCount(), s.Statements(), s.DialedAddrs)
 	}
 }
+
+// TestRefuseAccountCreation: a refused username's CREATE USER fails with
+// MySQL's refusal and creates nothing, on every host; other statements and
+// other usernames are untouched; accepting lifts it.
+func TestRefuseAccountCreation(t *testing.T) {
+	s, db := adminServer(t, "refuse")
+	s.RefuseAccountCreation("alice")
+	for _, stmt := range []string{
+		"CREATE USER IF NOT EXISTS 'alice'@'%' IDENTIFIED BY 'pw'",
+		"CREATE USER 'alice'@'10.0.%' IDENTIFIED BY 'pw'",
+	} {
+		_, err := db.ExecContext(context.Background(), stmt)
+		var myErr *mysqldriver.MySQLError
+		if !errors.As(err, &myErr) || myErr.Number != 1227 {
+			t.Fatalf("%s: err = %v, want MySQL error 1227", stmt, err)
+		}
+	}
+	if s.HasUser("alice") {
+		t.Fatal("a refused CREATE USER created the account")
+	}
+	mustExec(t, db, "CREATE USER IF NOT EXISTS 'bob'@'%' IDENTIFIED BY 'pw'")
+	s.AcceptAccountCreation("alice")
+	mustExec(t, db, "CREATE USER IF NOT EXISTS 'alice'@'%' IDENTIFIED BY 'pw'")
+	if !s.HasUser("alice") || !s.HasUser("bob") {
+		t.Fatal("accounts missing after the refusal was lifted")
+	}
+}

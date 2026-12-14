@@ -69,9 +69,15 @@ func newMdbHarnessWithInterceptor(t *testing.T, funcs interceptor.Funcs, objs ..
 	// to authenticate — Bloodraven holds it; the caller never does.
 	server.addUser("operator", "op-pw")
 
-	c := fake.NewClientBuilder().
+	builder := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{}).
+		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{})
+	// The reconciler reads arbitration through cache indexes; register
+	// exactly the set SetupWithManager registers.
+	if err := controller.RegisterMysqlDatabaseIndexes(context.Background(), fakeBuilderIndexer{builder}); err != nil {
+		t.Fatal(err)
+	}
+	c := builder.
 		WithObjects(objs...).
 		WithInterceptorFuncs(funcs).
 		Build()
@@ -89,6 +95,14 @@ func newMdbHarnessWithInterceptor(t *testing.T, funcs interceptor.Funcs, objs ..
 			OpenDB:   server.dialer(),
 		},
 	}
+}
+
+// fakeBuilderIndexer adapts a fake client builder to client.FieldIndexer.
+type fakeBuilderIndexer struct{ b *fake.ClientBuilder }
+
+func (i fakeBuilderIndexer) IndexField(_ context.Context, obj client.Object, field string, fn client.IndexerFunc) error {
+	i.b.WithIndex(obj, field, fn)
+	return nil
 }
 
 func (h *mdbHarness) reconcile() ctrl.Result {

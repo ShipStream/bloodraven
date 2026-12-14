@@ -48,7 +48,9 @@ func newMysqlDatabaseCR(namespace, name string) *v1beta1.MysqlDatabase {
 func newMysqlDatabaseReconciler(t *testing.T) *controller.MysqlDatabaseReconciler {
 	t.Helper()
 	return &controller.MysqlDatabaseReconciler{
-		Client:   k8sClient,
+		// Arbitration reads through cache indexes; the API server serves
+		// no custom field selectors, so the direct client filters them.
+		Client:   newDirectIndexClient(t),
 		Scheme:   scheme,
 		Recorder: record.NewFakeRecorder(50),
 		OpenDB: func(user, password, addr, tlsConfigName string) (*sql.DB, error) {

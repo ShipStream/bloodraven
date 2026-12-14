@@ -403,9 +403,9 @@ func TestTenantSweepSeedFidelity(t *testing.T) {
 			objs = append(objs, s)
 		}
 	}
-	c := fake.NewClientBuilder().
+	c := withMysqlDatabaseIndexes(fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{}).
+		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{})).
 		WithObjects(objs...).
 		Build()
 

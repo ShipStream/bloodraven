@@ -144,9 +144,13 @@ func (s *Server) exec(stmt string) error {
 	s.Mu.Lock()
 	readOnly := s.SuperReadOnly || s.ReadOnly
 	fault := s.StatementFault
+	refused := s.accountCreationRefusedLocked(stmt)
 	s.Mu.Unlock()
 	if readOnly && !readOnlyExempt(stmt) {
 		return errSuperReadOnly()
+	}
+	if refused != nil {
+		return refused
 	}
 	if fault != nil {
 		if applied, err := fault(stmt); err != nil {

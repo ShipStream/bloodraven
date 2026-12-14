@@ -27,6 +27,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
 // Server is one in-memory MySQL server.
@@ -77,6 +79,9 @@ type Server struct {
 	// QueryFault is StatementFault for queries; a faulted query never
 	// answers.
 	QueryFault func(query string, args []driver.NamedValue) error
+	// refusedCreate is the set of usernames whose CREATE USER the server
+	// refuses (RefuseAccountCreation).
+	refusedCreate map[string]bool
 
 	// DialedAddrs records every address a connection was opened against,
 	// so a failover can be observed rather than inferred. It is kept only
@@ -539,11 +544,60 @@ func (s *Server) FailQueries(arg string, err error) {
 	}
 }
 
+// RefuseAccountCreation makes the server refuse CREATE USER for the named
+// usernames, on any host, the way MySQL refuses a statement the session may
+// not run: error 1227, nothing applied. It models a tenant whose account
+// creation fails after its write-ahead stamp, and composes with
+// StatementFault (the refusal is checked first). AcceptAccountCreation, or
+// ClearFaults, lifts it.
+func (s *Server) RefuseAccountCreation(usernames ...string) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	if s.refusedCreate == nil {
+		s.refusedCreate = map[string]bool{}
+	}
+	for _, u := range usernames {
+		s.refusedCreate[u] = true
+	}
+}
+
+// AcceptAccountCreation lifts RefuseAccountCreation for the named usernames.
+func (s *Server) AcceptAccountCreation(usernames ...string) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	for _, u := range usernames {
+		delete(s.refusedCreate, u)
+	}
+}
+
+// accountCreationRefusedLocked returns the refusal for a CREATE USER of a
+// refused username, or nil.
+func (s *Server) accountCreationRefusedLocked(stmt string) error {
+	if len(s.refusedCreate) == 0 {
+		return nil
+	}
+	rest, ok := strings.CutPrefix(stmt, "CREATE USER ")
+	if !ok {
+		return nil
+	}
+	rest = strings.TrimPrefix(rest, "IF NOT EXISTS ")
+	if !strings.HasPrefix(rest, "'") {
+		return nil
+	}
+	name, _, _ := strings.Cut(rest[1:], "'")
+	if !s.refusedCreate[name] {
+		return nil
+	}
+	return &mysqldriver.MySQLError{Number: 1227, SQLState: [5]byte{'4', '2', '0', '0', '0'},
+		Message: "Access denied; you need (at least one of) the CREATE USER privilege(s) for this operation"}
+}
+
 // ClearFaults removes every injected failure.
 func (s *Server) ClearFaults() {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	s.StatementFault, s.QueryFault = nil, nil
+	s.refusedCreate = nil
 }
 
 // ---------------------------------------------------------------------------

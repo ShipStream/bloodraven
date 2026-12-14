@@ -96,14 +96,9 @@ func mdbTestOwnerSecret() *corev1.Secret {
 func newMdbReconciler(t *testing.T, objs ...client.Object) (*MysqlDatabaseReconciler, client.Client, *record.FakeRecorder) {
 	t.Helper()
 	scheme := testScheme()
-	c := fake.NewClientBuilder().
+	c := withMysqlDatabaseIndexes(fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{}).
-		WithIndex(&v1beta1.MysqlFailoverGroup{}, mdbReservedSecretsIndex, mdbReservedSecrets).
-		WithIndex(&v1beta1.MysqlDatabase{}, mdbSecretNamesIndex, mdbSecretNames).
-		WithIndex(&v1beta1.MysqlDatabase{}, mdbFailoverGroupRefIndex, func(o client.Object) []string {
-			return []string{o.(*v1beta1.MysqlDatabase).Spec.FailoverGroupRef.Name}
-		}).
+		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{})).
 		WithObjects(objs...).
 		Build()
 	rec := record.NewFakeRecorder(20)
@@ -372,9 +367,9 @@ func TestMysqlDatabaseFailoverInvalidatesTheSkip(t *testing.T) {
 	fg.Status.ActiveSite = "dc2" // failover happened
 
 	scheme := testScheme()
-	c := fake.NewClientBuilder().
+	c := withMysqlDatabaseIndexes(fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{}).
+		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{})).
 		WithObjects(mdb, fg, mdbTestOwnerSecret(), mdbTestOperatorSecret()).
 		Build()
 
@@ -675,52 +670,6 @@ func TestMysqlDatabaseChangedPredicate(t *testing.T) {
 	}
 	if !p.Delete(event.DeleteEvent{Object: base}) {
 		t.Fatal("a deleted CR must be reconciled")
-	}
-}
-
-// TestMysqlDatabasePeerPredicate: a peer's recorded usernames decide its
-// siblings' arbitration whatever their ranks, so a status write that records
-// or releases one must wake them; its phase, message and condition churn and
-// its resyncs must not fan out to the group.
-func TestMysqlDatabasePeerPredicate(t *testing.T) {
-	p := mysqlDatabasePeerPredicate()
-	base := mdbTestCR(func(m *v1beta1.MysqlDatabase) {
-		m.ResourceVersion = "1"
-		m.Status.OwnerUser = "acme_app"
-		m.Status.AppliedUsers = []v1beta1.MysqlDatabaseUserState{ledgerState("support", "acme_support", "")}
-	})
-
-	cases := []struct {
-		name   string
-		mutate func(*v1beta1.MysqlDatabase)
-		want   bool
-	}{
-		{"resync", func(m *v1beta1.MysqlDatabase) { m.ResourceVersion = "1" }, false},
-		{"phase and message", func(m *v1beta1.MysqlDatabase) {
-			m.Status.Phase = v1beta1.MysqlDatabasePhaseFailed
-			m.Status.Message = "MySQL error"
-		}, false},
-		{"spec edit", func(m *v1beta1.MysqlDatabase) { m.Generation++ }, true},
-		{"owner rotation stamped", func(m *v1beta1.MysqlDatabase) { m.Status.PendingOwnerUser = "acme_app_v2" }, true},
-		{"owner first recorded", func(m *v1beta1.MysqlDatabase) { m.Status.OwnerUser = "acme_app_v2" }, true},
-		{"ledger rotation stamped", func(m *v1beta1.MysqlDatabase) {
-			m.Status.AppliedUsers = []v1beta1.MysqlDatabaseUserState{ledgerState("support", "acme_support", "acme_support_v2")}
-		}, true},
-		{"ledger entry released", func(m *v1beta1.MysqlDatabase) { m.Status.AppliedUsers = nil }, true},
-		{"same names, hosts changed", func(m *v1beta1.MysqlDatabase) { m.Status.OwnerHosts = []string{"10.0.0.1"} }, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			next := base.DeepCopy()
-			next.ResourceVersion = "2"
-			tc.mutate(next)
-			if got := p.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: next}); got != tc.want {
-				t.Fatalf("Update() = %v, want %v", got, tc.want)
-			}
-		})
-	}
-	if !p.Create(event.CreateEvent{Object: base}) || !p.Delete(event.DeleteEvent{Object: base}) {
-		t.Fatal("a peer appearing or leaving must wake its siblings")
 	}
 }
 
