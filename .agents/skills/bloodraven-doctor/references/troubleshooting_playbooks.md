@@ -2104,7 +2104,7 @@ The operator then auto-clones the site from the active site. It unseals the site
 
 ### Cause
 
-The old primary did not answer the operator's fence, so nothing the operator sent proves it stopped taking writes: it may have lost only the operator (issue #316) or its `mysqld` may hang with client statements queued (issue #318). The operator demoted it in every `/active-site` answer, the sidecars relay that, and the old primary's sidecar fences it or kills `mysqld`. The operator promotes once a sidecar reports the old primary `fenced`, `killed` or `absent`, or once its operator lease must have run out: `sidecar.leaseTimeout` + about 10s after the decision. After an operator restart or outage the wait can be longer (about 45s with the defaults), because the replica's sidecar reported the operator down meanwhile, which could have kept an isolated old primary writable.
+The old primary did not answer the operator's fence, so nothing the operator sent proves it stopped taking writes: it may have lost only the operator (issue #316) or its `mysqld` may hang with client statements queued (issue #318). The operator demoted it in every `/active-site` answer, the sidecars relay that, and the old primary's sidecar fences it or kills `mysqld`. Since fence protocol 3 (issue #389) every report names its pod. The operator promotes once every pod of the old primary's site that it heard from in the last lease window has proven its own fence: its sidecar reported `fenced`, `killed` or `absent` with the demotion's token (or observed after the demotion), or reported during its pod's shutdown that `mysqld` stopped (INFO `emergency failover: a sidecar reported its pod's mysqld stopped during termination`). A replacement pod's report proves only the replacement. Otherwise it promotes once the old primary's operator lease must have run out: `sidecar.leaseTimeout` + about 10s after the decision. Sidecars that predate protocol 3 are judged per site, as before. After an operator restart or outage the wait can be longer (about 45s with the defaults), because the replica's sidecar reported the operator down meanwhile, which could have kept an isolated old primary writable.
 
 ### Diagnostic steps
 
@@ -2115,7 +2115,7 @@ The old primary did not answer the operator's fence, so nothing the operator sen
 ### Safe remediation
 
 - Bounded wait: nothing to do; the failover proceeds at the deadline or sooner.
-- Blocked: with approval, stop the old primary's pod (`kubectl delete pod <pod> --grace-period=0`, or scale its site down). A `mysqld` that is not running proves the fence: its sidecar reports `absent`, or the replacement pod's sidecar reports `fenced`. Then let the group roll onto the current pod template.
+- Blocked: with approval, stop the old primary's pod gracefully (`kubectl delete pod <pod>` without `--force`, or scale its site down). Its sidecar keeps running until `mysqld` has exited (it kills a `mysqld` that was writable and still runs 5s after `SIGTERM`) and reports that to the operator, which proves that pod's fence (sidecar logs `sidecar terminating: mysqld stopped`, then `sidecar terminating: done reason=acknowledged`). A force delete (`--grace-period=0 --force`) skips that report and leaves the lease deadline. Then let the group roll onto the current pod template.
 - No sidecar received the demotion: restore the sidecars' path to the operator's auxiliary Service. Until then the operator cannot rule out that the old primary still takes writes.
 
 ### What NOT to do
@@ -2123,6 +2123,7 @@ The old primary did not answer the operator's fence, so nothing the operator sen
 - Do not make the replica writable by hand while the old primary may still take writes: that is the dual-writable window the wait exists to prevent, and every transaction the old primary commits meanwhile becomes divergent.
 - Do not lower `sidecar.leaseTimeout` mid-incident to shorten the wait: the sidecars apply the new value only when their pods roll.
 - Do not restart or kill the old primary's sidecar: it is the agent that fences it.
+- Do not force-delete the old primary's pod to speed the failover up: a force delete gives no shutdown report, so the gate waits the full lease, and on a partitioned node the pod's `mysqld` may keep serving its clients until then.
 
 
 ## PITR binlog seal waiting or failed
