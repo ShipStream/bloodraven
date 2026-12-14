@@ -174,6 +174,11 @@ type FencingMonitor struct {
 	cachedDemote      string
 	cachedDemoteToken string
 	cachedDemoteSeq   uint64
+	// clearedOwnToken is the token of the latest demotion of this site that
+	// a later answer cleared from the cache (withdrawn or superseded), so a
+	// late answer still carrying it does not demote the site again.
+	// Guarded by viewMu.
+	clearedOwnToken string
 
 	// pod is this sidecar's pod name (WithPod), reported with protocol 3.
 	pod string
@@ -370,9 +375,13 @@ func NewFencingMonitorFull(
 		httpClient:     httpClient,
 		lastPeerOK:     make(map[string]time.Time, len(cleaned)),
 		peers:          peers,
-		termDone:       make(chan struct{}),
-		wdWake:         make(chan struct{}, 1),
-		watchWake:      make(chan struct{}, 1),
+		// Before the first /active-site request nothing says the operator
+		// is down: a peer that asks during startup (the HTTP server starts
+		// before the safety net) must not read an outage attestation.
+		operatorReachable: true,
+		termDone:          make(chan struct{}),
+		wdWake:            make(chan struct{}, 1),
+		watchWake:         make(chan struct{}, 1),
 	}
 }
 

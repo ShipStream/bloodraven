@@ -107,15 +107,26 @@ func (f *FencingMonitor) nextViewSeq() uint64 {
 //     operator outage. An answer demoting another site is held back the
 //     same way (it is as old); a new publication of the same site (another
 //     token) is not.
+//
+// Neither rule holds back an answer that demotes this site with a
+// publication the cache does not hold: the operator counts that answer as
+// served (and may shorten its deadline on it), so this sidecar must fence
+// on it whatever else arrived first. Learning a demotion of this site can
+// only make it fence earlier.
 func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer, now time.Time, watchOnly bool) bool {
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
-	if seq <= f.viewApplied {
-		return false
-	}
 	cur := f.topology.Snapshot()
-	if cur.Demote != "" && cur.DemoteToken != "" && answer.Demote != cur.Demote && seq <= f.cachedDemoteSeq {
-		return false
+	ownDemotion := answer.Demote != "" && answer.Demote == f.mySite &&
+		(cur.Demote != answer.Demote || cur.DemoteToken != answer.DemoteToken) &&
+		(answer.DemoteToken == "" || answer.DemoteToken != f.clearedOwnToken)
+	if !ownDemotion {
+		if seq <= f.viewApplied {
+			return false
+		}
+		if cur.Demote != "" && cur.DemoteToken != "" && answer.Demote != cur.Demote && seq <= f.cachedDemoteSeq {
+			return false
+		}
 	}
 	view := TopologySnapshot{
 		ActiveSite: answer.ActiveSite,
@@ -134,8 +145,13 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 			return false
 		}
 	}
+	if cur.Demote == f.mySite && cur.DemoteToken != "" && (view.Demote != cur.Demote || view.DemoteToken != cur.DemoteToken) {
+		f.clearedOwnToken = cur.DemoteToken
+	}
 	f.topology.SetView(view)
-	f.viewApplied = seq
+	if seq > f.viewApplied {
+		f.viewApplied = seq
+	}
 	f.syncDemotionLocked()
 	return true
 }

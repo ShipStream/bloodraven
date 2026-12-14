@@ -828,7 +828,13 @@ func (tm *TopologyManager) podCensusIncompleteLocked(site string, from, now time
 		}
 		live := false
 		for _, p := range pods {
+			// A terminated pod attests nothing more, but an attestation it
+			// gave before it stopped lasts its TTL at the old primary, so
+			// its own window must have ended by from as well.
 			if p.proofStands(p.terminatedSeen) {
+				if p.attestableUntil.After(from) {
+					return true
+				}
 				continue
 			}
 			if !recent(p.directHeard) || p.attestableUntil.After(from) {

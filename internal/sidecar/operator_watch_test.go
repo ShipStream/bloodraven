@@ -1027,3 +1027,65 @@ func TestStartupRequestReportsReachableSinceStart(t *testing.T) {
 		t.Fatalf("startup report %+v: want reachableSinceStart from %s", got, testPod)
 	}
 }
+
+// An answer that demotes this site is applied whatever arrived before it
+// (fixed review 2, item 3): the operator counted it as served, so this
+// sidecar must fence on it even when an answer to a later request, or one
+// relaying another site's demotion, was written first.
+func TestALateAnswerDemotingThisSiteIsApplied(t *testing.T) {
+	t.Run("after a later demotion-less answer", func(t *testing.T) {
+		rig := newFenceRig(t)
+		older := rig.fm.nextViewSeq()
+		newer := rig.fm.nextViewSeq()
+		if !rig.fm.applyOperatorAnswer(newer, *activeIs("pdx"), rig.clk.Now(), false) {
+			t.Fatal("the newer answer was not applied")
+		}
+		if !rig.fm.applyOperatorAnswer(older, *demoteIad("t1"), rig.clk.Now(), false) {
+			t.Fatal("a demotion of this site was dropped as older")
+		}
+		if got := rig.fm.topology.Snapshot(); got.Demote != "iad" || got.DemoteToken != "t1" {
+			t.Fatalf("view %+v, want the demotion of iad", got)
+		}
+	})
+	t.Run("after another site's demotion", func(t *testing.T) {
+		rig := newFenceRig(t)
+		older := rig.fm.nextViewSeq()
+		watch := rig.fm.nextViewSeq()
+		pdx := ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t9", Protocol: FenceProtocol}
+		if !rig.fm.applyOperatorAnswer(watch, pdx, rig.clk.Now(), true) {
+			t.Fatal("the other site's demotion was not applied")
+		}
+		if !rig.fm.applyOperatorAnswer(older, *demoteIad("t10"), rig.clk.Now(), false) {
+			t.Fatal("a demotion of this site was held back by another site's")
+		}
+		if got := rig.fm.topology.Snapshot(); got.Demote != "iad" {
+			t.Fatalf("view %+v, want the demotion of iad", got)
+		}
+	})
+	t.Run("a withdrawn publication is not applied again", func(t *testing.T) {
+		rig := newFenceRig(t)
+		late := rig.fm.nextViewSeq()
+		if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *demoteIad("t1"), rig.clk.Now(), false) {
+			t.Fatal("the demotion was not applied")
+		}
+		if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *activeIs("iad"), rig.clk.Now(), false) {
+			t.Fatal("the withdrawal was not applied")
+		}
+		if rig.fm.applyOperatorAnswer(late, *demoteIad("t1"), rig.clk.Now(), false) {
+			t.Fatal("a late answer re-applied a withdrawn demotion")
+		}
+		if got := rig.fm.topology.Snapshot(); got.Demote != "" {
+			t.Fatalf("view %+v after the withdrawal", got)
+		}
+	})
+}
+
+// Before its first /active-site request the sidecar does not tell a peer
+// that the operator is down (fixed review 2, item 1): the HTTP server
+// starts before the safety net seeds the lease.
+func TestPeerPingBeforeTheFirstRequestDoesNotAttest(t *testing.T) {
+	fm := NewFencingMonitor(newMockFencer(false), "op:8080", []string{"peer:8080"}, time.Second, 20*time.Second, testLogger())
+	if !fm.PeerPing().OperatorReachable {
+		t.Fatal("an unstarted sidecar attests an operator outage")
+	}
+}
