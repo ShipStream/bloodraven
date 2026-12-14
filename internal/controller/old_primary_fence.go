@@ -185,7 +185,11 @@ func (p *podContact) noteAttestation(r *sidecar.SidecarReport, runStart time.Tim
 		p.sinceStart, p.processStart = false, runStart
 		return
 	}
-	sameProcess := p.sinceStart && !first && absDuration(runStart.Sub(p.processStart)) <= 2*rtt
+	// The startup request (the safety net's, sent before the monitor's
+	// run is seeded) and the monitor's requests of one process differ in
+	// run start by the safety net's own bounds: its fence write and its
+	// request.
+	sameProcess := p.sinceStart && !first && absDuration(runStart.Sub(p.processStart)) <= 2*rtt+sameProcessSlack
 	if !first && !sameProcess && runStart.After(p.attestableUntil) {
 		// A new process of a pod already heard of (a container restart):
 		// the process before it may have reported the operator down at
@@ -194,6 +198,12 @@ func (p *podContact) noteAttestation(r *sidecar.SidecarReport, runStart time.Tim
 	}
 	p.sinceStart, p.processStart = true, runStart
 }
+
+// sameProcessSlack bounds the delay between a sidecar's startup request
+// and the start of its monitor's run of answered requests: the startup
+// safety net's fence write and request (sidecar.SafetyNetMySQLTimeout,
+// plus its request timeout), with margin.
+const sameProcessSlack = sidecar.SafetyNetMySQLTimeout + 2*time.Second
 
 func absDuration(d time.Duration) time.Duration {
 	if d < 0 {
@@ -772,37 +782,69 @@ type podVerdict struct {
 	proven bool
 	gone   bool
 	reason string
+	// why says, when known but not proven, what keeps the pod proof from
+	// holding: the census, a pod's failure, or which pod has not proven
+	// its fence and how its evidence stands.
+	why string
 	// pods are the pods heard of in the window, in name order.
 	pods []*podContact
 }
 
-// podCensusIncompleteLocked reports whether the pods heard of in the window
-// starting at from may miss one that runs the site's mysqld at now: this
-// manager did not track pods for the whole window (it started later, so a
-// pod heard only by its predecessor is unknown), or some sidecar of another
-// site may have told its peers in the window, or may be telling them now,
-// that the operator is down for it too, which keeps an old primary writable
-// past its lease without the operator hearing of it.
-//
-// For every other site of the group, each protocol 3 pod heard of in the
-// window must be terminated (its termination report recorded), or heard
-// in its own request within the last AttestationTTL (an attestation it
-// made before then has lapsed) with its attestation window ending no later
-// than from; a process whose requests have all been answered since it
-// started never attested (podContact.noteAttestation). At least one pod of
-// the site must have been heard within AttestationTTL. A site with no
-// protocol 3 pod in the window, or whose sidecar sent a report naming no
-// pod in it (protocol < 3), is judged by its site-level contact: protocol
-// 2 or later, heard within AttestationTTL, answered without a break since
-// before from. A site whose sidecar is silent or dead therefore keeps the
-// pod proof off, and its failover takes the lease path. Callers hold
+// podUnprovenWhyLocked says why pod p's evidence does not prove its fence
+// under publication in. The text names no time that moves with every
+// report: a wait is logged and evented once per reason. Callers hold
 // tm.fence.mu.
-func (tm *TopologyManager) podCensusIncompleteLocked(site string, from, now time.Time) bool {
-	if tm.fence.trackingStart.After(from) {
-		return true
+func (tm *TopologyManager) podUnprovenWhyLocked(name string, p *podContact, in demotionIntent) string {
+	switch {
+	case !p.terminatedSeen.IsZero() || (p.tokenProof == in.token && in.token != "" && !p.tokenSeen.IsZero()):
+		return fmt.Sprintf("pod %s's proof is superseded by a later state that does not prove the fence (latest: %s)", name, stateName(p.fence.state))
+	case p.tokenProof != "" && p.tokenProof != in.token:
+		return fmt.Sprintf("pod %s echoed the token of another demotion", name)
+	case p.fence.state.Proves():
+		return fmt.Sprintf("pod %s reports it %s, not confirmed after the demotion by the request timeouts yet", name, p.fence.state)
+	default:
+		return fmt.Sprintf("pod %s has not proven its fence (it reports %s)", name, stateName(p.fence.state))
 	}
-	ttl := tm.cfg.SidecarFence.AttestationTTL()
-	recent := func(t time.Time) bool { return !t.IsZero() && now.Sub(t) <= ttl }
+}
+
+// stateName is a fence state for a gate reason.
+func stateName(s sidecar.FenceState) string {
+	if s == sidecar.FenceStateUnknown {
+		return "no state"
+	}
+	return string(s)
+}
+
+// podCensusIncompleteLocked reports whether the pods heard of in the window
+// starting at from may miss one that runs the site's mysqld at now, and if
+// so why ("" when complete).
+//
+// An old pod the operator has not heard of since from has had no operator
+// answer since then, so its lease ran out by lapse = from + request timeout
+// + lease timeout. Past its lease its sidecar keeps it writable only while
+// every peer reports the operator down for it too (the sidecar's
+// attestedLocked), each report lasting AttestationTTL. So it is fenced, for
+// good, FenceBudget after the first moment at or after lapse at which one
+// peer site has not attested for an AttestationTTL. The census is complete
+// when this manager tracked pods for the whole window (trackingStart <=
+// from: a pod heard only by its predecessor is unknown to it) and some
+// other site of the group proves such a moment before now
+// (siteAttestationGapLocked).
+//
+// This is weaker than requiring every peer to be clear (the old primary
+// needs all of them to stay writable), so one restarted or briefly cut-off
+// peer no longer forces the lease when another site stayed in touch, and
+// it is judged against now, not against from, so a recent attestation
+// lapses during the publication instead of holding it to the lease.
+// Callers hold tm.fence.mu.
+func (tm *TopologyManager) podCensusIncompleteLocked(site string, from, now time.Time) (bool, string) {
+	if tm.fence.trackingStart.After(from) {
+		return true, fmt.Sprintf("this operator process has tracked pods only since %s, after the window's start %s",
+			fmtGateTime(tm.fence.trackingStart), fmtGateTime(from))
+	}
+	timing := tm.cfg.SidecarFence
+	lapse := from.Add(timing.RequestTimeout() + timing.LeaseTimeout)
+	var whys []string
 	// The sites' names never change after the manager is built, so they
 	// are read without tm.mu, which must not be taken under fence.mu.
 	for i := range tm.sites {
@@ -810,43 +852,105 @@ func (tm *TopologyManager) podCensusIncompleteLocked(site string, from, now time
 		if name == site {
 			continue
 		}
-		c := tm.fence.contacts[name]
-		var pods []*podContact
-		for _, p := range tm.fence.pods[name] {
-			if !p.heard.Before(from) {
-				pods = append(pods, p)
-			}
+		why := tm.siteAttestationGapLocked(name, from, lapse, now)
+		if why == "" {
+			return false, ""
 		}
-		unnamed := !tm.fence.legacyHeard[name].Before(from) || (c != nil && c.protocol < sidecar.FenceProtocolPodEvidence)
-		if len(pods) == 0 || unnamed {
-			if c == nil || c.protocol < sidecar.FenceProtocolLease || !recent(c.heard) || c.attestableUntil.After(from) {
-				return true
-			}
-			if len(pods) == 0 {
-				continue
-			}
-		}
-		live := false
-		for _, p := range pods {
-			// A terminated pod attests nothing more, but an attestation it
-			// gave before it stopped lasts its TTL at the old primary, so
-			// its own window must have ended by from as well.
-			if p.proofStands(p.terminatedSeen) {
-				if p.attestableUntil.After(from) {
-					return true
-				}
-				continue
-			}
-			if !recent(p.directHeard) || p.attestableUntil.After(from) {
-				return true
-			}
-			live = true
-		}
-		if !live {
-			return true
+		whys = append(whys, name+": "+why)
+	}
+	if len(whys) == 0 {
+		return true, "no other site can show that it stopped vouching for an operator outage"
+	}
+	return true, "no other site shows that it stopped vouching for an operator outage (" + strings.Join(whys, "; ") + ")"
+}
+
+// siteAttestationGapLocked reports why site cannot show a moment t >= lapse,
+// with t + FenceBudget + fenceGateSlack <= now, at which none of its
+// sidecars had reported the operator down for an AttestationTTL, while every
+// one of them that may still be asked was known to be in touch through t;
+// "" when it can.
+//
+// Each protocol 3 pod of the site heard of in the window counts: one that
+// reported its termination is no longer asked, and its last attestation
+// window ends at its attestableUntil; a live one must have been heard in
+// its own request at or after t. At least one pod must be live. A site
+// with no protocol 3 pod in the window, or one that sent a report naming no
+// pod in it (protocol < 3), is judged by its site-level contact the same
+// way. Callers hold tm.fence.mu.
+func (tm *TopologyManager) siteAttestationGapLocked(site string, from, lapse, now time.Time) string {
+	timing := tm.cfg.SidecarFence
+	ttl := timing.AttestationTTL()
+	settle := timing.FenceBudget() + fenceGateSlack
+	c := tm.fence.contacts[site]
+	var names []string
+	for name, p := range tm.fence.pods[site] {
+		if !p.heard.Before(from) {
+			names = append(names, name)
 		}
 	}
-	return false
+	sort.Strings(names)
+	unnamed := !tm.fence.legacyHeard[site].Before(from) || (c != nil && c.protocol < sidecar.FenceProtocolPodEvidence)
+	clear := lapse
+	if len(names) == 0 || unnamed {
+		switch {
+		case c == nil:
+			return "its sidecar was never heard"
+		case c.protocol < sidecar.FenceProtocolLease:
+			return fmt.Sprintf("its sidecar speaks fence protocol %d, which says nothing about operator outages", c.protocol)
+		}
+		if t := c.attestableUntil.Add(ttl); t.After(clear) {
+			clear = t
+		}
+		if c.heard.Before(clear) {
+			return fmt.Sprintf("its sidecar (a report naming no pod) may have reported the operator down until %s and was last heard at %s",
+				fmtGateTime(c.attestableUntil), fmtGateTime(c.heard))
+		}
+	}
+	live := false
+	var lastLive time.Time
+	for _, name := range names {
+		p := tm.fence.pods[site][name]
+		if t := p.attestableUntil.Add(ttl); t.After(clear) {
+			clear = t
+		}
+		if p.proofStands(p.terminatedSeen) {
+			continue
+		}
+		if p.directHeard.IsZero() {
+			return fmt.Sprintf("pod %s was heard only through a peer", name)
+		}
+		if !live || p.directHeard.Before(lastLive) {
+			lastLive = p.directHeard
+		}
+		live = true
+	}
+	if len(names) > 0 && !live {
+		return "no pod of it is in touch (every pod heard of reported its termination)"
+	}
+	if clear.Add(settle).After(now) {
+		for _, name := range names {
+			p := tm.fence.pods[site][name]
+			if p.attestableUntil.Add(ttl).Equal(clear) {
+				return fmt.Sprintf("pod %s may have reported the operator down until %s; an old pod it kept writable is fenced by %s",
+					name, fmtGateTime(p.attestableUntil), fmtGateTime(clear.Add(settle)))
+			}
+		}
+		return fmt.Sprintf("an old pod it kept writable is fenced by %s", fmtGateTime(clear.Add(settle)))
+	}
+	if live && lastLive.Before(clear) {
+		for _, name := range names {
+			p := tm.fence.pods[site][name]
+			if !p.proofStands(p.terminatedSeen) && p.directHeard.Equal(lastLive) {
+				return fmt.Sprintf("pod %s was last heard at %s, before %s, and may vouch for an operator outage since", name, fmtGateTime(lastLive), fmtGateTime(clear))
+			}
+		}
+	}
+	return ""
+}
+
+// fmtGateTime formats a time for a gate reason.
+func fmtGateTime(t time.Time) string {
+	return t.UTC().Format("15:04:05.000Z")
 }
 
 // podFenceProofLocked is the pod proof for site under the publication in:
@@ -875,7 +979,15 @@ func (tm *TopologyManager) podFenceProofLocked(site string, in demotionIntent, n
 	sort.Strings(names)
 	v := podVerdict{known: true, gone: true}
 	v.legacy = !tm.fence.legacyHeard[site].Before(from) || !tm.fence.legacyAnyHeard.Before(from)
-	v.incomplete = tm.podCensusIncompleteLocked(site, from, now)
+	var why []string
+	if v.legacy {
+		why = append(why, "a report of "+site+" naming no pod (a sidecar before fence protocol 3) was heard in the window")
+	}
+	var censusWhy string
+	v.incomplete, censusWhy = tm.podCensusIncompleteLocked(site, from, now)
+	if v.incomplete {
+		why = append(why, "the pod census may be incomplete: "+censusWhy)
+	}
 	proven := !v.legacy && !v.incomplete
 	var reasons []string
 	for _, name := range names {
@@ -883,6 +995,7 @@ func (tm *TopologyManager) podFenceProofLocked(site string, in demotionIntent, n
 		v.pods = append(v.pods, p)
 		if p.failedAfter(in.since) {
 			v.failed, proven = true, false
+			why = append(why, fmt.Sprintf("pod %s reported a fence failure", name))
 			continue
 		}
 		// Each proof also says whether mysqld is stopped: only when its
@@ -903,10 +1016,13 @@ func (tm *TopologyManager) podFenceProofLocked(site string, in demotionIntent, n
 			v.gone = v.gone && stopsMySQLD(p.fence.state) && !p.runningAt.After(p.fence.seen)
 		default:
 			proven = false
+			why = append(why, tm.podUnprovenWhyLocked(name, p, in))
 		}
 	}
 	if proven {
 		v.proven, v.reason = true, strings.Join(reasons, "; ")
+	} else {
+		v.why = strings.Join(why, "; ")
 	}
 	v.gone = v.gone && v.proven
 	return v
@@ -1054,7 +1170,11 @@ func (tm *TopologyManager) oldPrimaryFenceProof(site string) fenceProof {
 	if deadline.Before(retry) {
 		retry = deadline
 	}
-	return fenceProof{retryAt: retry, reason: fmt.Sprintf("waiting until %s for its sidecar to fence it", deadline.UTC().Format(time.RFC3339))}
+	reason := fmt.Sprintf("waiting until %s for its sidecar to fence it", deadline.UTC().Format(time.RFC3339))
+	if pv.known {
+		reason += "; no pod proof: " + pv.why
+	}
+	return fenceProof{retryAt: retry, reason: reason}
 }
 
 // logFenceWait logs a gate wait once per publication and reason.

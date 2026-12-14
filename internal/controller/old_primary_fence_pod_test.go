@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/clock"
+	"github.com/shipstream/bloodraven/internal/mysql"
+	"github.com/shipstream/bloodraven/internal/platform"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
@@ -799,8 +802,13 @@ func TestFenceGate_PodCensus(t *testing.T) {
 		{name: "a peer may have attested inside the window", trackedFor: time.Hour, peerAnswered: 10 * time.Second},
 		// Review F2-3: a peer that is not heard may be attesting now.
 		{name: "a peer never heard", trackedFor: time.Hour, peerNever: true},
-		{name: "a peer silent for longer than an attestation lasts", trackedFor: time.Hour, peerAnswered: time.Hour,
-			peerSilent: gateTiming.AttestationTTL() + time.Second},
+		// Round 4: a peer heard in touch after the old pods' lease ran
+		// out (lapse = window start + request timeout + lease) fenced them
+		// then, whatever it does after.
+		{name: "a peer silent for longer than an attestation lasts, heard after the lease lapse", trackedFor: time.Hour,
+			peerAnswered: time.Hour, peerSilent: gateTiming.AttestationTTL() + time.Second, proven: true},
+		{name: "a peer silent since before the lease lapse", trackedFor: time.Hour, peerAnswered: time.Hour,
+			peerSilent: gateTiming.AttestationTTL() + fenceGateSlack + 2*time.Second},
 		{name: "a peer silent for less than an attestation lasts", trackedFor: time.Hour, peerAnswered: time.Hour,
 			peerSilent: gateTiming.AttestationTTL() - time.Second, proven: true},
 		{name: "a peer that predates protocol 2", trackedFor: time.Hour, peerAnswered: time.Hour, peerProtocol: 1},
@@ -1117,8 +1125,13 @@ func TestFenceGate_PodCensusPerPeerPod(t *testing.T) {
 			steps: []step{ask(peer(peerOld, 2*time.Second, false)),
 				ask(podReport{site: "dc2", pod: peerOld, state: sidecar.FenceStateAbsent, terminating: true, reachableFor: 2 * time.Second}),
 				advance(10 * time.Second), ask(peer(peerNew, 5*time.Second, true))}},
-		{name: "the replaced peer pod went silent without a termination report",
+		// Round 4: the old peer pod was in touch after the lease lapse.
+		{name: "the replaced peer pod went silent without a termination report, after the lease lapse",
 			steps: []step{ask(peer(peerOld, time.Hour, false)), advance(gateTiming.AttestationTTL() + time.Second),
+				ask(peer(peerNew, 5*time.Second, true))},
+			proven: true},
+		{name: "the replaced peer pod went silent without a termination report, before the lease lapse",
+			steps: []step{ask(peer(peerOld, time.Hour, false)), advance(gateTiming.AttestationTTL() + fenceGateSlack + 2*time.Second),
 				ask(peer(peerNew, 5*time.Second, true))}},
 		{name: "the silent replaced peer pod aged out of the window",
 			steps: []step{ask(peer(peerOld, time.Hour, false)), func(tm *TopologyManager) {
@@ -1127,6 +1140,11 @@ func TestFenceGate_PodCensusPerPeerPod(t *testing.T) {
 			proven: true},
 		{name: "a container restart of a peer pod that may have attested before it",
 			steps: []step{ask(peer(peerOld, 5*time.Second, false)), advance(3 * time.Second), ask(peer(peerOld, time.Second, true))}},
+		// Round 4: the startup safety net's request (sent before the
+		// monitor's run is seeded) and the monitor's first one, 6s later.
+		{name: "a new peer pod's startup request, then its monitor's",
+			steps:  []step{ask(peer(peerNew, time.Millisecond, true)), advance(6 * time.Second), ask(peer(peerNew, time.Millisecond, true))},
+			proven: true},
 		{name: "the same peer process asking again",
 			steps:  []step{ask(peer(peerNew, 10*time.Second, true)), advance(time.Second), ask(peer(peerNew, 11*time.Second, true))},
 			proven: true},
@@ -1145,6 +1163,177 @@ func TestFenceGate_PodCensusPerPeerPod(t *testing.T) {
 			p := tm.oldPrimaryFenceProof("dc1")
 			if p.proven != tc.proven {
 				t.Fatalf("proof %+v, want proven=%v", p, tc.proven)
+			}
+		})
+	}
+}
+
+// newGateTopologyManager3 is newGateTopologyManager with a third, read-only
+// site (a reader), as in the playground: dc1 primary, dc2 its candidate,
+// dc3 a reader.
+func newGateTopologyManager3(t *testing.T) (*TopologyManager, []*mockMySQL, *clock.FakeClock) {
+	t.Helper()
+	dbs := []*mockMySQL{{readOnly: false}, {readOnly: true}, {readOnly: true}}
+	cfg := testTopologyConfig()
+	cfg.Sites = append(cfg.Sites, SiteTopologyConfig{Name: "dc3", Zone: "lion-dc3", LoadBalancerIP: "3.3.3.3",
+		Role: state.SiteRoleReadOnly, TaintSelector: taintSelector("dc3"), Host: "mysql-dc3"})
+	cfg.SidecarFence = sidecar.NewFenceTiming(20*time.Second, 5*time.Second, 2)
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+	tm := NewTopologyManagerWithClock(cfg, []mysql.Checker{dbs[0], dbs[1], dbs[2]}, NewFailoverControllerWithClock(testLogger(), clk),
+		nil, nil, BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), clk)
+	tm.failoverCooldown = 0
+	tm.fence.trackingStart = clk.Now().Add(-time.Hour)
+	return tm, dbs, clk
+}
+
+// Round 4, the E2E cascade (scenarios 58 -> 09 -> 12): the candidate site's
+// pod was replaced 30s before the old primary's pod is deleted,
+// and the new pod's sidecar had a request fail at startup, so its run of
+// answered requests began recently: it may have reported the operator down
+// then. The reader stayed in touch throughout. The old primary's pod is
+// deleted; its sidecar kills the mysqld still shutting down once it learns
+// the demotion and reports that during its termination, 1.5s after the
+// demotion. The old pod needed every peer to vouch for an outage to stay
+// writable past its lease, and the reader never did, so the pod census
+// holds and the failover takes the pod proof, not the lease.
+func TestFenceGate_CascadeWithARecentlyRestartedPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		readerSteady bool
+	}{
+		{name: "reader steady", readerSteady: true},
+		{name: "reader restarted too", readerSteady: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, dbs, clk := newGateTopologyManager3(t)
+			pollN(tm, 3)
+			// A sidecar whose run of answered requests began at runStart.
+			type sc struct {
+				r        podReport
+				runStart time.Time
+			}
+			ask := func(s *sc) sidecar.ActiveSiteAnswer {
+				r := s.r
+				r.reachableFor = clk.Now().Sub(s.runStart)
+				if r.reachableFor <= 0 {
+					r.reachableFor = time.Millisecond
+				}
+				return r.ask(tm)
+			}
+			longAgo := clk.Now().Add(-time.Hour)
+			iad := &sc{podReport{site: "dc1", pod: "mysql-dc1-h6kc5", state: sidecar.FenceStateWritable}, longAgo}
+			pdx := &sc{podReport{site: "dc2", pod: "mysql-dc2-nmxx2", state: sidecar.FenceStateReadOnly}, longAgo}
+			reader := &sc{podReport{site: "dc3", pod: "mysql-dc3-r", state: sidecar.FenceStateReadOnly}, longAgo}
+			tick := func(d time.Duration, scs ...*sc) {
+				for elapsed := time.Duration(0); elapsed < d; elapsed += 5 * time.Second {
+					for _, s := range scs {
+						ask(s)
+					}
+					clk.Advance(5 * time.Second)
+					pollN(tm, 1)
+				}
+			}
+			tick(2*time.Minute, iad, pdx, reader)
+			// dc2's pod is replaced 30s before the fault: the old one
+			// reports its termination, the new one's first request fails
+			// (its network is not ready) and its run of answered requests
+			// starts 5s after it started.
+			podReport{site: "dc2", pod: "mysql-dc2-nmxx2", state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
+			clk.Advance(5 * time.Second)
+			pdx = &sc{podReport{site: "dc2", pod: "mysql-dc2-new", state: sidecar.FenceStateReadOnly}, clk.Now()}
+			if !tc.readerSteady {
+				// The reader's sidecar also lost the operator then.
+				reader = &sc{podReport{site: "dc3", pod: "mysql-dc3-r2", state: sidecar.FenceStateReadOnly}, clk.Now()}
+			}
+			tick(25*time.Second, iad, pdx, reader)
+
+			// dc1's pod is deleted: mysqld refuses the operator, the
+			// demotion is published, and 1.5s later its sidecar reports
+			// the kill during its termination.
+			loseSite(dbs[0])
+			var token string
+			for i := 0; i < 6 && token == ""; i++ {
+				clk.Advance(tm.cfg.PollIntervalDuration())
+				pollN(tm, 1)
+				token = ask(pdx).DemoteToken
+				ask(reader)
+			}
+			if token == "" {
+				t.Fatal("no demotion published")
+			}
+			clk.Advance(1500 * time.Millisecond)
+			podReport{site: "dc1", pod: "mysql-dc1-h6kc5", state: sidecar.FenceStateKilled, terminating: true}.ask(tm)
+			p := tm.oldPrimaryFenceProof("dc1")
+			if tc.readerSteady {
+				if !p.proven || !strings.Contains(p.reason, "mysql-dc1-h6kc5 reported mysqld stopped") {
+					t.Fatalf("proof %+v, want the pod proof", p)
+				}
+				if !tm.ServeFenceWakeForSim(context.Background()) || !promoted(dbs[1]) {
+					t.Fatal("dc2 not promoted on the termination report's wake")
+				}
+				return
+			}
+			if p.proven {
+				t.Fatalf("proof %+v, want a wait: every peer site may have vouched for an outage", p)
+			}
+			for _, want := range []string{
+				"no pod proof: the pod census may be incomplete: no other site shows that it stopped vouching for an operator outage (",
+				"dc2: pod mysql-dc2-new may have reported the operator down until ",
+				"dc3: pod mysql-dc3-r2 may have reported the operator down until ",
+			} {
+				if !strings.Contains(p.reason, want) {
+					t.Fatalf("reason %q lacks %q", p.reason, want)
+				}
+			}
+		})
+	}
+}
+
+// Round 4: a peer's attestation lapses during the publication. The only
+// peer's run of answered requests began 60s before the demotion (it lost
+// the operator then): an old pod it kept writable is fenced an
+// AttestationTTL plus the fence budget after that, which has passed when
+// the old primary's pod reports its termination. One that began 20s before
+// keeps the census open, the wait names it, and it lapses while the
+// publication stands.
+func TestFenceGate_PeerAttestationLapsesDuringThePublication(t *testing.T) {
+	for _, tc := range []struct {
+		runAge time.Duration
+		proven bool
+	}{{runAge: 60 * time.Second, proven: true}, {runAge: 20 * time.Second}} {
+		t.Run(tc.runAge.String(), func(t *testing.T) {
+			tm, site0, _, clk := newGateTopologyManager(t)
+			pollN(tm, 2)
+			runStart := clk.Now().Add(-tc.runAge)
+			peer := func() {
+				podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly, reachableFor: clk.Now().Sub(runStart)}.ask(tm)
+			}
+			peer()
+			loseSite(site0)
+			pollFor(tm, clk, 5*tm.cfg.PollIntervalDuration())
+			peer()
+			podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
+			p := tm.oldPrimaryFenceProof("dc1")
+			if p.proven != tc.proven {
+				t.Fatalf("proof %+v, want proven=%v", p, tc.proven)
+			}
+			if tc.proven {
+				return
+			}
+			if !strings.Contains(p.reason, "dc2: pod mysql-dc2-0 may have reported the operator down until") {
+				t.Fatalf("reason %q does not name dc2's pod", p.reason)
+			}
+			for i := 0; i < 60 && !p.proven; i++ {
+				clk.Advance(time.Second)
+				tm.publishDemotion("dc1", "dc2")
+				peer()
+				p = tm.oldPrimaryFenceProof("dc1")
+			}
+			if !p.proven || !strings.Contains(p.reason, "reported mysqld stopped") {
+				t.Fatalf("proof %+v, want the pod proof once the attestation lapsed", p)
+			}
+			if lapse := clk.Now().Sub(runStart); lapse > gateTiming.RequestTimeout()+gateTiming.AttestationTTL()+gateTiming.FenceBudget()+fenceGateSlack+2*time.Second {
+				t.Errorf("proven %s after the peer's run began, later than its attestation could last", lapse)
 			}
 		})
 	}
