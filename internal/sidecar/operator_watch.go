@@ -14,12 +14,13 @@ const operatorWatchInterval = time.Second
 // until ctx is cancelled. Start it beside Run and RunWatchdog.
 //
 // The monitor's tick asks the operator every checkInterval (5s by default).
-// While this site's MySQL may take writes the operator must stop (it was
-// last seen writable, or its latest probe failed), while the operator
-// demotes this site, and while the sidecar terminates, that is too slow
-// in both directions: the sidecar learns a demotion up to a tick late, and
-// its proof that it fenced reaches the operator up to a tick late. The
-// watch closes both gaps to about a second.
+// While this site's MySQL stopped answering (when the operator also loses
+// it and fails over), while the operator demotes this site, and while the
+// sidecar terminates, that is too slow in both directions: the sidecar
+// learns a demotion up to a tick late, and its proof that it fenced reaches
+// the operator up to a tick late. The watch closes both gaps to about a
+// second. A healthy primary does not run it: the operator publishes a
+// demotion only after its own probe of that primary failed.
 func (f *FencingMonitor) RunOperatorWatch(ctx context.Context) {
 	ticker := f.clock.NewTicker(operatorWatchInterval)
 	defer ticker.Stop()
@@ -35,12 +36,12 @@ func (f *FencingMonitor) RunOperatorWatch(ctx context.Context) {
 }
 
 // operatorWatchWanted reports whether the operator watch should ask now:
-// MySQL was last seen writable, its latest probe failed, the operator
-// demotes this site, or the sidecar is terminating.
+// the latest MySQL probe failed, the operator demotes this site, or the
+// sidecar is terminating.
 func (f *FencingMonitor) operatorWatchWanted() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.lastSeenWritable || f.probeFailed || f.demoteKnown || f.term.active
+	return f.probeFailed || f.demoteKnown || f.term.active
 }
 
 // OperatorWatchCheck is one round of the operator watch: while it is wanted,
@@ -52,8 +53,11 @@ func (f *FencingMonitor) operatorWatchWanted() bool {
 // operatorActiveSite, operatorDemote), the operator's reachability
 // (operatorReachable, reachableSince) or the lease (lastBloodravenOK): those
 // stay the tick's, once per checkInterval, as peers and the operator expect.
-// Of its answers it applies only a demotion of this site the cache does not
-// hold, through the same ordered path as the tick (applyOperatorAnswer).
+// Of its answers it applies only one that carries a demotion (of any site)
+// with a publication the cache does not hold, through the same ordered path
+// as the tick (applyOperatorAnswer): the operator counts the demotion as
+// served to this sidecar once it answered, so the sidecar must hold and
+// relay it, or a peer it serves would go on attesting an operator outage.
 func (f *FencingMonitor) OperatorWatchCheck(ctx context.Context) {
 	if !f.operatorLease() {
 		return
@@ -69,7 +73,7 @@ func (f *FencingMonitor) OperatorWatchCheck(ctx context.Context) {
 	f.noteTerminationReport(sent)
 	if ok {
 		f.applyOperatorAnswer(sent.seq, answer, f.clock.Now(), true)
-		f.noteTerminationAnswer(answer)
+		f.noteTerminationAnswer(sent, answer)
 	}
 	f.terminationStep()
 }
@@ -82,16 +86,30 @@ func (f *FencingMonitor) nextViewSeq() uint64 {
 	return f.viewSeq
 }
 
-// applyOperatorAnswer writes an operator answer to the cache, unless an
-// answer to a later request was already written. The tick writes every
-// answer (watchOnly false); the operator watch writes only one that demotes
-// this site with a publication the cache does not hold (watchOnly true), so
-// it changes nothing else the tick decides on. Every write goes through
-// viewMu, so neither can overwrite a newer answer of the other.
+// applyOperatorAnswer writes an operator answer to the cache and reports
+// whether it did. The tick offers every answer (watchOnly false); the
+// operator watch offers only one that carries a demotion with a publication
+// the cache does not hold (watchOnly true), so it changes nothing else the
+// tick decides on. Every write goes through viewMu.
+//
+// Answers are ordered by when their requests were sent, which is only an
+// approximation of when the operator served them: the tick and the watch
+// use separate connections. Two rules keep that safe:
+//
+//   - an answer to a request sent before one whose answer was already
+//     written is dropped;
+//   - an answer that does not carry the cached tokened demotion of this site
+//     never clears it unless its request was sent after the monitor learned
+//     that demotion, so an answer the operator served before publishing it
+//     cannot erase it, whichever request went out first.
 func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer, now time.Time, watchOnly bool) bool {
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
 	if seq <= f.viewApplied {
+		return false
+	}
+	cur := f.topology.Snapshot()
+	if cur.Demote == f.mySite && cur.DemoteToken != "" && answer.Demote != f.mySite && seq <= f.demoteLearnedSeq {
 		return false
 	}
 	view := TopologySnapshot{
@@ -104,11 +122,10 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 		view.DemoteToken = answer.DemoteToken
 	}
 	if watchOnly {
-		if answer.Demote == "" || answer.Demote != f.mySite {
+		if answer.Demote == "" {
 			return false
 		}
-		cur := f.topology.Snapshot()
-		if cur.Demote == f.mySite && cur.DemoteToken == view.DemoteToken {
+		if cur.Demote == answer.Demote && cur.DemoteToken == view.DemoteToken {
 			return false
 		}
 	}
@@ -188,6 +205,8 @@ func (f *FencingMonitor) syncDemotionLocked() {
 	} else if !f.demoteKnown || f.demoteToken != snap.DemoteToken {
 		f.demoteKnown, f.demoteToken, f.demoteLearnedAt = true, snap.DemoteToken, now
 		learned = true
+		// Requests numbered after this were sent after the monitor knew.
+		f.demoteLearnedSeq = f.viewSeq
 	}
 	f.mu.Unlock()
 	if learned {
@@ -199,13 +218,16 @@ func (f *FencingMonitor) syncDemotionLocked() {
 
 // reconfirmProof re-checks a fence that already proves, once per demotion
 // publication: a fence or kill from before the monitor learned the demotion
-// does not answer its token until it is confirmed again. A fenced MySQL must
-// still read super_read_only=ON; a killed or absent mysqld must still be
-// gone (recheckGone). A check that fails changes nothing here: the
-// monitor's tick handles a MySQL that does not answer.
+// may be stale (the operator may have promoted this site since), and does
+// not answer the demotion's token until it is confirmed again. A fenced
+// MySQL must still read super_read_only=ON; a killed or absent mysqld must
+// still be gone (recheckGone). A fenced state that the read does not
+// confirm (an error, or super_read_only=OFF) becomes unknown, so the
+// watchdog arms and fences or kills; a read that ran out of time counts as
+// a failed probe for the kill-at-once rule.
 func (f *FencingMonitor) reconfirmProof(ctx context.Context) {
 	f.mu.Lock()
-	need := f.demoteKnown && f.demoteToken != "" && f.fenceState.Proves() && f.proofAt.Before(f.demoteLearnedAt)
+	need := f.demoteKnown && f.fenceState.Proves() && f.proofAt.Before(f.demoteLearnedAt)
 	state := f.fenceState
 	f.mu.Unlock()
 	if !need {
@@ -224,13 +246,26 @@ func (f *FencingMonitor) reconfirmProof(ctx context.Context) {
 	pctx, cancel := context.WithTimeout(ctx, watchdogFenceTimeout)
 	superReadOnly, err := f.mysql.IsSuperReadOnly(pctx)
 	cancel()
-	if err != nil || !superReadOnly {
+	if err == nil && superReadOnly {
+		f.mu.Lock()
+		still := f.fenceState == FenceStateFenced
+		f.mu.Unlock()
+		if still {
+			f.noteFenceState(FenceStateFenced)
+		}
 		return
 	}
+	if err != nil {
+		f.noteProbeFailed(err)
+	}
 	f.mu.Lock()
-	still := f.fenceState == FenceStateFenced
+	cleared := f.fenceState == FenceStateFenced
+	if cleared {
+		f.fenceState, f.fenceStateAt = FenceStateUnknown, time.Time{}
+	}
 	f.mu.Unlock()
-	if still {
-		f.noteFenceState(FenceStateFenced)
+	if cleared {
+		f.logger.Warn("fencing: the fence from before the demotion is not confirmed; fencing again",
+			"site", f.mySite, "superReadOnly", superReadOnly, "error", err)
 	}
 }

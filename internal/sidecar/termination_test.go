@@ -3,6 +3,7 @@ package sidecar
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -28,19 +29,20 @@ func (r *fenceRig) terminated() bool {
 // A sidecar that received SIGTERM keeps fencing and reporting until the
 // operator acknowledges that its pod's mysqld stopped, an operator before
 // protocol 3 answers, or the cap; one whose MySQL was not writable stops
-// after one report that mysqld stopped.
+// after one report that mysqld stopped. A mysqld still running 5s after
+// SIGTERM is killed only if its probe failed (hung or stuck in shutdown) or
+// the site is demoted and not fenced; one that answers is left alone.
 func TestTermination(t *testing.T) {
-	type step struct {
-		at       time.Duration // since SIGTERM
-		mysqld   bool          // a mysqld process runs
-		operator *ActiveSiteAnswer
-	}
+	timedOut := fmt.Errorf("query read_only: %w", context.DeadlineExceeded)
+	refused := fmt.Errorf("dial: %w", syscall.ECONNREFUSED)
 	ack := &ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol, AckTerminated: testPod}
 	noAck := &ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol}
 	legacy := &ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocolLease}
 	cases := []struct {
 		name      string
 		writable  bool
+		probeErr  error // the monitor's probe fails after SIGTERM
+		demoted   bool  // demoted (and fenced by the watchdog) before SIGTERM
 		mysqldErr error // the process scan fails
 		operator  *ActiveSiteAnswer
 		mysqldEnd time.Duration // mysqld exits on its own then; 0: never
@@ -51,8 +53,16 @@ func TestTermination(t *testing.T) {
 	}{
 		{name: "writable, exits on its own, acknowledged", writable: true, operator: ack, mysqldEnd: 2 * time.Second,
 			wantState: FenceStateAbsent, wantDone: 2 * time.Second, wantWhy: terminationDoneAcknowledged},
-		{name: "writable, still running after 5s, killed", writable: true, operator: ack,
+		{name: "writable, refused and still running after 5s, killed", writable: true, probeErr: refused, operator: ack,
 			wantKills: 1, wantState: FenceStateKilled, wantDone: 5 * time.Second, wantWhy: terminationDoneAcknowledged},
+		{name: "writable, hung and still running after 5s, killed", writable: true, probeErr: timedOut, operator: ack,
+			wantKills: 1, wantState: FenceStateKilled, wantDone: 5 * time.Second, wantWhy: terminationDoneAcknowledged},
+		{name: "writable, answering, never exits: not killed, no proof", writable: true, operator: ack,
+			wantState: FenceStateWritable, wantDone: terminationLingerCap, wantWhy: terminationDoneCap},
+		{name: "demoted and fenced, still shutting down: not killed", writable: true, demoted: true, operator: ack,
+			wantState: FenceStateFenced, wantDone: terminationLingerCap, wantWhy: terminationDoneCap},
+		{name: "demoted and fenced, exits", writable: true, demoted: true, operator: ack, mysqldEnd: 3 * time.Second,
+			wantState: FenceStateAbsent, wantDone: 3 * time.Second, wantWhy: terminationDoneAcknowledged},
 		{name: "writable, never acknowledged", writable: true, operator: noAck, mysqldEnd: time.Second,
 			wantState: FenceStateAbsent, wantDone: terminationLingerCap, wantWhy: terminationDoneCap},
 		{name: "writable, operator unreachable", writable: true, operator: nil, mysqldEnd: time.Second,
@@ -79,11 +89,18 @@ func TestTermination(t *testing.T) {
 			}
 			rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 			rig.tick()
+			if tc.demoted {
+				rig.setOperator(demoteIad("t1"))
+				rig.tick() // fences on the demotion
+			}
 
 			start := rig.clk.Now()
 			rig.fm.BeginTermination()
 			if r := rig.fm.Report(); !r.Terminating {
 				t.Fatalf("report after SIGTERM is not terminating: %+v", r)
+			}
+			if tc.probeErr != nil {
+				rig.fm.noteProbeFailed(tc.probeErr)
 			}
 			rig.setOperator(tc.operator)
 			var doneAt time.Duration
@@ -113,6 +130,13 @@ func TestTermination(t *testing.T) {
 				r := rig.lastReport(t)
 				if !r.Terminating || r.Fence.State != tc.wantState || r.Pod != testPod {
 					t.Errorf("last report %+v: want terminating, %s, from %s", r, tc.wantState, testPod)
+				}
+			}
+			if tc.mysqldEnd == 0 && tc.wantKills == 0 {
+				for _, r := range rig.reports(t) {
+					if r.Terminating && isGone(r.Fence.State) {
+						t.Fatalf("report %+v claims mysqld stopped while it runs", r)
+					}
 				}
 			}
 			rig.fm.mu.Lock()
@@ -145,6 +169,10 @@ func TestTerminatingReportsStoppedOnlyWhenNoMySQLDRuns(t *testing.T) {
 	}
 
 	rig.fm.BeginTermination()
+	rig.tick() // a tick before the watch's first scan since SIGTERM
+	if r := rig.lastReport(t); !r.Terminating || isGone(r.Fence.State) || r.DemoteToken != "" {
+		t.Fatalf("the tick reported %+v before any scan since SIGTERM", r)
+	}
 	rig.watch()
 	if r := rig.fm.Report(); r.Fence.State.Proves() {
 		t.Fatalf("a terminating sidecar reports %q while a mysqld runs", r.Fence.State)
@@ -152,6 +180,72 @@ func TestTerminatingReportsStoppedOnlyWhenNoMySQLDRuns(t *testing.T) {
 	rig.tick() // recheckGone must not restore it either
 	if r := rig.fm.Report(); r.Fence.State.Proves() {
 		t.Fatalf("the tick restored %q while a mysqld runs during termination", r.Fence.State)
+	}
+}
+
+// An acknowledgement ends the termination only while no mysqld runs, and only
+// as the answer to a report that said so: a mysqld found again undoes what
+// was reported and acknowledged.
+func TestTerminationAckNeedsMySQLDStillGone(t *testing.T) {
+	rig := newFenceRig(t)
+	rig.fm.WithPod(testPod)
+	procs := &procTable{procs: []MySQLDProcess{{PID: 100, StartTime: 7}}}
+	rig.fm.WithKiller(procs)
+	rig.setOperator(activeIs("iad"))
+	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
+	rig.tick()
+	rig.fm.BeginTermination()
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol})
+
+	procs.set() // mysqld exits
+	rig.watch()
+	if r := rig.lastReport(t); r.Fence.State != FenceStateAbsent {
+		t.Fatalf("report %+v, want absent", r)
+	}
+	procs.set(MySQLDProcess{PID: 300, StartTime: 9}) // a mysqld runs again
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol, AckTerminated: testPod})
+	rig.watch()
+	if rig.terminated() {
+		t.Fatal("an acknowledgement ended the termination while a mysqld runs")
+	}
+	if r := rig.lastReport(t); isGone(r.Fence.State) {
+		t.Fatalf("report %+v claims mysqld stopped while it runs", r)
+	}
+	procs.set()
+	rig.watch()
+	if !rig.terminated() {
+		t.Fatal("the acknowledgement of a report made while no mysqld runs did not end it")
+	}
+}
+
+// A SIGTERM for the sidecar alone (a liveness restart) leaves a healthy
+// primary running: no kill, and no report that its mysqld stopped.
+func TestTerminationSidecarOnlyRestart(t *testing.T) {
+	rig := newFenceRig(t)
+	rig.fm.WithPod(testPod)
+	procs := &procTable{procs: []MySQLDProcess{{PID: 100, StartTime: 7}}}
+	rig.fm.WithKiller(procs)
+	rig.setOperator(activeIs("iad"))
+	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
+	rig.tick()
+	rig.fm.BeginTermination()
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocol, AckTerminated: testPod})
+	for i := 1; i <= 25 && !rig.terminated(); i++ {
+		rig.watch()
+		if i%5 == 0 {
+			rig.fm.Check(context.Background()) // the tick: mysqld answers, writable
+		}
+	}
+	if !rig.terminated() {
+		t.Fatal("the termination did not end at its cap")
+	}
+	if procs.killCount() != 0 || rig.db.superReadOnly {
+		t.Fatalf("a healthy primary was killed (%d) or fenced (%v) on a sidecar-only restart", procs.killCount(), rig.db.superReadOnly)
+	}
+	for _, r := range rig.reports(t) {
+		if r.Terminating && isGone(r.Fence.State) {
+			t.Fatalf("report %+v claims mysqld stopped", r)
+		}
 	}
 }
 
@@ -340,6 +434,23 @@ func TestProcKillerNamesProcessesByStartTime(t *testing.T) {
 	}
 	if running, err := k.MySQLDRunning(); err != nil || !running {
 		t.Fatalf("MySQLDRunning = %v, %v", running, err)
+	}
+
+	// An unreadable comm (a directory here; a permission or I/O error in
+	// production) may hide a running mysqld: the scan proves nothing.
+	unreadable := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(unreadable, "30", "comm"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	k = &ProcKiller{Proc: unreadable, signal: func(int) error { return nil }}
+	if running, err := k.MySQLDRunning(); err == nil || running {
+		t.Fatalf("unreadable comm: running %v, err %v; want an error", running, err)
+	}
+	if _, err := k.MySQLDProcesses(); err == nil {
+		t.Fatal("unreadable comm: MySQLDProcesses proved absence")
+	}
+	if killed, err := k.KillMySQLDProcesses(); err == nil {
+		t.Fatalf("unreadable comm: KillMySQLDProcesses reported %+v without an error", killed)
 	}
 
 	empty := t.TempDir()

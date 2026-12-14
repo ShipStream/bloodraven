@@ -163,6 +163,9 @@ type FencingMonitor struct {
 	viewMu      sync.Mutex
 	viewSeq     uint64
 	viewApplied uint64
+	// demoteLearnedSeq is viewSeq when the monitor learned the cached
+	// demotion of this site (guarded by viewMu).
+	demoteLearnedSeq uint64
 
 	// pod is this sidecar's pod name (WithPod), reported with protocol 3.
 	pod string
@@ -843,6 +846,11 @@ func (f *FencingMonitor) Report() SidecarReport {
 		DemoteToken: f.tokenProofLocked(),
 		Terminating: f.term.active,
 	}
+	if f.term.active && !f.term.gone && isGone(f.fenceState) {
+		// With Terminating, killed or absent means mysqld stopped for good;
+		// only a scan since SIGTERM that found no mysqld says that.
+		r.Fence, r.DemoteToken = FenceReport{State: FenceStateUnknown}, ""
+	}
 	if f.operatorReachable && !f.reachableSince.IsZero() {
 		if ms := now.Sub(f.reachableSince).Milliseconds(); ms > 0 {
 			r.ReachableForMs = ms
@@ -944,6 +952,20 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	}
 
 	now := f.clock.Now()
+	// An answer without an active site (e.g. quorum not yet established)
+	// clears any older active-site view, so a stale cache cannot self-fence
+	// a newly promoted site during the promotion-confirmation gap.
+	//
+	// The answer is applied first. One that is older than the cache (see
+	// applyOperatorAnswer) authorizes nothing: it does not count as this
+	// tick's operator answer, which the safety net may clear the fence on,
+	// and does not renew the lease. What it says about this sidecar's
+	// termination still counts.
+	applied := f.applyOperatorAnswer(sent.seq, answer, now, false)
+	f.noteTerminationAnswer(sent, answer)
+	if !applied {
+		return
+	}
 	f.operatorAnswered = true
 	f.operatorActiveSite = answer.ActiveSite
 	f.operatorDemote = answer.Demote
@@ -952,13 +974,6 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 		f.lastBloodravenOK = now
 		f.mu.Unlock()
 	}
-	// An answer without an active site (e.g. quorum not yet established)
-	// clears any older active-site view, so a stale cache cannot self-fence
-	// a newly promoted site during the promotion-confirmation gap. An answer
-	// to a request sent before one already applied (the operator watch's)
-	// is older than the cache, and is dropped.
-	f.applyOperatorAnswer(sent.seq, answer, now, false)
-	f.noteTerminationAnswer(answer)
 }
 
 // sentReport is one /active-site request as sent: its place in the order
@@ -1547,20 +1562,27 @@ func (f *FencingMonitor) recheckGone() {
 		f.restartNoted = true
 	}
 	f.mu.Unlock()
+	f.proofChanged()
 	if logRestart {
 		f.logger.Info("fencing: mysqld restarted after the kill; it booted read-only and is not killed again",
 			"site", f.mySite, "pids", processPIDs(restarted))
 	}
 }
 
-// noneKilled reports whether no process in running is one of killed.
+// noneKilled reports whether no process in running is one of killed. The
+// same pid with an unknown start time (0) on either side counts as the
+// same process: a restart is only recognised when both start times differ.
 func noneKilled(running, killed []MySQLDProcess) bool {
 	for _, p := range running {
-		if slices.Contains(killed, p) {
+		if slices.ContainsFunc(killed, func(k MySQLDProcess) bool { return sameProcess(p, k) }) {
 			return false
 		}
 	}
 	return true
+}
+
+func sameProcess(a, b MySQLDProcess) bool {
+	return a.PID == b.PID && (a.StartTime == b.StartTime || a.StartTime == 0 || b.StartTime == 0)
 }
 
 func processPIDs(procs []MySQLDProcess) []int {
@@ -1637,17 +1659,36 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 			f.logger.Info("safety net: operator confirms this is the active site; leaving the self-fence for the operator to clear",
 				"site", f.mySite)
 		default:
-			f.logger.Info("safety net: this is the active site, clearing super_read_only", "site", f.mySite)
 			f.writeMu.Lock()
+			// Re-check under the write lock: the operator watch or a peer may
+			// have delivered a demotion of this site, or the watchdog fenced,
+			// since this tick's answer. Either one must not be undone.
+			f.mu.Lock()
+			demoted := f.demoteKnown
+			f.mu.Unlock()
+			selfFenced := f.fenced.Load()
+			if demoted || selfFenced {
+				f.writeMu.Unlock()
+				f.logger.Info("safety net: not clearing super_read_only: a demotion of this site or a self-fence arrived after the operator's answer",
+					"site", f.mySite, "demoted", demoted, "selfFenced", selfFenced)
+				if selfFenced {
+					f.setSafetyNetPending(false)
+				}
+				return true
+			}
+			f.logger.Info("safety net: this is the active site, clearing super_read_only", "site", f.mySite)
 			clearCtx, cancel := context.WithTimeout(ctx, fenceWriteTimeout)
 			err := f.safetyNetClearer.ClearSuperReadOnly(clearCtx)
 			cancel()
-			f.writeMu.Unlock()
 			if err != nil {
+				f.writeMu.Unlock()
 				f.logger.Error("safety net: failed to clear super_read_only on active site", "error", err)
 				return true
 			}
+			// Recorded before the write lock is released, so a fence the
+			// watchdog writes next is not overwritten by this observation.
 			f.observeMySQL(false)
+			f.writeMu.Unlock()
 		}
 		f.setSafetyNetPending(false)
 		return true

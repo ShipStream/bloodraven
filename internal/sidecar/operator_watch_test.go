@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -88,6 +91,20 @@ func (r *fenceRig) queries() int {
 	return len(r.operatorQueries)
 }
 
+// reports parses every /active-site request the operator received.
+func (r *fenceRig) reports(t *testing.T) []SidecarReport {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []SidecarReport
+	for _, q := range r.operatorQueries {
+		if rep, ok := ParseSidecarReport(q); ok {
+			out = append(out, rep)
+		}
+	}
+	return out
+}
+
 func (r *fenceRig) lastReport(t *testing.T) SidecarReport {
 	t.Helper()
 	r.mu.Lock()
@@ -118,8 +135,33 @@ func TestSidecarReportProtocol3RoundTrip(t *testing.T) {
 	if !ok || !reflect.DeepEqual(got, in) {
 		t.Fatalf("round trip: got %+v (ok %v), want %+v", got, ok, in)
 	}
-	if q["peer"][1] != "dfw:readOnly:5" {
-		t.Errorf("a peer without a pod is not encoded as protocol 2: %q", q["peer"][1])
+	if want := []string{"pdx:fenced:300", "dfw:readOnly:5"}; !reflect.DeepEqual(q["peer"], want) {
+		t.Errorf("peer values %q, want the three-part protocol 2 shape %q", q["peer"], want)
+	}
+	if want := []string{"pdx:orders-pdx-1"}; !reflect.DeepEqual(q["peerPod"], want) {
+		t.Errorf("peerPod values %q, want %q", q["peerPod"], want)
+	}
+
+	// A protocol 2 operator (its parser, frozen as released) records the
+	// protocol 3 report instead of rejecting it.
+	v2, ok := parseSidecarReportV2(q)
+	if !ok || v2.Site != "iad" || v2.Fence.State != FenceStateAbsent || len(v2.Peers) != 2 {
+		t.Fatalf("the protocol 2 parser does not accept the protocol 3 encoding: %+v (ok %v)", v2, ok)
+	}
+
+	// The first protocol 3 encoding, a four-part peer value, still parses.
+	four := ActiveSiteQuery("ns", "fg", &in)
+	four.Del("peerPod")
+	four["peer"] = []string{"pdx:fenced:300:orders-pdx-1", "dfw:readOnly:5"}
+	if got, ok := ParseSidecarReport(four); !ok || !reflect.DeepEqual(got, in) {
+		t.Fatalf("four-part peer: got %+v (ok %v)", got, ok)
+	}
+
+	// Two peers of one site get their pods in order.
+	two := SidecarReport{Site: "iad", Protocol: FenceProtocol, Peers: []PeerFenceReport{
+		{Site: "pdx", Pod: "a"}, {Site: "pdx", Pod: "b"}}}
+	if got, ok := ParseSidecarReport(ActiveSiteQuery("ns", "fg", &two)); !ok || got.Peers[0].Pod != "a" || got.Peers[1].Pod != "b" {
+		t.Fatalf("two peers of one site: %+v (ok %v)", got, ok)
 	}
 
 	// A protocol 2 sidecar's request has none of the new parameters.
@@ -130,11 +172,67 @@ func TestSidecarReportProtocol3RoundTrip(t *testing.T) {
 		t.Fatalf("protocol 2 report: %+v (ok %v)", got, ok)
 	}
 
-	bad := ActiveSiteQuery("ns", "fg", &in)
-	bad.Set("terminating", "yes")
-	if _, ok := ParseSidecarReport(bad); ok {
-		t.Error("a malformed terminating value parsed")
+	for name, mutate := range map[string]func(url.Values){
+		"terminating": func(q url.Values) { q.Set("terminating", "yes") },
+		"peerPod":     func(q url.Values) { q.Set("peerPod", "pdx") },
+		"peerPod pod": func(q url.Values) { q.Set("peerPod", "pdx:") },
+	} {
+		bad := ActiveSiteQuery("ns", "fg", &in)
+		mutate(bad)
+		if _, ok := ParseSidecarReport(bad); ok {
+			t.Errorf("a malformed %s value parsed", name)
+		}
 	}
+}
+
+// parseSidecarReportV2 is ParseSidecarReport as protocol 2 released it
+// (origin/main before #389), frozen: the operator a protocol 3 sidecar may
+// report to during a rolling upgrade.
+func parseSidecarReportV2(q url.Values) (SidecarReport, bool) {
+	site := q.Get("site")
+	if site == "" {
+		return SidecarReport{}, false
+	}
+	r := SidecarReport{Site: site}
+	var err error
+	if r.Protocol, err = strconv.Atoi(q.Get("protocol")); err != nil || r.Protocol < 0 {
+		return SidecarReport{}, false
+	}
+	const maxReportMs = math.MaxInt64 / int64(time.Millisecond)
+	if r.ReachableForMs, err = strconv.ParseInt(q.Get("reachableForMs"), 10, 64); err != nil || r.ReachableForMs < 0 {
+		return SidecarReport{}, false
+	}
+	if r.ReachableForMs > maxReportMs {
+		r.ReachableForMs = maxReportMs
+	}
+	r.Fence.State = FenceState(q.Get("fence"))
+	if !validFenceState(r.Fence.State) {
+		return SidecarReport{}, false
+	}
+	if r.Fence.AgeMs, err = strconv.ParseInt(q.Get("fenceAgeMs"), 10, 64); err != nil || r.Fence.AgeMs < 0 {
+		return SidecarReport{}, false
+	}
+	if r.Fence.AgeMs > maxReportMs {
+		r.Fence.AgeMs = maxReportMs
+	}
+	for _, raw := range q["peer"] {
+		parts := strings.Split(raw, ":")
+		if len(parts) != 3 || parts[0] == "" {
+			return SidecarReport{}, false
+		}
+		p := PeerFenceReport{Site: parts[0], Fence: FenceReport{State: FenceState(parts[1])}}
+		if !validFenceState(p.Fence.State) {
+			return SidecarReport{}, false
+		}
+		if p.Fence.AgeMs, err = strconv.ParseInt(parts[2], 10, 64); err != nil || p.Fence.AgeMs < 0 {
+			return SidecarReport{}, false
+		}
+		if p.Fence.AgeMs > maxReportMs {
+			p.Fence.AgeMs = maxReportMs
+		}
+		r.Peers = append(r.Peers, p)
+	}
+	return r, true
 }
 
 // The monitor reports its pod, and its peers' pods, from protocol 3 on.
@@ -163,9 +261,9 @@ func TestReportCarriesPods(t *testing.T) {
 	}
 }
 
-// The operator watch runs only while the operator may need it: MySQL was
-// last seen writable, its latest probe failed, this site is demoted, or the
-// sidecar terminates.
+// The operator watch runs only while the operator may need it: the latest
+// MySQL probe failed, this site is demoted, or the sidecar terminates. A
+// healthy writable primary does not run it.
 func TestOperatorWatchRunsOnlyWhenNeeded(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -174,7 +272,11 @@ func TestOperatorWatchRunsOnlyWhenNeeded(t *testing.T) {
 	}{
 		{"read-only replica", func(r *fenceRig) { r.fm.observeMySQL(true) }, false},
 		{"nothing observed yet", func(*fenceRig) {}, false},
-		{"writable primary", func(r *fenceRig) { r.fm.observeMySQL(false) }, true},
+		{"healthy writable primary", func(r *fenceRig) { r.fm.observeMySQL(false) }, false},
+		{"writable primary whose probe failed", func(r *fenceRig) {
+			r.fm.observeMySQL(false)
+			r.fm.noteProbeFailed(context.DeadlineExceeded)
+		}, true},
 		{"probe failed", func(r *fenceRig) {
 			r.fm.observeMySQL(true)
 			r.fm.noteProbeFailed(errors.New("refused"))
@@ -221,7 +323,8 @@ func TestOperatorWatchLeavesTheTickAlone(t *testing.T) {
 	rig := newFenceRig(t)
 	rig.setOperator(activeIs("iad"))
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
-	rig.tick() // writable primary; the operator answered
+	rig.tick()                                       // writable primary; the operator answered
+	rig.fm.noteProbeFailed(context.DeadlineExceeded) // the watch runs
 	rig.fm.operatorAnswered, rig.fm.operatorActiveSite, rig.fm.operatorDemote = true, "sentinel", "sentinel"
 	rig.fm.mu.Lock()
 	lastOK, reachable, since := rig.fm.lastBloodravenOK, rig.fm.operatorReachable, rig.fm.reachableSince
@@ -304,48 +407,134 @@ func (g *gatedOperator) set(a ActiveSiteAnswer) {
 
 // The tick's request is sent before the operator publishes the demotion and
 // answered after the watch applied it. The tick's older answer must not
-// erase the newer demotion.
+// erase the newer demotion, and must not count as this tick's operator
+// answer: with the safety net armed it would clear the fence of a demoted
+// site.
 func TestAnOlderTickAnswerCannotEraseANewerDemotion(t *testing.T) {
-	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
-	db := &netMysql{}
-	op := &gatedOperator{answer: *activeIs("iad"), gate: make(chan struct{}), received: make(chan struct{})}
-	fm := newTopologyFencingMonitor(db, clk, &TopologyCache{}, []routingRoute{
-		{"/active-site", op.handle},
-		{"/peer/ping", jsonResponse(http.StatusOK, PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})},
-	})
-	fm.SeedStartupGrace(clk.Now())
-	fm.observeMySQL(false)
+	for _, safetyNet := range []bool{false, true} {
+		t.Run(fmt.Sprintf("safetyNet=%v", safetyNet), func(t *testing.T) {
+			clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+			db := &netMysql{}
+			op := &gatedOperator{answer: *activeIs("iad"), gate: make(chan struct{}), received: make(chan struct{})}
+			fm := newTopologyFencingMonitor(db, clk, &TopologyCache{}, []routingRoute{
+				{"/active-site", op.handle},
+				{"/peer/ping", jsonResponse(http.StatusOK, PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})},
+			})
+			fm.SeedStartupGrace(clk.Now())
+			if safetyNet {
+				// The startup fence held but the operator's word that this
+				// site is active did not arrive: super_read_only stays until
+				// it does.
+				db.readOnly, db.superReadOnly = true, true
+				fm.WithSafetyNet(db).ArmSafetyNet()
+			} else {
+				fm.observeMySQL(false)
+			}
+			fm.noteProbeFailed(context.DeadlineExceeded) // the watch runs
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		fm.Check(context.Background())
-	}()
-	<-op.received // the tick's request is in flight, answered "iad active"
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				fm.Check(context.Background())
+			}()
+			<-op.received // the tick's request is in flight, answered "iad active"
 
-	op.set(*demoteIad("t1"))
-	fm.OperatorWatchCheck(context.Background())
-	if got := fm.topology.Snapshot(); got.Demote != "iad" {
-		t.Fatalf("the watch did not apply the demotion: %+v", got)
-	}
-	close(op.gate)
-	<-done
+			op.set(*demoteIad("t1"))
+			fm.OperatorWatchCheck(context.Background())
+			if got := fm.topology.Snapshot(); got.Demote != "iad" {
+				t.Fatalf("the watch did not apply the demotion: %+v", got)
+			}
+			close(op.gate)
+			<-done
 
-	got := fm.topology.Snapshot()
-	if got.Demote != "iad" || got.DemoteToken != "t1" {
-		t.Fatalf("the tick's older answer erased the newer demotion: %+v", got)
+			got := fm.topology.Snapshot()
+			if got.Demote != "iad" || got.DemoteToken != "t1" {
+				t.Fatalf("the tick's older answer erased the newer demotion: %+v", got)
+			}
+			if fm.operatorAnswered {
+				t.Error("the stale answer counted as this tick's operator answer")
+			}
+			if !db.superReadOnly || db.clears != 0 {
+				t.Errorf("super_read_only %v after %d clears: the demoted site must stay fenced", db.superReadOnly, db.clears)
+			}
+		})
 	}
-	if !db.superReadOnly {
-		t.Error("the tick did not fence on the demotion the watch learned")
-	}
+}
 
-	// The ordering is by request, whatever the cache holds: an answer to a
-	// later request replaces it.
-	if fm.applyOperatorAnswer(1, *activeIs("iad"), clk.Now(), false) {
-		t.Error("an answer to the first request was applied after a later one")
+// Request order approximates the order the operator served them in: the
+// watch's request may be served after the demotion was published and a later
+// tick request before it. An answer without the demotion clears it only if
+// its request was sent after the demotion was learned.
+func TestADemotionLessAnswerSentBeforeLearningCannotClearIt(t *testing.T) {
+	rig := newFenceRig(t)
+	watchSeq := rig.fm.nextViewSeq()
+	tickSeq := rig.fm.nextViewSeq()
+	if !rig.fm.applyOperatorAnswer(watchSeq, *demoteIad("t1"), rig.clk.Now(), true) {
+		t.Fatal("the watch's demotion was not applied")
 	}
-	if !fm.applyOperatorAnswer(fm.nextViewSeq(), *activeIs("iad"), clk.Now(), false) {
-		t.Error("an answer to a later request was not applied")
+	if rig.fm.applyOperatorAnswer(tickSeq, *activeIs("iad"), rig.clk.Now(), false) {
+		t.Fatal("an answer to a request sent before the demotion was learned cleared it")
+	}
+	if got := rig.fm.topology.Snapshot(); got.DemoteToken != "t1" {
+		t.Fatalf("view %+v, want the demotion t1", got)
+	}
+	// A newer publication is not blocked.
+	if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *demoteIad("t2"), rig.clk.Now(), false) {
+		t.Fatal("a new publication was not applied")
+	}
+	// A withdrawal the operator served after the monitor knew is applied.
+	if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *activeIs("iad"), rig.clk.Now(), false) {
+		t.Fatal("a withdrawal sent after the demotion was learned was not applied")
+	}
+	if got := rig.fm.topology.Snapshot(); got.Demote != "" {
+		t.Fatalf("view %+v after the withdrawal", got)
+	}
+}
+
+// The safety net re-checks, under the write lock, that no demotion of this
+// site arrived since the tick's answer before it clears super_read_only.
+func TestSafetyNetDoesNotClearAfterADemotionArrived(t *testing.T) {
+	rig := newFenceRig(t)
+	rig.db.readOnly, rig.db.superReadOnly = true, true
+	rig.fm.WithSafetyNet(rig.db).ArmSafetyNet()
+	// The tick's answer named this site active; the watch then applied a
+	// demotion.
+	rig.fm.operatorAnswered, rig.fm.operatorActiveSite, rig.fm.operatorDemote = true, "iad", ""
+	rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *demoteIad("t1"), rig.clk.Now(), true)
+	rig.fm.resolveSafetyNet(context.Background(), true)
+	if rig.db.clears != 0 || !rig.db.superReadOnly {
+		t.Fatal("the safety net cleared super_read_only on a site a demotion just reached")
+	}
+	if !rig.fm.SafetyNetPending() {
+		t.Error("the safety net was disarmed without a decision")
+	}
+}
+
+// A peer must hold and relay a demotion of another site that its watch
+// received: the operator counts the demotion as served to it, and a peer
+// that does not relay it would go on attesting an operator outage to the
+// old primary.
+func TestOperatorWatchRelaysADemotionOfAnotherSite(t *testing.T) {
+	rig := newFenceRig(t) // this sidecar is iad, a peer of the demoted pdx
+	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: false})
+	rig.setOperator(nil)
+	rig.tick() // its tick cannot reach the operator
+	rig.fm.noteProbeFailed(errors.New("refused"))
+
+	rig.setOperator(&ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t9", Protocol: FenceProtocol})
+	rig.watch()
+	ping := rig.fm.PeerPing()
+	if ping.View == nil || ping.View.Demote != "pdx" || ping.View.DemoteToken != "t9" {
+		t.Fatalf("PeerPing view %+v: the demotion of pdx is not relayed", ping.View)
+	}
+	if ping.OperatorReachable {
+		t.Error("the watch changed what the tick reports of the operator's reachability")
+	}
+	// The same publication again is not re-applied.
+	at := rig.fm.topology.Snapshot().ObservedAt
+	rig.watch()
+	if !rig.fm.topology.Snapshot().ObservedAt.Equal(at) {
+		t.Error("the same demotion of another site was re-applied")
 	}
 }
 
@@ -431,7 +620,8 @@ func TestDemotionFenceIsReportedWithItsToken(t *testing.T) {
 	rig.fm.WithPod(testPod)
 	rig.setOperator(activeIs("iad"))
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
-	rig.tick() // writable primary
+	rig.tick()                                    // writable primary
+	rig.fm.noteProbeFailed(errors.New("refused")) // the watch runs
 
 	rig.setOperator(demoteIad("t1"))
 	rig.watch() // the watch learns the demotion
@@ -492,6 +682,7 @@ func TestWatchdogWakesOnALearnedDemotion(t *testing.T) {
 	})
 	fm.SeedStartupGrace(clk.Now())
 	fm.observeMySQL(false)
+	fm.noteProbeFailed(errors.New("refused")) // the watch runs
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -575,6 +766,9 @@ func TestKilledMySQLDThatRestartsIsNotKilledAgain(t *testing.T) {
 		{"restarted with a reused pid", MySQLDProcess{PID: 100, StartTime: 9000}, FenceStateKilled, 1},
 		// The killed process is still listed: no proof, killed again.
 		{"killed process survives", MySQLDProcess{PID: 100, StartTime: 5000}, FenceStateUnknown, 2},
+		// Its start time cannot be read: the same pid counts as the same
+		// process, not a restart.
+		{"same pid, start time unknown", MySQLDProcess{PID: 100}, FenceStateUnknown, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newFenceRig(t)
@@ -611,5 +805,87 @@ func TestKilledMySQLDThatRestartsIsNotKilledAgain(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSameProcessWithUnknownStartTime(t *testing.T) {
+	killed := []MySQLDProcess{{PID: 7, StartTime: 100}, {PID: 8}}
+	for _, tc := range []struct {
+		p    MySQLDProcess
+		same bool
+	}{
+		{MySQLDProcess{PID: 7, StartTime: 100}, true},
+		{MySQLDProcess{PID: 7, StartTime: 200}, false},
+		{MySQLDProcess{PID: 7}, true},
+		{MySQLDProcess{PID: 8, StartTime: 300}, true},
+		{MySQLDProcess{PID: 9, StartTime: 100}, false},
+	} {
+		if got := !noneKilled([]MySQLDProcess{tc.p}, killed); got != tc.same {
+			t.Errorf("%+v counted as a killed process: %v, want %v", tc.p, got, tc.same)
+		}
+	}
+}
+
+// A fence from before the demotion is re-read once the demotion is learned.
+// If the operator promoted this site since (super_read_only=OFF) or mysqld
+// hung, the stale fence must not keep the watchdog disarmed.
+func TestStaleFenceIsReconfirmedOnDemotion(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		hung      bool
+		wantSets  int
+		wantKills int
+		wantState FenceState
+	}{
+		{"promoted and writable", false, 1, 0, FenceStateFenced},
+		{"promoted, then hung", true, 0, 1, FenceStateKilled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newFenceRig(t)
+			killer := &recordingKiller{n: 1}
+			rig.fm.WithKiller(killer)
+			rig.db.readOnly, rig.db.superReadOnly = true, true
+			rig.fm.noteFenceState(FenceStateFenced) // self-fenced earlier
+
+			// The operator promoted this site; no tick has seen it yet.
+			rig.db.readOnly, rig.db.superReadOnly = false, false
+			if tc.hung {
+				rig.db.down, rig.db.downErr = true, fmt.Errorf("query: %w", context.DeadlineExceeded)
+			}
+			rig.clk.Advance(time.Second)
+			rig.fm.topology.SetView(TopologySnapshot{Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
+			rig.clk.Advance(time.Second)
+			rig.fm.WatchdogCheck(context.Background())
+			if rig.db.sets != tc.wantSets || killer.calls != tc.wantKills {
+				t.Fatalf("fence writes %d, kills %d; want %d, %d", rig.db.sets, killer.calls, tc.wantSets, tc.wantKills)
+			}
+			r := rig.fm.Report()
+			if r.Fence.State != tc.wantState || r.DemoteToken != "t1" {
+				t.Fatalf("report %+v: want %s with token t1", r, tc.wantState)
+			}
+		})
+	}
+}
+
+// A kill confirmed again by a /proc scan wakes the watch, so the proof
+// reaches the operator at once.
+func TestRecheckGoneWakesTheWatch(t *testing.T) {
+	rig := newFenceRig(t)
+	procs := &procTable{procs: []MySQLDProcess{{PID: 1, StartTime: 1}}}
+	rig.fm.WithKiller(procs)
+	rig.fm.observeMySQL(false)
+	rig.fm.topology.SetView(TopologySnapshot{Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
+	rig.db.down = true
+	rig.fm.WatchdogCheck(context.Background()) // killed
+	select {
+	case <-rig.fm.watchWake:
+	default:
+	}
+	rig.clk.Advance(time.Second)
+	rig.fm.recheckGone()
+	select {
+	case <-rig.fm.watchWake:
+	default:
+		t.Fatal("a re-confirmed kill did not wake the operator watch")
 	}
 }

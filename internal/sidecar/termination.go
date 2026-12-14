@@ -9,8 +9,10 @@ import (
 
 const (
 	// terminatingKillAfter is how long after SIGTERM a mysqld that was
-	// writable at SIGTERM may keep running before the sidecar kills it.
-	// mysqld receives the same SIGTERM; one that has not exited by then is
+	// writable at SIGTERM may keep running before the sidecar kills it, if
+	// it also stopped answering or this site is demoted
+	// (terminationKillDueLocked). When the pod is deleted mysqld receives the
+	// same SIGTERM; one that has not exited by then and does not answer is
 	// stuck behind a session or I/O, and the failover away from this pod
 	// waits for it to stop.
 	terminatingKillAfter = 5 * time.Second
@@ -50,7 +52,8 @@ type terminationState struct {
 	// killed once it did.
 	killTried bool
 	killed    bool
-	// gone is whether the latest check found no mysqld process.
+	// gone is whether the latest scan since SIGTERM found no mysqld
+	// process. Until one has, reports do not claim mysqld stopped.
 	gone bool
 	// goneReported is set once a request carried a report that mysqld
 	// stopped (Terminating with absent or killed).
@@ -70,15 +73,20 @@ type terminationState struct {
 // that can still fence or kill its mysqld and prove it stopped. From now on
 // every report says Terminating. The operator watch runs every second and:
 //
-//   - kills mysqld if MySQL may have been writable at SIGTERM and a mysqld
-//     process still runs terminatingKillAfter later;
-//   - once no mysqld process runs, reports absent (or killed) with
-//     Terminating, which the operator takes as proof that this pod's mysqld
-//     stopped for good;
-//   - ends (TerminationDone) when the operator acknowledges that report, or
-//     answers without protocol 3, or, if MySQL was not writable at SIGTERM,
-//     after one attempt to report it; and in any case after
-//     terminationLingerCap.
+//   - kills mysqld if MySQL may have been writable at SIGTERM, a mysqld
+//     process still runs terminatingKillAfter later, and either its latest
+//     probe failed with none answered since or this site is demoted and not
+//     fenced. A mysqld that answers is never killed for the termination:
+//     only the sidecar may be restarting (a liveness failure), and a healthy
+//     primary must not be crashed for it;
+//   - once a scan after SIGTERM finds no mysqld process, reports absent (or
+//     killed) with Terminating, which the operator takes as proof that this
+//     pod's mysqld stopped for good. A killed or absent state from before
+//     SIGTERM is not reported as that proof;
+//   - ends (TerminationDone) when, with no mysqld running, the operator
+//     acknowledges that report, or answers without protocol 3, or, if MySQL
+//     was not writable at SIGTERM, after one attempt to report it; and in
+//     any case after terminationLingerCap.
 //
 // Without an operator lease (no operator or no site identity) or a killer
 // that can see mysqld's processes, nothing can be proven, and it ends at
@@ -92,6 +100,11 @@ func (f *FencingMonitor) BeginTermination() {
 	}
 	f.term = terminationState{active: true, start: now, wasWritable: f.lastSeenWritable || f.killArmed}
 	wasWritable := f.term.wasWritable
+	// A kill or absence from before SIGTERM may have been followed by a
+	// restarted mysqld; it is no evidence that mysqld stopped for good.
+	if isGone(f.fenceState) {
+		f.fenceState, f.fenceStateAt = FenceStateUnknown, time.Time{}
+	}
 	f.mu.Unlock()
 
 	f.logger.Info("sidecar terminating: fencing continues until mysqld stops",
@@ -150,14 +163,15 @@ func (f *FencingMonitor) noteTerminationReport(s sentReport) {
 }
 
 // noteTerminationAnswer records what an operator answer says about this
-// sidecar's termination.
-func (f *FencingMonitor) noteTerminationAnswer(a ActiveSiteAnswer) {
+// sidecar's termination. An acknowledgement counts only as the answer to a
+// request that reported mysqld stopped, while no mysqld has been seen since.
+func (f *FencingMonitor) noteTerminationAnswer(s sentReport, a ActiveSiteAnswer) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.term.active {
 		return
 	}
-	if f.pod != "" && a.AckTerminated == f.pod {
+	if f.pod != "" && a.AckTerminated == f.pod && s.report.Terminating && isGone(s.report.Fence.State) && f.term.gone {
 		f.term.acked = true
 	}
 	if a.Protocol < FenceProtocolPodEvidence {
@@ -191,7 +205,10 @@ func (f *FencingMonitor) terminationStep() bool {
 		return true
 	}
 	running, err := checker.MySQLDRunning()
-	if err == nil && running && t.wasWritable && !t.killTried && now.Sub(t.start) >= terminatingKillAfter {
+	f.mu.Lock()
+	killDue := f.terminationKillDueLocked()
+	f.mu.Unlock()
+	if err == nil && running && t.wasWritable && !t.killTried && now.Sub(t.start) >= terminatingKillAfter && killDue {
 		f.killForTermination(now.Sub(t.start))
 		running, err = checker.MySQLDRunning()
 	}
@@ -199,6 +216,11 @@ func (f *FencingMonitor) terminationStep() bool {
 	f.mu.Lock()
 	wasGone := f.term.gone
 	f.term.gone = gone
+	if !gone {
+		// A mysqld runs (again), or absence cannot be verified: what was
+		// reported or acknowledged before does not stand.
+		f.term.goneReported, f.term.acked = false, false
+	}
 	state := f.fenceState
 	if gone {
 		// No mysqld runs, and the container is not restarted while the
@@ -222,7 +244,7 @@ func (f *FencingMonitor) terminationStep() bool {
 	if gone && !wasGone {
 		f.logger.Info("sidecar terminating: mysqld stopped", "site", f.mySite, "state", state)
 	}
-	if !t.goneReported {
+	if !t.gone || !t.goneReported {
 		return false
 	}
 	switch {
@@ -236,6 +258,15 @@ func (f *FencingMonitor) terminationStep() bool {
 		return false
 	}
 	return true
+}
+
+// terminationKillDueLocked reports whether a mysqld still running after
+// SIGTERM may be killed: its latest probe failed and none answered since
+// (it is hung, or stuck in its shutdown), or the operator demotes this site
+// and the fence is not proven. A mysqld that answers and is not demoted is
+// left alone: the SIGTERM may have been for the sidecar only.
+func (f *FencingMonitor) terminationKillDueLocked() bool {
+	return f.probeFailed || (f.demoteKnown && !f.fenceState.Proves())
 }
 
 // killForTermination kills a mysqld still running terminatingKillAfter

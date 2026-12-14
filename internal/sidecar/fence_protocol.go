@@ -33,7 +33,9 @@ import (
 //
 //   - every report names the sidecar's pod (SidecarReport.Pod,
 //     PeerFenceReport.Pod), so the operator can tell an old primary's pod
-//     from its replacement;
+//     from its replacement. Peer pods travel in their own parameter
+//     (peerPod=<site>:<pod>), not in the peer value, whose three-part shape
+//     a version 2 operator requires of every report it records;
 //   - a demotion carries a token (ActiveSiteAnswer.DemoteToken) that the
 //     sidecar echoes with a fence it confirmed after learning that demotion
 //     (SidecarReport.DemoteToken), which proves the order without the
@@ -239,6 +241,7 @@ const (
 	queryFenceAgeMs = "fenceAgeMs"
 	queryPeer       = "peer"
 	queryPod        = "pod"
+	queryPeerPod    = "peerPod"
 	queryToken      = "demoteToken"
 	queryTerminate  = "terminating"
 )
@@ -256,12 +259,14 @@ func ActiveSiteQuery(namespace, group string, r *SidecarReport) url.Values {
 	q.Set(queryReachable, strconv.FormatInt(r.ReachableForMs, 10))
 	q.Set(queryFence, string(r.Fence.State))
 	q.Set(queryFenceAgeMs, strconv.FormatInt(r.Fence.AgeMs, 10))
+	// The peer value keeps the three parts a version 2 operator parses (it
+	// rejects the whole report otherwise); each peer's pod is a separate
+	// peerPod value, in the same order, which it ignores.
 	for _, p := range r.Peers {
-		if p.Pod != "" {
-			q.Add(queryPeer, fmt.Sprintf("%s:%s:%d:%s", p.Site, p.Fence.State, p.Fence.AgeMs, p.Pod))
-			continue
-		}
 		q.Add(queryPeer, fmt.Sprintf("%s:%s:%d", p.Site, p.Fence.State, p.Fence.AgeMs))
+		if p.Pod != "" {
+			q.Add(queryPeerPod, p.Site+":"+p.Pod)
+		}
 	}
 	if r.Pod != "" {
 		q.Set(queryPod, r.Pod)
@@ -313,6 +318,7 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 		}
 		p := PeerFenceReport{Site: parts[0], Fence: FenceReport{State: FenceState(parts[1])}}
 		if len(parts) == 4 {
+			// The first protocol 3 encoding; accepted for robustness.
 			p.Pod = parts[3]
 		}
 		if !validFenceState(p.Fence.State) {
@@ -325,6 +331,20 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 			p.Fence.AgeMs = maxReportMs
 		}
 		r.Peers = append(r.Peers, p)
+	}
+	// Each peerPod names the pod of the first peer of its site that has
+	// none yet (peerPod values follow the peer values' order).
+	for _, raw := range q[queryPeerPod] {
+		site, pod, ok := strings.Cut(raw, ":")
+		if !ok || site == "" || pod == "" {
+			return SidecarReport{}, false
+		}
+		for i := range r.Peers {
+			if r.Peers[i].Site == site && r.Peers[i].Pod == "" {
+				r.Peers[i].Pod = pod
+				break
+			}
+		}
 	}
 	r.Pod = q.Get(queryPod)
 	r.DemoteToken = q.Get(queryToken)

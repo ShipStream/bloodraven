@@ -18,3 +18,6 @@ func sigkill(pid int) error {
 	}
 	return err
 }
+
+// isESRCH reports a /proc read of a process that no longer exists.
+func isESRCH(err error) bool { return errors.Is(err, syscall.ESRCH) }
