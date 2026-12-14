@@ -264,7 +264,7 @@ func (tm *TopologyManager) SidecarActiveSite(report *sidecar.SidecarReport) side
 	demote := tm.currentDemotionLocked(now, active)
 	if known {
 		tm.recordSidecarReportLocked(now, report, demote, knownPeers)
-		if demote != "" && report.Protocol < sidecar.FenceProtocol && !tm.fence.legacyContactSince.Equal(tm.fence.intent.since) {
+		if demote != "" && report.Protocol < sidecar.FenceProtocolLease && !tm.fence.legacyContactSince.Equal(tm.fence.intent.since) {
 			tm.fence.legacyContactSince = tm.fence.intent.since
 		}
 	} else if report == nil && demote != "" && !tm.fence.legacyContactSince.Equal(tm.fence.intent.since) {
@@ -295,7 +295,7 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 	// request was sent, which took at most the request timeout to arrive.
 	// Before protocol 2 nothing is known.
 	c.attestableUntil = now.Add(rtt)
-	if r.Protocol >= sidecar.FenceProtocol {
+	if r.Protocol >= sidecar.FenceProtocolLease {
 		c.attestableUntil = now.Add(rtt - time.Duration(r.ReachableForMs)*time.Millisecond)
 	}
 	c.protocol = r.Protocol
@@ -392,13 +392,13 @@ func (tm *TopologyManager) oldPrimaryFenceProof(site string) fenceProof {
 	// Served the demotion itself: it fences in that tick, plus one check
 	// interval so a live sidecar can report FenceStateFailed on its next
 	// tick before the deadline fires.
-	if c := tm.fence.contacts[site]; c != nil && c.intentSince.Equal(since) && c.protocol >= sidecar.FenceProtocol {
+	if c := tm.fence.contacts[site]; c != nil && c.intentSince.Equal(since) && c.protocol >= sidecar.FenceProtocolLease {
 		consider(c.intentServedAt.Add(2*rtt + budget + timing.CheckInterval))
 	}
 	// Its lease ran out, and no peer can keep it writable by attesting.
 	var attestEnd time.Time
 	for name, c := range tm.fence.contacts {
-		if name == site || c.protocol < sidecar.FenceProtocol || !c.intentSince.Equal(since) {
+		if name == site || c.protocol < sidecar.FenceProtocolLease || !c.intentSince.Equal(since) {
 			continue
 		}
 		if attestEnd.IsZero() || c.intentAttestEnd.Before(attestEnd) {

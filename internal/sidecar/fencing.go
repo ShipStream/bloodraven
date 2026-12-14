@@ -655,7 +655,7 @@ func (f *FencingMonitor) checkPeer(ctx context.Context, addr string, tickStart t
 	}
 
 	var ping PeerPing
-	modern := json.Unmarshal(body, &ping) == nil && ping.Protocol >= FenceProtocol
+	modern := json.Unmarshal(body, &ping) == nil && ping.Protocol >= FenceProtocolLease
 
 	f.mu.Lock()
 	f.lastPeerOK[addr] = f.clock.Now()
@@ -716,7 +716,7 @@ func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent t
 	}
 	view.ObservedAt = observed
 
-	if f.operatorLease() && view.Protocol >= FenceProtocol && view.ActiveSite == f.mySite && view.Demote != f.mySite {
+	if f.operatorLease() && view.Protocol >= FenceProtocolLease && view.ActiveSite == f.mySite && view.Demote != f.mySite {
 		f.mu.Lock()
 		if observed.After(f.lastBloodravenOK) {
 			f.lastBloodravenOK = observed

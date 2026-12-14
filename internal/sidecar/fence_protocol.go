@@ -28,7 +28,31 @@ import (
 // A version 0 peer or operator (one that sends no version) is treated as
 // knowing none of this: its views are never a lease renewal, and its peer
 // answers never count as the operator being down.
-const FenceProtocol = 2
+//
+// Version 3 binds fence evidence to a pod (issue #389):
+//
+//   - every report names the sidecar's pod (SidecarReport.Pod,
+//     PeerFenceReport.Pod), so the operator can tell an old primary's pod
+//     from its replacement;
+//   - a demotion carries a token (ActiveSiteAnswer.DemoteToken) that the
+//     sidecar echoes with a fence it confirmed after learning that demotion
+//     (SidecarReport.DemoteToken), which proves the order without the
+//     request-timeout margin a bare report age needs;
+//   - a sidecar that received SIGTERM reports it (SidecarReport.Terminating)
+//     and, once its pod's mysqld is gone, that it stopped for good; the
+//     operator acknowledges that report (ActiveSiteAnswer.AckTerminated).
+const FenceProtocol = 3
+
+const (
+	// FenceProtocolLease is the first version with the demotion intent,
+	// the operator lease and fence reports (version 2 above). Checks for
+	// those features compare against it, not FenceProtocol, so a version 2
+	// peer or operator keeps them during a rolling upgrade.
+	FenceProtocolLease = 2
+	// FenceProtocolPodEvidence is the first version whose reports carry the
+	// pod, the demotion token and termination (version 3 above).
+	FenceProtocolPodEvidence = 3
+)
 
 const (
 	// watchdogInterval is how often the watchdog evaluates whether mysqld
@@ -138,6 +162,8 @@ type FenceReport struct {
 type PeerPing struct {
 	Protocol int    `json:"protocol"`
 	Site     string `json:"site,omitempty"`
+	// Pod is the peer's pod name (protocol 3); empty before.
+	Pod string `json:"pod,omitempty"`
 	// OperatorReachable is whether this sidecar's latest /active-site
 	// request was answered; true before its first.
 	OperatorReachable bool `json:"operatorReachable"`
@@ -159,11 +185,21 @@ type ActiveSiteAnswer struct {
 	// Protocol is the operator's FenceProtocol; 0 from an operator that
 	// predates it.
 	Protocol int `json:"protocol,omitempty"`
+	// DemoteToken identifies this publication of the demotion (protocol 3):
+	// set exactly when Demote is, and never reused for another publication.
+	// A sidecar echoes it with a fence it confirmed after learning it.
+	DemoteToken string `json:"demoteToken,omitempty"`
+	// AckTerminated names the pod whose termination report the operator
+	// recorded while serving this request (protocol 3). The sidecar of that
+	// pod may stop lingering.
+	AckTerminated string `json:"ackTerminated,omitempty"`
 }
 
 // PeerFenceReport is one peer's fence state as a sidecar relays it.
 type PeerFenceReport struct {
-	Site  string
+	Site string
+	// Pod is the peer's pod name when the peer speaks protocol 3.
+	Pod   string
 	Fence FenceReport
 }
 
@@ -180,6 +216,16 @@ type SidecarReport struct {
 	ReachableForMs int64
 	Fence          FenceReport
 	Peers          []PeerFenceReport
+	// Pod is the sidecar's pod name (protocol 3; MY_POD_NAME).
+	Pod string
+	// DemoteToken is the ActiveSiteAnswer.DemoteToken of a demotion of this
+	// site that the sidecar learned before it last confirmed Fence; set only
+	// when Fence.State.Proves() (protocol 3).
+	DemoteToken string
+	// Terminating is true once the sidecar received SIGTERM (protocol 3).
+	// With Fence.State absent or killed it reports that the pod's mysqld
+	// stopped and the pod will not start it again.
+	Terminating bool
 }
 
 // Query parameters of the /active-site request.
@@ -192,6 +238,9 @@ const (
 	queryFence      = "fence"
 	queryFenceAgeMs = "fenceAgeMs"
 	queryPeer       = "peer"
+	queryPod        = "pod"
+	queryToken      = "demoteToken"
+	queryTerminate  = "terminating"
 )
 
 // ActiveSiteQuery encodes the /active-site request parameters.
@@ -208,7 +257,20 @@ func ActiveSiteQuery(namespace, group string, r *SidecarReport) url.Values {
 	q.Set(queryFence, string(r.Fence.State))
 	q.Set(queryFenceAgeMs, strconv.FormatInt(r.Fence.AgeMs, 10))
 	for _, p := range r.Peers {
+		if p.Pod != "" {
+			q.Add(queryPeer, fmt.Sprintf("%s:%s:%d:%s", p.Site, p.Fence.State, p.Fence.AgeMs, p.Pod))
+			continue
+		}
 		q.Add(queryPeer, fmt.Sprintf("%s:%s:%d", p.Site, p.Fence.State, p.Fence.AgeMs))
+	}
+	if r.Pod != "" {
+		q.Set(queryPod, r.Pod)
+	}
+	if r.DemoteToken != "" {
+		q.Set(queryToken, r.DemoteToken)
+	}
+	if r.Terminating {
+		q.Set(queryTerminate, "1")
 	}
 	return q
 }
@@ -246,10 +308,13 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 	}
 	for _, raw := range q[queryPeer] {
 		parts := strings.Split(raw, ":")
-		if len(parts) != 3 || parts[0] == "" {
+		if (len(parts) != 3 && len(parts) != 4) || parts[0] == "" {
 			return SidecarReport{}, false
 		}
 		p := PeerFenceReport{Site: parts[0], Fence: FenceReport{State: FenceState(parts[1])}}
+		if len(parts) == 4 {
+			p.Pod = parts[3]
+		}
 		if !validFenceState(p.Fence.State) {
 			return SidecarReport{}, false
 		}
@@ -260,6 +325,15 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 			p.Fence.AgeMs = maxReportMs
 		}
 		r.Peers = append(r.Peers, p)
+	}
+	r.Pod = q.Get(queryPod)
+	r.DemoteToken = q.Get(queryToken)
+	switch q.Get(queryTerminate) {
+	case "":
+	case "1":
+		r.Terminating = true
+	default:
+		return SidecarReport{}, false
 	}
 	return r, true
 }
