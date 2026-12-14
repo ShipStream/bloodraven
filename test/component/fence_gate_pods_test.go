@@ -1,0 +1,193 @@
+package component
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/shipstream/bloodraven/internal/clock"
+	"github.com/shipstream/bloodraven/internal/controller"
+	"github.com/shipstream/bloodraven/internal/mysql"
+	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
+)
+
+// The emergency failover's fence gate with fence protocol 3 (issue #389):
+// the old primary's fence is proven from evidence bound to its pods, so a
+// failover whose old primary is gone or killed no longer waits out the
+// operator lease, and a replacement pod's fence never stands in for the
+// pod that may still run. These tests drive the real TopologyManager and
+// FailoverController; sidecar requests go through SidecarActiveSite as the
+// /active-site handler sends them.
+
+// gateTiming is the default sidecar timing of a two-site group.
+var gateTiming = sidecar.NewFenceTiming(20*time.Second, 5*time.Second, 1)
+
+// newFenceGateHarness is a two-site harness, dc1 the writable primary, with
+// the gate on and no anti-flap cooldown.
+func newFenceGateHarness(t *testing.T) *testHarness {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	clk := clock.NewFakeClock(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+	dc1 := &mockMySQL{readOnly: false}
+	dc2 := &mockMySQL{readOnly: true}
+	cfg := controller.TopologyConfig{
+		Name:              "lion",
+		Sites:             defaultTwoSiteConfig(),
+		PollInterval:      int64(2 * time.Second),
+		FailureThreshold:  3,
+		RecoveryThreshold: 2,
+		SidecarFence:      gateTiming,
+	}
+	h := &testHarness{
+		dc1MySQL: dc1,
+		dc2MySQL: dc2,
+		tainter:  newMockTainter(),
+		hub:      platform.NewHub(logger),
+		dns:      &mockDNS{},
+		logger:   logger,
+		clock:    clk,
+	}
+	h.tm = controller.NewTopologyManagerWithClock(cfg, []mysql.Checker{dc1, dc2}, controller.NewFailoverControllerWithClock(logger, clk),
+		nil, nil, controller.BootstrapConfig{}, h.tainter, h.hub, h.dns, logger, clk)
+	h.pollN(2)
+	if got := h.tm.Status().ActiveSite; got != "dc1" {
+		t.Fatalf("active site %q before the fault, want dc1", got)
+	}
+	return h
+}
+
+// ask is one /active-site request of a sidecar.
+func (h *testHarness) ask(site, pod string, state sidecar.FenceState, token string, terminating bool, peers ...sidecar.PeerFenceReport) sidecar.ActiveSiteAnswer {
+	return h.tm.SidecarActiveSite(&sidecar.SidecarReport{
+		Site:           site,
+		Protocol:       sidecar.FenceProtocol,
+		ReachableForMs: time.Hour.Milliseconds(),
+		Fence:          sidecar.FenceReport{State: state},
+		Peers:          peers,
+		Pod:            pod,
+		DemoteToken:    token,
+		Terminating:    terminating,
+	})
+}
+
+// tick advances the fake clock one poll interval and polls.
+func (h *testHarness) tick() {
+	h.clock.Advance(2 * time.Second)
+	h.tm.Poll(context.Background())
+}
+
+func (h *testHarness) dc2Granted() bool { return !h.dc2MySQL.isReadOnly() }
+
+// demoted is the site the operator demotes, as dc2's sidecar learns it.
+func (h *testHarness) demoted() sidecar.ActiveSiteAnswer {
+	return h.ask("dc2", "mysql-dc2-a", sidecar.FenceStateReadOnly, "", false)
+}
+
+// The pod-gone failover (scenarios 01, 09, 12, 23): the old primary's pod
+// was deleted; its sidecar reported mysqld gone during its termination and
+// got the acknowledgement. The promotion follows detection with no gate
+// wait, where it used to wait out the lease (about 30s).
+func TestFenceGatePods_PodGoneFailsOverAtDetection(t *testing.T) {
+	h := newFenceGateHarness(t)
+	if a := h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateAbsent, "", true); a.AckTerminated != "mysql-dc1-a" {
+		t.Fatalf("answer %+v does not acknowledge the termination", a)
+	}
+	h.dc1MySQL.setError(errDown)
+	start := h.clock.Now()
+	for i := 0; i < 5 && !h.dc2Granted(); i++ {
+		h.tick()
+	}
+	if !h.dc2Granted() {
+		t.Fatal("dc2 not promoted within the failure threshold")
+	}
+	if took := h.clock.Now().Sub(start); took > 3*2*time.Second {
+		t.Errorf("the failover took %s, more than detection", took)
+	}
+}
+
+// A hung old primary whose sidecar is alive (scenario 57): the demotion is
+// published when the operator's first probe fails, the sidecar kills
+// mysqld and reports it with the demotion's token, and the report wakes
+// the failover at once, without waiting for the next poll.
+func TestFenceGatePods_SidecarKillWakesTheFailover(t *testing.T) {
+	h := newFenceGateHarness(t)
+	h.dc1MySQL.setError(errDown)
+	for i := 0; i < 5 && h.demoted().Demote == ""; i++ {
+		h.tick()
+	}
+	a := h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateWritable, "", false)
+	if a.Demote != "dc1" || a.DemoteToken == "" {
+		t.Fatalf("answer %+v does not demote dc1 with a token", a)
+	}
+	if h.dc2Granted() {
+		t.Fatal("dc2 promoted before dc1's fence was proven")
+	}
+	h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateKilled, a.DemoteToken, false)
+	start := h.clock.Now()
+	if !h.tm.ServeFenceWakeForSim(context.Background()) {
+		t.Fatal("the proving report did not wake the failover")
+	}
+	if !h.dc2Granted() {
+		t.Fatal("dc2 not promoted by the woken decision")
+	}
+	if !h.clock.Now().Equal(start) {
+		t.Errorf("the woken decision took %s of fake time", h.clock.Now().Sub(start))
+	}
+}
+
+// The replacement pod's fence does not prove the old pod's: the old pod,
+// still writable and heard through its peer, holds the promotion back. Nor
+// does the replacement being served the demotion shorten the gate to that
+// answer's deadline (17s here): only the old pod's lease deadline (from
+// the publication, request timeout plus lease plus fence budget and slack,
+// 30s) lets the failover go ahead without its proof.
+func TestFenceGatePods_ReplacementPodDoesNotProveTheOldOne(t *testing.T) {
+	h := newFenceGateHarness(t)
+	h.dc1MySQL.setError(errDown)
+	var token string
+	for i := 0; i < 5 && token == ""; i++ {
+		h.tick()
+		token = h.demoted().DemoteToken
+	}
+	if token == "" {
+		t.Fatal("no demotion published after dc1 was lost")
+	}
+	published := h.clock.Now()
+	leaseDeadline := published.Add(-2*time.Second + gateTiming.RequestTimeout() + gateTiming.LeaseTimeout + gateTiming.FenceBudget() + 3*time.Second)
+	for h.clock.Now().Before(leaseDeadline.Add(-2 * time.Second)) {
+		// The replacement fenced on the demotion; the old pod still runs
+		// writable, cut off from the operator, and its peer relays it.
+		h.ask("dc1", "mysql-dc1-new", sidecar.FenceStateFenced, token, false)
+		h.ask("dc2", "mysql-dc2-a", sidecar.FenceStateReadOnly, "", false,
+			sidecar.PeerFenceReport{Site: "dc1", Pod: "mysql-dc1-old", Fence: sidecar.FenceReport{State: sidecar.FenceStateWritable}})
+		h.tm.ServeFenceWakeForSim(context.Background())
+		h.tick()
+		if h.dc2Granted() {
+			t.Fatalf("dc2 promoted %s after the demotion while dc1's old pod reports writable", h.clock.Now().Sub(published))
+		}
+	}
+}
+
+// A sidecar that predates protocol 3 (no pod) keeps the earlier rules: its
+// fence report proves the site's fence as before.
+func TestFenceGatePods_Protocol2SidecarKeepsTheSiteRule(t *testing.T) {
+	h := newFenceGateHarness(t)
+	h.dc1MySQL.setError(errDown)
+	for i := 0; i < 5 && h.demoted().Demote == ""; i++ {
+		h.tick()
+	}
+	h.clock.Advance(3 * time.Second)
+	h.tm.SidecarActiveSite(&sidecar.SidecarReport{
+		Site:           "dc1",
+		Protocol:       sidecar.FenceProtocolLease,
+		ReachableForMs: time.Hour.Milliseconds(),
+		Fence:          sidecar.FenceReport{State: sidecar.FenceStateFenced},
+	})
+	h.tick()
+	if !h.dc2Granted() {
+		t.Fatal("dc2 not promoted on a protocol 2 sidecar's fence report")
+	}
+}

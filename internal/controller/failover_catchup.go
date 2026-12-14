@@ -64,6 +64,17 @@ type FailoverOptions struct {
 	// BeforeOldPrimaryRelease runs before a refused failover gives the old
 	// primary its writes back.
 	BeforeOldPrimaryRelease func()
+	// OnOldPrimaryProbeFailed runs when the fence's first probe of the old
+	// primary fails, before the fence write is sent: the topology manager
+	// publishes the demotion there, so the old primary's sidecar starts
+	// fencing while the operator's own write is still outstanding.
+	OnOldPrimaryProbeFailed func()
+	// OnOldPrimaryFenced runs as soon as the operator's own fence holds
+	// (the write landed, or the old primary answers read-only after it
+	// failed), before the catch-up gate: a demotion published for this
+	// old primary is withdrawn there, so its sidecar does not kill a
+	// mysqld the catch-up gate still reads from.
+	OnOldPrimaryFenced func()
 }
 
 // OldPrimaryFenceUnprovenError is an emergency failover held back because
@@ -194,7 +205,10 @@ func (f *FailoverController) sleepCatchUp(ctx context.Context, d time.Duration) 
 // live server: read-only now counts as fenced, and writable now refuses the
 // failover (OldPrimaryNotFencedError). A probe that fails says the old
 // primary is unreachable, and the promotion goes ahead without waiting.
-func (f *FailoverController) fenceOldPrimary(ctx context.Context, oldPrimary mysql.Checker, oldPrimarySite string) (wasWritable, fenced bool, err error) {
+//
+// onProbeFailed, when set, runs once the first probe has failed and before
+// the fence write (FailoverOptions.OnOldPrimaryProbeFailed).
+func (f *FailoverController) fenceOldPrimary(ctx context.Context, oldPrimary mysql.Checker, oldPrimarySite string, onProbeFailed func()) (wasWritable, fenced bool, err error) {
 	var readOnly bool
 	probeErr := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		var err error
@@ -202,6 +216,9 @@ func (f *FailoverController) fenceOldPrimary(ctx context.Context, oldPrimary mys
 		return err
 	})
 	wasWritable = probeErr == nil && !readOnly
+	if probeErr != nil && onProbeFailed != nil {
+		onProbeFailed()
+	}
 	fenceErr := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		return oldPrimary.SetSuperReadOnly(probeCtx, true)
 	})

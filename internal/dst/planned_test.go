@@ -14,11 +14,12 @@ import (
 // 1..2000. The actors draw from a stream of their own (§15.1, D18); this
 // pins that adding them, or any later actor-stream change, leaves every
 // existing seed's fault schedule byte-identical. A deliberate change to the
-// fault generator updates it knowingly. It last changed when the own-loss
-// evidence faults (failedClone, silentWitness) were added; like the binary
-// log rotation faults and the data-directory regress before them, they come
-// from a stream of their own and only add ops, which the OnlyAdd tests pin.
-const scheduleGolden = "cd763dc76dd09d9d8df67ae4017b32ea22cea3add4dfb446651da70d210dc85f"
+// fault generator updates it knowingly. It last changed when the pod faults
+// (terminatePod, ghostPod, issue #389) were added; like the own-loss
+// evidence faults, the binary log rotation faults and the data-directory
+// regress before them, they come from a stream of their own and only add
+// ops, which the OnlyAdd tests pin.
+const scheduleGolden = "52f9e6083c6c2cb288fd391bd7132cb045306a48e6073cc062393acc7ff1589b"
 
 // scheduleGoldenBeforeFlushFaults is the same hash at the commit before the
 // planned-failover actors and the rotation faults existed. The rotation
@@ -49,9 +50,10 @@ func TestGenerateTrial_FlushFaultsOnlyAdd(t *testing.T) {
 				// faults existed (TestGenerateTrial_OwnLossFaultsOnlyAdd).
 				continue
 			}
-			if isOwnLossEvidenceOp(op) {
+			if isOwnLossEvidenceOp(op) || isPodFaultOp(op) {
 				// The same, later still
-				// (TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd).
+				// (TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd,
+				// TestGenerateTrial_PodFaultsOnlyAdd).
 				continue
 			}
 			if op.Kind == OpFailFlush || op.Kind == OpSlowFlush {

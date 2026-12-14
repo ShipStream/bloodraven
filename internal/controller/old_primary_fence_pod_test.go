@@ -1,0 +1,681 @@
+package controller
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/shipstream/bloodraven/internal/sidecar"
+	"github.com/shipstream/bloodraven/internal/state"
+)
+
+// Fence protocol 3 (issue #389): the gate proves the old primary's fence
+// from evidence bound to its pods.
+
+// podReport is one protocol 3 /active-site request from pod of site.
+type podReport struct {
+	site        string
+	pod         string
+	protocol    int
+	state       sidecar.FenceState
+	ageMs       int64
+	token       string
+	terminating bool
+	peers       []sidecar.PeerFenceReport
+}
+
+func (r podReport) ask(tm *TopologyManager) sidecar.ActiveSiteAnswer {
+	protocol := r.protocol
+	if protocol == 0 {
+		protocol = sidecar.FenceProtocol
+	}
+	return tm.SidecarActiveSite(&sidecar.SidecarReport{
+		Site:           r.site,
+		Protocol:       protocol,
+		ReachableForMs: time.Hour.Milliseconds(),
+		Fence:          sidecar.FenceReport{State: r.state, AgeMs: r.ageMs},
+		Peers:          r.peers,
+		Pod:            r.pod,
+		DemoteToken:    r.token,
+		Terminating:    r.terminating,
+	})
+}
+
+// currentToken is the published demotion's token, as dc2's sidecar learns
+// it.
+func currentToken(t *testing.T, tm *TopologyManager) string {
+	t.Helper()
+	a := podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly}.ask(tm)
+	if a.Demote != "dc1" || a.DemoteToken == "" {
+		t.Fatalf("answer %+v does not demote dc1 with a token", a)
+	}
+	return a.DemoteToken
+}
+
+const (
+	oldPod = "mysql-dc1-old"
+	newPod = "mysql-dc1-new"
+)
+
+func TestFenceGate_PodProof(t *testing.T) {
+	type step func(t *testing.T, tm *TopologyManager, token string)
+	report := func(r podReport) step {
+		return func(_ *testing.T, tm *TopologyManager, _ string) { r.ask(tm) }
+	}
+	withToken := func(r podReport) step {
+		return func(_ *testing.T, tm *TopologyManager, token string) { r.token = token; r.ask(tm) }
+	}
+	advance := func(d time.Duration) step {
+		return func(_ *testing.T, tm *TopologyManager, _ string) {
+			tm.clock.(interface{ Advance(time.Duration) }).Advance(d)
+		}
+	}
+	terminated := func(pod string) podReport {
+		return podReport{site: "dc1", pod: pod, state: sidecar.FenceStateAbsent, terminating: true}
+	}
+	fenced := func(pod string) podReport {
+		return podReport{site: "dc1", pod: pod, state: sidecar.FenceStateFenced}
+	}
+	relay := func(pod string, s sidecar.FenceState) podReport {
+		return podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly,
+			peers: []sidecar.PeerFenceReport{{Site: "dc1", Pod: pod, Fence: sidecar.FenceReport{State: s}}}}
+	}
+
+	cases := []struct {
+		name string
+		// before runs before dc1 is lost and the demotion published.
+		before []step
+		steps  []step
+		proven bool
+		reason string
+	}{
+		{
+			name:   "terminated pod",
+			steps:  []step{report(terminated(oldPod))},
+			proven: true,
+			reason: "its pod " + oldPod + " reported mysqld stopped during its termination",
+		},
+		{
+			name:   "termination reported before the demotion",
+			before: []step{report(terminated(oldPod))},
+			proven: true,
+			reason: "its pod " + oldPod + " reported mysqld stopped during its termination",
+		},
+		{
+			name:   "killed during termination",
+			steps:  []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateKilled, terminating: true})},
+			proven: true,
+		},
+		{
+			name:  "terminating but its mysqld still runs",
+			steps: []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFenced, terminating: true})},
+		},
+		{
+			name:   "fenced after it learned this demotion",
+			steps:  []step{withToken(fenced(oldPod))},
+			proven: true,
+			reason: "its sidecar on " + oldPod + " fenced it after the demotion",
+		},
+		{
+			name:  "fenced, no token",
+			steps: []step{report(fenced(oldPod))},
+		},
+		{
+			// The site-keyed timestamp rule, bound to the pod.
+			name:   "fenced, no token, confirmed after the demotion by the request timeout",
+			steps:  []step{advance(3 * time.Second), report(fenced(oldPod))},
+			proven: true,
+			reason: "its sidecar on " + oldPod + " reports it fenced",
+		},
+		{
+			name:   "a peer relays the pod fenced after the demotion",
+			steps:  []step{advance(5 * time.Second), report(relay(oldPod, sidecar.FenceStateFenced))},
+			proven: true,
+			reason: "its sidecar on " + oldPod + " reports it fenced",
+		},
+		{
+			name:  "a peer relays the pod fenced, possibly before the demotion",
+			steps: []step{advance(3 * time.Second), report(relay(oldPod, sidecar.FenceStateFenced))},
+		},
+		{
+			name:  "fenced with a stale token",
+			steps: []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFenced, token: "stale.1.1"})},
+		},
+		{
+			name:   "one pod terminated, its replacement fenced on the demotion",
+			steps:  []step{report(terminated(oldPod)), withToken(fenced(newPod))},
+			proven: true,
+			reason: "its sidecar on " + newPod + " fenced it after the demotion; its pod " + oldPod + " reported mysqld stopped during its termination",
+		},
+		{
+			name: "replacement read-only, nothing from it after the demotion",
+			steps: []step{report(terminated(oldPod)),
+				report(podReport{site: "dc1", pod: newPod, state: sidecar.FenceStateReadOnly})},
+		},
+		{
+			name:  "replacement proves, the old pod is writable",
+			steps: []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateWritable}), withToken(fenced(newPod))},
+		},
+		{
+			name:  "replacement proves, the old pod is heard only through a peer",
+			steps: []step{report(relay(oldPod, sidecar.FenceStateWritable)), withToken(fenced(newPod))},
+		},
+		{
+			name:  "a peer relays the proven pod writable later",
+			steps: []step{withToken(fenced(oldPod)), advance(time.Second), report(relay(oldPod, sidecar.FenceStateWritable))},
+		},
+		{
+			name:   "a peer relays the proven pod fenced",
+			steps:  []step{withToken(fenced(oldPod)), advance(time.Second), report(relay(oldPod, sidecar.FenceStateFenced))},
+			proven: true,
+		},
+		{
+			name: "a container restart reuses the terminated pod's name",
+			steps: []step{report(terminated(oldPod)), advance(time.Second),
+				report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateReadOnly})},
+		},
+		{
+			name: "a restarted container that has no state yet",
+			steps: []step{report(terminated(oldPod)), advance(time.Second),
+				report(podReport{site: "dc1", pod: oldPod})},
+		},
+		{
+			name: "a protocol 2 sidecar of the site is heard in the window",
+			steps: []step{report(terminated(oldPod)),
+				report(podReport{site: "dc1", protocol: sidecar.FenceProtocolLease, state: sidecar.FenceStateFenced})},
+		},
+		{
+			name:  "a protocol 3 report without a pod name",
+			steps: []step{report(terminated(oldPod)), report(podReport{site: "dc1", state: sidecar.FenceStateFenced})},
+		},
+		{
+			name: "a peer relays the site without a pod name",
+			steps: []step{report(terminated(oldPod)), report(podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly,
+				peers: []sidecar.PeerFenceReport{{Site: "dc1", Fence: sidecar.FenceReport{State: sidecar.FenceStateFenced}}}})},
+		},
+		{
+			name: "a request without a report",
+			steps: []step{report(terminated(oldPod)), func(_ *testing.T, tm *TopologyManager, _ string) {
+				tm.SidecarActiveSite(nil)
+			}},
+		},
+		{
+			// The site-keyed rule would take the replacement's fence for
+			// the site's: with protocol 3 pods known it is not applied.
+			name: "site-keyed rule not applied once pods are known",
+			steps: []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateWritable}), advance(3 * time.Second),
+				report(podReport{site: "dc1", pod: newPod, state: sidecar.FenceStateFenced})},
+		},
+		{
+			name: "a pod heard long before the demotion is forgotten",
+			before: []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateWritable}),
+				func(t *testing.T, tm *TopologyManager, _ string) {
+					advance(tm.fenceGateWindow()+time.Minute)(t, tm, "")
+				}},
+			steps:  []step{withToken(fenced(newPod))},
+			proven: true,
+		},
+		{
+			name: "a pod heard within the window before the demotion counts",
+			before: []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateWritable}),
+				func(t *testing.T, tm *TopologyManager, _ string) {
+					advance(tm.fenceGateWindow()-10*time.Second)(t, tm, "")
+				}},
+			steps: []step{withToken(fenced(newPod))},
+		},
+		{
+			name:  "a failure after the token proof",
+			steps: []step{withToken(fenced(oldPod)), advance(time.Second), report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFailed})},
+		},
+		{
+			name:   "a fence older than a later read-only does not prove, a newer one does",
+			steps:  []step{report(podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateReadOnly}), advance(time.Second), withToken(fenced(oldPod))},
+			proven: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, _, _, _ := newGateTopologyManager(t)
+			pollN(tm, 2)
+			for _, s := range tc.before {
+				s(t, tm, "")
+			}
+			tm.publishDemotion("dc1", "dc2")
+			token := currentToken(t, tm)
+			for _, s := range tc.steps {
+				s(t, tm, token)
+			}
+			p := tm.oldPrimaryFenceProof("dc1")
+			if p.proven != tc.proven {
+				t.Fatalf("proof %+v, want proven=%v", p, tc.proven)
+			}
+			if tc.reason != "" && p.reason != tc.reason {
+				t.Errorf("reason %q, want %q", p.reason, tc.reason)
+			}
+		})
+	}
+}
+
+// The answer to a termination report names the pod, so its sidecar stops
+// lingering; no other answer does.
+func TestFenceGate_AcknowledgesTermination(t *testing.T) {
+	tm, _, _, _ := newGateTopologyManager(t)
+	pollN(tm, 2)
+	cases := []struct {
+		r    podReport
+		want string
+	}{
+		{podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true}, oldPod},
+		{podReport{site: "dc1", pod: newPod, state: sidecar.FenceStateKilled, terminating: true}, newPod},
+		{podReport{site: "dc1", pod: "p3", state: sidecar.FenceStateFenced, terminating: true}, ""},
+		{podReport{site: "dc1", pod: "p4", state: sidecar.FenceStateWritable, terminating: true}, ""},
+		{podReport{site: "dc1", pod: "p5", state: sidecar.FenceStateAbsent}, ""},
+		{podReport{site: "dc1", state: sidecar.FenceStateAbsent, terminating: true}, ""},
+		{podReport{site: "ghost", pod: "p6", state: sidecar.FenceStateAbsent, terminating: true}, ""},
+	}
+	for _, tc := range cases {
+		if got := tc.r.ask(tm).AckTerminated; got != tc.want {
+			t.Errorf("report %+v: AckTerminated %q, want %q", tc.r, got, tc.want)
+		}
+	}
+}
+
+// A token is bound to one publication: a proof echoing the token of a
+// withdrawn demotion proves nothing about the next one, and every answer
+// that demotes carries the current one.
+func TestFenceGate_TokenPerPublication(t *testing.T) {
+	tm, _, _, _ := newGateTopologyManager(t)
+	pollN(tm, 2)
+	tm.publishDemotion("dc1", "dc2")
+	first := currentToken(t, tm)
+	tm.publishDemotion("dc1", "dc2")
+	if got := currentToken(t, tm); got != first {
+		t.Fatalf("a refresh changed the token from %q to %q", first, got)
+	}
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFenced, token: first}.ask(tm)
+	if !tm.oldPrimaryFenceProof("dc1").proven {
+		t.Fatal("a fence echoing the current token does not prove it")
+	}
+	tm.withdrawDemotion("dc1", "test")
+	if a := (podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly}).ask(tm); a.Demote != "" || a.DemoteToken != "" {
+		t.Fatalf("answer %+v after the withdrawal", a)
+	}
+	tm.publishDemotion("dc1", "dc2")
+	second := currentToken(t, tm)
+	if second == first {
+		t.Fatal("a new publication reused the token")
+	}
+	if p := tm.oldPrimaryFenceProof("dc1"); p.proven {
+		t.Fatalf("the previous publication's proof proves the new one: %+v", p)
+	}
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFenced, token: first}.ask(tm)
+	if p := tm.oldPrimaryFenceProof("dc1"); p.proven {
+		t.Fatalf("the previous publication's token proves the new one: %+v", p)
+	}
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFenced, token: second}.ask(tm)
+	if p := tm.oldPrimaryFenceProof("dc1"); !p.proven {
+		t.Fatalf("the current token does not prove it: %+v", p)
+	}
+}
+
+// The pods map stays bounded: pods not heard of in the window are pruned,
+// and a site with more pods than tracked turns the pod proof off.
+func TestFenceGate_PodTrackingIsBounded(t *testing.T) {
+	tm, site0, _, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	for i := 0; i < 2*maxPodsPerSite; i++ {
+		podReport{site: "dc1", pod: "p" + string(rune('a'+i%26)) + string(rune('a'+i/26)), state: sidecar.FenceStateReadOnly}.ask(tm)
+	}
+	tm.fence.mu.Lock()
+	n := len(tm.fence.pods["dc1"])
+	tm.fence.mu.Unlock()
+	if n != maxPodsPerSite {
+		t.Fatalf("%d pods tracked, want the bound %d", n, maxPodsPerSite)
+	}
+	clk.Advance(tm.fenceGateWindow() + time.Minute)
+	loseOldPrimary(t, tm, site0, clk)
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
+	tm.fence.mu.Lock()
+	n = len(tm.fence.pods["dc1"])
+	tm.fence.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d pods tracked after the window passed, want 1", n)
+	}
+	if p := tm.oldPrimaryFenceProof("dc1"); !p.proven {
+		t.Fatalf("not proven once the overflow aged out: %+v", p)
+	}
+}
+
+// The gate's deadline still applies when the pod proof does not hold, and
+// a pod that reports itself writable past it blocks, even when another pod
+// of the site reported later.
+func TestFenceGate_PodWritablePastTheDeadlineBlocks(t *testing.T) {
+	tm, site0, _, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	currentToken(t, tm)
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateReadOnly}.ask(tm)
+	// Past every deadline, with the emergency path keeping the demotion.
+	for i := 0; i < 3; i++ {
+		clk.Advance(20 * time.Second)
+		tm.publishDemotion("dc1", "dc2")
+	}
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateWritable}.ask(tm)
+	podReport{site: "dc1", pod: newPod, state: sidecar.FenceStateReadOnly}.ask(tm)
+	if p := tm.oldPrimaryFenceProof("dc1"); !p.blocked {
+		t.Fatalf("proof %+v, want blocked on the old pod's writable report", p)
+	}
+}
+
+// gtidSpy calls onRead before each GTID read of the wrapped server: the
+// catch-up gate starts with one of the fenced old primary.
+type gtidSpy struct {
+	*mockMySQL
+	onRead func()
+}
+
+func (s *gtidSpy) GetGtidExecuted(ctx context.Context) (string, error) {
+	if s.onRead != nil {
+		s.onRead()
+	}
+	return s.mockMySQL.GetGtidExecuted(ctx)
+}
+
+// Issue #389, the pod-gone failover: the old primary's pod reported its
+// termination before the operator lost it, so the failover needs no gate
+// wait at all.
+func TestFenceGate_TerminatedPodFailsOverWithoutWaiting(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
+	loseSite(site0)
+	start := clk.Now()
+	for i := 0; i < 5 && !promoted(site1); i++ {
+		pollFor(tm, clk, tm.cfg.PollIntervalDuration())
+	}
+	if !promoted(site1) {
+		t.Fatalf("dc2 not promoted within the failure threshold; waited until %s", clk.Now())
+	}
+	if waited := clk.Now().Sub(start); waited > time.Second {
+		t.Errorf("failover took %s of fake time", waited)
+	}
+}
+
+// The demotion is published as soon as the first probe of an old primary
+// tracked Unreachable fails, before the fence write, and only then. When
+// the operator's own fence holds, a published demotion is withdrawn before
+// the catch-up gate; a sidecar report arriving during the catch-up (killed,
+// echoing the withdrawn token) then changes nothing: no demotion is served
+// and nothing wakes the gate.
+func TestExecuteWithOptions_EarlyDemotionAndOwnFenceWithdrawal(t *testing.T) {
+	cases := []struct {
+		name        string
+		probeErr    error
+		fenceErr    error
+		readOnly    bool
+		unreachable bool
+		published   bool // a demotion stands from an earlier attempt
+		want        []string
+		wantPending bool // after the failed probe
+	}{
+		{name: "probe and fence fail, tracked unreachable", probeErr: errDown, fenceErr: errDown, unreachable: true,
+			want: []string{"probeFailed"}, wantPending: true},
+		{name: "probe and fence fail, not tracked unreachable", probeErr: errDown, fenceErr: errDown,
+			want: []string{"probeFailed"}},
+		{name: "probe fails, the fence lands", probeErr: errDown, unreachable: true,
+			want: []string{"probeFailed", "fenced", "catchUp"}, wantPending: true},
+		{name: "probe answers, the fence lands", unreachable: true, published: true,
+			want: []string{"fenced", "catchUp"}},
+		{name: "probe answers read-only, the fence fails", fenceErr: errDown, readOnly: true, unreachable: true, published: true,
+			want: []string{"fenced", "catchUp"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, site0, site1, clk := newGateTopologyManager(t)
+			tm.failover.SetCatchUpSleepForSim(func(_ context.Context, d time.Duration) error {
+				clk.Advance(d)
+				return nil
+			})
+			pollN(tm, 2)
+			if tc.unreachable {
+				tm.mu.Lock()
+				tm.sites[0].state = state.StateUnreachable
+				tm.mu.Unlock()
+			}
+			var token string
+			if tc.published {
+				tm.publishDemotion("dc1", "dc2")
+				token = currentToken(t, tm)
+			}
+			site0.mu.Lock()
+			site0.err = tc.probeErr
+			site0.superReadOnlyErr = tc.fenceErr
+			site0.readOnly = tc.readOnly
+			site0.mu.Unlock()
+			var order []string
+			early := tm.earlyDemotionFor("dc1", "dc2")
+			old := &gtidSpy{mockMySQL: site0, onRead: func() {
+				if len(order) > 0 && order[len(order)-1] == "catchUp" {
+					return
+				}
+				order = append(order, "catchUp")
+				a := podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateKilled, token: token}.ask(tm)
+				if a.Demote != "" || a.DemoteToken != "" {
+					t.Errorf("answer %+v demotes during the catch-up", a)
+				}
+			}}
+			_, _ = tm.failover.ExecuteWithOptions(context.Background(), site1, old, "dc2", FailoverOptions{
+				OldPrimarySite: "dc1",
+				OnOldPrimaryProbeFailed: func() {
+					order = append(order, "probeFailed")
+					early()
+					got := tm.demotionPending()
+					if (got == "dc1") != tc.wantPending {
+						t.Errorf("demotion pending %q after the failed probe, want published=%v", got, tc.wantPending)
+					}
+					if got != "" {
+						token = currentToken(t, tm)
+					}
+				},
+				OnOldPrimaryFenced: func() {
+					order = append(order, "fenced")
+					tm.withdrawDemotion("dc1", "the operator fenced the old primary itself")
+				},
+				// Hold an unfenced promotion: only the hooks are under test.
+				OldPrimaryFenceGate: func() fenceProof { return fenceProof{reason: "test"} },
+			})
+			if strings.Join(order, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("hooks %v, want %v", order, tc.want)
+			}
+			if len(tc.want) > 1 {
+				if got := tm.demotionPending(); got != "" {
+					t.Errorf("demotion of %q still published after the operator's own fence", got)
+				}
+				select {
+				case <-tm.fenceWake:
+					t.Error("a report after the withdrawal woke the gate")
+				default:
+				}
+			}
+		})
+	}
+}
+
+// The topology manager withdraws a standing demotion when the old primary
+// answers writable after its fence failed (OldPrimaryNotFencedError): it
+// keeps its writes, and its sidecar must not fence it.
+func TestFenceGate_WithdrawnWhenTheOldPrimaryStaysWritable(t *testing.T) {
+	tm, site0, _, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	// dc1 answers again, writable, and refuses the fence write; the
+	// topology still tracks it Unreachable, so dc2 is still the candidate.
+	site0.mu.Lock()
+	site0.err = nil
+	site0.readOnly = false
+	site0.mu.Unlock()
+	// Its sidecar reported a fence, so the gate lets the attempt go on to
+	// the operator's own fence.
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFenced, token: currentToken(t, tm)}.ask(tm)
+	tm.applyCrossSiteAction(context.Background(), state.EvalCrossSite(tm.observations(), nil))
+	if got := tm.demotionPending(); got != "" {
+		t.Fatalf("demotion of %q still published after the failover was refused over a writable old primary", got)
+	}
+}
+
+// A sidecar's proof wakes the waiting failover at once: no poll interval,
+// and not the gate's own retry time, which lies at the lease deadline.
+func TestFenceGate_WakeDecidesWithoutWaiting(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	token := currentToken(t, tm)
+	// A retry armed later for another reason (a failed attempt's backoff)
+	// keeps the later bound; the gate's own retry stays the reason.
+	tm.mu.Lock()
+	tm.crossSiteRetryNotBefore = clk.Now().Add(time.Minute)
+	tm.mu.Unlock()
+	tm.mu.RLock()
+	reason := tm.crossSiteRetryReason
+	tm.mu.RUnlock()
+	if reason != CrossSiteRetryFenceGate {
+		t.Fatalf("retry armed for %q, want the gate's", reason)
+	}
+	start := clk.Now()
+	ctx := context.Background()
+	if tm.ServeFenceWakeForSim(ctx) {
+		t.Fatal("a wake ran without a proving report")
+	}
+
+	// A report that does not prove the fence wakes nothing.
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateReadOnly}.ask(tm)
+	if tm.ServeFenceWakeForSim(ctx) || promoted(site1) {
+		t.Fatal("a read-only report woke the gate")
+	}
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateKilled, token: token}.ask(tm)
+	if !tm.ServeFenceWakeForSim(ctx) {
+		t.Fatal("the proving report did not wake the gate")
+	}
+	if !promoted(site1) {
+		t.Fatal("dc2 not promoted by the woken decision")
+	}
+	if !clk.Now().Equal(start) {
+		t.Errorf("the woken decision ran %s later", clk.Now().Sub(start))
+	}
+	if got := tm.demotionPending(); got != "" {
+		t.Errorf("demotion of %q still pending after the promotion", got)
+	}
+}
+
+// The wake runs the decision only for a retry the gate armed and once the
+// gate proves the fence.
+func TestFenceGate_WakeOnlyForTheGate(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	token := currentToken(t, tm)
+	// A cooldown armed later is not the gate's retry.
+	tm.armCrossSiteRetryForAfter(CrossSiteRetryCooldown, clk.Now().Add(time.Hour))
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateKilled, token: token}.ask(tm)
+	if tm.ServeFenceWakeForSim(context.Background()) || promoted(site1) {
+		t.Fatal("the wake overrode a cooldown retry")
+	}
+}
+
+// Run takes the wake in its select: the promotion happens with the fake
+// clock standing still.
+func TestFenceGate_RunWakes(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	token := currentToken(t, tm)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tm.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateAbsent, terminating: true, token: token}.ask(tm)
+	deadline := time.Now().Add(10 * time.Second)
+	for !promoted(site1) {
+		if time.Now().After(deadline) {
+			t.Fatal("Run did not promote dc2 on the wake")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Every reason string the pod proof logs names the pods it rests on.
+func TestFenceGate_PodProofReasonNamesEveryPod(t *testing.T) {
+	tm, site0, _, clk := newGateTopologyManager(t)
+	loseOldPrimary(t, tm, site0, clk)
+	token := currentToken(t, tm)
+	podReport{site: "dc1", pod: "b", state: sidecar.FenceStateFenced, token: token}.ask(tm)
+	podReport{site: "dc1", pod: "a", state: sidecar.FenceStateAbsent, terminating: true}.ask(tm)
+	p := tm.oldPrimaryFenceProof("dc1")
+	if !p.proven || !strings.Contains(p.reason, "pod a ") || !strings.Contains(p.reason, "sidecar on b ") || strings.Index(p.reason, "pod a") > strings.Index(p.reason, "on b") {
+		t.Fatalf("proof %+v, want both pods in name order", p)
+	}
+}
+
+// The "served the demotion itself" deadline holds only for pods that were
+// served: a demotion served to the replacement says nothing about the old
+// pod, which then has the lease deadline.
+func TestFenceGate_ServedDeadlinePerPod(t *testing.T) {
+	for _, oldHeard := range []bool{false, true} {
+		tm, _, _, clk := newGateTopologyManager(t)
+		pollN(tm, 2)
+		if oldHeard {
+			podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateWritable}.ask(tm)
+		}
+		tm.publishDemotion("dc1", "dc2")
+		currentToken(t, tm)
+		podReport{site: "dc1", pod: newPod, state: sidecar.FenceStateReadOnly}.ask(tm)
+		served := gateTiming.RequestTimeout()*2 + gateTiming.FenceBudget() + fenceGateSlack + gateTiming.CheckInterval
+		clk.Advance(served + time.Second)
+		tm.publishDemotion("dc1", "dc2")
+		p := tm.oldPrimaryFenceProof("dc1")
+		if p.proven == oldHeard {
+			t.Errorf("old pod heard=%v: proof %+v after the served deadline, want proven=%v", oldHeard, p, !oldHeard)
+		}
+	}
+}
+
+// Wakes come with every proving report (about one a second per sidecar)
+// and most change nothing: they must never hold Run's polls back.
+func TestFenceGate_WakesDoNotHoldPollsBack(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	seq := func() uint64 {
+		tm.mu.RLock()
+		defer tm.mu.RUnlock()
+		return tm.pollSeq
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tm.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for seq() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("Run did not poll")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	base := tm.cfg.PollIntervalDuration()
+	for i := 0; seq() < 2; i++ {
+		if i > 40 || time.Now().After(deadline) {
+			t.Fatalf("no poll after %d half intervals with a wake in each", i)
+		}
+		tm.signalFenceWake()
+		time.Sleep(5 * time.Millisecond)
+		clk.Advance(base / 2)
+		time.Sleep(5 * time.Millisecond)
+	}
+}
