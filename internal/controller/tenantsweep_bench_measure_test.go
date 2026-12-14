@@ -603,6 +603,13 @@ func (o *benchObserver) incomplete(limit int) []string {
 func (o *benchObserver) expectedRelapsed() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	return o.expectedRelapsedLocked()
+}
+
+// expectedRelapsedLocked is expectedRelapsed with o.mu held: stop computes
+// it in the same critical section that closes the window, so a receipt
+// lost between the check and the close cannot go unseen.
+func (o *benchObserver) expectedRelapsedLocked() int {
 	n := 0
 	for name := range o.expected {
 		if _, done := o.done[name]; !done {
@@ -617,18 +624,21 @@ func (o *benchObserver) expectedRelapsed() int {
 
 // benchStatusStats is the observer's account of the window.
 type benchStatusStats struct {
-	Expected              int            `json:"expectedTenants"`
-	Completed             int            `json:"completedTenants"`
-	CompletionP50         float64        `json:"completionP50Seconds"`
-	CompletionP95         float64        `json:"completionP95Seconds"`
-	CompletionP99         float64        `json:"completionP99Seconds"`
-	CompletionMax         float64        `json:"completionMaxSeconds"`
-	LeftReadyUnique       int            `json:"previouslyReadyTenantsThatLeftReady"`
-	ReadyFalseTransitions int            `json:"readyFalseTransitions"`
-	MaxNotReady           int            `json:"maxSimultaneouslyNotReady"`
-	NotReadySeconds       float64        `json:"tenantSecondsNotReady"`
-	NotReadyAtEnd         int            `json:"notReadyAtEnd"`
-	PhaseTransitions      map[string]int `json:"phaseTransitions"`
+	Expected              int     `json:"expectedTenants"`
+	Completed             int     `json:"completedTenants"`
+	CompletionP50         float64 `json:"completionP50Seconds"`
+	CompletionP95         float64 `json:"completionP95Seconds"`
+	CompletionP99         float64 `json:"completionP99Seconds"`
+	CompletionMax         float64 `json:"completionMaxSeconds"`
+	LeftReadyUnique       int     `json:"previouslyReadyTenantsThatLeftReady"`
+	ReadyFalseTransitions int     `json:"readyFalseTransitions"`
+	MaxNotReady           int     `json:"maxSimultaneouslyNotReady"`
+	NotReadySeconds       float64 `json:"tenantSecondsNotReady"`
+	NotReadyAtEnd         int     `json:"notReadyAtEnd"`
+	// RelapsedAtEnd counts expected tenants that completed but whose
+	// latest object no longer met the completion predicate at the close.
+	RelapsedAtEnd    int            `json:"relapsedAtEnd"`
+	PhaseTransitions map[string]int `json:"phaseTransitions"`
 	// ReadyOnSiteLastSeconds is when the last expected tenant first met
 	// the 5f0aca8f harness's predicate (Ready on the target site, receipt
 	// not required); 0 when the scenario has none. ReadyWithoutReceipt
@@ -686,6 +696,7 @@ func (o *benchObserver) stop(end time.Time) benchStatusStats {
 		MaxNotReady:           o.maxNotReady,
 		NotReadySeconds:       notReadyTotal.Seconds(),
 		NotReadyAtEnd:         notReadyAtEnd,
+		RelapsedAtEnd:         o.expectedRelapsedLocked(),
 		PhaseTransitions:      o.phaseTransitions,
 		ReadyWithoutReceipt:   len(readyOnly),
 	}

@@ -1605,8 +1605,9 @@ const (
 	// match its declared state, and the operator re-applied it. The
 	// message names the failed post-conditions (schema, account, password,
 	// password age, limits, restriction, privileges) and the accounts,
-	// never a value. Once per repaired tenant per primary; a lossy
-	// failover is the usual cause, see the lossy failover playbook.
+	// never a value. Once per repaired tenant per primary, also when the
+	// repair needed a retry; a lossy failover is the usual cause, see the
+	// lossy failover playbook.
 	EventTenantRepairedAfterFailover = "TenantRepairedAfterFailover"
 	// A password contains a backslash and the primary's `sql_mode`
 	// includes `NO_BACKSLASH_ESCAPES`, under which the operator's

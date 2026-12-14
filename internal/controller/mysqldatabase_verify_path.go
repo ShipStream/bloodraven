@@ -28,7 +28,7 @@ import (
 type mdbVerifyState struct {
 	snapshots *tenantSnapshotCache
 	clock     *tenantVerifyClock
-	sweeps    *tenantSweepTracker
+	books     *tenantBooks
 
 	// stop ends the lifetime of the snapshot reads (shutdown).
 	stop context.CancelFunc
@@ -53,7 +53,7 @@ func (r *MysqlDatabaseReconciler) state() *mdbVerifyState {
 			stop:         stop,
 			snapshots:    snapshots,
 			clock:        newTenantVerifyClock(),
-			sweeps:       newTenantSweepTracker(r.now, snapshots.evict),
+			books:        newTenantBooks(r.now, snapshots.evict),
 			unverifiable: make(map[types.UID]string),
 		}
 	})
@@ -82,8 +82,9 @@ func (s *mdbVerifyState) shutdown() {
 // forgetTenant drops a deleted tenant from every in-memory map: its sweep
 // entry (counted in no column), its password-unverifiable mark, its wait
 // counter and its mutation record.
-func (s *mdbVerifyState) forgetTenant(log logr.Logger, tenant types.UID) {
-	s.sweeps.gone(log, tenant)
+func (s *mdbVerifyState) forgetTenant(log logr.Logger, m *v1beta1.MysqlDatabase) {
+	tenant := m.UID
+	s.books.gone(log, m.Namespace, m.Spec.FailoverGroupRef.Name, tenant)
 	s.clock.clearWait(tenant)
 	s.snapshots.forgetTenant(tenant)
 	s.mu.Lock()
@@ -97,10 +98,9 @@ func (s *mdbVerifyState) forgetTenant(log logr.Logger, tenant types.UID) {
 // namespace and name; the snapshot and epoch records are keyed by UID and
 // then expire on their own.
 func (s *mdbVerifyState) forgetGroup(namespace, name string, group types.UID) {
-	s.sweeps.forget(namespace, name, group)
+	s.books.forget(namespace, name, group)
 	if group != "" {
 		s.snapshots.forgetGroup(group)
-		s.clock.forgetGroup(group)
 	}
 	metrics.DeleteMysqlDatabaseGroup(namespace, name)
 }
@@ -170,8 +170,11 @@ type verifyStep struct {
 	mode     fullPathMode
 	findings []string
 	// enabler: this caller's read found partial_revokes OFF and its full
-	// path enables it; the reconcile ends the cache's hold when it ends.
-	enabler bool
+	// path enables it; the reconcile ends the cache's hold (enablerKey,
+	// enablerAttempt) when it ends.
+	enabler        bool
+	enablerKey     tenantSnapshotKey
+	enablerAttempt uint64
 }
 
 func verifyDone(res ctrl.Result, err error) verifyStep {
@@ -192,7 +195,7 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 		// Every tenant that needs verification on the epoch is unverified
 		// until it is resolved, whether or not a snapshot gets read: one
 		// waiting on an unsettled authority is counted too.
-		st.sweeps.enter(logger, fg.Namespace, fg.Name, fg.UID, a.epoch, mdb.UID)
+		st.books.seed(logger, fg.Namespace, fg.Name, fg.UID, newAuthorityToken(fg, a.epoch), mdb.UID)
 	}
 	if !a.settled || pause != "" {
 		cause := a.why
@@ -212,7 +215,7 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 	// policy can refuse.
 	snap, ran, err := st.snapshots.getAfter(ctx, key, st.snapshots.mutatedAt(mdb.UID), func(fctx context.Context) (*tenantSnapshot, error) {
 		return r.readGroupSnapshot(fctx, fg, a, r.now, func(c *tenantSnapshotCohort) {
-			st.sweeps.seed(logger, fg.Namespace, fg.Name, fg.UID, a.epoch, c.stale)
+			st.books.seed(logger, fg.Namespace, fg.Name, fg.UID, newAuthorityToken(fg, a.epoch), c.stale...)
 		})
 	})
 	switch {
@@ -223,7 +226,10 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 		// This caller read it: its full path's requirePartialRevokes
 		// enables the setting, and the next snapshot sees ON.
 		count("inconclusive")
-		return verifyStep{mode: fullPathInconclusive, enabler: true, findings: []string{"partialRevokes (inconclusive): partial_revokes is OFF on the primary"}}
+		step := verifyStep{mode: fullPathInconclusive, findings: []string{"partialRevokes (inconclusive): partial_revokes is OFF on the primary"}}
+		step.enablerAttempt, step.enabler = st.snapshots.partialRevokesHold(key)
+		step.enablerKey = key
+		return step
 	case err != nil:
 		count("wait")
 		return r.verifyWait(ctx, mdb, fg, a, in, err.Error())
@@ -257,7 +263,7 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 			"database", mdb.Spec.DatabaseName, "group", fg.Name, "site", a.site, "findings", res.findings)
 		// Remembered until the repair succeeds, so a repair that hits
 		// weather first is still announced (and counted) when it lands.
-		st.sweeps.markDrift(logger, fg.Namespace, fg.Name, fg.UID, a.epoch, mdb.UID, res.findings)
+		st.books.markDrift(logger, fg.Namespace, fg.Name, fg.UID, newAuthorityToken(fg, a.epoch), mdb.UID, res.findings)
 		return verifyStep{mode: fullPathDrift, findings: res.findings}
 	case verdictInconclusive:
 		logger.V(1).Info("tenant verification inconclusive; re-applying",
@@ -292,7 +298,7 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 	}
 	count("verified")
 	st.clock.clearWait(mdb.UID)
-	st.sweeps.resolve(logger, fg.UID, a.epoch, mdb.UID, sweepVerified)
+	st.books.resolve(logger, fg.UID, a.epoch, mdb.UID, sweepVerified)
 	logger.V(1).Info("tenant verified", "database", mdb.Spec.DatabaseName, "group", fg.Name, "site", a.site, "epoch", a.epoch)
 	return verifyDone(ctrl.Result{}, nil)
 }
@@ -388,11 +394,14 @@ func (r *MysqlDatabaseReconciler) stampVerified(ctx context.Context, mdb *v1beta
 func (r *MysqlDatabaseReconciler) verifyWait(ctx context.Context, mdb *v1beta1.MysqlDatabase, fg *v1beta1.MysqlFailoverGroup, a tenantAuthority, in verifyInputs, cause string) verifyStep {
 	st := r.state()
 	now := r.now()
-	clockKey := a.epoch
-	if clockKey == "" {
-		clockKey = pauseClockKey(fg)
+	tok := newAuthorityToken(fg, a.epoch)
+	var firstSeen time.Time
+	if a.epoch == "" {
+		// A planned write pause (the only wait without an epoch).
+		firstSeen = st.books.pauseFirstSeen(fg.Namespace, fg.Name, fg.UID, pauseKey(fg), tok)
+	} else {
+		firstSeen = st.books.firstSeen(log.FromContext(ctx), fg.Namespace, fg.Name, fg.UID, tok)
 	}
-	firstSeen := st.clock.epochFirstSeen(fg.UID, clockKey, now)
 	anchor := tenantVerificationAnchor(&mdb.Status, a, in.legacy, in.legacySite, firstSeen)
 	overdue, byCeiling := tenantVerificationOverdue(now, anchor, firstSeen, st.snapshots.snapshotAttempted(fg.UID, a.epoch))
 	wait := st.clock.nextWait(mdb.UID)
@@ -409,7 +418,7 @@ func (r *MysqlDatabaseReconciler) verifyWait(ctx context.Context, mdb *v1beta1.M
 			"group", fg.Name, "after", wait, "cause", cause)
 		return verifyDone(ctrl.Result{RequeueAfter: wait}, nil)
 	}
-	st.sweeps.resolve(log.FromContext(ctx), fg.UID, a.epoch, mdb.UID, sweepNotVerified)
+	st.books.resolve(log.FromContext(ctx), fg.UID, a.epoch, mdb.UID, sweepNotVerified)
 	if parked {
 		// Already reported: keep the message (and the status) as it is
 		// rather than rewrite it for every new cause.

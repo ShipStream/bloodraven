@@ -274,8 +274,22 @@ func tenantAuthorityChangedPredicate(now func() time.Time) predicate.Predicate {
 func (r *MysqlDatabaseReconciler) groupWatchPredicate() predicate.Predicate {
 	p := tenantAuthorityChangedPredicate(r.now)
 	return predicate.Funcs{
-		CreateFunc:  p.Create,
-		UpdateFunc:  p.Update,
+		CreateFunc: p.Create,
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			// The watch sees the group's writes in order: a pause that ends
+			// here ends for the books too, so the next pause starts its own
+			// first sight even if it is named like this one.
+			oldFG, okOld := e.ObjectOld.(*v1beta1.MysqlFailoverGroup)
+			newFG, okNew := e.ObjectNew.(*v1beta1.MysqlFailoverGroup)
+			if okOld && okNew {
+				_, _, was := groupPlannedWritePause(oldFG)
+				_, _, is := groupPlannedWritePause(newFG)
+				if was && !is {
+					r.state().books.pauseEnded(newFG.UID, newAuthorityToken(newFG, ""))
+				}
+			}
+			return p.Update(e)
+		},
 		GenericFunc: p.Generic,
 		DeleteFunc: func(e event.DeleteEvent) bool {
 			if fg, ok := e.Object.(*v1beta1.MysqlFailoverGroup); ok {

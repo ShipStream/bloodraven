@@ -40,4 +40,9 @@ func TestBenchObserverJudgesTheFinalState(t *testing.T) {
 	if obs.completed() != 1 || obs.expectedRelapsed() != 1 {
 		t.Fatalf("completed %d relapsed %d: a tenant that lost its receipt must end incorrect", obs.completed(), obs.expectedRelapsed())
 	}
+	// The close judges the state it closes on (round 3): the count is
+	// taken under the same lock that ends the window.
+	if st := obs.stop(time.Now()); st.RelapsedAtEnd != 1 {
+		t.Fatalf("relapsedAtEnd %d, want 1", st.RelapsedAtEnd)
+	}
 }

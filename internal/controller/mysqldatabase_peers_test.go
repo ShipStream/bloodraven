@@ -900,15 +900,15 @@ func TestReceiptObservedSummaryNamesNamespace(t *testing.T) {
 	var seen []map[string]any
 	ctx := logr.NewContext(context.Background(), logr.New(summaryFieldsSink{seen: &seen}))
 	st := r.state()
-	st.sweeps.seed(logr.Discard(), arbNamespace, "main", "g1", "e2", []types.UID{"a", "b"})
-	st.sweeps.markDrift(logr.Discard(), arbNamespace, "main", "g1", "e2", "b", []string{"password: b"})
+	st.books.seed(logr.Discard(), arbNamespace, "main", "g1", tk("e2", 1), "a", "b")
+	st.books.markDrift(logr.Discard(), arbNamespace, "main", "g1", tk("e2", 1), "b", []string{"password: b"})
 	a := peerCR("a", "a_app", func(m *v1beta1.MysqlDatabase) { m.UID = "a"; m.Status.VerifiedEpoch = "e2" })
 	b := peerCR("b", "b_app", func(m *v1beta1.MysqlDatabase) { m.UID = "b"; m.Status.VerifiedEpoch = "e2" })
 	r.observeReceipt(ctx, b)
-	if s := st.sweeps.sweeps["g1"]; !s.pending["b"] || s.drift["b"] == nil {
+	if s := st.books.groups["g1"].sweep; !s.pending["b"] || s.drift["b"] == nil {
 		t.Fatal("the receipt hook resolved a tenant whose repair is unannounced")
 	}
-	st.sweeps.resolve(logr.Discard(), "g1", "e2", "b", sweepRepaired)
+	st.books.resolve(logr.Discard(), "g1", "e2", "b", sweepRepaired)
 	r.observeReceipt(ctx, a)
 	if len(seen) != 1 || seen[0]["namespace"] != arbNamespace {
 		t.Fatalf("summaries %v, want one naming namespace %q", seen, arbNamespace)

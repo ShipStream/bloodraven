@@ -747,6 +747,9 @@ type tenantSnapshotFailure struct {
 	at  time.Time
 	// ttl is how long the failure is held from at.
 	ttl time.Duration
+	// attempt identifies a held errSnapshotPartialRevokesOff's enabling
+	// attempt: only that attempt may end the hold.
+	attempt uint64
 }
 
 // tenantSnapshotStreak counts a group's consecutive mid-stream read
@@ -780,6 +783,7 @@ type tenantSnapshotCache struct {
 	mu        sync.Mutex
 	entries   map[types.UID]*tenantSnapshotEntry
 	failures  map[types.UID]tenantSnapshotFailure
+	attempts  uint64
 	streaks   map[types.UID]tenantSnapshotStreak
 	attempted map[tenantEpochKey]bool
 	// lastMutation is when a full apply last issued a statement for a
@@ -884,6 +888,16 @@ func (c *tenantSnapshotCache) store(key tenantSnapshotKey, snap *tenantSnapshot,
 	now := c.now()
 	c.attempted[tenantEpochKey{group: key.group, epoch: key.epoch}] = true
 	if err != nil {
+		// A read that failed, or found the server contradicting what the
+		// cached snapshot was read under (another server_uuid, read-only,
+		// partial_revokes OFF), leaves no older positive evidence usable
+		// for anyone: the snapshot of the same key (group, epoch, server)
+		// is evicted with it, so no tenant is certified from it after a
+		// newer read said otherwise. (A failure of another key, a late
+		// read of an older epoch, contradicts nothing it certifies.)
+		if e := c.entries[key.group]; e != nil && e.key == key {
+			c.evictLocked(key.group)
+		}
 		var wait *snapshotWaitError
 		switch {
 		case errors.Is(err, errSnapshotTooLarge):
@@ -895,7 +909,8 @@ func (c *tenantSnapshotCache) store(key tenantSnapshotKey, snap *tenantSnapshot,
 			// ran == false and wait (see errSnapshotPartialRevokesOff),
 			// for as long as the enabling reconcile can run: it ends the
 			// hold itself (partialRevokesConfirmed, partialRevokesEnablerDone).
-			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: mysqlDatabaseReconcileBudget}
+			c.attempts++
+			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: mysqlDatabaseReconcileBudget, attempt: c.attempts}
 		case errors.As(err, &wait) && wait.cached:
 			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: c.errTTL}
 		case errors.As(err, &wait):
@@ -973,24 +988,43 @@ func (c *tenantSnapshotCache) evict(group types.UID) {
 // partialRevokesConfirmed drops a held errSnapshotPartialRevokesOff of the
 // group: a reconcile has just confirmed (or enabled) partial_revokes=ON on
 // its primary, so the next caller reads again at once.
-func (c *tenantSnapshotCache) partialRevokesConfirmed(group types.UID) {
+//
+// Only a confirmation on the hold's own key (group, epoch, server) counts:
+// a reconcile bound to an older authority says nothing about the server a
+// newer hold is about.
+func (c *tenantSnapshotCache) partialRevokesConfirmed(key tenantSnapshotKey) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if f, ok := c.failures[group]; ok && errors.Is(f.err, errSnapshotPartialRevokesOff) {
-		delete(c.failures, group)
+	if f, ok := c.failures[key.group]; ok && f.key == key && errors.Is(f.err, errSnapshotPartialRevokesOff) {
+		delete(c.failures, key.group)
 	}
+}
+
+// partialRevokesHold returns the enabling attempt of the hold on key: the
+// caller whose read stored it (ran) asks right after its read, and passes
+// it to partialRevokesEnablerDone. No other read of key can run while the
+// hold stands, and a newer key's hold replaces it (then there is none).
+func (c *tenantSnapshotCache) partialRevokesHold(key tenantSnapshotKey) (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f, ok := c.failures[key.group]; ok && f.key == key && errors.Is(f.err, errSnapshotPartialRevokesOff) {
+		return f.attempt, true
+	}
+	return 0, false
 }
 
 // partialRevokesEnablerDone ends the enabling reconcile's hold. Whatever
 // it achieved, the error is then held only for errTTL from now: a primary
 // that refuses SET GLOBAL partial_revokes is retried by one tenant per
 // errTTL, not one per flight; a confirmed ON has dropped the hold already.
-func (c *tenantSnapshotCache) partialRevokesEnablerDone(group types.UID) {
+// Only the attempt that holds it can end it: an older enabler finishing
+// late does not shorten a newer hold.
+func (c *tenantSnapshotCache) partialRevokesEnablerDone(key tenantSnapshotKey, attempt uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if f, ok := c.failures[group]; ok && errors.Is(f.err, errSnapshotPartialRevokesOff) {
+	if f, ok := c.failures[key.group]; ok && f.key == key && f.attempt == attempt && errors.Is(f.err, errSnapshotPartialRevokesOff) {
 		f.at, f.ttl = c.now(), c.errTTL
-		c.failures[group] = f
+		c.failures[key.group] = f
 	}
 }
 

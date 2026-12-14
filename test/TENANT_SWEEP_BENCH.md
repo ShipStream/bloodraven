@@ -268,8 +268,10 @@ Correctness:
   target server, plus expected tenants that never completed or whose
   latest state no longer met the completion predicate when the window
   closed (not Ready, or Ready without the final receipt; a tenant can
-  count twice). It must be 0. `TestBenchObserverJudgesTheFinalState`
-  (`-tags tenantbench`, no cluster) pins that check.
+  count twice; the latter are also reported as `relapsedAtEnd`, counted
+  in the same step that closes the window). It must be 0.
+  `TestBenchObserverJudgesTheFinalState` (`-tags tenantbench`, no cluster)
+  pins that check.
   The oracle checks the schema and its defaults; for the owner and every
   `users[]` principal an account on exactly the declared hosts, with the
   declared password, exactly the declared privileges and the declared

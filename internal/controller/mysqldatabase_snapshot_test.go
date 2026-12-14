@@ -823,8 +823,16 @@ func TestSnapshotPartialRevokesOffHeldNotCached(t *testing.T) {
 	}); ran || !errors.Is(err, errSnapshotPartialRevokesOff) {
 		t.Fatalf("later flight: ran=%v err=%v, want the held error and no ownership", ran, err)
 	}
-	// Once the owner confirmed ON, the next caller reads at once.
-	c.partialRevokesConfirmed("g1")
+	// A confirmation on another key (an older authority) does not count;
+	// the owner's on its own key does: the next caller reads at once.
+	c.partialRevokesConfirmed(tenantSnapshotKey{group: "g1", epoch: "e0", serverUUID: "u1"})
+	if _, ran, _ := c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) {
+		t.Fatal("another key's confirmation ended the hold")
+		return nil, nil
+	}); ran {
+		t.Fatal("ran")
+	}
+	c.partialRevokesConfirmed(key)
 	if _, ran, err := c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return testSnap(clock), nil }); !ran || err != nil {
 		t.Fatalf("after the owner confirmed ON: ran=%v err=%v", ran, err)
 	}
@@ -840,7 +848,17 @@ func TestSnapshotPartialRevokesOffHeldNotCached(t *testing.T) {
 	if _, ran, err := c.get(context.Background(), key, notRead); ran || !errors.Is(err, errSnapshotPartialRevokesOff) {
 		t.Fatalf("hold ended while the enabler runs: ran=%v err=%v", ran, err)
 	}
-	c.partialRevokesEnablerDone("g1") // the enabler failed (SET GLOBAL refused)
+	attempt, held := c.partialRevokesHold(key)
+	if !held {
+		t.Fatal("no hold")
+	}
+	// An older enabler ending late (another attempt) leaves the hold alone.
+	c.partialRevokesEnablerDone(key, attempt-1)
+	clock.add(tenantSnapshotErrorTTL)
+	if _, ran, _ := c.get(context.Background(), key, notRead); ran {
+		t.Fatal("another attempt's end shortened the hold")
+	}
+	c.partialRevokesEnablerDone(key, attempt) // the enabler failed (SET GLOBAL refused)
 	clock.add(tenantSnapshotErrorTTL - time.Millisecond)
 	if _, ran, _ := c.get(context.Background(), key, notRead); ran {
 		t.Fatal("no short hold after a failed enabler")
@@ -1029,5 +1047,42 @@ func TestSnapshotGetAfterReadsFresh(t *testing.T) {
 	}
 	if s, ran, _ := c.getAfter(context.Background(), key, wrote, fill); s != fresh || ran {
 		t.Fatal("the fresh read was not reused")
+	}
+}
+
+// TestSnapshotFailedRefreshEvictsOlderEvidence (round 3): a cached snapshot
+// exists; a forced refresh (a tenant that wrote since) finds the server
+// contradicting it (another server_uuid, read-only, partial_revokes OFF)
+// or fails. Nothing may then be certified from the older snapshot: another
+// tenant's ordinary lookup gets the failure (a wait), not the old read.
+func TestSnapshotFailedRefreshEvictsOlderEvidence(t *testing.T) {
+	for name, failure := range map[string]error{
+		"server_uuid mismatch": snapshotWait(snapshotOutcomeServerUUIDMismatch, true, "another server"),
+		"read-only":            snapshotWait(snapshotOutcomeReadOnly, true, "read-only"),
+		"partial_revokes off":  errSnapshotPartialRevokesOff,
+		"broke mid-stream":     &snapshotWaitError{outcome: snapshotOutcomeError, err: errors.New("i/o timeout")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+			c, _ := newTestSnapshotCache(clock)
+			key := tenantSnapshotKey{group: "g", epoch: "e", serverUUID: "u"}
+			old, _, err := c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return testSnap(clock), nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			clock.add(2 * time.Second)
+			wrote := clock.now()
+			clock.add(time.Second)
+			if _, ran, _ := c.getAfter(context.Background(), key, wrote, func(context.Context) (*tenantSnapshot, error) { return nil, failure }); !ran {
+				t.Fatal("no refresh")
+			}
+			snap, ran, err := c.get(context.Background(), key, func(context.Context) (*tenantSnapshot, error) { return nil, failure })
+			if snap == old || err == nil {
+				t.Fatalf("another tenant got the older snapshot after a contradicting refresh (ran %v err %v)", ran, err)
+			}
+			if !old.evicted {
+				t.Fatal("the older snapshot was not evicted")
+			}
+		})
 	}
 }

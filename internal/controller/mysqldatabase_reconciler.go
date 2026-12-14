@@ -230,7 +230,7 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 	}
 
 	if !mdb.DeletionTimestamp.IsZero() {
-		r.state().forgetTenant(logger, mdb.UID)
+		r.state().forgetTenant(logger, &mdb)
 		return r.reconcileDelete(ctx, &mdb)
 	}
 
@@ -463,7 +463,7 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 	case skipCurrent:
 		// A tenant seeded into the epoch's sweep from a cohort List that
 		// predates its own receipt resolves here (a no-op otherwise).
-		r.state().sweeps.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepVerified)
+		r.state().books.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepVerified)
 		return ctrl.Result{}, nil
 	case skipVerify:
 		step := r.verifyPath(ctx, &mdb, &fg, authority, plannedMsg, verifyInputs{
@@ -477,7 +477,7 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 		if step.enabler {
 			// Other tenants wait on this reconcile while it enables
 			// partial_revokes; whatever happens, release them when it ends.
-			defer r.state().snapshots.partialRevokesEnablerDone(fg.UID)
+			defer r.state().snapshots.partialRevokesEnablerDone(step.enablerKey, step.enablerAttempt)
 		}
 		// The verdict sends the tenant to the full path, which writes. The
 		// group and the tenant were read before the snapshot, which can
@@ -522,7 +522,7 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 	default:
 		// A tenant whose repair of a proven drift failed transiently comes
 		// back through the apply path; it is still unrepaired.
-		r.state().sweeps.leaveUnlessDrifted(log.FromContext(ctx), mdb.UID)
+		r.state().books.leaveUnlessDrifted(log.FromContext(ctx), mdb.UID)
 		if planned {
 			return r.pending(ctx, &mdb, plannedReason, plannedMsg)
 		}
@@ -618,7 +618,9 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 		r.Recorder.Event(&mdb, corev1.EventTypeWarning, v1beta1.ReasonPartialRevokesOff, message)
 		return r.pending(ctx, &mdb, v1beta1.ReasonPartialRevokesOff, message)
 	}
-	r.state().snapshots.partialRevokesConfirmed(fg.UID)
+	if bound {
+		r.state().snapshots.partialRevokesConfirmed(tenantSnapshotKey{group: fg.UID, epoch: authority.epoch, serverUUID: authority.serverUUID})
+	}
 	r.repairTenantRestrictions(sqlCtx, db, &mdb)
 
 	// Every username this CR's current spec declares, and on which surface.
@@ -930,7 +932,7 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 	// A proven drift is announced by the apply that repaired it, once: in
 	// this reconcile when it was entered from the drift verdict, or in a
 	// later one when the first repair attempt hit weather.
-	findings, repaired := st.sweeps.announceDrift(fg.UID, authority.epoch, mdb.UID)
+	findings, repaired := st.books.announceDrift(fg.UID, authority.epoch, mdb.UID)
 	if !repaired && mode == fullPathDrift {
 		findings, repaired = verifyFindings, true
 	}
@@ -945,11 +947,18 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 		return ctrl.Result{RequeueAfter: st.clock.nextWait(mdb.UID)}, nil
 	}
 	st.clock.clearWait(mdb.UID)
+	// The receipt for the epoch is stamped: the tenant's outcome on it is
+	// final whatever the mode, also for an ordinary apply (a spec or
+	// Secret change) that a cohort List from before its departure may have
+	// put back into the sweep.
 	switch {
+	case !bound:
 	case repaired:
-		st.sweeps.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepRepaired)
+		st.books.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepRepaired)
 	case mode == fullPathInconclusive:
-		st.sweeps.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepInconclusive)
+		st.books.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepInconclusive)
+	default:
+		st.books.resolve(logger, fg.UID, authority.epoch, mdb.UID, sweepApplied)
 	}
 	return ctrl.Result{}, nil
 }
@@ -2990,9 +2999,9 @@ func (r *MysqlDatabaseReconciler) pending(ctx context.Context, mdb *v1beta1.Mysq
 		// Still unverified: stays in the sweep.
 	case v1beta1.ReasonPrimaryUnavailable:
 		// Weather: a drift repair that hit it is still owed.
-		r.state().sweeps.leaveUnlessDrifted(log.FromContext(ctx), mdb.UID)
+		r.state().books.leaveUnlessDrifted(log.FromContext(ctx), mdb.UID)
 	default:
-		r.state().sweeps.leave(log.FromContext(ctx), mdb.UID)
+		r.state().books.leave(log.FromContext(ctx), mdb.UID)
 	}
 	return ctrl.Result{RequeueAfter: pendingRequeueDelay()}, nil
 }
@@ -3035,7 +3044,7 @@ func (r *MysqlDatabaseReconciler) fail(ctx context.Context, mdb *v1beta1.MysqlDa
 		return ctrl.Result{}, err
 	}
 	noteOutcome(ctx, v1beta1.MysqlDatabasePhaseFailed, reason)
-	r.state().sweeps.leave(log.FromContext(ctx), mdb.UID)
+	r.state().books.leave(log.FromContext(ctx), mdb.UID)
 	return ctrl.Result{RequeueAfter: mysqlDatabaseFailedRequeue}, nil
 }
 
@@ -3151,13 +3160,13 @@ func (r *MysqlDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // from here adds it (the log schema documents `namespace` on it).
 func (r *MysqlDatabaseReconciler) observeReceipt(ctx context.Context, m *v1beta1.MysqlDatabase) {
 	logger := log.FromContext(ctx).WithValues("namespace", m.Namespace)
-	r.state().sweeps.observeReceipt(logger, m.Namespace, m.Spec.FailoverGroupRef.Name, m.UID, m.Status.VerifiedEpoch)
+	r.state().books.observeReceipt(logger, m.Namespace, m.Spec.FailoverGroupRef.Name, m.UID, m.Status.VerifiedEpoch)
 }
 
 // tenantGone is the peer watch's deletion hook; see observeReceipt for the
 // logger.
 func (r *MysqlDatabaseReconciler) tenantGone(ctx context.Context, m *v1beta1.MysqlDatabase) {
-	r.state().forgetTenant(log.FromContext(ctx).WithValues("namespace", m.Namespace), m.UID)
+	r.state().forgetTenant(log.FromContext(ctx).WithValues("namespace", m.Namespace), m)
 }
 
 const mdbReservedSecretsIndex = ".mysqldatabase.reservedSecrets"

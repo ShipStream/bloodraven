@@ -677,16 +677,6 @@ func TestTenantVerificationBound(t *testing.T) {
 
 	c := newTenantVerifyClock()
 	c.jitter = func() float64 { return 0.5 }
-	if got := c.epochFirstSeen("g", "e1", now); !got.Equal(now) {
-		t.Fatal(got)
-	}
-	if got := c.epochFirstSeen("g", "e1", now.Add(time.Hour)); !got.Equal(now) {
-		t.Fatal("first sight moved")
-	}
-	c.epochFirstSeen("g", "e2", now.Add(time.Hour))
-	if len(c.firstSeen) != 1 {
-		t.Fatal("older epochs of the group must be forgotten")
-	}
 	var waits []time.Duration
 	for range 6 {
 		waits = append(waits, c.nextWait("t1"))
@@ -704,12 +694,17 @@ func TestTenantVerificationBound(t *testing.T) {
 	}
 }
 
+// tk is an ordered authority token: epoch observed at group revision rv.
+func tk(epoch string, rv uint64) authorityToken {
+	return authorityToken{epoch: epoch, rv: rv, ordered: true}
+}
+
 func TestTenantSweepTracker(t *testing.T) {
 	var drained []string
 	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
-	tr := newTenantSweepTracker(clock.now, func(g types.UID) { drained = append(drained, string(g)) })
+	tr := newTenantBooks(clock.now, func(g types.UID) { drained = append(drained, string(g)) })
 	log := logr.Discard()
-	tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b", "c"})
+	tr.seed(log, "ns", "g", "g1", tk("e1", 10), "a", "b", "c")
 	tr.resolve(log, "g1", "e1", "a", sweepVerified)
 	tr.resolve(log, "g1", "e1", "a", sweepVerified) // twice: no effect
 	tr.resolve(log, "g1", "e0", "b", sweepVerified) // other epoch: no effect
@@ -718,32 +713,32 @@ func TestTenantSweepTracker(t *testing.T) {
 	if len(drained) != 0 {
 		t.Fatal("drained with a not-verified tenant pending")
 	}
-	if s := tr.sweeps["g1"]; s == nil || len(s.pending) != 1 || s.verified != 1 || s.repaired != 1 || len(s.notVerified) != 1 {
-		t.Fatalf("sweep %+v", tr.sweeps["g1"])
+	if s := tr.groups["g1"].sweep; len(s.pending) != 1 || s.verified != 1 || s.repaired != 1 || len(s.notVerified) != 1 {
+		t.Fatalf("sweep %+v", s)
 	}
 	tr.resolve(log, "g1", "e1", "b", sweepVerified)
-	if s := tr.sweeps["g1"]; !slices.Equal(drained, []string{"g1"}) || s == nil || !s.summarized || len(s.pending) != 0 {
+	if s := tr.groups["g1"].sweep; !slices.Equal(drained, []string{"g1"}) || !s.summarized || len(s.pending) != 0 {
 		t.Fatalf("drain: %v %+v", drained, s)
 	}
 	// A newer epoch supersedes an undrained sweep.
-	tr.seed(log, "ns", "g", "g1", "e2", []types.UID{"a"})
-	tr.seed(log, "ns", "g", "g1", "e3", []types.UID{"a", "b"})
-	if s := tr.sweeps["g1"]; s.epoch != "e3" || len(s.pending) != 2 {
-		t.Fatalf("superseded: %+v", s)
+	tr.seed(log, "ns", "g", "g1", tk("e2", 20), "a")
+	tr.seed(log, "ns", "g", "g1", tk("e3", 30), "a", "b")
+	if g := tr.groups["g1"]; g.token.epoch != "e3" || len(g.sweep.pending) != 2 {
+		t.Fatalf("superseded: %+v", g)
 	}
 	tr.resolve(log, "g1", "e3", "a", sweepLeft)
 	tr.resolve(log, "g1", "e3", "b", sweepLeft)
 	if len(drained) != 2 {
 		t.Fatal("tenants that left the sweep must drain it")
 	}
-	tr.seed(log, "ns", "g", "g1", "e4", []types.UID{"a"})
+	tr.seed(log, "ns", "g", "g1", tk("e4", 40), "a")
 	tr.forget("ns", "g", "g1")
-	if tr.sweeps["g1"] != nil {
+	if tr.groups["g1"] != nil {
 		t.Fatal("forget")
 	}
 }
 
-// sweepGauge records what a tracker publishes.
+// sweepGauge records what the books publish.
 type sweepGauge struct {
 	mu   sync.Mutex
 	last map[string]int
@@ -786,6 +781,13 @@ func newCountingLogger() (logr.Logger, *atomic.Int32) {
 	return logr.New(countSummaries{n: n}), n
 }
 
+func newGaugedBooks(clock *vfClock) (*tenantBooks, *sweepGauge) {
+	tr := newTenantBooks(clock.now, nil)
+	g := &sweepGauge{}
+	tr.publish = g.publish
+	return tr, g
+}
+
 // TestTenantSweepTrackerAccounting (V7, V8, V15): a deleted tenant leaves
 // its sweep; a drained epoch is not re-seeded from a lagging cohort and is
 // summarised once; a tenant waiting on an unsettled authority is counted;
@@ -795,12 +797,10 @@ func TestTenantSweepTrackerAccounting(t *testing.T) {
 	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
 
 	t.Run("deleted tenant leaves", func(t *testing.T) {
-		g := &sweepGauge{}
-		tr := newTenantSweepTracker(clock.now, nil)
-		tr.publish = g.publish
+		tr, g := newGaugedBooks(clock)
 		log, summaries := newCountingLogger()
-		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b"})
-		tr.leave(log, "b") // forgetTenant on deletion
+		tr.seed(log, "ns", "g", "g1", tk("e1", 1), "a", "b")
+		tr.gone(log, "ns", "g", "b")
 		tr.resolve(log, "g1", "e1", "a", sweepVerified)
 		if g.get("ns/g") != 0 || summaries.Load() != 1 {
 			t.Fatalf("gauge %d, summaries %d; want 0 and 1", g.get("ns/g"), summaries.Load())
@@ -808,16 +808,14 @@ func TestTenantSweepTrackerAccounting(t *testing.T) {
 	})
 
 	t.Run("drained epoch is not re-seeded", func(t *testing.T) {
-		g := &sweepGauge{}
-		tr := newTenantSweepTracker(clock.now, nil)
-		tr.publish = g.publish
+		tr, g := newGaugedBooks(clock)
 		log, summaries := newCountingLogger()
-		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b"})
+		tr.seed(log, "ns", "g", "g1", tk("e1", 1), "a", "b")
 		tr.resolve(log, "g1", "e1", "a", sweepVerified)
 		tr.resolve(log, "g1", "e1", "b", sweepInconclusive)
 		// A later read of the same epoch from a cache that has not seen
 		// a's and b's receipts yet, plus a new stale tenant c.
-		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b", "c"})
+		tr.seed(log, "ns", "g", "g1", tk("e1", 2), "a", "b", "c")
 		if g.get("ns/g") != 1 {
 			t.Fatalf("gauge %d, want 1 (only c)", g.get("ns/g"))
 		}
@@ -826,7 +824,7 @@ func TestTenantSweepTrackerAccounting(t *testing.T) {
 			t.Fatalf("gauge %d, summaries %d; want 0 and one summary per epoch", g.get("ns/g"), summaries.Load())
 		}
 		// A receipt seen by the peer watch resolves a tenant seeded late.
-		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"d"})
+		tr.seed(log, "ns", "g", "g1", tk("e1", 3), "d")
 		tr.observeReceipt(log, "ns", "g", "d", "e1")
 		if g.get("ns/g") != 0 {
 			t.Fatal("observeReceipt did not resolve")
@@ -834,12 +832,10 @@ func TestTenantSweepTrackerAccounting(t *testing.T) {
 	})
 
 	t.Run("unsettled waits are counted", func(t *testing.T) {
-		g := &sweepGauge{}
-		tr := newTenantSweepTracker(clock.now, nil)
-		tr.publish = g.publish
+		tr, g := newGaugedBooks(clock)
 		log := logr.Discard()
 		for _, uid := range []types.UID{"a", "b", "c", "a"} {
-			tr.enter(log, "ns", "g", "g1", "e1", uid)
+			tr.seed(log, "ns", "g", "g1", tk("e1", 1), uid)
 		}
 		tr.resolve(log, "g1", "e1", "b", sweepNotVerified)
 		if g.get("ns/g") != 3 {
@@ -848,14 +844,12 @@ func TestTenantSweepTrackerAccounting(t *testing.T) {
 	})
 
 	t.Run("drift owed through weather", func(t *testing.T) {
-		g := &sweepGauge{}
-		tr := newTenantSweepTracker(clock.now, nil)
-		tr.publish = g.publish
+		tr, g := newGaugedBooks(clock)
 		log := logr.Discard()
-		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a"})
-		tr.markDrift(log, "ns", "g", "g1", "e1", "a", []string{"password: x"})
+		tr.seed(log, "ns", "g", "g1", tk("e1", 1), "a")
+		tr.markDrift(log, "ns", "g", "g1", tk("e1", 1), "a", []string{"password: x"})
 		tr.leaveUnlessDrifted(log, "a")
-		if s := tr.sweeps["g1"]; g.get("ns/g") != 1 || !s.pending["a"] || s.drift["a"] == nil {
+		if s := tr.groups["g1"].sweep; g.get("ns/g") != 1 || !s.pending["a"] || s.drift["a"] == nil {
 			t.Fatal("a drifted tenant left the sweep on weather")
 		}
 		if f, ok := tr.announceDrift("g1", "e1", "a"); !ok || !slices.Equal(f, []string{"password: x"}) {
@@ -865,19 +859,36 @@ func TestTenantSweepTrackerAccounting(t *testing.T) {
 			t.Fatal("announced twice")
 		}
 		tr.resolve(log, "g1", "e1", "a", sweepVerified) // verified after an unbound repair
-		if s := tr.sweeps["g1"]; s.repaired != 1 || s.verified != 0 || g.get("ns/g") != 0 {
+		if s := tr.groups["g1"].sweep; s.repaired != 1 || s.verified != 0 || g.get("ns/g") != 0 {
 			t.Fatalf("sweep %+v", s)
+		}
+	})
+
+	t.Run("an ordinary apply's receipt is final", func(t *testing.T) {
+		// Round 3: a changed tenant left for the apply path, a cohort from
+		// before its departure put it back, and its receipt landed while
+		// it was reconciling (the peer hook skips it then): the apply's own
+		// resolution must take it out for good.
+		tr, g := newGaugedBooks(clock)
+		log := logr.Discard()
+		tr.seed(log, "ns", "g", "g1", tk("e1", 1), "a")
+		tr.leave(log, "a")
+		tr.seed(log, "ns", "g", "g1", tk("e1", 2), "a") // lagging cohort
+		tr.resolve(log, "g1", "e1", "a", sweepApplied)
+		tr.seed(log, "ns", "g", "g1", tk("e1", 3), "a") // another lagging cohort
+		if g.get("ns/g") != 0 {
+			t.Fatalf("gauge %d after the apply stamped its receipt, want 0", g.get("ns/g"))
 		}
 	})
 }
 
 // TestTenantSweepGaugeLastWriteWins (V7): the last two tenants resolved
 // concurrently leave the gauge at 0, even when the first publication is
-// slow: publications happen under the tracker's lock.
+// slow: publications happen under the books' lock.
 func TestTenantSweepGaugeLastWriteWins(t *testing.T) {
 	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
 	for range 1000 {
-		tr := newTenantSweepTracker(clock.now, nil)
+		tr := newTenantBooks(clock.now, nil)
 		g := &sweepGauge{}
 		var slow atomic.Bool
 		tr.publish = func(namespace, name string, n int) {
@@ -887,7 +898,7 @@ func TestTenantSweepGaugeLastWriteWins(t *testing.T) {
 			g.publish(namespace, name, n)
 		}
 		log := logr.Discard()
-		tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b"})
+		tr.seed(log, "ns", "g", "g1", tk("e1", 1), "a", "b")
 		var wg sync.WaitGroup
 		for _, uid := range []types.UID{"a", "b"} {
 			wg.Add(1)
@@ -911,11 +922,11 @@ func TestGroupDeletionForgetsSweepState(t *testing.T) {
 	r := &MysqlDatabaseReconciler{Now: clock.now}
 	st := r.state()
 	fg := &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Namespace: "ns-del", Name: "g-del", UID: "uid-g-del"}}
-	st.sweeps.seed(logr.Discard(), fg.Namespace, fg.Name, fg.UID, "e1", []types.UID{"a"})
+	st.books.seed(logr.Discard(), fg.Namespace, fg.Name, fg.UID, tk("e1", 1), "a")
 	snap := testSnap(clock)
 	st.snapshots.afterFunc = func(time.Duration, func()) func() bool { return func() bool { return true } }
 	st.snapshots.store(tenantSnapshotKey{group: fg.UID, epoch: "e1", serverUUID: "u"}, snap, nil)
-	st.clock.epochFirstSeen(fg.UID, "e1", clock.now())
+	st.books.firstSeen(logr.Discard(), fg.Namespace, fg.Name, fg.UID, tk("e1", 1))
 	metrics.MysqlDatabaseVerificationsTotal.WithLabelValues(fg.Namespace, fg.Name, "verified").Inc()
 	metrics.MysqlDatabaseSnapshotDurationSeconds.WithLabelValues(fg.Namespace, fg.Name).Observe(1)
 	metrics.SetMysqlDatabaseSnapshotRows(fg.Namespace, fg.Name, 1, 1, 1, 1)
@@ -924,8 +935,8 @@ func TestGroupDeletionForgetsSweepState(t *testing.T) {
 	if !r.groupWatchPredicate().Delete(event.DeleteEvent{Object: fg}) {
 		t.Fatal("a group deletion must still wake its tenants")
 	}
-	if len(st.sweeps.sweeps) != 0 || !snap.evicted || len(st.clock.firstSeen) != 0 {
-		t.Fatalf("state kept: sweeps %d, snapshot evicted %v, firstSeen %d", len(st.sweeps.sweeps), snap.evicted, len(st.clock.firstSeen))
+	if len(st.books.groups) != 0 || !snap.evicted {
+		t.Fatalf("state kept: books %d, snapshot evicted %v", len(st.books.groups), snap.evicted)
 	}
 	labels := map[string]string{"namespace": fg.Namespace, "group": fg.Name}
 	for name, n := range map[string]int{
@@ -1056,73 +1067,139 @@ func TestOverlongPasswordIsNotHashed(t *testing.T) {
 	}
 }
 
-// TestTenantSweepIgnoresRetiredEpochs (round 2): a worker that computed its
-// authority before a promotion and calls in for the old epoch afterwards
-// (its snapshot finished late) does not replace the newer sweep: its
-// pending tenants, drift findings and single summary are kept.
-func TestTenantSweepIgnoresRetiredEpochs(t *testing.T) {
-	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
-	tr := newTenantSweepTracker(clock.now, nil)
-	g := &sweepGauge{}
-	tr.publish = g.publish
-	log, summaries := newCountingLogger()
-	tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a"})
-	tr.seed(log, "ns", "g", "g1", "e2", []types.UID{"a", "b"}) // e1 superseded (one partial summary)
-	tr.markDrift(log, "ns", "g", "g1", "e2", "b", []string{"password: b"})
-	before := summaries.Load()
-
-	tr.markDrift(log, "ns", "g", "g1", "e1", "a", []string{"stale"})
-	tr.enter(log, "ns", "g", "g1", "e1", "c")
-	tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"d"})
-	s := tr.sweeps["g1"]
-	if s.epoch != "e2" || len(s.pending) != 2 || s.drift["b"] == nil || g.get("ns/g") != 2 || summaries.Load() != before {
-		t.Fatalf("a retired epoch replaced the sweep: epoch %s pending %v drift %v gauge %d summaries %d->%d",
-			s.epoch, s.pending, s.drift, g.get("ns/g"), before, summaries.Load())
-	}
-	if f, ok := tr.announceDrift("g1", "e2", "b"); !ok || f[0] != "password: b" {
-		t.Fatal("the newer sweep's drift findings were lost")
-	}
-}
-
-// TestEpochFirstSeenIgnoresRetiredEpochs (round 2): a late wait under an
-// epoch a newer one replaced does not reset the newer epoch's first sight.
-func TestEpochFirstSeenIgnoresRetiredEpochs(t *testing.T) {
-	c := newTenantVerifyClock()
-	t0 := time.Unix(1_800_000_000, 0)
-	c.epochFirstSeen("g", "e1", t0)
-	c.epochFirstSeen("g", "e2", t0.Add(time.Minute))
-	if got := c.epochFirstSeen("g", "e1", t0.Add(4*time.Minute)); !got.Equal(t0.Add(4 * time.Minute)) {
-		t.Fatalf("a retired epoch got %v", got)
-	}
-	if got := c.epochFirstSeen("g", "e2", t0.Add(5*time.Minute)); !got.Equal(t0.Add(time.Minute)) {
-		t.Fatalf("the current epoch's first sight moved to %v", got)
-	}
-}
-
 // TestTenantSweepLeftTenantComesBack (round 2, Opus N3): a tenant that left
 // the sweep (its Secret briefly missing) and returns to verification on the
-// same epoch is unverified again; only a final outcome keeps it out.
+// same epoch is unverified again; only a final outcome keeps it out. A
+// deleted tenant is out for good, and only in its own group (round 3).
 func TestTenantSweepLeftTenantComesBack(t *testing.T) {
 	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
-	tr := newTenantSweepTracker(clock.now, nil)
-	g := &sweepGauge{}
-	tr.publish = g.publish
+	tr, g := newGaugedBooks(clock)
 	log := logr.Discard()
-	tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a", "b"})
+	tr.seed(log, "ns", "g", "g1", tk("e1", 1), "a", "b")
 	tr.leave(log, "a")
-	tr.enter(log, "ns", "g", "g1", "e1", "a")
+	tr.seed(log, "ns", "g", "g1", tk("e1", 1), "a")
 	if g.get("ns/g") != 2 {
 		t.Fatalf("gauge %d, want 2: the returning tenant is unverified again", g.get("ns/g"))
 	}
 	tr.resolve(log, "g1", "e1", "b", sweepVerified)
-	tr.enter(log, "ns", "g", "g1", "e1", "b")
+	tr.seed(log, "ns", "g", "g1", tk("e1", 1), "b")
 	if g.get("ns/g") != 1 {
 		t.Fatalf("gauge %d, want 1: a verified tenant is not re-added", g.get("ns/g"))
 	}
 	// A deleted tenant is gone for good: a lagging cohort cannot re-add it.
-	tr.gone(log, "a")
-	tr.seed(log, "ns", "g", "g1", "e1", []types.UID{"a"})
+	tr.seed(log, "ns", "other", "g2", tk("x1", 1), "z")
+	tr.gone(log, "ns", "g", "a")
+	tr.seed(log, "ns", "g", "g1", tk("e1", 1), "a")
 	if g.get("ns/g") != 0 {
 		t.Fatalf("gauge %d, want 0: a deleted tenant came back", g.get("ns/g"))
+	}
+	if tr.groups["g2"].sweep.resolved["a"] {
+		t.Fatal("a deleted tenant was recorded in another group's sweep")
+	}
+}
+
+// TestBooksOrderAuthoritiesByRevision (round 3): which authority is
+// current is decided by the group revision each caller read, not by the
+// order callers report in. A worker that read E1 and reports after E2 is
+// current, whether or not E1 was ever registered, changes nothing: E2's
+// first sight (the bound) and its sweep (counts, drift findings, one
+// summary) stand.
+func TestBooksOrderAuthoritiesByRevision(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	for _, e1Registered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("E1 registered first=%v", e1Registered), func(t *testing.T) {
+			tr, g := newGaugedBooks(clock)
+			log, summaries := newCountingLogger()
+			if e1Registered {
+				tr.seed(log, "ns", "g", "g1", tk("E1", 10), "a")
+			}
+			t0 := clock.now()
+			tr.seed(log, "ns", "g", "g1", tk("E2", 20), "a", "b")
+			tr.markDrift(log, "ns", "g", "g1", tk("E2", 21), "b", []string{"password: b"})
+			if got := tr.firstSeen(log, "ns", "g", "g1", tk("E2", 21)); !got.Equal(t0) {
+				t.Fatal(got)
+			}
+			before := summaries.Load()
+			clock.add(6 * time.Minute)
+
+			// The stale worker reports E1 now, for the first time or again.
+			if got := tr.firstSeen(log, "ns", "g", "g1", tk("E1", 10)); !got.Equal(clock.now()) {
+				t.Fatalf("a stale first sight %v, want now (it waits and re-reads)", got)
+			}
+			tr.seed(log, "ns", "g", "g1", tk("E1", 10), "c")
+			tr.markDrift(log, "ns", "g", "g1", tk("E1", 10), "a", []string{"stale"})
+
+			grp := tr.groups["g1"]
+			if grp.token.epoch != "E2" || len(grp.sweep.pending) != 2 || grp.sweep.drift["b"] == nil || g.get("ns/g") != 2 || summaries.Load() != before {
+				t.Fatalf("a stale authority replaced the current one: %+v gauge %d", grp, g.get("ns/g"))
+			}
+			// E2's bound still runs from its first sight: 6 minutes on.
+			if got := tr.firstSeen(log, "ns", "g", "g1", tk("E2", 25)); !got.Equal(t0) {
+				t.Fatalf("E2's first sight moved to %v", got)
+			}
+			if f, ok := tr.announceDrift("g1", "E2", "b"); !ok || f[0] != "password: b" {
+				t.Fatal("E2's drift findings were lost")
+			}
+		})
+	}
+}
+
+// TestBooksPauseFirstSight (round 3): a pause's first sight lasts as long
+// as the pause; when the group watch sees it end, a later pause with the
+// same name (the Ready condition keeps its transition time through a
+// False-to-False reason change) starts its own, and a stale observation of
+// the ended pause records nothing.
+func TestBooksPauseFirstSight(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	tr := newTenantBooks(clock.now, nil)
+	t0 := clock.now()
+	if got := tr.pauseFirstSeen("ns", "g", "g1", "ready/1", tk("", 10)); !got.Equal(t0) {
+		t.Fatal(got)
+	}
+	clock.add(time.Minute)
+	if got := tr.pauseFirstSeen("ns", "g", "g1", "ready/1", tk("", 11)); !got.Equal(t0) {
+		t.Fatal("the pause's first sight moved")
+	}
+	tr.pauseEnded("g1", tk("", 12)) // PlannedWritePause -> ReplicationUnhealthy
+	clock.add(10 * time.Minute)
+	if got := tr.pauseFirstSeen("ns", "g", "g1", "ready/1", tk("", 11)); !got.Equal(clock.now()) || tr.groups["g1"].pause != nil {
+		t.Fatal("a stale observation of the ended pause was recorded")
+	}
+	t1 := clock.now()
+	// ReplicationUnhealthy -> PlannedWritePause: same transition time.
+	if got := tr.pauseFirstSeen("ns", "g", "g1", "ready/1", tk("", 13)); !got.Equal(t1) {
+		t.Fatalf("the second pause inherited the first one's sight: %v", got)
+	}
+	// A newer epoch ends the pause too, without the watch.
+	tr.firstSeen(logr.Discard(), "ns", "g", "g1", tk("E3", 14))
+	if tr.groups["g1"].pause != nil {
+		t.Fatal("a newer epoch did not end the pause")
+	}
+}
+
+// TestGroupWatchEndsPauses (round 3): the group watch ends a pause in the
+// books when it sees the group leave it, so False/PlannedWritePause ->
+// False/ReplicationUnhealthy -> False/PlannedWritePause (one transition
+// time throughout) is two pauses with their own first sights.
+func TestGroupWatchEndsPauses(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	r := &MysqlDatabaseReconciler{Now: clock.now}
+	ltt := metav1.NewTime(clock.now())
+	group := func(rv, reason string) *v1beta1.MysqlFailoverGroup {
+		fg := &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "g", UID: "g1", ResourceVersion: rv}}
+		fg.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionReady, Status: metav1.ConditionFalse, Reason: reason, LastTransitionTime: ltt}}
+		return fg
+	}
+	paused, unhealthy, pausedAgain := group("10", v1beta1.ReasonPlannedWritePause), group("11", v1beta1.ReasonReplicationUnhealthy), group("12", v1beta1.ReasonPlannedWritePause)
+	books := r.state().books
+	t0 := clock.now()
+	books.pauseFirstSeen("ns", "g", "g1", pauseKey(paused), newAuthorityToken(paused, ""))
+	r.groupWatchPredicate().Update(event.UpdateEvent{ObjectOld: paused, ObjectNew: unhealthy})
+	clock.add(10 * time.Minute)
+	if pauseKey(pausedAgain) != pauseKey(paused) {
+		t.Fatal("test premise broken: the pauses must share a name")
+	}
+	if got := books.pauseFirstSeen("ns", "g", "g1", pauseKey(pausedAgain), newAuthorityToken(pausedAgain, "")); got.Equal(t0) {
+		t.Fatal("the second pause inherited the first one's first sight")
 	}
 }

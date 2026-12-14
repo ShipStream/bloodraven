@@ -3,9 +3,7 @@ package controller
 import (
 	"fmt"
 	"math/rand/v2"
-	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -50,83 +48,39 @@ const (
 	tenantVerifyWaitMax    = 30 * time.Second
 )
 
-// tenantVerifyClock is this process's memory of when it first computed each
-// group epoch (processFirstSeen) and of each tenant's consecutive waits.
-// It is deliberately in memory: the bound's startup grace is about this
-// process, and the ceiling, which must survive restarts, is anchored to
-// the durable failover record instead.
+// tenantVerifyClock is this process's memory of each tenant's
+// consecutive waits. The first sight of each epoch and pause, which the
+// bound's startup grace and in-process anchor use, is in the group books
+// (tenantBooks), ordered with everything else this process keeps per
+// group. It is deliberately in memory: the grace is about this process,
+// and the ceiling, which must survive restarts, is anchored to the durable
+// failover record instead.
 type tenantVerifyClock struct {
 	jitter func() float64
 
-	mu        sync.Mutex
-	firstSeen map[tenantEpochKey]time.Time
-	waits     map[types.UID]int
-	// retired holds, per group, the last sweptEpochHistory epochs a newer
-	// epoch replaced: a late worker waiting under one gets "now" and
-	// changes nothing, so it cannot reset the current epoch's record.
-	retired map[types.UID][]string
+	mu    sync.Mutex
+	waits map[types.UID]int
 }
 
 func newTenantVerifyClock() *tenantVerifyClock {
-	return &tenantVerifyClock{
-		jitter:    rand.Float64,
-		firstSeen: make(map[tenantEpochKey]time.Time),
-		waits:     make(map[types.UID]int),
-		retired:   make(map[types.UID][]string),
-	}
+	return &tenantVerifyClock{jitter: rand.Float64, waits: make(map[types.UID]int)}
 }
 
-// pauseClockPrefix marks a first-seen key that is a planned write pause
-// (pauseClockKey) rather than an epoch (32 hex digits, never this prefix).
-const pauseClockPrefix = "pause/"
-
-// pauseClockKey identifies one planned write pause of fg for the first-seen
-// record: a pause has no epoch (no active site), and keying it by the empty
-// epoch would carry one pause's first sight into the next, so a Ready
-// tenant reconciled early in a later pause would find the bound long past.
-// The identity is the group's Ready condition entering PlannedWritePause
-// (its transition time), or the planned-failover run.
-func pauseClockKey(fg *v1beta1.MysqlFailoverGroup) string {
+// pauseKey identifies one planned write pause of fg for its first-sight
+// record: a pause has no epoch (no active site). The planned-failover run
+// that holds the sites names it when there is one; otherwise (an ordered
+// update's handoff) the group's Ready condition entering PlannedWritePause
+// does, by its transition time. A transition time can repeat (the
+// condition stays False through a reason change and keeps its time), which
+// is why the books also end a pause when the group watch sees it end.
+func pauseKey(fg *v1beta1.MysqlFailoverGroup) string {
+	if pf := fg.Status.PlannedFailover; pf != nil && plannedFailoverOwnsSites(fg) {
+		return "run/" + pf.RunID
+	}
 	if c := meta.FindStatusCondition(fg.Status.Conditions, v1beta1.ConditionReady); c != nil && c.Reason == v1beta1.ReasonPlannedWritePause {
-		return pauseClockPrefix + "ready/" + strconv.FormatInt(c.LastTransitionTime.UTC().UnixNano(), 10)
+		return "ready/" + strconv.FormatInt(c.LastTransitionTime.UTC().UnixNano(), 10)
 	}
-	if pf := fg.Status.PlannedFailover; pf != nil {
-		return pauseClockPrefix + "run/" + pf.RunID
-	}
-	return pauseClockPrefix
-}
-
-// epochFirstSeen returns when this process first computed the group's
-// epoch (or saw the pause, for a pauseClockKey), recording now on the first
-// call. A new epoch forgets every other record of the group, so the map is
-// bounded by the number of groups. A new pause forgets only the group's
-// other pauses: the epoch the pause interrupted keeps its record, so a
-// pause that ends on the same primary does not restart that epoch's bound.
-func (c *tenantVerifyClock) epochFirstSeen(group types.UID, epoch string, now time.Time) time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	key := tenantEpochKey{group: group, epoch: epoch}
-	if t, ok := c.firstSeen[key]; ok {
-		return t
-	}
-	if slices.Contains(c.retired[group], epoch) {
-		return now
-	}
-	pause := strings.HasPrefix(epoch, pauseClockPrefix)
-	for k := range c.firstSeen {
-		if k.group == group && (!pause || strings.HasPrefix(k.epoch, pauseClockPrefix)) {
-			delete(c.firstSeen, k)
-			if !strings.HasPrefix(k.epoch, pauseClockPrefix) {
-				r := append(c.retired[group], k.epoch)
-				if len(r) > sweptEpochHistory {
-					r = r[len(r)-sweptEpochHistory:]
-				}
-				c.retired[group] = r
-			}
-		}
-	}
-	c.firstSeen[key] = now
-	return now
+	return "unnamed"
 }
 
 // nextWait returns the requeue delay for the tenant's next consecutive
@@ -145,18 +99,6 @@ func (c *tenantVerifyClock) nextWait(tenant types.UID) time.Duration {
 		}
 	}
 	return min(d, tenantVerifyWaitMax)
-}
-
-// forgetGroup drops a deleted group's first-seen records.
-func (c *tenantVerifyClock) forgetGroup(group types.UID) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k := range c.firstSeen {
-		if k.group == group {
-			delete(c.firstSeen, k)
-		}
-	}
-	delete(c.retired, group)
 }
 
 // clearWait resets the tenant's wait count: it verified, applied, left

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"database/sql"
+	"github.com/go-logr/logr"
 	"testing"
 	"time"
 
@@ -175,18 +176,15 @@ func TestRecheckWaitsUnderTheFreshAuthority(t *testing.T) {
 		t.Fatal("test premise broken")
 	}
 	st := r.state()
-	st.clock.epochFirstSeen(fresh.UID, fa.epoch, now.Add(-4*time.Minute)) // others have waited on it for 4 minutes
+	freshTok := newAuthorityToken(fresh, fa.epoch)
+	seen := st.books.firstSeen(logr.Discard(), fresh.Namespace, fresh.Name, fresh.UID, freshTok) // others have waited on it
+	now = now.Add(4 * time.Minute)
 	_, res, done, err := r.recheckAfterVerification(context.Background(), cr, old, a, verifyInputs{},
 		func(*v1beta1.MysqlFailoverGroup) (bool, error) { return false, nil })
 	if err != nil || !done || res.RequeueAfter == 0 {
 		t.Fatalf("done %v res %+v err %v, want a wait", done, res, err)
 	}
-	st.clock.mu.Lock()
-	defer st.clock.mu.Unlock()
-	if got, ok := st.clock.firstSeen[tenantEpochKey{group: fresh.UID, epoch: fa.epoch}]; !ok || !got.Equal(now.Add(-4*time.Minute)) {
-		t.Fatalf("the current epoch's first sight was reset: %v %v", got, ok)
-	}
-	if _, ok := st.clock.firstSeen[tenantEpochKey{group: fresh.UID, epoch: a.epoch}]; ok {
-		t.Fatal("the wait was recorded under the snapshot's old epoch")
+	if g := st.books.groups[fresh.UID]; g == nil || g.token.epoch != fa.epoch || !g.firstSeen.Equal(seen) {
+		t.Fatalf("the current epoch's first sight was reset: %+v", g)
 	}
 }

@@ -835,7 +835,6 @@ func (c *benchCase) awaitConvergence(w *benchWindow, target *fakemysql.Server, o
 	converged := c.obs.lastCompletion()
 	lastActivity, qerr := benchWaitQuiescent(c.ctx, c.depthOffset, 5*time.Second, time.Until(deadline), nil)
 	end := benchLater(converged, lastActivity)
-	relapsed := c.obs.expectedRelapsed()
 	c.closeWindow(w, end)
 	c.res.ConvergedSeconds = converged.Sub(w.start).Seconds()
 	c.res.LastActivitySeconds = lastActivity.Sub(w.start).Seconds()
@@ -856,7 +855,7 @@ func (c *benchCase) awaitConvergence(w *benchWindow, target *fakemysql.Server, o
 	}
 	// Expected tenants that never completed, or completed and then left
 	// Ready again or lost their receipt, end incorrect too.
-	c.res.Incorrect += c.res.Status.Expected - c.res.Status.Completed + relapsed
+	c.res.Incorrect += c.res.Status.Expected - c.res.Status.Completed + c.res.Status.RelapsedAtEnd
 	switch {
 	case qerr != nil:
 		return qerr
