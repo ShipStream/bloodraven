@@ -7,6 +7,8 @@ bin/
 
 k3d-default.yaml
 playground/chaos-results/
+# make bench-tenant-sweep output (test/TENANT_SWEEP_BENCH.md).
+bench-results/
 
 .claude/
 .gocache/

@@ -832,7 +832,7 @@ func TestMysqlDatabaseRefusesPreExistingSchema(t *testing.T) {
 // create, and deletion must never drop it.
 func TestMysqlDatabaseRefusesPreExistingOwnerUser(t *testing.T) {
 	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-	h.server.partialRevokes = true
+	h.server.PartialRevokes = true
 	// Someone else's account, same name as the owner the Secret declares.
 	h.server.addUser(mdbOwnerUser, "foreign-password")
 
@@ -1049,7 +1049,7 @@ func TestMysqlDatabaseGrantRowIsLiteral(t *testing.T) {
 	h.reconcile()
 	h.requireReady()
 
-	if !h.server.partialRevokes {
+	if !h.server.PartialRevokes {
 		t.Fatal("reconciler granted without turning partial_revokes ON")
 	}
 	stmts := h.server.statementsSince(0)
@@ -1074,7 +1074,7 @@ func TestMysqlDatabaseGrantRowIsLiteral(t *testing.T) {
 // names the schema unescaped and nothing is changed globally.
 func TestMysqlDatabaseGrantRowPartialRevokes(t *testing.T) {
 	h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
-	h.server.partialRevokes = true
+	h.server.PartialRevokes = true
 
 	h.reconcile()
 	h.requireReady()

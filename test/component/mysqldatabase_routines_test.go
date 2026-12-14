@@ -33,7 +33,7 @@ func withDeployUser(privileges []v1beta1.MysqlPrivilege) func(*v1beta1.MysqlData
 
 func TestMysqlDatabaseUsersRoutinePrivileges(t *testing.T) {
 	h := newMdbHarness(t, mdbCR(withDeployUser(deployPrivileges)), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret(), mdbSupportSecret())
-	h.server.partialRevokes = true
+	h.server.PartialRevokes = true
 
 	h.reconcile()
 	h.requireReady()
