@@ -52,6 +52,10 @@ check native-test 'internal/controller/pitr_restore_script_test.go' true false f
 check script-embedding 'internal/controller/backup.go' true false false true false
 check native-python-harness 'internal/controller/script_credentials_test.go' true false false true false
 check controller-go 'internal/controller/runner.go'   true  false false false false
+check tenant-reconciler 'internal/controller/mysqldatabase_reconciler.go' true false false true false
+check tenant-verifier 'internal/controller/mysqldatabase_verify.go' true false false true false
+check tenant-vectors 'internal/controller/cachingsha2_vectors_native_test.go' true false false true false
+check cachingsha2 'internal/mysql/cachingsha2/cachingsha2.go' true false false true false true
 check gtid-sets 'internal/mysql/gtid.go'              true  false false true  false true
 check archive-crypto 'internal/backupcrypto/stream.go' true false false true false
 check pitr-fragments 'internal/controller/pitr.go'    true  false false true  false
