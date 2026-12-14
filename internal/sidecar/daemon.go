@@ -29,19 +29,42 @@ type daemonOptions struct {
 	// sets the /proc killer; tests leave it nil, so nothing on the host
 	// running them is ever signalled.
 	killer MySQLDKiller
+	// terminate begins the sidecar's termination when it is closed (the
+	// first SIGTERM); nil never does.
+	terminate <-chan struct{}
 }
 
-// RunDaemon wires and runs the sidecar's services until ctx is cancelled
-// or the HTTP server fails. It returns an error, already logged, only for
-// operator-rendered configuration it cannot act on, before any service
-// starts.
+// RunDaemon wires and runs the sidecar's services until ctx is cancelled,
+// the HTTP server fails, or a termination begun by closing terminate (the
+// first SIGTERM, see HandleShutdownSignals) ends. It returns an error,
+// already logged, only for operator-rendered configuration it cannot act
+// on, before any service starts.
 //
 // The HTTP server starts first and nothing optional can stop the rest
 // from starting: readiness, the startup safety net and the fencing
 // monitor run whether or not the PITR archive store can be built (see
 // ArchiverSupervisor).
-func RunDaemon(ctx context.Context, cfg *Config, mysql *LiveMysql, logger *slog.Logger) error {
-	return runDaemon(ctx, cfg, mysql, logger, daemonOptions{killer: &ProcKiller{}})
+//
+// A termination does not stop anything at once: the fencing monitor, its
+// watchdog and operator watch, and the HTTP server keep running until the
+// monitor has reported that this pod's mysqld stopped, or its cap
+// (FencingMonitor.BeginTermination). Cancelling ctx (a second signal) stops
+// everything at once.
+func RunDaemon(ctx context.Context, terminate <-chan struct{}, cfg *Config, mysql *LiveMysql, logger *slog.Logger) error {
+	return runDaemon(ctx, cfg, mysql, logger, daemonOptions{killer: &ProcKiller{}, terminate: terminate})
+}
+
+// unknownPodName is ConfigFromEnv's PodName when MY_POD_NAME is not set.
+const unknownPodName = "unknown"
+
+// reportedPod is the pod name the sidecar reports to the operator: none
+// when MY_POD_NAME is not set, since a placeholder shared by every pod
+// would bind fence evidence to all of them.
+func reportedPod(cfg *Config) string {
+	if cfg.PodName == unknownPodName {
+		return ""
+	}
+	return cfg.PodName
 }
 
 func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog.Logger, opts daemonOptions) error {
@@ -117,7 +140,8 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 		cfg.LeaseTimeout,
 		logger,
 	).WithTopology(cfg.MySite, cfg.PodNamespace, cfg.FailoverGroup, topology).
-		WithSafetyNet(mysql)
+		WithSafetyNet(mysql).
+		WithPod(reportedPod(cfg))
 	if opts.killer != nil {
 		fm.WithKiller(opts.killer)
 	}
@@ -160,7 +184,7 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 	// The lease runs from here for the monitor and its watchdog alike;
 	// the watchdog must not start against an unseeded lease.
 	fm.SeedStartupGrace(time.Now())
-	wg.Add(2)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		fm.Run(ctx)
@@ -168,6 +192,14 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 	go func() {
 		defer wg.Done()
 		fm.RunWatchdog(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		fm.RunOperatorWatch(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		awaitTermination(ctx, opts.terminate, fm, cancel, logger)
 	}()
 
 	if archiver != nil {

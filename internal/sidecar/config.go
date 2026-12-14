@@ -364,7 +364,7 @@ func ConfigFromEnv() (*Config, error) {
 
 	podName := os.Getenv("MY_POD_NAME")
 	if podName == "" {
-		podName = "unknown"
+		podName = unknownPodName
 	}
 
 	listenAddr := os.Getenv("LISTEN_ADDR")

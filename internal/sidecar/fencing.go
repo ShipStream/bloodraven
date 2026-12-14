@@ -3,10 +3,13 @@ package sidecar
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -72,6 +75,14 @@ type Fencer interface {
 // (see resolveSafetyNet). Every MySQL call and every HTTP request in a
 // tick is bounded, so a hung mysqld costs the loop a few seconds per tick
 // and never stops it.
+//
+// Beside the tick, the operator watch (RunOperatorWatch) asks the operator
+// every second while the operator may be failing over away from this site,
+// so a demotion arrives, and the proof of the fence leaves, within about a
+// second; learning a demotion runs the watchdog at once. Reports name the
+// pod and echo the demotion's token once a fence is confirmed after it
+// (protocol 3). After SIGTERM (BeginTermination) the monitor keeps fencing
+// until it has reported that its pod's mysqld stopped.
 type FencingMonitor struct {
 	mysql          Fencer
 	killer         MySQLDKiller
@@ -106,6 +117,61 @@ type FencingMonitor struct {
 	killArmed        bool
 	fenceState       FenceState
 	fenceStateAt     time.Time
+	// proofAt is when a proving fenceState was last confirmed by an act or
+	// a check that proves it now: a fence write or a super_read_only read, a
+	// kill, or a /proc scan that found the killed mysqld gone. fenceStateAt
+	// is also refreshed by weaker evidence (a read_only=ON answer while
+	// fenced, a failed probe without a /proc check); a demotion token is
+	// echoed only for a proof at or after the demotion was learned.
+	proofAt time.Time
+
+	// probeFailed is whether the monitor's latest read_only probe failed,
+	// and probeTimedOut whether it failed by running out of time (a hung
+	// mysqld) rather than by a refused connection (a stopped or booting
+	// one). Both clear when a probe answers.
+	probeFailed   bool
+	probeTimedOut bool
+
+	// killedProcs are the mysqld processes this monitor's latest kill
+	// signalled, and killTracked whether that kill could name them
+	// (MySQLDProcessLister). A mysqld running afterwards that is not one of
+	// them started after the kill and booted read_only=ON: the monitor
+	// keeps reporting the kill and does not kill it again. Cleared when
+	// MySQL answers. restartNoted limits the log line to one per kill.
+	killedProcs  []MySQLDProcess
+	killTracked  bool
+	restartNoted bool
+
+	// demoteKnown is whether the cached view demotes this site, with
+	// demoteToken its token ("" from an operator before protocol 3) and
+	// demoteLearnedAt when this monitor first saw that publication.
+	demoteKnown     bool
+	demoteToken     string
+	demoteLearnedAt time.Time
+
+	// Termination (BeginTermination). termDone is closed when the sidecar
+	// may stop.
+	term     terminationState
+	termDone chan struct{}
+
+	// viewMu serializes every change the monitor makes to the topology
+	// cache (the tick's operator answer, the operator watch, peer views,
+	// rearm) and the demotion state derived from it, so an older answer
+	// never overwrites a newer one. viewSeq numbers /active-site requests in
+	// the order they are sent; viewApplied is the latest whose answer was
+	// written to the cache. Lock order: viewMu, then mu.
+	viewMu      sync.Mutex
+	viewSeq     uint64
+	viewApplied uint64
+
+	// pod is this sidecar's pod name (WithPod), reported with protocol 3.
+	pod string
+
+	// wdWake runs the watchdog at once (a demotion of this site was just
+	// learned); watchWake runs the operator watch at once (a proof or a
+	// termination to report). Both hold one pending signal.
+	wdWake    chan struct{}
+	watchWake chan struct{}
 
 	// fenced is written by the monitor and watchdog goroutines and read by
 	// the sidecar HTTP handler that reports self-fenced state, so it is
@@ -116,7 +182,11 @@ type FencingMonitor struct {
 	fenced       atomic.Bool
 	fencePending bool
 	// writeMu serializes the fence writes of the monitor and the watchdog.
+	// killMu serializes kills (the monitor, the watchdog, termination), so
+	// two of them cannot both find a kill armed before either records it.
+	// Lock order: writeMu, then killMu, then mu.
 	writeMu    sync.Mutex
+	killMu     sync.Mutex
 	logger     *slog.Logger
 	httpClient *http.Client
 	clock      clock.Clock
@@ -179,7 +249,9 @@ type peerState struct {
 	// site, fence and fenceAt are the peer's own report from its latest
 	// protocol 2 answer; fenceAt is when its state was last confirmed, on
 	// this sidecar's clock (the request's start, less the reported age).
+	// pod is the peer's pod name from protocol 3 on.
 	site    string
+	pod     string
 	fence   FenceState
 	fenceAt time.Time
 }
@@ -287,7 +359,18 @@ func NewFencingMonitorFull(
 		httpClient:     httpClient,
 		lastPeerOK:     make(map[string]time.Time, len(cleaned)),
 		peers:          peers,
+		termDone:       make(chan struct{}),
+		wdWake:         make(chan struct{}, 1),
+		watchWake:      make(chan struct{}, 1),
 	}
+}
+
+// WithPod sets the pod name this sidecar reports to the operator and its
+// peers (protocol 3), so fence evidence is bound to this pod rather than to
+// its site. Call once before Run. Returns the receiver for chaining.
+func (f *FencingMonitor) WithPod(pod string) *FencingMonitor {
+	f.pod = pod
+	return f
 }
 
 // WithTopology enables topology-aware fencing. Call once after
@@ -546,8 +629,9 @@ func (f *FencingMonitor) Run(ctx context.Context) {
 	}
 }
 
-// RunWatchdog runs WatchdogCheck every second until ctx is cancelled.
-// Start it after Run has seeded the startup grace.
+// RunWatchdog runs WatchdogCheck every second, and at once when the monitor
+// learns a demotion of this site, until ctx is cancelled. Start it after Run
+// has seeded the startup grace.
 func (f *FencingMonitor) RunWatchdog(ctx context.Context) {
 	ticker := f.clock.NewTicker(watchdogInterval)
 	defer ticker.Stop()
@@ -556,8 +640,17 @@ func (f *FencingMonitor) RunWatchdog(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C():
-			f.WatchdogCheck(ctx)
+		case <-f.wdWake:
 		}
+		f.WatchdogCheck(ctx)
+	}
+}
+
+// wake leaves one pending signal on a wake channel without blocking.
+func wake(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
 }
 
@@ -566,6 +659,7 @@ func (f *FencingMonitor) Check(ctx context.Context) {
 	f.beat()
 	defer f.beat()
 
+	f.syncDemotionFromCache()
 	start := f.clock.Now()
 	f.operatorAnswered = false
 	f.operatorActiveSite = ""
@@ -666,7 +760,7 @@ func (f *FencingMonitor) checkPeer(ctx context.Context, addr string, tickStart t
 	}
 	if !modern {
 		ps.attestedAt = time.Time{}
-		ps.site, ps.fence, ps.fenceAt = "", FenceStateUnknown, time.Time{}
+		ps.site, ps.pod, ps.fence, ps.fenceAt = "", "", FenceStateUnknown, time.Time{}
 		f.mu.Unlock()
 		if f.topologyEnabled() && !f.operatorAnswered {
 			f.checkPeerTopology(ctx, addr)
@@ -674,6 +768,7 @@ func (f *FencingMonitor) checkPeer(ctx context.Context, addr string, tickStart t
 		return
 	}
 	ps.site = ping.Site
+	ps.pod = ping.Pod
 	ps.fence = ping.Fence.State
 	ps.fenceAt = sent.Add(-time.Duration(ping.Fence.AgeMs) * time.Millisecond)
 	demotesMe := ping.View != nil && ping.View.Demote != "" && ping.View.Demote == f.mySite
@@ -726,22 +821,27 @@ func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent t
 	if f.operatorAnswered {
 		return
 	}
-	if f.topology.AdoptView(view) {
+	if f.adoptPeerView(view) {
 		f.logger.Info("fencing: adopted active-site view from peer",
 			"peer", addr, "activeSite", view.ActiveSite, "observedAt", view.ObservedAt)
 	}
 }
 
 // Report is what this sidecar tells the operator with each /active-site
-// request: its fence state and the latest one each protocol 2 peer reported.
+// request: its fence state and the latest one each protocol 2 peer reported,
+// its pod, the token of the demotion its fence answers, and whether it is
+// terminating.
 func (f *FencingMonitor) Report() SidecarReport {
 	now := f.clock.Now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	r := SidecarReport{
-		Site:     f.mySite,
-		Protocol: FenceProtocol,
-		Fence:    fenceReport(f.fenceState, f.fenceStateAt, now),
+		Site:        f.mySite,
+		Protocol:    FenceProtocol,
+		Fence:       fenceReport(f.fenceState, f.fenceStateAt, now),
+		Pod:         f.pod,
+		DemoteToken: f.tokenProofLocked(),
+		Terminating: f.term.active,
 	}
 	if f.operatorReachable && !f.reachableSince.IsZero() {
 		if ms := now.Sub(f.reachableSince).Milliseconds(); ms > 0 {
@@ -753,9 +853,24 @@ func (f *FencingMonitor) Report() SidecarReport {
 		if p == nil || p.site == "" || p.fenceAt.IsZero() {
 			continue
 		}
-		r.Peers = append(r.Peers, PeerFenceReport{Site: p.site, Fence: fenceReport(p.fence, p.fenceAt, now)})
+		r.Peers = append(r.Peers, PeerFenceReport{Site: p.site, Pod: p.pod, Fence: fenceReport(p.fence, p.fenceAt, now)})
 	}
 	return r
+}
+
+// tokenProofLocked is the demotion token the report echoes: the token of
+// the demotion of this site the monitor knows, when the fence state proves
+// the fence and was confirmed at or after the monitor learned that
+// demotion. A fence from before the demotion, or one only carried over
+// since, does not answer it.
+func (f *FencingMonitor) tokenProofLocked() string {
+	if !f.demoteKnown || f.demoteToken == "" || !f.fenceState.Proves() || f.proofAt.IsZero() {
+		return ""
+	}
+	if f.proofAt.Before(f.demoteLearnedAt) {
+		return ""
+	}
+	return f.demoteToken
 }
 
 func fenceReport(state FenceState, at, now time.Time) FenceReport {
@@ -776,6 +891,7 @@ func (f *FencingMonitor) PeerPing() PeerPing {
 	p := PeerPing{
 		Protocol:          FenceProtocol,
 		Site:              f.mySite,
+		Pod:               f.pod,
 		OperatorReachable: f.operatorReachable,
 		Fence:             fenceReport(f.fenceState, f.fenceStateAt, now),
 	}
@@ -815,7 +931,8 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	if f.bloodravenAddr == "" {
 		return
 	}
-	answer, ok := f.queryOperator(ctx)
+	answer, sent, ok := f.queryOperator(ctx)
+	f.noteTerminationReport(sent)
 	f.mu.Lock()
 	if ok && !f.operatorReachable {
 		f.reachableSince = f.clock.Now()
@@ -837,31 +954,39 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	}
 	// An answer without an active site (e.g. quorum not yet established)
 	// clears any older active-site view, so a stale cache cannot self-fence
-	// a newly promoted site during the promotion-confirmation gap.
-	f.topology.SetView(TopologySnapshot{
-		ActiveSite: answer.ActiveSite,
-		Demote:     answer.Demote,
-		Protocol:   answer.Protocol,
-		ObservedAt: now,
-	})
+	// a newly promoted site during the promotion-confirmation gap. An answer
+	// to a request sent before one already applied (the operator watch's)
+	// is older than the cache, and is dropped.
+	f.applyOperatorAnswer(sent.seq, answer, now, false)
+	f.noteTerminationAnswer(answer)
+}
+
+// sentReport is one /active-site request as sent: its place in the order
+// of requests and the report it carried.
+type sentReport struct {
+	seq    uint64
+	report SidecarReport
+	// sent is false when no request went out (it could not be built).
+	sent bool
 }
 
 // queryOperator sends one /active-site request with this sidecar's report.
-func (f *FencingMonitor) queryOperator(ctx context.Context) (ActiveSiteAnswer, bool) {
+func (f *FencingMonitor) queryOperator(ctx context.Context) (ActiveSiteAnswer, sentReport, bool) {
 	ctx, cancel := context.WithTimeout(ctx, httpRequestTimeout)
 	defer cancel()
-	report := f.Report()
-	endpoint := activeSiteURL(f.bloodravenAddr, f.namespace, f.group, &report)
+	s := sentReport{seq: f.nextViewSeq(), report: f.Report()}
+	endpoint := activeSiteURL(f.bloodravenAddr, f.namespace, f.group, &s.report)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		f.logger.Warn("fencing: failed to create active-site request", "error", err)
-		return ActiveSiteAnswer{}, false
+		return ActiveSiteAnswer{}, s, false
 	}
+	s.sent = true
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
 		f.logger.Debug("fencing: operator /active-site unreachable", "error", err)
-		return ActiveSiteAnswer{}, false
+		return ActiveSiteAnswer{}, s, false
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -873,15 +998,15 @@ func (f *FencingMonitor) queryOperator(ctx context.Context) (ActiveSiteAnswer, b
 		// mean no authoritative view available — not a fencing signal
 		// on its own. Log at debug.
 		f.logger.Debug("fencing: operator /active-site non-200", "status", resp.StatusCode)
-		return ActiveSiteAnswer{}, false
+		return ActiveSiteAnswer{}, s, false
 	}
 
 	var body ActiveSiteAnswer
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		f.logger.Warn("fencing: decode /active-site response", "error", err)
-		return ActiveSiteAnswer{}, false
+		return ActiveSiteAnswer{}, s, false
 	}
-	return body, true
+	return body, s, true
 }
 
 // checkPeerTopology asks a peer sidecar that predates protocol 2 for its
@@ -954,6 +1079,9 @@ func (f *FencingMonitor) observeMySQL(readOnly bool) {
 	defer f.mu.Unlock()
 	f.lastSeenWritable = !readOnly
 	f.killArmed = !readOnly
+	f.probeFailed, f.probeTimedOut = false, false
+	// The mysqld answering is not one a kill left behind.
+	f.killedProcs, f.killTracked = nil, false
 	if readOnly {
 		// Preserve an already-proven FenceStateFenced rather than
 		// downgrading it to FenceStateReadOnly before confirmFenceForReport.
@@ -980,8 +1108,44 @@ func (f *FencingMonitor) noteFenceState(s FenceState) {
 	if s.Proves() {
 		f.lastSeenWritable = false
 		f.killArmed = false
+		f.proofAt = now
 	}
 	f.mu.Unlock()
+	if s.Proves() {
+		f.proofChanged()
+	}
+}
+
+// proofChanged runs the operator watch at once when a new proof may answer
+// a demotion or a termination, so it reaches the operator without waiting
+// for the watch's next second.
+func (f *FencingMonitor) proofChanged() {
+	f.mu.Lock()
+	report := f.demoteKnown || f.term.active
+	f.mu.Unlock()
+	if report {
+		wake(f.watchWake)
+	}
+}
+
+// noteProbeFailed records a failed read_only probe, and whether it ran out
+// of time: a mysqld that accepts connections and answers nothing is hung,
+// while a refused connection is a stopped or booting one.
+func (f *FencingMonitor) noteProbeFailed(err error) {
+	f.mu.Lock()
+	f.probeFailed = true
+	f.probeTimedOut = probeTimedOut(err)
+	f.mu.Unlock()
+}
+
+// probeTimedOut reports whether a probe error is its own deadline running
+// out, not a refusal or the caller giving up.
+func probeTimedOut(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func (f *FencingMonitor) evaluate(ctx context.Context) {
@@ -991,6 +1155,7 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 	// Only the primary should self-fence. If MySQL is already read-only, skip.
 	readOnly, err := f.probeReadOnly(ctx)
 	if err != nil {
+		f.noteProbeFailed(err)
 		f.noteMySQLUnreachable()
 		// A required fence that cannot be written is the watchdog's: it
 		// kills mysqld if it was writable.
@@ -1137,25 +1302,48 @@ func (f *FencingMonitor) confirmFenceForReport(ctx context.Context) {
 // FenceTiming.FenceBudget of the moment it is required (a lease expiry, or
 // a demotion the monitor learned). It writes super_read_only with a short
 // bound and kills mysqld when the write does not land. RunWatchdog calls it
-// every second; deterministic harnesses call it directly.
+// every second and at once when a demotion of this site is learned;
+// deterministic harnesses call it directly.
+//
+// Under a demotion it also kills without a write when mysqld is known to be
+// hung (its latest probe timed out and none answered since), since that
+// write could only time out too, and it re-confirms a fence that was in
+// place before the demotion, so the report can answer the demotion's token.
 func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 	if !f.topologyEnabled() {
 		return
 	}
+	f.syncDemotionFromCache()
 	now := f.clock.Now()
 	reason := f.fenceReason(now)
 	if reason == "" {
 		f.wdBusySince = time.Time{}
 		return
 	}
+	// The cache may demote this site while naming another active site, so
+	// the demotion is read from the monitor's record of it, not the reason.
+	f.reconfirmProof(ctx)
 	f.mu.Lock()
+	demoted := f.demotedLocked(reason)
 	// An explicit demotion naming this site must override an older
 	// read-only sample when mysqld may have been promoted and hung before
 	// the next local probe, unless this monitor already proved a fence/kill.
-	armed := f.lastSeenWritable || f.killArmed || (reason == fenceReasonDemoted && !f.fenceState.Proves())
+	armed := f.lastSeenWritable || f.killArmed || (demoted && !f.fenceState.Proves())
+	hung := f.probeFailed && f.probeTimedOut
 	f.mu.Unlock()
 	if !armed {
 		f.wdBusySince = time.Time{}
+		return
+	}
+	if demoted && hung {
+		// The failover waits for this fence. A mysqld whose latest probe
+		// ran out of time, with no answer since, would let the write run
+		// out of time too: kill it now rather than after the write's bound.
+		// A refused probe (stopped, booting) is not this case.
+		f.wdBusySince = time.Time{}
+		f.logger.Error("SELF-FENCING: mysqld is not answering and this site is demoted; killing it without a fence write",
+			"site", f.mySite, "reason", reason)
+		f.kill(reason)
 		return
 	}
 	if !f.writeMu.TryLock() {
@@ -1202,8 +1390,10 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 // does nothing when no kill is armed: mysqld was not seen writable, or it
 // was already killed and has not answered since.
 func (f *FencingMonitor) kill(reason string) {
+	f.killMu.Lock()
+	defer f.killMu.Unlock()
 	f.mu.Lock()
-	armed := f.lastSeenWritable || f.killArmed || (reason == fenceReasonDemoted && !f.fenceState.Proves())
+	armed := f.lastSeenWritable || f.killArmed || (f.demotedLocked(reason) && !f.fenceState.Proves())
 	f.mu.Unlock()
 	if !armed {
 		return
@@ -1214,7 +1404,7 @@ func (f *FencingMonitor) kill(reason string) {
 			"site", f.mySite, "reason", reason)
 		return
 	}
-	n, err := f.killer.KillMySQLD()
+	n, procs, tracked, err := f.killMySQLD()
 	if err != nil {
 		f.noteFenceState(FenceStateFailed)
 		f.logger.Error("SELF-FENCING FAILED: could not kill mysqld",
@@ -1226,12 +1416,16 @@ func (f *FencingMonitor) kill(reason string) {
 		state = FenceStateAbsent
 	}
 	f.fenced.Store(true)
+	now := f.clock.Now()
 	f.mu.Lock()
 	f.fenceState = state
-	f.fenceStateAt = f.clock.Now()
+	f.fenceStateAt = now
+	f.proofAt = now
 	f.lastSeenWritable = false
 	f.killArmed = false
+	f.killedProcs, f.killTracked, f.restartNoted = procs, tracked, false
 	f.mu.Unlock()
+	f.proofChanged()
 	if f.safetyNetEnabled() {
 		f.setSafetyNetPending(true)
 	}
@@ -1258,19 +1452,7 @@ func (f *FencingMonitor) rearm() {
 	}
 	f.mu.Unlock()
 	if f.topologyEnabled() {
-		// Preserve a demotion of this site learned from the operator on
-		// this very tick so rearming on the first writable probe does not
-		// erase the demotion before evaluate/WatchdogCheck act on it.
-		if f.operatorAnswered && f.operatorDemote == f.mySite {
-			f.topology.SetView(TopologySnapshot{
-				ActiveSite: "",
-				Demote:     f.operatorDemote,
-				Protocol:   FenceProtocol,
-				ObservedAt: now,
-			})
-		} else {
-			f.topology.Set("", now)
-		}
+		f.resetView(now)
 	}
 }
 
@@ -1294,33 +1476,110 @@ func (f *FencingMonitor) noteMySQLUnreachable() {
 	if f.mysqlDownSince.IsZero() {
 		f.mysqlDownSince = f.clock.Now()
 	}
-	// A killed/absent mysqld stays killed only if no mysqld process is
-	// running. If the killer can inspect /proc, verify absence before
-	// refreshing fenceStateAt; if a restarted mysqld is now running (or
-	// cannot be verified absent), clear the stale killed/absent state.
+	f.recheckGone()
+}
+
+// demotedLocked reports whether the fence is required by a demotion of this
+// site: the reason says so, or the monitor knows of one (the view may also
+// name another active site, which fenceReason reports first).
+func (f *FencingMonitor) demotedLocked(reason string) bool {
+	return reason == fenceReasonDemoted || f.demoteKnown
+}
+
+// isGone reports whether s says mysqld is not running (killed or absent).
+func isGone(s FenceState) bool { return s == FenceStateKilled || s == FenceStateAbsent }
+
+// recheckGone re-verifies a killed/absent state. It stays only if no mysqld
+// process is running, or, after a kill that named its processes, if every
+// mysqld running is not one it killed: that one started after the kill and
+// booted read_only=ON, and killing it again under the same demotion would
+// only loop. A terminating sidecar does not allow that exception: its
+// report of a stopped mysqld must mean no mysqld runs. If the killer can
+// inspect /proc, the state is cleared when a mysqld it cannot account for
+// runs or absence cannot be verified; without that, fenceStateAt is
+// refreshed as before, and the proof is not.
+func (f *FencingMonitor) recheckGone() {
 	f.mu.Lock()
-	wasGone := f.fenceState == FenceStateKilled || f.fenceState == FenceStateAbsent
+	wasGone := isGone(f.fenceState)
+	tracked, killed, terminating := f.killTracked, f.killedProcs, f.term.active
 	f.mu.Unlock()
 	if !wasGone {
 		return
 	}
-	if checker, ok := f.killer.(MySQLDProcessChecker); ok {
-		running, err := checker.MySQLDRunning()
-		if err != nil || running {
-			f.mu.Lock()
-			if f.fenceState == FenceStateKilled || f.fenceState == FenceStateAbsent {
-				f.fenceState = FenceStateUnknown
-				f.fenceStateAt = time.Time{}
-			}
-			f.mu.Unlock()
-			return
+	verified, restarted := false, []MySQLDProcess(nil)
+	switch k := f.killer.(type) {
+	case MySQLDProcessLister:
+		procs, err := k.MySQLDProcesses()
+		switch {
+		case err != nil:
+		case len(procs) == 0:
+			verified = true
+		case tracked && !terminating && noneKilled(procs, killed):
+			verified, restarted = true, procs
 		}
+	case MySQLDProcessChecker:
+		running, err := k.MySQLDRunning()
+		verified = err == nil && !running
+	default:
+		f.mu.Lock()
+		if isGone(f.fenceState) {
+			f.fenceStateAt = f.clock.Now()
+		}
+		f.mu.Unlock()
+		return
 	}
+	now := f.clock.Now()
 	f.mu.Lock()
-	if f.fenceState == FenceStateKilled || f.fenceState == FenceStateAbsent {
-		f.fenceStateAt = f.clock.Now()
+	if !isGone(f.fenceState) {
+		f.mu.Unlock()
+		return
+	}
+	if !verified {
+		f.fenceState = FenceStateUnknown
+		f.fenceStateAt = time.Time{}
+		f.mu.Unlock()
+		return
+	}
+	f.fenceStateAt = now
+	f.proofAt = now
+	logRestart := restarted != nil && !f.restartNoted
+	if logRestart {
+		f.restartNoted = true
 	}
 	f.mu.Unlock()
+	if logRestart {
+		f.logger.Info("fencing: mysqld restarted after the kill; it booted read-only and is not killed again",
+			"site", f.mySite, "pids", processPIDs(restarted))
+	}
+}
+
+// noneKilled reports whether no process in running is one of killed.
+func noneKilled(running, killed []MySQLDProcess) bool {
+	for _, p := range running {
+		if slices.Contains(killed, p) {
+			return false
+		}
+	}
+	return true
+}
+
+func processPIDs(procs []MySQLDProcess) []int {
+	pids := make([]int, len(procs))
+	for i, p := range procs {
+		pids[i] = p.PID
+	}
+	return pids
+}
+
+// killMySQLD kills mysqld, naming the processes it signalled when the
+// killer can (tracked).
+func (f *FencingMonitor) killMySQLD() (n int, procs []MySQLDProcess, tracked bool, err error) {
+	if l, ok := f.killer.(MySQLDProcessLister); ok {
+		procs, err = l.KillMySQLDProcesses()
+		return len(procs), procs, true, err
+	}
+	n, err = f.killer.KillMySQLD()
+	return n, nil, false, err
 }
 
 // noteMySQLReachable ends a run of failed MySQL probes. If the run lasted
