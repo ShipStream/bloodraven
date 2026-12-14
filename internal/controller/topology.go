@@ -1442,6 +1442,7 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 		fenceWake:           make(chan struct{}, 1),
 	}
 	tm.followerMutationGate.clock = clk
+	tm.fence.trackingStart = clk.Now()
 	if updater != nil {
 		updater.SetReplicaStartGate(tm.withReplicaStartGate)
 		updater.SetReplicaRejoinCheck(tm.refuseRejoinWithoutOwnTransactions)
@@ -3795,7 +3796,8 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		if tm.deferAfterCatchUpRefusal(ctx, candidate.name, oldPrimaryName, oldPrimaryChecker, splitBrainWinner) {
 			return
 		}
-		if tm.awaitOldPrimaryFence(oldPrimaryName, candidate.name) {
+		waitFence, oldPrimaryGone := tm.awaitOldPrimaryFence(oldPrimaryName, candidate.name)
+		if waitFence {
 			return
 		}
 
@@ -3833,6 +3835,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		// granting it writes so its sidecar does not immediately re-fence.
 		tm.withdrawDemotion(candidate.name, "the site is being promoted")
 
+		onProbeFailed, onFenced := tm.earlyDemotion(oldPrimaryName, candidate.name)
 		promotionGtid, err := tm.failover.ExecuteWithOptions(ctx, candidate.mysql, oldPrimaryChecker, candidate.name,
 			FailoverOptions{
 				OldPrimarySite:           oldPrimaryName,
@@ -3841,10 +3844,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				BeforeOldPrimaryRelease: func() {
 					tm.withdrawDemotion(oldPrimaryName, "the failover was refused and the old primary keeps its writes")
 				},
-				OnOldPrimaryProbeFailed: tm.earlyDemotionFor(oldPrimaryName, candidate.name),
-				OnOldPrimaryFenced: func() {
-					tm.withdrawDemotion(oldPrimaryName, "the operator fenced the old primary itself")
-				},
+				OnOldPrimaryProbeFailed: onProbeFailed,
+				OnOldPrimaryFenced:      onFenced,
+				OldPrimaryGone:          oldPrimaryGone,
 			})
 		if refusal := (*CandidateNotCaughtUpError)(nil); errors.As(err, &refusal) {
 			tm.recordCatchUpRefusal(refusal)

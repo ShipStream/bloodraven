@@ -182,32 +182,47 @@ func (r *trialRunner) ghostRelays(site string) []sidecar.PeerFenceReport {
 	return out
 }
 
-// checkGhosts is invariant GhostPodPromoted for poll p. A process restart
-// after the ghost started is excluded: a new process with no failover
-// history may fail over without fencing the old primary at all, a known
-// gap outside the gate (issue #389, out of scope).
+// checkGhosts is invariant GhostPodPromoted for poll p.
+//
+// One known gap outside the gate is exempt: an operator process that
+// restarted after the ghost started and knows no failover history may
+// fail over without fencing the old primary at all, so without consulting
+// the gate (review "not fixed here"). A grant is exempt only when the
+// process granting it never tried to fence the ghost's site since it
+// started. A restarted process that does fence it goes through the gate,
+// whose pod proof stays off until that process has tracked the pods for a
+// whole window (review O1), and is judged like any other.
 func (r *trialRunner) checkGhosts(p int, events []Event) {
 	for _, site := range r.trial.SiteNames {
 		g := r.ghosts[site]
-		if g == nil || !r.clk.Now().Before(g.leaseEnd) {
+		if g == nil {
 			continue
 		}
 		restarted := false
-		for _, rp := range r.restartPolls {
-			restarted = restarted || rp >= g.start
-		}
-		if restarted {
-			continue
+		if n := len(r.restartPolls); n > 0 && r.restartPolls[n-1] >= g.start {
+			restarted = true
+			if n != g.restartsSeen {
+				// A new process: what the previous one tried is not its.
+				g.restartsSeen, g.fenceTried = n, false
+			}
 		}
 		for _, e := range events {
-			if e.Kind == EvSetRO && e.Site != site && strings.Contains(e.Detail, "on=false") && (e.Actor == "" || e.Actor == ActorTM) {
-				r.violations = append(r.violations, Violation{
-					Invariant: "GhostPodPromoted",
-					Poll:      p,
-					Detail: fmt.Sprintf("%s was granted writes while %s's old pod %s may still be writable (its lease runs out at %s; replacement %s)",
-						e.Site, site, g.pod, g.leaseEnd.Format(time.RFC3339), g.newPod),
-				})
+			if e.Kind == EvSetSuperRO && e.Site == site && strings.Contains(e.Detail, "on=true") && (e.Actor == "" || e.Actor == ActorTM) {
+				g.fenceTried = true
+				continue
 			}
+			if e.Kind != EvSetRO || e.Site == site || !strings.Contains(e.Detail, "on=false") || (e.Actor != "" && e.Actor != ActorTM) {
+				continue
+			}
+			if !r.clk.Now().Before(g.leaseEnd) || (restarted && !g.fenceTried) {
+				continue
+			}
+			r.violations = append(r.violations, Violation{
+				Invariant: "GhostPodPromoted",
+				Poll:      p,
+				Detail: fmt.Sprintf("%s was granted writes while %s's old pod %s may still be writable (its lease runs out at %s; replacement %s)",
+					e.Site, site, g.pod, g.leaseEnd.Format(time.RFC3339), g.newPod),
+			})
 		}
 	}
 }
@@ -226,6 +241,11 @@ type ghostPod struct {
 	until    int  // the poll the old pod is gone
 	fenced   bool // the replacement's MySQL boots fenced
 	token    string
+	// restartsSeen is len(restartPolls) when fenceTried was last reset;
+	// fenceTried: the operator process running since then tried to fence
+	// the ghost's site (checkGhosts).
+	restartsSeen int
+	fenceTried   bool
 }
 
 // EvPodTerminated and EvGhostPod are the pod faults' events; Detail names

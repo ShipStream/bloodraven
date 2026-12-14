@@ -75,6 +75,13 @@ type FailoverOptions struct {
 	// old primary is withdrawn there, so its sidecar does not kill a
 	// mysqld the catch-up gate still reads from.
 	OnOldPrimaryFenced func()
+	// OldPrimaryGone: the fence gate already proved, before this attempt,
+	// that no mysqld of the old primary's site runs (every pod terminated,
+	// killed or absent). Nothing is sent to the old primary: no probe,
+	// fence write, connection kill or catch-up, each of which could only
+	// wait out its timeout. OldPrimaryFenceGate is still asked before the
+	// candidate is touched and again after the relay-log drain.
+	OldPrimaryGone bool
 }
 
 // OldPrimaryFenceUnprovenError is an emergency failover held back because

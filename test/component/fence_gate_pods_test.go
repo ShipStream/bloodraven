@@ -56,6 +56,11 @@ func newFenceGateHarness(t *testing.T) *testHarness {
 	if got := h.tm.Status().ActiveSite; got != "dc1" {
 		t.Fatalf("active site %q before the fault, want dc1", got)
 	}
+	// The manager has tracked the pods for longer than a publication's
+	// window before the fault: a manager that started inside it applies no
+	// pod proof (its census may miss the old pod).
+	h.clock.Advance(2 * time.Minute)
+	h.pollN(1)
 	return h
 }
 
@@ -156,18 +161,54 @@ func TestFenceGatePods_ReplacementPodDoesNotProveTheOldOne(t *testing.T) {
 		t.Fatal("no demotion published after dc1 was lost")
 	}
 	published := h.clock.Now()
-	leaseDeadline := published.Add(-2*time.Second + gateTiming.RequestTimeout() + gateTiming.LeaseTimeout + gateTiming.FenceBudget() + 3*time.Second)
-	for h.clock.Now().Before(leaseDeadline.Add(-2 * time.Second)) {
+	leaseDeadline := published.Add(gateTiming.RequestTimeout() + gateTiming.LeaseTimeout + gateTiming.FenceBudget() + 3*time.Second)
+	relayOld := func() {
 		// The replacement fenced on the demotion; the old pod still runs
 		// writable, cut off from the operator, and its peer relays it.
 		h.ask("dc1", "mysql-dc1-new", sidecar.FenceStateFenced, token, false)
 		h.ask("dc2", "mysql-dc2-a", sidecar.FenceStateReadOnly, "", false,
 			sidecar.PeerFenceReport{Site: "dc1", Pod: "mysql-dc1-old", Fence: sidecar.FenceReport{State: sidecar.FenceStateWritable}})
+	}
+	for h.clock.Now().Before(leaseDeadline.Add(-2 * time.Second)) {
+		relayOld()
 		h.tm.ServeFenceWakeForSim(context.Background())
 		h.tick()
 		if h.dc2Granted() {
 			t.Fatalf("dc2 promoted %s after the demotion while dc1's old pod reports writable", h.clock.Now().Sub(published))
 		}
+	}
+
+	// Past the deadline, a writable state of the old pod confirmed after
+	// it for certain (by the relay's request-timeout margin) blocks the
+	// gate: its sidecar has not fenced it although its lease ran out.
+	var wait *controller.OldPrimaryFenceWait
+	h.tm.StatusCallback = func(s controller.TopologySnapshot) {
+		if s.OldPrimaryFenceWait != nil {
+			wait = s.OldPrimaryFenceWait
+		}
+	}
+	h.clock.Advance(leaseDeadline.Sub(h.clock.Now()) + 2*gateTiming.RequestTimeout() + time.Second)
+	for i := 0; i < 10; i++ {
+		relayOld()
+		h.tm.ServeFenceWakeForSim(context.Background())
+		h.tick()
+		if h.dc2Granted() {
+			t.Fatalf("dc2 promoted %s after the demotion while dc1's old pod reports writable past the deadline", h.clock.Now().Sub(published))
+		}
+	}
+	if wait == nil || !wait.Blocked {
+		t.Fatalf("fence wait %+v, want blocked by the old pod's writable report past the deadline", wait)
+	}
+
+	// The old pod's sidecar fences it at last: the gate goes ahead on the
+	// lease deadline, and the replacement still proves nothing for it.
+	for i := 0; i < 5 && !h.dc2Granted(); i++ {
+		h.ask("dc2", "mysql-dc2-a", sidecar.FenceStateReadOnly, "", false,
+			sidecar.PeerFenceReport{Site: "dc1", Pod: "mysql-dc1-old", Fence: sidecar.FenceReport{State: sidecar.FenceStateFenced}})
+		h.tick()
+	}
+	if !h.dc2Granted() {
+		t.Fatal("dc2 not promoted once the old pod's peer relays it fenced")
 	}
 }
 

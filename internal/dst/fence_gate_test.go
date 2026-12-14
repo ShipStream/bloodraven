@@ -105,10 +105,13 @@ func TestShapeA_CrashedOldPrimaryIsFailedOverFromAfterItsLease(t *testing.T) {
 // termination. The gate takes that as the fence: the promotion follows
 // detection instead of waiting out the operator lease.
 func TestPodTermination_FailsOverWithoutWaitingTheLease(t *testing.T) {
+	// The manager has tracked pods for longer than a publication's window
+	// by then (review O1: a manager that started inside it applies no pod
+	// proof).
 	const (
-		termAt = 10
+		termAt = 75
 		lease  = 20
-		healAt = 70
+		healAt = 140
 	)
 	trial := twoSiteHandTrial(lease, true, healAt,
 		Op{At: termAt, Kind: OpTerminatePod, Site: "alpha", Fenced: true},
@@ -133,10 +136,12 @@ func TestPodTermination_FailsOverWithoutWaitingTheLease(t *testing.T) {
 // the replacement's fence for alpha's and promotes beta at once; the per-pod
 // gate waits for the old pod's lease (GhostPodPromoted).
 func TestGhostPod_ReplacementFenceDoesNotPromote(t *testing.T) {
+	// After the manager has tracked pods for a whole window, so the pod
+	// proof is on (review O1).
 	const (
-		ghostAt = 10
+		ghostAt = 70
 		lease   = 8
-		healAt  = 70
+		healAt  = 130
 	)
 	trial := twoSiteHandTrial(lease, true, healAt,
 		Op{At: ghostAt, Kind: OpGhostPod, Site: "alpha", N: 40},
@@ -151,6 +156,78 @@ func TestGhostPod_ReplacementFenceDoesNotPromote(t *testing.T) {
 	}
 	if grants[0] < ghostAt+lease {
 		t.Errorf("beta was promoted at poll %d, inside the old pod's %d-poll lease from %d", grants[0], lease, ghostAt)
+	}
+	for _, v := range r.Violations {
+		t.Errorf("violation: %s", v)
+	}
+}
+
+// Shape A once the manager has tracked the pods for a whole window: the
+// old primary's fence, relayed by its peer with its pod's name, proves it
+// (the timestamp rule, per pod) and beta is promoted without waiting for
+// the lease. In the first window after the manager starts, the pod census
+// may be incomplete and the same failover waits for the lease
+// (TestShapeA_OldPrimaryFencesBeforeThePeerIsPromoted, review O1).
+func TestShapeA_RelayedPodFenceProvesOnceTheCensusIsComplete(t *testing.T) {
+	const (
+		cutAt  = 70
+		lease  = 8
+		healAt = 130
+	)
+	trial := twoSiteHandTrial(lease, true, healAt,
+		Op{At: cutAt, Kind: OpPartOpSite, Site: "alpha"},
+	)
+	r := RunTrial(trial, true, nil)
+	grants := grantPolls(r.Events, "beta")
+	fences := fencePolls(r.Events, "alpha")
+	if len(grants) == 0 || len(fences) == 0 {
+		t.Fatalf("grants %v, alpha fences %v\nevents:\n%s", grants, fences, formatEvents(r.Events))
+	}
+	if fences[0] > grants[0] {
+		t.Fatalf("beta granted at poll %d before alpha fenced at %d", grants[0], fences[0])
+	}
+	if grants[0] >= cutAt+lease+10 {
+		t.Errorf("beta granted at poll %d, %d polls after the cut: the gate waited for the lease", grants[0], grants[0]-cutAt)
+	}
+	for _, v := range r.Violations {
+		t.Errorf("violation: %s", v)
+	}
+	t.Logf("shape A after the census window: alpha fenced at %v, beta granted at %v", fences, grants)
+}
+
+// Review O1: an operator restart during the ghost's window. The new process
+// starts its pod census with the restart, so the replacement's fence does
+// not prove the site until it has tracked the pods for a whole window (here
+// beta's sidecar also still relays the old pod, which keeps it in the
+// census; TestFenceGate_PodCensus pins the census rule itself), and beta
+// waits for the old pod's lease. With a failover history the restarted
+// process knows alpha as the old primary, fences it and goes through the
+// gate, so GhostPodPromoted judges it (no exemption).
+func TestGhostPod_OperatorRestartDoesNotLoseTheOldPod(t *testing.T) {
+	const (
+		ghostAt = 70
+		lease   = 8
+		healAt  = 130
+	)
+	trial := twoSiteHandTrial(lease, true, healAt,
+		Op{At: ghostAt, Kind: OpGhostPod, Site: "alpha", N: 40},
+		Op{At: ghostAt + 3, Kind: OpRestartOperator},
+	)
+	trial.SeedHistory = true
+	r := RunTrial(trial, true, nil)
+	grants := grantPolls(r.Events, "beta")
+	if len(grants) == 0 {
+		t.Fatalf("beta was never promoted\nevents:\n%s", formatEvents(r.Events))
+	}
+	if grants[0] < ghostAt+lease {
+		t.Errorf("beta was promoted at poll %d, inside the old pod's %d-poll lease from %d", grants[0], lease, ghostAt)
+	}
+	tried := false
+	for _, e := range r.Events {
+		tried = tried || (e.Kind == EvSetSuperRO && e.Site == "alpha" && e.Poll >= ghostAt+3 && e.Poll <= grants[0])
+	}
+	if !tried {
+		t.Error("the restarted process never tried to fence alpha: the trial does not reach the gate")
 	}
 	for _, v := range r.Violations {
 		t.Errorf("violation: %s", v)

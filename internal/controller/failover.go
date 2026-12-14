@@ -153,7 +153,15 @@ func (f *FailoverController) Execute(ctx context.Context, candidate mysql.Checke
 func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate mysql.Checker, oldPrimary mysql.Checker, candidateSite string, opts FailoverOptions) (string, error) {
 	opts = opts.withDefaults()
 	oldPrimaryFenced := false
-	if oldPrimary != nil {
+	if oldPrimary != nil && opts.OldPrimaryGone {
+		f.logger.Info("emergency failover: the old primary's mysqld is proven stopped; not contacting it",
+			"oldPrimary", opts.OldPrimarySite)
+		if opts.OldPrimaryFenceGate != nil {
+			if p := opts.OldPrimaryFenceGate(); !p.proven {
+				return "", &OldPrimaryFenceUnprovenError{OldPrimarySite: opts.OldPrimarySite, Reason: p.reason, Blocked: p.blocked, RetryAt: p.retryAt}
+			}
+		}
+	} else if oldPrimary != nil {
 		wasWritable, fenced, err := f.fenceOldPrimary(ctx, oldPrimary, opts.OldPrimarySite, opts.OnOldPrimaryProbeFailed)
 		if err != nil {
 			return "", err

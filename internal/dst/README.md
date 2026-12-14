@@ -84,8 +84,11 @@ dimension rather than one per statement.
    `TestGenerateTrial_OwnLossFaultsOnlyAdd`), and the evidence faults
    (`failedClone`, and `silentWitness` with its `silentWitnessHeal`) from
    a fourth (`ownLossEvidenceFaults`,
-   `TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd`). Execution consumes
-   no randomness after generation.
+   `TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd`), and the pod faults
+   (`terminatePod` with its `bootReplacementPod`, and `ghostPod`) from a
+   fifth (`podFaults`, `TestGenerateTrial_PodFaultsOnlyAdd`; see
+   [Pod faults](#pod-faults-389)). Execution consumes no randomness after
+   generation.
 2. The harness builds a production `TopologyManager` via
    `NewTopologyManagerWithClock` with a `FakeClock`, the simulated
    `mysql.Checker`s, DNS updater/reader, tainter, and out-of-band anti-flap
@@ -99,7 +102,13 @@ dimension rather than one per statement.
    `/healthz` + `/active-site` and the peers' `/peer/ping` +
    `/peer/active-site` served in-process by an `http.RoundTripper`. It is
    driven synchronously once per poll rather than by `Run`, so ordering
-   stays exact.
+   stays exact. Each sidecar reports its pod's name (`WithPod`,
+   `mysql-<site>-<n>`: a crash and recovery keeps the name, a replaced pod
+   gets the next one), so the operator's per-pod fence gate runs on real
+   reports. Right after the sidecars' requests the harness serves the
+   operator's fence-gate wake (`ServeFenceWakeForSim`), as `Run`'s select
+   would, so a proof that arrives between polls decides the failover at
+   once (`TrialResult.FenceWakes` counts the wakes that did).
 4. Each poll: apply due fault ops → restart the operator if a mid-`Execute`
    death's down window has expired → advance the data plane one tick (app
    writes land on every writable site; replication fetch/apply moves GTID
@@ -904,6 +913,16 @@ Per poll:
   makes a site writable while a site the operator can read holds
   transactions the site issued itself and lost; a stream a clone into the
   site superseded is not judged (see above).
+- **GhostPodPromoted** — while a `ghostPod`'s old pod may still be
+  writable (before its operator lease, renewed last when the ghost started,
+  plus the sidecar's request timeout and fence budget have run out), no
+  other site is granted writes. A fence gate that took the replacement
+  pod's fence for the site's would grant at once. One known gap outside the
+  gate is exempt: an operator process that restarted after the ghost
+  started and, with no failover history, fails over without trying to
+  fence the old primary at all (no `setSuperReadOnly` on the ghost's site
+  since the process started). A restarted process that does fence it goes
+  through the gate and is judged.
 
 At end of trial (post-heal, post-settle):
 - **EndSplitBrain / WedgedNoPrimary / NonConvergence** — the cluster
@@ -934,6 +953,40 @@ At every operator restart:
   A planned run's Publishing record that commits after a later promotion
   does not move the harness's target back, as it does not move the
   operator's.
+
+## Pod faults (#389)
+
+Fence protocol 3 binds the evidence the emergency failover's fence gate
+trusts to a pod: each sidecar names its pod, echoes the demotion's token
+with a fence it confirmed after learning it, and reports its pod's
+termination once mysqld is gone. The gate proves the old primary's fence
+only when every pod of the site heard of in the lease window proves its
+own, and only once the manager has tracked the pods for a whole window. The
+pod faults (`pod_faults.go`) drive that evidence against the real gate:
+
+- **`terminatePod site bootFenced`** deletes the site's pod. Its sidecar,
+  if it still reaches the operator, sends its last request: mysqld absent,
+  terminating, under its pod's name. The site is down until
+  **`bootReplacementPod`** boots the replacement under the next pod name.
+  The real sidecar sends that request from its termination linger, which
+  needs a mysqld process check the model does not have, so the harness
+  sends it in its place. In one trial in five, on the first site three
+  times in four, with the replacement 1–15 polls later.
+- **`ghostPod site n bootFenced`** replaces the site's pod while the old one
+  keeps running, writable, on a node cut off from the operator for `n`
+  polls: the operator hears of it only through the peers' relays (the
+  harness adds a writable report of the old pod to every other site's
+  `/active-site` request), and the replacement's sidecar (also sent by the
+  harness) learns the demotion's token and reports the fence with it. The
+  site's MySQL does not answer the operator meanwhile and boots as the
+  replacement's when the ghost ends. Only on a writable primary, and not
+  in the actor harnesses. In one trial in ten, on the first site, for 5–30
+  polls. Judged by **GhostPodPromoted** (above).
+
+`TestGhostPod_ReplacementFenceDoesNotPromote` fails at once when the gate
+proves the site from the replacement's fence (checked by disabling the pod
+proof), and `TestPodFaults_SweepReachesTheGate` pins that the generated
+pod faults run clean and reach the gate's wake.
 
 ## Model fidelity notes
 
@@ -1229,7 +1282,7 @@ stays out of `plannedAllowedClasses`.
 
 | Fingerprint | Found | History | Verdict |
 |---|---|---|---|
-| (none) | | | |
+| `FenceAfterPromote` | `GenerateTrial(619)` (issue #389 work, 2026-12-14; outside the quick sweep) | alpha cut off from the operator at p13, a `silentWitness` on beta with an operator restart at p34, heal at p39: the restarted process promotes gamma and fences alpha in the same poll after the grant. Reproduces on the base commit 5fb36bb7 with the pod faults removed, so it predates them. | Open: to be filed and decided separately. |
 
 ### Sweeps
 
