@@ -51,12 +51,20 @@ func (f *FencingMonitor) operatorWatchWanted() bool {
 	return f.probeFailed || f.demoteKnown || f.term.active
 }
 
-// noteOperatorProtocol records the protocol of an operator answer the
-// monitor did not receive itself (the startup safety net's).
-func (f *FencingMonitor) noteOperatorProtocol(p int) {
+// noteOperatorProtocol records the protocol of the answer to request seq
+// (0 for the startup safety net's, which precedes every monitor request),
+// unless an answer to a later request already set it.
+func (f *FencingMonitor) noteOperatorProtocol(seq uint64, p int) {
 	f.mu.Lock()
-	f.operatorProtocol = p
+	f.noteOperatorProtocolLocked(seq, p)
 	f.mu.Unlock()
+}
+
+func (f *FencingMonitor) noteOperatorProtocolLocked(seq uint64, p int) {
+	if seq < f.operatorProtocolSeq {
+		return
+	}
+	f.operatorProtocol, f.operatorProtocolSeq = p, seq
 }
 
 // OperatorWatchCheck is one round of the operator watch: while it is wanted,
@@ -87,7 +95,7 @@ func (f *FencingMonitor) OperatorWatchCheck(ctx context.Context) {
 	answer, sent, ok := f.queryOperator(ctx)
 	f.noteTerminationReport(sent)
 	if ok {
-		f.noteOperatorProtocol(answer.Protocol)
+		f.noteOperatorProtocol(sent.seq, answer.Protocol)
 		f.applyOperatorAnswer(sent.seq, answer, f.clock.Now(), true)
 		f.noteTerminationAnswer(sent, answer)
 	}

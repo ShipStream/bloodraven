@@ -324,9 +324,8 @@ func (tm *TopologyManager) currentDemotionLocked(now time.Time, active string) s
 }
 
 // publishDemotion publishes, or refreshes, the demotion of site for an
-// emergency failover to candidate. It returns the publication (its since)
-// and whether this call made it rather than refreshed an earlier one.
-func (tm *TopologyManager) publishDemotion(site, candidate string) (since time.Time, made bool) {
+// emergency failover to candidate. It returns the publication (its since).
+func (tm *TopologyManager) publishDemotion(site, candidate string) (since time.Time) {
 	now := tm.clock.Now()
 	tm.mu.RLock()
 	active := tm.effectiveActiveSiteLocked()
@@ -335,7 +334,7 @@ func (tm *TopologyManager) publishDemotion(site, candidate string) (since time.T
 	defer tm.fence.mu.Unlock()
 	if tm.currentDemotionLocked(now, active) == site {
 		tm.fence.intent.refreshed = now
-		return tm.fence.intent.since, false
+		return tm.fence.intent.since
 	}
 	tm.fence.intent = demotionIntent{site: site, since: now, refreshed: now, token: newDemoteToken(now)}
 	tm.fence.legacyContactSince = time.Time{}
@@ -343,7 +342,7 @@ func (tm *TopologyManager) publishDemotion(site, candidate string) (since time.T
 	tm.resetTokenProofsLocked()
 	tm.logger.Warn("emergency failover: demoting the old primary before promoting; its sidecar fences it",
 		"oldPrimary", site, "candidate", candidate)
-	return now, true
+	return now
 }
 
 // clearDemotion silently clears a published demotion of site after the

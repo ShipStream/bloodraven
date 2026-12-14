@@ -267,7 +267,7 @@ func TestReportCarriesPods(t *testing.T) {
 // MySQL probe failed, this site is demoted, or the sidecar terminates. A
 // healthy writable primary does not run it.
 func TestOperatorWatchRunsOnlyWhenNeeded(t *testing.T) {
-	protocol := func(p int) func(r *fenceRig) { return func(r *fenceRig) { r.fm.noteOperatorProtocol(p) } }
+	protocol := func(p int) func(r *fenceRig) { return func(r *fenceRig) { r.fm.noteOperatorProtocol(0, p) } }
 	failedProbe := func(r *fenceRig) {
 		r.fm.observeMySQL(false)
 		r.fm.noteProbeFailed(context.DeadlineExceeded)
@@ -310,7 +310,7 @@ func TestOperatorWatchRunsOnlyWhenNeeded(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newFenceRig(t)
 			rig.setOperator(activeIs("pdx"))
-			rig.fm.noteOperatorProtocol(FenceProtocol) // a protocol 3 operator answered
+			rig.fm.noteOperatorProtocol(0, FenceProtocol) // a protocol 3 operator answered
 			tc.setup(rig)
 			before := rig.queries()
 			rig.watch()
@@ -443,7 +443,7 @@ func TestAnOlderTickAnswerCannotEraseANewerDemotion(t *testing.T) {
 				fm.observeMySQL(false)
 			}
 			fm.noteProbeFailed(context.DeadlineExceeded) // the watch runs
-			fm.noteOperatorProtocol(FenceProtocol)
+			fm.noteOperatorProtocol(0, FenceProtocol)
 
 			done := make(chan struct{})
 			go func() {
@@ -556,7 +556,7 @@ func TestTickInFlightKeepsAnotherSitesDemotionRelayed(t *testing.T) {
 	})
 	fm.SeedStartupGrace(clk.Now())
 	fm.noteProbeFailed(context.DeadlineExceeded) // the watch runs
-	fm.noteOperatorProtocol(FenceProtocol)
+	fm.noteOperatorProtocol(0, FenceProtocol)
 
 	done := make(chan struct{})
 	go func() {
@@ -606,7 +606,7 @@ func TestOperatorWatchRelaysADemotionOfAnotherSite(t *testing.T) {
 	rig.setOperator(nil)
 	rig.tick() // its tick cannot reach the operator
 	rig.fm.noteProbeFailed(errors.New("refused"))
-	rig.fm.noteOperatorProtocol(FenceProtocol) // its startup request was answered
+	rig.fm.noteOperatorProtocol(0, FenceProtocol) // its startup request was answered
 
 	rig.setOperator(&ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t9", Protocol: FenceProtocol})
 	rig.watch()
@@ -770,7 +770,7 @@ func TestWatchdogWakesOnALearnedDemotion(t *testing.T) {
 	fm.SeedStartupGrace(clk.Now())
 	fm.observeMySQL(false)
 	fm.noteProbeFailed(errors.New("refused")) // the watch runs
-	fm.noteOperatorProtocol(FenceProtocol)
+	fm.noteOperatorProtocol(0, FenceProtocol)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -841,8 +841,9 @@ func TestWatchdogKillsAtOnceOnlyAHungDemotedMySQL(t *testing.T) {
 }
 
 // A mysqld the container started after the kill booted read_only=ON: under
-// the same demotion it is not killed again, and the report keeps the kill.
-// One with the killed process's identity is a survivor and is not proof.
+// the same demotion it is not killed again, but while it runs the report
+// says unknown, not killed. One with the killed process's identity is a
+// survivor: no proof, and it is killed again.
 func TestKilledMySQLDThatRestartsIsNotKilledAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -1287,4 +1288,149 @@ func TestProofsAreDatedFromTheOperationStart(t *testing.T) {
 			t.Fatalf("report %+v: want absent dated from the scan's start", r)
 		}
 	})
+}
+
+// A probe that began before a fence failure was recorded must not backdate
+// that failure (review 6, item 1): the operator ignores a failure it reads
+// as older than its publication. Only a proving observation is dated from
+// the probe's start.
+func TestAProbeDoesNotBackdateAFailedFence(t *testing.T) {
+	rig := newFenceRig(t)
+	probeStart := rig.clk.Now()
+	rig.clk.Advance(3 * time.Second)
+	rig.fm.noteFenceState(FenceStateFailed, proofStamp{}) // the watchdog, meanwhile
+	rig.clk.Advance(time.Second)
+	rig.fm.observeMySQLAt(false, probeStart) // the probe answers writable
+	if r := rig.fm.Report().Fence; r.State != FenceStateFailed || r.AgeMs != 1000 {
+		t.Fatalf("fence %+v: want failed, dated at the failure (1s ago)", r)
+	}
+
+	// A writable answer (no proof) is dated when it answered.
+	rig = newFenceRig(t)
+	probeStart = rig.clk.Now()
+	rig.clk.Advance(2 * time.Second)
+	rig.fm.observeMySQLAt(false, probeStart)
+	if r := rig.fm.Report().Fence; r.State != FenceStateWritable || r.AgeMs != 0 {
+		t.Fatalf("fence %+v: want writable dated at the answer", r)
+	}
+
+	// A read-only answer that keeps a fence (a proof) is dated from the
+	// probe's start.
+	rig.fm.noteFenceState(FenceStateFenced, rig.fm.proofStart())
+	probeStart = rig.clk.Now()
+	rig.clk.Advance(2 * time.Second)
+	rig.fm.observeMySQLAt(true, probeStart)
+	if r := rig.fm.Report().Fence; r.State != FenceStateFenced || r.AgeMs != 2000 {
+		t.Fatalf("fence %+v: want fenced dated from the probe's start", r)
+	}
+}
+
+// The protocol that gates the operator watch follows request order (review
+// 6, item 2): a delayed answer to an earlier request, from before the
+// operator was rolled back to protocol 2, cannot re-enable the watch.
+func TestADelayedProtocol3AnswerDoesNotReenableTheWatch(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+	op := &gatedOperator{answer: *activeIs("pdx"), gate: make(chan struct{}), received: make(chan struct{})}
+	var mu sync.Mutex
+	watchRequests := 0
+	fm := newTopologyFencingMonitor(&netMysql{readOnly: true}, clk, &TopologyCache{}, []routingRoute{
+		{"/active-site", func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			watchRequests++
+			mu.Unlock()
+			return op.handle(r)
+		}},
+		{"/peer/ping", jsonResponse(http.StatusOK, PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})},
+	})
+	fm.SeedStartupGrace(clk.Now())
+	fm.noteOperatorProtocol(0, FenceProtocol)
+	fm.noteProbeFailed(errors.New("refused"))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fm.checkActiveSite(context.Background()) // the tick: answered protocol 3, late
+	}()
+	<-op.received
+	op.set(ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocolLease}) // rolled back
+	fm.OperatorWatchCheck(context.Background())
+	close(op.gate)
+	<-done
+
+	fm.mu.Lock()
+	p := fm.operatorProtocol
+	fm.mu.Unlock()
+	if p != FenceProtocolLease {
+		t.Fatalf("operator protocol %d: the delayed protocol 3 answer overwrote the newer protocol 2 one", p)
+	}
+	mu.Lock()
+	before := watchRequests
+	mu.Unlock()
+	fm.OperatorWatchCheck(context.Background())
+	mu.Lock()
+	after := watchRequests
+	mu.Unlock()
+	if after != before {
+		t.Fatal("the watch asked a protocol 2 operator")
+	}
+}
+
+// hookLister runs onList after a /proc scan listed its processes and before
+// the result reaches the monitor: a kill lands while the scan is in flight.
+type hookLister struct {
+	*procTable
+	onList func()
+}
+
+func (h *hookLister) MySQLDProcesses() ([]MySQLDProcess, error) {
+	procs, err := h.procTable.MySQLDProcesses()
+	if f := h.onList; f != nil {
+		h.onList = nil
+		f()
+	}
+	return procs, err
+}
+
+func (h *hookLister) MySQLDRunning() (bool, error) {
+	procs, err := h.MySQLDProcesses()
+	return len(procs) > 0, err
+}
+
+// A scan that judged a restarted mysqld against the kill under D1 must not
+// commit its result after the watchdog killed that mysqld under D2 (review
+// 6, item 3): it would clear D2's proof and suppress kills under D2.
+func TestAStaleScanDoesNotOverwriteANewerKill(t *testing.T) {
+	rig := newFenceRig(t)
+	procs := &hookLister{procTable: &procTable{procs: []MySQLDProcess{{PID: 100, StartTime: 5000}}}}
+	rig.fm.WithKiller(procs)
+	rig.setOperator(activeIs("iad"))
+	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
+	rig.tick() // writable primary
+	rig.db.down, rig.db.downErr = true, fmt.Errorf("dial: %w", syscall.ECONNREFUSED)
+	rig.setOperator(demoteIad("t1"))
+	rig.tick()
+	rig.fm.WatchdogCheck(context.Background()) // kill under D1
+	procs.set(MySQLDProcess{PID: 100, StartTime: 9000})
+	rig.tick() // a restarted mysqld: not killed again, report unknown
+
+	procs.onList = func() {
+		// While the scan is in flight: D2 is learned and the watchdog kills
+		// the restarted mysqld under it.
+		rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *demoteIad("t2"), rig.clk.Now(), false)
+		rig.fm.WatchdogCheck(context.Background())
+	}
+	rig.fm.recheckGone()
+	if procs.killCount() != 2 {
+		t.Fatalf("kills %d, want the kill under D2", procs.killCount())
+	}
+	r := rig.fm.Report()
+	if r.Fence.State != FenceStateKilled || r.DemoteToken != "t2" {
+		t.Fatalf("report %+v: the stale scan overwrote the kill under D2", r)
+	}
+	rig.fm.mu.Lock()
+	suppressed := rig.fm.restartedAfterKill
+	rig.fm.mu.Unlock()
+	if suppressed {
+		t.Fatal("the stale scan suppressed kills under D2")
+	}
 }

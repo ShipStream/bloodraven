@@ -366,7 +366,7 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	if err == nil && s.fencing != nil {
 		// The operator watch runs only for an operator that speaks protocol
 		// 3; this answer tells it before the monitor's first tick does.
-		s.fencing.noteOperatorProtocol(answer.Protocol)
+		s.fencing.noteOperatorProtocol(0, answer.Protocol)
 	}
 
 	// Seed the shared topology cache with the operator's answer, fenced or

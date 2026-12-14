@@ -139,9 +139,11 @@ type FencingMonitor struct {
 	// killedProcs are the mysqld processes this monitor's latest kill
 	// signalled, and killTracked whether that kill could name them
 	// (MySQLDProcessLister). A mysqld running afterwards that is not one of
-	// them started after the kill and booted read_only=ON: the monitor
-	// keeps reporting the kill and does not kill it again. Cleared when
-	// MySQL answers. restartNoted limits the log line to one per kill.
+	// them started after the kill and booted read_only=ON: the monitor does
+	// not kill it again (restartedAfterKill below), but reports unknown,
+	// not killed, while it runs. Cleared when MySQL answers. restartNoted
+	// limits the log line to one per kill. killSeq counts the kills, so a
+	// /proc scan that a newer kill overtook does not commit its result.
 	// killGen is the demotion generation the kill was made under: the
 	// exception for a mysqld started after the kill holds only while that
 	// publication stands.
@@ -156,15 +158,20 @@ type FencingMonitor struct {
 	killTracked        bool
 	killGen            uint64
 	killState          FenceState
+	killSeq            uint64
 	restartedAfterKill bool
 	restartNoted       bool
 
 	// operatorProtocol is the FenceProtocol of the latest operator answer
 	// (the startup request's, the tick's or the operator watch's); 0 before
-	// the first. The operator watch runs only for an operator that speaks
+	// the first. operatorProtocolSeq is the sequence number (nextViewSeq) of
+	// the request that answer came from (0: the startup request), so a
+	// delayed answer to an earlier request cannot overwrite a newer one's
+	// protocol. The operator watch runs only for an operator that speaks
 	// protocol 3: an older one would count its extra requests as the
 	// sidecar having been served the operator's view (its served deadline).
-	operatorProtocol int
+	operatorProtocol    int
+	operatorProtocolSeq uint64
 
 	// demoteKnown is whether the cached view demotes this site, with
 	// demoteToken its token ("" from an operator before protocol 3).
@@ -982,7 +989,7 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 		f.reachableSince = f.clock.Now()
 	}
 	if ok {
-		f.operatorProtocol = answer.Protocol
+		f.noteOperatorProtocolLocked(sent.seq, answer.Protocol)
 	}
 	f.operatorReachable = ok
 	f.mu.Unlock()
@@ -1133,8 +1140,14 @@ func (f *FencingMonitor) observeMySQL(readOnly bool) {
 
 // observeMySQLAt is observeMySQL for a probe that started at at: the state
 // it confirms is dated from the probe's start.
+//
+// Only a proving observation is dated from the probe's start (a read-only
+// answer that keeps an established fenced state). A state that does not
+// prove is dated when the probe answered, and a failed fence keeps its own
+// time: a probe that began before the failure must not backdate it, or the
+// operator would read the failure as older than it is.
 func (f *FencingMonitor) observeMySQLAt(readOnly bool, at time.Time) {
-	now := at
+	answered := f.clock.Now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastSeenWritable = !readOnly
@@ -1145,18 +1158,19 @@ func (f *FencingMonitor) observeMySQLAt(readOnly bool, at time.Time) {
 	if readOnly {
 		// Preserve an already-proven FenceStateFenced rather than
 		// downgrading it to FenceStateReadOnly before confirmFenceForReport.
-		if f.fenceState != FenceStateFenced {
-			f.fenceState = FenceStateReadOnly
+		if f.fenceState == FenceStateFenced {
+			f.fenceStateAt = at
+		} else {
+			f.fenceState, f.fenceStateAt = FenceStateReadOnly, answered
 		}
-	} else {
-		// Do not clear FenceStateFailed back to FenceStateWritable while
-		// a fence is still failing; noteFenceState or a cleared fence
-		// supersedes it.
-		if f.fenceState != FenceStateFailed {
-			f.fenceState = FenceStateWritable
-		}
+		return
 	}
-	f.fenceStateAt = now
+	// Do not clear FenceStateFailed back to FenceStateWritable while a
+	// fence is still failing; noteFenceState or a cleared fence supersedes
+	// it. Its time stays the failure's.
+	if f.fenceState != FenceStateFailed {
+		f.fenceState, f.fenceStateAt = FenceStateWritable, answered
+	}
 }
 
 // proofStamp is what a proving operation reads before it starts: the
@@ -1527,6 +1541,7 @@ func (f *FencingMonitor) kill(reason string) {
 	f.lastSeenWritable = false
 	f.killArmed = false
 	f.killedProcs, f.killTracked, f.killGen, f.killState = procs, tracked, st.gen, state
+	f.killSeq++
 	f.restartedAfterKill, f.restartNoted = false, false
 	f.mu.Unlock()
 	f.proofChanged()
@@ -1620,6 +1635,7 @@ func (f *FencingMonitor) recheckGone() {
 	pending := isGone(f.fenceState) || f.restartedAfterKill
 	tracked, killed, terminating := f.killTracked, f.killedProcs, f.term.active
 	sameDemotion := f.killGen == st.gen
+	killSeq := f.killSeq
 	f.mu.Unlock()
 	if !pending {
 		return
@@ -1654,6 +1670,13 @@ func (f *FencingMonitor) recheckGone() {
 	}
 	f.mu.Lock()
 	if !isGone(f.fenceState) && !f.restartedAfterKill {
+		f.mu.Unlock()
+		return
+	}
+	if f.killSeq != killSeq || f.demoteGen != st.gen {
+		// A kill, or a publication, came while the scan ran: the scan
+		// judged processes against a kill or a demotion that no longer
+		// stands. The next scan judges the current ones.
 		f.mu.Unlock()
 		return
 	}

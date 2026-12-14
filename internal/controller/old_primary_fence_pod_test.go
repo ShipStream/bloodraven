@@ -662,7 +662,7 @@ func TestFenceGate_NoServedDeadlineForPods(t *testing.T) {
 		t.Run(fmt.Sprintf("protocol %d", protocol), func(t *testing.T) {
 			tm, _, _, clk := newGateTopologyManager(t)
 			pollN(tm, 2)
-			since, _ := tm.publishDemotion("dc1", "dc2")
+			since := tm.publishDemotion("dc1", "dc2")
 			currentToken(t, tm)
 			// The old pod's request, served the demotion; its answer is lost.
 			podReport{site: "dc1", pod: oldPod, protocol: protocol, state: sidecar.FenceStateWritable}.ask(tm)

@@ -121,7 +121,7 @@ func TestFenceGatePods_PodGoneFailsOverAtDetection(t *testing.T) {
 }
 
 // A hung old primary whose sidecar is alive (scenario 57): the demotion is
-// published when the operator's first probe fails, the sidecar kills
+// published when the operator's own fence write fails, the sidecar kills
 // mysqld and reports it with the demotion's token, and the report wakes
 // the failover at once, without waiting for the next poll.
 func TestFenceGatePods_SidecarKillWakesTheFailover(t *testing.T) {

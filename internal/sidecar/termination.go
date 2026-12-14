@@ -304,6 +304,7 @@ func (f *FencingMonitor) killForTermination(waited time.Duration) {
 	f.mu.Lock()
 	f.term.killed = n > 0
 	f.killedProcs, f.killTracked, f.killGen, f.killState = procs, tracked, gen, FenceStateKilled
+	f.killSeq++
 	if n == 0 {
 		f.killState = FenceStateAbsent
 	}
