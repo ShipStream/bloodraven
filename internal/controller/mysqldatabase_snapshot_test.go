@@ -586,10 +586,11 @@ func TestSnapshotCacheSingleflightTTLEviction(t *testing.T) {
 		t.Fatal("attempt tracking")
 	}
 	c.attempted[tenantEpochKey{group: "g1", epoch: "e0"}] = true
-	c.forgetOtherEpochs("g1", "e1")
+	c.noteAuthority("g1", authorityToken{epoch: "e1"})
 	if !c.snapshotAttempted("g1", "e1") || c.snapshotAttempted("g1", "e0") {
-		t.Fatal("forgetOtherEpochs")
+		t.Fatal("noteAuthority did not drop the other epochs' attempt records")
 	}
+	delete(c.current, "g1") // the rest of this test uses keys of several epochs
 	// The snapshot session reads longer streams than the interactive one.
 	if bulkReadDialOptions.readTimeout <= interactiveDialOptions.readTimeout || bulkReadDialOptions.maxOpen != 1 {
 		t.Fatal("bulk dial options")
@@ -1084,5 +1085,56 @@ func TestSnapshotFailedRefreshEvictsOlderEvidence(t *testing.T) {
 				t.Fatal("the older snapshot was not evicted")
 			}
 		})
+	}
+}
+
+// TestSnapshotLateOlderKeyTouchesNothing (round 4, L2): a read for an epoch
+// the group has moved past finishes late. Its store (a success or a
+// failure) and its lookups must not evict the current epoch's snapshot or
+// replace or drop the current epoch's partial_revokes hold; a late caller
+// of the old epoch reads nothing and waits.
+func TestSnapshotLateOlderKeyTouchesNothing(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	c, _ := newTestSnapshotCache(clock)
+	ctx := context.Background()
+	old := tenantSnapshotKey{group: "g", epoch: "E1", serverUUID: "u"}
+	cur := tenantSnapshotKey{group: "g", epoch: "E2", serverUUID: "u"}
+	if !c.noteAuthority("g", tk("E1", 10)) || !c.noteAuthority("g", tk("E2", 20)) {
+		t.Fatal("admission")
+	}
+	if c.noteAuthority("g", tk("E1", 10)) {
+		t.Fatal("an older authority was admitted after a newer one")
+	}
+
+	// E2 holds partial_revokes OFF while its enabler runs.
+	_, _, _ = c.get(ctx, cur, func(context.Context) (*tenantSnapshot, error) { return nil, errSnapshotPartialRevokesOff })
+	attempt, held := c.partialRevokesHold(cur)
+	if !held {
+		t.Fatal("no hold")
+	}
+	c.store(old, testSnap(clock), nil)
+	c.store(old, nil, snapshotWait(snapshotOutcomeReadOnly, true, "read-only"))
+	c.contradicted(old, snapshotWait(snapshotOutcomeServerUUIDMismatch, true, "other"))
+	if a, ok := c.partialRevokesHold(cur); !ok || a != attempt {
+		t.Fatal("a late store of the older epoch dropped or replaced the current hold")
+	}
+	if _, ran, err := c.get(ctx, old, func(context.Context) (*tenantSnapshot, error) {
+		t.Fatal("a late caller of the older epoch read")
+		return nil, nil
+	}); ran || !errors.Is(err, errSnapshotAuthorityMoved) {
+		t.Fatalf("late caller: ran %v err %v, want a wait", ran, err)
+	}
+
+	// With a current snapshot cached, the same late calls leave it alone.
+	c.partialRevokesConfirmed(cur)
+	snap, _, err := c.get(ctx, cur, func(context.Context) (*tenantSnapshot, error) { return testSnap(clock), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.store(old, nil, &snapshotWaitError{outcome: snapshotOutcomeError, err: errors.New("broke")})
+	c.store(old, testSnap(clock), nil)
+	_, _, _ = c.get(ctx, old, nil)
+	if got, ran, _ := c.get(ctx, cur, nil); got != snap || ran || snap.evicted {
+		t.Fatal("a late older-epoch call evicted the current snapshot")
 	}
 }

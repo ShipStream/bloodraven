@@ -205,7 +205,10 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 		count("wait")
 		return r.verifyWait(ctx, mdb, fg, a, in, cause)
 	}
-	st.snapshots.forgetOtherEpochs(fg.UID, a.epoch)
+	if !st.snapshots.noteAuthority(fg.UID, newAuthorityToken(fg, a.epoch)) {
+		count("wait")
+		return r.verifyWait(ctx, mdb, fg, a, in, "the group's authority moved since this reconcile read it")
+	}
 
 	key := tenantSnapshotKey{group: fg.UID, epoch: a.epoch, serverUUID: a.serverUUID}
 	// A tenant whose own full path wrote recently (a repair whose receipt

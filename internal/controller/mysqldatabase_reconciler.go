@@ -584,10 +584,16 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 	// site is set) and stamps Ready without a receipt; once the authority
 	// settles, the next reconcile is a cheap verification.
 	bound := authority.settled
+	authorityKey := tenantSnapshotKey{group: fg.UID, epoch: authority.epoch, serverUUID: authority.serverUUID}
 	if bound {
 		startUUID, err := readTenantServerUUID(sqlCtx, db)
 		if err == nil && startUUID != authority.serverUUID {
 			err = fmt.Errorf("the primary answers as server %s, not the server %s the group reports for site %s", startUUID, authority.serverUUID, authority.site)
+			// The primary contradicts the snapshot of this authority: no
+			// other tenant may be certified from it, and they wait (a
+			// short cached failure) rather than read it again at once.
+			r.state().snapshots.contradicted(authorityKey,
+				snapshotWait(snapshotOutcomeServerUUIDMismatch, true, "%s", err.Error()))
 		}
 		if err != nil {
 			if mode.fromVerify() {
@@ -614,12 +620,18 @@ func (r *MysqlDatabaseReconciler) reconcileTenant(ctx context.Context, req ctrl.
 			return r.pending(ctx, &mdb, v1beta1.ReasonPrimaryUnavailable,
 				fmt.Sprintf("transient MySQL error checking partial_revokes on the primary of group %q: %v", fg.Name, err))
 		}
+		if bound {
+			// partial_revokes is OFF (or unreadable) and cannot be enabled
+			// on the authority's server: the snapshot that saw it ON
+			// certifies nobody any more; the next read finds it OFF.
+			r.state().snapshots.contradicted(authorityKey, nil)
+		}
 		message := fmt.Sprintf("cannot confirm partial_revokes=ON on the primary of group %q; tenant changes are deferred: %v", fg.Name, err)
 		r.Recorder.Event(&mdb, corev1.EventTypeWarning, v1beta1.ReasonPartialRevokesOff, message)
 		return r.pending(ctx, &mdb, v1beta1.ReasonPartialRevokesOff, message)
 	}
 	if bound {
-		r.state().snapshots.partialRevokesConfirmed(tenantSnapshotKey{group: fg.UID, epoch: authority.epoch, serverUUID: authority.serverUUID})
+		r.state().snapshots.partialRevokesConfirmed(authorityKey)
 	}
 	r.repairTenantRestrictions(sqlCtx, db, &mdb)
 

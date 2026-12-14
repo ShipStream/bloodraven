@@ -87,6 +87,9 @@ const (
 )
 
 var (
+	// errSnapshotAuthorityMoved: the caller's authority is older than one
+	// the cache has already been asked about. A wait.
+	errSnapshotAuthorityMoved = &snapshotWaitError{outcome: snapshotOutcomeError, err: errors.New("the group's authority moved; re-reading the group")}
 	// errSnapshotTooLarge: the group exceeds a retention cap. Verification
 	// treats it as inconclusive. It is deterministic for the epoch, so it
 	// is cached for tenantSnapshotTTL like a snapshot: the group is read
@@ -786,6 +789,11 @@ type tenantSnapshotCache struct {
 	attempts  uint64
 	streaks   map[types.UID]tenantSnapshotStreak
 	attempted map[tenantEpochKey]bool
+	// current is, per group, the newest authority a verification asked
+	// about (noteAuthority). A key of another epoch is a late caller's: it
+	// reads nothing, and its store, eviction or failure cannot touch the
+	// current epoch's snapshot or partial_revokes hold.
+	current map[types.UID]authorityToken
 	// lastMutation is when a full apply last issued a statement for a
 	// tenant (successful or not). A snapshot that started before it is not
 	// used for that tenant.
@@ -812,6 +820,7 @@ func newTenantSnapshotCache(now func() time.Time) *tenantSnapshotCache {
 		failures:     make(map[types.UID]tenantSnapshotFailure),
 		streaks:      make(map[types.UID]tenantSnapshotStreak),
 		attempted:    make(map[tenantEpochKey]bool),
+		current:      make(map[types.UID]authorityToken),
 		lastMutation: make(map[types.UID]time.Time),
 	}
 }
@@ -862,6 +871,11 @@ func (c *tenantSnapshotCache) getAfter(ctx context.Context, key tenantSnapshotKe
 func (c *tenantSnapshotCache) lookup(key tenantSnapshotKey, notBefore time.Time) (*tenantSnapshot, error, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.staleLocked(key) {
+		// A late caller of an older epoch: it reads nothing (and evicts
+		// nothing) and waits; its next reconcile sees the current group.
+		return nil, errSnapshotAuthorityMoved, true
+	}
 	now := c.now()
 	if e := c.entries[key.group]; e != nil {
 		switch {
@@ -885,6 +899,11 @@ func (c *tenantSnapshotCache) lookup(key tenantSnapshotKey, notBefore time.Time)
 func (c *tenantSnapshotCache) store(key tenantSnapshotKey, snap *tenantSnapshot, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.staleLocked(key) {
+		// A read for an epoch the group has moved past finished late: it
+		// may not replace, evict or fail the current epoch's state.
+		return
+	}
 	now := c.now()
 	c.attempted[tenantEpochKey{group: key.group, epoch: key.epoch}] = true
 	if err != nil {
@@ -1036,6 +1055,7 @@ func (c *tenantSnapshotCache) forgetGroup(group types.UID) {
 	c.evictLocked(group)
 	delete(c.failures, group)
 	delete(c.streaks, group)
+	delete(c.current, group)
 	for k := range c.attempted {
 		if k.group == group {
 			delete(c.attempted, k)
@@ -1109,15 +1129,56 @@ func (c *tenantSnapshotCache) usableFor(snap *tenantSnapshot, tenant types.UID) 
 	return !ok || at.Before(snap.startedAt)
 }
 
-// forgetOtherEpochs drops the per-epoch attempt records of a group other than
-// epoch, so the map stays bounded by the number of groups.
-func (c *tenantSnapshotCache) forgetOtherEpochs(group types.UID, epoch string) {
+// noteAuthority admits tok as the group's current authority unless the
+// cache has seen a newer one (by the group revision, as the books order
+// authorities), and reports whether tok's epoch is current. Admitting a
+// new epoch drops the other epochs' attempt records, so that map stays
+// bounded by the number of groups.
+func (c *tenantSnapshotCache) noteAuthority(group types.UID, tok authorityToken) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	cur, ok := c.current[group]
+	switch {
+	case ok && cur.epoch == tok.epoch:
+		if tok.ordered && cur.ordered && tok.rv > cur.rv {
+			c.current[group] = tok
+		}
+		return true
+	case ok && !tok.newerThan(cur):
+		return false
+	}
+	c.current[group] = tok
 	for k := range c.attempted {
-		if k.group == group && k.epoch != epoch {
+		if k.group == group && k.epoch != tok.epoch {
 			delete(c.attempted, k)
 		}
+	}
+	return true
+}
+
+// staleLocked reports a key of another epoch than the group's current one.
+// Called with c.mu held.
+func (c *tenantSnapshotCache) staleLocked(key tenantSnapshotKey) bool {
+	cur, ok := c.current[key.group]
+	return ok && cur.epoch != key.epoch
+}
+
+// contradicted records that a full path bound to key found its server
+// contradicting the authority (another server_uuid, or partial_revokes OFF
+// and not enableable): the cached snapshot of key is evicted, and wait,
+// when set, is held for errTTL so other tenants wait instead of reading
+// at once. A stale key touches nothing.
+func (c *tenantSnapshotCache) contradicted(key tenantSnapshotKey, wait error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.staleLocked(key) {
+		return
+	}
+	if e := c.entries[key.group]; e != nil && e.key == key {
+		c.evictLocked(key.group)
+	}
+	if wait != nil {
+		c.failures[key.group] = tenantSnapshotFailure{key: key, err: wait, at: c.now(), ttl: c.errTTL}
 	}
 }
 

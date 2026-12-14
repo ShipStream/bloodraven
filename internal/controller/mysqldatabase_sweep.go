@@ -54,10 +54,15 @@ func newAuthorityToken(fg *v1beta1.MysqlFailoverGroup, epoch string) authorityTo
 	return authorityToken{epoch: epoch, rv: rv, ordered: err == nil}
 }
 
-// newerThan reports whether t is a later observation of the group than o.
+// newerThan reports whether t, an authority with another epoch than o's,
+// is a later observation of the group than o. At the same revision the
+// later arrival wins: the epoch is not purely a function of the object
+// (a failover record dated ahead of the local clock is ignored until the
+// clock passes it), and only the clock can move it at a fixed revision,
+// forwards.
 func (t authorityToken) newerThan(o authorityToken) bool {
 	if t.ordered && o.ordered {
-		return t.rv > o.rv
+		return t.rv >= o.rv
 	}
 	return true // arrival order
 }
@@ -98,9 +103,13 @@ func (o tenantSweepOutcome) final() bool {
 type tenantSweep struct {
 	started time.Time
 	pending map[types.UID]bool
-	// resolved holds every tenant with a final outcome on the epoch: a
-	// seed or enter never adds them again.
-	resolved     map[types.UID]bool
+	// resolved holds the tenants with a final outcome on the epoch, and
+	// when they got it: a seed or enter does not add them again while a
+	// cohort List could still predate that outcome (resolvedWindow).
+	// Older entries are pruned, so the set is bounded by the tenants
+	// resolved in the last window, not by the epoch's whole churn.
+	resolved     map[types.UID]time.Time
+	nextPrune    time.Time
 	verified     int
 	repaired     int
 	inconclusive int
@@ -126,7 +135,7 @@ func (s *tenantSweep) used() bool {
 
 func newTenantSweep(now time.Time) *tenantSweep {
 	return &tenantSweep{
-		started: now, pending: map[types.UID]bool{}, resolved: map[types.UID]bool{},
+		started: now, pending: map[types.UID]bool{}, resolved: map[types.UID]time.Time{},
 		notVerified: map[types.UID]bool{}, drift: map[types.UID]*tenantDrift{},
 	}
 }
@@ -286,11 +295,33 @@ func (b *tenantBooks) pauseEnded(group types.UID, rv authorityToken) {
 	}
 }
 
-// add puts tenants into the sweep's unverified set, except those already
-// resolved on the epoch. Called with mu held.
-func (s *tenantSweep) add(tenants ...types.UID) {
+// resolvedWindow is how long a final outcome keeps a tenant out of the
+// sweep. It guards against a cohort List that predates the outcome; the
+// List is from the informer cache, which lags the API server by far less
+// than this. Past it, a List that still shows the tenant with a stale
+// receipt is right to count it.
+const resolvedWindow = 2 * tenantSnapshotTTL
+
+// markResolved records a final outcome at now, pruning expired entries at
+// most once per window (amortised O(1)). Called with mu held.
+func (s *tenantSweep) markResolved(uid types.UID, now time.Time) {
+	s.resolved[uid] = now
+	if now.Before(s.nextPrune) {
+		return
+	}
+	s.nextPrune = now.Add(resolvedWindow)
+	for id, at := range s.resolved {
+		if now.Sub(at) >= resolvedWindow {
+			delete(s.resolved, id)
+		}
+	}
+}
+
+// add puts tenants into the sweep's unverified set, except those finally
+// resolved within resolvedWindow. Called with mu held.
+func (s *tenantSweep) add(now time.Time, tenants ...types.UID) {
 	for _, uid := range tenants {
-		if !s.resolved[uid] {
+		if at, ok := s.resolved[uid]; !ok || now.Sub(at) >= resolvedWindow {
 			s.pending[uid] = true
 		}
 	}
@@ -304,7 +335,7 @@ func (b *tenantBooks) seed(log logr.Logger, namespace, name string, group types.
 	b.mu.Lock()
 	g, superseded := b.admitLocked(namespace, name, group, tok)
 	if g != nil {
-		g.sweep.add(tenants...)
+		g.sweep.add(b.now(), tenants...)
 		b.publish(namespace, name, len(g.sweep.pending))
 	}
 	b.mu.Unlock()
@@ -320,7 +351,7 @@ func (b *tenantBooks) markDrift(log logr.Logger, namespace, name string, group t
 	b.mu.Lock()
 	g, superseded := b.admitLocked(namespace, name, group, tok)
 	if g != nil {
-		g.sweep.add(tenant)
+		g.sweep.add(b.now(), tenant)
 		if d := g.sweep.drift[tenant]; d == nil || d.announced {
 			g.sweep.drift[tenant] = &tenantDrift{findings: slices.Clone(findings)}
 		}
@@ -363,7 +394,7 @@ func (b *tenantBooks) resolveLocked(g *groupBook, tenant types.UID, outcome tena
 		return nil
 	}
 	if outcome.final() {
-		s.resolved[tenant] = true
+		s.markResolved(tenant, b.now())
 	}
 	if !s.pending[tenant] {
 		if outcome.final() {
@@ -463,7 +494,7 @@ func (b *tenantBooks) gone(log logr.Logger, namespace, groupName string, tenant 
 		if g.sweep.pending[tenant] {
 			group, sum = id, b.resolveLocked(g, tenant, sweepLeft)
 		}
-		g.sweep.resolved[tenant] = true
+		g.sweep.markResolved(tenant, b.now())
 		delete(g.sweep.drift, tenant)
 	}
 	b.mu.Unlock()

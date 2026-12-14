@@ -1093,7 +1093,7 @@ func TestTenantSweepLeftTenantComesBack(t *testing.T) {
 	if g.get("ns/g") != 0 {
 		t.Fatalf("gauge %d, want 0: a deleted tenant came back", g.get("ns/g"))
 	}
-	if tr.groups["g2"].sweep.resolved["a"] {
+	if _, ok := tr.groups["g2"].sweep.resolved["a"]; ok {
 		t.Fatal("a deleted tenant was recorded in another group's sweep")
 	}
 }
@@ -1201,5 +1201,59 @@ func TestGroupWatchEndsPauses(t *testing.T) {
 	}
 	if got := books.pauseFirstSeen("ns", "g", "g1", pauseKey(pausedAgain), newAuthorityToken(pausedAgain, "")); got.Equal(t0) {
 		t.Fatal("the second pause inherited the first one's first sight")
+	}
+}
+
+// TestBooksAdmitEpochChangeAtSameRevision (round 4, L1): the epoch can move
+// at a fixed group revision (a failover record dated ahead of the local
+// clock is ignored until the clock passes it). The later epoch is admitted
+// and its bound, sweep and summary work; before, every call for it was
+// treated as stale for as long as the group was not written again.
+func TestBooksAdmitEpochChangeAtSameRevision(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	tr, g := newGaugedBooks(clock)
+	log, summaries := newCountingLogger()
+	tr.seed(log, "ns", "g", "g1", tk("Ea", 10), "a")
+	clock.add(time.Minute)
+	tb := clock.now()
+	tr.seed(log, "ns", "g", "g1", tk("Eb", 10), "a")
+	if got := tr.firstSeen(log, "ns", "g", "g1", tk("Eb", 10)); !got.Equal(tb) {
+		t.Fatalf("Eb's first sight %v, want %v", got, tb)
+	}
+	clock.add(6 * time.Minute)
+	if got := tr.firstSeen(log, "ns", "g", "g1", tk("Eb", 10)); !got.Equal(tb) {
+		t.Fatal("Eb's bound never runs")
+	}
+	n := summaries.Load()
+	tr.resolve(log, "g1", "Eb", "a", sweepVerified)
+	if g.get("ns/g") != 0 || summaries.Load() != n+1 {
+		t.Fatalf("gauge %d summaries %d->%d: Eb's sweep did not drain", g.get("ns/g"), n, summaries.Load())
+	}
+}
+
+// TestBooksResolvedSetIsBounded (round 4, L3): an epoch that lasts months
+// with tenant churn (every create or spec change is an applied outcome,
+// every deletion a gone) keeps only the outcomes of the last window, which
+// is all a lagging cohort List can contradict.
+func TestBooksResolvedSetIsBounded(t *testing.T) {
+	clock := &vfClock{t: time.Unix(1_800_000_000, 0)}
+	tr := newTenantBooks(clock.now, nil)
+	tr.publish = func(string, string, int) {}
+	log := logr.Discard()
+	tr.seed(log, "ns", "g", "g1", tk("e1", 1), "stuck") // never resolves: the sweep stays undrained
+	for i := range 1000 {
+		tr.resolve(log, "g1", "e1", types.UID(fmt.Sprintf("new-%d", i)), sweepApplied)
+		tr.gone(log, "ns", "g", types.UID(fmt.Sprintf("old-%d", i)))
+		clock.add(time.Second)
+	}
+	// Two outcomes a second; pruning runs once per window, so at most two
+	// windows' worth are held (2000 without pruning).
+	if n := len(tr.groups["g1"].sweep.resolved); n > 2*2*int(resolvedWindow/time.Second) {
+		t.Fatalf("%d resolved entries after 1000 s of churn, want at most two windows' worth", n)
+	}
+	// Inside the window a lagging cohort still cannot re-add a tenant.
+	tr.seed(log, "ns", "g", "g1", tk("e1", 2), "new-999")
+	if tr.groups["g1"].sweep.pending["new-999"] {
+		t.Fatal("a tenant resolved seconds ago was re-added")
 	}
 }

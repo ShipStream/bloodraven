@@ -921,3 +921,67 @@ func TestMysqlDatabaseSecondPauseStartsItsOwnBound(t *testing.T) {
 		t.Fatalf("phase %s %+v: the second pause inherited the first one's bound", mdb.Status.Phase, c)
 	}
 }
+
+// TestMysqlDatabaseFullPathContradictionEvictsSnapshot (round 4, M1): a
+// snapshot of the new primary is cached; a tenant's full path then finds
+// that primary contradicting it (another server_uuid, group status not yet
+// updated; or partial_revokes OFF and SET GLOBAL refused). Another tenant
+// with a stale receipt must not be certified from the cached snapshot.
+func TestMysqlDatabaseFullPathContradictionEvictsSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		heldWait   bool // the other tenant waits without reading
+		contradict func(s *fakemysql.Server)
+	}{
+		{"another server answers", true, func(s *fakemysql.Server) {
+			s.Mu.Lock()
+			s.ServerUUID = "99999999-0000-0000-0000-000000000000"
+			s.Mu.Unlock()
+		}},
+		{"partial_revokes cannot be enabled", false, func(s *fakemysql.Server) {
+			s.Mu.Lock()
+			s.PartialRevokes = false
+			s.StatementFault = func(stmt string) (bool, error) {
+				if strings.HasPrefix(stmt, "SET GLOBAL partial_revokes") {
+					return false, &mysqldriver.MySQLError{Number: 1227, Message: "Access denied; you need (at least one of) the SYSTEM_VARIABLES_ADMIN privilege(s)"}
+				}
+				return false, nil
+			}
+			s.Mu.Unlock()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs, names := threeTenantObjects()
+			h := newMdbVerifyHarness(t, objs...)
+			h.settle()
+			for _, n := range names {
+				h.reconcileName(n)
+			}
+			h.replicate("dc1", "dc2")
+			h.clock.advance(time.Second)
+			h.promote("dc2")
+			epoch := controller.TenantEpochForTest(h.group(), h.clock.now())
+			h.reconcileName(names[1]) // verified: the snapshot is cached
+			if h.getName(names[1]).Status.VerifiedEpoch != epoch {
+				t.Fatal("test premise broken: no verified tenant")
+			}
+			tc.contradict(h.servers["dc2"])
+			h.update(func(m *v1beta1.MysqlDatabase) { m.Spec.Collation = "utf8mb4_bin" }) // names[0]: full path
+			h.clock.advance(time.Second)
+			h.reconcileName(names[0])
+			if mdb := h.getName(names[0]); mdb.Status.Phase != v1beta1.MysqlDatabasePhasePending {
+				t.Fatalf("test premise broken: the full path ended %s", mdb.Status.Phase)
+			}
+			base := h.servers["dc2"].Counters()
+			res := h.reconcileName(names[2])
+			if mdb := h.getName(names[2]); mdb.Status.VerifiedEpoch == epoch {
+				t.Fatal("a tenant was certified from a snapshot the primary had contradicted")
+			}
+			if tc.heldWait {
+				if d := h.servers["dc2"].Counters().Sub(base); d.Dials != 0 || res.RequeueAfter == 0 {
+					t.Fatalf("dc2 %+v result %+v: the other tenant must wait on the held mismatch without reading", d, res)
+				}
+			}
+		})
+	}
+}
