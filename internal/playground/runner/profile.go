@@ -23,8 +23,10 @@ import (
 //     fencing, and the source-convergence invariant), and the regressions
 //     from the 2026-10-15 chaos round (cooldown retry, hung primary, hung
 //     reader, killed clone), and the durable planned-failover claim
-//     surviving an operator restart (#235), and the paced rollout of a
-//     release-driven pod change halting at a bad build (#244).
+//     surviving an operator restart (#235), the paced rollout of a
+//     release-driven pod change halting at a bad build (#244), and the
+//     re-assert of a primary that fenced itself during an operator outage
+//     while its only peer's sidecar was down (#391).
 //   - full:   every registered scenario (existing run-all behaviour).
 type Profile string
 
@@ -94,6 +96,8 @@ var releaseScenarios = map[string]bool{
 	"59-killed-clone-never-promoted":        true, // failed clone reported as failed; empty site never promoted
 	// paced rollouts (#244)
 	"73-paced-rollout-bad-build-halt": true, // a bad release halts at the first group; a good one rolls one group at a time
+	// operator outage with the only peer's sidecar down (#391)
+	"84-operator-outage-self-fenced-primary-reasserted": true, // a self-fenced lone primary is re-asserted when the operator returns
 }
 
 // Profiles returns the list of valid profile names for CLI help and

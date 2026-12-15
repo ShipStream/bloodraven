@@ -92,6 +92,7 @@ Currently automated (every `runner.Register` entry in `internal/playground/scena
 - `78-upgrade-storage-migration` ([§78](#78-upgrade-storage-migration); quarantined: needs the cluster scenario 74 leaves, run by the e2e `upgrade` job after it; `kubectl bloodraven migrate-storage` moves every object the previous release stored to `shipstream.io/v1beta1` beside the running operator, and `storedVersions` ends `[v1beta1]`)
 - `77-pitr-archive-store-init-failure` ([§77](#77-pitr-archive-store-init-failure); full profile; encrypted PITR enabled while RustFS is scaled to 0: the ordered update finishes, every pod stays Ready, nothing fails over, and the group reports `PITRArchiveReady=False/ArchiveStoreInitFailed`; once RustFS is back the same pods create the archive and archive a sealed binlog as BRV1, issue #214 item 5)
 - `79-expanded-replica-claim-loss` ([§79](#79-expanded-replica-claim-loss); full profile; an auxiliary group adopts claims an administrator expanded earlier, the replica's `storage.size` is raised to match, and after the replica claim is lost the replacement is created at that size and recloned with a payload larger than the original request, while the same operator process keeps reconciling another group, #302)
+- `84-operator-outage-self-fenced-primary-reasserted` ([§84](#84-operator-outage-self-fenced-primary-reasserted); release profile; #391: an auxiliary group with no failover record and a follower whose sidecar cannot start loses the operator for longer than the sidecar lease, its primary fences itself, and the returning operator re-asserts the same pod within 30s (`podCheck=samePod`), also when it is restarted right after it wrote the NO PRIMARY status; never two writable sites, no acknowledged write lost)
 
 Scenarios `32`–`36`, `38` and `39` (seven scenarios) are **full-profile-only** by allowlist omission — none are in the `smoke` or `release` subsets — until they accumulate broader repeated live-pass history with no destructive leakage. Scenario `37` is not among them: #206 replaced it with `37-pitr-planned-failback-no-reclone`, which is in the `release` profile and has no live-pass history yet. As of 2026-07-11 the seven full-only scenarios and the retired original scenario 37 (`37-pitr-archive-handoff-across-failover`) had passed on the k3d playground; scenarios `34`, `35`, `36`, and `38` also passed post-review reruns with the final code. Those passes belong to the retired scenario 37, not to its replacement. Scenario `36` needed three diagnosed-and-fixed failed attempts first (see §36's "Actual live result"). The seven remain full-profile-only while this new, high-risk coverage matures. Scenarios `36`, `37`, `68`, `69` and `70` additionally run `ResetBeforeRunAll` because they exercise backup/PITR/restore-in-place state that can leak into later scenarios if cleanup is interrupted.
 
@@ -245,6 +246,8 @@ kubectl -n $NS scale deployment mysql-playground-pdx --replicas=0
 **Verify**: Old primary shows Replica_IO_Running=Yes, Source_Host=<new-primary>. Data replicates. No RecoveryBlocked condition.
 
 **Note**: This also works across operator restarts now that `lastFailover.target` is persisted in CR status.
+
+**Automated check window** (`12-old-primary-recovery-no-divergence`): the scenario waits for the `no GTID divergence, auto-recovering old primary as replica` line of the site that reconverged read-only for `connectionDrainTimeout` + 3 polls + 10s (70s with the defaults). Recovery's post-fence drain runs before `RecoveryInProgress` is written, so the cluster can look reconverged while the drain still runs. Since #392 the drain ends once the sessions open before the fence are gone, usually within a few seconds; `connectionDrainTimeout` is its cap, so a drain that reaches it is slow, not a failure of the scenario.
 
 ---
 
@@ -2006,3 +2009,32 @@ A failure names the claim's last event. A helper pod evicted by the taint shows 
 **Expected duration**: about 2 minutes on kind.
 
 **Cleanup**: None: the injection scales the site back to one pod itself (it reverts the wipe right away), and the executor's revert of anything left is the fallback. The wipe removes the `db-readonly` taints, as for scenario 40.
+
+### 84. Operator Outage: a Self-Fenced Lone Primary Is Re-Asserted {#84-operator-outage-self-fenced-primary-reasserted}
+**Category**: Operator availability, self-fencing (#391) | **Risk**: Medium | **Automated**: `84-operator-outage-self-fenced-primary-reasserted` (release profile)
+
+**Hypothesis**: A group with no failover record whose follower's sidecar is down loses the operator for longer than the sidecar lease. Its primary's sidecar fences it: no operator answer renews its lease, and no peer sidecar attests the outage. The returning operator finds both sites read-only (`ALERT NO PRIMARY`). Within 30s of the operator Deployment being Available again it re-asserts the primary, the same pod it last saw writable, so one site is writable and the other read-only. An operator restarted right after it wrote the NO PRIMARY status, which blanks `status.activeSite`, finds that pod in `status.fenceGate.lastPrimary` and heals the group again. At no time are both sites writable, and no acknowledged write is lost.
+
+**Setup**: A healthy baseline. The scenario creates an auxiliary two-site group, `s84-reassert` (the paced-rollout auxiliary manifest: sites `one` and `two`, `sitePriorities: [one, two]`, sidecar lease 20s), in the zone of the playground group's active site ([§73](#73-paced-rollout-bad-build-halt) says why an auxiliary group can only run there). The group bootstraps with `one` as the primary and must have no failover record: no `status.lastFailover` and none of the `last-failover`, `last-failover-target` or `failover-sequence` annotations.
+
+**Injection**:
+
+1. An acknowledged writer inserts a row on `one` every 200ms, and a sampler reads `@@read_only` on both sites once a second for the whole run.
+2. The follower's Deployment gets the sidecar image `<image>-s84-missing`, a tag no node or registry has, on its `sidecar` container only (the init container keeps its image). The operator does not revert a template written behind its back (it judges drift on the spec hash it stamped). The new pod runs mysqld, read-only, and its sidecar stays in `ImagePullBackOff`; the operator still reads the follower through the internal Service, which publishes pods that are not Ready.
+3. The operator is scaled to 0 (a reverter scales it back) until `one` reads `super_read_only=1`, and at least the lease plus 5s.
+4. The operator is scaled back to 1.
+5. A second outage. When the returning operator writes the NO PRIMARY status (no active site, `Degraded=True/NoPrimary`), its pod is force-deleted at once. A replacement cannot act before it holds the leader lease, which the killed process did not release, so 5s after the kill a writable `one` (or a re-assert line) is the killed process's. The re-assert can land in the same poll as that status write, or before it, so when the kill came too late the scenario makes the persisted state by hand: during a third outage it removes `status.activeSite` (exactly what the merge of a NO PRIMARY snapshot writes; nothing else in the status is touched, `status.fenceGate` included) and brings the operator back to it.
+
+**Verify**:
+
+- After step 4, within 30s of Available: the operator logs `re-asserting fenced promoted primary: ...` with `site=one` and `podCheck=samePod`; `one` reads writable and `two` read-only; the group reports `activeSite=one` and `Degraded=False`; `bloodraven_primary_reassert_total{site="one"}` of the process that runs now is at least 1.
+- After step 5, the same checks against the replacement process: from 5s after the kill (so nothing the killed process logged counts), or from the operator's return onto the hand-written status. The capture notes which path ran.
+- No sample has both sites writable, and every acknowledged id is present on `one`.
+
+**Before the fix**: `ALERT NO PRIMARY: both sites are read-only` and no re-assert, indefinitely: the re-assert refused an observed active site that was fenced (`!named && !bootReadOnlyOnly`), and the restarted operator restored nothing (`status.activeSite` is blank after the NO PRIMARY status write). Reproduced by hand on main 85b5cb46 on 2026-12-14.
+
+**Cleanup**: Scales the operator back to 1 if a step left it at 0 and waits until it is Available (the group's finalizer needs it), then deletes the auxiliary group and waits until its pods and claims are gone, which also removes the broken follower template. On a failure the capture directory also holds the auxiliary group (`paced-rollout-groups.yaml`), its pods and the sampled writable timeline.
+
+**What it does not cover**: a different pod of the primary's site (a replacement while the old pod may still write), which waits for the pods the operator has not heard to be bounded (`podCheck=ghostFree`, or never while a sidecar without the operator lease may run); the component tests cover it.
+
+**Status**: needs the operator's re-assert of an observed site (issue #391) to pass; not run on a cluster yet. Expected runtime about 6 to 8 minutes, unmeasured.

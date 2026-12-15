@@ -32,10 +32,15 @@ func TestProfilesSelectRegisteredScenarios(t *testing.T) {
 	// #235 planned-failover claim restart scenario (63) to 25, and the three
 	// #206 cross-site PITR histories (37, 68, 70) to 28, and the paced
 	// rollout halt (73, #244) to 29, and the claim on a read-only site's
-	// node (83, #294), which is also in smoke, to 30.
+	// node (83, #294), which is also in smoke, to 30, and the re-assert
+	// of a self-fenced lone primary after an operator outage (84, #391) to
+	// 32.
 	release := runner.SelectForProfile(all, runner.ProfileRelease)
-	if len(release) != 31 {
-		t.Fatalf("release profile selected %d scenarios, want 31", len(release))
+	if len(release) != 32 {
+		t.Fatalf("release profile selected %d scenarios, want 32", len(release))
+	}
+	if !containsScenarioID(release, "84-operator-outage-self-fenced-primary-reasserted") {
+		t.Error("release profile must include 84-operator-outage-self-fenced-primary-reasserted (#391)")
 	}
 	if !containsScenarioID(release, "73-paced-rollout-bad-build-halt") {
 		t.Error("release profile must include 73-paced-rollout-bad-build-halt (#244)")
