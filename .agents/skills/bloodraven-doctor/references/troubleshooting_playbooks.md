@@ -110,6 +110,8 @@ The only surviving copy of a sealed site's keys is the keyring file in its runni
    The canonical procedure is "Keyring escrow lost" in `site/content/docs/6.operations/4.runbooks.md`; "Disaster recovery" in `site/content/docs/4.configuration/8.encryption-at-rest.md` points to it. Neither, nor this helper, writes the site's phase: the operator re-seals it.
 3. Verify the operator returns the site to `Sealed` (Event `KeyringRecovered`) and the `KeyringEscrowMissing` / `KeyringEscrowCorrupt` events stop. Do not patch the phase by hand: a rotation started meanwhile would be overwritten.
 
+A site that waits at `Unsealed` with `not sealing until it has an InnoDB master key`, or a `Sealed` site with `KeyringMissingInnoDBMasterKey`: see [playbook 61](#61-a-sealed-site-has-no-innodb-master-key-keyringmissinginnodbmasterkey-or-a-site-will-not-seal-without-one).
+
 ---
 
 ## 4. Dragonfly Cache & Session Degradation
@@ -2126,10 +2128,6 @@ The old primary did not answer the operator's fence, so nothing the operator sen
 - Do not force-delete the old primary's pod to speed the failover up: a force delete gives no shutdown report, so the gate waits the full lease (or stays blocked when that pod reported `failed`), and on a partitioned node the pod's `mysqld` may keep serving its clients meanwhile.
 
 
-## PITR binlog seal waiting or failed
-
-Read the latest seal using `kubectl bloodraven seal-binlog <group> -n <namespace> --status -o json`. Compare `status.request.id` with the submitted UUIDv7 before interpreting the phase. For `Pending`, check the current writable site's identity, `PITRArchiveBindingReady`, the sidecar version, and `status.lastAttemptAt`. For `AwaitingArchive`, check archive identity and backlog on the named site. Use the failure message to investigate primary churn, an ambiguous rotation, or an upload that could not be verified. Submit a fresh ID after resolving the cause. Use the normal restore verification flow to assess a target time.
-
 ## 59. Tenant databases not verified, stalled, or repaired after a failover
 
 After every change of primary (failover, planned failover, reclone of the primary, in-place restore), the operator checks each `Ready` `MysqlDatabase` on the new primary with one bulk, read-only query set per group, and repairs a tenant only when it drifted. Tenants stay `Ready` while that runs. `status.verifiedEpoch`, `status.verifiedTime` and `status.activeSite` are a tenant's receipt for the primary it was last applied or verified on. See [Tenant databases: Failover](https://bloodraven.dev/docs/configuration/tenant-databases#failover).
@@ -2217,3 +2215,40 @@ Each step changes MySQL on the primary and replicates to every site. State the r
 2. Resurrected privileges of a removed `grants[]` entry: revoke exactly the privileges step 3 listed, on the exact `TABLE_SCHEMA` spelling it showed, for example ``REVOKE IF EXISTS SELECT, INSERT ON `<schema>`.* FROM '<user>'@'%';``. Never use a blind `REVOKE ALL` on the schema: with `partial_revokes=ON` it can deny the principal's independent global access (see [playbook 10](#10-shared-principal-loses-global-access-to-a-tenant-schema)). Never drop a `grants[]` principal: it is shared.
 3. A resurrected schema of a deleted tenant holds data again. Back it up first, and drop it only once its owners confirm it is not wanted (`DROP DATABASE`, then its owner and `users[]` accounts per step 1).
 4. Record what you removed. If a credential that leaked came back, treat the window in which it was usable as exposure.
+
+## 61. A sealed site has no InnoDB master key (`KeyringMissingInnoDBMasterKey`), or a site will not seal without one
+
+### Symptoms
+- Warning Event `KeyringMissingInnoDBMasterKey`, `bloodraven_keyring_innodb_master_key_missing{site} == 1`, or a `Sealed` site whose `status.encryptionAtRest.sites[].message` ends with `MySQL has no usable InnoDB master key and the sealed keyring cannot store one`.
+- A client gets `ERROR 3185 (HY000): Can't find master key from keyring` creating a table (typically in a new schema) on the primary.
+- A replica's SQL thread stopped with error 1533 (`Failed to alter: TABLESPACE mysql`) or another encrypted DDL.
+- A site waits at `Unsealed` (or `Failed` after `keyring.escrowTimeout`) with `not sealing until it has an InnoDB master key` in its message.
+
+### Cause
+Every encrypted InnoDB tablespace is wrapped by the server's InnoDB master key (`INNODBKey-<server_uuid>-<id>` in the keyring). A sealed keyring is read-only, so a site sealed without one can never create it. With the default coverage, redo and undo log encryption create the key at the first start. Only with `coverage.redoLog` and `coverage.undoLog` both `false` does a site start without one: the binary log key is a different key, and `coverage.tables: false` does not prevent `ENCRYPTION='Y'`.
+
+The operator no longer seals such a site (the seal gate). On the primary its sidecar creates the key. On a replica the topology manager creates it inside the follower-mutation gate: it lowers `super_read_only` for one `ALTER INSTANCE ROTATE INNODB MASTER KEY` with binary logging off, then restores it and reads it back. A site sealed by an older operator release can still be `Sealed` without a key; the operator reports it and leaves it `Sealed`.
+
+### Diagnostic steps
+1. Read the sidecar's verdict on every site: `./.agents/skills/bloodraven-doctor/scripts/sidecar-probe.sh -n <ns> <group> keyring`. `innodbMasterKey: false` is the finding. `unknown` means the sidecar cannot tell right now (MySQL not answering or restarting, or the keyring changed since it last checked the server's identity around it; it clears at the next poll); `not-reported` means it predates the field. Read neither as `false`. A key of the server's previous identity (after a clone) counts only while the `mysql` tablespace, redo or undo log is encrypted; a tenant's encrypted table is not enough.
+2. Find the coverage: `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.encryptionAtRest.coverage}'`.
+3. On each replica, read its applier: `SHOW REPLICA STATUS\G` (`Replica_SQL_Running`, `Last_SQL_Errno`, `Last_SQL_Error`).
+4. For a site held at `Unsealed`: the message names who creates the key. On a replica it carries the operator's last attempt error. Operator logs: `created innodb master key on follower`, `could not create innodb master key on follower`, `follower super_read_only not restored after master key creation`. Metric: `bloodraven_keyring_innodb_master_key_creations_total{outcome}`.
+
+### Safe remediation
+A site held at `Unsealed` heals on its own once the key exists. Fix what the last attempt error names (privileges, a site the operator does not observe as a reachable read-only replica) and wait. The operator only creates keys on a poll with one healthy writable primary, no failover pending and no old-primary recovery in progress (a site blocked in recovery holds back only itself), one replica per poll, so a degraded group waits until it is healthy again.
+
+For a `Sealed` site without a key, follow this order. Each rotation is a pod roll of that site and needs approval:
+1. **Each keyless replica, one at a time:** rotate it (`kubectl annotate mfg <group> -n <ns> bloodraven.shipstream.io/rotate-keyring=<site> --overwrite`) and wait for `Sealed`. The rotation unseals it, and the gate holds it until it has a key. The rotation's own statement, run by the replica's sidecar after the roll, gives it one; the operator does not create a key for a site that is rotating. If its applier already stopped on error 1533, the writable keyring after the roll lets the stopped event apply. If the rotation stalls after the roll (`sidecar-probe.sh ... keyring` shows `rotateError` naming `super_read_only` or error 1290, the site's message `keyring rotation failed; waiting for retry`), that is a known issue tracked in https://github.com/ShipStream/bloodraven/issues/393: the site stays `Unsealed` (`Failed` after `keyring.escrowTimeout`) with `unsealReason: Rotation` on its writable keyring, is not promoted, and its sidecar keeps retrying; a reclone cannot replace it meanwhile (clone admission waits for the rotation), so escalate rather than improvise. A keyless `Sealed` replica whose applier stopped on 1533, with no rotation in progress, can be recloned instead of rotated (`kubectl bloodraven reclone <group> <site> -n <ns> --cold`): it keeps the key of a donor whose `mysql` tablespace is encrypted, and otherwise the operator creates its key before resealing it. Then confirm the stopped event applied and the replica caught up (`Replica_SQL_Running: Yes`, `Seconds_Behind_Source` falling). Never skip the event.
+2. **Planned failover onto a repaired replica** (playbook 5 preflight). The active primary cannot be rotated.
+3. **Rotate the former primary, now a replica, promptly.** Until it is rotated, its applier can stop on error 1533 when the new primary runs encrypted DDL. That is expected, and it resumes after its rotation.
+
+### What NOT to do
+- Never run `ALTER INSTANCE ROTATE INNODB MASTER KEY` by hand with binary logging on. It replicates: every replica gets an errant GTID, and the statement fails on every sealed replica.
+- Never lower a replica's `super_read_only` by hand. The operator serializes that with planned failover, ordered updates, promotion and clones; a manual lift races them.
+- Never skip the stopped event on a replica (`sql_replica_skip_counter`, an empty transaction for its GTID). The replica would silently miss the DDL.
+- Do not patch `status.encryptionAtRest` to unseal or seal a site.
+
+## PITR binlog seal waiting or failed
+
+Read the latest seal using `kubectl bloodraven seal-binlog <group> -n <namespace> --status -o json`. Compare `status.request.id` with the submitted UUIDv7 before interpreting the phase. For `Pending`, check the current writable site's identity, `PITRArchiveBindingReady`, the sidecar version, and `status.lastAttemptAt`. For `AwaitingArchive`, check archive identity and backlog on the named site. Use the failure message to investigate primary churn, an ambiguous rotation, or an upload that could not be verified. Submit a fresh ID after resolving the cause. Use the normal restore verification flow to assess a target time.

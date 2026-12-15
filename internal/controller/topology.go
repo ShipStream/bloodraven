@@ -1043,6 +1043,12 @@ type TopologyManager struct {
 	// both be admitted. Protected by mu.
 	keyringRotationReserved []string
 
+	// followerMasterKey is the follower InnoDB master key creation's
+	// bookkeeping: the sites the encryption reconciler asks for, their
+	// retry state and the fences owed a restore (follower_master_key.go).
+	// Protected by mu.
+	followerMasterKey followerMasterKeyState
+
 	// restoreReclonePending is the set of sites an in-place restore still
 	// has to reclone (status.restoreReclones.pending). They hold pre-restore
 	// data, so they must not be promoted automatically. A change arms
@@ -2615,6 +2621,11 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 		tm.mu.Unlock()
 	}
 
+	// A follower whose super_read_only a master key creation lifted and
+	// could not confirm restored is fenced again before any other follower
+	// work touches it.
+	tm.restoreOwedFollowerFences(ctx)
+
 	// Converge every configured follower directly onto the unique confirmed
 	// active primary before old-primary recovery considers source-less sites.
 	handledConvergence, convergenceChanged := tm.checkSourceConvergence(ctx, siteRepl)
@@ -2663,6 +2674,12 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// it back to read-only and no writable site remains (poll-driven so
 	// the wedge heals even without further state transitions).
 	reasserted := tm.checkPrimaryReassert(ctx)
+
+	// Give a follower the encryption reconciler holds unsealed for a
+	// missing InnoDB master key its own key (issue #175). After recovery
+	// and re-assert, so this poll's decisions about the sites are made,
+	// and only when none is pending (followerMasterKeyWindow).
+	tm.ensureFollowerMasterKeys(ctx, action, reasserted)
 
 	// Steer DNS at the current active site. Poll-driven and idempotent, so a
 	// promotion-time flip that was rejected (e.g. an RBAC-denied DNSEndpoint

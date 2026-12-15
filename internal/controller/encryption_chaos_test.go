@@ -466,7 +466,9 @@ func TestEncryptionChaos_APIFailureStallsWithoutBricking(t *testing.T) {
 // the pod is already running. Anything else rolls the pod — and rolling
 // an unsealed pod destroys the tmpfs keyring.
 func TestEncryptionChaos_OperatorRestartAtEveryPhaseBoundary(t *testing.T) {
-	raw := []byte("keyring")
+	// A real keyring document with an InnoDB master key: an Escrowed site
+	// without a Deployment has its escrow checked by the seal gate.
+	raw := defaultCoverageKeyring("dc1")
 	digest := keyringDigest(raw)
 
 	cases := []struct {

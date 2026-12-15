@@ -78,7 +78,9 @@ func (r *MysqlFailoverGroupReconciler) reconcileEncryptionAtRest(
 			}
 		}
 		if r.Runner != nil {
-			r.Runner.PublishKeyringRotationBlocked(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, nil)
+			nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+			r.Runner.PublishKeyringRotationBlocked(nn, nil)
+			r.Runner.SetFollowerMasterKeySites(nn, nil)
 		}
 		return 0, nil
 	}
@@ -163,11 +165,14 @@ func (r *MysqlFailoverGroupReconciler) reconcileEncryptionAtRest(
 		}
 	}()
 
+	// pass collects the followers the seal gate holds for a missing
+	// InnoDB master key; the topology manager creates their keys.
+	var pass keyringPass
 	for i := range st.Sites {
 		site := &st.Sites[i]
 		before := *site
 
-		wantRequeue, err := r.reconcileSiteKeyring(ctx, fg, site, store, fetch, rotateTarget, &rotation)
+		wantRequeue, err := r.reconcileSiteKeyring(ctx, fg, site, store, fetch, rotateTarget, &rotation, &pass)
 		if site.Name == rotateTarget && before.Phase == v1beta1.KeyringPhaseEscrowed &&
 			before.UnsealReason == v1beta1.UnsealReasonRotation && site.Phase == v1beta1.KeyringPhaseSealed {
 			rotation.consumed = true
@@ -186,6 +191,14 @@ func (r *MysqlFailoverGroupReconciler) reconcileEncryptionAtRest(
 				"site %s keyring %s -> %s (%s)", site.Name, before.Phase, site.Phase, site.Message)
 		}
 		publishKeyringMetrics(fg.Namespace, fg.Name, site)
+	}
+	// The full set, every pass: a site that got its key, was sealed or
+	// left the spec is withdrawn. A pass that returned early above keeps
+	// the previous set, which costs at most a no-op check per poll: the
+	// creation reads the server's evidence first and does nothing when a
+	// key is usable.
+	if r.Runner != nil {
+		r.Runner.SetFollowerMasterKeySites(nn, pass.followerKeySites)
 	}
 
 	// The persisted condition, before this pass: the report below is
@@ -316,6 +329,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileSiteKeyring(
 	fetch keyringStatusFetcher,
 	rotateTarget string,
 	rotation *rotationRequestOutcome,
+	pass *keyringPass,
 ) (bool, error) {
 	now := metav1.Now()
 
@@ -350,7 +364,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileSiteKeyring(
 		if !ok && !retry {
 			r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventKeyringRotationRejected,
 				"refusing to rotate keyring on site %s: %s", site.Name, why)
-			site.Message = why
+			site.Message = why + missingMasterKeySuffix(site.Message)
 			if rotation != nil {
 				rotation.consumed = true
 			}
@@ -376,7 +390,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileSiteKeyring(
 				return true, err
 			}
 			if site.Phase == v1beta1.KeyringPhaseSealed {
-				site.Message = fmt.Sprintf("sealed against %s; %s", site.KeyringSecret, deferred)
+				site.Message = fmt.Sprintf("sealed against %s; %s", site.KeyringSecret, deferred) + missingMasterKeySuffix(site.Message)
 			}
 			return true, nil
 		}
@@ -399,13 +413,13 @@ func (r *MysqlFailoverGroupReconciler) reconcileSiteKeyring(
 		if fg.SiteKeyringSealed(site.Name) {
 			return r.verifySealedSite(ctx, fg, site, store, fetch)
 		}
-		return r.advanceUnsealedSite(ctx, fg, site, store, fetch)
+		return r.advanceUnsealedSite(ctx, fg, site, store, fetch, pass)
 
 	case v1beta1.KeyringPhasePending, v1beta1.KeyringPhaseUnsealed:
-		return r.advanceUnsealedSite(ctx, fg, site, store, fetch)
+		return r.advanceUnsealedSite(ctx, fg, site, store, fetch, pass)
 
 	case v1beta1.KeyringPhaseEscrowed:
-		return r.advanceEscrowedSite(ctx, fg, site, fetch)
+		return r.advanceEscrowedSite(ctx, fg, site, fetch, pass)
 
 	case v1beta1.KeyringPhaseSealed:
 		requeue, err := r.verifySealedSite(ctx, fg, site, store, fetch)
@@ -414,7 +428,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileSiteKeyring(
 		// stale; clearing it also lets a later refusal for the same reason
 		// raise its event again.
 		if err == nil && site.Phase == v1beta1.KeyringPhaseSealed && strings.Contains(site.Message, rotationDeferredNote) {
-			site.Message = fmt.Sprintf("sealed against %s", site.KeyringSecret)
+			site.Message = fmt.Sprintf("sealed against %s", site.KeyringSecret) + missingMasterKeySuffix(site.Message)
 		}
 		return requeue, err
 	}
@@ -429,8 +443,12 @@ func (r *MysqlFailoverGroupReconciler) advanceUnsealedSite(
 	site *v1beta1.SiteEncryptionStatus,
 	store *keyringEscrowStore,
 	fetch keyringStatusFetcher,
+	pass *keyringPass,
 ) (bool, error) {
 	now := metav1.Now()
+	// The message as the last pass left it: escrowDeadline reports a
+	// timeout once.
+	prior := site.Message
 	if site.Phase != v1beta1.KeyringPhaseUnsealed && site.Phase != v1beta1.KeyringPhaseFailed {
 		site.Phase = v1beta1.KeyringPhaseUnsealed
 		if site.UnsealTime == nil {
@@ -443,32 +461,44 @@ func (r *MysqlFailoverGroupReconciler) advanceUnsealedSite(
 	}
 	if !ready {
 		site.Message = "waiting for the Deployment to roll onto the writable keyring rendering"
+		keepEscrowTimeout(site, prior)
 		return true, nil
 	}
 
 	live, err := fetch(ctx, fg, site.Name)
 	if err != nil {
 		site.Message = fmt.Sprintf("waiting for sidecar: %v", err)
+		keepEscrowTimeout(site, prior)
 		return true, nil
 	}
 	if !live.Enabled {
 		site.Message = "sidecar reports encryption disabled; waiting for the pod to roll onto the encrypted rendering"
+		keepEscrowTimeout(site, prior)
 		return true, nil
 	}
 	if live.Digest == "" {
 		site.Message = withSidecarError("waiting for MySQL to create the keyring", live.LastError)
-		return r.escrowDeadline(fg, site), nil
+		// An empty keyring is never escrowed, so the seal gate below
+		// never sees it. A follower whose coverage writes no key at
+		// start (redo, undo, binary log and system tablespace
+		// encryption off) stays empty until something stores one: the
+		// operator's follower key creation does.
+		if knownKeyless(live) && site.Name != fg.Status.ActiveSite {
+			pass.requestFollowerKey(site.Name)
+			site.Message += "; it has no InnoDB master key (" + r.followerKeyRequestState(fg, site.Name) + ")"
+		}
+		return r.escrowDeadline(fg, site, prior), nil
 	}
 	if site.UnsealReason == v1beta1.UnsealReasonRotation && !live.RotateDone {
 		site.Message = "waiting for MySQL to complete the requested keyring rotation"
 		if live.RotateError != "" {
 			site.Message = fmt.Sprintf("keyring rotation failed; waiting for retry: %s", live.RotateError)
 		}
-		return r.escrowDeadline(fg, site), nil
+		return r.escrowDeadline(fg, site, prior), nil
 	}
 	if site.UnsealReason == v1beta1.UnsealReasonRotation && live.Digest == site.KeyringDigest {
 		site.Message = "waiting for MySQL to rotate away from the previously escrowed keyring"
-		return r.escrowDeadline(fg, site), nil
+		return r.escrowDeadline(fg, site, prior), nil
 	}
 
 	// The operator does not take the sidecar's word for it: re-read the
@@ -481,13 +511,13 @@ func (r *MysqlFailoverGroupReconciler) advanceUnsealedSite(
 	}
 	if !ok {
 		site.Message = withSidecarError("waiting for the sidecar to escrow the keyring", live.LastError)
-		return r.escrowDeadline(fg, site), nil
+		return r.escrowDeadline(fg, site, prior), nil
 	}
 	if current.Digest != live.Digest {
 		site.Message = withSidecarError(fmt.Sprintf(
 			"escrowed keyring (v%d) does not match the live keyring; waiting for a fresh escrow",
 			current.Version), live.LastError)
-		return r.escrowDeadline(fg, site), nil
+		return r.escrowDeadline(fg, site, prior), nil
 	}
 
 	// Clone is sticky: the recipient must keep a writable keyring until
@@ -498,6 +528,39 @@ func (r *MysqlFailoverGroupReconciler) advanceUnsealedSite(
 	if site.UnsealReason == v1beta1.UnsealReasonClone {
 		site.Message = "keyring verified; holding unsealed until clone bootstrap finishes"
 		return true, nil
+	}
+
+	// A sealed keyring can never gain a key: a site sealed without a
+	// usable InnoDB master key fails its first encrypted DDL (issue
+	// #175). The site stays on the writable rendering, escrowed, until it
+	// has one. CloneAbandoned is exempt: the ordered update reseals it,
+	// and the sealed check reports it if it lacks a key. A follower of
+	// either kind is still asked for its key.
+	if ok, why := innodbMasterKeyGate(live, current.Bytes); !ok {
+		if site.Name != fg.Status.ActiveSite {
+			pass.requestFollowerKey(site.Name)
+		}
+		if site.UnsealReason != v1beta1.UnsealReasonCloneAbandoned {
+			site.Message = r.masterKeyGateMessage(fg, site.Name, current.Version, why)
+			// A sidecar that predates the verdict cannot create the
+			// primary's key when its keyring is not empty, and only the
+			// operator upgrade's roll brings one that can. Recording the
+			// verified escrow lets that roll proceed: the next writable
+			// rendering is seeded from it, so the roll guard
+			// (keyringRollRefusal) no longer refuses it. The phase stays
+			// Unsealed, so nothing renders sealed (checkEscrowDeadline
+			// keeps a site with a recorded escrow and no reason out of
+			// Failed). A rotation compares against its previous escrow
+			// and must keep it.
+			if !live.InnoDBMasterKeyReported && site.UnsealReason != v1beta1.UnsealReasonRotation &&
+				(site.KeyringSecret != current.Name || site.KeyringDigest != current.Digest) {
+				site.KeyringSecret = current.Name
+				site.KeyringVersion = current.Version
+				site.KeyringDigest = current.Digest
+				site.LastEscrowTime = &now
+			}
+			return r.escrowDeadline(fg, site, prior), nil
+		}
 	}
 
 	site.Phase = v1beta1.KeyringPhaseEscrowed
@@ -548,6 +611,7 @@ func (r *MysqlFailoverGroupReconciler) advanceEscrowedSite(
 	fg *v1beta1.MysqlFailoverGroup,
 	site *v1beta1.SiteEncryptionStatus,
 	fetch keyringStatusFetcher,
+	pass *keyringPass,
 ) (bool, error) {
 	var deploy appsv1.Deployment
 	key := types.NamespacedName{Namespace: fg.Namespace, Name: resourceName(fg.Name, site.Name)}
@@ -557,6 +621,21 @@ func (r *MysqlFailoverGroupReconciler) advanceEscrowedSite(
 	}
 	if err := reader.Get(ctx, key, &deploy); err != nil {
 		if apierrors.IsNotFound(err) {
+			// A Deployment created from here on renders the sealed
+			// keyring at once, with no pod to probe first: the recorded
+			// escrow is judged on its bytes, as for a sidecar that
+			// predates the verdict, with the same exemptions as the
+			// rewind below.
+			if site.UnsealReason != v1beta1.UnsealReasonRotation && site.UnsealReason != v1beta1.UnsealReasonCloneAbandoned {
+				escrowed, err := r.escrowedKeyringBytes(ctx, fg.Namespace, site.KeyringSecret)
+				if err != nil {
+					return false, err
+				}
+				if ok, why := innodbMasterKeyGate(&mysql.KeyringStatus{}, escrowed); !ok {
+					rewindEscrowedForMasterKey(site, why)
+					return true, nil
+				}
+			}
 			site.Message = "waiting for the site Deployment to be created"
 			return true, nil
 		}
@@ -574,12 +653,49 @@ func (r *MysqlFailoverGroupReconciler) advanceEscrowedSite(
 		// back to Unsealed, so the running keyring is escrowed and
 		// recorded and the seal roll projects that.
 		if deploymentRendersUnsealedKeyring(&deploy) {
-			if live, err := fetch(ctx, fg, site.Name); err == nil && live.Enabled && live.Digest != "" && live.Digest != site.KeyringDigest {
+			live, err := fetch(ctx, fg, site.Name)
+			if err == nil && live.Enabled && live.Digest != "" && live.Digest != site.KeyringDigest {
 				now := metav1.Now()
 				site.Phase = v1beta1.KeyringPhaseUnsealed
 				site.UnsealTime = &now
 				site.Message = fmt.Sprintf("the running keyring changed after it was escrowed as %s; waiting for it to be escrowed again", site.KeyringSecret)
 				return true, nil
+			}
+			// A site escrowed before the seal gate existed (an operator
+			// upgrade between escrow and seal roll) is held back the same
+			// way, by the same gate against the escrow it would be
+			// sealed with: sealing it now would strand it without a key.
+			// A CloneAbandoned site is resealed by the ordered update
+			// whatever it holds; a follower among them is still given
+			// its key first when it lacks one (the new key changes the
+			// running keyring, which the check above then re-escrows).
+			// A rotation is left alone: it reached Escrowed only after
+			// its sidecar's ALTER INSTANCE ROTATE INNODB MASTER KEY
+			// (RotateDone), which stores a key of the server's own
+			// identity, and rewinding it would wait for a rotation away
+			// from the escrow it has just recorded.
+			// Without a sidecar to ask (no live pod, a probe that
+			// fails), the recorded escrow is judged on its bytes alone,
+			// as for a sidecar that predates the verdict: sealing must
+			// not wait for a probe to be skipped.
+			if site.UnsealReason != v1beta1.UnsealReasonRotation {
+				gateLive := live
+				if err != nil || !live.Enabled {
+					gateLive = &mysql.KeyringStatus{}
+				}
+				escrowed, err := r.escrowedKeyringBytes(ctx, fg.Namespace, site.KeyringSecret)
+				if err != nil {
+					return false, err
+				}
+				if ok, why := innodbMasterKeyGate(gateLive, escrowed); !ok {
+					if site.Name != fg.Status.ActiveSite {
+						pass.requestFollowerKey(site.Name)
+					}
+					if site.UnsealReason != v1beta1.UnsealReasonCloneAbandoned {
+						rewindEscrowedForMasterKey(site, why)
+						return true, nil
+					}
+				}
 			}
 		}
 		site.Message = "waiting for the Deployment to roll onto the sealed keyring rendering"
@@ -632,6 +748,12 @@ func (r *MysqlFailoverGroupReconciler) verifySealedSite(
 	store *keyringEscrowStore,
 	fetch keyringStatusFetcher,
 ) (bool, error) {
+	// The missing-key note outlives every rewrite of the message here
+	// (a Failed detour and the recovery back to Sealed), so the
+	// KeyringMissingInnoDBMasterKey Event stays one per transition and
+	// the gauge keeps reading it; reportSealedMissingMasterKey alone
+	// sets and clears it.
+	note := missingMasterKeySuffix(site.Message)
 	// The escrow Secret is the site's only copy of its keys. If it has
 	// gone missing the site is one pod restart away from being
 	// unrecoverable, so this is a loud failure rather than a quiet one.
@@ -639,7 +761,7 @@ func (r *MysqlFailoverGroupReconciler) verifySealedSite(
 	err := r.Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: site.KeyringSecret}, &sec)
 	if apierrors.IsNotFound(err) {
 		site.Phase = v1beta1.KeyringPhaseFailed
-		site.Message = fmt.Sprintf("escrow Secret %s is missing", site.KeyringSecret)
+		site.Message = fmt.Sprintf("escrow Secret %s is missing", site.KeyringSecret) + note
 		r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventKeyringEscrowMissing,
 			"site %s: escrow Secret %s no longer exists; this site cannot restart", site.Name, site.KeyringSecret)
 		return true, nil
@@ -649,7 +771,7 @@ func (r *MysqlFailoverGroupReconciler) verifySealedSite(
 	}
 	if got := keyringDigest(sec.Data[v1beta1.KeyringDataFileName]); got != site.KeyringDigest {
 		site.Phase = v1beta1.KeyringPhaseFailed
-		site.Message = fmt.Sprintf("escrow Secret %s no longer matches the recorded digest", site.KeyringSecret)
+		site.Message = fmt.Sprintf("escrow Secret %s no longer matches the recorded digest", site.KeyringSecret) + note
 		r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventKeyringEscrowCorrupt,
 			"site %s: escrow Secret %s digest changed", site.Name, site.KeyringSecret)
 		return true, nil
@@ -663,11 +785,13 @@ func (r *MysqlFailoverGroupReconciler) verifySealedSite(
 	// hashes to the version the operator recorded. Only that combination
 	// is strong enough to bring a Failed site back to Sealed.
 	confirmed := false
+	var observed *mysql.KeyringStatus
 	if live, err := fetch(ctx, fg, site.Name); err == nil && live.Enabled {
+		observed = live
 		applyCoverage(site, live, r.encryptionNow())
 		if live.Component != nil && !live.Component.ReadOnly {
 			site.Phase = v1beta1.KeyringPhaseFailed
-			site.Message = "MySQL reports a writable keyring on a site the operator considers sealed"
+			site.Message = "MySQL reports a writable keyring on a site the operator considers sealed" + note
 			r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventKeyringNotReadOnly,
 				"site %s: keyring component is writable but the site is marked sealed", site.Name)
 			return true, nil
@@ -682,7 +806,7 @@ func (r *MysqlFailoverGroupReconciler) verifySealedSite(
 			site.Phase = v1beta1.KeyringPhaseFailed
 			site.Message = fmt.Sprintf(
 				"the running keyring does not match escrow %s; the pod may be projecting a superseded version",
-				site.KeyringSecret)
+				site.KeyringSecret) + note
 			r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventKeyringDigestMismatch,
 				"site %s: live keyring digest does not match escrow %s", site.Name, site.KeyringSecret)
 			return true, nil
@@ -699,47 +823,135 @@ func (r *MysqlFailoverGroupReconciler) verifySealedSite(
 		if !confirmed {
 			site.Message = fmt.Sprintf(
 				"escrow %s is present again; waiting for MySQL to confirm it is running that keyring",
-				site.KeyringSecret)
+				site.KeyringSecret) + note
 			return true, nil
 		}
 		site.Phase = v1beta1.KeyringPhaseSealed
 		site.UnsealReason = ""
 		site.UnsealTime = nil
-		site.Message = fmt.Sprintf("sealed against %s", site.KeyringSecret)
+		site.Message = fmt.Sprintf("sealed against %s", site.KeyringSecret) + note
 		r.Recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventKeyringRecovered,
 			"site %s recovered to Sealed against escrow %s", site.Name, site.KeyringSecret)
 	}
+
+	r.reportSealedMissingMasterKey(fg, site, sec.Data[v1beta1.KeyringDataFileName], observed)
 
 	// Housekeeping only — safe to ignore failures.
 	_ = store.prune(ctx, fg, site.Name, site.KeyringSecret)
 	return false, nil
 }
 
+// rewindEscrowedForMasterKey sends an Escrowed site whose recorded escrow
+// fails the seal gate (innodbMasterKeyGate, why) back to Unsealed, so it
+// keeps the writable rendering until it has a usable InnoDB master key.
+func rewindEscrowedForMasterKey(site *v1beta1.SiteEncryptionStatus, why string) {
+	now := metav1.Now()
+	site.Phase = v1beta1.KeyringPhaseUnsealed
+	site.UnsealTime = &now
+	site.Message = fmt.Sprintf("escrowed as %s, but %s; %s", site.KeyringSecret, why, masterKeyGateMarker)
+}
+
+// escrowedKeyringBytes reads the keyring document escrow Secret name
+// holds, uncached. A missing Secret is nil bytes, which the seal gate
+// refuses as unreadable.
+func (r *MysqlFailoverGroupReconciler) escrowedKeyringBytes(ctx context.Context, namespace, name string) ([]byte, error) {
+	if name == "" {
+		return nil, nil
+	}
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	var sec corev1.Secret
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &sec); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get escrow secret %s: %w", name, err)
+	}
+	return sec.Data[v1beta1.KeyringDataFileName], nil
+}
+
+// escrowTimedOutPrefix starts the message of a site past
+// keyring.escrowTimeout (checkEscrowDeadline).
+const escrowTimedOutPrefix = "keyring not escrowed within "
+
+// keepEscrowTimeout keeps the timeout marker on a site the deadline kept
+// Unsealed (checkEscrowDeadline) through a waiting message that does not
+// check the deadline (a Deployment rolling, a sidecar briefly
+// unreachable): escrowDeadline dedupes its Warning on that marker, so
+// losing it for one pass would raise the same timeout again.
+func keepEscrowTimeout(site *v1beta1.SiteEncryptionStatus, prior string) {
+	marker := escrowTimeoutMarker(prior)
+	if site.Phase == v1beta1.KeyringPhaseFailed || marker == "" || strings.HasPrefix(site.Message, escrowTimedOutPrefix) {
+		return
+	}
+	site.Message = marker + site.Message
+}
+
+// escrowTimeoutMarker returns the timeout marker msg starts with,
+// verbatim ("keyring not escrowed within <timeout>: "), or "".
+func escrowTimeoutMarker(msg string) string {
+	if !strings.HasPrefix(msg, escrowTimedOutPrefix) {
+		return ""
+	}
+	i := strings.Index(msg[len(escrowTimedOutPrefix):], ": ")
+	if i < 0 {
+		return ""
+	}
+	return msg[:len(escrowTimedOutPrefix)+i+2]
+}
+
 // escrowDeadline applies checkEscrowDeadline and records the Warning
-// KeyringEscrowTimedOut when it flips the site to Failed (the
-// KeyringPhaseChanged Event that follows is Normal).
-func (r *MysqlFailoverGroupReconciler) escrowDeadline(fg *v1beta1.MysqlFailoverGroup, site *v1beta1.SiteEncryptionStatus) bool {
+// KeyringEscrowTimedOut once per timeout: when it flips the site to
+// Failed (the KeyringPhaseChanged Event that follows is Normal), or, for a
+// site it keeps Unsealed, when the timeout first reaches its message.
+// prior is the site's message before this pass rewrote it.
+func (r *MysqlFailoverGroupReconciler) escrowDeadline(fg *v1beta1.MysqlFailoverGroup, site *v1beta1.SiteEncryptionStatus, prior string) bool {
+	// An unseal attempt the deadline already kept Unsealed stays timed out
+	// for as long as the attempt lasts (until the site leaves Unsealed or
+	// a rewind starts a new one), with the marker it timed out with: a
+	// keyring.escrowTimeout changed since is not evaluated again, so the
+	// attempt neither loses the marker nor raises the Warning twice.
+	if site.Phase != v1beta1.KeyringPhaseFailed {
+		if marker := escrowTimeoutMarker(prior); marker != "" {
+			if !strings.HasPrefix(site.Message, escrowTimedOutPrefix) {
+				site.Message = marker + site.Message
+			}
+			return true
+		}
+	}
 	was := site.Phase
 	requeue := checkEscrowDeadline(fg, site)
-	if was != v1beta1.KeyringPhaseFailed && site.Phase == v1beta1.KeyringPhaseFailed {
+	failed := was != v1beta1.KeyringPhaseFailed && site.Phase == v1beta1.KeyringPhaseFailed
+	timedOutUnsealed := site.Phase != v1beta1.KeyringPhaseFailed &&
+		strings.HasPrefix(site.Message, escrowTimedOutPrefix) && !strings.HasPrefix(prior, escrowTimedOutPrefix)
+	if failed || timedOutUnsealed {
 		r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventKeyringEscrowTimedOut,
 			"site %s: %s", site.Name, site.Message)
 	}
 	return requeue
 }
 
-// checkEscrowDeadline flips a stuck site to Failed once
-// keyring.escrowTimeout has elapsed.
+// checkEscrowDeadline reports a stuck site once keyring.escrowTimeout has
+// elapsed: its message says so and, normally, it goes Failed.
 //
 // This is a reporting decision, not a safety one. The site stays
 // unsealed either way and the operator keeps retrying — the point is to
 // make a site that silently never escrows show up as a loud condition
 // and a firing alert instead of sitting in Unsealed forever.
+//
+// A site that records an escrow and has no unseal reason keeps its
+// phase: Failed with a KeyringSecret and no reason renders the sealed
+// keyring (SiteKeyringSealed), which would seal it against that recorded
+// escrow, possibly without the keys or the InnoDB master key its running
+// keyring has. A clone recipient after NotifyCloneComplete is in that
+// state (its pre-clone escrow and no reason), and so is a site the seal
+// gate holds after an Escrowed rewind. Its message still carries the
+// timeout, and escrowDeadline raises the Warning once.
 func checkEscrowDeadline(fg *v1beta1.MysqlFailoverGroup, site *v1beta1.SiteEncryptionStatus) bool {
 	// A Clone hold is waiting on bootstrap, not escrow. The clone has
-	// its own timeout; flipping Failed here would either strand the
-	// clone or — after NotifyCloneComplete clears the reason — render
-	// a Failed site with a leftover KeyringSecret as sealed.
+	// its own timeout; flipping Failed here would strand the clone.
 	if site.UnsealReason == v1beta1.UnsealReasonClone {
 		return true
 	}
@@ -749,9 +961,12 @@ func checkEscrowDeadline(fg *v1beta1.MysqlFailoverGroup, site *v1beta1.SiteEncry
 		return true
 	}
 	if time.Since(site.UnsealTime.Time) > fg.Spec.EscrowTimeout() {
-		site.Phase = v1beta1.KeyringPhaseFailed
 		site.Message = fmt.Sprintf(
-			"keyring not escrowed within %s: %s", fg.Spec.EscrowTimeout(), site.Message)
+			escrowTimedOutPrefix+"%s: %s", fg.Spec.EscrowTimeout(), site.Message)
+		if site.KeyringSecret != "" && site.UnsealReason == "" {
+			return true
+		}
+		site.Phase = v1beta1.KeyringPhaseFailed
 	}
 	return true
 }
@@ -1095,6 +1310,11 @@ func publishKeyringMetrics(namespace, group string, site *v1beta1.SiteEncryption
 		metrics.KeyringPhase.WithLabelValues(namespace, group, site.Name, p).Set(v)
 	}
 	metrics.KeyringEscrowVersion.WithLabelValues(namespace, group, site.Name).Set(float64(site.KeyringVersion))
+	missing := 0.0
+	if siteMissingInnoDBMasterKey(site) {
+		missing = 1
+	}
+	metrics.KeyringInnoDBMasterKeyMissing.WithLabelValues(namespace, group, site.Name).Set(missing)
 	if c := site.Coverage; c != nil {
 		metrics.EncryptionCoverageGaps.WithLabelValues(namespace, group, site.Name).Set(float64(c.UnencryptedTablespaces))
 		for aspect, on := range map[string]*bool{

@@ -260,6 +260,22 @@ func TestKeyringMetricsUseNamespaceAndGroup(t *testing.T) {
 			wantNames: []string{"group", "site", "outcome"},
 		},
 		{
+			family: "bloodraven_keyring_innodb_master_key_creations_total",
+			seed: func() {
+				KeyringInnoDBMasterKeyCreationsTotal.WithLabelValues("ns", "g", "iad", "success").Inc()
+			},
+			cleanup:   func() { KeyringInnoDBMasterKeyCreationsTotal.DeleteLabelValues("ns", "g", "iad", "success") },
+			wantNames: []string{"namespace", "group", "site", "outcome"},
+		},
+		{
+			family: "bloodraven_keyring_innodb_master_key_missing",
+			seed: func() {
+				KeyringInnoDBMasterKeyMissing.WithLabelValues("ns", "g", "iad").Set(1)
+			},
+			cleanup:   func() { KeyringInnoDBMasterKeyMissing.DeleteLabelValues("ns", "g", "iad") },
+			wantNames: []string{"namespace", "group", "site"},
+		},
+		{
 			family: "bloodraven_encryption_unencrypted_tablespaces",
 			seed: func() {
 				EncryptionCoverageGaps.WithLabelValues("ns", "g", "iad").Set(1)
@@ -302,9 +318,12 @@ func TestKeyringMetricsUseNamespaceAndGroup(t *testing.T) {
 
 func TestDeleteKeyringSiteMetricsPreservesActiveSites(t *testing.T) {
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(KeyringPhase, KeyringEscrowVersion, EncryptionCoverageGaps, EncryptionCoverageFlag)
+	reg.MustRegister(KeyringPhase, KeyringEscrowVersion, EncryptionCoverageGaps, EncryptionCoverageFlag,
+		KeyringInnoDBMasterKeyMissing, KeyringInnoDBMasterKeyCreationsTotal)
 	for _, site := range []string{"active", "gone"} {
 		KeyringPhase.WithLabelValues("namespace", "group", site, "sealed").Set(1)
+		KeyringInnoDBMasterKeyMissing.WithLabelValues("namespace", "group", site).Set(1)
+		KeyringInnoDBMasterKeyCreationsTotal.WithLabelValues("namespace", "group", site, "success").Inc()
 		KeyringEscrowVersion.WithLabelValues("namespace", "group", site).Set(2)
 		EncryptionCoverageGaps.WithLabelValues("namespace", "group", site).Set(3)
 		EncryptionCoverageFlag.WithLabelValues("namespace", "group", site, "redo_log").Set(1)

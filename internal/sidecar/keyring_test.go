@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 )
 
 func discardLogger() *slog.Logger {
@@ -46,6 +48,28 @@ type fakeKeyringMySQL struct {
 	readOnlyErr    error
 	encryptSysErr  error
 	encryptSysFunc func(context.Context) error
+
+	serverUUID string
+	// uuidSequence, when set, is the identity each read returns in turn
+	// before serverUUID again (a restart between two reads).
+	uuidSequence []string
+	uuidErr      error
+	uuidCalls    atomic.Int32
+	// anchors are the durable encryption anchors MasterKeyIdentity
+	// reports; nil takes them from coverage, which sets the same flags.
+	anchors *KeyringCoverage
+	// identityAfterCoverage records an identity read made after the
+	// coverage sample in the same tick.
+	coverageRead          atomic.Bool
+	identityAfterCoverage atomic.Bool
+	// coverageHangs makes the coverage sample run out its context, as a
+	// slow tenant-tablespace count does.
+	coverageHangs bool
+	// keyringPath is the agent's keyring file: a successful rotation
+	// stores INNODBKey-<serverUUID>-<n> there, as MySQL does, unless
+	// rotateStoresNoKey is set.
+	keyringPath       string
+	rotateStoresNoKey bool
 }
 
 func (f *fakeKeyringMySQL) KeyringComponentStatus(context.Context) (*KeyringComponentStatus, error) {
@@ -56,17 +80,48 @@ func (f *fakeKeyringMySQL) KeyringComponentStatus(context.Context) (*KeyringComp
 	return f.component, nil
 }
 
-func (f *fakeKeyringMySQL) EncryptionCoverage(context.Context) (*KeyringCoverage, error) {
+func (f *fakeKeyringMySQL) EncryptionCoverage(ctx context.Context) (*KeyringCoverage, error) {
 	f.coverageCalls.Add(1)
+	f.coverageRead.Store(true)
+	if f.coverageHangs {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return f.coverage, f.coverageErr
 }
 
 func (f *fakeKeyringMySQL) RotateInnoDBMasterKey(ctx context.Context) error {
-	f.rotateCalls.Add(1)
+	n := f.rotateCalls.Add(1)
+	err := f.rotateErr
 	if f.rotateFunc != nil {
-		return f.rotateFunc(ctx)
+		err = f.rotateFunc(ctx)
 	}
-	return f.rotateErr
+	if err == nil && !f.rotateStoresNoKey && f.keyringPath != "" {
+		addKeyringElement(f.keyringPath, fmt.Sprintf("%s%s-%d", internalmysql.InnoDBMasterKeyPrefix, f.serverUUID, n))
+	}
+	return err
+}
+
+func (f *fakeKeyringMySQL) MasterKeyIdentity(context.Context) (masterKeyIdentity, error) {
+	f.uuidCalls.Add(1)
+	if f.coverageRead.Load() {
+		f.identityAfterCoverage.Store(true)
+	}
+	if f.uuidErr != nil {
+		return masterKeyIdentity{}, f.uuidErr
+	}
+	id := masterKeyIdentity{ServerUUID: f.serverUUID}
+	if len(f.uuidSequence) > 0 {
+		id.ServerUUID, f.uuidSequence = f.uuidSequence[0], f.uuidSequence[1:]
+	}
+	src := f.anchors
+	if src == nil {
+		src = f.coverage
+	}
+	if src != nil {
+		id.RedoLogEncrypted, id.UndoLogEncrypted, id.SystemTablespaceEncrypted = src.RedoLogEncrypted, src.UndoLogEncrypted, src.SystemTablespaceEncrypted
+	}
+	return id, nil
 }
 
 func (f *fakeKeyringMySQL) EncryptSystemTablespace(ctx context.Context) error {
@@ -77,7 +132,10 @@ func (f *fakeKeyringMySQL) EncryptSystemTablespace(ctx context.Context) error {
 	return f.encryptSysErr
 }
 
-func (f *fakeKeyringMySQL) IsReadOnly(context.Context) (bool, error) {
+func (f *fakeKeyringMySQL) IsReadOnly(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	return f.readOnly, f.readOnlyErr
 }
 
@@ -172,14 +230,17 @@ func newAgentFixture(t *testing.T, mutate func(*KeyringConfig)) *agentFixture {
 		TokenFile:    tokenFile,
 		EscrowURL:    es.url(),
 		EscrowCAFile: caFile,
-		PollInterval: time.Millisecond,
+		// tick is driven directly; the interval only ages the evidence.
+		PollInterval: time.Minute,
 	}
 	if mutate != nil {
 		mutate(cfg)
 	}
 	my := &fakeKeyringMySQL{
-		component: &KeyringComponentStatus{Name: "component_keyring_file", Status: "Active"},
-		coverage:  &KeyringCoverage{SystemTablespaceEncrypted: new(true)},
+		component:   &KeyringComponentStatus{Name: "component_keyring_file", Status: "Active"},
+		coverage:    &KeyringCoverage{SystemTablespaceEncrypted: new(true)},
+		serverUUID:  testServerUUID,
+		keyringPath: keyring,
 	}
 	agent, err := NewKeyringAgent(cfg, &Config{
 		PodNamespace:  "shared-lion",
@@ -252,6 +313,9 @@ func TestKeyringAgent_EscrowEligibility(t *testing.T) {
 		{
 			name: "empty bootstrap document is not escrowed",
 			setup: func(t *testing.T, f *agentFixture) {
+				// A replica: nothing bootstraps a key into the document
+				// (on the primary the master key bootstrap would).
+				f.mysql.readOnly = true
 				if err := os.WriteFile(f.keyring, emptyDoc, 0o600); err != nil {
 					t.Fatalf("write: %v", err)
 				}

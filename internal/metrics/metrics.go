@@ -588,6 +588,25 @@ var KeyringPromotionsBlockedTotal = prometheus.NewCounterVec(prometheus.CounterO
 	Help: "Promotion decisions that skipped or refused a site mid-keyring-rotation.",
 }, []string{"namespace", "group", "site", "outcome"})
 
+// KeyringInnoDBMasterKeyCreationsTotal counts the InnoDB master keys the
+// operator created on read-only followers whose keyring held none, so
+// they can be sealed (issue #175). outcome is success (the key was
+// created) or failure (the attempt failed and is retried). A creation is
+// not a rotation: KeyringRotationsTotal does not count it.
+var KeyringInnoDBMasterKeyCreationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "bloodraven_keyring_innodb_master_key_creations_total",
+	Help: "InnoDB master keys the operator created on read-only followers before sealing them, by outcome.",
+}, []string{"namespace", "group", "site", "outcome"})
+
+// KeyringInnoDBMasterKeyMissing is 1 for a sealed site whose MySQL has no
+// usable InnoDB master key: the sealed keyring cannot store one, so the
+// first encrypted DDL fails there (ERROR 3185 on a primary, a stopped
+// applier with error 1533 on a replica). 0 otherwise.
+var KeyringInnoDBMasterKeyMissing = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "bloodraven_keyring_innodb_master_key_missing",
+	Help: "1 when a sealed site has no usable InnoDB master key, 0 otherwise.",
+}, []string{"namespace", "group", "site"})
+
 // EncryptionCoverageGaps counts observed coverage shortfalls per site:
 // user tablespaces still reporting ENCRYPTION='N'. Non-zero on a cluster
 // adopted from unencrypted data whose tables were never rebuilt.
@@ -727,6 +746,8 @@ func DeleteKeyringSiteMetrics(namespace, group, site string) {
 	labels := prometheus.Labels{"namespace": namespace, "group": group, "site": site}
 	KeyringPhase.DeletePartialMatch(labels)
 	KeyringEscrowVersion.DeletePartialMatch(labels)
+	KeyringInnoDBMasterKeyMissing.DeletePartialMatch(labels)
+	KeyringInnoDBMasterKeyCreationsTotal.DeletePartialMatch(labels)
 	EncryptionCoverageGaps.DeletePartialMatch(labels)
 	EncryptionCoverageFlag.DeletePartialMatch(labels)
 }
@@ -755,7 +776,7 @@ func Register(reg prometheus.Registerer) {
 		BackupEncryptBytesTotal, BackupEncryptFailuresTotal, BackupArtifactCleanupFailuresTotal,
 		DragonflySiteUp, DragonflyPromotionsTotal, DragonflyManagerPanicsTotal,
 		KeyringPhase, KeyringEscrowVersion, KeyringEscrowPushesTotal, KeyringRotationsTotal,
-		KeyringPromotionsBlockedTotal,
+		KeyringPromotionsBlockedTotal, KeyringInnoDBMasterKeyCreationsTotal, KeyringInnoDBMasterKeyMissing,
 		EncryptionCoverageGaps, EncryptionCoverageFlag,
 		LicenseInfo, LicenseUpdatesExpiry, UpdateAvailable,
 		RolloutGroups, RolloutGroupPhase, RolloutAdmissionsTotal, RolloutDeferralsTotal,

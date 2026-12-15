@@ -264,6 +264,10 @@ jobs:
         env:
           BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
         run: go test ./internal/controller -run 'TestTenantVerifyNative|TestTenantFailoverVerifyNative|TestTenantPasswordPolicyNative' -v -timeout 15m
+      - name: Run native InnoDB master key test
+        env:
+          BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
+        run: go test ./internal/controller -run 'TestInnoDBMasterKeyNative' -v -timeout 20m
 
   # Opt-in native Dragonfly tests, against real Dragonfly servers at the
   # supported floor: the client's replication positions (two

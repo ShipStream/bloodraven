@@ -273,9 +273,10 @@ func buildEncryptionFragments(
 		corev1.EnvVar{Name: "BLOODRAVEN_KEYRING_FILE", Value: dataFilePath},
 	)
 	if cov := fg.Spec.EffectiveEncryptionCoverage(); cov.SystemTablespace != nil && *cov.SystemTablespace {
-		// Safe in both renderings: encrypting the `mysql` tablespace
-		// reuses the existing master key rather than creating one, so it
-		// does not need a writable keyring.
+		// Both renderings: encrypting the `mysql` tablespace reuses a
+		// usable InnoDB master key, so it works against a sealed keyring
+		// once the site has one; without one it needs a writable keyring
+		// to create it, and the sidecar skips it on a sealed one (#175).
 		out.SidecarEnv = append(out.SidecarEnv, corev1.EnvVar{
 			Name: encryptSystemTablespaceEnv, Value: "1",
 		})

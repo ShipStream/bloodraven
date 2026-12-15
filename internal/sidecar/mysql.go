@@ -571,14 +571,41 @@ func (m *LiveMysql) RotateInnoDBMasterKey(ctx context.Context) error {
 	return rotateErr
 }
 
-// EncryptSystemTablespace encrypts the `mysql` tablespace. It reuses the
-// existing master key rather than creating one, so it is safe to run
-// against a sealed, read-only keyring.
+// EncryptSystemTablespace encrypts the `mysql` tablespace. With a usable
+// InnoDB master key (internalmysql.InnoDBMasterKeyUsable) it reuses that
+// key and works against a sealed, read-only keyring too. Without one
+// InnoDB must create a key first: a writable keyring stores it, a sealed
+// one cannot and the statement fails with error 1533 (issue #175).
 func (m *LiveMysql) EncryptSystemTablespace(ctx context.Context) error {
 	if _, err := m.db.ExecContext(ctx, "ALTER TABLESPACE mysql ENCRYPTION='Y'"); err != nil {
 		return fmt.Errorf("alter tablespace mysql encryption: %w", err)
 	}
 	return nil
+}
+
+// MasterKeyIdentity reads, in one statement, what the keyring agent's
+// InnoDB master key verdict needs besides the keyring file: the server's
+// identity and its durable encryption anchors (the redo and undo log
+// settings and the `mysql` tablespace's ENCRYPTION, read by name). It
+// never counts tablespaces, so it stays cheap on an instance with many.
+func (m *LiveMysql) MasterKeyIdentity(ctx context.Context) (masterKeyIdentity, error) {
+	var uuid string
+	var redo, undo, sys sql.NullString
+	if err := m.db.QueryRowContext(ctx,
+		"SELECT @@server_uuid, @@innodb_redo_log_encrypt, @@innodb_undo_log_encrypt, "+
+			"(SELECT ENCRYPTION FROM information_schema.INNODB_TABLESPACES WHERE NAME = 'mysql')",
+	).Scan(&uuid, &redo, &undo, &sys); err != nil {
+		return masterKeyIdentity{}, fmt.Errorf("query server identity and encryption anchors: %w", err)
+	}
+	id := masterKeyIdentity{
+		ServerUUID:       strings.TrimSpace(uuid),
+		RedoLogEncrypted: mysqlOptionalBool(redo),
+		UndoLogEncrypted: mysqlOptionalBool(undo),
+	}
+	if sys.Valid {
+		id.SystemTablespaceEncrypted = tablespaceEncrypted(sys.String)
+	}
+	return id, nil
 }
 
 // Close closes the underlying database connection.
