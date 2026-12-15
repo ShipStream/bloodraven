@@ -1666,6 +1666,7 @@ findings under Open findings), one range in eight parallel processes:
 |---|---|---|---|---|
 | `TestDST_PlannedQuick`, before the fixes | 301–6,300 | 6,000 | 77 | `TwoWritersAtGrant` 29, `TwoWritersAtGrant(restartNoHistory)` 16, `TwoWritersAtGrant(legacyPossible)` 10, `RepointDivergent` 14, `WedgedNoPrimary(noHistory)` 4, `UnconfirmedBlocksEmergency` 3, `AntiFlapStateLost` 1 |
 | `TestDST_PlannedQuick`, after them | 301–6,300 | 6,000 | 0 | |
+| `make dst`, after them | 1–311,000 | 311,000 | 0 | About 30 minutes, ended at the campaign's wall-clock cap (stopped from outside before it wrote its report), not saturated: 12,835 behavior signatures, still about 25 new per batch |
 | `TestDST_PlannedQuick` on origin/main 7092af85 | 1,801–4,800 | 3,000 | 0 | (main has neither `TwoWritersAtGrant` nor `WedgedNoPrimary(noHistory)`, and its generators make other trials of these seeds; its other ranges hang the harness, which main has no stall guard for: the planned seeds 552 and 677 above) |
 
 What the planned path leaves to others, by design:
