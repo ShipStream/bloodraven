@@ -3975,6 +3975,15 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		if waitFence {
 			return
 		}
+		// The candidate's own site may hold another pod that is still
+		// writable (the old primary's, when the candidate is its site back
+		// on a replacement pod): its writes wait for it like for a member.
+		if tm.fenceGateEnabled() {
+			if wait, retryAt, _ := tm.candidatePodsWait(candidate.name); wait {
+				tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, retryAt)
+				return
+			}
+		}
 
 		tm.logger.Info("initiating failover", "candidate", candidate.name, "oldPrimary", oldPrimaryName, "oldPrimaries", members)
 		if tm.beforePromotionClaim != nil {

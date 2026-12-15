@@ -635,15 +635,36 @@ func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candid
 		e.MissingGtid = truncateGtidSet(r.missing.String())
 	}
 	cause := errors.New(r.reason)
+	// The writes go back to one member at most: the first in the catch-up
+	// precedence (the target, the last primary) that was writable before
+	// the fence. Two members writable before it were a split brain (a pod
+	// that booted writable, say), which the fences ended and the refusal
+	// must not restore: the others stay fenced, for old-primary recovery
+	// and the split-brain policy. A DST finding of the #394 work
+	// (TestDSTRegression_RefusedFailoverRestoresOneWriter).
+	var keeps *fencedOldPrimary
 	for _, m := range fenced {
-		if m == refused {
+		if m.wasWritable {
+			keeps = m
+			break
+		}
+	}
+	for _, m := range fenced {
+		if m == refused || !m.wasWritable {
 			continue
 		}
-		if m.wasWritable {
-			// Logged by the release; the refusal names the member whose
-			// catch-up failed.
-			_ = f.releaseMember(ctx, candidateSite, m, m.held, cause, opts)
+		if m != keeps {
+			f.logLeftFencedBesideAnother(candidateSite, m.Site, keeps.Site, cause)
+			continue
 		}
+		// Logged by the release; the refusal names the member whose
+		// catch-up failed.
+		_ = f.releaseMember(ctx, candidateSite, m, m.held, cause, opts)
+	}
+	if refused.wasWritable && keeps != refused {
+		f.logLeftFencedBesideAnother(candidateSite, refused.Site, keeps.Site, cause)
+		e.OldPrimary, e.Err = OldPrimaryLeftFenced, cause
+		return e
 	}
 	if !refused.wasWritable {
 		f.logger.Warn("emergency failover aborted; old primary left fenced: it was read-only before the failover fenced it",
@@ -659,6 +680,15 @@ func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candid
 		e.OldPrimary = OldPrimaryNotReleased
 	}
 	return e
+}
+
+// logLeftFencedBesideAnother logs a member that was writable before the
+// fence and stays fenced after a refusal, because another old primary
+// (keeps) keeps, or gets back, its writes: two writers are a split brain,
+// not a state a refused failover restores.
+func (f *FailoverController) logLeftFencedBesideAnother(candidateSite, site, keeps string, cause error) {
+	f.logger.Warn("emergency failover aborted; old primary left fenced: another old primary keeps its writes",
+		"candidate", candidateSite, "oldPrimary", site, "keeps", keeps, "error", cause)
 }
 
 // releaseMember lifts the fence this failover set on member m, on the

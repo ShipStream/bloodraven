@@ -185,12 +185,14 @@ func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate m
 		}
 		res, err := f.fenceOldPrimaryPinned(ctx, m, opts)
 		if err != nil {
-			// Writable and not fenced: the failover is refused, and every
-			// member this attempt fenced that was writable before gets its
-			// writes back.
+			// Writable and not fenced: the failover is refused and m keeps
+			// its writes. Every member this attempt fenced that was
+			// writable before stays fenced: giving it its writes back
+			// beside m would restore a split brain (refuseEmergencyFailover
+			// gives them back to one member at most).
 			for _, other := range fenced {
 				if other.wasWritable {
-					_ = f.releaseMember(ctx, candidateSite, other, other.held, err, opts)
+					f.logLeftFencedBesideAnother(candidateSite, other.Site, m.Site, err)
 				}
 			}
 			return "", err

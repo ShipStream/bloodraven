@@ -1633,13 +1633,24 @@ func (tm *TopologyManager) legacyReadBacks(ctx context.Context) {
 // fenceGateFor is FailoverOptions.FenceGate for an emergency failover to
 // candidate: the verdict over the whole publication, nil when the gate is
 // disabled. It stores each verdict it gives in last, so a promotion it
-// allowed can be labelled.
+// allowed can be labelled. A publication proven is still refused while
+// another pod of the candidate's own site may be writable
+// (candidatePodsWait), before the relay-log drain and after it.
 func (tm *TopologyManager) fenceGateFor(candidate string, last *fenceProof) func() fenceProof {
 	if !tm.fenceGateEnabled() {
 		return nil
 	}
 	return func() fenceProof {
 		p := tm.fenceGateVerdict()
+		if p.proven {
+			if wait, retryAt, reason := tm.candidatePodsWait(candidate); wait {
+				p = fenceProof{retryAt: retryAt, reason: reason}
+				if last != nil {
+					*last = p
+				}
+				return p
+			}
+		}
 		if !p.proven {
 			tm.logFenceWait(candidate, p)
 		} else {
@@ -1919,6 +1930,116 @@ func (tm *TopologyManager) reassertPodCheckLocked(site, pod, lastSite, lastPod s
 		v.ok, v.podCheck = true, podCheckGhostFree
 	}
 	return v
+}
+
+// candidatePodsWait is the pod condition for granting writes to an
+// emergency failover's candidate (a DST finding of the #394 work,
+// TestDSTRegression_CandidateSiteOtherPodWritableBlocksTheGrant). The
+// candidate is no suspect of its own failover, so the gate never asks for
+// its own site's pods; but the candidate can be the old primary's own
+// site, back on a replacement pod while the old pod, cut off, still runs.
+// So, as for a re-assert of a fenced primary:
+//
+//   - no other pod of the candidate's site heard in the window may have a
+//     latest observation that is writable, or an unresolved fence failure
+//     (the candidate's own pod answers read-only, so it never counts);
+//   - when the candidate is the site of the last primary, its pod must
+//     have been heard not writable in the window, or no unheard pod of the
+//     site may still hold a lease (GhostFree). While a legacy sidecar is
+//     possible GhostFree never holds and this part is not applied: the
+//     candidate is promoted as before (decision D5's window).
+//
+// It reports whether the promotion must wait, until when at the latest
+// before it is asked again, and why, and logs the deferral.
+func (tm *TopologyManager) candidatePodsWait(candidate string) (wait bool, retryAt time.Time, reason string) {
+	now := tm.clock.Now()
+	tm.mu.RLock()
+	lastSite, lastPod := tm.lastPrimarySite, tm.lastPrimaryPod
+	tm.mu.RUnlock()
+	tm.fence.mu.Lock()
+	v := tm.candidatePodCheckLocked(candidate, lastSite, lastPod, now)
+	tm.fence.mu.Unlock()
+	if v.ok {
+		return false, time.Time{}, ""
+	}
+	tm.logCandidateDeferred(candidate, v)
+	retryAt = now.Add(tm.cfg.PollIntervalDuration())
+	if !v.armedAt.IsZero() && v.armedAt.After(now) && v.armedAt.Before(retryAt) {
+		retryAt = v.armedAt
+	}
+	if len(v.otherPods) > 0 {
+		return true, retryAt, "another pod of the candidate's site may still be writable: " + strings.Join(v.otherPods, ", ")
+	}
+	return true, retryAt, "pods of the candidate's site this operator has not heard may still hold a lease"
+}
+
+// candidatePodCheckLocked is candidatePodsWait's verdict. Callers hold
+// tm.fence.mu.
+func (tm *TopologyManager) candidatePodCheckLocked(site, lastSite, lastPod string, now time.Time) reassertPodVerdict {
+	from := now.Add(-tm.fenceGateWindowLocked())
+	tm.prunePodsLocked(now)
+	var v reassertPodVerdict
+	for name, p := range tm.fence.pods[site] {
+		if !p.failedSeen.IsZero() {
+			v.otherPods = append(v.otherPods, name)
+			continue
+		}
+		if p.heard.Before(from) {
+			continue
+		}
+		if !p.writableSeen.IsZero() && !p.writableSeen.Before(from) && p.writableSeen.After(p.notWritableSeen) {
+			v.otherPods = append(v.otherPods, name)
+		}
+	}
+	if p := tm.fence.noPod[site]; p != nil && !p.failedSeen.IsZero() {
+		v.otherPods = append(v.otherPods, "(a pod its report does not name)")
+	}
+	sort.Strings(v.otherPods)
+	if len(v.otherPods) > 0 {
+		return v
+	}
+	if site != lastSite || lastPod == "" || tm.cfg.LegacyPossible {
+		v.ok = true
+		return v
+	}
+	if p := tm.fence.pods[site][lastPod]; p != nil && !p.heard.Before(from) && !p.notWritableSeen.Before(from) && !p.writableSeen.After(p.notWritableSeen) {
+		v.ok, v.podCheck = true, podCheckSamePod
+		return v
+	}
+	ok, armedAt, _ := tm.ghostFreeLocked(site, now, now)
+	v.armedAt = armedAt
+	if ok {
+		v.ok, v.podCheck = true, podCheckGhostFree
+	}
+	return v
+}
+
+// logCandidateDeferred logs an emergency promotion candidatePodsWait holds
+// back: at INFO once per candidate and reason, at DEBUG after.
+func (tm *TopologyManager) logCandidateDeferred(candidate string, v reassertPodVerdict) {
+	msg := "emergency failover deferred: pods of the candidate's site the operator has not heard may still hold a lease"
+	fields := []any{"candidate", candidate}
+	key := "ghost"
+	if len(v.otherPods) > 0 {
+		msg = "emergency failover deferred: another pod of the candidate's site may still be writable"
+		fields = append(fields, "otherPods", v.otherPods)
+		key = strings.Join(v.otherPods, ",")
+	} else {
+		fields = append(fields, "armedAt", v.armedAt)
+	}
+	tm.fence.mu.Lock()
+	if tm.fence.reassertLogged == nil {
+		tm.fence.reassertLogged = make(map[string]string)
+	}
+	slot := "candidate|" + candidate
+	first := tm.fence.reassertLogged[slot] != key
+	tm.fence.reassertLogged[slot] = key
+	tm.fence.mu.Unlock()
+	if first {
+		tm.logger.Info(msg, fields...)
+	} else {
+		tm.logger.Debug(msg, fields...)
+	}
 }
 
 // peerPodsNotWritableLocked reports whether every pod of peer site heard in
