@@ -296,6 +296,14 @@ type SidecarReport struct {
 	LeaseTimeoutMs  int64
 	CheckIntervalMs int64
 	PeerCount       int
+	// SafetyNetPending is true while the monitor's deferred safety net is
+	// armed (protocol 3; query key "safetyNet"): the answer to this request
+	// may let it clear the fence, as an answer to a startup request may
+	// (FenceStateUnknown), at most DeferredSafetyNetClearBound after the
+	// operator served it. The operator waits such a clear out before a
+	// grant that rests on its own fence of the site. Absent means false:
+	// an older parser ignores the key.
+	SafetyNetPending bool
 }
 
 // Caps on the fence timing a report carries: the CRD's bounds on
@@ -324,6 +332,7 @@ const (
 	queryLeaseMs    = "leaseMs"
 	queryCheckMs    = "checkMs"
 	queryPeers      = "peers"
+	querySafetyNet  = "safetyNet"
 )
 
 // ActiveSiteQuery encodes the /active-site request parameters.
@@ -365,6 +374,9 @@ func ActiveSiteQuery(namespace, group string, r *SidecarReport) url.Values {
 	}
 	if r.PeerCount > 0 {
 		q.Set(queryPeers, strconv.Itoa(r.PeerCount))
+	}
+	if r.SafetyNetPending {
+		q.Set(querySafetyNet, "1")
 	}
 	return q
 }
@@ -439,6 +451,9 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 	r.DemoteToken = q.Get(queryToken)
 	var ok bool
 	if r.Terminating, ok = parseFlag(q.Get(queryTerminate)); !ok {
+		return SidecarReport{}, false
+	}
+	if r.SafetyNetPending, ok = parseFlag(q.Get(querySafetyNet)); !ok {
 		return SidecarReport{}, false
 	}
 	if r.LeaseTimeoutMs, ok = parseCappedCount(q.Get(queryLeaseMs), maxReportedLease.Milliseconds()); !ok {

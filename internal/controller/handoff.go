@@ -89,11 +89,15 @@ type HandoffOptions struct {
 	// sidecar's fence is a no-op. An answer served before the hold is
 	// covered by SourceClearsSettledAt and the pinned re-proof.
 	// AfterSourceRelease ends the hold: right before the abort lifts the
-	// fence (withdraw, then lift), and when ExecuteHandoff returns, whatever
-	// it did, unless the candidate may accept writes
-	// (HandoffWriteAttemptedError). LeaveSourceHeld runs then instead: the
-	// source stays demoted until the topology settles (a recorded
-	// promotion, another active site, a re-assert).
+	// fence (withdraw, then lift), and when ExecuteHandoff returns without
+	// a promotion. When the candidate was promoted, or may accept writes
+	// (HandoffWriteAttemptedError), LeaveSourceHeld runs instead: the
+	// source stays demoted until the topology settles (a poll that observes
+	// another site active, a re-assert's withdrawal), and the promotion,
+	// recorded after the handoff returns, takes the hold over. Ending it at
+	// the return would leave the answers naming the source active, with its
+	// pod and not demoted, until the next poll: a restarted sidecar of the
+	// source would clear its fence while the candidate is writable.
 	SourceFenced       func()
 	AfterSourceRelease func()
 	LeaveSourceHeld    func()
@@ -260,11 +264,13 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		// nothing).
 		return f.releaseFence(ctx, budget, handoffFenceRelease, candidateSite, "", source, srcID, held, cause, endHold)
 	}
-	writeAttempted := false
+	// writeAttempted: the candidate may accept writes; promoted: it does.
+	writeAttempted, promoted := false, false
 	defer func() {
-		if writeAttempted {
-			// The candidate may accept writes: the source stays fenced
-			// and demoted until the topology settles.
+		if writeAttempted || promoted {
+			// The source stays fenced and demoted until the topology
+			// settles: the answers name it active until the promotion is
+			// recorded, and the trackers until a poll reads the sites.
 			if opts.LeaveSourceHeld != nil {
 				opts.LeaveSourceHeld()
 			}
@@ -373,6 +379,7 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		}
 		return "", abort(handoffRollbackTimeout, fenced, abortErr)
 	}
+	promoted = true
 	return promotionGtid, nil
 }
 

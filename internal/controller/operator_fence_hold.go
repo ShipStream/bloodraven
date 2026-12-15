@@ -10,8 +10,8 @@ import (
 // The operator's own fence holds (N5, V16).
 //
 // A maintenance handoff or a planned run fences its source itself, with
-// super_read_only=ON on a pinned session, and holds that fence until the
-// promotion is recorded or the fence is released. From the moment its
+// super_read_only=ON on a pinned session, and holds that fence until a poll
+// observes another site active or the fence is released. From the moment its
 // fence succeeded (not before: told it is demoted, the source's sidecar
 // must fence within its fence budget or kill mysqld, and the operator's
 // own fence may wait longer than that behind a long transaction), the
@@ -27,10 +27,11 @@ import (
 //   - the sidecar fences its MySQL as demoted, which the operator already
 //     did.
 //
-// The answers still name the source active (it is, until the promotion is
-// recorded), so nothing else changes for the other sites: a candidate is
+// Until the promotion is recorded the answers still name the source active
+// (it is), so nothing else changes for the other sites: a candidate is
 // granted nothing by the hold, and records nothing it would not record
-// otherwise.
+// otherwise. From the recorded promotion they name its target
+// (effectiveActiveSiteLocked), while the source stays held.
 //
 // A hold is not an emergency failover. The emergency gate, its suspect set,
 // its TTL and its withdrawal of a serving primary never read holds
@@ -40,21 +41,36 @@ import (
 //
 // A hold ends:
 //
-//   - when the promotion of any site is recorded (recordPromotion);
+//   - when a poll observes another site active (settleHolds; the answers
+//     settle it too, holdsLocked): the answers name that site, and the held
+//     site's sidecars fence on the mismatch anyway. A recorded promotion
+//     alone does not end the hold of the source it fenced: until a poll has
+//     read the sites again the trackers still show the source writable,
+//     and the hold is what keeps a restarted sidecar of the source from
+//     clearing its fence while the target is writable (fixed review 2,
+//     finding 1). The promotion takes the hold over (holdOwnerPromotion), so
+//     the operation that fenced the source no longer ends it when it
+//     returns;
+//   - when the promotion that took the hold over lapses unobserved (its
+//     pending promotion expired, pendingPromotionActiveSiteTTL): no answer
+//     names its target any more, and a hold kept beyond that would only
+//     re-fence a site the operator or a human gives writes later;
+//   - when a promotion of the held site itself is recorded
+//     (recordPromotionHolds): it is the authority now;
 //   - when the operator withdraws the site's demotion before giving it
 //     writes: the handoff's and the planned run's release of their fence,
 //     a primary re-assert, a refused emergency failover's release, the
 //     emergency candidate (withdraw, then lift: the sidecar's watch takes
 //     the withdrawal, and its recheck after a lift asks again);
-//   - when its operation returns, unless the operation may have made its
-//     candidate writable (a handoff whose read_only=OFF was sent and not
-//     confirmed): the source then stays a member until the topology
-//     settles, which the other rules cover;
+//   - when its operation returns without a promotion, unless the
+//     operation may have made its candidate writable (a handoff whose
+//     read_only=OFF was sent and not confirmed): the source then stays a
+//     member until the topology settles, which the other rules cover. A
+//     handoff that promoted its candidate leaves the hold standing too: the
+//     promotion is recorded after the handoff returns;
 //   - when a planned run's claim is released (not converted to an
 //     automation hold: the hold keeps the source fenced until a human
-//     acknowledges it);
-//   - when another site is the active site: the answers name that site,
-//     and the held site's sidecars fence on the mismatch anyway.
+//     acknowledges it) and the run's promotion was not recorded.
 //
 // A manager replaced inside the process hands its holds to its successor
 // (inheritFenceGate), and an operation that still runs on the retired
@@ -65,8 +81,9 @@ import (
 type fenceHold struct {
 	token string
 	added time.Time
-	// owner names the operation that holds it: holdOwnerHandoff, or
-	// holdOwnerPlanned plus the run's ID.
+	// owner names the operation that holds it: holdOwnerHandoff,
+	// holdOwnerPlanned plus the run's ID, or holdOwnerPromotion once the
+	// promotion the operation made is recorded.
 	owner string
 	// running: the operation still runs. False once it returned and left
 	// the site fenced on purpose (see above).
@@ -76,6 +93,9 @@ type fenceHold struct {
 const (
 	holdOwnerHandoff = "handoff"
 	holdOwnerPlanned = "planned:"
+	// holdOwnerPromotion holds a source whose promotion was recorded
+	// (recordPromotionHolds): no operation's end ends it.
+	holdOwnerPromotion = "promotion"
 )
 
 // fenceHolder is the manager that holds this manager's fence gate now: tm,
@@ -181,13 +201,42 @@ func (tm *TopologyManager) leaveOwnerHolds(owner string) {
 	}
 }
 
-// endAllHolds ends every hold (a recorded promotion).
-func (tm *TopologyManager) endAllHolds(why string) {
+// recordPromotionHolds is a recorded promotion of target that fenced
+// fencedSource ("" for none): a hold of target's own fence ends, and the
+// hold of fencedSource passes to the promotion, which keeps it until a
+// poll observes another site active, a withdrawal before a lift, or the
+// promotion lapses unobserved (settleHolds).
+func (tm *TopologyManager) recordPromotionHolds(target, fencedSource string) {
 	h := tm.fenceHolder()
 	h.fence.mu.Lock()
 	defer h.fence.mu.Unlock()
-	for site := range h.fence.holds {
-		h.endHoldLocked(site, why)
+	h.endHoldLocked(target, "a promotion of the site was recorded")
+	if cur := h.fence.holds[fencedSource]; cur != nil && fencedSource != target {
+		cur.owner, cur.running = holdOwnerPromotion, false
+	}
+}
+
+// settleHolds applies a poll's observation to the holds: every hold of
+// another site than the one the polls observe as the unique writable
+// primary ends, and with no promotion pending (confirmed, superseded or
+// expired) so do the holds a promotion took over. Both are read under
+// tm.mu with fence.mu taken inside it, the order recordPromotion's two
+// steps follow, so a promotion recorded concurrently is either seen
+// pending or has not yet taken its hold over.
+func (tm *TopologyManager) settleHolds() {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	observed, promotionPending := tm.activeSiteLocked(), tm.promotedSite != ""
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	tm.holdsLocked(observed)
+	if promotionPending {
+		return
+	}
+	for site, cur := range tm.fence.holds {
+		if cur.owner == holdOwnerPromotion {
+			tm.endHoldLocked(site, "the promotion that held it lapsed before a poll observed it")
+		}
 	}
 }
 
@@ -201,7 +250,10 @@ func (tm *TopologyManager) endHoldLocked(site, why string) {
 }
 
 // holdsLocked returns the standing holds in site order, after ending those
-// whose site another site has replaced as the active one. Callers hold
+// whose site another site has replaced as the active one. active is the
+// site the polls observe as the unique writable primary
+// (activeSiteLocked), not one a pending promotion only names: that one
+// ends no hold before a poll has read the sites since. Callers hold
 // tm.fence.mu.
 func (tm *TopologyManager) holdsLocked(active string) []string {
 	if len(tm.fence.holds) == 0 {
@@ -255,16 +307,26 @@ func safetyNetClears(a sidecar.ActiveSiteAnswer, site, pod string) bool {
 	return sidecar.PodMatches(a.ActivePod, pod)
 }
 
+// deferredSafetyNetClearBound is safetyNetClearBound for an answer to a
+// monitor's request with its deferred safety net armed
+// (SidecarReport.SafetyNetPending): the sidecar's own bound on that clear
+// (sidecar.DeferredSafetyNetClearBound) and the gate's slack.
+func (tm *TopologyManager) deferredSafetyNetClearBound() time.Duration {
+	return sidecar.DeferredSafetyNetClearBound + fenceGateSlack
+}
+
 // noteSafetyNetAnswerLocked records an answer that may let a sidecar of
 // site clear its fence through a safety net: it named site and the
 // requester's pod active without demoting the site, and the requester had
-// observed nothing of its MySQL yet. Callers hold tm.fence.mu.
-func (tm *TopologyManager) noteSafetyNetAnswerLocked(site string, at time.Time) {
+// observed nothing of its MySQL yet (a startup request) or had its
+// deferred safety net armed. settled is when that clear has landed or been
+// abandoned. Callers hold tm.fence.mu.
+func (tm *TopologyManager) noteSafetyNetAnswerLocked(site string, settled time.Time) {
 	if tm.fence.safetyNetAnswered == nil {
 		tm.fence.safetyNetAnswered = make(map[string]time.Time)
 	}
-	if at.After(tm.fence.safetyNetAnswered[site]) {
-		tm.fence.safetyNetAnswered[site] = at
+	if settled.After(tm.fence.safetyNetAnswered[site]) {
+		tm.fence.safetyNetAnswered[site] = settled
 	}
 }
 
@@ -277,12 +339,8 @@ func (tm *TopologyManager) noteSafetyNetAnswerLocked(site string, at time.Time) 
 func (tm *TopologyManager) sourceClearsSettledAt(site string) time.Time {
 	h := tm.fenceHolder()
 	h.fence.mu.Lock()
-	at := h.fence.safetyNetAnswered[site]
-	h.fence.mu.Unlock()
-	if at.IsZero() {
-		return time.Time{}
-	}
-	return at.Add(h.safetyNetClearBound())
+	defer h.fence.mu.Unlock()
+	return h.fence.safetyNetAnswered[site]
 }
 
 // reassertNaming is a primary re-assert's naming of its target in the

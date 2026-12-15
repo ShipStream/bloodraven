@@ -416,8 +416,8 @@ type fenceGate struct {
 	// run holds (operator_fence_hold.go): members of the demotion set the
 	// answers publish, apart from the emergency publication (intent).
 	holds map[string]*fenceHold
-	// safetyNetAnswered is, per site, the latest answer that may let a
-	// sidecar of the site clear its fence through a safety net
+	// safetyNetAnswered is, per site, when every safety-net clear an
+	// answer let a sidecar of the site start has landed or been abandoned
 	// (noteSafetyNetAnswerLocked).
 	safetyNetAnswered map[string]time.Time
 }
@@ -766,6 +766,9 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 	now := tm.clock.Now()
 	tm.mu.RLock()
 	active := tm.effectiveActiveSiteLocked()
+	// The holds end only on a site the polls observe active, not on one a
+	// pending promotion names (holdsLocked).
+	observed := tm.activeSiteLocked()
 	answerActive := active
 	activePod := ""
 	if s := tm.getSite(answerActive); s != nil {
@@ -807,18 +810,27 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 	// The sites whose fence the operator holds are members too, under the
 	// hold's token (operator_fence_hold.go): their sidecars neither renew
 	// a lease nor clear the fence through a safety net while it stands.
-	for _, site := range tm.holdsLocked(active) {
+	for _, site := range tm.holdsLocked(observed) {
 		if !slices.ContainsFunc(members, func(m *demotionMember) bool { return m.site == site }) {
 			answer.Demotes = append(answer.Demotes, sidecar.Demotion{Site: site, Token: tm.fence.holds[site].token})
 		}
 	}
-	if known && report.Fence.State == sidecar.FenceStateUnknown && safetyNetClears(answer, report.Site, report.Pod) {
+	if known && safetyNetClears(answer, report.Site, report.Pod) {
 		// A sidecar that has observed nothing of its MySQL yet (its
-		// startup request) clears its fence on this answer through its
-		// safety net, some time after it arrives: a grant resting on the
-		// operator's own fence of the site waits that clear out
-		// (sourceClearsSettledAt).
-		tm.noteSafetyNetAnswerLocked(report.Site, now)
+		// startup request), or whose monitor has its deferred safety net
+		// armed, clears its fence on this answer through that safety net,
+		// some time after it arrives: a grant resting on the operator's own
+		// fence of the site waits that clear out (sourceClearsSettledAt).
+		var bound time.Duration
+		if report.Fence.State == sidecar.FenceStateUnknown {
+			bound = tm.safetyNetClearBound()
+		}
+		if report.SafetyNetPending {
+			bound = max(bound, tm.deferredSafetyNetClearBound())
+		}
+		if bound > 0 {
+			tm.noteSafetyNetAnswerLocked(report.Site, now.Add(bound))
+		}
 	}
 	if answerActive != "" {
 		if activePod != "" {
@@ -2473,11 +2485,15 @@ func (tm *TopologyManager) candidatePodCheckLocked(site, selfPod, lastSite, last
 		v.otherPods = append(v.otherPods, "(a pod its report does not name)")
 		failed = true
 	}
-	if selfWritable && !failed && len(writable) == 1 && (selfPod == "" || tm.fence.pods[site][selfPod] == nil) {
+	if selfWritable && !failed && len(writable) == 1 &&
+		(selfPod == "" || (len(selfPod) >= maxPodHostnameLen && tm.fence.pods[site][selfPod] == nil)) {
 		// A split-brain winner whose own pod cannot be named (an
 		// unidentified read, or a truncated hostname that matches no
 		// tracked pod or several): the one pod of its site that answers
-		// writable is taken as its own; a second one still holds it.
+		// writable is taken as its own; a second one still holds it. A
+		// full hostname names its pod for certain, tracked or not (its
+		// sidecar may not have reported yet), so a writable pod of
+		// another name is another writer.
 		v.otherPods = nil
 	}
 	sort.Strings(v.otherPods)

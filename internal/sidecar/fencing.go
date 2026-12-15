@@ -363,6 +363,15 @@ const (
 	// if a later change adds a step.
 	evaluateTimeout = evaluateNoFenceMax + evictionTimeout
 
+	// deferredSafetyNetAnswerMaxAge is the oldest operator answer the
+	// deferred safety net clears the fence on, from its arrival to the
+	// start of the clear: a tick's peer pings, which follow the answer, and
+	// its two MySQL reads before the clear. A tick that took longer (a
+	// write lock held elsewhere, a step added later) asks again on the next
+	// one instead, so DeferredSafetyNetClearBound holds whatever the tick
+	// did in between.
+	deferredSafetyNetAnswerMaxAge = httpRequestTimeout + 2*mysqlProbeTimeout
+
 	// safetyNetOutageRearm is how long MySQL must stay unreachable before
 	// the monitor re-arms the startup safety net. A mysqld gone this long
 	// may have restarted. It boots read_only=ON, which stops application
@@ -378,6 +387,14 @@ const (
 	// maxPeerPingBody bounds how much of a /peer/ping answer is read.
 	maxPeerPingBody = 64 << 10
 )
+
+// DeferredSafetyNetClearBound bounds how long after the operator served an
+// answer to a request whose report had the deferred safety net armed
+// (SidecarReport.SafetyNetPending) a clear of the fence that answer allowed
+// may still start and land: the request's timeout (a later answer is
+// abandoned), the oldest answer the safety net clears on
+// (deferredSafetyNetAnswerMaxAge), and the clear's own timeout.
+const DeferredSafetyNetClearBound = httpRequestTimeout + deferredSafetyNetAnswerMaxAge + fenceWriteTimeout
 
 // NewFencingMonitor creates a new FencingMonitor.
 func NewFencingMonitor(
@@ -964,6 +981,10 @@ func (f *FencingMonitor) Report() SidecarReport {
 		Pod:         f.pod,
 		DemoteToken: f.tokenProofLocked(),
 		Terminating: f.term.active,
+		// The answer may let the armed safety net clear the fence, which
+		// the operator must know before it grants writes elsewhere on its
+		// own fence of this site.
+		SafetyNetPending: f.safetyNetPending,
 	}
 	f.timing.reportInto(&r)
 	if f.term.active && !f.term.gone && isGone(f.fenceState) {
@@ -2038,6 +2059,16 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 				if selfFenced {
 					f.setSafetyNetPending(false)
 				}
+				return true
+			}
+			// The operator bounds when a clear its answer allowed may land
+			// (DeferredSafetyNetClearBound) and grants writes elsewhere on
+			// its own fence of this site only after that: a clear later than
+			// the bound allows waits for a newer answer.
+			if age := f.clock.Since(f.operatorAnswerAt); age > deferredSafetyNetAnswerMaxAge {
+				f.writeMu.Unlock()
+				f.logger.Info("safety net: the operator's answer is too old to clear super_read_only on; asking again",
+					"site", f.mySite, "answerAge", age, "maxAge", deferredSafetyNetAnswerMaxAge)
 				return true
 			}
 			f.logger.Info("safety net: this is the active site, clearing super_read_only", "site", f.mySite)

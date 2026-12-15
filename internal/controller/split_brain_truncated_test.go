@@ -109,3 +109,92 @@ func TestCandidatePodCheck_UnnamedWinnerAllowsExactlyOneWritablePod(t *testing.T
 		t.Fatalf("winner promoted while two pods of its site answer writable: %+v", v)
 	}
 }
+
+// Fixed review 2, finding 3: the fallback that takes the one writable pod
+// of the winner's site as its own applies only when the winner's own pod
+// cannot be named (no hostname, or one that may be truncated). A full
+// hostname names its pod for certain, also before that pod's sidecar has
+// reported: another tracked pod of the site that answers writable is a
+// second writer, and the promotion waits for it.
+func TestCandidatePodCheck_FullUntrackedSelfPodDoesNotTakeAnotherWritablePod(t *testing.T) {
+	tm, _, _, _ := newGateTopologyManager(t)
+	tm.SidecarActiveSite(&sidecar.SidecarReport{Site: "dc2", Pod: "mysql-dc2-ghost", Protocol: sidecar.FenceProtocol,
+		ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: sidecar.FenceStateWritable}})
+	check := func(selfPod string) reassertPodVerdict {
+		tm.fence.mu.Lock()
+		defer tm.fence.mu.Unlock()
+		return tm.candidatePodCheckLocked("dc2", selfPod, "", "", tm.clock.Now(), true)
+	}
+	if v := check("mysql-dc2-0"); v.ok || len(v.otherPods) != 1 || v.otherPods[0] != "mysql-dc2-ghost" {
+		t.Fatalf("winner on its full-named, untracked pod mysql-dc2-0 is not held for the writable mysql-dc2-ghost: %+v", v)
+	}
+	// Its own pod cannot be named: the one writable pod is taken as its own.
+	if v := check(""); !v.ok {
+		t.Fatalf("winner with no hostname held for the one writable pod of its site: %+v", v)
+	}
+	if v := check(untellableHost("dc2")); !v.ok {
+		t.Fatalf("winner with a truncated, unresolved hostname held for the one writable pod of its site: %+v", v)
+	}
+}
+
+// Fixed review 2, finding 4: the prefix resolution of a truncated hostname,
+// end to end. The split-brain winner dc2 answers SQL under a truncated
+// @@hostname; two pods of dc2 are tracked: its own (named by its sidecar's
+// report, which has observed nothing of MySQL yet) and an old pod that
+// still answers writable. The truncated hostname resolves to exactly the
+// winner's own pod, so the old pod is another writer: the promotion waits
+// until it reports its fence. Without the resolution the old pod would be
+// taken as the winner's own (the one writable pod of its site), and the
+// winner promoted beside it.
+func TestEmergencyFailover_SplitBrainWinnerWaitsForAnotherWritablePodWithTruncatedHostname(t *testing.T) {
+	tm, site0, site1, clk := newGateTopologyManager(t)
+	tm.cfg.SitePriorities = []string{"dc2", "dc1"}
+	site0.mu.Lock()
+	site0.hostname = untellableHost("dc1")
+	site0.mu.Unlock()
+	site1.mu.Lock()
+	site1.hostname = untellableHost("dc2")
+	site1.readOnly, site1.superReadOnly = false, false
+	site1.mu.Unlock()
+	const oldPod = "mysql-dc2-0"
+	oldPodState := sidecar.FenceStateWritable
+	step := func() {
+		if sites := tm.demotionPendingSites(); len(sites) > 0 {
+			tm.SidecarActiveSite(&sidecar.SidecarReport{Site: "dc1", Pod: untellablePod("dc1"), Protocol: sidecar.FenceProtocol,
+				ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: sidecar.FenceStateFenced},
+				DemoteToken: tokenOf(t, tm, "dc1")})
+		}
+		// The winner's own pod: its sidecar has observed nothing yet.
+		tm.SidecarActiveSite(&sidecar.SidecarReport{Site: "dc2", Pod: untellablePod("dc2"), Protocol: sidecar.FenceProtocol,
+			ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: sidecar.FenceStateUnknown}})
+		tm.SidecarActiveSite(&sidecar.SidecarReport{Site: "dc2", Pod: oldPod, Protocol: sidecar.FenceProtocol,
+			ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: oldPodState}})
+		clk.Advance(time.Second)
+		pollN(tm, 1)
+	}
+	recorded := func() string {
+		tm.mu.RLock()
+		defer tm.mu.RUnlock()
+		return tm.lastFailoverTarget
+	}
+	for i := 0; i < 120 && recorded() == ""; i++ {
+		step()
+	}
+	if got := recorded(); got != "" {
+		t.Fatalf("the winner was promoted to %q while the old pod %s of its site answers writable: its truncated hostname was not resolved to its own pod", got, oldPod)
+	}
+	tm.fence.mu.Lock()
+	named := tm.namedPodLocked("dc2", untellableHost("dc2"))
+	tm.fence.mu.Unlock()
+	if named != untellablePod("dc2") {
+		t.Fatalf("setup: the truncated hostname names %q, want the winner's own pod", named)
+	}
+	oldPodState = sidecar.FenceStateFenced
+	for i := 0; i < 120 && recorded() == ""; i++ {
+		step()
+	}
+	if got := recorded(); got != "dc2" {
+		t.Fatalf("failover target %q after the old pod fenced, want the policy's winner dc2 (dc1 writable=%v, dc2 writable=%v)",
+			got, mockWritable(site0), mockWritable(site1))
+	}
+}

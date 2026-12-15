@@ -520,6 +520,13 @@ func (tm *TopologyManager) InheritFenceGateForSim(prev *TopologyManager) {
 	tm.inheritFenceGate(prev)
 }
 
+// SourceClearsSettledAtForSim is when every safety-net clear of site's
+// fence that an answer of this gate allowed has landed or been abandoned
+// (sourceClearsSettledAt; zero for none).
+func (tm *TopologyManager) SourceClearsSettledAtForSim(site string) time.Time {
+	return tm.sourceClearsSettledAt(site)
+}
+
 // LastPrimaryForSim is the manager's status.fenceGate.lastPrimary: the
 // site and pod it last observed as the group's unique writable primary,
 // or restored from status (the re-assert's samePod check).

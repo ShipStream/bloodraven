@@ -22,8 +22,9 @@ import (
 // would fence on the mismatch.
 //
 // V16: while the handoff or the planned run holds its own fence on the
-// source, /active-site names no active site, so a sidecar restart on the
-// source cannot clear that fence through its safety net.
+// source, /active-site demotes the source (operator_fence_hold.go), so a
+// sidecar restart on the source cannot clear that fence through its safety
+// net.
 
 // handoffTM is a two-site topology manager wired to an UpdateController
 // sharing its FailoverController, as production wires them.
@@ -167,10 +168,11 @@ func TestPlannedFailover_PromotionToReplacedPodNamesTheNewPod(t *testing.T) {
 // demote the source under the hold's own token: a sidecar of the source
 // that restarts then runs its safety net, which clears a fence only while
 // /active-site names its own site and does not demote it, and its sidecars
-// renew no lease. The candidate is not demoted, and the hold ends with the
-// handoff.
+// renew no lease. The candidate is not demoted. The hold outlives the
+// handoff, held by its recorded promotion, until a poll observes the
+// candidate active (fixed review 2, finding 1).
 func TestHandoff_FencedSourceIsDemotedWhileHeld(t *testing.T) {
-	tm, uc, _, _ := handoffTM(t)
+	tm, uc, site0, site1 := handoffTM(t)
 	pollN(tm, 3) // dc1 is the active site
 	if got := tm.SidecarActiveSite(nil).ActiveSite; got != "dc1" {
 		t.Fatalf("setup: active site %q, want dc1", got)
@@ -197,11 +199,16 @@ func TestHandoff_FencedSourceIsDemotedWhileHeld(t *testing.T) {
 	if _, member := standby.DemotionOf("dc2"); member {
 		t.Fatalf("the handoff's candidate dc2 is demoted: %+v", standby)
 	}
+	if !tm.heldSite("dc1") {
+		t.Fatal("the hold ended with the handoff, before a poll observed dc2 active")
+	}
+	settleHandoffMocks(site0, site1)
+	pollN(tm, 1)
 	if tm.heldSite("dc1") {
-		t.Fatal("the hold outlived the handoff")
+		t.Fatal("the hold outlived the poll that observed dc2 active")
 	}
 	if _, member := askAs(tm, "dc1", "mysql-dc1-old").DemotionOf("dc1"); member {
-		t.Fatal("dc1 is still demoted after the handoff")
+		t.Fatal("dc1 is still demoted after a poll observed dc2 active")
 	}
 }
 

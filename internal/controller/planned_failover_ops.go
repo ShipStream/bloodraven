@@ -453,7 +453,12 @@ func (p *runnerPlannedTopology) ReleasePlannedFailoverClaim(nn types.NamespacedN
 		// The run ended: a fence hold it left (operator_fence_hold.go) ends
 		// with it. A run that converted to an automation hold keeps it
 		// (ReleaseToHold above) until the hold is acknowledged, which
-		// releases the claim here.
+		// releases the claim here. A run whose promotion was recorded left
+		// no hold of its own: the promotion took it over
+		// (recordPromotionHolds) and keeps the source demoted until a poll
+		// observes the target, so the release that follows the record
+		// (ReleasePublishing) cannot let a restarted sidecar of the source
+		// clear its fence first.
 		tm.endOwnerHolds(holdOwnerPlanned+runID, "the planned failover run ended")
 		tm.armCrossSiteRetryFor(CrossSiteRetryClaimReleased)
 		tm.logger.Info("planned failover: claim released", "runId", runID, "why", string(why))
@@ -2010,7 +2015,8 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	// Withdraw, then lift: the source's sidecars learn it is no longer
 	// demoted before its fence goes, so none fences the lift again
 	// (operator_fence_hold.go).
-	tm.endOperatorFenceHoldFor(ref.Source, holdOwnerPlanned+ref.RunID, "the planned failover rolls back and unfences the source")
+	// Whoever holds it: a lift ends any hold of the site first.
+	tm.endOperatorFenceHoldFor(ref.Source, "", "the planned failover rolls back and unfences the source")
 	p.hooks.stmt(true, ref.Source, "unfence")
 	unfenceErr := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
 		return errors.Join(sess.SetSuperReadOnly(c, false), sess.SetReadOnly(c, false))

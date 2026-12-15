@@ -478,6 +478,13 @@ type siteTracker struct {
 	// started (deferred probes excluded). Protected by TopologyManager.mu.
 	probes   int
 	lastSeen time.Time // last successful poll
+	// unreadSincePromotion is true from a promotion this process recorded
+	// (recordPromotion) until a poll that started after it reads the site:
+	// the site's state still predates the promotion. A Writable one is the
+	// old primary as the operator saw it before it fenced it, not evidence
+	// against the promotion (effectiveActiveSiteLocked). Protected by
+	// TopologyManager.mu.
+	unreadSincePromotion bool
 	// nextProbe is when an unreachable site is next probed. Backoff is
 	// per site: a site that stays down is probed less often, and the
 	// other sites keep the base cadence. Zero means probe every poll.
@@ -1967,6 +1974,12 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 	tm.promotedSite = target
 	tm.promotedAt = now
 	tm.promotionAwaitingPoll = target
+	// Every tracker predates the promotion until a poll that started after
+	// it (the epoch moved above) reads its site: until then the answers
+	// name the target, not a source still tracked Writable.
+	for i := range tm.sites {
+		tm.sites[i].unreadSincePromotion = true
+	}
 	tm.promotionEndedWritePause = fencedSource != ""
 	// A promotion observed by this process supersedes restored state even if
 	// the wall clock moved backward. Thereafter, only advance the anti-flap
@@ -2010,9 +2023,12 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 		}
 	}
 	tm.mu.Unlock()
-	// The promotion ends whatever fence a handoff or planned run held
-	// (operator_fence_hold.go).
-	tm.endAllHolds("a promotion was recorded")
+	// The target is the authority now: a hold of its own fence ends. The
+	// fenced source stays held, now by the promotion, until a poll observes
+	// another site active, its demotion is withdrawn before a lift, or the
+	// promotion lapses unobserved (operator_fence_hold.go): the operation
+	// that fenced it no longer ends it when it returns.
+	tm.recordPromotionHolds(target, fencedSource)
 	if !accepted {
 		tm.logger.Warn("ignored out-of-order local failover record",
 			"target", target, "lastFailover", now,
@@ -2270,23 +2286,42 @@ func (tm *TopologyManager) failoverRecordLocked() *platform.FailoverRecord {
 	return rec
 }
 
+// effectiveActiveSiteLocked is the site the operator names active (status,
+// /active-site): a fresh promotion this process recorded while no site
+// read since it contradicts it, otherwise the unique writable site the
+// polls observe.
+//
+// The promotion comes first because the trackers lag it: a maintenance
+// handoff or a planned run usually finishes inside one poll interval,
+// leaving its fenced source tracked Writable and its target ReadOnly until
+// the next poll. Answering from those trackers named the source active,
+// with its pod and without the demotion its hold had just stopped
+// publishing: a restarted sidecar of the source cleared its fence through
+// its safety net while the target was writable, and the target's sidecar
+// fenced the new primary on the mismatch. A tracker of another site read
+// since the promotion still overrides it (pendingPromotionUnambiguousLocked),
+// so a second writer the polls see is never hidden. With no stale tracker
+// the order changes nothing: a unique writable site that is not the target
+// makes the promotion ambiguous.
 func (tm *TopologyManager) effectiveActiveSiteLocked() string {
-	if active := tm.activeSiteLocked(); active != "" {
-		return active
-	}
 	if tm.pendingPromotionFreshLocked() && tm.pendingPromotionUnambiguousLocked() {
 		return tm.promotedSite
 	}
-	return ""
+	return tm.activeSiteLocked()
 }
 
+// pendingPromotionUnambiguousLocked reports whether the pending promotion's
+// target is promotable and no other site is writable by an observation
+// made since the promotion: a Writable tracker no poll has read since then
+// (unreadSincePromotion) is the source as it was before its fence.
 func (tm *TopologyManager) pendingPromotionUnambiguousLocked() bool {
 	target := tm.getSite(tm.promotedSite)
 	if target == nil || !target.isPromotable() {
 		return false
 	}
 	for i := range tm.sites {
-		if tm.sites[i].state == state.StateWritable && tm.sites[i].name != tm.promotedSite {
+		s := &tm.sites[i]
+		if s.state == state.StateWritable && s.name != tm.promotedSite && !s.unreadSincePromotion {
 			return false
 		}
 	}
@@ -2586,6 +2621,11 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 		if id := results[i].identity; id != nil && id.Writable() {
 			tm.sites[i].writablePod = identifiedPods[i]
 		}
+		// This poll started after any promotion recorded so far (the epoch
+		// check above): an answer is current again.
+		if !results[i].deferred && results[i].err == nil {
+			tm.sites[i].unreadSincePromotion = false
+		}
 	}
 	// The first poll after a maintenance handoff takes the fenced source as
 	// read-only when it did not answer (recordHandoffPromotion).
@@ -2710,6 +2750,10 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	}
 	tm.noteLastPrimaryLocked()
 	tm.mu.Unlock()
+	// The holds this observation settles (operator_fence_hold.go): another
+	// site observed active, or a promotion that holds a fenced source and
+	// lapsed unobserved.
+	tm.settleHolds()
 	tm.updatePodProofArmed()
 
 	// Evaluate every poll so all status snapshots carry the current topology
