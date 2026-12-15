@@ -75,21 +75,23 @@ spec:
             automatic budget. A value the operator's flag would refuse fails
             the render rather than the operator's start: malformed, not a
             whole number of bytes (1.1Mi), or above 9223372036854775807
-            bytes (9.5E); bloodraven.byteQuantityError is the flag's rule. A
-            number (from a values file) must be whole and below 2^63 before
-            it is printed as an integer. */}}
+            bytes (9.5E); bloodraven.byteQuantityError is the flag's rule.
+            An unquoted number in a values file (or --set-json) reaches the
+            template as a float64, already rounded from what was written
+            (9007199254740993 reads as 9007199254740992, 1.000000000000000001
+            as 1), and no float tells which: it is refused, asking for the
+            value quoted. An integer from --set is an int64, exact, and is
+            judged as its digits. */}}
             {{- $budget := "" }}
             {{- if kindIs "map" .Values.mysqlDatabase }}
             {{- $budget = get .Values.mysqlDatabase "snapshotMemoryBudget" }}
             {{- end }}
             {{- if kindIs "float64" $budget }}
-            {{- if ge $budget 9.223372036854775807e18 }}
-            {{- fail (printf "mysqlDatabase.snapshotMemoryBudget must be at most 9223372036854775807 bytes, got %v" $budget) }}
+            {{- $read := toString $budget }}
+            {{- if and (eq $budget (floor $budget)) (lt $budget 1e21) }}
+            {{- $read = printf "%.0f" $budget }}
             {{- end }}
-            {{- if ne $budget (float64 (int64 $budget)) }}
-            {{- fail (printf "mysqlDatabase.snapshotMemoryBudget must be a whole number of bytes, got %v" $budget) }}
-            {{- end }}
-            {{- $budget = printf "%d" (int64 $budget) }}
+            {{- fail (printf "mysqlDatabase.snapshotMemoryBudget must be quoted: Helm read the unquoted number as %s, a float64 that may have been rounded from what was written; write it as a string, such as \"134217728\" or \"128Mi\"" $read) }}
             {{- else if not (kindIs "invalid" $budget) }}
             {{- $budget = trim (toString $budget) }}
             {{- end }}

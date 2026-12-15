@@ -295,16 +295,29 @@ func (tm *TopologyManager) recordFollowerKeyRotationOutcome(req followerKeyReque
 	}
 }
 
-// followerKeyRotationSettled reports whether site's rotation request is
-// settled: its last check found the proof, no rotation running and
-// super_read_only ON, and nothing has been in flight or owed on the site
-// since.
+// followerKeyRotationSettled reports whether site's current rotation
+// request is settled (followerKeyRotationSettledFor).
 func (tm *TopologyManager) followerKeyRotationSettled(site string) bool {
+	tm.mu.RLock()
+	req, ok := tm.followerMasterKey.requests[site]
+	tm.mu.RUnlock()
+	return ok && tm.followerKeyRotationSettledFor(req)
+}
+
+// followerKeyRotationSettledFor reports whether want, a rotation request,
+// is the site's current request and settled: its last check found the
+// proof, no rotation running and super_read_only ON, and nothing has been
+// in flight or owed on the site since. A settlement of another request of
+// the site (another baseline, or a baseline of another server identity)
+// does not count: the caller proves against want's baseline.
+func (tm *TopologyManager) followerKeyRotationSettledFor(want followerKeyRequest) bool {
+	want = normalizeFollowerKeyRequests([]followerKeyRequest{want})[want.Site]
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	fk := &tm.followerMasterKey
+	site := want.Site
 	req, ok := fk.requests[site]
-	if !ok || req.Kind != followerKeyRotate || !fk.settled[site] {
+	if !ok || req.Kind != followerKeyRotate || !sameFollowerKeyRequest(req, want) || !fk.settled[site] {
 		return false
 	}
 	if fk.inFlight != nil && fk.inFlight.site == site {
@@ -351,10 +364,11 @@ func (tm *TopologyManager) carryFollowerKeyFences(prev *TopologyManager) {
 }
 
 // FollowerKeyRotationSettled reports whether nn's running manager has
-// settled site's rotation (TopologyManager.followerKeyRotationSettled).
-// False while no manager runs: a rotation is never taken as complete
-// without a manager's check of the server.
-func (r *TopologyManagerRunner) FollowerKeyRotationSettled(nn types.NamespacedName, site string) bool {
+// settled want, a site's rotation request
+// (TopologyManager.followerKeyRotationSettledFor). False while no manager
+// runs: a rotation is never taken as complete without a manager's check
+// of the server.
+func (r *TopologyManagerRunner) FollowerKeyRotationSettled(nn types.NamespacedName, want followerKeyRequest) bool {
 	if r == nil {
 		return false
 	}
@@ -362,7 +376,7 @@ func (r *TopologyManagerRunner) FollowerKeyRotationSettled(nn types.NamespacedNa
 	if mt == nil {
 		return false
 	}
-	return mt.tm.followerKeyRotationSettled(site)
+	return mt.tm.followerKeyRotationSettledFor(want)
 }
 
 // SetFollowerKeyRotationRunnerForSim makes rotation sections run through

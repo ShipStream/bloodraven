@@ -1,6 +1,7 @@
 package scenarios
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 )
@@ -61,55 +64,79 @@ func TestS48SidecarKillScript(t *testing.T) {
 	}
 }
 
-// The injection stands down for a rotation that has moved past Unsealed:
-// its seal roll replacing the pod is the rotation completing (F10).
-func TestS48RotationPastUnsealed(t *testing.T) {
-	mfg := &v1beta1.MysqlFailoverGroup{}
-	site := func(phase v1beta1.SiteKeyringPhase, reason v1beta1.KeyringUnsealReason, version int32) {
-		mfg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{{
-			Name: "pdx", Phase: phase, UnsealReason: reason, KeyringVersion: version,
-		}}}
-	}
-	for _, tc := range []struct {
-		phase   v1beta1.SiteKeyringPhase
-		reason  v1beta1.KeyringUnsealReason
-		version int32
-		want    bool
-	}{
-		{v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonRotation, 3, false},
-		{v1beta1.KeyringPhaseFailed, v1beta1.UnsealReasonRotation, 3, false},
-		{v1beta1.KeyringPhaseEscrowed, v1beta1.UnsealReasonRotation, 4, true},
-		{v1beta1.KeyringPhaseSealed, "", 3, false}, // still the pre-rotation seal
-		{v1beta1.KeyringPhaseSealed, "", 4, true},
-	} {
-		site(tc.phase, tc.reason, tc.version)
-		if got, _ := s48RotationPastUnsealed(mfg, "pdx", 3); got != tc.want {
-			t.Errorf("%s/%s v%d: past Unsealed = %v, want %v", tc.phase, tc.reason, tc.version, got, tc.want)
+// The injection targets only the unseal roll's pod: another UID than the
+// sealed pod, not terminating, mounting the writable keyring (R3-3).
+func TestS48IsWritablePod(t *testing.T) {
+	pod := func(uid string, keyring corev1.VolumeSource, deleting bool) *corev1.Pod {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid)},
+			Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "keyring", VolumeSource: keyring}}}}
+		if deleting {
+			now := metav1.Now()
+			p.DeletionTimestamp = &now
 		}
+		return p
 	}
-	if got, _ := s48RotationPastUnsealed(mfg, "sea", 3); got {
-		t.Error("a site without status is past Unsealed")
+	writable := corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}
+	sealed := corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "mysql-lion-pdx-keyring-v3"}}
+	for _, tc := range []struct {
+		name string
+		pod  *corev1.Pod
+		want bool
+	}{
+		{"unseal roll's pod", pod("new", writable, false), true},
+		{"the sealed pod the rotation started from", pod("old", writable, false), false},
+		{"a pod of the seal roll", pod("seal", sealed, false), false},
+		{"terminating", pod("new", writable, true), false},
+		{"no keyring volume", &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "x"}}, false},
+	} {
+		if got := s48IsWritablePod(tc.pod, "old"); got != tc.want {
+			t.Errorf("%s: writable = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
-// The injection acts only on a pod that runs both containers and is not
-// Ready yet: the operator requests the rotation only once the pod is
-// Ready (R2-4).
-func TestS48InjectionWindowHelpers(t *testing.T) {
-	pod := &corev1.Pod{}
-	if s48PodReady(pod) || s48ContainerRunning(pod, "mysql") {
-		t.Fatal("an empty pod is neither Ready nor running")
+// The restart counts only on the injected pod itself, with its sidecar
+// seen restarting and its mysqld the same container (R3-3).
+func TestS48SidecarRestartConfirmed(t *testing.T) {
+	pod := func(uid string, mysqlID string, mysqlRestarts, sidecarRestarts int32, ready bool) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid)}, Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "mysql", ContainerID: mysqlID, RestartCount: mysqlRestarts, Ready: ready},
+			{Name: "sidecar", RestartCount: sidecarRestarts, Ready: ready},
+		}}}
 	}
-	pod.Status.ContainerStatuses = []corev1.ContainerStatus{
-		{Name: "mysql", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
-		{Name: "sidecar", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}},
+	before := pod("p", "containerd://a", 0, 1, true)
+	for _, tc := range []struct {
+		name                     string
+		after                    *corev1.Pod
+		confirmed, mysqlRestarts bool
+	}{
+		{"restarted and ready", pod("p", "containerd://a", 0, 2, true), true, false},
+		{"restarting, not ready yet", pod("p", "containerd://a", 0, 2, false), false, false},
+		{"not restarted yet", pod("p", "containerd://a", 0, 1, true), false, false},
+		{"mysqld restarted", pod("p", "containerd://a", 1, 2, true), false, true},
+		{"mysql container replaced", pod("p", "containerd://b", 0, 2, true), false, true},
+		{"another pod", pod("q", "containerd://a", 0, 2, true), false, false},
+	} {
+		confirmed, restarted := s48SidecarRestartConfirmed(before, tc.after)
+		if confirmed != tc.confirmed || restarted != tc.mysqlRestarts {
+			t.Errorf("%s: confirmed=%v mysqldRestarted=%v, want %v %v", tc.name, confirmed, restarted, tc.confirmed, tc.mysqlRestarts)
+		}
 	}
-	if !s48ContainerRunning(pod, "mysql") || s48ContainerRunning(pod, "sidecar") {
-		t.Fatal("container states misread")
+}
+
+// A key outside the baseline, read right after the kill, means the
+// operator's rotation started first (R3-3).
+func TestS48NewOwnKeys(t *testing.T) {
+	key := func(id int) string { return fmt.Sprintf("INNODBKey-3e11fa47-71ca-11e1-9e33-c80aa9429562-%d", id) }
+	baseline := []string{key(1)}
+	if got := s48NewOwnKeys("", baseline); got != nil {
+		t.Fatalf("no keys: %v", got)
 	}
-	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-	if !s48PodReady(pod) {
-		t.Fatal("a Ready pod is not Ready")
+	if got := s48NewOwnKeys(key(1), baseline); got != nil {
+		t.Fatalf("baseline only: %v", got)
+	}
+	if got := s48NewOwnKeys(key(1)+","+key(2), baseline); len(got) != 1 || got[0] != key(2) {
+		t.Fatalf("rotation started: %v", got)
 	}
 }
 

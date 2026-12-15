@@ -1245,7 +1245,7 @@ func TestWithdrawFollowerMasterKey_WaitsForAnAdmittedCreation(t *testing.T) {
 		t.Fatalf("key creations after the withdrawal = %d, want 1", got)
 	}
 	runner.mu.RLock()
-	kept := runner.followerKeyRequests[nn].reqs
+	kept, _ := runner.followerKeyRequests[nn].forIncarnation("")
 	runner.mu.RUnlock()
 	if len(kept) != 0 {
 		t.Fatalf("the runner still hands %v to new managers", kept)

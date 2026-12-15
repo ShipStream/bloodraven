@@ -411,9 +411,9 @@ func s48ClearRotateAnnotation(ctx context.Context, env *runner.Env, state *s48Ru
 
 // s48RotateReplica drives the supported rotation path and waits for the
 // site to come back sealed against a NEW escrow version. The sidecar-only
-// restart must be injected before the operator's rotation can run; a
-// rotation whose pod was Ready first is followed by another, up to
-// s48InjectionAttempts, and a scenario that never injected it fails.
+// restart must land before the operator's rotation starts; a rotation the
+// operator started first runs to its end and another is requested, up to
+// s48InjectionAttempts. A scenario that never landed the restart fails.
 func s48RotateReplica(state *s48RunState) runner.Step {
 	return runner.Step{
 		Phase: runner.PhaseInject,
@@ -427,21 +427,22 @@ func s48RotateReplica(state *s48RunState) runner.Step {
 				if injected {
 					return nil
 				}
-				env.Logger.Warn("rotation done without the sidecar-only restart injected; rotating again",
+				env.Logger.Warn("rotation done without the sidecar-only restart landing before it; rotating again",
 					"site", state.replicaSite, "attempt", attempt)
 			}
-			return fmt.Errorf("the sidecar-only restart of %s was never injected before the operator's rotation in %d rotations",
+			return fmt.Errorf("the sidecar-only restart of %s never landed before the operator's rotation in %d rotations",
 				state.replicaSite, s48InjectionAttempts)
 		},
 	}
 }
 
 // s48RotateOnce runs one rotation of the replica: it records what the
-// verification compares against, requests the rotation, injects the
-// sidecar-only restart before the unseal roll's pod is Ready
-// (s48InjectBeforeReady), and waits for the re-seal on a new escrow
-// version while it samples the replica's fence. injected reports whether
-// the restart was injected; the fence assertion holds either way.
+// verification compares against, requests the rotation, waits for the
+// unseal roll's pod (the one mounting the writable keyring) to accept SQL,
+// injects the sidecar-only restart there (s48Inject), and waits for the
+// re-seal on a new escrow version while it samples that pod's fence.
+// injected reports whether the restart landed before the operator's
+// rotation; the fence assertion holds either way.
 func s48RotateOnce(ctx context.Context, env *runner.Env, state *s48RunState) (injected bool, err error) {
 	mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
 	if err != nil {
@@ -467,21 +468,23 @@ func s48RotateOnce(ctx context.Context, env *runner.Env, state *s48RunState) (in
 	}
 	state.rotated = true
 
-	sampler := &s48FenceSampler{}
-	defer sampler.close()
-	pod, injected, err := s48InjectBeforeReady(ctx, env, state.replicaSite, string(sealedPod.UID))
+	pod, db, err := s48WaitWritablePodServing(ctx, env, state.replicaSite, string(sealedPod.UID))
 	if err != nil {
 		return false, err
 	}
-	if injected {
-		if err := s48WaitSidecarRestarted(ctx, env, state, pod, sampler); err != nil {
-			return false, err
-		}
+	sampler := &s48FenceSampler{pod: pod, db: db}
+	defer sampler.close()
+	sampler.sample(ctx)
+	if sampler.db == nil {
+		return false, fmt.Errorf("lost the connection to %s before the injection: %w", pod.Name, sampler.lastErr)
+	}
+	if injected, err = s48Inject(ctx, env, state, pod, sampler.db, sampler); err != nil {
+		return false, err
 	}
 
 	// Unsealed is transient — MySQL has to rotate, the sidecar has to
 	// escrow and the pod has to roll again — so wait for the terminal
-	// state, sampling the replica's fence while it is not sealed yet.
+	// state, sampling the injected pod's fence while it is not sealed yet.
 	if _, err := env.Wait.UntilCR(ctx, env.Namespace,
 		fmt.Sprintf("replica %s re-sealed on a new keyring version", state.replicaSite),
 		func(m *v1beta1.MysqlFailoverGroup) (bool, string, error) {

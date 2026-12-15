@@ -118,6 +118,11 @@ type followerKeyRequest struct {
 	// admitted (status.encryptionAtRest.sites[].rotationBaseline). A key
 	// of the server's own identity that is not in it proves the rotation.
 	Baseline []string
+	// BaselineServerUUID is the server identity whose keys Baseline lists
+	// when it lists only that identity's (KeyringRotationBaseline
+	// .ServerUUID), else "". Part of what the request asks for: a
+	// baseline derived again for another identity is another request.
+	BaselineServerUUID string
 
 	// gen identifies the publication that made this the site's request:
 	// the manager numbers each request that is new or changed when it is
@@ -130,7 +135,7 @@ type followerKeyRequest struct {
 
 // sameFollowerKeyRequest reports whether a and b ask for the same thing.
 func sameFollowerKeyRequest(a, b followerKeyRequest) bool {
-	return a.Site == b.Site && a.Kind == b.Kind && slices.Equal(a.Baseline, b.Baseline)
+	return a.Site == b.Site && a.Kind == b.Kind && a.BaselineServerUUID == b.BaselineServerUUID && slices.Equal(a.Baseline, b.Baseline)
 }
 
 // followerMasterKeyCreator is the optional checker method that creates a
@@ -905,22 +910,38 @@ func (tm *TopologyManager) followerKeyActiveLocked(site string) bool {
 	return owed && fence.kind == followerKeyRotate
 }
 
-// followerKeyRequestSet is a group's follower key requests and the CR
-// incarnation (UID) the encryption pass computed them for.
-type followerKeyRequestSet struct {
-	uid  types.UID
-	reqs []followerKeyRequest
+// followerKeyRequestSets is a group's stored follower key requests, by
+// the CR incarnation (UID) the encryption pass computed them for. Between
+// managers (none registered) two incarnations' passes can both publish;
+// each keeps its own set, so neither replaces nor withdraws the other's,
+// and the manager that registers takes its own incarnation's.
+type followerKeyRequestSets map[types.UID][]followerKeyRequest
+
+// forIncarnation returns the stored requests of uid: its own set, else
+// (uid or a stored set without a UID, tests) a set sameIncarnation
+// accepts.
+func (sets followerKeyRequestSets) forIncarnation(uid types.UID) ([]followerKeyRequest, bool) {
+	if reqs, ok := sets[uid]; ok {
+		return reqs, true
+	}
+	for k, reqs := range sets {
+		if sameIncarnation(k, uid) {
+			return reqs, true
+		}
+	}
+	return nil, false
 }
 
 // SetFollowerKeyRequests publishes nn's follower key requests (see
 // TopologyManager.SetFollowerKeyRequests), computed for the CR incarnation
-// uid. They are kept per group, so a manager of that incarnation started
-// or replaced later receives them before its Run (registerManagerWith).
-// While a manager of another incarnation runs (the group was deleted and
-// created again under the same name, and one of the two views is stale),
-// the publication changes nothing, neither the manager's requests nor the
-// stored set: every pass publishes the full set again, so a publication of
-// the incarnation that does run reaches it on its next pass.
+// uid. They are kept per group and incarnation, so a manager of that
+// incarnation started or replaced later receives them before its Run
+// (registerManagerWith). While a manager of another incarnation runs (the
+// group was deleted and created again under the same name, and one of the
+// two views is stale), the publication changes nothing, neither the
+// manager's requests nor any stored set: every pass publishes the full set
+// again, so a publication of the incarnation that does run reaches it on
+// its next pass. While no manager runs, it replaces only uid's own set.
 func (r *TopologyManagerRunner) SetFollowerKeyRequests(nn types.NamespacedName, uid types.UID, reqs []followerKeyRequest) {
 	if r == nil {
 		return
@@ -936,18 +957,33 @@ func (r *TopologyManagerRunner) SetFollowerKeyRequests(nn types.NamespacedName, 
 		r.mu.Unlock()
 		return
 	}
+	sets := r.followerKeyRequests[nn]
 	if len(cp) == 0 {
-		delete(r.followerKeyRequests, nn)
+		delete(sets, uid)
 	} else {
-		if r.followerKeyRequests == nil {
-			r.followerKeyRequests = make(map[types.NamespacedName]followerKeyRequestSet)
+		if sets == nil {
+			sets = make(followerKeyRequestSets)
 		}
-		r.followerKeyRequests[nn] = followerKeyRequestSet{uid: uid, reqs: cp}
+		sets[uid] = cp
 	}
+	r.storeFollowerKeyRequestSetsLocked(nn, sets)
 	r.mu.Unlock()
 	if mt != nil {
 		mt.tm.SetFollowerKeyRequests(cp)
 	}
+}
+
+// storeFollowerKeyRequestSetsLocked stores nn's request sets, dropping the
+// group's entry when none is left. Must hold r.mu.
+func (r *TopologyManagerRunner) storeFollowerKeyRequestSetsLocked(nn types.NamespacedName, sets followerKeyRequestSets) {
+	if len(sets) == 0 {
+		delete(r.followerKeyRequests, nn)
+		return
+	}
+	if r.followerKeyRequests == nil {
+		r.followerKeyRequests = make(map[types.NamespacedName]followerKeyRequestSets)
+	}
+	r.followerKeyRequests[nn] = sets
 }
 
 // WithdrawFollowerKey withdraws site's follower key request from every
@@ -967,13 +1003,16 @@ func (r *TopologyManagerRunner) WithdrawFollowerKey(ctx context.Context, nn type
 		return nil
 	}
 	r.mu.Lock()
-	if set, ok := r.followerKeyRequests[nn]; ok {
-		kept := slices.DeleteFunc(slices.Clone(set.reqs), func(req followerKeyRequest) bool { return req.Site == site })
-		if len(kept) == 0 {
-			delete(r.followerKeyRequests, nn)
-		} else {
-			r.followerKeyRequests[nn] = followerKeyRequestSet{uid: set.uid, reqs: kept}
+	if sets := r.followerKeyRequests[nn]; sets != nil {
+		for uid, reqs := range sets {
+			kept := slices.DeleteFunc(slices.Clone(reqs), func(req followerKeyRequest) bool { return req.Site == site })
+			if len(kept) == 0 {
+				delete(sets, uid)
+			} else {
+				sets[uid] = kept
+			}
 		}
+		r.storeFollowerKeyRequestSetsLocked(nn, sets)
 	}
 	managers := r.groupManagersLocked(nn)
 	r.mu.Unlock()

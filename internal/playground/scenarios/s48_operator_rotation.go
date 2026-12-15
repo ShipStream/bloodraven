@@ -84,85 +84,106 @@ for p in /proc/[0-9]*; do
 done
 [ "$killed" = 1 ] || { echo "no /sidecar process found" >&2; exit 1; }`
 
-// s48RotationPastUnsealed reports whether site's rotation has moved past
-// Unsealed: Escrowed, or Sealed again on a version after sealedVersion.
-// Its seal roll then replaces the pod, which is the rotation succeeding.
-func s48RotationPastUnsealed(m *v1beta1.MysqlFailoverGroup, site string, sealedVersion int32) (bool, string) {
-	s := m.Status.EncryptionAtRest.SiteEncryptionStatusByName(site)
-	switch {
-	case s == nil:
-		return false, ""
-	case s.Phase == v1beta1.KeyringPhaseEscrowed && s.UnsealReason == v1beta1.UnsealReasonRotation:
-		return true, string(s.Phase)
-	case s.Phase == v1beta1.KeyringPhaseSealed && s.KeyringVersion > sealedVersion:
-		return true, fmt.Sprintf("%s v%d", s.Phase, s.KeyringVersion)
-	}
-	return false, string(s.Phase)
-}
-
 // s48InjectionAttempts is how many rotations scenario 48 runs, at most,
-// to inject the sidecar-only restart before the operator's rotation can
-// run. One is enough unless the pod became Ready before the injection.
+// to land the sidecar-only restart before the operator's rotation starts.
+// One is enough unless the operator was quicker than the injection.
 const s48InjectionAttempts = 3
 
 // s48ContainerRunning reports whether pod's container name is running.
 func s48ContainerRunning(pod *corev1.Pod, name string) bool {
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name == name && cs.State.Running != nil {
-			return true
+	cs := s48ContainerStatus(pod, name)
+	return cs != nil && cs.State.Running != nil
+}
+
+// s48ContainerStatus returns pod's status of container name, or nil.
+func s48ContainerStatus(pod *corev1.Pod, name string) *corev1.ContainerStatus {
+	for i := range pod.Status.ContainerStatuses {
+		if pod.Status.ContainerStatuses[i].Name == name {
+			return &pod.Status.ContainerStatuses[i]
+		}
+	}
+	return nil
+}
+
+// s48IsWritablePod reports whether pod is the unseal roll's pod: not the
+// sealed pod the rotation started from (previous, by UID), not
+// terminating, and mounting the writable keyring (the keyring volume an
+// emptyDir; a sealed pod projects it from a Secret).
+func s48IsWritablePod(pod *corev1.Pod, previous string) bool {
+	if string(pod.UID) == previous || pod.DeletionTimestamp != nil {
+		return false
+	}
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == "keyring" {
+			return v.EmptyDir != nil
 		}
 	}
 	return false
 }
 
-// s48PodReady reports pod's Ready condition.
-func s48PodReady(pod *corev1.Pod) bool {
-	for _, c := range pod.Status.Conditions {
-		if c.Type == corev1.PodReady {
-			return c.Status == corev1.ConditionTrue
-		}
+// s48SidecarRestartConfirmed compares the injected pod as it was just
+// before its sidecar was killed (before) with how it is now (after):
+// confirmed once the same pod's sidecar restarted and every container is
+// ready again; mysqldRestarted when its mysql container restarted or was
+// replaced meanwhile (the injection is the sidecar alone, so the mysqld
+// that was killed under must be the same one).
+func s48SidecarRestartConfirmed(before, after *corev1.Pod) (confirmed, mysqldRestarted bool) {
+	if after.UID != before.UID {
+		return false, false
 	}
-	return false
+	mb, ma := s48ContainerStatus(before, "mysql"), s48ContainerStatus(after, "mysql")
+	if mb == nil || ma == nil || ma.RestartCount != mb.RestartCount || ma.ContainerID != mb.ContainerID {
+		return false, true
+	}
+	return s48SidecarRestarts(after) > s48SidecarRestarts(before) && s48AllContainersReady(after), false
 }
 
-// s48InjectBeforeReady waits for the unseal roll's pod (a pod other than
-// previous, by UID) to run both its mysql and sidecar containers, and
-// kills the sidecar while that pod is not Ready yet. The operator asks
-// for the replica's rotation only once the Deployment is ready on the
-// writable rendering (ReadyReplicas >= 1, and the mysql Deployment
-// recreates its pod), so a sidecar killed before the pod is Ready restarts
-// before the operator's rotation can begin: its safety net then fences a
-// running mysqld, which made the sidecar's own rotation fail before #393,
-// and the operator must rotate anyway. injected is false when the pod was
-// already Ready (the window was missed); the caller runs another rotation
-// then. Transient lookup failures (no pod between the old pod's deletion
-// and the new one's creation) are retried.
-func s48InjectBeforeReady(ctx context.Context, env *runner.Env, site, previous string) (pod *corev1.Pod, injected bool, err error) {
+// s48NewOwnKeys returns the server's own InnoDB master keys (ownKeys, the
+// comma-separated KEY_IDs of performance_schema.keyring_keys of its own
+// identity) that baseline lacks. A rotation stores its key when it starts.
+func s48NewOwnKeys(ownKeys string, baseline []string) []string {
+	if ownKeys == "" || ownKeys == "NULL" {
+		return nil
+	}
+	return internalmysql.InnoDBMasterKeysNotIn(strings.Split(ownKeys, ","), "", baseline)
+}
+
+// s48OwnKeysQuery lists the server's own InnoDB master keys.
+const s48OwnKeysQuery = "SELECT IFNULL(GROUP_CONCAT(KEY_ID ORDER BY KEY_ID), '') FROM performance_schema.keyring_keys " +
+	"WHERE KEY_ID LIKE CONCAT('INNODBKey-', @@server_uuid, '-%')"
+
+// s48WaitWritablePodServing waits for the unseal roll's pod
+// (s48IsWritablePod) to run its mysql and sidecar containers and its
+// mysqld to accept SQL, over a connection bound to that pod, and returns
+// both. Transient lookup failures are retried.
+func s48WaitWritablePodServing(ctx context.Context, env *runner.Env, site, previous string) (*corev1.Pod, *pgmysql.SiteClient, error) {
 	deadline := time.Now().Add(10 * time.Minute)
+	var last error
 	for {
-		p, lookupErr := env.Kube.GetSiteMysqlPod(ctx, env.Namespace, env.FG, site)
-		if lookupErr == nil && string(p.UID) != previous && p.DeletionTimestamp == nil {
-			if s48PodReady(p) {
-				env.Logger.Warn("the unseal roll's pod was Ready before the sidecar could be killed; another rotation injects it",
-					"site", site, "pod", p.Name)
-				return p, false, nil
-			}
-			if s48ContainerRunning(p, "mysql") && s48ContainerRunning(p, "sidecar") {
-				if err := s48KillSidecar(ctx, env, p.Name); err != nil {
-					return nil, false, err
+		pods, err := env.Kube.ListMysqlPods(ctx, env.Namespace, env.FG, site)
+		if err != nil {
+			last = err
+		} else {
+			for i := range pods.Items {
+				pod := &pods.Items[i]
+				if !s48IsWritablePod(pod, previous) || !s48ContainerRunning(pod, "mysql") || !s48ContainerRunning(pod, "sidecar") {
+					continue
 				}
-				env.Logger.Info("killed the sidecar of the unseal roll's pod before it was Ready", "site", site, "pod", p.Name,
-					"restarts", s48SidecarRestarts(p))
-				return p, true, nil
+				db, err := pgmysql.OpenPod(ctx, env.Kube, env.Namespace, pod.Name, site, env.Creds)
+				if err != nil {
+					last = err
+					continue
+				}
+				return pod, db, nil
 			}
 		}
 		if time.Now().After(deadline) {
-			return nil, false, fmt.Errorf("the unseal roll of %s did not start its containers (last error: %v)", site, lookupErr)
+			return nil, nil, fmt.Errorf("the unseal roll of %s did not bring up a writable pod whose mysqld accepts SQL (last error: %v)", site, last)
 		}
 		select {
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
+			return nil, nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }
@@ -187,39 +208,67 @@ func s48KillSidecar(ctx context.Context, env *runner.Env, pod string) error {
 	return nil
 }
 
-// s48WaitSidecarRestarted waits until pod's sidecar restart count moved
-// past restarts and every container is ready, sampling the replica's
-// fence meanwhile. Transient lookup failures are retried. A seal roll that
-// replaces the pod first is the rotation completing (pastUnsealed);
-// anything else that replaces it fails the scenario.
-func s48WaitSidecarRestarted(ctx context.Context, env *runner.Env, state *s48RunState, pod *corev1.Pod, sampler *s48FenceSampler) error {
+// s48Inject restarts the sidecar of pod, the unseal roll's pod whose
+// mysqld accepts SQL over db, and reports whether that landed before the
+// operator's rotation: the server's own keys outside the baseline, read
+// right after the kill, are none, so the rotation had not started when
+// the sidecar died (a rotation stores its key when it starts). The
+// restarted sidecar's safety net then fences the running mysqld, which
+// made the sidecar's own rotation fail before #393. It then requires the
+// same pod's sidecar to be seen restarting with the same mysqld (mysql
+// container ID and restart count unchanged). injected false (the operator
+// was quicker, or the seal roll replaced the pod before the restart was
+// seen) lets the caller rotate again; a mysqld restarted by the injection
+// fails the scenario.
+func s48Inject(ctx context.Context, env *runner.Env, state *s48RunState, pod *corev1.Pod, db *pgmysql.SiteClient, sampler *s48FenceSampler) (bool, error) {
 	site := state.replicaSite
+	if err := s48KillSidecar(ctx, env, pod.Name); err != nil {
+		return false, err
+	}
+	keys, err := db.ScalarString(ctx, s48OwnKeysQuery)
+	if err != nil {
+		env.Logger.Warn("cannot tell whether the sidecar restart preceded the operator's rotation", "site", site, "error", err)
+		return false, nil
+	}
+	if started := s48NewOwnKeys(keys, state.baselineKeys); len(started) > 0 {
+		env.Logger.Warn("the operator's rotation started before the sidecar was killed; another rotation injects it",
+			"site", site, "pod", pod.Name, "newKeys", started)
+		return false, nil
+	}
+	env.Logger.Info("killed the sidecar of the unseal roll's pod before the operator's rotation", "site", site, "pod", pod.Name)
 	deadline := time.Now().Add(3 * time.Minute)
 	for {
-		sampler.ensure(ctx, env, site)
 		sampler.sample(ctx)
-		p, err := env.Kube.GetSiteMysqlPod(ctx, env.Namespace, env.FG, site)
-		switch {
-		case err == nil && p.UID == pod.UID && s48SidecarRestarts(p) > s48SidecarRestarts(pod) && s48AllContainersReady(p):
-			env.Logger.Info("sidecar restarted alone", "site", site, "pod", p.Name, "restarts", s48SidecarRestarts(p))
-			return nil
-		case err == nil && p.UID != pod.UID:
-			m, mErr := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
-			if mErr == nil {
-				if past, phase := s48RotationPastUnsealed(m, site, state.sealedVersion); past {
-					env.Logger.Info("the seal roll replaced the pod while its sidecar restarted: the rotation completed", "site", site, "phase", phase)
-					return nil
+		pods, err := env.Kube.ListMysqlPods(ctx, env.Namespace, env.FG, site)
+		if err == nil {
+			found := false
+			for i := range pods.Items {
+				after := &pods.Items[i]
+				if after.UID != pod.UID {
+					continue
+				}
+				found = true
+				confirmed, mysqldRestarted := s48SidecarRestartConfirmed(pod, after)
+				switch {
+				case mysqldRestarted:
+					return false, fmt.Errorf("the mysql container of %s restarted while only its sidecar was killed", pod.Name)
+				case confirmed:
+					env.Logger.Info("sidecar restarted alone", "site", site, "pod", pod.Name, "restarts", s48SidecarRestarts(after))
+					return true, nil
 				}
 			}
-			return fmt.Errorf("pod %s was replaced while only its sidecar was restarted, and the rotation has not moved past Unsealed", pod.Name)
+			if !found {
+				env.Logger.Warn("the pod was replaced before its sidecar restart was seen; another rotation injects it", "site", site, "pod", pod.Name)
+				return false, nil
+			}
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the sidecar of %s did not restart and become ready (last error: %v)", pod.Name, err)
+			return false, fmt.Errorf("the sidecar of %s did not restart and become ready (last error: %v)", pod.Name, err)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(2 * time.Second):
+			return false, ctx.Err()
+		case <-time.After(time.Second):
 		}
 	}
 }
@@ -228,25 +277,36 @@ func s48WaitSidecarRestarted(ctx context.Context, env *runner.Env, state *s48Run
 // a rotation is in flight. A sample that fails (the seal roll replaces
 // the pod) is skipped. A nil sampler samples nothing.
 type s48FenceSampler struct {
+	// pod is the pod sampled, the unseal roll's; db reaches its mysqld.
+	pod     *corev1.Pod
 	db      *pgmysql.SiteClient
 	samples int
 	fenced  int
 	lastErr error
 }
 
-// ensure opens the sampler's connection to site when it has none yet,
-// best effort: a replica whose mysqld does not accept connections yet is
-// asked again on the next call.
+// ensure reopens the sampler's connection to its pod when the connection
+// failed (a port-forward that dropped), only while that pod is still the
+// site's: samples are never taken from another pod.
 func (s *s48FenceSampler) ensure(ctx context.Context, env *runner.Env, site string) {
-	if s == nil || s.db != nil {
+	if s == nil || s.pod == nil || s.db != nil {
 		return
 	}
-	db, err := pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, site, env.Creds)
+	pods, err := env.Kube.ListMysqlPods(ctx, env.Namespace, env.FG, site)
 	if err != nil {
 		s.lastErr = err
 		return
 	}
-	s.db = db
+	for i := range pods.Items {
+		if pods.Items[i].UID == s.pod.UID && pods.Items[i].DeletionTimestamp == nil {
+			db, err := pgmysql.OpenPod(ctx, env.Kube, env.Namespace, s.pod.Name, site, env.Creds)
+			if err != nil {
+				s.lastErr = err
+				return
+			}
+			s.db = db
+		}
+	}
 }
 
 // verdict is the scenario's fence assertion: the replica must have read
@@ -268,6 +328,10 @@ func (s *s48FenceSampler) sample(ctx context.Context) {
 	}
 	v, err := s.db.ScalarInt(ctx, "SELECT @@global.super_read_only")
 	if err != nil {
+		// Reopened by ensure while the pod is still the site's.
+		s.lastErr = err
+		_ = s.db.Close()
+		s.db = nil
 		return
 	}
 	s.samples++

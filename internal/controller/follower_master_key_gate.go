@@ -39,14 +39,24 @@ func (p *keyringPass) requestFollowerKey(site string) {
 	p.followerKeyRequests = append(p.followerKeyRequests, followerKeyRequest{Site: site, Kind: followerKeyCreate})
 }
 
+// followerRotationRequest is the rotation request of site from baseline.
+func followerRotationRequest(site string, baseline *v1beta1.KeyringRotationBaseline) followerKeyRequest {
+	req := followerKeyRequest{Site: site, Kind: followerKeyRotate}
+	if baseline != nil {
+		req.Baseline = slices.Clone(baseline.InnoDBKeys)
+		req.BaselineServerUUID = baseline.ServerUUID
+	}
+	return req
+}
+
 // requestFollowerRotation asks the topology manager to rotate site's
 // InnoDB master key away from baseline. It supersedes a creation request
 // for the site. Nil-safe.
-func (p *keyringPass) requestFollowerRotation(site string, baseline []string) {
+func (p *keyringPass) requestFollowerRotation(site string, baseline *v1beta1.KeyringRotationBaseline) {
 	if p == nil {
 		return
 	}
-	req := followerKeyRequest{Site: site, Kind: followerKeyRotate, Baseline: slices.Clone(baseline)}
+	req := followerRotationRequest(site, baseline)
 	for i := range p.followerKeyRequests {
 		if p.followerKeyRequests[i].Site == site {
 			p.followerKeyRequests[i] = req
@@ -180,11 +190,15 @@ func (r *MysqlFailoverGroupReconciler) followerRotationRequestState(fg *v1beta1.
 }
 
 // followerRotationSettled reports whether the group's topology manager has
-// settled site's rotation (Runner.FollowerKeyRotationSettled). False
-// without a runner or a running manager: a rotation is never sealed
-// without a manager's check of the server.
-func (r *MysqlFailoverGroupReconciler) followerRotationSettled(fg *v1beta1.MysqlFailoverGroup, site string) bool {
-	return r.Runner != nil && r.Runner.FollowerKeyRotationSettled(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, site)
+// settled site's rotation from baseline (Runner.FollowerKeyRotationSettled):
+// the request it checked must be the one from this baseline, so a check
+// made for an earlier baseline (one derived for another server identity)
+// never settles a proof against this one. False without a runner or a
+// running manager: a rotation is never sealed without a manager's check
+// of the server.
+func (r *MysqlFailoverGroupReconciler) followerRotationSettled(fg *v1beta1.MysqlFailoverGroup, site string, baseline *v1beta1.KeyringRotationBaseline) bool {
+	return r.Runner != nil && r.Runner.FollowerKeyRotationSettled(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name},
+		followerRotationRequest(site, baseline))
 }
 
 // rotationRefusedEscrowUnreadable defers a rotation whose baseline cannot

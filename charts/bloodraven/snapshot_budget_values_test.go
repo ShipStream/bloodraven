@@ -19,12 +19,18 @@ func TestSnapshotMemoryBudgetChart(t *testing.T) {
 	const flag = "--tenant-snapshot-memory-budget="
 	const env = "name: BLOODRAVEN_MEMORY_LIMIT_BYTES"
 	valuesFile := filepath.Join(t.TempDir(), "values.yaml")
-	if err := os.WriteFile(valuesFile, []byte("mysqlDatabase:\n  snapshotMemoryBudget: 67108864\n"), 0o644); err != nil {
+	if err := os.WriteFile(valuesFile, []byte("mysqlDatabase:\n  snapshotMemoryBudget: \"67108864\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	hugeFile := filepath.Join(t.TempDir(), "huge.yaml")
-	if err := os.WriteFile(hugeFile, []byte("mysqlDatabase:\n  snapshotMemoryBudget: 1e19\n"), 0o644); err != nil {
-		t.Fatal(err)
+	// Unquoted numbers in a values file arrive as float64, rounded from
+	// what was written (2^53 + 1, a fraction below float64's precision) or
+	// beyond int64: every one is refused with a request to quote it.
+	numberFile := func(literal string) string {
+		p := filepath.Join(t.TempDir(), "number.yaml")
+		if err := os.WriteFile(p, []byte("mysqlDatabase:\n  snapshotMemoryBudget: "+literal+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
 	}
 	for _, tt := range []struct {
 		name     string
@@ -36,7 +42,14 @@ func TestSnapshotMemoryBudgetChart(t *testing.T) {
 		{name: "default", wantEnv: true},
 		{name: "quantity", args: []string{"--set", "mysqlDatabase.snapshotMemoryBudget=96Mi"}, wantFlag: "96Mi", wantEnv: true},
 		{name: "bytes", args: []string{"--set", "mysqlDatabase.snapshotMemoryBudget=100000000"}, wantFlag: "100000000", wantEnv: true},
-		{name: "number in a values file", args: []string{"-f", valuesFile}, wantFlag: "67108864", wantEnv: true},
+		{name: "quoted number in a values file", args: []string{"-f", valuesFile}, wantFlag: "67108864", wantEnv: true},
+		{name: "unquoted number in a values file", args: []string{"-f", numberFile("67108864")}, wantErr: "must be quoted: Helm read the unquoted number as 67108864,"},
+		{name: "unquoted 2^53 + 1", args: []string{"-f", numberFile("9007199254740993")}, wantErr: "must be quoted: Helm read the unquoted number as 9007199254740992,"},
+		{name: "unquoted fraction below float precision", args: []string{"-f", numberFile("1.000000000000000001")}, wantErr: "must be quoted: Helm read the unquoted number as 1,"},
+		{name: "unquoted MaxInt64", args: []string{"-f", numberFile("9223372036854775807")}, wantErr: "must be quoted"},
+		{name: "number from --set-json", args: []string{"--set-json", "mysqlDatabase.snapshotMemoryBudget=67108864"}, wantErr: "must be quoted"},
+		{name: "MaxInt64 from --set", args: []string{"--set", "mysqlDatabase.snapshotMemoryBudget=9223372036854775807"}, wantFlag: "9223372036854775807", wantEnv: true},
+		{name: "beyond int64 from --set", args: []string{"--set", "mysqlDatabase.snapshotMemoryBudget=9223372036854775808"}, wantErr: "must be at most 9223372036854775807 bytes"},
 		{name: "values of a release before it", args: []string{"--set", "mysqlDatabase=null"}, wantEnv: true},
 		{name: "no memory limit", args: []string{"--set", "resources.limits.memory=null"}, wantEnv: false},
 		{name: "no limits", args: []string{"--set", "resources.limits=null"}, wantEnv: false},
@@ -53,7 +66,7 @@ func TestSnapshotMemoryBudgetChart(t *testing.T) {
 		{name: "small fraction of a byte with a suffix", args: []string{"--set", "mysqlDatabase.snapshotMemoryBudget=0.1Mi"}, wantErr: "must be a whole number of bytes"},
 		{name: "above int64", args: []string{"--set-string", "mysqlDatabase.snapshotMemoryBudget=9.5E"}, wantErr: "must be at most 9223372036854775807 bytes"},
 		{name: "2^63 bytes", args: []string{"--set-string", "mysqlDatabase.snapshotMemoryBudget=8Ei"}, wantErr: "must be at most 9223372036854775807 bytes"},
-		{name: "number above int64 in a values file", args: []string{"-f", hugeFile}, wantErr: "must be at most 9223372036854775807 bytes"},
+		{name: "number above int64 in a values file", args: []string{"-f", numberFile("1e19")}, wantErr: "must be quoted"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			args := append([]string{"template", "test", ".", "--namespace", "operator-system"}, tt.args...)

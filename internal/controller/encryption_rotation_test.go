@@ -716,6 +716,94 @@ func TestReconcileEncryption_IdentityBaselineFollowsTheServer(t *testing.T) {
 	}
 }
 
+// The pass that derives a baseline again for a new server identity proves
+// nothing, even when the escrow already holds a genuinely new key of that
+// identity and the manager still reports the previous request settled:
+// that check was made against the previous baseline, and the new
+// identity's rotation may still be re-wrapping (R3-2).
+func TestReconcileEncryption_RebindIsNotProvenOnAStaleSettlement(t *testing.T) {
+	f := oversizedRotationFixture(t)
+	f.pass()
+	f.settle(true) // the manager settled the request of the first identity
+	if !f.tm.followerKeyRotationSettled("dc2") {
+		t.Fatal("setup: the first identity's request is not settled")
+	}
+	other := "00000000-0000-0000-0000-000000000007"
+	current, ok, err := f.store.current(context.Background(), f.fg, "dc2")
+	if err != nil || !ok {
+		t.Fatalf("current escrow: %v %v", ok, err)
+	}
+	ids, _ := internalmysql.KeyringDocumentInnoDBKeys(current.Bytes)
+	ids = append(ids, "MySQLReplicationKey_"+rotationTestUUID, "INNODBKey-"+other+"-2") // a new key of the new identity
+	rotated := keyringDoc(ids...)
+	if _, err := f.store.put(context.Background(), f.fg, "dc2", rotated); err != nil {
+		t.Fatal(err)
+	}
+	live := rotationLive(rotated, false)
+	live.ServerUUID = other
+	f.r.keyringStatus = scriptedKeyring(map[string]*internalmysql.KeyringStatus{"dc2": live})
+	f.pass()
+	s := siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseUnsealed || s.RotationBaseline == nil || s.RotationBaseline.ServerUUID != other {
+		t.Fatalf("dc2 = %s, baseline %+v (%s): proven on the previous identity's settlement", s.Phase, s.RotationBaseline, s.Message)
+	}
+	// The previous request's settlement does not stand for the rebound
+	// one, even before the manager has replaced its request.
+	want := followerRotationRequest("dc2", s.RotationBaseline)
+	f.tm.mu.Lock()
+	f.tm.followerMasterKey.requests["dc2"] = followerKeyRequest{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)},
+		BaselineServerUUID: rotationTestUUID}
+	f.tm.followerMasterKey.settled["dc2"] = true
+	f.tm.mu.Unlock()
+	if f.tm.followerKeyRotationSettledFor(want) {
+		t.Fatal("a settlement of the previous identity's request settled the rebound one")
+	}
+	// Once the manager checked the rebound request, the next pass proves it.
+	f.tm.SetFollowerKeyRequests([]followerKeyRequest{want})
+	f.settle(true)
+	f.pass()
+	if s := siteStatus(f.fg, "dc2"); s.Phase != v1beta1.KeyringPhaseEscrowed {
+		t.Fatalf("dc2 = %s (%s), want Escrowed once the rebound request is settled", s.Phase, s.Message)
+	}
+}
+
+// A request removed between the pass's read (which admitted the rotation)
+// and its status write withdraws the admission: nothing is unsealed and
+// the reservation ends, so removing a deferred request before a rollback
+// is safe (R3-1).
+func TestReconcileEncryption_RequestRemovedBeforeTheAdmissionIsWritten(t *testing.T) {
+	f := newRotationFixture(t)
+	stale := f.fg.DeepCopy() // the pass's view: the request
+	var latest v1beta1.MysqlFailoverGroup
+	if err := f.c.Get(context.Background(), client.ObjectKeyFromObject(f.fg), &latest); err != nil {
+		t.Fatal(err)
+	}
+	delete(latest.Annotations, v1beta1.RotateKeyringAnnotation)
+	if err := f.c.Update(context.Background(), &latest); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.r.reconcileEncryptionAtRest(context.Background(), stale)
+	if !errors.Is(err, errEncryptionStatusMoved) {
+		t.Fatalf("reconcile = %v, want the admission withdrawn (errEncryptionStatusMoved)", err)
+	}
+	if err := f.c.Get(context.Background(), client.ObjectKeyFromObject(f.fg), &latest); err != nil {
+		t.Fatal(err)
+	}
+	if s := siteStatus(&latest, "dc2"); s.Phase != v1beta1.KeyringPhaseSealed || s.UnsealReason != "" {
+		t.Fatalf("stored dc2 = %+v, want still Sealed: the withdrawn request was admitted", s)
+	}
+	nn := client.ObjectKeyFromObject(f.fg)
+	if held := f.r.Runner.PendingKeyringRotationReservations(nn); len(held) != 0 {
+		t.Fatalf("reservations held after the withdrawn admission: %v", held)
+	}
+	f.tm.mu.RLock()
+	blocked := f.tm.keyringRotationBlockedLocked("dc2")
+	f.tm.mu.RUnlock()
+	if blocked {
+		t.Fatal("the withdrawn admission still blocks the site's promotion")
+	}
+}
+
 // paddedKeyringDoc is keyringDoc(ids...) grown to size bytes with
 // whitespace, which a JSON document may hold between its tokens.
 func paddedKeyringDoc(t *testing.T, size int, ids ...string) []byte {

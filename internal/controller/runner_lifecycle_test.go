@@ -603,7 +603,7 @@ func TestRecreatedGroupInheritsNoRotationWork(t *testing.T) {
 	r.mu.RLock()
 	stored := r.followerKeyRequests[nn]
 	r.mu.RUnlock()
-	if !requested(third) || stored.uid != recreated.UID || len(stored.reqs) != 1 {
+	if !requested(third) || len(stored) != 1 || len(stored[recreated.UID]) != 1 {
 		t.Fatalf("a stale empty publication withdrew the new incarnation's requests (stored %+v)", stored)
 	}
 	settleAuthority(third.tm)
@@ -758,5 +758,117 @@ func TestDeletedGroupFollowerKeyCleanupKeepsARecreatedGroupsSeries(t *testing.T)
 	<-done
 	if n := followerKeySeries(t, nn.Namespace, nn.Name); n != 3 {
 		t.Fatalf("the recreated group's series: %d left, want 3", n)
+	}
+}
+
+// Between managers (none registered), a stale pass of one incarnation and
+// the pass of another both publish: each keeps its own stored set, and the
+// manager that registers takes its incarnation's (R3-4).
+func TestFollowerKeyRequestsBetweenManagersStayPerIncarnation(t *testing.T) {
+	r, _, fg, _ := lifecycleRunner(t)
+	nn := FailoverGroupNamespacedName(fg)
+	ctx := context.Background()
+	cfg := mustTopologyConfig(fg)
+	rotate := []followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}}
+	create := []followerKeyRequest{{Site: "dc2", Kind: followerKeyCreate}}
+
+	// The new object's pass publishes before its manager registers; a
+	// stale pass of the deleted object follows, first with its own set,
+	// then with an empty one.
+	r.SetFollowerKeyRequests(nn, "uid-new", rotate)
+	r.SetFollowerKeyRequests(nn, "uid-old", create)
+	r.SetFollowerKeyRequests(nn, "uid-old", nil)
+
+	recreated := fg.DeepCopy()
+	recreated.UID = "uid-new"
+	if err := r.startManager(ctx, recreated, cfg, nil); err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+	mt := registeredManager(r, nn)
+	mt.tm.mu.RLock()
+	got, ok := mt.tm.followerMasterKey.requests["dc2"]
+	mt.tm.mu.RUnlock()
+	if !ok || got.Kind != followerKeyRotate {
+		t.Fatalf("the registered manager's request = %+v (%v), want the new incarnation's rotation", got, ok)
+	}
+	r.mu.RLock()
+	sets := r.followerKeyRequests[nn]
+	r.mu.RUnlock()
+	if len(sets) != 1 || len(sets["uid-new"]) != 1 {
+		t.Fatalf("stored sets after registration = %+v, want only the new incarnation's", sets)
+	}
+}
+
+// retireWithoutReplacement retires nn's manager and leaves no manager
+// registered, as a replacement that failed to start does.
+func retireWithoutReplacement(t *testing.T, r *TopologyManagerRunner, nn types.NamespacedName) *managedTopology {
+	t.Helper()
+	r.mu.Lock()
+	mt := r.managers[nn]
+	if mt == nil {
+		r.mu.Unlock()
+		t.Fatal("setup: no manager to retire")
+	}
+	r.retireManagerLocked(nn, mt)
+	r.mu.Unlock()
+	stopManagedTopology(mt)
+	return mt
+}
+
+// A group deleted while no manager of it is registered (its last one
+// retired, the replacement failed to start) still loses its follower key
+// series, on the runner's sync and on the finalizer's path (R3-5).
+func TestDeletedGroupWithoutAManagerDropsFollowerKeySeries(t *testing.T) {
+	t.Run("sync", func(t *testing.T) {
+		r, c, fg, _ := lifecycleRunner(t)
+		nn := FailoverGroupNamespacedName(fg)
+		mustSync(t, r)
+		seedFollowerKeySeries(nn)
+		retireWithoutReplacement(t, r, nn)
+		if err := c.Delete(context.Background(), fg); err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+		mustSync(t, r)
+		waitNoFollowerKeySeries(t, nn)
+	})
+	t.Run("finalizer", func(t *testing.T) {
+		r, _, fg, _ := lifecycleRunner(t)
+		nn := FailoverGroupNamespacedName(fg)
+		mustSync(t, r)
+		seedFollowerKeySeries(nn)
+		retireWithoutReplacement(t, r, nn)
+		r.StopManager(nn)
+		waitNoFollowerKeySeries(t, nn)
+	})
+}
+
+// The cleanup of a deleted incarnation deletes nothing once the name
+// belongs to another one, also while that one has no registered manager
+// (restarting, or its start failed): the runner adopted its UID (R3-5).
+func TestDeletedGroupCleanupSparesAnotherIncarnationBetweenManagers(t *testing.T) {
+	r, _, fg, _ := lifecycleRunner(t)
+	fg.UID = "uid-old"
+	nn := FailoverGroupNamespacedName(fg)
+	ctx := context.Background()
+	cfg := mustTopologyConfig(fg)
+	if err := r.startManager(ctx, fg, cfg, nil); err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+	old := retireWithoutReplacement(t, r, nn)
+	old.tm.followerMasterKey.sections.Add(1) // a section still recording
+	done := r.clearDeletedGroupFollowerKeyMetrics(nn, []*managedTopology{old})
+
+	recreated := fg.DeepCopy()
+	recreated.UID = "uid-new"
+	if err := r.startManager(ctx, recreated, cfg, nil); err != nil {
+		t.Fatalf("start for the new incarnation: %v", err)
+	}
+	seedFollowerKeySeries(nn)
+	t.Cleanup(func() { metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, nn.Name) })
+	retireWithoutReplacement(t, r, nn) // the new incarnation's manager restarts
+	old.tm.followerMasterKey.sections.Done()
+	<-done
+	if n := followerKeySeries(t, nn.Namespace, nn.Name); n != 3 {
+		t.Fatalf("the new incarnation's series: %d left, want 3", n)
 	}
 }
