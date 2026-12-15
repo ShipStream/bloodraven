@@ -1680,6 +1680,18 @@ What the planned path leaves to others, by design:
   no sidecars and no `SidecarFence`): its invariants are the pacing's, and
   its promotions are the ordered update's handoffs, not emergency
   failovers. The fence gate is judged by the failover trials.
+- **A stopped process's cleanup always runs, before its replacement
+  starts.** An operator restart stops the old process's ordered update by
+  cancelling its context, and its goroutine unwinds against the model
+  before the new manager is built: the handoff's abort releases the
+  source's fence (`releaseFence`, under `context.WithoutCancel`), as
+  production's cleanup does on `SIGTERM` when it finishes before the
+  process exits. A cleanup cut short by the exit is not modelled. Nor is
+  the crash case exactly: a process that died mid-execute is revived before
+  its update goroutine is joined, so that goroutine's cleanup could land
+  although the process is gone; a census of planned seeds 1–3,000
+  (2026-12-15) found cleanup statements landing only after instant
+  restarts (24 trials, the fence releases above), never after a death.
 - **A sidecar-only cut between peers is not modelled.** A `ghostPod`'s
   old pod is relayed by its peers (relayed variant) or not at all
   (RelayRenewed, after the replacement); during the RelayRenewed
