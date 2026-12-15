@@ -10,6 +10,7 @@ import (
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -75,8 +76,25 @@ const (
 // unconfirmedGrace is debounce (FailureThreshold 3 + RecoveryThreshold 2)
 // plus 10s, in polls: how long after PromotedUnconfirmed with an
 // unreachable target the group may go without a writable primary
-// (UnconfirmedBlocksEmergency).
+// (UnconfirmedBlocksEmergency), beside the fence gate's bound
+// (plannedMonitor.gateGrace).
 const unconfirmedGrace = 5 + 10
+
+// fenceGateGracePolls is, in polls, how long the emergency failover's
+// fence gate may take to prove the fence of an old primary the operator
+// cannot hear (plans/final.md §1, §7), from its publication: the request
+// timeout and the lease or a witness's coverage of the old primary's
+// attestations (rtt + max(L*, TTL*): a witness whose run of answered
+// requests began at the window's start vouches TTL* after it), the fence
+// budget or that witness's next report (max(B*, 1s + rtt)), the slack,
+// and a poll. The labelled legacy deadline (rtt + L* + B* + s) is no
+// longer. An unconfirmed target cut off from the operator is such an old
+// primary: it cannot report its fence itself.
+func fenceGateGracePolls(t sidecar.FenceTiming) int {
+	const slack = 3 * time.Second // the gate's fenceGateSlack
+	d := t.RequestTimeout() + max(t.LeaseTimeout, t.AttestationTTL()) + max(t.FenceBudget(), time.Second+t.RequestTimeout()) + slack
+	return int((d+simPollInterval-1)/simPollInterval) + 1
+}
 
 // zombiePasses is how many engine passes a Run-mode claim may outlive its
 // run (ZombieClaim).
@@ -321,6 +339,10 @@ type plannedMonitor struct {
 	// noManager reports whether the group has no registered topology
 	// manager now (nil: it always has one).
 	noManager func() bool
+	// gateGrace is fenceGateGracePolls of the trial's sidecar timing: the
+	// fence gate's part of UnconfirmedBlocksEmergency's grace (0 in unit
+	// tests that do not set it).
+	gateGrace int
 	// activeSite reports the site the registered topology manager counts
 	// as the group's primary after its last poll: its Status().ActiveSite,
 	// the one writable promotable site it observed ("" when it observed
@@ -1604,7 +1626,7 @@ func (m *plannedMonitor) endPoll(p int, managerReady bool) {
 			// after a backoff), or the source cannot be promoted: the
 			// window starts again.
 			r.unconfirmedSince, r.unconfirmedGen = p, m.procGen
-		case p-r.unconfirmedSince > unconfirmedGrace:
+		case p-r.unconfirmedSince > unconfirmedGrace+m.gateGrace:
 			m.violate("UnconfirmedBlocksEmergency", id, fmt.Sprintf(
 				"run %s ended PromotedUnconfirmed with its target unreachable, and %d polls later no site is writable although source %s is reachable and complete",
 				id, p-r.unconfirmedSince, r.source))

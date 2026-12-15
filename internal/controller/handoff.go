@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -110,6 +112,13 @@ type HandoffOptions struct {
 	// ObservePromoted receives the identity of the pod the promotion made
 	// writable, read on the promotion's own connection (V8).
 	ObservePromoted func(probe mysql.IdentityProbe, start, end time.Time)
+	// WritableElsewhere names the sites other than the source whose latest
+	// observation the topology manager holds is writable
+	// (TopologyManager.writableElsewhere), comma-separated; "" for none.
+	// The abort asks it, with its own read of the candidate, right before
+	// it lifts the source's fence: a release is a write grant, and one
+	// beside a site the operator saw writable leaves the source fenced.
+	WritableElsewhere func() string
 }
 
 func (f *FailoverController) handoffClk(opts HandoffOptions) clock.Clock {
@@ -257,20 +266,33 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 			opts.AfterSourceRelease()
 		}
 	}
+	// releaseBlocked: the abort left the source fenced because another
+	// site answers writable (writableBesideSource).
+	releaseBlocked := false
 	abort := func(budget time.Duration, held mysql.GTIDSet, cause error) error {
 		// Withdraw, then lift: the hold ends right before the release
 		// clears the fence, so the source's sidecars do not fence the
 		// lift again (the deferred end below covers a release that lifts
 		// nothing).
-		return f.releaseFence(ctx, budget, handoffFenceRelease, candidateSite, "", source, srcID, held, cause, endHold)
+		return f.releaseFenceUnless(ctx, budget, handoffFenceRelease, candidateSite, "", source, srcID, held, cause, endHold,
+			func(c context.Context) string {
+				sites := f.writableBesideSource(c, candidate, candidateSite, opts)
+				releaseBlocked = sites != ""
+				return sites
+			})
 	}
 	// writeAttempted: the candidate may accept writes; promoted: it does.
 	writeAttempted, promoted := false, false
 	defer func() {
-		if writeAttempted || promoted {
+		if writeAttempted || promoted || releaseBlocked {
 			// The source stays fenced and demoted until the topology
 			// settles: the answers name it active until the promotion is
-			// recorded, and the trackers until a poll reads the sites.
+			// recorded, and the trackers until a poll reads the sites. A
+			// source the abort left fenced beside a writable site stays
+			// held too (until a poll observes another site active, or a
+			// re-assert withdraws it): told it is active again, a
+			// restarted sidecar of it would clear its fence through its
+			// safety net beside that writer.
 			if opts.LeaveSourceHeld != nil {
 				opts.LeaveSourceHeld()
 			}
@@ -363,7 +385,7 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		switch stage {
 		case promoteStageReplicaStopped:
 			// The channel is intact; let the candidate keep replicating.
-			if restartErr := f.restartCandidateReplication(ctx, candidate, candidateSite, nil); restartErr != nil {
+			if restartErr := f.restartCandidateReplication(ctx, candidate, source, candidateSite, nil); restartErr != nil {
 				abortErr = fmt.Errorf("%w (candidate replication restart failed: %v)", abortErr, restartErr)
 			}
 		case promoteStageReplicaReset:
@@ -373,7 +395,7 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 				abortErr = fmt.Errorf("%w (candidate replication may have been reset and must be reconfigured)", abortErr)
 				f.logger.Warn("maintenance handoff: failed to restore candidate replication channel after abort",
 					"candidate", candidateSite, "error", "no replication source configured for the handoff")
-			} else if restoreErr := f.restartCandidateReplication(ctx, candidate, candidateSite, &opts.RestoreReplication); restoreErr != nil {
+			} else if restoreErr := f.restartCandidateReplication(ctx, candidate, source, candidateSite, &opts.RestoreReplication); restoreErr != nil {
 				abortErr = fmt.Errorf("%w (candidate replication may have been reset and could not be restored: %v)", abortErr, restoreErr)
 			}
 		}
@@ -455,10 +477,24 @@ func reproveSourceFence(ctx context.Context, src mysql.Session, fencedID session
 // re-creates the channel, for an abort that may have followed RESET
 // REPLICA ALL; CHANGE REPLICATION SOURCE with auto-positioning is safe on
 // a stopped channel that still exists.
-func (f *FailoverController) restartCandidateReplication(ctx context.Context, candidate mysql.Checker, candidateSite string, channel *mysql.ReplicationSourceOpts) error {
+//
+// The channel is re-created only toward a source that holds every
+// transaction the candidate holds, read on the pooled checkers right
+// before (the address the channel names, whichever server it reaches
+// now): the source may have restarted on an older data directory since
+// the candidate was proven against it, or its pod been replaced, and a
+// replica pointed at a source that lacks its transactions is divergent
+// with no error to show it. Without that proof the candidate is left
+// without a channel, for the topology manager's recovery, which compares
+// the sites before it configures one.
+func (f *FailoverController) restartCandidateReplication(ctx context.Context, candidate, source mysql.Checker, candidateSite string, channel *mysql.ReplicationSourceOpts) error {
 	restartCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handoffRollbackTimeout)
 	defer cancel()
 	if channel != nil {
+		if err := sourceHoldsCandidate(restartCtx, candidate, source); err != nil {
+			f.logger.Warn("maintenance handoff: failed to restore candidate replication channel after abort", "candidate", candidateSite, "error", err)
+			return err
+		}
 		if err := candidate.ChangeReplicationSource(restartCtx, *channel); err != nil {
 			f.logger.Warn("maintenance handoff: failed to restore candidate replication channel after abort", "candidate", candidateSite, "error", err)
 			return err
@@ -472,6 +508,55 @@ func (f *FailoverController) restartCandidateReplication(ctx context.Context, ca
 		f.logger.Info("maintenance handoff: restored candidate replication channel", "candidate", candidateSite, "host", channel.Host)
 	}
 	return nil
+}
+
+// sourceHoldsCandidate reads the candidate's GTID_EXECUTED, then the
+// source's, and fails unless the source holds the candidate's set.
+// Candidate first: what it applies between the reads is already in the
+// source's set when the source is read.
+func sourceHoldsCandidate(ctx context.Context, candidate, source mysql.Checker) error {
+	have, err := readGTIDSet(ctx, candidate)
+	if err != nil {
+		return fmt.Errorf("read the candidate's GTID set before re-creating its channel: %w", err)
+	}
+	src, err := readGTIDSet(ctx, source)
+	if err != nil {
+		return fmt.Errorf("read the source's GTID set before re-creating the candidate's channel: %w", err)
+	}
+	if missing := have.Subtract(src); !missing.IsEmpty() {
+		return fmt.Errorf("the source lacks %d transactions the candidate holds (%s): the channel is not re-created",
+			missing.TransactionCount(), truncateGtidSet(missing.String()))
+	}
+	return nil
+}
+
+// writableBesideSource is the handoff abort's check right before it lifts
+// the source's fence: the sites that answer writable beside it, comma-
+// separated ("" for none). It reads the candidate itself (a candidate the
+// handoff never granted anything, made writable by an external write, is
+// the likeliest other writer), then asks the topology manager what it
+// last observed of every other site (HandoffOptions.WritableElsewhere).
+// A candidate that cannot be read is no evidence either way: the abort
+// releases the source unless an observation names the candidate writable.
+func (f *FailoverController) writableBesideSource(ctx context.Context, candidate mysql.Checker, candidateSite string, opts HandoffOptions) string {
+	var sites []string
+	var readOnly bool
+	if err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
+		var err error
+		readOnly, err = candidate.CheckReadOnly(c)
+		return err
+	}); err == nil && !readOnly {
+		sites = append(sites, candidateSite)
+	}
+	if opts.WritableElsewhere != nil {
+		for _, site := range strings.Split(opts.WritableElsewhere(), ",") {
+			if site != "" && !slices.Contains(sites, site) {
+				sites = append(sites, site)
+			}
+		}
+	}
+	sort.Strings(sites)
+	return strings.Join(sites, ",")
 }
 
 // refuseHandoff logs a handoff refused before the source was fenced, so
@@ -526,6 +611,10 @@ type fenceReleaseText struct {
 	// returned, when the source's address now reaches a server other than
 	// the one the operation fenced: nothing is unfenced.
 	anotherServerLog, anotherServerErr string
+	// otherWritableLog is logged, and otherWritableErr (the cause, %w, then
+	// the sites, %s) returned, when another site answers writable right
+	// before the release (releaseFenceUnless): nothing is unfenced.
+	otherWritableLog, otherWritableErr string
 }
 
 var (
@@ -544,6 +633,8 @@ var (
 		doneLog:          "maintenance handoff aborted; source unfenced",
 		anotherServerLog: "maintenance handoff: not unfencing: the source's address now reaches another server",
 		anotherServerErr: "%w; source not unfenced: its address now reaches another server than the one the handoff fenced",
+		otherWritableLog: "maintenance handoff: source left fenced: another site answers writable",
+		otherWritableErr: "%w; source left fenced: %s answers writable",
 	}
 	// emergencyFenceRelease is the abort of an emergency failover whose
 	// candidate did not catch up with the old primary it fenced.
@@ -561,6 +652,8 @@ var (
 		doneLog:          "emergency failover aborted; old primary unfenced",
 		anotherServerLog: "emergency failover: not unfencing: the old primary's address now reaches another server",
 		anotherServerErr: "%w; old primary not unfenced: its address now reaches another server than the one the failover fenced",
+		otherWritableLog: "emergency failover: old primary left fenced: another site answers writable",
+		otherWritableErr: "%w; old primary left fenced: %s answers writable",
 	}
 )
 
@@ -580,6 +673,16 @@ var (
 // oldPrimary names the source in the emergency path's log lines.
 func (f *FailoverController) releaseFence(ctx context.Context, budget time.Duration, t fenceReleaseText, candidateSite, oldPrimary string, source mysql.Checker,
 	fencedID sessionIdentity, held mysql.GTIDSet, cause error, before func()) error {
+	return f.releaseFenceUnless(ctx, budget, t, candidateSite, oldPrimary, source, fencedID, held, cause, before, nil)
+}
+
+// releaseFenceUnless is releaseFence with blockedBy, asked right before
+// the release (after every check of the source, before before and the
+// clears): the sites it names answer writable, and the release, a write
+// grant, would run past them. Nothing is unfenced then and before does not
+// run; t.otherWritableLog is logged (plans/final.md §1, write_grant_evidence.go).
+func (f *FailoverController) releaseFenceUnless(ctx context.Context, budget time.Duration, t fenceReleaseText, candidateSite, oldPrimary string, source mysql.Checker,
+	fencedID sessionIdentity, held mysql.GTIDSet, cause error, before func(), blockedBy func(context.Context) string) error {
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
 	// Every line names the old primary in the emergency path (V21).
@@ -673,6 +776,12 @@ func (f *FailoverController) releaseFence(ctx context.Context, budget time.Durat
 			"candidate", candidateSite, "cause", cause,
 			"missingTransactions", missing.TransactionCount(), "missingGtid", truncateGtidSet(missing.String()))...)
 		return fmt.Errorf(t.readOnlyLossErr, cause, missing.TransactionCount())
+	}
+	if blockedBy != nil {
+		if sites := blockedBy(rbCtx); sites != "" {
+			f.logger.Warn(t.otherWritableLog, named("candidate", candidateSite, "sites", sites, "cause", cause)...)
+			return fmt.Errorf(t.otherWritableErr, cause, sites)
+		}
 	}
 	if before != nil {
 		before()

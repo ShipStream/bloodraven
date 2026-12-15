@@ -541,7 +541,7 @@ func plannedLegacyBlock(pf *v1beta1.PlannedFailoverStatus) bool {
 }
 
 func plannedRunRef(nn types.NamespacedName, pf *v1beta1.PlannedFailoverStatus) PlannedRunRef {
-	return PlannedRunRef{Group: nn, RunID: pf.RunID, Source: pf.SourceSite, Target: pf.TargetSite}
+	return PlannedRunRef{Group: nn, RunID: pf.RunID, Source: pf.SourceSite, Target: pf.TargetSite, Start: plannedRunStartTime(pf)}
 }
 
 func plannedFenceSet(pf *v1beta1.PlannedFailoverStatus) string {

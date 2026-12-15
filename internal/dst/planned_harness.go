@@ -271,6 +271,7 @@ func newPlannedHarness(r *trialRunner) *plannedHarness {
 	pl.mon.onRecorded = r.armRecordedPromotion
 	pl.mon.noManager = pl.noManager
 	pl.mon.activeSite = pl.managerActiveSite
+	pl.mon.gateGrace = fenceGateGracePolls(r.cfg.SidecarFence)
 	pl.store.dead = r.cluster.OperatorDead
 	pl.store.yield = pl.yield
 	pl.store.clusterStatusDenied = r.cluster.StatusDenied

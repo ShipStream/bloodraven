@@ -45,10 +45,14 @@ const grantPathLegacy = "legacy"
 type GrantRecord struct {
 	Poll int
 	// Seq is the sequence number of the grant's event.
-	Seq   int
-	Site  string
-	Kind  EventKind
-	Actor Actor
+	Seq int
+	// IssuedSeq is the cluster sequence when the grant's statement was
+	// issued: a slow statement yields between its issue and its apply,
+	// and what happens in between the sender could not know.
+	IssuedSeq int
+	Site      string
+	Kind      EventKind
+	Actor     Actor
 	// At is the trial clock when the grant landed (zero without a clock).
 	At time.Time
 	// Others is the truth of every other site at the instant of the grant,
@@ -70,6 +74,16 @@ type GrantRecord struct {
 	// classes (fingerprint): grantShapeLegacyPossible,
 	// grantShapeRestartNoHistory, or "". It never exempts a grant.
 	Shape string
+	// Evidence is, per other site, the cluster sequence when the granting
+	// operator process last learned, before it issued the grant's
+	// statement, that the site answers writable
+	// (noteWritableEvidenceLocked); a site it never learned so since it
+	// started is absent.
+	Evidence map[string]int
+	// External is, per other site writable at the grant whose writable
+	// period began with an external write (a human's read_only=0, a pod
+	// that booted writable), that write (noteWritableStartLocked).
+	External map[string]WritableStart
 	// NonPromotable are the sites of a role the operator never promotes
 	// (read-only, dr-only); filled by the trial runner's grant hook.
 	NonPromotable []string
@@ -151,12 +165,28 @@ func (c *Cluster) noteGrantLocked(s *siteData, kind EventKind, actor Actor, wasW
 	if wasWritable {
 		return
 	}
-	g := GrantRecord{Poll: c.poll, Seq: c.seq, Site: s.name, Kind: kind, Actor: actor}
+	g := GrantRecord{Poll: c.poll, Seq: c.seq, IssuedSeq: c.stmtIssuedSeq, Site: s.name, Kind: kind, Actor: actor}
 	for _, o := range c.sites {
-		if o != s {
-			g.Others = append(g.Others, c.truthLocked(o))
+		if o == s {
+			continue
+		}
+		t := c.truthLocked(o)
+		g.Others = append(g.Others, t)
+		if seq, ok := c.stmtIssuedEvidence[o.name]; ok {
+			if g.Evidence == nil {
+				g.Evidence = make(map[string]int)
+			}
+			g.Evidence[o.name] = seq
+		}
+		if start, ok := c.writableStart[o.name]; ok && start.External && t.Writable() {
+			if g.External == nil {
+				g.External = make(map[string]WritableStart)
+			}
+			g.External[o.name] = start
 		}
 	}
+	// The grant begins s's writable period, the operator's own.
+	c.writableStartLocked(s.name, WritableStart{Seq: c.seq, Poll: c.poll})
 	if c.onGrant != nil {
 		c.onGrant(&g)
 	}
@@ -164,6 +194,47 @@ func (c *Cluster) noteGrantLocked(s *siteData, kind EventKind, actor Actor, wasW
 	if c.capture {
 		c.grants = append(c.grants, g)
 	}
+}
+
+// WritableStart is the event that began a site's current writable period:
+// its sequence number and poll, and whether it was an external write (a
+// human's read_only=0, rogueWritable, or a pod that booted writable)
+// rather than an operator grant.
+type WritableStart struct {
+	Seq, Poll int
+	External  bool
+}
+
+// noteWritableEvidenceLocked records that the operator process learned
+// now that site answers writable: an operator actor's SQL read of it
+// answered read_only=0, or the operator received a sidecar report, the
+// site's own or a peer's relay, naming it writable. Callers hold c.mu.
+func (c *Cluster) noteWritableEvidenceLocked(site string) {
+	if c.writableEvidence == nil {
+		c.writableEvidence = make(map[string]int)
+	}
+	c.writableEvidence[site] = c.seq
+}
+
+// noteWritableStartLocked records that e made site writable; external: an
+// external write did. Callers hold c.mu.
+func (c *Cluster) noteWritableStartLocked(site string, e Event, external bool) {
+	c.writableStartLocked(site, WritableStart{Seq: e.Seq, Poll: e.Poll, External: external})
+}
+
+func (c *Cluster) writableStartLocked(site string, start WritableStart) {
+	if c.writableStart == nil {
+		c.writableStart = make(map[string]WritableStart)
+	}
+	c.writableStart[site] = start
+}
+
+// NoteWritableEvidence is noteWritableEvidenceLocked for callers that do
+// not hold c.mu.
+func (c *Cluster) NoteWritableEvidence(site string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.noteWritableEvidenceLocked(site)
 }
 
 // Grants returns every grant of the trial (capture mode only).
@@ -481,6 +552,51 @@ func (r *trialRunner) overriddenDemotion(w string) bool {
 	return true
 }
 
+// unseenExternalWriter reports whether writer w (a site) at grant g is
+// writable by an external write the granting operator process never saw:
+// the residual of application and administrator writes (R1, plans §8:
+// application users hold no SUPER, so only a human makes a read-only or
+// fenced site writable, or a pod that boots without read_only). Exactly:
+//
+//   - w's current writable period began with an external write
+//     (g.External: a rogueWritable or a writable boot, with no operator
+//     grant on w since);
+//   - no evidence that w answers writable reached the granting process
+//     between that write and the issue of the grant's statement (an
+//     operator actor's SQL read of w, or a sidecar report naming w or its
+//     pod writable, the site's own or a peer's relay: g.Evidence). With
+//     such evidence the operator granted beside a writer it knew of,
+//     which is judged (a DST finding of the #394 work: the handoff's
+//     abort, the planned rollback and the re-assert now check it right
+//     before the grant, write_grant_evidence.go);
+//   - the operator did not publish a demotion of w at or after that
+//     write's poll: a demoted site is a suspect whose fence the gate must
+//     prove whatever made it writable, and an external lift after its
+//     publication is overriddenDemotion's.
+//
+// What it covers is a site an external writer opened after the
+// operator's last look at it: at a yield inside the grant's own sequence
+// (the rogueAtYield actor), or while the site was cut off from the
+// operator and from every peer whose sidecar could relay it. No check the
+// operator makes before its grant can see such a writer. Old pods
+// (ghostPod) are never exempt: the gate bounds them.
+func (r *trialRunner) unseenExternalWriter(g GrantRecord, w string) bool {
+	if strings.HasSuffix(w, "(old pod)") {
+		return false
+	}
+	start, ok := g.External[w]
+	if !ok {
+		return false
+	}
+	if seq, seen := g.Evidence[w]; seen && seq > start.Seq {
+		return false
+	}
+	if d, demoted := r.demotedAt[w]; demoted && d >= start.Poll {
+		return false
+	}
+	return true
+}
+
 // checkGrants is invariant TwoWritersAtGrant for poll p: no grant that
 // landed this poll ran past another writer on model truth, unless the
 // operator labelled it legacy past that writer.
@@ -492,7 +608,7 @@ func (r *trialRunner) checkGrants(p int, grants []GrantRecord) {
 		r.lastGrantPoll[g.Site] = p
 		var writers []string
 		for _, w := range g.writersAtGrant() {
-			if !g.exemptWriter(w) && !r.overriddenDemotion(w) {
+			if !g.exemptWriter(w) && !r.overriddenDemotion(w) && !r.unseenExternalWriter(g, w) {
 				writers = append(writers, w)
 			}
 		}

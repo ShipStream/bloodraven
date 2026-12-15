@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/controller"
@@ -105,6 +106,7 @@ func (m *simChecker) mutate(ctx context.Context, kind EventKind, detail string, 
 		m.c.eventBy(m.s.name, kind, detail, "unreachable", actor)
 		return err
 	}
+	issued, issuedEvidence := m.c.seq, maps.Clone(m.c.writableEvidence)
 	// The crash countdown is consumed by every mutation the operator gets
 	// as far as sending, whether or not the statement then succeeds — that
 	// is what makes the death land at an arbitrary point in a sequence
@@ -119,6 +121,7 @@ func (m *simChecker) mutate(ctx context.Context, kind EventKind, detail string, 
 		// gets back to a process that no longer exists. Semantic rejections
 		// still reject — a dying operator does not get to violate MySQL.
 		before := m.observeLocked()
+		m.c.stmtIssuedSeq, m.c.stmtIssuedEvidence = issued, issuedEvidence
 		if err := fn(); err != nil {
 			m.c.eventBy(m.s.name, kind, detail, "rejected:"+err.Error(), actor)
 			m.c.killOperatorLocked(m.s.name, kind, false)
@@ -144,6 +147,7 @@ func (m *simChecker) mutate(ctx context.Context, kind EventKind, detail string, 
 		}
 	}
 	before := m.observeLocked()
+	m.c.stmtIssuedSeq, m.c.stmtIssuedEvidence = issued, issuedEvidence
 	if err := fn(); err != nil {
 		m.c.eventBy(m.s.name, kind, detail, "rejected:"+err.Error(), actor)
 		return err
@@ -203,6 +207,9 @@ func (m *simChecker) CheckReadOnly(_ context.Context) (bool, error) {
 	defer m.c.mu.Unlock()
 	if err := m.reachableLocked(); err != nil {
 		return false, err
+	}
+	if !m.s.readOnly {
+		m.c.noteWritableEvidenceLocked(m.s.name)
 	}
 	return m.s.readOnly, nil
 }
@@ -367,7 +374,7 @@ func (m *simChecker) ChangeReplicationSource(ctx context.Context, opts mysql.Rep
 			if !src.executed.contains(m.s.executed) {
 				m.c.violate("RepointDivergent", fmt.Sprintf(
 					"site %s repointed at %s which lacks %d of its transactions (site=%s source=%s)",
-					m.s.name, opts.Host, m.s.executed.deficit(src.executed), m.s.executed, src.executed))
+					m.s.name, opts.Host, src.executed.deficit(m.s.executed), m.s.executed, src.executed))
 			}
 		}
 		m.s.replConfigured = true

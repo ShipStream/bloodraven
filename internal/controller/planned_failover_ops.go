@@ -1388,6 +1388,11 @@ func (tm *TopologyManager) namePlannedTargetUnconfirmed(target string) {
 	}
 }
 
+// errPlannedNamingSuperseded is NameFencedSource's refusal to name a source
+// over a primary the operator observed after the run started
+// (plannedNamingSupersededLocked).
+var errPlannedNamingSuperseded = errors.New("planned failover: the operator observed another primary since the run started; the source is not named")
+
 // NameFencedSource names the run's own fenced source for the topology
 // manager's re-assert (§6.5) before the claim is released, bound to
 // sourceServerUUID, the server the run's fence intent names: the re-assert
@@ -1402,6 +1407,10 @@ func (p *runnerPlannedTopology) NameFencedSource(ref PlannedRunRef, sourceServer
 		return err
 	}
 	tm.mu.Lock()
+	if tm.plannedNamingSupersededLocked(ref.RunID, ref.Source, ref.Target, ref.Start) {
+		tm.mu.Unlock()
+		return errPlannedNamingSuperseded
+	}
 	named := tm.nameFencedSourceLocked(ref.RunID, ref.Source, sourceServerUUID, fenceGtid)
 	tm.mu.Unlock()
 	if !named {
@@ -2012,12 +2021,25 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
 		return RollbackResult{}, err
 	}
+	p.hooks.stmt(true, ref.Source, "unfence")
+	// The unfence is a write grant: right before it, no other site's
+	// latest observation may be writable (write_grant_evidence.go). The
+	// peer probe above read them; an observation since (a sidecar's
+	// report or relay, the topology manager's poll) that one turned
+	// writable leaves the source fenced, its hold standing, and the
+	// target's channel as restored above.
+	if others := tm.writableElsewhere(ref.Source); len(others) > 0 {
+		p.hooks.stmt(false, ref.Source, "unfence")
+		tm.logger.Warn("planned failover: rollback leaves the source fenced: another site answers writable",
+			"runId", ref.RunID, "site", ref.Source, "sites", strings.Join(others, ","))
+		res.Outcome = v1beta1.PlannedFailoverOutcomeSourceLeftFenced
+		return res, nil
+	}
 	// Withdraw, then lift: the source's sidecars learn it is no longer
 	// demoted before its fence goes, so none fences the lift again
 	// (operator_fence_hold.go).
 	// Whoever holds it: a lift ends any hold of the site first.
 	tm.endOperatorFenceHoldFor(ref.Source, "", "the planned failover rolls back and unfences the source")
-	p.hooks.stmt(true, ref.Source, "unfence")
 	unfenceErr := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
 		return errors.Join(sess.SetSuperReadOnly(c, false), sess.SetReadOnly(c, false))
 	})

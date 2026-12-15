@@ -341,6 +341,22 @@ type Cluster struct {
 	grants     []GrantRecord // every grant, in capture mode only
 	onGrant    func(g *GrantRecord)
 	poll       int
+	// stmtIssuedSeq and stmtIssuedEvidence are c.seq and writableEvidence
+	// when the statement being applied was issued (before a slow
+	// statement's yield): what the operator could know when it sent it
+	// (grants.go, GrantRecord.IssuedSeq and Evidence).
+	stmtIssuedSeq      int
+	stmtIssuedEvidence map[string]int
+	// writableEvidence is, per site, c.seq when the operator process last
+	// learned that the site answers writable (grants.go,
+	// noteWritableEvidenceLocked): what it learned follows every event
+	// numbered below it. The harness forgets it when the process is
+	// replaced (ForgetOperatorEvidence).
+	writableEvidence map[string]int
+	// writableStart is, per site, the event that began its current
+	// writable period (grants.go, noteWritableStartLocked); absent for the
+	// trial's first primary.
+	writableStart map[string]WritableStart
 
 	// Mid-Execute operator death. crashCountdown counts operator mutations
 	// down to the fatal one; -1 means unarmed. operatorDead gates every
@@ -725,7 +741,10 @@ func (c *Cluster) Recover(site string, fenced, bootWritable bool) {
 		s.ioErr = ""
 		s.sqlErr = ""
 	}
-	c.event(site, EvRecoverSite, fmt.Sprintf("fenced=%v bootWritable=%v", fenced, bootWritable), "")
+	e := c.event(site, EvRecoverSite, fmt.Sprintf("fenced=%v bootWritable=%v", fenced, bootWritable), "")
+	if bootWritable && !fenced {
+		c.noteWritableStartLocked(site, e, true)
+	}
 }
 
 func (c *Cluster) SetOperatorLink(site string, down bool) {
@@ -912,9 +931,13 @@ func (c *Cluster) RogueWritable(site string) {
 	if s.crashed {
 		return
 	}
+	was := c.truthLocked(s).Writable()
 	s.readOnly = false
 	s.superReadOnly = false
-	c.event(site, EvRogueWritable, "", "")
+	e := c.event(site, EvRogueWritable, "", "")
+	if !was {
+		c.noteWritableStartLocked(site, e, true)
+	}
 }
 
 func (c *Cluster) SetDNSDenied(on bool) {
@@ -1004,6 +1027,15 @@ func (c *Cluster) NoteOperatorRestart() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.event("", EvOperatorRestart, "", "")
+}
+
+// ForgetOperatorEvidence drops what the operator process learned about the
+// sites (writableEvidence): the harness calls it once the old process has
+// stopped, its cleanup included, and before the new one starts.
+func (c *Cluster) ForgetOperatorEvidence() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.writableEvidence)
 }
 
 // ---------------------------------------------------------------------------

@@ -59,6 +59,9 @@ func (m *simChecker) ProbeIdentity(context.Context) (mysql.IdentityProbe, error)
 	if err := m.reachableLocked(); err != nil {
 		return mysql.IdentityProbe{}, err
 	}
+	if !m.s.readOnly {
+		m.c.noteWritableEvidenceLocked(m.s.name)
+	}
 	return mysql.IdentityProbe{
 		ReadOnly:      m.s.readOnly,
 		SuperReadOnly: m.s.superReadOnly,

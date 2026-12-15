@@ -536,6 +536,20 @@ func (tm *TopologyManager) LastPrimaryForSim() (site, pod string) {
 	return tm.lastPrimarySite, tm.lastPrimaryPod
 }
 
+// ReassertBindingForSim reports the re-assert's planned binding: the
+// source a planned run named for the re-assert (plannedFencedSource) and
+// the @@server_uuid its fence intent names, when that source is still the
+// re-assert's lastActiveSite authority ("" otherwise).
+func (tm *TopologyManager) ReassertBindingForSim() (site, serverUUID string) {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	b := tm.plannedFencedSource
+	if b.site == "" || b.site != tm.lastActiveSite || !tm.lastActiveSiteNamed {
+		return "", ""
+	}
+	return b.site, b.serverUUID
+}
+
 // OwnTransactionsLostForSim reports the set a site is recorded to lack of
 // the transactions it issued itself ("" when it has no report).
 func (tm *TopologyManager) OwnTransactionsLostForSim(site string) string {

@@ -207,6 +207,8 @@ type trialRunner struct {
 	// currentTarget is the failover target the running operator process
 	// knows in memory; it reverts to the persisted value on restart.
 	currentTarget string
+	// wedgeAuthorityForTest replaces wedgeAuthority in unit cases.
+	wedgeAuthorityForTest func() (lpSite, lpPod, bindSite, bindUUID string)
 	// lastPromotionAt is the fake-clock instant of the most recent promotion
 	// the harness observed, and lostStatePolls the polls at which a restart
 	// rehydrated an anti-flap record older than it. Together they separate
@@ -925,6 +927,9 @@ func (r *trialRunner) restartOperator(poll int) {
 	if r.pl != nil {
 		r.pl.restartProcess()
 	}
+	// The old process has stopped, its cleanup included: the new one
+	// starts knowing nothing it learned.
+	r.cluster.ForgetOperatorEvidence()
 	if !r.buildManager() {
 		// The start failed; the restart's rehydration is judged when a
 		// later start succeeds (plannedHarness.retryStart).
@@ -959,7 +964,11 @@ const replacedBeforeRecordMarker = "(the record was made on, or not yet written 
 // status-path regression a stale rehydrate can hide is the drop latched by
 // statusDroppedPromotion.
 func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
-	if r.lastPromotionAt.IsZero() || !r.rehydrated.LastFailover.Before(r.lastPromotionAt) {
+	// The durable record keeps whole seconds (RFC 3339 in status and in
+	// the annotation), and the trial clock can stand at a fraction of a
+	// second when a promotion lands (a fence release's retry sleeps on
+	// it): a record that names the promotion's second is the promotion's.
+	if r.lastPromotionAt.IsZero() || !r.rehydrated.LastFailover.Before(r.lastPromotionAt.Truncate(time.Second)) {
 		return
 	}
 	r.lostStatePolls = append(r.lostStatePolls, poll)

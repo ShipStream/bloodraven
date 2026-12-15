@@ -812,8 +812,14 @@ func TestExecuteTargets_HandoffAbortsOnExtrasAfterStopReplica(t *testing.T) {
 	}
 }
 
-// Extras seen only after RESET REPLICA ALL: the channel is gone, so the
-// abort re-creates it towards the source before restarting replication.
+// Extras seen only after RESET REPLICA ALL: the channel is gone, and the
+// candidate now holds a transaction the source lacks, so the abort does
+// not re-create it toward the source (a replica pointed at a source that
+// lacks its transactions is divergent with no error to show it: the wider
+// planned DST sweep's RepointDivergent). The candidate is left without a
+// channel for recovery, which compares the sites before it configures one;
+// the source, which the candidate does not answer writable beside, gets
+// its writes back.
 func TestExecuteTargets_HandoffAbortsOnExtrasAfterReset(t *testing.T) {
 	src := &testutil.FakeMySQL{ReadOnlyVal: false, GtidExecutedVal: handoffUUID + ":1-100"}
 	replica := handoffCandidate(handoffUUID + ":1-100")
@@ -835,9 +841,12 @@ func TestExecuteTargets_HandoffAbortsOnExtrasAfterReset(t *testing.T) {
 	if !strings.Contains(run.err.Error(), "after RESET REPLICA ALL") {
 		t.Errorf("error = %v, want the post-RESET proof named", run.err)
 	}
-	st := replica.State()
-	if !st.Configured || st.SourceHost != "primary-internal" || !st.IORunning || !st.SQLRunning {
-		t.Errorf("channel not re-created: configured=%v source=%q io=%v sql=%v", st.Configured, st.SourceHost, st.IORunning, st.SQLRunning)
+	if !strings.Contains(run.err.Error(), "could not be restored") || !strings.Contains(run.err.Error(), "the source lacks 1 transactions the candidate holds") {
+		t.Errorf("error = %v, want the channel's restore refused for the transaction the source lacks", run.err)
+	}
+	if st := replica.State(); st.Configured || st.IORunning || st.SQLRunning {
+		t.Errorf("channel re-created toward a source that lacks the candidate's transaction: configured=%v source=%q io=%v sql=%v",
+			st.Configured, st.SourceHost, st.IORunning, st.SQLRunning)
 	}
 	assertCandidateNotWritable(t, replica)
 	assertSourceUnfenced(t, src)

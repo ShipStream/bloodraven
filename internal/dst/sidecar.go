@@ -534,6 +534,19 @@ func (t *simTransport) serveOperator(w *simResponse, u *url.URL) error {
 			t.r.noteSidecarReport(t.from, report)
 		}
 		answer, ok := t.r.tm.AnswerActiveSite(report)
+		if ok && report != nil {
+			// The operator recorded the report: what it says about
+			// writable sites, its own and its peers', is the
+			// operator's evidence now (TwoWritersAtGrant).
+			if report.Fence.State == sidecar.FenceStateWritable {
+				t.r.cluster.NoteWritableEvidence(report.Site)
+			}
+			for _, p := range report.Peers {
+				if p.Fence.State == sidecar.FenceStateWritable {
+					t.r.cluster.NoteWritableEvidence(p.Site)
+				}
+			}
+		}
 		if !ok {
 			// As the runner's handler for a manager that was stopped,
 			// retired or replaced after the lookup: it answers nothing and

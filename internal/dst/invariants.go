@@ -665,16 +665,26 @@ func (r *trialRunner) checkHeldNoLoss(truth []SiteTruth) []Violation {
 // replaced pod waits for that window to end, by design (D5).
 func (r *trialRunner) checkWedge(byName map[string]SiteTruth) []Violation {
 	target := r.lastKnownTarget()
-	lpSite, lpPod := "", ""
-	if r.tm != nil {
-		lpSite, lpPod = r.tm.LastPrimaryForSim()
-	}
+	lpSite, lpPod, bindSite, bindUUID := r.wedgeAuthority()
 	noHistory := false
 	if target == "" {
 		if lpSite == "" {
 			return nil // no failover history and no primary on record: needs a human, by design
 		}
 		target, noHistory = lpSite, true
+		// With no failover history the re-assert's authority is the
+		// source a planned run named for it, while that naming stands
+		// (ReassertBindingForSim). A source that answers as another
+		// server than the one the run's fence names (a replaced pod) is
+		// never lifted (F2, plans §4.5.3): the documented manual state
+		// ("A named source that came back as another server (a replaced
+		// pod) behind a fence", planned-failover docs; doctor playbook 37).
+		// The sweep's planned seed 5828 ended there.
+		if bindSite != "" && bindUUID != "" {
+			if t, ok := byName[bindSite]; ok && !strings.EqualFold(t.ServerUUID, bindUUID) {
+				return nil
+			}
+		}
 	}
 	if r.cfg.LegacyPossible && (lpSite != target || lpPod != r.podName(target)) {
 		// Not the last primary's own pod: GhostFree never holds while a
@@ -730,6 +740,22 @@ func (r *trialRunner) checkWedge(byName map[string]SiteTruth) []Violation {
 		Poll:      r.trial.Polls - 1,
 		Detail:    detail,
 	}}
+}
+
+// wedgeAuthority is what checkWedge weighs of the running manager: its
+// last primary (status.fenceGate.lastPrimary) and the planned binding of
+// its re-assert (ReassertBindingForSim); wedgeAuthorityForTest replaces it
+// in unit cases.
+func (r *trialRunner) wedgeAuthority() (lpSite, lpPod, bindSite, bindUUID string) {
+	if r.wedgeAuthorityForTest != nil {
+		return r.wedgeAuthorityForTest()
+	}
+	if r.tm == nil {
+		return "", "", "", ""
+	}
+	lpSite, lpPod = r.tm.LastPrimaryForSim()
+	bindSite, bindUUID = r.tm.ReassertBindingForSim()
+	return lpSite, lpPod, bindSite, bindUUID
 }
 
 // reassertPodWindowOver reports whether, by the end of the trial, the

@@ -185,6 +185,7 @@ func (tm *TopologyManager) restoreFenceGateStatus(st *v1beta1.FenceGateStatus) {
 	}
 	if lp := st.LastPrimary; lp != nil && tm.getSite(lp.Site) != nil {
 		tm.lastPrimarySite, tm.lastPrimaryPod = lp.Site, lp.Pod
+		tm.lastPrimaryAt = lp.ObservedAt.Time
 	}
 	latest := tm.clock.Now().Add(fenceGateSlack)
 	tm.fence.mu.Lock()
@@ -344,6 +345,7 @@ func (tm *TopologyManager) noteLastPrimaryLocked() {
 	}
 	if active != tm.lastPrimarySite {
 		tm.lastPrimarySite, tm.lastPrimaryPod = active, pod
+		tm.lastPrimaryAt = tm.clock.Now()
 		return
 	}
 	if pod != "" {

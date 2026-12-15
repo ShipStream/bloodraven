@@ -1035,10 +1035,19 @@ func (tm *TopologyManager) reopenMemberLocked(m *demotionMember, seen time.Time)
 // and a writable one reopens a proven member; super_read_only=1 proves
 // nothing by itself (it is neutral). It returns the pod the read named
 // ("" when none).
+//
+// The read goes to the gate of the manager that holds tm's gate now
+// (fenceHolder): a manager a successor replaced (inheritFenceGate) still
+// finishes a poll in flight, and an operation that outlived it (an
+// ordered update's handoff) still reads the sites. What they read is the
+// gate's evidence, which the successor's grants weigh (a site that
+// answered writable, write_grant_evidence.go); recorded on the emptied
+// gate of the replaced manager it would reach nobody.
 func (tm *TopologyManager) observeSQL(site string, probe mysql.IdentityProbe, start, end time.Time) string {
-	tm.fence.mu.Lock()
-	defer tm.fence.mu.Unlock()
-	return tm.observeSQLLocked(site, probe, start, end)
+	h := tm.fenceHolder()
+	h.fence.mu.Lock()
+	defer h.fence.mu.Unlock()
+	return h.observeSQLLocked(site, probe, start, end)
 }
 
 func (tm *TopologyManager) observeSQLLocked(site string, probe mysql.IdentityProbe, start, end time.Time) string {

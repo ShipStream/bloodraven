@@ -97,6 +97,14 @@ type FailoverOptions struct {
 	// BeforeOldPrimaryRelease runs before a refused failover gives a
 	// member its writes back, once the release found the server it fenced.
 	BeforeOldPrimaryRelease func(site string)
+	// WritableElsewhere names the sites, other than site and the members
+	// this failover fenced (fenced), whose latest observation the topology
+	// manager holds is writable (TopologyManager.writableElsewhere),
+	// comma-separated; "" for none. A refused failover's release asks it
+	// right before it gives a member its writes back: a release is a write
+	// grant, and one beside a site the operator saw writable leaves the
+	// member fenced.
+	WritableElsewhere func(site string, fenced []string) string
 	// OldPrimaryGone: the fence gate already proved, before this attempt,
 	// that no mysqld of the old primary's site runs (every pod terminated,
 	// killed or absent). Nothing is sent to the old primary: no probe,
@@ -957,6 +965,15 @@ func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candid
 			break
 		}
 	}
+	// The members this failover fenced are read-only by its own fence:
+	// what the topology manager last saw of them (writable, before the
+	// fence) does not hold a release.
+	fencedSites := make([]string, 0, len(fenced))
+	for _, m := range fenced {
+		if m.fenced {
+			fencedSites = append(fencedSites, m.Site)
+		}
+	}
 	// The keeper is first in the order below, so its release has returned
 	// before any other member is logged as left fenced beside it. A
 	// release that did not confirm the unfence gave nobody writes (Sol-9):
@@ -974,7 +991,7 @@ func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candid
 		// Logged by the release; the refusal names the member whose
 		// catch-up failed. releaseFence returns cause itself only when it
 		// unfenced the member.
-		keepsReleased = f.releaseMember(ctx, candidateSite, m, m.held, cause, opts) == cause
+		keepsReleased = f.releaseMember(ctx, candidateSite, m, m.held, cause, opts, fencedSites) == cause
 	}
 	if refused.wasWritable && keeps != refused {
 		f.logLeftFencedBesideAnother(candidateSite, refused.Site, keeps.Site, keepsReleased, cause)
@@ -987,7 +1004,7 @@ func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candid
 		e.OldPrimary, e.Err = OldPrimaryLeftFenced, cause
 		return e
 	}
-	released := f.releaseMember(ctx, candidateSite, refused, held, cause, opts)
+	released := f.releaseMember(ctx, candidateSite, refused, held, cause, opts, fencedSites)
 	e.Err = released
 	if released == cause {
 		e.OldPrimary = OldPrimaryUnfenced
@@ -1008,7 +1025,7 @@ func (f *FailoverController) logLeftFencedBesideAnother(candidateSite, site, kee
 
 // releaseMember lifts the fence this failover set on member m, on the
 // server it fenced (releaseFence).
-func (f *FailoverController) releaseMember(ctx context.Context, candidateSite string, m *fencedOldPrimary, held mysql.GTIDSet, cause error, opts FailoverOptions) error {
+func (f *FailoverController) releaseMember(ctx context.Context, candidateSite string, m *fencedOldPrimary, held mysql.GTIDSet, cause error, opts FailoverOptions, fencedSites []string) error {
 	if held == nil {
 		held = mysql.GTIDSet{}
 	}
@@ -1017,5 +1034,9 @@ func (f *FailoverController) releaseMember(ctx context.Context, candidateSite st
 	if opts.BeforeOldPrimaryRelease != nil {
 		before = func() { opts.BeforeOldPrimaryRelease(m.Site) }
 	}
-	return f.releaseFence(ctx, handoffRollbackTimeout, emergencyFenceRelease, candidateSite, m.Site, m.Checker, m.id, held, cause, before)
+	var blockedBy func(context.Context) string
+	if opts.WritableElsewhere != nil {
+		blockedBy = func(context.Context) string { return opts.WritableElsewhere(m.Site, fencedSites) }
+	}
+	return f.releaseFenceUnless(ctx, handoffRollbackTimeout, emergencyFenceRelease, candidateSite, m.Site, m.Checker, m.id, held, cause, before, blockedBy)
 }

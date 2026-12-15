@@ -91,14 +91,15 @@ func (u *UpdateController) SetReplicaStartGate(gate func(site string, start func
 
 // HandoffHooks are the topology manager's hooks into a maintenance handoff
 // from source (HandoffOptions.SourceFenced, AfterSourceRelease,
-// LeaveSourceHeld, SourceClearsSettledAt and ObservePromoted, with the
-// sites named).
+// LeaveSourceHeld, SourceClearsSettledAt, ObservePromoted and
+// WritableElsewhere, with the sites named).
 type HandoffHooks struct {
 	SourceFenced          func(source string)
 	AfterSourceRelease    func(source string)
 	LeaveSourceHeld       func(source string)
 	SourceClearsSettledAt func(source string) time.Time
 	ObservePromoted       func(site string, probe mysql.IdentityProbe, start, end time.Time)
+	WritableElsewhere     func(source string) string
 }
 
 // SetHandoffHooks installs the topology manager's handoff hooks. Call
@@ -861,6 +862,9 @@ func (u *UpdateController) withHandoffHooks(opts HandoffOptions, source, candida
 	}
 	if h.ObservePromoted != nil && opts.ObservePromoted == nil {
 		opts.ObservePromoted = func(probe mysql.IdentityProbe, start, end time.Time) { h.ObservePromoted(candidate, probe, start, end) }
+	}
+	if h.WritableElsewhere != nil && opts.WritableElsewhere == nil {
+		opts.WritableElsewhere = func() string { return h.WritableElsewhere(source) }
 	}
 	return opts
 }

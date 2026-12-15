@@ -699,6 +699,12 @@ type TopologyManager struct {
 	// protected by mu.
 	lastPrimarySite string
 	lastPrimaryPod  string
+	// lastPrimaryAt is when lastPrimarySite became that site: observed by
+	// this manager, or status.fenceGate.lastPrimary.observedAt restored.
+	// A planned run does not name its fenced source for the re-assert
+	// over a primary observed after the run started
+	// (plannedNamingSupersededLocked). Protected by mu.
+	lastPrimaryAt time.Time
 
 	primaryObservationMu       sync.Mutex
 	awaitingPrimaryObservation bool
@@ -1625,6 +1631,9 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 			},
 			SourceClearsSettledAt: tm.sourceClearsSettledAt,
 			ObservePromoted:       tm.notePromotionConfirmed,
+			WritableElsewhere: func(source string) string {
+				return tm.writableElsewhereText(source)
+			},
 		})
 	}
 	return tm
@@ -4294,6 +4303,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				},
 				BeforeOldPrimaryRelease: func(site string) {
 					tm.withdrawDemotion(site, "the failover was refused and the old primary keeps its writes")
+				},
+				WritableElsewhere: func(site string, fenced []string) string {
+					return tm.writableElsewhereText(site, fenced...)
 				},
 			})
 		if refusal := (*CandidateNotCaughtUpError)(nil); errors.As(err, &refusal) {
@@ -7903,6 +7915,14 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	if tm.simYield != nil {
 		tm.simYield(YieldPromotionClaimedForSim + ":" + target)
 	}
+	// The lift is a write grant: the peers were read above, and an
+	// observation since that one of them turned writable (a sidecar's
+	// report or relay, write_grant_evidence.go) defers it. Not stamped:
+	// nothing was sent.
+	if others := tm.writableElsewhere(target); len(others) > 0 {
+		tm.logReassertWritableDeferred(target, others)
+		return false
+	}
 
 	// Stamp the attempt before mutating MySQL so failures are also
 	// rate-limited by the cooldown instead of retried at poll frequency.
@@ -7944,6 +7964,17 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	}
 	if tm.simYield != nil {
 		tm.simYield(YieldPromotionMidForSim + ":" + target)
+	}
+	// read_only=OFF is the grant itself (the target takes no application
+	// write at read_only=ON): checked again right before it. Deferred,
+	// the target goes back behind super_read_only.
+	if others := tm.writableElsewhere(target); len(others) > 0 {
+		if err := tsess.SetSuperReadOnly(ctx, true); err != nil {
+			tm.logger.Error("primary re-assert: failed to restore super_read_only after deferring the lift", "site", target, "error", err)
+		}
+		tm.unnameReassertTarget(target)
+		tm.logReassertWritableDeferred(target, others)
+		return true
 	}
 	if err := tsess.SetReadOnly(ctx, false); err != nil {
 		tm.logger.Error("primary re-assert: failed to clear read_only", "site", target, "error", err)
