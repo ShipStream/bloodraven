@@ -127,8 +127,23 @@ func clearFailoverHistoryStatus(ctx context.Context, env *runner.Env) error {
 	if err != nil {
 		return err
 	}
-	if err := brcontroller.ClearFailoverState(ctx, env.Kube.Controller, types.NamespacedName{Namespace: env.Namespace, Name: env.FG}); err != nil {
+	nn := types.NamespacedName{Namespace: env.Namespace, Name: env.FG}
+	if err := brcontroller.ClearFailoverState(ctx, env.Kube.Controller, nn); err != nil {
 		return fmt.Errorf("clear out-of-band failover history: %w", err)
+	}
+	// A finished planned switchover (an earlier scenario's) is history too:
+	// the restarted operator re-applies its durable Succeeded record as the
+	// failover record (applyPlannedPromotionLocked), and the split brain is
+	// then resolved as "the returning old primary is fenced" in favour of
+	// that run's target, not by the policy this scenario tests. Clear it as
+	// the playground reset does; a run that has not finished means the
+	// baseline is not quiet, so refuse rather than tear it down.
+	if pf := mfg.Status.PlannedFailover; pf != nil &&
+		pf.Phase != v1beta1.PlannedFailoverPhaseSucceeded && pf.Phase != v1beta1.PlannedFailoverPhaseFailed {
+		return fmt.Errorf("a planned failover is still in phase %s; the scenario needs a group with no running switchover", pf.Phase)
+	}
+	if err := brcontroller.ClearPlannedFailoverAnnotations(ctx, env.Kube.Controller, nn); err != nil {
+		return fmt.Errorf("clear planned-failover annotations: %w", err)
 	}
 	// The failover record is one status field, status.lastFailover
 	// {time, target, promotionGtidExecuted}. The fence gate's
@@ -140,6 +155,9 @@ func clearFailoverHistoryStatus(ctx context.Context, env *runner.Env) error {
 	var ops []pgkube.JSONPatchOp
 	if mfg.Status.LastFailover != nil {
 		ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/lastFailover"})
+	}
+	if mfg.Status.PlannedFailover != nil {
+		ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/plannedFailover"})
 	}
 	if fg := mfg.Status.FenceGate; fg != nil && fg.LastPrimary != nil {
 		ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/fenceGate/lastPrimary"})
