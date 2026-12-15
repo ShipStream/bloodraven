@@ -169,9 +169,15 @@ func (r *MysqlFailoverGroupReconciler) reconcileEncryptionAtRest(
 	// holds for a missing InnoDB master key, and replicas being rotated.
 	// The topology manager serves them.
 	var pass keyringPass
+	// The phase each site had when the pass read it. Transitions are
+	// announced (log, Event, gauges) only from what the status write
+	// commits: a pass whose write is refused (an admission withdrawn
+	// because its request was removed, a status that moved) announces
+	// nothing.
+	phaseBefore := make(map[string]v1beta1.SiteKeyringPhase, len(st.Sites))
 	for i := range st.Sites {
 		site := &st.Sites[i]
-		before := *site
+		phaseBefore[site.Name] = site.Phase
 
 		wantRequeue, err := r.reconcileSiteKeyring(ctx, fg, site, store, fetch, rotateTarget, &rotation, &pass)
 		// A rotation consumes its request once it is proven settled, on
@@ -190,14 +196,6 @@ func (r *MysqlFailoverGroupReconciler) reconcileEncryptionAtRest(
 		if wantRequeue {
 			requeue = encryptionRequeue
 		}
-		if before.Phase != site.Phase {
-			logger.Info("keyring phase transition",
-				"site", site.Name, "from", before.Phase, "to", site.Phase,
-				"reason", site.UnsealReason, "version", site.KeyringVersion)
-			r.Recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventKeyringPhaseChanged,
-				"site %s keyring %s -> %s (%s)", site.Name, before.Phase, site.Phase, site.Message)
-		}
-		publishKeyringMetrics(fg.Namespace, fg.Name, site)
 	}
 	// The full set, every pass: a site that got its key, whose rotation
 	// is settled, that was sealed or left the spec is withdrawn. A pass
@@ -223,6 +221,21 @@ func (r *MysqlFailoverGroupReconciler) reconcileEncryptionAtRest(
 	}
 	persisted = true
 	fg.Status.EncryptionAtRest = written
+	var committed []v1beta1.SiteEncryptionStatus
+	if written != nil {
+		committed = written.Sites
+	}
+	for i := range committed {
+		site := &committed[i]
+		if from, ok := phaseBefore[site.Name]; ok && from != site.Phase {
+			logger.Info("keyring phase transition",
+				"site", site.Name, "from", from, "to", site.Phase,
+				"reason", site.UnsealReason, "version", site.KeyringVersion)
+			r.Recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventKeyringPhaseChanged,
+				"site %s keyring %s -> %s (%s)", site.Name, from, site.Phase, site.Message)
+		}
+		publishKeyringMetrics(fg.Namespace, fg.Name, site)
+	}
 	if note := pitrArchivePlainNote(fg); note != "" && !noted {
 		// After the write: a pass that is discarded raises nothing, and
 		// the next one still finds the condition without the note.

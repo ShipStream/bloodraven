@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -870,5 +871,94 @@ func TestDeletedGroupCleanupSparesAnotherIncarnationBetweenManagers(t *testing.T
 	<-done
 	if n := followerKeySeries(t, nn.Namespace, nn.Name); n != 3 {
 		t.Fatalf("the new incarnation's series: %d left, want 3", n)
+	}
+}
+
+// A retired manager that left the retiring list (its Run returned) but
+// whose detached work is not joined yet is still waited for by the
+// deleted group's cleanup: a rotation section of it can still record an
+// outcome (R4-3).
+func TestDeletedGroupManagersIncludeUnjoinedOnes(t *testing.T) {
+	r, _, fg, _ := lifecycleRunner(t)
+	nn := FailoverGroupNamespacedName(fg)
+	if err := r.startManager(context.Background(), fg, mustTopologyConfig(fg), nil); err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+	r.mu.RLock()
+	mt := r.managers[nn]
+	r.mu.RUnlock()
+	mt.tm.detachedWork.Add(1) // detached work still running: not joined
+	defer mt.tm.detachedWork.Done()
+	retireWithoutReplacement(t, r, nn)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		r.mu.RLock()
+		left := len(r.retiring[nn]) == 0
+		r.mu.RUnlock()
+		if left {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("setup: the retired manager never left the retiring list")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	r.mu.Lock()
+	delete(r.retiredTopologyState, nn) // as sync does for a deleted group
+	got := r.deletedGroupManagersLocked(nn)
+	r.mu.Unlock()
+	if !slices.Contains(got, mt) {
+		t.Fatalf("deleted group managers = %v, want the unjoined manager included", got)
+	}
+}
+
+// Registering a manager keeps other incarnations' stored sets, which may
+// be a newer object's published while it was starting; it drops only the
+// set of the incarnation it replaces (R4-4).
+func TestRegistrationKeepsANewerIncarnationsRequests(t *testing.T) {
+	r, _, fg, _ := lifecycleRunner(t)
+	nn := FailoverGroupNamespacedName(fg)
+	ctx := context.Background()
+	cfg := mustTopologyConfig(fg)
+	rotate := []followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}}
+	create := []followerKeyRequest{{Site: "dc2", Kind: followerKeyCreate}}
+	request := func() (followerKeyRequest, bool) {
+		mt := registeredManager(r, nn)
+		mt.tm.mu.RLock()
+		defer mt.tm.mu.RUnlock()
+		req, ok := mt.tm.followerMasterKey.requests["dc2"]
+		return req, ok
+	}
+	stored := func() followerKeyRequestSets {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		return maps.Clone(r.followerKeyRequests[nn])
+	}
+
+	r.SetFollowerKeyRequests(nn, "uid-a", rotate)
+	r.SetFollowerKeyRequests(nn, "uid-b", create) // a newer object, published meanwhile
+	a := fg.DeepCopy()
+	a.UID = "uid-a"
+	if err := r.startManager(ctx, a, cfg, nil); err != nil {
+		t.Fatalf("start A: %v", err)
+	}
+	if req, ok := request(); !ok || req.Kind != followerKeyRotate {
+		t.Fatalf("A's manager request = %+v (%v), want A's rotation", req, ok)
+	}
+	if sets := stored(); len(sets["uid-b"]) != 1 {
+		t.Fatalf("registering A dropped B's stored set: %+v", sets)
+	}
+
+	retireWithoutReplacement(t, r, nn)
+	b := fg.DeepCopy()
+	b.UID = "uid-b"
+	if err := r.startManager(ctx, b, cfg, nil); err != nil {
+		t.Fatalf("start B: %v", err)
+	}
+	if req, ok := request(); !ok || req.Kind != followerKeyCreate {
+		t.Fatalf("B's manager request = %+v (%v), want B's creation", req, ok)
+	}
+	if sets := stored(); len(sets) != 1 || len(sets["uid-b"]) != 1 {
+		t.Fatalf("stored sets after B registered = %+v, want only B's (A's replaced)", sets)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,6 +19,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/metrics"
+	"github.com/shipstream/bloodraven/internal/metrics/labels"
 	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 )
 
@@ -773,6 +776,10 @@ func TestReconcileEncryption_RebindIsNotProvenOnAStaleSettlement(t *testing.T) {
 // is safe (R3-1).
 func TestReconcileEncryption_RequestRemovedBeforeTheAdmissionIsWritten(t *testing.T) {
 	f := newRotationFixture(t)
+	rec := record.NewFakeRecorder(20)
+	f.r.Recorder = rec
+	metrics.DeleteKeyringSiteMetrics(f.fg.Namespace, f.fg.Name, "dc2")
+	t.Cleanup(func() { metrics.DeleteKeyringSiteMetrics(f.fg.Namespace, f.fg.Name, "dc2") })
 	stale := f.fg.DeepCopy() // the pass's view: the request
 	var latest v1beta1.MysqlFailoverGroup
 	if err := f.c.Get(context.Background(), client.ObjectKeyFromObject(f.fg), &latest); err != nil {
@@ -801,6 +808,15 @@ func TestReconcileEncryption_RequestRemovedBeforeTheAdmissionIsWritten(t *testin
 	f.tm.mu.RUnlock()
 	if blocked {
 		t.Fatal("the withdrawn admission still blocks the site's promotion")
+	}
+	// Nothing that was not committed is announced (R4-5).
+	for len(rec.Events) > 0 {
+		if e := <-rec.Events; strings.Contains(e, v1beta1.EventKeyringPhaseChanged) {
+			t.Fatalf("the withdrawn admission announced a phase change: %s", e)
+		}
+	}
+	if got := testutil.ToFloat64(metrics.KeyringPhase.WithLabelValues(f.fg.Namespace, f.fg.Name, "dc2", labels.KeyringPhase(v1beta1.KeyringPhaseUnsealed))); got != 0 {
+		t.Fatalf("keyring phase gauge for Unsealed = %v after the withdrawn admission, want 0", got)
 	}
 }
 

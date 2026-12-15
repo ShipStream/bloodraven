@@ -124,19 +124,83 @@ func TestS48SidecarRestartConfirmed(t *testing.T) {
 	}
 }
 
-// A key outside the baseline, read right after the kill, means the
-// operator's rotation started first (R3-3).
+// A key outside the baseline, read once the sidecar restart is seen,
+// means the operator's rotation started first (R3-3).
 func TestS48NewOwnKeys(t *testing.T) {
 	key := func(id int) string { return fmt.Sprintf("INNODBKey-3e11fa47-71ca-11e1-9e33-c80aa9429562-%d", id) }
 	baseline := []string{key(1)}
-	if got := s48NewOwnKeys("", baseline); got != nil {
+	if got := s48NewOwnKeys(nil, baseline); got != nil {
 		t.Fatalf("no keys: %v", got)
 	}
-	if got := s48NewOwnKeys(key(1), baseline); got != nil {
+	if got := s48NewOwnKeys([]string{key(1)}, baseline); got != nil {
 		t.Fatalf("baseline only: %v", got)
 	}
-	if got := s48NewOwnKeys(key(1)+","+key(2), baseline); len(got) != 1 || got[0] != key(2) {
+	if got := s48NewOwnKeys([]string{key(1), key(2)}, baseline); len(got) != 1 || got[0] != key(2) {
 		t.Fatalf("rotation started: %v", got)
+	}
+}
+
+// s48FakeKeyRows serves KEY_ID rows.
+type s48FakeKeyRows struct {
+	ids []string
+	i   int
+}
+
+func (r *s48FakeKeyRows) Next() bool { r.i++; return r.i <= len(r.ids) }
+func (r *s48FakeKeyRows) Scan(dest ...any) error {
+	*(dest[0].(*string)) = r.ids[r.i-1]
+	return nil
+}
+func (r *s48FakeKeyRows) Err() error { return nil }
+
+// The keys are read one row each, never through a GROUP_CONCAT that
+// group_concat_max_len (1024 bytes by default) would cut: a key past that
+// length still counts as the rotation's (R4-2).
+func TestS48OwnKeysReadEveryRow(t *testing.T) {
+	if strings.Contains(strings.ToUpper(s48OwnKeysQuery), "GROUP_CONCAT") {
+		t.Fatal("the key query aggregates; a long result is cut silently")
+	}
+	var ids []string
+	total := 0
+	for i := 1; total <= 2048; i++ {
+		id := fmt.Sprintf("INNODBKey-3e11fa47-71ca-11e1-9e33-c80aa9429562-%d", i)
+		ids = append(ids, id)
+		total += len(id) + 1
+	}
+	got, err := s48ScanKeys(&s48FakeKeyRows{ids: ids})
+	if err != nil || len(got) != len(ids) {
+		t.Fatalf("scanned %d of %d keys (%v)", len(got), len(ids), err)
+	}
+	last := ids[len(ids)-1]
+	if newKeys := s48NewOwnKeys(got, ids[:len(ids)-1]); len(newKeys) != 1 || newKeys[0] != last {
+		t.Fatalf("the key past 1024 aggregate bytes was not seen: %v", newKeys)
+	}
+}
+
+// A fast rotation that moved past Unsealed before its writable pod was
+// reached is an outrun round, not a failure (R4-1).
+func TestS48RotationPastUnsealed(t *testing.T) {
+	mfg := &v1beta1.MysqlFailoverGroup{}
+	for _, tc := range []struct {
+		phase   v1beta1.SiteKeyringPhase
+		reason  v1beta1.KeyringUnsealReason
+		version int32
+		want    bool
+	}{
+		{v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonRotation, 3, false},
+		{v1beta1.KeyringPhaseEscrowed, v1beta1.UnsealReasonRotation, 4, true},
+		{v1beta1.KeyringPhaseSealed, "", 3, false},
+		{v1beta1.KeyringPhaseSealed, "", 4, true},
+	} {
+		mfg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{{
+			Name: "pdx", Phase: tc.phase, UnsealReason: tc.reason, KeyringVersion: tc.version,
+		}}}
+		if got := s48RotationPastUnsealed(mfg, "pdx", 3); got != tc.want {
+			t.Errorf("%s/%s v%d: past Unsealed = %v, want %v", tc.phase, tc.reason, tc.version, got, tc.want)
+		}
+	}
+	if s48RotationPastUnsealed(mfg, "sea", 3) {
+		t.Error("a site without status is past Unsealed")
 	}
 }
 

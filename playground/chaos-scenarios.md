@@ -1306,17 +1306,19 @@ primary is refused with a `KeyringRotationRejected` event.
    to 30 seconds after it. The restarted sidecar's safety net fences the
    running mysqld, which made the sidecar's own rotation fail with
    `ERROR 1290` before #393. The rotation must complete anyway. The
-   injection counts only when the replica holds no key outside the
-   rotation's baseline right after the kill (the operator's rotation had
-   not started; a rotation stores its key when it starts) and the same
-   pod's sidecar is then seen restarting with the same mysqld (mysql
-   container ID and restart count unchanged). Otherwise the rotation runs
-   to `Sealed` and another one is requested, up to three; a scenario
-   that never landed the injection fails, and one whose mysqld restarted
-   fails at once. The fence is sampled on that pod only, from just before
-   the injection until the site is sealed, and must read `1` at least
-   once (the operator lifts it only for the rotation statement); a run
-   without a single sample fails too. After the re-seal, the new escrow must hold an
+   injection counts only when the same pod's sidecar is seen restarting
+   with the same mysqld (mysql container ID and restart count unchanged)
+   and the replica then still holds no key outside the rotation's
+   baseline (read row by row: the operator's rotation had not started; a
+   rotation stores its key when it starts). A rotation that outran the
+   injection (it moved past `Unsealed`, or its seal roll replaced the
+   writable pod, before the restart was seen) runs to `Sealed` and
+   another one is requested, up to three; a scenario that never landed
+   the injection fails, and one whose mysqld restarted fails at once. In
+   the round that landed it, the fence is sampled on that pod only, from
+   just before the injection until the site is sealed, and must read `1`
+   at least once (the operator lifts it only for the rotation statement);
+   a round without a single sample fails too. After the re-seal, the new escrow must hold an
    `INNODBKey-<server_uuid>-<id>` of the replica that the pre-rotation
    escrow lacks, the replica must read `super_read_only=1`, and its
    `gtid_executed` must be a subset of the primary's (the rotation runs

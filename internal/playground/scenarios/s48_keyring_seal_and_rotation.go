@@ -442,7 +442,7 @@ func s48RotateReplica(state *s48RunState) runner.Step {
 // injects the sidecar-only restart there (s48Inject), and waits for the
 // re-seal on a new escrow version while it samples that pod's fence.
 // injected reports whether the restart landed before the operator's
-// rotation; the fence assertion holds either way.
+// rotation; the fence assertion is required of that round.
 func s48RotateOnce(ctx context.Context, env *runner.Env, state *s48RunState) (injected bool, err error) {
 	mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
 	if err != nil {
@@ -468,18 +468,26 @@ func s48RotateOnce(ctx context.Context, env *runner.Env, state *s48RunState) (in
 	}
 	state.rotated = true
 
-	pod, db, err := s48WaitWritablePodServing(ctx, env, state.replicaSite, string(sealedPod.UID))
+	pod, db, outran, err := s48WaitWritablePodServing(ctx, env, state, string(sealedPod.UID))
 	if err != nil {
 		return false, err
 	}
 	sampler := &s48FenceSampler{pod: pod, db: db}
 	defer sampler.close()
-	sampler.sample(ctx)
-	if sampler.db == nil {
-		return false, fmt.Errorf("lost the connection to %s before the injection: %w", pod.Name, sampler.lastErr)
-	}
-	if injected, err = s48Inject(ctx, env, state, pod, sampler.db, sampler); err != nil {
-		return false, err
+	switch {
+	case outran:
+		env.Logger.Warn("the rotation moved past Unsealed before its writable pod was reached; another rotation injects it",
+			"site", state.replicaSite)
+	default:
+		sampler.sample(ctx)
+		if sampler.db == nil && s48PodGone(ctx, env, state.replicaSite, pod) {
+			env.Logger.Warn("the writable pod was replaced before the injection; another rotation injects it",
+				"site", state.replicaSite, "pod", pod.Name)
+			break
+		}
+		if injected, err = s48Inject(ctx, env, state, pod, sampler); err != nil {
+			return false, err
+		}
 	}
 
 	// Unsealed is transient — MySQL has to rotate, the sidecar has to
@@ -507,10 +515,15 @@ func s48RotateOnce(ctx context.Context, env *runner.Env, state *s48RunState) (in
 		}); err != nil {
 		return false, fmt.Errorf("waiting for the replica to re-seal after rotation: %w", err)
 	}
+	if !injected {
+		// A round the operator outran proves nothing about the fence; the
+		// next one is judged.
+		return false, nil
+	}
 	if err := sampler.verdict(state.replicaSite); err != nil {
 		return false, err
 	}
-	return injected, nil
+	return true, nil
 }
 
 // s48VerifyNewEscrowVersion confirms the rotation produced a new

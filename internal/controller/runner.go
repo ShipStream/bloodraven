@@ -2307,6 +2307,7 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 	pending := r.pendingKeyringRotationReservations(nn)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	replacedIncarnation := r.incarnations[nn]
 	r.adoptIncarnationLocked(nn, mt.uid)
 	w := ManagerWiring{
 		Slot:                   r.slotLocked(nn),
@@ -2345,14 +2346,14 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 	// manager's: the new object's encryption pass publishes its own.
 	reqs, _ := r.followerKeyRequests[nn].forIncarnation(mt.uid)
 	mt.tm.SetFollowerKeyRequests(reqs)
-	if mt.uid != "" {
-		// Other incarnations' sets belong to objects that are gone.
+	if replacedIncarnation != "" && replacedIncarnation != mt.uid {
+		// The incarnation this manager replaces is gone, and so is its
+		// set. A set of any other UID stays: it may be a newer object's,
+		// published while this manager was starting (its own manager then
+		// replaces this one and takes it). The group's deletion drops
+		// whatever is left.
 		if sets := r.followerKeyRequests[nn]; sets != nil {
-			for uid := range sets {
-				if uid != mt.uid {
-					delete(sets, uid)
-				}
-			}
+			delete(sets, replacedIncarnation)
 			r.storeFollowerKeyRequestSetsLocked(nn, sets)
 		}
 	}
@@ -2527,13 +2528,22 @@ func clearManagedSiteGauges(tm *TopologyManager) {
 
 // deletedGroupManagersLocked returns the managers of nn, a group being
 // deleted, that may still record follower key outcomes: its retiring
-// ones (a manager retired a moment ago among them) and the last retired
-// one the runner keeps for a replacement (retiredTopologyState), once
-// each. Must hold r.mu.
+// ones (a manager retired a moment ago among them), the last retired one
+// the runner keeps for a replacement (retiredTopologyState), and any
+// retired one whose work is not joined yet (unjoined), once each. Must
+// hold r.mu.
 func (r *TopologyManagerRunner) deletedGroupManagersLocked(nn types.NamespacedName) []*managedTopology {
 	managers := slices.Clone(r.retiring[nn])
 	if old := r.retiredTopologyState[nn]; old != nil && !slices.Contains(managers, old) {
 		managers = append(managers, old)
+	}
+	// Retired managers whose work has not been joined yet: one dropped
+	// from retiring (its Run returned) can still have a rotation section
+	// recording its outcome.
+	for mt := range r.unjoined {
+		if mt.tm != nil && mt.tm.cfg.Namespace == nn.Namespace && mt.tm.cfg.Name == nn.Name && !slices.Contains(managers, mt) {
+			managers = append(managers, mt)
+		}
 	}
 	return managers
 }
