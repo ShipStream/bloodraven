@@ -92,6 +92,41 @@ func TestS48RotationPastUnsealed(t *testing.T) {
 	}
 }
 
+// The injection acts only on a pod that runs both containers and is not
+// Ready yet: the operator requests the rotation only once the pod is
+// Ready (R2-4).
+func TestS48InjectionWindowHelpers(t *testing.T) {
+	pod := &corev1.Pod{}
+	if s48PodReady(pod) || s48ContainerRunning(pod, "mysql") {
+		t.Fatal("an empty pod is neither Ready nor running")
+	}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "mysql", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+		{Name: "sidecar", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}},
+	}
+	if !s48ContainerRunning(pod, "mysql") || s48ContainerRunning(pod, "sidecar") {
+		t.Fatal("container states misread")
+	}
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	if !s48PodReady(pod) {
+		t.Fatal("a Ready pod is not Ready")
+	}
+}
+
+// A sampler without a sample fails the fence assertion instead of passing
+// it, and one that only read the fence down fails it too (R2-4).
+func TestS48FenceSamplerVerdict(t *testing.T) {
+	if err := (&s48FenceSampler{}).verdict("pdx"); err == nil {
+		t.Fatal("a sampler with no sample proved the fence")
+	}
+	if err := (&s48FenceSampler{samples: 3}).verdict("pdx"); err == nil {
+		t.Fatal("a fence never read ON passed")
+	}
+	if err := (&s48FenceSampler{samples: 3, fenced: 1}).verdict("pdx"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestS52RequireHealthyPrimaryNote(t *testing.T) {
 	mfg := &v1beta1.MysqlFailoverGroup{}
 	mfg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{{

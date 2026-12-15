@@ -410,90 +410,104 @@ func s48ClearRotateAnnotation(ctx context.Context, env *runner.Env, state *s48Ru
 }
 
 // s48RotateReplica drives the supported rotation path and waits for the
-// site to come back sealed against a NEW escrow version.
+// site to come back sealed against a NEW escrow version. The sidecar-only
+// restart must be injected before the operator's rotation can run; a
+// rotation whose pod was Ready first is followed by another, up to
+// s48InjectionAttempts, and a scenario that never injected it fails.
 func s48RotateReplica(state *s48RunState) runner.Step {
 	return runner.Step{
 		Phase: runner.PhaseInject,
 		Name:  "rotate the replica's master key and wait for it to re-seal",
 		Do: func(ctx context.Context, env *runner.Env) error {
-			mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
-			if err != nil {
-				return err
+			for attempt := 1; attempt <= s48InjectionAttempts; attempt++ {
+				injected, err := s48RotateOnce(ctx, env, state)
+				if err != nil {
+					return err
+				}
+				if injected {
+					return nil
+				}
+				env.Logger.Warn("rotation done without the sidecar-only restart injected; rotating again",
+					"site", state.replicaSite, "attempt", attempt)
 			}
-			before := mfg.Status.EncryptionAtRest.SiteEncryptionStatusByName(state.replicaSite)
-			if before == nil || before.Phase != v1beta1.KeyringPhaseSealed {
-				return fmt.Errorf("replica %s is not sealed before rotation: %+v", state.replicaSite, before)
-			}
-			state.sealedSecret = before.KeyringSecret
-			state.sealedVersion = before.KeyringVersion
-			if state.baselineKeys, err = s48EscrowInnoDBKeys(ctx, env, before.KeyringSecret); err != nil {
-				return err
-			}
-			sealedPod, err := env.Kube.GetSiteMysqlPod(ctx, env.Namespace, env.FG, state.replicaSite)
-			if err != nil {
-				return err
-			}
-
-			if err := env.Kube.AnnotateMFGNamed(ctx, env.Namespace, env.FG,
-				v1beta1.RotateKeyringAnnotation, state.replicaSite); err != nil {
-				return fmt.Errorf("annotate for replica rotation: %w", err)
-			}
-			state.rotated = true
-
-			// Once the unseal roll is ready, restart the sidecar alone:
-			// its safety net fences the running mysqld, which is what
-			// made the sidecar's own rotation fail before #393. The
-			// operator's rotation must complete anyway. The fence is
-			// sampled from before the injection on, so a rotation that
-			// is quick enough to seal while the sidecar restarts still
-			// leaves samples.
-			unsealedPod, err := s48WaitRolledPod(ctx, env, state.replicaSite, string(sealedPod.UID))
-			if err != nil {
-				return err
-			}
-			sampler := &s48FenceSampler{}
-			if db, err := pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, state.replicaSite, env.Creds); err == nil {
-				sampler.db = db
-			} else {
-				env.Logger.Warn("cannot sample the rotating replica's fence", "site", state.replicaSite, "error", err)
-			}
-			defer sampler.close()
-			sampler.sample(ctx)
-			if _, err := s48RestartSidecarOnly(ctx, env, state, unsealedPod, sampler); err != nil {
-				return err
-			}
-
-			// Unsealed is transient — MySQL has to rotate, the sidecar
-			// has to escrow and the pod has to roll again — so wait for
-			// the terminal state, sampling the replica's fence while it
-			// is not sealed yet.
-			if _, err := env.Wait.UntilCR(ctx, env.Namespace,
-				fmt.Sprintf("replica %s re-sealed on a new keyring version", state.replicaSite),
-				func(m *v1beta1.MysqlFailoverGroup) (bool, string, error) {
-					if m.Status.EncryptionAtRest == nil {
-						return false, "status.encryptionAtRest not populated", nil
-					}
-					s := m.Status.EncryptionAtRest.SiteEncryptionStatusByName(state.replicaSite)
-					if s == nil {
-						return false, "no status entry for " + state.replicaSite, nil
-					}
-					if s.Phase != v1beta1.KeyringPhaseSealed {
-						sampler.sample(ctx)
-						return false, fmt.Sprintf("phase=%s (%s)", s.Phase, s.Message), nil
-					}
-					if s.KeyringVersion <= state.sealedVersion {
-						return false, fmt.Sprintf("still on escrow v%d", s.KeyringVersion), nil
-					}
-					return true, "", nil
-				}); err != nil {
-				return fmt.Errorf("waiting for the replica to re-seal after rotation: %w", err)
-			}
-			if sampler.db != nil && sampler.fenced == 0 {
-				return fmt.Errorf("replica %s never read super_read_only=1 while it was rotating (%d samples)", state.replicaSite, sampler.samples)
-			}
-			return nil
+			return fmt.Errorf("the sidecar-only restart of %s was never injected before the operator's rotation in %d rotations",
+				state.replicaSite, s48InjectionAttempts)
 		},
 	}
+}
+
+// s48RotateOnce runs one rotation of the replica: it records what the
+// verification compares against, requests the rotation, injects the
+// sidecar-only restart before the unseal roll's pod is Ready
+// (s48InjectBeforeReady), and waits for the re-seal on a new escrow
+// version while it samples the replica's fence. injected reports whether
+// the restart was injected; the fence assertion holds either way.
+func s48RotateOnce(ctx context.Context, env *runner.Env, state *s48RunState) (injected bool, err error) {
+	mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+	if err != nil {
+		return false, err
+	}
+	before := mfg.Status.EncryptionAtRest.SiteEncryptionStatusByName(state.replicaSite)
+	if before == nil || before.Phase != v1beta1.KeyringPhaseSealed {
+		return false, fmt.Errorf("replica %s is not sealed before rotation: %+v", state.replicaSite, before)
+	}
+	state.sealedSecret = before.KeyringSecret
+	state.sealedVersion = before.KeyringVersion
+	if state.baselineKeys, err = s48EscrowInnoDBKeys(ctx, env, before.KeyringSecret); err != nil {
+		return false, err
+	}
+	sealedPod, err := env.Kube.GetSiteMysqlPod(ctx, env.Namespace, env.FG, state.replicaSite)
+	if err != nil {
+		return false, err
+	}
+
+	if err := env.Kube.AnnotateMFGNamed(ctx, env.Namespace, env.FG,
+		v1beta1.RotateKeyringAnnotation, state.replicaSite); err != nil {
+		return false, fmt.Errorf("annotate for replica rotation: %w", err)
+	}
+	state.rotated = true
+
+	sampler := &s48FenceSampler{}
+	defer sampler.close()
+	pod, injected, err := s48InjectBeforeReady(ctx, env, state.replicaSite, string(sealedPod.UID))
+	if err != nil {
+		return false, err
+	}
+	if injected {
+		if err := s48WaitSidecarRestarted(ctx, env, state, pod, sampler); err != nil {
+			return false, err
+		}
+	}
+
+	// Unsealed is transient — MySQL has to rotate, the sidecar has to
+	// escrow and the pod has to roll again — so wait for the terminal
+	// state, sampling the replica's fence while it is not sealed yet.
+	if _, err := env.Wait.UntilCR(ctx, env.Namespace,
+		fmt.Sprintf("replica %s re-sealed on a new keyring version", state.replicaSite),
+		func(m *v1beta1.MysqlFailoverGroup) (bool, string, error) {
+			if m.Status.EncryptionAtRest == nil {
+				return false, "status.encryptionAtRest not populated", nil
+			}
+			s := m.Status.EncryptionAtRest.SiteEncryptionStatusByName(state.replicaSite)
+			if s == nil {
+				return false, "no status entry for " + state.replicaSite, nil
+			}
+			if s.Phase != v1beta1.KeyringPhaseSealed {
+				sampler.ensure(ctx, env, state.replicaSite)
+				sampler.sample(ctx)
+				return false, fmt.Sprintf("phase=%s (%s)", s.Phase, s.Message), nil
+			}
+			if s.KeyringVersion <= state.sealedVersion {
+				return false, fmt.Sprintf("still on escrow v%d", s.KeyringVersion), nil
+			}
+			return true, "", nil
+		}); err != nil {
+		return false, fmt.Errorf("waiting for the replica to re-seal after rotation: %w", err)
+	}
+	if err := sampler.verdict(state.replicaSite); err != nil {
+		return false, err
+	}
+	return injected, nil
 }
 
 // s48VerifyNewEscrowVersion confirms the rotation produced a new

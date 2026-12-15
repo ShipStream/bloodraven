@@ -2161,7 +2161,7 @@ func (r *MysqlFailoverGroupReconciler) guardSiteRoll(ctx context.Context, fg *v1
 		return nil
 	}
 	wctx, cancel := context.WithTimeout(ctx, followerMasterKeyWithdrawTimeout)
-	err := r.Runner.WithdrawFollowerKey(wctx, nn, site)
+	err := r.Runner.WithdrawFollowerKey(wctx, nn, site, r.siteMysqldGoneProbe(running))
 	cancel()
 	if err != nil {
 		return &KeyringRollRefusedError{Site: site, Reason: err.Error()}

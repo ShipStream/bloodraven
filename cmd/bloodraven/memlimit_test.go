@@ -3,13 +3,22 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"math/big"
+	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 // The operator's container memory limit: the chart's downward-API env,
@@ -106,6 +115,32 @@ func TestTenantSnapshotBudgetFlag(t *testing.T) {
 		{"-1", 0, true},
 		{"100m", 0, true},
 		{"lots", 0, true},
+		{"1000m", 1, false},
+		{"1e3", 1000, false},
+		{".5Ki", 512, false},
+		{"5.", 5, false},
+		{"+1Mi", 1 << 20, false},
+		{"0e999999999", 0, false},
+		{"0.00000095367431640625Ti", 1 << 20, false},
+		{"9223372036854775807", math.MaxInt64, false},
+		{"7.999999999999999999132638262011596452794037759304046630859375Ei", math.MaxInt64, false},
+		{"9E", 9e18, false},
+		// ParseQuantity clamps 2^63 bytes and more to MaxInt64.
+		{"8Ei", 0, true},
+		{"100Ei", 0, true},
+		{"9.5E", 0, true},
+		{"1e19", 0, true},
+		{"9223372036854775808", 0, true},
+		{"7.9999999999999999991326382620115964527940377593040466308593751Ei", 0, true},
+		{"1.1Mi", 0, true},
+		{"1500m", 0, true},
+		// ParseQuantity does not return for this one.
+		{"1e-999999999", 0, true},
+		{"1e9999999999", 0, true},
+		{"-0", 0, true},
+		{".", 0, true},
+		{"+", 0, true},
+		{"1KiB", 0, true},
 	} {
 		fs := flag.NewFlagSet("t", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -142,4 +177,187 @@ func TestOperatorMemoryApplyLogs(t *testing.T) {
 			t.Errorf("%s = %v, want %v", k, rec[k], want)
 		}
 	}
+}
+
+// byteQuantityInputs is the curated and generated inputs of the parity
+// tests: every suffix and exponent form, fractions that are and are not a
+// whole number of bytes (long exact binary fractions among them), and
+// values on both sides of MaxInt64.
+func byteQuantityInputs() []string {
+	in := []string{
+		"0", "1", "64Mi", "1.5Gi", "0.5Ki", "1.25Ki", "0.0625Ki", "0.0009765625Mi", "1.50Mi", "1.0Mi", "1.5k", "2.125M",
+		"0.5E", "1.1Mi", "0.1Mi", "1.001Ki", "1.0005k", "0.3Gi", "0.00000095367431640625Ti", "1e3", "1E3", "1e+3",
+		"1e-3", "1000m", "100m", "1n", "1u", "1.5", "1.0", "5.", ".5Ki", "+1Mi", "-1Mi", "-0", ".", "+", "", "Ki",
+		"lots", "1KiB", "1e", "8Ei", "9Ei", "9E", "9.5E", "10E", "1e18", "1e19", "9223372036854775807",
+		"9223372036854775808", "99999999999999999999", "0009223372036854775807", "9223372036854775.807k",
+		"7.999999999999999999132638262011596452794037759304046630859375Ei",
+		"7.9999999999999999991326382620115964527940377593040466308593751Ei",
+		"8388607.9999999999990905052982270717620849609375Ti",
+		"0.999999999999999999132638262011596452794037759304046630859375Ei", "0e999999999", "1e-999999999",
+		"1e999999999", "1e1234567890", " 64Mi ",
+	}
+	rng := rand.New(rand.NewPCG(400, 9))
+	digits := func(n int) string {
+		var b strings.Builder
+		for range n {
+			b.WriteByte(byte('0' + rng.IntN(10)))
+		}
+		return b.String()
+	}
+	suffixes := []string{"", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "n", "u", "m", "k", "M", "G", "T", "P", "E"}
+	for range 1500 {
+		var b strings.Builder
+		if rng.IntN(10) == 0 {
+			b.WriteString("+")
+		}
+		suffix := suffixes[rng.IntN(len(suffixes))]
+		switch rng.IntN(4) {
+		case 0: // short integer
+			b.WriteString(digits(1 + rng.IntN(4)))
+		case 1: // long integer, near and past the limit
+			b.WriteString(digits(15 + rng.IntN(6)))
+		case 2: // random fraction
+			b.WriteString(digits(rng.IntN(3)) + "." + digits(1+rng.IntN(25)))
+		case 3: // an exact binary fraction r/2^j, j up to 64
+			j := 1 + rng.IntN(64)
+			r := new(big.Int).SetUint64(rng.Uint64())
+			r.Lsh(r, 64).Or(r, new(big.Int).SetUint64(rng.Uint64()))
+			r.Mod(r, new(big.Int).Lsh(big.NewInt(1), uint(j)))
+			r.Mul(r, new(big.Int).Exp(big.NewInt(5), big.NewInt(int64(j)), nil))
+			frac := fmt.Sprintf("%0*s", j, r.String())
+			b.WriteString(digits(rng.IntN(3)) + "." + frac)
+			if suffix == "" || !strings.HasSuffix(suffix, "i") {
+				suffix = []string{"Ki", "Mi", "Gi", "Ti", "Pi", "Ei"}[rng.IntN(6)]
+			}
+		}
+		if rng.IntN(5) == 0 {
+			suffix = fmt.Sprintf("e%d", rng.IntN(41)-20)
+		}
+		b.WriteString(suffix)
+		in = append(in, b.String())
+	}
+	return in
+}
+
+// TestParseWholeBytesMatchesKubernetes: the flag's parser agrees with
+// resource.ParseQuantity's exact value (AsDec) wherever ParseQuantity is
+// exact: a quantity it refuses is refused; an accepted one has its value;
+// one refused as not whole has a fraction; one refused as too large is
+// above MaxInt64. The flag is stricter only where the grammar note says
+// (a minus sign, no digit) and where ParseQuantity is not exact (it clamps
+// a binary quantity of 2^63 bytes or more to MaxInt64, and computes 10^n
+// for an exponent of any size, so long exponents are not compared).
+func TestParseWholeBytesMatchesKubernetes(t *testing.T) {
+	maxInt64 := new(big.Rat).SetInt64(math.MaxInt64)
+	for _, v := range byteQuantityInputs() {
+		trimmed := strings.TrimSpace(v)
+		if i := strings.LastIndexAny(trimmed, "eE"); i >= 0 && i < len(trimmed)-1 && len(trimmed)-i > 4 {
+			continue // ParseQuantity computes 10^n
+		}
+		got, err := parseWholeBytes(v)
+		q, qerr := resource.ParseQuantity(trimmed)
+		if qerr != nil {
+			if err == nil {
+				t.Errorf("%q: accepted as %d, ParseQuantity refuses it: %v", v, got, qerr)
+			}
+			continue
+		}
+		exact, ok := new(big.Rat).SetString(q.AsDec().String())
+		if !ok {
+			t.Fatalf("%q: %s", v, q.AsDec())
+		}
+		// ParseQuantity's clamp: a binary quantity reading MaxInt64 may be
+		// any value from 2^63 - 1 bytes up, whole or not.
+		clamped := strings.HasSuffix(trimmed, "i") && exact.Cmp(maxInt64) == 0
+		switch {
+		case err == nil:
+			if exact.Cmp(new(big.Rat).SetInt64(got)) != 0 {
+				t.Errorf("%q: %d, ParseQuantity reads %s", v, got, exact.RatString())
+			}
+		case errors.Is(err, errNotByteQuantity):
+			if !strings.HasPrefix(trimmed, "-") && strings.ContainsAny(trimmed, "0123456789") {
+				t.Errorf("%q: refused as malformed, ParseQuantity reads %s", v, exact.RatString())
+			}
+		case errors.Is(err, errNotWholeBytes):
+			if exact.IsInt() && !clamped {
+				t.Errorf("%q: refused as not whole, ParseQuantity reads %s", v, exact.RatString())
+			}
+		case errors.Is(err, errByteQuantityHuge):
+			if exact.Cmp(maxInt64) < 0 || exact.Cmp(maxInt64) == 0 && !clamped {
+				t.Errorf("%q: refused as too large, ParseQuantity reads %s", v, exact.RatString())
+			}
+		default:
+			t.Errorf("%q: %v", v, err)
+		}
+	}
+}
+
+// TestTenantSnapshotBudgetChartParity (#400): the chart's validation of
+// mysqlDatabase.snapshotMemoryBudget (bloodraven.byteQuantityError in the
+// chart's _helpers.tpl) refuses exactly what this flag refuses, for the
+// same reason, so Helm never installs an operator that exits at flag
+// parsing and never refuses a budget the operator would take. One render
+// of a scratch chart that includes the real helpers judges every input.
+func TestTenantSnapshotBudgetChartParity(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("helm is required for the chart parity test in CI: %v", err)
+		}
+		t.Skip("helm is required for the chart parity test")
+	}
+	helpers, err := os.ReadFile(filepath.Join("..", "..", "charts", "bloodraven", "templates", "_helpers.tpl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	write := func(name, content string) {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inputs := byteQuantityInputs()
+	values, err := json.Marshal(map[string]any{"inputs": inputs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("Chart.yaml", "apiVersion: v2\nname: parity\nversion: 0.0.0\n")
+	write("values.yaml", string(values))
+	write("templates/_helpers.tpl", string(helpers))
+	write("templates/verdicts.yaml", "{{- range $i, $v := .Values.inputs }}\n# {{ $i }}={{ include \"bloodraven.byteQuantityError\" $v }}\n{{- end }}\n")
+	out, err := exec.Command("helm", "template", "parity", dir).CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template: %v\n%s", err, out)
+	}
+	verdicts := map[int]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		var i int
+		var why string
+		if n, _ := fmt.Sscanf(line, "# %d=", &i); n == 1 {
+			_, why, _ = strings.Cut(line, "=")
+			verdicts[i] = why
+		}
+	}
+	if len(verdicts) != len(inputs) {
+		t.Fatalf("%d verdicts for %d inputs:\n%s", len(verdicts), len(inputs), out)
+	}
+	want := map[error]string{
+		errNotByteQuantity:  "must be a byte quantity such as 96Mi",
+		errNotWholeBytes:    "must be a whole number of bytes",
+		errByteQuantityHuge: "must be at most 9223372036854775807 bytes",
+	}
+	accepted := 0
+	for i, v := range inputs {
+		_, err := parseWholeBytes(v)
+		if err == nil {
+			accepted++
+		}
+		if verdicts[i] != want[err] {
+			t.Errorf("%q: chart %q, flag %v", v, verdicts[i], err)
+		}
+	}
+	t.Logf("%d inputs, %d accepted", len(inputs), accepted)
 }

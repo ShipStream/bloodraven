@@ -273,13 +273,17 @@ func (r *TopologyManagerRunner) SetKeyringRotationBlocked(nn types.NamespacedNam
 // unreachable or the object changing under every fence; the first
 // settlement that gets through ends the hold.
 
-// ReserveKeyringRotation admits a rotation for nn's site. The group's
-// running manager decides (see TopologyManager.ReserveKeyringRotation).
-// It is refused, for the caller to retry, while no manager runs (one about
-// to start could not be asked) and while a retiring manager still has an
-// ordered update in flight: that update's handoff re-checked eligibility on
-// the old manager, which a reservation recorded now would never reach.
-func (r *TopologyManagerRunner) ReserveKeyringRotation(nn types.NamespacedName, site string) (bool, string) {
+// ReserveKeyringRotation admits a rotation for nn's site, for the CR
+// incarnation uid. The group's running manager decides (see
+// TopologyManager.ReserveKeyringRotation). It is refused, for the caller
+// to retry, while no manager runs (one about to start could not be
+// asked), while the running manager belongs to another incarnation of the
+// CR (the group was deleted and created again under the same name, and
+// one of the two views is stale; the runner's next sync settles which
+// manager runs), and while a retiring manager still has an ordered update
+// in flight: that update's handoff re-checked eligibility on the old
+// manager, which a reservation recorded now would never reach.
+func (r *TopologyManagerRunner) ReserveKeyringRotation(nn types.NamespacedName, uid types.UID, site string) (bool, string) {
 	if r == nil {
 		return true, ""
 	}
@@ -296,6 +300,9 @@ func (r *TopologyManagerRunner) ReserveKeyringRotation(nn types.NamespacedName, 
 	}
 	if mt == nil {
 		return false, rotationRefusedNoManager
+	}
+	if !sameIncarnation(mt.uid, uid) {
+		return false, rotationRefusedOtherIncarnation
 	}
 	if ok, why := mt.tm.ReserveKeyringRotation(site); !ok {
 		return false, why
@@ -324,6 +331,7 @@ const (
 	rotationRefusedManagerRestarting  = "the topology manager is restarting with an ordered update or promotion still in flight; retrying"
 	rotationRefusedNoManager          = "no topology manager is running for the group yet; retrying"
 	rotationRefusedSiteOwned          = "a reclone, old-primary recovery or own-loss handling owns this site; retrying"
+	rotationRefusedOtherIncarnation   = "the running topology manager belongs to an earlier or later object of the same name; retrying"
 )
 
 // PendingKeyringRotationReservations returns nn's reservations.
@@ -337,18 +345,35 @@ func (r *TopologyManagerRunner) PendingKeyringRotationReservations(nn types.Name
 }
 
 // PublishKeyringRotationBlocked pushes an authoritative rotation-blocked
-// set (see TopologyManager.PublishKeyringRotationBlocked) and drops nn's
-// reservations it does not carry.
-func (r *TopologyManagerRunner) PublishKeyringRotationBlocked(nn types.NamespacedName, sites []string) {
+// set of the CR incarnation uid (see
+// TopologyManager.PublishKeyringRotationBlocked) and drops nn's
+// reservations it does not carry. A set read from another incarnation than
+// the one whose manager runs, or whose reservations are held, changes
+// nothing: it is not authoritative for them, and the group's own passes
+// publish again.
+func (r *TopologyManagerRunner) PublishKeyringRotationBlocked(nn types.NamespacedName, uid types.UID, sites []string) {
 	if r == nil {
 		return
 	}
 	r.reservationMu.Lock()
 	defer r.reservationMu.Unlock()
+	mt := r.registered(nn)
+	if mt != nil && !sameIncarnation(mt.uid, uid) {
+		return
+	}
+	if set, ok := r.rotationReservations[nn]; ok && !sameIncarnation(set.uid, uid) {
+		if mt == nil {
+			// No manager runs; the held set is another incarnation's.
+			return
+		}
+		// The running manager is uid's: the held set belongs to an
+		// object that is gone (registerManagerWith drops it too).
+		delete(r.rotationReservations, nn)
+	}
 	r.setPendingKeyringRotationReservations(nn, slices.DeleteFunc(r.pendingKeyringRotationReservations(nn), func(s string) bool {
 		return !slices.Contains(sites, s)
 	}))
-	if mt := r.registered(nn); mt != nil {
+	if mt != nil {
 		mt.tm.PublishKeyringRotationBlocked(sites)
 	}
 }

@@ -1217,13 +1217,13 @@ func TestWithdrawFollowerMasterKey_WaitsForAnAdmittedCreation(t *testing.T) {
 
 	// A bounded withdrawal gives up while the creation runs.
 	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	if err := runner.WithdrawFollowerKey(short, nn, "dc2"); err == nil {
+	if err := runner.WithdrawFollowerKey(short, nn, "dc2", nil); err == nil {
 		t.Fatal("the withdrawal returned while a creation was still running on dc2")
 	}
 	cancel()
 
 	done := make(chan error, 1)
-	go func() { done <- runner.WithdrawFollowerKey(context.Background(), nn, "dc2") }()
+	go func() { done <- runner.WithdrawFollowerKey(context.Background(), nn, "dc2", nil) }()
 	select {
 	case err := <-done:
 		t.Fatalf("the withdrawal returned (%v) while a creation was still running on dc2", err)
@@ -1263,7 +1263,7 @@ func TestEnsureFollowerMasterKeys_RechecksTheRequestInsideTheGate(t *testing.T) 
 	if target == nil {
 		t.Fatal("dc2 is not a target before the withdrawal")
 	}
-	if err := tm.withdrawFollowerKey(context.Background(), "dc2"); err != nil {
+	if err := tm.withdrawFollowerKey(context.Background(), "dc2", nil); err != nil {
 		t.Fatal(err)
 	}
 	tm.mu.Lock()

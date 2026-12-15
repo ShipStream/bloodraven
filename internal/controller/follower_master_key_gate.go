@@ -2,13 +2,17 @@ package controller
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/mysql"
@@ -188,27 +192,60 @@ func (r *MysqlFailoverGroupReconciler) followerRotationSettled(fg *v1beta1.Mysql
 const rotationRefusedEscrowUnreadable = "the escrow it would rotate from cannot be read"
 
 // readRotationBaseline reads a rotation's baseline from the escrow Secret
-// secret: the InnoDB master key data_ids its keyring document holds.
-// readable is false when the Secret is missing or does not hold a keyring
-// document; err is a failed read. Each escrow version is an immutable
-// Secret, so the cached read is the stored one.
-func (r *MysqlFailoverGroupReconciler) readRotationBaseline(ctx context.Context, namespace, secret string) (b *v1beta1.KeyringRotationBaseline, readable bool, err error) {
+// secret: the InnoDB master key data_ids its keyring document holds, and
+// the document's size in bytes. readable is false when the Secret is
+// missing or does not hold a keyring document; err is a failed read. Each
+// escrow version is an immutable Secret, so the cached read is the stored
+// one.
+func (r *MysqlFailoverGroupReconciler) readRotationBaseline(ctx context.Context, namespace, secret string) (b *v1beta1.KeyringRotationBaseline, size int, readable bool, err error) {
 	if secret == "" {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 	var sec corev1.Secret
 	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secret}, &sec); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, false, nil
+			return nil, 0, false, nil
 		}
-		return nil, false, fmt.Errorf("get escrow secret %s: %w", secret, err)
+		return nil, 0, false, fmt.Errorf("get escrow secret %s: %w", secret, err)
 	}
-	ids, ok := mysql.KeyringDocumentInnoDBKeys(sec.Data[v1beta1.KeyringDataFileName])
+	raw := sec.Data[v1beta1.KeyringDataFileName]
+	ids, ok := mysql.KeyringDocumentInnoDBKeys(raw)
 	if !ok {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 	slices.Sort(ids)
-	return &v1beta1.KeyringRotationBaseline{EscrowSecret: secret, InnoDBKeys: slices.Compact(ids)}, true, nil
+	return &v1beta1.KeyringRotationBaseline{EscrowSecret: secret, InnoDBKeys: slices.Compact(ids)}, len(raw), true, nil
+}
+
+// rotationEscrowHeadroom is the room, in keyring document bytes, a
+// rotation must leave under the escrow transport's limit: one more InnoDB
+// master key element is under 200 bytes
+// ({"user":"","data_id":"INNODBKey-<server_uuid>-<id>","data_type":"AES",
+// "data":"<64 hex>","extension":[]}), and the rest is margin.
+const rotationEscrowHeadroom = 1024
+
+// rotationEscrowFits reports whether site's keyring, size bytes now, can
+// still be escrowed after a rotation adds a key: the sidecar's escrow
+// request for it (KeyringEscrowRequest, the keyring base64-encoded) must
+// stay within maxKeyringBytes, the limit of the operator's escrow
+// endpoint. A rotation whose keyring could not be escrowed would leave its
+// new key, under which MySQL re-wraps every tablespace key, only in the
+// running pod's memory-backed keyring, the site promotion-blocked and
+// never sealed. why describes a refusal.
+func rotationEscrowFits(fg *v1beta1.MysqlFailoverGroup, site string, size int) (bool, string) {
+	envelope, err := json.Marshal(KeyringEscrowRequest{
+		Namespace: fg.Namespace, Group: fg.Name, Site: site,
+		Digest: keyringDigest(nil),
+	})
+	if err != nil {
+		return false, "cannot size the escrow request: " + err.Error()
+	}
+	need := len(envelope) + base64.StdEncoding.EncodedLen(size+rotationEscrowHeadroom)
+	if need <= maxKeyringBytes {
+		return true, ""
+	}
+	return false, fmt.Sprintf("the keyring it would rotate (%d bytes) leaves no room under the escrow limit for a new key "+
+		"(an escrow request of about %d bytes, the limit is %d): the new key could never be escrowed", size, need, maxKeyringBytes)
 }
 
 // maxRotationBaselineKeys is the most InnoDB master keys a rotation
@@ -364,4 +401,92 @@ func (r *MysqlFailoverGroupReconciler) reportSealedMissingMasterKey(
 	case !keyless && noted:
 		site.Message = fmt.Sprintf("sealed against %s", site.KeyringSecret)
 	}
+}
+
+// siteMysqldGoneProbe is the evidence a withdrawal asks for when a site
+// whose rotation's fence is owed does not answer (rotationOwedRefusal):
+// whether the mysqld of running, the site's Deployment as it is, is gone,
+// read without a cache from the site's pods and their nodes.
+func (r *MysqlFailoverGroupReconciler) siteMysqldGoneProbe(running *appsv1.Deployment) mysqldGoneProbe {
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	return func(ctx context.Context) (bool, string, error) {
+		pods, err := recipientPods(ctx, reader, running)
+		if err != nil {
+			return false, "", err
+		}
+		return sitePodsMysqldGone(ctx, pods, func(ctx context.Context, name string) (*corev1.Node, error) {
+			var node corev1.Node
+			if err := reader.Get(ctx, types.NamespacedName{Name: name}, &node); err != nil {
+				return nil, err
+			}
+			return &node, nil
+		})
+	}
+}
+
+// sitePodsMysqldGone reports whether none of pods (the site's pods that may
+// hold a mysqld, recipientPods) can still run the mysqld that ran a
+// rotation, and why: there is no such pod, or each one is terminating,
+// has its mysql container not running (waiting, a crash loop, or
+// terminated), or sits on a node that is missing or not Ready. In each case
+// the pod's keyring, and any rotation in it, is gone or going whatever the
+// operator writes, so a Deployment write no longer decides its fate. A
+// running mysql container on a Ready node is never gone, answering or not.
+// A node that cannot be read is an error.
+func sitePodsMysqldGone(ctx context.Context, pods []corev1.Pod,
+	node func(ctx context.Context, name string) (*corev1.Node, error)) (bool, string, error) {
+	if len(pods) == 0 {
+		return true, "the site has no pod", nil
+	}
+	reasons := make([]string, 0, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		why, err := podMysqldGone(ctx, pod, node)
+		if err != nil {
+			return false, "", err
+		}
+		if why == "" {
+			return false, "", nil
+		}
+		reasons = append(reasons, pod.Name+": "+why)
+	}
+	return true, strings.Join(reasons, "; "), nil
+}
+
+// podMysqldGone returns why pod's mysqld is gone, or "" when it may run.
+func podMysqldGone(ctx context.Context, pod *corev1.Pod, node func(ctx context.Context, name string) (*corev1.Node, error)) (string, error) {
+	if pod.DeletionTimestamp != nil {
+		return "terminating", nil
+	}
+	running := false
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == mysqlContainerName && cs.State.Running != nil {
+			running = true
+		}
+	}
+	if !running {
+		return "its mysql container is not running", nil
+	}
+	if pod.Spec.NodeName == "" {
+		return "", nil
+	}
+	n, err := node(ctx, pod.Spec.NodeName)
+	switch {
+	case apierrors.IsNotFound(err):
+		return "its node " + pod.Spec.NodeName + " no longer exists", nil
+	case err != nil:
+		return "", fmt.Errorf("read node %s: %w", pod.Spec.NodeName, err)
+	}
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			if c.Status == corev1.ConditionTrue {
+				return "", nil
+			}
+			return "its node " + pod.Spec.NodeName + " is not Ready", nil
+		}
+	}
+	return "its node " + pod.Spec.NodeName + " reports no Ready condition", nil
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -117,6 +118,14 @@ type followerKeyRequest struct {
 	// admitted (status.encryptionAtRest.sites[].rotationBaseline). A key
 	// of the server's own identity that is not in it proves the rotation.
 	Baseline []string
+
+	// gen identifies the publication that made this the site's request:
+	// the manager numbers each request that is new or changed when it is
+	// published (SetFollowerKeyRequests) and keeps the number while it is
+	// published unchanged. A request withdrawn and published again, even
+	// identical, is another publication: a section that served the earlier
+	// one settles nothing for it (recordFollowerKeyRotationOutcome).
+	gen uint64
 }
 
 // sameFollowerKeyRequest reports whether a and b ask for the same thing.
@@ -200,6 +209,12 @@ type followerMasterKeyState struct {
 	// reported is the proof each site's rotation was last logged and
 	// counted with, so a settled rotation is reported once.
 	reported map[string]string
+	// sections counts the rotation sections that have not recorded their
+	// outcome yet (also counted in tm.detachedWork, with the other work
+	// that outlives a poll). A deleted group's follower key series are
+	// dropped once it is zero (clearDeletedGroupFollowerKeyMetrics).
+	// Self-synchronized.
+	sections sync.WaitGroup
 	// runRotation runs a rotation section; nil runs it on a goroutine of
 	// its own. DST runs it at a point of its schedule
 	// (SetFollowerKeyRotationRunnerForSim).
@@ -210,6 +225,8 @@ type followerMasterKeyState struct {
 	// takes the next candidate after it.
 	auditRetryAt       map[string]time.Time
 	auditLastAttempted string
+	// publications numbers the requests published (followerKeyRequest.gen).
+	publications uint64
 	// windowOpen is whether the last poll left room for follower key work
 	// (followerMasterKeyWindow), for the site's status message.
 	windowOpen bool
@@ -242,10 +259,18 @@ func (tm *TopologyManager) SetFollowerKeyRequests(reqs []followerKeyRequest) {
 			drop(site)
 		}
 	}
-	for site := range next {
-		if _, ok := fk.requests[site]; !ok {
+	for site, req := range next {
+		prev, ok := fk.requests[site]
+		if !ok {
 			drop(site)
 		}
+		if ok && sameFollowerKeyRequest(prev, req) {
+			req.gen = prev.gen
+		} else {
+			fk.publications++
+			req.gen = fk.publications
+		}
+		next[site] = req
 	}
 	fk.requests = next
 }
@@ -743,7 +768,7 @@ func (tm *TopologyManager) recordFollowerMasterKeyOutcome(name string, res mysql
 // it: a section that loses its connection while the withdrawal waits
 // records the obligation before it releases the gate, and the server may
 // still be re-wrapping its tablespace keys (rotationOwedRefusal).
-func (tm *TopologyManager) withdrawFollowerKey(ctx context.Context, site string) error {
+func (tm *TopologyManager) withdrawFollowerKey(ctx context.Context, site string, gone mysqldGoneProbe) error {
 	tm.mu.Lock()
 	fk := &tm.followerMasterKey
 	_, wasRequested := fk.requests[site]
@@ -776,7 +801,7 @@ func (tm *TopologyManager) withdrawFollowerKey(ctx context.Context, site string)
 	if !owed || fence.kind != followerKeyRotate {
 		return nil
 	}
-	return tm.rotationOwedRefusal(ctx, site, fence)
+	return tm.rotationOwedRefusal(ctx, site, fence, gone)
 }
 
 // followerRotationQuiescer is the optional checker method that reads
@@ -787,42 +812,49 @@ type followerRotationQuiescer interface {
 	KeyRotationQuiescence(ctx context.Context, serverUUID string, sessionID uint64) (mysql.KeyRotationQuiescence, error)
 }
 
+// mysqldGoneProbe reports whether the site's mysqld that ran a rotation is
+// gone, on evidence independent of the operator's MySQL connections (the
+// site's pods and nodes as Kubernetes reports them): why names it. err is
+// a failed read; gone is then false. The reconciler supplies it
+// (sitePodsMysqldGone); nil means no such evidence can be read.
+type mysqldGoneProbe func(ctx context.Context) (gone bool, why string, err error)
+
 // rotationOwedRefusal decides whether site's pod may be replaced while a
 // rotation's fence is owed on it (the section was aborted client side, so
 // the server may still be rotating). The obligation is about the mysqld
-// that ran the rotation, so the server is asked, read-only and bounded by
-// mysql.FollowerFenceRestoreTimeout:
+// that ran the rotation, so the server is asked first, read-only and
+// bounded by mysql.FollowerFenceRestoreTimeout:
 //
 //   - a rotation runs, or the session that sent the operator's is still
 //     listed (its statement may not have started yet, and would store a
-//     key the replacement loses): refused, retried by the caller;
-//   - neither: nothing can store a key or re-wrap a tablespace any more,
-//     and the replacement may go ahead;
-//   - the server does not answer while the poll also finds the site
-//     unreachable or its probe failing: a mysqld that is gone (crash loop,
-//     lost node, pod deleted) runs no rotation, and refusing would wedge
-//     the very spec change that repairs it until an operator restart. The
-//     replacement may go ahead. A mysqld that is alive but cut off from
-//     the operator is still covered by the roll guard that follows
-//     (keyringRollRefusal): a keyring that changed since the pod's seed,
-//     or a sidecar that cannot be read, refuses.
+//     key the replacement loses): refused, retried by the caller. Such
+//     evidence refuses even when the rest of the read failed;
+//   - the server answers and neither holds: nothing can store a key or
+//     re-wrap a tablespace any more, and the replacement may go ahead;
+//   - the server does not answer: an unanswered query is not evidence that
+//     mysqld is gone (connections exhausted, a partition between the
+//     operator and the pod, a server overloaded by the rotation itself). The
+//     replacement goes ahead only on independent evidence that the mysqld
+//     is gone (gone): no pod of the site left, the pod terminating, its
+//     mysql container not running (a crash loop), or its node NotReady.
+//     In each of those the Deployment write does not decide the old
+//     mysqld's fate any more, and refusing would wedge the very spec change
+//     that repairs the site until an operator restart. Without that
+//     evidence it is refused and retried.
 //
-// Anything else (no answer from a site the poll reaches, a checker that
-// cannot ask) refuses. The obligation itself is kept whatever the
-// decision: the owed-fence pass settles it on the pod that replaces this
-// one (FenceReadOnlyFollower), once no rotation runs there.
-func (tm *TopologyManager) rotationOwedRefusal(ctx context.Context, site string, fence owedFence) error {
+// The obligation itself is kept whatever the decision: the owed-fence pass
+// settles it on the pod that replaces this one (FenceReadOnlyFollower),
+// once no rotation runs there.
+func (tm *TopologyManager) rotationOwedRefusal(ctx context.Context, site string, fence owedFence, gone mysqldGoneProbe) error {
 	tm.mu.RLock()
 	var (
 		checker mysql.Checker
-		down    bool
 		tracked bool
 	)
 	for i := range tm.sites {
 		if tm.sites[i].name == site {
 			tracked = true
 			checker = tm.sites[i].mysql
-			down = tm.sites[i].state == state.StateUnreachable || tm.sites[i].probeFailed
 		}
 	}
 	tm.mu.RUnlock()
@@ -831,29 +863,35 @@ func (tm *TopologyManager) rotationOwedRefusal(ctx context.Context, site string,
 		// is no server of the group to ask, and none to protect.
 		return nil
 	}
-	q, ok := checker.(followerRotationQuiescer)
-	if !ok {
-		if down {
+	var err error
+	if q, ok := checker.(followerRotationQuiescer); ok {
+		c, cancel := context.WithTimeout(ctx, mysql.FollowerFenceRestoreTimeout)
+		var res mysql.KeyRotationQuiescence
+		res, err = q.KeyRotationQuiescence(c, fence.serverUUID, fence.sessionID)
+		cancel()
+		switch {
+		case len(res.RunningSessions) > 0:
+			return fmt.Errorf("a keyring rotation of %s still runs on its server (sessions %v); waiting for it to end", site, res.RunningSessions)
+		case res.SessionListed:
+			return fmt.Errorf("the session that sent the keyring rotation of %s (%d) is still open on its server; waiting for it to end", site, fence.sessionID)
+		case err == nil:
 			return nil
 		}
-		return fmt.Errorf("a keyring rotation of %s may still run on its server; waiting for it to end", site)
+	} else {
+		err = errors.New("the site's checker cannot ask the server")
 	}
-	c, cancel := context.WithTimeout(ctx, mysql.FollowerFenceRestoreTimeout)
-	res, err := q.KeyRotationQuiescence(c, fence.serverUUID, fence.sessionID)
-	cancel()
-	switch {
-	case err != nil && down:
-		tm.logger.Info("replacing the pod of a site whose keyring rotation's fence is owed: its server does not answer",
-			"site", site, "error", err)
-		return nil
-	case err != nil:
-		return fmt.Errorf("a keyring rotation of %s may still run on its server, which did not answer: %w", site, err)
-	case len(res.RunningSessions) > 0:
-		return fmt.Errorf("a keyring rotation of %s still runs on its server (sessions %v); waiting for it to end", site, res.RunningSessions)
-	case res.SessionListed:
-		return fmt.Errorf("the session that sent the keyring rotation of %s (%d) is still open on its server; waiting for it to end", site, fence.sessionID)
+	if gone != nil {
+		isGone, why, gerr := gone(ctx)
+		if gerr == nil && isGone {
+			tm.logger.Info("replacing the pod of a site whose keyring rotation's fence is owed: its server does not answer",
+				"site", site, "error", err, "evidence", why)
+			return nil
+		}
+		if gerr != nil {
+			err = errors.Join(err, fmt.Errorf("read the site's pods: %w", gerr))
+		}
 	}
-	return nil
+	return fmt.Errorf("a keyring rotation of %s may still run on its server, which did not answer, and nothing shows its mysqld gone: %w", site, err)
 }
 
 // followerKeyActiveLocked reports whether site has a follower key request,
@@ -877,9 +915,12 @@ type followerKeyRequestSet struct {
 // SetFollowerKeyRequests publishes nn's follower key requests (see
 // TopologyManager.SetFollowerKeyRequests), computed for the CR incarnation
 // uid. They are kept per group, so a manager of that incarnation started
-// or replaced later receives them before its Run (registerManagerWith). A
-// manager of another incarnation (the group was deleted and created again
-// under the same name) neither receives nor keeps them.
+// or replaced later receives them before its Run (registerManagerWith).
+// While a manager of another incarnation runs (the group was deleted and
+// created again under the same name, and one of the two views is stale),
+// the publication changes nothing, neither the manager's requests nor the
+// stored set: every pass publishes the full set again, so a publication of
+// the incarnation that does run reaches it on its next pass.
 func (r *TopologyManagerRunner) SetFollowerKeyRequests(nn types.NamespacedName, uid types.UID, reqs []followerKeyRequest) {
 	if r == nil {
 		return
@@ -890,6 +931,11 @@ func (r *TopologyManagerRunner) SetFollowerKeyRequests(nn types.NamespacedName, 
 		cp = append(cp, req)
 	}
 	r.mu.Lock()
+	mt := r.managers[nn]
+	if mt != nil && !sameIncarnation(mt.uid, uid) {
+		r.mu.Unlock()
+		return
+	}
 	if len(cp) == 0 {
 		delete(r.followerKeyRequests, nn)
 	} else {
@@ -898,9 +944,8 @@ func (r *TopologyManagerRunner) SetFollowerKeyRequests(nn types.NamespacedName, 
 		}
 		r.followerKeyRequests[nn] = followerKeyRequestSet{uid: uid, reqs: cp}
 	}
-	mt := r.managers[nn]
 	r.mu.Unlock()
-	if mt != nil && sameIncarnation(mt.uid, uid) {
+	if mt != nil {
 		mt.tm.SetFollowerKeyRequests(cp)
 	}
 }
@@ -914,7 +959,10 @@ func (r *TopologyManagerRunner) SetFollowerKeyRequests(nn types.NamespacedName, 
 // encryption reconciler requests the site again only once its Deployment
 // is ready on the new template. An error (ctx ended first, or a rotation
 // may still run on the server) means the caller must not replace the pod.
-func (r *TopologyManagerRunner) WithdrawFollowerKey(ctx context.Context, nn types.NamespacedName, site string) error {
+// gone reads whether the site's mysqld is gone, for a site whose
+// rotation's fence is owed and whose server does not answer
+// (rotationOwedRefusal); nil refuses then.
+func (r *TopologyManagerRunner) WithdrawFollowerKey(ctx context.Context, nn types.NamespacedName, site string, gone mysqldGoneProbe) error {
 	if r == nil {
 		return nil
 	}
@@ -930,7 +978,7 @@ func (r *TopologyManagerRunner) WithdrawFollowerKey(ctx context.Context, nn type
 	managers := r.groupManagersLocked(nn)
 	r.mu.Unlock()
 	for _, mt := range managers {
-		if err := mt.tm.withdrawFollowerKey(ctx, site); err != nil {
+		if err := mt.tm.withdrawFollowerKey(ctx, site, gone); err != nil {
 			return fmt.Errorf("waiting for the InnoDB master key work on %s to finish: %w", site, err)
 		}
 	}

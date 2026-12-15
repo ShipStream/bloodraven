@@ -2485,9 +2485,14 @@ func (r *TopologyManagerRunner) StopManager(nn types.NamespacedName) {
 	}
 	r.logger.Info("stopping topology manager via StopManager", "fg", nn)
 	r.retireManagerLocked(nn, mt)
+	// retireManagerLocked has added mt to r.retiring.
+	managers := slices.Clone(r.retiring[nn])
 	r.mu.Unlock()
 	stopManagedTopology(mt)
 	clearManagedSiteGauges(mt.tm)
+	// The finalizer's path: the group is being deleted, and the runner's
+	// sync will find no manager of it to clean up after.
+	r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
 }
 
 // clearManagedSiteGauges drops site-scoped gauge series for every site
@@ -2503,44 +2508,37 @@ func clearManagedSiteGauges(tm *TopologyManager) {
 }
 
 // clearDeletedGroupFollowerKeyMetrics deletes the follower key and fence
-// audit series of nn, a deleted group, once none of managers, the group's
-// managers when it was found deleted, can record a rotation outcome any
-// more: retiring aborted their rotation sections (client side, so they end
-// within milliseconds), and a section that ended later would create its
-// series again. The wait is bounded by managerStopWait; a section still
-// running then (a driver that ignores its context) has the deletion done
-// when it ends. Nothing is deleted when a manager of the name is running
-// again by then: the group was created again, and the series are its.
-func (r *TopologyManagerRunner) clearDeletedGroupFollowerKeyMetrics(nn types.NamespacedName, managers []*managedTopology) {
+// audit series of nn, a deleted group, in the background, once none of
+// managers (the group's managers when it was found deleted, the current
+// one and the retiring ones) can record an outcome any more: its Run has
+// returned (the poll records fence repairs and key creations) and its
+// rotation sections have ended (retiring aborted them, client side, so
+// they end within milliseconds). It never blocks its caller. The final
+// check and the deletion hold r.mu, as registration does: when a manager
+// of the name has registered by then, the group was created again, the
+// series are its own, and nothing is deleted. The returned channel closes
+// when it is done.
+func (r *TopologyManagerRunner) clearDeletedGroupFollowerKeyMetrics(nn types.NamespacedName, managers []*managedTopology) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for _, mt := range managers {
-			if mt != nil && mt.tm != nil {
-				mt.tm.detachedWork.Wait()
+			if mt == nil || mt.tm == nil {
+				continue
 			}
+			if mt.done != nil {
+				<-mt.done
+			}
+			mt.tm.followerMasterKey.sections.Wait()
 		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.managers[nn] != nil {
+			return
+		}
+		metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, nn.Name)
 	}()
-	clearSeries := func() {
-		r.mu.RLock()
-		recreated := r.managers[nn] != nil
-		r.mu.RUnlock()
-		if !recreated {
-			metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, nn.Name)
-		}
-	}
-	timer := time.NewTimer(managerStopWait)
-	defer timer.Stop()
-	select {
-	case <-done:
-		clearSeries()
-	case <-timer.C:
-		r.logger.Warn("a keyring rotation section of a deleted group has not ended; its metric series are deleted when it does", "fg", nn)
-		go func() {
-			<-done
-			clearSeries()
-		}()
-	}
+	return done
 }
 
 // managerStopWait bounds how long stopManagedTopology waits for Run to

@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/shipstream/bloodraven/internal/metrics"
@@ -211,13 +214,11 @@ func (r *rotMySQL) KeyRotationQuiescence(_ context.Context, _ string, _ uint64) 
 	defer r.rmu.Unlock()
 	r.quiesceCalls++
 	res := mysql.KeyRotationQuiescence{ServerUUID: rotationTestUUID, SessionListed: r.sessionListed}
-	if r.quiesceErr != nil {
-		return res, r.quiesceErr
-	}
 	if r.running {
 		res.RunningSessions = []uint64{7}
 	}
-	return res, nil
+	// An error comes with whatever was read before it (a partial answer).
+	return res, r.quiesceErr
 }
 
 func (r *rotMySQL) rotationCalls() int {
@@ -307,7 +308,7 @@ func TestFollowerKeyRotation_RunsOffThePollHoldingTheGate(t *testing.T) {
 	}
 	// A withdrawal waits for it and is refused, without aborting it.
 	short, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	err := tm.withdrawFollowerKey(short, "dc2")
+	err := tm.withdrawFollowerKey(short, "dc2", nil)
 	cancel()
 	if err == nil {
 		t.Fatal("a withdrawal returned while the rotation runs")
@@ -411,7 +412,7 @@ func TestFollowerKeyRotation_AbortOnRetireOwesTheFence(t *testing.T) {
 		t.Fatal("the obligation was dropped while the rotation runs")
 	}
 	// A seal roll is refused while the fence is owed.
-	if err := tm.withdrawFollowerKey(context.Background(), "dc2"); err == nil {
+	if err := tm.withdrawFollowerKey(context.Background(), "dc2", nil); err == nil {
 		t.Fatal("a pod replacement was allowed while the rotation may still run")
 	}
 
@@ -436,7 +437,7 @@ func TestWithdrawFollowerKey_RotationAbortedDuringTheWait(t *testing.T) {
 	<-dc2.started
 
 	done := make(chan error, 1)
-	go func() { done <- tm.withdrawFollowerKey(context.Background(), "dc2") }()
+	go func() { done <- tm.withdrawFollowerKey(context.Background(), "dc2", nil) }()
 	// The withdrawal is parked on the gate behind the rotation.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -468,7 +469,7 @@ func TestWithdrawFollowerKey_RotationAbortedDuringTheWait(t *testing.T) {
 	// Once the server is done and the session gone, the replacement goes
 	// ahead, and the obligation stays for the next pod.
 	dc2.finish()
-	if err := tm.withdrawFollowerKey(context.Background(), "dc2"); err != nil {
+	if err := tm.withdrawFollowerKey(context.Background(), "dc2", nil); err != nil {
 		t.Fatalf("withdrawal once the rotation ended: %v", err)
 	}
 	if owed, _ := tm.FollowerFenceOwedForSim("dc2"); !owed {
@@ -486,34 +487,48 @@ func TestWithdrawFollowerKey_OwedRotationFenceAsksTheServer(t *testing.T) {
 		tm.followerMasterKey.fenceOwed = map[string]owedFence{"dc2": {serverUUID: rotationTestUUID, sessionID: 7, kind: followerKeyRotate}}
 		tm.mu.Unlock()
 	}
+	goneProbe := func(gone bool, err error) mysqldGoneProbe {
+		return func(context.Context) (bool, string, error) { return gone, "its mysql container is not running", err }
+	}
+	unanswered := func(_ *TopologyManager, dc2 *rotMySQL) { dc2.quiesceErr = errors.New("i/o timeout") }
 	for _, tc := range []struct {
 		name    string
 		setup   func(tm *TopologyManager, dc2 *rotMySQL)
+		gone    mysqldGoneProbe
 		refused bool
 	}{
-		{"rotation running", func(_ *TopologyManager, dc2 *rotMySQL) { dc2.running = true }, true},
-		{"session still open", func(_ *TopologyManager, dc2 *rotMySQL) { dc2.sessionListed = true }, true},
-		{"quiet", func(*TopologyManager, *rotMySQL) {}, false},
-		{"no answer from a reachable site", func(_ *TopologyManager, dc2 *rotMySQL) { dc2.quiesceErr = errors.New("i/o timeout") }, true},
-		{"no answer from an unreachable site", func(tm *TopologyManager, dc2 *rotMySQL) {
-			dc2.quiesceErr = errors.New("connection refused")
-			tm.mu.Lock()
-			tm.sites[1].state = state.StateUnreachable
-			tm.mu.Unlock()
-		}, false},
+		{"rotation running", func(_ *TopologyManager, dc2 *rotMySQL) { dc2.running = true }, nil, true},
+		{"session still open", func(_ *TopologyManager, dc2 *rotMySQL) { dc2.sessionListed = true }, nil, true},
+		{"quiet", func(*TopologyManager, *rotMySQL) {}, nil, false},
+		{"no answer, no evidence", unanswered, nil, true},
+		// A failing probe is not evidence that mysqld is gone: connections
+		// can be exhausted, or only the operator's path partitioned (R2-1).
 		{"no answer, probe failing", func(tm *TopologyManager, dc2 *rotMySQL) {
-			dc2.quiesceErr = errors.New("connection refused")
+			unanswered(tm, dc2)
 			tm.mu.Lock()
-			tm.sites[1].probeFailed = true
+			tm.sites[1].state, tm.sites[1].probeFailed = state.StateUnreachable, true
 			tm.mu.Unlock()
-		}, false},
+		}, nil, true},
+		{"no answer, mysqld running", unanswered, goneProbe(false, nil), true},
+		{"no answer, pods unreadable", unanswered, goneProbe(false, errors.New("forbidden")), true},
+		{"no answer, mysqld gone", unanswered, goneProbe(true, nil), false},
+		// The read found a running rotation and then failed: the running
+		// evidence refuses, whatever else is known (R2-1).
+		{"partial answer naming a running rotation", func(_ *TopologyManager, dc2 *rotMySQL) {
+			dc2.running = true
+			dc2.quiesceErr = errors.New("look up session 7: i/o timeout")
+		}, goneProbe(true, nil), true},
+		{"partial answer naming the session", func(_ *TopologyManager, dc2 *rotMySQL) {
+			dc2.sessionListed = true
+			dc2.quiesceErr = errors.New("i/o timeout")
+		}, goneProbe(true, nil), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tm, dc2 := rotationTopology(t)
 			tm.SetFollowerKeyRequests(nil)
 			owe(tm)
 			tc.setup(tm, dc2)
-			err := tm.withdrawFollowerKey(context.Background(), "dc2")
+			err := tm.withdrawFollowerKey(context.Background(), "dc2", tc.gone)
 			if (err != nil) != tc.refused {
 				t.Fatalf("withdrawal = %v, want refused=%v", err, tc.refused)
 			}
@@ -522,6 +537,60 @@ func TestWithdrawFollowerKey_OwedRotationFenceAsksTheServer(t *testing.T) {
 			}
 			if owed, rotation := tm.FollowerFenceOwedForSim("dc2"); !owed || !rotation {
 				t.Fatal("the obligation was dropped")
+			}
+		})
+	}
+}
+
+// The evidence that a site's mysqld is gone comes from its pods and nodes,
+// never from the operator's failing connections: no pod, a terminating
+// pod, a mysql container not running, a missing or NotReady node. A
+// running container on a Ready node is not gone (R2-1).
+func TestSitePodsMysqldGone(t *testing.T) {
+	running := corev1.ContainerStatus{Name: mysqlContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}
+	waiting := corev1.ContainerStatus{Name: mysqlContainerName, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}
+	pod := func(name, node string, cs corev1.ContainerStatus, deleting bool) corev1.Pod {
+		p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: corev1.PodSpec{NodeName: node},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{cs}}}
+		if deleting {
+			now := metav1.Now()
+			p.DeletionTimestamp = &now
+		}
+		return p
+	}
+	nodes := map[string]corev1.ConditionStatus{"ready": corev1.ConditionTrue, "lost": corev1.ConditionUnknown}
+	node := func(_ context.Context, name string) (*corev1.Node, error) {
+		st, ok := nodes[name]
+		switch {
+		case name == "unreadable":
+			return nil, errors.New("forbidden")
+		case !ok:
+			return nil, apierrors.NewNotFound(corev1.Resource("nodes"), name)
+		}
+		return &corev1.Node{Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: st}}}}, nil
+	}
+	for _, tc := range []struct {
+		name    string
+		pods    []corev1.Pod
+		want    bool
+		wantErr bool
+	}{
+		{"no pod", nil, true, false},
+		{"running on a Ready node", []corev1.Pod{pod("p", "ready", running, false)}, false, false},
+		{"crash loop", []corev1.Pod{pod("p", "ready", waiting, false)}, true, false},
+		{"terminating", []corev1.Pod{pod("p", "ready", running, true)}, true, false},
+		{"node not Ready", []corev1.Pod{pod("p", "lost", running, false)}, true, false},
+		{"node deleted", []corev1.Pod{pod("p", "gone", running, false)}, true, false},
+		{"node unreadable", []corev1.Pod{pod("p", "unreadable", running, false)}, false, true},
+		{"one pod gone, one running", []corev1.Pod{pod("a", "ready", waiting, false), pod("b", "ready", running, false)}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gone, why, err := sitePodsMysqldGone(context.Background(), tc.pods, node)
+			if gone != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("gone=%v (%s) err=%v, want gone=%v err=%v", gone, why, err, tc.want, tc.wantErr)
+			}
+			if gone && why == "" {
+				t.Fatal("gone without saying why")
 			}
 		})
 	}
@@ -698,6 +767,33 @@ func TestFollowerKeyRotation_SettledOnlyForTheServedRequest(t *testing.T) {
 	if tm.followerKeyRotationSettled("dc2") {
 		t.Fatal("a request published again inherited a settlement no check of it made")
 	}
+
+	// Withdrawn and published again, identical, while the section that
+	// served the first publication still runs: the section's evidence is
+	// not the second publication's (R2-7).
+	section = nil
+	tm.SetFollowerKeyRotationRunnerForSim(func(sec func()) { section = sec })
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
+	if section == nil {
+		t.Fatal("setup: no section started")
+	}
+	tm.SetFollowerKeyRequests(nil)
+	tm.SetFollowerKeyRequests([]followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}})
+	section()
+	if tm.followerKeyRotationSettled("dc2") {
+		t.Fatal("a section that served a withdrawn publication settled an identical one published since")
+	}
+	// The next check, for the current publication, settles it.
+	section = nil
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
+	if section == nil {
+		t.Fatal("setup: no section for the current publication")
+	}
+	section()
+	if !tm.followerKeyRotationSettled("dc2") {
+		t.Fatal("a check of the current publication did not settle it")
+	}
+	tm.SetFollowerKeyRotationRunnerForSim(nil)
 
 	// Bookkeeping left for a site outside the request set is dropped when
 	// the site is requested.

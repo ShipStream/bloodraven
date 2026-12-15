@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/metrics"
@@ -303,7 +307,7 @@ func TestRotationReservationSurvivesManagerReplacement(t *testing.T) {
 	ctx := context.Background()
 	cfg := mustTopologyConfig(fg)
 
-	if ok, why := r.ReserveKeyringRotation(nn, "dc2"); ok || why != rotationRefusedNoManager {
+	if ok, why := r.ReserveKeyringRotation(nn, "", "dc2"); ok || why != rotationRefusedNoManager {
 		t.Fatalf("reservation with no manager = %v, %q; want refused until a manager runs", ok, why)
 	}
 	if err := r.startManager(ctx, fg, cfg, nil); err != nil {
@@ -311,7 +315,7 @@ func TestRotationReservationSurvivesManagerReplacement(t *testing.T) {
 	}
 	first := registeredManager(r, nn)
 	settleAuthority(first.tm)
-	if ok, why := r.ReserveKeyringRotation(nn, "dc2"); !ok {
+	if ok, why := r.ReserveKeyringRotation(nn, "", "dc2"); !ok {
 		t.Fatalf("reservation refused with a running manager: %s", why)
 	}
 	if !managerRotationBlocked(first, "dc2") {
@@ -330,7 +334,7 @@ func TestRotationReservationSurvivesManagerReplacement(t *testing.T) {
 
 	// An authoritative view without the stamp ends the reservation for the
 	// running manager and for any later one.
-	r.PublishKeyringRotationBlocked(nn, nil)
+	r.PublishKeyringRotationBlocked(nn, "", nil)
 	if managerRotationBlocked(second, "dc2") {
 		t.Fatal("authoritative view did not end the reservation")
 	}
@@ -356,7 +360,7 @@ func TestRefusedRotationReservationIsNotCarried(t *testing.T) {
 	mt.tm.mu.Lock()
 	mt.tm.deploymentUpdatePending = true
 	mt.tm.mu.Unlock()
-	if ok, _ := r.ReserveKeyringRotation(nn, "dc2"); ok {
+	if ok, _ := r.ReserveKeyringRotation(nn, "", "dc2"); ok {
 		t.Fatal("reservation admitted while an ordered update is pending")
 	}
 	r.reservationMu.Lock()
@@ -406,13 +410,13 @@ func TestRotationRefusedWhileRetiringManagerUpdateInFlight(t *testing.T) {
 	r.mu.Lock()
 	r.retireManagerLocked(nn, r.managers[nn])
 	r.mu.Unlock()
-	if ok, why := r.ReserveKeyringRotation(nn, "dc2"); ok || why != rotationRefusedManagerRestarting {
+	if ok, why := r.ReserveKeyringRotation(nn, "", "dc2"); ok || why != rotationRefusedManagerRestarting {
 		t.Fatalf("rotation with the old update in flight and no replacement = %v, %q; want refused", ok, why)
 	}
 	replacement, _, _ := newTestTopologyManagerWithBootstrap(&mockMySQL{readOnly: false}, &mockMySQL{readOnly: true})
 	settleAuthority(replacement)
 	r.SetManagerForTest(nn, replacement)
-	if ok, why := r.ReserveKeyringRotation(nn, "dc2"); ok || why != rotationRefusedManagerRestarting {
+	if ok, why := r.ReserveKeyringRotation(nn, "", "dc2"); ok || why != rotationRefusedManagerRestarting {
 		t.Fatalf("rotation with the old update in flight = %v, %q; want refused until it exits", ok, why)
 	}
 	if old.checkUpdate(context.Background()) {
@@ -437,7 +441,7 @@ func TestRotationRefusedWhileRetiringManagerUpdateInFlight(t *testing.T) {
 	if !standbyReadOnly(standby) {
 		t.Fatal("a retired manager's unclaimed update claimed the sites and handed off")
 	}
-	if ok, why := r.ReserveKeyringRotation(nn, "dc2"); !ok {
+	if ok, why := r.ReserveKeyringRotation(nn, "", "dc2"); !ok {
 		t.Fatalf("rotation still refused after the old update exited: %s", why)
 	}
 }
@@ -542,7 +546,7 @@ func TestRecreatedGroupInheritsNoRotationWork(t *testing.T) {
 	}
 	first := registeredManager(r, nn)
 	settleAuthority(first.tm)
-	if ok, why := r.ReserveKeyringRotation(nn, "dc2"); !ok {
+	if ok, why := r.ReserveKeyringRotation(nn, "", "dc2"); !ok {
 		t.Fatalf("reservation refused: %s", why)
 	}
 	r.SetFollowerKeyRequests(nn, fg.UID, rotate)
@@ -589,11 +593,96 @@ func TestRecreatedGroupInheritsNoRotationWork(t *testing.T) {
 	if !requested(third) {
 		t.Fatal("the new incarnation's requests did not reach its manager")
 	}
+
+	// A stale pass of the old object changes none of the new incarnation's
+	// state before the runner checks the UID (R2-6): an empty publication
+	// neither withdraws the stored set nor the manager's requests, a
+	// reservation is refused and records nothing, and a blocked set read
+	// from the old object drops no reservation of the new one.
+	r.SetFollowerKeyRequests(nn, fg.UID, nil)
+	r.mu.RLock()
+	stored := r.followerKeyRequests[nn]
+	r.mu.RUnlock()
+	if !requested(third) || stored.uid != recreated.UID || len(stored.reqs) != 1 {
+		t.Fatalf("a stale empty publication withdrew the new incarnation's requests (stored %+v)", stored)
+	}
+	settleAuthority(third.tm)
+	if ok, why := r.ReserveKeyringRotation(nn, fg.UID, "dc2"); ok || why != rotationRefusedOtherIncarnation {
+		t.Fatalf("a stale reservation = %v, %q; want refused for the other incarnation", ok, why)
+	}
+	if managerRotationBlocked(third, "dc2") || len(r.PendingKeyringRotationReservations(nn)) != 0 {
+		t.Fatal("a refused stale reservation blocked the site anyway")
+	}
+	if ok, why := r.ReserveKeyringRotation(nn, recreated.UID, "dc2"); !ok {
+		t.Fatalf("the new incarnation's reservation refused: %s", why)
+	}
+	r.PublishKeyringRotationBlocked(nn, fg.UID, nil)
+	if !managerRotationBlocked(third, "dc2") || !slices.Equal(r.PendingKeyringRotationReservations(nn), []string{"dc2"}) {
+		t.Fatal("a blocked set read from the old object ended the new incarnation's reservation")
+	}
+	r.PublishKeyringRotationBlocked(nn, recreated.UID, nil)
+	if managerRotationBlocked(third, "dc2") || len(r.PendingKeyringRotationReservations(nn)) != 0 {
+		t.Fatal("the new incarnation's own authoritative set did not end its reservation")
+	}
+}
+
+// followerKeySeries counts the follower key and fence audit series of a
+// group, without changing them.
+func followerKeySeries(t *testing.T, namespace, group string) int {
+	t.Helper()
+	n := 0
+	for _, c := range []prometheus.Collector{metrics.KeyringFollowerRotationsTotal, metrics.FollowerFenceRepairsTotal,
+		metrics.KeyringInnoDBMasterKeyCreationsTotal} {
+		ch := make(chan prometheus.Metric)
+		go func() {
+			c.Collect(ch)
+			close(ch)
+		}()
+		var got []prometheus.Metric
+		for m := range ch {
+			got = append(got, m)
+		}
+		for _, m := range got {
+			var out dto.Metric
+			if err := m.Write(&out); err != nil {
+				t.Fatal(err)
+			}
+			labels := map[string]string{}
+			for _, lp := range out.GetLabel() {
+				labels[lp.GetName()] = lp.GetValue()
+			}
+			if labels["namespace"] == namespace && labels["group"] == group {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// seedFollowerKeySeries records one series of each follower key metric
+// for nn.
+func seedFollowerKeySeries(nn types.NamespacedName) {
+	metrics.KeyringFollowerRotationsTotal.WithLabelValues(nn.Namespace, nn.Name, "dc2", "success").Inc()
+	metrics.FollowerFenceRepairsTotal.WithLabelValues(nn.Namespace, nn.Name, "dc2", "fenced").Inc()
+	metrics.KeyringInnoDBMasterKeyCreationsTotal.WithLabelValues(nn.Namespace, nn.Name, "dc2", "success").Inc()
+}
+
+// waitNoFollowerKeySeries waits until nn has no follower key series left.
+func waitNoFollowerKeySeries(t *testing.T, nn types.NamespacedName) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for followerKeySeries(t, nn.Namespace, nn.Name) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d follower key series of the deleted group survived", followerKeySeries(t, nn.Namespace, nn.Name))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // A deleted group's follower key and fence audit series are removed with
 // it, also for a plaintext group whose encryption status never lists the
-// sites, once its managers cannot record an outcome any more (F18).
+// sites, once its managers cannot record an outcome any more (F18). The
+// runner's sync finds the group gone; another group's series stay.
 func TestSync_DeletedGroupDropsFollowerKeySeries(t *testing.T) {
 	r, c, fg, _ := lifecycleRunner(t)
 	nn := FailoverGroupNamespacedName(fg)
@@ -602,28 +691,72 @@ func TestSync_DeletedGroupDropsFollowerKeySeries(t *testing.T) {
 	if registeredManager(r, nn) == nil {
 		t.Fatal("setup: no manager")
 	}
-	metrics.KeyringFollowerRotationsTotal.WithLabelValues(nn.Namespace, nn.Name, "dc2", "success").Inc()
-	metrics.FollowerFenceRepairsTotal.WithLabelValues(nn.Namespace, nn.Name, "dc2", "fenced").Inc()
-	metrics.KeyringInnoDBMasterKeyCreationsTotal.WithLabelValues(nn.Namespace, nn.Name, "dc2", "success").Inc()
-	other := "another-" + nn.Name
-	metrics.FollowerFenceRepairsTotal.WithLabelValues(nn.Namespace, other, "dc2", "fenced").Inc()
-	t.Cleanup(func() { metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, other) })
+	seedFollowerKeySeries(nn)
+	other := types.NamespacedName{Namespace: nn.Namespace, Name: "another-" + nn.Name}
+	metrics.FollowerFenceRepairsTotal.WithLabelValues(other.Namespace, other.Name, "dc2", "fenced").Inc()
+	t.Cleanup(func() { metrics.DeleteFollowerKeyGroupMetrics(other.Namespace, other.Name) })
 
 	if err := c.Delete(ctx, fg); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	mustSync(t, r)
-	labels := map[string]string{"namespace": nn.Namespace, "group": nn.Name}
-	for name, n := range map[string]int{
-		"rotations":     metrics.KeyringFollowerRotationsTotal.DeletePartialMatch(labels),
-		"fence repairs": metrics.FollowerFenceRepairsTotal.DeletePartialMatch(labels),
-		"key creations": metrics.KeyringInnoDBMasterKeyCreationsTotal.DeletePartialMatch(labels),
-	} {
-		if n != 0 {
-			t.Errorf("%d %s series of the deleted group survived", n, name)
-		}
+	waitNoFollowerKeySeries(t, nn)
+	if n := followerKeySeries(t, other.Namespace, other.Name); n != 1 {
+		t.Errorf("another group's series: %d, want its 1 kept", n)
 	}
-	if n := metrics.FollowerFenceRepairsTotal.DeletePartialMatch(map[string]string{"namespace": nn.Namespace, "group": other}); n != 1 {
-		t.Errorf("another group's fence repair series: %d deleted, want its 1 kept until now", n)
+}
+
+// The finalizer's path (StopManager) removes them too: the runner's sync
+// finds no manager of the group to clean up after (R2-8).
+func TestStopManager_DropsFollowerKeySeries(t *testing.T) {
+	r, _, fg, _ := lifecycleRunner(t)
+	nn := FailoverGroupNamespacedName(fg)
+	mustSync(t, r)
+	if registeredManager(r, nn) == nil {
+		t.Fatal("setup: no manager")
+	}
+	seedFollowerKeySeries(nn)
+	r.StopManager(nn)
+	waitNoFollowerKeySeries(t, nn)
+}
+
+// The cleanup waits for the deleted group's rotation sections, never
+// blocks its caller, and deletes nothing once the group was created again
+// and its manager registered: the check and the deletion are serialized
+// with registration (R2-8).
+func TestDeletedGroupFollowerKeyCleanupKeepsARecreatedGroupsSeries(t *testing.T) {
+	r, _, fg, _ := lifecycleRunner(t)
+	fg.UID = "uid-old"
+	nn := FailoverGroupNamespacedName(fg)
+	ctx := context.Background()
+	cfg := mustTopologyConfig(fg)
+	if err := r.startManager(ctx, fg, cfg, nil); err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+	old := registeredManager(r, nn)
+	old.tm.followerMasterKey.sections.Add(1) // a rotation section still recording
+	start := time.Now()
+	r.StopManager(nn)
+	done := r.clearDeletedGroupFollowerKeyMetrics(nn, []*managedTopology{old})
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the cleanup blocked its caller for %v", took)
+	}
+	select {
+	case <-done:
+		t.Fatal("the cleanup did not wait for the rotation section")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	recreated := fg.DeepCopy()
+	recreated.UID = "uid-new"
+	if err := r.startManager(ctx, recreated, cfg, nil); err != nil {
+		t.Fatalf("start for the new incarnation: %v", err)
+	}
+	seedFollowerKeySeries(nn)
+	t.Cleanup(func() { metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, nn.Name) })
+	old.tm.followerMasterKey.sections.Done()
+	<-done
+	if n := followerKeySeries(t, nn.Namespace, nn.Name); n != 3 {
+		t.Fatalf("the recreated group's series: %d left, want 3", n)
 	}
 }

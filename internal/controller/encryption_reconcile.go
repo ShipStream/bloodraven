@@ -79,7 +79,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileEncryptionAtRest(
 		}
 		if r.Runner != nil {
 			nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
-			r.Runner.PublishKeyringRotationBlocked(nn, nil)
+			r.Runner.PublishKeyringRotationBlocked(nn, fg.UID, nil)
 			r.Runner.SetFollowerKeyRequests(nn, fg.UID, nil)
 		}
 		return 0, nil
@@ -253,7 +253,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileEncryptionAtRest(
 				requeue = minPositiveDuration(requeue, encryptionRequeue)
 			}
 		} else {
-			r.Runner.PublishKeyringRotationBlocked(nn, blocked)
+			r.Runner.PublishKeyringRotationBlocked(nn, fg.UID, blocked)
 		}
 	}
 
@@ -323,7 +323,7 @@ func (r *MysqlFailoverGroupReconciler) settleKeyringRotationReservations(ctx con
 			return false
 		}
 	}
-	r.Runner.PublishKeyringRotationBlocked(nn, persisted)
+	r.Runner.PublishKeyringRotationBlocked(nn, latest.UID, persisted)
 	return true
 }
 
@@ -372,14 +372,18 @@ func (r *MysqlFailoverGroupReconciler) reconcileSiteKeyring(
 		// server's own identity outside it is what proves the rotation.
 		var baseline *v1beta1.KeyringRotationBaseline
 		if ok {
-			b, readable, err := r.readRotationBaseline(ctx, fg.Namespace, site.KeyringSecret)
+			b, size, readable, err := r.readRotationBaseline(ctx, fg.Namespace, site.KeyringSecret)
 			if err != nil {
 				return false, err
 			}
-			if readable {
-				baseline, ok, why, retry = r.boundRotationBaseline(ctx, fg, site.Name, b, nil, fetch)
-			} else {
+			switch fits, tooBig := rotationEscrowFits(fg, site.Name, size); {
+			case !readable:
 				ok, why, retry = false, rotationRefusedEscrowUnreadable, true
+			case !fits:
+				// For good: the keyring only grows.
+				ok, why, retry = false, tooBig, false
+			default:
+				baseline, ok, why, retry = r.boundRotationBaseline(ctx, fg, site.Name, b, nil, fetch)
 			}
 		}
 		if ok && r.Runner != nil {
@@ -389,7 +393,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileSiteKeyring(
 			// claim and blocks promotion of the site from here on. Every
 			// live refusal clears on its own except one for the primary
 			// the manager observes, which is consumed like the status one.
-			ok, why = r.Runner.ReserveKeyringRotation(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, site.Name)
+			ok, why = r.Runner.ReserveKeyringRotation(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, fg.UID, site.Name)
 			retry = !ok && why != rotationRefusedActivePrimary
 		}
 		if !ok && !retry {
@@ -520,7 +524,7 @@ func (r *MysqlFailoverGroupReconciler) advanceUnsealedSite(
 			// written without it. KeyringSecret is still the escrow the
 			// rotation started from: an unsealed rotation never records a
 			// new one before it is proven.
-			b, readable, err := r.readRotationBaseline(ctx, fg.Namespace, site.KeyringSecret)
+			b, _, readable, err := r.readRotationBaseline(ctx, fg.Namespace, site.KeyringSecret)
 			if err != nil {
 				return false, err
 			}
@@ -536,6 +540,27 @@ func (r *MysqlFailoverGroupReconciler) advanceUnsealedSite(
 				return r.escrowDeadline(fg, site, prior), nil
 			}
 			site.RotationBaseline = bounded
+		} else if b := site.RotationBaseline; b.ServerUUID != "" && live.ServerUUID != "" && live.ServerUUID != b.ServerUUID {
+			// A baseline that lists only one identity's keys proves nothing
+			// about another: keys the new identity already held in the
+			// escrow the rotation started from would count as new. It is
+			// derived again, for the identity the server has now, from that
+			// escrow, before anything is requested or proven.
+			full, _, readable, err := r.readRotationBaseline(ctx, fg.Namespace, b.EscrowSecret)
+			if err != nil {
+				return false, err
+			}
+			if !readable {
+				site.Message = fmt.Sprintf("keyring rotation: the server's identity changed from %s to %s, and the escrow the rotation started from (%s) cannot be read to derive its baseline again",
+					b.ServerUUID, live.ServerUUID, b.EscrowSecret)
+				return r.escrowDeadline(fg, site, prior), nil
+			}
+			rebound, ok, why, _ := r.boundRotationBaseline(ctx, fg, site.Name, full, live, fetch)
+			if !ok {
+				site.Message = "keyring rotation: " + why
+				return r.escrowDeadline(fg, site, prior), nil
+			}
+			site.RotationBaseline = rebound
 		}
 		pass.requestFollowerRotation(site.Name, site.RotationBaseline.InnoDBKeys)
 	}

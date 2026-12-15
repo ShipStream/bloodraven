@@ -2,8 +2,10 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +13,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -634,36 +637,176 @@ func TestRotationProof_IdentityBaseline(t *testing.T) {
 	}
 }
 
-// Admission of a rotation from an escrow with more keys than the baseline
-// holds records the server's own keys and identity, so the status write
-// fits the schema (F14).
-func TestReconcileEncryption_AdmissionBoundsTheBaseline(t *testing.T) {
-	fg := sealedGroupWithActive("dc1")
-	fg.Annotations = map[string]string{v1beta1.RotateKeyringAnnotation: "dc2"}
+// oversizedRotationFixture is a rotation admitted by an earlier operator
+// (no baseline recorded) whose escrow holds more InnoDB master keys than a
+// baseline can list: the server's own key and maxRotationBaselineKeys of
+// other identities. Such an escrow cannot come through the escrow
+// endpoint (R2-2) and admission refuses it; the derive path still bounds
+// it.
+func oversizedRotationFixture(t *testing.T) *rotationFixture {
+	t.Helper()
+	f := newRotationFixture(t)
+	f.fg.Annotations = nil
 	ids := []string{"MySQLReplicationKey_" + rotationTestUUID, rotationTestKey(1)}
 	for i := 0; i < maxRotationBaselineKeys; i++ {
 		ids = append(ids, fmt.Sprintf("INNODBKey-00000000-0000-0000-0000-%012d-1", i))
 	}
 	big := keyringDoc(ids...)
-	live := rotationLive(big, true)
-	r, c := encReconciler(t, scriptedKeyring(map[string]*internalmysql.KeyringStatus{"dc2": live}), fg)
-	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
-	if _, err := store.put(context.Background(), fg, "dc1", testEscrowDoc); err != nil {
+	v, err := f.store.put(context.Background(), f.fg, "dc2", big)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.put(context.Background(), fg, "dc2", big); err != nil {
-		t.Fatal(err)
-	}
-	rotationRunner(r, c)
-	if _, err := r.reconcileEncryptionAtRest(context.Background(), fg); err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	s := siteStatus(fg, "dc2")
-	if s.Phase != v1beta1.KeyringPhaseUnsealed || s.UnsealReason != v1beta1.UnsealReasonRotation {
-		t.Fatalf("dc2 = %s/%s (%s), want the rotation admitted", s.Phase, s.UnsealReason, s.Message)
-	}
+	since := metav1.Now()
+	s := siteStatus(f.fg, "dc2")
+	s.Phase, s.UnsealReason, s.UnsealTime = v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonRotation, &since
+	s.KeyringSecret, s.KeyringVersion, s.KeyringDigest = v.Name, v.Version, v.Digest
+	f.persist()
+	f.deployment(unsealedDeployment(f.fg, "dc2"))
+	f.live(big, false)
+	return f
+}
+
+// A baseline derived from an escrow with more keys than the field holds
+// records the server's own keys and identity, so the status write fits
+// the schema (F14).
+func TestReconcileEncryption_DerivedBaselineIsBounded(t *testing.T) {
+	f := oversizedRotationFixture(t)
+	f.pass()
+	s := siteStatus(f.fg, "dc2")
 	if b := s.RotationBaseline; b == nil || b.ServerUUID != rotationTestUUID || !slices.Equal(b.InnoDBKeys, []string{rotationTestKey(1)}) {
-		t.Fatalf("baseline = %+v, want the server's own key and identity", s.RotationBaseline)
+		t.Fatalf("baseline = %+v (%s), want the server's own key and identity", s.RotationBaseline, s.Message)
+	}
+}
+
+// A baseline bound to one identity is derived again when the server
+// reports another: keys the new identity already held in the escrow the
+// rotation started from are no proof (R2-3).
+func TestReconcileEncryption_IdentityBaselineFollowsTheServer(t *testing.T) {
+	f := oversizedRotationFixture(t)
+	f.pass()
+	if b := siteStatus(f.fg, "dc2").RotationBaseline; b == nil || b.ServerUUID != rotationTestUUID {
+		t.Fatalf("setup: baseline = %+v", b)
+	}
+	// The server now reports another identity, one whose key the
+	// pre-rotation escrow already held; the escrow is otherwise the same.
+	other := "00000000-0000-0000-0000-000000000007"
+	var latest v1beta1.MysqlFailoverGroup
+	if err := f.c.Get(context.Background(), client.ObjectKeyFromObject(f.fg), &latest); err != nil {
+		t.Fatal(err)
+	}
+	current, ok, err := f.store.current(context.Background(), f.fg, "dc2")
+	if err != nil || !ok {
+		t.Fatalf("current escrow: %v %v", ok, err)
+	}
+	live := rotationLive(current.Bytes, false)
+	live.ServerUUID = other
+	f.r.keyringStatus = scriptedKeyring(map[string]*internalmysql.KeyringStatus{"dc2": live})
+	f.settle(true)
+	f.pass()
+	s := siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseUnsealed {
+		t.Fatalf("dc2 = %s (%s): a key the new identity already held was taken as the rotation's proof", s.Phase, s.Message)
+	}
+	b := s.RotationBaseline
+	if b == nil || b.ServerUUID != other || !slices.Equal(b.InnoDBKeys, []string{"INNODBKey-" + other + "-1"}) {
+		t.Fatalf("baseline = %+v, want it derived again for %s", b, other)
+	}
+	if req, ok := f.request(); !ok || !slices.Equal(req.Baseline, b.InnoDBKeys) {
+		t.Fatalf("request = %+v (%v), want the rotation requested from the rebound baseline", req, ok)
+	}
+}
+
+// paddedKeyringDoc is keyringDoc(ids...) grown to size bytes with
+// whitespace, which a JSON document may hold between its tokens.
+func paddedKeyringDoc(t *testing.T, size int, ids ...string) []byte {
+	t.Helper()
+	doc := keyringDoc(ids...)
+	if len(doc) > size {
+		t.Fatalf("document of %d bytes does not fit %d", len(doc), size)
+	}
+	pad := strings.Repeat(" ", size-len(doc))
+	return []byte(strings.TrimSuffix(string(doc), "]}") + pad + "]}")
+}
+
+// largestRotatableKeyring is the largest keyring size rotationEscrowFits
+// admits for the harness's group and site.
+func largestRotatableKeyring(t *testing.T, fg *v1beta1.MysqlFailoverGroup, site string) int {
+	t.Helper()
+	for size := maxKeyringBytes; size > 0; size-- {
+		if ok, _ := rotationEscrowFits(fg, site, size); ok {
+			return size
+		}
+	}
+	t.Fatal("no keyring size fits")
+	return 0
+}
+
+// What admission lets a rotation start from, the real escrow endpoint
+// still accepts after the rotation adds a key; a keyring past the room it
+// leaves is what the endpoint refuses as too large (R2-2).
+func TestRotationEscrowFits_AgreesWithTheEscrowEndpoint(t *testing.T) {
+	h := newEscrowHarness(t)
+	largest := largestRotatableKeyring(t, h.fg, "dc1")
+	before := paddedKeyringDoc(t, largest, rotationTestKey(1))
+	if !json.Valid(before) {
+		t.Fatal("setup: the padded keyring is not a JSON document")
+	}
+	// The rotation's new key, as MySQL's keyring file stores it.
+	grown := len(keyringDoc(rotationTestKey(1), rotationTestKey(2))) - len(keyringDoc(rotationTestKey(1)))
+	if grown >= rotationEscrowHeadroom {
+		t.Fatalf("one key element (%d bytes) does not fit the headroom (%d)", grown, rotationEscrowHeadroom)
+	}
+	after := paddedKeyringDoc(t, largest+grown, rotationTestKey(1), rotationTestKey(2))
+	if ids, ok := internalmysql.KeyringDocumentInnoDBKeys(after); !ok || len(ids) != 2 {
+		t.Fatalf("setup: the rotated keyring reads %v (%v)", ids, ok)
+	}
+	if rec := h.post(t, h.token, h.req(after, keyringDigest(after))); rec.Code != http.StatusOK {
+		t.Fatalf("escrow of the rotated keyring: status %d (%s); admission let a rotation start whose key cannot be escrowed", rec.Code, rec.Body)
+	}
+	if ok, _ := rotationEscrowFits(h.fg, "dc1", largest+1); ok {
+		t.Fatal("setup: the largest size is not the largest")
+	}
+	tooBig := paddedKeyringDoc(t, largest+rotationEscrowHeadroom+3, rotationTestKey(1))
+	if rec := h.post(t, h.token, h.req(tooBig, keyringDigest(tooBig))); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("a keyring past the admitted room: status %d, want %d from the endpoint", rec.Code, http.StatusRequestEntityTooLarge)
+	}
+}
+
+// A rotation of a site whose keyring leaves no room for one more key under
+// the escrow limit is refused for good at admission, before anything is
+// unsealed: its new key could never be escrowed (R2-2).
+func TestReconcileEncryption_RotationRefusedWhenTheKeyCouldNotBeEscrowed(t *testing.T) {
+	f := newRotationFixture(t)
+	rec := record.NewFakeRecorder(20)
+	f.r.Recorder = rec
+	size := largestRotatableKeyring(t, f.fg, "dc2") + 1
+	big := paddedKeyringDoc(t, size, rotationTestKey(1))
+	v, err := f.store.put(context.Background(), f.fg, "dc2", big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := siteStatus(f.fg, "dc2")
+	s.KeyringSecret, s.KeyringVersion, s.KeyringDigest = v.Name, v.Version, v.Digest
+	f.persist()
+	f.pass()
+	s = siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseSealed || s.UnsealReason != "" || s.RotationBaseline != nil {
+		t.Fatalf("dc2 = %+v, want still Sealed", s)
+	}
+	if !strings.Contains(s.Message, "could never be escrowed") {
+		t.Fatalf("message = %q, want the escrow limit named", s.Message)
+	}
+	if _, ok := f.annotation(); ok {
+		t.Fatal("a refusal for good kept the request")
+	}
+	found := false
+	for len(rec.Events) > 0 {
+		if e := <-rec.Events; strings.Contains(e, v1beta1.EventKeyringRotationRejected) && strings.Contains(e, "could never be escrowed") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no KeyringRotationRejected Event names the escrow limit")
 	}
 }
 

@@ -117,7 +117,7 @@ var claimants = []struct {
 		return claimRefused
 	}},
 	{"Rot", func(t *testing.T, f *claimFixture) claimOutcome {
-		if ok, _ := f.r.ReserveKeyringRotation(f.nn, "dc2"); ok {
+		if ok, _ := f.r.ReserveKeyringRotation(f.nn, "", "dc2"); ok {
 			return claimAllowed
 		}
 		return claimRefused
@@ -204,7 +204,7 @@ func TestTopologyClaimMatrix(t *testing.T) {
 			f.tm.mu.Unlock()
 		}},
 		{"rotation of the target", "RAAAAW", func(t *testing.T, f *claimFixture) {
-			if ok, why := f.r.ReserveKeyringRotation(f.nn, "dc2"); !ok {
+			if ok, why := f.r.ReserveKeyringRotation(f.nn, "", "dc2"); !ok {
 				t.Fatalf("setup: %s", why)
 			}
 		}},

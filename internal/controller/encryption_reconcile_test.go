@@ -1921,7 +1921,7 @@ func TestReconcileEncryption_SuccessPathSettlementFailureRequeues(t *testing.T) 
 		},
 	})
 	// A hold whose stamp never landed (its write was lost).
-	if ok, why := r.Runner.ReserveKeyringRotation(nn, "dc2"); !ok {
+	if ok, why := r.Runner.ReserveKeyringRotation(nn, "", "dc2"); !ok {
 		t.Fatalf("setup: %s", why)
 	}
 	pass := func() time.Duration {

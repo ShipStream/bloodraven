@@ -128,8 +128,10 @@ func (tm *TopologyManager) beginFollowerKeyRotationLocked(pollCtx context.Contex
 func (tm *TopologyManager) startFollowerKeyRotation(sec *followerKeyRotationSection, req followerKeyRequest,
 	rotator followerKeyRotator, release func()) {
 	tm.detachedWork.Add(1)
+	tm.followerMasterKey.sections.Add(1)
 	run := func() {
 		defer tm.detachedWork.Done()
+		defer tm.followerMasterKey.sections.Done()
 		defer release()
 		defer sec.cleanup()
 		res, err := rotator.RotateFollowerInnoDBMasterKey(sec.ctx, req.Baseline)
@@ -183,9 +185,10 @@ func (tm *TopologyManager) abortRotationOfUnreachableSite() {
 // section, which served req, and ends it (inFlight). cause is why the
 // section's context ended early, nil when it did not.
 //
-// The section's check settles only the request it served: one withdrawn
-// or replaced while the section ran (a pass that moved the site on, a
-// direct pod replacement) is not the site's request any more, and its
+// The section's check settles only the request it served, the same
+// publication (gen): one withdrawn or replaced while the section ran (a
+// pass that moved the site on, a direct pod replacement), even one
+// published again identical since, is not that request any more, and its
 // evidence must not stand for a request published later, which has not
 // been checked against the current server. An owed fence is recorded
 // whatever the request: it is about the server.
@@ -203,7 +206,7 @@ func (tm *TopologyManager) recordFollowerKeyRotationOutcome(req followerKeyReque
 	if fk.inFlight != nil && fk.inFlight.site == name {
 		fk.inFlight = nil
 	}
-	if cur, ok := fk.requests[name]; ok && sameFollowerKeyRequest(cur, req) {
+	if cur, ok := fk.requests[name]; ok && cur.gen == req.gen && sameFollowerKeyRequest(cur, req) {
 		if fk.settled == nil {
 			fk.settled = make(map[string]bool)
 		}

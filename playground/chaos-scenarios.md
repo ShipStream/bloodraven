@@ -1297,20 +1297,25 @@ primary is refused with a `KeyringRotationRejected` event.
    version is minted, the previous version survives for rollback, the
    site returns to `Sealed`, and the data still decrypts.
 6. **The operator rotates the replica, whatever its sidecar does**
-   (issue #393). Once the unseal roll is ready, only the replica's
-   sidecar container is restarted (its process is killed with `SIGKILL`
-   from the mysql container, which shares the pod's process namespace;
-   the mysql container must run as root, the playground default). A
-   `SIGTERM` would not do: the sidecar keeps serving and fencing for up
-   to 30 seconds after it. Its safety net then fences the running
-   mysqld, which made the sidecar's own rotation fail with `ERROR 1290`
-   before #393. The rotation must complete anyway. A rotation quick
-   enough to move past `Unsealed` first is not injected into, and a seal
-   roll that replaces the pod while the sidecar restarts counts as the
-   rotation completing. The replica's `@@super_read_only` is sampled from
-   before the injection until the site is sealed, and must read `1` at
+   (issue #393). As soon as the unseal roll's pod runs both its mysql
+   and sidecar containers, and before it is Ready, only its sidecar is
+   restarted (its process is killed with `SIGKILL` from the mysql
+   container, which shares the pod's process namespace; the mysql
+   container must run as root, the playground default). A `SIGTERM`
+   would not do: the sidecar keeps serving and fencing for up to 30
+   seconds after it. The operator asks for the rotation only once that
+   pod is Ready, so the restart always comes first, and the restarted
+   sidecar's safety net fences the running mysqld, which made the
+   sidecar's own rotation fail with `ERROR 1290` before #393. The
+   rotation must complete anyway. If the pod was already Ready when the
+   scenario looked, the rotation runs to `Sealed` and another one is
+   started, up to three; a scenario that never injected the restart
+   fails. A seal roll that replaces the pod while the sidecar restarts
+   counts as the rotation completing. The replica's `@@super_read_only`
+   is sampled from the injection until the site is sealed (the
+   connection is retried while it is unsealed), and must read `1` at
    least once (the operator lifts the fence only for the rotation
-   statement). After the re-seal, the new escrow must hold an
+   statement); a run without a single sample fails too. After the re-seal, the new escrow must hold an
    `INNODBKey-<server_uuid>-<id>` of the replica that the pre-rotation
    escrow lacks, the replica must read `super_read_only=1`, and its
    `gtid_executed` must be a subset of the primary's (the rotation runs
