@@ -53,9 +53,11 @@ import (
 //     returns;
 //   - when the promotion that took the hold over lapses unobserved: a poll
 //     after the hold's own expiry, its record's time plus
-//     pendingPromotionActiveSiteTTL, the time the pending promotion stops
-//     naming its target. The hold carries that expiry itself (fixed review
-//     3, finding 1): the manager that polls may not be the one that
+//     pendingPromotionTTL (at least 30s, and at least two poll intervals
+//     plus 10s, so a poll always comes before it), the time the pending
+//     promotion stops naming its target. The hold carries that expiry
+//     itself (fixed review 3, finding 1): the manager that polls may not
+//     be the one that
 //     recorded the promotion (a handoff on a retired manager, fenceHolder),
 //     so its own pending promotion is no measure of this one. A hold kept
 //     beyond the expiry would only re-fence a site the operator or a human
@@ -110,7 +112,7 @@ type fenceHold struct {
 	running bool
 	// promotionExpires is set when a recorded promotion takes the hold over
 	// (holdOwnerPromotion): when that promotion's pending promotion lapses
-	// (the record's time plus pendingPromotionActiveSiteTTL). A poll after
+	// (the record's time plus pendingPromotionTTL). A poll after
 	// it ends the hold if no poll observed another site active before
 	// (settleHolds). The promotion's target needs no copy here: a poll
 	// that observes it active, as any other site, ends the hold
@@ -241,7 +243,13 @@ func (tm *TopologyManager) recordPromotionHolds(now time.Time, target, fencedSou
 	h.endHoldLocked(target, "a promotion of the site was recorded")
 	if cur := h.fence.holds[fencedSource]; cur != nil && fencedSource != target {
 		cur.owner, cur.running = holdOwnerPromotion, false
-		cur.promotionExpires = now.Add(pendingPromotionActiveSiteTTL)
+		// The longer of the two managers' bounds: the heir polls and
+		// answers, and the pending promotion lasts as long on either.
+		ttl := tm.pendingPromotionTTL()
+		if h != tm && h.pendingPromotionTTL() > ttl {
+			ttl = h.pendingPromotionTTL()
+		}
+		cur.promotionExpires = now.Add(ttl)
 	}
 }
 

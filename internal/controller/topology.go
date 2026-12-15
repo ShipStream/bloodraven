@@ -143,7 +143,41 @@ const (
 	BootstrapPhaseFailed BootstrapPhase = "Failed"
 )
 
+// pendingPromotionActiveSiteTTL is the shortest time a promotion this
+// process recorded stays pending (pendingPromotionTTL) before a poll
+// confirms it, and the window status.dragonfly.lastPromotionTime holds a
+// Dragonfly take-back off.
 const pendingPromotionActiveSiteTTL = 30 * time.Second
+
+// pendingPromotionTTLFor is how long a recorded promotion stays pending
+// with the given poll interval: pendingPromotionActiveSiteTTL, or two poll
+// intervals plus 10s when that is longer, so that the pending promotion
+// always outlasts the next poll after it (one interval to the next tick,
+// one more for a tick the previous poll overran, 10s for the poll's own
+// reads, which time out at 5s).
+//
+// A pending promotion that lapsed before a poll read the sites again left
+// the answers to the trackers, which still showed the fenced source
+// writable and the target read-only: with a pollInterval over 30s the
+// answers named the source active, and the new primary's sidecar fenced
+// it on the mismatch until that poll (fix round 4, left open). The cost of
+// the longer window, only with a pollInterval over 10s: a target the polls
+// cannot read holds off an emergency failover, a primary re-assert and the
+// follower and keyring mutations up to the longer bound, as it already
+// does for 30s; a target the polls read ends the pending promotion at the
+// first poll as before.
+func pendingPromotionTTLFor(poll time.Duration) time.Duration {
+	if ttl := 2*poll + 10*time.Second; ttl > pendingPromotionActiveSiteTTL {
+		return ttl
+	}
+	return pendingPromotionActiveSiteTTL
+}
+
+// pendingPromotionTTL is pendingPromotionTTLFor this manager's poll
+// interval.
+func (tm *TopologyManager) pendingPromotionTTL() time.Duration {
+	return pendingPromotionTTLFor(tm.cfg.PollIntervalDuration())
+}
 
 func bootstrapIdlePhase(phase BootstrapPhase) bool {
 	return phase == BootstrapPhaseNone || phase == BootstrapPhaseDone || phase == BootstrapPhaseFailed
@@ -2390,11 +2424,30 @@ func (tm *TopologyManager) failoverRecordLocked() *platform.FailoverRecord {
 // so a second writer the polls see is never hidden. With no stale tracker
 // the order changes nothing: a unique writable site that is not the target
 // makes the promotion ambiguous.
+//
+// Past the pending promotion, a unique writable site whose tracker no poll
+// has read since the promotion is not named either (currentActiveSiteLocked):
+// it is the fenced source as it was before its fence. pendingPromotionTTL
+// puts a poll before that point; this covers polls that stall beyond it.
 func (tm *TopologyManager) effectiveActiveSiteLocked() string {
 	if tm.pendingPromotionFreshLocked() && tm.pendingPromotionUnambiguousLocked() {
 		return tm.promotedSite
 	}
-	return tm.activeSiteLocked()
+	return tm.currentActiveSiteLocked()
+}
+
+// currentActiveSiteLocked is activeSiteLocked, or "" when that site's
+// tracker has not been read since a promotion this process recorded
+// (unreadSincePromotion): the observation predates the promotion, and
+// naming the site from it would name a source the promotion fenced. An
+// answer that names no site neither lets a sidecar of that source clear
+// its fence nor fences the promotion's target on a mismatch.
+func (tm *TopologyManager) currentActiveSiteLocked() string {
+	active := tm.activeSiteLocked()
+	if s := tm.getSite(active); s != nil && s.unreadSincePromotion {
+		return ""
+	}
+	return active
 }
 
 // pendingPromotionUnambiguousLocked reports whether the pending promotion's
@@ -2422,7 +2475,7 @@ func (tm *TopologyManager) pendingPromotionFreshLocked() bool {
 	if tm.promotedAt.IsZero() {
 		return false
 	}
-	return tm.clock.Since(tm.promotedAt) <= pendingPromotionActiveSiteTTL
+	return tm.clock.Since(tm.promotedAt) <= tm.pendingPromotionTTL()
 }
 
 // reconcilePendingPromotionLocked clears the short-lived promotion guard once
@@ -3213,7 +3266,7 @@ func (tm *TopologyManager) desiredDNSSiteLocked() string {
 	if tm.pendingPromotionFreshLocked() {
 		return tm.promotedSite
 	}
-	return tm.activeSiteLocked()
+	return tm.currentActiveSiteLocked()
 }
 
 // applyDNS is the ONLY place the DNS record is written. Centralizing the
