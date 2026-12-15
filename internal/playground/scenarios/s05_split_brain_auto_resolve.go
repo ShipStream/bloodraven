@@ -233,7 +233,7 @@ func verifyAutoResolveMetric() runner.Step {
 			if err != nil {
 				return err
 			}
-			waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			waitCtx, cancel := context.WithTimeout(ctx, splitBrainResolveBound(mfg))
 			defer cancel()
 			return env.Wait.UntilMetric(waitCtx, env.Metrics,
 				fmt.Sprintf("bloodraven_split_brain_auto_resolve_total{prefer_site=%q} increments from %g", prefer, before),
@@ -257,7 +257,11 @@ func verifyAutoResolveLog() runner.Step {
 			if err != nil {
 				return err
 			}
-			waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+			if err != nil {
+				return err
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, splitBrainResolveBound(mfg))
 			defer cancel()
 			_, err = env.Wait.UntilLog(waitCtx, tail, env.StartTime,
 				`"split-brain auto-resolve" log msg`,
@@ -279,4 +283,16 @@ func writableSitesExcept(mfg *v1beta1.MysqlFailoverGroup, prefer string) []strin
 		}
 	}
 	return out
+}
+
+// splitBrainResolveBound is how long the verify steps wait for the
+// resolution to be recorded. The scenario restarts the operator just
+// before it creates the split brain, so the operator is cold: the loser is
+// fenced at once (one writer remains), but recording the policy's winner
+// goes through the emergency fence gate, which proves nothing about pods
+// of the loser's site it never heard until a witness sidecar vouches for
+// them (plans/final.md §7, the cold window). That is the documented cold
+// bound, not a widened budget; with a warm operator it takes one poll.
+func splitBrainResolveBound(mfg *v1beta1.MysqlFailoverGroup) time.Duration {
+	return coldFailoverBound(fenceGateTiming(mfg))
 }
