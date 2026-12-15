@@ -135,6 +135,7 @@ func main() {
 	telemetryDefault, telemetryEnvErr := envBool("BLOODRAVEN_TELEMETRY", true)
 	telemetryEnabled := fs.Bool("telemetry", telemetryDefault, "send the daily anonymous usage report (install ID, version, group, site and node counts); default from BLOODRAVEN_TELEMETRY. DO_NOT_TRACK=1 also turns it off. See https://bloodraven.dev/docs/configuration/usage-reporting")
 	mysqlDatabaseWorkers := registerMysqlDatabaseConcurrencyFlag(fs)
+	snapshotBudget := registerTenantSnapshotBudgetFlag(fs)
 	crdCheck := fs.String("crd-check", crdCheckEnforce, `what to do when the installed CRDs are older than this operator needs or a stored object does not fit them: "enforce" (exit) or "warn" (log and start; break-glass only)`)
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "parse flags: %v\n", err)
@@ -142,6 +143,14 @@ func main() {
 	}
 
 	logger := util.NewJSONLogger(os.Stdout, slog.LevelInfo)
+	// The container's memory limit sizes the tenant snapshot budget and
+	// the Go soft memory limit (90% of it unless GOMEMLIMIT is set).
+	memory, err := resolveOperatorMemory(os.Getenv, cgroupMemoryFiles, snapshotBudget.bytes)
+	if err != nil {
+		logger.Error("refusing to start", "error", err.Error())
+		os.Exit(2)
+	}
+	memory.apply(logger)
 	telemetrySettings := telemetry.ResolveSettings(*telemetryEnabled, telemetryEnvErr, os.Getenv)
 	telemetry.LogSettings(logger, telemetrySettings)
 	controller.LogOperatorLicense(logger, *licenseToken, license.ProductionKey, time.Now())
@@ -316,6 +325,7 @@ func main() {
 		Recorder: mgr.GetEventRecorderFor("bloodraven-database"),
 
 		MaxConcurrentReconciles: mysqlDatabaseWorkers.value,
+		SnapshotMemoryBudget:    memory.snapshotBudget,
 	}
 	if err := databaseReconciler.SetupWithManager(mgr); err != nil {
 		logger.Error("unable to create database controller", "error", err)

@@ -60,24 +60,23 @@ func (v tenantVerdict) String() string {
 type tenantVerifierCheck string
 
 const (
-	checkSchemaPresent        tenantVerifierCheck = "schema"
-	checkSchemaCharacterSet   tenantVerifierCheck = "characterSet"
-	checkSchemaCollation      tenantVerifierCheck = "collation"
-	checkAccountPresent       tenantVerifierCheck = "account"
-	checkAccountPlugin        tenantVerifierCheck = "plugin"
-	checkPassword             tenantVerifierCheck = "password"
-	checkPasswordNotExpired   tenantVerifierCheck = "passwordExpired"
-	checkPasswordAge          tenantVerifierCheck = "passwordAge"
-	checkUserLimits           tenantVerifierCheck = "limits"
-	checkRestrictions         tenantVerifierCheck = "restriction"
-	checkGrantPrincipal       tenantVerifierCheck = "grantPrincipal"
-	checkPrivilegesMissing    tenantVerifierCheck = "privilegesMissing"
-	checkPrivilegesSurplus    tenantVerifierCheck = "privilegesSurplus"
-	checkPartialRevokes       tenantVerifierCheck = "partialRevokes"
-	checkRecordsSettled       tenantVerifierCheck = "records"
-	checkReadOnlyStatement    tenantVerifierCheck = "readOnly"
-	checkCohort               tenantVerifierCheck = "cohort"
-	checkPasswordUnverifiable tenantVerifierCheck = "passwordUnverifiable"
+	checkSchemaPresent      tenantVerifierCheck = "schema"
+	checkSchemaCharacterSet tenantVerifierCheck = "characterSet"
+	checkSchemaCollation    tenantVerifierCheck = "collation"
+	checkAccountPresent     tenantVerifierCheck = "account"
+	checkAccountPlugin      tenantVerifierCheck = "plugin"
+	checkPassword           tenantVerifierCheck = "password"
+	checkPasswordNotExpired tenantVerifierCheck = "passwordExpired"
+	checkPasswordAge        tenantVerifierCheck = "passwordAge"
+	checkUserLimits         tenantVerifierCheck = "limits"
+	checkRestrictions       tenantVerifierCheck = "restriction"
+	checkGrantPrincipal     tenantVerifierCheck = "grantPrincipal"
+	checkPrivilegesMissing  tenantVerifierCheck = "privilegesMissing"
+	checkPrivilegesSurplus  tenantVerifierCheck = "privilegesSurplus"
+	checkPartialRevokes     tenantVerifierCheck = "partialRevokes"
+	checkRecordsSettled     tenantVerifierCheck = "records"
+	checkReadOnlyStatement  tenantVerifierCheck = "readOnly"
+	checkCohort             tenantVerifierCheck = "cohort"
 )
 
 // tenantStatementShape is the normalised shape of one statement the tenant
@@ -118,8 +117,8 @@ var tenantVerifierChecks = map[tenantStatementShape][]tenantVerifierCheck{
 	shapeCreateDatabase:        {checkSchemaPresent, checkSchemaCharacterSet, checkSchemaCollation},
 	shapeAlterDatabase:         {checkSchemaCharacterSet, checkSchemaCollation},
 	shapeCreateUser:            {checkAccountPresent, checkAccountPlugin, checkPassword},
-	shapeAlterUserPassword:     {checkPassword, checkPasswordNotExpired, checkPasswordAge, checkPasswordUnverifiable},
-	shapeAlterUserLimits:       {checkPassword, checkPasswordNotExpired, checkPasswordAge, checkPasswordUnverifiable, checkUserLimits},
+	shapeAlterUserPassword:     {checkPassword, checkPasswordNotExpired, checkPasswordAge},
+	shapeAlterUserLimits:       {checkPassword, checkPasswordNotExpired, checkPasswordAge, checkUserLimits},
 	shapeGrantSchema:           {checkPrivilegesMissing},
 	shapeLiftRestriction:       {checkRestrictions},
 	shapeRevokeSchema:          {checkPrivilegesSurplus},
@@ -342,18 +341,14 @@ func newTenantDesired(mdb *v1beta1.MysqlDatabase, ownerUser, ownerPass string, o
 type verifyResult struct {
 	verdict  tenantVerdict
 	findings []string
-	// passwordUnverifiable names the accounts whose password contains a
-	// backslash under NO_BACKSLASH_ESCAPES (TenantPasswordUnverifiable).
-	passwordUnverifiable []string
 }
 
 type verification struct {
-	snap      *tenantSnapshot
-	in        tenantDesired
-	drift     bool
-	unsure    bool
-	findings  []string
-	backslash []string
+	snap     *tenantSnapshot
+	in       tenantDesired
+	drift    bool
+	unsure   bool
+	findings []string
 }
 
 func (v *verification) driftf(check tenantVerifierCheck, format string, args ...any) {
@@ -367,7 +362,7 @@ func (v *verification) unsuref(check tenantVerifierCheck, format string, args ..
 }
 
 func (v *verification) result() verifyResult {
-	r := verifyResult{findings: v.findings, passwordUnverifiable: v.backslash}
+	r := verifyResult{findings: v.findings}
 	switch {
 	case v.drift:
 		r.verdict = verdictDrift
@@ -581,43 +576,29 @@ func (v *verification) checkPrincipal(ctx context.Context, p tenantDesiredPrinci
 	return nil
 }
 
+// checkPassword compares the stored hash with the Secret's password. It
+// is independent of sql_mode: the apply's sessions are pinned to
+// mysql.SessionSQLModeExpr, and a password stored in another form (an
+// apply by an operator before that pin, under NO_BACKSLASH_ESCAPES) is
+// drift that the full path repairs, never a false certification.
 func (v *verification) checkPassword(ctx context.Context, a *snapshotAccount, p tenantDesiredPrincipal, name string) error {
-	if a.plugin != "caching_sha2_password" {
-		v.unsuref(checkAccountPlugin, "%s uses another authentication plugin", name)
-		return nil
-	}
-	// Under NO_BACKSLASH_ESCAPES the apply's doubled backslashes are
-	// stored literally, so the stored password is not the Secret's: a
-	// known gap reported as drift at every failover (the safe, visible
-	// signal) and as TenantPasswordUnverifiable.
-	if strings.Contains(p.password, `\`) && sqlModeHas(v.snap.sessionSQLMode, "NO_BACKSLASH_ESCAPES") {
-		v.driftf(checkPasswordUnverifiable, "password with backslash under NO_BACKSLASH_ESCAPES (known gap) for %s", name)
-		v.backslash = append(v.backslash, name)
-		return nil
-	}
-	if len(p.password) > tenantMaxVerifiedPasswordLen {
-		v.unsuref(checkPassword, "the Secret's password for %s is longer than %d bytes", name, tenantMaxVerifiedPasswordLen)
-		return nil
-	}
-	rounds, err := cachingsha2.Rounds(a.authString)
+	match, unsure, err := verifyStoredPassword(ctx, a.plugin, a.authString, p.password)
 	if err != nil {
-		v.unsuref(checkPassword, "%s has a stored hash the operator does not parse", name)
-		return nil
-	}
-	if rounds > tenantMaxVerifiedRounds {
-		v.unsuref(checkPassword, "%s has a stored hash with more than %d rounds", name, tenantMaxVerifiedRounds)
-		return nil
-	}
-	var match bool
-	var verr error
-	if err := withHashSlot(ctx, func() { match, verr = tenantPasswordVerifier(a.authString, p.password) }); err != nil {
 		return err
 	}
-	switch {
-	case verr != nil:
+	switch unsure {
+	case storedPasswordDecided:
+		if !match {
+			v.driftf(checkPassword, "%s does not have the Secret's password", name)
+		}
+	case storedPasswordOtherPlugin:
+		v.unsuref(checkAccountPlugin, "%s uses another authentication plugin", name)
+	case storedPasswordTooLong:
+		v.unsuref(checkPassword, "the Secret's password for %s is longer than %d bytes", name, tenantMaxVerifiedPasswordLen)
+	case storedPasswordTooManyRounds:
+		v.unsuref(checkPassword, "%s has a stored hash with more than %d rounds", name, tenantMaxVerifiedRounds)
+	default:
 		v.unsuref(checkPassword, "%s has a stored hash the operator does not parse", name)
-	case !match:
-		v.driftf(checkPassword, "%s does not have the Secret's password", name)
 	}
 	return nil
 }
@@ -645,15 +626,6 @@ func (v *verification) checkPasswordAge(a *snapshotAccount, name string) {
 	}
 }
 
-func sqlModeHas(mode, flag string) bool {
-	for _, m := range strings.Split(mode, ",") {
-		if strings.EqualFold(strings.TrimSpace(m), flag) {
-			return true
-		}
-	}
-	return false
-}
-
 // checkGrantPrincipals: each grants[] principal exists at '%'. The apply
 // never creates one; a missing one makes the full path report
 // GrantUserMissing.
@@ -667,23 +639,39 @@ func (v *verification) checkGrantPrincipals() {
 
 // checkRestrictions mirrors repairTenantRestrictions: a restriction the
 // repair would lift is drift; everything the repair only warns about, or
-// skips, is not.
+// skips, is not. The snapshot keeps restrictions indexed by restrictionKey,
+// and decide ignores every restriction whose key is not one of the tenant's
+// spellings, so only the entries under those keys are judged: a few map
+// lookups per tenant rather than a scan of every account's whole array (a
+// grants[] principal shared by N tenants holds up to N restrictions).
 func (v *verification) checkRestrictions() {
 	s := v.snap
 	if !v.in.status.DatabaseCreated || s.grantorRestrictionsUndecodable {
 		// The repair does nothing in either case.
 		return
 	}
-	scope, _ := newTenantRestrictionScope(v.in.databaseName, s.grantorRestrictions, s.lowerCaseTableNames)
+	if s.grantorRestrictionsOversized {
+		// Not decoded: the repair reads it and decides itself.
+		v.unsuref(checkRestrictions, "the operator account's restrictions exceed the snapshot's per-column limit")
+		return
+	}
+	keys := tenantRestrictionKeys(v.in.databaseName, s.fold())
+	scope, _ := newTenantRestrictionScope(v.in.databaseName, restrictionsUnder(s.grantorRestrictions, keys), s.lowerCaseTableNames)
 	for _, account := range recordedTenantAccounts(v.in.status) {
 		a := s.accounts[account]
-		if a == nil || a.restrictionsUndecodable {
+		if a == nil || a.restrictionsUndecodable || tenantAccountRepairable(s.grantor, account) != nil {
 			// No row: the repair's read finds none. Undecodable: the repair
-			// warns and skips the account.
+			// warns and skips the account. Not repairable (the operator's
+			// own account, or one that does not validate): the repair never
+			// reads it.
+			continue
+		}
+		if a.restrictionsOversized {
+			v.unsuref(checkRestrictions, "%s has restrictions exceeding the snapshot's per-column limit", account)
 			continue
 		}
 		self := account.user == s.grantor.user && account.host == strings.ToLower(s.grantor.host)
-		if len(liftableRestrictions(scope, s.grantor, account, a.restrictions, self)) > 0 {
+		if len(liftableRestrictions(scope, s.grantor, account, restrictionsUnder(a.restrictions, keys), self)) > 0 {
 			v.driftf(checkRestrictions, "%s has a legacy escaped-spelling restriction the repair lifts", account)
 		}
 	}
@@ -804,14 +792,6 @@ func (r *MysqlDatabaseReconciler) eventTenantRepairedAfterFailover(mdb *v1beta1.
 	r.Recorder.Eventf(mdb, corev1.EventTypeNormal, v1beta1.EventTenantRepairedAfterFailover,
 		"database %s did not match its declared state on the primary of site %s and was re-applied: %s",
 		mdb.Spec.DatabaseName, site, strings.Join(findings, "; "))
-}
-
-// eventTenantPasswordUnverifiable records the backslash password under
-// NO_BACKSLASH_ESCAPES case, naming the accounts.
-func (r *MysqlDatabaseReconciler) eventTenantPasswordUnverifiable(mdb *v1beta1.MysqlDatabase, accounts []string) {
-	r.Recorder.Eventf(mdb, corev1.EventTypeWarning, v1beta1.EventTenantPasswordUnverifiable,
-		"the password of %s contains a backslash and the primary's sql_mode includes NO_BACKSLASH_ESCAPES: the stored password differs from the Secret's; remove NO_BACKSLASH_ESCAPES from the global sql_mode or use a password without a backslash",
-		strings.Join(accounts, ", "))
 }
 
 // TenantStatementCoverage classifies one statement of the tenant apply path

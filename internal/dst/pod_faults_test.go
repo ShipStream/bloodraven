@@ -34,6 +34,10 @@ func TestGenerateTrial_PodFaultsOnlyAdd(t *testing.T) {
 					t.Fatalf("seed %d: replacement boot at p%d, termination at p%d", seed, op.At, termAt)
 				}
 				continue
+			case OpRotateKeyring, OpUnfenceFollower:
+				// Drawn from a stream of their own, after the pod faults
+				// existed (TestGenerateTrial_FollowerKeyFaultsOnlyAdd).
+				continue
 			case OpGhostPod:
 				ghosts++
 				if op.At < tr.WarmupPolls || op.At >= tr.HealAt || op.Site != tr.SiteNames[0] || op.N < 5 || op.N > 30 {

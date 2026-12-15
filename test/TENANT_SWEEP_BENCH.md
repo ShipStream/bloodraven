@@ -26,6 +26,15 @@ Files:
 - `internal/controller/tenantsweep_seed_test.go` (no tag): the fixtures,
   `seedReadyStatus`, `seedLegacyReadyStatus` and
   `TestTenantSweepSeedFidelity`.
+- `internal/controller/tenantsweep_bench_budget_test.go` (same tag): the
+  snapshot memory budget scenarios (S11, S12, S12K4, S12B, S12C, issue
+  #400) and the multi-group machinery they share.
+- `internal/controller/tenantsnapshot_bench_test.go` (same tag): the
+  snapshot micro-benchmark (`SNAP`, below).
+- `internal/controller/mysqldatabase_snapshot_fixture_test.go` (no tag): the
+  static in-memory server and fixtures the micro-benchmark, the estimator
+  calibration (`TestSnapshotEstimatorCalibration`) and the budget unit
+  tests read snapshots from.
 - `internal/testing/fakemysql`: the MySQL model, shared with the component
   tests.
 
@@ -37,10 +46,15 @@ make bench-tenant-sweep                                   # everything: 1000/300
 BENCH_TENANTS=200 BENCH_REPS=1 make bench-tenant-sweep    # a quick pass over every scenario
 BENCH_TENANTS=1000 BENCH_SCENARIOS=S2 BENCH_REPS=1 make bench-tenant-sweep
 BENCH_TENANTS=5000 BENCH_SCENARIOS=S2,S4,S7 BENCH_CPU_QUOTA=50% make bench-tenant-sweep
+BENCH_TENANTS=1000,5000 BENCH_SCENARIOS=SNAP make bench-tenant-sweep    # the micro-benchmark alone: no envtest, seconds
+BENCH_TENANTS=5000 BENCH_REPS=1 BENCH_SCENARIOS=SNAP,S11,S12,S12K4,S12B,S12C make bench-tenant-sweep
 ```
 
+`SNAP` runs before any envtest scenario, and on its own needs no
+`KUBEBUILDER_ASSETS`.
+
 The target fails at once, naming `setup-envtest`, when `KUBEBUILDER_ASSETS`
-is unset. `make vet` vets the tagged files, so the benchmark keeps compiling
+is unset (unless `BENCH_SCENARIOS=SNAP`). `make vet` vets the tagged files, so the benchmark keeps compiling
 even though nothing runs it routinely. S9 alone takes at least
 `BENCH_OUTAGE` (6 minutes) per case and S10 `BENCH_STORM_WINDOW` (60 s), so
 a full run takes hours.
@@ -48,7 +62,8 @@ a full run takes hours.
 | Variable | Default | Meaning |
 |---|---|---|
 | `BENCH_TENANTS` | `1000,3000,5000` | Comma-separated tenant counts (at least 10 each). |
-| `BENCH_SCENARIOS` | all | Comma-separated scenario ids: `S1` to `S10` and `S8U` (below). |
+| `BENCH_SCENARIOS` | all | Comma-separated scenario ids: `SNAP` (the micro-benchmark), `S1` to `S10`, `S8U`, `S11`, `S12`, `S12K4`, `S12B` and `S12C` (below). |
+| `BENCH_SNAPSHOT_BUDGET` | `64Mi` | The operator's `--tenant-snapshot-memory-budget` (a byte quantity): the chart's default at its default 256Mi memory limit. S12B and S12C force their own. |
 | `BENCH_REPS` | `3` | Repetitions of every (size, scenario). |
 | `BENCH_LATENCY` | `zero` | `zero` (no SQL latency) or `calibrated` (see below). |
 | `BENCH_DIAL_DELAY`, `BENCH_STATEMENT_DELAY`, `BENCH_QUERY_DELAY` | profile | Override the profile's delays (Go durations). |
@@ -90,7 +105,8 @@ leaks between cases.
    two hosts (`10.0.%`, `192.168.1.0/24`) with resource limits, 10% owner
    plus one `grants[]` entry on `maester`.
 2. **Operator.** A manager runs only the MysqlDatabase reconciler, set up by
-   its own `SetupWithManager` as `cmd/bloodraven` does, with the event
+   its own `SetupWithManager` as `cmd/bloodraven` does (with the snapshot
+   memory budget `BENCH_SNAPSHOT_BUDGET`), with the event
    recorder production uses and logs encoded as production encodes them
    (JSON, Info) and then discarded (on the way, the harness counts the
    `tenant verification snapshot` records by outcome). Its `rest.Config`
@@ -131,6 +147,11 @@ quiescent.
 | S8U | S7 at 8 workers. | As S7. |
 | S9 | Outage recovery: S2's promotion, except that `dc2` is published Writable at once and fails every query and statement (a broken connection) for `BENCH_OUTAGE`; then it answers. Tenants report `PrimaryNotVerified` past the 5-minute bound and must return to Ready by verification. | Every tenant converged on `dc2`. |
 | S10 | Shared-principal failure storm: min(500, N) new tenants that all grant onto `maester`, whose owner creation `dc1` refuses. Each fails and retries on its own backoff. | Never: the window is `BENCH_STORM_WINDOW`; the result is their reconciles per tenant (`stormReconcilesPerTenant`), which must stay bounded whatever their number. |
+| S11 | S2 over a fixture where every tenant grants `SELECT` to `maester`, which holds a restriction (partial revoke of `DELETE`, `DROP`) on every tenant's schema, and the operator account 50 restrictions of its own (seeded directly on both servers with `fakemysql.Server.SeedRestrictions`). The restrictions are on the real spelling, which the repair only reviews: no tenant drifts. | As S2, with every tenant verified (no drift, no inconclusive). `cpuProfile.checkRestrictionsSeconds` is the restriction check's CPU. |
+| S12 | Site loss: 2 groups, each in its own namespace with its own two servers and N tenants, served by the one operator process and its one snapshot cache. Every group's promotion is written in the same window (S2's sequence, group after group), then every group's new primary turns writable. | Every tenant of every group converged on its group's `dc2` with its group's receipt, every target passes every contract, no tenant took the full path, and the groups' snapshots were held at once (peak charge at least 1.5 snapshots: what the budget bounds). Their reads need not overlap, and with one work queue they do not: every worker takes the first group's tenants and joins its one read (`budget.maxConcurrentReads`). |
+| S12K4 | S12 with 4 groups. | As S12. |
+| S12B | S12K4 with the budget forced to 1.5 snapshots (one group's snapshot is read and charged before the operator starts). | As S12, plus: the budget refused reads for contention (`overBudget`), peak charge within the budget, nothing charged once the sweeps drained. |
+| S12C | One group, the budget forced to half its snapshot. | Every tenant converged through the full path (`inconclusive`), the read refused as `intrinsic` and logged `tooLarge`, and read at most once per 60-second TTL (no retry storm). |
 
 S3 waits for the next MySQL write in a planned failover only through the
 group status; the source and target servers change state as the engine
@@ -278,6 +299,34 @@ Correctness:
   limits; and for every `grants[]` entry exactly the declared privileges at
   `%`. It is written from the CRD's contract, not from the reconciler.
 
+Snapshot memory budget (`budget`, S11 and S12 to S12C; the summary's
+"Snapshot memory budget" table):
+
+- `groups`, `budgetBytes` (the operator's budget) and `snapshotSizeBytes`
+  (S12B, S12C: one group's snapshot as charged at its peak by a read before
+  the operator started, which the forced budget is set from).
+- `peakChargedBytes` (`bloodraven_mysqldatabase_snapshot_budget_bytes{kind="peak"}`:
+  the most every snapshot held or being read had charged at once; what the
+  budget limits) and `usedAtCloseBytes` (`kind="used"` once the operator is
+  quiescent; must be 0).
+- `heapAtOpenBytes` (the live heap at the window's open, after a
+  collection: the post-seed baseline) and `processHeapDeltaBytes`
+  (`processPeakHeapBytes` minus it). Both include the fake MySQL and the
+  harness, which is why the operator's own snapshot heap comes from the
+  micro-benchmark.
+- `contentionRefusals`, `intrinsicRefusals`
+  (`bloodraven_mysqldatabase_snapshot_budget_refusals_total` by kind,
+  summed over the groups), and the `overBudget` and `tooLarge` records in
+  `verification.snapshotOutcomes`.
+- `maxConcurrentReads` and `longestReadMs`: the snapshot reads in flight at
+  once, from the `tenant verification snapshot` records (written as a read
+  ends, with its `durationMs`).
+- `fullPathTenants`: verifications that sent a tenant to the full path
+  (drift plus inconclusive).
+
+`cpuProfile.checkRestrictionsSeconds` (every case) is the profile's samples
+whose stack holds the verifier's restriction check.
+
 Scenario-specific: `lostStatements` and `lossyTouchedTenants` (S4, S8),
 `restartAfterCompleted` and `restartAtSeconds` (S5), `stormTenants` and
 `stormReconcilesPerTenant` (S10), `reconciles` (every case: reconciles
@@ -315,6 +364,26 @@ does in the pod. The child reads its cgroup's `cpu.max` and fails when it
 has no limit (a user session without the cpu controller delegated), and the
 run fails without `systemd-run`: there is no fallback that would measure a
 different constraint.
+
+## Snapshot micro-benchmark (`SNAP`)
+
+The envtest scenarios' process heap includes the in-process fake MySQL and
+the harness, so it cannot be compared with the operator's memory limit.
+`SNAP` measures the snapshot alone: it reads snapshots with
+`readTenantSnapshotCharged` from a static in-memory server whose rows (all
+`[]byte`, as the MySQL text protocol returns them, so the snapshot copies
+them as it copies the driver's buffers) are built before anything is
+measured, and measures the live heap after a full collection before and
+after. For every `BENCH_TENANTS` size:
+
+| Case | Fixture | Reports |
+|---|---|---|
+| SNAP-1 | The sweep fixture's mix (one `users[]` principal on two hosts every 5th tenant, a `grants[]` entry every 10th), 3 non-cohort restrictions per account, real `caching_sha2_password` hashes at 5000 rounds | Charged against measured heap (must be 1x to 2x), read time, `verifyTenant` over every tenant (all must verify) |
+| SNAP-11 | Every tenant grants to one principal holding a restriction on every tenant's schema; the operator account 50 restrictions | The restriction check over every tenant before (each account's whole decoded array judged by `decide`, the code path before #400, kept as `checkRestrictionsArrayScan`) and after (the snapshot's folded index) |
+| SNAP-11b | Every managed account holds 200 restrictions on schemas outside the cohort | What the snapshot keeps of them (nothing), charged and heap, against the same columns decoded whole and kept (`unfilteredHeapBytes`, what the snapshot held before #400) |
+| SNAP-12 | 2 and 4 groups of the SNAP-1 mix read concurrently into one cache | Peak charged bytes and heap held together, as at a site loss |
+
+Results: `<out>/snap/results.json` and `<out>/snap/summary.md`.
 
 ## What it does not measure
 
@@ -374,3 +443,79 @@ dirty); run them with that commit's harness and its document. Run the same
 command on later commits with a different `BENCH_OUT` and compare the
 `summary.md` tables, minding "Comparing with the before results" above.
 S1 to S6 exist in both; S7 to S10 and S8U only after.
+S11, S12, S12K4, S12B, S12C and `SNAP` exist only from #400 on.
+
+## Snapshot memory budget results (#400, 2026-12-14)
+
+Measured on barry (16 CPUs, `GOMAXPROCS` 16, latency `zero`, 4 workers,
+one rep, envtest Kubernetes 1.36.2) at a load average of 17 to 43 from
+other jobs: the CPU and wall times are noisy, the byte counts are not.
+
+Micro-benchmark (operator heap only):
+
+| Case | N | Groups | Charged MiB | Peak charged MiB | Heap MiB | Charged / heap | checkRestrictions before → after s | Unfiltered heap MiB |
+|---|---|---|---|---|---|---|---|---|
+| SNAP-1 | 1000 | 1 | 1.30 | 1.46 | 0.98 | 1.33 | | |
+| SNAP-1 | 5000 | 1 | 6.48 | 7.29 | 4.51 | 1.44 | | |
+| SNAP-11 | 1000 | 1 | 1.36 | 1.52 | 1.07 | 1.27 | 0.022 → 0.0075 | |
+| SNAP-11 | 5000 | 1 | 6.78 | 7.60 | 4.69 | 1.45 | 0.489 → 0.030 | |
+| SNAP-11b | 1000 | 1 | 1.08 | 1.24 | 0.86 | 1.25 | | 22.6 |
+| SNAP-11b | 5000 | 1 | 5.38 | 6.20 | 3.78 | 1.42 | | 112.6 |
+| SNAP-12 | 5000 | 2 | 13.19 | 14.86 | 9.18 | 1.44 | | |
+| SNAP-12 | 5000 | 4 | 26.38 | 28.77 | 18.51 | 1.43 | | |
+
+Envtest scenarios at N=5000 per group (process heap includes the fake
+MySQL and the harness):
+
+| Scenario | Groups | Budget MiB | One snapshot MiB | Peak charged MiB | overBudget reads | Full path | Verified | checkRestrictions CPU s | Process peak heap MiB | Wall s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| S11 | 1 | 64 | | 7.6 | 0 | 0 | 5000 | 0.09 (of 13.0 operator) | 168 | 17.7 |
+| S12 | 2 | 64 | 7.35 | 13.8 | 0 | 0 | 10000 | 0.21 | 260 | 26.3 |
+| S12K4 | 4 | 64 | 7.35 | 26.9 | 0 | 0 | 20000 | 0.39 | 489 | 64.8 |
+| S12B | 4 | 11.0 (1.5 snapshots) | 7.35 | 11.0 | 12 | 0 | 20000 | 0.51 | 485 | 132.5 |
+| S12C | 1 | 3.7 (0.5 snapshot) | 7.35 | 3.7 | 0 (1 `tooLarge`) | 5000 | 0 | 0.00 | 152 | 11.5 |
+
+Every case ended with nothing charged (`usedAtCloseBytes` 0) and no
+incorrect tenant. The regression controls ran with the budget on (64 MiB)
+and converged with no incorrect tenant: S7 12.7 s, S8 15.6 s, S9 390.5 s
+(its 6-minute outage included), S10 bounded over its 60-second window.
+
+What this shows:
+
+- **Estimator.** Charged bytes are 1.25x to 1.45x the measured heap at
+  every size, inside the [1x, 2x] band `TestSnapshotEstimatorCalibration`
+  pins.
+- **Several groups at once.** Every group's snapshot was held until its
+  sweep drained, so K groups' snapshots coexist: about 7.3 MiB charged and
+  4.5 MiB of heap per 5000-tenant group, 28.8 MiB charged (18.5 MiB heap)
+  for four. Their reads did not overlap (`maxConcurrentReads` 1 in S12 and
+  S12K4): the controller's one work queue hands every worker the first
+  group's tenants, which all join its read. Overlapping fills are covered
+  by SNAP-12 and the unit and component tests instead.
+- **Contention.** With the budget at 1.5 snapshots (S12B) the four groups
+  were read one after another: 12 `overBudget` refusals, no tenant re-applied,
+  every tenant verified, the peak exactly at the limit. The sweep took about
+  twice as long as with room (132.5 s against 64.8 s), well inside the
+  5-minute verification bound.
+- **Intrinsic.** A group whose snapshot alone exceeds the budget (S12C) was
+  read once, refused, and its tenants re-applied: no retry storm.
+- **Restriction filtering.** 200 restrictions per account on other schemas
+  (SNAP-11b) cost 112.6 MiB of heap per 5000-tenant group when the snapshot
+  kept each account's whole array, as it did before #400; filtered to
+  cohort schemas it keeps none of them (3.8 MiB for the whole snapshot).
+- **Restriction index.** One `grants[]` principal restricted on all 5000
+  tenant schemas: the restriction check over every tenant fell from 0.489 s
+  to 0.030 s (SNAP-11); in the end-to-end sweep (S11) it is 0.09 s of the
+  operator's 13 s.
+
+Projection against the chart's 256Mi limit. The default budget is 64 MiB
+(a quarter of the limit) and the soft memory limit about 230 MiB. 64 MiB
+charged is about 45 MiB of snapshot heap (charged/heap 1.43), enough for
+eight 5000-tenant groups of the SNAP-1 shape at once; past that, groups wait
+for each other instead of growing the heap. Before #400 nothing bounded it:
+one 5000-tenant group with 200 foreign restrictions per account held over
+100 MiB, two such groups exceed the limit. The budget bounds the snapshots
+only: the informer caches, the topology managers and every other controller
+live outside it, and this benchmark cannot measure them apart from the fake
+MySQL (the envtest process heaps above include it), so it does not claim that
+the operator fits 256Mi in every configuration.

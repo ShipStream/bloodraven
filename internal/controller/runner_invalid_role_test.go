@@ -65,11 +65,20 @@ func TestSync_InvalidRoleRetiresRunningManager(t *testing.T) {
 
 func metricSeriesFor(t *testing.T, vec *prometheus.GaugeVec, namespace, group, site string) int {
 	t.Helper()
-	ch := make(chan prometheus.Metric, 64)
-	vec.Collect(ch)
-	close(ch)
-	n := 0
+	// Collect blocks while the channel is full, and the vector holds every
+	// series the package's tests have left behind, so it sends from its
+	// own goroutine: a fixed buffer hangs once the process holds more.
+	ch := make(chan prometheus.Metric)
+	go func() {
+		vec.Collect(ch)
+		close(ch)
+	}()
+	var metrics []prometheus.Metric
 	for m := range ch {
+		metrics = append(metrics, m)
+	}
+	n := 0
+	for _, m := range metrics {
 		var out dto.Metric
 		if err := m.Write(&out); err != nil {
 			t.Fatal(err)

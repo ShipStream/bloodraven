@@ -197,3 +197,101 @@ http(s) URL: the operator turns the report off for anything else.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+bloodraven.byteQuantityError: why a byte quantity (a string) is refused,
+empty when the operator accepts it. It is the operator's parseWholeBytes
+(cmd/bloodraven/memlimit.go) in template arithmetic: the same pattern (the
+Kubernetes quantity grammar without a minus sign, at least one digit, an
+exponent of at most nine digits) and the same rule, a whole number of bytes
+from 0 to 9223372036854775807; TestTenantSnapshotBudgetChartParity holds
+them equal. Every number it computes fits in an int64:
+
+- D is the significant digits (no leading or trailing zeros) and the value
+  D x 10^e x 2^k (k from a binary suffix, e from the fraction, a decimal
+  suffix or an exponent).
+- e >= 0: whole. Above the limit when D with e zeros has more than 19
+  digits, else when it exceeds 9223372036854775807 / 2^k.
+- e < 0: D x 10^e x 2^k is whole exactly when -e <= k and 5^-e divides D
+  (D has no trailing zero, so it brings no factor 2 and 5 together); D is
+  divided by 5 digit by digit -e times (at most 60), which keeps every
+  remainder below 5. The quotient Q then gives the value Q x 2^(k+e),
+  checked as above.
+*/}}
+{{- define "bloodraven.byteQuantityError" -}}
+{{- $v := trim (toString .) -}}
+{{- $re := "^\\+?([0-9]*)(\\.([0-9]*))?(Ki|Mi|Gi|Ti|Pi|Ei|[eE][+-]?[0-9]{1,9}|n|u|m|k|M|G|T|P|E)?$" -}}
+{{- $why := "" -}}
+{{- if not (regexMatch $re $v) -}}
+{{- $why = "must be a byte quantity such as 96Mi" -}}
+{{- else -}}
+{{- $int := regexReplaceAll $re $v "${1}" -}}
+{{- $frac := regexReplaceAll $re $v "${3}" -}}
+{{- $suffix := regexReplaceAll $re $v "${4}" -}}
+{{- $binary := dict "Ki" 10 "Mi" 20 "Gi" 30 "Ti" 40 "Pi" 50 "Ei" 60 -}}
+{{- $decimal := dict "n" -9 "u" -6 "m" -3 "k" 3 "M" 6 "G" 9 "T" 12 "P" 15 "E" 18 -}}
+{{- $k := 0 -}}
+{{- $e := 0 -}}
+{{- if hasKey $binary $suffix -}}
+{{- $k = int (get $binary $suffix) -}}
+{{- else if hasKey $decimal $suffix -}}
+{{- $e = int (get $decimal $suffix) -}}
+{{- else if ne $suffix "" -}}
+{{- $e = atoi (substr 1 -1 $suffix) -}}
+{{- end -}}
+{{- $e = sub $e (len $frac) -}}
+{{- $d := regexReplaceAll "^0+" (print $int $frac) "" -}}
+{{- if eq (print $int $frac) "" -}}
+{{- $why = "must be a byte quantity such as 96Mi" -}}
+{{- else if ne $d "" -}}
+{{- $trimmed := regexReplaceAll "0+$" $d "" -}}
+{{- $e = add $e (sub (len $d) (len $trimmed)) -}}
+{{- $digits := "" -}}
+{{- $shift := 0 -}}
+{{- if gt $e 19 -}}
+{{- $why = "too large" -}}
+{{- else if ge $e 0 -}}
+{{- $digits = print $trimmed (repeat (int $e) "0") -}}
+{{- $shift = $k -}}
+{{- else if gt (sub 0 $e) $k -}}
+{{- $why = "not whole" -}}
+{{- else -}}
+{{- $q := $trimmed -}}
+{{- range until (int (sub 0 $e)) -}}
+{{- if not $why -}}
+{{- $out := "" -}}
+{{- $r := 0 -}}
+{{- range $c := splitList "" $q -}}
+{{- $cur := add (mul $r 10) (atoi $c) -}}
+{{- $out = print $out (div $cur 5) -}}
+{{- $r = mod $cur 5 -}}
+{{- end -}}
+{{- if ne (int $r) 0 -}}
+{{- $why = "not whole" -}}
+{{- end -}}
+{{- $q = regexReplaceAll "^0+" $out "" -}}
+{{- end -}}
+{{- end -}}
+{{- $digits = $q -}}
+{{- $shift = add $k $e -}}
+{{- end -}}
+{{- if not $why -}}
+{{- $limit := 9223372036854775807 -}}
+{{- range until (int $shift) -}}
+{{- $limit = div $limit 2 -}}
+{{- end -}}
+{{- if or (gt (len $digits) 19) (and (eq (len $digits) 19) (gt $digits "9223372036854775807")) -}}
+{{- $why = "too large" -}}
+{{- else if gt (int64 (atoi $digits)) (int64 $limit) -}}
+{{- $why = "too large" -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $why "not whole" -}}
+{{- $why = "must be a whole number of bytes" -}}
+{{- else if eq $why "too large" -}}
+{{- $why = "must be at most 9223372036854775807 bytes" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $why -}}
+{{- end -}}

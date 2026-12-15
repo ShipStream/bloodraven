@@ -320,7 +320,7 @@ func TestStatusFence_EncryptionSettlementRejectsNoOpFence(t *testing.T) {
 		},
 	})
 
-	if ok, why := r.Runner.ReserveKeyringRotation(nn, "dc2"); !ok {
+	if ok, why := r.Runner.ReserveKeyringRotation(nn, "", "dc2"); !ok {
 		t.Fatalf("setup: %s", why)
 	}
 	if settled := r.settleKeyringRotationReservations(ctx, nn); settled {

@@ -24,6 +24,9 @@ type connector struct {
 	user, password string
 	addr           string
 	clientHost     string
+	// sessionInit runs on every new session before it is handed out, as
+	// the MySQL driver sends a DSN's Params; an error fails the connection.
+	sessionInit []string
 }
 
 func (c *connector) Driver() driver.Driver { return noDSNDriver{} }
@@ -59,7 +62,15 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 		server.counters.authFailures.Add(1)
 		return nil, err
 	}
-	return &conn{server: server, account: key}, nil
+	server.Mu.Lock()
+	cn := &conn{server: server, account: key, sqlMode: server.globalSQLModeLocked()}
+	server.Mu.Unlock()
+	for _, stmt := range c.sessionInit {
+		if err := cn.setSession(stmt); err != nil {
+			return nil, err
+		}
+	}
+	return cn, nil
 }
 
 // authenticate picks the account MySQL would match for user connecting
@@ -83,7 +94,9 @@ func (s *Server) authenticate(user, password, clientHost string) (string, error)
 	slices.SortFunc(hosts, compareHostSpecificity)
 	key := AccountKey(user, hosts[0])
 	if s.users[key] != password {
-		return "", denied
+		if secondary, ok := s.secondary[key]; !ok || secondary != password {
+			return "", denied
+		}
 	}
 	return key, nil
 }
@@ -92,6 +105,9 @@ func (s *Server) authenticate(user, password, clientHost string) (string, error)
 type conn struct {
 	server  *Server
 	account string // "user@host" the session authenticated as
+	// sqlMode is the session's @@SESSION.sql_mode: the server's global
+	// mode when the session opened, then whatever SET SESSION set.
+	sqlMode string
 }
 
 func (c *conn) Prepare(string) (driver.Stmt, error) {
@@ -128,10 +144,15 @@ func (c *conn) exec(ctx context.Context, query string, args []driver.NamedValue)
 	if len(args) != 0 {
 		return fmt.Errorf("fake mysql: unexpected args on exec %q", query)
 	}
+	// Session variables change this session only: nothing is recorded,
+	// binlogged or refused by super_read_only.
+	if strings.HasPrefix(query, "SET SESSION ") {
+		return c.setSession(query)
+	}
 	if err := s.checkGrantor(c.account, query); err != nil {
 		return err
 	}
-	return s.exec(query)
+	return s.exec(query, c.sqlMode)
 }
 
 // QueryContext counts the query first, then applies the latency and any
@@ -250,6 +271,59 @@ func (c *conn) answerLocked(query string, args []driver.NamedValue) (*valueRows,
 			rows.values = [][]driver.Value{{int64(1)}}
 		}
 		return rows, nil
+
+	case credentialStoredAuthQuery:
+		// The credential encoding check's read of one '%' account
+		// (controller credential_encoding.go).
+		if len(args) != 1 {
+			return nil, fmt.Errorf("fake mysql: stored-auth query wants 1 arg, got %d", len(args))
+		}
+		username, _ := args[0].Value.(string)
+		rows := &valueRows{columns: []string{"plugin", "authentication_string", "tracking"}}
+		key := AccountKey(username, "%")
+		if _, ok := s.users[key]; ok {
+			m := s.metaLocked(key)
+			tracking := int64(0)
+			if m.failedLoginTracking {
+				tracking = 1
+			}
+			rows.values = [][]driver.Value{{m.plugin, s.authStringLocked(key), tracking}}
+		}
+		return rows, nil
+
+	case rolePasswordStateQuery:
+		// The role pass's read of one '%' account (controller
+		// credentials.go).
+		if len(args) != 1 {
+			return nil, fmt.Errorf("fake mysql: role password query wants 1 arg, got %d", len(args))
+		}
+		username, _ := args[0].Value.(string)
+		rows := &valueRows{columns: []string{"plugin", "authentication_string", "password_expired",
+			"password_lifetime", "password_last_changed", "default_password_lifetime", "now"}}
+		key := AccountKey(username, "%")
+		if _, ok := s.users[key]; ok {
+			m := s.metaLocked(key)
+			expired := "N"
+			if m.expired {
+				expired = "Y"
+			}
+			var lifetime, changed driver.Value
+			if m.lifetime != nil {
+				lifetime = *m.lifetime
+			}
+			if !m.changed.IsZero() {
+				changed = m.changed.Unix()
+			}
+			rows.values = [][]driver.Value{{m.plugin, s.authStringLocked(key), expired, lifetime, changed,
+				s.DefaultPasswordLifetime, s.now().Unix()}}
+		}
+		return rows, nil
+
+	case "SELECT @@SESSION.sql_mode", "SELECT @@sql_mode":
+		return &valueRows{columns: []string{"sql_mode"}, values: [][]driver.Value{{c.sqlMode}}}, nil
+
+	case "SELECT @@GLOBAL.sql_mode":
+		return &valueRows{columns: []string{"sql_mode"}, values: [][]driver.Value{{s.globalSQLModeLocked()}}}, nil
 	}
 	if v, ok := s.variableLocked(query); ok {
 		return &valueRows{columns: []string{strings.TrimPrefix(query, "SELECT ")}, values: [][]driver.Value{{v}}}, nil

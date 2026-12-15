@@ -1270,9 +1270,11 @@ of a production adoption.
 
 **Hypothesis**: every site reports `phase=Sealed` with a read-only keyring
 component; `ALTER INSTANCE ROTATE INNODB MASTER KEY` is rejected on a
-sealed site; annotating the replica for rotation mints escrow version N+1
-and returns it to `Sealed` with data intact; annotating the active primary
-is refused with a `KeyringRotationRejected` event.
+sealed site; annotating the replica for rotation mints escrow version N+1,
+holding a new InnoDB master key of the replica's own identity, and returns
+it to `Sealed` with data intact, fenced and without an errant GTID, also
+when its sidecar restarts alone mid-rotation; annotating the active
+primary is refused with a `KeyringRotationRejected` event.
 
 **What it actually proves**, in order:
 
@@ -1294,6 +1296,33 @@ is refused with a `KeyringRotationRejected` event.
 5. **Rotation on a replica is safe and complete.** A new immutable escrow
    version is minted, the previous version survives for rollback, the
    site returns to `Sealed`, and the data still decrypts.
+6. **The operator rotates the replica, whatever its sidecar does**
+   (issue #393). Once the unseal roll's pod (the one that mounts the
+   writable keyring) runs both containers and its mysqld accepts SQL,
+   only its sidecar is restarted (its process is killed with `SIGKILL`
+   from the mysql container, which shares the pod's process namespace;
+   the mysql container must run as root, the playground default). A
+   `SIGTERM` would not do: the sidecar keeps serving and fencing for up
+   to 30 seconds after it. The restarted sidecar's safety net fences the
+   running mysqld, which made the sidecar's own rotation fail with
+   `ERROR 1290` before #393. The rotation must complete anyway. The
+   injection counts only when the same pod's sidecar is seen restarting
+   with the same mysqld (mysql container ID and restart count unchanged)
+   and the replica then still holds no key outside the rotation's
+   baseline (read row by row: the operator's rotation had not started; a
+   rotation stores its key when it starts). A rotation that outran the
+   injection (it moved past `Unsealed`, or its seal roll replaced the
+   writable pod, before the restart was seen) runs to `Sealed` and
+   another one is requested, up to three; a scenario that never landed
+   the injection fails, and one whose mysqld restarted fails at once. In
+   the round that landed it, the fence is sampled on that pod only, from
+   just before the injection until the site is sealed, and must read `1`
+   at least once (the operator lifts it only for the rotation statement);
+   a round without a single sample fails too. After the re-seal, the new escrow must hold an
+   `INNODBKey-<server_uuid>-<id>` of the replica that the pre-rotation
+   escrow lacks, the replica must read `super_read_only=1`, and its
+   `gtid_executed` must be a subset of the primary's (the rotation runs
+   with binary logging off).
 
 **Expected duration**: ~5-8 minutes (dominated by the pod roll for the
 unseal and the roll back to sealed).
@@ -1455,7 +1484,8 @@ promoting the rotating replica; `bloodraven_failovers_total` does not
 increment for that site.
 
 **What it actually proves** (the #160 / EXP-01 + EXP-16 inverse
-regression, against real MySQL):
+regression, against real MySQL; since #393 the operator rotates the
+replica, and only while the primary is healthy):
 
 1. **The planned-failover validator is wired.** Rejection happens
    before health checks, so a replica that is rolling for rotation is
@@ -1472,6 +1502,14 @@ regression, against real MySQL):
    if rotation finished while it was down, promoting the now-sealed
    replica) returns the group to one writable + healthy replicas, and
    the rotated site reseals.
+4. **A rotation waits for a healthy primary and says so.** While the
+   primary is held down, a replica whose rotation the operator has not
+   done yet carries `waiting for the operator to rotate the replica's
+   InnoDB master key (the operator rotates replicas only while the
+   primary is healthy)` in its keyring status message. If the hold
+   outlasts `keyring.escrowTimeout`, the site turns `Failed` with
+   `unsealReason: Rotation` kept; that is transient, and the reseal step
+   only fails when `Sealed` is not reached by its deadline.
 
 Component coverage for the same gate lives in
 `test/component/keyring_promotion_gate_test.go`. This scenario does

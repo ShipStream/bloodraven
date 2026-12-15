@@ -7913,6 +7913,43 @@ spec:
                           - Sealed
                           - Failed
                           type: string
+                        rotationBaseline:
+                          description: |-
+                            RotationBaseline is what an admin keyring rotation of this site
+                            started from. Set when the rotation is admitted, kept through
+                            Escrowed and any return to Unsealed, cleared when the site is
+                            Sealed again. The rotation is proven by an InnoDB master key of the
+                            site's own server that is not in it.
+                          properties:
+                            escrowSecret:
+                              description: EscrowSecret is the escrow Secret the keys
+                                were read from.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            innodbKeys:
+                              description: |-
+                                InnoDBKeys are the InnoDB master key data_ids
+                                (INNODBKey-<server_uuid>-<id>) that escrow held: all of them, or,
+                                when ServerUUID is set, only that server identity's.
+                              items:
+                                maxLength: 128
+                                type: string
+                              maxItems: 4096
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            serverUUID:
+                              description: |-
+                                ServerUUID, when set, is the server identity whose keys InnoDBKeys
+                                holds: the escrow held more InnoDB master keys than InnoDBKeys can
+                                list, so only that identity's were recorded. The rotation is then
+                                proven by a key of that identity (or of the server's identity now,
+                                when the sidecar reports it) outside InnoDBKeys.
+                              maxLength: 36
+                              type: string
+                          required:
+                          - escrowSecret
+                          type: object
                         unsealReason:
                           description: |-
                             UnsealReason records why the site is unsealed. Empty when the site
@@ -18294,6 +18331,43 @@ spec:
                           - Sealed
                           - Failed
                           type: string
+                        rotationBaseline:
+                          description: |-
+                            RotationBaseline is what an admin keyring rotation of this site
+                            started from. Set when the rotation is admitted, kept through
+                            Escrowed and any return to Unsealed, cleared when the site is
+                            Sealed again. The rotation is proven by an InnoDB master key of the
+                            site's own server that is not in it.
+                          properties:
+                            escrowSecret:
+                              description: EscrowSecret is the escrow Secret the keys
+                                were read from.
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                            innodbKeys:
+                              description: |-
+                                InnoDBKeys are the InnoDB master key data_ids
+                                (INNODBKey-<server_uuid>-<id>) that escrow held: all of them, or,
+                                when ServerUUID is set, only that server identity's.
+                              items:
+                                maxLength: 128
+                                type: string
+                              maxItems: 4096
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            serverUUID:
+                              description: |-
+                                ServerUUID, when set, is the server identity whose keys InnoDBKeys
+                                holds: the escrow held more InnoDB master keys than InnoDBKeys can
+                                list, so only that identity's were recorded. The rotation is then
+                                proven by a key of that identity (or of the server's identity now,
+                                when the sidecar reports it) outside InnoDBKeys.
+                              maxLength: 36
+                              type: string
+                          required:
+                          - escrowSecret
+                          type: object
                         unsealReason:
                           description: |-
                             UnsealReason records why the site is unsealed. Empty when the site

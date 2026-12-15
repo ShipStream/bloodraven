@@ -265,6 +265,13 @@ type siteData struct {
 	binlogPrev gtidVec
 
 	hasData bool
+
+	// The InnoDB master keys of the server's identity (follower_keys.go):
+	// how many, whether a rotation runs on the server now, and how many
+	// the operator's rotations stored.
+	innodbKeys      int
+	keyRotating     bool
+	rotationsStored int
 }
 
 // Cluster is the shared virtual MySQL cluster plus fault state. The operator
@@ -386,6 +393,8 @@ func NewCluster(specs []SiteSpec, baselineTxns int64) *Cluster {
 			hasData:  baselineTxns > 0,
 
 			serverUUID: sp.UUID,
+			// An encrypted group: every server has its InnoDB master key.
+			innodbKeys: 1,
 		}
 		if i == 0 {
 			s.readOnly = false
@@ -645,6 +654,8 @@ func (c *Cluster) Crash(site string) {
 		return
 	}
 	s.crashed = true
+	// A crash ends a rotation the server was running.
+	s.keyRotating = false
 	// The process is gone: every connection to it is broken, so a session
 	// pinned before the crash can never reach the server that boots next.
 	s.incarnation++
@@ -1057,6 +1068,9 @@ func (c *Cluster) killOperatorLocked(site string, kind EventKind, applied bool) 
 func (c *Cluster) Tick() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	// A master key rotation whose client gave up has finished by now.
+	c.endRotationsLocked()
 
 	// Rotations the operator abandoned at its bound complete now, on
 	// whatever the site has become since (possibly a writable primary).

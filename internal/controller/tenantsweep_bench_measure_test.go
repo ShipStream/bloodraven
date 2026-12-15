@@ -424,15 +424,16 @@ func (o *benchObserver) benchObserve(obj any) {
 	}
 	now := time.Now()
 	ready := benchIsReady(mdb)
+	key := benchObservedKey(mdb.Namespace, mdb.Name)
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	tr := o.byUID[mdb.UID]
 	if tr == nil {
 		// A tenant first seen inside the window (a cold start's initial
 		// list) starts there in the state it is first seen in.
-		tr = &benchTrack{name: mdb.Name, ready: ready, phase: mdb.Status.Phase, readyAtStart: ready}
+		tr = &benchTrack{name: key, ready: ready, phase: mdb.Status.Phase, readyAtStart: ready}
 		o.byUID[mdb.UID] = tr
-		o.byName[mdb.Name] = mdb.UID
+		o.byName[key] = mdb.UID
 		if !ready {
 			o.notReady++
 			tr.notReadySince = now
@@ -464,25 +465,36 @@ func (o *benchObserver) benchObserve(obj any) {
 		tr.ready, tr.phase = ready, mdb.Status.Phase
 	}
 	tr.activeSite, tr.message = mdb.Status.ActiveSite, mdb.Status.Message
-	o.latest[mdb.Name] = mdb
-	if !o.measuring || !o.expected[mdb.Name] {
+	o.latest[key] = mdb
+	if !o.measuring || !o.expected[key] {
 		return
 	}
 	complete := o.complete(mdb)
 	if tr.completedAt.IsZero() && complete {
 		tr.completedAt = now
-		o.done[mdb.Name] = now
+		o.done[key] = now
 	}
 	if o.readyOn != nil && o.readyOn(mdb) {
-		if _, seen := o.readyOnDone[mdb.Name]; !seen {
-			o.readyOnDone[mdb.Name] = now
+		if _, seen := o.readyOnDone[key]; !seen {
+			o.readyOnDone[key] = now
 		}
 		// Keep the first such object, unless the one kept has since
 		// turned out to meet the predicate (the recheck race).
-		if prev, kept := o.readyOnly[mdb.Name]; !complete && (!kept || o.complete(prev)) {
-			o.readyOnly[mdb.Name] = mdb
+		if prev, kept := o.readyOnly[key]; !complete && (!kept || o.complete(prev)) {
+			o.readyOnly[key] = mdb
 		}
 	}
+}
+
+// benchObservedKey is how the observer names a tenant: namespace/name, or
+// the bare name of an object without a namespace (the observer's unit
+// test). Multi-group cases put each group in its own namespace, and the
+// tenant names repeat across them.
+func benchObservedKey(namespace, name string) string {
+	if namespace == "" {
+		return name
+	}
+	return namespace + "/" + name
 }
 
 // recheck evaluates the completion predicate again on every expected
@@ -850,7 +862,11 @@ type benchProfileSummary struct {
 	FakeSeconds     float64            `json:"fakeMySQLSeconds"`
 	HarnessSeconds  float64            `json:"harnessSeconds"`
 	OperatorByLeaf  map[string]float64 `json:"operatorSecondsByLeafPackage"`
-	Error           string             `json:"error,omitempty"`
+	// CheckRestrictionsSeconds are the samples whose stack holds the
+	// verifier's restriction check (#400: the per-tenant restriction
+	// check, indexed by folded schema).
+	CheckRestrictionsSeconds float64 `json:"checkRestrictionsSeconds"`
+	Error                    string  `json:"error,omitempty"`
 }
 
 func benchAttributeProfile(path string) benchProfileSummary {
@@ -871,6 +887,9 @@ func benchAttributeProfile(path string) benchProfileSummary {
 		}
 		secs := value.Seconds()
 		out.TotalSeconds += secs
+		if slices.ContainsFunc(frames, func(f string) bool { return strings.Contains(f, "(*verification).checkRestrictions") }) {
+			out.CheckRestrictionsSeconds += secs
+		}
 		switch {
 		case slices.ContainsFunc(frames, func(f string) bool { return strings.Contains(f, "/internal/testing/fakemysql.") }):
 			out.FakeSeconds += secs

@@ -71,6 +71,10 @@ func TestInnoDBMasterKeyNative(t *testing.T) {
 	run("clone recipient of an encrypted donor", mkNativeBinlogOnlyFG, mkNativeEncryptedDonorClone)
 	run("clone recipient whose only encrypted object is a tenant table", mkNativeBinlogOnlyFG, mkNativeTenantAnchorClone)
 	run("default coverage is usable at start", mkNativeDefaultCoverageFG, mkNativeDefaultCoverage)
+	// Issue #393: replica rotation (follower_key_rotation_native_test.go).
+	run("r1 sidecar rotation refused under super_read_only", mkNativeBinlogOnlyFG, mkNativeSidecarRotationRefused)
+	run("r2 r5 operator rotation of a fenced replica", mkNativeBinlogOnlyFG, mkNativeOperatorRotation)
+	run("r3 r4 r6 long rotation timing, blocking and abort", mkNativeBinlogOnlyFG, mkNativeLongRotation)
 }
 
 func mkNativeUnencryptedFG() *v1beta1.MysqlFailoverGroup { return newTestFG() }

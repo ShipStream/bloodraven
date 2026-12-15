@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -22,9 +21,8 @@ import (
 
 // mdbVerifyState is the reconciler's in-memory verification state: the
 // group snapshots, this process's first sight of each epoch and the wait
-// counters, the unverified sets, and which tenants were already told
-// their password cannot be verified on an epoch. It is this process's
-// view: a new leader starts empty, which the D3 rules account for.
+// counters, and the unverified sets. It is this process's view: a new
+// leader starts empty, which the D3 rules account for.
 type mdbVerifyState struct {
 	snapshots *tenantSnapshotCache
 	clock     *tenantVerifyClock
@@ -32,9 +30,6 @@ type mdbVerifyState struct {
 
 	// stop ends the lifetime of the snapshot reads (shutdown).
 	stop context.CancelFunc
-
-	mu           sync.Mutex
-	unverifiable map[types.UID]string
 }
 
 func (r *MysqlDatabaseReconciler) now() time.Time {
@@ -50,26 +45,13 @@ func (r *MysqlDatabaseReconciler) state() *mdbVerifyState {
 		life, stop := context.WithCancel(context.Background())
 		snapshots.life = life
 		r.verify = &mdbVerifyState{
-			stop:         stop,
-			snapshots:    snapshots,
-			clock:        newTenantVerifyClock(),
-			books:        newTenantBooks(r.now, snapshots.evict),
-			unverifiable: make(map[types.UID]string),
+			stop:      stop,
+			snapshots: snapshots,
+			clock:     newTenantVerifyClock(),
+			books:     newTenantBooks(r.now, snapshots.evict),
 		}
 	})
 	return r.verify
-}
-
-// firstPasswordUnverifiable reports whether the tenant has not yet been
-// told on this epoch that its password cannot be verified.
-func (s *mdbVerifyState) firstPasswordUnverifiable(tenant types.UID, epoch string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.unverifiable[tenant] == epoch {
-		return false
-	}
-	s.unverifiable[tenant] = epoch
-	return true
 }
 
 // shutdown cancels the snapshot reads in flight and zeroes every snapshot:
@@ -80,16 +62,12 @@ func (s *mdbVerifyState) shutdown() {
 }
 
 // forgetTenant drops a deleted tenant from every in-memory map: its sweep
-// entry (counted in no column), its password-unverifiable mark, its wait
-// counter and its mutation record.
+// entry (counted in no column), its wait counter and its mutation record.
 func (s *mdbVerifyState) forgetTenant(log logr.Logger, m *v1beta1.MysqlDatabase) {
 	tenant := m.UID
 	s.books.gone(log, m.Namespace, m.Spec.FailoverGroupRef.Name, tenant)
 	s.clock.clearWait(tenant)
 	s.snapshots.forgetTenant(tenant)
-	s.mu.Lock()
-	delete(s.unverifiable, tenant)
-	s.mu.Unlock()
 }
 
 // forgetGroup drops a deleted group's sweep, snapshot (zeroed), cached
@@ -256,9 +234,6 @@ func (r *MysqlDatabaseReconciler) verifyPath(ctx context.Context, mdb *v1beta1.M
 	}
 	if res.verdict != verdictVerified {
 		count(res.verdict.String())
-	}
-	if len(res.passwordUnverifiable) > 0 && st.firstPasswordUnverifiable(mdb.UID, a.epoch) {
-		r.eventTenantPasswordUnverifiable(mdb, res.passwordUnverifiable)
 	}
 	switch res.verdict {
 	case verdictDrift:

@@ -202,32 +202,16 @@ func pitrDownloadRequestFromEnv(getenv func(string) string) (pitrDownloadRequest
 
 // pitrCgroupMemoryFiles are the container's memory limit under cgroup v2
 // and v1; tests replace them.
-var pitrCgroupMemoryFiles = []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}
+var pitrCgroupMemoryFiles = cgroupMemoryFiles
 
 // pitrMemoryLimit is the container's memory limit in bytes, or 0 when none
 // is known: BLOODRAVEN_PITR_MEMORY_LIMIT_BYTES (the controller renders the
-// container's limits.memory), else the first readable cgroup file. cgroup
-// v2's "max" and v1's page-rounded 2^63 mean unlimited.
+// container's limits.memory; BLOODRAVEN_MEMORY_LIMIT_BYTES, the operator's
+// name for it, is accepted as an alias), else the first readable cgroup
+// file (containerMemoryLimit).
 func pitrMemoryLimit(getenv func(string) string, cgroupFiles []string) (int64, error) {
-	if v := getenv("BLOODRAVEN_PITR_MEMORY_LIMIT_BYTES"); v != "" {
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || n <= 0 {
-			return 0, fmt.Errorf("BLOODRAVEN_PITR_MEMORY_LIMIT_BYTES=%q: a positive byte count", v)
-		}
-		return n, nil
-	}
-	for _, path := range cgroupFiles {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-		if err != nil || n <= 0 || n >= 1<<62 {
-			return 0, nil // "max", or v1's unlimited
-		}
-		return n, nil
-	}
-	return 0, nil
+	limit, _, err := containerMemoryLimit(getenv, []string{"BLOODRAVEN_PITR_MEMORY_LIMIT_BYTES", operatorMemoryLimitEnv}, cgroupFiles)
+	return limit, err
 }
 
 // defaultPlanMemory is 60% of the memory limit, or 512 MiB when there is
@@ -246,10 +230,7 @@ func defaultPlanMemory(limit int64) int64 {
 // the live heap stays below the soft limit, which makes the GC collect
 // instead of letting garbage grow the heap toward the kernel's limit.
 func pitrSoftMemoryLimit(limit int64, gomemlimit string) int64 {
-	if limit <= 0 || gomemlimit != "" {
-		return -1
-	}
-	return limit / 10 * 9
+	return softMemoryLimit(limit, gomemlimit)
 }
 
 // pitrArchiveRequest is what pitr-download expects of the archive it reads.

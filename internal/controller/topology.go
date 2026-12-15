@@ -425,6 +425,14 @@ type siteTracker struct {
 	sourceConvergenceState  SourceConvergenceState
 	sourceConvergenceReason v1beta1.SourceConvergenceReason
 	servingHealthy          bool
+	// superReadOnly is @@global.super_read_only as this poll's liveness
+	// probe read it, when superReadOnlyKnown: the probe reads both flags
+	// in one statement when the site's checker can (CheckReadOnlyFlags),
+	// for the follower fence audit. A failed or deferred probe, or a
+	// checker that reads read_only alone, leaves it unknown. Protected by
+	// TopologyManager.mu.
+	superReadOnly      bool
+	superReadOnlyKnown bool
 	// probeFailed is true when this poll's liveness probe of the site
 	// failed. Later steps of the same poll skip the site instead of
 	// spending another statusNetTimeout each on a hung server, which
@@ -2287,8 +2295,12 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	backoff := opts.backoff
 	type pollResult struct {
 		readOnly bool
-		err      error
-		duration time.Duration
+		// superReadOnly is the probe's super_read_only, when
+		// superReadOnlyKnown (siteTracker.superReadOnly).
+		superReadOnly      bool
+		superReadOnlyKnown bool
+		err                error
+		duration           time.Duration
 		// deferred is true when the site is in probe backoff and was not
 		// probed this poll. Its state and counters stay as they were.
 		deferred bool
@@ -2308,6 +2320,12 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 		start := tm.clock.Now()
 		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
+		if flags, ok := site.mysql.(readOnlyFlagsChecker); ok {
+			// The same probe, with the fence the follower fence audit
+			// needs in the same round trip.
+			ro, sro, err := flags.CheckReadOnlyFlags(pollCtx)
+			return pollResult{readOnly: ro, superReadOnly: sro, superReadOnlyKnown: err == nil, err: err, duration: tm.clock.Since(start)}
+		}
 		ro, err := site.mysql.CheckReadOnly(pollCtx)
 		return pollResult{readOnly: ro, err: err, duration: tm.clock.Since(start)}
 	}
@@ -2431,6 +2449,8 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 			tm.sites[i].lastAnswerWritable = !results[i].readOnly
 		}
 		tm.sites[i].probeFailed = results[i].err != nil
+		tm.sites[i].superReadOnly = results[i].superReadOnly
+		tm.sites[i].superReadOnlyKnown = results[i].err == nil && results[i].superReadOnlyKnown
 		prevStates[i] = tm.sites[i].state
 		if newStates[i] != prevStates[i] {
 			tm.sites[i].state = newStates[i]
@@ -2679,6 +2699,11 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// missing InnoDB master key its own key (issue #175). After recovery
 	// and re-assert, so this poll's decisions about the sites are made,
 	// and only when none is pending (followerMasterKeyWindow).
+	//
+	// First, a follower the probe found unfenced (read_only=ON,
+	// super_read_only=OFF) is fenced again (follower_fence_audit.go); the
+	// owed restores above come before it.
+	tm.auditFollowerFences(ctx, action, reasserted)
 	tm.ensureFollowerMasterKeys(ctx, action, reasserted)
 
 	// Steer DNS at the current active site. Poll-driven and idempotent, so a
@@ -6804,8 +6829,10 @@ func promotionDataRegression(candidate mysql.GTIDSet, lastPromotionRaw string, g
 
 // isCloneConnectionDrop reports whether an error from CLONE INSTANCE looks
 // like the expected connection drop caused by the post-clone MySQL restart.
+// A clone that never started (mysql.ErrCloneNotStarted: its session broke
+// before CLONE INSTANCE was sent) is not one, whatever its message says.
 func isCloneConnectionDrop(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, mysql.ErrCloneNotStarted) {
 		return false
 	}
 	msg := err.Error()

@@ -43,9 +43,10 @@ func TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd(t *testing.T) {
 				heals++
 				healAt = op.At
 				continue
-			case OpTerminatePod, OpGhostPod, OpBootReplacement:
+			case OpTerminatePod, OpGhostPod, OpBootReplacement, OpRotateKeyring, OpUnfenceFollower:
 				// Drawn from a stream of their own, after the evidence
-				// faults existed (TestGenerateTrial_PodFaultsOnlyAdd).
+				// faults existed (TestGenerateTrial_PodFaultsOnlyAdd,
+				// TestGenerateTrial_FollowerKeyFaultsOnlyAdd).
 				continue
 			}
 			kept = append(kept, op)

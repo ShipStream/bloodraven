@@ -3,9 +3,11 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/playground/runner"
 )
 
@@ -341,6 +343,12 @@ func s52RefuseEmergencyPromotion(state *s52RunState) runner.Step {
 					(s52SiteWritable(cur, state.replicaSite) || cur.Status.ActiveSite == state.replicaSite) {
 					return fmt.Errorf("rotating replica %s was promoted during the post-refusal hold", state.replicaSite)
 				}
+				// The operator rotates a replica only while the primary is
+				// healthy (issue #393): a rotation still waiting for it
+				// says so while the primary is down.
+				if err := s52RequireHealthyPrimaryNote(cur, state.replicaSite); err != nil {
+					return err
+				}
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -436,7 +444,11 @@ func s52RestoreAndReseal(state *s52RunState) runner.Step {
 					if s == nil {
 						return false, "no status entry for " + state.replicaSite, nil
 					}
-					if s.Phase == v1beta1.KeyringPhaseFailed {
+					// A rotation that waited for the primary past
+					// keyring.escrowTimeout is Failed with its reason kept,
+					// and still completes (issue #393): only Sealed by the
+					// deadline counts.
+					if s.Phase == v1beta1.KeyringPhaseFailed && s.UnsealReason != v1beta1.UnsealReasonRotation {
 						return false, s.Message, fmt.Errorf("replica %s failed during rotation: %s", state.replicaSite, s.Message)
 					}
 					if s.Phase != v1beta1.KeyringPhaseSealed {
@@ -494,6 +506,31 @@ func s52Cleanup(state *s52RunState) func(context.Context, *runner.Env) error {
 		state.rotated = false
 		return nil
 	}
+}
+
+// s52HealthyPrimaryNote is what a replica's keyring status message adds
+// while its rotation waits for a healthy primary.
+const s52HealthyPrimaryNote = controller.FollowerRotationHealthyPrimaryNote
+
+// s52RotationWaitMarker is the message of a replica whose rotation the
+// operator has not done yet.
+const s52RotationWaitMarker = controller.FollowerRotationWaitMarker
+
+// s52RequireHealthyPrimaryNote fails when site's status says its rotation
+// waits for the operator without naming the healthy-primary condition,
+// while the group has no writable primary.
+func s52RequireHealthyPrimaryNote(mfg *v1beta1.MysqlFailoverGroup, site string) error {
+	if mfg.Status.EncryptionAtRest == nil || len(s52WritableCandidates(mfg)) > 0 {
+		return nil
+	}
+	s := mfg.Status.EncryptionAtRest.SiteEncryptionStatusByName(site)
+	if s == nil || s.UnsealReason != v1beta1.UnsealReasonRotation || !strings.Contains(s.Message, s52RotationWaitMarker) {
+		return nil
+	}
+	if !strings.Contains(s.Message, s52HealthyPrimaryNote) {
+		return fmt.Errorf("site %s waits for its rotation with the primary down, but its message does not say why: %q", site, s.Message)
+	}
+	return nil
 }
 
 func s52SiteWritable(mfg *v1beta1.MysqlFailoverGroup, name string) bool {

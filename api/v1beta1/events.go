@@ -1231,6 +1231,19 @@ const (
 	// image from a registry only that Secret grants waits in
 	// `ImagePullBackOff`. Create or fix the Secret under that name.
 	EventImagePullSecretInvalid = "ImagePullSecretInvalid"
+	// The one-time credential encoding check found an operator-managed
+	// account (operator, app, readonly, monitor, backup or the replication
+	// account) whose Secret password contains a backslash, and whose
+	// stored password it could not prove to be either the Secret's or the
+	// form an older operator stored under `NO_BACKSLASH_ESCAPES` (every
+	// backslash doubled): the password was changed by hand, the account is
+	// missing or uses another authentication plugin, or its hash has more
+	// rounds than the operator computes. The message names the account
+	// and the reason, never a value. The operator writes nothing to the
+	// account and does not retry until the Secret or the active site
+	// changes; set the password by hand (see the credentials page). Once
+	// per account per check.
+	EventCredentialEncodingNotRepaired = "CredentialEncodingNotRepaired"
 )
 
 // Events: Operator lifecycle and license. On: MysqlFailoverGroup.
@@ -1621,14 +1634,6 @@ const (
 	// repair needed a retry; a lossy failover is the usual cause, see the
 	// lossy failover playbook.
 	EventTenantRepairedAfterFailover = "TenantRepairedAfterFailover"
-	// A password contains a backslash and the primary's `sql_mode`
-	// includes `NO_BACKSLASH_ESCAPES`, under which the operator's
-	// rendering stores a different password than the Secret's. The
-	// tenant is re-applied at every failover and the stored password
-	// stays wrong; remove `NO_BACKSLASH_ESCAPES` from the global
-	// `sql_mode` or use a password without a backslash. Once per tenant
-	// per primary.
-	EventTenantPasswordUnverifiable = "TenantPasswordUnverifiable"
 	// The spec failed validation at reconcile time (for example an
 	// identifier or a username from a Secret that does not match the
 	// allowed pattern, or a MySQL system schema as `databaseName`). The CR

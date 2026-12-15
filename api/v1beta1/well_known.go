@@ -633,6 +633,20 @@ const (
 	// Stability: Internal (may change).
 	CredentialHashAnnotation = "bloodraven.shipstream.io/credential-hash"
 
+	// CredentialEncodingCheckedAnnotation records the credential hash and
+	// the active site for which the one-time credential encoding check
+	// last finished: every operator-managed account whose Secret password
+	// contains a backslash was read back from `mysql.user` on that site's
+	// primary and, where an older operator had stored it with its
+	// backslashes doubled (under `NO_BACKSLASH_ESCAPES`), repaired. The check
+	// runs again when either part changes.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: `<credential hash>@<active site>`.
+	// Stability: Internal (may change).
+	CredentialEncodingCheckedAnnotation = "bloodraven.shipstream.io/credential-encoding-checked"
+
 	// SystemSchemaRestrictionAnnotation records the credential hash for
 	// which the application user's system-schema restriction last
 	// succeeded.

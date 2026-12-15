@@ -43,7 +43,8 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 					t.Fatalf("seed %d: regress boot outside its shape: %s", seed, op)
 				}
 				continue
-			case OpFailedClone, OpSilentWitness, OpSilentWitnessHeal, OpTerminatePod, OpGhostPod, OpBootReplacement:
+			case OpFailedClone, OpSilentWitness, OpSilentWitnessHeal, OpTerminatePod, OpGhostPod, OpBootReplacement,
+				OpRotateKeyring, OpUnfenceFollower:
 				// Drawn from a stream of their own, after the regress
 				// faults existed
 				// (TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd,

@@ -27,7 +27,7 @@ import (
 const (
 	snapshotServerQuery = "SELECT @@server_uuid, @@GLOBAL.super_read_only, @@GLOBAL.read_only, @@GLOBAL.partial_revokes, " +
 		"@@GLOBAL.lower_case_table_names, @@GLOBAL.default_collation_for_utf8mb4, " +
-		"@@GLOBAL.sql_mode, @@SESSION.sql_mode, @@GLOBAL.default_password_lifetime, UNIX_TIMESTAMP()"
+		"@@GLOBAL.default_password_lifetime, UNIX_TIMESTAMP()"
 	snapshotCharsetsQuery         = "SELECT CHARACTER_SET_NAME, DEFAULT_COLLATE_NAME FROM information_schema.CHARACTER_SETS"
 	snapshotSchemataQuery         = "SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA"
 	snapshotManagedAccountsPrefix = "SELECT User, Host, plugin, authentication_string, password_expired, " +
@@ -58,6 +58,10 @@ type accountMeta struct {
 	lifetime *int64
 	changed  time.Time
 	saltGen  uint64
+	// failedLoginTracking models FAILED_LOGIN_ATTEMPTS on an account that
+	// is not locked by an administrator; unlocks counts ACCOUNT UNLOCK.
+	failedLoginTracking bool
+	unlocks             int
 	// override replaces the computed authentication_string (a malformed or
 	// foreign hash); IDENTIFIED BY clears it.
 	override []byte
@@ -196,16 +200,16 @@ func (s *Server) authStringLocked(key string) []byte {
 	return slices.Clone(m.auth)
 }
 
-func (s *Server) sqlModeLocked(session bool) string {
-	if session && s.SessionSQLMode != "" {
-		return s.SessionSQLMode
-	}
+// globalSQLModeLocked is @@GLOBAL.sql_mode, the mode every session starts
+// with.
+func (s *Server) globalSQLModeLocked() string {
 	if s.GlobalSQLMode != "" {
 		return s.GlobalSQLMode
 	}
 	return DefaultSQLMode
 }
 
+// sqlModeHas reports whether the sql_mode list mode contains flag.
 func sqlModeHas(mode, flag string) bool {
 	for _, m := range strings.Split(mode, ",") {
 		if strings.EqualFold(strings.TrimSpace(m), flag) {
@@ -255,10 +259,10 @@ func (c *conn) answerSnapshotLocked(query string, args []driver.NamedValue) (*va
 	switch {
 	case query == snapshotServerQuery:
 		return &valueRows{
-			columns: []string{"uuid", "sro", "ro", "pr", "lcn", "coll", "gmode", "smode", "life", "now"},
+			columns: []string{"uuid", "sro", "ro", "pr", "lcn", "coll", "life", "now"},
 			values: [][]driver.Value{{s.ServerUUID, boolean(s.SuperReadOnly), boolean(s.ReadOnly || s.SuperReadOnly),
 				boolean(s.PartialRevokes), s.LowerCaseTableNames, s.DefaultCollationForUTF8MB4,
-				s.sqlModeLocked(false), s.sqlModeLocked(true), s.DefaultPasswordLifetime, s.now().Unix()}},
+				s.DefaultPasswordLifetime, s.now().Unix()}},
 		}, true, nil
 	case query == snapshotCharsetsQuery:
 		rows := &valueRows{columns: []string{"CHARACTER_SET_NAME", "DEFAULT_COLLATE_NAME"}}
@@ -378,6 +382,23 @@ func (s *Server) withAccount(username, host string, f func(*accountMeta)) error 
 // IDENTIFIED WITH keeps it).
 func (s *Server) SetPlugin(username, host, plugin string) error {
 	return s.withAccount(username, host, func(m *accountMeta) { m.plugin = plugin })
+}
+
+// SetFailedLoginTracking models FAILED_LOGIN_ATTEMPTS on an account that
+// is not locked by an administrator.
+func (s *Server) SetFailedLoginTracking(username, host string, on bool) error {
+	return s.withAccount(username, host, func(m *accountMeta) { m.failedLoginTracking = on })
+}
+
+// AccountUnlocks is the number of ALTER USER ... ACCOUNT UNLOCK statements
+// the account received.
+func (s *Server) AccountUnlocks(username, host string) int {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	if m := s.accountMeta[AccountKey(username, host)]; m != nil {
+		return m.unlocks
+	}
+	return 0
 }
 
 // ExpirePassword marks an account's password expired, as ALTER USER ...

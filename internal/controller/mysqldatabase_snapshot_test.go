@@ -35,8 +35,6 @@ type vfServer struct {
 	partialRevokes int64
 	lcn            int64
 	defaultColl    string
-	globalMode     string
-	sessionMode    string
 	defaultLife    int64
 	now            int64
 
@@ -80,8 +78,6 @@ func newVFServer() *vfServer {
 		uuid:                "uuid-iad-1",
 		partialRevokes:      1,
 		defaultColl:         "utf8mb4_0900_ai_ci",
-		globalMode:          "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES",
-		sessionMode:         "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES",
 		now:                 1_800_000_000,
 		charsets:            map[string]string{"utf8mb4": "utf8mb4_general_ci", "latin1": "latin1_swedish_ci", "utf8mb3": "utf8mb3_general_ci"},
 		grantorUser:         "bloodraven",
@@ -144,8 +140,8 @@ func (c vfConn) QueryContext(ctx context.Context, q string, args []driver.NamedV
 	}
 	switch {
 	case q == snapshotServerQuery:
-		return vfRows("a,b,c,d,e,f,g,h,i,j", [][]driver.Value{{s.uuid, s.superReadOnly, s.readOnly, s.partialRevokes, s.lcn,
-			s.defaultColl, s.globalMode, s.sessionMode, s.defaultLife, s.now}}), nil
+		return vfRows("a,b,c,d,e,f,g,h", [][]driver.Value{{s.uuid, s.superReadOnly, s.readOnly, s.partialRevokes, s.lcn,
+			s.defaultColl, s.defaultLife, s.now}}), nil
 	case q == snapshotCharsetsQuery:
 		var rows [][]driver.Value
 		for cs, coll := range s.charsets {

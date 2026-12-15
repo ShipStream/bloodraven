@@ -217,14 +217,17 @@ type TopologyManagerRunner struct {
 
 	// reservationMu guards rotationReservations, each group's admitted but
 	// not yet finished keyring rotations, and orders them against manager
-	// registration. Taken before mu. See ReserveKeyringRotation.
+	// registration. Taken before mu. See ReserveKeyringRotation. Each set
+	// carries the CR incarnation whose manager admitted it.
 	reservationMu        sync.Mutex
-	rotationReservations map[types.NamespacedName][]string
-	// followerMasterKeySites is each group's set of followers the
-	// encryption reconciler holds unsealed for a missing InnoDB master key
-	// (SetFollowerMasterKeySites), handed to every manager the group
-	// starts. Guarded by mu; removed when the group is deleted.
-	followerMasterKeySites map[types.NamespacedName][]string
+	rotationReservations map[types.NamespacedName]rotationReservationSet
+	// followerKeyRequests is each group's follower InnoDB master key
+	// requests from the encryption reconciler (SetFollowerKeyRequests):
+	// followers it holds unsealed for a missing key, and replicas it
+	// rotates, with the CR incarnation they were computed for. Handed to
+	// every manager of that incarnation the group starts. Guarded by mu;
+	// removed when the group is deleted.
+	followerKeyRequests map[types.NamespacedName]followerKeyRequestSets
 	// startFailures tracks groups whose topology manager failed to start,
 	// and lastStartWarning when each was last warned about; both drive the
 	// rate-limited TopologyManagerStartFailed Event. Guarded by mu.
@@ -861,21 +864,32 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 	}
 	r.reservationMu.Unlock()
 	r.mu.Lock()
+	// Every manager of a deleted group, the retiring ones too: the group's
+	// follower key series are dropped once none of them can record an
+	// outcome any more (clearDeletedGroupFollowerKeyMetrics).
+	deletedGroups := make(map[types.NamespacedName][]*managedTopology)
 	for nn, mt := range r.managers {
 		if _, ok := seen[nn]; !ok {
 			r.logger.Info("stopping topology manager for deleted fg", "fg", nn)
 			r.retireManagerLocked(nn, mt)
 			stopping = append(stopping, mt)
+			deletedGroups[nn] = r.deletedGroupManagersLocked(nn)
 		}
 	}
 	for nn := range r.retiredTopologyState {
 		if _, ok := seen[nn]; !ok && r.managers[nn] == nil {
+			// A deleted group with no registered manager (its last one
+			// retired, its replacement failed to start): its series are
+			// dropped as well, once, with the managers it still has.
+			if _, scheduled := deletedGroups[nn]; !scheduled {
+				deletedGroups[nn] = r.deletedGroupManagersLocked(nn)
+			}
 			delete(r.retiredTopologyState, nn)
 		}
 	}
-	for nn := range r.followerMasterKeySites {
+	for nn := range r.followerKeyRequests {
 		if _, ok := seen[nn]; !ok {
-			delete(r.followerMasterKeySites, nn)
+			delete(r.followerKeyRequests, nn)
 		}
 	}
 	for nn := range r.plannedClaims {
@@ -890,6 +904,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 	for _, mt := range stopping {
 		stopManagedTopology(mt)
 		clearManagedSiteGauges(mt.tm)
+	}
+	for nn, managers := range deletedGroups {
+		r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
 	}
 	r.pruneStartFailures(seen)
 	r.pruneGroupRefusals(seen)
@@ -1514,6 +1531,15 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 	if carryFrom != nil {
 		tm.carryOwnLossReports(carryFrom.tm)
 		ownLossAnnounced, eventAnnouncedSeq = carryFrom.eventAnnouncedCopy()
+		// The follower fences it owes, among them a keyring rotation it
+		// aborted when it retired: the server may still be rotating. Only
+		// within the incarnation: a group deleted and created again under
+		// the same name starts its keyring lifecycle over, and the old
+		// object's obligation would refuse its pod rolls. The fence audit
+		// still raises any fence left down, once no rotation runs.
+		if sameIncarnation(carryFrom.uid, fg.UID) {
+			tm.carryFollowerKeyFences(carryFrom.tm)
+		}
 	}
 	// A clone failure that still stands keeps standing: a manager replaced
 	// in this process hands over its own (newer than the status read
@@ -2159,6 +2185,10 @@ func (r *TopologyManagerRunner) retireManagerLocked(nn types.NamespacedName, mt 
 	}
 	if mt.tm != nil {
 		mt.tm.retire()
+		// A keyring rotation section ends its wait at once (client side:
+		// the server keeps rotating) and owes the fence, so it never holds
+		// the replacement's emergency promotion through RetiringBusy.
+		mt.tm.abortFollowerKeyRotation(errRotationManagerRetired)
 	}
 	if r.managers[nn] == mt {
 		delete(r.managers, nn)
@@ -2269,9 +2299,15 @@ func (r *TopologyManagerRunner) registerManager(nn types.NamespacedName, mt *man
 func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, view *v1beta1.MysqlFailoverGroup, mt *managedTopology) {
 	r.reservationMu.Lock()
 	defer r.reservationMu.Unlock()
+	// Reservations another incarnation of the CR admitted end here: that
+	// object is gone, and its rotation stamps with it.
+	if set, ok := r.rotationReservations[nn]; ok && !sameIncarnation(set.uid, mt.uid) {
+		delete(r.rotationReservations, nn)
+	}
 	pending := r.pendingKeyringRotationReservations(nn)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	replacedIncarnation := r.incarnations[nn]
 	r.adoptIncarnationLocked(nn, mt.uid)
 	w := ManagerWiring{
 		Slot:                   r.slotLocked(nn),
@@ -2306,7 +2342,21 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 		}
 	}
 	WireRegisteredManager(mt.tm, w)
-	mt.tm.SetFollowerMasterKeySites(r.followerMasterKeySites[nn])
+	// Requests computed for another incarnation of the CR are not this
+	// manager's: the new object's encryption pass publishes its own.
+	reqs, _ := r.followerKeyRequests[nn].forIncarnation(mt.uid)
+	mt.tm.SetFollowerKeyRequests(reqs)
+	if replacedIncarnation != "" && replacedIncarnation != mt.uid {
+		// The incarnation this manager replaces is gone, and so is its
+		// set. A set of any other UID stays: it may be a newer object's,
+		// published while this manager was starting (its own manager then
+		// replaces this one and takes it). The group's deletion drops
+		// whatever is left.
+		if sets := r.followerKeyRequests[nn]; sets != nil {
+			delete(sets, replacedIncarnation)
+			r.storeFollowerKeyRequestSetsLocked(nn, sets)
+		}
+	}
 	r.managers[nn] = mt
 	delete(r.retiredTopologyState, nn)
 }
@@ -2443,15 +2493,25 @@ func (r *TopologyManagerRunner) StopManager(nn types.NamespacedName) {
 	r.mu.Lock()
 	mt, ok := r.managers[nn]
 	if !ok {
+		// No registered manager (the last one retired, its replacement
+		// failed to start): the series its predecessors recorded go too.
+		managers := r.deletedGroupManagersLocked(nn)
 		r.mu.Unlock()
 		r.logger.Info("no topology manager found to stop", "fg", nn)
+		if len(managers) > 0 {
+			r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
+		}
 		return
 	}
 	r.logger.Info("stopping topology manager via StopManager", "fg", nn)
 	r.retireManagerLocked(nn, mt)
+	managers := r.deletedGroupManagersLocked(nn)
 	r.mu.Unlock()
 	stopManagedTopology(mt)
 	clearManagedSiteGauges(mt.tm)
+	// The finalizer's path: the group is being deleted, and the runner's
+	// sync will find no manager of it to clean up after.
+	r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
 }
 
 // clearManagedSiteGauges drops site-scoped gauge series for every site
@@ -2464,6 +2524,91 @@ func clearManagedSiteGauges(tm *TopologyManager) {
 		metrics.DeleteSiteGauges(tm.cfg.Namespace, tm.cfg.Name, tm.sites[i].name)
 	}
 	metrics.SetRestoreReclonePending(tm.cfg.Namespace, tm.cfg.Name, "", nil)
+}
+
+// deletedGroupManagersLocked returns the managers of nn, a group being
+// deleted, that may still record follower key outcomes: its retiring
+// ones (a manager retired a moment ago among them), the last retired one
+// the runner keeps for a replacement (retiredTopologyState), and any
+// retired one whose work is not joined yet (unjoined), once each. Must
+// hold r.mu.
+func (r *TopologyManagerRunner) deletedGroupManagersLocked(nn types.NamespacedName) []*managedTopology {
+	managers := slices.Clone(r.retiring[nn])
+	if old := r.retiredTopologyState[nn]; old != nil && !slices.Contains(managers, old) {
+		managers = append(managers, old)
+	}
+	// Retired managers whose work has not been joined yet: one dropped
+	// from retiring (its Run returned) can still have a rotation section
+	// recording its outcome.
+	for mt := range r.unjoined {
+		if mt.tm != nil && mt.tm.cfg.Namespace == nn.Namespace && mt.tm.cfg.Name == nn.Name && !slices.Contains(managers, mt) {
+			managers = append(managers, mt)
+		}
+	}
+	return managers
+}
+
+// clearDeletedGroupFollowerKeyMetrics deletes the follower key and fence
+// audit series of nn, a deleted group, in the background, once none of
+// managers (the deleted group's managers, deletedGroupManagersLocked) can
+// record an outcome any more: its Run has returned (the poll records fence
+// repairs and key creations) and its rotation sections have ended
+// (retiring aborted them, client side, so they end within milliseconds).
+// It never blocks its caller.
+//
+// The final check and the deletion hold r.mu, as registration does.
+// Nothing is deleted when the name belongs to another object by then: a
+// manager of the name is registered, or the incarnation the runner last
+// adopted for the name, or a retiring manager of it, carries a UID none of
+// managers had (the group was created again, and its manager may be
+// between a restart and its replacement). The series are then that
+// object's. The returned channel closes when it is done.
+func (r *TopologyManagerRunner) clearDeletedGroupFollowerKeyMetrics(nn types.NamespacedName, managers []*managedTopology) <-chan struct{} {
+	var deleted []types.UID
+	for _, mt := range managers {
+		if mt != nil {
+			deleted = append(deleted, mt.uid)
+		}
+	}
+	another := func(uid types.UID) bool {
+		if len(deleted) == 0 {
+			return false
+		}
+		for _, d := range deleted {
+			if sameIncarnation(uid, d) {
+				return false
+			}
+		}
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, mt := range managers {
+			if mt == nil || mt.tm == nil {
+				continue
+			}
+			if mt.done != nil {
+				<-mt.done
+			}
+			mt.tm.followerMasterKey.sections.Wait()
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.managers[nn] != nil {
+			return
+		}
+		if uid, ok := r.incarnations[nn]; ok && another(uid) {
+			return
+		}
+		for _, mt := range r.retiring[nn] {
+			if another(mt.uid) {
+				return
+			}
+		}
+		metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, nn.Name)
+	}()
+	return done
 }
 
 // managerStopWait bounds how long stopManagedTopology waits for Run to

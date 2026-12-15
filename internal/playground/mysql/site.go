@@ -100,7 +100,18 @@ func Open(ctx context.Context, k *pgkube.Client, namespace, fg, site string, cre
 	if err != nil {
 		return nil, err
 	}
-	pf, err := k.PortForwardPod(ctx, namespace, pod.Name, 3306)
+	return OpenPod(ctx, k, namespace, pod.Name, site, creds)
+}
+
+// OpenPod is Open for one named pod of site: the connection reaches that
+// pod's mysqld and no other, even while the site has several pods or after
+// the pod is replaced (the connection then fails rather than reaching the
+// replacement).
+func OpenPod(ctx context.Context, k *pgkube.Client, namespace, podName, site string, creds Credentials) (*SiteClient, error) {
+	if namespace == "" {
+		namespace = pgkube.PlaygroundNamespace
+	}
+	pf, err := k.PortForwardPod(ctx, namespace, podName, 3306)
 	if err != nil {
 		return nil, fmt.Errorf("port-forward mysql for site %s: %w", site, err)
 	}

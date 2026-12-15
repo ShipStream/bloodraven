@@ -73,12 +73,12 @@ type Server struct {
 	// DefaultPasswordLifetime is @@GLOBAL.default_password_lifetime in
 	// days (0: passwords never expire by age).
 	DefaultPasswordLifetime int64
-	// GlobalSQLMode and SessionSQLMode are @@GLOBAL.sql_mode and the
-	// @@SESSION.sql_mode every session starts with; empty means
-	// DefaultSQLMode. Under NO_BACKSLASH_ESCAPES a password literal's
-	// backslashes are stored as written.
-	GlobalSQLMode  string
-	SessionSQLMode string
+	// GlobalSQLMode is @@GLOBAL.sql_mode; empty means DefaultSQLMode.
+	// Each session starts with it and keeps its own @@SESSION.sql_mode
+	// from then on (SET SESSION sql_mode, the dialer's session init).
+	// Under NO_BACKSLASH_ESCAPES in the session that runs it, a password
+	// literal's backslashes are stored as written.
+	GlobalSQLMode string
 	// HashRounds is caching_sha2_password_digest_rounds; 0 means
 	// DefaultHashRounds.
 	HashRounds int
@@ -106,6 +106,10 @@ type Server struct {
 	// users maps "user@host" (host lowercased) to password: one entry per
 	// MySQL account, exactly as mysql.user does.
 	users map[string]string
+	// secondary maps "user@host" to the account's secondary password
+	// (ALTER USER ... RETAIN CURRENT PASSWORD), which authenticates as
+	// well as the primary one.
+	secondary map[string]string
 	// accountsByUser indexes users by username: username -> set of hosts.
 	accountsByUser map[string]map[string]struct{}
 	// grants maps the database of a grant row, exactly as GRANT spelled it
@@ -139,6 +143,11 @@ type Server struct {
 	nextSeq  int64
 
 	latency Latency
+	// applyingSQLMode is the sql_mode of the statement applyLocked is
+	// interpreting: the client session's, or for a replicated entry the
+	// origin session's, which a binlog event carries. Set and read under
+	// Mu.
+	applyingSQLMode string
 	// aclLock serializes account and grant statements, like MySQL's ACL
 	// lock, when latency.ACLStatementsSerialized is set.
 	aclLock sync.Mutex
@@ -165,11 +174,14 @@ type Latency struct {
 }
 
 // LogEntry is one binlogged statement: its origin server, the origin's
-// sequence number for it (the GTID), and the statement text.
+// sequence number for it (the GTID), the statement text and the sql_mode of
+// the session that ran it, which MySQL writes into the event and the
+// replica's applier uses.
 type LogEntry struct {
-	Origin string
-	Seq    int64
-	Stmt   string
+	Origin  string
+	Seq     int64
+	Stmt    string
+	SQLMode string
 }
 
 // NewServer returns an empty server named name with partial_revokes OFF,
@@ -268,8 +280,34 @@ func (s *Server) setUserLocked(key, password string) {
 	hosts[host] = struct{}{}
 }
 
+func (s *Server) setSecondaryPasswordLocked(key, password string) {
+	if s.secondary == nil {
+		s.secondary = map[string]string{}
+	}
+	s.secondary[key] = password
+}
+
+// SetSecondaryPassword pre-seeds the secondary password of the exact
+// 'username'@'host' account, as ALTER USER ... RETAIN CURRENT PASSWORD
+// leaves it.
+func (s *Server) SetSecondaryPassword(username, host, password string) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.setSecondaryPasswordLocked(AccountKey(username, host), password)
+}
+
+// SecondaryPasswordOf returns the secondary password of the exact
+// 'username'@'host' account, if it has one.
+func (s *Server) SecondaryPasswordOf(username, host string) (string, bool) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	pw, ok := s.secondary[AccountKey(username, host)]
+	return pw, ok
+}
+
 func (s *Server) deleteUserLocked(key string) {
 	delete(s.users, key)
+	delete(s.secondary, key)
 	delete(s.accountMeta, key)
 	user, host := splitAccountKey(key)
 	if hosts := s.accountsByUser[user]; hosts != nil {

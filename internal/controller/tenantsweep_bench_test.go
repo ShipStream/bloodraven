@@ -38,6 +38,7 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -90,6 +91,10 @@ type benchConfig struct {
 	// CPUQuota is BENCH_CPU_QUOTA (a systemd CPUQuota= value such as
 	// 50%), empty without one.
 	CPUQuota string
+	// SnapshotBudget is BENCH_SNAPSHOT_BUDGET in bytes: the operator's
+	// tenant snapshot budget (default 64Mi, the chart's default at its
+	// 256Mi memory limit).
+	SnapshotBudget int64
 	// OnlyRep, when not 0, runs only that rep (benchOnlyRepEnv, set for a
 	// CPU-quota child).
 	OnlyRep int
@@ -112,13 +117,15 @@ func benchLoadConfig(t *testing.T) benchConfig {
 		}
 		cfg.Sizes = append(cfg.Sizes, n)
 	}
-	all := make([]string, 0, len(benchScenarios))
+	// SNAP (the snapshot micro-benchmark) runs first and needs no
+	// control plane.
+	all := []string{benchSnapScenario}
 	for _, s := range benchScenarios {
 		all = append(all, s.ID)
 	}
 	for _, f := range strings.Split(benchEnv("BENCH_SCENARIOS", strings.Join(all, ",")), ",") {
 		id := strings.ToUpper(strings.TrimSpace(f))
-		if benchScenarioByID(id) == nil {
+		if id != benchSnapScenario && benchScenarioByID(id) == nil {
 			t.Fatalf("BENCH_SCENARIOS: unknown scenario %q (have %s)", f, strings.Join(all, ","))
 		}
 		cfg.Scenarios = append(cfg.Scenarios, id)
@@ -166,6 +173,11 @@ func benchLoadConfig(t *testing.T) benchConfig {
 		t.Fatalf("BENCH_CASE_TIMEOUT: %v", err)
 	}
 	cfg.CPUQuota = benchEnv("BENCH_CPU_QUOTA", "")
+	budget, err := resource.ParseQuantity(benchEnv("BENCH_SNAPSHOT_BUDGET", "64Mi"))
+	if err != nil || budget.Value() <= 0 {
+		t.Fatalf("BENCH_SNAPSHOT_BUDGET=%q: a positive byte quantity", os.Getenv("BENCH_SNAPSHOT_BUDGET"))
+	}
+	cfg.SnapshotBudget = budget.Value()
 	if v := benchEnv(benchOnlyRepEnv, ""); v != "" {
 		if cfg.OnlyRep, err = strconv.Atoi(v); err != nil || cfg.OnlyRep < 1 {
 			t.Fatalf("%s=%q", benchOnlyRepEnv, v)
@@ -323,6 +335,11 @@ type benchScenario struct {
 	Workers int
 	// Legacy seeds the Ready status a release without receipts wrote.
 	Legacy bool
+	// Tenants, when set, reshapes the fixture tenants before they are
+	// created (every group of the case); Servers seeds more state into
+	// each of a group's servers after its tenants (S11's restrictions).
+	Tenants func([]*benchTenant)
+	Servers func(tenants []*benchTenant, s *fakemysql.Server)
 }
 
 var benchScenarios = []benchScenario{
@@ -337,6 +354,13 @@ var benchScenarios = []benchScenario{
 	{ID: "S8U", Name: "upgrade at 8 workers", Run: benchRunUpgrade, Legacy: true, Workers: 8},
 	{ID: "S9", Name: "failover with a 6-minute primary outage", Run: benchRunOutage},
 	{ID: "S10", Name: "shared-principal failure storm", Run: benchRunStorm},
+	// The snapshot memory budget (#400): tenantsweep_bench_budget_test.go.
+	{ID: "S11", Name: "failover, every tenant granting to one principal restricted on every tenant schema", Run: benchRunRestricted,
+		Tenants: benchAllGrantShared, Servers: benchSeedSharedRestrictions},
+	{ID: "S12", Name: "site loss: 2 groups fail over at once in one operator", Run: func(c *benchCase) error { return benchRunSiteLoss(c, 2, benchBudgetDefault) }},
+	{ID: "S12K4", Name: "site loss: 4 groups fail over at once in one operator", Run: func(c *benchCase) error { return benchRunSiteLoss(c, 4, benchBudgetDefault) }},
+	{ID: "S12B", Name: "site loss: 4 groups, budget forced to 1.5 snapshots", Run: func(c *benchCase) error { return benchRunSiteLoss(c, 4, benchBudgetContended) }},
+	{ID: "S12C", Name: "one group whose snapshot alone exceeds a forced budget", Run: func(c *benchCase) error { return benchRunSiteLoss(c, 1, benchBudgetIntrinsic) }},
 }
 
 // benchScenarioOrder is the scenario's position in benchScenarios (S2
@@ -363,15 +387,24 @@ func benchScenarioByID(id string) *benchScenario {
 // a fresh envtest, writes one JSON result per case and regenerates
 // summary.md from every result in the output directory.
 func TestTenantSweepBench(t *testing.T) {
-	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
-		t.Fatal("KUBEBUILDER_ASSETS is unset: point it at envtest binaries, e.g. " +
-			`KUBEBUILDER_ASSETS="$("$(go env GOPATH)/bin/setup-envtest" use 1.36.2 -p path)"`)
-	}
 	cfg := benchLoadConfig(t)
 	meta := benchCollectMeta(cfg)
 	out := benchOutDir(t, meta)
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		t.Fatal(err)
+	}
+	if i := slices.Index(cfg.Scenarios, benchSnapScenario); i >= 0 {
+		cfg.Scenarios = slices.Delete(cfg.Scenarios, i, i+1)
+		if os.Getenv(benchQuotaChildEnv) == "" {
+			benchRunSnapshotMicro(t, cfg, out)
+		}
+		if len(cfg.Scenarios) == 0 {
+			return
+		}
+	}
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Fatal("KUBEBUILDER_ASSETS is unset: point it at envtest binaries, e.g. " +
+			`KUBEBUILDER_ASSETS="$("$(go env GOPATH)/bin/setup-envtest" use 1.36.2 -p path)"`)
 	}
 	if cfg.CPUQuota != "" && os.Getenv(benchQuotaChildEnv) == "" {
 		benchRunUnderQuota(t, cfg, out)
@@ -454,6 +487,13 @@ type benchCase struct {
 	opDone      chan error
 	depthOffset float64
 	workers     int
+
+	// snapshotBudget is the operator's --tenant-snapshot-memory-budget
+	// for the case (BENCH_SNAPSHOT_BUDGET, or what the scenario forces).
+	snapshotBudget int64
+	// extra are a multi-group case's further groups (S12*), each in its
+	// own namespace with its own servers, in the same operator process.
+	extra []*benchExtraGroup
 }
 
 func benchRunCase(t *testing.T, cfg benchConfig, meta benchMeta, outDir string, sc *benchScenario, n, rep int) *benchResult {
@@ -471,7 +511,7 @@ func benchRunCase(t *testing.T, cfg benchConfig, meta benchMeta, outDir string, 
 		t: t, ctx: ctx, cfg: cfg, scenario: sc, n: n, res: res, outDir: outDir,
 		restCfg: restCfg, ns: "bench", rng: mathrand.New(mathrand.NewPCG(cfg.Seed, uint64(rep))),
 		api: benchNewAPICounter(), clientStats: benchNewClientStats(), obs: benchNewObserver(),
-		workers: cfg.Workers,
+		workers: cfg.Workers, snapshotBudget: cfg.SnapshotBudget,
 	}
 	if sc.Workers != 0 {
 		c.workers = sc.Workers
@@ -578,34 +618,56 @@ func (c *benchCase) seed() error {
 	if err := c.fx.Create(ctx, benchOperatorSecret(c.ns)); err != nil {
 		return err
 	}
-	fg := benchGroup(c.ns)
-	if err := c.fx.Create(ctx, fg); err != nil {
-		return fmt.Errorf("create group: %w", err)
+	fg, err := c.createGroup(c.ns, c.a, c.b)
+	if err != nil {
+		return err
+	}
+	c.setGroup(fg)
+	c.tenants = benchFixtures(c.n, c.cfg.Seed)
+	if c.scenario.Tenants != nil {
+		c.scenario.Tenants(c.tenants)
+	}
+	if err := benchParallel(len(c.tenants), 32, func(i int) error { return c.createTenant(c.tenants[i], true) }); err != nil {
+		return err
+	}
+	return c.seedServers(c.tenants, c.a, c.b)
+}
+
+// createGroup creates the group of namespace ns, its Ready status with a
+// on the active site and b its replica.
+func (c *benchCase) createGroup(ns string, a, b *fakemysql.Server) (*v1beta1.MysqlFailoverGroup, error) {
+	fg := benchGroup(ns)
+	if err := c.fx.Create(c.ctx, fg); err != nil {
+		return nil, fmt.Errorf("create group: %w", err)
 	}
 	now := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	fg.Status = v1beta1.MysqlFailoverGroupStatus{
 		ActiveSite:         benchSiteA,
 		TopologyGeneration: 1,
 		Sites: []v1beta1.SiteStatus{
-			{Name: benchSiteA, State: v1beta1.SiteStateWritable, ServerUUID: c.a.ServerUUID},
-			{Name: benchSiteB, State: v1beta1.SiteStateReadOnly, ServerUUID: c.b.ServerUUID},
+			{Name: benchSiteA, State: v1beta1.SiteStateWritable, ServerUUID: a.ServerUUID},
+			{Name: benchSiteB, State: v1beta1.SiteStateReadOnly, ServerUUID: b.ServerUUID},
 		},
 		LastFailover: &v1beta1.FailoverRecord{FailoverRecordRef: v1beta1.FailoverRecordRef{Time: &now, Target: benchSiteA, Sequence: 1}},
 	}
 	benchSetGroupReady(&fg.Status, metav1.ConditionTrue, v1beta1.ReasonHealthy, "healthy")
-	if err := c.fx.Status().Update(ctx, fg); err != nil {
-		return fmt.Errorf("group status: %w", err)
+	if err := c.fx.Status().Update(c.ctx, fg); err != nil {
+		return nil, fmt.Errorf("group status: %w", err)
 	}
-	c.setGroup(fg)
-	c.tenants = benchFixtures(c.n, c.cfg.Seed)
-	if err := benchParallel(len(c.tenants), 32, func(i int) error { return c.createTenant(c.tenants[i], true) }); err != nil {
-		return err
-	}
-	for _, s := range []*fakemysql.Server{c.a, c.b} {
-		for _, tn := range c.tenants {
+	return fg, nil
+}
+
+// seedServers loads the tenants' MySQL state into both of a group's
+// servers, and the scenario's extra server state.
+func (c *benchCase) seedServers(tenants []*benchTenant, servers ...*fakemysql.Server) error {
+	for _, s := range servers {
+		for _, tn := range tenants {
 			if err := s.SeedTenant(tn.Desired()); err != nil {
 				return err
 			}
+		}
+		if c.scenario.Servers != nil {
+			c.scenario.Servers(tenants, s)
 		}
 		// The real servers computed every stored hash when the password
 		// was set; the fake does it now, outside the window.
@@ -617,14 +679,19 @@ func (c *benchCase) seed() error {
 // createTenant creates a tenant's Secrets and CR and, when ready, writes
 // the status the reconciler's Ready stamp would.
 func (c *benchCase) createTenant(tn *benchTenant, ready bool) error {
+	return c.createTenantIn(c.ns, c.fg, tn, ready)
+}
+
+// createTenantIn is createTenant for the group fg of namespace ns.
+func (c *benchCase) createTenantIn(ns string, fg *v1beta1.MysqlFailoverGroup, tn *benchTenant, ready bool) error {
 	secrets := map[string]*corev1.Secret{}
-	for _, s := range tn.Secrets(c.ns) {
+	for _, s := range tn.Secrets(ns) {
 		if err := c.fx.Create(c.ctx, s); err != nil {
 			return fmt.Errorf("create secret %s: %w", s.Name, err)
 		}
 		secrets[s.Name] = s
 	}
-	cr := tn.CR(c.ns)
+	cr := tn.CR(ns)
 	if err := c.fx.Create(c.ctx, cr); err != nil {
 		return fmt.Errorf("create %s: %w", cr.Name, err)
 	}
@@ -635,7 +702,7 @@ func (c *benchCase) createTenant(tn *benchTenant, ready bool) error {
 	if c.scenario.Legacy {
 		seed = seedLegacyReadyStatus
 	}
-	st, err := seed(cr, secrets[tn.OwnerSecret], secrets, c.fg, metav1.NewTime(time.Now()))
+	st, err := seed(cr, secrets[tn.OwnerSecret], secrets, fg, metav1.NewTime(time.Now()))
 	if err != nil {
 		return err
 	}
@@ -680,6 +747,7 @@ func (c *benchCase) startOperator() error {
 		OpenDB:   c.cluster.Dialer(),
 
 		MaxConcurrentReconciles: c.workers,
+		SnapshotMemoryBudget:    c.snapshotBudget,
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		return err
@@ -736,6 +804,7 @@ type benchWindow struct {
 	profFile *os.File
 	verify   benchVerifyCounts
 	heap     *benchHeapSampler
+	budget   benchBudgetWindow
 }
 
 // openWindow starts every measurement immediately before the trigger.
@@ -747,7 +816,10 @@ func (c *benchCase) openWindow(expected []string, complete, readyOn func(*v1beta
 	w := &benchWindow{
 		api:    c.api.snapshot(),
 		client: c.clientStats.snapshot(),
-		sql:    map[string]fakemysql.Counters{benchSiteA: c.a.Counters(), benchSiteB: c.b.Counters()},
+		sql:    map[string]fakemysql.Counters{},
+	}
+	for _, s := range c.servers() {
+		w.sql[s.Name] = s.Counters()
 	}
 	w.profPath = filepath.Join(c.outDir, benchCaseName(c.scenario.ID, c.n, c.cfg.Latency, c.cfg.CPUQuota, c.res.Rep)+".cpu.pprof")
 	f, err := os.Create(w.profPath)
@@ -764,6 +836,7 @@ func (c *benchCase) openWindow(expected []string, complete, readyOn func(*v1beta
 	}
 	w.proc = benchSampleProcess()
 	w.verify = c.verifyCounts()
+	w.budget = c.openBudgetWindow()
 	w.heap = benchStartHeapSampler()
 	w.start = time.Now()
 	w.expected = len(expected)
@@ -776,6 +849,7 @@ func (c *benchCase) closeWindow(w *benchWindow, end time.Time) {
 	proc := benchSampleProcess()
 	c.res.PeakHeapBytes = w.heap.stop()
 	c.res.Verify = c.verifyCounts().sub(w.verify)
+	c.closeBudgetWindow(w.budget, end)
 	pprof.StopCPUProfile()
 	_ = w.profFile.Close()
 	res := c.res
@@ -799,9 +873,9 @@ func (c *benchCase) closeWindow(w *benchWindow, end time.Time) {
 		IndexedLists:       benchSum(res.Client.IndexedLists),
 		ListItems:          benchSum(res.Client.ListItems),
 	}
-	res.SQL = map[string]fakemysql.Counters{
-		benchSiteA: c.a.Counters().Sub(w.sql[benchSiteA]),
-		benchSiteB: c.b.Counters().Sub(w.sql[benchSiteB]),
+	res.SQL = map[string]fakemysql.Counters{}
+	for _, s := range c.servers() {
+		res.SQL[s.Name] = s.Counters().Sub(w.sql[s.Name])
 	}
 	res.CPUSeconds = (proc.cpu - w.proc.cpu).Seconds()
 	res.AllocBytes = proc.allocBytes - w.proc.allocBytes
@@ -868,10 +942,13 @@ func (c *benchCase) awaitConvergence(w *benchWindow, target *fakemysql.Server, o
 func (c *benchCase) names() []string {
 	out := make([]string, len(c.tenants))
 	for i, tn := range c.tenants {
-		out[i] = tn.Name
+		out[i] = c.key(tn.Name)
 	}
 	return out
 }
+
+// key is the observer's name of the primary group's tenant name.
+func (c *benchCase) key(name string) string { return benchObservedKey(c.ns, name) }
 
 func (c *benchCase) desired() []fakemysql.Tenant {
 	out := make([]fakemysql.Tenant, len(c.tenants))
@@ -1327,7 +1404,7 @@ func benchRunEdit(c *benchCase) error {
 	}
 	wantGen := current.Generation + 1
 	ready, readyOn := c.readyWithReceipt(benchSiteA), benchReadyOn(benchSiteA)
-	w, err := c.openWindow([]string{tn.Name},
+	w, err := c.openWindow([]string{c.key(tn.Name)},
 		func(m *v1beta1.MysqlDatabase) bool { return m.Generation >= wantGen && ready(m) },
 		func(m *v1beta1.MysqlDatabase) bool { return m.Generation >= wantGen && readyOn(m) })
 	if err != nil {
@@ -1421,6 +1498,9 @@ type benchResult struct {
 	LossyTouchedTenants   int     `json:"lossyTouchedTenants,omitempty"`
 	RestartAfterCompleted int     `json:"restartAfterCompleted,omitempty"`
 	RestartAtSeconds      float64 `json:"restartAtSeconds,omitempty"`
+
+	// Budget is the snapshot memory budget's account of the window.
+	Budget *benchBudgetStats `json:"budget,omitempty"`
 }
 
 // benchWriteSummary regenerates summary.md from every result in dir: the
@@ -1547,6 +1627,11 @@ func benchWriteSummary(dir string) error {
 			col(func(r *benchResult) float64 { return float64(r.Incorrect) }, 0),
 			errs)
 	}
+	var all []*benchResult
+	for _, k := range keys {
+		all = append(all, groups[k]...)
+	}
+	benchWriteBudgetSummary(&sb, all)
 	return os.WriteFile(filepath.Join(dir, "summary.md"), []byte(sb.String()), 0o644)
 }
 

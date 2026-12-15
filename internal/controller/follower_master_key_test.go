@@ -133,7 +133,16 @@ func bootstrapping(fg *v1beta1.MysqlFailoverGroup, sites ...string) {
 func requestedFollowerKeys(tm *TopologyManager) []string {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
-	return append([]string(nil), tm.followerMasterKey.requested...)
+	return tm.followerKeyRequestedSitesLocked()
+}
+
+// createRequests are follower key creation requests for sites.
+func createRequests(sites ...string) []followerKeyRequest {
+	reqs := make([]followerKeyRequest, 0, len(sites))
+	for _, site := range sites {
+		reqs = append(reqs, followerKeyRequest{Site: site, Kind: followerKeyCreate})
+	}
+	return reqs
 }
 
 // A follower whose keyring holds only the binary log key (coverage with
@@ -626,7 +635,7 @@ func masterKeyTopology(t *testing.T) (*TopologyManager, *keyMySQL, *keyMySQL) {
 // follower-mutation gate and bounded, and counts it.
 func TestPoll_CreatesRequestedFollowerMasterKeyUnderTheGate(t *testing.T) {
 	tm, dc1, dc2 := masterKeyTopology(t)
-	tm.SetFollowerMasterKeySites([]string{"dc2"})
+	tm.SetFollowerKeyRequests(createRequests("dc2"))
 	tm.Poll(context.Background())
 
 	if got := dc2.callCount(); got != 1 {
@@ -643,7 +652,7 @@ func TestPoll_CreatesRequestedFollowerMasterKeyUnderTheGate(t *testing.T) {
 	}
 
 	// Withdrawn: nothing more.
-	tm.SetFollowerMasterKeySites(nil)
+	tm.SetFollowerKeyRequests(nil)
 	tm.Poll(context.Background())
 	if got := dc2.callCount(); got != 1 {
 		t.Fatalf("dc2 key creations after withdrawal = %d, want 1", got)
@@ -701,7 +710,7 @@ func TestEnsureFollowerMasterKeys_StaysOutOfOtherFlows(t *testing.T) {
 	for _, tc := range conds {
 		t.Run(tc.name, func(t *testing.T) {
 			tm, _, dc2 := masterKeyTopology(t)
-			tm.SetFollowerMasterKeySites([]string{"dc2"})
+			tm.SetFollowerKeyRequests(createRequests("dc2"))
 			tm.mu.Lock()
 			tc.set(tm)
 			tm.mu.Unlock()
@@ -723,7 +732,7 @@ func TestEnsureFollowerMasterKeys_StaysOutOfOtherFlows(t *testing.T) {
 // The active primary is never a target, even when requested.
 func TestEnsureFollowerMasterKeys_NeverOnTheActivePrimary(t *testing.T) {
 	tm, dc1, _ := masterKeyTopology(t)
-	tm.SetFollowerMasterKeySites([]string{"dc1"})
+	tm.SetFollowerKeyRequests(createRequests("dc1"))
 	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 	if got := dc1.callCount(); got != 0 {
 		t.Fatalf("key creations on the active primary = %d, want 0", got)
@@ -735,13 +744,13 @@ func TestEnsureFollowerMasterKeys_NeverOnTheActivePrimary(t *testing.T) {
 func TestEnsureFollowerMasterKeys_FailureBacksOff(t *testing.T) {
 	tm, _, dc2 := masterKeyTopology(t)
 	dc2.results = []keyResult{{err: mysql.ErrKeyringSealed}}
-	tm.SetFollowerMasterKeySites([]string{"dc2"})
+	tm.SetFollowerKeyRequests(createRequests("dc2"))
 	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 	if got := dc2.callCount(); got != 1 {
 		t.Fatalf("attempts within the retry delay = %d, want 1", got)
 	}
-	if got := tm.FollowerMasterKeyError("dc2"); !strings.Contains(got, "read-only") {
+	if got := tm.FollowerKeyError("dc2"); !strings.Contains(got, "read-only") {
 		t.Fatalf("last error = %q", got)
 	}
 	if got := testutil.ToFloat64(metrics.KeyringInnoDBMasterKeyCreationsTotal.WithLabelValues(tm.cfg.Namespace, "lion", "dc2", "failure")); got != 1 {
@@ -754,7 +763,7 @@ func TestEnsureFollowerMasterKeys_FailureBacksOff(t *testing.T) {
 	if got := dc2.callCount(); got != 2 {
 		t.Fatalf("attempts after the retry delay = %d, want 2", got)
 	}
-	if got := tm.FollowerMasterKeyError("dc2"); got != "" {
+	if got := tm.FollowerKeyError("dc2"); got != "" {
 		t.Fatalf("last error after a success = %q, want none", got)
 	}
 }
@@ -772,13 +781,13 @@ func TestPoll_RestoresAnUnconfirmedFollowerFenceFirst(t *testing.T) {
 	dc2.mockMySQL.mu.Lock()
 	dc2.mockMySQL.superReadOnly = false // what the lost restore left behind
 	dc2.mockMySQL.mu.Unlock()
-	tm.SetFollowerMasterKeySites([]string{"dc2"})
+	tm.SetFollowerKeyRequests(createRequests("dc2"))
 
 	tm.Poll(context.Background())
 	if !tm.followerFenceOwed("dc2") {
 		t.Fatal("an unconfirmed fence restore was not recorded")
 	}
-	if got := tm.FollowerMasterKeyError("dc2"); got != "" {
+	if got := tm.FollowerKeyError("dc2"); got != "" {
 		t.Fatalf("a created key is not a failure; last error = %q", got)
 	}
 
@@ -824,7 +833,7 @@ func TestEnsureFollowerMasterKeys_SkipsCheckersWithoutTheMethod(t *testing.T) {
 	tm.mu.Lock()
 	tm.sites[0].state, tm.sites[1].state = state.StateWritable, state.StateReadOnly
 	tm.mu.Unlock()
-	tm.SetFollowerMasterKeySites([]string{"dc2"})
+	tm.SetFollowerKeyRequests(createRequests("dc2"))
 	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 	if tm.followerMutationGate.busy() {
 		t.Fatal("the gate was left held")
@@ -836,14 +845,14 @@ func TestEnsureFollowerMasterKeys_SkipsCheckersWithoutTheMethod(t *testing.T) {
 func TestRunner_FollowerMasterKeySitesReachEveryManager(t *testing.T) {
 	nn := types.NamespacedName{Namespace: "shared-lion", Name: "lion"}
 	var nilRunner *TopologyManagerRunner
-	nilRunner.SetFollowerMasterKeySites(nn, []string{"dc2"})
-	if running, _ := nilRunner.FollowerMasterKeyState(nn, "dc2"); running {
+	nilRunner.SetFollowerKeyRequests(nn, "", createRequests("dc2"))
+	if nilRunner.FollowerKeyState(nn, "dc2").Running {
 		t.Fatal("a nil runner reports a running manager")
 	}
 
 	runner := NewTopologyManagerRunner(nil, nil, nil, nil, testLogger())
-	runner.SetFollowerMasterKeySites(nn, []string{"dc2"})
-	if running, _ := runner.FollowerMasterKeyState(nn, "dc2"); running {
+	runner.SetFollowerKeyRequests(nn, "", createRequests("dc2"))
+	if runner.FollowerKeyState(nn, "dc2").Running {
 		t.Fatal("no manager is registered yet")
 	}
 	first, _, _ := newTestTopologyManager(&mockMySQL{}, &mockMySQL{readOnly: true})
@@ -852,16 +861,16 @@ func TestRunner_FollowerMasterKeySitesReachEveryManager(t *testing.T) {
 		t.Fatalf("a manager registered after the request got %v, want [dc2]", got)
 	}
 	first.recordFollowerMasterKeyOutcome("dc2", mysql.FollowerMasterKeyResult{}, errors.New("boom"))
-	if running, lastErr := runner.FollowerMasterKeyState(nn, "dc2"); !running || lastErr != "boom" {
-		t.Fatalf("state = %v, %q; want running with the last error", running, lastErr)
+	if st := runner.FollowerKeyState(nn, "dc2"); !st.Running || st.LastError != "boom" {
+		t.Fatalf("state = %+v; want running with the last error", st)
 	}
 
-	runner.SetFollowerMasterKeySites(nn, nil)
+	runner.SetFollowerKeyRequests(nn, "", nil)
 	if got := requestedFollowerKeys(first); len(got) != 0 {
 		t.Fatalf("withdrawal did not reach the running manager: %v", got)
 	}
-	if _, lastErr := runner.FollowerMasterKeyState(nn, "dc2"); lastErr != "" {
-		t.Fatalf("a withdrawn site keeps its last error %q", lastErr)
+	if st := runner.FollowerKeyState(nn, "dc2"); st.LastError != "" {
+		t.Fatalf("a withdrawn site keeps its last error %q", st.LastError)
 	}
 }
 
@@ -1112,14 +1121,20 @@ func TestReconcileEncryption_GateHoldOnAnOldSidecarRecordsTheVerifiedEscrow(t *t
 				}
 			}
 			s := siteStatus(fg, "dc1")
-			if !strings.Contains(s.Message, masterKeyGateMarker) || fg.SiteKeyringSealed("dc1") {
-				t.Fatalf("dc1 = %s (%s), sealed rendering %v; want held on the writable keyring", s.Phase, s.Message, fg.SiteKeyringSealed("dc1"))
-			}
 			if reason == v1beta1.UnsealReasonRotation {
+				// Not proven (no InnoDB master key outside the baseline):
+				// the operator's rotation is awaited, on the writable
+				// keyring, and the escrow it rotates away from is kept.
+				if !strings.Contains(s.Message, FollowerRotationWaitMarker) || fg.SiteKeyringSealed("dc1") {
+					t.Fatalf("dc1 = %s (%s), sealed rendering %v; want the rotation awaited on the writable keyring", s.Phase, s.Message, fg.SiteKeyringSealed("dc1"))
+				}
 				if s.KeyringSecret == cur.Name {
 					t.Fatalf("a rotation's previous escrow was replaced by %s", cur.Name)
 				}
 				return
+			}
+			if !strings.Contains(s.Message, masterKeyGateMarker) || fg.SiteKeyringSealed("dc1") {
+				t.Fatalf("dc1 = %s (%s), sealed rendering %v; want held on the writable keyring", s.Phase, s.Message, fg.SiteKeyringSealed("dc1"))
 			}
 			if s.Phase != v1beta1.KeyringPhaseUnsealed && s.Phase != v1beta1.KeyringPhaseFailed {
 				t.Fatalf("dc1 = %s, want Unsealed or Failed (both render the writable keyring)", s.Phase)
@@ -1184,7 +1199,7 @@ func TestWithdrawFollowerMasterKey_WaitsForAnAdmittedCreation(t *testing.T) {
 	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
 	runner := NewTopologyManagerRunner(nil, nil, nil, nil, testLogger())
 	runner.registerManager(nn, &managedTopology{tm: tm})
-	runner.SetFollowerMasterKeySites(nn, []string{"dc2"})
+	runner.SetFollowerKeyRequests(nn, "", createRequests("dc2"))
 
 	entered, unblock := make(chan struct{}), make(chan struct{})
 	dc2.mu.Lock()
@@ -1202,13 +1217,13 @@ func TestWithdrawFollowerMasterKey_WaitsForAnAdmittedCreation(t *testing.T) {
 
 	// A bounded withdrawal gives up while the creation runs.
 	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	if err := runner.WithdrawFollowerMasterKey(short, nn, "dc2"); err == nil {
+	if err := runner.WithdrawFollowerKey(short, nn, "dc2", nil); err == nil {
 		t.Fatal("the withdrawal returned while a creation was still running on dc2")
 	}
 	cancel()
 
 	done := make(chan error, 1)
-	go func() { done <- runner.WithdrawFollowerMasterKey(context.Background(), nn, "dc2") }()
+	go func() { done <- runner.WithdrawFollowerKey(context.Background(), nn, "dc2", nil) }()
 	select {
 	case err := <-done:
 		t.Fatalf("the withdrawal returned (%v) while a creation was still running on dc2", err)
@@ -1230,7 +1245,7 @@ func TestWithdrawFollowerMasterKey_WaitsForAnAdmittedCreation(t *testing.T) {
 		t.Fatalf("key creations after the withdrawal = %d, want 1", got)
 	}
 	runner.mu.RLock()
-	kept := runner.followerMasterKeySites[nn]
+	kept, _ := runner.followerKeyRequests[nn].forIncarnation("")
 	runner.mu.RUnlock()
 	if len(kept) != 0 {
 		t.Fatalf("the runner still hands %v to new managers", kept)
@@ -1241,18 +1256,18 @@ func TestWithdrawFollowerMasterKey_WaitsForAnAdmittedCreation(t *testing.T) {
 // the site inside the gate.
 func TestEnsureFollowerMasterKeys_RechecksTheRequestInsideTheGate(t *testing.T) {
 	tm, _, dc2 := masterKeyTopology(t)
-	tm.SetFollowerMasterKeySites([]string{"dc2"})
+	tm.SetFollowerKeyRequests(createRequests("dc2"))
 	tm.mu.Lock()
-	target := tm.followerMasterKeyTargetLocked("dc2")
+	target, _ := tm.followerMasterKeyTargetLocked("dc2")
 	tm.mu.Unlock()
 	if target == nil {
 		t.Fatal("dc2 is not a target before the withdrawal")
 	}
-	if err := tm.withdrawFollowerMasterKey(context.Background(), "dc2"); err != nil {
+	if err := tm.withdrawFollowerKey(context.Background(), "dc2", nil); err != nil {
 		t.Fatal(err)
 	}
 	tm.mu.Lock()
-	target = tm.followerMasterKeyTargetLocked("dc2")
+	target, _ = tm.followerMasterKeyTargetLocked("dc2")
 	tm.mu.Unlock()
 	if target != nil || dc2.callCount() != 0 {
 		t.Fatal("a withdrawn site is still a target")
@@ -1291,7 +1306,7 @@ func TestReconcile_RecreateWaitsForAFollowerKeyCreationBeforeTheRollGuard(t *tes
 		t.Fatal("could not admit the stand-in creation")
 	}
 	tm.mu.Lock()
-	tm.followerMasterKey.creating = "dc2"
+	tm.followerMasterKey.inFlight = &followerKeyInFlight{site: "dc2"}
 	tm.mu.Unlock()
 
 	fresh := freshGroup(t, c, fg)
@@ -1313,7 +1328,7 @@ func TestReconcile_RecreateWaitsForAFollowerKeyCreationBeforeTheRollGuard(t *tes
 		t.Fatal("dc2 was rolled while a key creation ran on it")
 	}
 	tm.mu.Lock()
-	tm.followerMasterKey.creating = ""
+	tm.followerMasterKey.inFlight = nil
 	tm.mu.Unlock()
 	release()
 	select {
@@ -1368,7 +1383,7 @@ func TestEnsureFollowerMasterKeys_OneSitePerPollInTurn(t *testing.T) {
 	for _, k := range []*keyMySQL{dc2, dc3} {
 		k.results = []keyResult{{res: mysql.FollowerMasterKeyResult{ServerUUID: "u"}}, {res: mysql.FollowerMasterKeyResult{ServerUUID: "u"}}}
 	}
-	tm.SetFollowerMasterKeySites([]string{"dc2", "dc3"})
+	tm.SetFollowerKeyRequests(createRequests("dc2", "dc3"))
 	var got []int
 	for range 4 {
 		tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
@@ -1408,7 +1423,7 @@ func TestEnsureFollowerMasterKeys_OnlyInAQuietPoll(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tm, _, dc2 := masterKeyTopology(t)
-			tm.SetFollowerMasterKeySites([]string{"dc2"})
+			tm.SetFollowerKeyRequests(createRequests("dc2"))
 			if tc.set != nil {
 				tm.mu.Lock()
 				tc.set(tm)
@@ -1470,7 +1485,7 @@ func TestEnsureFollowerMasterKeys_OwesALostFenceBeforeReleasingTheGate(t *testin
 	tm, _, dc2 := masterKeyTopology(t)
 	dc2.results = []keyResult{{res: mysql.FollowerMasterKeyResult{Created: true, FenceLifted: true},
 		err: fmt.Errorf("%w: connection reset", mysql.ErrFenceNotRestored)}}
-	tm.SetFollowerMasterKeySites([]string{"dc2"})
+	tm.SetFollowerKeyRequests(createRequests("dc2"))
 	owedAtHandoff := make(chan bool, 1)
 	waiting := make(chan struct{})
 	dc2.mu.Lock()
@@ -1527,7 +1542,7 @@ func rollGuardHarness(t *testing.T) (*MysqlFailoverGroupReconciler, client.Clien
 	tm, _, _ := newTestTopologyManager(&mockMySQL{}, &mockMySQL{readOnly: true})
 	runner := NewTopologyManagerRunner(nil, nil, nil, nil, testLogger())
 	runner.registerManager(client.ObjectKeyFromObject(fg), &managedTopology{tm: tm})
-	runner.SetFollowerMasterKeySites(client.ObjectKeyFromObject(fg), []string{"dc2"})
+	runner.SetFollowerKeyRequests(client.ObjectKeyFromObject(fg), "", createRequests("dc2"))
 	r.Runner = runner
 	return r, c, sim, freshGroup(t, c, fg), tm
 }
@@ -1591,7 +1606,7 @@ func TestGuardSiteRoll_AllowedRollWithdrawsThenGuardsAgain(t *testing.T) {
 		t.Fatal("could not admit the stand-in creation")
 	}
 	tm.mu.Lock()
-	tm.followerMasterKey.creating = "dc2"
+	tm.followerMasterKey.inFlight = &followerKeyInFlight{site: "dc2"}
 	tm.mu.Unlock()
 	done := make(chan error, 1)
 	go func() { done <- r.guardSiteRoll(context.Background(), fg, "dc2", running, next, true) }()
@@ -1603,7 +1618,7 @@ func TestGuardSiteRoll_AllowedRollWithdrawsThenGuardsAgain(t *testing.T) {
 	// The creation stores its key, then ends.
 	sim.setLive("dc2", defaultCoverageKeyring("dc2"), true)
 	tm.mu.Lock()
-	tm.followerMasterKey.creating = ""
+	tm.followerMasterKey.inFlight = nil
 	tm.mu.Unlock()
 	release()
 	var refused *KeyringRollRefusedError
@@ -1634,7 +1649,7 @@ func TestEnsureFollowerMasterKeys_SettledRecoveryExcludesOnlyItsSite(t *testing.
 	} {
 		t.Run(string(tc.state), func(t *testing.T) {
 			tm, dc2, dc3 := masterKeyTopology3(t)
-			tm.SetFollowerMasterKeySites([]string{"dc2", "dc3"})
+			tm.SetFollowerKeyRequests(createRequests("dc2", "dc3"))
 			tm.mu.Lock()
 			tm.recovery["dc2"] = &siteRecovery{state: tc.state}
 			tm.mu.Unlock()
@@ -1897,7 +1912,7 @@ func TestRestoreOwedFollowerFences_EndsTheLoweringSessionFirst(t *testing.T) {
 	tm.mu.Unlock()
 	dc2.results = []keyResult{{res: mysql.FollowerMasterKeyResult{ServerUUID: "uuid-dc2", Created: true, FenceLifted: true, SessionID: 42},
 		err: fmt.Errorf("%w: connection reset", mysql.ErrFenceNotRestored)}}
-	tm.SetFollowerMasterKeySites([]string{"dc2"})
+	tm.SetFollowerKeyRequests(createRequests("dc2"))
 	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
 
 	tm.restoreOwedFollowerFences(context.Background())

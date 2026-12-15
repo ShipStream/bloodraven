@@ -2157,11 +2157,11 @@ func (r *MysqlFailoverGroupReconciler) guardSiteRoll(ctx context.Context, fg *v1
 		return nil
 	}
 	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
-	if !replacing && (!r.Runner.FollowerMasterKeyActive(nn, site) || !r.templateWriteChanges(ctx, running, next)) {
+	if !replacing && (!r.Runner.FollowerKeyActive(nn, site) || !r.templateWriteChanges(ctx, running, next)) {
 		return nil
 	}
 	wctx, cancel := context.WithTimeout(ctx, followerMasterKeyWithdrawTimeout)
-	err := r.Runner.WithdrawFollowerMasterKey(wctx, nn, site)
+	err := r.Runner.WithdrawFollowerKey(wctx, nn, site, r.siteMysqldGoneProbe(running))
 	cancel()
 	if err != nil {
 		return &KeyringRollRefusedError{Site: site, Reason: err.Error()}

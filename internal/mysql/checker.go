@@ -87,12 +87,13 @@ type checker struct {
 	// network partition can never park an operator query forever — see
 	// statusNetTimeout for why that matters.
 	db *sql.DB
-	// cloneDB is a dedicated pool WITHOUT an I/O deadline, used only by
-	// CloneInstance. CLONE INSTANCE is a single statement that legitimately
-	// blocks for minutes while the donor dataset is copied, so it cannot share
-	// db's short read deadline. It is pinned to a single connection so the
-	// per-session net_read_timeout/net_write_timeout set just before the clone
-	// apply to the connection that actually runs it.
+	// cloneDB is a dedicated pool WITHOUT an I/O deadline, used by
+	// CloneInstance and the follower key rotation. CLONE INSTANCE is a single
+	// statement that legitimately blocks for minutes while the donor dataset
+	// is copied, so it cannot share db's short read deadline. It holds one
+	// connection; CloneInstance takes it as a *sql.Conn for its session
+	// settings and the clone, so they run on one session (a pooled Exec could
+	// run the clone on a silent replacement), and discards it afterwards.
 	cloneDB *sql.DB
 	// oneShot dials a connection that is used for one statement and then
 	// closed (FlushBinaryLogs). It carries the primary pool's hard I/O
@@ -391,10 +392,10 @@ func openPrimaryDB(dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
-// openCloneDB opens the clone pool and pins it to a single connection.
-// CloneInstance sets session-scoped net_read_timeout/net_write_timeout
-// immediately before issuing CLONE INSTANCE; MaxOpenConns=1 guarantees those
-// settings and the clone run on the same connection.
+// openCloneDB opens the clone pool, limited to a single connection.
+// CloneInstance holds that connection (a *sql.Conn) for its session-scoped
+// sql_mode, net_read_timeout and net_write_timeout and the CLONE INSTANCE
+// after them, so they run on one session, and discards it afterwards.
 //
 // The clone pool must NOT carry socket read/write deadlines: CLONE INSTANCE is a
 // single statement that legitimately blocks for minutes, so any ReadTimeout /

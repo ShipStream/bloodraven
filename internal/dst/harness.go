@@ -189,6 +189,9 @@ type trialRunner struct {
 	recloneTold      *controller.TopologyManager
 	pendingCrashDown int
 
+	// fk drives the trial's follower key ops (follower_keys.go).
+	fk followerKeyDriver
+
 	dualStreak  int
 	dualFlagged bool
 	// flushGrants is FlushAfterWriteGrant's state across polls
@@ -450,6 +453,11 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 	// during a poll, so the decision waits for the reads themselves, which
 	// return at once in the model: a loaded machine cannot change a trial.
 	tm.SetRecloneTailStepRunnerForSim(func(step func()) { step() })
+	// A keyring rotation section runs off the poll in production; here it
+	// runs inline, inside the Poll that starts it, at the point of its
+	// start, so a trial replays exactly. The rotation's own yields
+	// (follower_keys.go) still let a planned schedule act in the middle.
+	tm.SetFollowerKeyRotationRunnerForSim(func(section func()) { section() })
 	tm.ArchiveTailNotArchivedCallback = func(site, reason string) {
 		// A wait that reaches its bound goes on to CLONE, which the model
 		// does not have: the harness withdraws every request before that.
@@ -643,6 +651,7 @@ func (r *trialRunner) run() {
 			r.tickSidecars(ctx)
 			r.serveFenceWake(ctx)
 		}
+		r.publishFollowerKeys(p)
 		if !r.cluster.OperatorDead() {
 			if r.pl != nil {
 				r.pl.pollActors(ctx)
@@ -650,6 +659,7 @@ func (r *trialRunner) run() {
 				r.tm.Poll(ctx)
 			}
 		}
+		r.checkFollowerKeys(p)
 		if r.cluster.OperatorDead() && r.operatorDeadUntil < 0 {
 			// Died during this poll. The replacement starts Down polls
 			// later; until then no Poll runs at all, so the sidecars are
@@ -849,6 +859,8 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.terminatePod(op, poll)
 	case OpGhostPod:
 		r.startGhost(op, poll)
+	case OpRotateKeyring, OpUnfenceFollower:
+		r.applyFollowerKeyOp(op)
 	case OpRecover:
 		r.cluster.Recover(op.Site, op.Fenced, op.BootWritable)
 	case OpBootReplacement:

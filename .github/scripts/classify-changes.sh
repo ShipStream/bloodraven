@@ -21,10 +21,18 @@
 # match), the admin dial those tests run through (credentials.go:
 # openAdminConnection and the bulk-read dial options) and the vector
 # capture (cachingsha2_*.go); internal/mysql holds the cachingsha2 package.
+# The same step runs the sql_mode pin tests (#398:
+# TestTenantPasswordNoBackslashEscapesNative,
+# TestTenantPasswordPolicyUnderPinNative,
+# TestCredentialEncodingMigrationNative), so pitr also covers the init-users
+# script, the credential encoding migration and the stored-password check.
 # It also runs the native InnoDB master key test (TestInnoDBMasterKeyNative,
 # #175), so pitr covers the seal gate and the follower key creation it pins:
 # encryption_reconcile.go and follower_master_key*.go (internal/mysql's
-# evidence reader and the sidecar's bootstrap are covered already).
+# evidence reader and the sidecar's bootstrap are covered already), and the
+# operator's replica rotation and fence audit it also pins (#393):
+# follower_key_rotation*.go, follower_fence_audit*.go and the rotation
+# admission in keyring_promotion.go.
 #
 # dragonfly gates test-dragonfly-native (the TestDragonflyNative* tests in
 # internal/dragonfly and internal/controller, against real Dragonfly
@@ -44,7 +52,7 @@ while IFS= read -r f || [ -n "$f" ]; do
   any=true
   case "$f" in *.go) go=true ;; esac
   case "$f" in
-    cmd/bloodraven/*|internal/pitrplan/*|internal/pitrarchive/*|internal/backupmeta/*|internal/sidecar/*|internal/mysql/*|internal/backupcrypto/*|internal/controller/pitr*.go|internal/controller/mysql_launcher*.go|internal/controller/encryption.go|internal/controller/own_transactions_lost*.go|internal/controller/gtid_audit.go|internal/controller/innodb_master_key_native_test.go|internal/controller/encryption_reconcile.go|internal/controller/follower_master_key*.go|internal/controller/mysqldatabase_*.go|internal/controller/cachingsha2_*.go|internal/controller/credentials.go|internal/controller/backup.go|internal/controller/script_credentials_test.go|internal/controller/restore_script.py|internal/controller/verify_script.sh|go.mod|go.sum) pitr=true ;;
+    cmd/bloodraven/*|internal/pitrplan/*|internal/pitrarchive/*|internal/backupmeta/*|internal/sidecar/*|internal/mysql/*|internal/backupcrypto/*|internal/controller/pitr*.go|internal/controller/mysql_launcher*.go|internal/controller/encryption.go|internal/controller/own_transactions_lost*.go|internal/controller/gtid_audit.go|internal/controller/innodb_master_key_native_test.go|internal/controller/encryption_reconcile.go|internal/controller/follower_master_key*.go|internal/controller/follower_key_rotation*.go|internal/controller/follower_fence_audit*.go|internal/controller/keyring_promotion.go|internal/controller/mysqldatabase_*.go|internal/controller/cachingsha2_*.go|internal/controller/credentials.go|internal/controller/init_users.go|internal/controller/credential_encoding*.go|internal/controller/stored_password*.go|internal/controller/credentials_sqlmode*.go|internal/controller/backup.go|internal/controller/script_credentials_test.go|internal/controller/restore_script.py|internal/controller/verify_script.sh|go.mod|go.sum) pitr=true ;;
   esac
   case "$f" in
     internal/dragonfly/*|internal/controller/dragonfly_*.go|internal/controller/planned_failover_df*.go|api/v1beta1/dragonfly_types.go|playground/manifests/failovergroup.yaml|go.mod|go.sum) dragonfly=true ;;
