@@ -86,7 +86,7 @@ func TestFenceGate_HoldsThePromotionUntilTheOldPrimaryIsProvenFenced(t *testing.
 	}
 
 	answer := sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
-	if answer.Demote != "dc1" || answer.Protocol != sidecar.FenceProtocol {
+	if site, _ := soleDemotion(t, answer); site != "dc1" || answer.Protocol != sidecar.FenceProtocol {
 		t.Fatalf("answer %+v does not demote dc1", answer)
 	}
 	pollFor(tm, clk, 5*time.Second)
@@ -216,11 +216,12 @@ func TestFenceGate_DemotionLifetime(t *testing.T) {
 	tm, _, _, clk := newGateTopologyManager(t)
 	pollN(tm, 2)
 	tm.publishDemotion("dc1", "dc2")
-	if a := sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{}); a.Demote != "dc1" {
+	a := sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{})
+	if site, _ := soleDemotion(t, a); site != "dc1" {
 		t.Fatalf("answer %+v, want the demotion", a)
 	}
 	clk.Advance(tm.demotionTTL() + time.Second)
-	if a := sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{}); a.Demote != "" {
+	if a := sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{}); len(a.Demotes) != 0 {
 		t.Fatalf("a demotion nobody refreshed is still served: %+v", a)
 	}
 
@@ -327,4 +328,19 @@ func TestFenceGate_DirectDeadlineIncludesCheckInterval(t *testing.T) {
 	if promoted(site1) {
 		t.Fatal("dc2 promoted after dc1 reported FenceStateFailed")
 	}
+}
+
+// soleDemotion is the only member of an answer's demotion set, with its
+// token; "" when the set is empty. The operator publishes at most one
+// member here, so a larger set fails the test.
+func soleDemotion(t testing.TB, a sidecar.ActiveSiteAnswer) (site, token string) {
+	t.Helper()
+	switch len(a.Demotes) {
+	case 0:
+		return "", ""
+	case 1:
+		return a.Demotes[0].Site, a.Demotes[0].Token
+	}
+	t.Errorf("answer %+v demotes more than one site", a)
+	return "", ""
 }

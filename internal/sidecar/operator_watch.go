@@ -73,7 +73,7 @@ func (f *FencingMonitor) noteOperatorProtocolLocked(seq uint64, p int) {
 //
 // It shares nothing with the tick but the cache and the report. It never
 // writes the tick's own record of the operator's answer (operatorAnswered,
-// operatorActiveSite, operatorDemote), the operator's reachability
+// operatorActiveSite, operatorDemotes), the operator's reachability
 // (operatorReachable, reachableSince) or the lease (lastBloodravenOK): those
 // stay the tick's, once per checkInterval, as peers and the operator expect.
 // Of its answers it applies only one that carries a demotion (of any site)
@@ -122,13 +122,13 @@ func (f *FencingMonitor) nextViewSeq() uint64 {
 //
 //   - an answer to a request sent before one whose answer was already
 //     written is dropped;
-//   - an answer that does not carry the cached tokened demotion (of any
+//   - an answer whose demotion set drops a cached tokened member (of any
 //     site) never clears it unless its request was sent after the monitor
-//     learned that demotion, so an answer the operator served before
+//     learned that membership, so an answer the operator served before
 //     publishing it cannot erase it, whichever request went out first. For
 //     this site that keeps the fence; for another site it keeps the relay
 //     that tells the demoted site's sidecar this peer no longer attests an
-//     operator outage. An answer demoting another site is held back the
+//     operator outage. An answer demoting only other sites is held back the
 //     same way (it is as old); a new publication of the same site (another
 //     token) is not.
 //
@@ -141,36 +141,35 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
 	cur := f.topology.Snapshot()
-	ownDemotion := answer.Demote != "" && answer.Demote == f.mySite &&
-		(cur.Demote != answer.Demote || cur.DemoteToken != answer.DemoteToken) &&
-		(answer.DemoteToken == "" || answer.DemoteToken != f.clearedOwnToken)
+	curTok, curMember := cur.DemotionOf(f.mySite)
+	ansTok, ansMember := answer.DemotionOf(f.mySite)
+	ownDemotion := ansMember && (!curMember || curTok != ansTok) &&
+		(ansTok == "" || ansTok != f.clearedOwnToken)
 	if !ownDemotion {
 		if seq <= f.viewApplied {
 			return false
 		}
-		if cur.Demote != "" && cur.DemoteToken != "" && answer.Demote != cur.Demote && seq <= f.cachedDemoteSeq {
+		if f.dropsCachedMemberLocked(cur, answer.Demotes, seq) {
 			return false
 		}
 	}
 	view := TopologySnapshot{
 		ActiveSite: answer.ActiveSite,
-		Demote:     answer.Demote,
+		ActivePod:  answer.ActivePod,
+		Demotes:    answer.Demotes,
 		Protocol:   answer.Protocol,
 		ObservedAt: now,
 	}
-	if answer.Demote != "" {
-		view.DemoteToken = answer.DemoteToken
-	}
 	if watchOnly {
-		if answer.Demote == "" {
+		if len(answer.Demotes) == 0 {
 			return false
 		}
-		if cur.Demote == answer.Demote && cur.DemoteToken == view.DemoteToken {
+		if holdsDemotions(cur.Demotes, answer.Demotes) {
 			return false
 		}
 	}
-	if cur.Demote == f.mySite && cur.DemoteToken != "" && (view.Demote != cur.Demote || view.DemoteToken != cur.DemoteToken) {
-		f.clearedOwnToken = cur.DemoteToken
+	if viewTok, viewMember := view.DemotionOf(f.mySite); curMember && curTok != "" && (!viewMember || viewTok != curTok) {
+		f.clearedOwnToken = curTok
 	}
 	f.topology.SetView(view)
 	if seq > f.viewApplied {
@@ -202,20 +201,21 @@ func (f *FencingMonitor) resetView(now time.Time) {
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
 	cur := f.topology.Snapshot()
+	curTok, curMember := cur.DemotionOf(f.mySite)
+	_, operatorDemoted := demotionOf(f.operatorDemotes, f.mySite)
 	switch {
-	case cur.Demote == f.mySite && cur.DemoteToken != "":
+	case curMember && curTok != "":
 		f.topology.SetView(TopologySnapshot{
-			Demote:      cur.Demote,
-			DemoteToken: cur.DemoteToken,
-			Protocol:    cur.Protocol,
-			ObservedAt:  now,
+			Demotes:    []Demotion{{Site: f.mySite, Token: curTok}},
+			Protocol:   cur.Protocol,
+			ObservedAt: now,
 		})
-	case f.operatorAnswered && f.operatorDemote == f.mySite:
-		v := TopologySnapshot{Demote: f.operatorDemote, Protocol: FenceProtocol, ObservedAt: now}
-		if cur.Demote == f.mySite {
-			v.DemoteToken = cur.DemoteToken
-		}
-		f.topology.SetView(v)
+	case f.operatorAnswered && operatorDemoted:
+		f.topology.SetView(TopologySnapshot{
+			Demotes:    []Demotion{{Site: f.mySite, Token: curTok}},
+			Protocol:   FenceProtocol,
+			ObservedAt: now,
+		})
 	default:
 		f.topology.Set("", now)
 	}
@@ -242,30 +242,83 @@ func (f *FencingMonitor) syncDemotionLocked() {
 		return
 	}
 	snap := f.topology.Snapshot()
-	if snap.DemoteToken == "" {
-		f.cachedDemote, f.cachedDemoteToken = "", ""
-	} else if snap.Demote != f.cachedDemote || snap.DemoteToken != f.cachedDemoteToken {
-		// Requests numbered after this were sent after the monitor knew.
-		f.cachedDemote, f.cachedDemoteToken, f.cachedDemoteSeq = snap.Demote, snap.DemoteToken, f.viewSeq
-	}
+	f.syncCachedDemotionsLocked(snap.Demotes)
+	ownTok, member := snap.DemotionOf(f.mySite)
 	f.mu.Lock()
 	learned := false
-	if snap.Demote != f.mySite {
+	if !member {
 		if f.demoteKnown {
 			f.demoteKnown, f.demoteToken = false, ""
 			f.demoteGen++
 		}
-	} else if !f.demoteKnown || f.demoteToken != snap.DemoteToken {
-		f.demoteKnown, f.demoteToken = true, snap.DemoteToken
+	} else if !f.demoteKnown || f.demoteToken != ownTok {
+		f.demoteKnown, f.demoteToken = true, ownTok
 		f.demoteGen++
 		learned = true
 	}
 	f.mu.Unlock()
 	if learned {
 		f.logger.Info("fencing: learned a demotion of this site",
-			"site", f.mySite, "demoteToken", snap.DemoteToken, "observedAt", snap.ObservedAt)
+			"site", f.mySite, "demoteToken", ownTok, "observedAt", snap.ObservedAt)
 		wake(f.wdWake)
 	}
+}
+
+// cachedDemotion is one tokened member of the cache's demotion set: its
+// token, and viewSeq when the monitor first saw that membership.
+type cachedDemotion struct {
+	token string
+	seq   uint64
+}
+
+// syncCachedDemotionsLocked records the tokened members of the cache's
+// demotion set, each with viewSeq at the moment the monitor first saw that
+// membership (its site and token) there: requests numbered after it were
+// sent after the monitor knew of it. A member that keeps its token keeps
+// its sequence. The caller holds viewMu.
+func (f *FencingMonitor) syncCachedDemotionsLocked(demotes []Demotion) {
+	next := make(map[string]cachedDemotion, len(demotes))
+	for _, d := range demotes {
+		if d.Token == "" {
+			continue
+		}
+		if c, ok := f.cachedDemotes[d.Site]; ok && c.token == d.Token {
+			next[d.Site] = c
+			continue
+		}
+		next[d.Site] = cachedDemotion{token: d.Token, seq: f.viewSeq}
+	}
+	f.cachedDemotes = next
+}
+
+// dropsCachedMemberLocked reports whether an answer whose request was
+// numbered seq would drop from the cache a tokened member the monitor
+// learned before that request was sent: cur has the member, demotes does
+// not name its site. The caller holds viewMu.
+func (f *FencingMonitor) dropsCachedMemberLocked(cur TopologySnapshot, demotes []Demotion, seq uint64) bool {
+	for _, d := range cur.Demotes {
+		if d.Token == "" {
+			continue
+		}
+		if _, kept := demotionOf(demotes, d.Site); kept {
+			continue
+		}
+		if seq <= f.cachedDemotes[d.Site].seq {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsDemotions reports whether cur already holds every member of demotes
+// with the same token.
+func holdsDemotions(cur, demotes []Demotion) bool {
+	for _, d := range demotes {
+		if tok, ok := demotionOf(cur, d.Site); !ok || tok != d.Token {
+			return false
+		}
+	}
+	return true
 }
 
 // reconfirmProof re-checks a fence that already proves, once per demotion

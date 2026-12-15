@@ -370,21 +370,18 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	}
 
 	// Seed the shared topology cache with the operator's answer, fenced or
-	// not — including demote-only answers (ActiveSite == "" with Demote != "").
+	// not — including demote-only answers (ActiveSite == "" with Demotes set).
 	// The fencing monitor re-polls on its own cadence, but this guarantees
 	// the cache is warm from the first tick onward and gives peers a usable
 	// relayed view immediately.
-	if err == nil && (activeSite != "" || answer.Demote != "") && s.topology != nil {
-		v := TopologySnapshot{
+	if err == nil && (activeSite != "" || len(answer.Demotes) > 0) && s.topology != nil {
+		s.topology.SetView(TopologySnapshot{
 			ActiveSite: activeSite,
-			Demote:     answer.Demote,
+			ActivePod:  answer.ActivePod,
+			Demotes:    answer.Demotes,
 			Protocol:   answer.Protocol,
 			ObservedAt: time.Now(),
-		}
-		if answer.Demote != "" {
-			v.DemoteToken = answer.DemoteToken
-		}
-		s.topology.SetView(v)
+		})
 	}
 
 	if !fenced {
@@ -407,7 +404,7 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 		return true
 	}
 
-	if answer.Demote == cfg.MySite {
+	if _, demoted := answer.DemotionOf(cfg.MySite); demoted {
 		s.logger.Info("safety net: the operator is failing over away from this site, staying fenced",
 			"site", cfg.MySite)
 		return true

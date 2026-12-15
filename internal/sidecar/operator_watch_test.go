@@ -77,7 +77,7 @@ func (p *procTable) KillMySQLD() (int, error) {
 }
 
 func demoteIad(token string) *ActiveSiteAnswer {
-	return &ActiveSiteAnswer{Demote: "iad", DemoteToken: token, Protocol: FenceProtocol}
+	return &ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: token}}, Protocol: FenceProtocol}
 }
 
 // watch advances the clock by a second and runs one round of the operator
@@ -294,11 +294,11 @@ func TestOperatorWatchRunsOnlyWhenNeeded(t *testing.T) {
 		}, true},
 		{"demoted", func(r *fenceRig) {
 			r.fm.observeMySQL(true)
-			r.fm.topology.SetView(TopologySnapshot{Demote: "iad", DemoteToken: "t1", ObservedAt: r.clk.Now()})
+			r.fm.topology.SetView(TopologySnapshot{Demotes: []Demotion{{Site: "iad", Token: "t1"}}, ObservedAt: r.clk.Now()})
 		}, true},
 		{"another site demoted", func(r *fenceRig) {
 			r.fm.observeMySQL(true)
-			r.fm.topology.SetView(TopologySnapshot{Demote: "pdx", DemoteToken: "t1", ObservedAt: r.clk.Now()})
+			r.fm.topology.SetView(TopologySnapshot{Demotes: []Demotion{{Site: "pdx", Token: "t1"}}, ObservedAt: r.clk.Now()})
 		}, false},
 		{"terminating", func(r *fenceRig) {
 			r.fm.observeMySQL(true)
@@ -337,7 +337,7 @@ func TestOperatorWatchLeavesTheTickAlone(t *testing.T) {
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()                                       // writable primary; the operator answered
 	rig.fm.noteProbeFailed(context.DeadlineExceeded) // the watch runs
-	rig.fm.operatorAnswered, rig.fm.operatorActiveSite, rig.fm.operatorDemote = true, "sentinel", "sentinel"
+	rig.fm.operatorAnswered, rig.fm.operatorActiveSite, rig.fm.operatorDemotes = true, "sentinel", []Demotion{{Site: "sentinel"}}
 	rig.fm.mu.Lock()
 	lastOK, reachable, since := rig.fm.lastBloodravenOK, rig.fm.operatorReachable, rig.fm.reachableSince
 	rig.fm.mu.Unlock()
@@ -345,7 +345,7 @@ func TestOperatorWatchLeavesTheTickAlone(t *testing.T) {
 
 	check := func(step string) {
 		t.Helper()
-		if rig.fm.operatorAnswered != true || rig.fm.operatorActiveSite != "sentinel" || rig.fm.operatorDemote != "sentinel" {
+		if rig.fm.operatorAnswered != true || rig.fm.operatorActiveSite != "sentinel" || !isDemotion(rig.fm.operatorDemotes, "sentinel", "") {
 			t.Fatalf("%s: the watch wrote the tick's answer fields", step)
 		}
 		rig.fm.mu.Lock()
@@ -371,7 +371,7 @@ func TestOperatorWatchLeavesTheTickAlone(t *testing.T) {
 	rig.setOperator(demoteIad("t1"))
 	rig.watch()
 	check("demotion")
-	if got := rig.fm.topology.Snapshot(); got.Demote != "iad" || got.DemoteToken != "t1" {
+	if got := rig.fm.topology.Snapshot(); !isDemotion(got.Demotes, "iad", "t1") {
 		t.Fatalf("the watch did not apply the demotion: %+v", got)
 	}
 	// The same publication again is not re-applied (its time stays).
@@ -383,7 +383,7 @@ func TestOperatorWatchLeavesTheTickAlone(t *testing.T) {
 	// A new publication is.
 	rig.setOperator(demoteIad("t2"))
 	rig.watch()
-	if got := rig.fm.topology.Snapshot().DemoteToken; got != "t2" {
+	if _, got := demotedSite(t, rig.fm.topology.Snapshot().Demotes); got != "t2" {
 		t.Errorf("token %q after a new publication, want t2", got)
 	}
 }
@@ -454,14 +454,14 @@ func TestAnOlderTickAnswerCannotEraseANewerDemotion(t *testing.T) {
 
 			op.set(*demoteIad("t1"))
 			fm.OperatorWatchCheck(context.Background())
-			if got := fm.topology.Snapshot(); got.Demote != "iad" {
+			if got := fm.topology.Snapshot(); len(got.Demotes) != 1 || got.Demotes[0].Site != "iad" {
 				t.Fatalf("the watch did not apply the demotion: %+v", got)
 			}
 			close(op.gate)
 			<-done
 
 			got := fm.topology.Snapshot()
-			if got.Demote != "iad" || got.DemoteToken != "t1" {
+			if !isDemotion(got.Demotes, "iad", "t1") {
 				t.Fatalf("the tick's older answer erased the newer demotion: %+v", got)
 			}
 			if fm.operatorAnswered {
@@ -488,7 +488,7 @@ func TestADemotionLessAnswerSentBeforeLearningCannotClearIt(t *testing.T) {
 	if rig.fm.applyOperatorAnswer(tickSeq, *activeIs("iad"), rig.clk.Now(), false) {
 		t.Fatal("an answer to a request sent before the demotion was learned cleared it")
 	}
-	if got := rig.fm.topology.Snapshot(); got.DemoteToken != "t1" {
+	if got := rig.fm.topology.Snapshot(); !isDemotion(got.Demotes, "iad", "t1") {
 		t.Fatalf("view %+v, want the demotion t1", got)
 	}
 	// A newer publication is not blocked.
@@ -499,7 +499,7 @@ func TestADemotionLessAnswerSentBeforeLearningCannotClearIt(t *testing.T) {
 	if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *activeIs("iad"), rig.clk.Now(), false) {
 		t.Fatal("a withdrawal sent after the demotion was learned was not applied")
 	}
-	if got := rig.fm.topology.Snapshot(); got.Demote != "" {
+	if got := rig.fm.topology.Snapshot(); len(got.Demotes) != 0 {
 		t.Fatalf("view %+v after the withdrawal", got)
 	}
 }
@@ -509,13 +509,13 @@ func TestADemotionLessAnswerSentBeforeLearningCannotClearIt(t *testing.T) {
 // learned must not clear it, or the demoted site's sidecar would count this
 // peer as attesting an operator outage again.
 func TestAnOlderAnswerCannotClearAnotherSitesDemotion(t *testing.T) {
-	pdx := ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t9", Protocol: FenceProtocol}
+	pdx := ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t9"}}, Protocol: FenceProtocol}
 	for _, tc := range []struct {
 		name  string
 		stale ActiveSiteAnswer
 	}{
 		{"demotion-less", ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocol}},
-		{"demoting another site", ActiveSiteAnswer{Demote: "dfw", DemoteToken: "t1", Protocol: FenceProtocol}},
+		{"demoting another site", ActiveSiteAnswer{Demotes: []Demotion{{Site: "dfw", Token: "t1"}}, Protocol: FenceProtocol}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newFenceRig(t)
@@ -527,12 +527,12 @@ func TestAnOlderAnswerCannotClearAnotherSitesDemotion(t *testing.T) {
 			if rig.fm.applyOperatorAnswer(tickSeq, tc.stale, rig.clk.Now(), false) {
 				t.Fatal("an answer to a request sent before the demotion was learned replaced it")
 			}
-			if ping := rig.fm.PeerPing(); ping.View == nil || ping.View.Demote != "pdx" || ping.View.DemoteToken != "t9" {
+			if ping := rig.fm.PeerPing(); ping.View == nil || !isDemotion(ping.View.Demotes, "pdx", "t9") {
 				t.Fatalf("PeerPing view %+v: the demotion of pdx is no longer relayed", ping.View)
 			}
 			// A new publication, and an answer sent after the demotion was
 			// learned, are applied.
-			if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t10", Protocol: FenceProtocol}, rig.clk.Now(), false) {
+			if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t10"}}, Protocol: FenceProtocol}, rig.clk.Now(), false) {
 				t.Fatal("a new publication of pdx was not applied")
 			}
 			if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), tc.stale, rig.clk.Now(), false) {
@@ -564,7 +564,7 @@ func TestTickInFlightKeepsAnotherSitesDemotionRelayed(t *testing.T) {
 		fm.Check(context.Background())
 	}()
 	<-op.received
-	op.set(ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t9", Protocol: FenceProtocol})
+	op.set(ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t9"}}, Protocol: FenceProtocol})
 	fm.OperatorWatchCheck(context.Background())
 	close(op.gate)
 	<-done
@@ -572,7 +572,7 @@ func TestTickInFlightKeepsAnotherSitesDemotionRelayed(t *testing.T) {
 	if fm.operatorAnswered {
 		t.Error("the stale answer counted as this tick's operator answer")
 	}
-	if ping := fm.PeerPing(); ping.View == nil || ping.View.Demote != "pdx" || ping.View.DemoteToken != "t9" {
+	if ping := fm.PeerPing(); ping.View == nil || !isDemotion(ping.View.Demotes, "pdx", "t9") {
 		t.Fatalf("PeerPing view %+v: the tick's stale answer cleared the relayed demotion of pdx", ping.View)
 	}
 }
@@ -585,7 +585,7 @@ func TestSafetyNetDoesNotClearAfterADemotionArrived(t *testing.T) {
 	rig.fm.WithSafetyNet(rig.db).ArmSafetyNet()
 	// The tick's answer named this site active; the watch then applied a
 	// demotion.
-	rig.fm.operatorAnswered, rig.fm.operatorActiveSite, rig.fm.operatorDemote = true, "iad", ""
+	rig.fm.operatorAnswered, rig.fm.operatorActiveSite, rig.fm.operatorDemotes = true, "iad", nil
 	rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *demoteIad("t1"), rig.clk.Now(), true)
 	rig.fm.resolveSafetyNet(context.Background(), true)
 	if rig.db.clears != 0 || !rig.db.superReadOnly {
@@ -608,10 +608,10 @@ func TestOperatorWatchRelaysADemotionOfAnotherSite(t *testing.T) {
 	rig.fm.noteProbeFailed(errors.New("refused"))
 	rig.fm.noteOperatorProtocol(0, FenceProtocol) // its startup request was answered
 
-	rig.setOperator(&ActiveSiteAnswer{Demote: "pdx", DemoteToken: "t9", Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t9"}}, Protocol: FenceProtocol})
 	rig.watch()
 	ping := rig.fm.PeerPing()
-	if ping.View == nil || ping.View.Demote != "pdx" || ping.View.DemoteToken != "t9" {
+	if ping.View == nil || !isDemotion(ping.View.Demotes, "pdx", "t9") {
 		t.Fatalf("PeerPing view %+v: the demotion of pdx is not relayed", ping.View)
 	}
 	if ping.OperatorReachable {
@@ -629,18 +629,18 @@ func TestOperatorWatchRelaysADemotionOfAnotherSite(t *testing.T) {
 // it, and drops other views as before.
 func TestRearmKeepsATokenedDemotion(t *testing.T) {
 	rig := newFenceRig(t)
-	rig.fm.topology.SetView(TopologySnapshot{ActiveSite: "pdx", Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
+	rig.fm.topology.SetView(TopologySnapshot{ActiveSite: "pdx", Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
 	rig.clk.Advance(time.Second)
 	rig.fm.rearm()
 	got := rig.fm.topology.Snapshot()
-	if got.Demote != "iad" || got.DemoteToken != "t1" || !got.ObservedAt.Equal(rig.clk.Now()) {
+	if !isDemotion(got.Demotes, "iad", "t1") || !got.ObservedAt.Equal(rig.clk.Now()) {
 		t.Fatalf("rearm dropped a tokened demotion: %+v", got)
 	}
 
-	rig.fm.topology.SetView(TopologySnapshot{Demote: "iad", Protocol: FenceProtocolLease, ObservedAt: rig.clk.Now()})
+	rig.fm.topology.SetView(TopologySnapshot{Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocolLease, ObservedAt: rig.clk.Now()})
 	rig.fm.operatorAnswered = false
 	rig.fm.rearm()
-	if got := rig.fm.topology.Snapshot(); got.Demote != "" || got.ActiveSite != "" {
+	if got := rig.fm.topology.Snapshot(); len(got.Demotes) != 0 || got.ActiveSite != "" {
 		t.Fatalf("rearm kept a protocol 2 demotion from an earlier tick: %+v", got)
 	}
 }
@@ -656,7 +656,7 @@ func TestReportTokenOnlyAfterLearningTheDemotion(t *testing.T) {
 	rig.fm.noteFenceState(FenceStateFenced, rig.fm.proofStart()) // fenced long before any demotion
 	rig.tick()
 
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol})
 	rig.clk.Advance(time.Second)
 	rig.fm.checkActiveSite(context.Background()) // learn it
 	if got := rig.fm.Report().DemoteToken; got != "" {
@@ -675,7 +675,7 @@ func TestReportTokenOnlyAfterLearningTheDemotion(t *testing.T) {
 	rig.db.down = false
 
 	// A new publication needs a new confirmation.
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demote: "iad", DemoteToken: "t2", Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demotes: []Demotion{{Site: "iad", Token: "t2"}}, Protocol: FenceProtocol})
 	rig.clk.Advance(time.Second)
 	rig.fm.checkActiveSite(context.Background())
 	if got := rig.fm.Report().DemoteToken; got != "" {
@@ -692,7 +692,7 @@ func TestReportTokenOnlyAfterLearningTheDemotion(t *testing.T) {
 	if got := rig.fm.Report().DemoteToken; got != "" {
 		t.Fatalf("token %q after the demotion was withdrawn", got)
 	}
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demote: "iad", Protocol: FenceProtocolLease})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocolLease})
 	rig.tick()
 	rig.fm.WatchdogCheck(context.Background())
 	if got := rig.fm.Report().DemoteToken; got != "" {
@@ -824,7 +824,7 @@ func TestWatchdogKillsAtOnceOnlyAHungDemotedMySQL(t *testing.T) {
 				rig.tick()
 			}
 			if tc.demoted {
-				rig.fm.topology.SetView(TopologySnapshot{Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
+				rig.fm.topology.SetView(TopologySnapshot{Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
 			} else {
 				rig.clk.Advance(30 * time.Second) // past the lease, no attestation
 			}
@@ -969,7 +969,7 @@ func TestStaleFenceIsReconfirmedOnDemotion(t *testing.T) {
 				rig.db.down, rig.db.downErr = true, fmt.Errorf("query: %w", context.DeadlineExceeded)
 			}
 			rig.clk.Advance(time.Second)
-			rig.fm.topology.SetView(TopologySnapshot{Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
+			rig.fm.topology.SetView(TopologySnapshot{Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
 			rig.clk.Advance(time.Second)
 			rig.fm.WatchdogCheck(context.Background())
 			if rig.db.sets != tc.wantSets || killer.calls != tc.wantKills {
@@ -990,7 +990,7 @@ func TestRecheckGoneWakesTheWatch(t *testing.T) {
 	procs := &procTable{procs: []MySQLDProcess{{PID: 1, StartTime: 1}}}
 	rig.fm.WithKiller(procs)
 	rig.fm.observeMySQL(false)
-	rig.fm.topology.SetView(TopologySnapshot{Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
+	rig.fm.topology.SetView(TopologySnapshot{Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
 	rig.db.down = true
 	rig.fm.WatchdogCheck(context.Background()) // killed
 	select {

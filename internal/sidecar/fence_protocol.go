@@ -13,7 +13,7 @@ import (
 // the operator that this package speaks. Version 2 adds:
 //
 //   - the demotion intent: the operator's /active-site answer names the site
-//     an emergency failover is moving away from (ActiveSiteAnswer.Demote),
+//     an emergency failover is moving away from (ActiveSiteAnswer.Demotes),
 //     and the sidecars relay it to each other, before anything is promoted;
 //   - the operator lease: a writable site stays writable only while it hears
 //     the operator say it is the active site (directly or through a peer),
@@ -36,10 +36,10 @@ import (
 //     from its replacement. Peer pods travel in their own parameter
 //     (peerPod=<site>:<pod>), not in the peer value, whose three-part shape
 //     a version 2 operator requires of every report it records;
-//   - a demotion carries a token (ActiveSiteAnswer.DemoteToken) that the
-//     sidecar echoes with a fence it confirmed after learning that demotion
-//     (SidecarReport.DemoteToken), which proves the order without the
-//     request-timeout margin a bare report age needs;
+//   - a demotion carries a token (Demotion.Token, one per demoted site) that
+//     the sidecar echoes with a fence it confirmed after learning that
+//     demotion (SidecarReport.DemoteToken), which proves the order without
+//     the request-timeout margin a bare report age needs;
 //   - a sidecar that received SIGTERM reports it (SidecarReport.Terminating)
 //     and, once its pod's mysqld is gone, that it stopped for good; the
 //     operator acknowledges that report (ActiveSiteAnswer.AckTerminated).
@@ -176,26 +176,63 @@ type PeerPing struct {
 	Fence FenceReport `json:"fence"`
 }
 
+// Demotion is one member of a published demotion set (protocol 3): a site
+// an emergency failover is moving away from, and the token of that site's
+// membership.
+type Demotion struct {
+	Site string `json:"site"`
+	// Token identifies this site's membership in the publication: set when
+	// the site joins the set, and never reused for another membership. A
+	// sidecar of the site echoes it (SidecarReport.DemoteToken) with a fence
+	// it confirmed after learning it. Empty only in a view that carries a
+	// demotion learned without one.
+	Token string `json:"token"`
+}
+
+// demotionOf returns the token of site's membership in demotes, and whether
+// site is a member. An empty site is never a member.
+func demotionOf(demotes []Demotion, site string) (token string, member bool) {
+	if site == "" {
+		return "", false
+	}
+	for _, d := range demotes {
+		if d.Site == site {
+			return d.Token, true
+		}
+	}
+	return "", false
+}
+
 // ActiveSiteAnswer is the operator's /active-site response body.
 type ActiveSiteAnswer struct {
 	Namespace  string `json:"namespace"`
 	Group      string `json:"group"`
 	ActiveSite string `json:"activeSite"`
-	// Demote names the site an emergency failover is moving away from. That
-	// site must fence now; the other sites relay it.
-	Demote string `json:"demote,omitempty"`
+	// ActivePod is the pod of ActiveSite the operator last observed writable
+	// (its @@hostname); "" when unknown or ambiguous, and then the answer is
+	// addressed to the whole site, as before.
+	ActivePod string `json:"activePod,omitempty"`
+	// Demotes is the published demotion set: every member site must fence
+	// now; the other sites relay it.
+	Demotes []Demotion `json:"demotes,omitempty"`
 	// Protocol is the operator's FenceProtocol; 0 from an operator that
 	// predates it.
 	Protocol int `json:"protocol,omitempty"`
-	// DemoteToken identifies this publication of the demotion (protocol 3):
-	// set exactly when Demote is, and never reused for another publication.
-	// A sidecar echoes it with a fence it confirmed after learning it.
-	DemoteToken string `json:"demoteToken,omitempty"`
 	// AckTerminated names the pod whose termination report the operator
 	// recorded while serving this request (protocol 3). The sidecar of that
 	// pod may stop lingering.
 	AckTerminated string `json:"ackTerminated,omitempty"`
 }
+
+// DemotionOf returns the token of site's membership in the answer's
+// demotion set, and whether site is a member.
+func (a ActiveSiteAnswer) DemotionOf(site string) (token string, member bool) {
+	return demotionOf(a.Demotes, site)
+}
+
+// PodMatches reports whether an answer naming activePod authorizes myPod:
+// an answer that names no pod is addressed to every pod of its site.
+func PodMatches(activePod, myPod string) bool { return activePod == "" || activePod == myPod }
 
 // PeerFenceReport is one peer's fence state as a sidecar relays it.
 type PeerFenceReport struct {
@@ -220,15 +257,33 @@ type SidecarReport struct {
 	Peers          []PeerFenceReport
 	// Pod is the sidecar's pod name (protocol 3; MY_POD_NAME).
 	Pod string
-	// DemoteToken is the ActiveSiteAnswer.DemoteToken of a demotion of this
-	// site that the sidecar learned before it last confirmed Fence; set only
-	// when Fence.State.Proves() (protocol 3).
+	// DemoteToken is the Demotion.Token of this site's membership in a
+	// demotion set that the sidecar learned before it last confirmed Fence;
+	// set only when Fence.State.Proves() (protocol 3).
 	DemoteToken string
 	// Terminating is true once the sidecar received SIGTERM (protocol 3).
 	// With Fence.State absent or killed it reports that the pod's mysqld
 	// stopped and the pod will not start it again.
 	Terminating bool
+	// LeaseTimeoutMs, CheckIntervalMs and PeerCount are the fence timing the
+	// sidecar runs with (FenceTiming: the effective, clamped lease and peer
+	// check interval, and how many peers it pings); 0 when not reported.
+	// The parser caps them (maxReportedLease, maxReportedCheckInterval,
+	// maxReportedPeers), so one report cannot hold the operator's gate
+	// beyond what any valid configuration needs.
+	LeaseTimeoutMs  int64
+	CheckIntervalMs int64
+	PeerCount       int
 }
+
+// Caps on the fence timing a report carries: the CRD's bounds on
+// spec.sidecar.leaseTimeout and spec.sidecar.peerCheckInterval, and its
+// limit of 16 sites (so at most 15 peers).
+const (
+	maxReportedLease         = 10 * time.Minute
+	maxReportedCheckInterval = time.Minute
+	maxReportedPeers         = 15
+)
 
 // Query parameters of the /active-site request.
 const (
@@ -244,6 +299,9 @@ const (
 	queryPeerPod    = "peerPod"
 	queryToken      = "demoteToken"
 	queryTerminate  = "terminating"
+	queryLeaseMs    = "leaseMs"
+	queryCheckMs    = "checkMs"
+	queryPeers      = "peers"
 )
 
 // ActiveSiteQuery encodes the /active-site request parameters.
@@ -276,6 +334,15 @@ func ActiveSiteQuery(namespace, group string, r *SidecarReport) url.Values {
 	}
 	if r.Terminating {
 		q.Set(queryTerminate, "1")
+	}
+	if r.LeaseTimeoutMs > 0 {
+		q.Set(queryLeaseMs, strconv.FormatInt(r.LeaseTimeoutMs, 10))
+	}
+	if r.CheckIntervalMs > 0 {
+		q.Set(queryCheckMs, strconv.FormatInt(r.CheckIntervalMs, 10))
+	}
+	if r.PeerCount > 0 {
+		q.Set(queryPeers, strconv.Itoa(r.PeerCount))
 	}
 	return q
 }
@@ -352,7 +419,32 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 	if r.Terminating, ok = parseFlag(q.Get(queryTerminate)); !ok {
 		return SidecarReport{}, false
 	}
+	if r.LeaseTimeoutMs, ok = parseCappedCount(q.Get(queryLeaseMs), maxReportedLease.Milliseconds()); !ok {
+		return SidecarReport{}, false
+	}
+	if r.CheckIntervalMs, ok = parseCappedCount(q.Get(queryCheckMs), maxReportedCheckInterval.Milliseconds()); !ok {
+		return SidecarReport{}, false
+	}
+	peers, ok := parseCappedCount(q.Get(queryPeers), maxReportedPeers)
+	if !ok {
+		return SidecarReport{}, false
+	}
+	r.PeerCount = int(peers)
 	return r, true
+}
+
+// parseCappedCount reads an optional non-negative decimal query value:
+// absent is 0 (not reported), a value above limit is limit, and anything
+// that is not a non-negative int64 is malformed.
+func parseCappedCount(v string, limit int64) (int64, bool) {
+	if v == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return min(n, limit), true
 }
 
 // parseFlag reads a boolean query value: absent, or "1".

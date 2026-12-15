@@ -127,17 +127,18 @@ func TestFenceGatePods_PodGoneFailsOverAtDetection(t *testing.T) {
 func TestFenceGatePods_SidecarKillWakesTheFailover(t *testing.T) {
 	h := newFenceGateHarness(t)
 	h.dc1MySQL.setError(errDown)
-	for i := 0; i < 5 && h.demoted().Demote == ""; i++ {
+	for i := 0; i < 5 && len(h.demoted().Demotes) == 0; i++ {
 		h.tick()
 	}
 	a := h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateWritable, "", false)
-	if a.Demote != "dc1" || a.DemoteToken == "" {
+	site, token := soleDemotion(t, a)
+	if site != "dc1" || token == "" {
 		t.Fatalf("answer %+v does not demote dc1 with a token", a)
 	}
 	if h.dc2Granted() {
 		t.Fatal("dc2 promoted before dc1's fence was proven")
 	}
-	h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateKilled, a.DemoteToken, false)
+	h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateKilled, token, false)
 	start := h.clock.Now()
 	if !h.tm.ServeFenceWakeForSim(context.Background()) {
 		t.Fatal("the proving report did not wake the failover")
@@ -162,7 +163,7 @@ func TestFenceGatePods_ReplacementPodDoesNotProveTheOldOne(t *testing.T) {
 	var token string
 	for i := 0; i < 5 && token == ""; i++ {
 		h.tick()
-		token = h.demoted().DemoteToken
+		_, token = soleDemotion(t, h.demoted())
 	}
 	if token == "" {
 		t.Fatal("no demotion published after dc1 was lost")
@@ -224,7 +225,7 @@ func TestFenceGatePods_ReplacementPodDoesNotProveTheOldOne(t *testing.T) {
 func TestFenceGatePods_Protocol2SidecarKeepsTheSiteRule(t *testing.T) {
 	h := newFenceGateHarness(t)
 	h.dc1MySQL.setError(errDown)
-	for i := 0; i < 5 && h.demoted().Demote == ""; i++ {
+	for i := 0; i < 5 && len(h.demoted().Demotes) == 0; i++ {
 		h.tick()
 	}
 	h.clock.Advance(3 * time.Second)
@@ -251,7 +252,7 @@ func TestFenceGatePods_InFlightTerminationReportDoesNotCount(t *testing.T) {
 	var token string
 	for i := 0; i < 6 && token == ""; i++ {
 		h.tick()
-		token = h.demoted().DemoteToken
+		_, token = soleDemotion(t, h.demoted())
 	}
 	if token == "" {
 		t.Fatal("no demotion published")
@@ -277,4 +278,19 @@ func TestFenceGatePods_InFlightTerminationReportDoesNotCount(t *testing.T) {
 	if !h.tm.ServeFenceWakeForSim(context.Background()) || !h.dc2Granted() {
 		t.Fatal("dc2 not promoted on the token-bound termination report")
 	}
+}
+
+// soleDemotion is the only member of an answer's demotion set, with its
+// token; "" when the set is empty. The operator publishes at most one
+// member here, so a larger set fails the test.
+func soleDemotion(t testing.TB, a sidecar.ActiveSiteAnswer) (site, token string) {
+	t.Helper()
+	switch len(a.Demotes) {
+	case 0:
+		return "", ""
+	case 1:
+		return a.Demotes[0].Site, a.Demotes[0].Token
+	}
+	t.Errorf("answer %+v demotes more than one site", a)
+	return "", ""
 }

@@ -212,8 +212,8 @@ func (r *trialRunner) tickGhosts() {
 			report.Fence.State, report.DemoteToken = sidecar.FenceStateFenced, g.token
 		}
 		a := r.tm.SidecarActiveSite(report)
-		if a.Demote == site {
-			g.token = a.DemoteToken
+		if tok, demoted := a.DemotionOf(site); demoted {
+			g.token = tok
 		}
 	}
 }

@@ -43,7 +43,7 @@ type Fencer interface {
 //
 //  2. Demotion: the operator's view (direct, or relayed by a peer) says
 //     an emergency failover is moving away from this site
-//     (ActiveSiteAnswer.Demote). The operator publishes that before it
+//     (ActiveSiteAnswer.Demotes). The operator publishes that before it
 //     promotes anything, so the old primary fences before the peer can be
 //     writable (issue #316).
 //
@@ -195,13 +195,11 @@ type FencingMonitor struct {
 	viewMu      sync.Mutex
 	viewSeq     uint64
 	viewApplied uint64
-	// cachedDemote and cachedDemoteToken are the tokened demotion (of any
-	// site) the cache holds, and cachedDemoteSeq is viewSeq when the
-	// monitor first saw that publication there: requests numbered after it
-	// were sent after the monitor knew of it. Guarded by viewMu.
-	cachedDemote      string
-	cachedDemoteToken string
-	cachedDemoteSeq   uint64
+	// cachedDemotes holds, by site, each tokened member (of any site) of
+	// the cache's demotion set, with viewSeq when the monitor first saw that
+	// membership there: requests numbered after it were sent after the
+	// monitor knew of it. Guarded by viewMu.
+	cachedDemotes map[string]cachedDemotion
 	// clearedOwnToken is the token of the latest demotion of this site that
 	// a later answer cleared from the cache (withdrawn or superseded), so a
 	// late answer still carrying it does not demote the site again.
@@ -251,7 +249,7 @@ type FencingMonitor struct {
 	// direct answer, as RunSafetyNet does at startup.
 	operatorAnswered   bool
 	operatorActiveSite string
-	operatorDemote     string
+	operatorDemotes    []Demotion
 
 	// Deferred safety net, populated by WithSafetyNet. safetyNetPending
 	// (guarded by mu) means the startup guarantee (super-fenced unless the
@@ -473,7 +471,7 @@ func (f *FencingMonitor) fenceReason(now time.Time) string {
 		if snap.ActiveSite != "" && snap.ActiveSite != f.mySite {
 			return fenceReasonMismatch
 		}
-		if snap.Demote == f.mySite {
+		if _, member := snap.DemotionOf(f.mySite); member {
 			return fenceReasonDemoted
 		}
 	}
@@ -711,7 +709,7 @@ func (f *FencingMonitor) Check(ctx context.Context) {
 	start := f.clock.Now()
 	f.operatorAnswered = false
 	f.operatorActiveSite = ""
-	f.operatorDemote = ""
+	f.operatorDemotes = nil
 	if f.operatorLease() {
 		// The /active-site answer is the operator contact rule 3 counts;
 		// /healthz answers from any operator replica, leader or not.
@@ -819,7 +817,10 @@ func (f *FencingMonitor) checkPeer(ctx context.Context, addr string, tickStart t
 	ps.pod = ping.Pod
 	ps.fence = ping.Fence.State
 	ps.fenceAt = sent.Add(-time.Duration(ping.Fence.AgeMs) * time.Millisecond)
-	demotesMe := ping.View != nil && ping.View.Demote != "" && ping.View.Demote == f.mySite
+	demotesMe := false
+	if ping.View != nil {
+		_, demotesMe = ping.View.DemotionOf(f.mySite)
+	}
 	if !ping.OperatorReachable && !demotesMe {
 		ps.attestedAt = tickStart
 	} else {
@@ -841,7 +842,7 @@ func (f *FencingMonitor) checkPeer(ctx context.Context, addr string, tickStart t
 // reports, so it is never later than the true one, whatever the two clocks
 // read. A peer that sends no age is placed by its own clock, capped at now.
 func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent time.Time) {
-	if view.ActiveSite == "" && view.Demote == "" {
+	if view.ActiveSite == "" && len(view.Demotes) == 0 {
 		return
 	}
 	observed := view.ObservedAt
@@ -859,7 +860,7 @@ func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent t
 	}
 	view.ObservedAt = observed
 
-	if f.operatorLease() && view.Protocol >= FenceProtocolLease && view.ActiveSite == f.mySite && view.Demote != f.mySite {
+	if _, demoted := view.DemotionOf(f.mySite); f.operatorLease() && view.Protocol >= FenceProtocolLease && view.ActiveSite == f.mySite && !demoted {
 		f.mu.Lock()
 		if observed.After(f.lastBloodravenOK) {
 			f.lastBloodravenOK = observed
@@ -961,7 +962,7 @@ func (f *FencingMonitor) PeerPing() PeerPing {
 // primary it cannot reach, it names no active site, and the demotion must
 // still reach the old primary through its peers.
 func relayView(snap TopologySnapshot, now time.Time) (TopologySnapshot, bool) {
-	if (snap.ActiveSite == "" && snap.Demote == "") || snap.ObservedAt.IsZero() {
+	if (snap.ActiveSite == "" && len(snap.Demotes) == 0) || snap.ObservedAt.IsZero() {
 		return TopologySnapshot{}, false
 	}
 	age := now.Sub(snap.ObservedAt).Milliseconds()
@@ -1014,8 +1015,8 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	}
 	f.operatorAnswered = true
 	f.operatorActiveSite = answer.ActiveSite
-	f.operatorDemote = answer.Demote
-	if answer.Demote != f.mySite && (answer.ActiveSite == "" || answer.ActiveSite == f.mySite) {
+	f.operatorDemotes = answer.Demotes
+	if _, demoted := answer.DemotionOf(f.mySite); !demoted && (answer.ActiveSite == "" || answer.ActiveSite == f.mySite) {
 		f.mu.Lock()
 		f.lastBloodravenOK = now
 		f.mu.Unlock()
@@ -1809,7 +1810,7 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 		return true
 	}
 
-	if f.operatorAnswered && f.operatorActiveSite == f.mySite && f.operatorDemote != f.mySite {
+	if _, demoted := demotionOf(f.operatorDemotes, f.mySite); f.operatorAnswered && f.operatorActiveSite == f.mySite && !demoted {
 		switch {
 		case !readOnly && !superReadOnly:
 			f.logger.Info("safety net: operator confirms this is the active site; MySQL is already writable",

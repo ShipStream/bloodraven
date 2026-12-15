@@ -26,7 +26,7 @@ import (
 // fenced it or killed its mysqld.
 //
 // The operator publishes the demotion first, before it promotes anything:
-// every /active-site answer demotes the old primary (ActiveSiteAnswer.Demote)
+// every /active-site answer demotes the old primary (ActiveSiteAnswer.Demotes)
 // and every sidecar relays that to its peers. The old primary's sidecar
 // fences when it learns it, and otherwise when its operator lease runs
 // out. The gate then promotes when one of these holds:
@@ -209,7 +209,7 @@ func (p *podContact) failedAfter(since time.Time) bool {
 // demotionIntent is a published demotion: an emergency failover from site is
 // under way. since is its publication, refreshed its latest confirmation by
 // the emergency path. token identifies the publication on the wire
-// (ActiveSiteAnswer.DemoteToken); a new publication gets a new one.
+// (sidecar.Demotion.Token); a new publication gets a new one.
 type demotionIntent struct {
 	site      string
 	since     time.Time
@@ -450,11 +450,10 @@ func (tm *TopologyManager) SidecarActiveSite(report *sidecar.SidecarReport) side
 		Namespace:  tm.cfg.Namespace,
 		Group:      tm.cfg.Name,
 		ActiveSite: active,
-		Demote:     demote,
 		Protocol:   sidecar.FenceProtocol,
 	}
 	if demote != "" {
-		answer.DemoteToken = tm.fence.intent.token
+		answer.Demotes = []sidecar.Demotion{{Site: demote, Token: tm.fence.intent.token}}
 	}
 	if known {
 		answer.AckTerminated = tm.recordSidecarReportLocked(now, report, demote, knownPeers)

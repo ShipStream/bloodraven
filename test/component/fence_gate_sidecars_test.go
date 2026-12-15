@@ -310,10 +310,10 @@ func TestFenceGateSidecars_HungMySQLDKilledAndWokenPromotion(t *testing.T) {
 	g.dc1MySQL.setError(errDown)
 	// The sidecar's own probe times out.
 	g.checkAll()
-	for i := 0; i < 5 && g.demoted().Demote == ""; i++ {
+	for i := 0; i < 5 && len(g.demoted().Demotes) == 0; i++ {
 		g.tick()
 	}
-	if g.demoted().Demote != "dc1" {
+	if site, _ := soleDemotion(t, g.demoted()); site != "dc1" {
 		t.Fatal("no demotion of dc1 published")
 	}
 	if g.dc2Granted() {

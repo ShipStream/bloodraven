@@ -60,10 +60,11 @@ func (r podReport) ask(tm *TopologyManager) sidecar.ActiveSiteAnswer {
 func currentToken(t *testing.T, tm *TopologyManager) string {
 	t.Helper()
 	a := podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly}.ask(tm)
-	if a.Demote != "dc1" || a.DemoteToken == "" {
+	site, token := soleDemotion(t, a)
+	if site != "dc1" || token == "" {
 		t.Fatalf("answer %+v does not demote dc1 with a token", a)
 	}
-	return a.DemoteToken
+	return token
 }
 
 const (
@@ -399,7 +400,7 @@ func TestFenceGate_TokenPerPublication(t *testing.T) {
 		t.Fatal("a fence echoing the current token does not prove it")
 	}
 	tm.withdrawDemotion("dc1", "test")
-	if a := (podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly}).ask(tm); a.Demote != "" || a.DemoteToken != "" {
+	if a := (podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly}).ask(tm); len(a.Demotes) != 0 {
 		t.Fatalf("answer %+v after the withdrawal", a)
 	}
 	tm.publishDemotion("dc1", "dc2")
@@ -1073,7 +1074,8 @@ func TestFenceGate_PublishedOnlyAfterTheOwnFenceWriteFails(t *testing.T) {
 			})
 			pollN(tm, 2)
 			demoted := func() string {
-				return podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly}.ask(tm).Demote
+				site, _ := soleDemotion(t, podReport{site: "dc2", pod: "mysql-dc2-0", state: sidecar.FenceStateReadOnly}.ask(tm))
+				return site
 			}
 			fences := 0
 			spy := &fenceSpy{mockMySQL: site0}

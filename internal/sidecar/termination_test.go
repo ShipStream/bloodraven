@@ -220,8 +220,8 @@ func TestTerminationRepeatsTheReportUntilAcknowledged(t *testing.T) {
 			rig.fm.BeginTermination()
 			procs.set() // mysqld exits with the pod
 			rig.db.down = true
-			noAck := &ActiveSiteAnswer{ActiveSite: "", Demote: "", Protocol: FenceProtocol}
-			ack := &ActiveSiteAnswer{Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol, AckTerminated: testPod}
+			noAck := &ActiveSiteAnswer{ActiveSite: "", Protocol: FenceProtocol}
+			ack := &ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, AckTerminated: testPod}
 			var doneAt time.Duration
 			for i := 0; i < 40 && !rig.terminated(); i++ {
 				since := rig.clk.Now().Sub(start)
@@ -571,7 +571,7 @@ func TestTerminationReportEchoesTheDemotionToken(t *testing.T) {
 	for range 3 {
 		rig.watch()
 	}
-	rig.setOperator(&ActiveSiteAnswer{Demote: "iad", DemoteToken: "t1", Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol})
 	rig.watch() // its answer brings the publication
 	rig.watch() // this report answers it
 	reports := rig.reports(t)[before:]
