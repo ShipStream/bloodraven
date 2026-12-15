@@ -56,6 +56,9 @@ type UpdateController struct {
 	// handoff bounds the maintenance handoff of the active site. Zero
 	// values use the ExecuteHandoff defaults; tests shorten them.
 	handoff HandoffOptions
+	// handoffHooks are the topology manager's hooks into every handoff
+	// (SetHandoffHooks).
+	handoffHooks HandoffHooks
 
 	mu       sync.Mutex
 	phase    UpdatePhase
@@ -84,6 +87,21 @@ type UpdateController struct {
 // starts. Call before the updater runs.
 func (u *UpdateController) SetReplicaStartGate(gate func(site string, start func() error) error) {
 	u.replicaStartGate = gate
+}
+
+// HandoffHooks are the topology manager's hooks into a maintenance handoff
+// from source (HandoffOptions.BeforeSourceFence, AfterSourceRelease and
+// ObservePromoted, with the sites named).
+type HandoffHooks struct {
+	BeforeSourceFence  func(source string)
+	AfterSourceRelease func(source string)
+	ObservePromoted    func(site string, probe mysql.IdentityProbe, start, end time.Time)
+}
+
+// SetHandoffHooks installs the topology manager's handoff hooks. Call
+// before the updater runs.
+func (u *UpdateController) SetHandoffHooks(h HandoffHooks) {
+	u.handoffHooks = h
 }
 
 // SetReplicaRejoinCheck installs the comparison made before the update
@@ -413,7 +431,7 @@ func (u *UpdateController) Execute(ctx context.Context,
 	// Phase 3: Hand off to the (now-updated) standby
 	u.setPhase(v1beta1.UpdatePhaseFailover)
 	u.logger.Info("ordered update: failing over to updated standby", "site", standbySiteName)
-	handoffOpts := u.handoffOptions()
+	handoffOpts := u.withHandoffHooks(u.handoffOptions(), activeSiteName, standbySiteName)
 	handoffOpts.SourceSite = activeSiteName
 	if _, err := u.failover.ExecuteHandoff(ctx, standbyChecker, activeChecker, standbySiteName, handoffOpts); err != nil {
 		return fmt.Errorf("failover during update: %w", err)
@@ -658,7 +676,7 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 	// emergency: promote only a standby that provably holds every
 	// transaction the fenced source committed. On failure the source has its
 	// writes back and the active drift stays queued for a later attempt.
-	opts := u.handoffOptions()
+	opts := u.withHandoffHooks(u.handoffOptions(), active.Name, handoff.Name)
 	opts.SourceSite = active.Name
 	opts.RestoreReplication = mysql.ReplicationSourceOpts{
 		Host: handoff.ExpectedSource, User: active.ReplUser, Password: active.ReplPassword, UseSSL: active.UseSSL,
@@ -818,6 +836,22 @@ func (u *UpdateController) handoffOptions() HandoffOptions {
 	}
 	if opts.Clock == nil {
 		opts.Clock = u.clk()
+	}
+	return opts
+}
+
+// withHandoffHooks binds the topology manager's hooks to a handoff from
+// source to candidate.
+func (u *UpdateController) withHandoffHooks(opts HandoffOptions, source, candidate string) HandoffOptions {
+	h := u.handoffHooks
+	if h.BeforeSourceFence != nil && opts.BeforeSourceFence == nil {
+		opts.BeforeSourceFence = func() { h.BeforeSourceFence(source) }
+	}
+	if h.AfterSourceRelease != nil && opts.AfterSourceRelease == nil {
+		opts.AfterSourceRelease = func() { h.AfterSourceRelease(source) }
+	}
+	if h.ObservePromoted != nil && opts.ObservePromoted == nil {
+		opts.ObservePromoted = func(probe mysql.IdentityProbe, start, end time.Time) { h.ObservePromoted(candidate, probe, start, end) }
 	}
 	return opts
 }

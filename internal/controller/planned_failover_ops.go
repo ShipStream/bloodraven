@@ -450,6 +450,11 @@ func (p *runnerPlannedTopology) ReleasePlannedFailoverClaim(nn types.NamespacedN
 	}
 	p.forgetRun(runID)
 	if tm := snap.Current; tm != nil {
+		// The run ended: a fence hold it left (V16) ends with it. A run that
+		// converted to an automation hold keeps it (ReleaseToHold above).
+		tm.mu.Lock()
+		tm.operatorFenceHold = ""
+		tm.mu.Unlock()
 		tm.armCrossSiteRetryFor(CrossSiteRetryClaimReleased)
 		tm.logger.Info("planned failover: claim released", "runId", runID, "why", string(why))
 	}
@@ -861,6 +866,9 @@ func (p *runnerPlannedTopology) fence(ctx context.Context, ref PlannedRunRef, so
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
 		return FenceProof{}, err
 	}
+	// From here the run holds its fence on the source: no answer names the
+	// source active until the promotion is recorded or the run ends (V16).
+	tm.beginOperatorFenceHold(ref.Source)
 	p.hooks.stmt(true, ref.Source, "super_read_only=ON")
 	// Recorded before the statement: a SET whose reply is lost may still
 	// have fenced the source.
@@ -1990,6 +1998,8 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 		return errors.Join(sess.SetSuperReadOnly(c, false), sess.SetReadOnly(c, false))
 	})
 	p.hooks.stmt(false, ref.Source, "unfence")
+	// The run's release of its fence returned: its hold ends (V16).
+	tm.endOperatorFenceHold(ref.Source)
 	if unfenceErr != nil {
 		return res, nil
 	}
@@ -2613,6 +2623,10 @@ func (tm *TopologyManager) promotePlannedRun(ctx context.Context, p *runnerPlann
 		},
 		statementTimeout: mysqlSafetyProbeTimeout,
 		planned:          true,
+		// The pod the clears made writable, for the record (V8).
+		confirmed: func(probe mysql.IdentityProbe, start, end time.Time) {
+			tm.notePromotionConfirmed(ref.Target, probe, start, end)
+		},
 		// One rotation per run and process: a promotion whose gate is
 		// retried over several passes would otherwise add an empty binary
 		// log file, and up to BinlogRotationTimeout, on every pass.

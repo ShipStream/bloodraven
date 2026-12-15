@@ -268,7 +268,8 @@ func TestSidecarTimingCeiling_LoweredOnlyAfterEveryPodReportsProtocol3(t *testin
 	r.Runner = runner
 	report := func(site, pod string) {
 		tm.SidecarActiveSite(&sidecar.SidecarReport{Site: site, Pod: pod, Protocol: sidecar.FenceProtocol,
-			ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}})
+			ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly},
+			LeaseTimeoutMs: (20 * time.Second).Milliseconds(), CheckIntervalMs: (5 * time.Second).Milliseconds(), PeerCount: 1})
 	}
 	report("dc1", "mysql-lion-dc1-a")
 	r.maintainSidecarTiming(context.Background(), getGroup(t, c, fg))

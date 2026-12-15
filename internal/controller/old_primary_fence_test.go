@@ -242,7 +242,7 @@ func TestExecuteWithOptions_GateHoldsTheCandidate(t *testing.T) {
 	retry := time.Now().Add(time.Minute)
 	_, err := fc.ExecuteWithOptions(t.Context(), cand, old, "dc2", FailoverOptions{
 		OldPrimarySite:      "dc1",
-		OldPrimaryFenceGate: func() fenceProof { return fenceProof{retryAt: retry, reason: "waiting"} },
+		OldPrimaryFenceGate: func(string) fenceProof { return fenceProof{retryAt: retry, reason: "waiting"} },
 	})
 	var wait *OldPrimaryFenceUnprovenError
 	if !errors.As(err, &wait) || !wait.RetryAt.Equal(retry) {

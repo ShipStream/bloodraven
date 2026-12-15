@@ -887,7 +887,7 @@ func TestExecuteWithOptions_GoneProofRecheckedBeforePromoting(t *testing.T) {
 			_, err := fc.ExecuteWithOptions(t.Context(), &drainHook{mockMySQL: cand, during: func() { gone = false }}, old, "dc2", FailoverOptions{
 				OldPrimarySite:      "dc1",
 				OldPrimaryGone:      true,
-				OldPrimaryFenceGate: func() fenceProof { return fenceProof{proven: true, mysqldGone: gone} },
+				OldPrimaryFenceGate: func(string) fenceProof { return fenceProof{proven: true, mysqldGone: gone} },
 			})
 			var again *OldPrimaryRunningAgainError
 			if !errors.As(err, &again) {

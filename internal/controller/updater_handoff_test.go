@@ -264,6 +264,9 @@ func TestExecuteTargets_HandoffRefusesWhenSourceFenceFails(t *testing.T) {
 }
 
 // Without the fenced GTID set there is nothing to prove catch-up against.
+// The abort's release cannot read the set either, so it cannot tell that
+// the source still holds what it held: it leaves the source fenced (V23),
+// for the primary re-assert to decide.
 func TestExecuteTargets_HandoffRefusesWhenFencedGTIDReadFails(t *testing.T) {
 	src := &testutil.FakeMySQL{ReadOnlyVal: false}
 	source := &fencedGTIDSource{FakeMySQL: src,
@@ -272,10 +275,11 @@ func TestExecuteTargets_HandoffRefusesWhenFencedGTIDReadFails(t *testing.T) {
 
 	run := runHandoff(t, source, candidate.Checker())
 
-	assertHandoffAborted(t, run, src, candidate, true)
+	assertHandoffAbortedLeftFenced(t, run, src, candidate)
 }
 
-// A malformed fenced GTID set cannot prove containment either.
+// A malformed fenced GTID set cannot prove containment either, nor what
+// the source holds at the release.
 func TestExecuteTargets_HandoffRefusesUnparseableFencedGTID(t *testing.T) {
 	src := &testutil.FakeMySQL{ReadOnlyVal: false}
 	source := &fencedGTIDSource{FakeMySQL: src,
@@ -284,7 +288,33 @@ func TestExecuteTargets_HandoffRefusesUnparseableFencedGTID(t *testing.T) {
 
 	run := runHandoff(t, source, candidate.Checker())
 
-	assertHandoffAborted(t, run, src, candidate, true)
+	assertHandoffAbortedLeftFenced(t, run, src, candidate)
+}
+
+// assertHandoffAbortedLeftFenced is assertHandoffAborted for an abort whose
+// release could not read the source's GTID set: the source stays fenced
+// and the error says the unfence failed.
+func assertHandoffAbortedLeftFenced(t *testing.T, run handoffRun, source *testutil.FakeMySQL, candidate *testutil.FakeReplica) {
+	t.Helper()
+	if run.err == nil {
+		t.Fatal("ExecuteTargets() = nil error, want the handoff refused")
+	}
+	if got := candidatePromotionStatements(candidate.Statements()); len(got) != 0 {
+		t.Errorf("candidate received promotion statements %v before the catch-up gate passed", got)
+	}
+	if run.promoted != "" {
+		t.Errorf("authority callback ran for %q", run.promoted)
+	}
+	calls := roleCalls(source.GetCalls())
+	if !slices.Contains(calls, "SetSuperReadOnly(ON)") {
+		t.Fatalf("source never fenced: role calls %v", calls)
+	}
+	if slices.Contains(calls, "SetSuperReadOnly(OFF)") || slices.Contains(calls, "SetReadOnly(OFF)") {
+		t.Errorf("source unfenced without its GTID set compared: role calls %v", calls)
+	}
+	if !strings.Contains(run.err.Error(), "source unfence failed") {
+		t.Errorf("error %v does not say the unfence failed", run.err)
+	}
 }
 
 // An applier error means the candidate will not catch up; the handoff stops

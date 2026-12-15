@@ -274,10 +274,17 @@ func (tm *TopologyManager) rewriteOldPrimary(ctx context.Context, oldPrimaryIdx,
 // runner calls it before unregistering the manager, so an update can only
 // be in flight on a retired manager if it began earlier, and rotation
 // admission can see it there (see orderedUpdateInFlight).
+//
+// A retired manager also answers no /active-site request (Stopped): the
+// runner retires it before it unregisters it, so a handler that looked it
+// up just before is refused (V11).
 func (tm *TopologyManager) retire() {
 	tm.mu.Lock()
 	tm.retired = true
 	tm.mu.Unlock()
+	tm.fence.mu.Lock()
+	tm.stopped.Store(true)
+	tm.fence.mu.Unlock()
 }
 
 // orderedUpdateClaimed reports whether this manager has an ordered update

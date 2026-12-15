@@ -244,6 +244,8 @@ func (c *fakeReplicaConn) ExecContext(ctx context.Context, query string, args []
 			ExecutedGtidSet: s.ExecutedGtidSet, ReadOnly: s.ReadOnly,
 			SuperReadOnly: s.SuperReadOnly, Discarded: s.Discarded,
 			ServerUUID: s.ServerUUID, BinlogPreviousGtids: s.BinlogPreviousGtids,
+			// The server is the same: its @@hostname (the pod) stays.
+			Hostname: s.Hostname,
 		}
 	case strings.HasPrefix(query, "SET GLOBAL super_read_only = "):
 		on := strings.TrimPrefix(query, "SET GLOBAL super_read_only = ") == "ON"

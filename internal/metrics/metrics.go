@@ -772,6 +772,21 @@ func DeleteSiteGauges(namespace, group, site string) {
 	DeleteReplicationGauges(namespace, group, site)
 }
 
+// DeleteFenceGateGauges drops the fence gate gauges of group fg
+// ("namespace/name"): a replaced manager's, which its successor sets again
+// on its first poll, or a deleted group's.
+func DeleteFenceGateGauges(fg string) {
+	FenceGatePodProofArmed.DeleteLabelValues(fg)
+	FenceGateLegacyPrimary.DeleteLabelValues(fg)
+}
+
+// DeleteFenceGateGroup drops every fence gate series of a deleted group
+// fg ("namespace/name"), its legacy promotions counter included.
+func DeleteFenceGateGroup(fg string) {
+	DeleteFenceGateGauges(fg)
+	FenceGateLegacyPromotionsTotal.DeletePartialMatch(prometheus.Labels{"fg": fg})
+}
+
 // DeleteKeyringSiteMetrics removes every gauge series for a site that is
 // no longer present in the failover-group spec.
 func DeleteKeyringSiteMetrics(namespace, group, site string) {

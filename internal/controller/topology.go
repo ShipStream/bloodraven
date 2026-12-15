@@ -391,14 +391,25 @@ type TopologySnapshot struct {
 	LegacyFenceGrant *LegacyFenceGrant
 }
 
-// LegacyFenceGrant records an emergency promotion past an old primary the
-// gate proved only on the legacy path (plans/final.md D5).
+// LegacyFenceGrant records an emergency promotion past old primaries the
+// gate proved only on the legacy path (plans/final.md D5): one record per
+// promotion, naming every such member (V26).
 type LegacyFenceGrant struct {
-	Seq        uint64
-	Candidate  string
+	Seq       uint64
+	Candidate string
+	// OldPrimary names the members, comma-separated, in site order.
 	OldPrimary string
-	// Path is legacyPathEarly or legacyPathDeadline.
+	// Path is legacyPathDeadline when any member took the deadline path,
+	// legacyPathEarly otherwise.
 	Path string
+	// Members are each member and its path.
+	Members []LegacyFenceGrantMember
+}
+
+// LegacyFenceGrantMember is one old primary of a LegacyFenceGrant.
+type LegacyFenceGrantMember struct {
+	OldPrimary string
+	Path       string
 }
 
 // FenceFailureEntry is one unresolved pod fence failure of a snapshot.
@@ -436,9 +447,12 @@ type PromotionCatchUpRefusal struct {
 	MissingTransactions int64
 	Waited              time.Duration
 	Reason              string
-	// OldPrimaryOutcome is OldPrimaryUnfenced, OldPrimaryLeftFenced or
-	// OldPrimaryNotReleased.
+	// OldPrimaryOutcome is OldPrimaryUnfenced, OldPrimaryLeftFenced,
+	// OldPrimaryLeftFencedBesideAnother or OldPrimaryNotReleased; Keeps
+	// names the old primary that got its writes back for
+	// OldPrimaryLeftFencedBesideAnother.
 	OldPrimaryOutcome string
+	Keeps             string
 	RetryAt           time.Time
 }
 
@@ -902,6 +916,31 @@ type TopologyManager struct {
 	// re-assert to once per failoverCooldown so a sidecar that keeps
 	// fencing for a persistent reason is not fought at poll frequency.
 	lastReassert time.Time
+
+	// splitBrainHeld is the split-brain policy's winner whose promotion the
+	// fence gate held back (V7): once the losers read read-only the
+	// topology shows no split brain any more, so nothing else would retry
+	// the promotion that records it. heldSplitBrainWinner retries it while
+	// it stays the group's only writable site and the demotion of the
+	// losers stands for it.
+	splitBrainHeld string
+
+	// operatorFenceHold names the site whose fence a maintenance handoff or
+	// a planned run holds right now (V16): from just before it fences the
+	// source until the promotion is recorded or the release of that fence
+	// returns. While it names the effective active site, /active-site
+	// names no active site, so a sidecar of the source that restarts in
+	// that window does not clear the operator's fence through its safety
+	// net. It needs no demotion, so nothing is withdrawn before a lift.
+	operatorFenceHold string
+	// podGone looks a pod of the group up in the Kubernetes API
+	// (SetPodGoneLookup); nil when the runner installed none.
+	podGone func(ctx context.Context, pod string) (bool, error)
+	// promotedPodNoted names the site whose pod a promotion's confirmation
+	// read named (notePromotionConfirmed), until that promotion is recorded
+	// (recordPromotion): the record keeps the site's writablePod only then
+	// (V8).
+	promotedPodNoted string
 
 	// lastFenceRetryLog rate-limits the poll-driven split-brain fence
 	// retry's log lines: the retry itself runs every poll while the
@@ -1551,6 +1590,11 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 	if updater != nil {
 		updater.SetReplicaStartGate(tm.withReplicaStartGate)
 		updater.SetReplicaRejoinCheck(tm.refuseRejoinWithoutOwnTransactions)
+		updater.SetHandoffHooks(HandoffHooks{
+			BeforeSourceFence:  tm.beginOperatorFenceHold,
+			AfterSourceRelease: tm.endOperatorFenceHold,
+			ObservePromoted:    tm.notePromotionConfirmed,
+		})
 	}
 	return tm
 }
@@ -1880,6 +1924,16 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 	tm.mu.Lock()
 	tm.authorityEpoch++
 	tm.authorityChanges++
+	// The pod the answers name for the target: the one this promotion's
+	// confirmation read named, or none (site-scoped) until a poll reads the
+	// target writable. A pod an earlier observation left would be stale: the
+	// target may have been primary before on a pod since replaced (V8).
+	if t := tm.getSite(target); t != nil && tm.promotedPodNoted != target {
+		t.writablePod = ""
+	}
+	tm.promotedPodNoted = ""
+	// The promotion ends whatever fence a handoff or planned run held.
+	tm.operatorFenceHold = ""
 	// Each promotion replaces the previous one's marker; one that fenced
 	// nothing leaves none.
 	tm.handoffFencedSource = fencedSource
@@ -3826,6 +3880,18 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			}
 			promote = winner
 			splitBrainWinner = true
+			tm.mu.Lock()
+			tm.splitBrainHeld = winner
+			tm.mu.Unlock()
+		}
+	}
+	// A split-brain winner the fence gate held back is promoted on the
+	// gate's retry, although the losers it fenced make the topology show a
+	// single writable site now (V7).
+	if promote == "" && !action.SplitBrain && lastFailoverTarget == "" && !tm.bootstrapBlocksCrossSite() && len(tm.cfg.SitePriorities) > 0 {
+		if winner := tm.heldSplitBrainWinner(); winner != "" {
+			tm.logger.Info("split-brain auto-resolve: promoting the policy's winner the fence gate held back", "winner", winner)
+			promote, splitBrainWinner = winner, true
 		}
 	}
 	if promote == "" && len(action.PromotionCandidates) > 0 {
@@ -3978,8 +4044,16 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		// The candidate's own site may hold another pod that is still
 		// writable (the old primary's, when the candidate is its site back
 		// on a replacement pod): its writes wait for it like for a member.
+		// A split-brain winner is one of the writers: its own pod, the one
+		// the operator reads writable, is the pod being promoted (V7).
+		selfPod := ""
+		if splitBrainWinner {
+			tm.mu.RLock()
+			selfPod = candidate.writablePod
+			tm.mu.RUnlock()
+		}
 		if tm.fenceGateEnabled() {
-			if wait, retryAt, _ := tm.candidatePodsWait(candidate.name); wait {
+			if wait, retryAt, _ := tm.candidatePodsWait(candidate.name, selfPod); wait {
 				tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, retryAt)
 				return
 			}
@@ -4027,6 +4101,13 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		}
 		var grant fenceProof
 		var publish func()
+		// candidateWritable: the promotion found the candidate writable
+		// already (a split-brain winner): it grants no writes, and is no
+		// legacy-path grant to label.
+		candidateWritable := false
+		tm.mu.Lock()
+		tm.promotedPodNoted = ""
+		tm.mu.Unlock()
 		if tm.fenceGateEnabled() {
 			publish = func() { tm.publishDemotion(members, candidate.name) }
 		}
@@ -4037,11 +4118,17 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				AllowDivergentOldPrimary: splitBrainWinner,
 				PublishDemotion:          publish,
 				OldPrimaryFenceGate:      tm.fenceGateFor(candidate.name, &grant),
+				CandidatePod:             selfPod,
 				ObserveOldPrimary: func(site string, probe mysql.IdentityProbe, start, end time.Time) {
 					tm.observeSQL(site, probe, start, end)
 				},
 				ObservePromoted: func(probe mysql.IdentityProbe, identified bool, start, end time.Time) {
-					tm.notePromotedPod(candidate.name, probe, identified, start, end)
+					if identified {
+						tm.notePromotionConfirmed(candidate.name, probe, start, end)
+					}
+				},
+				ObserveCandidate: func(probe mysql.IdentityProbe, identified bool) {
+					candidateWritable = identified && probe.Writable()
 				},
 				BeforeOldPrimaryRelease: func(site string) {
 					tm.withdrawDemotion(site, "the failover was refused and the old primary keeps its writes")
@@ -4076,6 +4163,11 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			tm.deploymentPromotionExecuted(candidate.name)
 			tm.logger.Error("promotion succeeded but writable confirmation failed; DNS not flipped",
 				"site", candidate.name, "error", unconfirmed.Err)
+			// Nothing was recorded, and the demotion stays published. With
+			// the old primary still unreachable and the candidate read-only
+			// no state transition follows and the re-assert refuses, so the
+			// decision is retried like a failed failover (V15).
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryFailoverFailed, tm.clock.Now().Add(failoverRetryBackoff))
 			return
 		}
 		if err != nil {
@@ -4085,7 +4177,12 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			return
 		}
 		tm.deploymentPromotionExecuted(candidate.name)
-		tm.noteLegacyGrant(candidate.name, grant)
+		// The legacy label marks a grant past an old primary whose fence is
+		// unproven; a candidate that was writable already (a split-brain
+		// winner, whose losers the policy fenced) was granted nothing.
+		if !candidateWritable {
+			tm.noteLegacyGrant(candidate.name, grant)
+		}
 
 		// Promotion + writable confirmation both succeeded: the candidate
 		// is the authoritative primary now, regardless of whether DNS has
@@ -4097,6 +4194,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		// success-only DNSFlipCount metric is left unincremented, but the
 		// operator no longer forgets the promotion.
 		tm.recordFailover(ctx, tm.clock.Now(), candidate.name, promotionGtid)
+		tm.mu.Lock()
+		tm.splitBrainHeld = ""
+		tm.mu.Unlock()
 		metrics.FailoversTotal.WithLabelValues(candidate.name).Inc()
 		tm.resetCatchUpRefusals()
 		// The candidate is the active site now: rule #1 fences the old
@@ -4121,6 +4221,38 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		return
 	}
 	tm.clearKeyringRotationBlockedDirty()
+}
+
+// heldSplitBrainWinner returns the split-brain winner whose promotion the
+// fence gate held back (splitBrainHeld), while it is still the group's only
+// writable site, no failover was recorded since, and the published demotion
+// of the losers names it as the candidate; otherwise it forgets it and
+// returns "".
+func (tm *TopologyManager) heldSplitBrainWinner() string {
+	tm.mu.RLock()
+	winner := tm.splitBrainHeld
+	recorded := tm.lastFailoverTarget != ""
+	writable := 0
+	winnerWritable := false
+	for i := range tm.sites {
+		if tm.sites[i].state == state.StateWritable {
+			writable++
+			winnerWritable = winnerWritable || tm.sites[i].name == winner
+		}
+	}
+	tm.mu.RUnlock()
+	if winner == "" {
+		return ""
+	}
+	if !recorded && writable == 1 && winnerWritable && tm.demotionCandidate() == winner {
+		return winner
+	}
+	tm.mu.Lock()
+	if tm.splitBrainHeld == winner {
+		tm.splitBrainHeld = ""
+	}
+	tm.mu.Unlock()
+	return ""
 }
 
 // fenceSitesExcept sets super_read_only=ON on every writable site other than
@@ -4602,7 +4734,8 @@ func (tm *TopologyManager) SetLastFailoverForTest(t time.Time) {
 	tm.lastFailover = t
 }
 
-// Stopped reports whether Stop was called. A stopped manager answers no
+// Stopped reports whether Stop was called, or the manager was retired or
+// replaced (retire, inheritFenceGate). A stopped manager answers no
 // /active-site request: its view (and the demotion it may publish) is no
 // longer the group's, and a replacement or a new leader may be deciding.
 func (tm *TopologyManager) Stopped() bool {

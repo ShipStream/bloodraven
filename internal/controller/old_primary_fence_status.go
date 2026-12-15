@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,7 +44,7 @@ func mergeFenceGateStatus(st *v1beta1.MysqlFailoverGroupStatus, snap TopologySna
 		cur = *st.FenceGate.DeepCopy()
 	}
 	cur.LastPrimary = mergeLastPrimary(cur.LastPrimary, snap)
-	cur.UnresolvedFenceFailures = fenceFailureStatus(snap.FenceFailures)
+	cur.UnresolvedFenceFailures, _ = fenceFailureStatus(snap.FenceFailures)
 	st.FenceGate = fenceGateOrNil(cur)
 }
 
@@ -74,13 +75,16 @@ func mergeLastPrimary(cur *v1beta1.LastPrimaryPod, snap TopologySnapshot) *v1bet
 // maxPersistedFenceFailures, the most recently reported kept. Losing the
 // rest from status is the lesser harm: a refused write would lose every
 // topology field, and the manager still holds every failure in memory.
-func fenceFailureStatus(entries []FenceFailureEntry) []v1beta1.PodFenceFailure {
+// cappedOut are the entries the cap left out: the manager must not take
+// their absence from status for an administrator's removal (V25).
+func fenceFailureStatus(entries []FenceFailureEntry) (stored []v1beta1.PodFenceFailure, cappedOut []FenceFailureEntry) {
 	if len(entries) == 0 {
-		return nil
+		return nil, nil
 	}
 	sorted := append([]FenceFailureEntry(nil), entries...)
 	if len(sorted) > maxPersistedFenceFailures {
 		sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].ReportedAt.After(sorted[j].ReportedAt) })
+		cappedOut = append(cappedOut, sorted[maxPersistedFenceFailures:]...)
 		sorted = sorted[:maxPersistedFenceFailures]
 	}
 	sort.Slice(sorted, func(i, j int) bool {
@@ -97,9 +101,9 @@ func fenceFailureStatus(entries []FenceFailureEntry) []v1beta1.PodFenceFailure {
 		out = append(out, v1beta1.PodFenceFailure{Site: e.Site, Pod: e.Pod, ReportedAt: metav1.NewTime(e.ReportedAt.UTC())})
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, cappedOut
 	}
-	return out
+	return out, cappedOut
 }
 
 // fenceGateOrNil is nil for an empty record, so a group that has none
@@ -117,22 +121,24 @@ func fenceGateOrNil(fg v1beta1.FenceGateStatus) *v1beta1.FenceGateStatus {
 // had seen persisted but that the live record no longer holds was removed
 // by an administrator (the doctor's procedure, once the pod's mysqld is
 // confirmed gone): it is left out and returned, for the manager to forget
-// once the write lands.
-func keepFenceGateStatus(merged, live *v1beta1.FenceGateStatus, snap TopologySnapshot) (*v1beta1.FenceGateStatus, []FenceFailureEntry) {
-	var out v1beta1.FenceGateStatus
+// once the write lands. cappedOut are the failures this write leaves out
+// for the schema's limit (fenceFailureStatus), for the manager to keep
+// (noteFenceGateStatus).
+func keepFenceGateStatus(merged, live *v1beta1.FenceGateStatus, snap TopologySnapshot) (out *v1beta1.FenceGateStatus, forgotten, cappedOut []FenceFailureEntry) {
+	var st v1beta1.FenceGateStatus
 	if merged != nil {
-		out = *merged.DeepCopy()
+		st = *merged.DeepCopy()
 	}
-	out.SidecarTiming = nil
+	st.SidecarTiming = nil
 	if live != nil && live.SidecarTiming != nil {
-		out.SidecarTiming = live.SidecarTiming.DeepCopy()
+		st.SidecarTiming = live.SidecarTiming.DeepCopy()
 	}
 	if !snap.FenceGateKnown {
 		// Nothing of the subtree is this write's: keep the live record.
 		if live == nil {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return live.DeepCopy(), nil
+		return live.DeepCopy(), nil, nil
 	}
 	liveFailures := map[[2]string]bool{}
 	if live != nil {
@@ -140,7 +146,7 @@ func keepFenceGateStatus(merged, live *v1beta1.FenceGateStatus, snap TopologySna
 			liveFailures[[2]string{f.Site, f.Pod}] = true
 		}
 	}
-	var keep, forgotten []FenceFailureEntry
+	var keep []FenceFailureEntry
 	for _, e := range snap.FenceFailures {
 		if e.Persisted && !liveFailures[[2]string{e.Site, e.Pod}] {
 			forgotten = append(forgotten, e)
@@ -148,8 +154,8 @@ func keepFenceGateStatus(merged, live *v1beta1.FenceGateStatus, snap TopologySna
 		}
 		keep = append(keep, e)
 	}
-	out.UnresolvedFenceFailures = fenceFailureStatus(keep)
-	return fenceGateOrNil(out), forgotten
+	st.UnresolvedFenceFailures, cappedOut = fenceFailureStatus(keep)
+	return fenceGateOrNil(st), forgotten, cappedOut
 }
 
 // roundUpToMinute rounds t up to the next whole minute (t itself when it
@@ -167,6 +173,12 @@ func roundUpToMinute(t time.Time) time.Time {
 // fence failure into its pod's contact, as a failure no proof has lifted
 // (the manager's own memory of reports starts empty: plans/final.md D3).
 // Called before Run.
+//
+// A failure is stored rounded up to the minute, so its reportedAt may lie
+// ahead of the report by up to a minute; but it was persisted before this
+// manager read status. It is restored at min(reportedAt, now + the gate's
+// slack, which bounds the clock difference: R3), so a later proof of the
+// same pod lifts it within that minute (V10).
 func (tm *TopologyManager) restoreFenceGateStatus(st *v1beta1.FenceGateStatus) {
 	if st == nil {
 		return
@@ -174,6 +186,7 @@ func (tm *TopologyManager) restoreFenceGateStatus(st *v1beta1.FenceGateStatus) {
 	if lp := st.LastPrimary; lp != nil && tm.getSite(lp.Site) != nil {
 		tm.lastPrimarySite, tm.lastPrimaryPod = lp.Site, lp.Pod
 	}
+	latest := tm.clock.Now().Add(fenceGateSlack)
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
 	for _, f := range st.UnresolvedFenceFailures {
@@ -181,6 +194,9 @@ func (tm *TopologyManager) restoreFenceGateStatus(st *v1beta1.FenceGateStatus) {
 			continue
 		}
 		at := f.ReportedAt.Time
+		if at.After(latest) {
+			at = latest
+		}
 		p := tm.podLocked(f.Site, f.Pod, at)
 		if p == nil {
 			continue
@@ -240,7 +256,17 @@ func (tm *TopologyManager) forgetFenceFailures(entries []FenceFailureEntry) {
 // noteFenceGateStatus records which fence failures status holds, read live
 // or just written: those present are persisted, and a persisted one that
 // is absent was removed by an administrator and is forgotten.
-func (tm *TopologyManager) noteFenceGateStatus(st *v1beta1.FenceGateStatus) {
+//
+// cappedOut are failures the write left out for the schema's limit
+// (fenceFailureStatus): status does not hold them, so they are not
+// persisted any more, and their absence says nothing of an administrator
+// (V25). They stay blocking in memory, and are persisted again once a
+// write has room for them.
+func (tm *TopologyManager) noteFenceGateStatus(st *v1beta1.FenceGateStatus, cappedOut ...FenceFailureEntry) {
+	capped := map[[2]string]bool{}
+	for _, e := range cappedOut {
+		capped[[2]string{e.Site, e.Pod}] = true
+	}
 	stored := map[[2]string]bool{}
 	if st != nil {
 		for _, f := range st.UnresolvedFenceFailures {
@@ -257,6 +283,8 @@ func (tm *TopologyManager) noteFenceGateStatus(st *v1beta1.FenceGateStatus) {
 			switch {
 			case stored[[2]string{site, name}]:
 				p.failedPersisted = true
+			case capped[[2]string{site, name}]:
+				p.failedPersisted = false
 			case p.failedPersisted:
 				removed = append(removed, FenceFailureEntry{Site: site, Pod: name, ReportedAt: roundUpToMinute(p.failedSeen), Persisted: true})
 			}
@@ -348,9 +376,9 @@ func (r *TopologyManagerRunner) syncFenceFailureRemovals(ctx context.Context, nn
 	tm.RequestStatusRefresh()
 }
 
-// notePromotedPod records the promotion's confirmation read of site: the
-// pod it names becomes the site's writablePod (the ActivePod of later
-// answers) and is SQL-heard.
+// notePromotedPod records the confirmation read of a lift of site (a
+// promotion or a re-assert): the pod it names becomes the site's
+// writablePod (the ActivePod of later answers) and is SQL-heard.
 func (tm *TopologyManager) notePromotedPod(site string, probe mysql.IdentityProbe, identified bool, start, end time.Time) {
 	if !identified {
 		return
@@ -363,30 +391,75 @@ func (tm *TopologyManager) notePromotedPod(site string, probe mysql.IdentityProb
 	tm.mu.Unlock()
 }
 
+// notePromotionConfirmed is notePromotedPod for a promotion that is
+// recorded next (recordPromotion): the record keeps the pod this read
+// named (V8). The emergency failover, the maintenance handoff and the
+// planned run call it with the read on their promotion's own connection.
+func (tm *TopologyManager) notePromotionConfirmed(site string, probe mysql.IdentityProbe, start, end time.Time) {
+	tm.notePromotedPod(site, probe, true, start, end)
+	tm.mu.Lock()
+	tm.promotedPodNoted = site
+	tm.mu.Unlock()
+}
+
+// beginOperatorFenceHold records that a maintenance handoff or a planned
+// run is about to fence source (operatorFenceHold, V16), and forgets a pod
+// noted for a promotion that was never recorded.
+func (tm *TopologyManager) beginOperatorFenceHold(source string) {
+	tm.mu.Lock()
+	tm.operatorFenceHold = source
+	tm.promotedPodNoted = ""
+	tm.mu.Unlock()
+}
+
+// endOperatorFenceHold ends the hold on source once the release of its
+// fence returned (whatever it did) or its run ended.
+func (tm *TopologyManager) endOperatorFenceHold(source string) {
+	tm.mu.Lock()
+	if tm.operatorFenceHold == source {
+		tm.operatorFenceHold = ""
+	}
+	tm.mu.Unlock()
+}
+
 // noteLegacyGrant labels a promotion the fence gate allowed on the legacy
-// path (plans/final.md D5): for each member proven so, a counter, a WARN
-// line and, through the snapshot, a Warning Event.
+// path (plans/final.md D5): a WARN line per member proven so, and for the
+// promotion one count (on the deadline path when any member took it) and,
+// through the snapshot, one Warning Event naming every such member (V26).
 func (tm *TopologyManager) noteLegacyGrant(candidate string, grant fenceProof) {
 	sites := make([]string, 0, len(grant.members))
 	for site := range grant.members {
 		sites = append(sites, site)
 	}
 	sort.Strings(sites)
+	var members []LegacyFenceGrantMember
+	path := legacyPathEarly
 	for _, site := range sites {
 		p := grant.members[site]
 		if !p.proven || p.path == "" {
 			continue
 		}
-		metrics.FenceGateLegacyPromotionsTotal.WithLabelValues(tm.metricsGroup(), p.path).Inc()
 		tm.logger.Warn("emergency failover: promoting past an old primary whose sidecar may predate the operator lease",
 			"oldPrimary", site, "candidate", candidate, "path", p.path)
-		tm.mu.Lock()
-		seq := uint64(1)
-		if tm.legacyGrant != nil {
-			seq = tm.legacyGrant.Seq + 1
+		members = append(members, LegacyFenceGrantMember{OldPrimary: site, Path: p.path})
+		if p.path == legacyPathDeadline {
+			path = legacyPathDeadline
 		}
-		tm.legacyGrant = &LegacyFenceGrant{Seq: seq, Candidate: candidate, OldPrimary: site, Path: p.path}
-		tm.mu.Unlock()
-		tm.RequestStatusRefresh()
 	}
+	if len(members) == 0 {
+		return
+	}
+	names := make([]string, len(members))
+	for i, m := range members {
+		names[i] = m.OldPrimary
+	}
+	metrics.FenceGateLegacyPromotionsTotal.WithLabelValues(tm.metricsGroup(), path).Inc()
+	tm.mu.Lock()
+	seq := uint64(1)
+	if tm.legacyGrant != nil {
+		seq = tm.legacyGrant.Seq + 1
+	}
+	tm.legacyGrant = &LegacyFenceGrant{Seq: seq, Candidate: candidate, OldPrimary: strings.Join(names, ", "), Path: path, Members: members}
+	tm.mu.Unlock()
+	tm.RequestStatusRefresh()
 }

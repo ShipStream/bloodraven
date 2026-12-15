@@ -15,6 +15,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	k8sretry "k8s.io/client-go/util/retry"
@@ -298,12 +299,8 @@ func (r *MysqlFailoverGroupReconciler) sidecarTimingHeld(fg *v1beta1.MysqlFailov
 	return fmt.Errorf("%w: %v", errSidecarTimingRecordFailed, err)
 }
 
-// groupPods lists the pods of fg's sites.
-func (r *MysqlFailoverGroupReconciler) groupPods(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) ([]corev1.Pod, error) {
-	var reader client.Reader = r.Client
-	if r.APIReader != nil {
-		reader = r.APIReader
-	}
+// groupPods lists the pods of fg's sites through reader.
+func groupPods(ctx context.Context, reader client.Reader, fg *v1beta1.MysqlFailoverGroup) ([]corev1.Pod, error) {
 	var pods corev1.PodList
 	if err := reader.List(ctx, &pods, client.InNamespace(fg.Namespace),
 		client.MatchingLabels{labelAppName: "mysql", labelInstance: fg.Name}); err != nil {
@@ -318,14 +315,14 @@ func (r *MysqlFailoverGroupReconciler) groupPods(ctx context.Context, fg *v1beta
 // may run a sidecar from before the record). Missing data never adopts the
 // spec alone: a pod list that fails fails the initialisation.
 func (r *MysqlFailoverGroupReconciler) initialSidecarTiming(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (*v1beta1.SidecarFenceTimingRecord, error) {
-	pods, err := r.groupPods(ctx, fg)
+	pods, err := groupPods(ctx, r.uncachedReader(), fg)
 	if err != nil {
 		return nil, fmt.Errorf("list the group's pods: %w", err)
 	}
 	t, witnesses := specCeiling(fg)
 	for i := range pods {
 		p := &pods[i]
-		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		if podTerminal(p) {
 			continue
 		}
 		pt, ok := sidecarTemplateOf(fg, &p.Spec)
@@ -360,124 +357,364 @@ func groupSpecHash(siteHashes map[string]string) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// maintainSidecarTiming keeps the ceiling between template writes: it
-// initialises a missing record, raises it to every timing a sidecar
-// reported to the running topology manager, sets legacyPossible again for
-// a pod that has run long enough without reporting fence protocol 3, and
-// lowers the record to the spec once the group has settled on it. A
-// failure is logged and retried on the next reconcile; a missing record
-// keeps the gate on its conservative defaults meanwhile.
-func (r *MysqlFailoverGroupReconciler) maintainSidecarTiming(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) {
-	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
-	log := r.ceilingLogger(nn)
-	pods, err := r.groupPods(ctx, fg)
-	if err != nil {
-		log.Warn("fence gate timing ceiling not maintained: could not list the group's pods", "error", err)
-		return
-	}
-	var protocols map[string]int
-	var coverage time.Time
-	running := false
-	var reported sidecar.FenceTiming
-	if r.Runner != nil {
-		protocols, coverage, running = r.Runner.FenceGatePodProtocols(nn)
-		reported, _ = r.Runner.FenceGateReportedTiming(nn)
-	}
-	var initial *v1beta1.SidecarFenceTimingRecord
-	if fg.Status.FenceGate == nil || fg.Status.FenceGate.SidecarTiming == nil {
-		if initial, err = r.initialSidecarTiming(ctx, fg); err != nil {
-			log.Warn("fence gate timing ceiling not initialised", "error", err)
-			return
+// podTerminal reports whether p's containers have all stopped for good
+// (Succeeded or Failed, an evicted pod among them): it runs no mysqld and
+// no sidecar, and pod garbage collection may keep it for long.
+func podTerminal(p *corev1.Pod) bool {
+	return p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+}
+
+// sidecarRunning reports whether p's sidecar container is running.
+func sidecarRunning(p *corev1.Pod) bool {
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.Name == sidecarContainerName {
+			return cs.State.Running != nil
 		}
 	}
-	// The spec hash every pod must run before the record is lowered: the
-	// live Deployment's.
-	siteHashes := map[string]string{}
+	return false
+}
+
+// ceilingObservation is what the timing ceiling is decided on: the group's
+// pods and its sites' Deployments (nil when missing), read through one
+// reader, and the fence gate's evidence.
+type ceilingObservation struct {
+	pods        []corev1.Pod
+	deployments map[string]*appsv1.Deployment
+	gate        FenceGateView
+	running     bool
+}
+
+// observeCeiling reads the group's pods and Deployments through reader.
+func observeCeiling(ctx context.Context, reader client.Reader, fg *v1beta1.MysqlFailoverGroup, gate FenceGateView, running bool) (ceilingObservation, error) {
+	obs := ceilingObservation{deployments: map[string]*appsv1.Deployment{}, gate: gate, running: running}
+	pods, err := groupPods(ctx, reader, fg)
+	if err != nil {
+		return obs, fmt.Errorf("list the group's pods: %w", err)
+	}
+	obs.pods = pods
 	for _, s := range fg.Spec.Sites {
 		var d appsv1.Deployment
-		if err := r.Client.Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: resourceName(fg.Name, s.Name)}, &d); err != nil {
-			siteHashes = nil
-			break
+		err := reader.Get(ctx, types.NamespacedName{Namespace: fg.Namespace, Name: resourceName(fg.Name, s.Name)}, &d)
+		switch {
+		case err == nil:
+			obs.deployments[s.Name] = &d
+		case apierrors.IsNotFound(err):
+			obs.deployments[s.Name] = nil
+		default:
+			return obs, fmt.Errorf("read the Deployment of site %s: %w", s.Name, err)
+		}
+	}
+	return obs, nil
+}
+
+// otherSites are fg's sites but site, sorted: the peers a site's sidecar
+// template pings when it matches the spec.
+func otherSites(fg *v1beta1.MysqlFailoverGroup, site string) []string {
+	var out []string
+	for _, s := range allSiteNames(fg) {
+		if s != site {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// templateMatchesSpec reports whether a sidecar template of site runs the
+// spec's timing and pings every other site.
+func templateMatchesSpec(fg *v1beta1.MysqlFailoverGroup, site string, spec *corev1.PodSpec) bool {
+	t, ok := sidecarTemplateOf(fg, spec)
+	return ok && t.timing == sidecarFenceTiming(fg) && slices.Equal(t.peers, otherSites(fg, site))
+}
+
+// timingAtMost reports whether t is set and no part of it exceeds limit.
+func timingAtMost(t, limit sidecar.FenceTiming) bool {
+	return t != (sidecar.FenceTiming{}) && maxFenceTiming(limit, t) == limit
+}
+
+// ceilingSettle is whether the group has settled on the spec's sidecar
+// timing (V3, V4): the record may be lowered to it, its witnesses widened
+// to every site and legacyPossible cleared. hash is the settled spec hash;
+// waiting says only the gate's evidence is missing (a report not heard
+// yet, or a longer timing a pod that left reported, which ages out), so a
+// later pass may settle without any watched object changing.
+type ceilingSettle struct {
+	settled bool
+	hash    string
+	waiting bool
+}
+
+// settleOf decides ceilingSettle. Every condition must hold:
+//
+//   - a topology manager runs the group (its gate is the evidence);
+//   - every site's Deployment exists and its template's sidecar runs the
+//     spec's timing and pings every other site;
+//   - each site has exactly one pod that is not terminal (Succeeded or
+//     Failed: an evicted pod runs nothing), no such pod is being deleted,
+//     and none belongs to a site outside the spec;
+//   - each of those pods runs its site's current spec hash and its own
+//     sidecar env matches the spec;
+//   - each of them reported fence protocol 3 or later itself within the
+//     gate's window, with a timing no longer than the spec's; every other
+//     pod the gate heard within the window (one that left, or one the API
+//     no longer lists) did too, or ages out of the window first; no pod
+//     the gate tracks reported a longer timing; and no request without a
+//     report (a legacy sidecar) arrived within the window.
+func settleOf(fg *v1beta1.MysqlFailoverGroup, obs ceilingObservation) ceilingSettle {
+	if !obs.running {
+		return ceilingSettle{}
+	}
+	specT := sidecarFenceTiming(fg)
+	siteHashes := map[string]string{}
+	for _, s := range fg.Spec.Sites {
+		d := obs.deployments[s.Name]
+		if d == nil || !templateMatchesSpec(fg, s.Name, &d.Spec.Template.Spec) {
+			return ceilingSettle{}
 		}
 		siteHashes[s.Name] = d.Annotations[v1beta1.SpecHashAnnotation]
 	}
-	now := time.Now()
-	var lowered bool
-	written, err := r.updateSidecarTiming(ctx, nn, func(fresh *v1beta1.MysqlFailoverGroup, cur *v1beta1.SidecarFenceTimingRecord) *v1beta1.SidecarFenceTimingRecord {
-		lowered = false
-		rec := cur
-		changed := false
-		if rec == nil {
-			if initial == nil {
+	perSite := map[string]int{}
+	listed := map[string]bool{}
+	waiting := false
+	v3 := func(gp FenceGatePod) bool {
+		return gp.Protocol >= sidecar.FenceProtocolPodEvidence && timingAtMost(gp.Timing, specT)
+	}
+	for i := range obs.pods {
+		p := &obs.pods[i]
+		if podTerminal(p) {
+			continue
+		}
+		site := p.Labels[v1beta1.SiteLabel]
+		hash, known := siteHashes[site]
+		if !known || p.DeletionTimestamp != nil || p.Annotations[v1beta1.SpecHashAnnotation] != hash ||
+			!templateMatchesSpec(fg, site, &p.Spec) {
+			return ceilingSettle{}
+		}
+		perSite[site]++
+		listed[p.Name] = true
+		if gp, heard := obs.gate.Pods[p.Name]; !heard || !v3(gp) {
+			waiting = true
+		}
+	}
+	for _, s := range fg.Spec.Sites {
+		if perSite[s.Name] != 1 {
+			return ceilingSettle{}
+		}
+	}
+	for name, gp := range obs.gate.Pods {
+		if !listed[name] && !v3(gp) {
+			waiting = true
+		}
+	}
+	if obs.gate.Anonymous || (obs.gate.Reported != (sidecar.FenceTiming{}) && !timingAtMost(obs.gate.Reported, specT)) {
+		waiting = true
+	}
+	if waiting {
+		return ceilingSettle{waiting: true}
+	}
+	return ceilingSettle{settled: true, hash: groupSpecHash(siteHashes)}
+}
+
+// legacyEvidence reports positive evidence that a pod of the group runs a
+// sidecar without the operator lease (V4): a request with no report at all
+// within the gate's window, or a running pod whose sidecar container runs,
+// that the gate heard of within the window (over SQL or a peer's relay) but
+// that sent no protocol 3 report of its own, for longer than grace since
+// both the pod started and the gate began listening. A pod the gate never
+// heard is no evidence: silence (a pod on a lost node, an evicted pod) says
+// nothing about the sidecar it runs.
+func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) bool {
+	if !obs.running {
+		return false
+	}
+	if obs.gate.Anonymous {
+		return true
+	}
+	if obs.gate.CoveredFor <= grace {
+		return false
+	}
+	for i := range obs.pods {
+		p := &obs.pods[i]
+		if podTerminal(p) || p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning || !sidecarRunning(p) {
+			continue
+		}
+		gp, heard := obs.gate.Pods[p.Name]
+		if !heard || gp.Protocol >= sidecar.FenceProtocolPodEvidence {
+			continue
+		}
+		started := p.CreationTimestamp.Time
+		if p.Status.StartTime != nil {
+			started = p.Status.StartTime.Time
+		}
+		if now.Sub(started) > grace {
+			return true
+		}
+	}
+	return false
+}
+
+// sameCeilingRecord reports whether a and b record the same ceiling,
+// whenever each was written (UpdatedAt aside).
+func sameCeilingRecord(a, b *v1beta1.SidecarFenceTimingRecord) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.LeaseTimeout == b.LeaseTimeout && a.PeerCheckInterval == b.PeerCheckInterval && a.Peers == b.Peers &&
+		slices.Equal(a.WitnessSites, b.WitnessSites) && a.LegacyPossible == b.LegacyPossible && a.SettledSpecHash == b.SettledSpecHash
+}
+
+// ceilingChange is what nextSidecarTiming changes in the record.
+type ceilingChange int
+
+const (
+	ceilingUnchanged ceilingChange = iota
+	// ceilingRaised: the timing raised, or the witnesses narrowed, only:
+	// conservative even when decided from the cache.
+	ceilingRaised
+	// ceilingLegacySet: legacyPossible set again (with or without a raise).
+	ceilingLegacySet
+	// ceilingLowered: lowered to the settled spec record.
+	ceilingLowered
+)
+
+// confirmed reports whether the change must be decided again on uncached
+// reads before it is written (V28): lowering the record and changing
+// legacyPossible do; a raise from the cache is conservative.
+func (c ceilingChange) confirmed() bool { return c == ceilingLegacySet || c == ceilingLowered }
+
+// nextSidecarTiming is the record cur becomes on obs (V3, V4, V5): raised to
+// every timing a tracked pod reported, legacyPossible set again on positive
+// evidence, and lowered to the spec record only once the group settled on
+// it. It returns nil and ceilingUnchanged when the result records what cur
+// does (UpdatedAt aside), so a settled record is never rewritten.
+func nextSidecarTiming(fg *v1beta1.MysqlFailoverGroup, cur *v1beta1.SidecarFenceTimingRecord, obs ceilingObservation, now time.Time) (*v1beta1.SidecarFenceTimingRecord, ceilingChange, ceilingSettle) {
+	settle := settleOf(fg, obs)
+	if settle.settled {
+		specT, witnesses := specCeiling(fg)
+		next := &v1beta1.SidecarFenceTimingRecord{
+			LeaseTimeout:      metav1.Duration{Duration: specT.LeaseTimeout},
+			PeerCheckInterval: metav1.Duration{Duration: specT.CheckInterval},
+			Peers:             int32(specT.Peers),
+			WitnessSites:      witnesses,
+			SettledSpecHash:   settle.hash,
+			UpdatedAt:         metav1.NewTime(now.UTC().Truncate(time.Second)),
+		}
+		if sameCeilingRecord(next, cur) {
+			return nil, ceilingUnchanged, settle
+		}
+		return next, ceilingLowered, settle
+	}
+	rec := cur
+	change := ceilingUnchanged
+	if obs.running && obs.gate.Reported != (sidecar.FenceTiming{}) {
+		if raised, c := raiseRecord(rec, obs.gate.Reported, nil, now); c {
+			rec, change = raised, ceilingRaised
+		}
+	}
+	check := maxFenceTiming(maxFenceTiming(recordTiming(rec), sidecarFenceTiming(fg)), obs.gate.Reported)
+	grace := 2*check.CheckInterval + 30*time.Second
+	if !rec.LegacyPossible && legacyEvidence(obs, grace, now) {
+		rec = rec.DeepCopy()
+		rec.LegacyPossible, rec.SettledSpecHash = true, ""
+		rec.UpdatedAt = metav1.NewTime(now.UTC().Truncate(time.Second))
+		change = ceilingLegacySet
+	}
+	if change == ceilingUnchanged || sameCeilingRecord(rec, cur) {
+		return nil, ceilingUnchanged, settle
+	}
+	return rec, change, settle
+}
+
+// ceilingSettleRequeue is how soon a group whose ceiling waits only on the
+// fence gate's evidence (ceilingSettle.waiting) is reconciled again:
+// nothing the reconciler watches changes when a pod reports to the gate.
+const ceilingSettleRequeue = 30 * time.Second
+
+// maintainSidecarTiming keeps the ceiling between template writes: it
+// initialises a missing record, raises it to every timing a pod the gate
+// tracks reported, sets legacyPossible again on positive evidence of a
+// legacy sidecar, and lowers the record to the spec once the group has
+// settled on it (nextSidecarTiming). It decides from the cache and writes
+// only a change: a lowering or a change of legacyPossible is decided again
+// on uncached reads first (V28). A failure is logged and retried on the
+// next reconcile; a missing record keeps the gate on its conservative
+// defaults meanwhile. It returns when to reconcile again for a settle
+// that waits only on the gate (0 for none).
+func (r *MysqlFailoverGroupReconciler) maintainSidecarTiming(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) time.Duration {
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	log := r.ceilingLogger(nn)
+	var gate FenceGateView
+	running := false
+	if r.Runner != nil {
+		gate, running = r.Runner.FenceGateView(nn)
+	}
+	if fg.Status.FenceGate == nil || fg.Status.FenceGate.SidecarTiming == nil {
+		initial, err := r.initialSidecarTiming(ctx, fg)
+		if err != nil {
+			log.Warn("fence gate timing ceiling not initialised", "error", err)
+			return 0
+		}
+		written, err := r.updateSidecarTiming(ctx, nn, func(_ *v1beta1.MysqlFailoverGroup, cur *v1beta1.SidecarFenceTimingRecord) *v1beta1.SidecarFenceTimingRecord {
+			if cur != nil {
 				return nil
 			}
-			rec, changed = initial.DeepCopy(), true
+			return initial
+		})
+		if err != nil {
+			log.Warn("fence gate timing ceiling not maintained", "error", err)
+			return 0
 		}
-		if reported != (sidecar.FenceTiming{}) {
-			var c bool
-			if rec, c = raiseRecord(rec, reported, nil, now); c {
-				changed = true
-			}
+		if written != nil {
+			log.Info("fence gate timing ceiling raised", ceilingFields(written)...)
 		}
-		check := maxFenceTiming(maxFenceTiming(recordTiming(rec), sidecarFenceTiming(fresh)), reported)
-		grace := 2*check.CheckInterval + 30*time.Second
-		settled := running && siteHashes != nil && len(pods) == len(fresh.Spec.Sites)
-		for i := range pods {
-			p := &pods[i]
-			site := p.Labels[v1beta1.SiteLabel]
-			proto, heard := protocols[p.Name]
-			reportedV3 := heard && proto >= sidecar.FenceProtocolPodEvidence
-			if !reportedV3 {
-				settled = false
-			}
-			if siteHashes == nil || p.Annotations[v1beta1.SpecHashAnnotation] != siteHashes[site] || p.DeletionTimestamp != nil {
-				settled = false
-			}
-			// A pod that ran long enough to have reported (and the
-			// manager has listened that long) without reporting protocol 3
-			// itself may run a sidecar without the operator lease.
-			started := p.CreationTimestamp.Time
-			if p.Status.StartTime != nil {
-				started = p.Status.StartTime.Time
-			}
-			if running && !reportedV3 && !rec.LegacyPossible && p.DeletionTimestamp == nil &&
-				now.Sub(started) > grace && now.Sub(coverage) > grace {
-				rec = rec.DeepCopy()
-				rec.LegacyPossible, rec.SettledSpecHash = true, ""
-				rec.UpdatedAt = metav1.NewTime(now.UTC().Truncate(time.Second))
-				changed = true
-			}
+		return 0
+	}
+	now := time.Now()
+	cached, err := observeCeiling(ctx, r.Client, fg, gate, running)
+	if err != nil {
+		log.Warn("fence gate timing ceiling not maintained", "error", err)
+		return 0
+	}
+	_, change, settle := nextSidecarTiming(fg, fg.Status.FenceGate.SidecarTiming, cached, now)
+	requeue := time.Duration(0)
+	if settle.waiting {
+		requeue = ceilingSettleRequeue
+	}
+	if change == ceilingUnchanged {
+		return requeue
+	}
+	obs := cached
+	if change.confirmed() {
+		if obs, err = observeCeiling(ctx, r.uncachedReader(), fg, gate, running); err != nil {
+			log.Warn("fence gate timing ceiling not maintained", "error", err)
+			return requeue
 		}
-		if settled {
-			specT, witnesses := specCeiling(fresh)
-			hash := groupSpecHash(siteHashes)
-			if recordTiming(rec) != specT || !slices.Equal(rec.WitnessSites, witnesses) || rec.LegacyPossible || rec.SettledSpecHash != hash {
-				rec = &v1beta1.SidecarFenceTimingRecord{
-					LeaseTimeout:      metav1.Duration{Duration: specT.LeaseTimeout},
-					PeerCheckInterval: metav1.Duration{Duration: specT.CheckInterval},
-					Peers:             int32(specT.Peers),
-					WitnessSites:      witnesses,
-					SettledSpecHash:   hash,
-					UpdatedAt:         metav1.NewTime(now.UTC().Truncate(time.Second)),
-				}
-				changed, lowered = true, true
-			}
-		}
-		if !changed {
+	}
+	var applied ceilingChange
+	written, err := r.updateSidecarTiming(ctx, nn, func(fresh *v1beta1.MysqlFailoverGroup, cur *v1beta1.SidecarFenceTimingRecord) *v1beta1.SidecarFenceTimingRecord {
+		applied = ceilingUnchanged
+		if cur == nil {
 			return nil
 		}
-		return rec
+		next, c, _ := nextSidecarTiming(fresh, cur, obs, now)
+		if c.confirmed() && !change.confirmed() {
+			// The fresh status asks for a change the cache did not: it is
+			// decided on the next pass, from uncached reads.
+			return nil
+		}
+		applied = c
+		return next
 	})
 	if err != nil {
 		log.Warn("fence gate timing ceiling not maintained", "error", err)
-		return
+		return requeue
 	}
 	if written == nil {
-		return
+		return requeue
 	}
-	if lowered {
+	if applied == ceilingLowered {
 		log.Info("fence gate timing ceiling lowered", ceilingFields(written)...)
-	} else {
-		log.Info("fence gate timing ceiling raised", ceilingFields(written)...)
+		return 0
 	}
+	log.Info("fence gate timing ceiling raised", ceilingFields(written)...)
+	return requeue
 }

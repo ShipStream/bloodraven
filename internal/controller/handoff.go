@@ -76,6 +76,16 @@ type HandoffOptions struct {
 	// Clock bounds the handoff's catch-up budgets and poll intervals. Nil
 	// falls back to the FailoverController's clock.
 	Clock clock.Clock
+	// BeforeSourceFence runs immediately before the source is fenced, and
+	// AfterSourceRelease when the abort's release of that fence returns,
+	// whatever it did (V16). The topology manager names no active site in
+	// its /active-site answers in between, so a sidecar of the source that
+	// restarts cannot clear the handoff's fence through its safety net.
+	BeforeSourceFence  func()
+	AfterSourceRelease func()
+	// ObservePromoted receives the identity of the pod the promotion made
+	// writable, read on the promotion's own connection (V8).
+	ObservePromoted func(probe mysql.IdentityProbe, start, end time.Time)
 }
 
 func (f *FailoverController) handoffClk(opts HandoffOptions) clock.Clock {
@@ -168,7 +178,12 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 	}); err != nil {
 		return "", f.refuseHandoff(candidateSite, fmt.Errorf("maintenance handoff: probe source: %w", err))
 	}
-	srcID := identifyServer(ctx, src)
+	// The release of this handoff's fence unfences only the server it
+	// fenced, so a source that cannot be identified is not fenced (V23).
+	srcID, err := identifyServer(ctx, src)
+	if err != nil {
+		return "", f.refuseHandoff(candidateSite, fmt.Errorf("maintenance handoff: identify source: %w", err))
+	}
 	if sourceReadOnly {
 		return "", f.refuseHandoff(candidateSite, errors.New("maintenance handoff: source is read-only; refusing to hand off from a fenced primary"))
 	}
@@ -214,7 +229,14 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 	}
 	defer cancelFenced()
 	abort := func(budget time.Duration, held mysql.GTIDSet, cause error) error {
-		return f.releaseFence(ctx, budget, handoffFenceRelease, candidateSite, "", source, srcID, held, cause, nil)
+		err := f.releaseFence(ctx, budget, handoffFenceRelease, candidateSite, "", source, srcID, held, cause, nil)
+		if opts.AfterSourceRelease != nil {
+			opts.AfterSourceRelease()
+		}
+		return err
+	}
+	if opts.BeforeSourceFence != nil {
+		opts.BeforeSourceFence()
 	}
 	if err := withMySQLSafetyTimeout(fencedCtx, func(probeCtx context.Context) error {
 		return src.SetSuperReadOnly(probeCtx, true)
@@ -269,7 +291,7 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		f.simYield(YieldHandoffPromotingForSim + ":" + candidateSite)
 	}
 
-	promotionGtid, stage, err := f.promoteVerified(ctx, candidate, candidateSite, fenced)
+	promotionGtid, stage, err := f.promoteVerified(ctx, candidate, candidateSite, fenced, opts.ObservePromoted)
 	if err != nil {
 		if stage == promoteStageWriteAttempted {
 			return "", &HandoffWriteAttemptedError{Candidate: candidateSite, PromotionGtid: promotionGtid, Err: err}
@@ -353,8 +375,11 @@ func (f *FailoverController) refuseHandoff(candidateSite string, cause error) er
 // What neither shows: a source that restarted between the fence and the
 // read of its fenced set, was fenced by its sidecar at its start, and
 // lost fewer transactions than it had committed since the read before
-// the fence. A probe that fails (the abort may be for that very read
-// failing) is no evidence, and the source is unfenced as before.
+// the fence. The release needs both reads: the source's identity and
+// flags, read again within the rollback budget while it fails (the abort
+// may be for that very read failing), and its GTID set. Without either it
+// unfences nothing and logs the unfence failure with the read's error
+// (V22, V23); the primary re-assert decides about the source later.
 
 // fenceReleaseText is the wording of one caller of releaseFence: its log
 // messages (each is in the log schema) and the suffixes it appends to the
@@ -427,69 +452,87 @@ func (f *FailoverController) releaseFence(ctx context.Context, budget time.Durat
 	fencedID sessionIdentity, held mysql.GTIDSet, cause error, before func()) error {
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
-	var sess mysql.Session
-	if err := withMySQLSafetyTimeout(rbCtx, func(probeCtx context.Context) error {
-		var err error
-		sess, err = source.PinSession(probeCtx)
-		return err
-	}); err != nil {
-		f.logger.Error(t.failedLog, "candidate", candidateSite, "cause", cause, "error", err)
+	// Every line names the old primary in the emergency path (V21).
+	named := func(fields ...any) []any {
+		if oldPrimary != "" {
+			return append([]any{"oldPrimary", oldPrimary}, fields...)
+		}
+		return fields
+	}
+	failed := func(err error) error {
+		f.logger.Error(t.failedLog, named("candidate", candidateSite, "cause", cause, "error", err)...)
 		return fmt.Errorf(t.failedErr, cause, err)
 	}
+	// The source's identity and flags as they are now, on a pinned
+	// session, read again while the read fails (releaseProbeAttempts, within
+	// the budget): a failed read is no evidence about the server (V22).
+	clk := f.clk()
+	start := clk.Now()
+	var sess mysql.Session
+	var now sessionIdentity
+	for attempt := 1; ; attempt++ {
+		var err error
+		if err = withMySQLSafetyTimeout(rbCtx, func(probeCtx context.Context) error {
+			var perr error
+			sess, perr = source.PinSession(probeCtx)
+			return perr
+		}); err == nil {
+			if now, err = probeSessionIdentity(rbCtx, sess); err != nil {
+				_ = sess.Close()
+				sess = nil
+			}
+		}
+		if err == nil {
+			break
+		}
+		if attempt >= releaseProbeAttempts || rbCtx.Err() != nil || clk.Since(start) >= budget {
+			return failed(err)
+		}
+		if serr := f.sleepCatchUp(rbCtx, releaseProbeRetryInterval); serr != nil {
+			return failed(errors.Join(err, serr))
+		}
+	}
 	defer func() { _ = sess.Close() }()
-	// The source's flags as they are now. readOnlyKnown is false when the
-	// probe failed: nothing is said about the source's state then.
-	now, probeErr := probeSessionIdentity(rbCtx, sess)
-	readOnlyKnown := probeErr == nil
 	if fencedID.identified || fencedID.serverUUID != "" {
-		if readOnlyKnown && fencedID.serverUUID != "" {
+		if fencedID.serverUUID != "" {
 			_ = withMySQLSafetyTimeout(rbCtx, func(probeCtx context.Context) error {
 				snap, err := sess.ReadGTIDSnapshot(probeCtx)
 				now.serverUUID = snap.ServerUUID
 				return err
 			})
 		}
-		if !readOnlyKnown || !sameServer(fencedID, now) {
-			fields := []any{"candidate", candidateSite, "pod", now.probe.Hostname, "fencedPod", fencedID.probe.Hostname}
-			if oldPrimary != "" {
-				fields = append([]any{"oldPrimary", oldPrimary}, fields...)
-			}
-			if probeErr != nil {
-				fields = append(fields, "error", probeErr)
-			}
-			f.logger.Warn(t.anotherServerLog, fields...)
+		if !sameServer(fencedID, now) {
+			f.logger.Warn(t.anotherServerLog, named("candidate", candidateSite, "pod", now.probe.Hostname, "fencedPod", fencedID.probe.Hostname)...)
 			return fmt.Errorf(t.anotherServerErr, cause)
 		}
 	}
 	readOnly, superReadOnly := now.probe.ReadOnly, now.probe.SuperReadOnly
-	superKnown := readOnlyKnown && now.sroKnown
-	if readOnlyKnown && superKnown && readOnly && !superReadOnly {
-		f.logger.Error(t.restartedLog, "candidate", candidateSite, "cause", cause)
+	if now.sroKnown && readOnly && !superReadOnly {
+		f.logger.Error(t.restartedLog, named("candidate", candidateSite, "cause", cause)...)
 		return fmt.Errorf(t.restartedErr, cause)
 	}
+	// The set it holds now: without it nothing says the source still holds
+	// what it held (V23).
 	_, current, readErr := readGTIDSetRaw(rbCtx, sess)
-	if missing := held.Subtract(current); readErr == nil && !missing.IsEmpty() {
-		switch {
-		case readOnlyKnown && !readOnly:
+	if readErr != nil {
+		return failed(fmt.Errorf("read the source's GTID set: %w", readErr))
+	}
+	if missing := held.Subtract(current); !missing.IsEmpty() {
+		if !readOnly {
 			// Not behind any fence: it restarted on older data and came up
 			// writable, or something else made it writable. Nothing is
 			// sent to it. It is the group's primary now, without
 			// transactions it issued; the replica GTID audit reports them
 			// on the site that still holds them, and that it is the
 			// primary which lacks them (crossCheckOwnLoss).
-			f.logger.Error(t.writableLossLog,
+			f.logger.Error(t.writableLossLog, named(
 				"candidate", candidateSite, "cause", cause,
-				"missingTransactions", missing.TransactionCount(), "missingGtid", truncateGtidSet(missing.String()))
+				"missingTransactions", missing.TransactionCount(), "missingGtid", truncateGtidSet(missing.String()))...)
 			return fmt.Errorf(t.writableLossErr, cause, missing.TransactionCount())
-		case !readOnlyKnown:
-			f.logger.Error(t.unknownLossLog,
-				"candidate", candidateSite, "cause", cause, "error", probeErr,
-				"missingTransactions", missing.TransactionCount(), "missingGtid", truncateGtidSet(missing.String()))
-			return fmt.Errorf(t.unknownLossErr, cause, missing.TransactionCount())
 		}
-		f.logger.Error(t.readOnlyLossLog,
+		f.logger.Error(t.readOnlyLossLog, named(
 			"candidate", candidateSite, "cause", cause,
-			"missingTransactions", missing.TransactionCount(), "missingGtid", truncateGtidSet(missing.String()))
+			"missingTransactions", missing.TransactionCount(), "missingGtid", truncateGtidSet(missing.String()))...)
 		return fmt.Errorf(t.readOnlyLossErr, cause, missing.TransactionCount())
 	}
 	if before != nil {
@@ -497,30 +540,49 @@ func (f *FailoverController) releaseFence(ctx context.Context, budget time.Durat
 	}
 	rbErr := errors.Join(sess.SetSuperReadOnly(rbCtx, false), sess.SetReadOnly(rbCtx, false))
 	if rbErr != nil {
-		f.logger.Error(t.failedLog, "candidate", candidateSite, "cause", cause, "error", rbErr)
-		return fmt.Errorf(t.failedErr, cause, rbErr)
+		return failed(rbErr)
 	}
-	f.logger.Warn(t.doneLog, "candidate", candidateSite, "error", cause)
+	f.logger.Warn(t.doneLog, named("candidate", candidateSite, "error", cause)...)
 	return cause
 }
 
+// releaseProbeAttempts and releaseProbeRetryInterval bound releaseFence's
+// reads of a source whose identity read failed, within its budget: a few
+// quick retries for a connection that broke, not the whole budget for a
+// source that is gone (a lost source's release is bounded short so the
+// emergency failover the update holds off can act).
+const (
+	releaseProbeAttempts      = 3
+	releaseProbeRetryInterval = 200 * time.Millisecond
+)
+
 // identifyServer reads the pod and server_uuid of the server sess is
 // pinned to, for a later sameServer check. A session that cannot identify
-// its server returns the zero identity, which the check skips.
-func identifyServer(ctx context.Context, sess mysql.Session) sessionIdentity {
+// its server (mysql.ErrSessionUnsupported: a test fake) returns the zero
+// identity, which the check skips; any other failure is returned, and the
+// caller does not fence a server it could not identify (V23).
+func identifyServer(ctx context.Context, sess mysql.Session) (sessionIdentity, error) {
 	var id sessionIdentity
-	_ = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+	err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		p, err := sess.ProbeIdentity(probeCtx)
+		if errors.Is(err, mysql.ErrSessionUnsupported) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		id.probe, id.identified = p, true
-		if snap, err := sess.ReadGTIDSnapshot(probeCtx); err == nil {
-			id.serverUUID = snap.ServerUUID
+		id.probe, id.identified, id.sroKnown = p, true, true
+		snap, err := sess.ReadGTIDSnapshot(probeCtx)
+		if errors.Is(err, mysql.ErrSessionUnsupported) {
+			return nil
 		}
+		if err != nil {
+			return err
+		}
+		id.serverUUID = snap.ServerUUID
 		return nil
 	})
-	return id
+	return id, err
 }
 
 // waitForCandidateGTIDs polls the candidate until its GTID_EXECUTED contains

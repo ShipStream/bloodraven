@@ -541,7 +541,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 
 	// The fence gate's timing ceiling, before any sidecar template is
 	// written.
-	r.maintainSidecarTiming(ctx, &fg)
+	ceilingRequeue := r.maintainSidecarTiming(ctx, &fg)
 
 	// Reconcile per-site resources
 	storageSites := make([]v1beta1.SiteStorageStatus, 0, len(fg.Spec.Sites))
@@ -834,6 +834,8 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// A site mid-keyring-lifecycle is waiting on a pod roll or on the
 	// sidecar's escrow push, neither of which enqueues the CR.
 	deferredRequeue = minPositiveDuration(deferredRequeue, encryptionRequeueAfter)
+	// A timing ceiling that waits only on the fence gate's evidence.
+	deferredRequeue = minPositiveDuration(deferredRequeue, ceilingRequeue)
 	if deferredRequeue > 0 {
 		return ctrl.Result{RequeueAfter: deferredRequeue}, nil
 	}

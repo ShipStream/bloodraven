@@ -321,7 +321,7 @@ func TestPromoteVerifiedFrom_RotationOutcomeChangesNothing(t *testing.T) {
 	m := &opsMySQL{uuid: opsUUIDB, ro: true, sro: true, gtid: opsF,
 		repl:     &mysql.ReplicaStatus{IORunning: true, SQLRunning: true},
 		failStmt: map[string]error{"flush": errors.New("connection refused")}}
-	gtid, stage, err := NewFailoverController(testLogger()).promoteVerified(context.Background(), m, "dc2", F)
+	gtid, stage, err := NewFailoverController(testLogger()).promoteVerified(context.Background(), m, "dc2", F, nil)
 	if err != nil || stage != promoteStageWriteAttempted || gtid == "" {
 		t.Fatalf("promoteVerified = %q, %v, %v; want the promotion to complete", gtid, stage, err)
 	}
