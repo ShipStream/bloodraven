@@ -245,6 +245,9 @@ type trialRunner struct {
 	// when the trial's actors are disabled, which leaves every code path
 	// below exactly as it was before the actors existed.
 	pl *plannedHarness
+
+	// watch is the trial's progress for its stall guard (stall_guard.go).
+	watch *trialWatch
 }
 
 // simFailoverStore is the out-of-band anti-flap store: a
@@ -301,8 +304,17 @@ func (s *simFailoverStore) RecordFailoverState(ctx context.Context, rec controll
 }
 
 // RunTrial executes one trial. When capture is true the full event log is
-// retained and handler (if non-nil) receives operator logs.
-func RunTrial(trial Trial, capture bool, handler slog.Handler) (result TrialResult) {
+// retained and handler (if non-nil) receives operator logs. The trial runs
+// under the stall guard (stall_guard.go): one that stops making progress
+// fails as TrialStalled instead of hanging its caller.
+func RunTrial(trial Trial, capture bool, handler slog.Handler) TrialResult {
+	return guardTrial(trial, func(watch *trialWatch) TrialResult {
+		return runTrial(trial, capture, handler, watch)
+	})
+}
+
+// runTrial is RunTrial on the stall guard's goroutine.
+func runTrial(trial Trial, capture bool, handler slog.Handler, watch *trialWatch) (result TrialResult) {
 	if trial.Rollout.Enabled {
 		return runRolloutTrial(trial, capture, handler)
 	}
@@ -320,6 +332,7 @@ func RunTrial(trial Trial, capture bool, handler slog.Handler) (result TrialResu
 		kindsSeen:         make(map[string]struct{}),
 		reasonsSeen:       make(map[string]struct{}),
 		operatorDeadUntil: -1,
+		watch:             watch,
 	}
 
 	defer func() {
@@ -729,6 +742,7 @@ func (r *trialRunner) run() {
 	next := 0
 
 	for p := 0; p < r.trial.Polls; p++ {
+		r.watch.at(p)
 		// Open the poll's event window BEFORE applying fault ops so injected
 		// faults are stamped with the poll they take effect in — the repro
 		// log then matches the schedule's @pNNN annotations exactly.

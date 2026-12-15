@@ -241,7 +241,9 @@ func RunCampaign(cfg CampaignConfig, progress func(string)) CampaignResult {
 	res.Signatures = len(signatures)
 	for _, fp := range failureOrder {
 		f := failures[fp]
-		if cfg.ShrinkFailures {
+		// A stalled trial is not shrunk: every attempt that still stalls
+		// waits out the stall guard's bound.
+		if cfg.ShrinkFailures && fp != stalledInvariant {
 			progress("shrinking " + fp + " (seed " + fmt.Sprint(f.FirstSeed) + ")")
 			f.Repro, f.ReproViolations = ShrinkTrial(cfg.generate()(f.FirstSeed), fp)
 		} else {

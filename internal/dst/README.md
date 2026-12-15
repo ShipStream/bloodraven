@@ -43,6 +43,21 @@ mid-rollout; see "Paced rollouts"), in parallel, with
 Campaign knobs (env): `DST_BATCH` (default 1000), `DST_DRY_BATCHES` (default
 3), `DST_MAX_TRIALS` (500000), `DST_WALL_SECONDS` (1800), `DST_REPORT`.
 
+**Stalled trials.** Every trial runs on a goroutine of its own under a stall
+guard (`stall_guard.go`): a trial that makes no progress for
+`DST_STALL_SECONDS` (default 300) fails as **`TrialStalled`**, with the poll
+it stalled in, its schedule and every goroutine's stack, instead of hanging
+the sweep until the test binary's `-timeout`. Progress is a poll started;
+the rollout and restore-guard trials report none, so for them the bound runs
+from the trial's start. A trial takes milliseconds (a rollout trial about a
+second), so the bound is reached only by a trial that will never finish: a
+deadlock between the harness's goroutines, a production goroutine waiting
+for something the model never produces, or a loop that never returns.
+`TrialStalled` is never allowed, and the campaign does not shrink it (each
+attempt would wait out the bound). The stalled trial's goroutines are
+abandoned where they are blocked; one that comes back to life stops at its
+next poll.
+
 The campaign stops at **coverage saturation**: a batch is "dry" when it
 produces no new failure fingerprint and fewer than 1% of its trials yield a
 new behavior signature; after `DST_DRY_BATCHES` consecutive dry batches, more
@@ -235,7 +250,18 @@ production planned-failover path end to end:
   statements, `ApplyUpdate`, fake timers, and `followerMutationGate` waits
   hand control back to the main DST goroutine so every actor interleaves
   deterministically without data races. It keeps stepping on a retired
-  manager; when it ends, the successor's predecessor guard is cleared.
+  manager; when it ends, the successor's predecessor guard is cleared. An
+  operator restart (and the trial's end) stops it: its context is
+  cancelled and its goroutine released to unwind on its own (the
+  handoff's abort releasing the source's fence, a recovery statement in
+  flight), as a process's cleanup runs on `SIGTERM`, while the harness
+  waits for it. The yield scheduler is suspended meanwhile
+  (`yieldScheduler.suspend`): a yield of that goroutine steps no actor and
+  runs no observer, and a stopping update actor is never stepped again.
+  Before, such a yield ran the scheduler on that goroutine, which could step
+  the update actor being stopped, and its `stepOnce` blocked sending on the
+  channel only that same goroutine receives (the planned seeds 552 and 677
+  of origin/main, below).
 - **Follower-mutation actor and TM-internal yields.** `TopologyManager` and
   `FailoverController` carry nil-in-production yield hooks inside emergency
   promotions, primary re-asserts, and admitted follower-mutation sections
@@ -1516,18 +1542,21 @@ firing, under its fingerprint, on the history it was written for.
 None open. When a sweep finds one that needs a decision rather than a
 fix, it goes here, with the seed it was found under, its history and the
 verdict, under a fingerprint of its own, and it stays out of
-`plannedAllowedClasses`. The findings of the #394/#391 work were opened
-here and are closed now (seeds as of their finding; they move with the
-generators):
+`plannedAllowedClasses`. The findings of the #394/#391 work, and those a
+campaign on origin/main reported during it, were opened here and are
+closed now (seeds as of their finding and on the tree they were found on;
+they move with the generators):
 
 | Fingerprint | Found | History | Verdict |
 |---|---|---|---|
-| `FenceAfterPromote` | `GenerateTrial(619)` (issue #389 work, 2026-12-14; outside the quick sweep) | alpha cut off from the operator at p13, a `silentWitness` on beta with an operator restart at p34, heal at p39: the restarted process promotes gamma and fences alpha in the same poll after the grant. Reproduces on the base commit 5fb36bb7 with the pod faults removed, so it predates them. | **Fixed (checker artefact, issue #394 item 5).** alpha's sidecar had fenced it at p16 and nobody unfenced it, so it was `super_read_only` when gamma was granted and owed no fence before the grant; the fences after it are old-primary recovery's. `FenceAfterPromote` now judges truth at the grant. Pinned by `TestSeed619_SecondFailoverOverSelfFencedSite` (the trial without the restart) and `TestCheckPoll_FenceAfterPromote` here, and by `TestDSTRegression_Seed619SecondFailoverOverSelfFencedRecoveringSite` in `test/component`. A regression now. |
+| `FenceAfterPromote` | `GenerateTrial(619)` (issue #389 work, 2026-12-14; outside the quick sweep) | alpha cut off from the operator at p13, a `silentWitness` on beta with an operator restart at p34, heal at p39: the restarted process promotes gamma and fences alpha in the same poll after the grant. Reproduces on the base commit 5fb36bb7 with the pod faults removed, so it predates them. | **Fixed (checker artefact, issue #394 item 5).** alpha's sidecar had fenced it at p16 and nobody unfenced it, so it was `super_read_only` when gamma was granted and owed no fence before the grant; the fences after it are old-primary recovery's. `FenceAfterPromote` now judges truth at the grant. Pinned by `TestSeed619_SecondFailoverOverSelfFencedSite` (the trial without the restart) and `TestCheckPoll_FenceAfterPromote` here, and by `TestDSTRegression_Seed619SecondFailoverOverSelfFencedRecoveringSite` in `test/component`. A regression now. The 2026-12-15 campaign on origin/main 7092af85 found it again there (main has neither fix; its `GenerateTrial(619)` adds a `ghostPod` of alpha at p21): that trial, op for op, is clean on this branch. |
 | `TwoWritersAtGrant(restartNoHistory)` | the new check (issue #394 item 1, 2026-12-14); `TestDST_Quick` seeds 25 and 211, `TestDST_PlannedQuick` seeds 11, 25, 38 and 117 | A manager started by an operator restart or a manager replacement with no failover history to restore knew no old primary, so it skipped the fence gate and promoted while the old primary, cut off from it, was still writable (seed 211: the old pod of a `ghostPod`, which `GhostPodPromoted` exempted then). | **Fixed in the operator** (the suspect set, `possibleOldPrimaries`, with `status.fenceGate.lastPrimary` restored on start). `TestRestartWithNoHistory_NoGrantBeforeTheOldPrimaryIsFenced` runs unconditionally, `TestGhostPod_RestartWithoutHistoryWaitsForTheOldPod` covers both ghost variants, and the `GhostPodPromoted` restart exemption is gone. Pinned by `TestFenceGate_RestartWithNoHistoryGatesTheLostPrimary` (controller) and `TestFenceGate_OperatorRestartMidGateKeepsTheOldPrimary` (`test/component`). A regression now. |
 | `TwoWritersAtGrant` (no shape) | the new check, 2026-12-14; `TestDST_Quick` seeds 120 and 176, `TestDST_PlannedQuick` seed 255 | A promotable site writable on truth that the operator did not observe writable (cut off from it, seed 120; made writable by an external write while cut off, seed 255; or booted writable in the poll of the grant, seed 176) was not an old primary to the gate, so nothing waited for its fence. | **Fixed in the operator**: every promotable `Unreachable` or `Unknown` site is a suspect, demoted and proven with the others (`TestPossibleOldPrimaries_StaleTargetAndUnrecordedWriter`). A regression now. |
 | `TwoWritersAtGrant(noGate)` | the new check, 2026-12-14; `TestDST_Quick` 9 of 400 (first seed 23), `TestDST_PlannedQuick` 5 of 300 | Trials whose sidecars run lease-only (`topologyAware=false`) configured no `SidecarFence`, so the operator ran without the fence gate, which production never does. | **Closed (model).** Such trials run the gate with `LegacyPossible` (their rule-4 sidecars are the ones without the operator lease, v1.10.0 and older), and the operator's legacy promotion line labels its grants (`labelLegacyGrants`): only the old primaries it names are exempt. Their unlabelled grants are judged as `(shape legacyPossible)`; none has been found. |
 | `TwoWritersAtGrant` (candidate's own site) | the RelayRenewed ghost, 2026-12-14; `GenerateTrial(6648)` | A failover to beta waits for alpha's fence; alpha comes back on a replacement pod, fenced, with every transaction, and the picker prefers it. alpha is no suspect of its own failover, so the operator promoted the replacement at once while the old pod, last heard writable and keeping its lease through a peer's relayed view, could still take writes: two writers in one site. | **Fixed in the operator** (`candidatePodsWait`, before the decision and in the gate before and after the relay-log drain): no other pod of the candidate's site heard in the window may have a latest observation that is writable or an unresolved fence failure, and when the candidate is the last primary's site its pod must have been heard not writable, or `GhostFree` must hold (not applied while a legacy sidecar is possible). Pinned by `TestDSTRegression_CandidateSiteOtherPodWritableBlocksTheGrant` in `test/component` (it promoted at the first tick before the fix). A regression now. |
 | `TwoWritersAtGrant` (a refused failover's release) | the #394 work's saturation, 2026-12-14; `GenerateTrial(70115)`, also 56119 and 88855 | An emergency failover fences two members that were both writable (the primary back from a partition, and a site whose pod booted writable and took a write) and is refused: the candidate never receives that write. The refusal gave every member writable before its writes back: both, the split brain the fences had ended. | **Fixed in the operator** (`refuseEmergencyFailover`, and the refusal of a member that answers writable and cannot be fenced): the writes go back to the first member in the catch-up precedence that was writable before, at most one; the others stay fenced, logged `emergency failover aborted; old primary left fenced: another old primary keeps its writes`. Pinned by `TestDSTRegression_RefusedFailoverRestoresOneWriter` in `test/component` (it restored both before the fix). A regression now. |
+| `GhostPodPromoted` | a `make dst` campaign on origin/main 7092af85, 2026-12-15: `GenerateTrial(5195)` there | The operator restarts at p26 with no failover history; at p27 alpha's pod is replaced while the old pod keeps running writable, cut off from the operator (`ghostPod`, 26 polls), and the restarted manager never hears alpha answer. On main it knew no old primary (`previousPrimary` returned "") and promoted beta at p29 without the fence gate, inside the old pod's lease (to p49). | **Closed (model gap on main).** main's plain trials restarted without the production status restore (`restoreFailoverRecordFrom`), which sets the last active site from `status.activeSite`: alpha here. Replayed on main with that restore, the trial gates alpha (`oldPrimary=alpha`, waiting on pod `mysql-alpha-0`) and re-asserts it, with no violation. This branch's plain restart runs the production restore (`restoreView`), and the restarted manager also knows alpha from `status.fenceGate.lastPrimary` and as a promotable unreachable site: no other site is granted while the old pod may be writable, and alpha's fenced replacement is re-asserted at p51. Pinned by `TestMainCampaign_Seed5195RestartBeforeGhostPodGatesTheOldPod` (main's trial, op for op; it fails on main) and `TestPlainRestart_RestoresTheStatusAuthority` here, and by `TestDSTRegression_RestartBeforeThePrimaryIsLostGatesIt` in `test/component` (the production side: it promotes about 6s after the restart without those inputs). |
+| `TrialStalled` (the harness hung) | the same campaign: `GeneratePlannedTrial(552)` and `(677)` on main, which hung the test binary | An operator restart stops the old process's ordered update; its goroutine unwinds on its own (552: a slow `CHANGE REPLICATION SOURCE` of old-primary recovery; 677: the handoff's abort releasing the source's fence) while the harness goroutine waits for it in `updateActor.shutdown`. A yield of that goroutine ran the yield scheduler on it, which stepped the update actor being stopped (552 from inside a planned-engine step it also ran), and `stepOnce` blocked sending on `resume`, which only that goroutine receives. | **Fixed in the harness** (`yieldScheduler.suspend` while a stopped goroutine is joined; a stopping update actor is never ready). A harness bug, not the operator's: both trials complete clean on main with the fix. Main's 552 still hung on this branch before it; 677's interleaving no longer reaches the stop here. The stall guard turns any future hang into a `TrialStalled` failure (552 without the fix: `TrialStalled @p042` after the 30s bound of its test). Pinned by `TestMainCampaign_PlannedRestartJoinsTheStoppedUpdate` (both trials, op for op, under a 30s bound), `TestYieldScheduler_SuspendedYieldStepsNothing` and `TestUpdateActor_StoppingIsNeverReady`. |
 | `WedgedNoPrimary` with no history | excused until 2026-12-14 (`checkWedge`: "no failover history: all-read-only needs a human") | A lone primary that fenced itself (no peer attested for it during an operator outage) with no failover history was never re-asserted: the restarted operator found no authority on record (issue #391). | **Fixed in the operator** (`status.fenceGate.lastPrimary`, never cleared by NoPrimary, as the re-assert's last authority). `checkWedge` judges it now (`WedgedNoPrimary(noHistory)`); `TestSelfFencedLonePrimary_NoHistoryReasserted` here, `TestPrimaryReassert_LastPrimarySurvivesNoPrimaryStatus` in `test/component`. A regression now. |
 
 ### Sweeps

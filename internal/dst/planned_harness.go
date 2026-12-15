@@ -348,9 +348,14 @@ func (pl *plannedHarness) shutdownActors() {
 	if pl.follower != nil {
 		pl.follower.drop()
 	}
+	// A stopped goroutine's yields go nowhere while it is joined (see
+	// yieldScheduler.suspend).
+	pl.activeUpd = nil
+	resume := pl.sched.suspend()
 	for _, a := range pl.updates {
 		a.shutdown()
 	}
+	resume()
 	pl.updates = nil
 	pl.activeUpd = nil
 }
