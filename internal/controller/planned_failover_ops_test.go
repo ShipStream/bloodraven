@@ -944,7 +944,9 @@ func TestPF_SourceLeftFencedIsNamedAndReasserted(t *testing.T) {
 		{"the server the fence names, fenced", opsUUIDA, true, true},
 		{"the server the fence names, boot read_only", opsUUIDA, false, true},
 		{"another server, fenced", opsUUIDC, true, false},
-		{"another server, boot read_only", opsUUIDC, false, true},
+		// R3 lifts an observed site from a fence too, so the binding
+		// refuses another server outright (F2), at boot read_only as well.
+		{"another server, boot read_only", opsUUIDC, false, false},
 		{"no identity, fenced", "", true, false},
 	}
 	for _, tc := range cases {

@@ -416,9 +416,11 @@ func TestFreshDeploy_SeedRestoreRetriesTransientFailure(t *testing.T) {
 
 // TestFreshDeploy_SeedAuthoritySupersededByNewPrimary: once a different
 // site is the unique writable primary, the seed no longer names the
-// primary, and the new site was only observed, not made primary by the
-// operator. If that site is then fenced, the operator restores neither: a
-// fence without failover history waits on the NoPrimary guard for a human.
+// primary; the new site was only observed, not made primary by the
+// operator. If that site is then fenced, the operator re-asserts it, the
+// last unique primary (R3, #391), and never the superseded seed. (The
+// cost R3 documents: a fence an administrator set on the last primary is
+// lifted too; the topology freeze keeps it.)
 func TestFreshDeploy_SeedAuthoritySupersededByNewPrimary(t *testing.T) {
 	dc1 := &mockMySQL{readOnly: true, superReadOnly: true}
 	dc2 := &mockMySQL{readOnly: true, superReadOnly: true}
@@ -444,8 +446,8 @@ func TestFreshDeploy_SeedAuthoritySupersededByNewPrimary(t *testing.T) {
 	if !seedFenced(dc1) {
 		t.Error("superseded seed dc1 was made writable again")
 	}
-	if !seedFenced(dc2) {
-		t.Error("observed primary dc2 lifted from a fence without failover history")
+	if seedFenced(dc2) {
+		t.Error("the last unique primary dc2 was left fenced: NO PRIMARY for a human")
 	}
 }
 

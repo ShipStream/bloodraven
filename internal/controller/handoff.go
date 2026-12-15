@@ -148,14 +148,27 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 	opts = opts.withDefaults()
 	clk := f.handoffClk(opts)
 
-	var sourceReadOnly bool
+	// The source's probe, fence, connection kill and GTID reads all run on
+	// one pinned session, so they reach the server the handoff identified:
+	// a pooled call could reach a replacement pod behind the same address.
+	var src mysql.Session
 	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		var err error
-		sourceReadOnly, err = source.CheckReadOnly(probeCtx)
+		src, err = source.PinSession(probeCtx)
 		return err
 	}); err != nil {
 		return "", f.refuseHandoff(candidateSite, fmt.Errorf("maintenance handoff: probe source: %w", err))
 	}
+	defer func() { _ = src.Close() }()
+	var sourceReadOnly bool
+	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		var err error
+		sourceReadOnly, err = src.CheckReadOnly(probeCtx)
+		return err
+	}); err != nil {
+		return "", f.refuseHandoff(candidateSite, fmt.Errorf("maintenance handoff: probe source: %w", err))
+	}
+	srcID := identifyServer(ctx, src)
 	if sourceReadOnly {
 		return "", f.refuseHandoff(candidateSite, errors.New("maintenance handoff: source is read-only; refusing to hand off from a fenced primary"))
 	}
@@ -176,7 +189,7 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 	if err != nil {
 		return "", f.refuseHandoff(candidateSite, fmt.Errorf("maintenance handoff: read candidate GTID set: %w", err))
 	}
-	current, err := readGTIDSet(preFenceCtx, source)
+	current, err := readGTIDSet(preFenceCtx, src)
 	if err != nil {
 		return "", f.refuseHandoff(candidateSite, fmt.Errorf("maintenance handoff: read source GTID set: %w", err))
 	}
@@ -200,16 +213,19 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		fencedCtx, cancelFenced = context.WithTimeout(ctx, opts.CatchUp)
 	}
 	defer cancelFenced()
+	abort := func(budget time.Duration, held mysql.GTIDSet, cause error) error {
+		return f.releaseFence(ctx, budget, handoffFenceRelease, candidateSite, "", source, srcID, held, cause, nil)
+	}
 	if err := withMySQLSafetyTimeout(fencedCtx, func(probeCtx context.Context) error {
-		return source.SetSuperReadOnly(probeCtx, true)
+		return src.SetSuperReadOnly(probeCtx, true)
 	}); err != nil {
 		// The statement may have applied before the error was returned.
-		return "", f.abortHandoff(ctx, candidateSite, source, current, fmt.Errorf("maintenance handoff: fence source: %w", err))
+		return "", abort(handoffRollbackTimeout, current, fmt.Errorf("maintenance handoff: fence source: %w", err))
 	}
 	var killed int
 	if err := withMySQLSafetyTimeout(fencedCtx, func(probeCtx context.Context) error {
 		var err error
-		killed, err = source.KillAppConnections(probeCtx)
+		killed, err = src.KillAppSessions(probeCtx)
 		return err
 	}); err != nil {
 		f.logger.Warn("maintenance handoff: failed to kill app connections on source", "candidate", candidateSite, "error", err)
@@ -217,16 +233,16 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		f.logger.Info("maintenance handoff: killed app connections on source", "candidate", candidateSite, "count", killed)
 	}
 
-	fencedRaw, fenced, err := readGTIDSetRaw(fencedCtx, source)
+	fencedRaw, fenced, err := readGTIDSetRaw(fencedCtx, src)
 	if err != nil {
-		return "", f.abortHandoff(ctx, candidateSite, source, current, fmt.Errorf("maintenance handoff: read fenced source GTID set: %w", err))
+		return "", abort(handoffRollbackTimeout, current, fmt.Errorf("maintenance handoff: read fenced source GTID set: %w", err))
 	}
 	if !fenced.Contains(current) {
 		// The fence can only stop the set from growing. A fenced set that
 		// lacks transactions the source held a moment ago is a source
 		// that restarted on older data in between; the abort finds the
 		// same and leaves it read-only.
-		return "", f.abortHandoff(ctx, candidateSite, source, current,
+		return "", abort(handoffRollbackTimeout, current,
 			errors.New("maintenance handoff: the fenced source no longer holds every transaction it held before the fence"))
 	}
 	f.logger.Info("maintenance handoff: fenced source", "candidate", candidateSite, "sourceGtid", fencedRaw)
@@ -243,9 +259,9 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 	if err := f.waitForCandidateGTIDs(fencedCtx, candidate, source, fenced, fencedRemaining, opts); err != nil {
 		cause := fmt.Errorf("maintenance handoff: candidate %s did not reach the fenced source GTID set: %w", candidateSite, err)
 		if errors.Is(err, errActivePrimaryLost) {
-			return "", f.abortHandoffWithin(ctx, handoffLostSourceRollbackTimeout, candidateSite, source, fenced, cause)
+			return "", abort(handoffLostSourceRollbackTimeout, fenced, cause)
 		}
-		return "", f.abortHandoff(ctx, candidateSite, source, fenced, cause)
+		return "", abort(handoffRollbackTimeout, fenced, cause)
 	}
 	cancelFenced()
 	f.logger.Info("maintenance handoff: candidate caught up to fenced source", "candidate", candidateSite, "sourceGtid", fencedRaw)
@@ -276,7 +292,7 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 				abortErr = fmt.Errorf("%w (candidate replication may have been reset and could not be restored: %v)", abortErr, restoreErr)
 			}
 		}
-		return "", f.abortHandoff(ctx, candidateSite, source, fenced, abortErr)
+		return "", abort(handoffRollbackTimeout, fenced, abortErr)
 	}
 	return promotionGtid, nil
 }
@@ -313,7 +329,8 @@ func (f *FailoverController) refuseHandoff(candidateSite string, cause error) er
 	return cause
 }
 
-// abortHandoff gives the source its writes back after a handoff failed
+// The handoff's abort (releaseFence with handoffFenceRelease) gives the
+// source its writes back after a handoff failed
 // before the candidate could accept writes, and returns cause annotated with
 // the rollback outcome. Both flags are cleared: super_read_only=ON also sets
 // read_only=ON, and clearing super_read_only alone leaves it set.
@@ -338,13 +355,6 @@ func (f *FailoverController) refuseHandoff(candidateSite string, cause error) er
 // lost fewer transactions than it had committed since the read before
 // the fence. A probe that fails (the abort may be for that very read
 // failing) is no evidence, and the source is unfenced as before.
-func (f *FailoverController) abortHandoff(ctx context.Context, candidateSite string, source mysql.Checker, held mysql.GTIDSet, cause error) error {
-	return f.abortHandoffWithin(ctx, handoffRollbackTimeout, candidateSite, source, held, cause)
-}
-
-func (f *FailoverController) abortHandoffWithin(ctx context.Context, budget time.Duration, candidateSite string, source mysql.Checker, held mysql.GTIDSet, cause error) error {
-	return f.releaseFence(ctx, budget, handoffFenceRelease, candidateSite, source, held, cause)
-}
 
 // fenceReleaseText is the wording of one caller of releaseFence: its log
 // messages (each is in the log schema) and the suffixes it appends to the
@@ -357,69 +367,108 @@ type fenceReleaseText struct {
 	readOnlyLossLog, readOnlyLossErr string
 	failedLog, failedErr             string
 	doneLog                          string
+	// anotherServerLog is logged, and anotherServerErr (the cause, %w)
+	// returned, when the source's address now reaches a server other than
+	// the one the operation fenced: nothing is unfenced.
+	anotherServerLog, anotherServerErr string
 }
 
 var (
 	// handoffFenceRelease is the maintenance handoff's abort.
 	handoffFenceRelease = fenceReleaseText{
-		restartedLog:    "maintenance handoff: source left read-only: it restarted during the handoff",
-		restartedErr:    "%w; source left read-only: it restarted during the handoff and is read-only by its own start, not by the handoff's fence",
-		writableLossLog: "maintenance handoff: source is writable and no longer holds transactions it held before the handoff",
-		writableLossErr: "%w; source is writable without %d transactions it held before the handoff (restarted on older data, and not fenced by the handoff any more); it was left as found",
-		unknownLossLog:  "maintenance handoff: source not unfenced: it no longer holds transactions it held before the handoff",
-		unknownLossErr:  "%w; source not unfenced: it lacks %d transactions it held before the handoff (restarted on older data?); whether it is read-only could not be read",
-		readOnlyLossLog: "maintenance handoff: source left read-only: it no longer holds transactions it held before the handoff",
-		readOnlyLossErr: "%w; source left read-only: it lacks %d transactions it held before the handoff (restarted on older data?)",
-		failedLog:       "maintenance handoff: rollback failed: source may be left read-only",
-		failedErr:       "%w; source unfence failed: %v",
-		doneLog:         "maintenance handoff aborted; source unfenced",
+		restartedLog:     "maintenance handoff: source left read-only: it restarted during the handoff",
+		restartedErr:     "%w; source left read-only: it restarted during the handoff and is read-only by its own start, not by the handoff's fence",
+		writableLossLog:  "maintenance handoff: source is writable and no longer holds transactions it held before the handoff",
+		writableLossErr:  "%w; source is writable without %d transactions it held before the handoff (restarted on older data, and not fenced by the handoff any more); it was left as found",
+		unknownLossLog:   "maintenance handoff: source not unfenced: it no longer holds transactions it held before the handoff",
+		unknownLossErr:   "%w; source not unfenced: it lacks %d transactions it held before the handoff (restarted on older data?); whether it is read-only could not be read",
+		readOnlyLossLog:  "maintenance handoff: source left read-only: it no longer holds transactions it held before the handoff",
+		readOnlyLossErr:  "%w; source left read-only: it lacks %d transactions it held before the handoff (restarted on older data?)",
+		failedLog:        "maintenance handoff: rollback failed: source may be left read-only",
+		failedErr:        "%w; source unfence failed: %v",
+		doneLog:          "maintenance handoff aborted; source unfenced",
+		anotherServerLog: "maintenance handoff: not unfencing: the source's address now reaches another server",
+		anotherServerErr: "%w; source not unfenced: its address now reaches another server than the one the handoff fenced",
 	}
 	// emergencyFenceRelease is the abort of an emergency failover whose
 	// candidate did not catch up with the old primary it fenced.
 	emergencyFenceRelease = fenceReleaseText{
-		restartedLog:    "emergency failover: old primary left read-only: it restarted during the failover",
-		restartedErr:    "%w; old primary left read-only: it restarted during the failover and is read-only by its own start, not by the failover's fence",
-		writableLossLog: "emergency failover: old primary is writable and no longer holds transactions it held at the fence",
-		writableLossErr: "%w; old primary is writable without %d transactions it held at the fence (restarted on older data, and not fenced by the failover any more); it was left as found",
-		unknownLossLog:  "emergency failover: old primary not unfenced: it no longer holds transactions it held at the fence",
-		unknownLossErr:  "%w; old primary not unfenced: it lacks %d transactions it held at the fence (restarted on older data?); whether it is read-only could not be read",
-		readOnlyLossLog: "emergency failover: old primary left read-only: it no longer holds transactions it held at the fence",
-		readOnlyLossErr: "%w; old primary left read-only: it lacks %d transactions it held at the fence (restarted on older data?)",
-		failedLog:       "emergency failover: unfence failed: old primary may be left read-only",
-		failedErr:       "%w; old primary unfence failed: %v",
-		doneLog:         "emergency failover aborted; old primary unfenced",
+		restartedLog:     "emergency failover: old primary left read-only: it restarted during the failover",
+		restartedErr:     "%w; old primary left read-only: it restarted during the failover and is read-only by its own start, not by the failover's fence",
+		writableLossLog:  "emergency failover: old primary is writable and no longer holds transactions it held at the fence",
+		writableLossErr:  "%w; old primary is writable without %d transactions it held at the fence (restarted on older data, and not fenced by the failover any more); it was left as found",
+		unknownLossLog:   "emergency failover: old primary not unfenced: it no longer holds transactions it held at the fence",
+		unknownLossErr:   "%w; old primary not unfenced: it lacks %d transactions it held at the fence (restarted on older data?); whether it is read-only could not be read",
+		readOnlyLossLog:  "emergency failover: old primary left read-only: it no longer holds transactions it held at the fence",
+		readOnlyLossErr:  "%w; old primary left read-only: it lacks %d transactions it held at the fence (restarted on older data?)",
+		failedLog:        "emergency failover: unfence failed: old primary may be left read-only",
+		failedErr:        "%w; old primary unfence failed: %v",
+		doneLog:          "emergency failover aborted; old primary unfenced",
+		anotherServerLog: "emergency failover: not unfencing: the old primary's address now reaches another server",
+		anotherServerErr: "%w; old primary not unfenced: its address now reaches another server than the one the failover fenced",
 	}
 )
 
 // releaseFence lifts the fence one operation set on source and nothing
 // else, after that operation aborted before any other site could accept
-// writes; see abortHandoff for what it refuses to lift. held is the
+// writes; see the handoff's abort above for what it refuses to lift. held is the
 // source's GTID set as the operation last read it. It returns cause
 // annotated with the outcome, and logs it with t's wording.
-func (f *FailoverController) releaseFence(ctx context.Context, budget time.Duration, t fenceReleaseText, candidateSite string, source mysql.Checker, held mysql.GTIDSet, cause error) error {
+//
+// Every read and the unfence run on one pinned session, and only once that
+// session reaches the server the operation fenced (fencedID: the same pod
+// and server_uuid; not checked when the operation could not identify it).
+// A source whose address now reaches another server, a replacement pod, is
+// left as it is: lifting that server's fence would make a pod writable
+// that no operation proved anything about. before (the emergency path's
+// demotion withdrawal) runs after that check, right before the release.
+// oldPrimary names the source in the emergency path's log lines.
+func (f *FailoverController) releaseFence(ctx context.Context, budget time.Duration, t fenceReleaseText, candidateSite, oldPrimary string, source mysql.Checker,
+	fencedID sessionIdentity, held mysql.GTIDSet, cause error, before func()) error {
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
+	var sess mysql.Session
+	if err := withMySQLSafetyTimeout(rbCtx, func(probeCtx context.Context) error {
+		var err error
+		sess, err = source.PinSession(probeCtx)
+		return err
+	}); err != nil {
+		f.logger.Error(t.failedLog, "candidate", candidateSite, "cause", cause, "error", err)
+		return fmt.Errorf(t.failedErr, cause, err)
+	}
+	defer func() { _ = sess.Close() }()
 	// The source's flags as they are now. readOnlyKnown is false when the
 	// probe failed: nothing is said about the source's state then.
-	var readOnly, superReadOnly, superKnown bool
-	probeErr := withMySQLSafetyTimeout(rbCtx, func(probeCtx context.Context) error {
-		var err error
-		if c, ok := source.(superReadOnlyChecker); ok {
-			if superReadOnly, err = c.CheckSuperReadOnly(probeCtx); err != nil {
-				return err
-			}
-			superKnown = true
-		}
-		readOnly, err = source.CheckReadOnly(probeCtx)
-		return err
-	})
+	now, probeErr := probeSessionIdentity(rbCtx, sess)
 	readOnlyKnown := probeErr == nil
+	if fencedID.identified || fencedID.serverUUID != "" {
+		if readOnlyKnown && fencedID.serverUUID != "" {
+			_ = withMySQLSafetyTimeout(rbCtx, func(probeCtx context.Context) error {
+				snap, err := sess.ReadGTIDSnapshot(probeCtx)
+				now.serverUUID = snap.ServerUUID
+				return err
+			})
+		}
+		if !readOnlyKnown || !sameServer(fencedID, now) {
+			fields := []any{"candidate", candidateSite, "pod", now.probe.Hostname, "fencedPod", fencedID.probe.Hostname}
+			if oldPrimary != "" {
+				fields = append([]any{"oldPrimary", oldPrimary}, fields...)
+			}
+			if probeErr != nil {
+				fields = append(fields, "error", probeErr)
+			}
+			f.logger.Warn(t.anotherServerLog, fields...)
+			return fmt.Errorf(t.anotherServerErr, cause)
+		}
+	}
+	readOnly, superReadOnly := now.probe.ReadOnly, now.probe.SuperReadOnly
+	superKnown := readOnlyKnown && now.sroKnown
 	if readOnlyKnown && superKnown && readOnly && !superReadOnly {
 		f.logger.Error(t.restartedLog, "candidate", candidateSite, "cause", cause)
 		return fmt.Errorf(t.restartedErr, cause)
 	}
-	_, now, readErr := readGTIDSetRaw(rbCtx, source)
-	if missing := held.Subtract(now); readErr == nil && !missing.IsEmpty() {
+	_, current, readErr := readGTIDSetRaw(rbCtx, sess)
+	if missing := held.Subtract(current); readErr == nil && !missing.IsEmpty() {
 		switch {
 		case readOnlyKnown && !readOnly:
 			// Not behind any fence: it restarted on older data and came up
@@ -443,13 +492,35 @@ func (f *FailoverController) releaseFence(ctx context.Context, budget time.Durat
 			"missingTransactions", missing.TransactionCount(), "missingGtid", truncateGtidSet(missing.String()))
 		return fmt.Errorf(t.readOnlyLossErr, cause, missing.TransactionCount())
 	}
-	rbErr := unfenceSite(rbCtx, source)
+	if before != nil {
+		before()
+	}
+	rbErr := errors.Join(sess.SetSuperReadOnly(rbCtx, false), sess.SetReadOnly(rbCtx, false))
 	if rbErr != nil {
 		f.logger.Error(t.failedLog, "candidate", candidateSite, "cause", cause, "error", rbErr)
 		return fmt.Errorf(t.failedErr, cause, rbErr)
 	}
 	f.logger.Warn(t.doneLog, "candidate", candidateSite, "error", cause)
 	return cause
+}
+
+// identifyServer reads the pod and server_uuid of the server sess is
+// pinned to, for a later sameServer check. A session that cannot identify
+// its server returns the zero identity, which the check skips.
+func identifyServer(ctx context.Context, sess mysql.Session) sessionIdentity {
+	var id sessionIdentity
+	_ = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		p, err := sess.ProbeIdentity(probeCtx)
+		if err != nil {
+			return err
+		}
+		id.probe, id.identified = p, true
+		if snap, err := sess.ReadGTIDSnapshot(probeCtx); err == nil {
+			id.serverUUID = snap.ServerUUID
+		}
+		return nil
+	})
+	return id
 }
 
 // waitForCandidateGTIDs polls the candidate until its GTID_EXECUTED contains

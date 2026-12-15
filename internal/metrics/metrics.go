@@ -250,6 +250,37 @@ var (
 		Help: "Total number of times the operator restored writability on the promoted primary after finding it fenced with no writable site remaining.",
 	}, []string{"site"})
 
+	// FenceGatePodProofArmed is 1 while the emergency failover gate could
+	// prove the active site's fence from its pods' evidence at detection
+	// time: a witness sidecar vouches that no pod of the active site the
+	// operator never heard can still hold a lease, and no legacy sidecar
+	// is possible. 0 right after an operator start (until about 55s with
+	// the default timing), with no witness sidecar, or while a sidecar
+	// without the operator lease may run. A failover while it is 0 waits
+	// for the lease bound instead.
+	FenceGatePodProofArmed = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "bloodraven_fence_gate_pod_proof_armed",
+		Help: "1 while an emergency failover could prove the active site's fence from its pods' evidence at detection time (a witness sidecar bounds the pods the operator never heard); 0 otherwise.",
+	}, []string{"fg"})
+
+	// FenceGateLegacyPrimary is 1 while a pod of the group may still run a
+	// sidecar without the operator lease (v1.10.0 or older):
+	// status.fenceGate.sidecarTiming.legacyPossible. An emergency failover
+	// then promotes at the legacy deadline, labelled unproven.
+	FenceGateLegacyPrimary = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "bloodraven_fence_gate_legacy_primary",
+		Help: "1 while a pod of the group may still run a sidecar without the operator lease (v1.10.0 or older); an emergency failover then promotes without a lease proof.",
+	}, []string{"fg"})
+
+	// FenceGateLegacyPromotionsTotal counts emergency promotions past an
+	// old primary whose sidecar may predate the operator lease, by path:
+	// early (every heard pod proved its fence) or deadline (promoted at the
+	// lease deadline, unproven).
+	FenceGateLegacyPromotionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bloodraven_fence_gate_legacy_promotions_total",
+		Help: "Total emergency promotions past an old primary whose sidecar may predate the operator lease, by path (early or deadline).",
+	}, []string{"fg", "path"})
+
 	ReplicationLag = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "bloodraven_replication_lag_seconds",
 		Help: "Replication lag in seconds on a follower site. -1 if lag is NULL (not replicating). role is spec.sites[].role in kebab-case (primary-candidate, disaster-recovery, or read-only).",
@@ -765,6 +796,7 @@ func Register(reg prometheus.Registerer) {
 		DeployLeasesActive, DeployLeaseGrantsTotal, DeployLeaseExpirationsTotal,
 		DeployLeaseRevocationsTotal, DeployLeaseAgeSeconds, PlannedFailoversDeferredTotal,
 		SplitBrainAutoResolveTotal, PrimaryReassertTotal,
+		FenceGatePodProofArmed, FenceGateLegacyPrimary, FenceGateLegacyPromotionsTotal,
 		ReplicationLag, ReplicationRunning, ReplicationSourceState, SiteState, DivergentTransactions, OwnTransactionsLost, RecloneOperations,
 		RestoreReclonePending,
 		BackupRunsTotal, BackupDurationSeconds,

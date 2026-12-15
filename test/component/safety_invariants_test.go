@@ -13,6 +13,7 @@ import (
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/controller"
+	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
@@ -366,6 +367,12 @@ func TestSafetyInvariant_PrimaryServiceSelectorIsCorrect(t *testing.T) {
 type trackingChecker struct {
 	mockMySQL
 	callsMu []string
+}
+
+// PinSession routes the failover's pinned sessions through the tracked
+// methods.
+func (tc *trackingChecker) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(tc), nil
 }
 
 func (tc *trackingChecker) getCalls() []string {

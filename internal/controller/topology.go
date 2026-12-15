@@ -91,6 +91,25 @@ type TopologyConfig struct {
 	// its sidecar has fenced it or must have. The zero value disables the
 	// gate; only internal configs built for tests leave it zero.
 	SidecarFence sidecar.FenceTiming
+
+	// SidecarFenceCeiling is status.fenceGate.sidecarTiming's lease, check
+	// interval and peers: the longest timing a sidecar of the group may
+	// still run with (sidecar_timing_ceiling.go). The gate waits the
+	// elementwise maximum of it, SidecarFence and every timing a sidecar
+	// reported. Zero when there is no record.
+	SidecarFenceCeiling sidecar.FenceTiming
+	// WitnessSites are the sites every sidecar template that may still run
+	// pings (status.fenceGate.sidecarTiming.witnessSites): only their
+	// sidecars can vouch that a peer no longer extends an old primary's
+	// lease. nil means every site of the group (a configuration built for
+	// tests, or a record whose templates all ping every site).
+	WitnessSites []string
+	// LegacyPossible is status.fenceGate.sidecarTiming.legacyPossible (true
+	// when there is no record): a pod may still run a sidecar without the
+	// operator lease (v1.10.0 or older). The lease rule and the unheard-pod
+	// bound then never prove an old primary fenced; the gate promotes at the
+	// legacy deadline and labels the promotion (plans/final.md D5).
+	LegacyPossible bool
 }
 
 // Equal reports whether two TopologyConfig values have the same field
@@ -353,6 +372,46 @@ type TopologySnapshot struct {
 	// wait starts or changes reason; the runner emits one Event per Seq.
 	// Not persisted.
 	OldPrimaryFenceWait *OldPrimaryFenceWait
+
+	// ActivePod is the pod of ActiveSite the operator last observed
+	// writable (its MySQL @@hostname), "" when unknown or ambiguous.
+	ActivePod string
+	// FenceGateKnown is true for snapshots built by a TopologyManager: the
+	// status merge then writes status.fenceGate.lastPrimary and
+	// status.fenceGate.unresolvedFenceFailures from it. Unit-test snapshots
+	// that leave it false keep what is stored.
+	FenceGateKnown bool
+	// FenceFailures are the pods whose sidecar reported a fence failure no
+	// later proof of the same pod lifted, sorted by site and pod.
+	FenceFailures []FenceFailureEntry
+	// LegacyFenceGrant is the last emergency promotion past an old primary
+	// whose sidecar may predate the operator lease (nil before the
+	// first). Its Seq changes with each one; the runner emits one Event per
+	// Seq. Not persisted.
+	LegacyFenceGrant *LegacyFenceGrant
+}
+
+// LegacyFenceGrant records an emergency promotion past an old primary the
+// gate proved only on the legacy path (plans/final.md D5).
+type LegacyFenceGrant struct {
+	Seq        uint64
+	Candidate  string
+	OldPrimary string
+	// Path is legacyPathEarly or legacyPathDeadline.
+	Path string
+}
+
+// FenceFailureEntry is one unresolved pod fence failure of a snapshot.
+type FenceFailureEntry struct {
+	Site string
+	Pod  string
+	// ReportedAt is the latest report of the failure, rounded up to the
+	// minute so a failure re-reported every tick does not rewrite status
+	// every poll, and a restored failure is never older than the report.
+	ReportedAt time.Time
+	// Persisted: the manager saw this failure in status. A persisted
+	// failure absent from the live status was removed by an administrator.
+	Persisted bool
 }
 
 // OldPrimaryFenceWait records an emergency failover the fence gate holds
@@ -418,6 +477,14 @@ type siteTracker struct {
 	// the site succeeded: a nil result then means no source is set
 	// (replication Broken), not "not probed" (Unknown).
 	replicaStatusRead bool
+	// writablePod is the pod (MySQL @@hostname) the latest writable
+	// observation of the site named: a poll's identity probe, or the
+	// confirmation read of a promotion or a lift. "" when unknown, or when
+	// the hostname cannot name a pod (truncated). The /active-site answer
+	// names it as ActivePod while the site is active, so the site's other
+	// pods are neither renewed nor cleared by their safety nets. Protected
+	// by TopologyManager.mu.
+	writablePod string
 	// replicationState is the replication state last published for the
 	// site (status.sites[].replication, /ws/status).
 	replicationState        v1beta1.SiteReplicationState
@@ -588,14 +655,27 @@ type TopologyManager struct {
 	// lastActiveSiteNamed records whether the operator made that site
 	// primary itself (a fresh-deploy seed, a promotion or a re-assert)
 	// rather than only observing it. It is not persisted: a restart
-	// restores the site as observed. A named site is re-asserted from any fence, as
-	// lastFailoverTarget is: a seed's sidecar can fence it before the
-	// operator reports it active. An observed site is only lifted from the
-	// read_only=ON every mysqld boots with (a primary whose MySQL
-	// restarted), never from super_read_only: that is a fence, and without
-	// operator history a fence stays for a human. Both protected by mu.
+	// restores the site as observed. Named or observed, the site is
+	// re-asserted from any fence (R3, #391: a unique primary whose sidecar
+	// fenced it during an operator outage is otherwise left for a human),
+	// but only under the pod condition: the pod lifted is the last
+	// primary's, or no pod of the site the operator never heard can still
+	// hold a lease, and every other pod of the site it heard is proven
+	// fenced (checkPrimaryReassert, reassertPodCheckLocked). What a named
+	// site still changes is the planned failover's binding (F2): a source
+	// a planned run left fenced is lifted only as the server its fence
+	// names. Both protected by mu.
 	lastActiveSite      string
 	lastActiveSiteNamed bool
+	// lastPrimarySite and lastPrimaryPod are status.fenceGate.lastPrimary:
+	// the last pod this process, or one before it, saw as the group's
+	// unique writable primary (the pod "" when its @@hostname did not name
+	// one). NoPrimary never clears them, so an operator restart with no
+	// failover history still knows which site to suspect and which pod may
+	// be re-asserted (old_primary_set.go, checkPrimaryReassert). Both
+	// protected by mu.
+	lastPrimarySite string
+	lastPrimaryPod  string
 
 	primaryObservationMu       sync.Mutex
 	awaitingPrimaryObservation bool
@@ -800,7 +880,12 @@ type TopologyManager struct {
 	catchUpRefusal *PromotionCatchUpRefusal
 	// fence is the emergency failover gate's state (old_primary_fence.go),
 	// under its own mutex. fenceWait is the last wait it reported, under mu.
-	fence                    fenceGate
+	fence fenceGate
+	// legacyGrant is the last promotion the fence gate allowed on the
+	// legacy path (LegacyFenceGrant). Protected by mu.
+	legacyGrant *LegacyFenceGrant
+	// stopped is set by Stop (Stopped).
+	stopped                  atomic.Bool
 	fenceWait                *OldPrimaryFenceWait
 	catchUpRefusalSeq        uint64
 	catchUpRefusals          int
@@ -1459,6 +1544,10 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 		fenceWake:           make(chan struct{}, 1),
 	}
 	tm.followerMutationGate.clock = clk
+	// Coverage start C of the fence gate (plans/final.md §1): pods of a
+	// site this process never heard may have been renewed by an operator
+	// before it, so the unheard-pod bound counts from here.
+	tm.fence.createdAt = clk.Now()
 	if updater != nil {
 		updater.SetReplicaStartGate(tm.withReplicaStartGate)
 		updater.SetReplicaRejoinCheck(tm.refuseRejoinWithoutOwnTransactions)
@@ -2304,6 +2393,11 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 		superReadOnlyKnown bool
 		err                error
 		duration           time.Duration
+		// identity is the probe's identity read (nil when the checker
+		// cannot identify the server); start and end bound when it was
+		// answered.
+		identity   *mysql.IdentityProbe
+		start, end time.Time
 		// deferred is true when the site is in probe backoff and was not
 		// probed this poll. Its state and counters stay as they were.
 		deferred bool
@@ -2323,6 +2417,21 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 		start := tm.clock.Now()
 		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
+		// The identity probe reads read_only, super_read_only and the pod
+		// (@@hostname) in one statement: the fence gate's SQL census, and
+		// the fence the follower fence audit needs. A checker that cannot
+		// identify its server keeps the flags probe, or the plain one.
+		if prober, ok := site.mysql.(mysql.IdentityProber); ok {
+			p, err := prober.ProbeIdentity(pollCtx)
+			if !errors.Is(err, mysql.ErrSessionUnsupported) {
+				r := pollResult{readOnly: p.ReadOnly, superReadOnly: p.SuperReadOnly, superReadOnlyKnown: err == nil,
+					err: err, duration: tm.clock.Since(start), start: start, end: tm.clock.Now()}
+				if err == nil {
+					r.identity = &p
+				}
+				return r
+			}
+		}
 		if flags, ok := site.mysql.(readOnlyFlagsChecker); ok {
 			// The same probe, with the fence the follower fence audit
 			// needs in the same round trip.
@@ -2360,6 +2469,14 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 		}
 		metrics.PollLatency.WithLabelValues(tm.sites[i].name).Observe(results[i].duration.Seconds())
 	}
+	// The SQL census: every pod a probe named is heard, and a writable
+	// answer names the pod the /active-site answers address (ActivePod).
+	identifiedPods := make([]string, len(tm.sites))
+	for i := range tm.sites {
+		if id := results[i].identity; id != nil {
+			identifiedPods[i] = tm.observeSQL(tm.sites[i].name, *id, results[i].start, results[i].end)
+		}
+	}
 
 	now := tm.clock.Now()
 
@@ -2388,6 +2505,11 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	}
 	if tm.deploymentChanging == 0 {
 		tm.deploymentAwaitingObservation = false
+	}
+	for i := range tm.sites {
+		if id := results[i].identity; id != nil && id.Writable() {
+			tm.sites[i].writablePod = identifiedPods[i]
+		}
 	}
 	// The first poll after a maintenance handoff takes the fenced source as
 	// read-only when it did not answer (recordHandoffPromotion).
@@ -2510,7 +2632,9 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	if active := tm.activeSiteLocked(); active != "" && active != tm.lastActiveSite {
 		tm.nameActiveSiteLocked(active, false)
 	}
+	tm.noteLastPrimaryLocked()
 	tm.mu.Unlock()
+	tm.updatePodProofArmed()
 
 	// Evaluate every poll so all status snapshots carry the current topology
 	// condition. Mutating cross-site actions remain transition-driven, plus
@@ -3273,6 +3397,7 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 		BootstrapRefusedRestoreHold:    tm.bootstrapRefusedSite,
 	}
 	snap.SetBootstrapView(tm.bootstrapViewLocked())
+	tm.fenceGateSnapshotLocked(&snap)
 	if w := tm.fenceWait; w != nil {
 		cp := *w
 		snap.OldPrimaryFenceWait = &cp
@@ -3280,6 +3405,10 @@ func (tm *TopologyManager) buildSnapshot(siteRepl []*mysql.ReplicaStatus) Topolo
 	if r := tm.catchUpRefusal; r != nil {
 		cp := *r
 		snap.PromotionCatchUpRefusal = &cp
+	}
+	if g := tm.legacyGrant; g != nil {
+		cp := *g
+		snap.LegacyFenceGrant = &cp
 	}
 	snap.HasTopologyEventOutbox = true
 	snap.TopologyEvents, snap.TopologyEventSeq = tm.topologyEventOutboxLocked()
@@ -3824,14 +3953,16 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		tm.recordOwnLossPromotionRefused(nil)
 		tm.clearKeyringRotationBlockedDirty()
 
-		// Pick an old primary for fencing: prefer the last failover
-		// target if it is still known; otherwise fence any site that
-		// recently looked writable. For N sites we simply call
-		// Execute with no old-primary checker when one isn't known —
-		// fencing is best-effort by design.
+		// The suspect set: every site that may still be writable
+		// (old_primary_set.go), each demoted and proven fenced before the
+		// candidate gets writes. The first is the old primary of the
+		// catch-up precedence, the one the catch-up refusal and the logs
+		// name.
+		members := tm.possibleOldPrimaries(candidate.name)
 		var oldPrimaryChecker mysql.Checker
-		oldPrimaryName := tm.previousPrimary(candidate.name)
-		if oldPrimaryName != "" {
+		oldPrimaryName := ""
+		if len(members) > 0 {
+			oldPrimaryName = members[0]
 			if site := tm.getSite(oldPrimaryName); site != nil {
 				oldPrimaryChecker = site.mysql
 			}
@@ -3840,12 +3971,12 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		if tm.deferAfterCatchUpRefusal(ctx, candidate.name, oldPrimaryName, oldPrimaryChecker, splitBrainWinner) {
 			return
 		}
-		waitFence, oldPrimaryGone := tm.awaitOldPrimaryFence(oldPrimaryName, candidate.name)
+		waitFence, gone := tm.awaitOldPrimaryFence(ctx, members, candidate.name)
 		if waitFence {
 			return
 		}
 
-		tm.logger.Info("initiating failover", "candidate", candidate.name, "oldPrimary", oldPrimaryName)
+		tm.logger.Info("initiating failover", "candidate", candidate.name, "oldPrimary", oldPrimaryName, "oldPrimaries", members)
 		if tm.beforePromotionClaim != nil {
 			tm.beforePromotionClaim(candidate.name)
 		}
@@ -3879,15 +4010,33 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		// granting it writes so its sidecar does not immediately re-fence.
 		tm.withdrawDemotion(candidate.name, "the site is being promoted")
 
+		olds := make([]OldPrimary, 0, len(members))
+		for _, name := range members {
+			if site := tm.getSite(name); site != nil {
+				olds = append(olds, OldPrimary{Site: name, Checker: site.mysql, Gone: gone[name]})
+			}
+		}
+		var grant fenceProof
+		var publish func()
+		if tm.fenceGateEnabled() {
+			publish = func() { tm.publishDemotion(members, candidate.name) }
+		}
 		promotionGtid, err := tm.failover.ExecuteWithOptions(ctx, candidate.mysql, oldPrimaryChecker, candidate.name,
 			FailoverOptions{
 				OldPrimarySite:           oldPrimaryName,
+				OldPrimaries:             olds,
 				AllowDivergentOldPrimary: splitBrainWinner,
-				OldPrimaryFenceGate:      tm.fenceGateFor(oldPrimaryName, candidate.name),
-				BeforeOldPrimaryRelease: func() {
-					tm.withdrawDemotion(oldPrimaryName, "the failover was refused and the old primary keeps its writes")
+				PublishDemotion:          publish,
+				OldPrimaryFenceGate:      tm.fenceGateFor(candidate.name, &grant),
+				ObserveOldPrimary: func(site string, probe mysql.IdentityProbe, start, end time.Time) {
+					tm.observeSQL(site, probe, start, end)
 				},
-				OldPrimaryGone: oldPrimaryGone,
+				ObservePromoted: func(probe mysql.IdentityProbe, identified bool, start, end time.Time) {
+					tm.notePromotedPod(candidate.name, probe, identified, start, end)
+				},
+				BeforeOldPrimaryRelease: func(site string) {
+					tm.withdrawDemotion(site, "the failover was refused and the old primary keeps its writes")
+				},
 			})
 		if refusal := (*CandidateNotCaughtUpError)(nil); errors.As(err, &refusal) {
 			tm.recordCatchUpRefusal(refusal)
@@ -3897,14 +4046,14 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			// The old primary answers writable and keeps its writes: its
 			// sidecar must not fence it on a demotion an earlier attempt
 			// published.
-			tm.withdrawDemotion(oldPrimaryName, "the old primary answers writable and the failover was refused")
+			tm.withdrawDemotion(notFenced.OldPrimarySite, "the old primary answers writable and the failover was refused")
 		}
 		if again := (*OldPrimaryRunningAgainError)(nil); errors.As(err, &again) {
 			// Nothing was promoted. Decide again now: the gate no longer
 			// says mysqld is stopped, so the next attempt fences the old
 			// primary and catches up with it.
 			tm.logger.Warn("emergency failover: the old primary's mysqld may be running again; retrying with the operator's own fence",
-				"oldPrimary", oldPrimaryName, "candidate", candidate.name)
+				"oldPrimary", again.OldPrimarySite, "candidate", candidate.name)
 			tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, tm.clock.Now())
 			return
 		}
@@ -3914,6 +4063,12 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, wait.RetryAt)
 			return
 		}
+		if unconfirmed := (*PromotionUnconfirmedError)(nil); errors.As(err, &unconfirmed) {
+			tm.deploymentPromotionExecuted(candidate.name)
+			tm.logger.Error("promotion succeeded but writable confirmation failed; DNS not flipped",
+				"site", candidate.name, "error", unconfirmed.Err)
+			return
+		}
 		if err != nil {
 			retryAt := tm.clock.Now().Add(failoverRetryBackoff)
 			tm.logger.Error("failover failed", "error", err, "retryAt", retryAt)
@@ -3921,11 +4076,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			return
 		}
 		tm.deploymentPromotionExecuted(candidate.name)
-		if err := tm.confirmWritable(ctx, candidate); err != nil {
-			tm.logger.Error("promotion succeeded but writable confirmation failed; DNS not flipped",
-				"site", candidate.name, "error", err)
-			return
-		}
+		tm.noteLegacyGrant(candidate.name, grant)
 
 		// Promotion + writable confirmation both succeeded: the candidate
 		// is the authoritative primary now, regardless of whether DNS has
@@ -3940,9 +4091,9 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		metrics.FailoversTotal.WithLabelValues(candidate.name).Inc()
 		tm.resetCatchUpRefusals()
 		// The candidate is the active site now: rule #1 fences the old
-		// primary from here on. Clear silently (this is a completed
+		// primaries from here on. Clear silently (this is a completed
 		// promotion, not a withdrawal without promotion).
-		tm.clearDemotion(oldPrimaryName)
+		tm.clearDemotion()
 
 		if err := tm.applyDNS(ctx, candidate.name, candidate.lbIP); err != nil {
 			tm.logger.Error("DNS flip failed after successful promotion", "site", candidate.name, "error", err)
@@ -4442,9 +4593,17 @@ func (tm *TopologyManager) SetLastFailoverForTest(t time.Time) {
 	tm.lastFailover = t
 }
 
+// Stopped reports whether Stop was called. A stopped manager answers no
+// /active-site request: its view (and the demotion it may publish) is no
+// longer the group's, and a replacement or a new leader may be deciding.
+func (tm *TopologyManager) Stopped() bool {
+	return tm.stopped.Load()
+}
+
 // Stop cancels the TopologyManager's context, causing the Run loop to exit.
 // It is safe to call even if the manager is not running.
 func (tm *TopologyManager) Stop() {
+	tm.stopped.Store(true)
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	if tm.cancelFunc != nil {
@@ -4627,14 +4786,6 @@ func (tm *TopologyManager) WritablePeers(ctx context.Context, except string) (wr
 		}
 	}
 	return writable, unknown
-}
-
-// unfenceSite undoes a FenceSite fence. super_read_only=ON also sets
-// read_only=ON and clearing super_read_only alone leaves it set, so both
-// are cleared, super_read_only first. read_only=OFF is attempted even when
-// the first statement fails, because it clears super_read_only too.
-func unfenceSite(ctx context.Context, m mysql.Checker) error {
-	return errors.Join(m.SetSuperReadOnly(ctx, false), m.SetReadOnly(ctx, false))
 }
 
 // GetSiteGtidExecuted returns the named site's current GTID_EXECUTED.
@@ -7070,6 +7221,13 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	if target == "" {
 		target, authority, named = tm.lastActiveSite, "lastActiveSite", tm.lastActiveSiteNamed
 	}
+	if target == "" {
+		// The last unique writable primary status recorded
+		// (status.fenceGate.lastPrimary): NoPrimary blanks status.activeSite,
+		// so an operator that restarts while the group has no writable site
+		// knows the primary only from it (#391).
+		target, authority, named = tm.lastPrimarySite, "lastPrimary", false
+	}
 	promotedSite := tm.promotedSite
 	lastReassert := tm.lastReassert
 	promotionGtidStr := tm.promotionGtidExecuted
@@ -7156,13 +7314,16 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		return false
 	}
 
-	// Planned failover (F2): a source a planned run left fenced counts as
-	// named only while it is the server that run's fence intent names.
-	if named && authority == "lastActiveSite" && !tm.plannedNamedSourceIsFenceServer(ctx, targetSite) {
+	// Planned failover (F2): a source a planned run left fenced is lifted
+	// only while it is the server that run's fence intent names. An observed
+	// site is re-asserted from a fence too (R3, #391), so a source that is
+	// another server is refused, not demoted to an observed site.
+	// The refusal waits until the comparisons below have run: what they
+	// find (a peer holding transactions the target issued) is reported
+	// either way.
+	f2Refused := (authority == "lastActiveSite" || authority == "lastPrimary") && !tm.plannedNamedSourceIsFenceServer(ctx, targetSite)
+	if f2Refused {
 		named = false
-	}
-	if !named && !tm.bootReadOnlyOnly(ctx, targetSite) {
-		return false
 	}
 	// A restore seed is the source the empty peers will be cloned from,
 	// never a replica: one with replication configured is not the seed
@@ -7173,8 +7334,35 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		return false
 	}
 
+	// One pinned session carries every read of the target that the lift
+	// rests on, and the lift itself: the server identified here, whose set
+	// the comparisons below decide on, is the server made writable.
+	var tsess mysql.Session
+	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		var err error
+		tsess, err = targetSite.mysql.PinSession(probeCtx)
+		return err
+	}); err != nil {
+		tm.logger.Warn("primary re-assert: failed to read target GTID_EXECUTED", "site", target, "error", err)
+		return false
+	}
+	defer func() { _ = tsess.Close() }()
+	idStart := tm.clock.Now()
+	targetID, err := probeSessionIdentity(ctx, tsess)
+	if err != nil {
+		tm.logger.Warn("primary re-assert: failed to read target GTID_EXECUTED", "site", target, "error", err)
+		return false
+	}
+	targetPod := ""
+	if targetID.identified {
+		targetPod = tm.observeSQL(target, targetID.probe, idStart, tm.clock.Now())
+	}
+	if targetID.probe.Writable() {
+		// Writable already: not the wedge this path heals.
+		return false
+	}
 	gtidCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	targetSnap, targetIdentityKnown, err := readSiteGTIDSnapshot(gtidCtx, targetSite.mysql)
+	targetSnap, targetIdentityKnown, err := readSessionGTIDSnapshot(gtidCtx, tsess)
 	cancel()
 	if err != nil {
 		tm.logger.Warn("primary re-assert: failed to read target GTID_EXECUTED", "site", target, "error", err)
@@ -7225,17 +7413,15 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		// still reads ReadOnly until RecoveryThreshold polls observe it.
 		// Re-asserting the target then would make a second writable site,
 		// so check the peer's live state too.
-		peerCtx, peerCancel := context.WithTimeout(ctx, 5*time.Second)
-		peerReadOnly, rerr := s.mysql.CheckReadOnly(peerCtx)
-		peerCancel()
+		// Each peer is read on a pinned session: its read-only answer and
+		// its set describe one server, and every other pod of the peer the
+		// operator heard must not answer writable either.
+		peerReadOnly, peerGtidStr, rerr, gerr := tm.readReassertPeer(ctx, s)
 		if rerr != nil || !peerReadOnly {
 			tm.logger.Debug("primary re-assert deferred: peer is not confirmed read-only",
 				"site", s.name, "error", rerr)
 			return false
 		}
-		peerCtx, peerCancel = context.WithTimeout(ctx, 5*time.Second)
-		peerGtidStr, gerr := s.mysql.GetGtidExecuted(peerCtx)
-		peerCancel()
 		if gerr != nil {
 			tm.logger.Warn("primary re-assert: failed to read peer GTID_EXECUTED", "site", s.name, "error", gerr)
 			return false
@@ -7314,6 +7500,27 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	if targetLost && tm.clearOwnLossNoHolder(target) {
 		tm.RequestStatusRefresh()
 	}
+	if f2Refused {
+		return false
+	}
+	// The pod condition (plans/final.md §4.5): the pod the lift makes
+	// writable must be the site's only possible writer. A session that
+	// cannot identify its server (a test fake, the simulation) has no pod
+	// to check.
+	podCheck := ""
+	if targetID.identified {
+		tm.mu.RLock()
+		lastSite, lastPod := tm.lastPrimarySite, tm.lastPrimaryPod
+		tm.mu.RUnlock()
+		tm.fence.mu.Lock()
+		v := tm.reassertPodCheckLocked(target, targetPod, lastSite, lastPod, tm.clock.Now())
+		tm.fence.mu.Unlock()
+		if !v.ok {
+			tm.logReassertDeferred(target, targetPod, v)
+			return false
+		}
+		podCheck = v.podCheck
+	}
 	if planNamed {
 		// What the source no longer holds of the set it was fenced with,
 		// no site holds: reported as lost (reassertNamedSourceCheck).
@@ -7349,26 +7556,41 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	tm.lastReassert = tm.clock.Now()
 	tm.mu.Unlock()
 
+	reassertFields := []any{"site", target, "authority", authority}
+	if targetID.identified {
+		reassertFields = append(reassertFields, "pod", targetPod, "podCheck", podCheck)
+	}
 	tm.logger.Warn("re-asserting fenced promoted primary: no site is writable and the last failover target is GTID-complete; restoring writability",
-		"site", target, "authority", authority)
-	// Its sidecar would fence it again while a demotion of it stands.
+		reassertFields...)
+	// Its sidecar would fence it again while a demotion of it stands. With
+	// the pod named ActivePod (writablePod, set below from the
+	// confirmation), the site's other pods stay fenced: their safety nets
+	// do not clear and they are not renewed.
 	tm.withdrawDemotion(target, "the operator re-asserts it as the primary")
 
-	if err := targetSite.mysql.SetSuperReadOnly(ctx, false); err != nil {
+	if err := tsess.SetSuperReadOnly(ctx, false); err != nil {
 		tm.logger.Error("primary re-assert: failed to clear super_read_only", "site", target, "error", err)
 		return true
 	}
 	if tm.simYield != nil {
 		tm.simYield(YieldPromotionMidForSim + ":" + target)
 	}
-	if err := targetSite.mysql.SetReadOnly(ctx, false); err != nil {
+	if err := tsess.SetReadOnly(ctx, false); err != nil {
 		tm.logger.Error("primary re-assert: failed to clear read_only", "site", target, "error", err)
 		return true
 	}
 	tm.deploymentPromotionExecuted(target)
-	if err := tm.confirmWritable(ctx, targetSite); err != nil {
+	confirmStart := tm.clock.Now()
+	confirmed, err := probeSessionIdentity(ctx, tsess)
+	if err == nil && !confirmed.probe.Writable() {
+		err = fmt.Errorf("site %q still read_only after the re-assert", target)
+	}
+	if err != nil {
 		tm.logger.Error("primary re-assert: writable confirmation failed", "site", target, "error", err)
 		return true
+	}
+	if confirmed.identified {
+		tm.notePromotedPod(target, confirmed.probe, true, confirmStart, tm.clock.Now())
 	}
 	metrics.PrimaryReassertTotal.WithLabelValues(target).Inc()
 	// Name the target. A boot read-only target that is not named is
@@ -7436,28 +7658,6 @@ func (tm *TopologyManager) restoreSeedPeerFresh(ctx context.Context, site *siteT
 // super_read_only, which CheckReadOnly folds into read_only.
 type superReadOnlyChecker interface {
 	CheckSuperReadOnly(context.Context) (bool, error)
-}
-
-// bootReadOnlyOnly reports whether site is read-only only through the
-// read_only=ON mysqld boots with: super_read_only is OFF, so no sidecar or
-// operator fence is in place. It fails safe (false) when the checker cannot
-// read super_read_only or the read fails.
-func (tm *TopologyManager) bootReadOnlyOnly(ctx context.Context, site *siteTracker) bool {
-	checker, ok := site.mysql.(superReadOnlyChecker)
-	if !ok {
-		return false
-	}
-	var superReadOnly bool
-	err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
-		var probeErr error
-		superReadOnly, probeErr = checker.CheckSuperReadOnly(probeCtx)
-		return probeErr
-	})
-	if err != nil {
-		tm.logger.Warn("primary re-assert: failed to read target super_read_only", "site", site.name, "error", err)
-		return false
-	}
-	return !superReadOnly
 }
 
 // clearHealthyRecoverySites clears recovery markers whose site is now

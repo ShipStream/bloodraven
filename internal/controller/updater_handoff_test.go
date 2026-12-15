@@ -574,10 +574,7 @@ func TestExecuteTargets_HandoffEndsWhenSourceLost(t *testing.T) {
 			opts := HandoffOptions{PreFenceCatchUp: 3 * time.Second, CatchUp: 3 * time.Second, PollInterval: time.Millisecond}
 
 			start := time.Now()
-			run := runHandoffWith(t, struct {
-				*unansweringSource
-				gtidReader
-			}{source, gtids}, candidate.Checker(), opts, 20*time.Millisecond)
+			run := runHandoffWith(t, &unansweringGTIDSource{source, gtids}, candidate.Checker(), opts, 20*time.Millisecond)
 			elapsed := time.Since(start)
 
 			if !errors.Is(run.err, errActivePrimaryLost) {
@@ -895,4 +892,29 @@ func TestExecuteHandoff_PreFencePhaseSharesOneBudget(t *testing.T) {
 	if slices.Contains(src.GetCalls(), "SetSuperReadOnly(ON)") {
 		t.Error("source fenced")
 	}
+}
+
+// The handoff's pinned source session reaches the wrappers' overrides, as
+// the pooled calls do.
+func (s *fencedGTIDSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}
+
+func (s *unansweringSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}
+
+func (s blockingKillSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}
+
+// unansweringGTIDSource is an unansweringSource whose GTID reads come from
+// another model; its pinned session reaches both.
+type unansweringGTIDSource struct {
+	*unansweringSource
+	gtidReader
+}
+
+func (s *unansweringGTIDSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
 }

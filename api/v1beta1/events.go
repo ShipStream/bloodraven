@@ -123,6 +123,25 @@ const (
 	// waits for. See [Fencing an old primary the operator cannot
 	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
 	EventFailoverAwaitingOldPrimaryFence = "FailoverAwaitingOldPrimaryFence"
+	// Emergency failover promoted past an old primary without a lease
+	// proof: a pod of the group may still run a sidecar without the
+	// operator lease (v1.10.0 or older), so the gate could not prove the
+	// old primary fenced and promoted at the legacy deadline, or on its
+	// pods' evidence alone. The message names both sites and the path
+	// (`early` or `deadline`). Let the ordered update hand the primary off
+	// to a current sidecar; `bloodraven_fence_gate_legacy_primary` shows
+	// the exposure beforehand. See [Fencing an old primary the operator
+	// cannot reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
+	EventFailoverLegacyOldPrimaryUnproven = "FailoverLegacyOldPrimaryUnproven"
+	// A sidecar template update is held: before it writes a Deployment
+	// whose sidecar lease, check interval or peer list changes, the
+	// operator records the longest fence timing a sidecar may still run
+	// (status.fenceGate.sidecarTiming), and that status write failed. The
+	// Deployment keeps its template until the write succeeds on a later
+	// reconcile; the message carries the error. See [Fencing an old primary
+	// the operator cannot
+	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
+	EventSidecarFenceTimingRecordFailed = "SidecarFenceTimingRecordFailed"
 	// Emergency failover blocked: the old primary's sidecar reports that it
 	// had to fence its MySQL and could neither set super_read_only nor kill
 	// mysqld. Promoting would leave two writable primaries, so the failover

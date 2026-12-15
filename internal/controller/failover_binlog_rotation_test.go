@@ -204,7 +204,7 @@ func TestRotateBinlog_CancelledCaller(t *testing.T) {
 // one that blocks until the clock bound both leave the emergency promotion
 // with its full statement sequence, the rotation before the clears.
 func TestPromote_RotationNeverStopsTheEmergencyPromotion(t *testing.T) {
-	want := []string{"WaitForRelayLogDrain", "StopReplica", "ResetReplicaAll", "GetGtidExecuted", "FlushBinaryLogs", "SetSuperReadOnly(OFF)", "SetReadOnly(OFF)"}
+	want := []string{"WaitForRelayLogDrain", "StopReplica", "ResetReplicaAll", "GetGtidExecuted", "FlushBinaryLogs", "SetSuperReadOnly(OFF)", "SetReadOnly(OFF)", "CheckReadOnly"}
 	t.Run("failing", func(t *testing.T) {
 		candidate := &trackingMock{readOnly: true, gtidExecuted: "uuid:1-9",
 			flushFn: func(context.Context) error { return errors.New("connection refused") }}

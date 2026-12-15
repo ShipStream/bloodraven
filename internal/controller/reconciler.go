@@ -539,6 +539,10 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// by the per-site loops below, so it is dropped here.
 	r.pruneRemovedSiteSelectorRefusals(&fg)
 
+	// The fence gate's timing ceiling, before any sidecar template is
+	// written.
+	r.maintainSidecarTiming(ctx, &fg)
+
 	// Reconcile per-site resources
 	storageSites := make([]v1beta1.SiteStorageStatus, 0, len(fg.Spec.Sites))
 	var storageRequeue, keyringRollRequeue time.Duration
@@ -586,6 +590,10 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 					// Refused, not retried: the next reconcile checks again
 					// without writing.
 					r.noteWorkloadSelector(&fg, "Deployment", deployName, mismatch)
+				} else if stderrors.Is(err, errSidecarTimingRecordFailed) {
+					// Logged and evented; the template is written once the
+					// ceiling is recorded.
+					keyringRollRequeue = minPositiveDuration(keyringRollRequeue, 10*time.Second)
 				} else if stderrors.Is(err, errRolloutHeld) {
 					// The site keeps its pods until the pacer admits the
 					// group; its status write wakes this reconcile.
@@ -2112,6 +2120,12 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		if running != nil {
 			return r.guardSiteRoll(ctx, fg, site.Name, running, deploy, write)
 		}
+		// A sidecar whose lease, check interval or peers change is not
+		// written until the fence timing ceiling covers both templates
+		// (sidecar_timing_ceiling.go).
+		if err := r.raiseSidecarTimingForTemplate(ctx, fg, site.Name, running, deploy); err != nil {
+			return err
+		}
 		return nil
 	}
 	mutate := func() error { return render(true) }
@@ -3009,6 +3023,7 @@ func CRConfigToTopologyConfig(fg *v1beta1.MysqlFailoverGroup) (TopologyConfig, e
 		}
 	}
 
+	ceiling, witnesses, legacy := fenceCeilingFromStatus(fg)
 	return TopologyConfig{
 		Namespace:              fg.Namespace,
 		Name:                   fg.Name,
@@ -3023,6 +3038,9 @@ func CRConfigToTopologyConfig(fg *v1beta1.MysqlFailoverGroup) (TopologyConfig, e
 		SitePriorities:         sitePriorities,
 		DragonflyEnabled:       dragonflyEnabled(fg),
 		SidecarFence:           sidecarFenceTiming(fg),
+		SidecarFenceCeiling:    ceiling,
+		WitnessSites:           witnesses,
+		LegacyPossible:         legacy,
 	}, nil
 }
 

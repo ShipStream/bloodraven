@@ -126,74 +126,110 @@ func (f *FailoverController) Execute(ctx context.Context, candidate mysql.Checke
 	return f.ExecuteWithOptions(ctx, candidate, oldPrimary, candidateSite, FailoverOptions{})
 }
 
-// ExecuteWithOptions performs an emergency failover: it fences the old
-// primary best effort, waits for the candidate to catch up with it when the
-// fence was answered, drains the candidate's relay log and promotes it.
+// ExecuteWithOptions performs an emergency failover: it publishes the
+// demotion of every old primary (opts.PublishDemotion), fences each one it
+// reaches on a pinned session, waits for the candidate to catch up with
+// every member that answered the fence, asks the fence gate, drains the
+// candidate's relay log, asks the gate again and promotes the candidate.
 //
-// When the old primary answers the fence it is still the only holder of
-// whatever it committed that the candidate has not received, so the
-// candidate must execute the old primary's whole fenced GTID_EXECUTED
-// before it is promoted (waitForEmergencyCatchUp, within opts.CatchUp). If
-// it does not, nothing is sent to the candidate and a
-// *CandidateNotCaughtUpError is returned; the old primary is made writable
-// again if it was writable before this fence (releaseFence) and left
-// fenced otherwise. An old primary that answers writable after its fence
-// failed refuses the failover too (*OldPrimaryNotFencedError).
+// The members are opts.OldPrimaries, or oldPrimary alone. A member the gate
+// already proved gone (its mysqld stopped) is sent nothing.
 //
-// When the old primary does not answer (the usual emergency, a dead
-// primary), or stops answering during the wait, nothing is waited for: the
-// candidate drains what it has and is promoted. Availability comes first
-// then, and what the candidate never received is reported by old-primary
-// recovery. opts.AllowDivergentOldPrimary skips the wait for a split-brain
-// winner, which can never contain the loser's writes.
+// When a member answers the fence it is still the only holder of whatever
+// it committed that the candidate has not received, so the candidate must
+// execute the member's whole fenced GTID_EXECUTED before it is promoted
+// (waitForEmergencyCatchUp, within opts.CatchUp), read on the member's
+// pinned session. If it does not, nothing is sent to the candidate and a
+// *CandidateNotCaughtUpError is returned; every member that was writable
+// before this fence is made writable again on the server it fenced
+// (releaseFence), the others stay fenced. A member that answers writable
+// after its fence failed refuses the failover too
+// (*OldPrimaryNotFencedError).
 //
-// Application connections on the old primary are killed only once it is
-// fenced: an unfenced primary would take them back, and an unreachable one
-// only costs another timeout.
+// The operator's own fence never skips the gate (plans/final.md D13): the
+// address may have reached a replacement pod, and the old pod may still
+// run. opts.OldPrimaryFenceGate is asked before the candidate is touched and
+// again after the drain, so a fence failure reported during the drain still
+// stops the promotion.
+//
+// When a member does not answer (the usual emergency, a dead primary), or
+// stops answering during the wait, nothing is waited for: availability
+// comes first, and what the candidate never received is reported by
+// old-primary recovery. opts.AllowDivergentOldPrimary skips the wait for a
+// split-brain winner, which can never contain the loser's writes.
+//
+// Application connections on a member are killed only once it is fenced,
+// on the fence's own connection: an unfenced primary would take them back.
 func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate mysql.Checker, oldPrimary mysql.Checker, candidateSite string, opts FailoverOptions) (string, error) {
 	opts = opts.withDefaults()
-	oldPrimaryFenced := false
-	if oldPrimary != nil && opts.OldPrimaryGone {
-		f.logger.Info("emergency failover: the old primary's mysqld is proven stopped; not contacting it",
-			"oldPrimary", opts.OldPrimarySite)
-		if opts.OldPrimaryFenceGate != nil {
-			p := opts.OldPrimaryFenceGate()
-			if !p.proven {
-				return "", &OldPrimaryFenceUnprovenError{OldPrimarySite: opts.OldPrimarySite, Reason: p.reason, Blocked: p.blocked, RetryAt: p.retryAt}
-			}
-			if !p.mysqldGone {
-				return "", &OldPrimaryRunningAgainError{OldPrimarySite: opts.OldPrimarySite}
-			}
+	members := opts.members(oldPrimary)
+	if opts.PublishDemotion != nil && len(members) > 0 {
+		opts.PublishDemotion()
+	}
+	var fenced []*fencedOldPrimary
+	defer func() {
+		for _, m := range fenced {
+			m.close()
 		}
-	} else if oldPrimary != nil {
-		wasWritable, fenced, err := f.fenceOldPrimary(ctx, oldPrimary, opts.OldPrimarySite)
+	}()
+	var gone []string
+	for _, m := range members {
+		if m.Checker == nil {
+			continue
+		}
+		if m.Gone {
+			f.logger.Info("emergency failover: the old primary's mysqld is proven stopped; not contacting it",
+				"oldPrimary", m.Site)
+			gone = append(gone, m.Site)
+			continue
+		}
+		res, err := f.fenceOldPrimaryPinned(ctx, m, opts)
 		if err != nil {
+			// Writable and not fenced: the failover is refused, and every
+			// member this attempt fenced that was writable before gets its
+			// writes back.
+			for _, other := range fenced {
+				if other.wasWritable {
+					_ = f.releaseMember(ctx, candidateSite, other, other.held, err, opts)
+				}
+			}
 			return "", err
 		}
-		oldPrimaryFenced = fenced
-		if fenced {
-			var killed int
-			if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
-				var err error
-				killed, err = oldPrimary.KillAppConnections(probeCtx)
-				return err
-			}); err != nil {
-				f.logger.Warn("failed to kill app connections on old primary", "error", err)
-			} else {
-				f.logger.Info("killed app connections on old primary", "count", killed)
-			}
+		if res.fenced {
+			fenced = append(fenced, res)
 		}
-		if fenced && !opts.AllowDivergentOldPrimary {
-			_, held, _, refusal := f.waitForEmergencyCatchUp(ctx, candidate, oldPrimary, candidateSite, opts)
+	}
+	if !opts.AllowDivergentOldPrimary {
+		for _, m := range fenced {
+			mopts := opts
+			mopts.OldPrimarySite = m.Site
+			_, held, _, refusal := f.waitForEmergencyCatchUp(ctx, candidate, m.sess, candidateSite, mopts)
 			if refusal != nil {
-				return "", f.refuseEmergencyFailover(ctx, candidateSite, oldPrimary, wasWritable, held, refusal, opts)
+				return "", f.refuseEmergencyFailover(ctx, candidateSite, m, fenced, held, refusal, opts)
 			}
 		}
-		if !fenced && opts.OldPrimaryFenceGate != nil {
-			if p := opts.OldPrimaryFenceGate(); !p.proven {
-				return "", &OldPrimaryFenceUnprovenError{OldPrimarySite: opts.OldPrimarySite, Reason: p.reason, Blocked: p.blocked, RetryAt: p.retryAt}
+	}
+	// Nothing is sent to the candidate unless the gate proves every member.
+	gate := func() error {
+		if opts.OldPrimaryFenceGate == nil || len(members) == 0 {
+			return nil
+		}
+		p := opts.OldPrimaryFenceGate()
+		if !p.proven {
+			return &OldPrimaryFenceUnprovenError{OldPrimarySite: firstOldPrimary(members), Reason: p.reason, Blocked: p.blocked, RetryAt: p.retryAt}
+		}
+		// A member left alone because its mysqld was proven stopped must
+		// not be promoted past once a newer report says it may run: it may
+		// hold transactions the catch-up gate would wait for.
+		for _, site := range gone {
+			if !p.gone(site) && !(len(members) == 1 && p.mysqldGone) {
+				return &OldPrimaryRunningAgainError{OldPrimarySite: site}
 			}
 		}
+		return nil
+	}
+	if err := gate(); err != nil {
+		return "", err
 	}
 
 	// On candidate: WaitForRelayLogDrain (30s timeout).
@@ -203,25 +239,32 @@ func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate m
 		f.logger.Info("relay log drain complete")
 	}
 
-	// Re-check the old-primary fence gate after relay-log drain so a
-	// concurrent FenceStateFailed report received during drain still aborts
-	// promotion before granting writes.
-	if oldPrimary != nil && !oldPrimaryFenced && opts.OldPrimaryFenceGate != nil {
-		p := opts.OldPrimaryFenceGate()
-		if !p.proven {
-			return "", &OldPrimaryFenceUnprovenError{OldPrimarySite: opts.OldPrimarySite, Reason: p.reason, Blocked: p.blocked, RetryAt: p.retryAt}
-		}
-		// An attempt that left the old primary alone because its mysqld
-		// was proven stopped must not promote once a newer report says it
-		// may run: the old primary may hold transactions the catch-up gate
-		// would wait for. The candidate was only drained.
-		if opts.OldPrimaryGone && !p.mysqldGone {
-			return "", &OldPrimaryRunningAgainError{OldPrimarySite: opts.OldPrimarySite}
-		}
+	// Re-check after the drain so a FenceStateFailed report received during
+	// it still aborts the promotion before writes are granted.
+	if err := gate(); err != nil {
+		return "", err
 	}
-
-	return f.promote(ctx, candidate, candidateSite)
+	return f.promote(ctx, candidate, candidateSite, opts.ObservePromoted)
 }
+
+// firstOldPrimary names the first member, for errors.
+func firstOldPrimary(members []OldPrimary) string {
+	if len(members) == 0 {
+		return ""
+	}
+	return members[0].Site
+}
+
+// PromotionUnconfirmedError is a promotion whose writes were sent but
+// whose confirmation read on the same pinned connection failed or still
+// answered read-only. The caller records no failover and decides again.
+type PromotionUnconfirmedError struct {
+	Site string
+	Err  error
+}
+
+func (e *PromotionUnconfirmedError) Error() string { return e.Err.Error() }
+func (e *PromotionUnconfirmedError) Unwrap() error { return e.Err }
 
 // promoteStage records how far promote got before it returned, so a caller
 // that can still undo the handoff knows what it is undoing.
@@ -244,11 +287,17 @@ const (
 )
 
 // promote turns a candidate into a writable primary for the emergency
-// path: STOP REPLICA, RESET REPLICA ALL, record GTID_EXECUTED, rotate the
-// binary log (best effort, rotateBinlog), clear
-// super_read_only, then read_only. Each statement takes any pooled
-// connection, and a failed GTID read is only logged: with the primary
-// gone, availability comes first.
+// path, all on one pinned connection to the candidate (plans/final.md
+// §4.3f): STOP REPLICA, RESET REPLICA ALL, read the server_uuid and
+// GTID_EXECUTED, rotate the binary log (best effort, rotateBinlog, on a
+// connection of its own), clear super_read_only, then read_only, and read
+// the server's identity back: the promotion is confirmed only when the
+// same connection answers writable, and that answer names the pod that
+// became the primary (observe; the operator's ActivePod). A connection
+// that breaks fails the attempt: the candidate restarted, or its address
+// now reaches another pod, and nothing proves the server made writable is
+// the one that was checked. A failed GTID read is only logged: with the
+// primary gone, availability comes first.
 //
 // The rotation sits after the GTID read and before the clears: the
 // candidate is read-only with no replication channel, so its executed set
@@ -268,42 +317,60 @@ const (
 //   - when the GTID read failed: the rotation is still sent and the
 //     returned set is empty, so the recorded promotion GTID says nothing
 //     about the file the rotation opened.
-//   - when the three statements do not meet one unchanged, read-only
-//     server. The GTID read and the clears take pooled connections and
-//     the rotation dials a connection of its own; all reach the candidate
-//     by the same address, and nothing proves they reach the same server
-//     (promoteVerified pins one connection for that reason; the rotation is
-//     off that connection there too). Nothing re-reads read_only between
-//     the GTID read and the rotation either: a candidate that is already
-//     writable, or one with read_only but not super_read_only and a
-//     privileged session writing, can commit in between, and the new file
-//     then starts past the recorded set. An already writable candidate is
-//     a path the operator takes by design: a split brain with no failover
-//     history, resolved by spec.splitBrainPolicy.sitePriorities, fences
-//     the other sites and runs this promotion on the preferred site, which
-//     is one of the writable ones.
-func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checker, candidateSite string) (string, error) {
-	if err := candidate.StopReplica(ctx); err != nil {
+//   - when the rotation's own connection reaches another server than the
+//     pinned one (it dials the same address), or the candidate is
+//     already writable: nothing re-reads read_only between the GTID read
+//     and the rotation, so a writable candidate can commit in between, and
+//     the new file then starts past the recorded set. An already writable
+//     candidate is a path the operator takes by design: a split brain with
+//     no failover history, resolved by spec.splitBrainPolicy.sitePriorities,
+//     fences the other sites and runs this promotion on the preferred site,
+//     which is one of the writable ones.
+func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checker, candidateSite string,
+	observe func(probe mysql.IdentityProbe, identified bool, start, end time.Time)) (string, error) {
+	sess, err := candidate.PinSession(ctx)
+	if err != nil {
 		return "", err
 	}
-	if err := candidate.ResetReplicaAll(ctx); err != nil {
+	defer func() { _ = sess.Close() }()
+	if err := sess.StopReplica(ctx); err != nil {
+		return "", err
+	}
+	if err := sess.ResetReplicaAll(ctx); err != nil {
 		return "", err
 	}
 	// Record GTID before promotion (high-water mark of replicated data).
-	promotionGtid, err := candidate.GetGtidExecuted(ctx)
+	var promotionGtid string
+	snap, err := sess.ReadGTIDSnapshot(ctx)
+	if errors.Is(err, mysql.ErrSessionUnsupported) {
+		snap.GtidExecuted, err = sess.GetGtidExecuted(ctx)
+	}
 	if err != nil {
 		f.logger.Warn("failed to record promotion GTID", "error", err)
+	} else {
+		promotionGtid = snap.GtidExecuted
 	}
 	f.rotateBinlog(ctx, candidate, candidateSite, promotionRotation)
 	if f.simYield != nil {
 		f.simYield(YieldPromotionMidForSim + ":" + candidateSite)
 	}
 	// Clear super_read_only (may have been set by sidecar fencing or previous state).
-	if err := candidate.SetSuperReadOnly(ctx, false); err != nil {
+	if err := sess.SetSuperReadOnly(ctx, false); err != nil {
 		return "", err
 	}
-	if err := candidate.SetReadOnly(ctx, false); err != nil {
+	if err := sess.SetReadOnly(ctx, false); err != nil {
 		return "", err
+	}
+	start := f.clk().Now()
+	id, err := probeSessionIdentity(ctx, sess)
+	if err != nil {
+		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("confirm writable on %q: %w", candidateSite, err)}
+	}
+	if !id.probe.Writable() {
+		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("site %q still read_only after promotion", candidateSite)}
+	}
+	if observe != nil {
+		observe(id.probe, id.identified, start, f.clk().Now())
 	}
 	f.logger.Info("failover complete", "promotedSite", candidateSite, "promotionGtid", promotionGtid)
 	return promotionGtid, nil

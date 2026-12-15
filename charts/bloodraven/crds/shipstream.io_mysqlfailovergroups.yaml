@@ -7974,6 +7974,146 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+              fenceGate:
+                description: |-
+                  FenceGate is the operator's durable record for the emergency
+                  failover's fence gate and the primary re-assert: the last unique
+                  writable primary pod, the longest fence timing a sidecar of the group
+                  may still run, and the pods whose sidecar reported a fence failure.
+                  Durable: losing lastPrimary leaves a self-fenced primary for a human
+                  after an operator outage; losing sidecarTiming lets a restarted
+                  operator wait a shorter lease than a running sidecar holds; losing a
+                  fence failure lets a failover promote past a writable old primary.
+                properties:
+                  lastPrimary:
+                    description: |-
+                      LastPrimary is the last pod the operator saw as the group's unique
+                      writable primary. NoPrimary never clears it. Written by the topology
+                      merge.
+                    properties:
+                      observedAt:
+                        description: |-
+                          ObservedAt is when the operator last saw that pod writable as the
+                          unique primary.
+                        format: date-time
+                        type: string
+                      pod:
+                        description: |-
+                          Pod is the primary's pod (its MySQL @@hostname). Empty when the
+                          hostname did not name one pod.
+                        maxLength: 253
+                        type: string
+                      site:
+                        description: Site is the primary's site.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                    required:
+                    - observedAt
+                    - site
+                    type: object
+                  sidecarTiming:
+                    description: |-
+                      SidecarTiming is the longest fence timing, and the narrowest peer
+                      set, a sidecar of the group may still run. Written by the group
+                      reconciler only, before it writes a sidecar template that changes
+                      them.
+                    properties:
+                      leaseTimeout:
+                        description: LeaseTimeout is the longest operator lease a
+                          sidecar may run with.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: fenceGate.sidecarTiming.leaseTimeout must be between
+                            0s and 10m
+                          rule: duration(self) >= duration('0s') && duration(self)
+                            <= duration('10m')
+                      legacyPossible:
+                        description: |-
+                          LegacyPossible is true while a pod of the group may still run a
+                          sidecar without the operator lease (v1.10.0 or older). While it is
+                          true the lease rule and the unheard-pod bound never prove an old
+                          primary fenced: an emergency failover past it is promoted at the
+                          legacy deadline and labelled unproven.
+                        type: boolean
+                      peerCheckInterval:
+                        description: |-
+                          PeerCheckInterval is the longest peer check interval a sidecar may
+                          run with.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: fenceGate.sidecarTiming.peerCheckInterval must
+                            be between 0s and 1m
+                          rule: duration(self) >= duration('0s') && duration(self)
+                            <= duration('1m')
+                      peers:
+                        description: Peers is the most peer sidecars a sidecar may
+                          ping.
+                        format: int32
+                        maximum: 15
+                        minimum: 0
+                        type: integer
+                      settledSpecHash:
+                        description: |-
+                          SettledSpecHash is the spec hash every pod of the group ran when the
+                          record was last lowered to the spec. Empty while a rollout that
+                          changes the timing runs.
+                        type: string
+                      updatedAt:
+                        description: UpdatedAt is when the record last changed.
+                        format: date-time
+                        type: string
+                      witnessSites:
+                        description: |-
+                          WitnessSites are the sites every sidecar template that may still run
+                          pings. Only their sidecars can vouch that an old primary's lease is
+                          no longer extended by a peer's attestation.
+                        items:
+                          type: string
+                        maxItems: 16
+                        type: array
+                    required:
+                    - leaseTimeout
+                    - peerCheckInterval
+                    - peers
+                    - updatedAt
+                    type: object
+                  unresolvedFenceFailures:
+                    description: |-
+                      UnresolvedFenceFailures are pods whose sidecar reported that it could
+                      neither set super_read_only nor kill mysqld, with no later proof of
+                      the same pod. Each blocks every emergency promotion past its site.
+                      Written by the topology merge; cleared by a later proof of the pod, or
+                      by an administrator who confirmed the pod's mysqld is gone.
+                    items:
+                      description: |-
+                        PodFenceFailure is a pod whose sidecar reported that it could neither
+                        set super_read_only nor kill mysqld.
+                      properties:
+                        pod:
+                          description: Pod is the pod's name.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        reportedAt:
+                          description: ReportedAt is when the failure was last reported.
+                          format: date-time
+                          type: string
+                        site:
+                          description: Site is the pod's site.
+                          maxLength: 63
+                          minLength: 1
+                          type: string
+                      required:
+                      - pod
+                      - reportedAt
+                      - site
+                      type: object
+                    maxItems: 32
+                    type: array
+                type: object
               lastBackupTime:
                 description: |-
                   LastBackupTime is the completion time of the most recent successful
@@ -18391,6 +18531,146 @@ spec:
                     x-kubernetes-list-map-keys:
                     - name
                     x-kubernetes-list-type: map
+                type: object
+              fenceGate:
+                description: |-
+                  FenceGate is the operator's durable record for the emergency
+                  failover's fence gate and the primary re-assert: the last unique
+                  writable primary pod, the longest fence timing a sidecar of the group
+                  may still run, and the pods whose sidecar reported a fence failure.
+                  Durable: losing lastPrimary leaves a self-fenced primary for a human
+                  after an operator outage; losing sidecarTiming lets a restarted
+                  operator wait a shorter lease than a running sidecar holds; losing a
+                  fence failure lets a failover promote past a writable old primary.
+                properties:
+                  lastPrimary:
+                    description: |-
+                      LastPrimary is the last pod the operator saw as the group's unique
+                      writable primary. NoPrimary never clears it. Written by the topology
+                      merge.
+                    properties:
+                      observedAt:
+                        description: |-
+                          ObservedAt is when the operator last saw that pod writable as the
+                          unique primary.
+                        format: date-time
+                        type: string
+                      pod:
+                        description: |-
+                          Pod is the primary's pod (its MySQL @@hostname). Empty when the
+                          hostname did not name one pod.
+                        maxLength: 253
+                        type: string
+                      site:
+                        description: Site is the primary's site.
+                        maxLength: 63
+                        minLength: 1
+                        type: string
+                    required:
+                    - observedAt
+                    - site
+                    type: object
+                  sidecarTiming:
+                    description: |-
+                      SidecarTiming is the longest fence timing, and the narrowest peer
+                      set, a sidecar of the group may still run. Written by the group
+                      reconciler only, before it writes a sidecar template that changes
+                      them.
+                    properties:
+                      leaseTimeout:
+                        description: LeaseTimeout is the longest operator lease a
+                          sidecar may run with.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: fenceGate.sidecarTiming.leaseTimeout must be between
+                            0s and 10m
+                          rule: duration(self) >= duration('0s') && duration(self)
+                            <= duration('10m')
+                      legacyPossible:
+                        description: |-
+                          LegacyPossible is true while a pod of the group may still run a
+                          sidecar without the operator lease (v1.10.0 or older). While it is
+                          true the lease rule and the unheard-pod bound never prove an old
+                          primary fenced: an emergency failover past it is promoted at the
+                          legacy deadline and labelled unproven.
+                        type: boolean
+                      peerCheckInterval:
+                        description: |-
+                          PeerCheckInterval is the longest peer check interval a sidecar may
+                          run with.
+                        maxLength: 64
+                        type: string
+                        x-kubernetes-validations:
+                        - message: fenceGate.sidecarTiming.peerCheckInterval must
+                            be between 0s and 1m
+                          rule: duration(self) >= duration('0s') && duration(self)
+                            <= duration('1m')
+                      peers:
+                        description: Peers is the most peer sidecars a sidecar may
+                          ping.
+                        format: int32
+                        maximum: 15
+                        minimum: 0
+                        type: integer
+                      settledSpecHash:
+                        description: |-
+                          SettledSpecHash is the spec hash every pod of the group ran when the
+                          record was last lowered to the spec. Empty while a rollout that
+                          changes the timing runs.
+                        type: string
+                      updatedAt:
+                        description: UpdatedAt is when the record last changed.
+                        format: date-time
+                        type: string
+                      witnessSites:
+                        description: |-
+                          WitnessSites are the sites every sidecar template that may still run
+                          pings. Only their sidecars can vouch that an old primary's lease is
+                          no longer extended by a peer's attestation.
+                        items:
+                          type: string
+                        maxItems: 16
+                        type: array
+                    required:
+                    - leaseTimeout
+                    - peerCheckInterval
+                    - peers
+                    - updatedAt
+                    type: object
+                  unresolvedFenceFailures:
+                    description: |-
+                      UnresolvedFenceFailures are pods whose sidecar reported that it could
+                      neither set super_read_only nor kill mysqld, with no later proof of
+                      the same pod. Each blocks every emergency promotion past its site.
+                      Written by the topology merge; cleared by a later proof of the pod, or
+                      by an administrator who confirmed the pod's mysqld is gone.
+                    items:
+                      description: |-
+                        PodFenceFailure is a pod whose sidecar reported that it could neither
+                        set super_read_only nor kill mysqld.
+                      properties:
+                        pod:
+                          description: Pod is the pod's name.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        reportedAt:
+                          description: ReportedAt is when the failure was last reported.
+                          format: date-time
+                          type: string
+                        site:
+                          description: Site is the pod's site.
+                          maxLength: 63
+                          minLength: 1
+                          type: string
+                      required:
+                      - pod
+                      - reportedAt
+                      - site
+                      type: object
+                    maxItems: 32
+                    type: array
                 type: object
               lastBackupTime:
                 description: |-

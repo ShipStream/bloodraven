@@ -38,6 +38,12 @@ type Session interface {
 	// ChangeReplicationSource issues the statement
 	// Checker.ChangeReplicationSource issues.
 	ChangeReplicationSource(ctx context.Context, opts ReplicationSourceOpts) error
+	// ProbeIdentity reads @@global.read_only, @@global.super_read_only and
+	// @@hostname in one statement (identity.go).
+	ProbeIdentity(ctx context.Context) (IdentityProbe, error)
+	// KillAppSessions ends the server's application sessions, listing and
+	// killing them on this session's connection (session_kill.go).
+	KillAppSessions(ctx context.Context) (int, error)
 	// Close releases the connection. It does not change server state.
 	Close() error
 }

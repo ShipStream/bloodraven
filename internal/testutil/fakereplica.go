@@ -57,6 +57,8 @@ type FakeReplicaState struct {
 	SuperReadOnly    bool
 	// ServerUUID is reported as @@server_uuid.
 	ServerUUID string
+	// Hostname is reported as @@hostname (the pod's name).
+	Hostname string
 	// SourceUUID is reported as Source_UUID: the server_uuid of the source
 	// the receiver last connected to.
 	SourceUUID string
@@ -318,6 +320,15 @@ func (c *fakeReplicaConn) QueryContext(_ context.Context, query string, args []d
 			v = 1
 		}
 		return &fakeRows{cols: []string{"@@super_read_only"}, rows: [][]driver.Value{{v}}}, nil
+	case "SELECT @@global.read_only, @@global.super_read_only, @@hostname":
+		ro, sro := int64(0), int64(0)
+		if s.ReadOnly {
+			ro = 1
+		}
+		if s.SuperReadOnly {
+			sro = 1
+		}
+		return &fakeRows{cols: []string{"@@global.read_only", "@@global.super_read_only", "@@hostname"}, rows: [][]driver.Value{{ro, sro, s.Hostname}}}, nil
 	}
 	return nil, fmt.Errorf("fake replica: query not modelled: %q", query)
 }

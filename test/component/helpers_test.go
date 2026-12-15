@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -38,6 +39,11 @@ import (
 type mockMySQL struct {
 	mu       sync.Mutex
 	readOnly bool
+	// hostname is the pod the server runs in (@@hostname), which the
+	// operator's identity probe reads; replacePod gives the new server
+	// another. "" when the mock cannot identify its server: the operator
+	// then keeps its plain read_only probe.
+	hostname string
 	err      error
 	promoted bool
 
@@ -261,6 +267,40 @@ func (m *mockMySQL) HasUserSchemas(_ context.Context) (bool, error) {
 
 func (m *mockMySQL) CheckReadOnly(_ context.Context) (bool, error) { return m.checkReadOnly(nil) }
 
+// ProbeIdentity is the operator's identity probe: read_only,
+// super_read_only and the pod in one statement. A pooled probe counts as
+// a CheckReadOnly (failNextCalls, blockOn and the counters keep their
+// meaning); a pinned one is its own statement, "ProbeIdentity". A mock
+// without a hostname cannot identify its server.
+func (m *mockMySQL) ProbeIdentity(_ context.Context) (mysql.IdentityProbe, error) {
+	return m.probeIdentity(nil)
+}
+
+func (m *mockMySQL) probeIdentity(pin *int) (p mysql.IdentityProbe, err error) {
+	m.mu.Lock()
+	host := m.hostname
+	m.mu.Unlock()
+	if host == "" {
+		return p, mysql.ErrSessionUnsupported
+	}
+	name := "CheckReadOnly"
+	if pin != nil {
+		name = "ProbeIdentity"
+	}
+	err = m.stmt(name, pin, func() error {
+		p = mysql.IdentityProbe{ReadOnly: m.readOnly || m.superReadOnly, SuperReadOnly: m.superReadOnly, Hostname: m.hostname}
+		return m.err
+	})
+	return p, err
+}
+
+// podName is the server's current pod.
+func (m *mockMySQL) podName() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hostname
+}
+
 func (m *mockMySQL) checkReadOnly(pin *int) (ro bool, err error) {
 	err = m.stmt("CheckReadOnly", pin, func() error {
 		ro = m.readOnly
@@ -305,7 +345,11 @@ func (m *mockMySQL) setSuperReadOnly(pin *int, on bool) error {
 }
 
 func (m *mockMySQL) KillAppConnections(_ context.Context) (killed int, err error) {
-	err = m.stmt("KillAppConnections", nil, func() error {
+	return m.killAppConnections(nil)
+}
+
+func (m *mockMySQL) killAppConnections(pin *int) (killed int, err error) {
+	err = m.stmt("KillAppConnections", pin, func() error {
 		if m.err != nil {
 			return m.err
 		}
@@ -626,6 +670,9 @@ type podReplacement struct {
 	gtidExecuted *string
 	// noChannel boots with no replication channel configured.
 	noChannel bool
+	// hostname is the new pod's name; "" derives one from the current
+	// (a replacement is always another pod).
+	hostname string
 }
 
 // replacePod replaces the server behind the address: a new incarnation
@@ -638,6 +685,12 @@ func (m *mockMySQL) replacePod(p podReplacement) {
 	m.err = nil
 	m.readOnly = true
 	m.superReadOnly = false
+	switch {
+	case p.hostname != "":
+		m.hostname = p.hostname
+	case m.hostname != "":
+		m.hostname = fmt.Sprintf("%s-r%d", strings.SplitN(m.hostname, "-r", 2)[0], m.incarnation)
+	}
 	if p.serverUUID != "" {
 		m.serverUUID = p.serverUUID
 	}
@@ -820,6 +873,22 @@ func (s *mockSession) ChangeReplicationSource(_ context.Context, opts mysql.Repl
 		return err
 	}
 	return s.m.changeSource(pin, opts)
+}
+
+func (s *mockSession) ProbeIdentity(context.Context) (mysql.IdentityProbe, error) {
+	pin, err := s.pin()
+	if err != nil {
+		return mysql.IdentityProbe{}, err
+	}
+	return s.m.probeIdentity(pin)
+}
+
+func (s *mockSession) KillAppSessions(context.Context) (int, error) {
+	pin, err := s.pin()
+	if err != nil {
+		return 0, err
+	}
+	return s.m.killAppConnections(pin)
 }
 
 // Close releases the connection; later calls fail.

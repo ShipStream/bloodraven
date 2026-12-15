@@ -697,7 +697,10 @@ func newAuxMuxWithLogger(runner *controller.TopologyManagerRunner, hub *platform
 		}
 		answer, found := runner.SidecarActiveSite(nn, report)
 		if !found {
-			if len(runner.AllStatuses()) == 0 {
+			// No manager, or a stopped one (replaced or retired while the
+			// request was served): nothing answers for the group now, and a
+			// stale manager's view must not reach a sidecar.
+			if len(runner.AllStatuses()) == 0 || runner.ManagesGroup(nn) {
 				// Close the keep-alive connection so sidecars do not stay
 				// pinned to a non-leader replica behind the aux Service.
 				rw.Header().Set("Connection", "close")

@@ -40,8 +40,14 @@ const (
 // FailoverOptions adjusts one emergency failover (ExecuteWithOptions).
 // Zero values use the defaults.
 type FailoverOptions struct {
-	// OldPrimarySite names the old primary in log lines and errors.
+	// OldPrimarySite names the old primary in log lines and errors when
+	// OldPrimaries is empty.
 	OldPrimarySite string
+	// OldPrimaries are the members of the emergency failover's demotion
+	// set (old_primary_set.go), in catch-up precedence. When empty, the
+	// oldPrimary argument with OldPrimarySite and OldPrimaryGone is the one
+	// member.
+	OldPrimaries []OldPrimary
 	// AllowDivergentOldPrimary skips the catch-up gate. Only split-brain
 	// auto-resolution sets it: both sides accepted writes, so the winner
 	// can never contain the loser's set, and
@@ -55,22 +61,58 @@ type FailoverOptions struct {
 	// OldPrimaryLossWindow is how long the fenced old primary may fail its
 	// probes before the gate stops waiting for it.
 	OldPrimaryLossWindow time.Duration
-	// OldPrimaryFenceGate, when set, is asked before the candidate is
-	// touched when the old primary's fence could not be confirmed (it did
-	// not answer). Unless it proves the old primary fenced, nothing is
-	// sent to the candidate and an *OldPrimaryFenceUnprovenError is
-	// returned. See old_primary_fence.go.
+	// PublishDemotion, when set, publishes the demotion of every member
+	// before any fence write (plans/final.md D13): a member's sidecar then
+	// learns it is demoted whatever the operator's own fence does.
+	PublishDemotion func()
+	// OldPrimaryFenceGate, when set, is the fence gate's verdict over every
+	// member. It is asked before the candidate is touched and again after
+	// the relay-log drain, whether or not the operator's own fence of a
+	// member was confirmed: that fence may have landed on a replacement
+	// pod. Unless it proves every member fenced, nothing is sent to the
+	// candidate and an *OldPrimaryFenceUnprovenError is returned. See
+	// old_primary_fence.go.
 	OldPrimaryFenceGate func() fenceProof
-	// BeforeOldPrimaryRelease runs before a refused failover gives the old
-	// primary its writes back.
-	BeforeOldPrimaryRelease func()
+	// ObserveOldPrimary receives each identity read of a member on its
+	// pinned session: the fence gate's SQL census.
+	ObserveOldPrimary func(site string, probe mysql.IdentityProbe, start, end time.Time)
+	// ObservePromoted receives the promotion's confirmation read: the
+	// candidate's identity once it answers writable on the promotion's
+	// pinned connection (identified false when the session cannot tell
+	// its pod).
+	ObservePromoted func(probe mysql.IdentityProbe, identified bool, start, end time.Time)
+	// BeforeOldPrimaryRelease runs before a refused failover gives a
+	// member its writes back, once the release found the server it fenced.
+	BeforeOldPrimaryRelease func(site string)
 	// OldPrimaryGone: the fence gate already proved, before this attempt,
 	// that no mysqld of the old primary's site runs (every pod terminated,
 	// killed or absent). Nothing is sent to the old primary: no probe,
 	// fence write, connection kill or catch-up, each of which could only
 	// wait out its timeout. OldPrimaryFenceGate is still asked before the
-	// candidate is touched and again after the relay-log drain.
+	// candidate is touched and again after the relay-log drain. With
+	// OldPrimaries, each member carries its own Gone.
 	OldPrimaryGone bool
+}
+
+// OldPrimary is one member of an emergency failover's demotion set.
+type OldPrimary struct {
+	Site    string
+	Checker mysql.Checker
+	// Gone: the fence gate proved, before this attempt, that no mysqld of
+	// the site runs; the failover sends it nothing.
+	Gone bool
+}
+
+// members returns the failover's old primaries: opts.OldPrimaries, or the
+// single oldPrimary.
+func (o FailoverOptions) members(oldPrimary mysql.Checker) []OldPrimary {
+	if len(o.OldPrimaries) > 0 {
+		return o.OldPrimaries
+	}
+	if oldPrimary == nil {
+		return nil
+	}
+	return []OldPrimary{{Site: o.OldPrimarySite, Checker: oldPrimary, Gone: o.OldPrimaryGone}}
 }
 
 // OldPrimaryFenceUnprovenError is an emergency failover held back because
@@ -206,46 +248,226 @@ func (f *FailoverController) sleepCatchUp(ctx context.Context, d time.Duration) 
 	}
 }
 
-// fenceOldPrimary is the emergency path's fence. It reports whether the old
-// primary answered writable before it (what an aborted attempt may give
-// back) and whether it is fenced now. A fence that returns an error is
-// checked with one more probe when the old primary answered the first one,
-// because the statement may have applied (a timeout) or been blocked on a
-// live server: read-only now counts as fenced, and writable now refuses the
-// failover (OldPrimaryNotFencedError). A probe that fails says the old
-// primary is unreachable, and the promotion goes ahead without waiting.
-func (f *FailoverController) fenceOldPrimary(ctx context.Context, oldPrimary mysql.Checker, oldPrimarySite string) (wasWritable, fenced bool, err error) {
-	var readOnly bool
-	probeErr := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
-		var err error
-		readOnly, err = oldPrimary.CheckReadOnly(probeCtx)
-		return err
+// sessionIdentity is what a pinned session read of a server's identity
+// gave: its flags, its pod (hostname, "" when the session cannot identify
+// the server: a test fake or the simulation) and its server_uuid ("" when
+// not read).
+type sessionIdentity struct {
+	probe      mysql.IdentityProbe
+	identified bool
+	// sroKnown: super_read_only was read (always with identified); a fake
+	// session without that read reports read_only alone.
+	sroKnown   bool
+	serverUUID string
+}
+
+// probeSessionIdentity reads the server's flags and hostname on sess in
+// one statement. A session that cannot identify its server
+// (mysql.ErrSessionUnsupported) falls back to its read_only and
+// super_read_only reads on the same session: the server is the pinned one,
+// only its pod is unknown.
+func probeSessionIdentity(ctx context.Context, sess mysql.Session) (sessionIdentity, error) {
+	var id sessionIdentity
+	err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		p, err := sess.ProbeIdentity(probeCtx)
+		if err == nil {
+			id.probe, id.identified, id.sroKnown = p, true, true
+			return nil
+		}
+		if !errors.Is(err, mysql.ErrSessionUnsupported) {
+			return err
+		}
+		ro, err := sess.CheckReadOnly(probeCtx)
+		if err != nil {
+			return err
+		}
+		sro, err := sess.CheckSuperReadOnly(probeCtx)
+		switch {
+		case errors.Is(err, mysql.ErrSessionUnsupported):
+			sro = false
+		case err != nil:
+			return err
+		default:
+			id.sroKnown = true
+		}
+		id.probe = mysql.IdentityProbe{ReadOnly: ro || sro, SuperReadOnly: sro}
+		return nil
 	})
-	wasWritable = probeErr == nil && !readOnly
-	fenceErr := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
-		return oldPrimary.SetSuperReadOnly(probeCtx, true)
-	})
-	if fenceErr == nil {
-		f.logger.Info("fenced old primary with super_read_only=ON")
-		return wasWritable, true, nil
+	return id, err
+}
+
+// sameServer reports whether b is the server a identified: the same pod
+// and, when both were read, the same server_uuid. Two unidentified reads
+// (a session that cannot tell) are taken as the same server: the session
+// was pinned to one.
+func sameServer(a, b sessionIdentity) bool {
+	if a.identified != b.identified {
+		return false
 	}
-	f.logger.Warn("failed to fence old primary (may be unreachable)", "error", fenceErr)
+	if a.identified && a.probe.Hostname != b.probe.Hostname {
+		return false
+	}
+	if a.serverUUID != "" && b.serverUUID != "" && a.serverUUID != b.serverUUID {
+		return false
+	}
+	return true
+}
+
+// fencedOldPrimary is one member the attempt's own fence reached: its
+// pinned session (kept for the catch-up's reads), what it was before the
+// fence, and the server it fenced.
+type fencedOldPrimary struct {
+	OldPrimary
+	sess        mysql.Session
+	wasWritable bool
+	fenced      bool
+	id          sessionIdentity
+	// held is the member's GTID set at the fence, the set a release
+	// requires it still holds.
+	held mysql.GTIDSet
+}
+
+func (m *fencedOldPrimary) close() {
+	if m.sess != nil {
+		_ = m.sess.Close()
+		m.sess = nil
+	}
+}
+
+// fenceOldPrimaryPinned is the emergency path's fence of one member, all on
+// one pinned session so every step reaches the same server (plans/final.md
+// §4.3e):
+//
+//  1. identify the server (flags and @@hostname) and read its GTID set;
+//  2. SET super_read_only=ON;
+//  3. read the identity back: the member is fenced only when the same
+//     server answers super_read_only=1;
+//  4. kill its application sessions on that connection.
+//
+// A failed pin or identity read means not fenced: the fence gate decides.
+// A fence that returns an error is read back too, because the statement
+// may have applied (a timeout) or been blocked on a live server: the same
+// server answering writable refuses the failover (OldPrimaryNotFencedError);
+// read_only without super_read_only (what mysqld boots with) is not fenced.
+// The member's session stays open in the result for the catch-up's reads.
+func (f *FailoverController) fenceOldPrimaryPinned(ctx context.Context, m OldPrimary, opts FailoverOptions) (*fencedOldPrimary, error) {
+	res := &fencedOldPrimary{OldPrimary: m}
+	observe := func(id sessionIdentity, start time.Time) {
+		if opts.ObserveOldPrimary != nil && id.identified {
+			opts.ObserveOldPrimary(m.Site, id.probe, start, f.clk().Now())
+		}
+	}
+	err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		sess, err := m.Checker.PinSession(probeCtx)
+		if err != nil {
+			return err
+		}
+		res.sess = sess
+		return nil
+	})
+	if err != nil {
+		f.logger.Warn("failed to fence old primary (may be unreachable)", "oldPrimary", m.Site, "error", err)
+		return res, nil
+	}
+	start := f.clk().Now()
+	before, probeErr := probeSessionIdentity(ctx, res.sess)
 	if probeErr != nil {
-		return wasWritable, false, nil
+		// Unknown: the fence is still sent, best effort (a hung server
+		// may take it when it resumes); only a read-back proves it.
+		before = sessionIdentity{}
+	} else {
+		observe(before, start)
 	}
+	res.wasWritable = probeErr == nil && before.probe.Writable()
+	if probeErr == nil {
+		_ = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+			snap, err := res.sess.ReadGTIDSnapshot(probeCtx)
+			if err == nil {
+				before.serverUUID = snap.ServerUUID
+				if set, perr := mysql.ParseGTIDSet(snap.GtidExecuted); perr == nil {
+					res.held = set
+				}
+			}
+			return err
+		})
+	}
+	// Sent even when the server already answers super_read_only=1: the
+	// write is idempotent, and it is this attempt's own fence.
+	fenceErr := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		return res.sess.SetSuperReadOnly(probeCtx, true)
+	})
+	if probeErr != nil {
+		// The server never answered the identity read: whatever the fence
+		// did, nothing here says which server took it.
+		f.logger.Warn("failed to fence old primary (may be unreachable)", "oldPrimary", m.Site, "error", errors.Join(probeErr, fenceErr))
+		res.close()
+		return res, nil
+	}
+	start = f.clk().Now()
+	after, err := probeSessionIdentity(ctx, res.sess)
+	if err != nil {
+		f.logger.Warn("failed to fence old primary (may be unreachable)", "oldPrimary", m.Site, "error", errors.Join(fenceErr, err))
+		res.close()
+		return res, nil
+	}
+	after.serverUUID = before.serverUUID
+	observe(after, start)
+	if !after.sroKnown && after.probe.ReadOnly {
+		// A session that cannot read super_read_only (a test fake): it
+		// cannot tell the fence from the read_only mysqld boots with, so
+		// a read-only answer after the fence counts as the fence, as it
+		// did before identity reads existed. A real session always reads
+		// super_read_only.
+		after.probe.SuperReadOnly = true
+	}
+	if !after.identified && fenceErr == nil {
+		// A session that cannot identify its server (a test fake, the
+		// simulation): the fence succeeded on the pinned server, which is
+		// all such a session can say, as before identity reads existed.
+		after.probe.SuperReadOnly, after.probe.ReadOnly = true, true
+	}
+	switch {
+	case !sameServer(before, after):
+		f.logger.Warn("failed to fence old primary (may be unreachable)", "oldPrimary", m.Site,
+			"error", fmt.Errorf("the session reached pod %q, then %q", before.probe.Hostname, after.probe.Hostname))
+		res.close()
+		return res, nil
+	case after.probe.Writable() && fenceErr != nil:
+		res.close()
+		return res, &OldPrimaryNotFencedError{OldPrimarySite: m.Site, Err: fenceErr}
+	case !after.probe.SuperReadOnly:
+		cause := fenceErr
+		if cause == nil {
+			cause = errors.New("super_read_only did not read back ON")
+		}
+		f.logger.Warn("failed to fence old primary (may be unreachable)", "oldPrimary", m.Site, "error", cause)
+		if after.probe.Writable() {
+			res.close()
+			return res, &OldPrimaryNotFencedError{OldPrimarySite: m.Site, Err: cause}
+		}
+		res.close()
+		return res, nil
+	}
+	res.fenced, res.id = true, after
+	f.logger.Info("fenced old primary with super_read_only=ON", "oldPrimary", m.Site, "pod", after.probe.Hostname)
+	var killed int
 	if err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
 		var err error
-		readOnly, err = oldPrimary.CheckReadOnly(probeCtx)
+		killed, err = res.sess.KillAppSessions(probeCtx)
 		return err
 	}); err != nil {
-		return wasWritable, false, nil
+		f.logger.Warn("failed to kill app connections on old primary", "oldPrimary", m.Site, "error", err)
+	} else {
+		f.logger.Info("killed app connections on old primary", "oldPrimary", m.Site, "count", killed)
 	}
-	if !readOnly {
-		return wasWritable, false, &OldPrimaryNotFencedError{OldPrimarySite: oldPrimarySite, Err: fenceErr}
-	}
-	f.logger.Warn("emergency failover: old primary answers read-only after its fence failed; treating it as fenced",
-		"oldPrimary", oldPrimarySite, "error", fenceErr)
-	return wasWritable, true, nil
+	return res, nil
+}
+
+// catchUpSource is what the catch-up gate reads of a fenced old primary:
+// a pooled Checker, or the member's pinned session.
+type catchUpSource interface {
+	GetGtidExecuted(ctx context.Context) (string, error)
+	CheckReadOnly(ctx context.Context) (bool, error)
 }
 
 // catchUpOutcome is how the emergency catch-up gate ended without a refusal.
@@ -275,7 +497,7 @@ type catchUpRefusal struct {
 // recovers by itself. It ends without a refusal when the old primary stops
 // answering for opts.OldPrimaryLossWindow. The budget is measured on the
 // controller's clock and, as a backstop, on a real-time context.
-func (f *FailoverController) waitForEmergencyCatchUp(ctx context.Context, candidate, oldPrimary mysql.Checker, candidateSite string, opts FailoverOptions) (string, mysql.GTIDSet, catchUpOutcome, *catchUpRefusal) {
+func (f *FailoverController) waitForEmergencyCatchUp(ctx context.Context, candidate mysql.Checker, oldPrimary catchUpSource, candidateSite string, opts FailoverOptions) (string, mysql.GTIDSet, catchUpOutcome, *catchUpRefusal) {
 	clk := f.clk()
 	start := clk.Now()
 	waitCtx, cancel := context.WithTimeout(ctx, opts.CatchUp)
@@ -396,13 +618,15 @@ func (f *FailoverController) waitForEmergencyCatchUp(ctx context.Context, candid
 		opts.CatchUp, missing.TransactionCount(), truncateGtidHint(missing.String())))
 }
 
-// refuseEmergencyFailover gives the old primary back the writes this
-// failover's fence took, if it had them (releaseFence), and builds the
-// refusal. A site that was read-only before the fence keeps it.
-func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candidateSite string, oldPrimary mysql.Checker, wasWritable bool, held mysql.GTIDSet, r *catchUpRefusal, opts FailoverOptions) error {
+// refuseEmergencyFailover gives every member back the writes this
+// failover's fence took, if it had them (releaseFence, on the server it
+// fenced), and builds the refusal of refused's catch-up. A member that was
+// read-only before the fence keeps it.
+func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candidateSite string, refused *fencedOldPrimary, fenced []*fencedOldPrimary,
+	held mysql.GTIDSet, r *catchUpRefusal, opts FailoverOptions) error {
 	e := &CandidateNotCaughtUpError{
 		Candidate:           candidateSite,
-		OldPrimarySite:      opts.OldPrimarySite,
+		OldPrimarySite:      refused.Site,
 		MissingTransactions: r.missing.TransactionCount(),
 		Waited:              r.waited,
 		Reason:              r.reason,
@@ -411,19 +635,23 @@ func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candid
 		e.MissingGtid = truncateGtidSet(r.missing.String())
 	}
 	cause := errors.New(r.reason)
-	if !wasWritable {
+	for _, m := range fenced {
+		if m == refused {
+			continue
+		}
+		if m.wasWritable {
+			// Logged by the release; the refusal names the member whose
+			// catch-up failed.
+			_ = f.releaseMember(ctx, candidateSite, m, m.held, cause, opts)
+		}
+	}
+	if !refused.wasWritable {
 		f.logger.Warn("emergency failover aborted; old primary left fenced: it was read-only before the failover fenced it",
-			"candidate", candidateSite, "oldPrimary", opts.OldPrimarySite, "error", cause)
+			"candidate", candidateSite, "oldPrimary", refused.Site, "error", cause)
 		e.OldPrimary, e.Err = OldPrimaryLeftFenced, cause
 		return e
 	}
-	if held == nil {
-		held = mysql.GTIDSet{}
-	}
-	if opts.BeforeOldPrimaryRelease != nil {
-		opts.BeforeOldPrimaryRelease()
-	}
-	released := f.releaseFence(ctx, handoffRollbackTimeout, emergencyFenceRelease, candidateSite, oldPrimary, held, cause)
+	released := f.releaseMember(ctx, candidateSite, refused, held, cause, opts)
 	e.Err = released
 	if released == cause {
 		e.OldPrimary = OldPrimaryUnfenced
@@ -431,4 +659,18 @@ func (f *FailoverController) refuseEmergencyFailover(ctx context.Context, candid
 		e.OldPrimary = OldPrimaryNotReleased
 	}
 	return e
+}
+
+// releaseMember lifts the fence this failover set on member m, on the
+// server it fenced (releaseFence).
+func (f *FailoverController) releaseMember(ctx context.Context, candidateSite string, m *fencedOldPrimary, held mysql.GTIDSet, cause error, opts FailoverOptions) error {
+	if held == nil {
+		held = mysql.GTIDSet{}
+	}
+	m.close()
+	var before func()
+	if opts.BeforeOldPrimaryRelease != nil {
+		before = func() { opts.BeforeOldPrimaryRelease(m.Site) }
+	}
+	return f.releaseFence(ctx, handoffRollbackTimeout, emergencyFenceRelease, candidateSite, m.Site, m.Checker, m.id, held, cause, before)
 }

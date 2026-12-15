@@ -91,13 +91,16 @@ func TestReassert_PlannedNamedSourceAndOwnTransactions(t *testing.T) {
 			t.Fatalf("own-loss record = %+v, want none: the server is complete", f.loss())
 		}
 	})
-	t.Run("a replaced server at mysqld's boot read_only, complete, is lifted like an observed primary", func(t *testing.T) {
+	t.Run("a replaced server at mysqld's boot read_only, complete, is refused: the run's fence names another server", func(t *testing.T) {
+		// An observed site is lifted from any fence now (R3), so the
+		// binding refuses another server outright (F2) instead of lifting
+		// it as an observed primary from its boot read_only.
 		f := plannedNamedGroup(t, whole, whole, lossUUIDRe)
 		f.site.mockMySQL.mu.Lock()
 		f.site.mockMySQL.superReadOnly = false
 		f.site.mockMySQL.mu.Unlock()
-		if !f.tm.checkPrimaryReassert(ctx) || !siteWritable(f.site) {
-			t.Fatalf("re-assert did not run (writable=%v): boot read_only is no fence", siteWritable(f.site))
+		if f.tm.checkPrimaryReassert(ctx) || siteWritable(f.site) {
+			t.Fatal("a server other than the one the run's fence names was made writable")
 		}
 	})
 	t.Run("a replaced server at boot read_only on older data is refused for its earlier identity", func(t *testing.T) {
