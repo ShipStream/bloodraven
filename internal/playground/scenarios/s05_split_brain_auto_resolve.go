@@ -131,12 +131,23 @@ func clearFailoverHistoryStatus(ctx context.Context, env *runner.Env) error {
 		return fmt.Errorf("clear out-of-band failover history: %w", err)
 	}
 	// The failover record is one status field, status.lastFailover
-	// {time, target, promotionGtidExecuted}.
-	if mfg.Status.LastFailover == nil {
+	// {time, target, promotionGtidExecuted}. The fence gate's
+	// status.fenceGate.lastPrimary names the last unique writable pod, which
+	// the restarted operator also takes as the group's history (it resolves
+	// a split brain as "the returning old primary is fenced" from it), so it
+	// goes too: the scenario exercises the policy path, which needs a group
+	// with no history at all.
+	var ops []pgkube.JSONPatchOp
+	if mfg.Status.LastFailover != nil {
+		ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/lastFailover"})
+	}
+	if fg := mfg.Status.FenceGate; fg != nil && fg.LastPrimary != nil {
+		ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/fenceGate/lastPrimary"})
+	}
+	if len(ops) == 0 {
 		return nil
 	}
-	return env.Kube.PatchMFGStatusNamed(ctx, env.Namespace, env.FG,
-		[]pgkube.JSONPatchOp{{Op: "remove", Path: "/status/lastFailover"}})
+	return env.Kube.PatchMFGStatusNamed(ctx, env.Namespace, env.FG, ops)
 }
 
 func injectForceBothWritable() runner.Step {
