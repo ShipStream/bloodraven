@@ -110,8 +110,11 @@ const (
 	// writable before the fence only the first, in the catch-up's order,
 	// gets its writes back: the others stay fenced beside it (`left fenced:
 	// it was writable, and old primary <site> got its writes back`) and keep
-	// what they committed, so compare them with it before any reclone. The
-	// message names both sites,
+	// what they committed, so compare them with it before any reclone.
+	// When that first one's release refused or failed, nobody gets writes
+	// back (`left fenced: it was writable, and so was old primary <site>,
+	// whose release did not unfence it`): neither is to be recloned before
+	// their transactions are compared. The message names both sites,
 	// the missing transaction count, what was done with the old primary and
 	// when the failover is tried again: consecutive refusals of the same
 	// pair back off from 10s to 2 minutes, unless the old primary stops
