@@ -287,6 +287,15 @@ func (s *Server) setSecondaryPasswordLocked(key, password string) {
 	s.secondary[key] = password
 }
 
+// SetSecondaryPassword pre-seeds the secondary password of the exact
+// 'username'@'host' account, as ALTER USER ... RETAIN CURRENT PASSWORD
+// leaves it.
+func (s *Server) SetSecondaryPassword(username, host, password string) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.setSecondaryPasswordLocked(AccountKey(username, host), password)
+}
+
 // SecondaryPasswordOf returns the secondary password of the exact
 // 'username'@'host' account, if it has one.
 func (s *Server) SecondaryPasswordOf(username, host string) (string, bool) {

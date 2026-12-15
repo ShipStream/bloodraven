@@ -157,3 +157,57 @@ func raiseFollowerFence(ctx context.Context, conn pinnedConn) error {
 	}
 	return errors.Join(setErr, readErr)
 }
+
+// KeyRotationQuiescence is what KeyRotationQuiescence found: whether a
+// master key rotation can still run, or still start, on the server.
+type KeyRotationQuiescence struct {
+	// ServerUUID is the server's @@server_uuid now.
+	ServerUUID string
+	// RunningSessions are the sessions running a master key rotation
+	// (runningKeyRotations), any actor's.
+	RunningSessions []uint64
+	// SessionListed: the session that sent the operator's rotation is
+	// still listed on the same server. Its statement may not have started
+	// yet (a client that gave up right after sending it), so it could
+	// still store a key.
+	SessionListed bool
+}
+
+// Quiet reports whether no rotation runs and none can start from the
+// session that sent the operator's.
+func (q KeyRotationQuiescence) Quiet() bool {
+	return len(q.RunningSessions) == 0 && !q.SessionListed
+}
+
+// KeyRotationQuiescence reads, without writing anything, whether a master
+// key rotation still runs on the server or can still start from session
+// sessionID, the one that sent the operator's rotation on the server
+// serverUUID (0 when unknown). A server with another server_uuid has
+// restarted, which ended that session. A direct pod replacement of a
+// replica whose rotation's fence is owed asks this first: replacing the
+// pod while MySQL re-wraps the tablespace keys, or before a pending
+// rotation stores its key, loses the key with the pod's keyring.
+func (m *checker) KeyRotationQuiescence(ctx context.Context, serverUUID string, sessionID uint64) (KeyRotationQuiescence, error) {
+	return keyRotationQuiescence(ctx, m.db, serverUUID, sessionID)
+}
+
+func keyRotationQuiescence(ctx context.Context, q sqlRunner, serverUUID string, sessionID uint64) (KeyRotationQuiescence, error) {
+	var res KeyRotationQuiescence
+	if err := q.QueryRowContext(ctx, "SELECT @@server_uuid").Scan(&res.ServerUUID); err != nil {
+		return res, fmt.Errorf("read the server's identity: %w", err)
+	}
+	res.ServerUUID = strings.TrimSpace(res.ServerUUID)
+	running, err := runningKeyRotations(ctx, q)
+	if err != nil {
+		return res, err
+	}
+	res.RunningSessions = running
+	if sessionID != 0 && (serverUUID == "" || serverUUID == res.ServerUUID) {
+		var listed int64
+		if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ?", sessionID).Scan(&listed); err != nil {
+			return res, fmt.Errorf("look up session %d: %w", sessionID, err)
+		}
+		res.SessionListed = listed > 0
+	}
+	return res, nil
+}

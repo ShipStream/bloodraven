@@ -64,11 +64,11 @@ import (
 // read-back on the new primary, which redoes a repair that had not
 // replicated before the old primary was lost.
 //
-// No credentialGrantsVersion bump: that would make reconcileRole re-issue
-// ALTER USER ... IDENTIFIED BY with the same password for every role of
-// every group, which password_history or password_reuse_interval refuse
-// (ER 3638), stopping the role pass before it reaches the accounts that
-// need the repair. Accounts without a backslash are never touched.
+// No credentialGrantsVersion bump: the check needs no role pass, and a role
+// pass on every group would only re-apply grants. (reconcileRole sets a
+// password only when the account does not already hold it, so a role pass
+// no longer meets ER 3638 from password_history or password_reuse_interval
+// on an unchanged account.) Accounts without a backslash are never touched.
 
 // credentialStoredAuthQuery reads the stored credential of one '%' account,
 // and whether failed-login tracking can have locked it temporarily: the
@@ -205,11 +205,15 @@ func readStoredEncoding(ctx context.Context, db *sql.DB, a credentialEncodingAcc
 
 // credentialEncodingRepairStatement sets a's '%' account to its Secret
 // password; the replication account keeps the replaced (doubled) password
-// as its secondary one.
-func credentialEncodingRepairStatement(a credentialEncodingAccount) string {
+// as its secondary one. unlock adds ACCOUNT UNLOCK to the same statement
+// (see repairCredentialEncoding).
+func credentialEncodingRepairStatement(a credentialEncodingAccount, unlock bool) string {
 	stmt := fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY '%s'", escapeSingleQuotes(a.user), escapeSingleQuotes(a.password))
 	if a.replication {
 		stmt += " RETAIN CURRENT PASSWORD"
+	}
+	if unlock {
+		stmt += " ACCOUNT UNLOCK"
 	}
 	return stmt
 }
@@ -230,24 +234,22 @@ var errCredentialRepairRefused = errors.New("MySQL refused the repair")
 // IDENTIFIED BY does not undo; every channel's next reconnect would then
 // fail until the lock time passed. ACCOUNT UNLOCK on an account that is
 // not locked by an administrator (failedLoginTracking) resets only that
-// temporary state. A connection lost between the two statements leaves the
-// lock in place: the next pass finds the Secret's password and does not
-// repeat the repair (the credentials page gives the manual unlock).
+// temporary state. It is a clause of the repair statement itself, not a
+// statement of its own: ALTER USER is atomic, so the password and the
+// unlock land together or not at all. As two statements, a connection lost
+// between them left the lock in place while the next pass, finding the
+// Secret's password, finished the check without it (and must not repeat the
+// RETAIN to get it).
 func repairCredentialEncoding(ctx context.Context, db *sql.DB, a credentialEncodingAccount, unlock bool) error {
-	stmts := []string{credentialEncodingRepairStatement(a)}
-	if unlock {
-		stmts = append(stmts, fmt.Sprintf("ALTER USER '%s'@'%%' ACCOUNT UNLOCK", escapeSingleQuotes(a.user)))
-	}
-	for _, stmt := range stmts {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			var myErr *mysqldriver.MySQLError
-			if errors.As(err, &myErr) && !credentialRepairRetryable(err) {
-				// The message is MySQL's (a password policy, a missing
-				// privilege): it carries no password.
-				return fmt.Errorf("%w: error %d: %s", errCredentialRepairRefused, myErr.Number, myErr.Message)
-			}
-			return fmt.Errorf("exec %s: %w", credentialStatementErrorLabel(a.role, stmt), err)
+	stmt := credentialEncodingRepairStatement(a, unlock)
+	if _, err := db.ExecContext(ctx, stmt); err != nil {
+		var myErr *mysqldriver.MySQLError
+		if errors.As(err, &myErr) && !credentialRepairRetryable(err) {
+			// The message is MySQL's (a password policy, a missing
+			// privilege): it carries no password.
+			return fmt.Errorf("%w: error %d: %s", errCredentialRepairRefused, myErr.Number, myErr.Message)
 		}
+		return fmt.Errorf("exec %s: %w", credentialStatementErrorLabel(a.role, stmt), err)
 	}
 	got, err := readStoredEncoding(ctx, db, a)
 	if err != nil {
@@ -282,14 +284,11 @@ type credentialEncodingFinding struct {
 
 // credentialEncodingRun carries one reconcile's check across its passes.
 type credentialEncodingRun struct {
-	// repaired holds the usernames repaired in this reconcile: the role
-	// pass leaves their password alone (it reads back as the Secret's).
-	repaired map[string]bool
 	findings []credentialEncodingFinding
 }
 
 func newCredentialEncodingRun() *credentialEncodingRun {
-	return &credentialEncodingRun{repaired: map[string]bool{}}
+	return &credentialEncodingRun{}
 }
 
 // credentialEncodingCheckpoint is the CredentialEncodingCheckedAnnotation
@@ -301,11 +300,12 @@ func credentialEncodingCheckpoint(credentialHash string, fg *v1beta1.MysqlFailov
 // checkCredentialEncoding runs one pass of the check over accounts.
 //
 // The pass before a role pass (final false) repairs only what is proven
-// doubled, so the role pass, which then leaves the repaired accounts'
-// passwords alone, does not replace the replication account's password
-// without RETAIN; it defers every other outcome, since a Secret that
-// changed is not stored in either form until the role pass ran. The final
-// pass decides every account. A returned error means retry.
+// doubled, so the role pass, which then finds those accounts holding the
+// Secret's password and leaves it alone (rolePasswordCurrent), does not
+// replace the replication account's password without RETAIN; it defers
+// every other outcome, since a Secret that changed is not stored in either
+// form until the role pass ran. The final pass decides every account. A
+// returned error means retry.
 func (r *MysqlFailoverGroupReconciler) checkCredentialEncoding(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, db *sql.DB, accounts []credentialEncodingAccount, run *credentialEncodingRun, final bool) error {
 	logger := r.operationalLogger()
 	for _, a := range accounts {
@@ -334,7 +334,6 @@ func (r *MysqlFailoverGroupReconciler) checkCredentialEncoding(ctx context.Conte
 			}
 			return err
 		}
-		run.repaired[a.user] = true
 		logger.Info("credential encoding repaired", "fg", fg.Namespace+"/"+fg.Name, "account", a.user, "role", a.role,
 			"retainedOldPassword", a.replication, "accountUnlocked", unlock)
 	}

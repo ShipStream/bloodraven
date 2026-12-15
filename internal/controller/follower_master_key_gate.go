@@ -211,15 +211,72 @@ func (r *MysqlFailoverGroupReconciler) readRotationBaseline(ctx context.Context,
 	return &v1beta1.KeyringRotationBaseline{EscrowSecret: secret, InnoDBKeys: slices.Compact(ids)}, true, nil
 }
 
+// maxRotationBaselineKeys is the most InnoDB master keys a rotation
+// baseline can list: the MaxItems of
+// KeyringRotationBaseline.InnoDBKeys. A status write with more is
+// rejected, and with it every other change of the pass.
+const maxRotationBaselineKeys = 4096
+
+// boundRotationBaseline fits b, read from the escrow, into the status
+// field it is stored in. A baseline within maxRotationBaselineKeys is kept
+// whole. A larger one keeps only the keys of the server's own identity,
+// the only ones a rotation's proof concerns, and records that identity
+// (ServerUUID): the proof is then judged on it even while the sidecar
+// cannot report the identity. The identity comes from the site's sidecar,
+// read only in that case (live, or fetch when live is nil). The baseline
+// is never truncated: a dropped key would later count as proof.
+//
+// ok false refuses the rotation: retry when the identity is unknown for
+// now (the sidecar cannot be read, or cannot sample the server), for good
+// when the sidecar predates reporting it or the identity alone has more
+// keys than the field holds.
+func (r *MysqlFailoverGroupReconciler) boundRotationBaseline(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string,
+	b *v1beta1.KeyringRotationBaseline, live *mysql.KeyringStatus, fetch keyringStatusFetcher) (out *v1beta1.KeyringRotationBaseline, ok bool, why string, retry bool) {
+	if b == nil || len(b.InnoDBKeys) <= maxRotationBaselineKeys {
+		return b, true, "", false
+	}
+	tooMany := fmt.Sprintf("the escrow it would rotate from (%s) holds %d InnoDB master keys, more than a rotation baseline can record (%d)",
+		b.EscrowSecret, len(b.InnoDBKeys), maxRotationBaselineKeys)
+	if live == nil {
+		var err error
+		if live, err = fetch(ctx, fg, site); err != nil {
+			return nil, false, tooMany + "; waiting for the sidecar to report the server's identity: " + err.Error(), true
+		}
+	}
+	switch {
+	case live.ServerUUID == "" && live.InnoDBMasterKeyReported:
+		return nil, false, tooMany + "; waiting for the sidecar to report the server's identity", true
+	case live.ServerUUID == "":
+		return nil, false, tooMany + ", and the sidecar predates reporting the server's identity, which would let only its own keys be recorded", false
+	}
+	own := make([]string, 0, len(b.InnoDBKeys))
+	prefix := mysql.InnoDBMasterKeyPrefix + live.ServerUUID + "-"
+	for _, id := range b.InnoDBKeys {
+		if strings.HasPrefix(id, prefix) {
+			own = append(own, id)
+		}
+	}
+	if len(own) > maxRotationBaselineKeys {
+		return nil, false, fmt.Sprintf("%s, and %d of them are the server's own (%s)", tooMany, len(own), live.ServerUUID), false
+	}
+	return &v1beta1.KeyringRotationBaseline{EscrowSecret: b.EscrowSecret, InnoDBKeys: own, ServerUUID: live.ServerUUID}, true, "", false
+}
+
 // rotationProof returns the InnoDB master keys of escrowed, a keyring
 // document, that prove a rotation from baseline: named for serverUUID and
-// not in the baseline. A sidecar that predates reporting the server's
-// identity (serverUUID empty) is judged on any InnoDB master key outside
-// the baseline. Bytes that are not a keyring document prove nothing.
+// not in the baseline. While the sidecar cannot report the server's
+// identity (serverUUID empty), a baseline that records the identity it
+// lists (ServerUUID) is judged on that one; otherwise (a sidecar that
+// predates reporting it, with a baseline of every key) on any InnoDB
+// master key outside the baseline. Bytes that are not a keyring document
+// prove nothing.
 func rotationProof(escrowed []byte, serverUUID string, baseline *v1beta1.KeyringRotationBaseline) []string {
 	ids, ok := mysql.KeyringDocumentInnoDBKeys(escrowed)
 	if !ok || baseline == nil {
 		return nil
+	}
+	if serverUUID == "" {
+		serverUUID = baseline.ServerUUID
 	}
 	return mysql.InnoDBMasterKeysNotIn(ids, serverUUID, baseline.InnoDBKeys)
 }

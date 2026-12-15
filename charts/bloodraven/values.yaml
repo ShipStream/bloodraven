@@ -141,8 +141,8 @@ mysqlDatabase:
   # verification hashes passwords on at most one core whatever this is set to.
   maxConcurrentReconciles: 4
   # -- Bytes the tenant verification snapshots may hold at once
-  # (--tenant-snapshot-memory-budget), as a Kubernetes quantity such as
-  # 96Mi. Empty (the default) is a quarter of the operator container's
+  # (--tenant-snapshot-memory-budget), as a Kubernetes quantity of whole
+  # bytes such as 96Mi or 1.5Gi (1.1Mi fails the render). Empty (the default) is a quarter of the operator container's
   # memory limit (resources.limits.memory), at least 16Mi, or 64Mi when no
   # limit is set: 64Mi at the default 256Mi limit. A group whose snapshot
   # alone exceeds it has its tenants re-applied after a failover instead of

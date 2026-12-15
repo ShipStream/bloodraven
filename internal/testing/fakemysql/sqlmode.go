@@ -14,6 +14,12 @@ const credentialStoredAuthQuery = "SELECT plugin, authentication_string, account
 	"COALESCE(CAST(JSON_EXTRACT(User_attributes, '$.Password_locking.failed_login_attempts') AS UNSIGNED), 0) > 0 " +
 	"FROM mysql.user WHERE User = ? AND Host = '%'"
 
+// rolePasswordStateQuery is the controller's read of a role account's
+// stored credential and password expiry (credentials.go rolePasswordCurrent).
+const rolePasswordStateQuery = "SELECT plugin, authentication_string, password_expired, password_lifetime, " +
+	"UNIX_TIMESTAMP(password_last_changed), @@GLOBAL.default_password_lifetime, UNIX_TIMESTAMP() " +
+	"FROM mysql.user WHERE User = ? AND Host = '%'"
+
 // setSession applies a SET SESSION statement to this session. Two forms of
 // sql_mode are modelled: the operator's pin (mysql.SetSessionSQLModeStatement,
 // recognised by its exact text) and a quoted mode list. Anything else is an

@@ -1298,12 +1298,17 @@ primary is refused with a `KeyringRotationRejected` event.
    site returns to `Sealed`, and the data still decrypts.
 6. **The operator rotates the replica, whatever its sidecar does**
    (issue #393). Once the unseal roll is ready, only the replica's
-   sidecar container is restarted (its process is killed from the mysql
-   container, which shares the pod's process namespace; the mysql
-   container must run as root, the playground default). Its safety net
-   then fences the running mysqld, which made the sidecar's own rotation
-   fail with `ERROR 1290` before #393. The rotation must complete anyway.
-   While the site is not yet sealed, `@@super_read_only` must read `1` at
+   sidecar container is restarted (its process is killed with `SIGKILL`
+   from the mysql container, which shares the pod's process namespace;
+   the mysql container must run as root, the playground default). A
+   `SIGTERM` would not do: the sidecar keeps serving and fencing for up
+   to 30 seconds after it. Its safety net then fences the running
+   mysqld, which made the sidecar's own rotation fail with `ERROR 1290`
+   before #393. The rotation must complete anyway. A rotation quick
+   enough to move past `Unsealed` first is not injected into, and a seal
+   roll that replaces the pod while the sidecar restarts counts as the
+   rotation completing. The replica's `@@super_read_only` is sampled from
+   before the injection until the site is sealed, and must read `1` at
    least once (the operator lifts the fence only for the rotation
    statement). After the re-seal, the new escrow must hold an
    `INNODBKey-<server_uuid>-<id>` of the replica that the pre-rotation

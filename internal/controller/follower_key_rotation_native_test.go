@@ -421,6 +421,27 @@ func mkNativeLongRotation(t *testing.T, e *launcherNativeEnv) {
 	if sro := s.sql("SELECT @@global.super_read_only"); stillRunning && sro != "0" {
 		t.Fatalf("super_read_only = %s while the aborted rotation runs: a restore was sent", sro)
 	}
+	// A pod replacement asks the server before it replaces a replica
+	// whose aborted rotation owes its fence (rotationOwedRefusal): not
+	// quiet while the rotation runs, quiet once it ended and the
+	// operator's session is gone.
+	quiesceChecker, err := mysql.NewChecker(s.hostDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer quiesceChecker.Close()
+	quiescer, ok := quiesceChecker.(interface {
+		KeyRotationQuiescence(context.Context, string, uint64) (mysql.KeyRotationQuiescence, error)
+	})
+	if !ok {
+		t.Fatal("the checker does not implement KeyRotationQuiescence")
+	}
+	if stillRunning {
+		q, err := quiescer.KeyRotationQuiescence(ctx, opRes.ServerUUID, opRes.SessionID)
+		if err != nil || q.Quiet() || !slices.Contains(q.RunningSessions, opRes.SessionID) {
+			t.Fatalf("quiescence while the aborted rotation runs = %+v, %v; want its session %d listed as rotating", q, err, opRes.SessionID)
+		}
+	}
 	sawRunning := false
 	for deadline := time.Now().Add(5 * time.Minute); ; {
 		res, err := rot.RotateFollowerInnoDBMasterKey(ctx, baseline)
@@ -444,6 +465,16 @@ func mkNativeLongRotation(t *testing.T, e *launcherNativeEnv) {
 		break
 	}
 	t.Logf("r6: a check saw the aborted rotation still running: %v", sawRunning)
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		q, err := quiescer.KeyRotationQuiescence(ctx, opRes.ServerUUID, opRes.SessionID)
+		if err == nil && q.Quiet() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("quiescence after the rotation ended = %+v, %v; want quiet once the operator's session is gone", q, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	if got := s.sql("SELECT CONCAT(@@global.read_only, @@global.super_read_only)"); got != "11" {
 		t.Fatalf("read_only, super_read_only = %s after the settled check, want 11", got)
 	}

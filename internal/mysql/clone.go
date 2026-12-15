@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 
@@ -24,6 +25,20 @@ func (m *checker) SetCloneDonorList(ctx context.Context, donor string) error {
 	return nil
 }
 
+// ErrCloneNotStarted marks a CloneInstance error from before CLONE INSTANCE
+// reached the recipient: the clone session could not be prepared, or its
+// connection was found broken before the statement was sent. Nothing was
+// cloned and the recipient's data is untouched, so the error is not the
+// connection drop that ends a clone (the recipient's restart), and a
+// caller must not wait for a restart or a clone outcome after it.
+var ErrCloneNotStarted = errors.New("clone not started")
+
+// cloneSessionAttempts bounds how often CloneInstance prepares a fresh
+// clone session after the previous one's connection turned out broken
+// before CLONE INSTANCE was sent: the pool's idle connection can be a stale
+// one from before the recipient last restarted.
+const cloneSessionAttempts = 2
+
 func (m *checker) CloneInstance(ctx context.Context, user, host, password string, useSSL bool, cloneTimeoutSec int) error {
 	if cloneTimeoutSec <= 0 {
 		cloneTimeoutSec = 3600
@@ -33,33 +48,65 @@ func (m *checker) CloneInstance(ctx context.Context, user, host, password string
 		return fmt.Errorf("ensure clone plugin: %w", err)
 	}
 
-	// Set connection-level and global timeouts before cloning.
-	// net_read_timeout and net_write_timeout are session-scoped and prevent the
-	// server from dropping the connection during a long clone transfer.
-	// clone_ddl_timeout is GLOBAL-only (session scope is not supported) and
-	// controls how long the clone waits on conflicting DDL statements.
-	// The session-scoped timeouts and CLONE INSTANCE itself run on the
-	// dedicated clone pool (m.cloneDB), which has no driver-level read deadline
-	// — a clone legitimately blocks for minutes, so it cannot use the primary
-	// pool's statusNetTimeout. m.cloneDB is pinned to a single connection so the
-	// SET SESSION values below apply to the connection that runs the clone.
-	// The sql_mode pin comes first: IDENTIFIED BY renders the donor password
-	// as a literal (SessionSQLModeExpr).
-	timeoutStmts := []string{
+	var err error
+	for range cloneSessionAttempts {
+		err = m.cloneOnce(ctx, user, host, password, useSSL, cloneTimeoutSec)
+		// driver.ErrBadConn means the statement was not sent (the
+		// driver's contract), so a new session repeats nothing.
+		if !errors.Is(err, ErrCloneNotStarted) || !errors.Is(err, driver.ErrBadConn) {
+			return err
+		}
+	}
+	return err
+}
+
+// cloneOnce prepares one clone session and runs CLONE INSTANCE on it.
+//
+// Every statement runs on one connection held for the whole sequence (a
+// *sql.Conn), never through the pool: database/sql replaces a broken pooled
+// connection silently, and a CLONE INSTANCE sent on the replacement would
+// run without the session settings below, with the server's own sql_mode
+// (under NO_BACKSLASH_ESCAPES the donor password's doubled backslashes
+// would be sent literally and the donor would refuse it) and without the
+// clone timeouts. A held connection that breaks fails every later
+// statement instead, and the whole sequence starts again on a new one.
+//
+// The session-scoped timeouts and CLONE INSTANCE itself run on the
+// dedicated clone pool (m.cloneDB), which has no driver-level read deadline
+// — a clone legitimately blocks for minutes, so it cannot use the primary
+// pool's statusNetTimeout. net_read_timeout and net_write_timeout are
+// session-scoped and prevent the server from dropping the connection during
+// a long clone transfer. clone_ddl_timeout is GLOBAL-only (session scope is
+// not supported) and controls how long the clone waits on conflicting DDL
+// statements. The sql_mode pin comes first: IDENTIFIED BY renders the
+// donor password as a literal (SessionSQLModeExpr).
+//
+// The connection is discarded afterwards, whatever the outcome: its
+// session state is the clone's, and the clone pool also serves the
+// follower key rotation.
+func (m *checker) cloneOnce(ctx context.Context, user, host, password string, useSSL bool, cloneTimeoutSec int) error {
+	conn, err := m.cloneDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: open the clone session: %w", ErrCloneNotStarted, err)
+	}
+	defer discardConn(conn)
+
+	ddlTimeout := fmt.Sprintf("SET GLOBAL clone_ddl_timeout = %d", cloneTimeoutSec)
+	setup := []string{
 		SetSessionSQLModeStatement,
 		fmt.Sprintf("SET SESSION net_read_timeout = %d", cloneTimeoutSec),
 		fmt.Sprintf("SET SESSION net_write_timeout = %d", cloneTimeoutSec),
-		fmt.Sprintf("SET GLOBAL clone_ddl_timeout = %d", cloneTimeoutSec),
+		ddlTimeout,
 	}
-	for _, s := range timeoutStmts {
-		if _, err := m.cloneDB.ExecContext(ctx, s); err != nil {
+	for _, s := range setup {
+		if _, err := conn.ExecContext(ctx, s); err != nil {
 			var mysqlErr *mysqldriver.MySQLError
-			if errors.As(err, &mysqlErr) && mysqlErr.Number == 1193 && s == fmt.Sprintf("SET GLOBAL clone_ddl_timeout = %d", cloneTimeoutSec) {
+			if errors.As(err, &mysqlErr) && mysqlErr.Number == 1193 && s == ddlTimeout {
 				// clone_ddl_timeout was removed in newer MySQL releases; the
 				// connection-level timeouts above still apply, so continue.
 				continue
 			}
-			return fmt.Errorf("prepare clone session (%s): %w", s, err)
+			return fmt.Errorf("%w: prepare clone session (%s): %w", ErrCloneNotStarted, s, err)
 		}
 	}
 
@@ -69,8 +116,10 @@ func (m *checker) CloneInstance(ctx context.Context, user, host, password string
 		stmt += " REQUIRE SSL"
 	}
 	// Clone may take a very long time, use the context for cancellation
-	_, err := m.cloneDB.ExecContext(ctx, stmt)
-	if err != nil {
+	if _, err := conn.ExecContext(ctx, stmt); err != nil {
+		if errors.Is(err, driver.ErrBadConn) {
+			return fmt.Errorf("%w: clone instance: %w", ErrCloneNotStarted, err)
+		}
 		return fmt.Errorf("clone instance: %w", err)
 	}
 	return nil

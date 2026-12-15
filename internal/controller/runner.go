@@ -217,15 +217,17 @@ type TopologyManagerRunner struct {
 
 	// reservationMu guards rotationReservations, each group's admitted but
 	// not yet finished keyring rotations, and orders them against manager
-	// registration. Taken before mu. See ReserveKeyringRotation.
+	// registration. Taken before mu. See ReserveKeyringRotation. Each set
+	// carries the CR incarnation whose manager admitted it.
 	reservationMu        sync.Mutex
-	rotationReservations map[types.NamespacedName][]string
+	rotationReservations map[types.NamespacedName]rotationReservationSet
 	// followerKeyRequests is each group's follower InnoDB master key
 	// requests from the encryption reconciler (SetFollowerKeyRequests):
 	// followers it holds unsealed for a missing key, and replicas it
-	// rotates. Handed to every manager the group starts. Guarded by mu;
+	// rotates, with the CR incarnation they were computed for. Handed to
+	// every manager of that incarnation the group starts. Guarded by mu;
 	// removed when the group is deleted.
-	followerKeyRequests map[types.NamespacedName][]followerKeyRequest
+	followerKeyRequests map[types.NamespacedName]followerKeyRequestSet
 	// startFailures tracks groups whose topology manager failed to start,
 	// and lastStartWarning when each was last warned about; both drive the
 	// rate-limited TopologyManagerStartFailed Event. Guarded by mu.
@@ -862,11 +864,17 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 	}
 	r.reservationMu.Unlock()
 	r.mu.Lock()
+	// Every manager of a deleted group, the retiring ones too: the group's
+	// follower key series are dropped once none of them can record an
+	// outcome any more (clearDeletedGroupFollowerKeyMetrics).
+	deletedGroups := make(map[types.NamespacedName][]*managedTopology)
 	for nn, mt := range r.managers {
 		if _, ok := seen[nn]; !ok {
 			r.logger.Info("stopping topology manager for deleted fg", "fg", nn)
 			r.retireManagerLocked(nn, mt)
 			stopping = append(stopping, mt)
+			// retireManagerLocked has added mt to r.retiring.
+			deletedGroups[nn] = slices.Clone(r.retiring[nn])
 		}
 	}
 	for nn := range r.retiredTopologyState {
@@ -891,6 +899,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 	for _, mt := range stopping {
 		stopManagedTopology(mt)
 		clearManagedSiteGauges(mt.tm)
+	}
+	for nn, managers := range deletedGroups {
+		r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
 	}
 	r.pruneStartFailures(seen)
 	r.pruneGroupRefusals(seen)
@@ -1516,8 +1527,14 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		tm.carryOwnLossReports(carryFrom.tm)
 		ownLossAnnounced, eventAnnouncedSeq = carryFrom.eventAnnouncedCopy()
 		// The follower fences it owes, among them a keyring rotation it
-		// aborted when it retired: the server may still be rotating.
-		tm.carryFollowerKeyFences(carryFrom.tm)
+		// aborted when it retired: the server may still be rotating. Only
+		// within the incarnation: a group deleted and created again under
+		// the same name starts its keyring lifecycle over, and the old
+		// object's obligation would refuse its pod rolls. The fence audit
+		// still raises any fence left down, once no rotation runs.
+		if sameIncarnation(carryFrom.uid, fg.UID) {
+			tm.carryFollowerKeyFences(carryFrom.tm)
+		}
 	}
 	// A clone failure that still stands keeps standing: a manager replaced
 	// in this process hands over its own (newer than the status read
@@ -2277,6 +2294,11 @@ func (r *TopologyManagerRunner) registerManager(nn types.NamespacedName, mt *man
 func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, view *v1beta1.MysqlFailoverGroup, mt *managedTopology) {
 	r.reservationMu.Lock()
 	defer r.reservationMu.Unlock()
+	// Reservations another incarnation of the CR admitted end here: that
+	// object is gone, and its rotation stamps with it.
+	if set, ok := r.rotationReservations[nn]; ok && !sameIncarnation(set.uid, mt.uid) {
+		delete(r.rotationReservations, nn)
+	}
 	pending := r.pendingKeyringRotationReservations(nn)
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -2314,7 +2336,13 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 		}
 	}
 	WireRegisteredManager(mt.tm, w)
-	mt.tm.SetFollowerKeyRequests(r.followerKeyRequests[nn])
+	// Requests computed for another incarnation of the CR are not this
+	// manager's: the new object's encryption pass publishes its own.
+	if set, ok := r.followerKeyRequests[nn]; ok && sameIncarnation(set.uid, mt.uid) {
+		mt.tm.SetFollowerKeyRequests(set.reqs)
+	} else {
+		mt.tm.SetFollowerKeyRequests(nil)
+	}
 	r.managers[nn] = mt
 	delete(r.retiredTopologyState, nn)
 }
@@ -2472,6 +2500,47 @@ func clearManagedSiteGauges(tm *TopologyManager) {
 		metrics.DeleteSiteGauges(tm.cfg.Namespace, tm.cfg.Name, tm.sites[i].name)
 	}
 	metrics.SetRestoreReclonePending(tm.cfg.Namespace, tm.cfg.Name, "", nil)
+}
+
+// clearDeletedGroupFollowerKeyMetrics deletes the follower key and fence
+// audit series of nn, a deleted group, once none of managers, the group's
+// managers when it was found deleted, can record a rotation outcome any
+// more: retiring aborted their rotation sections (client side, so they end
+// within milliseconds), and a section that ended later would create its
+// series again. The wait is bounded by managerStopWait; a section still
+// running then (a driver that ignores its context) has the deletion done
+// when it ends. Nothing is deleted when a manager of the name is running
+// again by then: the group was created again, and the series are its.
+func (r *TopologyManagerRunner) clearDeletedGroupFollowerKeyMetrics(nn types.NamespacedName, managers []*managedTopology) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, mt := range managers {
+			if mt != nil && mt.tm != nil {
+				mt.tm.detachedWork.Wait()
+			}
+		}
+	}()
+	clearSeries := func() {
+		r.mu.RLock()
+		recreated := r.managers[nn] != nil
+		r.mu.RUnlock()
+		if !recreated {
+			metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, nn.Name)
+		}
+	}
+	timer := time.NewTimer(managerStopWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		clearSeries()
+	case <-timer.C:
+		r.logger.Warn("a keyring rotation section of a deleted group has not ended; its metric series are deleted when it does", "fg", nn)
+		go func() {
+			<-done
+			clearSeries()
+		}()
+	}
 }
 
 // managerStopWait bounds how long stopManagedTopology waits for Run to

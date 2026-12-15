@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 // TestSnapshotMemoryBudgetChart pins what the chart gives the operator for
@@ -40,6 +42,9 @@ func TestSnapshotMemoryBudgetChart(t *testing.T) {
 		{name: "junk", args: []string{"--set-string", "mysqlDatabase.snapshotMemoryBudget=lots"}, wantErr: "must be a byte quantity"},
 		{name: "negative", args: []string{"--set-string", "mysqlDatabase.snapshotMemoryBudget=-1Mi"}, wantErr: "must be a byte quantity"},
 		{name: "fraction of a byte", args: []string{"--set", "mysqlDatabase.snapshotMemoryBudget=1.5"}, wantErr: "must be a byte quantity"},
+		{name: "whole fraction", args: []string{"--set", "mysqlDatabase.snapshotMemoryBudget=1.5Gi"}, wantFlag: "1.5Gi", wantEnv: true},
+		{name: "fraction of a byte with a suffix", args: []string{"--set-string", "mysqlDatabase.snapshotMemoryBudget=1.1Mi"}, wantErr: "must be a whole number of bytes"},
+		{name: "small fraction of a byte with a suffix", args: []string{"--set", "mysqlDatabase.snapshotMemoryBudget=0.1Mi"}, wantErr: "must be a whole number of bytes"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			args := append([]string{"template", "test", ".", "--namespace", "operator-system"}, tt.args...)
@@ -65,6 +70,50 @@ func TestSnapshotMemoryBudgetChart(t *testing.T) {
 			}
 			if tt.wantEnv && !strings.Contains(s, "resourceFieldRef:\n                  containerName: operator\n                  resource: limits.memory") {
 				t.Fatalf("the memory limit env does not read the operator container's limits.memory:\n%s", s)
+			}
+		})
+	}
+}
+
+// flagAcceptsBudget is the operator's rule for --tenant-snapshot-memory-budget
+// (byteQuantityFlag.Set in cmd/bloodraven/memlimit.go): a non-negative
+// quantity that is a whole number of bytes.
+func flagAcceptsBudget(v string) bool {
+	q, err := resource.ParseQuantity(strings.TrimSpace(v))
+	if err != nil || q.Sign() < 0 {
+		return false
+	}
+	return resource.NewQuantity(q.Value(), resource.BinarySI).Cmp(q) == 0
+}
+
+// TestSnapshotMemoryBudgetChartAgreesWithFlag (F11): every value the chart
+// renders the operator accepts, so a release Helm installs never has an
+// operator that exits at flag parsing. Within the chart's syntax (digits,
+// an optional fraction and a suffix) the chart accepts exactly what the
+// flag accepts: a fraction is refused only when it is not a whole number
+// of bytes. Outside it (exponents, milli) the chart is stricter.
+func TestSnapshotMemoryBudgetChartAgreesWithFlag(t *testing.T) {
+	requireHelm(t)
+	for _, v := range []string{
+		"0", "1", "64Mi", "1.5Gi", "0.5Ki", "1.25Ki", "0.0625Ki", "0.03125Ki", "0.0009765625Mi", "1.50Mi", "1.0Mi",
+		"1.5k", "2.125M", "1.000001M", "0.5E", "1.1Mi", "0.1Mi", "1.001Ki", "1.0005k", "1.0000001M", "0.3Gi",
+		"0.00000095367431640625Ti", "1e3", "100m", "1.5", "-1Mi",
+	} {
+		t.Run(v, func(t *testing.T) {
+			out, err := exec.Command("helm", "template", "test", ".", "--namespace", "operator-system",
+				"--set-string", "mysqlDatabase.snapshotMemoryBudget="+v).CombinedOutput()
+			chart := err == nil
+			if chart && !strings.Contains(string(out), "- --tenant-snapshot-memory-budget="+v+"\n") {
+				t.Fatalf("rendered without the flag:\n%s", out)
+			}
+			flag := flagAcceptsBudget(v)
+			if chart && !flag {
+				t.Fatalf("the chart renders %q, which the operator's flag refuses", v)
+			}
+			syntax := !strings.ContainsAny(v, "em-") && v != "1.5"
+			fraction := strings.TrimRight(strings.TrimLeft(strings.TrimLeft(v, "0123456789"), "."), "KMGTPEik")
+			if syntax && len(fraction) <= 18 && chart != flag {
+				t.Fatalf("chart %v, flag %v: the chart refuses a whole number of bytes:\n%s", chart, flag, out)
 			}
 		})
 	}

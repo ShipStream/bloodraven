@@ -35,7 +35,8 @@ func TestRotationBaselineRoundTrips(t *testing.T) {
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{{
 		Name: "dc2", Phase: v1beta1.KeyringPhaseUnsealed, UnsealReason: v1beta1.UnsealReasonRotation, UnsealTime: &now,
 		KeyringSecret: "mysql-rotation-dc2-keyring-v4", KeyringVersion: 4,
-		RotationBaseline: &v1beta1.KeyringRotationBaseline{EscrowSecret: "mysql-rotation-dc2-keyring-v4", InnoDBKeys: keys},
+		RotationBaseline: &v1beta1.KeyringRotationBaseline{EscrowSecret: "mysql-rotation-dc2-keyring-v4", InnoDBKeys: keys,
+			ServerUUID: "3e11fa47-71ca-11e1-9e33-c80aa9429562"},
 	}}}
 	if err := k8sClient.Status().Update(ctx, fg); err != nil {
 		t.Fatalf("status update with a rotation baseline: %v", err)
@@ -45,7 +46,8 @@ func TestRotationBaselineRoundTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := got.Status.EncryptionAtRest.SiteEncryptionStatusByName("dc2").RotationBaseline
-	if b == nil || b.EscrowSecret != "mysql-rotation-dc2-keyring-v4" || !slices.Equal(b.InnoDBKeys, keys) {
+	if b == nil || b.EscrowSecret != "mysql-rotation-dc2-keyring-v4" || !slices.Equal(b.InnoDBKeys, keys) ||
+		b.ServerUUID != "3e11fa47-71ca-11e1-9e33-c80aa9429562" {
 		t.Fatalf("baseline read back = %+v", b)
 	}
 	if !got.SiteKeyringRotationBlocksPromotion("dc2") {
@@ -89,5 +91,12 @@ func TestRotationBaselineRoundTrips(t *testing.T) {
 	bad.Status.EncryptionAtRest.Sites[0].RotationBaseline = &v1beta1.KeyringRotationBaseline{EscrowSecret: "s", InnoDBKeys: many}
 	if err := k8sClient.Status().Update(ctx, bad); err == nil {
 		t.Fatal("a baseline of 4097 keys was accepted")
+	}
+	// The operator's bound (maxRotationBaselineKeys) is the schema's:
+	// 4096 keys are stored.
+	full := got.DeepCopy()
+	full.Status.EncryptionAtRest.Sites[0].RotationBaseline = &v1beta1.KeyringRotationBaseline{EscrowSecret: "s", InnoDBKeys: many[:4096]}
+	if err := k8sClient.Status().Update(ctx, full); err != nil {
+		t.Fatalf("a baseline of 4096 keys was refused: %v", err)
 	}
 }

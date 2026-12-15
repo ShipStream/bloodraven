@@ -118,14 +118,17 @@ func TestGroupCredentialRefusesPendingUsersClaimAndDeletingTenant(t *testing.T) 
 			}
 			fg.Status.ActiveSite = "dc1"
 			mdb := mdbTestCR(tc.mutate)
-			c := fake.NewClientBuilder().
+			// The claim check lists the group's tenants through the
+			// spec.failoverGroupRef.name index, which the production
+			// manager cache always carries (RegisterMysqlDatabaseIndexes).
+			c := withMysqlDatabaseIndexes(fake.NewClientBuilder().
 				WithScheme(testScheme()).
 				WithStatusSubresource(&v1beta1.MysqlDatabase{}).
 				WithObjects(fg, mdb,
 					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "mysql-operator", Namespace: mdbTestNamespace},
 						Data: map[string][]byte{"username": []byte("operator"), "password": []byte("op-pw")}},
 					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "mysql-app", Namespace: mdbTestNamespace},
-						Data: map[string][]byte{"username": []byte("tenant_app"), "password": []byte("app-pw")}}).
+						Data: map[string][]byte{"username": []byte("tenant_app"), "password": []byte("app-pw")}})).
 				Build()
 			r := &MysqlFailoverGroupReconciler{Client: c, Scheme: testScheme()}
 			err := r.reconcileCredentials(context.Background(), fg)

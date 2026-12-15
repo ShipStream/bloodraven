@@ -31,8 +31,8 @@ import (
 // reads read_only=OFF, never while a master key rotation runs there (the
 // write would wait behind it for the global read lock and stall the
 // applier), and with a short lock_wait_timeout (mysql's
-// FenceReadOnlyFollower). One site per poll; the others wait for the next
-// one.
+// FenceReadOnlyFollower). One site per poll, taken in turn after the last
+// one audited; the others wait for the next poll.
 //
 // The flag comes from the liveness probe, which reads both flags in one
 // statement (CheckReadOnlyFlags), so the audit costs no extra round trip
@@ -74,7 +74,22 @@ func (tm *TopologyManager) auditFollowerFences(ctx context.Context, action state
 		return
 	}
 	sort.Strings(candidates)
+	// In turn after the last site audited, as follower key requests are
+	// taken: a site the audit cannot fence now (a rotation still runs
+	// there, which leaves it a candidate on every poll) must not hold the
+	// other followers' repairs back.
+	tm.mu.Lock()
 	name := candidates[0]
+	if i := sort.SearchStrings(candidates, tm.followerMasterKey.auditLastAttempted); i < len(candidates) {
+		if candidates[i] == tm.followerMasterKey.auditLastAttempted {
+			i++
+		}
+		if i < len(candidates) {
+			name = candidates[i]
+		}
+	}
+	tm.followerMasterKey.auditLastAttempted = name
+	tm.mu.Unlock()
 
 	release, admitted := tm.beginFollowerMutation()
 	if !admitted {
@@ -110,10 +125,10 @@ func (tm *TopologyManager) auditFollowerFences(ctx context.Context, action state
 		tm.followerMasterKey.auditRetryAt[name] = tm.clock.Now().Add(followerFenceRetryDelay)
 		tm.mu.Unlock()
 		metrics.FollowerFenceRepairsTotal.WithLabelValues(ns, group, name, "failed").Inc()
-		tm.logger.Warn("follower super_read_only could not be fenced", "site", name, "error", err, "fg", group)
+		tm.logger.Warn("follower super_read_only could not be fenced", "site", name, "error", err)
 	case res.RotationRunning:
 		tm.logger.Debug("follower super_read_only is off while a master key rotation runs; not fencing it now",
-			"site", name, "sessions", res.RunningSessions, "fg", group)
+			"site", name, "sessions", res.RunningSessions)
 	case res.Raised:
 		tm.mu.Lock()
 		delete(tm.followerMasterKey.auditRetryAt, name)
@@ -124,7 +139,7 @@ func (tm *TopologyManager) auditFollowerFences(ctx context.Context, action state
 		}
 		tm.mu.Unlock()
 		metrics.FollowerFenceRepairsTotal.WithLabelValues(ns, group, name, "fenced").Inc()
-		tm.logger.Warn("follower super_read_only was off; fenced", "site", name, "fg", group)
+		tm.logger.Warn("follower super_read_only was off; fenced", "site", name)
 	}
 }
 

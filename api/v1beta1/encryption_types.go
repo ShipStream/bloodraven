@@ -357,12 +357,22 @@ type KeyringRotationBaseline struct {
 	EscrowSecret string `json:"escrowSecret"`
 
 	// InnoDBKeys are the InnoDB master key data_ids
-	// (INNODBKey-<server_uuid>-<id>) that escrow held.
+	// (INNODBKey-<server_uuid>-<id>) that escrow held: all of them, or,
+	// when ServerUUID is set, only that server identity's.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=4096
 	// +kubebuilder:validation:items:MaxLength=128
 	InnoDBKeys []string `json:"innodbKeys,omitempty"`
+
+	// ServerUUID, when set, is the server identity whose keys InnoDBKeys
+	// holds: the escrow held more InnoDB master keys than InnoDBKeys can
+	// list, so only that identity's were recorded. The rotation is then
+	// proven by a key of that identity (or of the server's identity now,
+	// when the sidecar reports it) outside InnoDBKeys.
+	// +optional
+	// +kubebuilder:validation:MaxLength=36
+	ServerUUID string `json:"serverUUID,omitempty"`
 }
 
 // SiteEncryptionCoverage is what the operator actually observed on the

@@ -536,7 +536,9 @@ func (s *tenantSnapshot) keepRestriction(key string) bool { return s.cohortKeys[
 // filtered to cohort keys. A column within the per-column limit is charged
 // transiently while it is decoded (so a large one cannot pass unseen):
 // charged reports that, and the caller returns len(raw) with uncharge once
-// it has charged what it retains.
+// it has charged what it retains besides the index. The index itself is
+// charged while it is decoded, entry by entry, before each is kept
+// (decodeCohortRestrictions): a refusal stops the decode there.
 func (s *tenantSnapshot) decodeRestrictions(raw []byte) (byKey map[string][]tenantRestriction, undecodable, oversized, charged bool, err error) {
 	if len(raw) > tenantSnapshotLimits.restrictionColumnBytes {
 		return nil, false, true, false, nil
@@ -544,7 +546,10 @@ func (s *tenantSnapshot) decodeRestrictions(raw []byte) (byKey map[string][]tena
 	if err := s.charge(int64(len(raw))); err != nil {
 		return nil, false, false, false, err
 	}
-	byKey, undecodable, oversized = decodeCohortRestrictions(raw, s.fold(), s.keepRestriction, tenantSnapshotLimits.restrictionColumnBytes)
+	byKey, undecodable, oversized, err = decodeCohortRestrictions(raw, s.fold(), s.keepRestriction, tenantSnapshotLimits.restrictionColumnBytes, s.res)
+	if err != nil {
+		return nil, false, false, false, budgetError(err, s.res.b)
+	}
 	return byKey, undecodable, oversized, true, nil
 }
 
@@ -624,7 +629,8 @@ func (s *tenantSnapshot) readGrantor(ctx context.Context, q sqlQuerier) error {
 	if charged {
 		defer s.res.uncharge(int64(len(raw)))
 	}
-	if err := s.charge(estimateBytes(len(s.grantor.user)) + estimateBytes(len(s.grantor.host)) + estimateRestrictionIndex(byKey)); err != nil {
+	// The index was charged while it was decoded.
+	if err := s.charge(estimateBytes(len(s.grantor.user)) + estimateBytes(len(s.grantor.host))); err != nil {
 		return err
 	}
 	s.grantorRestrictions, s.grantorRestrictionsUndecodable, s.grantorRestrictionsOversized = byKey, undecodable, oversized
@@ -756,6 +762,7 @@ func (s *tenantSnapshot) readAccountChunk(ctx context.Context, q sqlQuerier, pre
 			clear(a.authString)
 			return tooLarge(cancel)
 		}
+		// The restriction index was charged while it was decoded.
 		err = s.charge(estimateAccount(key, a))
 		if charged {
 			s.res.uncharge(int64(len(restrictions)))
@@ -966,6 +973,17 @@ type tenantSnapshotCache struct {
 	// closed: the manager stopped (evictAll). A read that finishes later
 	// is zeroed by store instead of cached.
 	closed bool
+	// incarnations is, per group, the identity of the group's state in the
+	// cache since it was last forgotten (forgetGroup): a fill records it
+	// before it reads, and store keeps the result only while it is still
+	// the group's. A fill that was in flight when the group was deleted
+	// finishes later; without this its store would find no authority
+	// (forgetGroup dropped it, and an absent one counts as current) and
+	// re-create the deleted group's snapshot, budget charge, charge history
+	// and attempt records. forgetGroup drops the entry instead of keeping a
+	// tombstone, so the map is bounded by the live groups.
+	incarnations    map[types.UID]uint64
+	lastIncarnation uint64
 }
 
 func newTenantSnapshotCache(now func() time.Time) *tenantSnapshotCache {
@@ -988,7 +1006,20 @@ func newTenantSnapshotCache(now func() time.Time) *tenantSnapshotCache {
 		lastMutation: make(map[types.UID]time.Time),
 		lastCharge:   make(map[types.UID]int64),
 		jitter:       overBudgetJitter,
+		incarnations: make(map[types.UID]uint64),
 	}
+}
+
+// incarnationLocked returns the group's incarnation, starting one for a
+// group the cache holds none for. Called with c.mu held.
+func (c *tenantSnapshotCache) incarnationLocked(group types.UID) uint64 {
+	inc, ok := c.incarnations[group]
+	if !ok {
+		c.lastIncarnation++
+		inc = c.lastIncarnation
+		c.incarnations[group] = inc
+	}
+	return inc
 }
 
 // admitRead is the headroom precheck of a group's read, before any SQL: a
@@ -1042,12 +1073,15 @@ func (c *tenantSnapshotCache) getAfter(ctx context.Context, key tenantSnapshotKe
 			return snap, err
 		}
 		ran = true
+		c.mu.Lock()
+		inc := c.incarnationLocked(key.group)
+		c.mu.Unlock()
 		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tenantSnapshotDeadline)
 		defer cancel()
 		stop := context.AfterFunc(c.life, cancel)
 		defer stop()
 		snap, err := fill(fctx)
-		c.store(key, snap, err)
+		c.storeFill(key, inc, snap, err)
 		return snap, err
 	})
 	snap, _ = v.(*tenantSnapshot)
@@ -1092,12 +1126,37 @@ func (c *tenantSnapshotCache) lookup(key tenantSnapshotKey, notBefore time.Time)
 // read then find it evicted and wait (acquire fails) instead of using
 // evidence that certifies nothing for the current epoch. (The TTL case
 // cannot occur in practice: the read's deadline is shorter than the TTL.)
+//
+// store records under the group's current incarnation (a result its
+// caller read for the group as it is now); getAfter's fills use storeFill.
 func (c *tenantSnapshotCache) store(key tenantSnapshotKey, snap *tenantSnapshot, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.storeLocked(key, c.incarnationLocked(key.group), snap, err)
+}
+
+// storeFill is store for a fill that began under the group's incarnation
+// inc. If the group was forgotten since (it was deleted while the read was
+// in flight), the result is zeroed, releasing its budget, and nothing is
+// recorded: no snapshot, failure, back-off, attempt or charge history of a
+// group that no longer exists.
+func (c *tenantSnapshotCache) storeFill(key tenantSnapshotKey, inc uint64, snap *tenantSnapshot, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.storeLocked(key, inc, snap, err)
+}
+
+func (c *tenantSnapshotCache) storeLocked(key tenantSnapshotKey, inc uint64, snap *tenantSnapshot, err error) {
 	if snap != nil && (err != nil || c.closed) {
 		snap.zero()
 		snap = nil
+	}
+	if cur, ok := c.incarnations[key.group]; !ok || cur != inc {
+		// The group was forgotten while the read was in flight.
+		if snap != nil {
+			snap.zero()
+		}
+		return
 	}
 	if c.staleLocked(key) {
 		// A read for an epoch the group has moved past finished late: it
@@ -1262,10 +1321,13 @@ func (c *tenantSnapshotCache) partialRevokesEnablerDone(key tenantSnapshotKey, a
 }
 
 // forgetGroup drops everything held for a deleted group: its snapshot
-// (zeroed), cached failures, back-off and per-epoch attempt records.
+// (zeroed), cached failures, back-off and per-epoch attempt records, its
+// charge history, and its incarnation, so that a read still in flight for
+// it is zeroed when it finishes instead of stored (storeFill).
 func (c *tenantSnapshotCache) forgetGroup(group types.UID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	delete(c.incarnations, group)
 	c.evictLocked(group)
 	delete(c.failures, group)
 	delete(c.streaks, group)

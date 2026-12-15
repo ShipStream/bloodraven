@@ -6829,8 +6829,10 @@ func promotionDataRegression(candidate mysql.GTIDSet, lastPromotionRaw string, g
 
 // isCloneConnectionDrop reports whether an error from CLONE INSTANCE looks
 // like the expected connection drop caused by the post-clone MySQL restart.
+// A clone that never started (mysql.ErrCloneNotStarted: its session broke
+// before CLONE INSTANCE was sent) is not one, whatever its message says.
 func isCloneConnectionDrop(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, mysql.ErrCloneNotStarted) {
 		return false
 	}
 	msg := err.Error()

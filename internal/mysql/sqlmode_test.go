@@ -307,3 +307,98 @@ func TestCloneInstancePinsSQLMode(t *testing.T) {
 		t.Fatalf("clone session statements = %q; want %q", got, want)
 	}
 }
+
+// The clone session is one held connection (F6). A connection that breaks
+// between the pin and CLONE INSTANCE must not let the pool run the rest of
+// the sequence, or the clone itself, on a replacement that never ran the
+// pin and the timeouts: the attempt fails and the whole sequence runs again
+// on a new connection, and every connection that ran clone statements is
+// discarded instead of going back to the pool the key rotation also uses.
+func TestCloneInstanceRunsOnOneHeldSession(t *testing.T) {
+	ctx := context.Background()
+	want := []string{
+		SetSessionSQLModeStatement,
+		"SET SESSION net_read_timeout = 60",
+		"SET SESSION net_write_timeout = 60",
+		"SET GLOBAL clone_ddl_timeout = 60",
+		`CLONE INSTANCE FROM 'repl'@'iad':3306 IDENTIFIED BY 'a\\b''c'`,
+	}
+	// failOnce fails the first run of stmt with err.
+	failOnce := func(srv *scriptedServer, stmt string, err error) {
+		var mu sync.Mutex
+		done := false
+		srv.fail = func(s string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if s == stmt && !done {
+				done = true
+				return err
+			}
+			return nil
+		}
+	}
+
+	t.Run("a session broken before the clone is prepared again", func(t *testing.T) {
+		srv := newScriptedServer()
+		failOnce(srv, "SET SESSION net_read_timeout = 60", driver.ErrBadConn)
+		c := scriptedChecker(srv)
+		defer c.Close()
+		if err := c.CloneInstance(ctx, "repl", "iad", `a\b'c`, false, 60); err != nil {
+			t.Fatalf("CloneInstance: %v", err)
+		}
+		log := srv.statements()
+		id := connOf(t, log, "CLONE INSTANCE")
+		if got := stmtsOn(log, id); !slices.Equal(got, want) {
+			t.Fatalf("statements on the clone's connection = %q; want the whole prepared sequence %q", got, want)
+		}
+		first := connOf(t, log, "SET SESSION net_read_timeout")
+		if first == id {
+			t.Fatal("the clone ran on the broken connection")
+		}
+		for _, conn := range []int{first, id} {
+			if !srv.isClosed(conn) {
+				t.Fatalf("clone connection %d went back to the pool", conn)
+			}
+		}
+	})
+
+	t.Run("a session that stays broken fails as not started", func(t *testing.T) {
+		srv := newScriptedServer()
+		srv.fail = func(s string) error {
+			if s == "SET SESSION net_write_timeout = 60" {
+				return driver.ErrBadConn
+			}
+			return nil
+		}
+		c := scriptedChecker(srv)
+		defer c.Close()
+		err := c.CloneInstance(ctx, "repl", "iad", `a\b'c`, false, 60)
+		if !errors.Is(err, ErrCloneNotStarted) {
+			t.Fatalf("CloneInstance = %v; want ErrCloneNotStarted", err)
+		}
+		for _, st := range srv.statements() {
+			if strings.HasPrefix(st.stmt, "CLONE INSTANCE") {
+				t.Fatal("CLONE INSTANCE ran on a session whose preparation failed")
+			}
+		}
+	})
+
+	t.Run("a refused clone is not a not-started one and its session is discarded", func(t *testing.T) {
+		srv := newScriptedServer()
+		srv.fail = func(s string) error {
+			if strings.HasPrefix(s, "CLONE INSTANCE") {
+				return &mysqldriver.MySQLError{Number: 1045, Message: "Access denied"}
+			}
+			return nil
+		}
+		c := scriptedChecker(srv)
+		defer c.Close()
+		err := c.CloneInstance(ctx, "repl", "iad", `a\b'c`, false, 60)
+		if err == nil || errors.Is(err, ErrCloneNotStarted) {
+			t.Fatalf("CloneInstance = %v; want the clone's own error", err)
+		}
+		if id := connOf(t, srv.statements(), "CLONE INSTANCE"); !srv.isClosed(id) {
+			t.Fatal("the clone's session went back to the pool with its sql_mode and timeouts")
+		}
+	})
+}

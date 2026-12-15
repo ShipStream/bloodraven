@@ -337,32 +337,60 @@ func estimateRestriction(r tenantRestriction) int64 {
 	return n
 }
 
+// estimateRestrictionBacking is the backing array of one key's entries
+// in a restriction index at capacity c: the elements, the size-class
+// rounding of the allocation (at most an eighth above a small size, page
+// rounding above) and the allocation itself.
+func estimateRestrictionBacking(c int) int64 {
+	if c == 0 {
+		return 0
+	}
+	n := int64(c) * sizeofTenantRestriction
+	return n + n/8 + snapshotAllocOverhead
+}
+
+// growRestrictionBacking is the capacity a key's entries grow to when
+// they are full: doubling, from one. decodeCohortRestrictions grows the
+// backing itself, so this is the capacity it charges, exactly.
+func growRestrictionBacking(c int) int {
+	if c == 0 {
+		return 1
+	}
+	return 2 * c
+}
+
 // estimateRestrictionIndex is a decoded restriction index (key → entries),
-// the map and its slices included.
+// the map, its keys and its backing arrays included: what
+// decodeCohortRestrictions has charged, net, once it returns the index.
 func estimateRestrictionIndex(byKey map[string][]tenantRestriction) int64 {
 	if len(byKey) == 0 {
 		return 0
 	}
 	n := int64(snapshotMapEntryOverhead) // the map header
 	for key, entries := range byKey {
-		n += estimateStringKeyEntry(key, sizeofRestrictionSlice) + snapshotAllocOverhead
-		// The slice's backing grows by doubling while it is decoded.
-		n += int64(cap(entries)-len(entries)) * sizeofTenantRestriction
+		n += estimateStringKeyEntry(key, sizeofRestrictionSlice)
+		n += estimateRestrictionBacking(cap(entries))
 		for _, r := range entries {
-			n += estimateRestriction(r)
+			n += estimateRestrictionOwned(r)
 		}
 	}
 	return n
 }
 
+// estimateRestrictionOwned is what one decoded restriction owns outside
+// its slot in the backing array: its database string and its privileges.
+func estimateRestrictionOwned(r tenantRestriction) int64 {
+	return estimateRestriction(r) - sizeofTenantRestriction
+}
+
 // estimateAccount is one accounts entry: the key, the pointer, the
-// snapshotAccount and what it owns.
+// snapshotAccount and what it owns, except its restriction index, which
+// decodeCohortRestrictions charged while it decoded it.
 func estimateAccount(key mysqlAccount, a *snapshotAccount) int64 {
 	n := estimateMapEntry(sizeofMysqlAccount, int64(unsafe.Sizeof(a)))
 	n += estimateBytes(len(key.user)) + estimateBytes(len(key.host))
 	n += sizeofSnapshotAccount + snapshotAllocOverhead
 	n += estimateBytes(len(a.plugin)) + estimateBytes(cap(a.authString)) + estimateBytes(len(a.passwordExpired))
-	n += estimateRestrictionIndex(a.restrictions)
 	return n
 }
 
@@ -370,6 +398,52 @@ func estimateAccount(key mysqlAccount, a *snapshotAccount) int64 {
 func estimateSchema(key string, sc snapshotSchema) int64 {
 	return estimateMapEntry(sizeofString, sizeofSnapshotSchema) + estimateBytes(len(key)) +
 		estimateBytes(len(sc.characterSet)) + estimateBytes(len(sc.collation))
+}
+
+// Decoding one restriction element allocates its strings and its
+// privileges slice (grown while it is decoded) before the snapshot can
+// decide whether to keep it. restrictionDecodeBytes bounds that for an
+// element of span bytes of JSON: per privilege at least three bytes of
+// JSON ("",) against a string header that the growing slice can hold up
+// to three times (old and new backing), the strings' contents, and the
+// decoder's own state. restrictionDecodeAllowance is what a column charges
+// for it once, for the whole column: an element whose bound exceeds it
+// charges the rest itself, before it is decoded.
+const (
+	restrictionDecodeFactor    = 20
+	restrictionDecodeFixed     = 512
+	restrictionDecodeAllowance = 64 << 10
+)
+
+func restrictionDecodeBytes(span int) int64 {
+	return restrictionDecodeFixed + restrictionDecodeFactor*int64(span)
+}
+
+// restrictionElement decodes one element of a restriction column as
+// json.Decoder.Decode into a tenantRestriction does, charging the decode's
+// transient allocation beyond the column's allowance to res before it
+// happens: the decoder hands UnmarshalJSON the element's bytes, already
+// validated, so their length is known before anything is allocated.
+type restrictionElement struct {
+	r         tenantRestriction
+	res       *snapshotReservation
+	allowance int64
+	// extra is what this element charged beyond the allowance; the caller
+	// returns it once it has charged what it retains of the element.
+	extra int64
+	// refused is a refused charge (the reservation is released).
+	refused error
+}
+
+func (e *restrictionElement) UnmarshalJSON(data []byte) error {
+	if extra := restrictionDecodeBytes(len(data)) - e.allowance; extra > 0 {
+		if err := e.res.charge(extra); err != nil {
+			e.refused = err
+			return err
+		}
+		e.extra = extra
+	}
+	return json.Unmarshal(data, &e.r)
 }
 
 // decodeCohortRestrictions decodes a mysql.user restriction column (the
@@ -386,47 +460,132 @@ func estimateSchema(key string, sc snapshotSchema) int64 {
 //
 // Entries that are not kept are decoded one at a time and dropped, so a
 // column of thousands of other schemas' restrictions retains nothing.
-func decodeCohortRestrictions(raw []byte, fold bool, keep func(key string) bool, capBytes int) (byKey map[string][]tenantRestriction, undecodable, oversized bool) {
+//
+// Every byte the index retains is charged to res before it is retained
+// (#400): the map, each new key, each backing array before it is grown
+// (the old one stays charged until the copy is done) and each kept
+// entry's strings; so is each element's decode (restrictionDecodeBytes,
+// within the column's allowance or beyond it). The caller charges the raw
+// column itself, which covers the decoder's buffer. A refused charge stops
+// the decode at once and is returned as err (the reservation is released
+// by the refusal, and the partial index is dropped); the caller maps it
+// with budgetError. An undecodable column returns what its partial index
+// charged. A nil res charges nothing.
+func decodeCohortRestrictions(raw []byte, fold bool, keep func(key string) bool, capBytes int, res *snapshotReservation) (byKey map[string][]tenantRestriction, undecodable, oversized bool, err error) {
 	if len(raw) > capBytes {
-		return nil, false, true
+		return nil, false, true, nil
+	}
+	allowance := min(restrictionDecodeBytes(len(raw)), restrictionDecodeAllowance)
+	if err := res.charge(allowance); err != nil {
+		return nil, false, false, err
+	}
+	defer res.uncharge(allowance)
+	idx := restrictionIndexCharge{res: res}
+	fail := func() (map[string][]tenantRestriction, bool, bool, error) {
+		idx.refundAll()
+		return nil, true, false, nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
 		// Empty input (io.EOF) fails json.Unmarshal too.
-		return nil, true, false
+		return fail()
 	}
 	switch tok {
 	case nil:
 		// JSON null: json.Unmarshal leaves the slice nil.
 	case json.Delim('['):
+		elem := restrictionElement{res: res, allowance: allowance}
 		for dec.More() {
-			var r tenantRestriction
-			if err := dec.Decode(&r); err != nil {
-				return nil, true, false
+			elem.r, elem.extra = tenantRestriction{}, 0
+			if err := dec.Decode(&elem); err != nil {
+				if elem.refused != nil {
+					return nil, false, false, elem.refused
+				}
+				res.uncharge(elem.extra)
+				return fail()
 			}
+			r := elem.r
 			key := restrictionKey(fold, r.Database)
-			if !keep(key) {
-				continue
+			if keep(key) {
+				if err := idx.add(&byKey, key, r); err != nil {
+					return nil, false, false, err
+				}
 			}
-			if byKey == nil {
-				byKey = make(map[string][]tenantRestriction)
-			}
-			byKey[key] = append(byKey[key], r)
+			res.uncharge(elem.extra)
 		}
 		if end, err := dec.Token(); err != nil || end != json.Delim(']') {
-			return nil, true, false
+			return fail()
 		}
 	default:
 		// An object, string, number or boolean does not unmarshal into a
 		// slice.
-		return nil, true, false
+		return fail()
 	}
 	// Only whitespace may follow the value.
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, true, false
+		return fail()
 	}
-	return byKey, false, false
+	return byKey, false, false, nil
+}
+
+// restrictionIndexCharge is what a decoded restriction index holds
+// charged to its reservation.
+type restrictionIndexCharge struct {
+	res      *snapshotReservation
+	retained int64
+}
+
+func (c *restrictionIndexCharge) charge(n int64) error {
+	if err := c.res.charge(n); err != nil {
+		return err
+	}
+	c.retained += n
+	return nil
+}
+
+func (c *restrictionIndexCharge) refund(n int64) {
+	c.res.uncharge(n)
+	c.retained -= n
+}
+
+// refundAll returns the whole index's charge: the column was undecodable
+// and its partial index is dropped.
+func (c *restrictionIndexCharge) refundAll() { c.refund(c.retained) }
+
+// add appends r under key to *byKey, charging every byte it adds before
+// adding it: the map (first entry), the key (first entry under it), a
+// grown backing array, and r's strings. A grown array is charged in full
+// before it is allocated and the old one returned once its entries are
+// copied, so the moment both exist is charged too.
+func (c *restrictionIndexCharge) add(byKey *map[string][]tenantRestriction, key string, r tenantRestriction) error {
+	if *byKey == nil {
+		if err := c.charge(snapshotMapEntryOverhead); err != nil {
+			return err
+		}
+		*byKey = make(map[string][]tenantRestriction)
+	}
+	entries, ok := (*byKey)[key]
+	if !ok {
+		if err := c.charge(estimateStringKeyEntry(key, sizeofRestrictionSlice)); err != nil {
+			return err
+		}
+	}
+	if len(entries) == cap(entries) {
+		grown := growRestrictionBacking(cap(entries))
+		if err := c.charge(estimateRestrictionBacking(grown)); err != nil {
+			return err
+		}
+		next := make([]tenantRestriction, len(entries), grown)
+		copy(next, entries)
+		c.refund(estimateRestrictionBacking(cap(entries)))
+		entries = next
+	}
+	if err := c.charge(estimateRestrictionOwned(r)); err != nil {
+		return err
+	}
+	(*byKey)[key] = append(entries, r)
+	return nil
 }
 
 // restrictionsUnder returns the entries of byKey under keys, in keys order

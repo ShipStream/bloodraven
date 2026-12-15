@@ -47,3 +47,14 @@ func deleteFollowerKeySiteMetrics(labels prometheus.Labels) {
 	KeyringFollowerRotationsTotal.DeletePartialMatch(labels)
 	FollowerFenceRepairsTotal.DeletePartialMatch(labels)
 }
+
+// DeleteFollowerKeyGroupMetrics deletes every follower key and fence audit
+// series of a deleted group: its rotations, its fence repairs and its key
+// creations, whatever the site. Group deletion is the only path that
+// removes them for a plaintext group (fence repairs) or for sites whose
+// encryption status the deletion never revisits.
+func DeleteFollowerKeyGroupMetrics(namespace, group string) {
+	labels := prometheus.Labels{"namespace": namespace, "group": group}
+	deleteFollowerKeySiteMetrics(labels)
+	KeyringInnoDBMasterKeyCreationsTotal.DeletePartialMatch(labels)
+}

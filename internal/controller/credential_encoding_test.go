@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 	corev1 "k8s.io/api/core/v1"
@@ -87,7 +88,7 @@ func newEncHarness(t *testing.T, sec encSecrets) *encHarness {
 	server.AddUser("root", encRootPW)
 	rec := record.NewFakeRecorder(32)
 	logs := &bytes.Buffer{}
-	c := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(objs...).Build()
+	c := withMysqlDatabaseIndexes(fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(objs...)).Build()
 	h := &encHarness{
 		t: t, server: server, c: c, rec: rec, logs: logs,
 		r: &MysqlFailoverGroupReconciler{Client: c, Scheme: testScheme(), Recorder: rec,
@@ -262,10 +263,18 @@ func TestCredentialEncodingMigrationDecision(t *testing.T) {
 			},
 			want: outcome{checkpoint: true, alters: []string{
 				`ALTER USER 'ro_user'@'%' IDENTIFIED BY 'r\\o''pw'`,
-				`ALTER USER 'replicator'@'%' IDENTIFIED BY 're\\pl' RETAIN CURRENT PASSWORD`,
-				`ALTER USER 'replicator'@'%' ACCOUNT UNLOCK`,
+				// One statement (F3): a connection lost after a separate
+				// password statement left the lock in place while the
+				// next pass found the Secret's password and finished.
+				`ALTER USER 'replicator'@'%' IDENTIFIED BY 're\\pl' RETAIN CURRENT PASSWORD ACCOUNT UNLOCK`,
 			}},
 			after: func(t *testing.T, h *encHarness) {
+				if got, _ := h.server.SecondaryPasswordOf(encRepl, "%"); got != doubledBackslashes(replPW) {
+					t.Fatalf("secondary password = %q; want the doubled form", got)
+				}
+				if got, _ := h.server.PasswordOf(encRepl, "%"); got != replPW {
+					t.Fatalf("stored password = %q; want the Secret's", got)
+				}
 				// Only the replication account: the pinned CHANGE
 				// REPLICATION SOURCE is what could have locked it.
 				if h.server.AccountUnlocks(encRepl, "%") != 1 || h.server.AccountUnlocks(encROUser, "%") != 0 {
@@ -613,5 +622,164 @@ func TestCredentialEncodingAccounts(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("accounts = %+v; want %+v", got, want)
+	}
+}
+
+// identifiedBy returns the ALTER USER ... IDENTIFIED BY statements run
+// since statement n.
+func (h *encHarness) identifiedBy(n int) []string {
+	return slices.DeleteFunc(h.alters(n), func(s string) bool { return !strings.Contains(s, " IDENTIFIED BY ") })
+}
+
+// F2: the role pass sets a password only when the account does not already
+// hold it. A reconcile interrupted after the check's repair and before it
+// recorded anything (the role pass pending because another Secret changed)
+// finds the repaired account holding the Secret's password: a second
+// IDENTIFIED BY would be refused under password_history (ER 3638) on every
+// reconcile, and for the replication account would be issued without
+// RETAIN. Unchanged accounts of a role pass are left alone the same way,
+// and the grants are applied either way.
+func TestCredentialRolePassSkipsCurrentPasswords(t *testing.T) {
+	opPW := `op\pw`
+	h := newEncHarness(t, encSecrets{operator: map[string]string{"username": encOpUser, "password": opPW},
+		readonly: "ro-pw", backup: "new-bk"})
+	// The state the interrupted reconcile left: the operator account (the
+	// replication account) repaired with RETAIN, nothing recorded.
+	h.server.AddUser(encOpUser, opPW)
+	h.server.SetSecondaryPassword(encOpUser, "%", doubledBackslashes(opPW))
+	h.server.AddUser(encROUser, "ro-pw")
+	h.server.AddUser(encBkUser, "old-bk") // the Secret that changed
+
+	if err := h.reconcile(); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	want := []string{`ALTER USER 'bk_user'@'%' IDENTIFIED BY 'new-bk'`}
+	if got := h.identifiedBy(0); !slices.Equal(got, want) {
+		t.Fatalf("IDENTIFIED BY statements = %q; want only the changed account's %q", got, want)
+	}
+	if got, _ := h.server.SecondaryPasswordOf(encOpUser, "%"); got != doubledBackslashes(opPW) {
+		t.Fatalf("operator secondary password = %q; want the doubled form the channels use", got)
+	}
+	for _, u := range []string{encOpUser, encROUser, encBkUser} {
+		if len(h.server.GlobalPrivileges[fakemysql.AccountKey(u, "%")]) == 0 {
+			t.Fatalf("%s got no grants: the role pass must still apply them", u)
+		}
+	}
+	if h.fg().Annotations[v1beta1.CredentialHashAnnotation] == "" || h.checkpoint() != h.wantCheckpoint() {
+		t.Fatal("the role pass and the check must both be recorded")
+	}
+
+	// An account that holds its password but whose password expired, by
+	// flag or by lifetime, still gets IDENTIFIED BY: that is what renews it.
+	for _, tc := range []struct {
+		name string
+		age  func()
+	}{
+		{"flagged expired", func() {
+			if err := h.server.ExpirePassword(encROUser, "%"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"past its lifetime", func() {
+			days := int64(30)
+			if err := h.server.SetPasswordLifetime(encROUser, "%", &days); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.server.SetPasswordLastChanged(encROUser, "%", time.Now().Add(-31*24*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.age()
+			fg := h.fg()
+			base := fg.DeepCopy()
+			delete(fg.Annotations, v1beta1.CredentialHashAnnotation)
+			if err := h.c.Patch(context.Background(), fg, metadataPatch(base)); err != nil {
+				t.Fatal(err)
+			}
+			n := h.server.StatementCount()
+			if err := h.reconcile(); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			want := []string{`ALTER USER 'ro_user'@'%' IDENTIFIED BY 'ro-pw'`}
+			if got := h.identifiedBy(n); !slices.Equal(got, want) {
+				t.Fatalf("IDENTIFIED BY statements = %q; want %q", got, want)
+			}
+		})
+	}
+}
+
+// listSpy records every MysqlDatabase List the reconciler makes, with its
+// options.
+type listSpy struct {
+	ctrlclient.Client
+	lists []*ctrlclient.ListOptions
+}
+
+func (c *listSpy) List(ctx context.Context, list ctrlclient.ObjectList, opts ...ctrlclient.ListOption) error {
+	if _, ok := list.(*v1beta1.MysqlDatabaseList); ok {
+		o := &ctrlclient.ListOptions{}
+		o.ApplyOptions(opts)
+		c.lists = append(c.lists, o)
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+// F16: a failover moves every group's encoding checkpoint to the new active
+// site at once. A group whose roles are current and whose operator-managed
+// passwords hold no backslash has nothing to read: the checkpoint is
+// recorded without SQL and without listing tenants. When the claim check
+// is needed, it lists only the group's tenants, through the cache index.
+func TestCredentialEncodingCheckpointWithoutTenantScan(t *testing.T) {
+	h := newEncHarness(t, encSecrets{operator: map[string]string{"username": encOpUser, "password": "op-pw"}, readonly: "ro-pw"})
+	h.server.AddUser(encOpUser, "op-pw")
+	h.server.AddUser(encROUser, "ro-pw")
+	spy := &listSpy{Client: h.c}
+	h.r.Client = spy
+	h.markRolesCurrent()
+	// A tenant of another group in the same namespace claims the readonly
+	// username: not this group's tenant, so not a claim on its account.
+	other := &v1beta1.MysqlDatabase{
+		ObjectMeta: metav1.ObjectMeta{Name: "elsewhere", Namespace: encNamespace},
+		Spec: v1beta1.MysqlDatabaseSpec{FailoverGroupRef: v1beta1.LocalFailoverGroupRef{Name: "other"},
+			DatabaseName: "other_db", Owner: v1beta1.MysqlDatabaseOwner{SecretName: "other-owner"}},
+		Status: v1beta1.MysqlDatabaseStatus{OwnerUser: encROUser},
+	}
+	if err := h.c.Create(context.Background(), other); err != nil {
+		t.Fatal(err)
+	}
+
+	statements := h.server.StatementCount()
+	if err := h.reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	if h.checkpoint() != h.wantCheckpoint() {
+		t.Fatalf("checkpoint = %q; want %q", h.checkpoint(), h.wantCheckpoint())
+	}
+	if len(spy.lists) != 0 {
+		t.Fatalf("%d MysqlDatabase lists for a check with nothing to read; want none", len(spy.lists))
+	}
+	if h.server.StatementCount() != statements {
+		t.Fatal("SQL ran for a check with nothing to read")
+	}
+
+	// A role pass needs the claim check: one list, of this group's tenants.
+	fg := h.fg()
+	base := fg.DeepCopy()
+	delete(fg.Annotations, v1beta1.CredentialHashAnnotation)
+	if err := h.c.Patch(context.Background(), fg, metadataPatch(base)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.reconcile(); err != nil {
+		t.Fatalf("reconcile: %v (another group's tenant must not block this group's role)", err)
+	}
+	if len(spy.lists) != 1 {
+		t.Fatalf("%d MysqlDatabase lists for a role pass; want one", len(spy.lists))
+	}
+	got := spy.lists[0]
+	if got.Namespace != encNamespace || got.FieldSelector == nil ||
+		got.FieldSelector.String() != mdbFailoverGroupRefIndex+"=orders" {
+		t.Fatalf("list options = namespace %q, fields %v; want this group's tenants through %s", got.Namespace, got.FieldSelector, mdbFailoverGroupRefIndex)
 	}
 }

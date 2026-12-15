@@ -74,6 +74,11 @@ type rotMySQL struct {
 	started chan struct{}
 	// results override the next calls' outcome.
 	results []rotResult
+	// quiesceErr fails KeyRotationQuiescence (a server that does not
+	// answer); sessionListed keeps the operator's rotation session listed.
+	quiesceErr    error
+	sessionListed bool
+	quiesceCalls  int
 }
 
 type rotResult struct {
@@ -198,6 +203,20 @@ func (r *rotMySQL) FenceReadOnlyFollower(context.Context) (mysql.FollowerFenceRe
 	r.fenceWrites++
 	r.setSRO(true)
 	res.Raised = true
+	return res, nil
+}
+
+func (r *rotMySQL) KeyRotationQuiescence(_ context.Context, _ string, _ uint64) (mysql.KeyRotationQuiescence, error) {
+	r.rmu.Lock()
+	defer r.rmu.Unlock()
+	r.quiesceCalls++
+	res := mysql.KeyRotationQuiescence{ServerUUID: rotationTestUUID, SessionListed: r.sessionListed}
+	if r.quiesceErr != nil {
+		return res, r.quiesceErr
+	}
+	if r.running {
+		res.RunningSessions = []uint64{7}
+	}
 	return res, nil
 }
 
@@ -406,6 +425,108 @@ func TestFollowerKeyRotation_AbortOnRetireOwesTheFence(t *testing.T) {
 	}
 }
 
+// A rotation that loses its client while a withdrawal waits for it owes
+// its fence before it releases the gate; the withdrawal decides on that
+// obligation after its wait, so the pod is not replaced while the server
+// may still be rotating (F1).
+func TestWithdrawFollowerKey_RotationAbortedDuringTheWait(t *testing.T) {
+	tm, dc2 := rotationTopology(t)
+	dc2.block, dc2.started = make(chan struct{}), make(chan struct{})
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
+	<-dc2.started
+
+	done := make(chan error, 1)
+	go func() { done <- tm.withdrawFollowerKey(context.Background(), "dc2") }()
+	// The withdrawal is parked on the gate behind the rotation.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tm.followerMutationGate.mu.Lock()
+		pending := tm.followerMutationGate.pending
+		tm.followerMutationGate.mu.Unlock()
+		if pending > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the withdrawal never waited at the gate")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// The connection is lost: the section ends, the server rotates on.
+	tm.abortFollowerKeyRotation(errRotationTargetUnreachable)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the pod replacement was allowed while the aborted rotation still runs on the server")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the withdrawal did not return after the section ended")
+	}
+	if owed, rotation := tm.FollowerFenceOwedForSim("dc2"); !owed || !rotation {
+		t.Fatal("the rotation's fence is not owed")
+	}
+
+	// Once the server is done and the session gone, the replacement goes
+	// ahead, and the obligation stays for the next pod.
+	dc2.finish()
+	if err := tm.withdrawFollowerKey(context.Background(), "dc2"); err != nil {
+		t.Fatalf("withdrawal once the rotation ended: %v", err)
+	}
+	if owed, _ := tm.FollowerFenceOwedForSim("dc2"); !owed {
+		t.Fatal("the withdrawal dropped the owed fence")
+	}
+}
+
+// An owed rotation fence refuses a pod replacement only while a rotation
+// can still run in that mysqld: the server is asked, and a server that is
+// gone (the poll cannot reach it) does not wedge the spec change that
+// would repair it (F12).
+func TestWithdrawFollowerKey_OwedRotationFenceAsksTheServer(t *testing.T) {
+	owe := func(tm *TopologyManager) {
+		tm.mu.Lock()
+		tm.followerMasterKey.fenceOwed = map[string]owedFence{"dc2": {serverUUID: rotationTestUUID, sessionID: 7, kind: followerKeyRotate}}
+		tm.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name    string
+		setup   func(tm *TopologyManager, dc2 *rotMySQL)
+		refused bool
+	}{
+		{"rotation running", func(_ *TopologyManager, dc2 *rotMySQL) { dc2.running = true }, true},
+		{"session still open", func(_ *TopologyManager, dc2 *rotMySQL) { dc2.sessionListed = true }, true},
+		{"quiet", func(*TopologyManager, *rotMySQL) {}, false},
+		{"no answer from a reachable site", func(_ *TopologyManager, dc2 *rotMySQL) { dc2.quiesceErr = errors.New("i/o timeout") }, true},
+		{"no answer from an unreachable site", func(tm *TopologyManager, dc2 *rotMySQL) {
+			dc2.quiesceErr = errors.New("connection refused")
+			tm.mu.Lock()
+			tm.sites[1].state = state.StateUnreachable
+			tm.mu.Unlock()
+		}, false},
+		{"no answer, probe failing", func(tm *TopologyManager, dc2 *rotMySQL) {
+			dc2.quiesceErr = errors.New("connection refused")
+			tm.mu.Lock()
+			tm.sites[1].probeFailed = true
+			tm.mu.Unlock()
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, dc2 := rotationTopology(t)
+			tm.SetFollowerKeyRequests(nil)
+			owe(tm)
+			tc.setup(tm, dc2)
+			err := tm.withdrawFollowerKey(context.Background(), "dc2")
+			if (err != nil) != tc.refused {
+				t.Fatalf("withdrawal = %v, want refused=%v", err, tc.refused)
+			}
+			if dc2.quiesceCalls != 1 || dc2.writes() != 0 {
+				t.Fatalf("server asked %d times, %d fence writes; want one read and no write", dc2.quiesceCalls, dc2.writes())
+			}
+			if owed, rotation := tm.FollowerFenceOwedForSim("dc2"); !owed || !rotation {
+				t.Fatal("the obligation was dropped")
+			}
+		})
+	}
+}
+
 // A section carried over by a replacement manager before its abort was
 // recorded is owed as a rotation fence too.
 func TestCarryFollowerKeyFences_InFlightRotation(t *testing.T) {
@@ -553,6 +674,43 @@ func TestSetFollowerKeyRequests(t *testing.T) {
 	}
 }
 
+// A check settles only the request it served: a section that ends after
+// its request was withdrawn leaves nothing a later request of the site
+// could inherit, and a newly published request starts unsettled whatever
+// the bookkeeping held (F13).
+func TestFollowerKeyRotation_SettledOnlyForTheServedRequest(t *testing.T) {
+	tm, dc2 := rotationTopology(t)
+	dc2.keys = append(dc2.keys, rotationTestKey(2)) // already rotated: the check settles
+	// The check runs off the poll; hold it until the request is gone.
+	run := make(chan func(), 1)
+	tm.SetFollowerKeyRotationRunnerForSim(func(section func()) { run <- section })
+	tm.ensureFollowerMasterKeys(context.Background(), healthyPoll, false)
+	section := <-run
+	tm.SetFollowerKeyRequests(nil) // the pass that moved the site on
+	section()
+	tm.mu.RLock()
+	stale := tm.followerMasterKey.settled["dc2"]
+	tm.mu.RUnlock()
+	if stale {
+		t.Fatal("a section that served a withdrawn request recorded the site settled")
+	}
+	tm.SetFollowerKeyRequests([]followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}})
+	if tm.followerKeyRotationSettled("dc2") {
+		t.Fatal("a request published again inherited a settlement no check of it made")
+	}
+
+	// Bookkeeping left for a site outside the request set is dropped when
+	// the site is requested.
+	tm.SetFollowerKeyRequests(nil)
+	tm.mu.Lock()
+	tm.followerMasterKey.settled = map[string]bool{"dc2": true}
+	tm.mu.Unlock()
+	tm.SetFollowerKeyRequests([]followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}})
+	if tm.followerKeyRotationSettled("dc2") {
+		t.Fatal("a newly requested site kept a settlement from before its request")
+	}
+}
+
 // The roll guard sees every kind: a request, a section in flight, and a
 // rotation's owed fence; a creation's owed fence does not hold a roll.
 func TestRunner_FollowerKeyActiveCoversEveryKind(t *testing.T) {
@@ -561,7 +719,7 @@ func TestRunner_FollowerKeyActiveCoversEveryKind(t *testing.T) {
 	tm, _ := rotationTopology(t)
 	tm.SetFollowerKeyRequests(nil)
 	runner.registerManager(nn, &managedTopology{tm: tm})
-	runner.SetFollowerKeyRequests(nn, nil)
+	runner.SetFollowerKeyRequests(nn, "", nil)
 	set := func(f func(fk *followerMasterKeyState)) {
 		tm.mu.Lock()
 		tm.followerMasterKey = followerMasterKeyState{}
@@ -661,6 +819,42 @@ func TestAuditFollowerFences_Exclusions(t *testing.T) {
 				t.Fatalf("the audit fenced dc2 while %s", tc.name)
 			}
 		})
+	}
+}
+
+// A follower the audit cannot fence now (a rotation still runs there,
+// started by an earlier operator process) does not starve the others:
+// candidates are taken in turn (F9).
+func TestAuditFollowerFences_TakesCandidatesInTurn(t *testing.T) {
+	cfg := testTopologyConfig()
+	cfg.Namespace = "rot-audit-in-turn"
+	cfg.Sites = append(cfg.Sites, SiteTopologyConfig{Name: "dc3", Zone: "lion-dc3", LoadBalancerIP: "3.3.3.3",
+		Role: state.SiteRolePrimaryCandidate, TaintSelector: taintSelector("dc3"), Host: "mysql-dc3"})
+	dc2, dc3 := newRotMySQL(false), newRotMySQL(false)
+	dc2.running = true
+	tm := NewTopologyManager(cfg, []mysql.Checker{&mockMySQL{readOnly: false}, dc2, dc3}, NewFailoverController(testLogger()), nil, nil,
+		BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger())
+	t.Cleanup(func() {
+		metrics.FollowerFenceRepairsTotal.DeletePartialMatch(map[string]string{"namespace": cfg.Namespace})
+	})
+	now := tm.clock.Now()
+	tm.mu.Lock()
+	tm.sites[0].state, tm.sites[0].lastSeen = state.StateWritable, now
+	for i := 1; i <= 2; i++ {
+		tm.sites[i].state, tm.sites[i].lastSeen = state.StateReadOnly, now
+		tm.sites[i].superReadOnly, tm.sites[i].superReadOnlyKnown = false, true
+	}
+	tm.lastActiveSite = "dc1"
+	tm.mu.Unlock()
+
+	for poll := 0; poll < 2; poll++ {
+		tm.auditFollowerFences(context.Background(), healthyPoll, false)
+	}
+	if dc2.writes() != 0 {
+		t.Fatal("the audit fenced a server that runs a rotation")
+	}
+	if _, sro := dc3.flags(); !sro || dc3.writes() != 1 {
+		t.Fatalf("dc3 super_read_only=%v after %d writes: a rotating dc2 starved the other follower's repair", sro, dc3.writes())
 	}
 }
 

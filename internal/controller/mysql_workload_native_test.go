@@ -57,7 +57,7 @@ func TestMySQLWorkloadNative(t *testing.T) {
 			"CREATE USER 'repl'@'%' IDENTIFIED BY '"+lagNativePassword+"'",
 			"GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%'",
 			"SET sql_log_bin=1")
-		if err := reconcileRole(t.Context(), site.db, roles[0], false); err != nil {
+		if err := reconcileRole(t.Context(), site.db, roles[0]); err != nil {
 			t.Fatalf("provision monitor account for %s: %v", site.alias, err)
 		}
 		site.exec(fmt.Sprintf("SET GLOBAL max_connections=%d", 80+i*40))

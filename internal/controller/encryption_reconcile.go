@@ -80,7 +80,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileEncryptionAtRest(
 		if r.Runner != nil {
 			nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
 			r.Runner.PublishKeyringRotationBlocked(nn, nil)
-			r.Runner.SetFollowerKeyRequests(nn, nil)
+			r.Runner.SetFollowerKeyRequests(nn, fg.UID, nil)
 		}
 		return 0, nil
 	}
@@ -205,7 +205,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileEncryptionAtRest(
 	// most a no-op check per poll: a creation and a rotation both read the
 	// server's evidence first and do nothing when the work is done.
 	if r.Runner != nil {
-		r.Runner.SetFollowerKeyRequests(nn, pass.followerKeyRequests)
+		r.Runner.SetFollowerKeyRequests(nn, fg.UID, pass.followerKeyRequests)
 	}
 
 	// The persisted condition, before this pass: the report below is
@@ -377,7 +377,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileSiteKeyring(
 				return false, err
 			}
 			if readable {
-				baseline = b
+				baseline, ok, why, retry = r.boundRotationBaseline(ctx, fg, site.Name, b, nil, fetch)
 			} else {
 				ok, why, retry = false, rotationRefusedEscrowUnreadable, true
 			}
@@ -528,7 +528,14 @@ func (r *MysqlFailoverGroupReconciler) advanceUnsealedSite(
 				site.Message = fmt.Sprintf("keyring rotation: the escrow it started from (%s) cannot be read as a keyring document, so a new master key cannot be proven", site.KeyringSecret)
 				return r.escrowDeadline(fg, site, prior), nil
 			}
-			site.RotationBaseline = b
+			bounded, ok, why, _ := r.boundRotationBaseline(ctx, fg, site.Name, b, live, fetch)
+			if !ok {
+				// Admitted already: the site stays promotion-blocked and
+				// waits; escrowDeadline reports a wait that does not end.
+				site.Message = "keyring rotation: " + why
+				return r.escrowDeadline(fg, site, prior), nil
+			}
+			site.RotationBaseline = bounded
 		}
 		pass.requestFollowerRotation(site.Name, site.RotationBaseline.InnoDBKeys)
 	}
@@ -1571,6 +1578,13 @@ func (r *MysqlFailoverGroupReconciler) patchEncryptionStatus(
 		if !unconditional && encryptionStatusMoved(baseline, latest.Status.EncryptionAtRest) {
 			return errEncryptionStatusMoved
 		}
+		if !unconditional && sealsRequestedRotation(baseline, desired, latest.Annotations) {
+			// The request was set again after the pass read the object
+			// (whose clear it had observed). The rotation in progress
+			// consumes it: recomputed, the pass keeps the site Escrowed and
+			// clears the request again before sealing.
+			return errEncryptionStatusMoved
+		}
 		latest.Status.EncryptionAtRest = mergeEncryptionStatus(desired, latest.Status.EncryptionAtRest)
 		if latest.Spec.EncryptionEnabled() && latest.Status.EncryptionAtRest != nil {
 			// The archive note is the calling pass's decision.
@@ -1589,6 +1603,25 @@ func (r *MysqlFailoverGroupReconciler) patchEncryptionStatus(
 		return nil
 	})
 	return written, err
+}
+
+// sealsRequestedRotation reports whether desired moves a rotation from
+// Escrowed to Sealed while annotations, the object's as the write is
+// about to commit, carry a rotate-keyring request for that site. The pass
+// decided the seal from an object without the request (advanceEscrowedSite
+// never seals under it), so the request was set again since. Committing
+// the seal would leave Sealed and a request standing together, and the
+// next pass would start a second rotation instead of the rotation in
+// progress consuming the request.
+func sealsRequestedRotation(baseline, desired *v1beta1.EncryptionAtRestStatus, annotations map[string]string) bool {
+	target := strings.TrimSpace(annotations[v1beta1.RotateKeyringAnnotation])
+	if target == "" {
+		return false
+	}
+	before, after := baseline.SiteEncryptionStatusByName(target), desired.SiteEncryptionStatusByName(target)
+	return before != nil && after != nil &&
+		before.Phase == v1beta1.KeyringPhaseEscrowed && before.UnsealReason == v1beta1.UnsealReasonRotation &&
+		after.Phase == v1beta1.KeyringPhaseSealed
 }
 
 // sameSiteEncryptionStatus compares two site states as the API server

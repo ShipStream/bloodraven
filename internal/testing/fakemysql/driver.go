@@ -291,6 +291,34 @@ func (c *conn) answerLocked(query string, args []driver.NamedValue) (*valueRows,
 		}
 		return rows, nil
 
+	case rolePasswordStateQuery:
+		// The role pass's read of one '%' account (controller
+		// credentials.go).
+		if len(args) != 1 {
+			return nil, fmt.Errorf("fake mysql: role password query wants 1 arg, got %d", len(args))
+		}
+		username, _ := args[0].Value.(string)
+		rows := &valueRows{columns: []string{"plugin", "authentication_string", "password_expired",
+			"password_lifetime", "password_last_changed", "default_password_lifetime", "now"}}
+		key := AccountKey(username, "%")
+		if _, ok := s.users[key]; ok {
+			m := s.metaLocked(key)
+			expired := "N"
+			if m.expired {
+				expired = "Y"
+			}
+			var lifetime, changed driver.Value
+			if m.lifetime != nil {
+				lifetime = *m.lifetime
+			}
+			if !m.changed.IsZero() {
+				changed = m.changed.Unix()
+			}
+			rows.values = [][]driver.Value{{m.plugin, s.authStringLocked(key), expired, lifetime, changed,
+				s.DefaultPasswordLifetime, s.now().Unix()}}
+		}
+		return rows, nil
+
 	case "SELECT @@SESSION.sql_mode", "SELECT @@sql_mode":
 		return &valueRows{columns: []string{"sql_mode"}, values: [][]driver.Value{{c.sqlMode}}}, nil
 

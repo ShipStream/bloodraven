@@ -246,8 +246,17 @@ func (s *Server) applyLocked(stmt string) error {
 		return nil
 
 	case reAccountUnlock.MatchString(stmt):
+		// ACCOUNT UNLOCK alone, or after IDENTIFIED BY in the same
+		// statement (the credential encoding repair): MySQL applies both
+		// or neither.
 		m := reAccountUnlock.FindStringSubmatch(stmt)
-		accounts, err := ParseAccountList(m[1])
+		var accounts []Account
+		var err error
+		if strings.Contains(m[1], " IDENTIFIED BY ") {
+			accounts, err = s.alterUserPasswordsLocked(m[1])
+		} else {
+			accounts, err = ParseAccountList(m[1])
+		}
 		if err != nil {
 			return err
 		}
@@ -278,25 +287,8 @@ func (s *Server) applyLocked(stmt string) error {
 
 	case reAlterUser.MatchString(stmt):
 		m := reAlterUser.FindStringSubmatch(stmt)
-		// RETAIN CURRENT PASSWORD keeps the replaced password as the
-		// account's secondary one; without it a secondary password the
-		// account already has is left as it is.
-		list, retain := strings.CutSuffix(m[1], " RETAIN CURRENT PASSWORD")
-		accounts, err := s.parseAccountAuthListLocked(list)
-		if err != nil {
-			return err
-		}
-		for _, a := range accounts {
-			key := AccountKey(a.User, a.Host)
-			if _, exists := s.users[key]; !exists {
-				return fmt.Errorf("fake mysql: ALTER USER on nonexistent account %q", key)
-			}
-			if retain {
-				s.setSecondaryPasswordLocked(key, s.users[key])
-			}
-			s.setUserLocked(key, a.Password)
-		}
-		return nil
+		_, err := s.alterUserPasswordsLocked(m[1])
+		return err
 
 	case reGrantGlobal.MatchString(stmt):
 		// A global grant (the operator's role accounts): recorded as the
@@ -495,4 +487,38 @@ func (s *Server) parseAccountAuthListLocked(list string) ([]Account, error) {
 func unescape(s string) string {
 	s = strings.ReplaceAll(s, "''", "'")
 	return strings.ReplaceAll(s, `\\`, `\`)
+}
+
+// alterUserPasswordsLocked applies the `'user'@'host' IDENTIFIED BY '...'
+// [RETAIN CURRENT PASSWORD]` part of an ALTER USER statement and returns its
+// accounts. RETAIN CURRENT PASSWORD keeps the replaced password as the
+// account's secondary one; without it a secondary password the account
+// already has is left as it is. Every account must exist; none is changed
+// otherwise.
+func (s *Server) alterUserPasswordsLocked(list string) ([]Account, error) {
+	list, retain := strings.CutSuffix(list, " RETAIN CURRENT PASSWORD")
+	accounts, err := s.parseAccountAuthListLocked(list)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range accounts {
+		if key := AccountKey(a.User, a.Host); !s.hasUserLocked(key) {
+			return nil, fmt.Errorf("fake mysql: ALTER USER on nonexistent account %q", key)
+		}
+	}
+	out := make([]Account, 0, len(accounts))
+	for _, a := range accounts {
+		key := AccountKey(a.User, a.Host)
+		if retain {
+			s.setSecondaryPasswordLocked(key, s.users[key])
+		}
+		s.setUserLocked(key, a.Password)
+		out = append(out, Account{User: a.User, Host: a.Host})
+	}
+	return out, nil
+}
+
+func (s *Server) hasUserLocked(key string) bool {
+	_, ok := s.users[key]
+	return ok
 }

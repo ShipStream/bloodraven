@@ -217,10 +217,10 @@ func testReconcileCredentialsRefusesTenantClaim(t *testing.T, claim func(st *v1b
 	}
 	claim(&mdb.Status)
 
-	c := fake.NewClientBuilder().
+	c := withMysqlDatabaseIndexes(fake.NewClientBuilder().
 		WithScheme(testScheme()).
 		WithStatusSubresource(&v1beta1.MysqlDatabase{}).
-		WithObjects(fg, operatorSecret, appSecret, mdb).
+		WithObjects(fg, operatorSecret, appSecret, mdb)).
 		Build()
 	r := &MysqlFailoverGroupReconciler{Client: c, Scheme: testScheme()}
 
@@ -331,7 +331,8 @@ func TestComputeCredentialHashIsKeyedOnContent(t *testing.T) {
 }
 
 // credGrantDB is a database/sql connector that records executed
-// statements and answers the app admin-privilege probe with adminPrivs.
+// statements, answers the app admin-privilege probe with adminPrivs and the
+// role password probe with no account.
 type credGrantDB struct {
 	adminPrivs int64
 	stmts      []string
@@ -352,6 +353,10 @@ func (c credGrantConn) ExecContext(_ context.Context, q string, _ []driver.Named
 	return driver.RowsAffected(0), nil
 }
 func (c credGrantConn) QueryContext(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+	if q == rolePasswordStateQuery {
+		// No stored credential: the role pass sets the password.
+		return &credGrantRows{done: true}, nil
+	}
 	if q != appAdminPrivilegeQuery {
 		return nil, errors.New("unexpected query: " + q)
 	}
@@ -396,7 +401,7 @@ func TestReconcileAppRoleNarrowsGrant(t *testing.T) {
 			fake := &credGrantDB{adminPrivs: tc.adminPrivs}
 			db := sql.OpenDB(fake)
 			defer db.Close()
-			if err := reconcileRole(context.Background(), db, role, false); err != nil {
+			if err := reconcileRole(context.Background(), db, role); err != nil {
 				t.Fatalf("reconcileRole: %v", err)
 			}
 			revokeAt, grantAt := -1, -1

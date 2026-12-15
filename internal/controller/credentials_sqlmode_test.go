@@ -262,14 +262,14 @@ func TestOperatorSQLUsesNoDoubleQuotedLiterals(t *testing.T) {
 	for _, role := range roles {
 		capture := &credGrantDB{adminPrivs: 1}
 		db := sql.OpenDB(capture)
-		if err := reconcileRole(context.Background(), db, role, false); err != nil {
+		if err := reconcileRole(context.Background(), db, role); err != nil {
 			t.Fatalf("reconcileRole(%s): %v", role.name, err)
 		}
 		_ = db.Close()
 		add(capture.stmts...)
 	}
 	add(fmt.Sprintf(appSystemSchemaRevoke, escapeSingleQuotes("app_user")))
-	add(credentialEncodingRepairStatement(credentialEncodingAccount{user: "repl", password: pw, replication: true}))
+	add(credentialEncodingRepairStatement(credentialEncodingAccount{user: "repl", password: pw, replication: true}, true))
 
 	if len(stmts) < 20 {
 		t.Fatalf("only %d statements rendered", len(stmts))

@@ -73,7 +73,14 @@ spec:
             {{- /* mysqlDatabase.snapshotMemoryBudget: a byte quantity; empty
             or missing (values of a release before it) leaves the operator's
             automatic budget. A malformed value fails the render rather than
-            the operator's start. */}}
+            the operator's start, and so does a fraction that is not a whole
+            number of bytes (1.1Mi), which the operator's flag refuses: with
+            the fraction's trailing zeros dropped, d digits F after the
+            point and a suffix of 2^k bytes, the value is whole exactly when
+            5^d divides F and d <= k (F is odd, since its last digit is not
+            0 and 5^d divides it); with a suffix of 10^j bytes, exactly when
+            d <= j. More than 18 digits is refused (F would not fit in an
+            integer). */}}
             {{- $budget := "" }}
             {{- if kindIs "map" .Values.mysqlDatabase }}
             {{- $budget = get .Values.mysqlDatabase "snapshotMemoryBudget" }}
@@ -89,6 +96,27 @@ spec:
             {{- if and (not (kindIs "invalid" $budget)) (ne $budget "") }}
             {{- if not (regexMatch "^[0-9]+((\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E))?$" $budget) }}
             {{- fail (printf "mysqlDatabase.snapshotMemoryBudget must be a byte quantity such as 96Mi, got %v" $budget) }}
+            {{- end }}
+            {{- $fraction := regexReplaceAll "0+$" (regexReplaceAll "^[0-9]+\\.?|[A-Za-z]+$" $budget "") "" }}
+            {{- if ne $fraction "" }}
+            {{- $suffix := regexFind "[A-Za-z]+$" $budget }}
+            {{- $digits := len $fraction }}
+            {{- $whole := false }}
+            {{- $binary := dict "Ki" 10 "Mi" 20 "Gi" 30 "Ti" 40 "Pi" 50 "Ei" 60 }}
+            {{- $decimal := dict "k" 3 "M" 6 "G" 9 "T" 12 "P" 15 "E" 18 }}
+            {{- if gt $digits 18 }}
+            {{- else if hasKey $decimal $suffix }}
+            {{- $whole = le $digits (int (get $decimal $suffix)) }}
+            {{- else if le $digits (int (get $binary $suffix)) }}
+            {{- $fives := 1 }}
+            {{- range until $digits }}
+            {{- $fives = mul $fives 5 }}
+            {{- end }}
+            {{- $whole = eq (mod (atoi $fraction) $fives) 0 }}
+            {{- end }}
+            {{- if not $whole }}
+            {{- fail (printf "mysqlDatabase.snapshotMemoryBudget must be a whole number of bytes, got %v" $budget) }}
+            {{- end }}
             {{- end }}
             - --tenant-snapshot-memory-budget={{ $budget }}
             {{- end }}

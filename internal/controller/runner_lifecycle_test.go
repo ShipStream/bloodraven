@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
 )
@@ -509,5 +510,120 @@ func TestReplacementManagerDefersToPredecessorUpdate(t *testing.T) {
 	follower.mu.Unlock()
 	if kills == 0 {
 		t.Fatal("recovery did not resume once the old update exited")
+	}
+}
+
+// A group deleted and created again under the same name is another
+// incarnation: its manager inherits none of the old object's rotation
+// work, neither its reservations, its follower key requests nor the
+// rotation fences its manager owed (F4). A replacement within the
+// incarnation still does.
+func TestRecreatedGroupInheritsNoRotationWork(t *testing.T) {
+	r, _, fg, _ := lifecycleRunner(t)
+	fg.UID = "uid-old"
+	nn := FailoverGroupNamespacedName(fg)
+	ctx := context.Background()
+	cfg := mustTopologyConfig(fg)
+	rotate := []followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}}
+	requested := func(mt *managedTopology) bool {
+		mt.tm.mu.RLock()
+		defer mt.tm.mu.RUnlock()
+		_, ok := mt.tm.followerMasterKey.requests["dc2"]
+		return ok
+	}
+	owe := func(mt *managedTopology) {
+		mt.tm.mu.Lock()
+		mt.tm.followerMasterKey.fenceOwed = map[string]owedFence{"dc2": {serverUUID: rotationTestUUID, sessionID: 7, kind: followerKeyRotate}}
+		mt.tm.mu.Unlock()
+	}
+
+	if err := r.startManager(ctx, fg, cfg, nil); err != nil {
+		t.Fatalf("startManager: %v", err)
+	}
+	first := registeredManager(r, nn)
+	settleAuthority(first.tm)
+	if ok, why := r.ReserveKeyringRotation(nn, "dc2"); !ok {
+		t.Fatalf("reservation refused: %s", why)
+	}
+	r.SetFollowerKeyRequests(nn, fg.UID, rotate)
+	owe(first)
+
+	// The same incarnation, replaced: everything is handed over.
+	r.StopManager(nn)
+	if err := r.startManager(ctx, fg, cfg, first); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	second := registeredManager(r, nn)
+	if !managerRotationBlocked(second, "dc2") || !requested(second) || !second.tm.followerFenceOwed("dc2") {
+		t.Fatal("a replacement within the incarnation lost the rotation work")
+	}
+
+	// Another incarnation under the same name: nothing is handed over.
+	r.StopManager(nn)
+	recreated := fg.DeepCopy()
+	recreated.UID = "uid-new"
+	if err := r.startManager(ctx, recreated, cfg, second); err != nil {
+		t.Fatalf("start for the new incarnation: %v", err)
+	}
+	third := registeredManager(r, nn)
+	if managerRotationBlocked(third, "dc2") {
+		t.Fatal("the new incarnation inherited the old object's rotation reservation")
+	}
+	if requested(third) {
+		t.Fatal("the new incarnation inherited the old object's follower key requests")
+	}
+	if third.tm.followerFenceOwed("dc2") {
+		t.Fatal("the new incarnation inherited the old object's owed rotation fence")
+	}
+	if got := r.PendingKeyringRotationReservations(nn); len(got) != 0 {
+		t.Fatalf("the old incarnation's reservations are still held: %v", got)
+	}
+
+	// A pass that still reads the old object publishes nothing to it; the
+	// new object's pass does.
+	r.SetFollowerKeyRequests(nn, fg.UID, rotate)
+	if requested(third) {
+		t.Fatal("requests computed for the old incarnation reached the new manager")
+	}
+	r.SetFollowerKeyRequests(nn, recreated.UID, rotate)
+	if !requested(third) {
+		t.Fatal("the new incarnation's requests did not reach its manager")
+	}
+}
+
+// A deleted group's follower key and fence audit series are removed with
+// it, also for a plaintext group whose encryption status never lists the
+// sites, once its managers cannot record an outcome any more (F18).
+func TestSync_DeletedGroupDropsFollowerKeySeries(t *testing.T) {
+	r, c, fg, _ := lifecycleRunner(t)
+	nn := FailoverGroupNamespacedName(fg)
+	ctx := context.Background()
+	mustSync(t, r)
+	if registeredManager(r, nn) == nil {
+		t.Fatal("setup: no manager")
+	}
+	metrics.KeyringFollowerRotationsTotal.WithLabelValues(nn.Namespace, nn.Name, "dc2", "success").Inc()
+	metrics.FollowerFenceRepairsTotal.WithLabelValues(nn.Namespace, nn.Name, "dc2", "fenced").Inc()
+	metrics.KeyringInnoDBMasterKeyCreationsTotal.WithLabelValues(nn.Namespace, nn.Name, "dc2", "success").Inc()
+	other := "another-" + nn.Name
+	metrics.FollowerFenceRepairsTotal.WithLabelValues(nn.Namespace, other, "dc2", "fenced").Inc()
+	t.Cleanup(func() { metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, other) })
+
+	if err := c.Delete(ctx, fg); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	mustSync(t, r)
+	labels := map[string]string{"namespace": nn.Namespace, "group": nn.Name}
+	for name, n := range map[string]int{
+		"rotations":     metrics.KeyringFollowerRotationsTotal.DeletePartialMatch(labels),
+		"fence repairs": metrics.FollowerFenceRepairsTotal.DeletePartialMatch(labels),
+		"key creations": metrics.KeyringInnoDBMasterKeyCreationsTotal.DeletePartialMatch(labels),
+	} {
+		if n != 0 {
+			t.Errorf("%d %s series of the deleted group survived", n, name)
+		}
+	}
+	if n := metrics.FollowerFenceRepairsTotal.DeletePartialMatch(map[string]string{"namespace": nn.Namespace, "group": other}); n != 1 {
+		t.Errorf("another group's fence repair series: %d deleted, want its 1 kept until now", n)
 	}
 }

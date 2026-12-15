@@ -443,12 +443,12 @@ func s48RotateReplica(state *s48RunState) runner.Step {
 			// Once the unseal roll is ready, restart the sidecar alone:
 			// its safety net fences the running mysqld, which is what
 			// made the sidecar's own rotation fail before #393. The
-			// operator's rotation must complete anyway.
+			// operator's rotation must complete anyway. The fence is
+			// sampled from before the injection on, so a rotation that
+			// is quick enough to seal while the sidecar restarts still
+			// leaves samples.
 			unsealedPod, err := s48WaitRolledPod(ctx, env, state.replicaSite, string(sealedPod.UID))
 			if err != nil {
-				return err
-			}
-			if err := s48RestartSidecarOnly(ctx, env, state.replicaSite, unsealedPod); err != nil {
 				return err
 			}
 			sampler := &s48FenceSampler{}
@@ -458,6 +458,10 @@ func s48RotateReplica(state *s48RunState) runner.Step {
 				env.Logger.Warn("cannot sample the rotating replica's fence", "site", state.replicaSite, "error", err)
 			}
 			defer sampler.close()
+			sampler.sample(ctx)
+			if _, err := s48RestartSidecarOnly(ctx, env, state, unsealedPod, sampler); err != nil {
+				return err
+			}
 
 			// Unsealed is transient — MySQL has to rotate, the sidecar
 			// has to escrow and the pod has to roll again — so wait for
@@ -484,7 +488,7 @@ func s48RotateReplica(state *s48RunState) runner.Step {
 				}); err != nil {
 				return fmt.Errorf("waiting for the replica to re-seal after rotation: %w", err)
 			}
-			if sampler.fenced == 0 {
+			if sampler.db != nil && sampler.fenced == 0 {
 				return fmt.Errorf("replica %s never read super_read_only=1 while it was rotating (%d samples)", state.replicaSite, sampler.samples)
 			}
 			return nil

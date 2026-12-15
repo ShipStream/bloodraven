@@ -408,7 +408,7 @@ func TestCredentialEncodingMigrationNative(t *testing.T) {
 			replicationUserKey: "racer", replicationPasswordKey: encNativeRacePW}),
 	}
 	rec := record.NewFakeRecorder(64)
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	c := withMysqlDatabaseIndexes(fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...)).Build()
 	e := &encNative{t: t, c: c, rec: rec, r: &MysqlFailoverGroupReconciler{Client: c, Scheme: scheme, Recorder: rec}}
 	routeGroupAddresses(t, encNativeNS, []string{"cm", "race"}, map[string]*lagNativeServer{"iad": iad, "pdx": pdx})
 
@@ -501,6 +501,43 @@ func TestCredentialEncodingMigrationNative(t *testing.T) {
 		}
 	})
 
+	// F2: the repair landed but the reconcile ended before it recorded
+	// anything, while a changed Secret also left the role pass pending.
+	// Under password_history=1 the restart must not set any role's
+	// unchanged password again (ER 3638 on ro_user, whose Secret password
+	// the repair entered into the history, on every reconcile), yet it
+	// still applies the roles' grants.
+	t.Run("an interrupted check with the role pass pending sets no password again", func(t *testing.T) {
+		e.dropCheckpoint("cm")
+		fg := e.group("cm")
+		base := fg.DeepCopy()
+		delete(fg.Annotations, v1beta1.CredentialHashAnnotation)
+		if err := e.c.Patch(ctx, fg, metadataPatch(base)); err != nil {
+			t.Fatal(err)
+		}
+		iad.exec("REVOKE REPLICATION CLIENT ON *.* FROM 'mon_user'@'%'")
+		alters, aborted := globalStatus(t, iad, "Com_alter_user"), globalStatus(t, iad, "Aborted_connects")
+		e.reconcile("cm")
+		if after := globalStatus(t, iad, "Com_alter_user"); after != alters {
+			t.Fatalf("Com_alter_user went from %s to %s; no account's password changed", alters, after)
+		}
+		if after := globalStatus(t, iad, "Aborted_connects"); after != aborted {
+			t.Fatalf("Aborted_connects went from %s to %s: the role pass attempted a login", aborted, after)
+		}
+		if grants := iad.query("SHOW GRANTS FOR 'mon_user'@'%'"); !strings.Contains(grants, "REPLICATION CLIENT") {
+			t.Fatalf("the role pass did not apply mon_user's grants: %s", grants)
+		}
+		if e.group("cm").Annotations[v1beta1.CredentialHashAnnotation] == "" {
+			t.Fatal("the role pass was not recorded")
+		}
+		if err := loginNative(t, iad, "replicator", doubledBackslashes(encNativeReplPW)); err != nil {
+			t.Fatalf("the doubled secondary password was dropped: %v", err)
+		}
+		if ev := e.events(); len(ev) != 0 {
+			t.Fatalf("events: %q", ev)
+		}
+	})
+
 	t.Run("a password changed by hand is a finding, not a write", func(t *testing.T) {
 		iad.exec("ALTER USER 'ro_user'@'%' IDENTIFIED BY '" + encNativeHandSet + "'")
 		e.dropCheckpoint("cm")
@@ -537,9 +574,19 @@ func TestCredentialEncodingMigrationNative(t *testing.T) {
 		waitReceiver(t, dfw, "refused with 1045", 30*time.Second, func(_ string, errno int) bool { return errno == 1045 || errno == 3955 })
 		waitReceiver(t, dfw, "locked out (3955)", 30*time.Second, func(_ string, errno int) bool { return errno == 3955 })
 		e.markRolesCurrent("race")
+		alters := globalStatus(t, iad, "Com_alter_user")
 		e.reconcile("race")
 		if got := storedEncodingOn(t, iad, "racer", encNativeRacePW, true); got != storedAsSecret {
 			t.Fatalf("racer reads back as %v", got)
+		}
+		// F3: the password and the unlock are one statement (ALTER USER
+		// ... RETAIN CURRENT PASSWORD ACCOUNT UNLOCK), atomic, so a lost
+		// connection cannot leave the lock behind a finished check.
+		if after := globalStatus(t, iad, "Com_alter_user"); mustAtoi(t, after)-mustAtoi(t, alters) != 1 {
+			t.Fatalf("Com_alter_user went from %s to %s; want the repair and the unlock in one statement", alters, after)
+		}
+		if keys := iad.query("SELECT JSON_KEYS(User_attributes) FROM mysql.user WHERE User = 'racer' AND Host = '%'"); !strings.Contains(keys, "additional_password") {
+			t.Fatalf("racer has no secondary password after the combined statement: %s", keys)
 		}
 		waitReceiver(t, dfw, "connected after the repair", 30*time.Second, func(state string, errno int) bool { return state == "ON" && errno == 0 })
 		workloadWaitGTID(t, dfw, iad)

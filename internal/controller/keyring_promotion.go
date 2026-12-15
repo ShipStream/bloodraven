@@ -300,8 +300,12 @@ func (r *TopologyManagerRunner) ReserveKeyringRotation(nn types.NamespacedName, 
 	if ok, why := mt.tm.ReserveKeyringRotation(site); !ok {
 		return false, why
 	}
+	if set := r.rotationReservations[nn]; !sameIncarnation(set.uid, mt.uid) {
+		// Another incarnation's reservations: that object is gone.
+		delete(r.rotationReservations, nn)
+	}
 	if pending := r.pendingKeyringRotationReservations(nn); !slices.Contains(pending, site) {
-		r.setPendingKeyringRotationReservations(nn, append(pending, site))
+		r.storeKeyringRotationReservations(nn, mt.uid, append(pending, site))
 	}
 	return true, ""
 }
@@ -349,23 +353,37 @@ func (r *TopologyManagerRunner) PublishKeyringRotationBlocked(nn types.Namespace
 	}
 }
 
+// rotationReservationSet is a group's rotation reservations and the CR
+// incarnation (UID) whose manager admitted them. A manager of another
+// incarnation never receives them (registerManagerWith drops them).
+type rotationReservationSet struct {
+	uid   types.UID
+	sites []string
+}
+
 // pendingKeyringRotationReservations returns nn's reservations. Caller
 // holds reservationMu.
 func (r *TopologyManagerRunner) pendingKeyringRotationReservations(nn types.NamespacedName) []string {
-	return append([]string(nil), r.rotationReservations[nn]...)
+	return append([]string(nil), r.rotationReservations[nn].sites...)
 }
 
-// setPendingKeyringRotationReservations stores nn's reservations. Caller
-// holds reservationMu.
+// setPendingKeyringRotationReservations stores nn's reservations, keeping
+// the incarnation they belong to. Caller holds reservationMu.
 func (r *TopologyManagerRunner) setPendingKeyringRotationReservations(nn types.NamespacedName, sites []string) {
+	r.storeKeyringRotationReservations(nn, r.rotationReservations[nn].uid, sites)
+}
+
+// storeKeyringRotationReservations stores nn's reservations for the
+// incarnation uid. Caller holds reservationMu.
+func (r *TopologyManagerRunner) storeKeyringRotationReservations(nn types.NamespacedName, uid types.UID, sites []string) {
 	if len(sites) == 0 {
 		delete(r.rotationReservations, nn)
 		return
 	}
 	if r.rotationReservations == nil {
-		r.rotationReservations = make(map[types.NamespacedName][]string)
+		r.rotationReservations = make(map[types.NamespacedName]rotationReservationSet)
 	}
-	r.rotationReservations[nn] = sites
+	r.rotationReservations[nn] = rotationReservationSet{uid: uid, sites: sites}
 }
 
 func (r *TopologyManagerRunner) registered(nn types.NamespacedName) *managedTopology {

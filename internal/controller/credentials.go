@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -166,15 +167,33 @@ func (r *MysqlFailoverGroupReconciler) reconcileCredentialsWith(ctx context.Cont
 		return nil
 	}
 
-	// Build the list of roles to reconcile, then fail closed on any
-	// collision with a tenant-owned principal BEFORE any SQL: reconcileRole
-	// runs ALTER USER ... IDENTIFIED BY plus global grants, which pointed at
-	// a tenant owner would reset its password and hand it instance-wide
-	// privileges. The MysqlDatabase path refuses group principals
-	// (reservedGroupUsernames); this is the reciprocal direction, and the
-	// two checks are what makes "disjoint principals" true rather than
-	// intended.
 	roles := r.buildRoles(ctx, fg)
+
+	// The accounts the encoding check covers, decided first: with the roles
+	// and the restriction current, a check with no password containing a
+	// backslash has nothing to read, so it is recorded without SQL and
+	// without listing the group's tenants. That is the common case at a
+	// failover, which moves every group's checkpoint to its new active
+	// site at once.
+	var encodingAccounts []credentialEncodingAccount
+	if !encodingCurrent {
+		operatorData, err := r.operatorSecretData(ctx, fg)
+		if err != nil {
+			return err
+		}
+		encodingAccounts = credentialEncodingAccounts(roles, operatorData)
+		if len(encodingAccounts) == 0 && rolesCurrent && restrictionCurrent {
+			return r.setCredentialAnnotation(ctx, fg, v1beta1.CredentialEncodingCheckedAnnotation, encodingCheckpoint)
+		}
+	}
+
+	// Fail closed on any collision with a tenant-owned principal BEFORE
+	// any SQL: reconcileRole runs ALTER USER ... IDENTIFIED BY plus global
+	// grants, which pointed at a tenant owner would reset its password and
+	// hand it instance-wide privileges. The MysqlDatabase path refuses group
+	// principals (reservedGroupUsernames); this is the reciprocal direction,
+	// and the two checks are what makes "disjoint principals" true rather
+	// than intended.
 	claimed, err := r.tenantClaimedUsernames(ctx, fg)
 	if err != nil {
 		return fmt.Errorf("list tenant database claims: %w", err)
@@ -189,26 +208,12 @@ func (r *MysqlFailoverGroupReconciler) reconcileCredentialsWith(ctx context.Cont
 				role.name, username, claimer)
 		}
 	}
-
-	// The accounts the encoding check covers. Its repair is an ALTER USER
-	// too, so the replication account is held to the same claim check.
-	var encodingAccounts []credentialEncodingAccount
-	if !encodingCurrent {
-		operatorData, err := r.operatorSecretData(ctx, fg)
-		if err != nil {
-			return err
-		}
-		encodingAccounts = credentialEncodingAccounts(roles, operatorData)
-		for _, a := range encodingAccounts {
-			if claimer, taken := claimed[a.user]; taken {
-				return fmt.Errorf("%s account %q is owned by MysqlDatabase %q; group credentials must not manage tenant principals",
-					a.role, a.user, claimer)
-			}
-		}
-		// No password with a backslash: nothing to read, and no admin
-		// session is opened for the check alone.
-		if len(encodingAccounts) == 0 && rolesCurrent && restrictionCurrent {
-			return r.setCredentialAnnotation(ctx, fg, v1beta1.CredentialEncodingCheckedAnnotation, encodingCheckpoint)
+	// The encoding check's repair is an ALTER USER too, so the replication
+	// account is held to the same claim check.
+	for _, a := range encodingAccounts {
+		if claimer, taken := claimed[a.user]; taken {
+			return fmt.Errorf("%s account %q is owned by MysqlDatabase %q; group credentials must not manage tenant principals",
+				a.role, a.user, claimer)
 		}
 	}
 
@@ -232,8 +237,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileCredentialsWith(ctx context.Cont
 
 	if !rolesCurrent {
 		for _, role := range roles {
-			username, _, _ := strings.Cut(role.secretName, "\x00")
-			if err := reconcileRole(ctx, db, role, run.repaired[username]); err != nil {
+			if err := reconcileRole(ctx, db, role); err != nil {
 				return fmt.Errorf("reconcile %s user: %w", role.name, err)
 			}
 			logger.Info("reconciled MySQL user", "role", role.name)
@@ -283,9 +287,14 @@ func (r *MysqlFailoverGroupReconciler) reconcileCredentialsWith(ctx context.Cont
 // CRs being deleted keep their claim: only the finalizer decides whether the
 // account survives, and failing closed here costs one defer, not a password
 // reset.
+//
+// It reads only fg's tenants, through the cache index on
+// spec.failoverGroupRef.name (registered by the MysqlDatabase reconciler on
+// the shared manager cache), not every MysqlDatabase in the namespace.
 func (r *MysqlFailoverGroupReconciler) tenantClaimedUsernames(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (map[string]string, error) {
 	var list v1beta1.MysqlDatabaseList
-	if err := r.List(ctx, &list, ctrlclient.InNamespace(fg.Namespace)); err != nil {
+	if err := r.List(ctx, &list, ctrlclient.InNamespace(fg.Namespace),
+		ctrlclient.MatchingFields{mdbFailoverGroupRefIndex: fg.Name}); err != nil {
 		return nil, err
 	}
 	claimed := make(map[string]string)
@@ -390,23 +399,103 @@ func (r *MysqlFailoverGroupReconciler) buildRoles(ctx context.Context, fg *v1bet
 	return resolved
 }
 
+// rolePasswordStateQuery reads what decides whether a role account already
+// holds its Secret's password: the stored credential, and whether the
+// password has expired, by flag or by its effective lifetime.
+const rolePasswordStateQuery = "SELECT plugin, authentication_string, password_expired, password_lifetime, " +
+	"UNIX_TIMESTAMP(password_last_changed), @@GLOBAL.default_password_lifetime, UNIX_TIMESTAMP() " +
+	"FROM mysql.user WHERE User = ? AND Host = '%'"
+
+// rolePasswordCurrent reports whether username's '%' account already holds
+// password and needs nothing that ALTER USER ... IDENTIFIED BY would renew:
+// the stored caching_sha2_password hash verifies against password
+// (verifyStoredPassword, from mysql.user, no login attempt), and the
+// password is not expired, neither flagged (password_expired) nor at or
+// past its effective lifetime (the account's password_lifetime, else
+// @@default_password_lifetime), the rule the tenant verifier applies to
+// tenant accounts. An account the evidence cannot decide (another plugin,
+// a hash with more rounds than the operator computes, an unknown age under
+// a lifetime) is not current. A non-nil error is a reason to retry.
+func rolePasswordCurrent(ctx context.Context, db *sql.DB, username, password string) (bool, error) {
+	var plugin, expired string
+	var auth []byte
+	var lifetime, lastChanged, now sql.NullString
+	var defaultLifetime int64
+	err := db.QueryRowContext(ctx, rolePasswordStateQuery, username).
+		Scan(&plugin, &auth, &expired, &lifetime, &lastChanged, &defaultLifetime, &now)
+	defer clear(auth)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the stored credential of %q: %w", username, err)
+	}
+	if expired != "N" {
+		return false, nil
+	}
+	effective := defaultLifetime
+	if lifetime.Valid {
+		n, err := strconv.ParseInt(lifetime.String, 10, 64)
+		if err != nil {
+			return false, nil
+		}
+		effective = n
+	}
+	if effective > 0 {
+		changed, changedKnown := parseUnixSeconds(lastChanged)
+		at, nowKnown := parseUnixSeconds(now)
+		if !changedKnown || !nowKnown || at-changed >= effective*86400 {
+			return false, nil
+		}
+	}
+	match, unsure, err := verifyStoredPassword(ctx, plugin, auth, password)
+	if err != nil {
+		return false, err
+	}
+	return unsure == storedPasswordDecided && match, nil
+}
+
 // reconcileRole creates the role's account if needed, sets its password and
-// applies its grants. passwordCurrent skips the ALTER USER ... IDENTIFIED BY:
-// the credential encoding check has just set the Secret's password and read
-// it back, and repeating it would be refused under password_history.
-func reconcileRole(ctx context.Context, db *sql.DB, role credentialRole, passwordCurrent bool) error {
+// applies its grants.
+//
+// The password is set only when the account does not already hold it
+// (rolePasswordCurrent). The role pass runs for every role whenever any
+// credential Secret or the grant sets change, and ALTER USER ...
+// IDENTIFIED BY with the unchanged password is refused under
+// password_history or password_reuse_interval (ER 3638), which stopped the
+// pass, and with it every later role and the credential checkpoint, at the
+// first unchanged account. The same holds for an account the credential
+// encoding check has just repaired, including a repair whose reconcile was
+// interrupted before it recorded anything: the account then holds the
+// Secret's password, and a second IDENTIFIED BY would be refused, or, for
+// the replication account, would drop the doubled secondary password its
+// running channels use. The grants are applied either way.
+func reconcileRole(ctx context.Context, db *sql.DB, role credentialRole) error {
 	parts := strings.SplitN(role.secretName, "\x00", 2)
 	if len(parts) != 2 {
 		return fmt.Errorf("invalid packed credentials for role %s", role.name)
 	}
 	username, password := parts[0], parts[1]
 
-	// CREATE USER IF NOT EXISTS + ALTER USER to set password idempotently.
-	stmts := []string{
-		fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s'",
-			escapeSingleQuotes(username), escapeSingleQuotes(password)),
+	exec := func(stmt string) error {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("exec %s: %w", credentialStatementErrorLabel(role.name, stmt), err)
+		}
+		return nil
 	}
-	if !passwordCurrent {
+
+	// CREATE USER IF NOT EXISTS, then ALTER USER unless the account (just
+	// created or not) already holds the password.
+	if err := exec(fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s'",
+		escapeSingleQuotes(username), escapeSingleQuotes(password))); err != nil {
+		return err
+	}
+	current, err := rolePasswordCurrent(ctx, db, username, password)
+	if err != nil {
+		return fmt.Errorf("check %s password: %w", role.name, err)
+	}
+	var stmts []string
+	if !current {
 		stmts = append(stmts, fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY '%s'",
 			escapeSingleQuotes(username), escapeSingleQuotes(password)))
 	}
@@ -430,8 +519,8 @@ func reconcileRole(ctx context.Context, db *sql.DB, role credentialRole, passwor
 	stmts = append(stmts, "FLUSH PRIVILEGES")
 
 	for _, stmt := range stmts {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("exec %s: %w", credentialStatementErrorLabel(role.name, stmt), err)
+		if err := exec(stmt); err != nil {
+			return err
 		}
 	}
 	return nil

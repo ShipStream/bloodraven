@@ -50,7 +50,7 @@ func TestS48SidecarKillScript(t *testing.T) {
 	write("12", "/sidecar --fencing-lease-timeout=20s")
 	script := strings.ReplaceAll(s48SidecarKillScript, "/proc/", root+"/")
 	out, err := exec.Command("bash", "-c", "kill() { echo \"kill $*\"; }; "+script).CombinedOutput()
-	if err != nil || strings.TrimSpace(string(out)) != "kill -TERM 12" {
+	if err != nil || strings.TrimSpace(string(out)) != "kill -KILL 12" {
 		t.Fatalf("script = %q, %v; want only the sidecar (12) killed", out, err)
 	}
 	if err := os.RemoveAll(filepath.Join(root, "12")); err != nil {
@@ -58,6 +58,37 @@ func TestS48SidecarKillScript(t *testing.T) {
 	}
 	if out, err := exec.Command("bash", "-c", "kill() { echo \"kill $*\"; }; "+script).CombinedOutput(); err == nil {
 		t.Fatalf("no sidecar process: script = %q, want an error", out)
+	}
+}
+
+// The injection stands down for a rotation that has moved past Unsealed:
+// its seal roll replacing the pod is the rotation completing (F10).
+func TestS48RotationPastUnsealed(t *testing.T) {
+	mfg := &v1beta1.MysqlFailoverGroup{}
+	site := func(phase v1beta1.SiteKeyringPhase, reason v1beta1.KeyringUnsealReason, version int32) {
+		mfg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{{
+			Name: "pdx", Phase: phase, UnsealReason: reason, KeyringVersion: version,
+		}}}
+	}
+	for _, tc := range []struct {
+		phase   v1beta1.SiteKeyringPhase
+		reason  v1beta1.KeyringUnsealReason
+		version int32
+		want    bool
+	}{
+		{v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonRotation, 3, false},
+		{v1beta1.KeyringPhaseFailed, v1beta1.UnsealReasonRotation, 3, false},
+		{v1beta1.KeyringPhaseEscrowed, v1beta1.UnsealReasonRotation, 4, true},
+		{v1beta1.KeyringPhaseSealed, "", 3, false}, // still the pre-rotation seal
+		{v1beta1.KeyringPhaseSealed, "", 4, true},
+	} {
+		site(tc.phase, tc.reason, tc.version)
+		if got, _ := s48RotationPastUnsealed(mfg, "pdx", 3); got != tc.want {
+			t.Errorf("%s/%s v%d: past Unsealed = %v, want %v", tc.phase, tc.reason, tc.version, got, tc.want)
+		}
+	}
+	if got, _ := s48RotationPastUnsealed(mfg, "sea", 3); got {
+		t.Error("a site without status is past Unsealed")
 	}
 }
 

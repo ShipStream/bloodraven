@@ -845,13 +845,13 @@ func TestEnsureFollowerMasterKeys_SkipsCheckersWithoutTheMethod(t *testing.T) {
 func TestRunner_FollowerMasterKeySitesReachEveryManager(t *testing.T) {
 	nn := types.NamespacedName{Namespace: "shared-lion", Name: "lion"}
 	var nilRunner *TopologyManagerRunner
-	nilRunner.SetFollowerKeyRequests(nn, createRequests("dc2"))
+	nilRunner.SetFollowerKeyRequests(nn, "", createRequests("dc2"))
 	if nilRunner.FollowerKeyState(nn, "dc2").Running {
 		t.Fatal("a nil runner reports a running manager")
 	}
 
 	runner := NewTopologyManagerRunner(nil, nil, nil, nil, testLogger())
-	runner.SetFollowerKeyRequests(nn, createRequests("dc2"))
+	runner.SetFollowerKeyRequests(nn, "", createRequests("dc2"))
 	if runner.FollowerKeyState(nn, "dc2").Running {
 		t.Fatal("no manager is registered yet")
 	}
@@ -865,7 +865,7 @@ func TestRunner_FollowerMasterKeySitesReachEveryManager(t *testing.T) {
 		t.Fatalf("state = %+v; want running with the last error", st)
 	}
 
-	runner.SetFollowerKeyRequests(nn, nil)
+	runner.SetFollowerKeyRequests(nn, "", nil)
 	if got := requestedFollowerKeys(first); len(got) != 0 {
 		t.Fatalf("withdrawal did not reach the running manager: %v", got)
 	}
@@ -1199,7 +1199,7 @@ func TestWithdrawFollowerMasterKey_WaitsForAnAdmittedCreation(t *testing.T) {
 	nn := types.NamespacedName{Namespace: tm.cfg.Namespace, Name: tm.cfg.Name}
 	runner := NewTopologyManagerRunner(nil, nil, nil, nil, testLogger())
 	runner.registerManager(nn, &managedTopology{tm: tm})
-	runner.SetFollowerKeyRequests(nn, createRequests("dc2"))
+	runner.SetFollowerKeyRequests(nn, "", createRequests("dc2"))
 
 	entered, unblock := make(chan struct{}), make(chan struct{})
 	dc2.mu.Lock()
@@ -1245,7 +1245,7 @@ func TestWithdrawFollowerMasterKey_WaitsForAnAdmittedCreation(t *testing.T) {
 		t.Fatalf("key creations after the withdrawal = %d, want 1", got)
 	}
 	runner.mu.RLock()
-	kept := runner.followerKeyRequests[nn]
+	kept := runner.followerKeyRequests[nn].reqs
 	runner.mu.RUnlock()
 	if len(kept) != 0 {
 		t.Fatalf("the runner still hands %v to new managers", kept)
@@ -1542,7 +1542,7 @@ func rollGuardHarness(t *testing.T) (*MysqlFailoverGroupReconciler, client.Clien
 	tm, _, _ := newTestTopologyManager(&mockMySQL{}, &mockMySQL{readOnly: true})
 	runner := NewTopologyManagerRunner(nil, nil, nil, nil, testLogger())
 	runner.registerManager(client.ObjectKeyFromObject(fg), &managedTopology{tm: tm})
-	runner.SetFollowerKeyRequests(client.ObjectKeyFromObject(fg), createRequests("dc2"))
+	runner.SetFollowerKeyRequests(client.ObjectKeyFromObject(fg), "", createRequests("dc2"))
 	r.Runner = runner
 	return r, c, sim, freshGroup(t, c, fg), tm
 }

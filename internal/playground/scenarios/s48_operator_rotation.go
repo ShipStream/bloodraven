@@ -89,22 +89,61 @@ func s48SidecarRestarts(pod *corev1.Pod) int32 {
 // container: the pod shares one process namespace (the sidecar must see
 // mysqld's), and the sidecar image has no shell. It needs the mysql
 // container to run as root (the image default, the playground's).
+//
+// SIGKILL, not SIGTERM: a sidecar that receives SIGTERM keeps serving and
+// fencing for up to 30 seconds while mysqld runs (its termination path),
+// long enough for a small replica to rotate, escrow and start its seal
+// roll first. The injection is a sidecar that restarts at once, its
+// safety net fencing a running mysqld.
 const s48SidecarKillScript = `killed=0
 for p in /proc/[0-9]*; do
   cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || continue
   case "$cmd" in
-    /sidecar*) kill -TERM "${p#/proc/}" && killed=1 ;;
+    /sidecar*) kill -KILL "${p#/proc/}" && killed=1 ;;
   esac
 done
 [ "$killed" = 1 ] || { echo "no /sidecar process found" >&2; exit 1; }`
 
+// s48RotationPastUnsealed reports whether site's rotation has moved past
+// Unsealed: Escrowed, or Sealed again on a version after sealedVersion.
+// Its seal roll then replaces the pod, which is the rotation succeeding.
+func s48RotationPastUnsealed(m *v1beta1.MysqlFailoverGroup, site string, sealedVersion int32) (bool, string) {
+	s := m.Status.EncryptionAtRest.SiteEncryptionStatusByName(site)
+	switch {
+	case s == nil:
+		return false, ""
+	case s.Phase == v1beta1.KeyringPhaseEscrowed && s.UnsealReason == v1beta1.UnsealReasonRotation:
+		return true, string(s.Phase)
+	case s.Phase == v1beta1.KeyringPhaseSealed && s.KeyringVersion > sealedVersion:
+		return true, fmt.Sprintf("%s v%d", s.Phase, s.KeyringVersion)
+	}
+	return false, string(s.Phase)
+}
+
 // s48RestartSidecarOnly restarts only the sidecar container of pod: its
 // process is killed, and the kubelet restarts that container alone. It
-// waits until the restart count moved and the container is ready again.
-func s48RestartSidecarOnly(ctx context.Context, env *runner.Env, site, pod string) error {
+// waits until the restart count moved and the container is ready again,
+// sampling the replica's fence meanwhile. A rotation that has already
+// moved past Unsealed (it can be that quick on a small replica) is not
+// injected into, and a seal roll that replaces the pod while the sidecar
+// restarts is the rotation completing, not a failure: restarted is false
+// then.
+func s48RestartSidecarOnly(ctx context.Context, env *runner.Env, state *s48RunState, pod string, sampler *s48FenceSampler) (restarted bool, err error) {
+	site := state.replicaSite
+	pastUnsealed := func() (bool, string) {
+		m, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+		if err != nil {
+			return false, ""
+		}
+		return s48RotationPastUnsealed(m, site, state.sealedVersion)
+	}
+	if past, phase := pastUnsealed(); past {
+		env.Logger.Warn("the rotation moved past Unsealed before the sidecar restart; not injecting", "site", site, "phase", phase)
+		return false, nil
+	}
 	before, err := env.Kube.GetSiteMysqlPod(ctx, env.Namespace, env.FG, site)
 	if err != nil {
-		return err
+		return false, err
 	}
 	restarts := s48SidecarRestarts(before)
 	req := env.Kube.Kubernetes.CoreV1().RESTClient().Post().Namespace(env.Namespace).
@@ -113,30 +152,39 @@ func s48RestartSidecarOnly(ctx context.Context, env *runner.Env, site, pod strin
 	}, scheme.ParameterCodec)
 	executor, err := remotecommand.NewSPDYExecutor(env.Kube.Config, http.MethodPost, req.URL())
 	if err != nil {
-		return fmt.Errorf("create exec client for %s: %w", pod, err)
+		return false, fmt.Errorf("create exec client for %s: %w", pod, err)
 	}
 	execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var stderr bytes.Buffer
 	if err := executor.StreamWithContext(execCtx, remotecommand.StreamOptions{Stderr: &stderr}); err != nil {
-		return fmt.Errorf("kill the sidecar of %s (the mysql container must run as root): %w (%s)", pod, err, strings.TrimSpace(stderr.String()))
+		if past, phase := pastUnsealed(); past {
+			env.Logger.Warn("the seal roll replaced the pod before its sidecar could be killed", "site", site, "phase", phase, "error", err)
+			return false, nil
+		}
+		return false, fmt.Errorf("kill the sidecar of %s (the mysql container must run as root): %w (%s)", pod, err, strings.TrimSpace(stderr.String()))
 	}
 	deadline := time.Now().Add(3 * time.Minute)
 	for {
+		sampler.sample(ctx)
 		p, err := env.Kube.GetSiteMysqlPod(ctx, env.Namespace, env.FG, site)
 		if err == nil && p.Name == pod && s48SidecarRestarts(p) > restarts && s48AllContainersReady(p) {
 			env.Logger.Info("sidecar restarted alone", "site", site, "pod", pod, "restarts", s48SidecarRestarts(p))
-			return nil
+			return true, nil
 		}
 		if err == nil && p.Name != pod {
-			return fmt.Errorf("pod %s was replaced while only its sidecar was restarted", pod)
+			if past, phase := pastUnsealed(); past {
+				env.Logger.Info("the seal roll replaced the pod while its sidecar restarted: the rotation completed", "site", site, "phase", phase)
+				return false, nil
+			}
+			return false, fmt.Errorf("pod %s was replaced while only its sidecar was restarted, and the rotation has not moved past Unsealed", pod)
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("the sidecar of %s did not restart and become ready (last error: %v)", pod, err)
+			return false, fmt.Errorf("the sidecar of %s did not restart and become ready (last error: %v)", pod, err)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
 	}
@@ -144,7 +192,7 @@ func s48RestartSidecarOnly(ctx context.Context, env *runner.Env, site, pod strin
 
 // s48FenceSampler samples a site's @@super_read_only, best effort, while
 // a rotation is in flight. A sample that fails (the seal roll replaces
-// the pod) is skipped.
+// the pod) is skipped. A nil sampler samples nothing.
 type s48FenceSampler struct {
 	db      *pgmysql.SiteClient
 	samples int
@@ -152,7 +200,7 @@ type s48FenceSampler struct {
 }
 
 func (s *s48FenceSampler) sample(ctx context.Context) {
-	if s.db == nil {
+	if s == nil || s.db == nil {
 		return
 	}
 	v, err := s.db.ScalarInt(ctx, "SELECT @@global.super_read_only")
@@ -166,7 +214,7 @@ func (s *s48FenceSampler) sample(ctx context.Context) {
 }
 
 func (s *s48FenceSampler) close() {
-	if s.db != nil {
+	if s != nil && s.db != nil {
 		s.db.Close()
 	}
 }

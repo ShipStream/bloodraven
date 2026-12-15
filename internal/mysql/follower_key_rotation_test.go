@@ -367,3 +367,45 @@ func TestCheckReadOnlyFlags(t *testing.T) {
 		t.Fatalf("checkReadOnlyFlags = %v, %v, %v", ro, sro, err)
 	}
 }
+
+// A pod replacement of a replica whose rotation's fence is owed asks the
+// server whether a rotation runs or can still start from the session that
+// sent the operator's. Nothing is written.
+func TestKeyRotationQuiescence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rotating   []uint64
+		alive      map[uint64]bool
+		serverUUID string
+		sessionID  uint64
+		wantListed bool
+		wantQuiet  bool
+	}{
+		{"nothing runs, session gone", nil, nil, mkUUID, 7, false, true},
+		{"a rotation runs", []uint64{9}, nil, mkUUID, 7, false, false},
+		// The operator's session is still there: its statement may not
+		// have started yet.
+		{"session still listed", nil, map[uint64]bool{7: true}, mkUUID, 7, true, false},
+		// Another server_uuid: the server restarted, which ended it.
+		{"server restarted", nil, map[uint64]bool{7: true}, mkOtherUUID, 7, false, true},
+		{"session unknown", nil, map[uint64]bool{7: true}, mkUUID, 0, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newMKServer()
+			s.rotating = tc.rotating
+			s.alive = tc.alive
+			db, _ := s.conn(t)
+			got, err := keyRotationQuiescence(context.Background(), db, tc.serverUUID, tc.sessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.ServerUUID != mkUUID || got.SessionListed != tc.wantListed || got.Quiet() != tc.wantQuiet ||
+				!slices.Equal(got.RunningSessions, tc.rotating) {
+				t.Fatalf("quiescence = %+v (quiet %v)", got, got.Quiet())
+			}
+			if w := s.writes(); len(w) != 0 {
+				t.Fatalf("statements written = %q, want none", w)
+			}
+		})
+	}
+}

@@ -137,7 +137,7 @@ func (tm *TopologyManager) startFollowerKeyRotation(sec *followerKeyRotationSect
 		if sec.ctx.Err() != nil {
 			cause = context.Cause(sec.ctx)
 		}
-		tm.recordFollowerKeyRotationOutcome(sec.site, res, err, cause)
+		tm.recordFollowerKeyRotationOutcome(req, res, err, cause)
 	}
 	tm.mu.RLock()
 	runner := tm.followerMasterKey.runRotation
@@ -180,9 +180,17 @@ func (tm *TopologyManager) abortRotationOfUnreachableSite() {
 }
 
 // recordFollowerKeyRotationOutcome logs, counts and remembers one rotation
-// section on site, and ends it (inFlight). cause is why the section's
-// context ended early, nil when it did not.
-func (tm *TopologyManager) recordFollowerKeyRotationOutcome(name string, res mysql.FollowerKeyRotationResult, err error, cause error) {
+// section, which served req, and ends it (inFlight). cause is why the
+// section's context ended early, nil when it did not.
+//
+// The section's check settles only the request it served: one withdrawn
+// or replaced while the section ran (a pass that moved the site on, a
+// direct pod replacement) is not the site's request any more, and its
+// evidence must not stand for a request published later, which has not
+// been checked against the current server. An owed fence is recorded
+// whatever the request: it is about the server.
+func (tm *TopologyManager) recordFollowerKeyRotationOutcome(req followerKeyRequest, res mysql.FollowerKeyRotationResult, err error, cause error) {
+	name := req.Site
 	ns, group := tm.cfg.Namespace, tm.cfg.Name
 	fenceLost := errors.Is(err, mysql.ErrFenceNotRestored)
 	aborted := res.RotationRunning && fenceLost
@@ -195,10 +203,14 @@ func (tm *TopologyManager) recordFollowerKeyRotationOutcome(name string, res mys
 	if fk.inFlight != nil && fk.inFlight.site == name {
 		fk.inFlight = nil
 	}
-	if fk.settled == nil {
-		fk.settled = make(map[string]bool)
+	if cur, ok := fk.requests[name]; ok && sameFollowerKeyRequest(cur, req) {
+		if fk.settled == nil {
+			fk.settled = make(map[string]bool)
+		}
+		fk.settled[name] = res.Settled
+	} else {
+		delete(fk.settled, name)
 	}
-	fk.settled[name] = res.Settled
 	if fenceLost {
 		if fk.fenceOwed == nil {
 			fk.fenceOwed = make(map[string]owedFence)
@@ -252,7 +264,7 @@ func (tm *TopologyManager) recordFollowerKeyRotationOutcome(name string, res mys
 		}
 		metrics.KeyringFollowerRotationsTotal.WithLabelValues(ns, group, name, "aborted").Inc()
 		tm.logger.Info("follower innodb master key rotation aborted",
-			"site", name, "reason", reason+"; the server may still be rotating, and its super_read_only is restored once it is done", "fg", group)
+			"site", name, "reason", reason+"; the server may still be rotating, and its super_read_only is restored once it is done")
 		return
 	case res.Rotated:
 		if newReport {
@@ -260,23 +272,23 @@ func (tm *TopologyManager) recordFollowerKeyRotationOutcome(name string, res mys
 		}
 		tm.logger.Info("rotated innodb master key on follower",
 			"site", name, "serverUUID", res.ServerUUID, "newKeys", res.NewKeys, "fenceLifted", res.FenceLifted,
-			"durationMs", res.Duration.Milliseconds(), "fg", group)
+			"durationMs", res.Duration.Milliseconds())
 	case res.AlreadyRotated && newReport:
 		metrics.KeyringFollowerRotationsTotal.WithLabelValues(ns, group, name, "already").Inc()
-		tm.logger.Info("follower innodb master key already rotated", "site", name, "serverUUID", res.ServerUUID, "fg", group)
+		tm.logger.Info("follower innodb master key already rotated", "site", name, "serverUUID", res.ServerUUID)
 	case res.RotationRunning:
 		tm.logger.Debug("a master key rotation runs on the follower; waiting for it to end", "site", name,
-			"sessions", res.RunningSessions, "fg", group)
+			"sessions", res.RunningSessions)
 	}
 	if failed {
 		metrics.KeyringFollowerRotationsTotal.WithLabelValues(ns, group, name, "failure").Inc()
-		tm.logger.Warn("could not rotate innodb master key on follower", "site", name, "error", err, "fg", group)
+		tm.logger.Warn("could not rotate innodb master key on follower", "site", name, "error", err)
 	}
 	switch {
 	case fenceLost:
-		tm.logger.Warn("follower super_read_only not restored after master key rotation", "site", name, "error", err, "fg", group)
+		tm.logger.Warn("follower super_read_only not restored after master key rotation", "site", name, "error", err)
 	case res.AlreadyRotated && res.FenceRestored:
-		tm.logger.Info("follower super_read_only restored after master key rotation", "site", name, "fg", group)
+		tm.logger.Info("follower super_read_only restored after master key rotation", "site", name)
 	}
 }
 

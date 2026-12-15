@@ -614,6 +614,45 @@ func TestKeyringAgent_RotatesOnceThenEscrows(t *testing.T) {
 	}
 }
 
+// The legacy path an operator older than #393 relies on during a rollback
+// is kept: a pod rendered with BLOODRAVEN_KEYRING_ROTATE still rotates, and
+// /keyring/status reports rotateRequested and rotateDone in the shape that
+// operator decodes. An operator of this release no longer renders the
+// variable, which is why a rotation must reach Sealed before a rollback
+// (see "Rolling the operator back" in the encryption-at-rest docs).
+func TestKeyringAgent_LegacyRotateEnvStillRotatesAndReportsDone(t *testing.T) {
+	t.Setenv("BLOODRAVEN_KEYRING_ENABLED", "1")
+	t.Setenv("BLOODRAVEN_KEYRING_FILE", "/run/mysql-keyring/keyring")
+	t.Setenv("BLOODRAVEN_KEYRING_ESCROW", "1")
+	t.Setenv("BLOODRAVEN_KEYRING_TOKEN_FILE", "/run/bloodraven/keyring-token/token")
+	t.Setenv("BLOODRAVEN_KEYRING_ESCROW_URL", "https://bloodraven:8443/keyring/escrow")
+	t.Setenv("BLOODRAVEN_KEYRING_ESCROW_CA_FILE", "/etc/mysql/tls/ca.crt")
+	t.Setenv("BLOODRAVEN_KEYRING_ROTATE", "1")
+	envCfg, err := keyringConfigFromEnv()
+	if err != nil || envCfg == nil || !envCfg.Rotate {
+		t.Fatalf("BLOODRAVEN_KEYRING_ROTATE=1 parsed as %+v, %v; want a rotation requested", envCfg, err)
+	}
+	f := newAgentFixture(t, func(c *KeyringConfig) { c.Rotate = envCfg.Rotate })
+	if err := os.WriteFile(f.keyring, []byte("pre-rotation"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	f.agent.tick(context.Background())
+	if got := f.mysql.rotateCalls.Load(); got != 1 {
+		t.Fatalf("rotate calls = %d, want 1", got)
+	}
+	raw, err := json.Marshal(f.agent.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire internalmysql.KeyringStatus
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if !wire.RotateRequested || !wire.RotateDone || wire.RotateError != "" {
+		t.Fatalf("/keyring/status = %s; an older operator waits for rotateRequested and rotateDone", raw)
+	}
+}
+
 // TestKeyringAgent_EscrowsEvenIfRotationFails covers the dangerous case:
 // a rotation that errors may still have written a new key to the
 // keyring, so the agent must escrow whatever is on disk rather than

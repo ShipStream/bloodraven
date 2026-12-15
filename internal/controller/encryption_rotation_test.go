@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -260,6 +261,106 @@ func TestReconcileEncryption_RotationRequestRemovedBeforeSeal(t *testing.T) {
 	}
 }
 
+// escrowedRotation drives the fixture's rotation to Escrowed, its request
+// consumed and removed, the seal roll done: the next pass would seal.
+func (f *rotationFixture) escrowedRotation() {
+	f.t.Helper()
+	f.pass()
+	f.deployment(unsealedDeployment(f.fg, "dc2"))
+	f.rotatedAndSettled()
+	f.pass()
+	if s := siteStatus(f.fg, "dc2"); s.Phase != v1beta1.KeyringPhaseEscrowed || s.UnsealReason != v1beta1.UnsealReasonRotation {
+		f.t.Fatalf("setup: dc2 = %+v, want Escrowed for the rotation", s)
+	}
+	if _, ok := f.annotation(); ok {
+		f.t.Fatal("setup: the consumed request was not removed")
+	}
+	f.fg.Annotations = nil
+	f.deployment(sealedDeployment(f.fg, "dc2", "mysql-lion-dc2-keyring-v2"))
+	f.live(rotatedEscrowDoc, true)
+}
+
+// setAnnotation sets the rotate-keyring request on the stored object, as
+// an administrator does, and returns the object as stored.
+func (f *rotationFixture) setAnnotation(site string) *v1beta1.MysqlFailoverGroup {
+	f.t.Helper()
+	var latest v1beta1.MysqlFailoverGroup
+	if err := f.c.Get(context.Background(), client.ObjectKeyFromObject(f.fg), &latest); err != nil {
+		f.t.Fatal(err)
+	}
+	if latest.Annotations == nil {
+		latest.Annotations = map[string]string{}
+	}
+	latest.Annotations[v1beta1.RotateKeyringAnnotation] = site
+	if err := f.c.Update(context.Background(), &latest); err != nil {
+		f.t.Fatal(err)
+	}
+	return &latest
+}
+
+// assertSealedWithoutSecondRotation runs passes until dc2 is Sealed and
+// checks that no request stands beside it.
+func (f *rotationFixture) assertSealedWithoutSecondRotation() {
+	f.t.Helper()
+	f.pass()
+	f.pass()
+	s := siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseSealed || s.UnsealReason != "" {
+		f.t.Fatalf("dc2 = %+v, want Sealed", s)
+	}
+	if _, ok := f.annotation(); ok {
+		f.t.Fatal("a request stands beside the Sealed site: the next pass would rotate it again")
+	}
+}
+
+// A request set again while the site is Escrowed is consumed by the
+// rotation in progress: removed again, the site sealed afterwards, and
+// no second rotation started (F19).
+func TestReconcileEncryption_RequestSetAgainWhileEscrowedIsConsumed(t *testing.T) {
+	f := newRotationFixture(t)
+	f.escrowedRotation()
+	f.fg = f.setAnnotation("dc2")
+	f.pass()
+	s := siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseEscrowed || !strings.Contains(s.Message, "rotate-keyring request to be cleared") {
+		t.Fatalf("dc2 = %s (%s), want Escrowed until the request is removed", s.Phase, s.Message)
+	}
+	if _, ok := f.annotation(); ok {
+		t.Fatal("the request set again was not consumed by the rotation in progress")
+	}
+	f.fg.Annotations = nil
+	f.assertSealedWithoutSecondRotation()
+}
+
+// The same request set again between the pass's read (which saw it
+// removed) and its status write: the seal is not committed beside it; the
+// pass is recomputed, and the rotation in progress consumes the request
+// (F5).
+func TestReconcileEncryption_RequestSetAgainBeforeTheSealIsWritten(t *testing.T) {
+	f := newRotationFixture(t)
+	f.escrowedRotation()
+	stale := f.fg.DeepCopy() // the pass's view: no request
+	f.setAnnotation("dc2")
+	_, err := f.r.reconcileEncryptionAtRest(context.Background(), stale)
+	if !errors.Is(err, errEncryptionStatusMoved) {
+		t.Fatalf("reconcile = %v, want the pass recomputed (errEncryptionStatusMoved)", err)
+	}
+	var latest v1beta1.MysqlFailoverGroup
+	if err := f.c.Get(context.Background(), client.ObjectKeyFromObject(f.fg), &latest); err != nil {
+		t.Fatal(err)
+	}
+	if s := siteStatus(&latest, "dc2"); s.Phase != v1beta1.KeyringPhaseEscrowed {
+		t.Fatalf("stored dc2 = %+v, want still Escrowed: Sealed beside the request would start a second rotation", s)
+	}
+	f.fg = &latest
+	f.pass()
+	if _, ok := f.annotation(); ok {
+		t.Fatal("the recomputed pass did not consume the request")
+	}
+	f.fg.Annotations = nil
+	f.assertSealedWithoutSecondRotation()
+}
+
 // The removal is conditional: a request that names another site by the
 // time it is removed is the admin's next one and stays.
 func TestClearRotateAnnotation_OnlyTheConsumedRequest(t *testing.T) {
@@ -407,7 +508,7 @@ func TestGuardSiteRoll_DroppedRotateEnvOnARotatingSite(t *testing.T) {
 		t.Fatal("dropping the env moves an operator-owned input")
 	}
 	nn := client.ObjectKeyFromObject(fg)
-	r.Runner.SetFollowerKeyRequests(nn, []followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}})
+	r.Runner.SetFollowerKeyRequests(nn, "", []followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}})
 	tm.mu.Lock()
 	tm.followerMasterKey.fenceOwed = map[string]owedFence{"dc2": {kind: followerKeyRotate}}
 	tm.mu.Unlock()
@@ -419,7 +520,7 @@ func TestGuardSiteRoll_DroppedRotateEnvOnARotatingSite(t *testing.T) {
 	tm.mu.Lock()
 	tm.followerMasterKey.fenceOwed = nil
 	tm.mu.Unlock()
-	r.Runner.SetFollowerKeyRequests(nn, []followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}})
+	r.Runner.SetFollowerKeyRequests(nn, "", []followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}})
 	if err := r.guardSiteRoll(context.Background(), fg, "dc2", running, next, true); err != nil {
 		t.Fatalf("err = %v, want the write allowed (the replica restarts once)", err)
 	}
@@ -452,6 +553,117 @@ func TestRotationProof(t *testing.T) {
 	}
 	if got := rotationProof(rotatedEscrowDoc, rotationTestUUID, nil); got != nil {
 		t.Errorf("no baseline proves %q", got)
+	}
+}
+
+// A baseline that would not fit the status field is never truncated: only
+// the server's own keys are recorded, with its identity, or the rotation
+// is refused, retryably while the identity is unknown for now and for
+// good otherwise (F14).
+func TestBoundRotationBaseline(t *testing.T) {
+	other := func(i int) string { return fmt.Sprintf("INNODBKey-00000000-0000-0000-0000-%012d-1", i) }
+	big := []string{rotationTestKey(1)}
+	for i := 0; i < maxRotationBaselineKeys; i++ {
+		big = append(big, other(i))
+	}
+	ownMany := make([]string, maxRotationBaselineKeys+1)
+	for i := range ownMany {
+		ownMany[i] = rotationTestKey(i + 1)
+	}
+	reporting := &internalmysql.KeyringStatus{InnoDBMasterKeyReported: true, ServerUUID: rotationTestUUID}
+	for _, tc := range []struct {
+		name      string
+		keys      []string
+		live      *internalmysql.KeyringStatus
+		fetchErr  bool
+		wantOK    bool
+		wantRetry bool
+		wantKeys  []string
+		wantUUID  string
+	}{
+		{"within the bound: kept whole, sidecar not asked", []string{rotationTestKey(1), other(1)}, nil, true, true, false,
+			[]string{rotationTestKey(1), other(1)}, ""},
+		{"over the bound: own keys and identity", big, reporting, false, true, false, []string{rotationTestKey(1)}, rotationTestUUID},
+		{"over the bound, sidecar unreachable", big, nil, true, false, true, nil, ""},
+		{"over the bound, identity not sampled yet", big, &internalmysql.KeyringStatus{InnoDBMasterKeyReported: true}, false, false, true, nil, ""},
+		{"over the bound, sidecar predates the identity", big, &internalmysql.KeyringStatus{}, false, false, false, nil, ""},
+		{"own keys alone over the bound", ownMany, reporting, false, false, false, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &MysqlFailoverGroupReconciler{}
+			fetched := 0
+			fetch := func(context.Context, *v1beta1.MysqlFailoverGroup, string) (*internalmysql.KeyringStatus, error) {
+				fetched++
+				if tc.fetchErr {
+					return nil, errors.New("sidecar unreachable")
+				}
+				return tc.live, nil
+			}
+			in := &v1beta1.KeyringRotationBaseline{EscrowSecret: "esc", InnoDBKeys: tc.keys}
+			got, ok, why, retry := r.boundRotationBaseline(context.Background(), sealedGroupWithActive("dc1"), "dc2", in, nil, fetch)
+			if ok != tc.wantOK || retry != tc.wantRetry {
+				t.Fatalf("ok=%v retry=%v (%s), want ok=%v retry=%v", ok, retry, why, tc.wantOK, tc.wantRetry)
+			}
+			if !ok {
+				if got != nil || !strings.Contains(why, "more than a rotation baseline can record") {
+					t.Fatalf("refusal = %+v, %q", got, why)
+				}
+				return
+			}
+			if !slices.Equal(got.InnoDBKeys, tc.wantKeys) || got.ServerUUID != tc.wantUUID || got.EscrowSecret != "esc" {
+				t.Fatalf("baseline = %+v", got)
+			}
+			if len(tc.keys) <= maxRotationBaselineKeys && fetched != 0 {
+				t.Fatal("the sidecar was asked for a baseline within the bound")
+			}
+		})
+	}
+}
+
+// A baseline that records the identity it lists is judged on it while the
+// sidecar cannot report the server's identity: other identities' keys,
+// absent from it, are no proof (F14).
+func TestRotationProof_IdentityBaseline(t *testing.T) {
+	other := "INNODBKey-00000000-0000-0000-0000-000000000000-7"
+	baseline := &v1beta1.KeyringRotationBaseline{InnoDBKeys: []string{rotationTestKey(1)}, ServerUUID: rotationTestUUID}
+	if got := rotationProof(keyringDoc(rotationTestKey(1), other), "", baseline); got != nil {
+		t.Fatalf("another identity's key proved a rotation of an identity baseline: %q", got)
+	}
+	if got := rotationProof(keyringDoc(rotationTestKey(1), rotationTestKey(2), other), "", baseline); !slices.Equal(got, []string{rotationTestKey(2)}) {
+		t.Fatalf("proof = %q, want the identity's new key", got)
+	}
+}
+
+// Admission of a rotation from an escrow with more keys than the baseline
+// holds records the server's own keys and identity, so the status write
+// fits the schema (F14).
+func TestReconcileEncryption_AdmissionBoundsTheBaseline(t *testing.T) {
+	fg := sealedGroupWithActive("dc1")
+	fg.Annotations = map[string]string{v1beta1.RotateKeyringAnnotation: "dc2"}
+	ids := []string{"MySQLReplicationKey_" + rotationTestUUID, rotationTestKey(1)}
+	for i := 0; i < maxRotationBaselineKeys; i++ {
+		ids = append(ids, fmt.Sprintf("INNODBKey-00000000-0000-0000-0000-%012d-1", i))
+	}
+	big := keyringDoc(ids...)
+	live := rotationLive(big, true)
+	r, c := encReconciler(t, scriptedKeyring(map[string]*internalmysql.KeyringStatus{"dc2": live}), fg)
+	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+	if _, err := store.put(context.Background(), fg, "dc1", testEscrowDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.put(context.Background(), fg, "dc2", big); err != nil {
+		t.Fatal(err)
+	}
+	rotationRunner(r, c)
+	if _, err := r.reconcileEncryptionAtRest(context.Background(), fg); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	s := siteStatus(fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseUnsealed || s.UnsealReason != v1beta1.UnsealReasonRotation {
+		t.Fatalf("dc2 = %s/%s (%s), want the rotation admitted", s.Phase, s.UnsealReason, s.Message)
+	}
+	if b := s.RotationBaseline; b == nil || b.ServerUUID != rotationTestUUID || !slices.Equal(b.InnoDBKeys, []string{rotationTestKey(1)}) {
+		t.Fatalf("baseline = %+v, want the server's own key and identity", s.RotationBaseline)
 	}
 }
 

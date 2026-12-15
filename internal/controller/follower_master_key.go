@@ -205,17 +205,24 @@ type followerMasterKeyState struct {
 	// (SetFollowerKeyRotationRunnerForSim).
 	runRotation func(section func())
 
-	// auditRetryAt holds back a site whose fence audit repair failed.
-	auditRetryAt map[string]time.Time
+	// auditRetryAt holds back a site whose fence audit repair failed, and
+	// auditLastAttempted is the site the audit last took: the next poll
+	// takes the next candidate after it.
+	auditRetryAt       map[string]time.Time
+	auditLastAttempted string
 	// windowOpen is whether the last poll left room for follower key work
 	// (followerMasterKeyWindow), for the site's status message.
 	windowOpen bool
 }
 
 // SetFollowerKeyRequests replaces the follower key requests. Bookkeeping
-// of a withdrawn site, or one whose request changed, is dropped; an owed
-// fence is not (it is owed whatever the request). A rotate request for a
-// site supersedes a create request for it: rotating creates a key.
+// of a withdrawn site, one whose request changed, and one newly requested
+// is dropped: whatever it holds was learned for another request (a
+// section that ended after its request was withdrawn records nothing as
+// settled, but a request published again starts from a check of the
+// current server either way). An owed fence is kept (it is owed whatever
+// the request). A rotate request for a site supersedes a create request
+// for it: rotating creates a key.
 func (tm *TopologyManager) SetFollowerKeyRequests(reqs []followerKeyRequest) {
 	if tm == nil {
 		return
@@ -224,14 +231,21 @@ func (tm *TopologyManager) SetFollowerKeyRequests(reqs []followerKeyRequest) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	fk := &tm.followerMasterKey
-	for site, prev := range fk.requests {
-		if req, ok := next[site]; ok && sameFollowerKeyRequest(prev, req) {
-			continue
-		}
+	drop := func(site string) {
 		delete(fk.retryAt, site)
 		delete(fk.lastError, site)
 		delete(fk.settled, site)
 		delete(fk.fenceRaised, site)
+	}
+	for site, prev := range fk.requests {
+		if req, ok := next[site]; !ok || !sameFollowerKeyRequest(prev, req) {
+			drop(site)
+		}
+	}
+	for site := range next {
+		if _, ok := fk.requests[site]; !ok {
+			drop(site)
+		}
 	}
 	fk.requests = next
 }
@@ -431,7 +445,7 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 		release()
 		if waiting {
 			tm.logger.Debug("follower super_read_only restore waits: a master key rotation still runs on the server",
-				"site", name, "fg", tm.cfg.Name)
+				"site", name)
 			continue
 		}
 		if err != nil {
@@ -448,7 +462,7 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 			}
 			if fence.kind == followerKeyRotate {
 				tm.logger.Warn("follower super_read_only not restored after master key rotation",
-					"site", name, "error", err, "fg", tm.cfg.Name)
+					"site", name, "error", err)
 			} else {
 				tm.logger.Warn("follower super_read_only not restored after master key creation",
 					"site", name, "error", err, "fg", tm.cfg.Name)
@@ -460,7 +474,7 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 		delete(tm.followerMasterKey.fenceRetryAt, name)
 		tm.mu.Unlock()
 		if fence.kind == followerKeyRotate {
-			tm.logger.Info("follower super_read_only restored after master key rotation", "site", name, "fg", tm.cfg.Name)
+			tm.logger.Info("follower super_read_only restored after master key rotation", "site", name)
 		} else {
 			tm.logger.Info("follower super_read_only restored after master key creation", "site", name, "fg", tm.cfg.Name)
 		}
@@ -647,7 +661,7 @@ func (tm *TopologyManager) ensureFollowerMasterKeys(ctx context.Context, action 
 			continue
 		case unblocked:
 			release()
-			tm.logger.Debug("rotation target is not promotion-blocked; not rotating it", "site", name, "fg", tm.cfg.Name)
+			tm.logger.Debug("rotation target is not promotion-blocked; not rotating it", "site", name)
 			continue
 		case rotator != nil:
 			// The section owns the gate entry from here and releases it
@@ -657,7 +671,7 @@ func (tm *TopologyManager) ensureFollowerMasterKeys(ctx context.Context, action 
 		case creator == nil:
 			release()
 			tm.logger.Debug("site's checker cannot serve its follower key request; skipping",
-				"site", name, "kind", req.Kind.String(), "fg", tm.cfg.Name)
+				"site", name, "kind", req.Kind.String())
 			continue
 		}
 		c, cancel := context.WithTimeout(ctx, followerMasterKeyStatementTimeout)
@@ -723,8 +737,12 @@ func (tm *TopologyManager) recordFollowerMasterKeyOutcome(name string, res mysql
 // it was requested, one about to. A section admitted afterwards re-checks
 // the request inside the gate and skips it. A rotation in flight is not
 // aborted: the wait is ctx's, and when ctx ends first the caller must not
-// replace the pod. A rotation's owed fence refuses at once: the server may
-// still be re-wrapping its tablespace keys.
+// replace the pod.
+//
+// A rotation's owed fence is decided once the wait is over, not before
+// it: a section that loses its connection while the withdrawal waits
+// records the obligation before it releases the gate, and the server may
+// still be re-wrapping its tablespace keys (rotationOwedRefusal).
 func (tm *TopologyManager) withdrawFollowerKey(ctx context.Context, site string) error {
 	tm.mu.Lock()
 	fk := &tm.followerMasterKey
@@ -743,18 +761,99 @@ func (tm *TopologyManager) withdrawFollowerKey(ctx context.Context, site string)
 		delete(fk.fenceRaised, site)
 	}
 	inFlight := fk.inFlight != nil && fk.inFlight.site == site
-	fence, owed := fk.fenceOwed[site]
-	rotationOwed := owed && fence.kind == followerKeyRotate
 	tm.mu.Unlock()
-	if rotationOwed {
-		return fmt.Errorf("a keyring rotation of %s may still run on its server; waiting for it to end", site)
+	if wasRequested || inFlight {
+		// A no-op handoff: it returns once every admitted follower
+		// mutation has exited, refusing new ones meanwhile. Each section
+		// records its outcome, an owed fence among it, before it exits.
+		if err := tm.admitTopologyHandoff(ctx, func() {}); err != nil {
+			return err
+		}
 	}
-	if !wasRequested && !inFlight {
+	tm.mu.RLock()
+	fence, owed := tm.followerMasterKey.fenceOwed[site]
+	tm.mu.RUnlock()
+	if !owed || fence.kind != followerKeyRotate {
 		return nil
 	}
-	// A no-op handoff: it returns once every admitted follower mutation
-	// has exited, refusing new ones meanwhile.
-	return tm.admitTopologyHandoff(ctx, func() {})
+	return tm.rotationOwedRefusal(ctx, site, fence)
+}
+
+// followerRotationQuiescer is the optional checker method that reads
+// whether a master key rotation still runs, or can still start from the
+// operator's session, on the server (mysql's KeyRotationQuiescence). The
+// production checker implements it.
+type followerRotationQuiescer interface {
+	KeyRotationQuiescence(ctx context.Context, serverUUID string, sessionID uint64) (mysql.KeyRotationQuiescence, error)
+}
+
+// rotationOwedRefusal decides whether site's pod may be replaced while a
+// rotation's fence is owed on it (the section was aborted client side, so
+// the server may still be rotating). The obligation is about the mysqld
+// that ran the rotation, so the server is asked, read-only and bounded by
+// mysql.FollowerFenceRestoreTimeout:
+//
+//   - a rotation runs, or the session that sent the operator's is still
+//     listed (its statement may not have started yet, and would store a
+//     key the replacement loses): refused, retried by the caller;
+//   - neither: nothing can store a key or re-wrap a tablespace any more,
+//     and the replacement may go ahead;
+//   - the server does not answer while the poll also finds the site
+//     unreachable or its probe failing: a mysqld that is gone (crash loop,
+//     lost node, pod deleted) runs no rotation, and refusing would wedge
+//     the very spec change that repairs it until an operator restart. The
+//     replacement may go ahead. A mysqld that is alive but cut off from
+//     the operator is still covered by the roll guard that follows
+//     (keyringRollRefusal): a keyring that changed since the pod's seed,
+//     or a sidecar that cannot be read, refuses.
+//
+// Anything else (no answer from a site the poll reaches, a checker that
+// cannot ask) refuses. The obligation itself is kept whatever the
+// decision: the owed-fence pass settles it on the pod that replaces this
+// one (FenceReadOnlyFollower), once no rotation runs there.
+func (tm *TopologyManager) rotationOwedRefusal(ctx context.Context, site string, fence owedFence) error {
+	tm.mu.RLock()
+	var (
+		checker mysql.Checker
+		down    bool
+		tracked bool
+	)
+	for i := range tm.sites {
+		if tm.sites[i].name == site {
+			tracked = true
+			checker = tm.sites[i].mysql
+			down = tm.sites[i].state == state.StateUnreachable || tm.sites[i].probeFailed
+		}
+	}
+	tm.mu.RUnlock()
+	if !tracked {
+		// Not one of this manager's sites (removed from the spec): there
+		// is no server of the group to ask, and none to protect.
+		return nil
+	}
+	q, ok := checker.(followerRotationQuiescer)
+	if !ok {
+		if down {
+			return nil
+		}
+		return fmt.Errorf("a keyring rotation of %s may still run on its server; waiting for it to end", site)
+	}
+	c, cancel := context.WithTimeout(ctx, mysql.FollowerFenceRestoreTimeout)
+	res, err := q.KeyRotationQuiescence(c, fence.serverUUID, fence.sessionID)
+	cancel()
+	switch {
+	case err != nil && down:
+		tm.logger.Info("replacing the pod of a site whose keyring rotation's fence is owed: its server does not answer",
+			"site", site, "error", err)
+		return nil
+	case err != nil:
+		return fmt.Errorf("a keyring rotation of %s may still run on its server, which did not answer: %w", site, err)
+	case len(res.RunningSessions) > 0:
+		return fmt.Errorf("a keyring rotation of %s still runs on its server (sessions %v); waiting for it to end", site, res.RunningSessions)
+	case res.SessionListed:
+		return fmt.Errorf("the session that sent the keyring rotation of %s (%d) is still open on its server; waiting for it to end", site, fence.sessionID)
+	}
+	return nil
 }
 
 // followerKeyActiveLocked reports whether site has a follower key request,
@@ -768,11 +867,20 @@ func (tm *TopologyManager) followerKeyActiveLocked(site string) bool {
 	return owed && fence.kind == followerKeyRotate
 }
 
+// followerKeyRequestSet is a group's follower key requests and the CR
+// incarnation (UID) the encryption pass computed them for.
+type followerKeyRequestSet struct {
+	uid  types.UID
+	reqs []followerKeyRequest
+}
+
 // SetFollowerKeyRequests publishes nn's follower key requests (see
-// TopologyManager.SetFollowerKeyRequests). They are kept per group, so a
-// manager started or replaced later receives them before its Run
-// (registerManagerWith).
-func (r *TopologyManagerRunner) SetFollowerKeyRequests(nn types.NamespacedName, reqs []followerKeyRequest) {
+// TopologyManager.SetFollowerKeyRequests), computed for the CR incarnation
+// uid. They are kept per group, so a manager of that incarnation started
+// or replaced later receives them before its Run (registerManagerWith). A
+// manager of another incarnation (the group was deleted and created again
+// under the same name) neither receives nor keeps them.
+func (r *TopologyManagerRunner) SetFollowerKeyRequests(nn types.NamespacedName, uid types.UID, reqs []followerKeyRequest) {
 	if r == nil {
 		return
 	}
@@ -786,13 +894,13 @@ func (r *TopologyManagerRunner) SetFollowerKeyRequests(nn types.NamespacedName, 
 		delete(r.followerKeyRequests, nn)
 	} else {
 		if r.followerKeyRequests == nil {
-			r.followerKeyRequests = make(map[types.NamespacedName][]followerKeyRequest)
+			r.followerKeyRequests = make(map[types.NamespacedName]followerKeyRequestSet)
 		}
-		r.followerKeyRequests[nn] = cp
+		r.followerKeyRequests[nn] = followerKeyRequestSet{uid: uid, reqs: cp}
 	}
 	mt := r.managers[nn]
 	r.mu.Unlock()
-	if mt != nil {
+	if mt != nil && sameIncarnation(mt.uid, uid) {
 		mt.tm.SetFollowerKeyRequests(cp)
 	}
 }
@@ -811,12 +919,12 @@ func (r *TopologyManagerRunner) WithdrawFollowerKey(ctx context.Context, nn type
 		return nil
 	}
 	r.mu.Lock()
-	if reqs, ok := r.followerKeyRequests[nn]; ok {
-		kept := slices.DeleteFunc(slices.Clone(reqs), func(req followerKeyRequest) bool { return req.Site == site })
+	if set, ok := r.followerKeyRequests[nn]; ok {
+		kept := slices.DeleteFunc(slices.Clone(set.reqs), func(req followerKeyRequest) bool { return req.Site == site })
 		if len(kept) == 0 {
 			delete(r.followerKeyRequests, nn)
 		} else {
-			r.followerKeyRequests[nn] = kept
+			r.followerKeyRequests[nn] = followerKeyRequestSet{uid: set.uid, reqs: kept}
 		}
 	}
 	managers := r.groupManagersLocked(nn)

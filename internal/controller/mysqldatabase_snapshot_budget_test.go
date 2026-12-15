@@ -505,7 +505,17 @@ func FuzzDecodeCohortRestrictionsParity(f *testing.F) {
 	keys := []string{"app_db", `app\_db`, "x"}
 	f.Fuzz(func(t *testing.T, raw []byte, fold bool) {
 		keep := func(k string) bool { return slices.Contains(keys, k) }
-		got, undecodable, oversized := decodeCohortRestrictions(raw, fold, keep, 1<<20)
+		// Charged to a budget: the accounting does not change the decode,
+		// and what stays charged is the returned index's estimate.
+		b := newTenantSnapshotBudget(1 << 40)
+		res := b.reserve("fuzz")
+		got, undecodable, oversized, err := decodeCohortRestrictions(raw, fold, keep, 1<<20, res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if held := res.heldBytes(); held != estimateRestrictionIndex(got) {
+			t.Fatalf("held %d after the decode, the index's estimate is %d (raw %q)", held, estimateRestrictionIndex(got), raw)
+		}
 		if len(raw) > 1<<20 {
 			if !oversized {
 				t.Fatal("not oversized")
@@ -513,7 +523,7 @@ func FuzzDecodeCohortRestrictionsParity(f *testing.F) {
 			return
 		}
 		var all []tenantRestriction
-		err := json.Unmarshal(raw, &all)
+		err = json.Unmarshal(raw, &all)
 		if (err != nil) != undecodable {
 			t.Fatalf("json.Unmarshal error %v, undecodable %v (raw %q)", err, undecodable, raw)
 		}
@@ -541,10 +551,10 @@ func FuzzDecodeCohortRestrictionsParity(f *testing.F) {
 
 func TestDecodeCohortRestrictionsOversized(t *testing.T) {
 	raw := snapRestrictionsJSON([]string{"app_db"})
-	if _, undecodable, oversized := decodeCohortRestrictions(raw, false, func(string) bool { return true }, len(raw)-1); !oversized || undecodable {
+	if _, undecodable, oversized, _ := decodeCohortRestrictions(raw, false, func(string) bool { return true }, len(raw)-1, nil); !oversized || undecodable {
 		t.Fatal("a column over the cap must be oversized, not undecodable")
 	}
-	if got, _, oversized := decodeCohortRestrictions(raw, false, func(string) bool { return true }, len(raw)); oversized || len(got["app_db"]) != 1 {
+	if got, _, oversized, _ := decodeCohortRestrictions(raw, false, func(string) bool { return true }, len(raw), nil); oversized || len(got["app_db"]) != 1 {
 		t.Fatal("a column at the cap is decoded")
 	}
 }
@@ -724,5 +734,273 @@ func TestCheckRestrictionsOversizedInconclusive(t *testing.T) {
 	v.checkRestrictions()
 	if v.unsure || v.drift {
 		t.Fatalf("the operator's own oversized account was judged: %q", v.findings)
+	}
+}
+
+// restrictionColumn is a restriction column of n entries spread over keys
+// databases, each with privileges.
+func restrictionColumn(n, keys int, privileges ...string) []byte {
+	rs := make([]tenantRestriction, n)
+	for i := range rs {
+		rs[i] = tenantRestriction{Database: fmt.Sprintf("db_%04d", i%keys), Privileges: privileges}
+	}
+	raw, err := json.Marshal(rs)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+// TestDecodeCohortRestrictionsChargesWhileDecoding (F7): the decoded index
+// is charged entry by entry before each entry is kept, not after the
+// whole index exists. A budget that admits the raw column but not its
+// index stops the decode at the entry that does not fit: the rest of the
+// column is never decoded, nothing stays charged and no index is
+// returned. That holds for a refusal against the reservation itself
+// (intrinsic) and against other reservations (contention).
+func TestDecodeCohortRestrictionsChargesWhileDecoding(t *testing.T) {
+	const entries = 2000
+	raw := restrictionColumn(entries, 50, "SELECT", "INSERT", "UPDATE")
+	all := func(string) bool { return true }
+
+	// Unbounded: the charge left is exactly the index's estimate, and the
+	// transient charges (the column's decode allowance) were returned.
+	b := newTenantSnapshotBudget(1 << 40)
+	res := b.reserve("g")
+	byKey, undecodable, oversized, err := decodeCohortRestrictions(raw, false, all, len(raw), res)
+	if err != nil || undecodable || oversized || len(byKey) != 50 {
+		t.Fatalf("decode: %v %v %v %d keys", err, undecodable, oversized, len(byKey))
+	}
+	index := estimateRestrictionIndex(byKey)
+	if held := res.heldBytes(); held != index {
+		t.Fatalf("held %d, index estimate %d", held, index)
+	}
+	if res.peakBytes() <= index {
+		t.Fatal("no transient decode charge was made")
+	}
+	res.release()
+
+	for _, tc := range []struct {
+		name  string
+		other int64 // held by another group's reservation
+		want  error
+	}{
+		{name: "intrinsic", want: errBudgetIntrinsic},
+		{name: "contention", other: index / 2, want: errBudgetContention},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The raw column and its decode allowance fit; half the index
+			// does not fit beside them (intrinsic), or beside the other
+			// reservation (contention).
+			limit := int64(len(raw)) + restrictionDecodeAllowance + index/2
+			if tc.other > 0 {
+				limit = int64(len(raw)) + restrictionDecodeAllowance + index + 1
+				tc.other = index/2 + 2
+			}
+			b := newTenantSnapshotBudget(limit)
+			other := b.reserve("other")
+			if err := other.charge(tc.other); err != nil {
+				t.Fatal(err)
+			}
+			res := b.reserve("g")
+			if err := res.charge(int64(len(raw))); err != nil {
+				t.Fatal(err)
+			}
+			kept := 0
+			keep := func(string) bool { kept++; return true }
+			byKey, _, _, err := decodeCohortRestrictions(raw, false, keep, len(raw), res)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err %v, want %v", err, tc.want)
+			}
+			if byKey != nil {
+				t.Fatal("a refused decode returned its partial index")
+			}
+			if kept == 0 || kept >= entries {
+				t.Fatalf("the decode stopped after %d of %d entries: it must stop at the first that does not fit", kept, entries)
+			}
+			if _, used, peak := b.stats(); used != tc.other || peak > limit {
+				t.Fatalf("used %d (other %d), peak %d, limit %d", used, tc.other, peak, limit)
+			}
+			other.release()
+		})
+	}
+}
+
+// TestDecodeCohortRestrictionsChargesLargeElement (F7): one element too
+// large for the column's decode allowance charges its decode before it is
+// decoded, so a budget that admits the column but not that decode refuses
+// before the element's strings exist; within the budget, the extra charge
+// is returned once the element is dropped.
+func TestDecodeCohortRestrictionsChargesLargeElement(t *testing.T) {
+	privileges := make([]string, 20000)
+	for i := range privileges {
+		privileges[i] = "SELECT"
+	}
+	raw := restrictionColumn(1, 1, privileges...)
+	if restrictionDecodeBytes(len(raw)) <= restrictionDecodeAllowance {
+		t.Fatal("the element fits the allowance: the test does not exercise the large-element charge")
+	}
+	limit := int64(len(raw)) + restrictionDecodeAllowance + 1024
+	b := newTenantSnapshotBudget(limit)
+	res := b.reserve("g")
+	if err := res.charge(int64(len(raw))); err != nil {
+		t.Fatal(err)
+	}
+	kept := 0
+	keep := func(string) bool { kept++; return false }
+	if _, _, _, err := decodeCohortRestrictions(raw, false, keep, len(raw), res); !errors.Is(err, errBudgetIntrinsic) {
+		t.Fatalf("err %v, want the large element's decode refused", err)
+	}
+	if kept != 0 {
+		t.Fatal("the element was decoded before its charge")
+	}
+	if used := budgetUsed(b); used != 0 {
+		t.Fatalf("used %d after the refusal", used)
+	}
+
+	b = newTenantSnapshotBudget(1 << 40)
+	res = b.reserve("g")
+	byKey, undecodable, _, err := decodeCohortRestrictions(raw, false, func(string) bool { return false }, len(raw), res)
+	if err != nil || undecodable || byKey != nil {
+		t.Fatalf("decode: %v %v %v", err, undecodable, byKey)
+	}
+	// The element is the column but its brackets.
+	if held, peak := res.heldBytes(), res.peakBytes(); held != 0 || peak != restrictionDecodeBytes(len(raw)-2) {
+		t.Fatalf("held %d peak %d: the element's decode charge was not made or not returned", held, peak)
+	}
+}
+
+// TestSnapshotRestrictionIndexRefusedWhileDecoding (F7): through the
+// snapshot read, an account whose restriction index does not fit the
+// budget ends the read as tooLarge (the refusal while decoding is
+// intrinsic) and leaves nothing charged; with room, the account's index is
+// what the read holds charged for it.
+func TestSnapshotRestrictionIndexRefusedWhileDecoding(t *testing.T) {
+	s := newVFServer()
+	var rs []string
+	for i := range 3000 {
+		rs = append(rs, fmt.Sprintf(`{"Database":"t0_db","Privileges":["SELECT","INSERT","p%d"]}`, i))
+	}
+	s.users = []vfUser{{user: "t0_own", host: "%", restrictions: "[" + strings.Join(rs, ",") + "]"}}
+	m := cohortTenant("t0", "t0_db", "t0_own")
+	m.Status.DatabaseCreated = true
+	read := func(b *tenantSnapshotBudget) (*tenantSnapshot, error) {
+		db := s.db()
+		defer db.Close()
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		cohort := buildTenantSnapshotCohort([]v1beta1.MysqlDatabase{m}, "epoch-2")
+		return readTenantSnapshotCharged(context.Background(), conn, cohort, "group-uid-1", "epoch-2", "uuid-iad-1", time.Unix(1_800_000_000, 0), b.reserve("group-uid-1"))
+	}
+	b := newTenantSnapshotBudget(1 << 40)
+	snap, err := read(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := snap.account("t0_own", "%")
+	if got := len(a.restrictions["t0_db"]); got != 3000 {
+		t.Fatalf("kept %d entries", got)
+	}
+	index := estimateRestrictionIndex(a.restrictions)
+	peak := snap.res.peakBytes()
+	snap.zero()
+
+	b = newTenantSnapshotBudget(peak - index/2)
+	if _, err := read(b); snapshotOutcome(err) != snapshotOutcomeTooLarge || !errors.Is(err, errBudgetIntrinsic) {
+		t.Fatalf("err %v, want tooLarge from the index's charge", err)
+	}
+	if used := budgetUsed(b); used != 0 {
+		t.Fatalf("used %d after the refused read", used)
+	}
+}
+
+// TestSnapshotForgetGroupDropsInFlightFill (F8): a group deleted while its
+// snapshot read is in flight leaves nothing behind when the read finishes.
+// A successful read is zeroed (its budget released, its callers cannot
+// acquire it) and neither cached nor recorded as the group's charge
+// history or attempt; a failed one records no failure or back-off. The
+// next incarnation of the cache's state for a group (a live group's next
+// read) is unaffected.
+func TestSnapshotForgetGroupDropsInFlightFill(t *testing.T) {
+	items, _, s := snapBudgetFixture.build()
+	clock := &vfClock{t: time.Unix(s.now, 0)}
+	key := tenantSnapshotKey{group: "g", epoch: "e", serverUUID: s.uuid}
+
+	for _, tc := range []struct {
+		name string
+		fail error
+	}{
+		{name: "successful read"},
+		{name: "wait", fail: &snapshotWaitError{outcome: snapshotOutcomeError, err: errors.New("broke")}},
+		{name: "overBudget", fail: budgetError(errBudgetContention, newTenantSnapshotBudget(1))},
+		{name: "tooLarge", fail: errSnapshotTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newTenantSnapshotBudget(1 << 30)
+			c, _ := newTestSnapshotCache(clock)
+			if !c.noteAuthority("g", tk("e", 10)) {
+				t.Fatal("admission")
+			}
+			reading := make(chan struct{})
+			forgotten := make(chan struct{})
+			type result struct {
+				snap *tenantSnapshot
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				snap, _, err := c.get(context.Background(), key, func(ctx context.Context) (*tenantSnapshot, error) {
+					close(reading)
+					<-forgotten
+					if tc.fail != nil {
+						return nil, tc.fail
+					}
+					return snapBudgetFixture.read(ctx, s, items, "g", b.reserve("g"))
+				})
+				done <- result{snap, err}
+			}()
+			<-reading
+			c.forgetGroup("g")
+			close(forgotten)
+			r := <-done
+			if tc.fail == nil {
+				if r.err != nil || r.snap == nil {
+					t.Fatalf("read: %v", r.err)
+				}
+				if !r.snap.evicted || r.snap.acquire() {
+					t.Fatal("the deleted group's snapshot is usable")
+				}
+			}
+			if used := budgetUsed(b); used != 0 {
+				t.Fatalf("the deleted group's read holds %d bytes", used)
+			}
+			c.mu.Lock()
+			_, entry := c.entries["g"]
+			_, failure := c.failures["g"]
+			_, streak := c.streaks["g"]
+			_, charge := c.lastCharge["g"]
+			_, inc := c.incarnations["g"]
+			attempted := len(c.attempted)
+			c.mu.Unlock()
+			if entry || failure || streak || charge || inc || attempted != 0 {
+				t.Fatalf("state of the deleted group: entry %v failure %v streak %v charge %v incarnation %v attempts %d",
+					entry, failure, streak, charge, inc, attempted)
+			}
+
+			// A read that starts after forgetGroup is the group's state as
+			// the cache sees it now, and is stored.
+			if tc.fail == nil {
+				snap, _, err := c.get(context.Background(), key, func(ctx context.Context) (*tenantSnapshot, error) {
+					return snapBudgetFixture.read(ctx, s, items, "g", b.reserve("g"))
+				})
+				if err != nil || snap.evicted || c.entries["g"] == nil {
+					t.Fatalf("a later read was not stored: %v", err)
+				}
+				c.evict("g")
+			}
+		})
 	}
 }
