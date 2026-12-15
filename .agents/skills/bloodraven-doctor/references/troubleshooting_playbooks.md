@@ -2096,7 +2096,7 @@ The operator then auto-clones the site from the active site. It unseals the site
 - Do not patch `status.encryptionAtRest` to unseal the site. The clone's own unseal is what makes the roll safe and binds it to the clone.
 - Do not use `Recreate` while another site with a running mysqld is in `driftSites`: it restarts that site too, the active one included.
 
-## 54. Emergency failover held back until the old primary is fenced
+## 62. Emergency failover held back until the old primary is fenced
 
 ### Symptoms
 
@@ -2111,7 +2111,7 @@ The old primary did not answer the operator's fence, so nothing the operator sen
 ### Diagnostic steps
 
 1. Read `reason`: `no sidecar has received the demotion yet` (no sidecar reaches the operator's `/active-site`; check the auxiliary Service and NetworkPolicy), `waiting until <time> ...` (bounded; wait), or `blocked` (the old primary's sidecar reports `failed`).
-2. `bash ./.agents/skills/bloodraven-doctor/scripts/sidecar-probe.sh -n <namespace> <group> ping` on every site: the candidate's sidecar should show `operatorReachable: true` and a `view` with `demote: <old primary>`; the old primary's, if it answers, its `fence.state`.
+2. `bash ./.agents/skills/bloodraven-doctor/scripts/sidecar-probe.sh -n <namespace> <group> ping` on every site: the candidate's sidecar should show `operatorReachable: true` and a `view` whose `demotes` lists the old primary (`{site, token}` per member); the old primary's, if it answers, its `fence.state`.
 3. For `blocked`: the old primary's sidecar logs (`SELF-FENCING FAILED: could not kill mysqld`, with the error). Check that the pod has `shareProcessNamespace: true` and that the `sidecar` and `mysql` containers run as the same uid (`kubectl get pod <pod> -o jsonpath='{.spec.shareProcessNamespace} {.spec.containers[*].securityContext}'`). A pod rendered by an operator before this protection has neither, until the group rolls.
 
 ### Safe remediation
