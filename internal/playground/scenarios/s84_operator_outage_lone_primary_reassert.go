@@ -14,10 +14,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	k8sretry "k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	brcontroller "github.com/shipstream/bloodraven/internal/controller"
 	pgkube "github.com/shipstream/bloodraven/internal/playground/kube"
 	pglogs "github.com/shipstream/bloodraven/internal/playground/logs"
 	pgmysql "github.com/shipstream/bloodraven/internal/playground/mysql"
@@ -191,7 +193,23 @@ func s84Prepare(ctx context.Context, env *runner.Env, run *s84Run) error {
 		return fmt.Errorf("auxiliary group %s bootstrapped with active site %q, want %s (spec.splitBrainPolicy.sitePriorities)", s84Group, got.Status.ActiveSite, s84Primary)
 	}
 	// The shape of #391: no failover record anywhere, so no re-assert
-	// authority but the observed one.
+	// authority but the observed one (and the fence gate's lastPrimary,
+	// which production writes too). A fresh group whose second site's
+	// mysqld starts late is bootstrapped through the emergency path and
+	// records a failover to the site that came up (base behaviour): clear
+	// that record, as a group that never failed over has none.
+	if s84HasFailoverRecord(got) {
+		env.Capture.Note(fmt.Sprintf("auxiliary group %s recorded a failover while it bootstrapped; clearing the record", s84Group))
+		if err := s84ClearFailoverRecord(ctx, env); err != nil {
+			return err
+		}
+		if err := pacedWaitGroupsHealthy(waitCtx, env, []string{s84Group}, 10*time.Second); err != nil {
+			return fmt.Errorf("auxiliary group not healthy after clearing its failover record: %w", err)
+		}
+		if got, err = env.Kube.GetMFGNamed(ctx, env.Namespace, s84Group); err != nil {
+			return err
+		}
+	}
 	if got.Status.LastFailover != nil {
 		return fmt.Errorf("auxiliary group %s has a failover record (%+v); the scenario needs a group that never failed over", s84Group, *got.Status.LastFailover)
 	}
@@ -199,6 +217,47 @@ func s84Prepare(ctx context.Context, env *runner.Env, run *s84Run) error {
 		if v, ok := got.Annotations[key]; ok {
 			return fmt.Errorf("auxiliary group %s carries %s=%q; the scenario needs a group that never failed over", s84Group, key, v)
 		}
+	}
+	return nil
+}
+
+func s84HasFailoverRecord(fg *v1beta1.MysqlFailoverGroup) bool {
+	if fg.Status.LastFailover != nil {
+		return true
+	}
+	for _, key := range []string{v1beta1.LastFailoverAnnotation, v1beta1.LastFailoverTargetAnnotation, v1beta1.FailoverSequenceAnnotation} {
+		if _, ok := fg.Annotations[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// s84ClearFailoverRecord removes the auxiliary group's failover record
+// (status.lastFailover and its out-of-band annotations) while the operator
+// is down, so the restarted operator restores none; it keeps
+// status.fenceGate.lastPrimary, which a group that never failed over has
+// as well.
+func s84ClearFailoverRecord(ctx context.Context, env *runner.Env) error {
+	if err := env.Chaos.ScaleOperatorToZero(ctx); err != nil {
+		return err
+	}
+	defer func() { _ = env.Chaos.Revert(context.Background()) }()
+	if err := brcontroller.ClearFailoverState(ctx, env.Kube.Controller, types.NamespacedName{Namespace: env.Namespace, Name: s84Group}); err != nil {
+		return fmt.Errorf("clear the auxiliary group's out-of-band failover record: %w", err)
+	}
+	got, err := env.Kube.GetMFGNamed(ctx, env.Namespace, s84Group)
+	if err != nil {
+		return err
+	}
+	if got.Status.LastFailover != nil {
+		if err := env.Kube.PatchMFGStatusNamed(ctx, env.Namespace, s84Group,
+			[]pgkube.JSONPatchOp{{Op: "remove", Path: "/status/lastFailover"}}); err != nil {
+			return fmt.Errorf("clear the auxiliary group's status.lastFailover: %w", err)
+		}
+	}
+	if err := env.Chaos.Revert(ctx); err != nil {
+		return fmt.Errorf("restart the operator after clearing the failover record: %w", err)
 	}
 	return nil
 }
