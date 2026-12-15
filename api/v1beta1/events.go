@@ -113,14 +113,15 @@ const (
 	// answering. See [Catch-up with a reachable old
 	// primary](/docs/operations/failover#catch-up-with-a-reachable-old-primary).
 	EventPromotionRefusedCandidateBehind = "PromotionRefusedCandidateBehind"
-	// Emergency failover held back: the old primary did not answer the
-	// operator's fence, and its sidecar is not proven to have fenced it or
-	// killed its mysqld yet. The operator has told every sidecar that the
-	// old primary is being demoted, and promotes once its sidecar reports
-	// the fence or its operator lease has run out (sidecar.leaseTimeout plus
-	// about 10s after the first fence attempt; longer right after an
-	// operator restart). The message names both sites and what the failover
-	// waits for. See [Fencing an old primary the operator cannot
+	// Emergency failover held back: the fence of an old primary (a site
+	// that may still take writes) is not proven yet, whether or not the
+	// operator's own fence reached it. The operator has told every sidecar
+	// that the old primary is being demoted, and promotes once every pod of
+	// its site proves its fence, or once a peer sidecar vouches that its
+	// operator lease has run out (sidecar.leaseTimeout plus about 10s after
+	// the demotion; up to about 55s after an operator start). With no
+	// witness sidecar it waits. The message names both sites and what the
+	// failover waits for. See [Fencing an old primary the operator cannot
 	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
 	EventFailoverAwaitingOldPrimaryFence = "FailoverAwaitingOldPrimaryFence"
 	// Emergency failover promoted past an old primary without a lease

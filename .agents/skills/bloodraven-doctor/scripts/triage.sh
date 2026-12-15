@@ -416,6 +416,107 @@ if [[ -n "$DIVERGENT_PROMOTION" ]]; then
     echo "DivergentPromotion: $DIVERGENT_PROMOTION (see playbook 33)"
 fi
 echo ""
+# The emergency failover's fence gate (status.fenceGate, #394/#391): the
+# last primary pod (kept through NoPrimary; the re-assert's last authority),
+# the sidecar fence timing ceiling with legacyPossible, and the unresolved
+# fence failures that block every promotion past their site. The gauges
+# come from the operator's /metrics through the API server's pod proxy
+# (read-only); only the leader sets them.
+echo "--- 2b. Emergency Failover Fence Gate ---"
+FG_LAST=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.fenceGate.lastPrimary.site}{"|"}{.status.fenceGate.lastPrimary.pod}{"|"}{.status.fenceGate.lastPrimary.observedAt}' 2>/dev/null || true)
+IFS='|' read -r FG_LAST_SITE FG_LAST_POD FG_LAST_AT <<<"$FG_LAST"
+if [[ -n "$FG_LAST_SITE" ]]; then
+    echo "Last primary (status.fenceGate.lastPrimary): site=$FG_LAST_SITE pod=${FG_LAST_POD:-(unknown: its hostname named no single pod)} observedAt=${FG_LAST_AT:-?}"
+    if [[ -z "$ACTIVE_SITE" ]]; then
+        echo "  No active site: if every site is read-only, the operator re-asserts $FG_LAST_SITE by itself once every peer answers read-only and holds"
+        echo "  nothing it lacks (operator log 're-asserting fenced promoted primary', or 'primary re-assert deferred: ...' with the reason)."
+        echo "  Do not set it writable by hand. See playbook 62."
+    fi
+else
+    echo "Last primary (status.fenceGate.lastPrimary): not recorded"
+fi
+FG_TIMING=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.fenceGate.sidecarTiming.leaseTimeout}{"|"}{.status.fenceGate.sidecarTiming.peerCheckInterval}{"|"}{.status.fenceGate.sidecarTiming.peers}{"|"}{.status.fenceGate.sidecarTiming.witnessSites[*]}{"|"}{.status.fenceGate.sidecarTiming.legacyPossible}{"|"}{.status.fenceGate.sidecarTiming.settledSpecHash}{"|"}{.status.fenceGate.sidecarTiming.updatedAt}' 2>/dev/null || true)
+IFS='|' read -r FG_LEASE FG_INTERVAL FG_PEERS FG_WITNESSES FG_LEGACY FG_SETTLED FG_UPDATED <<<"$FG_TIMING"
+if [[ -n "$FG_LEASE" ]]; then
+    FG_SETTLED_TEXT="no (a rollout that changes the timing may run; the gate waits the recorded, longer timing)"
+    [[ -n "$FG_SETTLED" ]] && FG_SETTLED_TEXT="yes"
+    echo "Sidecar fence timing ceiling: leaseTimeout=$FG_LEASE peerCheckInterval=${FG_INTERVAL:-?} peers=${FG_PEERS:-?} witnessSites=${FG_WITNESSES:-(none)} legacyPossible=${FG_LEGACY:-false} settled=$FG_SETTLED_TEXT updatedAt=${FG_UPDATED:-?}"
+    if [[ "$FG_LEGACY" == "true" ]]; then
+        echo "  🟠 A pod may still run a sidecar without the operator lease (v1.10.0 or older): an emergency failover promotes on the labelled legacy path"
+        echo "     (Warning FailoverLegacyOldPrimaryUnproven), without a lease proof. Let the ordered update replace every sidecar; avoid maintenance"
+        echo "     on primary nodes until legacyPossible clears. See playbook 62."
+    fi
+    if [[ -z "$FG_WITNESSES" ]]; then
+        echo "  🟠 No witness site: no sidecar can vouch for an old primary's lease bound, so a failover that needs it waits. A rollout that changes the peer list may run."
+    fi
+else
+    echo "Sidecar fence timing ceiling: not recorded yet (the gate treats every pod as possibly legacy until the reconciler records it)"
+fi
+FG_FAILURES=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{range .status.fenceGate.unresolvedFenceFailures[*]}{.site}{" pod="}{.pod}{" reportedAt="}{.reportedAt}{"\n"}{end}' 2>/dev/null || true)
+if [[ -n "${FG_FAILURES//[[:space:]]/}" ]]; then
+    echo "  🔴 Unresolved fence failures (each blocks every emergency promotion past its site until the same pod proves its fence):"
+    printf '%s\n' "$FG_FAILURES" | sed -e '/^$/d' -e 's/^/     /'
+    echo "     Only after confirming that pod's mysqld is not running (node gone, pod deleted) may the entry be removed from status, with approval: playbook 62."
+fi
+FG_METRICS=""
+for op in $(kubectl get pods -A -l app.kubernetes.io/name=bloodraven -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{" "}{end}' 2>/dev/null || true); do
+    FG_METRICS+=$(kubectl get --raw "/api/v1/namespaces/${op%%/*}/pods/${op#*/}:8080/proxy/metrics" 2>/dev/null \
+        | grep -E "^bloodraven_fence_gate_[a-z_]+\{[^}]*fg=\"$NAMESPACE/$MFG_NAME\"" || true)
+    FG_METRICS+=$'\n'
+done
+if [[ -n "${FG_METRICS//[[:space:]]/}" ]]; then
+    echo "Fence gate metrics (operator /metrics; the leader's):"
+    printf '%s\n' "$FG_METRICS" | sed -e '/^$/d' -e 's/^/  /'
+    if grep -qE '^bloodraven_fence_gate_pod_proof_armed\{[^}]*\} 0$' <<<"$FG_METRICS" && ! grep -qE '^bloodraven_fence_gate_legacy_primary\{[^}]*\} 1$' <<<"$FG_METRICS"; then
+        echo "  Pod proof not armed: the operator started or changed leader within about a minute (the gate is cold for ~55s), or no witness sidecar"
+        echo "  is heard. A failover now waits for the lease bound or for a witness. Check the other sites' sidecars (sidecar-probe.sh ... ping)."
+    fi
+else
+    echo "Fence gate metrics: unavailable (operator /metrics not reachable through the API server's pod proxy, or no leader has set them)"
+fi
+FG_EVENTS=$(kubectl get events -n "$NAMESPACE" --field-selector "involvedObject.name=$MFG_NAME" --sort-by=.lastTimestamp \
+    -o 'custom-columns=LAST:.lastTimestamp,TYPE:.type,REASON:.reason,COUNT:.count,MESSAGE:.message' --no-headers 2>/dev/null \
+    | grep -E 'FailoverAwaitingOldPrimaryFence|FailoverBlockedOldPrimaryFenceFailed|FailoverLegacyOldPrimaryUnproven|SidecarFenceTimingRecordFailed' | tail -n 5 || true)
+if [[ -n "$FG_EVENTS" ]]; then
+    echo "Fence gate Events (latest 5; playbook 62):"
+    printf '%s\n' "$FG_EVENTS" | awk '{ print "  " substr($0, 1, 400) }'
+fi
+# Residual R1: mysqld boots read_only (not super_read_only) until its
+# sidecar fences it, and read_only does not stop SUPER or CONNECTION_ADMIN.
+# Read-only query on the active site's pod (grants replicate): accounts that
+# hold either privilege directly. Bloodraven's own accounts (the operator
+# account, which has ALL PRIVILEGES) are expected; an application account
+# is not. Privileges granted through a role are not listed.
+FG_GRANT_SITE="${ACTIVE_SITE:-$FG_LAST_SITE}"
+if [[ -n "$FG_GRANT_SITE" ]]; then
+    FG_GRANT_POD=$(kubectl get pods -n "$NAMESPACE" \
+        -l "app.kubernetes.io/name=mysql,app.kubernetes.io/instance=$MFG_NAME,bloodraven.shipstream.io/site=$FG_GRANT_SITE" \
+        --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    FG_GRANT_CONTAINER=""
+    if [[ -n "$FG_GRANT_POD" ]]; then
+        for c in $(kubectl get pod "$FG_GRANT_POD" -n "$NAMESPACE" -o jsonpath='{.spec.containers[*].name}' 2>/dev/null || true); do
+            if [[ "$c" == "mysql" ]]; then FG_GRANT_CONTAINER="$c"; break; fi
+            if [[ -z "$FG_GRANT_CONTAINER" && "$c" == *mysql* ]]; then FG_GRANT_CONTAINER="$c"; fi
+        done
+    fi
+    if [[ -n "$FG_GRANT_POD" && -n "$FG_GRANT_CONTAINER" ]]; then
+        FG_GRANT_SQL="SELECT CONCAT(u, '@', h, ' ', p) FROM (SELECT User AS u, Host AS h, 'SUPER' AS p FROM mysql.user WHERE Super_priv = 'Y' UNION SELECT USER, HOST, PRIV FROM mysql.global_grants WHERE PRIV = 'CONNECTION_ADMIN') g WHERE u NOT IN ('root', 'mysql.sys', 'mysql.session', 'mysql.infoschema') ORDER BY 1"
+        if FG_GRANTS=$(kubectl exec -n "$NAMESPACE" "$FG_GRANT_POD" -c "$FG_GRANT_CONTAINER" -- \
+            sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-}" exec mysql -uroot -N -B -e "$1"' sh "$FG_GRANT_SQL" 2>/dev/null); then
+            if [[ -n "${FG_GRANTS//[[:space:]]/}" ]]; then
+                echo "Accounts holding SUPER or CONNECTION_ADMIN on $FG_GRANT_POD (read_only does not stop them):"
+                printf '%s\n' "$FG_GRANTS" | sed -e '/^$/d' -e 's/^/  /'
+                echo "  Expected only for Bloodraven's own accounts (the operator account). An application account here can write to a restarted"
+                echo "  mysqld before its sidecar fences it: revoke the privilege (with approval). See playbook 62."
+            else
+                echo "Accounts holding SUPER or CONNECTION_ADMIN: none besides root and MySQL's system accounts"
+            fi
+        else
+            echo "Accounts holding SUPER or CONNECTION_ADMIN: could not be read on $FG_GRANT_POD"
+        fi
+    fi
+fi
+echo ""
 
 echo "--- 3. Dragonfly Cache Subsystem ---"
 DF_PHASE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.dragonfly.phase}' 2>/dev/null || echo "N/A")

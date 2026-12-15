@@ -12,7 +12,7 @@ ENDPOINT="status" # fencing is the shipped alias for /status (self_fenced)
 usage() {
     echo "Usage: $0 [-n <namespace>] [<mysql-failover-group>] [status|keyring|fencing|health|livez|peer|ping|archiver]"
     echo "Probes sidecar HTTP endpoints on Bloodraven MySQL pods."
-    echo "  peer    the relayed operator view (/peer/active-site): active site and any demotion"
+    echo "  peer    the relayed operator view (/peer/active-site): active site, active pod and any demotion"
     echo "  ping    /peer/ping: whether the sidecar reaches the operator, its relayed view and its fence state"
     echo "  health  readiness: MySQL accepts a connection within 2s (503 when not)"
     echo "  livez   liveness: process up and fencing loop making progress (never touches MySQL)"
@@ -233,6 +233,36 @@ summarize_archiver_divergence() {
         end' 2>/dev/null || true
 }
 
+# The operator view a sidecar holds (/peer/active-site, or the "view" of
+# /peer/ping): the active site, the pod of it the operator names active
+# (activePod; "" or absent is "any pod of the site", the operator did not
+# name one) and the published demotion set. A pod of the active site that
+# is not the active pod is fenced by its sidecar (activePodMismatch); a
+# pod of a demoted site is fenced too. An answer of 204 (no view) or a
+# body that is not JSON prints nothing here.
+summarize_peer_view() {
+    command -v jq >/dev/null 2>&1 || return 0
+    local body pod="$2" mode="$3" group="$4"
+    body=$(printf '%s\n' "$1" | sed '/^(HTTP [0-9]*)$/d')
+    printf '%s\n' "$body" | jq -r --arg pod "$pod" --arg mode "$mode" --arg group "$group" '
+        (if $mode == "ping" then (if type == "object" then .view else null end) else . end) as $v
+        | if ($v | type) != "object" then
+            (if $mode == "ping" and type == "object" then "   view: none (this sidecar holds no operator view)" else empty end)
+          else
+            ($v.activeSite // "") as $site | ($v.activePod // "") as $ap
+            | [($v.demotes // [])[] | .site] as $dem
+            | "   view: activeSite=" + (if $site == "" then "(none)" else $site end)
+              + " activePod=" + (if $ap == "" then "(any pod of the site)" else $ap end)
+              + " demotes=" + (if ($dem | length) == 0 then "(none)" else ($dem | join(",")) end)
+              + (if $v.protocol then " protocol=" + ($v.protocol | tostring) else " protocol=(none: an operator before fence protocol 3)" end)
+              + (if $ap != "" and $pod != "" then
+                   (if $ap == $pod then "\n   this pod is the active pod"
+                    elif ($pod | startswith("mysql-" + $group + "-" + $site + "-")) then "\n   this pod is on the active site but is not the active pod: its sidecar keeps it fenced (activePodMismatch)"
+                    else "" end)
+                 else "" end)
+          end' 2>/dev/null || true
+}
+
 for pod in $PODS; do
     echo ""
     echo "📍 Pod: $pod"
@@ -264,6 +294,9 @@ for pod in $PODS; do
         if [[ "$ENDPOINT" == "keyring" ]]; then
             summarize_keyring_coverage "$RESULT"
             summarize_keyring_master_key "$RESULT"
+        fi
+        if [[ "$ENDPOINT" == "peer" || "$ENDPOINT" == "ping" ]]; then
+            summarize_peer_view "$RESULT" "$pod" "$ENDPOINT" "$MFG_NAME"
         fi
         if [[ "$ENDPOINT" == "archiver" ]]; then
             summarize_archiver_tail "$RESULT"
