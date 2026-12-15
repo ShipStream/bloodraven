@@ -2220,6 +2220,25 @@ func (tm *TopologyManager) inheritFenceGate(prev *TopologyManager) {
 			tm.armCrossSiteRetryFor(CrossSiteRetryFenceGate)
 		}
 	}
+	tm.takeFenceGate(prev)
+	// A promotion prev recorded that no poll of prev has observed yet is
+	// pending here too (adoptRecordedPromotion): its hold came with the
+	// gate. Read after prev.heir is set, so a promotion prev records
+	// concurrently is either seen here or forwards itself to this manager
+	// (recordPromotion), whichever way the two interleave.
+	prev.mu.RLock()
+	recorded := prev.lastRecordedPromotion
+	pending := recorded.target != "" && prev.promotedSite == recorded.target &&
+		prev.promotedAt.Equal(recorded.at) && prev.pendingPromotionFreshLocked()
+	prev.mu.RUnlock()
+	if pending {
+		tm.adoptRecordedPromotion(recorded)
+	}
+}
+
+// takeFenceGate is inheritFenceGate's hand-over of prev's gate under both
+// managers' fence.mu.
+func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 	prev.fence.mu.Lock()
 	defer prev.fence.mu.Unlock()
 	// From here prev answers no /active-site request (AnswerActiveSite
@@ -2486,14 +2505,18 @@ func (tm *TopologyManager) candidatePodCheckLocked(site, selfPod, lastSite, last
 		failed = true
 	}
 	if selfWritable && !failed && len(writable) == 1 &&
-		(selfPod == "" || (len(selfPod) >= maxPodHostnameLen && tm.fence.pods[site][selfPod] == nil)) {
+		(selfPod == "" || (len(selfPod) >= maxPodHostnameLen && tm.fence.pods[site][selfPod] == nil &&
+			strings.HasPrefix(writable[0], selfPod))) {
 		// A split-brain winner whose own pod cannot be named (an
-		// unidentified read, or a truncated hostname that matches no
-		// tracked pod or several): the one pod of its site that answers
+		// unidentified read, or a truncated hostname that several tracked
+		// pods carry as their prefix): the one pod of its site that answers
 		// writable is taken as its own; a second one still holds it. A
 		// full hostname names its pod for certain, tracked or not (its
 		// sidecar may not have reported yet), so a writable pod of
-		// another name is another writer.
+		// another name is another writer. So does a truncated one for a
+		// pod that does not start with it: the kubelet keeps the first 63
+		// characters of the name, so that pod is certainly another one
+		// (fixed review 3, finding 3).
 		v.otherPods = nil
 	}
 	sort.Strings(v.otherPods)

@@ -116,6 +116,12 @@ func TestCandidatePodCheck_UnnamedWinnerAllowsExactlyOneWritablePod(t *testing.T
 // hostname names its pod for certain, also before that pod's sidecar has
 // reported: another tracked pod of the site that answers writable is a
 // second writer, and the promotion waits for it.
+//
+// Fixed review 3, finding 3: the same holds for a truncated hostname that
+// no tracked pod carries as a prefix. Truncation keeps the first 63
+// characters, so a pod whose name does not start with them is certainly
+// another pod; the fallback applies only when the one writable pod carries
+// the prefix (namedPodLocked found it ambiguous).
 func TestCandidatePodCheck_FullUntrackedSelfPodDoesNotTakeAnotherWritablePod(t *testing.T) {
 	tm, _, _, _ := newGateTopologyManager(t)
 	tm.SidecarActiveSite(&sidecar.SidecarReport{Site: "dc2", Pod: "mysql-dc2-ghost", Protocol: sidecar.FenceProtocol,
@@ -132,8 +138,8 @@ func TestCandidatePodCheck_FullUntrackedSelfPodDoesNotTakeAnotherWritablePod(t *
 	if v := check(""); !v.ok {
 		t.Fatalf("winner with no hostname held for the one writable pod of its site: %+v", v)
 	}
-	if v := check(untellableHost("dc2")); !v.ok {
-		t.Fatalf("winner with a truncated, unresolved hostname held for the one writable pod of its site: %+v", v)
+	if v := check(untellableHost("dc2")); v.ok || len(v.otherPods) != 1 || v.otherPods[0] != "mysql-dc2-ghost" {
+		t.Fatalf("winner with a truncated hostname that mysql-dc2-ghost does not start with is not held for that writable pod: %+v", v)
 	}
 }
 

@@ -51,10 +51,15 @@ import (
 //     finding 1). The promotion takes the hold over (holdOwnerPromotion), so
 //     the operation that fenced the source no longer ends it when it
 //     returns;
-//   - when the promotion that took the hold over lapses unobserved (its
-//     pending promotion expired, pendingPromotionActiveSiteTTL): no answer
-//     names its target any more, and a hold kept beyond that would only
-//     re-fence a site the operator or a human gives writes later;
+//   - when the promotion that took the hold over lapses unobserved: a poll
+//     after the hold's own expiry, its record's time plus
+//     pendingPromotionActiveSiteTTL, the time the pending promotion stops
+//     naming its target. The hold carries that expiry itself (fixed review
+//     3, finding 1): the manager that polls may not be the one that
+//     recorded the promotion (a handoff on a retired manager, fenceHolder),
+//     so its own pending promotion is no measure of this one. A hold kept
+//     beyond the expiry would only re-fence a site the operator or a human
+//     gives writes later;
 //   - when a promotion of the held site itself is recorded
 //     (recordPromotionHolds): it is the authority now;
 //   - when the operator withdraws the site's demotion before giving it
@@ -75,7 +80,22 @@ import (
 // A manager replaced inside the process hands its holds to its successor
 // (inheritFenceGate), and an operation that still runs on the retired
 // manager (an ordered update's handoff) reaches the successor through its
-// heir (fenceHolder).
+// heir (fenceHolder). A promotion that operation records is pending on the
+// successor too (adoptRecordedPromotion), so the successor's answers name
+// its target and its polls do not take the fenced source's stale Writable
+// tracker as the active site.
+//
+// The cost of a promotion-owned hold (fixed review 3, finding 2, accepted):
+// right after a handoff the ordered update rolls the source's pod. When the
+// replacement starts while the hold still stands (a pollInterval longer
+// than the pod's replacement time, or a target the polls cannot read, up
+// to the expiry above), its sidecar finds its site demoted without a
+// proven fence and arms its watchdog, and its write of the fence fails
+// while mysqld boots: the watchdog kills that mysqld. That is at most one
+// extra restart of the replacement per demotion generation (the sidecar
+// suppresses further kills for the same token), of a replica, with no
+// safety impact. At the default poll interval the hold ends before the
+// replacement starts.
 
 // fenceHold is one held site.
 type fenceHold struct {
@@ -88,6 +108,14 @@ type fenceHold struct {
 	// running: the operation still runs. False once it returned and left
 	// the site fenced on purpose (see above).
 	running bool
+	// promotionExpires is set when a recorded promotion takes the hold over
+	// (holdOwnerPromotion): when that promotion's pending promotion lapses
+	// (the record's time plus pendingPromotionActiveSiteTTL). A poll after
+	// it ends the hold if no poll observed another site active before
+	// (settleHolds). The promotion's target needs no copy here: a poll
+	// that observes it active, as any other site, ends the hold
+	// (holdsLocked).
+	promotionExpires time.Time
 }
 
 const (
@@ -201,40 +229,47 @@ func (tm *TopologyManager) leaveOwnerHolds(owner string) {
 	}
 }
 
-// recordPromotionHolds is a recorded promotion of target that fenced
-// fencedSource ("" for none): a hold of target's own fence ends, and the
-// hold of fencedSource passes to the promotion, which keeps it until a
-// poll observes another site active, a withdrawal before a lift, or the
-// promotion lapses unobserved (settleHolds).
-func (tm *TopologyManager) recordPromotionHolds(target, fencedSource string) {
+// recordPromotionHolds is a promotion of target that fenced fencedSource
+// ("" for none), recorded at now: a hold of target's own fence ends, and
+// the hold of fencedSource passes to the promotion, with the promotion's
+// expiry, which keeps it until a poll observes another site active, a
+// withdrawal before a lift, or a poll after the expiry (settleHolds).
+func (tm *TopologyManager) recordPromotionHolds(now time.Time, target, fencedSource string) {
 	h := tm.fenceHolder()
 	h.fence.mu.Lock()
 	defer h.fence.mu.Unlock()
 	h.endHoldLocked(target, "a promotion of the site was recorded")
 	if cur := h.fence.holds[fencedSource]; cur != nil && fencedSource != target {
 		cur.owner, cur.running = holdOwnerPromotion, false
+		cur.promotionExpires = now.Add(pendingPromotionActiveSiteTTL)
 	}
 }
 
 // settleHolds applies a poll's observation to the holds: every hold of
 // another site than the one the polls observe as the unique writable
-// primary ends, and with no promotion pending (confirmed, superseded or
-// expired) so do the holds a promotion took over. Both are read under
-// tm.mu with fence.mu taken inside it, the order recordPromotion's two
-// steps follow, so a promotion recorded concurrently is either seen
-// pending or has not yet taken its hold over.
+// primary ends, and so does a hold a promotion took over once its own
+// expiry has passed (its promotion lapsed unobserved). The expiry is the
+// hold's, not this manager's pending promotion: the promotion may have
+// been recorded by a retired manager (fixed review 3, finding 1).
+//
+// Only a poll lapses a hold, never an answer: with a pollInterval longer
+// than the expiry, an answer between the expiry and the next poll would
+// otherwise name the fenced source from its tracker (read before its
+// fence) without demoting it, and a restarted sidecar of the source would
+// clear its fence through its safety net. A poll reads the sites first:
+// the first one after a handoff takes an unreadable source as read-only.
+// The observation is read under tm.mu with fence.mu taken inside it, the
+// lock order of the answers.
 func (tm *TopologyManager) settleHolds() {
+	now := tm.clock.Now()
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
-	observed, promotionPending := tm.activeSiteLocked(), tm.promotedSite != ""
+	observed := tm.activeSiteLocked()
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
 	tm.holdsLocked(observed)
-	if promotionPending {
-		return
-	}
 	for site, cur := range tm.fence.holds {
-		if cur.owner == holdOwnerPromotion {
+		if cur.owner == holdOwnerPromotion && now.After(cur.promotionExpires) {
 			tm.endHoldLocked(site, "the promotion that held it lapsed before a poll observed it")
 		}
 	}

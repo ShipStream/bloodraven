@@ -178,9 +178,7 @@ func TestHandoff_PromotionHoldEndsWhenThePromotionLapses(t *testing.T) {
 	if !tm.heldSite("dc1") {
 		t.Fatal("the hold on dc1 ended while the promotion of dc2 is pending and unobserved")
 	}
-	tm.mu.Lock()
-	tm.promotedAt = tm.clock.Now().Add(-pendingPromotionActiveSiteTTL - time.Second)
-	tm.mu.Unlock()
+	agePromotion(tm, pendingPromotionActiveSiteTTL+time.Second)
 	pollN(tm, 1)
 	if tm.heldSite("dc1") {
 		t.Fatal("the hold on dc1 outlived the promotion that held it, which lapsed unobserved")

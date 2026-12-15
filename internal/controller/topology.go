@@ -738,6 +738,11 @@ type TopologyManager struct {
 	promotedSite          string // empty = no pending promotion
 	promotedAt            time.Time
 	promotionGtidExecuted string // GTID set at last promotion
+	// lastRecordedPromotion is the pending promotion the latest promotion
+	// this manager recorded left (recordPromotion), which a successor that
+	// inherits this manager's fence gate takes over (inheritFenceGate,
+	// adoptRecordedPromotion). Protected by mu.
+	lastRecordedPromotion pendingPromotionRecord
 	// promotionWatermarkUnavailable is why the watermark of the restored
 	// failover record is unknown, "" when it is known: the out-of-band
 	// record names it by reference and the ConfigMap that holds it could
@@ -1981,6 +1986,11 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 		tm.sites[i].unreadSincePromotion = true
 	}
 	tm.promotionEndedWritePause = fencedSource != ""
+	recorded := pendingPromotionRecord{target: target, at: now, fencedSource: fencedSource}
+	if t := tm.getSite(target); t != nil {
+		recorded.targetPod = t.writablePod
+	}
+	tm.lastRecordedPromotion = recorded
 	// A promotion observed by this process supersedes restored state even if
 	// the wall clock moved backward. Thereafter, only advance the anti-flap
 	// pair: the ordered-update and poll goroutines sample `now` before this
@@ -2023,12 +2033,25 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 		}
 	}
 	tm.mu.Unlock()
+	// A promotion recorded on a retired manager (an ordered update's
+	// handoff that outlived a spec edit) is pending on the manager that
+	// holds its fence gate and polls now, too: that manager's answers name
+	// the target, and its polls neither take the fenced source's stale
+	// Writable tracker as the active site nor need recoveryThreshold reads
+	// of the target (fixed review 3, finding 1). Taken under the heir's own
+	// lock, after this one is released (never both), and before the hold
+	// passes to the promotion below. A promotion recorded just before the
+	// heir was set reaches it through inheritFenceGate, which reads it
+	// after setting the heir.
+	if h := tm.fenceHolder(); h != tm {
+		h.adoptRecordedPromotion(recorded)
+	}
 	// The target is the authority now: a hold of its own fence ends. The
 	// fenced source stays held, now by the promotion, until a poll observes
 	// another site active, its demotion is withdrawn before a lift, or the
 	// promotion lapses unobserved (operator_fence_hold.go): the operation
 	// that fenced it no longer ends it when it returns.
-	tm.recordPromotionHolds(target, fencedSource)
+	tm.recordPromotionHolds(now, target, fencedSource)
 	if !accepted {
 		tm.logger.Warn("ignored out-of-order local failover record",
 			"target", target, "lastFailover", now,
@@ -2042,6 +2065,61 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 
 	tm.flushFailoverState(ctx, true)
 	return rec.Sequence
+}
+
+// pendingPromotionRecord is the pending promotion a recorded promotion
+// leaves (recordPromotion): what a manager that holds the recording
+// manager's fence gate takes over (adoptRecordedPromotion).
+type pendingPromotionRecord struct {
+	target string
+	// at is the record's time (promotedAt).
+	at time.Time
+	// fencedSource is the site the promotion fenced (handoffFencedSource),
+	// "" for none.
+	fencedSource string
+	// targetPod is the target's pod the record kept (writablePod): the one
+	// the promotion's confirmation read named, or "" (V8).
+	targetPod string
+}
+
+// adoptRecordedPromotion makes p, a promotion a retired manager recorded
+// while this manager held its fence gate, pending here as recordPromotion
+// makes it pending on the manager that records it: the authority epoch
+// moves (a poll that started before it is discarded, so a read of the
+// source from before its fence never counts as current), every tracker is
+// unread since the promotion, the target is named on the pod the record
+// kept, the first poll that reads the target takes it as Writable and the
+// first poll after it takes an unreadable fenced source as read-only. The
+// failover record itself reaches this manager through
+// CarryRetiredFailoverRecord. A target this manager's configuration does
+// not have, or an older promotion than the one pending here, changes
+// nothing; the hold the promotion took over lapses on its own expiry then
+// (settleHolds).
+func (tm *TopologyManager) adoptRecordedPromotion(p pendingPromotionRecord) {
+	if p.target == "" || p.at.IsZero() {
+		return
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	t := tm.getSite(p.target)
+	if t == nil || (tm.promotedSite != "" && tm.promotedAt.After(p.at)) {
+		return
+	}
+	tm.authorityEpoch++
+	tm.authorityChanges++
+	t.writablePod = p.targetPod
+	tm.reassertNamed = reassertNaming{}
+	tm.handoffFencedSource = p.fencedSource
+	tm.promotedSite, tm.promotedAt = p.target, p.at
+	tm.promotionAwaitingPoll = p.target
+	tm.promotionEndedWritePause = p.fencedSource != ""
+	for i := range tm.sites {
+		tm.sites[i].unreadSincePromotion = true
+	}
+	// A manager that later inherits this one's gate takes it from here.
+	tm.lastRecordedPromotion = p
+	tm.logger.Info("took over a promotion a retired topology manager recorded",
+		"target", p.target, "fencedSource", p.fencedSource, "promotedAt", p.at)
 }
 
 // flushFailoverState writes the newest anti-flap record through the
@@ -2341,7 +2419,11 @@ func (tm *TopologyManager) pendingPromotionFreshLocked() bool {
 // reconcilePendingPromotionLocked clears the short-lived promotion guard once
 // topology observations have caught up with the promotion result. It also
 // drops stale or superseded pending promotions so a future failover is not
-// blocked forever if recovery made a different site writable.
+// blocked forever if recovery made a different site writable. Only a site
+// read writable since the promotion supersedes it: a Writable tracker no
+// poll has read since (unreadSincePromotion) is the old primary as it was
+// before the promotion, as effectiveActiveSiteLocked takes it, and the
+// pending promotion stands until it is observed or lapses.
 func (tm *TopologyManager) reconcilePendingPromotionLocked() {
 	if tm.promotedSite == "" {
 		return
@@ -2352,7 +2434,7 @@ func (tm *TopologyManager) reconcilePendingPromotionLocked() {
 	case active == pending:
 		tm.logger.Info("promotion confirmed: site is writable", "site", pending)
 		tm.clearPendingPromotionLocked()
-	case active != "":
+	case active != "" && !tm.getSite(active).unreadSincePromotion:
 		tm.logger.Warn("pending promotion superseded by different writable site; clearing guard",
 			"pendingSite", pending, "activeSite", active)
 		tm.clearPendingPromotionLocked()
