@@ -639,23 +639,39 @@ func (v *verification) checkGrantPrincipals() {
 
 // checkRestrictions mirrors repairTenantRestrictions: a restriction the
 // repair would lift is drift; everything the repair only warns about, or
-// skips, is not.
+// skips, is not. The snapshot keeps restrictions indexed by restrictionKey,
+// and decide ignores every restriction whose key is not one of the tenant's
+// spellings, so only the entries under those keys are judged: a few map
+// lookups per tenant rather than a scan of every account's whole array (a
+// grants[] principal shared by N tenants holds up to N restrictions).
 func (v *verification) checkRestrictions() {
 	s := v.snap
 	if !v.in.status.DatabaseCreated || s.grantorRestrictionsUndecodable {
 		// The repair does nothing in either case.
 		return
 	}
-	scope, _ := newTenantRestrictionScope(v.in.databaseName, s.grantorRestrictions, s.lowerCaseTableNames)
+	if s.grantorRestrictionsOversized {
+		// Not decoded: the repair reads it and decides itself.
+		v.unsuref(checkRestrictions, "the operator account's restrictions exceed the snapshot's per-column limit")
+		return
+	}
+	keys := tenantRestrictionKeys(v.in.databaseName, s.fold())
+	scope, _ := newTenantRestrictionScope(v.in.databaseName, restrictionsUnder(s.grantorRestrictions, keys), s.lowerCaseTableNames)
 	for _, account := range recordedTenantAccounts(v.in.status) {
 		a := s.accounts[account]
-		if a == nil || a.restrictionsUndecodable {
+		if a == nil || a.restrictionsUndecodable || tenantAccountRepairable(s.grantor, account) != nil {
 			// No row: the repair's read finds none. Undecodable: the repair
-			// warns and skips the account.
+			// warns and skips the account. Not repairable (the operator's
+			// own account, or one that does not validate): the repair never
+			// reads it.
+			continue
+		}
+		if a.restrictionsOversized {
+			v.unsuref(checkRestrictions, "%s has restrictions exceeding the snapshot's per-column limit", account)
 			continue
 		}
 		self := account.user == s.grantor.user && account.host == strings.ToLower(s.grantor.host)
-		if len(liftableRestrictions(scope, s.grantor, account, a.restrictions, self)) > 0 {
+		if len(liftableRestrictions(scope, s.grantor, account, restrictionsUnder(a.restrictions, keys), self)) > 0 {
 			v.driftf(checkRestrictions, "%s has a legacy escaped-spelling restriction the repair lifts", account)
 		}
 	}

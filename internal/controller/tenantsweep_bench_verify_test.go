@@ -78,7 +78,14 @@ const benchSnapshotLogMsg = "tenant verification snapshot"
 var benchSnapshotLog = struct {
 	mu       sync.Mutex
 	outcomes map[string]float64
+	// reads are the snapshot reads' intervals, for the overlap a
+	// multi-group case must show (benchMaxConcurrentReads).
+	reads []benchSnapshotRead
 }{outcomes: map[string]float64{}}
+
+// benchSnapshotRead is one snapshot read's interval, from its log record
+// (the record is written when the read ends, with its duration).
+type benchSnapshotRead struct{ start, end time.Time }
 
 func benchSnapshotOutcomes() map[string]float64 {
 	benchSnapshotLog.mu.Lock()
@@ -93,17 +100,22 @@ type benchLogSink struct{ logr.LogSink }
 func (s benchLogSink) Info(level int, msg string, kv ...any) {
 	if msg == benchSnapshotLogMsg {
 		var group, outcome string
+		var durationMs int64
 		for i := 0; i+1 < len(kv); i += 2 {
 			switch kv[i] {
 			case "group":
 				group, _ = kv[i+1].(string)
 			case "outcome":
 				outcome, _ = kv[i+1].(string)
+			case "durationMs":
+				durationMs, _ = kv[i+1].(int64)
 			}
 		}
 		if group == benchGroupName {
+			end := time.Now()
 			benchSnapshotLog.mu.Lock()
 			benchSnapshotLog.outcomes[outcome]++
+			benchSnapshotLog.reads = append(benchSnapshotLog.reads, benchSnapshotRead{start: end.Add(-time.Duration(durationMs) * time.Millisecond), end: end})
 			benchSnapshotLog.mu.Unlock()
 		}
 	}
@@ -126,23 +138,26 @@ func benchMetricValue(m prometheus.Metric) *dto.Metric {
 	return &out
 }
 
+// verifyCounts are the verification counters of the case's groups (one
+// per namespace, all named benchGroupName), summed.
 func (c *benchCase) verifyCounts() benchVerifyCounts {
-	ns, g := c.ns, benchGroupName
-	result := func(r string) float64 {
-		return benchMetricValue(opmetrics.MysqlDatabaseVerificationsTotal.WithLabelValues(ns, g, r)).GetCounter().GetValue()
+	g := benchGroupName
+	var out benchVerifyCounts
+	for _, ns := range c.namespaces() {
+		result := func(r string) float64 {
+			return benchMetricValue(opmetrics.MysqlDatabaseVerificationsTotal.WithLabelValues(ns, g, r)).GetCounter().GetValue()
+		}
+		hist := opmetrics.MysqlDatabaseSnapshotDurationSeconds.WithLabelValues(ns, g).(prometheus.Metric)
+		out.SnapshotAttempts += float64(benchMetricValue(hist).GetHistogram().GetSampleCount())
+		out.Verified += result("verified")
+		out.Drift += result("drift")
+		out.Inconclusive += result("inconclusive")
+		out.Wait += result("wait")
+		out.DeferredPeerWakes += benchMetricValue(opmetrics.MysqlDatabasePeerWakesDeferredTotal.WithLabelValues(ns, g)).GetCounter().GetValue()
 	}
-	hist := opmetrics.MysqlDatabaseSnapshotDurationSeconds.WithLabelValues(ns, g).(prometheus.Metric)
-	outcomes := benchSnapshotOutcomes()
-	return benchVerifyCounts{
-		SnapshotAttempts:  float64(benchMetricValue(hist).GetHistogram().GetSampleCount()),
-		SnapshotOutcomes:  outcomes,
-		SnapshotsOK:       outcomes[snapshotOutcomeOK],
-		Verified:          result("verified"),
-		Drift:             result("drift"),
-		Inconclusive:      result("inconclusive"),
-		Wait:              result("wait"),
-		DeferredPeerWakes: benchMetricValue(opmetrics.MysqlDatabasePeerWakesDeferredTotal.WithLabelValues(ns, g)).GetCounter().GetValue(),
-	}
+	out.SnapshotOutcomes = benchSnapshotOutcomes()
+	out.SnapshotsOK = out.SnapshotOutcomes[snapshotOutcomeOK]
+	return out
 }
 
 // benchHeapSampler samples the live heap (runtime/metrics
@@ -297,7 +312,7 @@ func benchRunStorm(c *benchCase) error {
 	c.a.RefuseAccountCreation(owners...)
 	names := make([]string, k)
 	for i, tn := range storm {
-		names[i] = tn.Name
+		names[i] = c.key(tn.Name)
 	}
 	w, err := c.openWindow(names, func(*v1beta1.MysqlDatabase) bool { return false }, nil)
 	if err != nil {

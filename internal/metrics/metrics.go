@@ -712,6 +712,7 @@ func DeleteMysqlDatabaseGroup(namespace, group string) {
 	MysqlDatabaseSnapshotDurationSeconds.DeletePartialMatch(labels)
 	MysqlDatabaseSnapshotRows.DeletePartialMatch(labels)
 	MysqlDatabasePeerWakesDeferredTotal.DeletePartialMatch(labels)
+	MysqlDatabaseSnapshotBudgetRefusalsTotal.DeletePartialMatch(labels)
 }
 
 // SiteIdentity is the shared identity of a site-scoped gauge series.
@@ -783,6 +784,7 @@ func Register(reg prometheus.Registerer) {
 		RolloutStallsTotal, RolloutCompletionsTotal, RolloutRecordNotStored,
 		MysqlDatabaseVerificationsTotal, MysqlDatabaseUnverified, MysqlDatabaseSnapshotDurationSeconds,
 		MysqlDatabaseSnapshotRows, MysqlDatabasePeerWakesDeferredTotal)
+	registerSnapshotBudgetMetrics(reg)
 }
 
 // SetAutomaticFailoverHeld records a standing hold on the group.

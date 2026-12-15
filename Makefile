@@ -122,8 +122,8 @@ test-envtest: ## Run envtest controller tests (real API server, no cluster)
 # MysqlDatabase reconciler plus the in-memory MySQL of
 # internal/testing/fakemysql. Opt-in and slow; neither `make test` nor CI
 # runs it. Knobs and output: test/TENANT_SWEEP_BENCH.md.
-bench-tenant-sweep: ## Run the tenant-sweep benchmark (needs KUBEBUILDER_ASSETS; BENCH_TENANTS, BENCH_SCENARIOS, BENCH_REPS, BENCH_LATENCY, BENCH_OUT; see test/TENANT_SWEEP_BENCH.md)
-	@if [ -z "$${KUBEBUILDER_ASSETS}" ]; then \
+bench-tenant-sweep: ## Run the tenant-sweep benchmark (needs KUBEBUILDER_ASSETS unless BENCH_SCENARIOS=SNAP; BENCH_TENANTS, BENCH_SCENARIOS, BENCH_REPS, BENCH_LATENCY, BENCH_OUT; see test/TENANT_SWEEP_BENCH.md)
+	@if [ -z "$${KUBEBUILDER_ASSETS}" ] && [ "$${BENCH_SCENARIOS}" != "SNAP" ] && [ "$${BENCH_SCENARIOS}" != "snap" ]; then \
 		echo 'KUBEBUILDER_ASSETS is unset. Download the envtest binaries with setup-envtest and point it at them:' >&2; \
 		echo '  export KUBEBUILDER_ASSETS="$$("$$(go env GOPATH)/bin/setup-envtest" use 1.36.2 -p path)"' >&2; \
 		echo '(install setup-envtest with: go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest)' >&2; \

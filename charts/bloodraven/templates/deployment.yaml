@@ -70,6 +70,28 @@ spec:
             # release before v1.8.0 renders with.
             - --crd-check={{ .Values.crdCheck | default "enforce" }}
             - --mysqldatabase-max-concurrent-reconciles={{ include "bloodraven.mysqlDatabaseMaxConcurrentReconciles" . }}
+            {{- /* mysqlDatabase.snapshotMemoryBudget: a byte quantity; empty
+            or missing (values of a release before it) leaves the operator's
+            automatic budget. A malformed value fails the render rather than
+            the operator's start. */}}
+            {{- $budget := "" }}
+            {{- if kindIs "map" .Values.mysqlDatabase }}
+            {{- $budget = get .Values.mysqlDatabase "snapshotMemoryBudget" }}
+            {{- end }}
+            {{- if kindIs "float64" $budget }}
+            {{- if ne $budget (float64 (int64 $budget)) }}
+            {{- fail (printf "mysqlDatabase.snapshotMemoryBudget must be a byte quantity such as 96Mi, got %v" $budget) }}
+            {{- end }}
+            {{- $budget = printf "%d" (int64 $budget) }}
+            {{- else if not (kindIs "invalid" $budget) }}
+            {{- $budget = trim (toString $budget) }}
+            {{- end }}
+            {{- if and (not (kindIs "invalid" $budget)) (ne $budget "") }}
+            {{- if not (regexMatch "^[0-9]+((\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E))?$" $budget) }}
+            {{- fail (printf "mysqlDatabase.snapshotMemoryBudget must be a byte quantity such as 96Mi, got %v" $budget) }}
+            {{- end }}
+            - --tenant-snapshot-memory-budget={{ $budget }}
+            {{- end }}
           ports:
             - name: metrics
               containerPort: 8080
@@ -166,6 +188,16 @@ spec:
                   fieldPath: metadata.namespace
             - name: BLOODRAVEN_TELEMETRY
               value: {{ include "bloodraven.telemetryEnabled" . | quote }}
+            {{- if dig "limits" "memory" "" (.Values.resources | default dict) }}
+            # The container's memory limit, which sizes the tenant snapshot
+            # budget and the Go soft memory limit (90%). Only with a limit:
+            # without one the downward API would give the node's memory.
+            - name: BLOODRAVEN_MEMORY_LIMIT_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: operator
+                  resource: limits.memory
+            {{- end }}
             {{- with include "bloodraven.telemetryEndpoint" . }}
             - name: BLOODRAVEN_TELEMETRY_ENDPOINT
               value: {{ . | quote }}

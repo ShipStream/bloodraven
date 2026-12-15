@@ -140,6 +140,15 @@ mysqlDatabase:
   # sweep gets little faster while the primary does more work at once. Read-only
   # verification hashes passwords on at most one core whatever this is set to.
   maxConcurrentReconciles: 4
+  # -- Bytes the tenant verification snapshots may hold at once
+  # (--tenant-snapshot-memory-budget), as a Kubernetes quantity such as
+  # 96Mi. Empty (the default) is a quarter of the operator container's
+  # memory limit (resources.limits.memory), at least 16Mi, or 64Mi when no
+  # limit is set: 64Mi at the default 256Mi limit. A group whose snapshot
+  # alone exceeds it has its tenants re-applied after a failover instead of
+  # verified; groups whose snapshots do not fit together wait for each
+  # other. Raise it with the memory limit, not instead of it.
+  snapshotMemoryBudget: ""
 
 # Leader election ensures safe single-writer semantics.
 leaderElection:

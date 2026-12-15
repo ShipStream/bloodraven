@@ -204,6 +204,21 @@ type MysqlDatabaseReconciler struct {
 	// unverified sets, first sight of each epoch); see state().
 	verifyOnce sync.Once
 	verify     *mdbVerifyState
+
+	// SnapshotMemoryBudget is the byte budget of the tenant verification
+	// snapshots this reconciler holds at once
+	// (--tenant-snapshot-memory-budget, resolved by cmd/bloodraven). Zero
+	// sets no budget (tests).
+	SnapshotMemoryBudget int64
+	budgetOnce           sync.Once
+	budget               *tenantSnapshotBudget
+}
+
+// snapshotBudget is the process's snapshot budget, made from
+// SnapshotMemoryBudget on first use (nil without one).
+func (r *MysqlDatabaseReconciler) snapshotBudget() *tenantSnapshotBudget {
+	r.budgetOnce.Do(func() { r.budget = newTenantSnapshotBudget(r.SnapshotMemoryBudget) })
+	return r.budget
 }
 
 // The operator gets no create and no delete on mysqldatabases: it never
@@ -3142,6 +3157,9 @@ func (r *MysqlDatabaseReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// and a deleted tenant has no reconcile left.
 	r.peers.receipt = r.observeReceipt
 	r.peers.deleted = r.tenantGone
+	// The snapshot budget's limit is published from the start, not at the
+	// first snapshot read.
+	r.snapshotBudget()
 	// Group snapshots hold salted password hashes: zero them when the
 	// manager stops (they are also evicted on TTL and when a sweep drains),
 	// and cancel a read in flight, which runs detached from the reconcile

@@ -335,7 +335,17 @@ func newTenantRestrictionScope(databaseName string, grantorRestrictions []tenant
 }
 
 func (s tenantRestrictionScope) key(database string) string {
-	if s.fold {
+	return restrictionKey(s.fold, database)
+}
+
+// restrictionKey is how a restriction's database is compared with a
+// tenant's schema spellings: folded to lowercase on servers that fold names
+// (lower_case_table_names != 0), byte for byte otherwise. The repair's
+// scope and the group snapshot's restriction index both key by it, so the
+// snapshot cannot keep (or index) a restriction under another name than
+// the one the repair would match it by.
+func restrictionKey(fold bool, database string) string {
+	if fold {
 		return strings.ToLower(database)
 	}
 	return database

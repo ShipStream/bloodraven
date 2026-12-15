@@ -466,14 +466,15 @@ func TestLiftableRestrictionsMatchesRepair(t *testing.T) {
 			}
 			var lifted []string
 			if !snap.grantorRestrictionsUndecodable {
-				scope, _ := newTenantRestrictionScope(mdb.Spec.DatabaseName, snap.grantorRestrictions, snap.lowerCaseTableNames)
+				keys := tenantRestrictionKeys(mdb.Spec.DatabaseName, snap.fold())
+				scope, _ := newTenantRestrictionScope(mdb.Spec.DatabaseName, restrictionsUnder(snap.grantorRestrictions, keys), snap.lowerCaseTableNames)
 				for _, account := range recordedTenantAccounts(&mdb.Status) {
 					a := snap.accounts[account]
 					if a == nil || a.restrictionsUndecodable {
 						continue
 					}
 					self := account.user == snap.grantor.user && account.host == strings.ToLower(snap.grantor.host)
-					lifted = append(lifted, liftableRestrictions(scope, snap.grantor, account, a.restrictions, self)...)
+					lifted = append(lifted, liftableRestrictions(scope, snap.grantor, account, restrictionsUnder(a.restrictions, keys), self)...)
 				}
 			}
 			if !slices.Equal(repaired, lifted) {

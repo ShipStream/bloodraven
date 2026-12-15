@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -61,18 +60,23 @@ const (
 	tenantSnapshotUserChunk = 500
 )
 
-// tenantSnapshotLimits are the snapshot's caps, sized for the chart's 256Mi
-// limit (about 3-6 MB is retained at 5,000 tenants). Past any of them the
-// read fails with errSnapshotTooLarge, which verification treats as
-// inconclusive: the tenants take today's full apply. A variable only so
-// tests can lower it.
+// tenantSnapshotLimits are the snapshot's caps on the work of one read (about
+// 3-6 MB is retained at 5,000 tenants). Past any of them the read fails with
+// errSnapshotTooLarge, which verification treats as inconclusive: the
+// tenants take today's full apply. Memory is bounded by bytes, by the
+// process's snapshot budget (mysqldatabase_snapshot_budget.go), not by
+// these. restrictionColumnBytes bounds one restriction column the read
+// decodes (tenantSnapshotRestrictionColumnCap). A variable only so tests can
+// lower it.
 var tenantSnapshotLimits = struct {
 	accounts, privilegeKeys, schemas, scannedPrivilegeRows int
+	restrictionColumnBytes                                 int
 }{
-	accounts:             100_000,
-	privilegeKeys:        200_000,
-	schemas:              200_000,
-	scannedPrivilegeRows: 3_000_000,
+	accounts:               100_000,
+	privilegeKeys:          200_000,
+	schemas:                200_000,
+	scannedPrivilegeRows:   3_000_000,
+	restrictionColumnBytes: tenantSnapshotRestrictionColumnCap,
 }
 
 // Snapshot outcomes, as logged in `tenant verification snapshot` and used
@@ -231,10 +235,16 @@ type snapshotAccount struct {
 	maxQuestions        int64
 
 	// restrictions is the account's partial-revoke list, decoded as
-	// repairTenantRestrictions decodes it; restrictionsUndecodable when the
-	// JSON did not decode (the repair then skips the account).
-	restrictions            []tenantRestriction
+	// repairTenantRestrictions decodes it, keeping only the entries on a
+	// cohort schema spelling, indexed by restrictionKey (each key's entries
+	// in column order): the only entries decide does not ignore for any
+	// cohort tenant. restrictionsUndecodable when the JSON did not decode
+	// (the repair then skips the account); restrictionsOversized when the
+	// column exceeds tenantSnapshotLimits.restrictionColumnBytes and was not
+	// decoded (the account is inconclusive: the repair decodes it itself).
+	restrictions            map[string][]tenantRestriction
 	restrictionsUndecodable bool
+	restrictionsOversized   bool
 }
 
 // snapshotSchema is one SCHEMATA row of a cohort schema.
@@ -270,9 +280,12 @@ type tenantSnapshot struct {
 	// accounts is keyed by user and lowercased host.
 	accounts map[mysqlAccount]*snapshotAccount
 
-	grantor                        mysqlAccount
-	grantorRestrictions            []tenantRestriction
+	grantor mysqlAccount
+	// grantorRestrictions are the operator account's own restrictions,
+	// filtered and indexed as snapshotAccount.restrictions are.
+	grantorRestrictions            map[string][]tenantRestriction
 	grantorRestrictionsUndecodable bool
+	grantorRestrictionsOversized   bool
 
 	granteeIDs  map[string]int32
 	schemaIDs   map[string]int32
@@ -289,6 +302,19 @@ type tenantSnapshot struct {
 	// half-zeroed.
 	mu      sync.RWMutex
 	evicted bool
+
+	// res is the snapshot's share of the process's snapshot budget. zero
+	// releases it, after the last verification using the snapshot let go:
+	// exactly once whichever way the snapshot ends (a failed read, an
+	// eviction, a result the cache declined, the cache closing).
+	res *snapshotReservation
+	// cohortKeys is, during the read only, every cohort schema spelling as
+	// a restriction key (restrictionKey, which folds exactly as grantRowKey
+	// matches SCHEMA_PRIVILEGES rows): the restriction entries and the
+	// privilege rows the read keeps. Charged transiently (cohortKeysBytes)
+	// and dropped when the read ends.
+	cohortKeys      map[string]bool
+	cohortKeysBytes int64
 }
 
 type tenantSnapshotStats struct {
@@ -326,6 +352,21 @@ func (s *tenantSnapshot) zero() {
 		clear(a.authString)
 		a.authString = nil
 	}
+	s.res.release()
+}
+
+// fold reports whether the server folds schema names
+// (lower_case_table_names != 0).
+func (s *tenantSnapshot) fold() bool { return s.lowerCaseTableNames != 0 }
+
+// charge accounts n bytes to the snapshot's reservation before what they
+// estimate is retained; a refusal is returned as the read's error
+// (budgetError).
+func (s *tenantSnapshot) charge(n int64) error {
+	if err := s.res.charge(n); err != nil {
+		return budgetError(err, s.res.b)
+	}
+	return nil
 }
 
 // passwordAgeNow is the server time a password's age is judged at: the
@@ -408,6 +449,14 @@ const (
 // server that answers with another identity, or is still read-only, is a
 // wait. startedAt is when the read began, which the TTL runs from.
 func readTenantSnapshot(ctx context.Context, q sqlQuerier, cohort *tenantSnapshotCohort, group types.UID, epoch, wantUUID string, startedAt time.Time) (*tenantSnapshot, error) {
+	return readTenantSnapshotCharged(ctx, q, cohort, group, epoch, wantUUID, startedAt, nil)
+}
+
+// readTenantSnapshotCharged is readTenantSnapshot charging every retained
+// byte to res (nil: no budget). The snapshot owns res from here on: a
+// failed read releases it at once, a successful one when the snapshot is
+// zeroed.
+func readTenantSnapshotCharged(ctx context.Context, q sqlQuerier, cohort *tenantSnapshotCohort, group types.UID, epoch, wantUUID string, startedAt time.Time, res *snapshotReservation) (*tenantSnapshot, error) {
 	s := &tenantSnapshot{
 		group:     group,
 		epoch:     epoch,
@@ -415,6 +464,7 @@ func readTenantSnapshot(ctx context.Context, q sqlQuerier, cohort *tenantSnapsho
 		cohort:    cohort,
 		accounts:  make(map[mysqlAccount]*snapshotAccount),
 		schemas:   make(map[string]snapshotSchema),
+		res:       res,
 	}
 	ok := false
 	defer func() {
@@ -423,10 +473,18 @@ func readTenantSnapshot(ctx context.Context, q sqlQuerier, cohort *tenantSnapsho
 		}
 	}()
 
+	// The snapshot itself and the cohort it retains, before the first
+	// statement.
+	if err := s.charge(sizeofTenantSnapshot + snapshotFixedBytes + estimateCohort(cohort)); err != nil {
+		return nil, err
+	}
 	if err := s.readServer(ctx, q, wantUUID); err != nil {
 		return nil, err
 	}
 	if err := s.readCharsets(ctx, q); err != nil {
+		return nil, err
+	}
+	if err := s.buildCohortKeys(); err != nil {
 		return nil, err
 	}
 	if err := s.readGrantor(ctx, q); err != nil {
@@ -441,8 +499,53 @@ func readTenantSnapshot(ctx context.Context, q sqlQuerier, cohort *tenantSnapsho
 	if err := s.readPrivileges(ctx, q); err != nil {
 		return nil, err
 	}
+	s.cohortKeys = nil
+	s.res.uncharge(s.cohortKeysBytes)
+	s.cohortKeysBytes = 0
 	ok = true
 	return s, nil
+}
+
+// buildCohortKeys computes cohortKeys: restrictionKey of every
+// grantDatabaseSpellings form of every cohort schema. readServer has run,
+// so the server's folding is known.
+func (s *tenantSnapshot) buildCohortKeys() error {
+	s.cohortKeys = make(map[string]bool, 2*len(s.cohort.schemas))
+	for name := range s.cohort.schemas {
+		for _, form := range grantDatabaseSpellings(name) {
+			key := restrictionKey(s.fold(), form)
+			if s.cohortKeys[key] {
+				continue
+			}
+			n := estimateStringKeyEntry(key, 1)
+			if err := s.charge(n); err != nil {
+				return err
+			}
+			s.cohortKeysBytes += n
+			s.cohortKeys[key] = true
+		}
+	}
+	return nil
+}
+
+// keepRestriction is decodeCohortRestrictions' filter: a restriction on a
+// cohort schema spelling.
+func (s *tenantSnapshot) keepRestriction(key string) bool { return s.cohortKeys[key] }
+
+// decodeRestrictions decodes one restriction column for the snapshot,
+// filtered to cohort keys. A column within the per-column limit is charged
+// transiently while it is decoded (so a large one cannot pass unseen):
+// charged reports that, and the caller returns len(raw) with uncharge once
+// it has charged what it retains.
+func (s *tenantSnapshot) decodeRestrictions(raw []byte) (byKey map[string][]tenantRestriction, undecodable, oversized, charged bool, err error) {
+	if len(raw) > tenantSnapshotLimits.restrictionColumnBytes {
+		return nil, false, true, false, nil
+	}
+	if err := s.charge(int64(len(raw))); err != nil {
+		return nil, false, false, false, err
+	}
+	byKey, undecodable, oversized = decodeCohortRestrictions(raw, s.fold(), s.keepRestriction, tenantSnapshotLimits.restrictionColumnBytes)
+	return byKey, undecodable, oversized, true, nil
 }
 
 func snapshotQueryContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -490,6 +593,9 @@ func (s *tenantSnapshot) readCharsets(ctx context.Context, q sqlQuerier) error {
 		if err := rows.Scan(&name, &collation); err != nil {
 			return fmt.Errorf("read character sets: %w", err)
 		}
+		if err := s.charge(estimateStringKeyEntry(name, sizeofString) + estimateBytes(len(collation))); err != nil {
+			return budgetStop(cancel, err)
+		}
 		s.charsetDefaults[name] = collation
 	}
 	if err := rows.Err(); err != nil {
@@ -499,8 +605,11 @@ func (s *tenantSnapshot) readCharsets(ctx context.Context, q sqlQuerier) error {
 }
 
 // readGrantor reads the operator account's own restrictions with the very
-// query repairTenantRestrictions uses. A JSON that does not decode makes
-// the repair skip every lift, so it is recorded, not an error.
+// query repairTenantRestrictions uses, keeping those on cohort schema
+// spellings (the only ones newTenantRestrictionScope looks at for a cohort
+// tenant). A JSON that does not decode makes the repair skip every lift, so
+// it is recorded, not an error; so is a column over the per-column limit,
+// which makes the restriction check inconclusive for every tenant.
 func (s *tenantSnapshot) readGrantor(ctx context.Context, q sqlQuerier) error {
 	qctx, cancel := snapshotQueryContext(ctx)
 	defer cancel()
@@ -508,14 +617,30 @@ func (s *tenantSnapshot) readGrantor(ctx context.Context, q sqlQuerier) error {
 	if err := q.QueryRowContext(qctx, tenantGrantorRestrictionsQuery).Scan(&s.grantor.user, &s.grantor.host, &raw); err != nil {
 		return fmt.Errorf("read grantor restrictions: %w", err)
 	}
-	if err := json.Unmarshal(raw, &s.grantorRestrictions); err != nil {
-		s.grantorRestrictions = nil
-		s.grantorRestrictionsUndecodable = true
+	byKey, undecodable, oversized, charged, err := s.decodeRestrictions(raw)
+	if err != nil {
+		return err
 	}
+	if charged {
+		defer s.res.uncharge(int64(len(raw)))
+	}
+	if err := s.charge(estimateBytes(len(s.grantor.user)) + estimateBytes(len(s.grantor.host)) + estimateRestrictionIndex(byKey)); err != nil {
+		return err
+	}
+	s.grantorRestrictions, s.grantorRestrictionsUndecodable, s.grantorRestrictionsOversized = byKey, undecodable, oversized
 	return nil
 }
 
 func (s *tenantSnapshot) readSchemata(ctx context.Context, q sqlQuerier) error {
+	// want is transient: charged for the statement, returned after it.
+	var wantBytes int64
+	for name := range s.cohort.schemas {
+		wantBytes += estimateStringKeyEntry(s.schemaKey(name), 1)
+	}
+	if err := s.charge(wantBytes); err != nil {
+		return err
+	}
+	defer s.res.uncharge(wantBytes)
 	want := make(map[string]bool, len(s.cohort.schemas))
 	for name := range s.cohort.schemas {
 		want[s.schemaKey(name)] = true
@@ -539,7 +664,11 @@ func (s *tenantSnapshot) readSchemata(ctx context.Context, q sqlQuerier) error {
 		if len(s.schemas) >= tenantSnapshotLimits.schemas {
 			return tooLarge(cancel)
 		}
-		s.schemas[key] = snapshotSchema{characterSet: charset, collation: collation}
+		sc := snapshotSchema{characterSet: charset, collation: collation}
+		if err := s.charge(estimateSchema(key, sc)); err != nil {
+			return budgetStop(cancel, err)
+		}
+		s.schemas[key] = sc
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("read schemata: %w", err)
@@ -583,10 +712,12 @@ func (s *tenantSnapshot) readAccountChunk(ctx context.Context, q sqlQuerier, pre
 		return fmt.Errorf("read tenant accounts: %w", err)
 	}
 	defer rows.Close()
+	// RawBytes: a restriction column can be megabytes, and only the cohort
+	// entries decoded from it are retained.
+	var restrictions sql.RawBytes
 	for rows.Next() {
 		a := &snapshotAccount{managed: managed}
 		var user, host string
-		var restrictions []byte
 		if managed {
 			var lifetime, lastChanged sql.NullString
 			if err := rows.Scan(&user, &host, &a.plugin, &a.authString, &a.passwordExpired, &lifetime, &lastChanged,
@@ -606,9 +737,12 @@ func (s *tenantSnapshot) readAccountChunk(ctx context.Context, q sqlQuerier, pre
 		} else if err := rows.Scan(&user, &host, &restrictions); err != nil {
 			return fmt.Errorf("read tenant accounts: %w", err)
 		}
-		if err := json.Unmarshal(restrictions, &a.restrictions); err != nil {
-			a.restrictions = nil
-			a.restrictionsUndecodable = true
+		var charged bool
+		var err error
+		a.restrictions, a.restrictionsUndecodable, a.restrictionsOversized, charged, err = s.decodeRestrictions(restrictions)
+		if err != nil {
+			clear(a.authString)
+			return budgetStop(cancel, err)
 		}
 		key := mysqlAccount{user: user, host: strings.ToLower(host)}
 		if prev := s.accounts[key]; prev != nil {
@@ -621,6 +755,14 @@ func (s *tenantSnapshot) readAccountChunk(ctx context.Context, q sqlQuerier, pre
 		if len(s.accounts) >= tenantSnapshotLimits.accounts {
 			clear(a.authString)
 			return tooLarge(cancel)
+		}
+		err = s.charge(estimateAccount(key, a))
+		if charged {
+			s.res.uncharge(int64(len(restrictions)))
+		}
+		if err != nil {
+			clear(a.authString)
+			return budgetStop(cancel, err)
 		}
 		s.accounts[key] = a
 	}
@@ -638,15 +780,15 @@ func (s *tenantSnapshot) readPrivileges(ctx context.Context, q sqlQuerier) error
 	s.granteeIDs = make(map[string]int32, len(s.accounts))
 	for key := range s.accounts {
 		grantee, _ := grantRowKey(key, "", 0)
+		if err := s.charge(estimateStringKeyEntry(grantee, sizeofInt32)); err != nil {
+			return err
+		}
 		s.granteeIDs[grantee] = int32(len(s.granteeIDs))
 	}
-	spellings := make(map[string]bool, 2*len(s.cohort.schemas))
-	for name := range s.cohort.schemas {
-		for _, form := range grantDatabaseSpellings(name) {
-			_, schema := grantRowKey(mysqlAccount{}, form, s.lowerCaseTableNames)
-			spellings[schema] = true
-		}
-	}
+	// The cohort's schema spellings as SCHEMA_PRIVILEGES stores them:
+	// grantRowKey folds a schema exactly as restrictionKey does, so they
+	// are the cohort keys.
+	spellings := s.cohortKeys
 	s.schemaIDs = make(map[string]int32)
 	s.privileges = make(map[[2]int32]schemaPrivilegeSet)
 	s.unsupported = make(map[[2]int32]string)
@@ -675,15 +817,29 @@ func (s *tenantSnapshot) readPrivileges(ctx context.Context, q sqlQuerier) error
 		}
 		sid, ok := s.schemaIDs[string(schema)]
 		if !ok {
+			if err := s.charge(estimateStringKeyEntry(string(schema), sizeofInt32)); err != nil {
+				return budgetStop(cancel, err)
+			}
 			sid = int32(len(s.schemaIDs))
 			s.schemaIDs[string(schema)] = sid
 		}
 		key := [2]int32{aid, sid}
-		if _, seen := s.privileges[key]; !seen && len(s.privileges) >= tenantSnapshotLimits.privilegeKeys {
+		_, seen := s.privileges[key]
+		if !seen && len(s.privileges) >= tenantSnapshotLimits.privilegeKeys {
 			return tooLarge(cancel)
+		}
+		if !seen {
+			if err := s.charge(estimateMapEntry(sizeofPrivilegeKey, sizeofPrivilegeSet)); err != nil {
+				return budgetStop(cancel, err)
+			}
 		}
 		held := s.privileges[key]
 		if err := collectSchemaPrivilege(&held, string(privilege)); err != nil {
+			if _, dup := s.unsupported[key]; !dup {
+				if err := s.charge(estimateMapEntry(sizeofPrivilegeKey, sizeofString) + estimateBytes(len(privilege))); err != nil {
+					return budgetStop(cancel, err)
+				}
+			}
 			s.unsupported[key] = string(privilege)
 		}
 		s.privileges[key] = held
@@ -799,6 +955,17 @@ type tenantSnapshotCache struct {
 	// expired entries; prunes counts the scans (tests).
 	nextPrune time.Time
 	prunes    int
+
+	// lastCharge is, per group, the budget its last successful read
+	// needed at its peak: the headroom precheck (admitRead) refuses a read
+	// that would not fit before it sends any SQL.
+	lastCharge map[types.UID]int64
+	// jitter spreads an overBudget back-off (overBudgetJitter); tests
+	// replace it.
+	jitter func(time.Duration) time.Duration
+	// closed: the manager stopped (evictAll). A read that finishes later
+	// is zeroed by store instead of cached.
+	closed bool
 }
 
 func newTenantSnapshotCache(now func() time.Time) *tenantSnapshotCache {
@@ -819,7 +986,33 @@ func newTenantSnapshotCache(now func() time.Time) *tenantSnapshotCache {
 		attempted:    make(map[tenantEpochKey]bool),
 		current:      make(map[types.UID]authorityToken),
 		lastMutation: make(map[types.UID]time.Time),
+		lastCharge:   make(map[types.UID]int64),
+		jitter:       overBudgetJitter,
 	}
+}
+
+// admitRead is the headroom precheck of a group's read, before any SQL: a
+// group whose last successful read needed more than the budget has free
+// now is refused at once (overBudget, a wait on the group's back-off)
+// rather than read until its charge fails. A group with no history, or no
+// budget, always starts.
+func (c *tenantSnapshotCache) admitRead(group types.UID, b *tenantSnapshotBudget) error {
+	if b == nil {
+		return nil
+	}
+	c.mu.Lock()
+	need, ok := c.lastCharge[group]
+	c.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	if free := b.headroom(); need > free {
+		limit, used, _ := b.stats()
+		return &snapshotWaitError{outcome: snapshotOutcomeOverBudget, err: fmt.Errorf(
+			"%w: the group's last snapshot needed %d bytes and %d of %d are in use; retrying on the group's back-off",
+			errBudgetContention, need, used, limit)}
+	}
+	return nil
 }
 
 // get returns the group's snapshot for key, reading it with fill when no
@@ -893,12 +1086,28 @@ func (c *tenantSnapshotCache) lookup(key tenantSnapshotKey, notBefore time.Time)
 	return nil, nil, false
 }
 
+// store records a read's result. A snapshot it does not cache (a stale
+// epoch, already past its TTL, a closed cache, or returned with an error)
+// is zeroed here, which releases its budget: the callers that shared the
+// read then find it evicted and wait (acquire fails) instead of using
+// evidence that certifies nothing for the current epoch. (The TTL case
+// cannot occur in practice: the read's deadline is shorter than the TTL.)
 func (c *tenantSnapshotCache) store(key tenantSnapshotKey, snap *tenantSnapshot, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if snap != nil && (err != nil || c.closed) {
+		snap.zero()
+		snap = nil
+	}
 	if c.staleLocked(key) {
 		// A read for an epoch the group has moved past finished late: it
 		// may not replace, evict or fail the current epoch's state.
+		if snap != nil {
+			snap.zero()
+		}
+		return
+	}
+	if c.closed {
 		return
 	}
 	now := c.now()
@@ -947,6 +1156,11 @@ func (c *tenantSnapshotCache) store(key tenantSnapshotKey, snap *tenantSnapshot,
 					break
 				}
 			}
+			if wait.outcome == snapshotOutcomeOverBudget {
+				// Groups refused together (a site loss) must not retry
+				// in lockstep.
+				ttl = c.jitter(ttl)
+			}
 			c.failures[key.group] = tenantSnapshotFailure{key: key, err: err, at: now, ttl: ttl}
 		}
 		return
@@ -957,9 +1171,12 @@ func (c *tenantSnapshotCache) store(key tenantSnapshotKey, snap *tenantSnapshot,
 	}
 	remaining := c.ttl - now.Sub(snap.startedAt)
 	if remaining <= 0 {
-		// Already too old to certify anything; the callers that shared
-		// this read still use it once, within their own check.
+		// Already too old to certify anything.
+		snap.zero()
 		return
+	}
+	if peak := snap.res.peakBytes(); peak > 0 {
+		c.lastCharge[key.group] = peak
 	}
 	c.evictLocked(key.group)
 	entry := &tenantSnapshotEntry{key: key, snap: snap}
@@ -1053,6 +1270,7 @@ func (c *tenantSnapshotCache) forgetGroup(group types.UID) {
 	delete(c.failures, group)
 	delete(c.streaks, group)
 	delete(c.current, group)
+	delete(c.lastCharge, group)
 	for k := range c.attempted {
 		if k.group == group {
 			delete(c.attempted, k)
@@ -1067,10 +1285,14 @@ func (c *tenantSnapshotCache) forgetTenant(tenant types.UID) {
 	delete(c.lastMutation, tenant)
 }
 
-// evictAll drops every snapshot; the manager is shutting down.
+// evictAll closes the cache: the manager is shutting down. Every snapshot
+// is evicted (zeroed, its budget released), and a read still in flight
+// (its context is cancelled with the cache's lifetime) is zeroed by store
+// when it returns instead of repopulating a stopped cache.
 func (c *tenantSnapshotCache) evictAll() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closed = true
 	for group := range c.entries {
 		c.evictLocked(group)
 	}
@@ -1207,23 +1429,36 @@ func (r *MysqlDatabaseReconciler) readGroupSnapshot(ctx context.Context, fg *v1b
 	}
 	startedAt := now()
 	logger := log.FromContext(ctx)
+	budget := r.snapshotBudget()
+	res := budget.reserve(fg.UID)
 	defer func() {
 		outcome := snapshotOutcome(err)
 		var stats tenantSnapshotStats
 		if snap != nil {
 			stats = snap.stats
+		} else {
+			// No snapshot holds the reservation: the read failed before
+			// readTenantSnapshotCharged (which releases on failure), or
+			// never charged.
+			res.release()
 		}
 		elapsed := now().Sub(startedAt)
 		metrics.MysqlDatabaseSnapshotDurationSeconds.WithLabelValues(fg.Namespace, fg.Name).Observe(elapsed.Seconds())
 		if snap != nil {
 			metrics.SetMysqlDatabaseSnapshotRows(fg.Namespace, fg.Name, stats.schemas, stats.accounts, stats.privilegeRows, stats.scanned)
 		}
+		switch {
+		case errors.Is(err, errBudgetContention):
+			metrics.MysqlDatabaseSnapshotBudgetRefusalsTotal.WithLabelValues(fg.Namespace, fg.Name, metrics.SnapshotBudgetRefusalContention).Inc()
+		case errors.Is(err, errBudgetIntrinsic):
+			metrics.MysqlDatabaseSnapshotBudgetRefusalsTotal.WithLabelValues(fg.Namespace, fg.Name, metrics.SnapshotBudgetRefusalIntrinsic).Inc()
+		}
 		// The reconcile's logger already carries the namespace (and the
 		// tenant whose reconcile ran the read).
 		kv := []any{
 			"group", fg.Name, "site", a.site, "epoch", a.epoch,
 			"outcome", outcome, "schemas", stats.schemas, "accounts", stats.accounts,
-			"privilegeRows", stats.privilegeRows, "durationMs", elapsed.Milliseconds(),
+			"privilegeRows", stats.privilegeRows, "bytes", res.peakBytes(), "durationMs", elapsed.Milliseconds(),
 		}
 		if outcome == snapshotOutcomeError {
 			kv = append(kv, "error", err.Error())
@@ -1239,6 +1474,10 @@ func (r *MysqlDatabaseReconciler) readGroupSnapshot(ctx context.Context, fg *v1b
 	if onCohort != nil {
 		onCohort(cohort)
 	}
+	// The headroom precheck, before any SQL.
+	if err := r.state().snapshots.admitRead(fg.UID, budget); err != nil {
+		return nil, err
+	}
 
 	db, err := openAdminConnection(ctx, r.Client, fg, r.bulkDialer())
 	if err != nil {
@@ -1250,7 +1489,7 @@ func (r *MysqlDatabaseReconciler) readGroupSnapshot(ctx context.Context, fg *v1b
 		return nil, snapshotWait(snapshotOutcomeError, true, "connect to the primary of group %q: %w", fg.Name, err)
 	}
 	defer conn.Close()
-	snap, err = readTenantSnapshot(ctx, conn, cohort, fg.UID, a.epoch, a.serverUUID, startedAt)
+	snap, err = readTenantSnapshotCharged(ctx, conn, cohort, fg.UID, a.epoch, a.serverUUID, startedAt, res)
 	if snap != nil {
 		snap.now = now
 	}
