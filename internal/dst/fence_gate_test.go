@@ -1,6 +1,7 @@
 package dst
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -194,3 +195,90 @@ func TestGhostPod_OperatorRestartDoesNotLoseTheOldPod(t *testing.T) {
 		t.Errorf("violation: %s", v)
 	}
 }
+
+// Seed 619 (issue #394 item 5) without the operator restart: alpha is cut
+// off from the operator at p13 and fences itself; beta is promoted; beta
+// is cut off at p34 and fences itself in turn; the heal at p39 lets the
+// operator promote gamma. Before the checker judged truth at the grant,
+// the fences old-primary recovery sends alpha after gamma's grant were
+// reported as FenceAfterPromote, although alpha had been super_read_only
+// since p16 and nobody unfenced it: a checker artefact. The trial must be
+// clean, and alpha must be fenced on model truth when gamma is granted.
+func TestSeed619_SecondFailoverOverSelfFencedSite(t *testing.T) {
+	trial := GenerateTrial(619)
+	trial.Ops = []Op{
+		{At: 13, Kind: OpPartOpSite, Site: "alpha"},
+		{At: 34, Kind: OpPartOpSite, Site: "beta"},
+	}
+	trial.Skip = nil
+	r := RunTrial(trial, true, nil)
+	for _, v := range r.Violations {
+		t.Errorf("violation: %s", v)
+	}
+	var gamma *GrantRecord
+	for i := range r.Grants {
+		if g := &r.Grants[i]; g.Site == "gamma" && (g.Actor == "" || g.Actor == ActorTM) {
+			gamma = g
+			break
+		}
+	}
+	if gamma == nil {
+		t.Fatalf("gamma was never granted writes\nevents:\n%s", formatEvents(r.Events))
+	}
+	for _, o := range gamma.Others {
+		if o.Name == "alpha" && (!o.SuperReadOnly || o.Crashed) {
+			t.Errorf("alpha was not super_read_only when gamma was granted at p%03d: %+v", gamma.Poll, o)
+		}
+		if o.Writable() {
+			t.Errorf("%s was writable when gamma was granted at p%03d", o.Name, gamma.Poll)
+		}
+	}
+	t.Logf("gamma granted at p%03d (seq %d)", gamma.Poll, gamma.Seq)
+}
+
+// Issue #394 item 1: alpha, the primary, is cut off from the operator at
+// p10 and the operator restarts at p13 with no failover history to
+// restore. The new process knows no old primary, so it skips the fence
+// gate and promotes beta while alpha is still writable on model truth
+// (TwoWritersAtGrant, shape restartNoHistory). The operator's suspect set
+// (plans §4.1) closes it; until that lands in this branch the trial is
+// skipped unless DST_EXPECT_394_1=1 (which shows it failing today).
+func TestRestartWithNoHistory_NoGrantBeforeTheOldPrimaryIsFenced(t *testing.T) {
+	if !restartWithoutHistoryGated {
+		t.Skip("issue #394 item 1: needs the operator's suspect set (possibleOldPrimaries) and status.fenceGate.lastPrimary")
+	}
+	const (
+		cutAt     = 10
+		restartAt = 13
+		lease     = 8
+		healAt    = 70
+	)
+	trial := twoSiteHandTrial(lease, true, healAt,
+		Op{At: cutAt, Kind: OpPartOpSite, Site: "alpha"},
+		Op{At: restartAt, Kind: OpRestartOperator},
+	)
+	r := RunTrial(trial, true, nil)
+	var beta *GrantRecord
+	for i := range r.Grants {
+		if g := &r.Grants[i]; g.Site == "beta" {
+			beta = g
+			break
+		}
+	}
+	if beta == nil {
+		t.Fatalf("beta was never promoted\nevents:\n%s", formatEvents(r.Events))
+	}
+	for _, o := range beta.Others {
+		if o.Name == "alpha" && o.Writable() {
+			t.Errorf("beta was granted writes at p%03d while alpha was writable on model truth", beta.Poll)
+		}
+	}
+	for _, v := range r.Violations {
+		t.Errorf("violation: %s", v)
+	}
+}
+
+// restartWithoutHistoryGated runs the trial above: the operator gates a
+// failover after a restart that restored no history (issue #394 item 1).
+// Make it unconditional when the fix lands.
+var restartWithoutHistoryGated = os.Getenv("DST_EXPECT_394_1") == "1"

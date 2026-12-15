@@ -2,6 +2,7 @@ package dst
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -47,6 +48,9 @@ type TrialResult struct {
 	// (TopologyManager.ServeFenceWakeForSim).
 	FenceWakes int
 	Events     []Event // populated only in capture mode
+	// Grants are the write grants that landed, with the truth at each
+	// (grants.go); populated only in capture mode.
+	Grants []GrantRecord
 	// Planned is the planned-failover actors' report; nil when the trial's
 	// actors are disabled.
 	Planned *PlannedResult
@@ -81,6 +85,11 @@ type trialRunner struct {
 	// write was not denied. Operator restarts rehydrate from it exactly the
 	// way runner.go rehydrates from CR status.
 	persisted *controller.TopologySnapshot
+	// persistedStatus is the plain harness's simulated CR status: every
+	// landed status write merged by the production rule (mergeStatus). A
+	// restart restores from it (restoreView). Trials with actors keep
+	// theirs in the planned store.
+	persistedStatus *v1beta1.MysqlFailoverGroupStatus
 
 	// persistedFailover simulates the out-of-band anti-flap store (the
 	// failover group's object annotations in production): the last record
@@ -135,6 +144,16 @@ type trialRunner struct {
 	// ghosts are the old pods that still run writable after their site's
 	// pod was replaced (OpGhostPod), by site; see sidecar.go.
 	ghosts map[string]*ghostPod
+	// grantPath labels a write grant with the path the operator took
+	// (grants.go): grantPathLegacy exempts it from TwoWritersAtGrant. nil
+	// labels nothing, which is every trial until the operator exposes the
+	// path of its legacy promotion (plans §4.4, D5).
+	grantPath func(g GrantRecord) string
+	// managerStarts counts the managers built (the first, every restart and
+	// every replacement); armsAtManagerStart is promotionArms when the last
+	// one was built. Only grant shapes read them.
+	managerStarts      int
+	armsAtManagerStart int
 	// fenceWakes counts the fence-gate wakes that ran a decision
 	// (ServeFenceWakeForSim).
 	fenceWakes int
@@ -320,6 +339,7 @@ func (r *trialRunner) setup(capture bool) {
 	r.tainter = newSimTainter(r.cluster)
 	r.clk = clock.NewFakeClock(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
 	r.cluster.SetClockAdvancer(r.clk.Advance)
+	r.cluster.onGrant = r.noteGrant
 	r.hub = platform.NewHub(r.logger)
 
 	r.cfg = controller.TopologyConfig{
@@ -382,6 +402,10 @@ func (r *trialRunner) buildManager() bool {
 // (trials with actors; nil when that read failed and the start proceeds
 // without it).
 func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.TopologyManager {
+	// A grant's shape (grants.go) asks whether the manager that made it
+	// started after the trial began and has promoted since.
+	r.managerStarts++
+	r.armsAtManagerStart = r.promotionArms
 	checkers := make([]mysql.Checker, len(r.trial.SiteNames))
 	for i, name := range r.trial.SiteNames {
 		checkers[i] = r.cluster.NewChecker(name)
@@ -477,24 +501,16 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 		r.wireStatus(tm)
 		return tm
 	}
-	tm.SetFailoverStateRecorder(&simFailoverStore{r: r})
-
-	// Rehydration (runner.go): the anti-flap record comes from whichever
-	// durable path is newer — the CR status copy or the out-of-band store —
-	// and per-site source convergence and recovery state come from CR status
-	// (every site can carry its own recovery marker).
-	// The record and the sequence floor are chosen by the production rules
-	// (EffectiveFailoverRecord, FailoverSequenceFloor) over the simulated
-	// group's two copies.
-	recordView := r.failoverRecordView()
-	rehydrated, _, _ := controller.EffectiveFailoverRecord(recordView, r.clk.Now())
-	if rehydrated.LastFailoverTarget != "" {
-		tm.SetLastFailoverTarget(rehydrated.LastFailoverTarget)
-	}
-	tm.SetLastFailoverSequence(rehydrated.Sequence, controller.FailoverSequenceFloor(recordView))
-	if !rehydrated.LastFailover.IsZero() {
-		tm.SetLastFailover(rehydrated.LastFailover)
-	}
+	// Rehydration is the production restore (runner.go
+	// restoreFailoverRecordFrom, as the actor harness runs it): the
+	// anti-flap record from whichever durable path is newer, the CR status
+	// copy or the out-of-band store, the promotion watermark, and the
+	// observed authority (status.activeSite), from the status the
+	// production merge (MergeTopologySnapshotStatus) wrote. Per-site source
+	// convergence and recovery state come from CR status too (restoreSites).
+	stored := r.restoreView()
+	tm.RestoreFailoverStateForSim(stored, &simFailoverStore{r: r})
+	rehydrated, _, _ := controller.EffectiveFailoverRecord(stored, r.clk.Now())
 	r.rehydrated = rehydrated
 
 	r.restoreSites(tm)
@@ -525,6 +541,49 @@ func (r *trialRunner) failoverRecordView() *v1beta1.MysqlFailoverGroup {
 		}
 	}
 	return view
+}
+
+// restoreView is the simulated group as a restart of the plain harness
+// reads it: spec.sites, the status the production merge wrote
+// (persistedStatus) and the out-of-band annotations.
+func (r *trialRunner) restoreView() *v1beta1.MysqlFailoverGroup {
+	view := &v1beta1.MysqlFailoverGroup{}
+	view.Namespace, view.Name = r.cfg.Namespace, r.cfg.Name
+	for _, name := range r.trial.SiteNames {
+		view.Spec.Sites = append(view.Spec.Sites, v1beta1.SiteSpec{Name: name})
+	}
+	if r.persistedStatus != nil {
+		view.Status = *r.persistedStatus.DeepCopy()
+	}
+	if f := r.persistedFailover; f != nil && !f.LastFailover.IsZero() {
+		if a, err := controller.FailoverRecordAnnotations(*f); err == nil {
+			view.SetAnnotations(a)
+		}
+	}
+	return view
+}
+
+// mergeStatus lands snap on the plain harness's simulated status through
+// the production merge, as the runner's status write does, and round-trips
+// it through JSON as the API server stores it (times to the second). A
+// snapshot the merge refuses (a stale generation) is not written.
+func (r *trialRunner) mergeStatus(snap controller.TopologySnapshot) {
+	var st v1beta1.MysqlFailoverGroupStatus
+	if r.persistedStatus != nil {
+		st = *r.persistedStatus.DeepCopy()
+	}
+	if !controller.MergeTopologySnapshotStatus(&st, snap) {
+		return
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		panic(fmt.Sprintf("encode simulated status: %v", err))
+	}
+	var stored v1beta1.MysqlFailoverGroupStatus
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		panic(fmt.Sprintf("decode simulated status: %v", err))
+	}
+	r.persistedStatus = &stored
 }
 
 // restoreSites restores per-site source convergence and recovery state from
@@ -587,6 +646,9 @@ func (r *trialRunner) wireStatus(tm *controller.TopologyManager) {
 		}
 		cp := snap
 		r.persisted = &cp
+		if r.pl == nil {
+			r.mergeStatus(snap)
+		}
 		if snap.DegradedReason != "" {
 			r.reasonsSeen[snap.DegradedReason] = struct{}{}
 		}
@@ -680,6 +742,7 @@ func (r *trialRunner) run() {
 		events := r.cluster.PollEvents()
 		r.checkPoll(p, st, events)
 		r.checkGhosts(p, events)
+		r.checkGrants(p, r.cluster.PollGrants())
 		r.clk.Advance(simPollInterval)
 
 		if p == r.trial.WarmupPolls-1 {
@@ -1051,6 +1114,7 @@ func (r *trialRunner) finish() TrialResult {
 	if r.cluster != nil {
 		res.FinalTruth = r.cluster.Truth()
 		res.Events = r.cluster.Events()
+		res.Grants = r.cluster.Grants()
 	}
 	if r.pl != nil {
 		res.Planned = r.pl.result()

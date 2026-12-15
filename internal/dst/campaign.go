@@ -129,6 +129,16 @@ func fingerprint(violations []Violation) string {
 		case v.Invariant == "OutcomeDishonest" && strings.Contains(v.Detail, rolledBackFencedSourceMarker):
 			key = "OutcomeDishonest(rolledBackFencedSource)"
 		}
+		// TwoWritersAtGrant is classed by the known shape at the grant
+		// (grants.go), so a sweep tells the shapes the operator's fixes
+		// close apart from the rest.
+		if v.Invariant == "TwoWritersAtGrant" {
+			for _, shape := range []string{grantShapeNoGate, grantShapeRestartNoHistory} {
+				if strings.Contains(v.Detail, grantShapeMarker(shape)) {
+					key = "TwoWritersAtGrant(" + shape + ")"
+				}
+			}
+		}
 		set[key] = struct{}{}
 	}
 	keys := make([]string, 0, len(set))

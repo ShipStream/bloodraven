@@ -94,8 +94,17 @@ dimension rather than one per statement.
    `mysql.Checker`s, DNS updater/reader, tainter, and out-of-band anti-flap
    store. `StatusCallback` snapshots act as the simulated CR status
    subresource and `simFailoverStore` as the annotation store; an
-   operator-restart fault rebuilds the manager and rehydrates from whichever
-   durable copy is newer, exactly the way `runner.go` does.
+   operator-restart fault rebuilds the manager and rehydrates it with the
+   production restore (`RestoreFailoverStateForSim`, `runner.go`'s
+   `restoreFailoverRecordFrom`): the failover record from whichever durable
+   copy is newer, the promotion watermark, and the observed authority
+   (`status.activeSite`). The trials without actors keep their simulated
+   status as the production merge (`MergeTopologySnapshotStatus`) writes it,
+   round-tripped through JSON as the API server stores it, so a restart
+   sees what a real one would: a NO PRIMARY status write blanks
+   `status.activeSite`, for example. (Before, these trials restored only
+   the failover record and never the observed authority.) The actor
+   harness restores from its simulated object the same way.
 3. Every site also runs a **real `sidecar.FencingMonitor`** (`sidecar.go`)
    on the same fake clock — the real `Check` → `evaluate` → `doFence` path,
    the real `TopologyCache` including peer relay, and the operator's
@@ -900,10 +909,36 @@ reconciler, which is why the quick range is 64 seeds.
 Per poll:
 - **PromoteWhileObservedWritable** — never grant writability while another
   site is observed writable, unless it was fenced in the same cycle.
-- **FenceAfterPromote** — fencing of other sites precedes the writable grant.
-  A fence sent before the grant counts whatever its outcome (the same poll
-  retries a failed one after the grant), and a site an external writer made
-  writable after the grant is not a fence the promotion owed.
+- **FenceAfterPromote** — fencing of other sites precedes the writable
+  grant, for the sites that owed a fence: those possibly writable when the
+  grant landed, judged on model truth the model captured at that instant
+  (`GrantRecord`, `grants.go`), not reconstructed from the poll's events. A
+  site is possibly writable when it was up and not `super_read_only`
+  (`read_only=1` alone still takes a `SUPER` write), or an old pod of it
+  still ran writable (`ghostPod`). A site its own sidecar fenced in an
+  earlier poll, and nobody unfenced since, owed nothing, so a later fence of
+  it (old-primary recovery's defensive fence) is in order: that is what
+  `GenerateTrial(619)` reported, a checker artefact. A fence sent before
+  the grant counts whatever its outcome (the same poll retries a failed one
+  after the grant), and a site an external writer made writable after the
+  grant is not a fence the promotion owed. A grant the model has no record
+  of owes every fence, as before.
+- **TwoWritersAtGrant** — at every write grant that lands (a promotion, a
+  re-assert, a fence clear: a `read_only=0` or `Promote` on a site that
+  was not writable, by any actor), no other site is writable on model
+  truth, and no old pod of any site (`ghostPod`, the granted site's own
+  included) may still be writable (before its lease and fence budget ran
+  out). It judges truth, not what the operator observed: a site cut off
+  from the operator that still takes writes counts. The only exemption is a
+  grant whose path is labelled `legacy` (`grantPathLegacy`): the operator's
+  documented promotion past an old primary whose sidecar may predate the
+  operator lease (decision D5 of the #394 work). The trial runner's
+  `grantPath` hook supplies the label; it is nil, so nothing is exempt,
+  until the operator exposes the path of such a promotion. The simulated
+  sidecar never clears a fence, so the safety net's clear is not modelled.
+  A violation names the known shape it was found in (`(shape noGate)`,
+  `(shape restartNoHistory)`), which the sweep's fingerprint keeps apart
+  (see [Open findings](#open-findings)).
 - **DualWritableUnresolved** — a dual-writable state that is fully
   operator-observable, with a resolution policy available (failover history
   or split-brain priorities), must be fenced within a grace window.
@@ -1285,7 +1320,10 @@ stays out of `plannedAllowedClasses`.
 
 | Fingerprint | Found | History | Verdict |
 |---|---|---|---|
-| `FenceAfterPromote` | `GenerateTrial(619)` (issue #389 work, 2026-12-14; outside the quick sweep) | alpha cut off from the operator at p13, a `silentWitness` on beta with an operator restart at p34, heal at p39: the restarted process promotes gamma and fences alpha in the same poll after the grant. Reproduces on the base commit 5fb36bb7 with the pod faults removed, so it predates them. | Open: to be filed and decided separately. |
+| `FenceAfterPromote` | `GenerateTrial(619)` (issue #389 work, 2026-12-14; outside the quick sweep) | alpha cut off from the operator at p13, a `silentWitness` on beta with an operator restart at p34, heal at p39: the restarted process promotes gamma and fences alpha in the same poll after the grant. Reproduces on the base commit 5fb36bb7 with the pod faults removed, so it predates them. | **Fixed (checker artefact, issue #394 item 5).** alpha's sidecar had fenced it at p16 and nobody unfenced it, so it was `super_read_only` when gamma was granted and owed no fence before the grant; the fences after it are old-primary recovery's. `FenceAfterPromote` now judges truth at the grant. Pinned by `TestSeed619_SecondFailoverOverSelfFencedSite` (the trial without the restart) and `TestCheckPoll_FenceAfterPromote` here, and by `TestDSTRegression_Seed619SecondFailoverOverSelfFencedRecoveringSite` in `test/component`. A regression now. |
+| `TwoWritersAtGrant(restartNoHistory)` | the new check (issue #394 item 1, 2026-12-14); `TestDST_Quick` seeds 25 and 211, `TestDST_PlannedQuick` seeds 11, 25, 38 and 117 (117 with the inherent `CooldownViolated(restart+stateLost)`) | A manager started by an operator restart or a manager replacement with no failover history to restore knows no old primary, so it skips the fence gate and promotes while the old primary, cut off from it, is still writable (seed 211: the old pod of a `ghostPod`; `GhostPodPromoted` exempts that shape, this check does not). Hand trial `TestRestartWithNoHistory_NoGrantBeforeTheOldPrimaryIsFenced` (`partOpSite alpha@10`, `restartOperator@13`). | Open until the operator's suspect set and `status.fenceGate.lastPrimary` land (plans §4.1); then the hand trial runs unconditionally (`DST_EXPECT_394_1=1` runs it now) and the `GhostPodPromoted` restart exemption goes. |
+| `TwoWritersAtGrant` (no shape) | the new check, 2026-12-14; `TestDST_Quick` seeds 120 and 176, `TestDST_PlannedQuick` seed 255 | A promotable site that is writable on truth but that the operator does not observe writable (cut off from it, seed 120; made writable by an external write while cut off, seed 255; or booted writable in the poll of the grant, seed 176) is not an old primary to the gate, so nothing waits for its fence. | Open until the suspect set treats every promotable `Unreachable` or `Unknown` site as a possible old primary (plans §4.1, `TestPossibleOldPrimaries_StaleTargetAndUnrecordedWriter`). |
+| `TwoWritersAtGrant(noGate)` | the new check, 2026-12-14; `TestDST_Quick` seeds 23, 26, 46, 147, 201, 206, 267, 367, 382 (9 of 400), `TestDST_PlannedQuick` 5 of 300 (first seed 23) | Trials whose sidecars run lease-only (`topologyAware=false`) configure no `SidecarFence`, so the operator runs without the fence gate and promotes at detection while the old primary is still writable until its lease runs out. Production always configures the gate; these sidecars stand for the ones without the operator lease (<= v1.10.0). | Open: such trials should run the gate with `LegacyPossible` and take the grant's path from the operator, so that only its labelled legacy grants are exempt (plans §4.4, D5). |
 
 ### Sweeps
 

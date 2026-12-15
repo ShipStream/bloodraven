@@ -323,6 +323,12 @@ type Cluster struct {
 	events     []Event
 	pollEvents []Event
 	seq        int
+	// pollGrants are the write grants that landed since BeginPoll
+	// (grants.go); onGrant lets the trial runner stamp each one, with
+	// c.mu held.
+	pollGrants []GrantRecord
+	grants     []GrantRecord // every grant, in capture mode only
+	onGrant    func(g *GrantRecord)
 	poll       int
 
 	// Mid-Execute operator death. crashCountdown counts operator mutations
@@ -443,6 +449,7 @@ func (c *Cluster) BeginPoll(p int) {
 	defer c.mu.Unlock()
 	c.poll = p
 	c.pollEvents = c.pollEvents[:0]
+	c.pollGrants = c.pollGrants[:0]
 }
 
 // PollEvents returns a copy of the events recorded since BeginPoll.

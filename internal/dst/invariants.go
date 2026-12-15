@@ -215,18 +215,32 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 			}
 		}
 
-		// I: fencing of other sites happens before the writable grant. A
-		// re-fence of a site whose fence was already sent before the grant
-		// (the split-brain path's "fencing returning old primary") is not
-		// out of order. As above, the earlier fence counts as an attempt
-		// with any outcome: the promotion fences best effort (an unreachable
-		// old primary fails it) and the same poll retries after the grant.
-		// Whether two sites then stay writable is DualWritableUnresolved's.
+		// I: fencing of other sites happens before the writable grant
+		// (FenceAfterPromote). A fence is owed before the grant only by a
+		// site that was possibly writable when the grant landed, judged on
+		// model truth captured at that instant (GrantRecord), not
+		// reconstructed from this poll's events: a site its own sidecar
+		// fenced in an earlier poll, and nobody unfenced since, owes
+		// nothing, and a later fence of it (old-primary recovery's
+		// defensive fence, a re-fence) is not out of order (seed 619).
+		// Without a record of the grant, every site counts as possibly
+		// writable.
+		//
+		// Two exemptions remain. A re-fence of a site whose fence was
+		// already sent before the grant (the split-brain path's "fencing
+		// returning old primary") is not out of order: the earlier fence
+		// counts as an attempt with any outcome, because the promotion
+		// fences best effort (an unreachable old primary fails it) and
+		// the same poll retries after the grant. Whether two sites were
+		// writable at the grant is TwoWritersAtGrant's, on truth; whether
+		// two stay writable is DualWritableUnresolved's.
+		grant, recorded := grantAt(r.cluster.PollGrants(), target, grantSeq)
+		owed := func(site string) bool { return !recorded || grant.possiblyWritableAtGrant(site) }
 		fencedBefore := map[string]bool{}
 		// A site an external writer made writable after the grant (a rogue
-		// read_only=0, a pod booting writable) was read-only when the
-		// promotion ran: fencing it afterwards is the operator reacting to
-		// a new writer, not a fence the promotion owed before its grant.
+		// read_only=0, a pod booting writable) is a new writer: fencing it
+		// afterwards is the operator reacting to it, not a fence the
+		// promotion owed before its grant.
 		madeWritableAfter := map[string]int{}
 		for _, e := range events {
 			if e.Kind == EvSetSuperRO && e.Detail == "on=true" && e.Seq < grantSeq {
@@ -243,11 +257,12 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 			if seq, ok := madeWritableAfter[e.Site]; ok && seq < e.Seq {
 				continue
 			}
-			if e.Site != target && e.Kind == EvSetSuperRO && e.Detail == "on=true" && e.Seq > grantSeq && !fencedBefore[e.Site] {
+			if e.Site != target && e.Kind == EvSetSuperRO && e.Detail == "on=true" && e.Seq > grantSeq &&
+				!fencedBefore[e.Site] && owed(e.Site) {
 				r.violations = append(r.violations, Violation{
 					Invariant: "FenceAfterPromote",
 					Poll:      p,
-					Detail:    fmt.Sprintf("fence of %s (seq %d) after writable grant on %s (seq %d)", e.Site, e.Seq, target, grantSeq),
+					Detail:    fmt.Sprintf("fence of %s (seq %d) after writable grant on %s (seq %d), possibly writable at the grant", e.Site, e.Seq, target, grantSeq),
 				})
 			}
 		}
