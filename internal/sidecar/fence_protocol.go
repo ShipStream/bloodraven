@@ -42,7 +42,20 @@ import (
 //     the request-timeout margin a bare report age needs;
 //   - a sidecar that received SIGTERM reports it (SidecarReport.Terminating)
 //     and, once its pod's mysqld is gone, that it stopped for good; the
-//     operator acknowledges that report (ActiveSiteAnswer.AckTerminated).
+//     operator acknowledges that report (ActiveSiteAnswer.AckTerminated);
+//   - the demotion is a set (ActiveSiteAnswer.Demotes): every member site
+//     fences, renews no lease and gives no attestation, and the other sites
+//     relay it (issue #394);
+//   - the answer names the pod of the active site the operator last
+//     observed writable (ActiveSiteAnswer.ActivePod). Only that pod is
+//     renewed and has its safety net cleared; another pod of the site fences
+//     (issue #394);
+//   - every report carries the fence timing the sidecar runs with
+//     (SidecarReport.LeaseTimeoutMs, CheckIntervalMs and PeerCount), so the
+//     operator's gate uses the timing a pod actually runs, not the spec's.
+//
+// Versions 2 and 3 were never released before these additions, so they
+// change the version 3 wire without a new version.
 const FenceProtocol = 3
 
 const (
@@ -82,6 +95,15 @@ type FenceTiming struct {
 func NewFenceTiming(leaseTimeout, checkInterval time.Duration, peers int) FenceTiming {
 	lease, interval := ClampFenceDurations(leaseTimeout, checkInterval)
 	return FenceTiming{LeaseTimeout: lease, CheckInterval: interval, Peers: peers}
+}
+
+// reportInto fills the fence timing of a report (SidecarReport.LeaseTimeoutMs,
+// CheckIntervalMs and PeerCount), so the operator's gate can use the
+// timing this sidecar actually runs with rather than the spec's.
+func (t FenceTiming) reportInto(r *SidecarReport) {
+	r.LeaseTimeoutMs = t.LeaseTimeout.Milliseconds()
+	r.CheckIntervalMs = t.CheckInterval.Milliseconds()
+	r.PeerCount = t.Peers
 }
 
 // RequestTimeout bounds every request the sidecar sends. A response that

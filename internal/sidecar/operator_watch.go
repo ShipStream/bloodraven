@@ -2,6 +2,7 @@ package sidecar
 
 import (
 	"context"
+	"slices"
 	"time"
 )
 
@@ -134,9 +135,12 @@ func (f *FencingMonitor) nextViewSeq() uint64 {
 //
 // Neither rule holds back an answer that demotes this site with a
 // publication the cache does not hold: the operator counts that answer as
-// served (and may shorten its deadline on it), so this sidecar must fence
-// on it whatever else arrived first. Learning a demotion of this site can
-// only make it fence earlier.
+// served, so this sidecar must fence on it whatever else arrived first.
+// Learning a demotion of this site can only make it fence earlier. Such an
+// answer still does not shrink the known membership: a cached tokened
+// member it leaves out, learned after its request was sent, is kept
+// (keepLaterMembersLocked), so this sidecar goes on relaying that demotion
+// and never attests an outage for that site on an older word.
 func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer, now time.Time, watchOnly bool) bool {
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
@@ -156,7 +160,7 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 	view := TopologySnapshot{
 		ActiveSite: answer.ActiveSite,
 		ActivePod:  answer.ActivePod,
-		Demotes:    answer.Demotes,
+		Demotes:    f.keepLaterMembersLocked(cur, answer.Demotes, seq),
 		Protocol:   answer.Protocol,
 		ObservedAt: now,
 	}
@@ -191,33 +195,37 @@ func (f *FencingMonitor) adoptPeerView(view TopologySnapshot) bool {
 	return true
 }
 
-// resetView drops the cached view for rearm. It keeps a demotion of this
-// site that carries a token, whoever applied it (a tick, the operator watch
-// or a peer, possibly between this tick's answer and now), and a demotion
-// the operator gave on this very tick, so rearming on the first writable
-// probe does not erase a demotion before evaluate and the watchdog act on
-// it. A later operator answer that withdraws it replaces it as usual.
+// resetView drops the cached view for rearm: its active site and pod
+// predate the write that made MySQL writable. It keeps the demotion set's
+// members that carry a token, whoever applied them (a tick, the operator
+// watch or a peer, possibly between this tick's answer and now), and a
+// demotion of this site the operator gave on this very tick, so rearming
+// on the first writable probe does not erase a demotion before evaluate
+// and the watchdog act on it, nor stop relaying another site's demotion
+// (that site's sidecar would read this one's outage report as an
+// attestation again). A later operator answer that withdraws a member
+// replaces the set as usual.
 func (f *FencingMonitor) resetView(now time.Time) {
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
 	cur := f.topology.Snapshot()
 	curTok, curMember := cur.DemotionOf(f.mySite)
 	_, operatorDemoted := demotionOf(f.operatorDemotes, f.mySite)
-	switch {
-	case curMember && curTok != "":
-		f.topology.SetView(TopologySnapshot{
-			Demotes:    []Demotion{{Site: f.mySite, Token: curTok}},
-			Protocol:   cur.Protocol,
-			ObservedAt: now,
-		})
-	case f.operatorAnswered && operatorDemoted:
-		f.topology.SetView(TopologySnapshot{
-			Demotes:    []Demotion{{Site: f.mySite, Token: curTok}},
-			Protocol:   FenceProtocol,
-			ObservedAt: now,
-		})
-	default:
+	var keep []Demotion
+	for _, d := range cur.Demotes {
+		if d.Token != "" {
+			keep = append(keep, d)
+		}
+	}
+	protocol := cur.Protocol
+	if f.operatorAnswered && operatorDemoted && !(curMember && curTok != "") {
+		keep = append(keep, Demotion{Site: f.mySite, Token: curTok})
+		protocol = FenceProtocol
+	}
+	if len(keep) == 0 {
 		f.topology.Set("", now)
+	} else {
+		f.topology.SetView(TopologySnapshot{Demotes: keep, Protocol: protocol, ObservedAt: now})
 	}
 	f.syncDemotionLocked()
 }
@@ -308,6 +316,33 @@ func (f *FencingMonitor) dropsCachedMemberLocked(cur TopologySnapshot, demotes [
 		}
 	}
 	return false
+}
+
+// keepLaterMembersLocked is the demotion set to cache for an answer to
+// request seq: the answer's, plus every tokened member of cur that the
+// answer leaves out and that the monitor learned after the request was
+// sent (seq at or before the member's). Only an answer that demotes this
+// site is ever applied with such a member missing (applyOperatorAnswer);
+// the operator's withdrawal of a member reaches the cache through a later
+// answer. The caller holds viewMu.
+func (f *FencingMonitor) keepLaterMembersLocked(cur TopologySnapshot, demotes []Demotion, seq uint64) []Demotion {
+	out := demotes
+	for _, d := range cur.Demotes {
+		if d.Token == "" {
+			continue
+		}
+		if _, kept := demotionOf(demotes, d.Site); kept {
+			continue
+		}
+		if c, ok := f.cachedDemotes[d.Site]; !ok || c.token != d.Token || seq > c.seq {
+			continue
+		}
+		if len(out) == len(demotes) {
+			out = slices.Clone(demotes)
+		}
+		out = append(out, d)
+	}
+	return out
 }
 
 // holdsDemotions reports whether cur already holds every member of demotes

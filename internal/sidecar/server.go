@@ -318,7 +318,8 @@ const SafetyNetMySQLTimeout = 3 * time.Second
 
 // RunSafetyNet prevents GTID divergence when a previously-primary pod restarts.
 // It immediately fences MySQL (super_read_only=ON) before querying the operator,
-// then clears the fence only if the operator confirms this is the active site.
+// then clears the fence only if the operator confirms this is the active site,
+// names this pod or no pod, and does not demote it.
 // This "fence first, ask questions later" approach closes the race window where
 // MySQL could commit internal transactions before the operator detects and fences
 // the returning pod.
@@ -410,6 +411,15 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 		return true
 	}
 
+	// The operator names the pod of this site it last observed writable:
+	// another pod (the old pod of a replaced primary, or a replacement it
+	// has not promoted) stays fenced.
+	if pod := reportedPod(cfg); !PodMatches(answer.ActivePod, pod) {
+		s.logger.Info("safety net: the operator names another pod of this site active, staying fenced",
+			"site", cfg.MySite, "activePod", answer.ActivePod, "pod", pod)
+		return true
+	}
+
 	// We are the active site — clear the fence so the primary can accept writes.
 	s.logger.Info("safety net: this is the active site, clearing super_read_only", "site", cfg.MySite)
 	clearCtx, cancelClear := context.WithTimeout(ctx, SafetyNetMySQLTimeout)
@@ -424,6 +434,22 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	return true
 }
 
+// startupTiming is the fence timing the startup request reports: the
+// monitor's, or, without one, the configuration's as the monitor would
+// clamp it.
+func (s *Server) startupTiming(cfg *Config) FenceTiming {
+	if s.fencing != nil {
+		return s.fencing.timing
+	}
+	peers := 0
+	for _, p := range cfg.PeerAddresses {
+		if p != "" {
+			peers++
+		}
+	}
+	return NewFenceTiming(cfg.LeaseTimeout, cfg.PeerCheckInterval, peers)
+}
+
 func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAnswer, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -431,6 +457,7 @@ func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAn
 	// The startup request reports this sidecar's identity, so the operator
 	// counts it as the site's contact like the monitor's requests.
 	report := &SidecarReport{Site: cfg.MySite, Protocol: FenceProtocol, Pod: reportedPod(cfg)}
+	s.startupTiming(cfg).reportInto(report)
 	url := activeSiteURL(cfg.BloodravenAddress, cfg.PodNamespace, cfg.FailoverGroup, report)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {

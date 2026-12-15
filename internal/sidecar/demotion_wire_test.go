@@ -11,7 +11,7 @@ import (
 // The fence timing a sidecar reports travels as leaseMs, checkMs and peers,
 // absent when not reported, and the parser caps it at what any valid
 // configuration needs.
-func TestSidecarReportTimingRoundTrip(t *testing.T) {
+func TestActiveSiteQuery_RoundTripsTimingFields(t *testing.T) {
 	in := SidecarReport{
 		Site:            "iad",
 		Protocol:        FenceProtocol,
@@ -175,7 +175,7 @@ func TestTopologySnapshotWireRoundTrip(t *testing.T) {
 	}
 }
 
-func TestDemotionOf(t *testing.T) {
+func TestActiveSiteAnswer_DemotionOf(t *testing.T) {
 	set := []Demotion{{Site: "iad", Token: "t1"}, {Site: "dfw", Token: "t2"}, {Site: "sea"}}
 	for _, tc := range []struct {
 		name       string
