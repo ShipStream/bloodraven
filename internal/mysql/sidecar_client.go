@@ -155,6 +155,12 @@ type KeyringStatus struct {
 	LastEscrowAt    *time.Time `json:"lastEscrowAt,omitempty"`
 	LastError       string     `json:"lastError,omitempty"`
 
+	// RotateRequested, RotateDone and RotateError report a sidecar's own
+	// rotation of its InnoDB master key.
+	//
+	// Deprecated: the operator rotates a replica itself (issue #393) and
+	// reads none of them; the sidecar keeps reporting them for an older
+	// operator during a rollback, until the next minor release.
 	RotateRequested bool   `json:"rotateRequested"`
 	RotateDone      bool   `json:"rotateDone"`
 	RotateError     string `json:"rotateError,omitempty"`

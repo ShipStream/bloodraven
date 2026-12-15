@@ -802,12 +802,35 @@ func TestScheduler_SwitchAttributesToTheRunningActor(t *testing.T) {
 	}
 }
 
+// plannedRow1Witnesses are planned seeds outside the shared range that
+// reach interleaving row 1 (TestRealUpdater_ReachesInterleavingsAndYields).
+var plannedRow1Witnesses = []uint64{648}
+
 // TestRealUpdater_ReachesInterleavingsAndYields pins #249's acceptance
 // criteria over the shared planned sweep: the production UpdateController
 // and TopologyManager-internal yield points reach #235 interleavings 1-3
 // and 9, the follower-mutation gate, and every new yield class.
 func TestRealUpdater_ReachesInterleavingsAndYields(t *testing.T) {
 	yields, steps, counts := plannedSweep()
+	// Row 1 (a planned failover held behind a retiring manager's claimed
+	// ordered update) needs a manager replacement inside an update's
+	// claim, and one seed of the shared range reached it (223) until the
+	// follower fence audit (issue #393), which also enters the
+	// follower-mutation gate, shifted the seeds. An open-ended search past
+	// the shared range is not possible: planned seeds 552 and 677 hang the
+	// harness (an update actor's step blocks on its channel while a
+	// restart shuts the actor down; it reproduces at 7092af85, before the
+	// audit). So the row is pinned on a witness seed found by search; when
+	// a generator change moves it, search seeds 401.. again (skipping the
+	// hanging ones) and replace it.
+	searched := uint64(plannedSweepSeeds)
+	if counts["interleavingRow1"] == 0 {
+		for _, seed := range plannedRow1Witnesses {
+			_, _, more := plannedSweepRange(seed, seed)
+			counts["interleavingRow1"] += more["interleavingRow1"]
+		}
+		t.Logf("interleaving row 1 from witness seeds %v: %d", plannedRow1Witnesses, counts["interleavingRow1"])
+	}
 	for _, k := range []string{
 		"updatesStarted",
 		"interleavingRow1",
@@ -819,7 +842,7 @@ func TestRealUpdater_ReachesInterleavingsAndYields(t *testing.T) {
 		"followerMutationsRefused",
 	} {
 		if counts[k] == 0 {
-			t.Errorf("counter %s was 0 over %d seeds (counts %v)", k, plannedSweepSeeds, counts)
+			t.Errorf("counter %s was 0 over %d seeds (counts %v)", k, searched, counts)
 		}
 	}
 	if counts["followerMutationsStarted"] != counts["followerMutationsReleased"] {

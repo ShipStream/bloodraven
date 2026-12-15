@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -327,9 +328,86 @@ func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn, pool sq
 		return res, ErrKeyringSealed
 	}
 
+	ran, _, err := runWithFollowerFenceLifted(ctx, conn, pool, ev.SuperReadOnly, followerKeyCreation, &res)
+	res.Created = ran
+	return res, err
+}
+
+// followerKeyStatement is a statement runWithFollowerFenceLifted runs on
+// a read-only follower with super_read_only lifted, and how its end is
+// handled.
+type followerKeyStatement struct {
+	sql string
+	// restoreAlways sets super_read_only ON after the statement also when
+	// the fence was found down. A rotation does
+	// (RotateFollowerInnoDBMasterKey): one that ran before the sidecar's
+	// safety net fenced the replica would otherwise leave it unfenced. Key
+	// creation restores only a fence it lifted.
+	restoreAlways bool
+	// outlivesClient: when the caller's ctx ends before the statement
+	// returns, the server keeps running it (a KILL does not interrupt
+	// ALTER INSTANCE ROTATE INNODB MASTER KEY either), and a SET GLOBAL
+	// super_read_only=ON would wait behind it for the global read lock,
+	// stalling the replica's applier meanwhile. Nothing is sent then: the
+	// fence is owed (ErrFenceNotRestored) until the server no longer runs
+	// a rotation (FenceReadOnlyFollower).
+	outlivesClient bool
+}
+
+// followerKeyCreation is EnsureFollowerInnoDBMasterKey's statement. On a
+// server without a usable key it takes milliseconds.
+var followerKeyCreation = followerKeyStatement{sql: "ALTER INSTANCE ROTATE INNODB MASTER KEY"}
+
+// FollowerKeyRotationComment tags the operator's rotation statement. MySQL
+// keeps it verbatim in PROCESSLIST, where the doctor and an administrator
+// can tell the operator's rotation from another; the running-rotation
+// check (runningKeyRotations) matches every rotation, tagged or not.
+const FollowerKeyRotationComment = "/* bloodraven:follower-key-rotation */"
+
+// followerKeyRotation is RotateFollowerInnoDBMasterKey's statement. It
+// re-wraps the key of every encrypted tablespace: milliseconds while their
+// files are open, about 0.3 ms per tablespace beyond innodb_open_files
+// (about 3 s at 10,000 on mysql:9.7, tens of seconds at 100,000).
+var followerKeyRotation = followerKeyStatement{
+	sql:            "ALTER INSTANCE ROTATE INNODB MASTER KEY " + FollowerKeyRotationComment,
+	restoreAlways:  true,
+	outlivesClient: true,
+}
+
+// runWithFollowerFenceLifted runs stmt on conn, a pinned connection to a
+// read-only follower whose super_read_only was just read as
+// superReadOnly, with binary logging off and the fence lifted for the
+// statement only:
+//
+//  1. read the session's CONNECTION_ID(), then SET SESSION sql_log_bin=0
+//     (the key is per instance and must not replicate, and the statement
+//     then writes no GTID) and a short lock_wait_timeout;
+//  2. lift super_read_only if it is ON (read_only stays ON, so only
+//     SUPER/CONNECTION_ADMIN sessions could write meanwhile);
+//  3. run stmt under ctx;
+//  4. restore super_read_only and read it back right away, under a
+//     context detached from ctx's cancellation, when step 2 lifted it or
+//     stmt.restoreAlways: on the pinned connection, then, when that fails
+//     (a broken connection cannot restore anything), once more on a fresh
+//     connection from pool. With stmt.outlivesClient nothing is sent when
+//     ctx ended before the statement returned (see outlivesClient).
+//
+// A lift that returned an error may still run on the server after it: the
+// client gave up, not the server. Its session is then KILLed from a fresh
+// connection, and only once it is gone from PROCESSLIST is a fresh
+// super_read_only=ON read back taken as final; otherwise the result is
+// ErrFenceNotRestored (the caller keeps re-fencing). stmt is not run.
+//
+// The session's variables are never set back: the pinned connection is
+// discarded instead, so the fence is down only for the lift and the
+// statement, and no cleanup round trip delays the caller. ran reports
+// that stmt returned without an error, outlived that ctx ended while it
+// ran (stmt.outlivesClient only).
+func runWithFollowerFenceLifted(ctx context.Context, conn pinnedConn, pool sqlRunner, superReadOnly bool,
+	stmt followerKeyStatement, res *FollowerMasterKeyResult) (ran, outlived bool, err error) {
 	var connID uint64
 	if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connID); err != nil {
-		return res, fmt.Errorf("read the session's connection id: %w", err)
+		return false, false, fmt.Errorf("read the session's connection id: %w", err)
 	}
 	res.SessionID = connID
 	// From here on the session's state may differ from the pool's: it
@@ -338,29 +416,38 @@ func ensureFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn, pool sq
 	// the restore's own use of it.
 	defer func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }()
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION sql_log_bin = 0, lock_wait_timeout = %d", followerMasterKeyLockWaitSeconds)); err != nil {
-		return res, fmt.Errorf("disable binary logging for the master key: %w", err)
+		return false, false, fmt.Errorf("disable binary logging for the master key: %w", err)
 	}
 
-	if ev.SuperReadOnly {
+	if superReadOnly {
 		if err := setSuperReadOnly(ctx, conn, false); err != nil {
 			// The statement's outcome is unknown, and it may still run
 			// after any restore read back ON.
 			res.FenceLifted = true
-			return res, errors.Join(err, restoreAfterUnknownLift(ctx, pool, connID, &res))
+			return false, false, errors.Join(err, restoreAfterUnknownLift(ctx, pool, connID, res))
 		}
 		res.FenceLifted = true
 	}
 
-	var keyErr error
-	if _, err := conn.ExecContext(ctx, "ALTER INSTANCE ROTATE INNODB MASTER KEY"); err != nil {
-		keyErr = fmt.Errorf("alter instance rotate innodb master key: %w", err)
+	var stmtErr error
+	if _, err := conn.ExecContext(ctx, stmt.sql); err != nil {
+		stmtErr = fmt.Errorf("alter instance rotate innodb master key: %w", err)
+		var serverErr *mysqldriver.MySQLError
+		if stmt.outlivesClient && (ctx.Err() != nil || !errors.As(err, &serverErr)) {
+			// The client gave up (its ctx ended) or lost the connection,
+			// not the server: only an error the server answered shows the
+			// statement over. Otherwise it may run to its end there, and a
+			// fence write now would queue behind it.
+			return false, true, fmt.Errorf("%w: the rotation outlived its client and may still run on the server; the fence is restored once it no longer runs: %w",
+				ErrFenceNotRestored, stmtErr)
+		}
 	} else {
-		res.Created = true
+		ran = true
 	}
-	if res.FenceLifted {
-		keyErr = errors.Join(keyErr, restoreFollowerFence(ctx, conn, pool, &res))
+	if res.FenceLifted || stmt.restoreAlways {
+		stmtErr = errors.Join(stmtErr, restoreFollowerFence(ctx, conn, pool, res))
 	}
-	return res, keyErr
+	return ran, false, stmtErr
 }
 
 // restoreFollowerFence sets super_read_only back ON and reads it back,
@@ -483,4 +570,218 @@ func confirmFenceRestored(ctx context.Context, r sqlRunner) error {
 		readErr = errors.New("super_read_only reads OFF")
 	}
 	return errors.Join(setErr, readErr)
+}
+
+// ErrFenceRaisedDuringRotation is returned by RotateFollowerInnoDBMasterKey
+// when the rotation statement was refused with ERROR 1290: something set
+// super_read_only back ON between the lift and the statement (the
+// sidecar's safety net, at its start). Nothing was rotated; the caller
+// retries soon.
+var ErrFenceRaisedDuringRotation = errors.New("super_read_only was set ON again before the rotation ran (ERROR 1290)")
+
+// FollowerKeyRotationResult reports what RotateFollowerInnoDBMasterKey
+// found and did. The embedded FollowerMasterKeyResult carries the server's
+// identity, the fence lift and restore, and the session that lowered the
+// fence (its Created is never set).
+type FollowerKeyRotationResult struct {
+	FollowerMasterKeyResult
+	// Rotated: this call's rotation statement returned and the server
+	// holds a key of its own identity that is not in the baseline.
+	Rotated bool
+	// AlreadyRotated: the server already held such a key, and no rotation
+	// ran: one completed earlier (a previous call, a sidecar, an
+	// administrator, InnoDB at start).
+	AlreadyRotated bool
+	// RotationRunning: a rotation is running on the server, found before
+	// any write (RunningSessions lists it), or this call's own rotation
+	// outlived its client (with ErrFenceNotRestored).
+	RotationRunning bool
+	// RunningSessions are the PROCESSLIST ids of the rotations found
+	// running.
+	RunningSessions []uint64
+	// Settled: the server holds a key not in the baseline, runs no
+	// rotation, and reads super_read_only=ON (as read, or set and read
+	// back). Only the check before any rotation sets it, so a rotation
+	// this call ran is settled by the next call.
+	Settled bool
+	// NewKeys are the server's own InnoDB master keys that are not in the
+	// baseline (the rotation proof), sorted.
+	NewKeys []string
+	// Duration is how long the rotation statement ran (zero when none
+	// was sent).
+	Duration time.Duration
+}
+
+// InnoDBMasterKeysNotIn returns the InnoDB master key data_ids of ids that
+// are named for serverUUID (INNODBKey-<serverUUID>-; any InnoDB master key
+// when serverUUID is empty) and are not in baseline, sorted. It is the
+// rotation proof: a set difference on full data_ids. "The highest id plus
+// one" is not: a clone recipient continues the id sequence of the key its
+// tablespaces name, and an id of another identity can be larger.
+func InnoDBMasterKeysNotIn(ids []string, serverUUID string, baseline []string) []string {
+	want := InnoDBMasterKeyPrefix
+	if serverUUID != "" {
+		want += serverUUID + "-"
+	}
+	var out []string
+	for _, id := range ids {
+		if strings.HasPrefix(id, want) && !slices.Contains(baseline, id) && !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// listOwnInnoDBMasterKeys lists the keyring's InnoDB master keys named
+// for serverUUID.
+func listOwnInnoDBMasterKeys(ctx context.Context, q sqlRunner, serverUUID string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, "SELECT KEY_ID FROM performance_schema.keyring_keys WHERE KEY_ID LIKE ?",
+		InnoDBMasterKeyPrefix+serverUUID+"-%")
+	if err != nil {
+		return nil, fmt.Errorf("list innodb master keys: %w", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("list innodb master keys: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list innodb master keys: %w", err)
+	}
+	return ids, nil
+}
+
+// RotateFollowerInnoDBMasterKey rotates a read-only follower's InnoDB
+// master key unless it already holds a key of its own identity that is
+// not in baseline, the data_ids of the escrow the rotation started from
+// (an admin rotation of a replica, issue #393). On one pinned connection:
+//
+//  1. read the evidence, the server's own InnoDB master keys and the
+//     rotations PROCESSLIST lists (runningKeyRotations, any actor). A
+//     running rotation is reported (RotationRunning) and nothing is
+//     written: a fence write would queue behind it, and nothing can stop
+//     it. A key not in baseline is reported (AlreadyRotated) without a
+//     rotation; a server at read_only=ON with super_read_only=OFF is then
+//     fenced (set ON and read back, with a short lock_wait_timeout). Either
+//     way the result is Settled;
+//  2. ErrFollowerWritable on a writable server, ErrKeyringSealed on a
+//     sealed keyring;
+//  3. run ALTER INSTANCE ROTATE INNODB MASTER KEY with binary logging off
+//     and super_read_only lifted (runWithFollowerFenceLifted), and set
+//     super_read_only ON afterwards whatever it was before, so that a
+//     rotation that ran before the sidecar's safety net leaves the replica
+//     fenced. When ctx ends first the server keeps rotating: nothing is
+//     sent, the result is RotationRunning with ErrFenceNotRestored, and
+//     the caller owes the fence until the rotation is no longer listed;
+//  4. list the keys again: success requires one not in baseline
+//     (NewKeys).
+//
+// ERROR 1290 from the rotation (the fence was raised again between the
+// lift and the statement) is ErrFenceRaisedDuringRotation. The caller must
+// serialize this with everything else that changes super_read_only on the
+// server (the topology manager's follower-mutation gate). ctx bounds the
+// reads and the rotation; the restore after it takes at most two
+// FollowerFenceRestoreTimeout attempts, the key listing after it one.
+//
+// The new key is stored when the rotation starts and the tablespace keys
+// are re-wrapped afterwards, so a key not in baseline does not show that
+// the rotation completed: only Settled, from step 1, says that no rotation
+// runs and the fence is ON.
+//
+// The session is pinned on the clone pool, which has no driver-level I/O
+// deadline: a rotation legitimately runs longer than the primary pool's
+// statusNetTimeout, which would cut it off client side (and the server
+// would rotate on). ctx alone bounds it. A clone of the same server can
+// never run meanwhile: both are follower-mutation sections, and clone
+// admission refuses a rotating site. The fresh connections of the restore
+// and the key listing come from the primary pool.
+func (m *checker) RotateFollowerInnoDBMasterKey(ctx context.Context, baseline []string) (FollowerKeyRotationResult, error) {
+	pool := m.cloneDB
+	if pool == nil {
+		pool = m.db
+	}
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		return FollowerKeyRotationResult{}, fmt.Errorf("pin connection: %w", err)
+	}
+	defer conn.Close()
+	return rotateFollowerInnoDBMasterKey(ctx, conn, m.db, baseline)
+}
+
+func rotateFollowerInnoDBMasterKey(ctx context.Context, conn pinnedConn, pool sqlRunner, baseline []string) (FollowerKeyRotationResult, error) {
+	var res FollowerKeyRotationResult
+	ev, err := ReadInnoDBMasterKeyEvidence(ctx, conn)
+	if err != nil {
+		return res, err
+	}
+	res.ServerUUID = ev.ServerUUID
+	own, err := listOwnInnoDBMasterKeys(ctx, conn, ev.ServerUUID)
+	if err != nil {
+		return res, err
+	}
+	res.NewKeys = InnoDBMasterKeysNotIn(own, ev.ServerUUID, baseline)
+	running, err := runningKeyRotations(ctx, conn)
+	if err != nil {
+		return res, err
+	}
+	if len(running) > 0 {
+		res.RotationRunning = true
+		res.RunningSessions = running
+		return res, nil
+	}
+	if len(res.NewKeys) > 0 {
+		res.AlreadyRotated = true
+		if !ev.ReadOnly {
+			return res, ErrFollowerWritable
+		}
+		if !ev.SuperReadOnly {
+			if err := raiseFollowerFence(ctx, conn); err != nil {
+				return res, fmt.Errorf("%w: %w", ErrFenceNotRestored, err)
+			}
+			res.FenceRestored = true
+		}
+		res.Settled = true
+		return res, nil
+	}
+	if !ev.ReadOnly {
+		return res, ErrFollowerWritable
+	}
+	if ev.KeyringReadOnly {
+		return res, ErrKeyringSealed
+	}
+
+	start := time.Now()
+	ran, outlived, err := runWithFollowerFenceLifted(ctx, conn, pool, ev.SuperReadOnly, followerKeyRotation, &res.FollowerMasterKeyResult)
+	res.Duration = time.Since(start)
+	if outlived {
+		res.RotationRunning = true
+		return res, err
+	}
+	var myErr *mysqldriver.MySQLError
+	if errors.As(err, &myErr) && myErr.Number == 1290 {
+		err = fmt.Errorf("%w: %w", ErrFenceRaisedDuringRotation, err)
+	}
+	if !ran {
+		return res, err
+	}
+	// The pinned connection is discarded by now; the listing runs on a
+	// fresh one, detached: the rotation has ended, and its proof is what
+	// the caller records.
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), followerFenceRestoreTimeout)
+	defer cancel()
+	own, listErr := listOwnInnoDBMasterKeys(checkCtx, pool, ev.ServerUUID)
+	if listErr != nil {
+		return res, errors.Join(err, fmt.Errorf("after the rotation: %w", listErr))
+	}
+	res.NewKeys = InnoDBMasterKeysNotIn(own, ev.ServerUUID, baseline)
+	if len(res.NewKeys) == 0 {
+		return res, errors.Join(err, errors.New("the rotation returned success but the keyring holds no new key of the server's identity"))
+	}
+	res.Rotated = true
+	return res, err
 }

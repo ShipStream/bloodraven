@@ -215,7 +215,11 @@ func TestTopologyClaimMatrix(t *testing.T) {
 			}
 			t.Cleanup(release)
 		}},
-		{"bootstrap into a promotable site", "RRARRW", func(t *testing.T, f *claimFixture) {
+		// A reclone of the target owns it: a rotation is refused (and
+		// retried) rather than admitted beside it, since clone admission
+		// refuses a rotating site and each would wait for the other
+		// (rotationRefusedSiteOwned, issue #393).
+		{"bootstrap into a promotable site", "RRRRRW", func(t *testing.T, f *claimFixture) {
 			if _, why := claimRecloneForTest(f.tm, "dc2"); why != "" {
 				t.Fatalf("setup: %s", why)
 			}

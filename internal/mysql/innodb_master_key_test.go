@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
 const (
@@ -230,6 +232,12 @@ type mkServer struct {
 	log         []string
 	likeArg     any
 	connsClosed int
+	// rotating lists the sessions PROCESSLIST shows running a rotation
+	// (runningKeyRotations); patternArg is the pattern it was asked for.
+	rotating   []uint64
+	patternArg any
+	// rotationAddsNoKey makes a rotation succeed without storing a key.
+	rotationAddsNoKey bool
 }
 
 func newMKServer() *mkServer {
@@ -331,14 +339,17 @@ func (c *mkConn) ExecContext(ctx context.Context, stmt string, _ []driver.NamedV
 		s.superReadOnly = false
 	case mkDisableLogging:
 		s.sqlLogBin = false
-	case "ALTER INSTANCE ROTATE INNODB MASTER KEY":
+	case "SET SESSION lock_wait_timeout = 2":
+	case "ALTER INSTANCE ROTATE INNODB MASTER KEY", followerKeyRotation.sql:
 		if s.superReadOnly {
-			return nil, errors.New("Error 1290 (HY000): The MySQL server is running with the --super-read-only option")
+			return nil, &mysqldriver.MySQLError{Number: 1290, Message: "The MySQL server is running with the --super-read-only option so it cannot execute this statement"}
 		}
 		if s.sqlLogBin {
 			return nil, errors.New("test server: the rotation would be binary logged")
 		}
-		s.ownKeys++
+		if !s.rotationAddsNoKey {
+			s.ownKeys++
+		}
 	default:
 		var id uint64
 		if _, err := fmt.Sscanf(stmt, "KILL CONNECTION %d", &id); err == nil {
@@ -371,6 +382,28 @@ func (c *mkConn) QueryContext(ctx context.Context, q string, args []driver.Named
 		return 0
 	}
 	switch {
+	case q == "SELECT @@server_uuid, @@global.read_only, @@global.super_read_only":
+		return &mkRows{cols: 3, rows: [][]driver.Value{{s.serverUUID, b(s.readOnly), b(s.superReadOnly)}}}, nil
+	case q == "SELECT @@global.read_only, @@global.super_read_only":
+		return &mkRows{cols: 2, rows: [][]driver.Value{{b(s.readOnly), b(s.superReadOnly)}}}, nil
+	case strings.Contains(q, "REGEXP_LIKE(INFO"):
+		if len(args) == 1 {
+			s.patternArg = args[0].Value
+		}
+		rows := &mkRows{cols: 1}
+		for _, id := range s.rotating {
+			rows.rows = append(rows.rows, []driver.Value{int64(id)})
+		}
+		return rows, nil
+	case strings.HasPrefix(q, "SELECT KEY_ID FROM performance_schema.keyring_keys"):
+		if len(args) == 1 {
+			s.likeArg = args[0].Value
+		}
+		rows := &mkRows{cols: 1}
+		for i := int64(1); i <= s.ownKeys; i++ {
+			rows.rows = append(rows.rows, []driver.Value{fmt.Sprintf("INNODBKey-%s-%d", s.serverUUID, i)})
+		}
+		return rows, nil
 	case strings.HasPrefix(q, "SELECT @@server_uuid, @@global.read_only"):
 		return &mkRows{cols: 5, rows: [][]driver.Value{{s.serverUUID, b(s.readOnly), b(s.superReadOnly), s.redo, s.undo}}}, nil
 	case strings.Contains(q, "keyring_component_status"):

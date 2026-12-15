@@ -168,6 +168,13 @@ type KeyringConfig struct {
 	// KEY once MySQL is reachable. Only ever set together with
 	// EscrowArmed — rotating against a read-only keyring fails at the
 	// engine level, which is exactly the protection sealing provides.
+	//
+	// Deprecated: an operator from the release that fixed issue #393
+	// rotates a replica itself (its sidecar's statement ran under
+	// super_read_only=ON, which MySQL refuses, whenever the safety net
+	// fenced the replica first) and no longer sets
+	// BLOODRAVEN_KEYRING_ROTATE. The path stays, unchanged, for an older
+	// operator during a rollback, and goes in the next minor release.
 	Rotate bool
 
 	// EncryptSystemTablespace asks the agent to run
@@ -223,6 +230,12 @@ type KeyringStatus struct {
 	LastEscrowAt    *time.Time `json:"lastEscrowAt,omitempty"`
 	LastError       string     `json:"lastError,omitempty"`
 
+	// RotateRequested, RotateDone and RotateError report the sidecar's own
+	// rotation (Rotate).
+	//
+	// Deprecated: an operator that rotates replicas itself (issue #393)
+	// reads none of them; they are kept for an older operator during a
+	// rollback and go in the next minor release.
 	RotateRequested bool   `json:"rotateRequested"`
 	RotateDone      bool   `json:"rotateDone"`
 	RotateError     string `json:"rotateError,omitempty"`

@@ -16,26 +16,29 @@ import (
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
-// Follower InnoDB master key creation (issue #175).
+// Follower InnoDB master key requests: creation (issue #175) and an admin
+// rotation of a replica's keyring (issue #393).
 //
 // The encryption reconciler never seals a site whose MySQL has no usable
 // InnoDB master key (innodbMasterKeyGate): a sealed keyring can never gain
 // one, and the first encrypted DDL would then fail. The primary's key is
 // its sidecar's to create. A follower's is created here, by the topology
-// manager, because creating it means lowering super_read_only for one
-// statement (ALTER INSTANCE ROTATE INNODB MASTER KEY is refused under
-// super_read_only=ON), and every other actor that lowers or depends on a
-// follower's fence (planned failover, ordered update, promotion, clone,
-// old-primary recovery) is an operator flow serialized by the
-// follower-mutation gate (beginFollowerMutation). Creating the key inside
-// that gate keeps it out of their way.
+// manager, and so is the new key of a replica an administrator rotates,
+// because both mean lowering super_read_only (ALTER INSTANCE ROTATE INNODB
+// MASTER KEY is refused under super_read_only=ON), and every other actor
+// that lowers or depends on a follower's fence (planned failover, ordered
+// update, promotion, clone, old-primary recovery) is an operator flow
+// serialized by the follower-mutation gate (beginFollowerMutation). Doing
+// it inside that gate keeps it out of their way.
 //
-// The reconciler publishes the full set of sites the gate holds on every
-// pass (SetFollowerMasterKeySites). Each poll, for each requested site the
-// manager observes as a reachable read-only follower that no other flow
-// owns, it runs mysql's EnsureFollowerInnoDBMasterKey inside the gate. That
-// reads the server's evidence first and does nothing when a key is
-// usable, so a request the reconciler has not withdrawn yet costs a read.
+// The reconciler publishes the full set of requests on every pass
+// (SetFollowerKeyRequests): one per site, to create a key or to rotate
+// away from a baseline. Each poll, for each requested site the manager
+// observes as a reachable read-only follower that no other flow owns, it
+// runs mysql's EnsureFollowerInnoDBMasterKey (creation) or starts a
+// rotation section (follower_key_rotation.go) inside the gate. Both read
+// the server's evidence first and do nothing when it is already done, so a
+// request the reconciler has not withdrawn yet costs a read.
 //
 // Key creation is maintenance, never failover work: it runs only on a
 // poll that observed exactly one healthy writable active site and no
@@ -45,26 +48,31 @@ import (
 // restores after it are detached and bounded by
 // mysql.FollowerFenceRestoreTimeout each. While the primary is healthy a
 // poll is therefore delayed by at most about 4 s (6 s when the pinned
-// restore fails and the fresh-connection retry hangs too).
+// restore fails and the fresh-connection retry hangs too). A rotation
+// starts under the same window and rule, but runs off the poll: it can
+// take seconds to minutes (follower_key_rotation.go).
 //
-// A fence that EnsureFollowerInnoDBMasterKey lifted and could not confirm
-// restored is an obligation, recorded before the follower-mutation gate is
-// released: every following poll sets super_read_only back ON on that
-// site and reads it back, inside the gate and before any key work, until
-// it is confirmed or the site has become the active primary (a promotion
-// owns its fence then). A restore that times out backs off
-// followerFenceRetryDelay. The obligation is in memory: an operator
-// restart forgets it, and the site keeps mysqld's own boot state for a
-// replica (read_only=ON, super_read_only=OFF), which its sidecar's safety
-// net fences at its next start.
+// A fence that was lifted and could not be confirmed restored is an
+// obligation, recorded before the follower-mutation gate is released:
+// every following poll sets super_read_only back ON on that site and
+// reads it back, inside the gate and before any key work, until it is
+// confirmed or the site has become the active primary (a promotion owns
+// its fence then). A restore that times out backs off
+// followerFenceRetryDelay. A rotation's obligation waits, read-only, while
+// the server still runs a rotation. The obligation is in memory, carried
+// to a manager that replaces this one in the process; after an operator
+// restart the follower fence audit (follower_fence_audit.go) finds the
+// fence down and raises it.
 //
 // A site's request is withdrawn synchronously before anything replaces
-// its pod directly (WithdrawFollowerMasterKey): a key created between the
-// roll guard's look at the running keyring and the Deployment write would
-// be lost with the pod.
+// its pod directly (WithdrawFollowerKey): a key created between the roll
+// guard's look at the running keyring and the Deployment write would be
+// lost with the pod. A rotation in flight is waited for, not aborted:
+// replacing the pod while MySQL re-wraps the tablespace keys is what must
+// not happen.
 
-// followerMasterKeyRetryDelay is how long a site whose key creation failed
-// waits before the next attempt.
+// followerMasterKeyRetryDelay is how long a site whose key creation or
+// rotation failed waits before the next attempt.
 const followerMasterKeyRetryDelay = 30 * time.Second
 
 // followerMasterKeyStatementTimeout bounds one key creation's evidence
@@ -80,6 +88,42 @@ const followerFenceRetryDelay = 10 * time.Second
 // is refused and retried.
 const followerMasterKeyWithdrawTimeout = 10 * time.Second
 
+// followerKeyKind is what a follower key request asks for.
+type followerKeyKind uint8
+
+const (
+	// followerKeyCreate: give a follower without a usable InnoDB master
+	// key one of its own (issue #175).
+	followerKeyCreate followerKeyKind = iota
+	// followerKeyRotate: rotate a replica's InnoDB master key for an
+	// admin rotation, away from the request's baseline (issue #393).
+	followerKeyRotate
+)
+
+func (k followerKeyKind) String() string {
+	if k == followerKeyRotate {
+		return "rotate"
+	}
+	return "create"
+}
+
+// followerKeyRequest is the encryption reconciler's request for one
+// site's InnoDB master key.
+type followerKeyRequest struct {
+	Site string
+	Kind followerKeyKind
+	// Baseline is a rotation's baseline: the InnoDB master key data_ids
+	// of the escrow the site was sealed against when the rotation was
+	// admitted (status.encryptionAtRest.sites[].rotationBaseline). A key
+	// of the server's own identity that is not in it proves the rotation.
+	Baseline []string
+}
+
+// sameFollowerKeyRequest reports whether a and b ask for the same thing.
+func sameFollowerKeyRequest(a, b followerKeyRequest) bool {
+	return a.Site == b.Site && a.Kind == b.Kind && slices.Equal(a.Baseline, b.Baseline)
+}
+
 // followerMasterKeyCreator is the optional checker method that creates a
 // follower's InnoDB master key. The production checker implements it;
 // fakes and the DST model need not, and such a site is skipped.
@@ -87,77 +131,158 @@ type followerMasterKeyCreator interface {
 	EnsureFollowerInnoDBMasterKey(ctx context.Context) (mysql.FollowerMasterKeyResult, error)
 }
 
-// owedFence is a fence a key creation lowered and could not confirm
-// restored: the server and the session (CONNECTION_ID) that lowered it,
-// whose statement may still be pending (mysql.FollowerMasterKeyResult).
+// owedFence is a fence a follower key section lowered (or found down) and
+// could not confirm restored: the server and the session (CONNECTION_ID)
+// that lowered it, whose statement may still be pending
+// (mysql.FollowerMasterKeyResult), and the kind of section. A rotation's
+// statement may still run on the server.
 type owedFence struct {
 	serverUUID string
 	sessionID  uint64
+	kind       followerKeyKind
 }
 
 // followerFenceRestorer is the optional checker method that settles an
-// owed fence after showing the lowering session gone. The production
-// checker implements it; fakes and the DST model fall back to a plain
-// set-and-read-back.
+// owed fence of a key creation after showing the lowering session gone.
+// The production checker implements it; fakes and the DST model fall back
+// to a plain set-and-read-back.
 type followerFenceRestorer interface {
 	RestoreFollowerFence(ctx context.Context, serverUUID string, sessionID uint64) error
+}
+
+// followerFencer is the optional checker method that raises a read-only
+// follower's fence unless a master key rotation runs on the server
+// (mysql's FenceReadOnlyFollower). The fence audit and a rotation's owed
+// fence need it; a checker without it is not audited, and a rotation's
+// owed fence falls back to a plain set-and-read-back.
+type followerFencer interface {
+	FenceReadOnlyFollower(ctx context.Context) (mysql.FollowerFenceResult, error)
+}
+
+// followerKeyInFlight is the follower key section admitted now.
+type followerKeyInFlight struct {
+	site string
+	kind followerKeyKind
+	// abort ends a rotation section's wait for the server, client side
+	// only (abortFollowerKeyRotation). Nil for a creation.
+	abort context.CancelCauseFunc
 }
 
 // followerMasterKeyState is the manager's follower key bookkeeping.
 // Protected by tm.mu.
 type followerMasterKeyState struct {
-	// requested is the sorted set the encryption reconciler last
-	// published.
-	requested []string
+	// requests is what the encryption reconciler last published, by site.
+	requests map[string]followerKeyRequest
 	// retryAt holds back a site whose last attempt failed.
 	retryAt map[string]time.Time
 	// lastError is each requested site's last failure, reported in the
 	// site's keyring status message.
 	lastError map[string]string
-	// fenceOwed holds the sites whose lifted super_read_only was not
-	// confirmed restored, and fenceRetryAt holds back one whose last
-	// restore timed out.
+	// fenceOwed holds the sites whose super_read_only was not confirmed
+	// restored after a key section, and fenceRetryAt holds back one whose
+	// last restore timed out.
 	fenceOwed    map[string]owedFence
 	fenceRetryAt map[string]time.Time
-	// creating is the site an admitted section is creating a key on now
-	// (WithdrawFollowerMasterKey waits for it), and lastAttempted the
-	// site of the last attempt: the next poll starts after it.
-	creating      string
+	// inFlight is the section admitted now, if any (WithdrawFollowerKey
+	// waits for it), and lastAttempted the site of the last attempt: the
+	// next poll starts after it.
+	inFlight      *followerKeyInFlight
 	lastAttempted string
+
+	// settled records, per rotation request, that its last check found
+	// the proof, no rotation running and super_read_only ON
+	// (FollowerKeyRotationSettled). Recomputed from the server by every
+	// check, never carried or persisted.
+	settled map[string]bool
+	// fenceRaised counts a site's consecutive rotations refused because
+	// the fence was raised again before they ran (ERROR 1290).
+	fenceRaised map[string]int
+	// reported is the proof each site's rotation was last logged and
+	// counted with, so a settled rotation is reported once.
+	reported map[string]string
+	// runRotation runs a rotation section; nil runs it on a goroutine of
+	// its own. DST runs it at a point of its schedule
+	// (SetFollowerKeyRotationRunnerForSim).
+	runRotation func(section func())
+
+	// auditRetryAt holds back a site whose fence audit repair failed.
+	auditRetryAt map[string]time.Time
+	// windowOpen is whether the last poll left room for follower key work
+	// (followerMasterKeyWindow), for the site's status message.
+	windowOpen bool
 }
 
-// SetFollowerMasterKeySites replaces the set of followers that need an
-// InnoDB master key before they can be sealed. Bookkeeping of a withdrawn
-// site is dropped; an owed fence is not (it is owed whatever the request).
-func (tm *TopologyManager) SetFollowerMasterKeySites(sites []string) {
+// SetFollowerKeyRequests replaces the follower key requests. Bookkeeping
+// of a withdrawn site, or one whose request changed, is dropped; an owed
+// fence is not (it is owed whatever the request). A rotate request for a
+// site supersedes a create request for it: rotating creates a key.
+func (tm *TopologyManager) SetFollowerKeyRequests(reqs []followerKeyRequest) {
 	if tm == nil {
 		return
 	}
-	cp := append([]string(nil), sites...)
-	sort.Strings(cp)
-	cp = slices.Compact(cp)
+	next := normalizeFollowerKeyRequests(reqs)
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	fk := &tm.followerMasterKey
-	fk.requested = cp
-	for site := range fk.retryAt {
-		if !slices.Contains(cp, site) {
-			delete(fk.retryAt, site)
+	for site, prev := range fk.requests {
+		if req, ok := next[site]; ok && sameFollowerKeyRequest(prev, req) {
+			continue
 		}
+		delete(fk.retryAt, site)
+		delete(fk.lastError, site)
+		delete(fk.settled, site)
+		delete(fk.fenceRaised, site)
 	}
-	for site := range fk.lastError {
-		if !slices.Contains(cp, site) {
-			delete(fk.lastError, site)
-		}
-	}
+	fk.requests = next
 }
 
-// FollowerMasterKeyError returns the last failure of site's key creation,
-// or "".
-func (tm *TopologyManager) FollowerMasterKeyError(site string) string {
+// normalizeFollowerKeyRequests keys reqs by site, a rotation superseding
+// a creation, and copies them.
+func normalizeFollowerKeyRequests(reqs []followerKeyRequest) map[string]followerKeyRequest {
+	out := make(map[string]followerKeyRequest, len(reqs))
+	for _, req := range reqs {
+		if req.Site == "" {
+			continue
+		}
+		if prev, ok := out[req.Site]; ok && prev.Kind == followerKeyRotate && req.Kind != followerKeyRotate {
+			continue
+		}
+		req.Baseline = slices.Clone(req.Baseline)
+		slices.Sort(req.Baseline)
+		out[req.Site] = req
+	}
+	return out
+}
+
+// followerKeyRequestedSitesLocked returns the requested sites, sorted.
+// Must hold tm.mu.
+func (tm *TopologyManager) followerKeyRequestedSitesLocked() []string {
+	sites := make([]string, 0, len(tm.followerMasterKey.requests))
+	for site := range tm.followerMasterKey.requests {
+		sites = append(sites, site)
+	}
+	sort.Strings(sites)
+	return sites
+}
+
+// FollowerKeyError returns the last failure of site's follower key
+// request, or "".
+func (tm *TopologyManager) FollowerKeyError(site string) string {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	return tm.followerMasterKey.lastError[site]
+}
+
+// followerKeyStatus is what a manager reports about a site's follower key
+// request, for the site's keyring status message.
+type followerKeyStatus struct {
+	// Running: the group's topology manager runs.
+	Running bool
+	// WindowOpen: its last poll left room for follower key work (one
+	// healthy writable primary, nothing pending).
+	WindowOpen bool
+	// LastError is the request's last failure ("" for none).
+	LastError string
 }
 
 // followerFenceOwed reports whether site's super_read_only is owed a
@@ -175,8 +300,17 @@ func (tm *TopologyManager) followerFenceOwed(site string) bool {
 // queued for one, or an old primary under recovery or divergence handling.
 // Must hold tm.mu.
 func (tm *TopologyManager) followerMasterKeyOwnedElsewhereLocked(name string) bool {
+	return name == tm.reclonePendingSite || tm.followerKeyOwnedElsewhereExceptRecloneLocked(name)
+}
+
+// followerKeyOwnedElsewhereExceptRecloneLocked is
+// followerMasterKeyOwnedElsewhereLocked without a queued reclone. A
+// rotation, once admitted, owns its site: a reclone queued afterwards waits
+// for it (clone admission refuses a rotating site), so the rotation must
+// not wait for the reclone. Must hold tm.mu.
+func (tm *TopologyManager) followerKeyOwnedElsewhereExceptRecloneLocked(name string) bool {
 	switch name {
-	case tm.activeSiteLocked(), tm.lastActiveSite, tm.promotedSite, tm.promotionAwaitingPoll, tm.reclonePendingSite:
+	case tm.activeSiteLocked(), tm.lastActiveSite, tm.promotedSite, tm.promotionAwaitingPoll:
 		return true
 	}
 	if name == tm.bootstrapRecipient && !bootstrapIdlePhase(tm.bootstrapPhase) {
@@ -191,31 +325,45 @@ func (tm *TopologyManager) followerMasterKeyOwnedElsewhereLocked(name string) bo
 	return tm.ownLoss[name] != nil
 }
 
-// followerMasterKeyTargetLocked returns the tracker of site when it is
-// still requested and this poll observed it as a reachable read-only
-// follower that no other flow owns, else nil. Must hold tm.mu.
-func (tm *TopologyManager) followerMasterKeyTargetLocked(name string) *siteTracker {
-	if !slices.Contains(tm.followerMasterKey.requested, name) {
-		return nil
+// followerKeyOwnedElsewhereLocked is the ownership test for req's kind.
+// Must hold tm.mu.
+func (tm *TopologyManager) followerKeyOwnedElsewhereLocked(req followerKeyRequest) bool {
+	if req.Kind == followerKeyRotate {
+		return tm.followerKeyOwnedElsewhereExceptRecloneLocked(req.Site)
+	}
+	return tm.followerMasterKeyOwnedElsewhereLocked(req.Site)
+}
+
+// followerMasterKeyTargetLocked returns the tracker of site and its
+// request when it is still requested and this poll observed it as a
+// reachable read-only follower that no other flow owns, else nil. Must
+// hold tm.mu.
+func (tm *TopologyManager) followerMasterKeyTargetLocked(name string) (*siteTracker, followerKeyRequest) {
+	req, ok := tm.followerMasterKey.requests[name]
+	if !ok {
+		return nil, followerKeyRequest{}
 	}
 	for i := range tm.sites {
 		s := &tm.sites[i]
 		if s.name != name {
 			continue
 		}
-		if s.state != state.StateReadOnly || s.probeFailed || tm.followerMasterKeyOwnedElsewhereLocked(name) {
-			return nil
+		if s.state != state.StateReadOnly || s.probeFailed || tm.followerKeyOwnedElsewhereLocked(req) {
+			return nil, followerKeyRequest{}
 		}
-		return s
+		return s, req
 	}
-	return nil
+	return nil, followerKeyRequest{}
 }
 
 // restoreOwedFollowerFences sets super_read_only back ON, and reads it
-// back, on every site whose fence a key creation lifted and could not
-// confirm restored. It runs before any other follower work of the poll, in
-// the follower-mutation gate. A site that has become the active primary
-// meanwhile is released from the obligation: its promotion owns its fence.
+// back, on every site whose fence a key section lifted (or found down) and
+// could not confirm restored. It runs before any other follower work of
+// the poll, in the follower-mutation gate. A site that has become the
+// active primary meanwhile is released from the obligation: its promotion
+// owns its fence. A rotation's obligation is not settled while the server
+// still runs a rotation: nothing is sent then (a fence write would wait
+// behind it for the global read lock), and the next poll looks again.
 func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 	tm.mu.Lock()
 	var owed []string
@@ -230,6 +378,10 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 			continue
 		}
 		if now.Before(tm.followerMasterKey.fenceRetryAt[site]) {
+			continue
+		}
+		if in := tm.followerMasterKey.inFlight; in != nil && in.site == site {
+			// The section in flight owns the site's fence.
 			continue
 		}
 		owed = append(owed, site)
@@ -257,20 +409,31 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 			release()
 			continue
 		}
+		fence := owedBy[name]
 		c, cancel := context.WithTimeout(ctx, mysql.FollowerFenceRestoreTimeout)
 		var err error
-		if restorer, ok := site.mysql.(followerFenceRestorer); ok {
-			// The lowering session is shown gone (or KILLed) first: a
-			// read back ON while its statement is still pending is not
-			// final.
-			fence := owedBy[name]
-			err = restorer.RestoreFollowerFence(c, fence.serverUUID, fence.sessionID)
-		} else {
-			err = confirmSuperReadOnly(c, site.mysql)
+		waiting := false
+		switch {
+		case fence.kind == followerKeyRotate:
+			waiting, err = restoreRotationFence(c, site.mysql)
+		default:
+			if restorer, ok := site.mysql.(followerFenceRestorer); ok {
+				// The lowering session is shown gone (or KILLed) first: a
+				// read back ON while its statement is still pending is not
+				// final.
+				err = restorer.RestoreFollowerFence(c, fence.serverUUID, fence.sessionID)
+			} else {
+				err = confirmSuperReadOnly(c, site.mysql)
+			}
 		}
 		timedOut := errors.Is(c.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 		cancel()
 		release()
+		if waiting {
+			tm.logger.Debug("follower super_read_only restore waits: a master key rotation still runs on the server",
+				"site", name, "fg", tm.cfg.Name)
+			continue
+		}
 		if err != nil {
 			if timedOut {
 				// A server that does not answer within the bound is not
@@ -283,16 +446,49 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 				tm.followerMasterKey.fenceRetryAt[name] = tm.clock.Now().Add(followerFenceRetryDelay)
 				tm.mu.Unlock()
 			}
-			tm.logger.Warn("follower super_read_only not restored after master key creation",
-				"site", name, "error", err, "fg", tm.cfg.Name)
+			if fence.kind == followerKeyRotate {
+				tm.logger.Warn("follower super_read_only not restored after master key rotation",
+					"site", name, "error", err, "fg", tm.cfg.Name)
+			} else {
+				tm.logger.Warn("follower super_read_only not restored after master key creation",
+					"site", name, "error", err, "fg", tm.cfg.Name)
+			}
 			continue
 		}
 		tm.mu.Lock()
 		delete(tm.followerMasterKey.fenceOwed, name)
 		delete(tm.followerMasterKey.fenceRetryAt, name)
 		tm.mu.Unlock()
-		tm.logger.Info("follower super_read_only restored after master key creation", "site", name, "fg", tm.cfg.Name)
+		if fence.kind == followerKeyRotate {
+			tm.logger.Info("follower super_read_only restored after master key rotation", "site", name, "fg", tm.cfg.Name)
+		} else {
+			tm.logger.Info("follower super_read_only restored after master key creation", "site", name, "fg", tm.cfg.Name)
+		}
 	}
+}
+
+// restoreRotationFence settles a rotation's owed fence on c: nothing while
+// a rotation runs on the server (waiting), else super_read_only ON and
+// read back. A server that reads read_only=OFF is not written: it is not
+// a follower now, and the obligation stays until it is one again or the
+// site is promoted (restoreOwedFollowerFences drops it then).
+func restoreRotationFence(ctx context.Context, c mysql.Checker) (waiting bool, err error) {
+	fencer, ok := c.(followerFencer)
+	if !ok {
+		return false, confirmSuperReadOnly(ctx, c)
+	}
+	res, err := fencer.FenceReadOnlyFollower(ctx)
+	switch {
+	case err != nil:
+		return false, err
+	case res.RotationRunning:
+		return true, nil
+	case !res.ReadOnly:
+		return false, errors.New("the server reads read_only=OFF; not fencing it")
+	case !res.Fenced():
+		return false, errors.New("super_read_only not confirmed ON")
+	}
+	return false, nil
 }
 
 // confirmSuperReadOnly sets super_read_only ON on one pinned connection and
@@ -316,12 +512,12 @@ func confirmSuperReadOnly(ctx context.Context, c mysql.Checker) error {
 	return nil
 }
 
-// followerMasterKeyWindow reports whether this poll leaves room for key
-// creation: exactly one site observed writable, healthy (its last probe
-// answered, no failure counted) and the recorded active site, and no
-// failover, split-brain, fence, re-assert or old-primary recovery in
-// progress. action is this poll's cross-site evaluation and reasserted
-// whether it re-asserted the primary.
+// followerMasterKeyWindow reports whether this poll leaves room for
+// follower key work and the fence audit: exactly one site observed
+// writable, healthy (its last probe answered, no failure counted) and the
+// recorded active site, and no failover, split-brain, fence, re-assert or
+// old-primary recovery in progress. action is this poll's cross-site
+// evaluation and reasserted whether it re-asserted the primary.
 func (tm *TopologyManager) followerMasterKeyWindow(action state.CrossSiteAction, reasserted bool) bool {
 	if reasserted || action.SplitBrain || len(action.PromotionCandidates) > 0 || len(action.FenceSites) > 0 {
 		return false
@@ -366,32 +562,43 @@ func (tm *TopologyManager) followerMasterKeyWindow(action state.CrossSiteAction,
 	return true
 }
 
-// ensureFollowerMasterKeys gives one requested follower an InnoDB master
-// key, in one admitted follower-mutation section, when the poll leaves
-// room for it (followerMasterKeyWindow). Requests are taken in turn after
-// the last attempted site. A site is skipped while it is not a reachable
-// read-only follower, while another flow owns it, while its fence is owed
-// a restore, during its retry delay, and when its checker cannot create
-// keys.
+// ensureFollowerMasterKeys serves one follower key request, in one
+// admitted follower-mutation section, when the poll leaves room for it
+// (followerMasterKeyWindow) and no section is in flight. Requests are
+// taken in turn after the last attempted site. A site is skipped while it
+// is not a reachable read-only follower, while another flow owns it, while
+// its fence is owed a restore, during its retry delay, and when its
+// checker cannot serve the request. A creation runs in the poll; a
+// rotation is started and runs off it (startFollowerKeyRotation).
 func (tm *TopologyManager) ensureFollowerMasterKeys(ctx context.Context, action state.CrossSiteAction, reasserted bool) {
-	if !tm.followerMasterKeyWindow(action, reasserted) {
+	tm.abortRotationOfUnreachableSite()
+	open := tm.followerMasterKeyWindow(action, reasserted)
+	tm.mu.Lock()
+	tm.followerMasterKey.windowOpen = open
+	tm.mu.Unlock()
+	if !open {
 		return
 	}
 	tm.mu.RLock()
-	requested := append([]string(nil), tm.followerMasterKey.requested...)
+	busy := tm.followerMasterKey.inFlight != nil
+	requested := tm.followerKeyRequestedSitesLocked()
 	if i := slices.Index(requested, tm.followerMasterKey.lastAttempted); i >= 0 {
 		requested = append(requested[i+1:], requested[:i+1]...)
 	}
 	tm.mu.RUnlock()
+	if busy {
+		// One key section at a time: a rotation runs off the poll.
+		return
+	}
 
 	for _, name := range requested {
 		now := tm.clock.Now()
 		tm.mu.RLock()
 		_, owed := tm.followerMasterKey.fenceOwed[name]
 		waiting := now.Before(tm.followerMasterKey.retryAt[name])
-		eligible := tm.followerMasterKeyTargetLocked(name) != nil
+		target, _ := tm.followerMasterKeyTargetLocked(name)
 		tm.mu.RUnlock()
-		if owed || waiting || !eligible {
+		if owed || waiting || target == nil {
 			continue
 		}
 
@@ -402,27 +609,55 @@ func (tm *TopologyManager) ensureFollowerMasterKeys(ctx context.Context, action 
 		}
 		// Decided again inside the gate: nothing that changes ownership
 		// can have been admitted since, but this poll's own steps can,
-		// and a withdrawal (WithdrawFollowerMasterKey) can have removed
-		// the request. creating is set with that decision, under the same
+		// and a withdrawal (WithdrawFollowerKey) can have removed the
+		// request. inFlight is set with that decision, under the same
 		// lock, so a withdrawal either sees it or the site is skipped.
 		tm.mu.Lock()
-		site := tm.followerMasterKeyTargetLocked(name)
-		var creator followerMasterKeyCreator
+		site, req := tm.followerMasterKeyTargetLocked(name)
+		var (
+			creator   followerMasterKeyCreator
+			rotator   followerKeyRotator
+			rotation  *followerKeyRotationSection
+			unblocked bool
+		)
 		if site != nil {
-			var ok bool
-			if creator, ok = site.mysql.(followerMasterKeyCreator); ok {
-				tm.followerMasterKey.creating = name
-				tm.followerMasterKey.lastAttempted = name
+			switch req.Kind {
+			case followerKeyRotate:
+				// The rotation target can never be promoted while the
+				// section runs, so its fence restore can never land on a
+				// primary.
+				unblocked = !tm.keyringRotationBlockedLocked(name)
+				if r, ok := site.mysql.(followerKeyRotator); ok && !unblocked {
+					rotator = r
+					rotation = tm.beginFollowerKeyRotationLocked(ctx, name)
+					tm.followerMasterKey.lastAttempted = name
+				}
+			default:
+				if c, ok := site.mysql.(followerMasterKeyCreator); ok {
+					creator = c
+					tm.followerMasterKey.inFlight = &followerKeyInFlight{site: name, kind: followerKeyCreate}
+					tm.followerMasterKey.lastAttempted = name
+				}
 			}
 		}
 		tm.mu.Unlock()
-		if site == nil {
+		switch {
+		case site == nil:
 			release()
 			continue
-		}
-		if creator == nil {
+		case unblocked:
 			release()
-			tm.logger.Debug("site's checker cannot create an innodb master key; skipping", "site", name, "fg", tm.cfg.Name)
+			tm.logger.Debug("rotation target is not promotion-blocked; not rotating it", "site", name, "fg", tm.cfg.Name)
+			continue
+		case rotator != nil:
+			// The section owns the gate entry from here and releases it
+			// when it ends.
+			tm.startFollowerKeyRotation(rotation, req, rotator, release)
+			return
+		case creator == nil:
+			release()
+			tm.logger.Debug("site's checker cannot serve its follower key request; skipping",
+				"site", name, "kind", req.Kind.String(), "fg", tm.cfg.Name)
 			continue
 		}
 		c, cancel := context.WithTimeout(ctx, followerMasterKeyStatementTimeout)
@@ -437,7 +672,7 @@ func (tm *TopologyManager) ensureFollowerMasterKeys(ctx context.Context, action 
 }
 
 // recordFollowerMasterKeyOutcome logs, counts and remembers one key
-// creation attempt on site, and ends it (creating).
+// creation attempt on site, and ends it (inFlight).
 func (tm *TopologyManager) recordFollowerMasterKeyOutcome(name string, res mysql.FollowerMasterKeyResult, err error) {
 	ns, group := tm.cfg.Namespace, tm.cfg.Name
 	fenceLost := errors.Is(err, mysql.ErrFenceNotRestored)
@@ -445,14 +680,14 @@ func (tm *TopologyManager) recordFollowerMasterKeyOutcome(name string, res mysql
 
 	tm.mu.Lock()
 	fk := &tm.followerMasterKey
-	if fk.creating == name {
-		fk.creating = ""
+	if fk.inFlight != nil && fk.inFlight.site == name {
+		fk.inFlight = nil
 	}
 	if fenceLost {
 		if fk.fenceOwed == nil {
 			fk.fenceOwed = make(map[string]owedFence)
 		}
-		fk.fenceOwed[name] = owedFence{serverUUID: res.ServerUUID, sessionID: res.SessionID}
+		fk.fenceOwed[name] = owedFence{serverUUID: res.ServerUUID, sessionID: res.SessionID, kind: followerKeyCreate}
 	}
 	if keyFailed {
 		if fk.retryAt == nil {
@@ -483,21 +718,37 @@ func (tm *TopologyManager) recordFollowerMasterKeyOutcome(name string, res mysql
 	}
 }
 
-// withdrawFollowerMasterKey removes site from the requested set and waits
-// until no admitted section can be creating its key: one already creating
-// it (creating) or, while it was requested, one about to. A section
-// admitted afterwards re-checks the request inside the gate and skips it.
-func (tm *TopologyManager) withdrawFollowerMasterKey(ctx context.Context, site string) error {
+// withdrawFollowerKey removes site's request and waits until no admitted
+// section can be serving it: one already serving it (inFlight) or, while
+// it was requested, one about to. A section admitted afterwards re-checks
+// the request inside the gate and skips it. A rotation in flight is not
+// aborted: the wait is ctx's, and when ctx ends first the caller must not
+// replace the pod. A rotation's owed fence refuses at once: the server may
+// still be re-wrapping its tablespace keys.
+func (tm *TopologyManager) withdrawFollowerKey(ctx context.Context, site string) error {
 	tm.mu.Lock()
 	fk := &tm.followerMasterKey
-	wasRequested := slices.Contains(fk.requested, site)
+	_, wasRequested := fk.requests[site]
 	if wasRequested {
-		fk.requested = slices.DeleteFunc(slices.Clone(fk.requested), func(s string) bool { return s == site })
+		next := make(map[string]followerKeyRequest, len(fk.requests))
+		for s, req := range fk.requests {
+			if s != site {
+				next[s] = req
+			}
+		}
+		fk.requests = next
 		delete(fk.retryAt, site)
 		delete(fk.lastError, site)
+		delete(fk.settled, site)
+		delete(fk.fenceRaised, site)
 	}
-	inFlight := fk.creating == site
+	inFlight := fk.inFlight != nil && fk.inFlight.site == site
+	fence, owed := fk.fenceOwed[site]
+	rotationOwed := owed && fence.kind == followerKeyRotate
 	tm.mu.Unlock()
+	if rotationOwed {
+		return fmt.Errorf("a keyring rotation of %s may still run on its server; waiting for it to end", site)
+	}
 	if !wasRequested && !inFlight {
 		return nil
 	}
@@ -506,83 +757,101 @@ func (tm *TopologyManager) withdrawFollowerMasterKey(ctx context.Context, site s
 	return tm.admitTopologyHandoff(ctx, func() {})
 }
 
-// SetFollowerMasterKeySites publishes the followers of nn that need an
-// InnoDB master key (see TopologyManager.SetFollowerMasterKeySites). The
-// set is kept per group, so a manager started or replaced later receives
-// it before its Run (registerManagerWith).
-func (r *TopologyManagerRunner) SetFollowerMasterKeySites(nn types.NamespacedName, sites []string) {
+// followerKeyActiveLocked reports whether site has a follower key request,
+// a section in flight, or a rotation's fence owed. Must hold tm.mu.
+func (tm *TopologyManager) followerKeyActiveLocked(site string) bool {
+	fk := &tm.followerMasterKey
+	if _, requested := fk.requests[site]; requested || (fk.inFlight != nil && fk.inFlight.site == site) {
+		return true
+	}
+	fence, owed := fk.fenceOwed[site]
+	return owed && fence.kind == followerKeyRotate
+}
+
+// SetFollowerKeyRequests publishes nn's follower key requests (see
+// TopologyManager.SetFollowerKeyRequests). They are kept per group, so a
+// manager started or replaced later receives them before its Run
+// (registerManagerWith).
+func (r *TopologyManagerRunner) SetFollowerKeyRequests(nn types.NamespacedName, reqs []followerKeyRequest) {
 	if r == nil {
 		return
 	}
-	cp := append([]string(nil), sites...)
+	cp := make([]followerKeyRequest, 0, len(reqs))
+	for _, req := range reqs {
+		req.Baseline = slices.Clone(req.Baseline)
+		cp = append(cp, req)
+	}
 	r.mu.Lock()
 	if len(cp) == 0 {
-		delete(r.followerMasterKeySites, nn)
+		delete(r.followerKeyRequests, nn)
 	} else {
-		if r.followerMasterKeySites == nil {
-			r.followerMasterKeySites = make(map[types.NamespacedName][]string)
+		if r.followerKeyRequests == nil {
+			r.followerKeyRequests = make(map[types.NamespacedName][]followerKeyRequest)
 		}
-		r.followerMasterKeySites[nn] = cp
+		r.followerKeyRequests[nn] = cp
 	}
 	mt := r.managers[nn]
 	r.mu.Unlock()
 	if mt != nil {
-		mt.tm.SetFollowerMasterKeySites(cp)
+		mt.tm.SetFollowerKeyRequests(cp)
 	}
 }
 
-// WithdrawFollowerMasterKey withdraws site's follower key request from
-// every manager of nn, current and retiring, and returns once none of
-// them can be creating its key. The reconciler calls it before a direct
-// Deployment write that replaces a pod running the writable keyring, so
-// that a key is never created between the roll guard's look at the running
-// keyring and the write. The encryption reconciler requests the site again
-// only once its Deployment is ready on the new template. An error (ctx
-// ended first) means a creation may still be running: the caller must not
-// replace the pod.
-func (r *TopologyManagerRunner) WithdrawFollowerMasterKey(ctx context.Context, nn types.NamespacedName, site string) error {
+// WithdrawFollowerKey withdraws site's follower key request from every
+// manager of nn, current and retiring, and returns once none of them can
+// be serving it. The reconciler calls it before a direct Deployment write
+// that replaces a pod running the writable keyring, so that a key is never
+// stored between the roll guard's look at the running keyring and the
+// write, and a pod is never replaced while its rotation runs. The
+// encryption reconciler requests the site again only once its Deployment
+// is ready on the new template. An error (ctx ended first, or a rotation
+// may still run on the server) means the caller must not replace the pod.
+func (r *TopologyManagerRunner) WithdrawFollowerKey(ctx context.Context, nn types.NamespacedName, site string) error {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
-	if sites, ok := r.followerMasterKeySites[nn]; ok {
-		kept := slices.DeleteFunc(slices.Clone(sites), func(s string) bool { return s == site })
+	if reqs, ok := r.followerKeyRequests[nn]; ok {
+		kept := slices.DeleteFunc(slices.Clone(reqs), func(req followerKeyRequest) bool { return req.Site == site })
 		if len(kept) == 0 {
-			delete(r.followerMasterKeySites, nn)
+			delete(r.followerKeyRequests, nn)
 		} else {
-			r.followerMasterKeySites[nn] = kept
+			r.followerKeyRequests[nn] = kept
 		}
 	}
-	var managers []*managedTopology
-	if mt := r.managers[nn]; mt != nil {
-		managers = append(managers, mt)
-	}
-	managers = append(managers, r.retiring[nn]...)
+	managers := r.groupManagersLocked(nn)
 	r.mu.Unlock()
 	for _, mt := range managers {
-		if err := mt.tm.withdrawFollowerMasterKey(ctx, site); err != nil {
-			return fmt.Errorf("waiting for the InnoDB master key creation on %s to finish: %w", site, err)
+		if err := mt.tm.withdrawFollowerKey(ctx, site); err != nil {
+			return fmt.Errorf("waiting for the InnoDB master key work on %s to finish: %w", site, err)
 		}
 	}
 	return nil
 }
 
-// FollowerMasterKeyActive reports whether a manager of nn, current or
-// retiring, has site's key creation requested or in flight.
-func (r *TopologyManagerRunner) FollowerMasterKeyActive(nn types.NamespacedName, site string) bool {
-	if r == nil {
-		return false
-	}
-	r.mu.RLock()
+// groupManagersLocked returns nn's current manager and its retiring ones.
+// Must hold r.mu.
+func (r *TopologyManagerRunner) groupManagersLocked(nn types.NamespacedName) []*managedTopology {
 	var managers []*managedTopology
 	if mt := r.managers[nn]; mt != nil {
 		managers = append(managers, mt)
 	}
-	managers = append(managers, r.retiring[nn]...)
+	return append(managers, r.retiring[nn]...)
+}
+
+// FollowerKeyActive reports whether a manager of nn, current or retiring,
+// has a follower key request for site, a section serving it, or a
+// rotation's fence owed on it.
+func (r *TopologyManagerRunner) FollowerKeyActive(nn types.NamespacedName, site string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	managers := r.groupManagersLocked(nn)
 	r.mu.RUnlock()
 	for _, mt := range managers {
 		mt.tm.mu.RLock()
-		active := slices.Contains(mt.tm.followerMasterKey.requested, site) || mt.tm.followerMasterKey.creating == site
+		active := mt.tm.followerKeyActiveLocked(site)
 		mt.tm.mu.RUnlock()
 		if active {
 			return true
@@ -591,15 +860,22 @@ func (r *TopologyManagerRunner) FollowerMasterKeyActive(nn types.NamespacedName,
 	return false
 }
 
-// FollowerMasterKeyState reports whether nn has a running topology manager
-// and, if so, the last failure of site's key creation ("" for none).
-func (r *TopologyManagerRunner) FollowerMasterKeyState(nn types.NamespacedName, site string) (running bool, lastErr string) {
+// FollowerKeyState reports whether nn has a running topology manager and,
+// if so, whether its last poll left room for follower key work and the
+// last failure of site's follower key request.
+func (r *TopologyManagerRunner) FollowerKeyState(nn types.NamespacedName, site string) followerKeyStatus {
 	if r == nil {
-		return false, ""
+		return followerKeyStatus{}
 	}
 	mt := r.registered(nn)
 	if mt == nil {
-		return false, ""
+		return followerKeyStatus{}
 	}
-	return true, mt.tm.FollowerMasterKeyError(site)
+	mt.tm.mu.RLock()
+	defer mt.tm.mu.RUnlock()
+	return followerKeyStatus{
+		Running:    true,
+		WindowOpen: mt.tm.followerMasterKey.windowOpen,
+		LastError:  mt.tm.followerMasterKey.lastError[site],
+	}
 }

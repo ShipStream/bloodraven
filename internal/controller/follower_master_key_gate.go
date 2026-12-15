@@ -1,11 +1,13 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -15,19 +17,47 @@ import (
 // keyringPass carries what one encryption reconcile pass learns across its
 // sites.
 type keyringPass struct {
-	// followerKeySites are the sites other than the active primary that
-	// the seal gate holds for a missing InnoDB master key. The topology
-	// manager creates their keys (SetFollowerMasterKeySites).
-	followerKeySites []string
+	// followerKeyRequests are the follower InnoDB master key requests of
+	// the pass: sites other than the active primary that the seal gate
+	// holds for a missing key, and replicas whose admin rotation is not
+	// proven settled yet. The topology manager serves them
+	// (SetFollowerKeyRequests).
+	followerKeyRequests []followerKeyRequest
 }
 
 // requestFollowerKey asks the topology manager to create site's InnoDB
-// master key. Nil-safe (tests drive single sites without a pass).
+// master key. A rotation requested for the site wins: rotating creates a
+// key. Nil-safe (tests drive single sites without a pass).
 func (p *keyringPass) requestFollowerKey(site string) {
-	if p == nil || slices.Contains(p.followerKeySites, site) {
+	if p == nil || slices.ContainsFunc(p.followerKeyRequests, func(r followerKeyRequest) bool { return r.Site == site }) {
 		return
 	}
-	p.followerKeySites = append(p.followerKeySites, site)
+	p.followerKeyRequests = append(p.followerKeyRequests, followerKeyRequest{Site: site, Kind: followerKeyCreate})
+}
+
+// requestFollowerRotation asks the topology manager to rotate site's
+// InnoDB master key away from baseline. It supersedes a creation request
+// for the site. Nil-safe.
+func (p *keyringPass) requestFollowerRotation(site string, baseline []string) {
+	if p == nil {
+		return
+	}
+	req := followerKeyRequest{Site: site, Kind: followerKeyRotate, Baseline: slices.Clone(baseline)}
+	for i := range p.followerKeyRequests {
+		if p.followerKeyRequests[i].Site == site {
+			p.followerKeyRequests[i] = req
+			return
+		}
+	}
+	p.followerKeyRequests = append(p.followerKeyRequests, req)
+}
+
+// dropFollowerKey withdraws the pass's request for site. Nil-safe.
+func (p *keyringPass) dropFollowerKey(site string) {
+	if p == nil {
+		return
+	}
+	p.followerKeyRequests = slices.DeleteFunc(p.followerKeyRequests, func(r followerKeyRequest) bool { return r.Site == site })
 }
 
 // masterKeyGateMarker is the fixed part of the message of a site the seal
@@ -98,17 +128,108 @@ func (r *MysqlFailoverGroupReconciler) followerKeyRequestState(fg *v1beta1.Mysql
 	if r.Runner == nil {
 		return "the operator creates it on this follower"
 	}
-	running, lastErr := r.Runner.FollowerMasterKeyState(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, site)
+	st := r.Runner.FollowerKeyState(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, site)
 	switch {
-	case !running:
+	case !st.Running:
 		return "the operator creates it on this follower once the group's topology manager runs"
-	case lastErr != "":
-		if len(lastErr) > maxSidecarErrorInStatus {
-			lastErr = lastErr[:maxSidecarErrorInStatus] + "…"
-		}
-		return "the operator's last attempt to create it on this follower failed: " + lastErr + "; retrying"
+	case st.LastError != "":
+		return "the operator's last attempt to create it on this follower failed: " + truncateStatusError(st.LastError) + "; retrying"
 	}
 	return "the operator is creating it on this follower"
+}
+
+// FollowerRotationWaitMarker is the message of a rotating replica whose
+// new InnoDB master key the operator has not rotated (or proven) yet.
+const FollowerRotationWaitMarker = "waiting for the operator to rotate the replica's InnoDB master key"
+
+// FollowerRotationHealthyPrimaryNote is added while the group's topology
+// manager leaves no room for follower key work: it rotates a replica only
+// while exactly one healthy primary serves and no failover, re-assert or
+// recovery is pending.
+const FollowerRotationHealthyPrimaryNote = "the operator rotates replicas only while the primary is healthy"
+
+// followerRotationSettledWaitMarker is the message of a rotating replica
+// whose new key is escrowed while the operator has not yet seen the
+// rotation end on the server (FollowerKeyRotationSettled).
+const followerRotationSettledWaitMarker = "the new master key is escrowed; waiting for MySQL to finish re-wrapping the tablespace keys"
+
+// followerRotationRequestState is the message of a rotating replica that
+// waits for the operator's rotation, as the group's topology manager last
+// reported it: lead, then why the manager cannot serve it now and its
+// last failure.
+func (r *MysqlFailoverGroupReconciler) followerRotationRequestState(fg *v1beta1.MysqlFailoverGroup, site, lead string) string {
+	msg := lead
+	if r.Runner == nil {
+		return msg
+	}
+	st := r.Runner.FollowerKeyState(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, site)
+	switch {
+	case !st.Running:
+		msg += " (once the group's topology manager runs)"
+	case !st.WindowOpen:
+		msg += " (" + FollowerRotationHealthyPrimaryNote + ")"
+	}
+	if st.LastError != "" {
+		msg += "; the last attempt failed: " + truncateStatusError(st.LastError) + "; retrying"
+	}
+	return msg
+}
+
+// followerRotationSettled reports whether the group's topology manager has
+// settled site's rotation (Runner.FollowerKeyRotationSettled). False
+// without a runner or a running manager: a rotation is never sealed
+// without a manager's check of the server.
+func (r *MysqlFailoverGroupReconciler) followerRotationSettled(fg *v1beta1.MysqlFailoverGroup, site string) bool {
+	return r.Runner != nil && r.Runner.FollowerKeyRotationSettled(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}, site)
+}
+
+// rotationRefusedEscrowUnreadable defers a rotation whose baseline cannot
+// be read; the request is kept and retried.
+const rotationRefusedEscrowUnreadable = "the escrow it would rotate from cannot be read"
+
+// readRotationBaseline reads a rotation's baseline from the escrow Secret
+// secret: the InnoDB master key data_ids its keyring document holds.
+// readable is false when the Secret is missing or does not hold a keyring
+// document; err is a failed read. Each escrow version is an immutable
+// Secret, so the cached read is the stored one.
+func (r *MysqlFailoverGroupReconciler) readRotationBaseline(ctx context.Context, namespace, secret string) (b *v1beta1.KeyringRotationBaseline, readable bool, err error) {
+	if secret == "" {
+		return nil, false, nil
+	}
+	var sec corev1.Secret
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secret}, &sec); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("get escrow secret %s: %w", secret, err)
+	}
+	ids, ok := mysql.KeyringDocumentInnoDBKeys(sec.Data[v1beta1.KeyringDataFileName])
+	if !ok {
+		return nil, false, nil
+	}
+	slices.Sort(ids)
+	return &v1beta1.KeyringRotationBaseline{EscrowSecret: secret, InnoDBKeys: slices.Compact(ids)}, true, nil
+}
+
+// rotationProof returns the InnoDB master keys of escrowed, a keyring
+// document, that prove a rotation from baseline: named for serverUUID and
+// not in the baseline. A sidecar that predates reporting the server's
+// identity (serverUUID empty) is judged on any InnoDB master key outside
+// the baseline. Bytes that are not a keyring document prove nothing.
+func rotationProof(escrowed []byte, serverUUID string, baseline *v1beta1.KeyringRotationBaseline) []string {
+	ids, ok := mysql.KeyringDocumentInnoDBKeys(escrowed)
+	if !ok || baseline == nil {
+		return nil
+	}
+	return mysql.InnoDBMasterKeysNotIn(ids, serverUUID, baseline.InnoDBKeys)
+}
+
+// truncateStatusError caps an error copied into a status message.
+func truncateStatusError(s string) string {
+	if len(s) > maxSidecarErrorInStatus {
+		return s[:maxSidecarErrorInStatus] + "…"
+	}
+	return s
 }
 
 // sealedMissingMasterKeyNote is appended to the message of a Sealed site

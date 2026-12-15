@@ -749,12 +749,14 @@ func DeleteKeyringSiteMetrics(namespace, group, site string) {
 	KeyringEscrowVersion.DeletePartialMatch(labels)
 	KeyringInnoDBMasterKeyMissing.DeletePartialMatch(labels)
 	KeyringInnoDBMasterKeyCreationsTotal.DeletePartialMatch(labels)
+	deleteFollowerKeySiteMetrics(labels)
 	EncryptionCoverageGaps.DeletePartialMatch(labels)
 	EncryptionCoverageFlag.DeletePartialMatch(labels)
 }
 
 // Register registers all metrics with the given registerer.
 func Register(reg prometheus.Registerer) {
+	registerFollowerKeyMetrics(reg)
 	reg.MustRegister(PollLatency, StateTransitions, TaintOperations, WSClientCount, DNSFlipCount, FailoversTotal, FailoverCatchUpRefusalsTotal,
 		PlannedFailoversTotal, PlannedFailoverDurationSeconds, PlannedFailoverLagWaitSeconds,
 		PlannedFailoverOutcomesTotal, PlannedFailoverAdmissionWaitSeconds, PlannedFailoverWritePauseSeconds,

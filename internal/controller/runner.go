@@ -220,11 +220,12 @@ type TopologyManagerRunner struct {
 	// registration. Taken before mu. See ReserveKeyringRotation.
 	reservationMu        sync.Mutex
 	rotationReservations map[types.NamespacedName][]string
-	// followerMasterKeySites is each group's set of followers the
-	// encryption reconciler holds unsealed for a missing InnoDB master key
-	// (SetFollowerMasterKeySites), handed to every manager the group
-	// starts. Guarded by mu; removed when the group is deleted.
-	followerMasterKeySites map[types.NamespacedName][]string
+	// followerKeyRequests is each group's follower InnoDB master key
+	// requests from the encryption reconciler (SetFollowerKeyRequests):
+	// followers it holds unsealed for a missing key, and replicas it
+	// rotates. Handed to every manager the group starts. Guarded by mu;
+	// removed when the group is deleted.
+	followerKeyRequests map[types.NamespacedName][]followerKeyRequest
 	// startFailures tracks groups whose topology manager failed to start,
 	// and lastStartWarning when each was last warned about; both drive the
 	// rate-limited TopologyManagerStartFailed Event. Guarded by mu.
@@ -873,9 +874,9 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			delete(r.retiredTopologyState, nn)
 		}
 	}
-	for nn := range r.followerMasterKeySites {
+	for nn := range r.followerKeyRequests {
 		if _, ok := seen[nn]; !ok {
-			delete(r.followerMasterKeySites, nn)
+			delete(r.followerKeyRequests, nn)
 		}
 	}
 	for nn := range r.plannedClaims {
@@ -1514,6 +1515,9 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 	if carryFrom != nil {
 		tm.carryOwnLossReports(carryFrom.tm)
 		ownLossAnnounced, eventAnnouncedSeq = carryFrom.eventAnnouncedCopy()
+		// The follower fences it owes, among them a keyring rotation it
+		// aborted when it retired: the server may still be rotating.
+		tm.carryFollowerKeyFences(carryFrom.tm)
 	}
 	// A clone failure that still stands keeps standing: a manager replaced
 	// in this process hands over its own (newer than the status read
@@ -2159,6 +2163,10 @@ func (r *TopologyManagerRunner) retireManagerLocked(nn types.NamespacedName, mt 
 	}
 	if mt.tm != nil {
 		mt.tm.retire()
+		// A keyring rotation section ends its wait at once (client side:
+		// the server keeps rotating) and owes the fence, so it never holds
+		// the replacement's emergency promotion through RetiringBusy.
+		mt.tm.abortFollowerKeyRotation(errRotationManagerRetired)
 	}
 	if r.managers[nn] == mt {
 		delete(r.managers, nn)
@@ -2306,7 +2314,7 @@ func (r *TopologyManagerRunner) registerManagerWith(nn types.NamespacedName, vie
 		}
 	}
 	WireRegisteredManager(mt.tm, w)
-	mt.tm.SetFollowerMasterKeySites(r.followerMasterKeySites[nn])
+	mt.tm.SetFollowerKeyRequests(r.followerKeyRequests[nn])
 	r.managers[nn] = mt
 	delete(r.retiredTopologyState, nn)
 }

@@ -336,6 +336,33 @@ type SiteEncryptionStatus struct {
 	// live MySQL instance.
 	// +optional
 	Coverage *SiteEncryptionCoverage `json:"coverage,omitempty"`
+
+	// RotationBaseline is what an admin keyring rotation of this site
+	// started from. Set when the rotation is admitted, kept through
+	// Escrowed and any return to Unsealed, cleared when the site is
+	// Sealed again. The rotation is proven by an InnoDB master key of the
+	// site's own server that is not in it.
+	// +optional
+	RotationBaseline *KeyringRotationBaseline `json:"rotationBaseline,omitempty"`
+}
+
+// KeyringRotationBaseline is what an admin rotation of a site started
+// from: the InnoDB master key data_ids of the escrow the site was sealed
+// against when the rotation was admitted.
+type KeyringRotationBaseline struct {
+	// EscrowSecret is the escrow Secret the keys were read from.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	EscrowSecret string `json:"escrowSecret"`
+
+	// InnoDBKeys are the InnoDB master key data_ids
+	// (INNODBKey-<server_uuid>-<id>) that escrow held.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=4096
+	// +kubebuilder:validation:items:MaxLength=128
+	InnoDBKeys []string `json:"innodbKeys,omitempty"`
 }
 
 // SiteEncryptionCoverage is what the operator actually observed on the

@@ -1,0 +1,476 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
+)
+
+// The encryption reconciler's side of an admin rotation of a replica run
+// by the operator (issue #393): the baseline, the proof, settlement, the
+// request's consumption and the seal.
+
+// rotatedEscrowDoc is the replica's keyring after a rotation from
+// testEscrowDoc: a new InnoDB master key of its own identity.
+var rotatedEscrowDoc = keyringDoc("MySQLReplicationKey_"+rotationTestUUID, rotationTestKey(1), rotationTestKey(2))
+
+// rotationLive is the replica's sidecar view of keyring raw.
+func rotationLive(raw []byte, readOnly bool) *internalmysql.KeyringStatus {
+	s := liveKeyring(keyringDigest(raw), readOnly)
+	s.ServerUUID = rotationTestUUID
+	s.InnoDBMasterKeyReported, s.InnoDBMasterKey = true, new(true)
+	return s
+}
+
+// rotationFixture is a group whose dc2 replica is being rotated, its
+// reconciler, client and topology manager.
+type rotationFixture struct {
+	t     *testing.T
+	fg    *v1beta1.MysqlFailoverGroup
+	r     *MysqlFailoverGroupReconciler
+	c     client.Client
+	tm    *TopologyManager
+	store *keyringEscrowStore
+}
+
+func newRotationFixture(t *testing.T) *rotationFixture {
+	t.Helper()
+	fg := sealedGroupWithActive("dc1")
+	fg.Annotations = map[string]string{v1beta1.RotateKeyringAnnotation: "dc2"}
+	r, c := encReconciler(t, scriptedKeyring(nil), fg)
+	f := &rotationFixture{t: t, fg: fg, r: r, c: c, store: &keyringEscrowStore{client: c, scheme: c.Scheme()}}
+	seedEscrow(t, c, fg)
+	f.tm = rotationRunner(r, c)
+	return f
+}
+
+func (f *rotationFixture) pass() {
+	f.t.Helper()
+	if _, err := f.r.reconcileEncryptionAtRest(context.Background(), f.fg); err != nil {
+		f.t.Fatalf("reconcile: %v", err)
+	}
+}
+
+// persist stores the test's edits of the group's status, as an earlier
+// pass would have.
+func (f *rotationFixture) persist() {
+	f.t.Helper()
+	var latest v1beta1.MysqlFailoverGroup
+	if err := f.c.Get(context.Background(), client.ObjectKeyFromObject(f.fg), &latest); err != nil {
+		f.t.Fatal(err)
+	}
+	latest.Status = *f.fg.Status.DeepCopy()
+	if err := f.c.Status().Update(context.Background(), &latest); err != nil {
+		f.t.Fatal(err)
+	}
+	f.fg.ResourceVersion = latest.ResourceVersion
+}
+
+// rotatedAndSettled rotates the replica, lets a pass publish what it
+// finds, and has the manager settle it.
+func (f *rotationFixture) rotatedAndSettled() {
+	f.t.Helper()
+	f.rotateTo(rotatedEscrowDoc)
+	f.pass()
+	f.settle(true)
+}
+
+func (f *rotationFixture) live(raw []byte, readOnly bool) {
+	f.r.keyringStatus = scriptedKeyring(map[string]*internalmysql.KeyringStatus{"dc2": rotationLive(raw, readOnly)})
+}
+
+func (f *rotationFixture) deployment(d *appsv1.Deployment) {
+	f.t.Helper()
+	ctx := context.Background()
+	var existing appsv1.Deployment
+	if err := f.c.Get(ctx, client.ObjectKeyFromObject(d), &existing); err == nil {
+		if err := f.c.Delete(ctx, &existing); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	if err := f.c.Create(ctx, d); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *rotationFixture) request() (followerKeyRequest, bool) {
+	f.tm.mu.RLock()
+	defer f.tm.mu.RUnlock()
+	req, ok := f.tm.followerMasterKey.requests["dc2"]
+	return req, ok
+}
+
+func (f *rotationFixture) settle(settled bool) {
+	f.tm.mu.Lock()
+	defer f.tm.mu.Unlock()
+	if f.tm.followerMasterKey.settled == nil {
+		f.tm.followerMasterKey.settled = map[string]bool{}
+	}
+	f.tm.followerMasterKey.settled["dc2"] = settled
+}
+
+func (f *rotationFixture) annotation() (string, bool) {
+	f.t.Helper()
+	var latest v1beta1.MysqlFailoverGroup
+	if err := f.c.Get(context.Background(), client.ObjectKeyFromObject(f.fg), &latest); err != nil {
+		f.t.Fatal(err)
+	}
+	v, ok := latest.Annotations[v1beta1.RotateKeyringAnnotation]
+	return v, ok
+}
+
+// rotateTo escrows raw as the replica's next keyring version and makes it
+// the live one.
+func (f *rotationFixture) rotateTo(raw []byte) escrowVersion {
+	f.t.Helper()
+	v, err := f.store.put(context.Background(), f.fg, "dc2", raw)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.live(raw, false)
+	return v
+}
+
+// The whole rotation, as the reconciler drives it: the baseline at
+// admission, the request while unproven, the wait while proven but not
+// settled, Escrowed once both hold, the request consumed and removed,
+// then Sealed with the baseline cleared. No second rotation.
+func TestReconcileEncryption_OperatorRotationLifecycle(t *testing.T) {
+	f := newRotationFixture(t)
+	f.pass()
+	s := siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseUnsealed || s.UnsealReason != v1beta1.UnsealReasonRotation {
+		t.Fatalf("admission: dc2 = %s/%s", s.Phase, s.UnsealReason)
+	}
+	want := &v1beta1.KeyringRotationBaseline{EscrowSecret: "mysql-lion-dc2-keyring-v1", InnoDBKeys: []string{rotationTestKey(1)}}
+	if s.RotationBaseline == nil || s.RotationBaseline.EscrowSecret != want.EscrowSecret || !slices.Equal(s.RotationBaseline.InnoDBKeys, want.InnoDBKeys) {
+		t.Fatalf("baseline = %+v, want %+v", s.RotationBaseline, want)
+	}
+
+	// The unseal roll is ready; the replica runs its previous keyring.
+	f.deployment(unsealedDeployment(f.fg, "dc2"))
+	f.live(testEscrowDoc, false)
+	f.pass()
+	s = siteStatus(f.fg, "dc2")
+	req, ok := f.request()
+	if !ok || req.Kind != followerKeyRotate || !slices.Equal(req.Baseline, want.InnoDBKeys) {
+		t.Fatalf("request = %+v (%v), want a rotation from the baseline", req, ok)
+	}
+	if !strings.Contains(s.Message, FollowerRotationWaitMarker) || !strings.Contains(s.Message, FollowerRotationHealthyPrimaryNote) {
+		t.Fatalf("message = %q, want the rotation wait and, with no poll window, the healthy-primary note", s.Message)
+	}
+
+	// Rotated and escrowed, but the manager has not seen it end.
+	f.rotateTo(rotatedEscrowDoc)
+	f.pass()
+	s = siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseUnsealed || !strings.Contains(s.Message, followerRotationSettledWaitMarker) {
+		t.Fatalf("proven, not settled: dc2 = %s (%s)", s.Phase, s.Message)
+	}
+	if _, ok := f.request(); !ok {
+		t.Fatal("the request was withdrawn before the rotation settled")
+	}
+
+	f.settle(true)
+	f.pass()
+	s = siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseEscrowed || s.UnsealReason != v1beta1.UnsealReasonRotation || s.KeyringSecret != "mysql-lion-dc2-keyring-v2" {
+		t.Fatalf("proven and settled: dc2 = %+v, want Escrowed against v2", s)
+	}
+	if s.RotationBaseline == nil {
+		t.Fatal("the baseline was dropped before Sealed")
+	}
+	if _, ok := f.request(); ok {
+		t.Fatal("the settled rotation is still requested")
+	}
+	if _, ok := f.annotation(); ok {
+		t.Fatal("the consumed request was not removed once Escrowed was persisted")
+	}
+
+	f.fg.Annotations = nil
+	f.deployment(sealedDeployment(f.fg, "dc2", "mysql-lion-dc2-keyring-v2"))
+	f.live(rotatedEscrowDoc, true)
+	f.pass()
+	s = siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseSealed || s.UnsealReason != "" || s.RotationBaseline != nil {
+		t.Fatalf("seal: dc2 = %+v, want Sealed with no reason or baseline", s)
+	}
+	f.pass()
+	if s = siteStatus(f.fg, "dc2"); s.Phase != v1beta1.KeyringPhaseSealed {
+		t.Fatalf("a second pass moved the sealed site: %+v", s)
+	}
+}
+
+// A crash, or a failed write, between Escrowed and the removal of the
+// request: the site is not sealed while the request still names it, the
+// next pass removes it, and only then is the site sealed. At no point do
+// Sealed and the request stand together, so no second rotation starts.
+func TestReconcileEncryption_RotationRequestRemovedBeforeSeal(t *testing.T) {
+	f := newRotationFixture(t)
+	f.pass()
+	f.deployment(unsealedDeployment(f.fg, "dc2"))
+	f.rotatedAndSettled()
+	base := f.c.(client.WithWatch)
+	failPatch := true
+	f.r.Client = interceptor.NewClient(base, interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if failPatch {
+				return errors.New("api server unreachable")
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	f.pass()
+	if s := siteStatus(f.fg, "dc2"); s.Phase != v1beta1.KeyringPhaseEscrowed {
+		t.Fatalf("dc2 = %+v, want Escrowed", s)
+	}
+	if _, ok := f.annotation(); !ok {
+		t.Fatal("setup: the request was removed")
+	}
+
+	// The seal roll is done, but the request still names the site.
+	f.deployment(sealedDeployment(f.fg, "dc2", "mysql-lion-dc2-keyring-v2"))
+	f.live(rotatedEscrowDoc, true)
+	f.pass()
+	s := siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseEscrowed || !strings.Contains(s.Message, "rotate-keyring request to be cleared") {
+		t.Fatalf("dc2 = %s (%s), want Escrowed until the request is removed", s.Phase, s.Message)
+	}
+
+	failPatch = false
+	f.pass()
+	if _, ok := f.annotation(); ok {
+		t.Fatal("the retried removal did not happen")
+	}
+	f.fg.Annotations = nil
+	f.pass()
+	if s := siteStatus(f.fg, "dc2"); s.Phase != v1beta1.KeyringPhaseSealed {
+		t.Fatalf("dc2 = %+v, want Sealed once the request is gone", s)
+	}
+}
+
+// The removal is conditional: a request that names another site by the
+// time it is removed is the admin's next one and stays.
+func TestClearRotateAnnotation_OnlyTheConsumedRequest(t *testing.T) {
+	f := newRotationFixture(t)
+	if err := f.r.clearRotateAnnotation(context.Background(), f.fg, "dc1"); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := f.annotation(); !ok || v != "dc2" {
+		t.Fatalf("annotation = %q (%v), want the request for dc2 kept", v, ok)
+	}
+	if err := f.r.clearRotateAnnotation(context.Background(), f.fg, "dc2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.annotation(); ok {
+		t.Fatal("the consumed request was kept")
+	}
+}
+
+// A rotation never starts without its baseline: an escrow that is not a
+// keyring document defers it, retryably.
+func TestReconcileEncryption_RotationDeferredWithoutABaseline(t *testing.T) {
+	fg := sealedGroupWithActive("dc1")
+	fg.Annotations = map[string]string{v1beta1.RotateKeyringAnnotation: "dc2"}
+	notADoc := []byte("k")
+	fg.Status.EncryptionAtRest.Sites[1].KeyringDigest = keyringDigest(notADoc)
+	r, c := encReconciler(t, scriptedKeyring(nil), fg)
+	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+	if _, err := store.put(context.Background(), fg, "dc1", testEscrowDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.put(context.Background(), fg, "dc2", notADoc); err != nil {
+		t.Fatal(err)
+	}
+	rotationRunner(r, c)
+	if _, err := r.reconcileEncryptionAtRest(context.Background(), fg); err != nil {
+		t.Fatal(err)
+	}
+	s := siteStatus(fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseSealed || !strings.Contains(s.Message, rotationDeferredNote+rotationRefusedEscrowUnreadable) {
+		t.Fatalf("dc2 = %s (%s), want Sealed with the deferral", s.Phase, s.Message)
+	}
+	if fg.Annotations[v1beta1.RotateKeyringAnnotation] != "dc2" {
+		t.Fatal("a deferred request was consumed")
+	}
+}
+
+// A rotation admitted by an operator that predates the baseline (or a
+// status written without it) gets it from the escrow it is still
+// recorded against, and keeps it.
+func TestReconcileEncryption_RotationWithoutBaselineDerivesIt(t *testing.T) {
+	f := newRotationFixture(t)
+	f.fg.Annotations = nil
+	since := metav1.Now()
+	s := siteStatus(f.fg, "dc2")
+	s.Phase, s.UnsealReason, s.UnsealTime = v1beta1.KeyringPhaseUnsealed, v1beta1.UnsealReasonRotation, &since
+	f.persist()
+	f.deployment(unsealedDeployment(f.fg, "dc2"))
+	f.live(testEscrowDoc, false)
+	f.pass()
+	s = siteStatus(f.fg, "dc2")
+	if s.RotationBaseline == nil || s.RotationBaseline.EscrowSecret != "mysql-lion-dc2-keyring-v1" ||
+		!slices.Equal(s.RotationBaseline.InnoDBKeys, []string{rotationTestKey(1)}) {
+		t.Fatalf("baseline = %+v", s.RotationBaseline)
+	}
+	if req, ok := f.request(); !ok || req.Kind != followerKeyRotate {
+		t.Fatalf("request = %+v (%v)", req, ok)
+	}
+}
+
+// A rotation past keyring.escrowTimeout (Failed with UnsealReason
+// Rotation) still asks for the rotation and completes.
+func TestReconcileEncryption_FailedRotationStillRotates(t *testing.T) {
+	f := newRotationFixture(t)
+	f.pass()
+	s := siteStatus(f.fg, "dc2")
+	s.Phase = v1beta1.KeyringPhaseFailed
+	f.persist()
+	f.deployment(unsealedDeployment(f.fg, "dc2"))
+	f.live(testEscrowDoc, false)
+	f.pass()
+	if req, ok := f.request(); !ok || req.Kind != followerKeyRotate {
+		t.Fatalf("a Failed rotation published %+v (%v), want its rotation request", req, ok)
+	}
+	f.rotatedAndSettled()
+	f.pass()
+	if s := siteStatus(f.fg, "dc2"); s.Phase != v1beta1.KeyringPhaseEscrowed {
+		t.Fatalf("dc2 = %+v, want Escrowed", s)
+	}
+}
+
+// An Escrowed rotation whose running keyring changed is rewound to
+// Unsealed with its baseline: the next pass finds the proof in the new
+// escrow and asks for no second rotation.
+func TestReconcileEncryption_RewoundRotationKeepsItsProof(t *testing.T) {
+	f := newRotationFixture(t)
+	f.pass()
+	f.deployment(unsealedDeployment(f.fg, "dc2"))
+	f.rotatedAndSettled()
+	f.pass()
+	f.fg.Annotations = nil
+	if s := siteStatus(f.fg, "dc2"); s.Phase != v1beta1.KeyringPhaseEscrowed {
+		t.Fatalf("setup: dc2 = %+v", s)
+	}
+	// A restart stores a binary log key: the running keyring moves.
+	restarted := keyringDoc("MySQLReplicationKey_"+rotationTestUUID, "MySQLReplicationKey_"+rotationTestUUID+"_2",
+		rotationTestKey(1), rotationTestKey(2))
+	f.live(restarted, false)
+	f.pass()
+	s := siteStatus(f.fg, "dc2")
+	if s.Phase != v1beta1.KeyringPhaseUnsealed || s.RotationBaseline == nil {
+		t.Fatalf("rewind: dc2 = %+v, want Unsealed with its baseline", s)
+	}
+	f.rotateTo(restarted)
+	f.settle(false)
+	f.pass()
+	req, ok := f.request()
+	if !ok || !slices.Equal(req.Baseline, []string{rotationTestKey(1)}) {
+		t.Fatalf("request = %+v (%v): the proof is checked against the original baseline", req, ok)
+	}
+	if s := siteStatus(f.fg, "dc2"); !strings.Contains(s.Message, followerRotationSettledWaitMarker) {
+		t.Fatalf("message = %q, want the rotation proven, waiting only for the manager's check", s.Message)
+	}
+}
+
+// Mixed versions: a replica mid-rotation at the operator upgrade keeps
+// BLOODRAVEN_KEYRING_ROTATE in its running template, which this release
+// no longer renders. That is a template-only difference (the spec hash
+// still carries the rotation bit), so an OrderedUpdate group never writes
+// it. A Recreate write does, which replaces the pod once: the roll guard
+// refuses it while the rotation may still run on the server, and lets it
+// through, after the dry run confirms the change, once it cannot.
+func TestGuardSiteRoll_DroppedRotateEnvOnARotatingSite(t *testing.T) {
+	r, c, _, fg, tm := rollGuardHarness(t)
+	counter := &dryRunCounter{Client: c}
+	r.Client = counter
+	next := siteDeployment(t, c, fg, "dc2")
+	running := next.DeepCopy()
+	for i := range running.Spec.Template.Spec.Containers {
+		if running.Spec.Template.Spec.Containers[i].Name == "sidecar" {
+			running.Spec.Template.Spec.Containers[i].Env = append(running.Spec.Template.Spec.Containers[i].Env,
+				corev1.EnvVar{Name: "BLOODRAVEN_KEYRING_ROTATE", Value: "1"})
+		}
+	}
+	if podReplacingWrite(running, next) {
+		t.Fatal("dropping the env moves an operator-owned input")
+	}
+	nn := client.ObjectKeyFromObject(fg)
+	r.Runner.SetFollowerKeyRequests(nn, []followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}})
+	tm.mu.Lock()
+	tm.followerMasterKey.fenceOwed = map[string]owedFence{"dc2": {kind: followerKeyRotate}}
+	tm.mu.Unlock()
+	var refused *KeyringRollRefusedError
+	if err := r.guardSiteRoll(context.Background(), fg, "dc2", running, next, true); !errors.As(err, &refused) {
+		t.Fatalf("err = %v, want the roll refused while the rotation may still run", err)
+	}
+
+	tm.mu.Lock()
+	tm.followerMasterKey.fenceOwed = nil
+	tm.mu.Unlock()
+	r.Runner.SetFollowerKeyRequests(nn, []followerKeyRequest{{Site: "dc2", Kind: followerKeyRotate, Baseline: []string{rotationTestKey(1)}}})
+	if err := r.guardSiteRoll(context.Background(), fg, "dc2", running, next, true); err != nil {
+		t.Fatalf("err = %v, want the write allowed (the replica restarts once)", err)
+	}
+	if counter.n == 0 {
+		t.Fatal("no dry run confirmed the template-only change")
+	}
+	if got := requestedFollowerKeys(tm); len(got) != 0 {
+		t.Fatalf("requests = %v, want the rotation withdrawn before the write", got)
+	}
+}
+
+func TestRotationProof(t *testing.T) {
+	baseline := &v1beta1.KeyringRotationBaseline{InnoDBKeys: []string{rotationTestKey(1)}}
+	other := "INNODBKey-00000000-0000-0000-0000-000000000000-7"
+	for _, tc := range []struct {
+		name string
+		doc  []byte
+		uuid string
+		want []string
+	}{
+		{"not rotated", testEscrowDoc, rotationTestUUID, nil},
+		{"rotated", rotatedEscrowDoc, rotationTestUUID, []string{rotationTestKey(2)}},
+		{"another identity's new key is no proof", keyringDoc(rotationTestKey(1), other), rotationTestUUID, nil},
+		{"a sidecar without server_uuid: any new key", keyringDoc(rotationTestKey(1), other), "", []string{other}},
+		{"not a keyring document", []byte("k"), rotationTestUUID, nil},
+	} {
+		if got := rotationProof(tc.doc, tc.uuid, baseline); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: proof = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	if got := rotationProof(rotatedEscrowDoc, rotationTestUUID, nil); got != nil {
+		t.Errorf("no baseline proves %q", got)
+	}
+}
+
+// A sidecar of a release before this one may still rotate a replica that
+// was mid-rotation at the upgrade (its pod keeps BLOODRAVEN_KEYRING_ROTATE):
+// either actor's rotation proves it, and the operator settles it without a
+// second one.
+func TestReconcileEncryption_SidecarRotationProvesIt(t *testing.T) {
+	f := newRotationFixture(t)
+	f.pass()
+	f.deployment(unsealedDeployment(f.fg, "dc2"))
+	live := rotationLive(rotatedEscrowDoc, false)
+	live.RotateRequested, live.RotateDone = true, true
+	if _, err := f.store.put(context.Background(), f.fg, "dc2", rotatedEscrowDoc); err != nil {
+		t.Fatal(err)
+	}
+	f.r.keyringStatus = scriptedKeyring(map[string]*internalmysql.KeyringStatus{"dc2": live})
+	f.pass()
+	if s := siteStatus(f.fg, "dc2"); !strings.Contains(s.Message, followerRotationSettledWaitMarker) {
+		t.Fatalf("message = %q, want the sidecar's rotation taken as proof", s.Message)
+	}
+}

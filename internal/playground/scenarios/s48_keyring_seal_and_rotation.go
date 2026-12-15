@@ -25,6 +25,10 @@ type s48RunState struct {
 	// than the old one being overwritten.
 	sealedSecret  string
 	sealedVersion int32
+	// baselineKeys are the InnoDB master keys of the pre-rotation escrow:
+	// the rotation is proven by a key of the replica's own identity
+	// outside them (issue #393).
+	baselineKeys []string
 
 	// rotated records that the rotation annotation was actually applied,
 	// so cleanup does not try to remove one that was never set.
@@ -47,6 +51,12 @@ type s48RunState struct {
 //     escrowed.
 //  4. Rotation on a replica mints a NEW immutable escrow version and the
 //     site returns to Sealed, with the data still readable afterwards.
+//     The operator rotates the replica itself (issue #393): the replica
+//     is seen fenced while it rotates, a restart of its sidecar alone
+//     after the unseal roll (whose safety net then fences mysqld, which
+//     used to make the sidecar's own rotation fail with ERROR 1290) does
+//     not stop the rotation, and the new escrow holds a key of the
+//     replica's identity the old one lacks, with no errant GTID.
 //  5. Rotation on the active primary is refused, because that is the one
 //     case where losing the keyring mid-rotation would cost data rather
 //     than a re-clone.
@@ -62,8 +72,9 @@ func scenario48KeyringSealAndRotation() runner.Scenario {
 		Title: "Encrypted sites seal against an escrowed keyring, reject ad-hoc rotation, and rotate safely on a replica",
 		Hypothesis: "Every site reports phase=Sealed with a read-only keyring component; ALTER INSTANCE ROTATE " +
 			"INNODB MASTER KEY fails on a sealed site; annotating the replica for rotation mints escrow version " +
-			"N+1 and returns it to Sealed with data intact; annotating the active primary is refused with a " +
-			"KeyringRotationRejected event.",
+			"N+1 holding a new InnoDB master key of the replica's own identity and returns it to Sealed with data " +
+			"intact, fenced and without an errant GTID, also when its sidecar restarts alone mid-rotation; " +
+			"annotating the active primary is refused with a KeyringRotationRejected event.",
 		Risk:    "medium",
 		DocLink: "playground/chaos-scenarios.md#48-keyring-seal-and-rotation",
 		Timeout: 20 * time.Minute,
@@ -415,6 +426,13 @@ func s48RotateReplica(state *s48RunState) runner.Step {
 			}
 			state.sealedSecret = before.KeyringSecret
 			state.sealedVersion = before.KeyringVersion
+			if state.baselineKeys, err = s48EscrowInnoDBKeys(ctx, env, before.KeyringSecret); err != nil {
+				return err
+			}
+			sealedPod, err := env.Kube.GetSiteMysqlPod(ctx, env.Namespace, env.FG, state.replicaSite)
+			if err != nil {
+				return err
+			}
 
 			if err := env.Kube.AnnotateMFGNamed(ctx, env.Namespace, env.FG,
 				v1beta1.RotateKeyringAnnotation, state.replicaSite); err != nil {
@@ -422,9 +440,29 @@ func s48RotateReplica(state *s48RunState) runner.Step {
 			}
 			state.rotated = true
 
-			// Unsealed is transient — the pod has to roll, MySQL has to
-			// rotate, and the sidecar has to escrow — so wait for the
-			// terminal state rather than trying to catch the middle.
+			// Once the unseal roll is ready, restart the sidecar alone:
+			// its safety net fences the running mysqld, which is what
+			// made the sidecar's own rotation fail before #393. The
+			// operator's rotation must complete anyway.
+			unsealedPod, err := s48WaitRolledPod(ctx, env, state.replicaSite, string(sealedPod.UID))
+			if err != nil {
+				return err
+			}
+			if err := s48RestartSidecarOnly(ctx, env, state.replicaSite, unsealedPod); err != nil {
+				return err
+			}
+			sampler := &s48FenceSampler{}
+			if db, err := pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, state.replicaSite, env.Creds); err == nil {
+				sampler.db = db
+			} else {
+				env.Logger.Warn("cannot sample the rotating replica's fence", "site", state.replicaSite, "error", err)
+			}
+			defer sampler.close()
+
+			// Unsealed is transient — MySQL has to rotate, the sidecar
+			// has to escrow and the pod has to roll again — so wait for
+			// the terminal state, sampling the replica's fence while it
+			// is not sealed yet.
 			if _, err := env.Wait.UntilCR(ctx, env.Namespace,
 				fmt.Sprintf("replica %s re-sealed on a new keyring version", state.replicaSite),
 				func(m *v1beta1.MysqlFailoverGroup) (bool, string, error) {
@@ -436,6 +474,7 @@ func s48RotateReplica(state *s48RunState) runner.Step {
 						return false, "no status entry for " + state.replicaSite, nil
 					}
 					if s.Phase != v1beta1.KeyringPhaseSealed {
+						sampler.sample(ctx)
 						return false, fmt.Sprintf("phase=%s (%s)", s.Phase, s.Message), nil
 					}
 					if s.KeyringVersion <= state.sealedVersion {
@@ -444,6 +483,9 @@ func s48RotateReplica(state *s48RunState) runner.Step {
 					return true, "", nil
 				}); err != nil {
 				return fmt.Errorf("waiting for the replica to re-seal after rotation: %w", err)
+			}
+			if sampler.fenced == 0 {
+				return fmt.Errorf("replica %s never read super_read_only=1 while it was rotating (%d samples)", state.replicaSite, sampler.samples)
 			}
 			return nil
 		},
@@ -474,6 +516,9 @@ func s48VerifyNewEscrowVersion(state *s48RunState) runner.Step {
 			}
 			if after.KeyringVersion <= state.sealedVersion {
 				return fmt.Errorf("escrow version did not advance: %d -> %d", state.sealedVersion, after.KeyringVersion)
+			}
+			if err := s48VerifyOperatorRotation(ctx, env, state, after.KeyringSecret); err != nil {
+				return err
 			}
 
 			// The pre-rotation version must still exist: it is the only

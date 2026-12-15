@@ -86,8 +86,9 @@ func (tm *TopologyManager) setKeyringRotationBlockedLocked(sorted []string) {
 // handoff re-checks eligibility live, so a rotation and a handoff onto the
 // same standby can never both be admitted), while a promotion is claimed,
 // in flight or not yet observed (the promotion claims decide the other side
-// under the same lock), and unless this manager currently observes a
-// unique writable primary other than site with site read-only, and while a
+// under the same lock), unless this manager currently observes a unique
+// writable primary other than site with site read-only, while a reclone,
+// an old-primary recovery or own-loss handling owns the site, and while a
 // planned failover is in flight:
 // status.activeSite, which rotationAllowed reads, lags a promotion and an
 // operator restart. Once granted, the site is promotion-blocked at once,
@@ -120,6 +121,13 @@ func (tm *TopologyManager) ReserveKeyringRotation(site string) (bool, string) {
 		// cannot rule out that the target is the real primary: status
 		// may still name the old one.
 		return false, rotationRefusedAuthorityUnsettled
+	case tm.followerMasterKeyOwnedElsewhereLocked(site):
+		// A reclone queued or running, an old-primary recovery, or
+		// own-loss handling owns the site: a rotation admitted now and a
+		// clone of the same site would each wait for the other (clone
+		// admission refuses a rotating site). The rotation waits instead;
+		// once admitted, a reclone queued later waits for it.
+		return false, rotationRefusedSiteOwned
 	}
 	tm.addKeyringRotationReservationsLocked([]string{site})
 	return true, ""
@@ -311,6 +319,7 @@ const (
 	rotationRefusedAuthorityUnsettled = "the operator has not yet observed a unique writable primary with this site read-only; retrying"
 	rotationRefusedManagerRestarting  = "the topology manager is restarting with an ordered update or promotion still in flight; retrying"
 	rotationRefusedNoManager          = "no topology manager is running for the group yet; retrying"
+	rotationRefusedSiteOwned          = "a reclone, old-primary recovery or own-loss handling owns this site; retrying"
 )
 
 // PendingKeyringRotationReservations returns nn's reservations.
