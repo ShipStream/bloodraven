@@ -791,7 +791,9 @@ func TestWatchdogWakesOnALearnedDemotion(t *testing.T) {
 
 // Kill at once only under a demotion, when the latest probe ran out of
 // time and none answered since. Otherwise the watchdog writes the fence
-// first and kills only if it does not land.
+// first and kills only if it does not land, unless the write was refused:
+// a mysqld with no listener (booting or stopping) is not killed
+// (TestWatchdogSparesABootingMySQLDThatRefusesTheFence).
 func TestWatchdogKillsAtOnceOnlyAHungDemotedMySQL(t *testing.T) {
 	timeout := fmt.Errorf("query read_only: %w", context.DeadlineExceeded)
 	refused := fmt.Errorf("query read_only: dial tcp 127.0.0.1:3306: %w", syscall.ECONNREFUSED)
@@ -804,7 +806,7 @@ func TestWatchdogKillsAtOnceOnlyAHungDemotedMySQL(t *testing.T) {
 		wantKills int
 	}{
 		{"timed out and demoted", timeout, false, true, 0, 1},
-		{"refused and demoted", refused, false, true, 1, 1},
+		{"refused and demoted", refused, false, true, 1, 0},
 		{"timed out, then answered", timeout, true, true, 1, 0},
 		{"timed out, lease expiry", timeout, false, false, 1, 1},
 	}
@@ -1029,7 +1031,9 @@ func TestKillExceptionHoldsOnlyUnderItsPublication(t *testing.T) {
 			rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 			rig.tick() // writable primary
 
-			rig.db.down, rig.db.downErr = true, fmt.Errorf("dial: %w", syscall.ECONNREFUSED)
+			// mysqld hangs (accepts, answers nothing): a refused connection
+			// is not killed (TestWatchdogSparesABootingMySQLDThatRefusesTheFence).
+			rig.db.down, rig.db.downErr = true, errMysqlDown
 			if tc.lease {
 				rig.setOperator(nil)
 				rig.tick()
@@ -1408,7 +1412,9 @@ func TestAStaleScanDoesNotOverwriteANewerKill(t *testing.T) {
 	rig.setOperator(activeIs("iad"))
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick() // writable primary
-	rig.db.down, rig.db.downErr = true, fmt.Errorf("dial: %w", syscall.ECONNREFUSED)
+	// mysqld hangs (accepts, answers nothing): a refused connection is not
+	// killed (TestWatchdogSparesABootingMySQLDThatRefusesTheFence).
+	rig.db.down, rig.db.downErr = true, errMysqlDown
 	rig.setOperator(demoteIad("t1"))
 	rig.tick()
 	rig.fm.WatchdogCheck(context.Background()) // kill under D1

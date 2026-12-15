@@ -158,6 +158,13 @@ type FencingMonitor struct {
 	probeFailed   bool
 	probeTimedOut bool
 
+	// refusedSpareReason and refusedSpareGen name the fence reason and
+	// demotion generation under which the watchdog last spared a mysqld
+	// that refused its fence write (spareRefusedMySQLD), so the line is
+	// logged once per demotion and reason. Cleared when a fence write lands.
+	refusedSpareReason string
+	refusedSpareGen    uint64
+
 	// killedProcs are the mysqld processes this monitor's latest kill
 	// signalled, and killTracked whether that kill could name them
 	// (MySQLDProcessLister). A mysqld running afterwards that is not one of
@@ -1523,9 +1530,11 @@ func (f *FencingMonitor) confirmFenceForReport(ctx context.Context) {
 // failover gate counts on the fence being in place within
 // FenceTiming.FenceBudget of the moment it is required (a lease expiry, or
 // a demotion the monitor learned). It writes super_read_only with a short
-// bound and kills mysqld when the write does not land. RunWatchdog calls it
-// every second and at once when a demotion of this site is learned;
-// deterministic harnesses call it directly.
+// bound and kills mysqld when the write does not land, except a write the
+// connection refused while a mysqld process runs (spareRefusedMySQLD): that
+// mysqld is booting or stopping, and it is fenced once it answers.
+// RunWatchdog calls it every second and at once when a demotion of this
+// site is learned; deterministic harnesses call it directly.
 //
 // Under a demotion it also kills without a write when mysqld is known to be
 // hung (its latest probe timed out and none answered since), since that
@@ -1629,19 +1638,28 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 			return
 		}
 	}
-	f.logger.Error("SELF-FENCING: watchdog setting super_read_only=ON",
-		"site", f.mySite, "reason", reason)
+	if !f.refusedSpareQuiet(reason) {
+		f.logger.Error("SELF-FENCING: watchdog setting super_read_only=ON",
+			"site", f.mySite, "reason", reason)
+	}
 	st := f.proofStart()
 	wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	err := f.mysql.SetSuperReadOnly(wctx)
 	cancel()
 	if err == nil {
+		f.clearRefusedSpare()
 		f.fenced.Store(true)
 		f.noteFenceState(FenceStateFenced, st)
 		f.logger.Error("SELF-FENCED: super_read_only=ON has been set, only Bloodraven can restore")
 		return
 	}
 	if currentReason := f.fenceReason(f.clock.Now()); currentReason == "" {
+		return
+	}
+	if f.spareRefusedMySQLD(reason, err) {
+		// Nothing listens: a booting or stopping mysqld takes no
+		// application writes. Killing a booting one can break its datadir
+		// initialization; the next tick writes the fence once it answers.
 		return
 	}
 	f.logger.Error("SELF-FENCING: watchdog super_read_only write failed; killing mysqld",

@@ -93,16 +93,17 @@ import (
 // its target and its polls do not take the fenced source's stale Writable
 // tracker as the active site.
 //
-// The cost of a promotion-owned hold (fixed review 3, finding 2, accepted):
-// right after a handoff the ordered update rolls the source's pod. When the
-// replacement starts while the hold still stands (a pollInterval longer
-// than the pod's replacement time, or a target the polls cannot read, up
-// to the expiry above), its sidecar finds its site demoted without a
-// proven fence and arms its watchdog, and its write of the fence fails
-// while mysqld boots: the watchdog kills that mysqld. That is at most one
-// extra restart of the replacement per demotion generation (the sidecar
-// suppresses further kills for the same token), of a replica, with no
-// safety impact. At the default poll interval the hold ends before the
+// A promotion-owned hold and the source's replacement pod (fixed review 3,
+// finding 2): right after a handoff the ordered update rolls the source's
+// pod. When the replacement starts while the hold still stands (a
+// pollInterval longer than the pod's replacement time, or a target the
+// polls cannot read, up to the expiry above), its sidecar finds its site
+// demoted without a proven fence and arms its watchdog. The booting mysqld
+// refuses the fence write, and the sidecar does not kill a mysqld that
+// refuses connections (spareRefusedMySQLD in internal/sidecar): it reports
+// no proof and fences it once it answers. This hold was once accepted to
+// cost one extra kill of the replacement's booting mysqld; that kill no
+// longer happens. At the default poll interval the hold ends before the
 // replacement starts.
 
 // fenceHold is one held site.
