@@ -228,7 +228,13 @@ type legacyGrantNote struct {
 	candidate, oldPrimary, path string
 	initiating                  bool
 	oldPrimaries                []string
+	// demoting: a demotingMsg line (oldPrimary is the member added).
+	demoting bool
 }
+
+// demotingMsg is the operator's WARN line when it adds a member to its
+// published demotion set, with oldPrimary.
+const demotingMsg = "emergency failover: demoting the old primary before promoting; its sidecar fences it"
 
 // initiatingFailoverMsg is the operator's INFO line before an emergency
 // promotion's statements, with candidate and oldPrimaries (the members of
@@ -293,6 +299,16 @@ func (h *legacyGrantTap) Handle(ctx context.Context, rec slog.Record) error {
 		})
 		h.notes.add(note)
 	}
+	if rec.Message == demotingMsg {
+		note := legacyGrantNote{demoting: true}
+		rec.Attrs(func(a slog.Attr) bool {
+			if a.Key == "oldPrimary" {
+				note.oldPrimary = a.Value.String()
+			}
+			return true
+		})
+		h.notes.add(note)
+	}
 	if rec.Message == legacyGrantMsg {
 		var note legacyGrantNote
 		rec.Attrs(func(a slog.Attr) bool {
@@ -344,12 +360,19 @@ func (r *trialRunner) labelLegacyGrants(p int, grants []GrantRecord) []GrantReco
 	}
 	logged := map[string]bool{}
 	for _, n := range notes {
+		if n.demoting {
+			r.noteDemoted(n.oldPrimary, p)
+			continue
+		}
 		if !n.initiating {
 			logged[n.candidate] = true
 		}
 	}
 	var expanded []legacyGrantNote
 	for _, n := range notes {
+		if n.demoting {
+			continue
+		}
 		if !n.initiating {
 			expanded = append(expanded, n)
 			continue
@@ -411,6 +434,53 @@ func (g GrantRecord) exemptWriter(w string) bool {
 	return ok
 }
 
+// noteDemoted records that the operator published a demotion of site at
+// poll p (its demotingMsg line).
+func (r *trialRunner) noteDemoted(site string, p int) {
+	if r.demotedAt == nil {
+		r.demotedAt = make(map[string]int)
+	}
+	r.demotedAt[site] = p
+}
+
+// noteExternalWrites records this poll's external writes (rogueWritable)
+// and the operator's grants per site, for overriddenDemotion.
+func (r *trialRunner) noteExternalWrites(p int, events []Event) {
+	for _, e := range events {
+		if e.Kind == EvRogueWritable {
+			if r.externalWriteAt == nil {
+				r.externalWriteAt = make(map[string]int)
+			}
+			r.externalWriteAt[e.Site] = p
+		}
+	}
+}
+
+// overriddenDemotion reports whether writer w (a site) at a grant of poll
+// p is writable because something outside the operator lifted it after
+// the operator published its demotion: an external read_only=0 (a human's
+// SUPER write) at or after the poll the demotion was published, with no
+// grant of the operator's on it since. A human lift of a demoted old
+// primary overrides the operator: the sidecar takes a SUPER write that
+// made its MySQL writable for a lift and re-arms its lease
+// (FencingMonitor.rearm, by design), so neither the gate nor the sidecar
+// bounds it, and the gate's tolerance for a pod still writable within its
+// fence budget and slack can meet it. Application users hold no SUPER
+// (residual R1); this is the boundary of that residual, and it is not
+// judged. An external write before the demotion is still judged: the
+// site is a suspect then, and its writable observation reopens its proof.
+func (r *trialRunner) overriddenDemotion(w string) bool {
+	d, demoted := r.demotedAt[w]
+	x, written := r.externalWriteAt[w]
+	if !demoted || !written || x < d {
+		return false
+	}
+	if g, ok := r.lastGrantPoll[w]; ok && g >= x {
+		return false
+	}
+	return true
+}
+
 // checkGrants is invariant TwoWritersAtGrant for poll p: no grant that
 // landed this poll ran past another writer on model truth, unless the
 // operator labelled it legacy past that writer.
@@ -422,7 +492,7 @@ func (r *trialRunner) checkGrants(p int, grants []GrantRecord) {
 		r.lastGrantPoll[g.Site] = p
 		var writers []string
 		for _, w := range g.writersAtGrant() {
-			if !g.exemptWriter(w) {
+			if !g.exemptWriter(w) && !r.overriddenDemotion(w) {
 				writers = append(writers, w)
 			}
 		}

@@ -1716,3 +1716,38 @@ func TestOutcomeFindings_AreClassesOfTheirOwn(t *testing.T) {
 		}
 	})
 }
+
+// TestCheckGrant_HumanLiftOfADemotedSite: a writer that an external write
+// (a human's SUPER read_only=0) lifted after the operator published its
+// demotion overrides the operator and is not judged; one lifted before the
+// demotion, or one the operator granted writes after the lift, is.
+func TestCheckGrant_HumanLiftOfADemotedSite(t *testing.T) {
+	writable := SiteTruth{Name: "beta"}
+	for _, tc := range []struct {
+		name                    string
+		demoted, written, grant int
+		hasDemotion, hasGrant   bool
+		want                    int
+	}{
+		{name: "liftedAfterTheDemotion", demoted: 5, written: 6, hasDemotion: true, want: 0},
+		{name: "liftedInThePollOfTheDemotion", demoted: 5, written: 5, hasDemotion: true, want: 0},
+		{name: "liftedBeforeTheDemotion", demoted: 5, written: 4, hasDemotion: true, want: 1},
+		{name: "neverDemoted", written: 6, want: 1},
+		{name: "grantedByTheOperatorSince", demoted: 5, written: 6, grant: 7, hasDemotion: true, hasGrant: true, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &trialRunner{}
+			if tc.hasDemotion {
+				r.noteDemoted("beta", tc.demoted)
+			}
+			r.noteExternalWrites(tc.written, []Event{{Site: "beta", Kind: EvRogueWritable}})
+			if tc.hasGrant {
+				r.lastGrantPoll = map[string]int{"beta": tc.grant}
+			}
+			r.checkGrants(9, []GrantRecord{{Site: "alpha", Others: []SiteTruth{writable}}})
+			if got := violationsNamed(r.violations, "TwoWritersAtGrant"); len(got) != tc.want {
+				t.Fatalf("TwoWritersAtGrant %d, want %d: %v", len(got), tc.want, r.violations)
+			}
+		})
+	}
+}

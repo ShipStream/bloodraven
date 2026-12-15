@@ -992,7 +992,18 @@ Per poll:
   write (`rogueWritable`, a writable boot) makes it writable, and such a
   site is never a suspect of the gate, by design (plans §4.1, scenario 58);
   the operator fences it as soon as it reads it writable, which
-  PromoteWhileObservedWritable and DualWritableUnresolved judge. The
+  PromoteWhileObservedWritable and DualWritableUnresolved judge. Nor is a
+  site that an external `read_only=0` (`rogueWritable`, a human's `SUPER`
+  write) lifted after the operator published its demotion, with no grant
+  of the operator's on it since (`overriddenDemotion`): a human lift of a
+  demoted old primary overrides the operator, its sidecar takes the
+  `SUPER` write for a lift and re-arms its lease (by design), and nothing
+  bounds it; the gate's tolerance for a pod still writable inside its
+  fence budget and slack can meet it (the final saturation's seeds 165876
+  and 294556 of the #394 work). This is the boundary of the gate's residual
+  R1 (application users hold no `SUPER`). An external write before the
+  demotion is still judged: the site is a suspect, and its writable
+  observation reopens its proof. The
   simulated sidecar never clears a fence, so the safety net's clear is not
   modelled. A violation names the shape it was found in
   (`(shape legacyPossible)`: a trial run with `LegacyPossible`, whose

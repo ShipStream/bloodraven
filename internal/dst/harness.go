@@ -143,6 +143,11 @@ type trialRunner struct {
 	// legacyNotes are the operator's legacy promotion lines (grants.go),
 	// which label the poll's grants (labelLegacyGrants).
 	legacyNotes *legacyGrantNotes
+	// demotedAt and externalWriteAt are, per site, the poll the operator
+	// last published its demotion and the poll of its last external write
+	// (overriddenDemotion).
+	demotedAt       map[string]int
+	externalWriteAt map[string]int
 	// lastGrantPoll is, per site, the poll of its last write grant
 	// (checkGrants); NonConvergence gives the peers of a primary granted
 	// late convergeSettlePolls to converge.
@@ -769,6 +774,7 @@ func (r *trialRunner) run() {
 		events := r.cluster.PollEvents()
 		r.checkPoll(p, st, events)
 		r.checkGhosts(p, events)
+		r.noteExternalWrites(p, events)
 		r.checkGrants(p, r.labelLegacyGrants(p, r.cluster.PollGrants()))
 		r.clk.Advance(simPollInterval)
 
