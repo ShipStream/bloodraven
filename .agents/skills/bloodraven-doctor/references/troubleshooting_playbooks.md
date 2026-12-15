@@ -2137,7 +2137,7 @@ After every change of primary (failover, planned failover, reclone of the primar
 - `bloodraven_mysqldatabase_unverified{namespace,group}` above `0` for more than 10 minutes (alert `BloodravenTenantSweepStalled`).
 - A `Ready` tenant whose `status.activeSite` is not the group's, or whose `status.verifiedTime` is empty or older than the group's `status.lastFailover.time`, more than 5 minutes after the failover. `triage.sh` lists them under `Tenant databases`.
 - Normal Event `TenantRepairedAfterFailover`, or `bloodraven_mysqldatabase_verifications_total{result="drift"}` rising (alert `BloodravenTenantRepairedAfterFailover`).
-- Warning Event `TenantPasswordUnverifiable`.
+- Warning Event `TenantPasswordUnverifiable` (operators before the `NO_BACKSLASH_ESCAPES` fix only; the current operator no longer emits it).
 - Tenants re-applied after every failover: `bloodraven_mysqldatabase_verifications_total{result="inconclusive"}` rises with each one.
 
 ### Diagnostic steps
@@ -2165,12 +2165,12 @@ After every change of primary (failover, planned failover, reclone of the primar
    FROM mysql.user WHERE User IN ('<owner>', '<users[] username>');
    ```
    Verification judges only `caching_sha2_password` with `$A$` and at most 50,000 rounds (`$A$032$` is 50,000; MySQL 9.7 writes `$A$00A$`, 10,000). Another plugin, more rounds, or an unknown password age under a password lifetime is inconclusive, so the tenant is re-applied: correct, only slower.
-6. `TenantPasswordUnverifiable`: the global `sql_mode` includes `NO_BACKSLASH_ESCAPES` and a tenant password contains a backslash. MySQL stores a different password than the Secret's (the backslashes doubled), so that account's clients cannot log in with the Secret's password. The tenant reports drift and is re-applied at every failover, which does not fix it.
+6. A tenant password containing a backslash under a global `sql_mode` with `NO_BACKSLASH_ESCAPES`. Older operators: `TenantPasswordUnverifiable`; MySQL stored the password with its backslashes doubled, so the account's clients could not log in with the Secret's password, and the tenant was re-applied at every failover without effect. Current operator: its sessions run without `NO_BACKSLASH_ESCAPES`, so an apply stores the Secret's password; a tenant an older operator stored doubled shows `password` drift once (in `TenantRepairedAfterFailover`) and that re-apply fixes it. Check what a session of the operator sees: the global mode keeps the flag, the operator's sessions do not (`SELECT @@GLOBAL.sql_mode` on the primary).
 
 ### Safe remediation
 1. A tenant `Pending` with `PrimaryNotVerified` recovers by itself once the primary answers: it is verified on each retry and goes back to `Ready` without a re-apply unless it drifted. Fix the group's primary, not the tenant.
 2. **Never patch `status.verifiedEpoch`, `status.verifiedTime` or `status.lastAppliedHash`.** A forged receipt makes the operator skip verification and report `Ready` for a primary nobody checked. To force a full apply of a tenant, rotate its owner Secret or edit its spec; a metadata-only edit does not run SQL.
-3. `TenantPasswordUnverifiable`: remove `NO_BACKSLASH_ESCAPES` from the group's global `sql_mode` (with approval: it changes how the server parses every client's string literals), then force a full apply of each affected tenant (step 2) so the stored password becomes the Secret's. Otherwise, use passwords without a backslash.
+3. A backslash password stored doubled (step 6). Older operators (`TenantPasswordUnverifiable`): upgrade the operator; do not remove `NO_BACKSLASH_ESCAPES` from the global `sql_mode` for this. Current operator: the tenant is repaired by its next full apply, at the next failover or on a spec or Secret change; to repair it sooner, force a full apply (step 2). The group's own accounts (operator, roles, replication) are repaired by the operator once after the upgrade: `credential encoding repaired` in the operator log, or a `CredentialEncodingNotRepaired` Warning on the group, whose manual procedure is on the [credentials page](https://bloodraven.dev/docs/configuration/credentials-and-tls#passwords-with-a-backslash).
 4. Repeated re-applies because of another plugin or high rounds need no action. To make such tenants verifiable, the accounts must use `caching_sha2_password` at the server's default rounds; changing `caching_sha2_password_digest_rounds` affects only passwords set afterwards.
 
 ---

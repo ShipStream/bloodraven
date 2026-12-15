@@ -254,8 +254,6 @@ type tenantSnapshot struct {
 	serverUUID              string
 	lowerCaseTableNames     int
 	defaultCollationUTF8MB4 string
-	globalSQLMode           string
-	sessionSQLMode          string
 	defaultPasswordLifetime int64
 	// serverNow is UNIX_TIMESTAMP() on the server, for password age. It is
 	// read by Q0, the read's first statement, so it is the server's time at
@@ -385,7 +383,7 @@ func (s *tenantSnapshot) heldPrivileges(_ context.Context, database string, acco
 const (
 	snapshotServerQuery = "SELECT @@server_uuid, @@GLOBAL.super_read_only, @@GLOBAL.read_only, @@GLOBAL.partial_revokes, " +
 		"@@GLOBAL.lower_case_table_names, @@GLOBAL.default_collation_for_utf8mb4, " +
-		"@@GLOBAL.sql_mode, @@SESSION.sql_mode, @@GLOBAL.default_password_lifetime, UNIX_TIMESTAMP()"
+		"@@GLOBAL.default_password_lifetime, UNIX_TIMESTAMP()"
 	snapshotCharsetsQuery         = "SELECT CHARACTER_SET_NAME, DEFAULT_COLLATE_NAME FROM information_schema.CHARACTER_SETS"
 	snapshotSchemataQuery         = "SELECT SCHEMA_NAME, DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA"
 	snapshotManagedAccountsPrefix = "SELECT User, Host, plugin, authentication_string, password_expired, " +
@@ -457,8 +455,7 @@ func (s *tenantSnapshot) readServer(ctx context.Context, q sqlQuerier, wantUUID 
 	var superReadOnly, readOnly, partialRevokes int
 	var serverNow sql.NullString
 	if err := q.QueryRowContext(qctx, snapshotServerQuery).Scan(&s.serverUUID, &superReadOnly, &readOnly, &partialRevokes,
-		&s.lowerCaseTableNames, &s.defaultCollationUTF8MB4, &s.globalSQLMode, &s.sessionSQLMode,
-		&s.defaultPasswordLifetime, &serverNow); err != nil {
+		&s.lowerCaseTableNames, &s.defaultCollationUTF8MB4, &s.defaultPasswordLifetime, &serverNow); err != nil {
 		return fmt.Errorf("read server settings: %w", err)
 	}
 	if s.serverUUID != wantUUID {

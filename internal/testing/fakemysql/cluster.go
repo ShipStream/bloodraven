@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -89,12 +90,19 @@ func (c *Cluster) route(addr string) *Server {
 // production dialer it opens a pool of at most two connections and pings
 // it, so a bad address or credential fails at dial time. The type is left
 // unnamed so it assigns to the reconciler's OpenDB field.
-func (c *Cluster) Dialer() func(user, password, addr, tlsConfigName string) (*sql.DB, error) {
+//
+// sessionInit runs on every session the dialer opens, before its first
+// statement, as the production dialer's DSN parameters do (the controller's
+// AdminSessionInitStatements). Without it a session keeps the server's
+// global sql_mode, as an unpinned session would.
+func (c *Cluster) Dialer(sessionInit ...string) func(user, password, addr, tlsConfigName string) (*sql.DB, error) {
+	sessionInit = slices.Clone(sessionInit)
 	return func(user, password, addr, _ string) (*sql.DB, error) {
 		c.mu.Lock()
 		clientHost := c.clientHost
 		c.mu.Unlock()
-		db := sql.OpenDB(&connector{cluster: c, user: user, password: password, addr: addr, clientHost: clientHost})
+		db := sql.OpenDB(&connector{cluster: c, user: user, password: password, addr: addr, clientHost: clientHost,
+			sessionInit: sessionInit})
 		db.SetMaxOpenConns(2)
 		if err := db.Ping(); err != nil {
 			_ = db.Close()
@@ -105,10 +113,11 @@ func (c *Cluster) Dialer() func(user, password, addr, tlsConfigName string) (*sq
 }
 
 // Dialer returns a single-server dialer: every address reaches s.
-func (s *Server) Dialer() func(user, password, addr, tlsConfigName string) (*sql.DB, error) {
+// sessionInit is Cluster.Dialer's.
+func (s *Server) Dialer(sessionInit ...string) func(user, password, addr, tlsConfigName string) (*sql.DB, error) {
 	c := NewCluster()
 	c.SetDefault(s)
-	return c.Dialer()
+	return c.Dialer(sessionInit...)
 }
 
 // ---------------------------------------------------------------------------

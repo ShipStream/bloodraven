@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
 // credentialGrantsVersion is mixed into the credential hash so a change to
@@ -116,9 +117,16 @@ type credentialRole struct {
 }
 
 // reconcileCredentials ensures MySQL users exist on the primary with
-// role-appropriate grants. It is a best-effort operation: failures are
+// role-appropriate grants, and runs the one-time credential encoding check
+// (credential_encoding.go). It is a best-effort operation: failures are
 // logged but do not block the main reconcile loop.
 func (r *MysqlFailoverGroupReconciler) reconcileCredentials(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) error {
+	return r.reconcileCredentialsWith(ctx, fg, openMySQL)
+}
+
+// reconcileCredentialsWith is reconcileCredentials with the admin dialer
+// as a parameter, for tests that run it against the fake MySQL model.
+func (r *MysqlFailoverGroupReconciler) reconcileCredentialsWith(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, open openMySQLContextFunc) error {
 	logger := log.FromContext(ctx)
 
 	if fg.Status.ActiveSite == "" {
@@ -145,12 +153,16 @@ func (r *MysqlFailoverGroupReconciler) reconcileCredentials(ctx context.Context,
 		return fmt.Errorf("compute credential hash: %w", err)
 	}
 
-	// Check if credentials have changed since last reconciliation, and
-	// whether the app role's mysql schema restriction still has to land.
+	// Check if credentials have changed since last reconciliation,
+	// whether the app role's mysql schema restriction still has to land,
+	// and whether the credential encoding check finished for these
+	// credentials on this primary.
 	rolesCurrent := fg.Annotations[v1beta1.CredentialHashAnnotation] == currentHash
 	restrictionCurrent := fg.Spec.Credentials.AppSecretName == "" ||
 		fg.Annotations[v1beta1.SystemSchemaRestrictionAnnotation] == currentHash
-	if rolesCurrent && restrictionCurrent {
+	encodingCheckpoint := credentialEncodingCheckpoint(currentHash, fg)
+	encodingCurrent := fg.Annotations[v1beta1.CredentialEncodingCheckedAnnotation] == encodingCheckpoint
+	if rolesCurrent && restrictionCurrent && encodingCurrent {
 		return nil
 	}
 
@@ -178,15 +190,50 @@ func (r *MysqlFailoverGroupReconciler) reconcileCredentials(ctx context.Context,
 		}
 	}
 
-	db, err := openAdminConnection(ctx, r.Client, fg, openMySQL)
+	// The accounts the encoding check covers. Its repair is an ALTER USER
+	// too, so the replication account is held to the same claim check.
+	var encodingAccounts []credentialEncodingAccount
+	if !encodingCurrent {
+		operatorData, err := r.operatorSecretData(ctx, fg)
+		if err != nil {
+			return err
+		}
+		encodingAccounts = credentialEncodingAccounts(roles, operatorData)
+		for _, a := range encodingAccounts {
+			if claimer, taken := claimed[a.user]; taken {
+				return fmt.Errorf("%s account %q is owned by MysqlDatabase %q; group credentials must not manage tenant principals",
+					a.role, a.user, claimer)
+			}
+		}
+		// No password with a backslash: nothing to read, and no admin
+		// session is opened for the check alone.
+		if len(encodingAccounts) == 0 && rolesCurrent && restrictionCurrent {
+			return r.setCredentialAnnotation(ctx, fg, v1beta1.CredentialEncodingCheckedAnnotation, encodingCheckpoint)
+		}
+	}
+
+	db, err := openAdminConnection(ctx, r.Client, fg, open)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 
+	// The encoding check runs around the role pass: a pass before it
+	// repairs the accounts proven doubled (the replication account with
+	// RETAIN CURRENT PASSWORD, which the role pass's ALTER USER would not
+	// keep), and the final pass after it decides every account, once a
+	// changed Secret's password has been set.
+	run := newCredentialEncodingRun()
+	if !encodingCurrent && !rolesCurrent {
+		if err := r.checkCredentialEncoding(ctx, fg, db, encodingAccounts, run, false); err != nil {
+			return fmt.Errorf("credential encoding check: %w", err)
+		}
+	}
+
 	if !rolesCurrent {
 		for _, role := range roles {
-			if err := reconcileRole(ctx, db, role); err != nil {
+			username, _, _ := strings.Cut(role.secretName, "\x00")
+			if err := reconcileRole(ctx, db, role, run.repaired[username]); err != nil {
 				return fmt.Errorf("reconcile %s user: %w", role.name, err)
 			}
 			logger.Info("reconciled MySQL user", "role", role.name)
@@ -194,6 +241,21 @@ func (r *MysqlFailoverGroupReconciler) reconcileCredentials(ctx context.Context,
 		if err := r.setCredentialAnnotation(ctx, fg, v1beta1.CredentialHashAnnotation, currentHash); err != nil {
 			return err
 		}
+	}
+
+	// The final pass. Its error does not stop the restriction step below,
+	// which does not depend on it; both are retried.
+	var encodingErr error
+	if !encodingCurrent {
+		if err := r.checkCredentialEncoding(ctx, fg, db, encodingAccounts, run, true); err != nil {
+			encodingErr = fmt.Errorf("credential encoding check: %w", err)
+		} else {
+			r.reportCredentialEncodingFindings(fg, run.findings)
+			encodingErr = r.setCredentialAnnotation(ctx, fg, v1beta1.CredentialEncodingCheckedAnnotation, encodingCheckpoint)
+		}
+	}
+	if rolesCurrent && restrictionCurrent {
+		return encodingErr
 	}
 
 	// A GRANT on *.* drops the restriction, so it follows every role pass.
@@ -208,9 +270,9 @@ func (r *MysqlFailoverGroupReconciler) reconcileCredentials(ctx context.Context,
 		return r.Runner.EnsurePartialRevokes(ctx, nn)
 	}
 	if err := restrictSystemSchema(ctx, db, roles, ensure); err != nil {
-		return err
+		return errors.Join(encodingErr, err)
 	}
-	return r.setCredentialAnnotation(ctx, fg, v1beta1.SystemSchemaRestrictionAnnotation, currentHash)
+	return errors.Join(encodingErr, r.setCredentialAnnotation(ctx, fg, v1beta1.SystemSchemaRestrictionAnnotation, currentHash))
 }
 
 // tenantClaimedUsernames returns the MySQL usernames owned by live
@@ -328,7 +390,11 @@ func (r *MysqlFailoverGroupReconciler) buildRoles(ctx context.Context, fg *v1bet
 	return resolved
 }
 
-func reconcileRole(ctx context.Context, db *sql.DB, role credentialRole) error {
+// reconcileRole creates the role's account if needed, sets its password and
+// applies its grants. passwordCurrent skips the ALTER USER ... IDENTIFIED BY:
+// the credential encoding check has just set the Secret's password and read
+// it back, and repeating it would be refused under password_history.
+func reconcileRole(ctx context.Context, db *sql.DB, role credentialRole, passwordCurrent bool) error {
 	parts := strings.SplitN(role.secretName, "\x00", 2)
 	if len(parts) != 2 {
 		return fmt.Errorf("invalid packed credentials for role %s", role.name)
@@ -339,8 +405,10 @@ func reconcileRole(ctx context.Context, db *sql.DB, role credentialRole) error {
 	stmts := []string{
 		fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s'",
 			escapeSingleQuotes(username), escapeSingleQuotes(password)),
-		fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY '%s'",
-			escapeSingleQuotes(username), escapeSingleQuotes(password)),
+	}
+	if !passwordCurrent {
+		stmts = append(stmts, fmt.Sprintf("ALTER USER '%s'@'%%' IDENTIFIED BY '%s'",
+			escapeSingleQuotes(username), escapeSingleQuotes(password)))
 	}
 
 	if role.resetAdminPrivileges {
@@ -669,23 +737,43 @@ var bulkReadDialOptions = mysqlDialOptions{
 	maxLifetime:    60 * time.Second,
 }
 
+// adminDriverConfig is the driver configuration of one admin session.
+// Every connection runs under mysql.SessionSQLModeExpr: the tenant and
+// credential statements render passwords as literals with
+// escapeSingleQuotes, which is right only while NO_BACKSLASH_ESCAPES is
+// off in the session. The driver sends the pin as a SET on each new
+// connection and fails the connection if the server refuses it.
+func adminDriverConfig(opts mysqlDialOptions, user, password, addr, tlsConfigName string) *mysqldriver.Config {
+	cfg := mysqldriver.NewConfig()
+	cfg.User = user
+	cfg.Passwd = password
+	cfg.Net = "tcp"
+	cfg.Addr = addr
+	cfg.Timeout = opts.connectTimeout
+	cfg.ReadTimeout = opts.readTimeout
+	cfg.WriteTimeout = opts.writeTimeout
+	if tlsConfigName != "" {
+		cfg.TLSConfig = tlsConfigName
+	}
+	mysql.PinSQLModeParam(cfg)
+	return cfg
+}
+
+// AdminSessionInitStatements is what every admin session runs before its
+// first statement, as adminDriverConfig's DSN parameter makes the driver
+// send it. Component tests that substitute the dialer with the fake MySQL
+// model run the same statements on each fake session.
+func AdminSessionInitStatements() []string {
+	return []string{mysql.SetSessionSQLModeStatement}
+}
+
 // openMySQLWith returns a dialer with opts. openAdminConnection takes it
 // like any other openMySQLContextFunc, so the credential assembly stays in
 // one place. The ping that proves the credentials is bounded by ctx as
 // well as by opts.
 func openMySQLWith(opts mysqlDialOptions) openMySQLContextFunc {
 	return func(ctx context.Context, user, password, addr, tlsConfigName string) (*sql.DB, error) {
-		cfg := mysqldriver.NewConfig()
-		cfg.User = user
-		cfg.Passwd = password
-		cfg.Net = "tcp"
-		cfg.Addr = addr
-		cfg.Timeout = opts.connectTimeout
-		cfg.ReadTimeout = opts.readTimeout
-		cfg.WriteTimeout = opts.writeTimeout
-		if tlsConfigName != "" {
-			cfg.TLSConfig = tlsConfigName
-		}
+		cfg := adminDriverConfig(opts, user, password, addr, tlsConfigName)
 		db, err := sql.Open("mysql", cfg.FormatDSN())
 		if err != nil {
 			return nil, err
@@ -705,6 +793,10 @@ func openMySQLWith(opts mysqlDialOptions) openMySQLContextFunc {
 // verification snapshot).
 var openMySQL = openMySQLWith(interactiveDialOptions)
 
+// escapeSingleQuotes renders s inside a single-quoted literal. A doubled
+// backslash means one backslash only while NO_BACKSLASH_ESCAPES is off,
+// which is why every session that runs such a literal is pinned to
+// mysql.SessionSQLModeExpr (adminDriverConfig).
 func escapeSingleQuotes(s string) string {
 	s = strings.ReplaceAll(s, "\\", "\\\\")
 	return strings.ReplaceAll(s, "'", "''")

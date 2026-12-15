@@ -16,7 +16,9 @@ var (
 	reCreateUser     = regexp.MustCompile(`^CREATE USER IF NOT EXISTS (.+)$`)
 	reAlterUserWith  = regexp.MustCompile(`^ALTER USER (.+?) WITH MAX_USER_CONNECTIONS (\d+) MAX_QUERIES_PER_HOUR (\d+)$`)
 	reAlterUser      = regexp.MustCompile(`^ALTER USER (.+)$`)
+	reAccountUnlock  = regexp.MustCompile(`^ALTER USER (.+) ACCOUNT UNLOCK$`)
 	reGrant          = regexp.MustCompile("^GRANT (.+) ON `([^`]+)`\\.\\* TO (.+)$")
+	reGrantGlobal    = regexp.MustCompile(`^GRANT (.+) ON \*\.\* TO (.+?)( WITH GRANT OPTION)?$`)
 	reRevokePartial  = regexp.MustCompile("^REVOKE IF EXISTS (.+) ON `([^`]+)`\\.\\* FROM (.+?)( IGNORE UNKNOWN USER)?$")
 	reDropDatabase   = regexp.MustCompile("^DROP DATABASE IF EXISTS `([^`]+)`$")
 	reDropUser       = regexp.MustCompile(`^DROP USER IF EXISTS (.+)$`)
@@ -138,9 +140,9 @@ func (s *Server) checkGrantor(grantor, stmt string) error {
 	return nil
 }
 
-// exec runs one client statement after the read-only check and the
-// injected fault.
-func (s *Server) exec(stmt string) error {
+// exec runs one client statement, from a session whose sql_mode is
+// sqlMode, after the read-only check and the injected fault.
+func (s *Server) exec(stmt, sqlMode string) error {
 	s.Mu.Lock()
 	readOnly := s.SuperReadOnly || s.ReadOnly
 	fault := s.StatementFault
@@ -155,32 +157,33 @@ func (s *Server) exec(stmt string) error {
 	if fault != nil {
 		if applied, err := fault(stmt); err != nil {
 			if applied {
-				if aerr := s.applyClientStatement(stmt); aerr != nil {
+				if aerr := s.applyClientStatement(stmt, sqlMode); aerr != nil {
 					return aerr
 				}
 			}
 			return err
 		}
 	}
-	return s.applyClientStatement(stmt)
+	return s.applyClientStatement(stmt, sqlMode)
 }
 
 // applyClientStatement records and applies a statement a client sent, and
 // on success writes it to the binlog under this server's own GTID.
-func (s *Server) applyClientStatement(stmt string) error {
+func (s *Server) applyClientStatement(stmt, sqlMode string) error {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	s.statementTotal++
 	if s.retainStatements {
 		s.statements = append(s.statements, stmt)
 	}
+	s.applyingSQLMode = sqlMode
 	if err := s.applyLocked(stmt); err != nil {
 		return err
 	}
 	if binlogged(stmt) {
 		s.nextSeq++
 		s.executed[s.Name] = s.nextSeq
-		s.binlog = append(s.binlog, LogEntry{Origin: s.Name, Seq: s.nextSeq, Stmt: stmt})
+		s.binlog = append(s.binlog, LogEntry{Origin: s.Name, Seq: s.nextSeq, Stmt: stmt, SQLMode: sqlMode})
 		s.counters.mutations.Add(1)
 	}
 	return nil
@@ -194,6 +197,7 @@ func (s *Server) applyReplicated(e LogEntry) error {
 	if e.Seq <= s.executed[e.Origin] {
 		return nil
 	}
+	s.applyingSQLMode = e.SQLMode
 	if err := s.applyLocked(e.Stmt); err != nil {
 		return fmt.Errorf("fake mysql: replica %s cannot apply %s:%d %q: %w", s.Name, e.Origin, e.Seq, e.Stmt, err)
 	}
@@ -241,6 +245,21 @@ func (s *Server) applyLocked(stmt string) error {
 		}
 		return nil
 
+	case reAccountUnlock.MatchString(stmt):
+		m := reAccountUnlock.FindStringSubmatch(stmt)
+		accounts, err := ParseAccountList(m[1])
+		if err != nil {
+			return err
+		}
+		for _, a := range accounts {
+			key := AccountKey(a.User, a.Host)
+			if _, exists := s.users[key]; !exists {
+				return fmt.Errorf("fake mysql: ALTER USER on nonexistent account %q", key)
+			}
+			s.metaLocked(key).unlocks++
+		}
+		return nil
+
 	case reAlterUserWith.MatchString(stmt):
 		m := reAlterUserWith.FindStringSubmatch(stmt)
 		accounts, err := s.parseAccountAuthListLocked(m[1])
@@ -259,7 +278,11 @@ func (s *Server) applyLocked(stmt string) error {
 
 	case reAlterUser.MatchString(stmt):
 		m := reAlterUser.FindStringSubmatch(stmt)
-		accounts, err := s.parseAccountAuthListLocked(m[1])
+		// RETAIN CURRENT PASSWORD keeps the replaced password as the
+		// account's secondary one; without it a secondary password the
+		// account already has is left as it is.
+		list, retain := strings.CutSuffix(m[1], " RETAIN CURRENT PASSWORD")
+		accounts, err := s.parseAccountAuthListLocked(list)
 		if err != nil {
 			return err
 		}
@@ -268,7 +291,31 @@ func (s *Server) applyLocked(stmt string) error {
 			if _, exists := s.users[key]; !exists {
 				return fmt.Errorf("fake mysql: ALTER USER on nonexistent account %q", key)
 			}
+			if retain {
+				s.setSecondaryPasswordLocked(key, s.users[key])
+			}
 			s.setUserLocked(key, a.Password)
+		}
+		return nil
+
+	case reGrantGlobal.MatchString(stmt):
+		// A global grant (the operator's role accounts): recorded as the
+		// account's global privileges, additively.
+		m := reGrantGlobal.FindStringSubmatch(stmt)
+		accounts, err := ParseAccountList(m[2])
+		if err != nil {
+			return err
+		}
+		for _, a := range accounts {
+			key := AccountKey(a.User, a.Host)
+			if _, exists := s.users[key]; !exists {
+				return fmt.Errorf("fake mysql: GRANT to nonexistent account %q", key)
+			}
+			for _, privilege := range strings.Split(m[1], ", ") {
+				if !slices.Contains(s.GlobalPrivileges[key], privilege) {
+					s.GlobalPrivileges[key] = append(s.GlobalPrivileges[key], privilege)
+				}
+			}
 		}
 		return nil
 
@@ -427,12 +474,13 @@ func (s *Server) restrictionsJSONLocked(key string) ([]byte, error) {
 	return json.Marshal(restrictions)
 }
 
-// parseAccountAuthListLocked is ParseAccountAuthList under the session's
-// sql_mode: with NO_BACKSLASH_ESCAPES a backslash in a password literal is
-// stored as written, so the reconciler's doubled backslashes stay doubled.
+// parseAccountAuthListLocked is ParseAccountAuthList under the sql_mode of
+// the session that ran the statement: with NO_BACKSLASH_ESCAPES a backslash
+// in a password literal is stored as written, so doubled backslashes stay
+// doubled.
 func (s *Server) parseAccountAuthListLocked(list string) ([]Account, error) {
 	accounts, err := ParseAccountAuthList(list)
-	if err != nil || !sqlModeHas(s.sqlModeLocked(true), "NO_BACKSLASH_ESCAPES") {
+	if err != nil || !sqlModeHas(s.applyingSQLMode, "NO_BACKSLASH_ESCAPES") {
 		return accounts, err
 	}
 	raw := reAccountAuth.FindAllStringSubmatch(list, -1)

@@ -43,7 +43,10 @@ func (m *checker) CloneInstance(ctx context.Context, user, host, password string
 	// — a clone legitimately blocks for minutes, so it cannot use the primary
 	// pool's statusNetTimeout. m.cloneDB is pinned to a single connection so the
 	// SET SESSION values below apply to the connection that runs the clone.
+	// The sql_mode pin comes first: IDENTIFIED BY renders the donor password
+	// as a literal (SessionSQLModeExpr).
 	timeoutStmts := []string{
+		SetSessionSQLModeStatement,
 		fmt.Sprintf("SET SESSION net_read_timeout = %d", cloneTimeoutSec),
 		fmt.Sprintf("SET SESSION net_write_timeout = %d", cloneTimeoutSec),
 		fmt.Sprintf("SET GLOBAL clone_ddl_timeout = %d", cloneTimeoutSec),
@@ -56,7 +59,7 @@ func (m *checker) CloneInstance(ctx context.Context, user, host, password string
 				// connection-level timeouts above still apply, so continue.
 				continue
 			}
-			return fmt.Errorf("set clone timeout (%s): %w", s, err)
+			return fmt.Errorf("prepare clone session (%s): %w", s, err)
 		}
 	}
 

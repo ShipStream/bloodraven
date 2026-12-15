@@ -61,6 +61,11 @@ func (m *checker) PinSession(ctx context.Context) (Session, error) {
 
 type connSession struct {
 	conn *sql.Conn
+	// sqlModePinned is set once a statement changed the session's
+	// sql_mode (ChangeReplicationSource): Close discards the connection
+	// then, so the pool never hands out a session whose mode differs from
+	// the server's.
+	sqlModePinned bool
 }
 
 func (s *connSession) StopReplica(ctx context.Context) error {
@@ -103,11 +108,22 @@ func (s *connSession) StartReplica(ctx context.Context) error {
 	return startReplica(ctx, s.conn)
 }
 
+// ChangeReplicationSource pins the session to SessionSQLModeExpr first:
+// SOURCE_PASSWORD is a literal. The pinned connection is then discarded at
+// Close instead of going back to the probe pool.
 func (s *connSession) ChangeReplicationSource(ctx context.Context, opts ReplicationSourceOpts) error {
+	s.sqlModePinned = true
+	if err := pinSessionSQLMode(ctx, s.conn); err != nil {
+		return fmt.Errorf("change replication source: %w", err)
+	}
 	return changeReplicationSource(ctx, s.conn, opts)
 }
 
 func (s *connSession) Close() error {
+	if s.sqlModePinned {
+		discardConn(s.conn)
+		return nil
+	}
 	return s.conn.Close()
 }
 

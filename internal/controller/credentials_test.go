@@ -396,7 +396,7 @@ func TestReconcileAppRoleNarrowsGrant(t *testing.T) {
 			fake := &credGrantDB{adminPrivs: tc.adminPrivs}
 			db := sql.OpenDB(fake)
 			defer db.Close()
-			if err := reconcileRole(context.Background(), db, role); err != nil {
+			if err := reconcileRole(context.Background(), db, role, false); err != nil {
 				t.Fatalf("reconcileRole: %v", err)
 			}
 			revokeAt, grantAt := -1, -1

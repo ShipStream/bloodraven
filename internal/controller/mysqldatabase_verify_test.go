@@ -192,14 +192,12 @@ func TestVerifyTenantChecks(t *testing.T) {
 			f.users[0].entry.ResourceLimits = nil
 			f.mdb.Spec.Users[0].ResourceLimits = nil
 		}, verdictDrift, checkUserLimits},
-		{"backslash password under NO_BACKSLASH_ESCAPES", func(f *vfTenant) {
-			f.s.sessionMode = "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"
-		}, verdictDrift, checkPasswordUnverifiable},
-		{"NO_BACKSLASH_ESCAPES without backslash passwords", func(f *vfTenant) {
-			f.s.sessionMode = "NO_BACKSLASH_ESCAPES"
-			f.users[0].password = "plain"
-			f.user("app_rw", "%").auth = vfAuth("plain", 5000)
-		}, verdictVerified, ""},
+		// An apply by an operator before the sql_mode pin, under
+		// NO_BACKSLASH_ESCAPES, stored the backslash doubled: the hash
+		// differs from the Secret's, which is drift the full path repairs.
+		{"backslash password stored doubled", func(f *vfTenant) {
+			f.user("app_rw", "%").auth = vfAuth(strings.ReplaceAll(vfUserPass, `\`, `\\`), 5000)
+		}, verdictDrift, checkPassword},
 		{"grants[] principal missing", func(f *vfTenant) { f.s.users = slices.Delete(f.s.users, 3, 4) }, verdictDrift, checkGrantPrincipal},
 		{"surplus privilege", func(f *vfTenant) { f.s.grant("app_rw", "%", "app_db", "DROP") }, verdictDrift, checkPrivilegesSurplus},
 		{"surplus on a grants[] principal", func(f *vfTenant) { f.s.grant("reader", "%", "app_db", "EVENT") }, verdictDrift, checkPrivilegesSurplus},
@@ -255,9 +253,6 @@ func TestVerifyTenantChecks(t *testing.T) {
 			if tc.verdict == verdictVerified && len(res.findings) != 0 {
 				t.Fatalf("verified with findings %q", res.findings)
 			}
-			if tc.check == checkPasswordUnverifiable && len(res.passwordUnverifiable) == 0 {
-				t.Fatal("passwordUnverifiable not reported")
-			}
 		})
 	}
 }
@@ -309,7 +304,6 @@ func TestVerifierErrorsCarryNoAuthBytes(t *testing.T) {
 	f := newVFTenant()
 	f.user("app", "%").auth = vfAuth("not-the-password", 5000)
 	f.user("app_rw", "%").expired = "Y"
-	f.s.sessionMode = "NO_BACKSLASH_ESCAPES"
 	f.s.grant("app_rw", "%", "app_db", "DROP")
 	res := f.verify(t)
 	if res.verdict != verdictDrift {
@@ -321,7 +315,7 @@ func TestVerifierErrorsCarryNoAuthBytes(t *testing.T) {
 			secrets = append(secrets, string(u.auth), string(u.auth[len(u.auth)-43:]))
 		}
 	}
-	out := strings.Join(append(res.findings, res.passwordUnverifiable...), "\n")
+	out := strings.Join(res.findings, "\n")
 	for _, s := range secrets {
 		if strings.Contains(out, s) {
 			t.Fatalf("finding carries credential material %q:\n%s", s, out)
@@ -350,7 +344,6 @@ func TestVerifierErrorsCarryNoAuthBytes(t *testing.T) {
 	rec := record.NewFakeRecorder(4)
 	r := &MysqlDatabaseReconciler{Recorder: rec}
 	r.eventTenantRepairedAfterFailover(f.mdb, "iad", res.findings)
-	r.eventTenantPasswordUnverifiable(f.mdb, res.passwordUnverifiable)
 	close(rec.Events)
 	for ev := range rec.Events {
 		for _, s := range secrets {
