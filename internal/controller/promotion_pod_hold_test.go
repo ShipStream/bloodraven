@@ -163,35 +163,50 @@ func TestPlannedFailover_PromotionToReplacedPodNamesTheNewPod(t *testing.T) {
 	}
 }
 
-// V16: inside the handoff, once the source is fenced, the answers name no
-// active site: a sidecar of the source that restarts then runs its safety
-// net, which clears a fence while /active-site names its own site.
-func TestHandoff_FencedSourceIsNotNamedActive(t *testing.T) {
+// V16, N5: inside the handoff, once the source is fenced, the answers
+// demote the source under the hold's own token: a sidecar of the source
+// that restarts then runs its safety net, which clears a fence only while
+// /active-site names its own site and does not demote it, and its sidecars
+// renew no lease. The candidate is not demoted, and the hold ends with the
+// handoff.
+func TestHandoff_FencedSourceIsDemotedWhileHeld(t *testing.T) {
 	tm, uc, _, _ := handoffTM(t)
 	pollN(tm, 3) // dc1 is the active site
 	if got := tm.SidecarActiveSite(nil).ActiveSite; got != "dc1" {
 		t.Fatalf("setup: active site %q, want dc1", got)
 	}
-	var during sidecar.ActiveSiteAnswer
+	var source, standby sidecar.ActiveSiteAnswer
 	seen := false
 	tm.failover.simYield = func(point string) {
 		if strings.HasPrefix(point, YieldHandoffFencedForSim) {
-			during, seen = askAs(tm, "dc1", "mysql-dc1-old"), true
+			source, standby, seen = askAs(tm, "dc1", "mysql-dc1-old"), askAs(tm, "dc2", "mysql-dc2-new"), true
 		}
 	}
 	uc.handoff.SourceSite = "dc1"
-	source, candidate := handoffServers()
-	runTMHandoff(t, tm, uc, source, candidate.Checker())
+	src, candidate := handoffServers()
+	runTMHandoff(t, tm, uc, src, candidate.Checker())
 	if !seen {
 		t.Fatal("setup: the handoff never reached its fenced point")
 	}
-	if during.ActiveSite == "dc1" {
-		t.Fatalf("while the handoff holds its fence on dc1, /active-site names dc1 active (pod %q): a restarted sidecar's safety net clears the fence", during.ActivePod)
+	if _, member := source.DemotionOf("dc1"); !member {
+		t.Fatalf("while the handoff holds its fence on dc1, /active-site does not demote dc1 (%+v): a restarted sidecar's safety net clears the fence and its pods renew their lease", source)
+	}
+	if safetyNetClears(source, "dc1", "mysql-dc1-old") {
+		t.Fatalf("the answer %+v lets dc1's safety net clear the handoff's fence", source)
+	}
+	if _, member := standby.DemotionOf("dc2"); member {
+		t.Fatalf("the handoff's candidate dc2 is demoted: %+v", standby)
+	}
+	if tm.heldSite("dc1") {
+		t.Fatal("the hold outlived the handoff")
+	}
+	if _, member := askAs(tm, "dc1", "mysql-dc1-old").DemotionOf("dc1"); member {
+		t.Fatal("dc1 is still demoted after the handoff")
 	}
 }
 
-// V16: the planned run's fence on its source is held the same way.
-func TestPlannedFailover_FencedSourceIsNotNamedActive(t *testing.T) {
+// V16, N5: the planned run's fence on its source is held the same way.
+func TestPlannedFailover_FencedSourceIsDemotedWhileHeld(t *testing.T) {
 	f := newOpsFixture(t, "")
 	f.hold(false)
 	if got := askAs(f.tm, "dc1", "mysql-dc1").ActiveSite; got != "dc1" {
@@ -201,7 +216,8 @@ func TestPlannedFailover_FencedSourceIsNotNamedActive(t *testing.T) {
 	if err != nil || proof.Kind != FenceApplied {
 		t.Fatalf("Fence = %+v, %v; want applied", proof, err)
 	}
-	if got := askAs(f.tm, "dc1", "mysql-dc1").ActiveSite; got == "dc1" {
-		t.Fatal("while the planned run holds its fence on dc1, /active-site names dc1 active")
+	a := askAs(f.tm, "dc1", "mysql-dc1")
+	if _, member := a.DemotionOf("dc1"); !member || safetyNetClears(a, "dc1", "mysql-dc1") {
+		t.Fatalf("while the planned run holds its fence on dc1, /active-site answers %+v: dc1 is not demoted", a)
 	}
 }

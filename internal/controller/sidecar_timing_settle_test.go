@@ -228,16 +228,72 @@ func TestSidecarTimingCeiling_HeardPodWithoutReportSetsLegacy(t *testing.T) {
 			t.Fatal("a pod heard over SQL without a protocol 3 report of its own did not set legacyPossible")
 		}
 	})
-	t.Run("anonymous request", func(t *testing.T) {
+	t.Run("anonymous requests at a sidecar's cadence from a pod of the group", func(t *testing.T) {
+		f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
+		f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+		legacy := f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+		legacy.Status.PodIP = "10.244.1.7"
+		if err := f.c.Status().Update(context.Background(), legacy); err != nil {
+			t.Fatal(err)
+		}
+		f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+		f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
+		f.tm.AnswerActiveSiteFrom(nil, "10.244.1.7")
+		f.tm.clock.(interface{ Advance(time.Duration) }).Advance(5 * time.Second)
+		f.tm.AnswerActiveSiteFrom(nil, "10.244.1.7")
+		f.maintain()
+		if !f.record().LegacyPossible {
+			t.Fatal("a pod of the group asking without a report every check interval (a v1.10.0 sidecar) did not set legacyPossible")
+		}
+	})
+}
+
+// N3: an anonymous /active-site request by hand (a runbook's curl) does not
+// set the durable legacyPossible: one request, or requests at a sidecar's
+// cadence from a client that is not a pod of the group. Its in-memory
+// effect (the pod proof is off for the window) is unchanged.
+func TestSidecarTimingCeiling_StrayAnonymousRequestDoesNotSetLegacy(t *testing.T) {
+	setup := func(t *testing.T) *settleFixture {
 		f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
 		f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
 		f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
 		f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
 		f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
-		f.tm.SidecarActiveSite(nil)
+		return f
+	}
+	t.Run("one request", func(t *testing.T) {
+		f := setup(t)
+		f.tm.AnswerActiveSiteFrom(nil, "")
 		f.maintain()
-		if !f.record().LegacyPossible {
-			t.Fatal("an anonymous request did not set legacyPossible")
+		if f.record().LegacyPossible {
+			t.Fatal("one anonymous request set legacyPossible")
+		}
+		f.tm.fence.mu.Lock()
+		off := !f.tm.fence.legacyAnyHeard.IsZero()
+		f.tm.fence.mu.Unlock()
+		if !off {
+			t.Fatal("the anonymous request no longer turns the pod proof off for the window")
+		}
+	})
+	t.Run("a cadence from a client outside the group", func(t *testing.T) {
+		f := setup(t)
+		for i := 0; i < 4; i++ {
+			f.tm.AnswerActiveSiteFrom(nil, "10.0.9.9")
+			f.tm.clock.(interface{ Advance(time.Duration) }).Advance(5 * time.Second)
+		}
+		f.maintain()
+		if f.record().LegacyPossible {
+			t.Fatal("anonymous requests from a client that is no pod of the group set legacyPossible")
+		}
+	})
+	t.Run("two requests within a check interval", func(t *testing.T) {
+		f := setup(t)
+		f.tm.AnswerActiveSiteFrom(nil, "")
+		f.tm.clock.(interface{ Advance(time.Duration) }).Advance(time.Second)
+		f.tm.AnswerActiveSiteFrom(nil, "")
+		f.maintain()
+		if f.record().LegacyPossible {
+			t.Fatal("two anonymous requests a second apart set legacyPossible")
 		}
 	})
 }

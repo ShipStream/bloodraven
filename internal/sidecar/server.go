@@ -450,8 +450,13 @@ func (s *Server) startupTiming(cfg *Config) FenceTiming {
 	return NewFenceTiming(cfg.LeaseTimeout, cfg.PeerCheckInterval, peers)
 }
 
+// StartupRequestTimeout bounds the startup safety net's /active-site
+// request: an answer later than that is abandoned, so the operator knows
+// when an answer it served can no longer start a clear.
+const StartupRequestTimeout = 2 * time.Second
+
 func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAnswer, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, StartupRequestTimeout)
 	defer cancel()
 
 	// The startup request reports this sidecar's identity, so the operator

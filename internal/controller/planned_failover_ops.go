@@ -450,11 +450,11 @@ func (p *runnerPlannedTopology) ReleasePlannedFailoverClaim(nn types.NamespacedN
 	}
 	p.forgetRun(runID)
 	if tm := snap.Current; tm != nil {
-		// The run ended: a fence hold it left (V16) ends with it. A run that
-		// converted to an automation hold keeps it (ReleaseToHold above).
-		tm.mu.Lock()
-		tm.operatorFenceHold = ""
-		tm.mu.Unlock()
+		// The run ended: a fence hold it left (operator_fence_hold.go) ends
+		// with it. A run that converted to an automation hold keeps it
+		// (ReleaseToHold above) until the hold is acknowledged, which
+		// releases the claim here.
+		tm.endOwnerHolds(holdOwnerPlanned+runID, "the planned failover run ended")
 		tm.armCrossSiteRetryFor(CrossSiteRetryClaimReleased)
 		tm.logger.Info("planned failover: claim released", "runId", runID, "why", string(why))
 	}
@@ -471,6 +471,10 @@ func (p *runnerPlannedTopology) ConvertToHold(nn types.NamespacedName, runID str
 	}
 	p.forgetRun(runID)
 	if tm := snap.Current; tm != nil {
+		// The run is over: a fence it holds stays held, the source demoted,
+		// until the automation hold is acknowledged (or the topology
+		// settles), not until its next pass.
+		tm.leaveOwnerHolds(holdOwnerPlanned + runID)
 		tm.logger.Warn("planned failover: automation held pending acknowledgement", "runId", runID, "sites", strings.Join(sites, ","))
 	}
 	return true
@@ -789,6 +793,9 @@ func (p *runnerPlannedTopology) fence(ctx context.Context, ref PlannedRunRef, so
 		if by == FenceUnattributed {
 			return FenceProof{Kind: FenceNotAttributable, Reason: v1beta1.PlannedFailoverReasonAuthorityChanged, SourceServerUUID: id.uuid}, true
 		}
+		// The run's fence is in place (a re-run, or a new process): it is
+		// held again, as when this process sent it.
+		tm.beginOperatorFenceHoldFor(ref.Source, holdOwnerPlanned+ref.RunID)
 		p.noteSourceNotSealed(tm, ref, by)
 		return p.postFenceProof(ctx, tm, ref, id, by), true
 	}
@@ -866,9 +873,6 @@ func (p *runnerPlannedTopology) fence(ctx context.Context, ref PlannedRunRef, so
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
 		return FenceProof{}, err
 	}
-	// From here the run holds its fence on the source: no answer names the
-	// source active until the promotion is recorded or the run ends (V16).
-	tm.beginOperatorFenceHold(ref.Source)
 	p.hooks.stmt(true, ref.Source, "super_read_only=ON")
 	// Recorded before the statement: a SET whose reply is lost may still
 	// have fenced the source.
@@ -882,6 +886,12 @@ func (p *runnerPlannedTopology) fence(ctx context.Context, ref PlannedRunRef, so
 	if err != nil || !after.superReadOnly || after.uuid != id.uuid {
 		return FenceProof{Kind: FenceRetry, Reason: v1beta1.PlannedFailoverReasonFenceFailed, SourceServerUUID: id.uuid}, nil
 	}
+	// From here the run holds its fence on the source: every answer demotes
+	// the source until the promotion is recorded or the run ends
+	// (operator_fence_hold.go). Not before the fence stands: told it is
+	// demoted, the source's sidecar must fence within its fence budget or
+	// kill mysqld.
+	tm.beginOperatorFenceHoldFor(ref.Source, holdOwnerPlanned+ref.RunID)
 	p.sealFencedSource(ctx, tm, ref, src)
 	return p.postFenceProof(ctx, tm, ref, after, FenceByMemo), nil
 }
@@ -1618,6 +1628,10 @@ func (p *runnerPlannedTopology) Reprove(ctx context.Context, ref PlannedRunRef, 
 			failed, lackOfEvidence = reasonPtr(v1beta1.PlannedFailoverReasonSourceUnfenced), true
 		case ferr == nil && sourceAdvancedPast(id, F, plannedPromotionUUID(pf)):
 			failed, sourceWrote = reasonPtr(v1beta1.PlannedFailoverReasonAuthorityChanged), true
+		default:
+			// The run's fence stands: it is held, in this manager too (a
+			// new process, or a manager that replaced the one that sent it).
+			tm.beginOperatorFenceHoldFor(ref.Source, holdOwnerPlanned+ref.RunID)
 		}
 		if err == nil && pf.Phase == v1beta1.PlannedFailoverPhasePromoting && (!id.readOnly || sourceWrote) {
 			// A second writer this process saw: a confirmation that later
@@ -1993,13 +2007,15 @@ func (tm *TopologyManager) rollbackRun(ctx context.Context, p *runnerPlannedTopo
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
 		return RollbackResult{}, err
 	}
+	// Withdraw, then lift: the source's sidecars learn it is no longer
+	// demoted before its fence goes, so none fences the lift again
+	// (operator_fence_hold.go).
+	tm.endOperatorFenceHoldFor(ref.Source, holdOwnerPlanned+ref.RunID, "the planned failover rolls back and unfences the source")
 	p.hooks.stmt(true, ref.Source, "unfence")
 	unfenceErr := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
 		return errors.Join(sess.SetSuperReadOnly(c, false), sess.SetReadOnly(c, false))
 	})
 	p.hooks.stmt(false, ref.Source, "unfence")
-	// The run's release of its fence returned: its hold ends (V16).
-	tm.endOperatorFenceHold(ref.Source)
 	if unfenceErr != nil {
 		return res, nil
 	}
@@ -2811,6 +2827,14 @@ func (tm *TopologyManager) plannedPreWriteGate(ctx context.Context, p *runnerPla
 	src := tm.getSite(ref.Source)
 	if src == nil {
 		return nil, "", errSiteNotFound
+	}
+	// A safety-net clear of the source's fence that an answer served
+	// before the run's hold may have started can still land: the read
+	// below proves the fence only once every such clear has landed
+	// (Sol-2). Nothing is written by this attempt; the pass is retried.
+	if settled := tm.sourceClearsSettledAt(ref.Source); !wasWritable && tm.clock.Now().Before(settled) {
+		return nil, "", fmt.Errorf("planned failover: a sidecar of the source %q may still clear its fence until %s",
+			ref.Source, settled.UTC().Format(time.RFC3339))
 	}
 	id, err := readSourceIdentity(ctx, pooledIdentity{src.mysql})
 	switch {

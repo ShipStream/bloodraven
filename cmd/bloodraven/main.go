@@ -695,7 +695,14 @@ func newAuxMuxWithLogger(runner *controller.TopologyManagerRunner, hub *platform
 		if rep, ok := sidecar.ParseSidecarReport(r.URL.Query()); ok {
 			report = &rep
 		}
-		answer, found := runner.SidecarActiveSite(nn, report)
+		// The client's address: a request without a report counts as a
+		// legacy sidecar's only at a sidecar's cadence from a pod of the
+		// group (N3), never a one-off request by hand.
+		remote := r.RemoteAddr
+		if host, _, err := net.SplitHostPort(remote); err == nil {
+			remote = host
+		}
+		answer, found := runner.SidecarActiveSiteFrom(nn, report, remote)
 		if !found {
 			// No manager, or a stopped one (replaced or retired while the
 			// request was served): nothing answers for the group now, and a

@@ -2124,20 +2124,16 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 				return err
 			}
 		}
+		// The paced rollout's dry run writes nothing, the ceiling included.
 		if !write {
-			// The paced rollout's dry run changes nothing outside deploy;
-			// the write that follows raises the ceiling first.
 			return nil
 		}
 		// A sidecar whose lease, check interval or peers change is not
 		// written until the fence timing ceiling covers both templates
-		// (sidecar_timing_ceiling.go). It runs after the keyring guard,
-		// for a Deployment that exists too: an early return there skipped
-		// it for every running site after the rebase onto #395.
-		if err := r.raiseSidecarTimingForTemplate(ctx, fg, site.Name, running, deploy); err != nil {
-			return err
-		}
-		return nil
+		// (sidecar_timing_ceiling.go). This runs on every real write, of a
+		// new Deployment and of an existing one, after the keyring guard
+		// allowed it.
+		return r.raiseSidecarTimingForTemplate(ctx, fg, site.Name, running, deploy)
 	}
 	mutate := func() error { return render(true) }
 	// A Deployment another operator release rendered is written only once

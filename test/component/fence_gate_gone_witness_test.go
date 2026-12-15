@@ -117,3 +117,51 @@ func TestFenceGateSidecars_SilentPeerPodStillExistingKeepsWaiting(t *testing.T) 
 		t.Errorf("the silent witness pod was looked up %d times in 60 polls, want at most once per poll", n)
 	}
 }
+
+// Sol-5: the witness pod reported after dc1's demotion was published, then
+// was replaced without a termination report. It used to be looked up only
+// when its last report predated the demotion, so it kept dc2 from vouching
+// for good. It is looked up now, and once gone it vouches from its
+// disappearance plus the attestation TTL: it may have told dc1's pod the
+// operator was down until it stopped.
+func TestFenceGateSidecars_WitnessReplacedAfterTheDemotion(t *testing.T) {
+	g := newSidecarGate(t)
+	lookups := &podLookup{gone: map[string]bool{}, calls: map[string]int{}}
+	g.tm.SetPodGoneLookup(lookups.lookup)
+	g.dc1MySQL.setError(errDown)
+	ctx := context.Background()
+	// Twenty seconds: dc1's loss is detected and its demotion published
+	// within the first ten, and dc2's pod reports after it.
+	for i := 0; i < 20; i++ {
+		if i%5 == 4 {
+			g.dc2.fm.Check(ctx)
+		}
+		g.dc2.fm.OperatorWatchCheck(ctx)
+		g.dc2.fm.WatchdogCheck(ctx)
+		g.tm.ServeFenceWakeForSim(ctx)
+		g.clock.Advance(time.Second)
+		if i%2 == 1 {
+			g.tm.Poll(ctx)
+		}
+	}
+	if g.dc2Granted() {
+		t.Fatal("setup: dc2 was granted before its witness pod was replaced")
+	}
+	// dc2's pod is replaced; the old one sent no termination report.
+	g.dc2 = g.newPodProcess(t, "dc2", "mysql-lion-dc2-b", true)
+	g.dc2MySQL.mu.Lock()
+	g.dc2MySQL.hostname = "mysql-lion-dc2-b"
+	g.dc2MySQL.mu.Unlock()
+	lookups.mu.Lock()
+	lookups.gone["mysql-lion-dc2-a"] = true
+	lookups.mu.Unlock()
+	replaced := g.clock.Now()
+	took := partitionPrimary(g, 3*time.Minute)
+	if took == 0 {
+		t.Fatal("dc2 never granted: a witness pod heard after the demotion and then replaced keeps dc2 from vouching")
+	}
+	if granted := replaced.Add(took); granted.Before(replaced.Add(gateTiming.AttestationTTL())) {
+		t.Errorf("dc2 granted %s after the replacement, before the gone pod's attestations (TTL %s) could have run out",
+			granted.Sub(replaced), gateTiming.AttestationTTL())
+	}
+}

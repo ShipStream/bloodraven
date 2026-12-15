@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/clock"
@@ -76,13 +77,32 @@ type HandoffOptions struct {
 	// Clock bounds the handoff's catch-up budgets and poll intervals. Nil
 	// falls back to the FailoverController's clock.
 	Clock clock.Clock
-	// BeforeSourceFence runs immediately before the source is fenced, and
-	// AfterSourceRelease when the abort's release of that fence returns,
-	// whatever it did (V16). The topology manager names no active site in
-	// its /active-site answers in between, so a sidecar of the source that
-	// restarts cannot clear the handoff's fence through its safety net.
-	BeforeSourceFence  func()
+	// SourceFenced runs as soon as the handoff's fence of the source
+	// succeeded: the topology manager holds the source's fence from then
+	// on, its /active-site answers demoting the source, so a sidecar of the
+	// source that restarts cannot clear the handoff's fence through its
+	// safety net, and the source's pods renew no lease
+	// (operator_fence_hold.go). Not before the fence: told it is demoted,
+	// the source's sidecar must fence within its fence budget or kill
+	// mysqld, and the operator's own fence may wait behind a long
+	// transaction for longer than that; once the fence stands, the
+	// sidecar's fence is a no-op. An answer served before the hold is
+	// covered by SourceClearsSettledAt and the pinned re-proof.
+	// AfterSourceRelease ends the hold: right before the abort lifts the
+	// fence (withdraw, then lift), and when ExecuteHandoff returns, whatever
+	// it did, unless the candidate may accept writes
+	// (HandoffWriteAttemptedError). LeaveSourceHeld runs then instead: the
+	// source stays demoted until the topology settles (a recorded
+	// promotion, another active site, a re-assert).
+	SourceFenced       func()
 	AfterSourceRelease func()
+	LeaveSourceHeld    func()
+	// SourceClearsSettledAt is when every safety-net clear of the source's
+	// fence that an /active-site answer served before the hold may have
+	// started has landed (TopologyManager.sourceClearsSettledAt; zero for
+	// none). The handoff re-proves the source's fence on its pinned
+	// session, immediately before the candidate's clears, no earlier.
+	SourceClearsSettledAt func() time.Time
 	// ObservePromoted receives the identity of the pod the promotion made
 	// writable, read on the promotion's own connection (V8).
 	ObservePromoted func(probe mysql.IdentityProbe, start, end time.Time)
@@ -228,21 +248,38 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		fencedCtx, cancelFenced = context.WithTimeout(ctx, opts.CatchUp)
 	}
 	defer cancelFenced()
-	abort := func(budget time.Duration, held mysql.GTIDSet, cause error) error {
-		err := f.releaseFence(ctx, budget, handoffFenceRelease, candidateSite, "", source, srcID, held, cause, nil)
+	endHold := func() {
 		if opts.AfterSourceRelease != nil {
 			opts.AfterSourceRelease()
 		}
-		return err
 	}
-	if opts.BeforeSourceFence != nil {
-		opts.BeforeSourceFence()
+	abort := func(budget time.Duration, held mysql.GTIDSet, cause error) error {
+		// Withdraw, then lift: the hold ends right before the release
+		// clears the fence, so the source's sidecars do not fence the
+		// lift again (the deferred end below covers a release that lifts
+		// nothing).
+		return f.releaseFence(ctx, budget, handoffFenceRelease, candidateSite, "", source, srcID, held, cause, endHold)
 	}
+	writeAttempted := false
+	defer func() {
+		if writeAttempted {
+			// The candidate may accept writes: the source stays fenced
+			// and demoted until the topology settles.
+			if opts.LeaveSourceHeld != nil {
+				opts.LeaveSourceHeld()
+			}
+			return
+		}
+		endHold()
+	}()
 	if err := withMySQLSafetyTimeout(fencedCtx, func(probeCtx context.Context) error {
 		return src.SetSuperReadOnly(probeCtx, true)
 	}); err != nil {
 		// The statement may have applied before the error was returned.
 		return "", abort(handoffRollbackTimeout, current, fmt.Errorf("maintenance handoff: fence source: %w", err))
+	}
+	if opts.SourceFenced != nil {
+		opts.SourceFenced()
 	}
 	var killed int
 	if err := withMySQLSafetyTimeout(fencedCtx, func(probeCtx context.Context) error {
@@ -291,9 +328,29 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		f.simYield(YieldHandoffPromotingForSim + ":" + candidateSite)
 	}
 
-	promotionGtid, stage, err := f.promoteVerified(ctx, candidate, candidateSite, fenced, opts.ObservePromoted)
+	// A safety-net clear of the source's fence that an answer served before
+	// the hold started may still land after the fence: the grant waits it
+	// out, and the gate below re-proves the fence on the pinned session
+	// right before the clears. The wait is short and bounded (the startup
+	// request's timeout, the clear's and the gate's slack, from an answer
+	// that preceded the fence), so it is not held to the catch-up budget.
+	if opts.SourceClearsSettledAt != nil {
+		if settled := opts.SourceClearsSettledAt(); clk.Now().Before(settled) {
+			f.logger.Info("maintenance handoff: waiting for a safety-net clear of the source's fence that may still land",
+				"candidate", candidateSite, "until", settled.UTC().Format(time.RFC3339Nano))
+			if err := f.sleepCatchUp(ctx, settled.Sub(clk.Now())); err != nil {
+				return "", abort(handoffRollbackTimeout, fenced, fmt.Errorf("maintenance handoff: %w", err))
+			}
+		}
+	}
+	gate := func(gateCtx context.Context) error {
+		return reproveSourceFence(gateCtx, src, srcID, fenced)
+	}
+	promotionGtid, stage, err := f.promoteVerifiedWith(ctx, candidate, candidateSite, fenced,
+		promoteHooks{confirmed: opts.ObservePromoted, gate: gate})
 	if err != nil {
 		if stage == promoteStageWriteAttempted {
+			writeAttempted = true
 			return "", &HandoffWriteAttemptedError{Candidate: candidateSite, PromotionGtid: promotionGtid, Err: err}
 		}
 		abortErr := fmt.Errorf("maintenance handoff: promote %s: %w", candidateSite, err)
@@ -317,6 +374,72 @@ func (f *FailoverController) ExecuteHandoff(ctx context.Context, candidate, sour
 		return "", abort(handoffRollbackTimeout, fenced, abortErr)
 	}
 	return promotionGtid, nil
+}
+
+// errSourceFenceNotHeld refuses a maintenance handoff's grant whose pinned
+// re-proof of the source's fence failed: the source is (or may be) the
+// writer, so the candidate is given nothing.
+var errSourceFenceNotHeld = errors.New("maintenance handoff: the source's fence is not proven right before the grant")
+
+// reproveSourceFence is the maintenance handoff's last check before the
+// candidate's clears (Sol-2): on the session pinned to the source it
+// fenced, the source must be the same server (pod and server_uuid, when
+// the handoff identified them), read super_read_only=1, and hold exactly
+// the fenced set. A safety-net clear that landed after the fence, or any
+// write since, fails it, and the handoff aborts with nothing granted.
+func reproveSourceFence(ctx context.Context, src mysql.Session, fencedID sessionIdentity, fenced mysql.GTIDSet) error {
+	if fencedID.identified {
+		now, err := probeSessionIdentity(ctx, src)
+		if err != nil {
+			return fmt.Errorf("%w: read the source's identity: %v", errSourceFenceNotHeld, err)
+		}
+		if now.probe.Hostname != fencedID.probe.Hostname {
+			return fmt.Errorf("%w: the pinned session reaches pod %q, not %q", errSourceFenceNotHeld, now.probe.Hostname, fencedID.probe.Hostname)
+		}
+		if !now.probe.SuperReadOnly {
+			return fmt.Errorf("%w: the source reads super_read_only=0", errSourceFenceNotHeld)
+		}
+	} else {
+		// A session that cannot identify its server (a test fake): its
+		// super_read_only, or read_only where it cannot read that either.
+		var fenced bool
+		err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
+			var err error
+			fenced, err = src.CheckSuperReadOnly(c)
+			if errors.Is(err, mysql.ErrSessionUnsupported) {
+				fenced, err = src.CheckReadOnly(c)
+			}
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("%w: read the source's super_read_only: %v", errSourceFenceNotHeld, err)
+		}
+		if !fenced {
+			return fmt.Errorf("%w: the source reads super_read_only=0", errSourceFenceNotHeld)
+		}
+	}
+	var snap mysql.GTIDSnapshot
+	if err := withMySQLSafetyTimeout(ctx, func(c context.Context) error {
+		var err error
+		snap, err = src.ReadGTIDSnapshot(c)
+		return err
+	}); err != nil {
+		if errors.Is(err, mysql.ErrSessionUnsupported) {
+			return nil
+		}
+		return fmt.Errorf("%w: read the source's GTID set: %v", errSourceFenceNotHeld, err)
+	}
+	if fencedID.serverUUID != "" && !strings.EqualFold(snap.ServerUUID, fencedID.serverUUID) {
+		return fmt.Errorf("%w: the pinned session reaches server_uuid %s, not %s", errSourceFenceNotHeld, snap.ServerUUID, fencedID.serverUUID)
+	}
+	have, err := mysql.ParseGTIDSet(snap.GtidExecuted)
+	if err != nil {
+		return fmt.Errorf("%w: parse the source's GTID set: %v", errSourceFenceNotHeld, err)
+	}
+	if !have.Contains(fenced) || !fenced.Contains(have) {
+		return fmt.Errorf("%w: the source's GTID set changed since the fence", errSourceFenceNotHeld)
+	}
+	return nil
 }
 
 // restartCandidateReplication restarts replication on the candidate after
@@ -494,14 +617,23 @@ func (f *FailoverController) releaseFence(ctx context.Context, budget time.Durat
 	}
 	defer func() { _ = sess.Close() }()
 	if fencedID.identified || fencedID.serverUUID != "" {
-		if fencedID.serverUUID != "" {
-			_ = withMySQLSafetyTimeout(rbCtx, func(probeCtx context.Context) error {
-				snap, err := sess.ReadGTIDSnapshot(probeCtx)
+		if err := withMySQLSafetyTimeout(rbCtx, func(probeCtx context.Context) error {
+			snap, err := sess.ReadGTIDSnapshot(probeCtx)
+			if err == nil {
 				now.serverUUID = snap.ServerUUID
-				return err
-			})
+			}
+			return err
+		}); err != nil && !errors.Is(err, mysql.ErrSessionUnsupported) && fencedID.serverUUID != "" {
+			return failed(fmt.Errorf("read the source's server_uuid: %w", err))
 		}
-		if !sameServer(fencedID, now) {
+		same, unknown := serverMatch(fencedID, now)
+		if unknown {
+			// The pod matches, but only one read has the server_uuid: the
+			// pod name alone does not prove the server is the one fenced
+			// (Sol-4). Nothing is unfenced; the re-assert decides later.
+			return failed(fmt.Errorf("pod %q answers, but its server_uuid cannot be compared with the fenced server's", now.probe.Hostname))
+		}
+		if !same {
 			f.logger.Warn(t.anotherServerLog, named("candidate", candidateSite, "pod", now.probe.Hostname, "fencedPod", fencedID.probe.Hostname)...)
 			return fmt.Errorf(t.anotherServerErr, cause)
 		}

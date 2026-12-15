@@ -195,7 +195,7 @@ func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate m
 			// gives them back to one member at most).
 			for _, other := range fenced {
 				if other.wasWritable {
-					f.logLeftFencedBesideAnother(candidateSite, other.Site, m.Site, err)
+					f.logLeftFencedBesideAnother(candidateSite, other.Site, m.Site, true, err)
 				}
 			}
 			return "", err
@@ -395,7 +395,7 @@ const (
 //     no failover history, resolved by spec.splitBrainPolicy.sitePriorities,
 //     fences the other sites and runs this promotion on the preferred site,
 //     which is one of the writable ones.
-func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checker, candidateSite string, o promoteOptions) (string, error) {
+func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checker, candidateSite string, o promoteOptions) (_ string, retErr error) {
 	sess, err := candidate.PinSession(ctx)
 	if err != nil {
 		return "", err
@@ -420,6 +420,14 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	if o.before != nil {
 		o.before(hc.probe, hc.identified)
 	}
+	// A refusal below gives the candidate its channel back (Sol-6).
+	stage := promoteStageNotStarted
+	defer func() {
+		if retErr != nil {
+			f.restoreRefusedPromotionReplication(ctx, sess, candidateSite, stage)
+		}
+	}()
+	stage = promoteStageReplicaStopped
 	if err := sess.StopReplica(ctx); err != nil {
 		return "", err
 	}
@@ -433,6 +441,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 				hc.probe.Hostname, missing.TransactionCount(), truncateGtidHint(missing.String()), truncateGtidHint(raw))
 		}
 	}
+	stage = promoteStageReplicaReset
 	if err := sess.ResetReplicaAll(ctx); err != nil {
 		return "", err
 	}
@@ -461,6 +470,9 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 			return "", err
 		}
 	}
+	// From the first clear on, writes may have been granted: a refusal no
+	// longer gives the candidate its channel back.
+	stage = promoteStageWriteAttempted
 	// Clear super_read_only (may have been set by sidecar fencing or previous state).
 	if err := sess.SetSuperReadOnly(ctx, false); err != nil {
 		return "", err
@@ -476,6 +488,11 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	if !id.probe.Writable() {
 		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("site %q still read_only after promotion", candidateSite)}
 	}
+	// The same pinned session: the server_uuid it read after RESET is this
+	// server's; the pod is compared (a broken and silently re-dialled
+	// connection is not possible on a pinned session, but its pod is the
+	// cheap proof).
+	id.serverUUID = hc.serverUUID
 	if !sameServer(hc, id) {
 		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("site %q: the promotion's connection reached pod %q, then %q", candidateSite, hc.probe.Hostname, id.probe.Hostname)}
 	}
@@ -484,6 +501,39 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	}
 	f.logger.Info("failover complete", "promotedSite", candidateSite, "promotionGtid", promotionGtid)
 	return promotionGtid, nil
+}
+
+// restoreRefusedPromotionReplication gives a candidate whose emergency
+// promotion was refused after it stopped its replication (stage
+// ReplicaStopped) the channel back, on the promotion's own connection, best
+// effort and within its own bound: START REPLICA on the channel it had, so
+// the candidate keeps receiving what the next attempt's catch-up waits for
+// (Sol-6). A refusal after RESET REPLICA ALL (stage ReplicaReset) removed
+// the channel: it is not re-created here, since pointing the candidate at
+// an old primary needs the GTID comparison old-primary recovery makes (the
+// old primary may have come back without transactions the candidate holds),
+// and recovery re-points it once a primary is confirmed. A refusal before
+// STOP leaves the channel untouched, and one after the first clear never
+// touches it (writes may have been granted).
+func (f *FailoverController) restoreRefusedPromotionReplication(ctx context.Context, sess mysql.Session, candidateSite string, stage promoteStage) {
+	switch stage {
+	case promoteStageReplicaStopped:
+	case promoteStageReplicaReset:
+		f.logger.Warn("emergency failover: the refused promotion left the candidate without a replication channel; old-primary recovery re-points it",
+			"candidate", candidateSite)
+		return
+	default:
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handoffRollbackTimeout)
+	defer cancel()
+	if err := sess.StartReplica(rctx); err != nil {
+		f.logger.Warn("emergency failover: could not restart the candidate's replication after a refused promotion",
+			"candidate", candidateSite, "error", err)
+		return
+	}
+	f.logger.Info("emergency failover: restarted the candidate's replication after a refused promotion",
+		"candidate", candidateSite)
 }
 
 // promoteVerified is the maintenance handoff's promotion: the same steps
@@ -501,16 +551,24 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 // read on the same connection after the clears (promoteHooks.confirmed).
 func (f *FailoverController) promoteVerified(ctx context.Context, candidate mysql.Checker, candidateSite string, require mysql.GTIDSet,
 	confirmed func(probe mysql.IdentityProbe, start, end time.Time)) (string, promoteStage, error) {
+	return f.promoteVerifiedWith(ctx, candidate, candidateSite, require, promoteHooks{confirmed: confirmed})
+}
+
+// promoteVerifiedWith is promoteVerified with hooks (the maintenance
+// handoff's gate re-proves its source's fence).
+func (f *FailoverController) promoteVerifiedWith(ctx context.Context, candidate mysql.Checker, candidateSite string, require mysql.GTIDSet,
+	hooks promoteHooks) (string, promoteStage, error) {
 	sess, err := candidate.PinSession(ctx)
 	if err != nil {
 		return "", promoteStageNotStarted, err
 	}
 	defer func() { _ = sess.Close() }()
-	return f.promoteVerifiedFrom(ctx, sess, candidate, candidateSite, require, PromotionStageNotStarted, promoteHooks{confirmed: confirmed})
+	return f.promoteVerifiedFrom(ctx, sess, candidate, candidateSite, require, PromotionStageNotStarted, hooks)
 }
 
 // promoteHooks instrument promoteVerifiedFrom for the planned failover.
-// The maintenance handoff passes the zero value.
+// The maintenance handoff passes its gate (the pinned re-proof of its
+// source's fence) and its confirmation hook.
 type promoteHooks struct {
 	// before runs immediately before each statement, with the stage it
 	// sends; the planned failover records it in its promotion memo.

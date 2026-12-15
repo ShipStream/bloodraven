@@ -357,7 +357,15 @@ func (tm *TopologyManager) noteLastPrimaryLocked() {
 // hints at a removal: it can lag the manager's own writes, so the removal
 // is confirmed on an uncached read before the manager forgets anything.
 func (r *TopologyManagerRunner) syncFenceFailureRemovals(ctx context.Context, nn types.NamespacedName, fg *v1beta1.MysqlFailoverGroup, tm *TopologyManager) {
-	if tm == nil || !tm.persistedFenceFailuresMissing(fg.Status.FenceGate) {
+	if tm == nil {
+		return
+	}
+	// After any status write in flight has recorded the failures it left
+	// out for the cap: those are missing from status, and not removed by an
+	// administrator (Sol-10).
+	tm.fenceStatusMu.Lock()
+	defer tm.fenceStatusMu.Unlock()
+	if !tm.persistedFenceFailuresMissing(fg.Status.FenceGate) {
 		return
 	}
 	reader := r.apiReader
@@ -399,26 +407,6 @@ func (tm *TopologyManager) notePromotionConfirmed(site string, probe mysql.Ident
 	tm.notePromotedPod(site, probe, true, start, end)
 	tm.mu.Lock()
 	tm.promotedPodNoted = site
-	tm.mu.Unlock()
-}
-
-// beginOperatorFenceHold records that a maintenance handoff or a planned
-// run is about to fence source (operatorFenceHold, V16), and forgets a pod
-// noted for a promotion that was never recorded.
-func (tm *TopologyManager) beginOperatorFenceHold(source string) {
-	tm.mu.Lock()
-	tm.operatorFenceHold = source
-	tm.promotedPodNoted = ""
-	tm.mu.Unlock()
-}
-
-// endOperatorFenceHold ends the hold on source once the release of its
-// fence returned (whatever it did) or its run ended.
-func (tm *TopologyManager) endOperatorFenceHold(source string) {
-	tm.mu.Lock()
-	if tm.operatorFenceHold == source {
-		tm.operatorFenceHold = ""
-	}
 	tm.mu.Unlock()
 }
 

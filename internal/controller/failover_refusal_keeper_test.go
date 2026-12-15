@@ -34,8 +34,43 @@ func TestRefusal_TwoWritableMembersEventNamesTheKeeper(t *testing.T) {
 	if st := dc3.State(); !st.SuperReadOnly {
 		t.Fatal("dc3 was unfenced beside dc1")
 	}
-	txt := catchUpOldPrimaryOutcomeText(refusal.OldPrimary, refusal.Keeps)
+	if !refusal.KeepsReleased {
+		t.Fatal("the refusal does not record dc1's release, which unfenced it")
+	}
+	txt := catchUpOldPrimaryOutcomeText(refusal.OldPrimary, refusal.Keeps, refusal.KeepsReleased)
 	if strings.Contains(txt, "read-only") || !strings.Contains(txt, "dc1") || !strings.Contains(txt, "writable") {
 		t.Fatalf("Event text %q, want it to say dc3 was writable and dc1 got its writes back", txt)
+	}
+}
+
+// Sol-9: the keeper's release fails (its address reaches another server by
+// then, so nothing is unfenced). The refusal must not say the keeper got
+// its writes back: nobody did, and an operator who believes the Event could
+// reclone the member that holds the missing transactions.
+func TestRefusal_KeeperReleaseFailedEventDoesNotClaimItsWrites(t *testing.T) {
+	dc1 := testutil.NewFakeReplica(testutil.FakeReplicaState{ExecutedGtidSet: catchUpFenced, Hostname: "mysql-dc1-a"})
+	dc3 := testutil.NewFakeReplica(testutil.FakeReplicaState{ExecutedGtidSet: "8a94f357-aab4-11df-86ab-c80aa9429563:1-50", Hostname: "mysql-dc3-a"})
+	cand := catchUpCandidate(catchUpFenced)
+	// After the fences, dc1's address reaches a replacement pod: the
+	// release of dc1 refuses to unfence another server.
+	cand.OnPoll(func(int, *testutil.FakeReplicaState) {
+		dc1.Mutate(func(s *testutil.FakeReplicaState) { s.Hostname = "mysql-dc1-b" })
+	})
+	opts := catchUpOpts()
+	opts.CatchUp = 300 * time.Millisecond
+	opts.OldPrimaries = []OldPrimary{{Site: "dc1", Checker: dc1.Checker()}, {Site: "dc3", Checker: dc3.Checker()}}
+
+	_, err := runCatchUp(t, nil, cand.Checker(), opts)
+
+	refusal := requireRefusal(t, err, OldPrimaryLeftFencedBesideAnother)
+	if st := dc1.State(); !st.ReadOnly {
+		t.Fatal("setup: dc1's release unfenced a server it did not fence")
+	}
+	if refusal.KeepsReleased {
+		t.Fatal("the refusal records dc1's release as done; it unfenced nothing")
+	}
+	txt := catchUpOldPrimaryOutcomeText(refusal.OldPrimary, refusal.Keeps, refusal.KeepsReleased)
+	if strings.Contains(txt, "got its writes back") {
+		t.Fatalf("Event text %q claims dc1 got its writes back; its release failed", txt)
 	}
 }

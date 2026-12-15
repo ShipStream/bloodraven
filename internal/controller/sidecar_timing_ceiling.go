@@ -457,8 +457,9 @@ type ceilingSettle struct {
 //     gate's window, with a timing no longer than the spec's; every other
 //     pod the gate heard within the window (one that left, or one the API
 //     no longer lists) did too, or ages out of the window first; no pod
-//     the gate tracks reported a longer timing; and no request without a
-//     report (a legacy sidecar) arrived within the window.
+//     the gate tracks reported a longer timing; and no pod of the group
+//     asked without a report at a sidecar's cadence within the window (a
+//     legacy sidecar, anonymousLegacy).
 func settleOf(fg *v1beta1.MysqlFailoverGroup, obs ceilingObservation) ceilingSettle {
 	if !obs.running {
 		return ceilingSettle{}
@@ -505,7 +506,7 @@ func settleOf(fg *v1beta1.MysqlFailoverGroup, obs ceilingObservation) ceilingSet
 			waiting = true
 		}
 	}
-	if obs.gate.Anonymous || (obs.gate.Reported != (sidecar.FenceTiming{}) && !timingAtMost(obs.gate.Reported, specT)) {
+	if anonymousLegacy(obs) || (obs.gate.Reported != (sidecar.FenceTiming{}) && !timingAtMost(obs.gate.Reported, specT)) {
 		waiting = true
 	}
 	if waiting {
@@ -514,19 +515,51 @@ func settleOf(fg *v1beta1.MysqlFailoverGroup, obs ceilingObservation) ceilingSet
 	return ceilingSettle{settled: true, hash: groupSpecHash(siteHashes)}
 }
 
+// anonymousLegacy reports whether requests without a report are evidence of
+// a legacy sidecar of the group (N3): some client asked at a sidecar's
+// cadence within the gate's window (FenceGateView.AnonymousCadence), from
+// the IP address of a pod of the group, or from an address the gate does
+// not know. A one-off request by hand (a runbook's curl), or requests from
+// a client that is not a pod of the group (a monitoring job), are not: they
+// turn the gate's pod proof off for the window, in memory, and nothing
+// else.
+func anonymousLegacy(obs ceilingObservation) bool {
+	if len(obs.gate.AnonymousCadence) == 0 {
+		return false
+	}
+	ips := map[string]bool{}
+	for i := range obs.pods {
+		p := &obs.pods[i]
+		if p.Status.PodIP != "" {
+			ips[p.Status.PodIP] = true
+		}
+		for _, ip := range p.Status.PodIPs {
+			ips[ip.IP] = true
+		}
+	}
+	for _, remote := range obs.gate.AnonymousCadence {
+		if remote == "" || ips[remote] {
+			return true
+		}
+	}
+	return false
+}
+
 // legacyEvidence reports positive evidence that a pod of the group runs a
-// sidecar without the operator lease (V4): a request with no report at all
-// within the gate's window, or a running pod whose sidecar container runs,
-// that the gate heard of within the window (over SQL or a peer's relay) but
-// that sent no protocol 3 report of its own, for longer than grace since
-// both the pod started and the gate began listening. A pod the gate never
+// sidecar without the operator lease (V4): requests with no report at all
+// at a sidecar's cadence from a pod of the group (anonymousLegacy), or a
+// running pod whose sidecar container runs, that the gate heard of within
+// the window (over SQL or a peer's relay) but that never sent a protocol 3
+// report of its own (Sol-8: not even one that has aged out of the window
+// since), for longer than grace since both the pod started and the gate
+// began listening. A pod the gate never
 // heard is no evidence: silence (a pod on a lost node, an evicted pod) says
 // nothing about the sidecar it runs.
 func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) bool {
 	if !obs.running {
 		return false
 	}
-	if obs.gate.Anonymous {
+	if anonymousLegacy(obs) {
 		return true
 	}
 	if obs.gate.CoveredFor <= grace {
@@ -538,7 +571,10 @@ func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) 
 			continue
 		}
 		gp, heard := obs.gate.Pods[p.Name]
-		if !heard || gp.Protocol >= sidecar.FenceProtocolPodEvidence {
+		if !heard || gp.Protocol >= sidecar.FenceProtocolPodEvidence || gp.Modern {
+			// Not heard (silence says nothing), or a pod that reported
+			// protocol 3 itself, now or before its own reports aged out
+			// of the window (Sol-8): no legacy sidecar.
 			continue
 		}
 		started := p.CreationTimestamp.Time
@@ -555,11 +591,18 @@ func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) 
 // sameCeilingRecord reports whether a and b record the same ceiling,
 // whenever each was written (UpdatedAt aside).
 func sameCeilingRecord(a, b *v1beta1.SidecarFenceTimingRecord) bool {
+	return sameCeilingBound(a, b) && (a == nil || a.SettledSpecHash == b.SettledSpecHash)
+}
+
+// sameCeilingBound reports whether a and b bound the gate alike: the same
+// timing, peers, witnesses and legacyPossible, whatever spec hash each
+// settled on.
+func sameCeilingBound(a, b *v1beta1.SidecarFenceTimingRecord) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	return a.LeaseTimeout == b.LeaseTimeout && a.PeerCheckInterval == b.PeerCheckInterval && a.Peers == b.Peers &&
-		slices.Equal(a.WitnessSites, b.WitnessSites) && a.LegacyPossible == b.LegacyPossible && a.SettledSpecHash == b.SettledSpecHash
+		slices.Equal(a.WitnessSites, b.WitnessSites) && a.LegacyPossible == b.LegacyPossible
 }
 
 // ceilingChange is what nextSidecarTiming changes in the record.
@@ -690,8 +733,9 @@ func (r *MysqlFailoverGroupReconciler) maintainSidecarTiming(ctx context.Context
 		}
 	}
 	var applied ceilingChange
+	var prev *v1beta1.SidecarFenceTimingRecord
 	written, err := r.updateSidecarTiming(ctx, nn, func(fresh *v1beta1.MysqlFailoverGroup, cur *v1beta1.SidecarFenceTimingRecord) *v1beta1.SidecarFenceTimingRecord {
-		applied = ceilingUnchanged
+		applied, prev = ceilingUnchanged, cur.DeepCopy()
 		if cur == nil {
 			return nil
 		}
@@ -712,6 +756,12 @@ func (r *MysqlFailoverGroupReconciler) maintainSidecarTiming(ctx context.Context
 		return requeue
 	}
 	if applied == ceilingLowered {
+		if sameCeilingBound(prev, written) {
+			// Only the settled spec hash moved (an image bump): the bound
+			// the gate uses is unchanged, so nothing was lowered (N8).
+			log.Debug("fence gate timing ceiling re-settled", append(ceilingFields(written), "settledSpecHash", written.SettledSpecHash)...)
+			return 0
+		}
 		log.Info("fence gate timing ceiling lowered", ceilingFields(written)...)
 		return 0
 	}

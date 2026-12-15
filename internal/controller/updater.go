@@ -90,12 +90,15 @@ func (u *UpdateController) SetReplicaStartGate(gate func(site string, start func
 }
 
 // HandoffHooks are the topology manager's hooks into a maintenance handoff
-// from source (HandoffOptions.BeforeSourceFence, AfterSourceRelease and
-// ObservePromoted, with the sites named).
+// from source (HandoffOptions.SourceFenced, AfterSourceRelease,
+// LeaveSourceHeld, SourceClearsSettledAt and ObservePromoted, with the
+// sites named).
 type HandoffHooks struct {
-	BeforeSourceFence  func(source string)
-	AfterSourceRelease func(source string)
-	ObservePromoted    func(site string, probe mysql.IdentityProbe, start, end time.Time)
+	SourceFenced          func(source string)
+	AfterSourceRelease    func(source string)
+	LeaveSourceHeld       func(source string)
+	SourceClearsSettledAt func(source string) time.Time
+	ObservePromoted       func(site string, probe mysql.IdentityProbe, start, end time.Time)
 }
 
 // SetHandoffHooks installs the topology manager's handoff hooks. Call
@@ -844,11 +847,17 @@ func (u *UpdateController) handoffOptions() HandoffOptions {
 // source to candidate.
 func (u *UpdateController) withHandoffHooks(opts HandoffOptions, source, candidate string) HandoffOptions {
 	h := u.handoffHooks
-	if h.BeforeSourceFence != nil && opts.BeforeSourceFence == nil {
-		opts.BeforeSourceFence = func() { h.BeforeSourceFence(source) }
+	if h.SourceFenced != nil && opts.SourceFenced == nil {
+		opts.SourceFenced = func() { h.SourceFenced(source) }
 	}
 	if h.AfterSourceRelease != nil && opts.AfterSourceRelease == nil {
 		opts.AfterSourceRelease = func() { h.AfterSourceRelease(source) }
+	}
+	if h.LeaveSourceHeld != nil && opts.LeaveSourceHeld == nil {
+		opts.LeaveSourceHeld = func() { h.LeaveSourceHeld(source) }
+	}
+	if h.SourceClearsSettledAt != nil && opts.SourceClearsSettledAt == nil {
+		opts.SourceClearsSettledAt = func() time.Time { return h.SourceClearsSettledAt(source) }
 	}
 	if h.ObservePromoted != nil && opts.ObservePromoted == nil {
 		opts.ObservePromoted = func(probe mysql.IdentityProbe, start, end time.Time) { h.ObservePromoted(candidate, probe, start, end) }

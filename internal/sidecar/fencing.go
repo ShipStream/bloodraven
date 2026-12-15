@@ -144,6 +144,12 @@ type FencingMonitor struct {
 	// decides on the operator's fresh answer within one request timeout.
 	liftCheck    bool
 	liftCheckGen uint64
+	// liftSeenAt is when evaluate read MySQL writable under that demotion
+	// (guarded by mu): the moment it must fence if the demotion stands.
+	// The watchdog's fence or kill lands within the published fence
+	// budget of it, the recheck's hold included (Sol-3); zero when no such
+	// lift is pending.
+	liftSeenAt time.Time
 
 	// probeFailed is whether the monitor's latest read_only probe failed,
 	// and probeTimedOut whether it failed by running out of time (a hung
@@ -268,6 +274,11 @@ type FencingMonitor struct {
 	operatorActiveSite string
 	operatorActivePod  string
 	operatorDemotes    []Demotion
+	// operatorAnswerSeq and operatorAnswerAt are the request sequence
+	// number and the time of this tick's applied answer: resetView restores
+	// a demotion from it only while no newer view replaced it (Sol-3).
+	operatorAnswerSeq uint64
+	operatorAnswerAt  time.Time
 
 	// Deferred safety net, populated by WithSafetyNet. safetyNetPending
 	// (guarded by mu) means the startup guarantee (super-fenced unless the
@@ -735,6 +746,7 @@ func (f *FencingMonitor) Check(ctx context.Context) {
 	f.operatorActiveSite = ""
 	f.operatorActivePod = ""
 	f.operatorDemotes = nil
+	f.operatorAnswerSeq, f.operatorAnswerAt = 0, time.Time{}
 	if f.operatorLease() {
 		// The /active-site answer is the operator contact rule 3 counts;
 		// /healthz answers from any operator replica, leader or not.
@@ -1079,6 +1091,7 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	f.operatorActiveSite = answer.ActiveSite
 	f.operatorActivePod = answer.ActivePod
 	f.operatorDemotes = answer.Demotes
+	f.operatorAnswerSeq, f.operatorAnswerAt = sent.seq, now
 	if f.renewsLease(answer.ActiveSite, answer.ActivePod, answer.Demotes, true) {
 		f.mu.Lock()
 		f.lastBloodravenOK = now
@@ -1275,6 +1288,7 @@ func (f *FencingMonitor) noteFenceState(s FenceState, st proofStamp) {
 		f.restartedAfterKill = false
 		f.proofGen = st.gen
 		stale = st.gen != f.demoteGen
+		f.liftSeenAt = time.Time{}
 	}
 	f.mu.Unlock()
 	if s.Proves() {
@@ -1505,10 +1519,20 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 	reason := f.fenceReason(now)
 	if reason == "" {
 		f.wdBusySince = time.Time{}
+		f.mu.Lock()
+		f.liftSeenAt = time.Time{}
+		f.mu.Unlock()
 		return
 	}
 	f.mu.Lock()
 	held := f.liftCheck && f.liftCheckGen == f.demoteGen
+	// The fence of a lift the recheck held is due by the budget counted
+	// from the lift, not from the hold's end (Sol-3): the write gets what
+	// is left of it, and the kill runs when nothing is.
+	var due time.Time
+	if !f.liftSeenAt.IsZero() {
+		due = f.liftSeenAt.Add(watchdogInterval + watchdogFenceTimeout)
+	}
 	f.mu.Unlock()
 	if held {
 		// evaluate is asking the operator whether the lift it just read
@@ -1557,9 +1581,11 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 		// watchdog's own bound has not landed in time.
 		if f.wdBusySince.IsZero() {
 			f.wdBusySince = now
-			return
+			if due.IsZero() || now.Before(due) {
+				return
+			}
 		}
-		if now.Sub(f.wdBusySince) >= watchdogFenceTimeout {
+		if now.Sub(f.wdBusySince) >= watchdogFenceTimeout || (!due.IsZero() && !now.Before(due)) {
 			f.logger.Error("SELF-FENCING: fence write did not finish in time; killing mysqld",
 				"site", f.mySite, "reason", reason)
 			f.kill(reason)
@@ -1570,10 +1596,22 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 	defer f.writeMu.Unlock()
 	f.wdBusySince = time.Time{}
 
+	writeTimeout := watchdogFenceTimeout
+	if !due.IsZero() {
+		if left := due.Sub(now); left < writeTimeout {
+			writeTimeout = left
+		}
+		if writeTimeout <= 0 {
+			f.logger.Error("SELF-FENCING: fence write did not finish in time; killing mysqld",
+				"site", f.mySite, "reason", reason)
+			f.kill(reason)
+			return
+		}
+	}
 	f.logger.Error("SELF-FENCING: watchdog setting super_read_only=ON",
 		"site", f.mySite, "reason", reason)
 	st := f.proofStart()
-	wctx, cancel := context.WithTimeout(ctx, watchdogFenceTimeout)
+	wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	err := f.mysql.SetSuperReadOnly(wctx)
 	cancel()
 	if err == nil {
@@ -1631,6 +1669,7 @@ func (f *FencingMonitor) kill(reason string) {
 	stale := st.gen != f.demoteGen
 	f.lastSeenWritable = false
 	f.killArmed = false
+	f.liftSeenAt = time.Time{}
 	f.killedProcs, f.killTracked, f.killGen, f.killState = procs, tracked, st.gen, state
 	f.killSeq++
 	f.restartedAfterKill, f.restartNoted = false, false
@@ -1709,6 +1748,7 @@ func (f *FencingMonitor) recheckOperatorAfterLift(ctx context.Context) uint64 {
 	if proven {
 		f.liftCheck, f.liftCheckGen = true, f.demoteGen
 		f.fenceState, f.fenceStateAt = FenceStateWritable, now
+		f.liftSeenAt = now
 	}
 	f.mu.Unlock()
 	if !proven {

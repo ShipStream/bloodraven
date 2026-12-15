@@ -255,7 +255,13 @@ func (f *FencingMonitor) resetView(now time.Time, freshFrom uint64) {
 		}
 	}
 	protocol := cur.Protocol
-	if f.operatorAnswered && operatorDemoted && !(curMember && curTok != "") {
+	// The tick's own demotion is restored only while its answer is still
+	// the newest view: an operator answer applied after it (the watch's
+	// withdrawal of this membership, while the tick checked its peers) or
+	// a newer relayed view replaced it, and restoring it would re-fence the
+	// operator's lift (Sol-3).
+	tickViewCurrent := f.viewApplied <= f.operatorAnswerSeq && !cur.ObservedAt.After(f.operatorAnswerAt)
+	if f.operatorAnswered && operatorDemoted && tickViewCurrent && !(curMember && curTok != "") {
 		keep = append(keep, Demotion{Site: f.mySite, Token: curTok})
 		protocol = FenceProtocol
 	}

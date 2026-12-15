@@ -913,6 +913,10 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 	for _, mt := range stopping {
 		stopManagedTopology(mt)
 		clearManagedSiteGauges(mt.tm)
+		// The group is gone: its fence gate counter goes too (V27, Sol-11).
+		if mt.tm != nil {
+			metrics.DeleteFenceGateGroup(mt.tm.metricsGroup())
+		}
 	}
 	for nn, managers := range deletedGroups {
 		r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
@@ -2171,6 +2175,12 @@ func (r *TopologyManagerRunner) Status(nn types.NamespacedName) (StatusResponse,
 // nn and records the report it carries (nil from a sidecar that predates
 // protocol 2). It returns false when no manager runs the group.
 func (r *TopologyManagerRunner) SidecarActiveSite(nn types.NamespacedName, report *sidecar.SidecarReport) (sidecar.ActiveSiteAnswer, bool) {
+	return r.SidecarActiveSiteFrom(nn, report, "")
+}
+
+// SidecarActiveSiteFrom is SidecarActiveSite for a request from remote, the
+// client's IP address ("" when unknown).
+func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, report *sidecar.SidecarReport, remote string) (sidecar.ActiveSiteAnswer, bool) {
 	r.mu.RLock()
 	mt, ok := r.managers[nn]
 	r.mu.RUnlock()
@@ -2183,7 +2193,7 @@ func (r *TopologyManagerRunner) SidecarActiveSite(nn types.NamespacedName, repor
 	if !ok || mt.tm.Stopped() {
 		return sidecar.ActiveSiteAnswer{}, false
 	}
-	return mt.tm.AnswerActiveSite(report)
+	return mt.tm.AnswerActiveSiteFrom(report, remote)
 }
 
 // ManagesGroup reports whether a manager is registered for group nn (a
@@ -2560,6 +2570,10 @@ func (r *TopologyManagerRunner) StopManager(nn types.NamespacedName) {
 		if len(managers) > 0 {
 			r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
 		}
+		// A manager retired earlier (a failed replacement, or a sync that
+		// saw the group gone) may have left the group's fence gate series:
+		// the group is being deleted, so they go now (Sol-11).
+		metrics.DeleteFenceGateGroup(nn.Namespace + "/" + nn.Name)
 		return
 	}
 	r.logger.Info("stopping topology manager via StopManager", "fg", nn)
@@ -3379,6 +3393,12 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 		keepConditionTransitionTimes(live.Conditions, fresh.Status.Conditions)
 		stampTopologyProblems(&fresh, causes, gen)
 		sentLost := statusLostGtid(&fresh.Status)
+		if origin != nil && origin.tm != nil {
+			// The write and the bookkeeping of the fence failures it left
+			// out, as one step for the removal check (Sol-10).
+			origin.tm.fenceStatusMu.Lock()
+			defer origin.tm.fenceStatusMu.Unlock()
+		}
 		if err := r.client.Status().Update(ctx, &fresh); err != nil {
 			// A CRD from before this operator's enum values refuses the
 			// whole write (active site, failover record and conditions
@@ -4221,7 +4241,7 @@ func (r *TopologyManagerRunner) emitKeyringPromotionEvents(fg *v1beta1.MysqlFail
 		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventPromotionRefusedCandidateBehind,
 			"emergency failover to %s refused: the old primary %s answered the fence and %s did not catch up with it (%d transactions missing, waited %s: %s); old primary %s; next attempt at %s",
 			c.Candidate, c.OldPrimary, c.Candidate, c.MissingTransactions, c.Waited.Round(time.Millisecond), c.Reason,
-			catchUpOldPrimaryOutcomeText(c.OldPrimaryOutcome, c.Keeps), c.RetryAt.UTC().Format(time.RFC3339))
+			catchUpOldPrimaryOutcomeText(c.OldPrimaryOutcome, c.Keeps, c.KeepsReleased), c.RetryAt.UTC().Format(time.RFC3339))
 		mt.lastCatchUpRefusalSeq = c.Seq
 	}
 	if w := snap.OldPrimaryFenceWait; w != nil && w.Seq != mt.lastFenceWaitSeq {
@@ -4836,14 +4856,19 @@ func buildSiteDSNFromCreds(username, password string, fg *v1beta1.MysqlFailoverG
 
 // catchUpOldPrimaryOutcomeText words CandidateNotCaughtUpError.OldPrimary
 // for the PromotionRefusedCandidateBehind Event; keeps is the old primary
-// that got its writes back (CandidateNotCaughtUpError.Keeps).
-func catchUpOldPrimaryOutcomeText(outcome, keeps string) string {
+// whose writes were to go back (CandidateNotCaughtUpError.Keeps), and
+// keepsReleased whether its release confirmed it.
+func catchUpOldPrimaryOutcomeText(outcome, keeps string, keepsReleased bool) string {
 	switch outcome {
 	case OldPrimaryUnfenced:
 		return "unfenced and serving writes again"
 	case OldPrimaryLeftFenced:
 		return "left fenced: it was read-only before the failover fenced it"
 	case OldPrimaryLeftFencedBesideAnother:
+		if !keepsReleased {
+			return fmt.Sprintf("left fenced: it was writable, and so was old primary %s, whose release did not unfence it "+
+				"(see the operator log); neither holds writes, and neither is to be recloned before their transactions are compared", keeps)
+		}
 		return fmt.Sprintf("left fenced: it was writable, and old primary %s got its writes back", keeps)
 	default:
 		return "not unfenced (see the operator log: it restarted, lost transactions, or the unfence failed)"
