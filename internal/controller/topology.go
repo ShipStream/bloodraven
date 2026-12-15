@@ -766,6 +766,9 @@ type TopologyManager struct {
 	// Protected by mu.
 	recovery map[string]*siteRecovery
 
+	// appDrains is each site's recovery drain cohort (app_session_drain.go). Protected by mu.
+	appDrains map[string]*mysql.DrainCohort
+
 	// gtidAudit is the replica GTID audit's per-site schedule, and
 	// gtidAuditPrimary/gtidAuditPrimaryUUID/gtidAuditAuthority the primary
 	// and authorityChanges value its last pass compared against: a
@@ -7561,77 +7564,6 @@ func (tm *TopologyManager) clearHealthyRecoverySites(ctx context.Context, siteRe
 		cleared = true
 	}
 	return cleared
-}
-
-// advanceSiteAppConnectionDrain performs at most one eviction pass for a
-// fenced site. State is retained in siteRecovery so the serialized poll loop
-// remains free to observe failures and process failover thresholds between
-// passes. It returns true after an empty pass or when the best-effort budget
-// expires.
-func (tm *TopologyManager) advanceSiteAppConnectionDrain(ctx context.Context, site *siteTracker) bool {
-	timeout := time.Duration(tm.cfg.ConnectionDrainTimeout)
-	if timeout <= 0 {
-		// Only an internally built config leaves it unset; the API path
-		// (CRConfigToTopologyConfig) always supplies the bounded value.
-		timeout = defaultConnectionDrainTimeout
-	}
-
-	now := tm.clock.Now()
-	tm.mu.Lock()
-	rec := tm.recovery[site.name]
-	if rec == nil {
-		rec = &siteRecovery{}
-		tm.recovery[site.name] = rec
-	}
-	if rec.drainComplete {
-		tm.mu.Unlock()
-		return true
-	}
-	if rec.drainStartedAt.IsZero() {
-		rec.drainStartedAt = now
-	}
-	deadline := rec.drainStartedAt.Add(timeout)
-	tm.mu.Unlock()
-
-	remaining := deadline.Sub(now)
-	if remaining <= 0 {
-		tm.completeSiteAppConnectionDrain(site.name)
-		tm.logger.Warn("post-fence application connection drain timed out",
-			"site", site.name, "timeout", timeout, "fg", tm.cfg.Name)
-		return true
-	}
-	attemptTimeout := min(5*time.Second, remaining)
-	killCtx, cancelKill := context.WithTimeout(ctx, attemptTimeout)
-	killed, err := site.mysql.KillAppConnections(killCtx)
-	cancelKill()
-	if err == nil && killed == 0 {
-		tm.completeSiteAppConnectionDrain(site.name)
-		tm.logger.Info("post-fence application connection drain complete",
-			"site", site.name, "fg", tm.cfg.Name)
-		return true
-	}
-	if err != nil {
-		tm.logger.Warn("post-fence application connection drain retry failed",
-			"site", site.name, "error", err, "fg", tm.cfg.Name)
-	} else {
-		tm.logger.Info("post-fence application connections evicted",
-			"site", site.name, "count", killed, "fg", tm.cfg.Name)
-	}
-	if !tm.clock.Now().Before(deadline) {
-		tm.completeSiteAppConnectionDrain(site.name)
-		tm.logger.Warn("post-fence application connection drain timed out",
-			"site", site.name, "timeout", timeout, "fg", tm.cfg.Name)
-		return true
-	}
-	return false
-}
-
-func (tm *TopologyManager) completeSiteAppConnectionDrain(site string) {
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
-	if rec := tm.recovery[site]; rec != nil {
-		rec.drainComplete = true
-	}
 }
 
 func replicaStatusHealthy(repl *mysql.ReplicaStatus) bool {

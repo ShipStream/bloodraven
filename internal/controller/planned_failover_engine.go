@@ -219,6 +219,9 @@ type plannedRunMemo struct {
 
 	sourceLossSince time.Time
 	targetLossSince time.Time
+	// drainSeenAt is this process's first Draining pass of the run, the
+	// drain budget's start when the record has none (plannedDrainStart).
+	drainSeenAt time.Time
 	// targetIdentityLossSince times failed pinned identity reads before
 	// Promoting on its own: the pooled lag probe that reaches the target
 	// resets targetLossSince every pass, so sharing it would never let a
@@ -2179,6 +2182,22 @@ func plannedGtidHint(gtid string) string {
 	return "gtid " + truncateGtidHint(gtid)
 }
 
+// plannedDrainStart is when the run's drain budget started: the recorded
+// Drain.StartTime, which the transition into Draining writes and which
+// survives an operator restart. A record without one (no Drain record, or a
+// zero start) is an unknown start, not an infinitely old one: the budget
+// then runs from this process's first drain pass of the run, so neither
+// does the drain end at once nor does it never end.
+func plannedDrainStart(pf *v1beta1.PlannedFailoverStatus, m *plannedRunMemo, now time.Time) time.Time {
+	if pf.Drain != nil && !pf.Drain.StartTime.IsZero() {
+		return pf.Drain.StartTime.Time
+	}
+	if m.drainSeenAt.IsZero() {
+		m.drainSeenAt = now
+	}
+	return m.drainSeenAt
+}
+
 // drainingStep kills application connections on the fenced source until it
 // is idle or drainTimeout passes.
 func (e *PlannedFailoverEngine) drainingStep(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus,
@@ -2203,10 +2222,7 @@ func (e *PlannedFailoverEngine) drainingStep(ctx context.Context, fg *v1beta1.My
 	if e.lossWindow(&m.sourceLossSince, reachable) {
 		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonSourceLost)
 	}
-	start := e.clk.Now()
-	if pf.Drain != nil {
-		start = pf.Drain.StartTime.Time
-	}
+	start := plannedDrainStart(pf, m, e.clk.Now())
 	elapsed := e.clk.Now().Sub(start)
 	budget := elapsed >= plannedSettings(pf).DrainTimeout.Duration
 	if !(err == nil && remaining == 0) && !budget {
@@ -2225,9 +2241,14 @@ func (e *PlannedFailoverEngine) drainingStep(ctx context.Context, fg *v1beta1.My
 	out, werr := e.advance(ctx, fg, pf, func(next *v1beta1.PlannedFailoverStatus) {
 		next.Phase = v1beta1.PlannedFailoverPhaseWaitingForLag
 		if next.Drain == nil {
-			next.Drain = &v1beta1.PlannedFailoverDrainRecord{StartTime: now}
+			next.Drain = &v1beta1.PlannedFailoverDrainRecord{}
 		} else {
 			next.Drain = next.Drain.DeepCopy()
+		}
+		if next.Drain.StartTime.IsZero() {
+			// The recorded start is preserved; only a record without one
+			// gets the start this process measured the budget from.
+			next.Drain.StartTime = metav1.NewTime(start)
 		}
 		next.Drain.CompletionTime = &now
 		next.Drain.RemainingConnections = nil

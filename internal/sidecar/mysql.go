@@ -59,6 +59,7 @@ func NewLiveMysqlFromDSN(dsn string) (*LiveMysql, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open mysql: %w", err)
 	}
+	tagSidecarConnections(cfg)
 	connector, err := mysqldriver.NewConnector(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open mysql: %w", err)

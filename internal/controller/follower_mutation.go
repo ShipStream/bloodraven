@@ -208,17 +208,19 @@ func (tm *TopologyManager) admitTopologyHandoff(ctx context.Context, publish fun
 	return tm.followerMutationGate.admit(ctx, publish)
 }
 
-// pauseRecoveryDrains restarts the budget of every unfinished recovery
-// connection drain. A drain deferred behind a handoff must not age out
-// meanwhile: the first pass afterwards would otherwise report a timeout
-// without evicting anything. Clearing drainStartedAt also makes
-// initiateRecovery re-fence (idempotently) before it resumes.
+// pauseRecoveryDrains restarts every unfinished recovery connection drain.
+// A drain deferred behind a handoff must not age out meanwhile: the first
+// pass afterwards would otherwise report a timeout without evicting
+// anything. Clearing drainStartedAt also makes initiateRecovery re-fence
+// (idempotently) before it resumes, and the resumed drain takes a new
+// cohort: the handoff may have moved the site's sessions, or its server.
 func (tm *TopologyManager) pauseRecoveryDrains() {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	for _, rec := range tm.recovery {
+	for name, rec := range tm.recovery {
 		if rec != nil && !rec.drainComplete {
 			rec.drainStartedAt = time.Time{}
+			delete(tm.appDrains, name)
 		}
 	}
 }

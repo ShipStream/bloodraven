@@ -96,6 +96,18 @@ type runnerPlannedTopology struct {
 	// reads it for a promotable site that does not answer (§7.3): only a
 	// site whose last answer was read-only is the documented residual.
 	peerAnswers map[string]map[string]bool
+	// drains is, per run, the cohort of the Draining phase's drain of the
+	// source (KillAppConnections): taken at this process's first drain
+	// pass of the run, so a restarted operator takes a new one.
+	drains map[string]*plannedDrain
+}
+
+// plannedDrain is one run's source drain. mu serializes its passes; the
+// facade's mu only guards the map.
+type plannedDrain struct {
+	mu     sync.Mutex
+	source string
+	cohort mysql.DrainCohort
 }
 
 // NewPlannedFailoverTopology returns the production facade over reg. The
@@ -116,6 +128,7 @@ func newRunnerPlannedTopology(reg ManagerRegistry) *runnerPlannedTopology {
 		sourceLoss:          make(map[string]time.Time),
 		rollbackTargetLoss:  make(map[string]time.Time),
 		peerAnswers:         make(map[string]map[string]bool),
+		drains:              make(map[string]*plannedDrain),
 	}
 }
 
@@ -159,6 +172,7 @@ func (p *runnerPlannedTopology) forgetRun(runID string) {
 	delete(p.sourceLoss, runID)
 	delete(p.rollbackTargetLoss, runID)
 	delete(p.peerAnswers, runID)
+	delete(p.drains, runID)
 }
 
 // notePeerAnswer records the answer this process just read from site for
@@ -1031,17 +1045,45 @@ func (p *runnerPlannedTopology) fenceAttribution(runID string, fence *v1beta1.Pl
 }
 
 // appConnectionCounter is the optional count of the sessions a kill pass
-// targets that are still connected (mysql.checker implements it).
+// targets that are still connected (mysql.checker implements it). Only the
+// drain of a Checker without mysql.AppSessionDrainer uses it.
 type appConnectionCounter interface {
 	CountAppConnections(ctx context.Context) (int, error)
 }
 
+// drainFor returns runID's source drain, taking a new cohort when the run
+// has none in this process or names another source.
+func (p *runnerPlannedTopology) drainFor(runID, source string) *plannedDrain {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d := p.drains[runID]
+	if d == nil || d.source != source {
+		d = &plannedDrain{source: source}
+		p.drains[runID] = d
+	}
+	return d
+}
+
 // KillAppConnections drains the fenced source's application sessions and
-// returns how many are still connected after the kill pass (the drain
-// record's remainingConnections), not how many it killed: clients that
-// reconnect at once still count, sessions that went away do not. A server
-// without the count reports the killed count, which is zero only when the
-// pass found no session.
+// returns how many are still connected (the drain record's
+// remainingConnections). It runs one pass of the cohort drain
+// (mysql.DrainAppSessions) on a pinned connection: the cohort is the
+// application sessions the run's first pass found, and remaining counts the
+// cohort sessions still connected, those this pass killed included (KILL is
+// asynchronous), so it is 0 only once every one of them is gone. Sessions
+// that connected after the first pass, Bloodraven's own (program_name
+// bloodraven-operator or bloodraven-sidecar) and server threads are never
+// counted: they cannot write past the fence, and counting them held the
+// write pause for the whole drainTimeout (#392). A server that restarted
+// under the run has ended every cohort session: remaining is 0.
+//
+// An error means the pass could not tell (no pin, no identity, no list, a
+// broken connection): the engine records the remaining count as unknown,
+// never 0.
+//
+// A Checker whose pinned session is not a mysql.AppSessionDrainer (test
+// doubles) gets the drain this had before the cohort: kill every session,
+// then count the ones still connected.
 func (p *runnerPlannedTopology) KillAppConnections(ctx context.Context, ref PlannedRunRef) (int32, error) {
 	tm, err := p.manager(ref.Group)
 	if err != nil {
@@ -1050,16 +1092,59 @@ func (p *runnerPlannedTopology) KillAppConnections(ctx context.Context, ref Plan
 	if err := tm.requireRunClaim(p.leader(), ref, false); err != nil {
 		return 0, err
 	}
-	p.hooks.stmt(true, ref.Source, "KILL")
-	killed, err := tm.KillSiteAppConnections(ctx, ref.Source)
-	p.hooks.stmt(false, ref.Source, "KILL")
-	p.noteSourceObserved(ref.RunID, err == nil, tm.clock.Now())
-	if err != nil {
-		return int32(killed), err
-	}
 	src := tm.getSite(ref.Source)
 	if src == nil {
-		return int32(killed), nil
+		return 0, errSiteNotFound
+	}
+	p.hooks.stmt(true, ref.Source, "KILL")
+	remaining, drained, err := p.drainSourcePass(ctx, ref, src.mysql)
+	if !drained {
+		remaining, err = legacyKillAppConnections(ctx, tm, src)
+	}
+	p.hooks.stmt(false, ref.Source, "KILL")
+	p.noteSourceObserved(ref.RunID, err == nil, tm.clock.Now())
+	return remaining, err
+}
+
+// drainSourcePass runs one cohort drain pass on the source. drained is
+// false when the source's pinned session has no drainer; nothing was sent
+// then, and the caller uses the legacy drain.
+func (p *runnerPlannedTopology) drainSourcePass(ctx context.Context, ref PlannedRunRef, c mysql.Checker) (remaining int32, drained bool, err error) {
+	d := p.drainFor(ref.RunID, ref.Source)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	err = withMySQLSafetyTimeout(ctx, func(passCtx context.Context) error {
+		sess, perr := c.PinSession(passCtx)
+		if perr != nil {
+			drained = true
+			return perr
+		}
+		defer func() { _ = sess.Close() }()
+		drainer, ok := sess.(mysql.AppSessionDrainer)
+		if !ok {
+			return nil
+		}
+		drained = true
+		pass, derr := drainer.DrainAppSessions(passCtx, &d.cohort)
+		if derr != nil {
+			return derr
+		}
+		remaining = int32(pass.Remaining)
+		if pass.Complete {
+			remaining = 0
+		}
+		return nil
+	})
+	return remaining, drained, err
+}
+
+// legacyKillAppConnections is the drain for a source Checker without a
+// cohort drainer: one kill pass, then the count of the sessions still
+// connected (the killed count when the Checker cannot count).
+func legacyKillAppConnections(ctx context.Context, tm *TopologyManager, src *siteTracker) (int32, error) {
+	killed, err := tm.KillSiteAppConnections(ctx, src.name)
+	if err != nil {
+		return int32(killed), err
 	}
 	c, ok := src.mysql.(appConnectionCounter)
 	if !ok {
