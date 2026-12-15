@@ -263,7 +263,7 @@ jobs:
       - name: Run native tenant verification tests
         env:
           BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
-        run: go test ./internal/controller -run 'TestTenantVerifyNative|TestTenantFailoverVerifyNative|TestTenantPasswordPolicyNative' -v -timeout 15m
+        run: go test ./internal/controller -run 'TestTenantVerifyNative|TestTenantFailoverVerifyNative|TestTenantPasswordPolicyNative|TestTenantPasswordNoBackslashEscapesNative|TestTenantPasswordPolicyUnderPinNative|TestCredentialEncodingMigrationNative' -v -timeout 15m
       - name: Run native InnoDB master key test
         env:
           BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
