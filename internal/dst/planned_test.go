@@ -23,7 +23,7 @@ import (
 // were added. Like the own-loss evidence faults, the binary log rotation
 // faults and the data-directory regress before them, they come from a
 // stream of their own and only add ops, which the OnlyAdd tests pin.
-const scheduleGolden = "RECOMPUTE_AFTER_REBASE"
+const scheduleGolden = "a33dd1c0bffc116570771503033eb5632dfc143d185ea77b4edbe20a7612ea6f"
 
 // scheduleGoldenBeforeFlushFaults is the same hash at the commit before the
 // planned-failover actors and the rotation faults existed. The rotation
