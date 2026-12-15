@@ -2120,11 +2120,20 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// unsealed keyring the new pod starts from the escrow the status
 		// records, so it must hold every key the running pod's does.
 		if running != nil {
-			return r.guardSiteRoll(ctx, fg, site.Name, running, deploy, write)
+			if err := r.guardSiteRoll(ctx, fg, site.Name, running, deploy, write); err != nil {
+				return err
+			}
+		}
+		if !write {
+			// The paced rollout's dry run changes nothing outside deploy;
+			// the write that follows raises the ceiling first.
+			return nil
 		}
 		// A sidecar whose lease, check interval or peers change is not
 		// written until the fence timing ceiling covers both templates
-		// (sidecar_timing_ceiling.go).
+		// (sidecar_timing_ceiling.go). It runs after the keyring guard,
+		// for a Deployment that exists too: an early return there skipped
+		// it for every running site after the rebase onto #395.
 		if err := r.raiseSidecarTimingForTemplate(ctx, fg, site.Name, running, deploy); err != nil {
 			return err
 		}

@@ -14,14 +14,15 @@ import (
 // 1..2000. The actors draw from a stream of their own (§15.1, D18); this
 // pins that adding them, or any later actor-stream change, leaves every
 // existing seed's fault schedule byte-identical. A deliberate change to the
-// fault generator updates it knowingly. It last changed when the ghost
-// pod's RelayRenewed variant (issue #394 item 6) drew its asymmetric phase
-// (k) last in the ghost's own draws, and the follower key ops
-// (rotateKeyring, unfenceFollower, issue #393) were added; before that,
-// when the pod faults (terminatePod, ghostPod, issue #389) were added. Like
-// the own-loss evidence faults, the binary log rotation faults and the
-// data-directory regress before them, they come from a stream of their own
-// and only add ops, which the OnlyAdd tests pin.
+// fault generator updates it knowingly. It last changed when the
+// pinned-session break (breakPinnedSession, #394 V2) was added; before
+// that, when the ghost pod's RelayRenewed variant (issue #394 item 6) drew
+// its asymmetric phase (k) last in the ghost's own draws, and the follower
+// key ops (rotateKeyring, unfenceFollower, issue #393) were added; and
+// before that, when the pod faults (terminatePod, ghostPod, issue #389)
+// were added. Like the own-loss evidence faults, the binary log rotation
+// faults and the data-directory regress before them, they come from a
+// stream of their own and only add ops, which the OnlyAdd tests pin.
 const scheduleGolden = "RECOMPUTE_AFTER_REBASE"
 
 // scheduleGoldenBeforeFlushFaults is the same hash at the commit before the
@@ -53,10 +54,12 @@ func TestGenerateTrial_FlushFaultsOnlyAdd(t *testing.T) {
 				// faults existed (TestGenerateTrial_OwnLossFaultsOnlyAdd).
 				continue
 			}
-			if isOwnLossEvidenceOp(op) || isPodFaultOp(op) || isFollowerKeyOp(op) {
+			if isOwnLossEvidenceOp(op) || isPodFaultOp(op) || isFollowerKeyOp(op) || isSessionFaultOp(op) {
 				// The same, later still
 				// (TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd,
-				// TestGenerateTrial_PodFaultsOnlyAdd).
+				// TestGenerateTrial_PodFaultsOnlyAdd,
+				// TestGenerateTrial_FollowerKeyFaultsOnlyAdd,
+				// TestGenerateTrial_SessionFaultsOnlyAdd).
 				continue
 			}
 			if op.Kind == OpFailFlush || op.Kind == OpSlowFlush {

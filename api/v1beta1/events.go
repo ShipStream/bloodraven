@@ -106,7 +106,12 @@ const (
 	// 30s (or its applier or receiver stopped short of it). Nothing was
 	// sent to the candidate. An old primary that was writable before the
 	// fence was unfenced and keeps serving; one that was already read-only
-	// stays fenced for the primary re-assert. The message names both sites,
+	// stays fenced for the primary re-assert. With several old primaries
+	// writable before the fence only the first, in the catch-up's order,
+	// gets its writes back: the others stay fenced beside it (`left fenced:
+	// it was writable, and old primary <site> got its writes back`) and keep
+	// what they committed, so compare them with it before any reclone. The
+	// message names both sites,
 	// the missing transaction count, what was done with the old primary and
 	// when the failover is tried again: consecutive refusals of the same
 	// pair back off from 10s to 2 minutes, unless the old primary stops
@@ -128,8 +133,9 @@ const (
 	// proof: a pod of the group may still run a sidecar without the
 	// operator lease (v1.10.0 or older), so the gate could not prove the
 	// old primary fenced and promoted at the legacy deadline, or on its
-	// pods' evidence alone. The message names both sites and the path
-	// (`early` or `deadline`). Let the ordered update hand the primary off
+	// pods' evidence alone. One Event per promotion: the message names the
+	// candidate, every old primary promoted past this way and each one's
+	// path (`early` or `deadline`). Let the ordered update hand the primary off
 	// to a current sidecar; `bloodraven_fence_gate_legacy_primary` shows
 	// the exposure beforehand. See [Fencing an old primary the operator
 	// cannot reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).

@@ -44,7 +44,7 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 				}
 				continue
 			case OpFailedClone, OpSilentWitness, OpSilentWitnessHeal, OpTerminatePod, OpGhostPod, OpBootReplacement,
-				OpRotateKeyring, OpUnfenceFollower:
+				OpRotateKeyring, OpUnfenceFollower, OpBreakPinnedSession:
 				// Drawn from a stream of their own, after the regress
 				// faults existed
 				// (TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd,

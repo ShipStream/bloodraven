@@ -295,10 +295,21 @@ func firstOldPrimary(members []OldPrimary) string {
 
 // PromotionUnconfirmedError is a promotion whose writes were sent but
 // whose confirmation read on the same pinned connection failed or still
-// answered read-only. The caller records no failover and decides again.
+// answered read-only. The caller records no failover and decides again,
+// unless ClearsAcknowledged.
 type PromotionUnconfirmedError struct {
 	Site string
 	Err  error
+	// ClearsAcknowledged: the server acknowledged both clears on the
+	// promotion's pinned connection, to the server the promotion
+	// identified and gated, and only the confirmation read failed (the
+	// connection broke, or the read timed out). The promotion took effect
+	// there: the caller records it as a failover, so a restart, the
+	// re-assert and the split-brain rule never take the old primary for
+	// the last failover target while the candidate serves (DST finding,
+	// fix round 1: AntiFlapStateLost and WedgedNoPrimary under
+	// breakPinnedSession).
+	ClearsAcknowledged bool
 }
 
 func (e *PromotionUnconfirmedError) Error() string { return e.Err.Error() }
@@ -460,7 +471,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	start := f.clk().Now()
 	id, err := probeSessionIdentity(ctx, sess)
 	if err != nil {
-		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("confirm writable on %q: %w", candidateSite, err)}
+		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("confirm writable on %q: %w", candidateSite, err), ClearsAcknowledged: true}
 	}
 	if !id.probe.Writable() {
 		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("site %q still read_only after promotion", candidateSite)}

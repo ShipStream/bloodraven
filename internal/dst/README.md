@@ -688,7 +688,11 @@ clone of the site has superseded, whether the site may be made writable
     a `server_uuid` a site is seen under after a marker is recorded
     again, and the cross-check filters on every recorded `server_uuid`
     (`TestTrial_FailedCloneDoesNotHideAWitnessReport`, which fails with
-    `PromotedWithoutOwnTransactions` on the earlier code);
+    `PromotedWithoutOwnTransactions` on the earlier code; it runs with
+    scheduler seed 6, because with seed 1 the scheduler replaces the
+    manager twice in the middle of beta's promotion, the retired manager's
+    promotion is refused by the promotion's last gate check, and alpha is
+    re-asserted on its return, so beta never issues what the trial needs);
   - a rollback unfenced its source, the record of that end did not
     commit, and the operator restarted while the source did not answer:
     past the rollback deadline the new process ended the run
@@ -1141,6 +1145,87 @@ proof), `TestGhostPod_RelayRenewedOldPodWaitsForItsLease` and
 the restarted process with no history, and
 `TestPodFaults_SweepReachesTheGate` pins that the generated pod faults run
 clean and reach the gate's wake.
+
+## Session and lift faults (#394 fix round 1)
+
+Two faults drive the evidence paths the review of the fence gate found
+broken, against the real operator and the real sidecar:
+
+- **`breakPinnedSession site n`** (`session_faults.go`) breaks the
+  connection of a pinned session to the site: the `n`th statement sent on
+  any pinned session to it, counted from the op, finds its connection broken
+  (`invalid connection`), and that session is dead afterwards. The server
+  is untouched, and a new pin reaches it. In production a read cancelled at
+  its timeout closes the connection, and a sidecar's fence eviction used to
+  kill the operator's sessions (V2). The emergency catch-up must re-pin the
+  fenced old primary and prove it is the same server, still fenced with the
+  fenced set, rather than count it lost after `OldPrimaryLossWindow` and
+  promote without its transactions; every other pinned path (the fence's
+  read-back, the planned failover, the handoff, the re-assert, the release)
+  ends its step on it as on any transport failure (K079). Generated from a
+  stream of its own (`sessionFaults`): in one trial in four, on the first
+  site three times in four, breaking its 1st to 10th pinned statement
+  (`TestGenerateTrial_SessionFaultsOnlyAdd` pins that it only adds ops).
+  `TestSessionBreak_EmergencyCatchUpRepinsTheFencedOldPrimary` is a hand
+  trial (`GenerateTrial(8)`'s schedule, written out) whose break lands on
+  the catch-up's first read: it asserts the re-pin, the catch-up and no
+  `stopped answering during catch-up`.
+- **`staleAnswerAtLift site`** (`lift_recheck.go`, hand trials only) models
+  a sidecar request the operator answers just before it withdraws the
+  site's demotion and lifts its fence, and whose answer the sidecar reads
+  after the lift: at the operator's next promotion-claimed yield for the
+  site (a re-assert or a promotion of it, before the withdrawal) the harness
+  has the operator answer the site's sidecar as of its last request, and
+  hands that answer to its next request. The plain harness installs the
+  manager's yield hook only in trials that schedule it, so no other trial
+  changes. `TestLiftRecheck_OperatorLiftAfterWithdrawalNotRefenced` pins
+  the sidecar's recheck after a lift (V6: the sidecar asks again and does
+  not fence; before the fix it fenced on the stale membership and the
+  re-assert waited its cooldown), and
+  `TestLiftRecheck_HumanLiftWhileDemotedStillFences` the control (a human
+  lift while the operator still demotes the site is fenced at once, after
+  the recheck asked). Both assert the recheck's second request through
+  `TrialResult.ActiveSiteRequests`.
+
+The first saturation campaign with `breakPinnedSession` found one operator
+defect, under two fingerprints (`GenerateTrial` seeds 17561, 47322 and
+61110: `AntiFlapStateLost`; 38152: `WedgedNoPrimary`): the break hit the
+emergency promotion's confirmation read after the candidate had
+acknowledged both clears. The operator logged
+`promotion succeeded but writable confirmation failed; DNS not flipped` and
+recorded nothing, so the candidate served while the failover record still
+named the old primary: a restart rehydrated the old record, and once the
+new primary was lost too the re-assert chose the stale target and refused.
+**Fixed in the operator**: a promotion whose clears the server acknowledged
+is recorded although its confirmation read failed
+(`PromotionUnconfirmedError.ClearsAcknowledged`, `recorded=true` on the
+log line); a read that answers read-only or another pod still records
+nothing and retries. Pinned by
+`TestDSTRegression_UnconfirmedPromotionWhoseClearsLandedIsRecorded` in
+`test/component`. A regression now.
+
+The same campaign, after that fix, found one trial in 379,000
+(`GenerateTrial(355565)`, `TwoWritersAtGrant`) whose minimal repro does
+not need the new fault and fails on the commit before this round too: the
+group sat in `NoPrimary` (a human fenced the primary), its DR site went
+unreachable, and in the poll that decided the failover to alpha a human
+made beta writable. The poll read beta writable once, the debounce kept it
+`ReadOnly`, so it was no old primary, and alpha was granted writes beside
+it. **Fixed in the operator**: an emergency promotion waits while another
+site that was classified read-only has answered writable, until the
+debounce classifies it (`unconfirmedWritableSite`), as at an operator
+start. Making that site an old primary was tried first and rejected: the
+next campaign found `GenerateTrial(82483)` (`TwoWritersAtGrant`, four
+trials), where the failover fenced it, the catch-up refused because the
+candidate lacked its write, and the refusal gave it its writes back next to
+an old primary cut off from the operator and still writable. Pinned by
+`TestDSTRegression_PromotionWaitsForASiteThatAnsweredWritable` in
+`test/component`. A regression now.
+
+The sim's operator endpoint answers through `AnswerActiveSite`: a manager
+that was stopped, retired or replaced answers `503` and records nothing,
+as the runner's handler does (V11), and a lingering pod's termination
+report or a ghost's report sent to it counts for nothing.
 
 ## Model fidelity notes
 

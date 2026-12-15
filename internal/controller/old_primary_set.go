@@ -75,3 +75,51 @@ func (tm *TopologyManager) possibleOldPrimariesLocked(candidate string) []string
 	}
 	return out
 }
+
+// unconfirmedWritableSite returns a site other than candidate that was
+// classified ReadOnly and whose latest successful probe answered writable:
+// a writer the recovery debounce has not confirmed yet. An emergency
+// promotion waits for it to be classified. It is no old primary: a member
+// the failover fenced is given its writes back when the catch-up refuses,
+// next to an old primary the operator cannot reach. Unreachable sites are
+// the fence gate's, and Unknown ones the cross-site matrix's
+// (pendingWritable). Callers hold no lock.
+func (tm *TopologyManager) unconfirmedWritableSite(candidate string) string {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	for i := range tm.sites {
+		s := &tm.sites[i]
+		if s.name != candidate && s.state == state.StateReadOnly && s.lastAnswerWritable {
+			return s.name
+		}
+	}
+	return ""
+}
+
+// logUnconfirmedWritableDeferred logs an emergency promotion that waits for
+// site, which answered writable, to be classified: at INFO once per
+// candidate and site, at DEBUG after.
+func (tm *TopologyManager) logUnconfirmedWritableDeferred(candidate, site string) {
+	tm.fence.mu.Lock()
+	if tm.fence.reassertLogged == nil {
+		tm.fence.reassertLogged = make(map[string]string)
+	}
+	slot := "unconfirmedWritable|" + candidate
+	first := tm.fence.reassertLogged[slot] != site
+	tm.fence.reassertLogged[slot] = site
+	tm.fence.mu.Unlock()
+	msg := "emergency failover deferred: a site answered writable and is not classified yet"
+	if first {
+		tm.logger.Info(msg, "candidate", candidate, "site", site)
+	} else {
+		tm.logger.Debug(msg, "candidate", candidate, "site", site)
+	}
+}
+
+// endUnconfirmedWritableDeferral forgets the logged deferral of candidate,
+// so a later episode logs at INFO again.
+func (tm *TopologyManager) endUnconfirmedWritableDeferral(candidate string) {
+	tm.fence.mu.Lock()
+	delete(tm.fence.reassertLogged, "unconfirmedWritable|"+candidate)
+	tm.fence.mu.Unlock()
+}

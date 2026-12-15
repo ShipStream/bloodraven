@@ -148,14 +148,16 @@ func (r *trialRunner) reportTermination(l *lingeringPod) bool {
 	if !reachable {
 		return false
 	}
-	a := r.tm.SidecarActiveSite(&sidecar.SidecarReport{
+	// A stopped manager answers nothing (the handler's 503): not an
+	// acknowledgement.
+	a, ok := r.tm.AnswerActiveSite(&sidecar.SidecarReport{
 		Site:        l.site,
 		Protocol:    sidecar.FenceProtocol,
 		Fence:       sidecar.FenceReport{State: sidecar.FenceStateAbsent},
 		Pod:         l.pod,
 		Terminating: true,
 	})
-	return a.AckTerminated == l.pod
+	return ok && a.AckTerminated == l.pod
 }
 
 // tickTerminations sends the lingering pods' reports for poll p and drops
@@ -291,7 +293,11 @@ func (r *trialRunner) tickGhosts() {
 		if g.token != "" {
 			report.Fence.State, report.DemoteToken = sidecar.FenceStateFenced, g.token
 		}
-		a := r.tm.SidecarActiveSite(report)
+		a, ok := r.tm.AnswerActiveSite(report)
+		if !ok {
+			// A stopped manager's 503: the ghost learns nothing.
+			continue
+		}
 		if tok, demoted := a.DemotionOf(site); demoted {
 			g.token = tok
 		}

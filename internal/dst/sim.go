@@ -306,6 +306,9 @@ type Cluster struct {
 	flushSlow   map[string]int
 	flushLate   map[string]bool
 	lateFlushes map[string]int
+	// pinBreak: the Nth statement on a pinned session to the site breaks
+	// that connection (OpBreakPinnedSession, session_faults.go).
+	pinBreak map[string]int
 	// advanceClock moves the trial's fake clock; a slow flush uses it to
 	// take simulated time (nil: no clock wired, a slow flush only blocks).
 	advanceClock func(time.Duration)
@@ -993,6 +996,7 @@ func (c *Cluster) ClearInjectedCallFaults() {
 	clear(c.flushFail)
 	clear(c.flushSlow)
 	clear(c.flushLate)
+	clear(c.pinBreak)
 }
 
 // NoteOperatorRestart records the restart in the event stream.

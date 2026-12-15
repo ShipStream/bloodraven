@@ -1067,8 +1067,10 @@ type FenceGateStatus struct {
 
 	// SidecarTiming is the longest fence timing, and the narrowest peer
 	// set, a sidecar of the group may still run. Written by the group
-	// reconciler only, before it writes a sidecar template that changes
-	// them.
+	// reconciler only: raised before it writes a sidecar template that
+	// changes them and when a pod reports a longer timing, and lowered to
+	// the spec once every pod runs the current template and reported fence
+	// protocol 3 itself.
 	// +optional
 	SidecarTiming *SidecarFenceTimingRecord `json:"sidecarTiming,omitempty"`
 
@@ -1076,7 +1078,8 @@ type FenceGateStatus struct {
 	// neither set super_read_only nor kill mysqld, with no later proof of
 	// the same pod. Each blocks every emergency promotion past its site.
 	// Written by the topology merge; cleared by a later proof of the pod, or
-	// by an administrator who confirmed the pod's mysqld is gone.
+	// by an administrator who confirmed the pod's mysqld is gone. At most 32
+	// are recorded; the operator keeps blocking on any it could not record.
 	// +optional
 	// +kubebuilder:validation:MaxItems=32
 	UnresolvedFenceFailures []PodFenceFailure `json:"unresolvedFenceFailures,omitempty"`
@@ -1138,14 +1141,18 @@ type SidecarFenceTimingRecord struct {
 	// LegacyPossible is true while a pod of the group may still run a
 	// sidecar without the operator lease (v1.10.0 or older). While it is
 	// true the lease rule and the unheard-pod bound never prove an old
-	// primary fenced: an emergency failover past it is promoted at the
-	// legacy deadline and labelled unproven.
+	// primary fenced: an emergency failover past it is promoted on the
+	// labelled legacy path, on its pods' own evidence (early) or at the
+	// legacy deadline (unproven). Set when the record is initialised and
+	// again on positive evidence of such a sidecar; cleared only when the
+	// record is lowered to the spec.
 	// +optional
 	LegacyPossible bool `json:"legacyPossible,omitempty"`
 
-	// SettledSpecHash is the spec hash every pod of the group ran when the
-	// record was last lowered to the spec. Empty while a rollout that
-	// changes the timing runs.
+	// SettledSpecHash is the spec hash every pod of the group ran (each
+	// site's, combined in site order) when the record was last lowered to
+	// the spec. Empty while a rollout that changes the timing runs, and
+	// after LegacyPossible was set again.
 	// +optional
 	SettledSpecHash string `json:"settledSpecHash,omitempty"`
 
@@ -1169,7 +1176,8 @@ type PodFenceFailure struct {
 	// +kubebuilder:validation:MaxLength=253
 	Pod string `json:"pod"`
 
-	// ReportedAt is when the failure was last reported.
+	// ReportedAt is when the failure was last reported, rounded up to the
+	// minute.
 	// +required
 	ReportedAt metav1.Time `json:"reportedAt"`
 }

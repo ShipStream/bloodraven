@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -532,11 +533,20 @@ func s84ObserveRestartAfterNoPrimary(ctx context.Context, env *runner.Env, run *
 	if err := s84Outage(ctx, env); err != nil {
 		return err
 	}
-	if err := env.Kube.PatchMFGStatusNamed(ctx, env.Namespace, s84Group, []pgkube.JSONPatchOp{
-		{Op: "test", Path: "/status/activeSite", Value: s84Primary},
-		// The merge leaves the field out (omitempty), as here.
-		{Op: "remove", Path: "/status/activeSite"},
-	}); err != nil {
+	// No process writes the group's status during the outage, so the
+	// GET and the patch see the same status.
+	fg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, s84Group)
+	if err != nil {
+		return err
+	}
+	ops, err := s84BlankActiveSiteOps(fg.Status)
+	if err != nil {
+		return err
+	}
+	if len(ops) == 0 {
+		env.Capture.Note("status.activeSite is already absent; nothing to blank")
+	}
+	if err := env.Kube.PatchMFGStatusNamed(ctx, env.Namespace, s84Group, ops); err != nil {
 		return fmt.Errorf("blank status.activeSite of %s: %w", s84Group, err)
 	}
 	back := time.Now()
@@ -545,6 +555,26 @@ func s84ObserveRestartAfterNoPrimary(ctx context.Context, env *runner.Env, run *
 		return err
 	}
 	return s84AssertHealed(ctx, env, back, available, "a restart onto a NO PRIMARY status (status.activeSite blank)")
+}
+
+// s84BlankActiveSiteOps is the status patch that blanks status.activeSite:
+// one remove when the field is present, none when it is absent. It carries
+// no test against a value. The topology merge leaves the field out
+// (omitempty) when it last wrote no active site, and a test or remove of an
+// absent path fails the whole patch (422).
+func s84BlankActiveSiteOps(status v1beta1.MysqlFailoverGroupStatus) ([]pgkube.JSONPatchOp, error) {
+	raw, err := json.Marshal(status)
+	if err != nil {
+		return nil, fmt.Errorf("marshal the status of %s: %w", s84Group, err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, fmt.Errorf("unmarshal the status of %s: %w", s84Group, err)
+	}
+	if _, ok := fields["activeSite"]; !ok {
+		return nil, nil
+	}
+	return []pgkube.JSONPatchOp{{Op: "remove", Path: "/status/activeSite"}}, nil
 }
 
 // s84KillSettle is how long after a kill the killed process may still have

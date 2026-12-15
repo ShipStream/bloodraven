@@ -449,10 +449,23 @@ func (r *resetter) reapplyMysqlSecret(ctx context.Context, _ []v1beta1.SiteSpec)
 // goes with the sites it describes: left behind, the restarted operator
 // restores a clone failure of the reset cluster. topologyProblems
 // attributes the conditions and sites the reset removes.
-// TestMFGStatusFieldsToClear classifies every status field, so a new one
-// must be added here or to its kept list.
+//
+// fenceGate is split (an entry "a/b" removes /status/a/b). Both passes
+// scale every MySQL pod down, so the fence gate's record of pods goes:
+// lastPrimary names the last writable pod, and the restarted operator
+// would take it as a suspect and a re-assert authority beside the cleared
+// activeSite and lastFailover; unresolvedFenceFailures names pods that no
+// longer exist, which no later proof of the same pod can lift, so each
+// would block every emergency failover past its site. sidecarTiming is
+// kept: the reconciler owns it, and it describes the sidecar templates the
+// reset leaves running. Dropping it would re-initialise it with
+// legacyPossible set, sending every failover after the reset down the
+// labelled legacy path until the record settles again.
+//
+// TestMFGStatusFieldsToClear classifies every status field, and every
+// fenceGate field, so a new one must be added here or to its kept list.
 func mfgStatusFieldsToClear(keepEncryption bool) []string {
-	fields := []string{"activeSite", "sites", "conditions", "topologyProblems", "bootstrapFailure", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"}
+	fields := []string{"activeSite", "sites", "conditions", "topologyProblems", "bootstrapFailure", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly", "fenceGate/lastPrimary", "fenceGate/unresolvedFenceFailures"}
 	if !keepEncryption {
 		fields = append(fields, "encryptionAtRest", "pitrArchiveBindings", "storage", "restoreDamage", "restoreOfflineFence", "restoreReclones")
 	}
@@ -558,12 +571,7 @@ func (r *resetter) clearMFGStatusFields(ctx context.Context, names []string) err
 	if err := json.Unmarshal(status, &fields); err != nil {
 		return err
 	}
-	var ops []pgkube.JSONPatchOp
-	for _, field := range names {
-		if _, ok := fields[field]; ok {
-			ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/" + field})
-		}
-	}
+	ops := statusRemoveOps(fields, names)
 	if len(ops) == 0 {
 		return nil
 	}
@@ -573,6 +581,33 @@ func (r *resetter) clearMFGStatusFields(ctx context.Context, names []string) err
 	}
 	target := &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Name: r.fg, Namespace: r.namespace}}
 	return r.k.Controller.Status().Patch(ctx, target, client.RawPatch(types.JSONPatchType, body))
+}
+
+// statusRemoveOps returns one JSON patch remove for each of paths present
+// in status (the group's status as a JSON object). A path is a field name,
+// or "parent/child" for a field of a nested object. An absent field gets
+// no op: a remove of a missing path fails the whole patch (422).
+func statusRemoveOps(status map[string]any, paths []string) []pgkube.JSONPatchOp {
+	var ops []pgkube.JSONPatchOp
+	for _, path := range paths {
+		node := any(status)
+		present := true
+		for _, key := range strings.Split(path, "/") {
+			obj, ok := node.(map[string]any)
+			if !ok {
+				present = false
+				break
+			}
+			if node, ok = obj[key]; !ok {
+				present = false
+				break
+			}
+		}
+		if present {
+			ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/" + path})
+		}
+	}
+	return ops
 }
 
 // clearResetAnnotations deletes the unconsumed failover request. A data

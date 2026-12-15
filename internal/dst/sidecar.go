@@ -519,14 +519,29 @@ func (t *simTransport) serveOperator(w *simResponse, u *url.URL) error {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return json.NewEncoder(w).Encode(map[string]string{"error": "no active topology managers"})
 		}
+		t.r.countRequest(t.from)
+		if a, ok := t.r.takeStaleAnswer(t.from); ok {
+			// OpStaleAnswerAtLift: the answer to a request the operator
+			// served before it withdrew this site's demotion.
+			return json.NewEncoder(w).Encode(a)
+		}
 		var report *sidecar.SidecarReport
 		if rep, ok := sidecar.ParseSidecarReport(q); ok {
 			// A ghost pod (OpGhostPod) is reached by its peers' sidecars
 			// only; they relay it.
 			rep.Peers = append(rep.Peers, t.r.ghostRelays(rep.Site)...)
 			report = &rep
+			t.r.noteSidecarReport(t.from, report)
 		}
-		return json.NewEncoder(w).Encode(t.r.tm.SidecarActiveSite(report))
+		answer, ok := t.r.tm.AnswerActiveSite(report)
+		if !ok {
+			// As the runner's handler for a manager that was stopped,
+			// retired or replaced after the lookup: it answers nothing and
+			// records nothing (503), and the sidecar asks again.
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return json.NewEncoder(w).Encode(map[string]string{"error": "no active topology managers"})
+		}
+		return json.NewEncoder(w).Encode(answer)
 	default:
 		return fmt.Errorf("dst: unmodeled operator endpoint %q", u.Path)
 	}

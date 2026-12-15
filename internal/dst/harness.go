@@ -60,6 +60,16 @@ type TrialResult struct {
 	// RestoreGuard is the restore-guard crash-table trial's report; nil
 	// unless the trial is a restore-guard trial.
 	RestoreGuard *RestoreGuardResult
+
+	// StaleAnswerPolls are the polls at which OpStaleAnswerAtLift
+	// delivered its answer, and StaleAnswersOverLift counts those
+	// delivered while the site's MySQL was writable: the sidecar read the
+	// lift with its own membership cached.
+	StaleAnswerPolls     []int
+	StaleAnswersOverLift int
+	// ActiveSiteRequests counts each site's sidecar /active-site requests
+	// by poll; populated only in capture mode.
+	ActiveSiteRequests map[string]map[int]int
 }
 
 // Failed reports whether any invariant was violated.
@@ -126,6 +136,9 @@ type trialRunner struct {
 	// its handoff on a retired manager; the record is carried into its
 	// replacement since DST-1 was fixed, and the tag marks a regression.
 	retiredRecordPolls map[int]bool
+
+	// lift is the OpStaleAnswerAtLift state (lift_recheck.go).
+	lift liftRecheck
 
 	// sidecars are the per-site fencing actors (sidecar.go). Each wraps a
 	// real sidecar.FencingMonitor.
@@ -327,6 +340,9 @@ func RunTrial(trial Trial, capture bool, handler slog.Handler) (result TrialResu
 
 func (r *trialRunner) setup(capture bool) {
 	t := r.trial
+	if capture {
+		r.lift.requests = make(map[string]map[int]int)
+	}
 	specs := make([]SiteSpec, len(t.SiteNames))
 	siteCfgs := make([]controller.SiteTopologyConfig, len(t.SiteNames))
 	for i, name := range t.SiteNames {
@@ -485,6 +501,11 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 		r.pl.updaterClocks[tm] = uClk
 		tm.SetSimYieldForSim(r.pl.yield)
 		tm.SetCrossSiteRetryObserverForSim(r.pl.mon.noteCrossSiteRetry)
+	} else if r.trial.usesStaleAnswerAtLift() {
+		// The plain harness has no scheduler: the yields only feed
+		// OpStaleAnswerAtLift. Other trials install no hook, so their
+		// runs are unchanged.
+		tm.SetSimYieldForSim(r.onLiftYield)
 	}
 	tm.SetSleepForTest(func(time.Duration) {})
 	// PITR archiving is "enabled" only while a reclone wait is scripted
@@ -975,6 +996,10 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.cluster.SetDirLink(op.Site, op.Peer, false)
 	case OpRestartOperator:
 		r.restartOperator(poll)
+	case OpStaleAnswerAtLift:
+		r.armStaleAnswer(op.Site)
+	case OpBreakPinnedSession:
+		r.cluster.ArmPinBreak(op.Site, op.N)
 	case OpLoseGroupStatus:
 		r.observeLostStatus = true
 		r.pl.store.MutateStatus(func(st *v1beta1.MysqlFailoverGroupStatus) { *st = v1beta1.MysqlFailoverGroupStatus{} })
@@ -1135,6 +1160,8 @@ func (r *trialRunner) finish() TrialResult {
 	if r.sidecars != nil {
 		res.SelfFenced = r.selfFencedSites()
 		res.FenceWakes = r.fenceWakes
+		res.StaleAnswerPolls, res.StaleAnswersOverLift = r.lift.servedAt, r.lift.overLift
+		res.ActiveSiteRequests = r.lift.requests
 	}
 	if r.tm != nil {
 		res.FinalStatus = r.tm.Status()

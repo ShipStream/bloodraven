@@ -4019,6 +4019,20 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		tm.recordOwnLossPromotionRefused(nil)
 		tm.clearKeyringRotationBlockedDirty()
 
+		// A site classified read-only whose latest probe answered
+		// writable (someone lifted its fence in this poll) may be a
+		// second writer the debounce has not confirmed: no site is
+		// promoted over it until it is classified, as at an operator
+		// start (pendingWritable). Confirmed Writable it is the serving
+		// primary or a split-brain party; read-only again, the decision
+		// runs as before (DST seed 355565, TwoWritersAtGrant).
+		if site := tm.unconfirmedWritableSite(candidate.name); site != "" {
+			tm.logUnconfirmedWritableDeferred(candidate.name, site)
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, tm.clock.Now().Add(tm.cfg.PollIntervalDuration()))
+			return
+		}
+		tm.endUnconfirmedWritableDeferral(candidate.name)
+
 		// The suspect set: every site that may still be writable
 		// (old_primary_set.go), each demoted and proven fenced before the
 		// candidate gets writes. The first is the old primary of the
@@ -4162,7 +4176,32 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		if unconfirmed := (*PromotionUnconfirmedError)(nil); errors.As(err, &unconfirmed) {
 			tm.deploymentPromotionExecuted(candidate.name)
 			tm.logger.Error("promotion succeeded but writable confirmation failed; DNS not flipped",
-				"site", candidate.name, "error", unconfirmed.Err)
+				"site", candidate.name, "error", unconfirmed.Err, "recorded", unconfirmed.ClearsAcknowledged)
+			if unconfirmed.ClearsAcknowledged {
+				// The server the promotion identified and gated
+				// acknowledged both clears; only the read that confirms
+				// them failed. The candidate is the primary: record the
+				// failover as a confirmed one would (anti-flap cooldown,
+				// target, watermark), so a restart, the re-assert and the
+				// split-brain rule never take the old primary for the
+				// last target while the candidate takes writes. Its pod
+				// was not confirmed, so the answers name none; DNS follows
+				// from the next poll that reads it writable (reconcileDNS).
+				if !candidateWritable {
+					tm.noteLegacyGrant(candidate.name, grant)
+				}
+				tm.recordFailover(ctx, tm.clock.Now(), candidate.name, promotionGtid)
+				tm.mu.Lock()
+				tm.splitBrainHeld = ""
+				tm.mu.Unlock()
+				metrics.FailoversTotal.WithLabelValues(candidate.name).Inc()
+				tm.resetCatchUpRefusals()
+				tm.clearDemotion()
+				if tm.EmergencyFailoverCallback != nil {
+					tm.EmergencyFailoverCallback(ctx, candidate.name, oldPrimaryName)
+				}
+				return
+			}
 			// Nothing was recorded, and the demotion stays published. With
 			// the old primary still unreachable and the candidate read-only
 			// no state transition follows and the re-assert refuses, so the

@@ -324,6 +324,8 @@ func newPlannedHarness(r *trialRunner) *plannedHarness {
 	pl.sched.onSwitch = pl.attributeReleases
 	pl.sched.observe(pl.mon.onYield)
 	pl.sched.observe(pl.onYield)
+	// OpStaleAnswerAtLift (lift_recheck.go); a no-op unless it is armed.
+	pl.sched.observe(pl.r.onLiftYield)
 	pl.registerSchedActors()
 	return pl
 }
