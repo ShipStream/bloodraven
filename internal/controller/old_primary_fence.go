@@ -420,6 +420,12 @@ type fenceGate struct {
 	// answer let a sidecar of the site start has landed or been abandoned
 	// (noteSafetyNetAnswerLocked).
 	safetyNetAnswered map[string]time.Time
+	// flagsWritable is, per site, the latest read of a follower's flags
+	// outside the poll's probe (the follower fence audit, a rotation's
+	// fence restore, the key rotation's check) that answered
+	// read_only=OFF: evidence for the write grants (writableElsewhere)
+	// until a later probe of the site answers.
+	flagsWritable map[string]time.Time
 }
 
 type sqlWritablePod struct {
@@ -2273,6 +2279,7 @@ func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 	g.intent, p.intent = p.intent, demotionIntent{}
 	g.holds, p.holds = p.holds, nil
 	g.safetyNetAnswered, p.safetyNetAnswered = p.safetyNetAnswered, nil
+	g.flagsWritable, p.flagsWritable = p.flagsWritable, nil
 	g.waitLogged, p.waitLogged = p.waitLogged, nil
 	g.provenLogged, p.provenLogged = p.provenLogged, nil
 	g.armedLogged = p.armedLogged

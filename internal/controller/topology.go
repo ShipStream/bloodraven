@@ -974,7 +974,11 @@ type TopologyManager struct {
 	// reassertConfirmed is the site the last re-assert confirmed writable,
 	// and reassertUndoRetries how many re-asserts ran inside the cooldown
 	// because a confirmed lift was undone (checkPrimaryReassert).
+	// reassertDeferred is the site whose last re-assert was deferred after
+	// it had cleared super_read_only (deferReassertLift): retried like an
+	// undone lift.
 	reassertConfirmed   string
+	reassertDeferred    string
 	reassertUndoRetries int
 	// lastReassert is when checkPrimaryReassert last restored (or attempted
 	// to restore) writability on a fenced promoted primary. Rate-limits the
@@ -7664,7 +7668,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	if promotedSite != "" {
 		return false
 	}
-	undoRetry := false
+	undoRetry, retryDeferred := false, false
 	if !lastReassert.IsZero() && tm.clock.Since(lastReassert) < tm.failoverCooldown {
 		// A lift this re-assert confirmed writable that was undone since
 		// (the target's sidecar fenced it again: no site is writable now)
@@ -7672,7 +7676,10 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		// bounded number of times per cooldown, rather than leaving the
 		// group without a primary for the whole cooldown.
 		tm.mu.RLock()
-		undone := tm.reassertConfirmed == target && tm.reassertUndoRetries < maxReassertUndoRetries
+		// A lift deferred after it had cleared super_read_only
+		// (deferReassertLift) is retried the same way: nothing was lifted.
+		undone := (tm.reassertConfirmed == target || tm.reassertDeferred == target) && tm.reassertUndoRetries < maxReassertUndoRetries
+		retryDeferred = tm.reassertConfirmed != target
 		tm.mu.RUnlock()
 		if !undone || tm.clock.Since(lastReassert) < failoverRetryBackoff {
 			return false
@@ -7986,9 +7993,13 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	} else {
 		tm.reassertUndoRetries = 0
 	}
-	tm.reassertConfirmed = ""
+	tm.reassertConfirmed, tm.reassertDeferred = "", ""
 	tm.mu.Unlock()
-	if undoRetry {
+	switch {
+	case undoRetry && retryDeferred:
+		tm.logger.Info("primary re-assert: its last lift was deferred; re-asserting again before the cooldown",
+			"site", target)
+	case undoRetry:
 		tm.logger.Info("primary re-assert: its last lift was undone; re-asserting again before the cooldown",
 			"site", target)
 	}
@@ -8022,11 +8033,7 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	// write at read_only=ON): checked again right before it. Deferred,
 	// the target goes back behind super_read_only.
 	if others := tm.writableElsewhere(target); len(others) > 0 {
-		if err := tsess.SetSuperReadOnly(ctx, true); err != nil {
-			tm.logger.Error("primary re-assert: failed to restore super_read_only after deferring the lift", "site", target, "error", err)
-		}
-		tm.unnameReassertTarget(target)
-		tm.logReassertWritableDeferred(target, others)
+		tm.deferReassertLift(ctx, tsess, target, targetID, others)
 		return true
 	}
 	if err := tsess.SetReadOnly(ctx, false); err != nil {

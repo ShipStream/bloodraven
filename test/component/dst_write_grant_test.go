@@ -61,12 +61,22 @@ func TestDSTRegression_HandoffAbortLeavesSourceFencedBesideAWritableCandidate(t 
 		iad.setGtidExecuted(wgFenced + "," + wgOwnUUID + ":1")
 		stop.Release()
 	}()
-	_, err := controller.NewFailoverController(wgLogger()).ExecuteHandoff(context.Background(), iad, pdx, "iad", wgHandoffOptions())
+	// The topology manager's hold hooks: a source the abort leaves fenced
+	// beside a writer stays held, or a restarted sidecar of it, told it is
+	// active again, would clear its fence through its safety net.
+	opts := wgHandoffOptions()
+	var held, released int
+	opts.LeaveSourceHeld = func() { held++ }
+	opts.AfterSourceRelease = func() { released++ }
+	_, err := controller.NewFailoverController(wgLogger()).ExecuteHandoff(context.Background(), iad, pdx, "iad", opts)
 	if err == nil {
 		t.Fatal("the handoff promoted a candidate that holds a transaction the source never had")
 	}
 	if !pdx.isSuperReadOnly() || !pdx.isReadOnly() {
 		t.Fatalf("the abort gave pdx its writes back while iad answers writable: two writers (err: %v)", err)
+	}
+	if held != 1 || released != 0 {
+		t.Fatalf("hold hooks: LeaveSourceHeld %d, AfterSourceRelease %d; want the source left held (1, 0)", held, released)
 	}
 }
 
@@ -143,6 +153,9 @@ func TestDSTRegression_ReassertDeferredWhenAPeerAnswersWritableMidLift(t *testin
 	}
 	if !dc1.isReadOnly() {
 		t.Fatal("dc1 was made writable beside dc2")
+	}
+	if !dc1.isSuperReadOnly() {
+		t.Fatal("the deferral left dc1 without super_read_only: the lift's clear was not put back")
 	}
 }
 

@@ -120,6 +120,9 @@ func (m *simChecker) CheckReadOnlyFlags(_ context.Context) (bool, bool, error) {
 	if err := m.reachableLocked(); err != nil {
 		return false, false, err
 	}
+	if !m.s.readOnly {
+		m.c.noteWritableEvidenceLocked(m.s.name)
+	}
 	return m.s.readOnly, m.s.superReadOnly, nil
 }
 
@@ -147,6 +150,9 @@ func (m *simChecker) FenceReadOnlyFollower(ctx context.Context) (mysql.FollowerF
 		return mysql.FollowerFenceResult{}, err
 	}
 	res := mysql.FollowerFenceResult{ServerUUID: m.s.serverUUID, ReadOnly: m.s.readOnly, SuperReadOnly: m.s.superReadOnly}
+	if !res.ReadOnly {
+		m.c.noteWritableEvidenceLocked(m.s.name)
+	}
 	running := m.s.keyRotating
 	m.c.mu.Unlock()
 	if running {
@@ -177,6 +183,9 @@ func (m *simChecker) RotateFollowerInnoDBMasterKey(ctx context.Context, baseline
 	res.ServerUUID = m.s.serverUUID
 	res.NewKeys = mysql.InnoDBMasterKeysNotIn(m.s.ownKeysLocked(), m.s.serverUUID, baseline)
 	ro, sro, running := m.s.readOnly, m.s.superReadOnly, m.s.keyRotating
+	if !ro {
+		m.c.noteWritableEvidenceLocked(m.s.name)
+	}
 	m.c.mu.Unlock()
 
 	if running {

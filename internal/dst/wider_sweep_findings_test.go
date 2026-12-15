@@ -2,6 +2,7 @@ package dst
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -244,5 +245,99 @@ func TestGrantRecord_ExternalStartAndEvidence(t *testing.T) {
 	g = r.cluster.PollGrants()
 	if len(g) != 2 || g[1].Site != "alpha" || g[1].External["beta"].External {
 		t.Fatalf("grants %+v, want beta's period the operator's", g)
+	}
+}
+
+// TestGrantRecord_OperatorStatementOnAWritableSiteIsItsPeriod: an operator
+// read_only=0 on a site an external write had already opened grants
+// nothing, but the site is writable from then on because the operator made
+// it so: its period is the operator's, and a later grant beside it is
+// judged, not exempted as an unseen external writer.
+func TestGrantRecord_OperatorStatementOnAWritableSiteIsItsPeriod(t *testing.T) {
+	ctx := context.Background()
+	for _, stmt := range []struct {
+		name string
+		run  func(m mysql.Checker) error
+	}{
+		{"read_only=0", func(m mysql.Checker) error {
+			return m.SetReadOnly(ctx, false)
+		}},
+		{"promote", func(m mysql.Checker) error {
+			return m.Promote(ctx)
+		}},
+	} {
+		t.Run(stmt.name, func(t *testing.T) {
+			r := handRunner(t, false)
+			r.cluster.BeginPoll(1)
+			r.cluster.RogueWritable("beta")
+			if err := stmt.run(r.cluster.NewChecker("beta")); err != nil {
+				t.Fatal(err)
+			}
+			if g := r.cluster.PollGrants(); len(g) != 0 {
+				t.Fatalf("grants %+v, want none: beta was writable already", g)
+			}
+			r.cluster.RogueFence("alpha")
+			if err := r.cluster.NewChecker("alpha").SetReadOnly(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			g := r.cluster.PollGrants()
+			if len(g) != 1 || g[0].Site != "alpha" {
+				t.Fatalf("grants %+v, want alpha's", g)
+			}
+			if _, ok := g[0].External["beta"]; ok {
+				t.Fatalf("grant %+v: beta's period is still the external write's", g[0])
+			}
+			r.checkGrants(1, g)
+			if got := violationsNamed(r.violations, "TwoWritersAtGrant"); len(got) != 1 {
+				t.Fatalf("TwoWritersAtGrant %d, want 1: %v", len(got), r.violations)
+			}
+		})
+	}
+}
+
+// TestGrantRecord_FlagReadsAreEvidence: every operator read of a site's
+// read_only is evidence that it answers writable, not only the poll's
+// probe: the follower fence audit's flags read and fence, and the follower
+// key rotation's check. A grant beside a writer one of them read is
+// judged.
+func TestGrantRecord_FlagReadsAreEvidence(t *testing.T) {
+	ctx := context.Background()
+	reads := map[string]func(m *simChecker) error{
+		"CheckReadOnlyFlags": func(m *simChecker) error {
+			_, _, err := m.CheckReadOnlyFlags(ctx)
+			return err
+		},
+		"FenceReadOnlyFollower": func(m *simChecker) error {
+			_, err := m.FenceReadOnlyFollower(ctx)
+			return err
+		},
+		"RotateFollowerInnoDBMasterKey": func(m *simChecker) error {
+			if _, err := m.RotateFollowerInnoDBMasterKey(ctx, nil); err != nil && !errors.Is(err, mysql.ErrFollowerWritable) {
+				return err
+			}
+			return nil
+		},
+	}
+	for name, read := range reads {
+		t.Run(name, func(t *testing.T) {
+			r := handRunner(t, false)
+			r.cluster.BeginPoll(1)
+			r.cluster.RogueWritable("beta")
+			if err := read(r.cluster.NewChecker("beta").(*simChecker)); err != nil {
+				t.Fatal(err)
+			}
+			r.cluster.RogueFence("alpha")
+			if err := r.cluster.NewChecker("alpha").SetReadOnly(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			g := r.cluster.PollGrants()
+			if len(g) != 1 || g[0].Evidence["beta"] <= g[0].External["beta"].Seq {
+				t.Fatalf("grant %+v, want beta's evidence after its external start", g)
+			}
+			r.checkGrants(1, g)
+			if got := violationsNamed(r.violations, "TwoWritersAtGrant"); len(got) != 1 {
+				t.Fatalf("TwoWritersAtGrant %d, want 1: %v", len(got), r.violations)
+			}
+		})
 	}
 }

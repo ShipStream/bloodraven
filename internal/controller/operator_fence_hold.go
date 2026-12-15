@@ -75,6 +75,12 @@ import (
 //     member until the topology settles, which the other rules cover. A
 //     handoff that promoted its candidate leaves the hold standing too: the
 //     promotion is recorded after the handoff returns;
+//   - a primary re-assert's hold of its target (holdOwnerReassert), taken
+//     when the lift was deferred after super_read_only was cleared
+//     (deferReassertLift), has no operation that ends it: the rules above
+//     end it (another site observed active, the next re-assert's
+//     withdrawal, a recorded promotion of the target, the emergency
+//     candidate's withdrawal);
 //   - when a planned run's claim is released (not converted to an
 //     automation hold: the hold keeps the source fenced until a human
 //     acknowledges it) and the run's promotion was not recorded.
@@ -126,6 +132,9 @@ const (
 	// holdOwnerPromotion holds a source whose promotion was recorded
 	// (recordPromotionHolds): no operation's end ends it.
 	holdOwnerPromotion = "promotion"
+	// holdOwnerReassert holds a primary re-assert's target whose lift was
+	// deferred after it had cleared super_read_only (deferReassertLift).
+	holdOwnerReassert = "reassert"
 )
 
 // fenceHolder is the manager that holds this manager's fence gate now: tm,

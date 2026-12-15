@@ -473,6 +473,9 @@ func (tm *TopologyManager) restoreOwedFollowerFences(ctx context.Context) {
 		timedOut := errors.Is(c.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 		cancel()
 		release()
+		if errors.Is(err, errFollowerReadsWritable) {
+			tm.noteFlagsWritable(name, tm.clock.Now())
+		}
 		if waiting {
 			tm.logger.Debug("follower super_read_only restore waits: a master key rotation still runs on the server",
 				"site", name)
@@ -528,12 +531,17 @@ func restoreRotationFence(ctx context.Context, c mysql.Checker) (waiting bool, e
 	case res.RotationRunning:
 		return true, nil
 	case !res.ReadOnly:
-		return false, errors.New("the server reads read_only=OFF; not fencing it")
+		return false, errFollowerReadsWritable
 	case !res.Fenced():
 		return false, errors.New("super_read_only not confirmed ON")
 	}
 	return false, nil
 }
+
+// errFollowerReadsWritable is restoreRotationFence's answer for a server
+// that reads read_only=OFF: it is not written, and the read is evidence for
+// the write grants (noteFlagsWritable).
+var errFollowerReadsWritable = errors.New("the server reads read_only=OFF; not fencing it")
 
 // confirmSuperReadOnly sets super_read_only ON on one pinned connection and
 // reads it back.

@@ -1,10 +1,14 @@
 package controller
 
 import (
+	"context"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -32,7 +36,13 @@ import (
 //     writable;
 //   - a pod of it heard in the window has a latest observation that is
 //     writable: a SQL read, its own sidecar's report or a peer's relay
-//     (podContact.writableSeen no earlier than notWritableSeen).
+//     (podContact.writableSeen no earlier than notWritableSeen);
+//   - the same holds for its no-pod evidence (fenceGate.noPod: reports
+//     and relays that name no pod, and pods past maxPodsPerSite);
+//   - a read of its flags outside the poll's probe (the follower fence
+//     audit, a rotation's fence restore, the key rotation's check)
+//     answered read_only=OFF, and no probe of the site answered since
+//     (fenceGate.flagsWritable).
 //
 // What no observation shows (an external write on a site cut off from the
 // operator and from every peer, or one that lands after the check) is the
@@ -61,9 +71,11 @@ func (tm *TopologyManager) writableElsewhere(grant string, except ...string) []s
 			out = append(out, site)
 		}
 	}
+	lastProbe := make(map[string]time.Time, len(tm.sites))
 	tm.mu.RLock()
 	for i := range tm.sites {
 		s := &tm.sites[i]
+		lastProbe[s.name] = s.lastSeen
 		if skip(s.name) {
 			continue
 		}
@@ -72,24 +84,58 @@ func (tm *TopologyManager) writableElsewhere(grant string, except ...string) []s
 		}
 	}
 	tm.mu.RUnlock()
+	// A writable observation within the window no older than the latest
+	// one that is not: a tie (two reads one clock reading apart) counts as
+	// writable, as a grant must.
+	writable := func(p *podContact) bool {
+		return !p.writableSeen.IsZero() && !p.writableSeen.Before(from) && !p.writableSeen.Before(p.notWritableSeen)
+	}
 	tm.fence.mu.Lock()
 	for site, pods := range tm.fence.pods {
 		if skip(site) {
 			continue
 		}
 		for _, p := range pods {
-			// A writable observation no older than the latest one that is
-			// not: a tie (two reads one clock reading apart) counts as
-			// writable, as a grant must.
-			if !p.writableSeen.IsZero() && !p.writableSeen.Before(from) && !p.writableSeen.Before(p.notWritableSeen) {
+			if writable(p) {
 				add(site)
 				break
 			}
 		}
 	}
+	// The site's no-pod evidence: reports and relays that name no pod (a
+	// sidecar before pod evidence) and pods past maxPodsPerSite. It cannot
+	// tell its pods apart, so its latest observation stands for all of
+	// them.
+	for site, p := range tm.fence.noPod {
+		if !skip(site) && writable(p) {
+			add(site)
+		}
+	}
+	// A follower's flags read outside the probe that answered
+	// read_only=OFF, while no later probe of the site answered.
+	for site, at := range tm.fence.flagsWritable {
+		if !skip(site) && !at.Before(from) && !at.Before(lastProbe[site]) {
+			add(site)
+		}
+	}
 	tm.fence.mu.Unlock()
 	sort.Strings(out)
 	return out
+}
+
+// noteFlagsWritable records that a read of site's flags outside the poll's
+// probe answered read_only=OFF at at (writableElsewhere). It records on the
+// manager that holds the gate (fenceHolder).
+func (tm *TopologyManager) noteFlagsWritable(site string, at time.Time) {
+	h := tm.fenceHolder()
+	h.fence.mu.Lock()
+	defer h.fence.mu.Unlock()
+	if h.fence.flagsWritable == nil {
+		h.fence.flagsWritable = make(map[string]time.Time)
+	}
+	if at.After(h.fence.flagsWritable[site]) {
+		h.fence.flagsWritable[site] = at
+	}
 }
 
 // writableElsewhereText is writableElsewhere joined for a hook's answer:
@@ -117,4 +163,89 @@ func (tm *TopologyManager) logReassertWritableDeferred(target string, sites []st
 	} else {
 		tm.logger.Debug(msg, "site", target, "sites", key)
 	}
+}
+
+// deferReassertLift backs out a primary re-assert of target whose check
+// right before read_only=OFF found other sites writable (others): it had
+// cleared super_read_only on tsess (read_only stayed ON, so no application
+// wrote) and named target active in the /active-site answers. An answer
+// in that naming window may have let a sidecar of target start a
+// safety-net clear of its fence (a restarted sidecar's startup request, or
+// a monitor with its deferred safety net armed), which can land after
+// super_read_only is put back. So, in order:
+//
+//   - target is held (holdOwnerReassert) before the naming is withdrawn:
+//     every answer from then on demotes it, so none lets another clear
+//     start, and its sidecars fence it as for any demotion. The hold
+//     stands until the topology settles: a poll that observes another
+//     site active, the next re-assert (its withdrawal before the lift), a
+//     recorded promotion of target, or an emergency failover that takes
+//     target as its candidate;
+//   - super_read_only is put back on the pinned session;
+//   - the clears an answer let start are waited out
+//     (sourceClearsSettledAt, bounded by the safety nets' clear bounds),
+//     and super_read_only=1 is proven again on the pinned session, set
+//     again when a clear landed;
+//   - the attempt is retried like a lift that was undone
+//     (reassertDeferred): after failoverRetryBackoff, within the same
+//     budget of maxReassertUndoRetries per cooldown, not after the whole
+//     cooldown. Nothing was lifted.
+func (tm *TopologyManager) deferReassertLift(ctx context.Context, tsess mysql.Session, target string, targetID sessionIdentity, others []string) {
+	tm.beginOperatorFenceHoldFor(target, holdOwnerReassert)
+	tm.leaveOperatorFenceHold(target, holdOwnerReassert)
+	if err := tsess.SetSuperReadOnly(ctx, true); err != nil {
+		tm.logger.Error("primary re-assert: failed to restore super_read_only after deferring the lift", "site", target, "error", err)
+	}
+	tm.unnameReassertTarget(target)
+	tm.logReassertWritableDeferred(target, others)
+	tm.mu.Lock()
+	tm.reassertDeferred = target
+	tm.mu.Unlock()
+
+	if settled := tm.sourceClearsSettledAt(target); tm.clock.Now().Before(settled) {
+		wait := settled.Sub(tm.clock.Now())
+		if bound := max(tm.safetyNetClearBound(), tm.deferredSafetyNetClearBound()); wait > bound {
+			wait = bound
+		}
+		tm.logger.Info("primary re-assert: waiting for a safety-net clear of the target's fence that may still land",
+			"site", target, "until", settled.UTC().Format(time.RFC3339Nano))
+		tm.sleep(wait)
+	}
+	if err := tm.reproveReassertFence(ctx, tsess, target, targetID); err != nil {
+		tm.logger.Error("primary re-assert: failed to prove super_read_only after deferring the lift", "site", target, "error", err)
+	}
+}
+
+// reproveReassertFence proves super_read_only=1 on the re-assert's pinned
+// session, on the server it identified, and sets it again once when the
+// session reads it off (a safety-net clear landed after the deferral put it
+// back).
+func (tm *TopologyManager) reproveReassertFence(ctx context.Context, tsess mysql.Session, target string, targetID sessionIdentity) error {
+	read := func() (bool, error) {
+		id, err := probeSessionIdentity(ctx, tsess)
+		if err != nil {
+			return false, err
+		}
+		if targetID.identified && id.identified && id.probe.Hostname != targetID.probe.Hostname {
+			return false, fmt.Errorf("the pinned session reaches pod %q, not %q", id.probe.Hostname, targetID.probe.Hostname)
+		}
+		if !id.sroKnown {
+			// A session that cannot read super_read_only (a test fake):
+			// its read_only.
+			return id.probe.ReadOnly, nil
+		}
+		return id.probe.SuperReadOnly, nil
+	}
+	fenced, err := read()
+	if err != nil || fenced {
+		return err
+	}
+	tm.logger.Warn("primary re-assert: the target's super_read_only was cleared after the deferral; setting it again", "site", target)
+	if err := tsess.SetSuperReadOnly(ctx, true); err != nil {
+		return err
+	}
+	if fenced, err = read(); err == nil && !fenced {
+		err = fmt.Errorf("site %q still reads super_read_only=0", target)
+	}
+	return err
 }

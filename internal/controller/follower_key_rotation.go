@@ -200,6 +200,11 @@ func (tm *TopologyManager) recordFollowerKeyRotationOutcome(req followerKeyReque
 	fenceRaised := errors.Is(err, mysql.ErrFenceRaisedDuringRotation)
 	failed := err != nil && !res.Rotated && !aborted && !(res.AlreadyRotated && fenceLost)
 	proof := strings.Join(res.NewKeys, ",")
+	if errors.Is(err, mysql.ErrFollowerWritable) {
+		// The rotation's check read the server writable: evidence for
+		// the write grants (writableElsewhere).
+		tm.noteFlagsWritable(name, tm.clock.Now())
+	}
 
 	tm.mu.Lock()
 	fk := &tm.followerMasterKey

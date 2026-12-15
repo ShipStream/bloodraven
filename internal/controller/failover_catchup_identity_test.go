@@ -3,12 +3,14 @@ package controller
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/testutil"
 )
@@ -157,28 +159,56 @@ func (c *uuidLostChecker) PinSession(ctx context.Context) (mysql.Session, error)
 // without the old primary's transactions). The catch-up refuses at its
 // budget, and the release, which cannot prove the server either, leaves it
 // fenced.
+//
+// The wait runs on a fake clock that each of the catch-up's polls advances
+// by a fifth of its budget: the catch-up re-pins on every poll after the
+// first and refuses after five, whatever the machine's load. On the real
+// clock a re-pin the wait's real-time backstop cut short could be the last
+// read, and the refusal then named that deadline (a flake under load).
+// The backstop is the budget in real time: a minute, which the five polls
+// never come near.
 func TestEmergencyCatchUp_RepinWithoutTheFencedUUIDIsNotTheFencedServer(t *testing.T) {
 	old := repinOldPrimary("mysql-dc1-a")
 	cand := catchUpCandidate(catchUpBehind)
 	opts := catchUpOpts()
-	opts.CatchUp = 500 * time.Millisecond
+	opts.CatchUp = time.Minute
 	checker := &uuidLostChecker{Checker: old.Checker(), server: old}
 
-	_, err, logs := runCatchUpLogged(t, checker, cand.Checker(), opts)
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+	logs := &syncBuffer{}
+	fc := NewFailoverControllerWithClock(slog.New(slog.NewTextHandler(logs, nil)), clk)
+	var polls atomic.Int32
+	fc.catchUpSleep = func(context.Context, time.Duration) error {
+		polls.Add(1)
+		clk.Advance(opts.CatchUp / 5)
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*opts.CatchUp)
+	defer cancel()
+	_, err := fc.ExecuteWithOptions(ctx, cand.Checker(), checker, "dc2", opts)
 	var refusal *CandidateNotCaughtUpError
 	if !errors.As(err, &refusal) {
-		t.Fatalf("error = %v, want a refusal; logs:\n%s", err, logs)
+		t.Fatalf("error = %v, want a refusal; logs:\n%s", err, logs.String())
 	}
 	if !strings.Contains(refusal.Reason, "cannot be compared") {
 		t.Fatalf("refusal reason %q, want the uncomparable identity", refusal.Reason)
 	}
-	if strings.Contains(logs, "promoting without it") {
-		t.Fatalf("a server that answers was counted lost:\n%s", logs)
+	if strings.Contains(logs.String(), "promoting without it") {
+		t.Fatalf("a server that answers was counted lost:\n%s", logs.String())
 	}
 	if st := old.State(); !st.SuperReadOnly {
 		t.Fatal("the old primary was unfenced although nothing proved the server is the one fenced")
 	}
 	assertCandidateUntouched(t, cand)
+	if n := polls.Load(); n < 2 {
+		t.Fatalf("the catch-up polled %d times, want the re-pins of several polls", n)
+	}
+	checker.mu.Lock()
+	pins := checker.pins
+	checker.mu.Unlock()
+	if pins < 2 {
+		t.Fatalf("%d pins: the catch-up never re-pinned the old primary", pins)
+	}
 }
 
 // sameServer and serverMatch: one side without a server_uuid is unknown,

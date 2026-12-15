@@ -954,6 +954,51 @@ func TestAuditFollowerFences_TakesCandidatesInTurn(t *testing.T) {
 	}
 }
 
+// A follower the audit reads at read_only=OFF (it turned writable since
+// the poll's probe) is not written, and what the audit read is evidence
+// for the write grants (writableElsewhere) until a later probe answers.
+func TestAuditFollowerFences_WritableReadIsGrantEvidence(t *testing.T) {
+	tm, dc2 := rotationTopology(t)
+	tm.SetFollowerKeyRequests(nil)
+	tm.mu.Lock()
+	tm.sites[1].superReadOnly, tm.sites[1].superReadOnlyKnown = false, true
+	tm.mu.Unlock()
+	dc2.mockMySQL.mu.Lock()
+	dc2.mockMySQL.readOnly, dc2.mockMySQL.superReadOnly = false, false
+	dc2.mockMySQL.mu.Unlock()
+	tm.auditFollowerFences(context.Background(), healthyPoll, false)
+	if dc2.writes() != 0 {
+		t.Fatal("the audit fenced a server that reads read_only=OFF")
+	}
+	if got := tm.writableElsewhere("dc1"); !slices.Equal(got, []string{"dc2"}) {
+		t.Fatalf("writableElsewhere after the audit read dc2 writable = %v, want [dc2]", got)
+	}
+	// A later probe answers read-only: the probe is the latest observation.
+	tm.mu.Lock()
+	tm.sites[1].lastSeen, tm.sites[1].lastAnswerWritable = tm.clock.Now().Add(time.Second), false
+	tm.mu.Unlock()
+	if got := tm.writableElsewhere("dc1"); len(got) != 0 {
+		t.Fatalf("writableElsewhere after a later read-only probe = %v, want none", got)
+	}
+}
+
+// The key rotation's check and a rotation's fence restore that read the
+// follower at read_only=OFF do not write it, and what they read is
+// evidence for the write grants.
+func TestFollowerKeyRotation_WritableReadIsGrantEvidence(t *testing.T) {
+	tm, dc2 := rotationTopology(t)
+	tm.recordFollowerKeyRotationOutcome(followerKeyRequest{Site: "dc2", Kind: followerKeyRotate}, mysql.FollowerKeyRotationResult{}, mysql.ErrFollowerWritable, nil)
+	if got := tm.writableElsewhere("dc1"); !slices.Equal(got, []string{"dc2"}) {
+		t.Fatalf("writableElsewhere after the rotation read dc2 writable = %v, want [dc2]", got)
+	}
+	dc2.mockMySQL.mu.Lock()
+	dc2.mockMySQL.readOnly, dc2.mockMySQL.superReadOnly = false, false
+	dc2.mockMySQL.mu.Unlock()
+	if _, err := restoreRotationFence(context.Background(), dc2); !errors.Is(err, errFollowerReadsWritable) || dc2.writes() != 0 {
+		t.Fatalf("restoreRotationFence = %v after %d writes, want errFollowerReadsWritable and no write", err, dc2.writes())
+	}
+}
+
 // A repair that fails backs off and is counted.
 func TestAuditFollowerFences_FailureBacksOff(t *testing.T) {
 	tm, dc2 := rotationTopology(t)

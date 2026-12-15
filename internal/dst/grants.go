@@ -160,9 +160,14 @@ func (g GrantRecord) writersAtGrant() []string {
 // be called with c.mu held, from inside the statement's apply, before the
 // statement's event is recorded (so c.seq is the event's sequence number)
 // and before it changes s. wasWritable skips a statement on a site that
-// was writable already: nothing is granted by that.
+// was writable already: nothing is granted by that. The site's writable
+// period is the operator's from the statement on either way: an external
+// write may have opened it, but the operator chose to make it writable,
+// so a later grant beside it is judged as beside the operator's own
+// writer, not exempted as an unseen external one (unseenExternalWriter).
 func (c *Cluster) noteGrantLocked(s *siteData, kind EventKind, actor Actor, wasWritable bool) {
 	if wasWritable {
+		c.writableStartLocked(s.name, WritableStart{Seq: c.seq, Poll: c.poll})
 		return
 	}
 	g := GrantRecord{Poll: c.poll, Seq: c.seq, IssuedSeq: c.stmtIssuedSeq, Site: s.name, Kind: kind, Actor: actor}
@@ -207,7 +212,9 @@ type WritableStart struct {
 
 // noteWritableEvidenceLocked records that the operator process learned
 // now that site answers writable: an operator actor's SQL read of it
-// answered read_only=0, or the operator received a sidecar report, the
+// answered read_only=0 (the poll's probe, a pinned identity read, the
+// follower fence audit's flags read and fence, the follower key
+// rotation's check), or the operator received a sidecar report, the
 // site's own or a peer's relay, naming it writable. Callers hold c.mu.
 func (c *Cluster) noteWritableEvidenceLocked(site string) {
 	if c.writableEvidence == nil {
