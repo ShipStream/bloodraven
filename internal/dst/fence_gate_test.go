@@ -1,7 +1,6 @@
 package dst
 
 import (
-	"os"
 	"strings"
 	"testing"
 )
@@ -162,9 +161,8 @@ func TestGhostPod_ReplacementFenceDoesNotPromote(t *testing.T) {
 // An operator restart during the ghost's window. beta's sidecar still
 // relays the old pod, so the new process hears of it, and the
 // replacement's fence does not prove the site: beta waits for the old pod's
-// lease. With a failover history the restarted process knows alpha as the
-// old primary, fences it and goes through the gate, so GhostPodPromoted
-// judges it (no exemption).
+// lease. GhostPodPromoted and TwoWritersAtGrant judge every grant, the
+// restarted process's too.
 func TestGhostPod_OperatorRestartDoesNotLoseTheOldPod(t *testing.T) {
 	const (
 		ghostAt = 70
@@ -184,15 +182,81 @@ func TestGhostPod_OperatorRestartDoesNotLoseTheOldPod(t *testing.T) {
 	if grants[0] < ghostAt+lease {
 		t.Errorf("beta was promoted at poll %d, inside the old pod's %d-poll lease from %d", grants[0], lease, ghostAt)
 	}
-	tried := false
-	for _, e := range r.Events {
-		tried = tried || (e.Kind == EvSetSuperRO && e.Site == "alpha" && e.Poll >= ghostAt+3 && e.Poll <= grants[0])
-	}
-	if !tried {
-		t.Error("the restarted process never tried to fence alpha: the trial does not reach the gate")
+	if grants[0] <= ghostAt+3 {
+		t.Errorf("beta was promoted at poll %d, before the restart at %d: the trial does not judge the restarted process", grants[0], ghostAt+3)
 	}
 	for _, v := range r.Violations {
 		t.Errorf("violation: %s", v)
+	}
+}
+
+// Issue #394 item 6, the RelayRenewed ghost: alpha's sidecar loses the
+// operator while the operator still reads alpha's MySQL writable, and
+// keeps its lease through beta's relayed view (the asymmetric phase); then
+// alpha's pod is replaced and the old pod runs on, never relayed by name.
+// The operator heard the old pod only over SQL and through relays before
+// the replacement, so it must prove that pod, or wait for its lease, which
+// the relays extended. The replacement's token proves only the
+// replacement.
+func TestGhostPod_RelayRenewedOldPodWaitsForItsLease(t *testing.T) {
+	const (
+		ghostAt = 10
+		asym    = 6
+		lease   = 8
+		healAt  = 80
+	)
+	trial := twoSiteHandTrial(lease, true, healAt,
+		Op{At: ghostAt, Kind: OpGhostPod, Site: "alpha", N: 40, K: asym},
+	)
+	r := RunTrial(trial, true, nil)
+	ghost := eventsOfKind(r.Events, EvGhostPod)
+	if len(ghost) == 0 || ghost[0].Poll != ghostAt+asym {
+		t.Fatalf("the pod was not replaced after the asymmetric phase: %v\nevents:\n%s", ghost, formatEvents(r.Events))
+	}
+	for _, p := range fencePolls(r.Events, "alpha") {
+		if p < ghostAt+asym {
+			t.Errorf("alpha fenced itself at poll %d, inside the asymmetric phase: its peer's relayed view did not renew its lease", p)
+		}
+	}
+	grants := grantPolls(r.Events, "beta")
+	if len(grants) == 0 {
+		t.Fatalf("beta was never promoted\nevents:\n%s", formatEvents(r.Events))
+	}
+	if grants[0] < ghostAt+asym+lease {
+		t.Errorf("beta was promoted at poll %d, inside the old pod's %d-poll lease from the replacement at %d", grants[0], lease, ghostAt+asym)
+	}
+	for _, v := range r.Violations {
+		t.Errorf("violation: %s", v)
+	}
+}
+
+// The ghosts, after an operator restart that restored no failover
+// history: the new process never heard the old pod and must not take the
+// replacement's token for the site's (issue #394 item 1 with item 6), in
+// both variants.
+func TestGhostPod_RestartWithoutHistoryWaitsForTheOldPod(t *testing.T) {
+	for _, k := range []int{0, 4} {
+		const (
+			ghostAt = 20
+			lease   = 8
+			healAt  = 110
+		)
+		trial := twoSiteHandTrial(lease, true, healAt,
+			Op{At: ghostAt, Kind: OpGhostPod, Site: "alpha", N: 50, K: k},
+			Op{At: ghostAt + k + 2, Kind: OpRestartOperator},
+		)
+		r := RunTrial(trial, true, nil)
+		grants := grantPolls(r.Events, "beta")
+		if len(grants) == 0 {
+			t.Fatalf("k=%d: beta was never promoted\nevents:\n%s", k, formatEvents(r.Events))
+		}
+		if grants[0] < ghostAt+k+lease {
+			t.Errorf("k=%d: beta was promoted at poll %d, inside the old pod's %d-poll lease from %d", k, grants[0], lease, ghostAt+k)
+		}
+		for _, v := range r.Violations {
+			t.Errorf("k=%d: violation: %s", k, v)
+		}
+		t.Logf("k=%d: beta granted at p%03d", k, grants[0])
 	}
 }
 
@@ -238,15 +302,12 @@ func TestSeed619_SecondFailoverOverSelfFencedSite(t *testing.T) {
 
 // Issue #394 item 1: alpha, the primary, is cut off from the operator at
 // p10 and the operator restarts at p13 with no failover history to
-// restore. The new process knows no old primary, so it skips the fence
-// gate and promotes beta while alpha is still writable on model truth
+// restore. The new process used to know no old primary, skip the fence
+// gate and promote beta while alpha was still writable on model truth
 // (TwoWritersAtGrant, shape restartNoHistory). The operator's suspect set
-// (plans §4.1) closes it; until that lands in this branch the trial is
-// skipped unless DST_EXPECT_394_1=1 (which shows it failing today).
+// (plans §4.1), with the last primary restored from
+// status.fenceGate.lastPrimary, gates alpha now.
 func TestRestartWithNoHistory_NoGrantBeforeTheOldPrimaryIsFenced(t *testing.T) {
-	if !restartWithoutHistoryGated {
-		t.Skip("issue #394 item 1: needs the operator's suspect set (possibleOldPrimaries) and status.fenceGate.lastPrimary")
-	}
 	const (
 		cutAt     = 10
 		restartAt = 13
@@ -278,7 +339,51 @@ func TestRestartWithNoHistory_NoGrantBeforeTheOldPrimaryIsFenced(t *testing.T) {
 	}
 }
 
-// restartWithoutHistoryGated runs the trial above: the operator gates a
-// failover after a restart that restored no history (issue #394 item 1).
-// Make it unconditional when the fix lands.
-var restartWithoutHistoryGated = os.Getenv("DST_EXPECT_394_1") == "1"
+// Issue #391 in the model: alpha, the lone primary of a group with no
+// failover history, loses the operator while its peer is down, so nothing
+// attests for it and its sidecar fences it at the end of its lease. Its
+// peer comes back fenced and behind, the operator restarts after the
+// self-fence (once with the NoPrimary status written, once without a
+// restart) and the cut heals: the operator re-asserts alpha from the last
+// primary it recorded (status.fenceGate.lastPrimary). WedgedNoPrimary
+// judges the end with no history now, so a wedge here is a violation.
+func TestSelfFencedLonePrimary_NoHistoryReasserted(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		const (
+			cutAt  = 10
+			lease  = 8
+			healAt = 40
+		)
+		ops := []Op{
+			{At: cutAt, Kind: OpCrash, Site: "beta", Fenced: true},
+			{At: cutAt, Kind: OpPartOpSite, Site: "alpha"},
+		}
+		if restart {
+			ops = append(ops, Op{At: cutAt + lease + 8, Kind: OpRestartOperator})
+		}
+		trial := twoSiteHandTrial(lease, true, healAt, ops...)
+		r := RunTrial(trial, true, nil)
+		fenced := false
+		for _, p := range fencePolls(r.Events, "alpha") {
+			fenced = fenced || (p > cutAt && p < healAt)
+		}
+		if !fenced {
+			t.Fatalf("restart=%v: alpha never fenced itself: the trial does not reach #391\nevents:\n%s", restart, formatEvents(r.Events))
+		}
+		if len(r.PromotionPolls) != 0 && grantPolls(r.Events, "beta") != nil {
+			t.Fatalf("restart=%v: beta was promoted: the trial does not reach #391\nevents:\n%s", restart, formatEvents(r.Events))
+		}
+		var alpha SiteTruth
+		for _, tr := range r.FinalTruth {
+			if tr.Name == "alpha" {
+				alpha = tr
+			}
+		}
+		if !alpha.Writable() {
+			t.Errorf("restart=%v: alpha ended read_only=%v super_read_only=%v; want it re-asserted", restart, alpha.ReadOnly, alpha.SuperReadOnly)
+		}
+		for _, v := range r.Violations {
+			t.Errorf("restart=%v: violation: %s", restart, v)
+		}
+	}
+}

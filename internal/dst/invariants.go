@@ -448,6 +448,12 @@ func (r *trialRunner) checkConverged(p SiteTruth, byName map[string]SiteTruth, s
 	var out []Violation
 	endPoll := r.trial.Polls - 1
 
+	if g, ok := r.lastGrantPoll[p.Name]; ok && endPoll-g < claimSettlePolls {
+		// The primary got its writes in the trial's last polls (a gate
+		// that waited out its window): the status write and the DNS flip
+		// that follow it are the next poll's.
+		return r.checkConvergedPeers(p, byName, final, endPoll)
+	}
 	if st.ActiveSite != p.Name {
 		out = append(out, Violation{
 			Invariant: "StatusClaimMismatch",
@@ -463,6 +469,12 @@ func (r *trialRunner) checkConverged(p SiteTruth, byName map[string]SiteTruth, s
 		})
 	}
 
+	return append(out, r.checkConvergedPeers(p, byName, final, endPoll)...)
+}
+
+// checkConvergedPeers is checkConverged's part over the primary's peers.
+func (r *trialRunner) checkConvergedPeers(p SiteTruth, byName map[string]SiteTruth, final *controller.TopologySnapshot, endPoll int) []Violation {
+	var out []Violation
 	// Iterate in declared site order: violation ordering must be
 	// deterministic (map order is not).
 	for _, name := range r.trial.SiteNames {
@@ -477,6 +489,15 @@ func (r *trialRunner) checkConverged(p SiteTruth, byName map[string]SiteTruth, s
 			continue
 		}
 		if r.reportedBlocked(name, t, p, final) {
+			continue
+		}
+		if g, ok := r.lastGrantPoll[p.Name]; ok && endPoll-g < convergeSettlePolls {
+			// The final primary got its writes too late for the old
+			// primary's recovery (a reclone, the recovery's 30s
+			// stabilization window, the thresholds) to finish: a gate
+			// that waited for a restarted witness's attestations can hold
+			// a re-assert or a failover well into the settle window.
+			// Timing, not non-convergence.
 			continue
 		}
 		out = append(out, Violation{
@@ -632,10 +653,39 @@ func (r *trialRunner) checkHeldNoLoss(truth []SiteTruth) []Violation {
 
 // checkWedge decides whether a zero-writable end state is a by-design manual
 // intervention point or a wedge the operator was equipped to heal.
+//
+// The re-assert's authority is the last failover target, and with no
+// failover history the last primary the operator observed or restored
+// (status.fenceGate.lastPrimary, issue #391): a self-fenced lone primary
+// with no history is a wedge too. Only a group whose operator knows no
+// primary at all needs a human. The re-assert lifts a pod only when it is
+// the last primary's own pod or no unheard pod of the site can still hold
+// a lease (GhostFree, plans §4.5); while a sidecar without the operator
+// lease may run (LegacyPossible) only the same pod, so a re-assert of a
+// replaced pod waits for that window to end, by design (D5).
 func (r *trialRunner) checkWedge(byName map[string]SiteTruth) []Violation {
 	target := r.lastKnownTarget()
+	lpSite, lpPod := "", ""
+	if r.tm != nil {
+		lpSite, lpPod = r.tm.LastPrimaryForSim()
+	}
+	noHistory := false
 	if target == "" {
-		return nil // no failover history: all-read-only needs a human, by design
+		if lpSite == "" {
+			return nil // no failover history and no primary on record: needs a human, by design
+		}
+		target, noHistory = lpSite, true
+	}
+	if r.cfg.LegacyPossible && (lpSite != target || lpPod != r.podName(target)) {
+		// Not the last primary's own pod: GhostFree never holds while a
+		// legacy sidecar is possible.
+		return nil
+	}
+	if !r.reassertPodWindowOver(target) {
+		// Another pod of the target was heard too recently: the re-assert
+		// waits for it to leave the gate's window (or prove its fence), and
+		// the trial ended first. Timing, not a wedge.
+		return nil
 	}
 	t, ok := byName[target]
 	if !ok || !t.Reachable() || t.Writable() {
@@ -666,6 +716,10 @@ func (r *trialRunner) checkWedge(byName map[string]SiteTruth) []Violation {
 	}
 	detail := fmt.Sprintf("no writable site at end; target %s reachable, read-only, GTID-complete; re-assert should have restored it",
 		target)
+	if noHistory {
+		detail = fmt.Sprintf("no writable site at end; no failover history, and the last primary %s (pod %s) is reachable, read-only, GTID-complete; re-assert should have restored it %s",
+			target, lpPod, noHistoryWedgeMarker)
+	}
 	if r.replacedBeforeRecord {
 		// The manager never learned the promotion that made target the
 		// target (DST-1): it judges the wedge from an older record.
@@ -677,6 +731,47 @@ func (r *trialRunner) checkWedge(byName map[string]SiteTruth) []Violation {
 		Detail:    detail,
 	}}
 }
+
+// reassertPodWindowOver reports whether, by the end of the trial, the
+// re-assert's pod condition (plans §4.5) can have settled for target: the
+// last activity of a pod of target other than its current one
+// (podActivity), and the last operator restart (a cold gate), are at least
+// the gate's window W* plus a lease bound (request timeout, lease, fence
+// budget, slack) and five polls behind. An old pod last heard writable is
+// no proof of anything until it is out of the window; after that, and
+// after a restart, the unheard pods are bounded by GhostFree.
+func (r *trialRunner) reassertPodWindowOver(target string) bool {
+	last := -1
+	if p, ok := r.podActivity[target]; ok {
+		last = p
+	}
+	if n := len(r.restartPolls); n > 0 && r.restartPolls[n-1] > last {
+		last = r.restartPolls[n-1]
+	}
+	if last < 0 {
+		return true
+	}
+	t := r.cfg.SidecarFence
+	const slack = 3 * time.Second // the gate's fenceGateSlack
+	settle := t.LeaseTimeout + t.AttestationTTL() + slack + t.RequestTimeout() + t.LeaseTimeout + t.FenceBudget() + slack
+	polls := int(settle/simPollInterval) + 5
+	return r.trial.Polls-1-last >= polls
+}
+
+// claimSettlePolls is how long after its last write grant the final
+// primary's status claim and DNS record are given to follow it.
+const claimSettlePolls = 3
+
+// convergeSettlePolls is how long after its last write grant the final
+// primary's peers are given to converge before NonConvergence judges them:
+// the old primary's recovery, with a reclone, its 30s stabilization window
+// and the debounce thresholds.
+const convergeSettlePolls = 45
+
+// noHistoryWedgeMarker tags a WedgedNoPrimary whose authority is the last
+// primary of a group with no failover history (fingerprint
+// WedgedNoPrimary(noHistory): issue #391, fixed, so a regression).
+const noHistoryWedgeMarker = "(no failover history: lastPrimary)"
 
 // notePromotionPoll records a promotion detected in poll p with the poll's
 // fake-clock window.
@@ -795,7 +890,8 @@ func (g *flushGrants) observe(p int, events []Event) []Violation {
 			}
 		case (e.Kind == EvSetRO || e.Kind == EvSetSuperRO) && e.Detail == "on=true" && observedOutcome(e.Outcome),
 			e.Kind == EvSidecarFence && observedOutcome(e.Outcome),
-			e.Kind == EvWedgeFence, e.Kind == EvCrash, e.Kind == EvRecoverSite, e.Kind == EvReplacePod, e.Kind == EvRestartSite:
+			e.Kind == EvWedgeFence, e.Kind == EvCrash, e.Kind == EvRecoverSite, e.Kind == EvReplacePod, e.Kind == EvRestartSite,
+			e.Kind == EvSidecarKillMySQLD:
 			g.revoke("", e.Site)
 		case e.Kind == EvFlushBinlog && e.Outcome != "late":
 			grant, ok := g.granted[key]

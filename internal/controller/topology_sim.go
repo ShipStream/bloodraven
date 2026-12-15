@@ -513,6 +513,22 @@ func (tm *TopologyManager) CarryOwnLossReportsForSim(prev *TopologyManager) {
 	tm.carryOwnLossReports(prev)
 }
 
+// InheritFenceGateForSim is startManager's hand-over of the fence gate of
+// the manager tm replaces in the same process (inheritFenceGate): the
+// coverage start, every contact, pod and failure, and the publication.
+func (tm *TopologyManager) InheritFenceGateForSim(prev *TopologyManager) {
+	tm.inheritFenceGate(prev)
+}
+
+// LastPrimaryForSim is the manager's status.fenceGate.lastPrimary: the
+// site and pod it last observed as the group's unique writable primary,
+// or restored from status (the re-assert's samePod check).
+func (tm *TopologyManager) LastPrimaryForSim() (site, pod string) {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.lastPrimarySite, tm.lastPrimaryPod
+}
+
 // OwnTransactionsLostForSim reports the set a site is recorded to lack of
 // the transactions it issued itself ("" when it has no report).
 func (tm *TopologyManager) OwnTransactionsLostForSim(site string) string {

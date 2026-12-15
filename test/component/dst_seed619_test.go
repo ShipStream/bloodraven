@@ -66,8 +66,13 @@ func (l *seed619Log) Handle(ctx context.Context, r slog.Record) error {
 // a three-site group runs past a site that fenced itself during the first
 // and is still recovering. dc1 was the primary; it was cut off from the
 // operator, its sidecar fenced it, dc2 was promoted, and dc1 carries
-// RecoveryInProgress. Then dc2 is cut off and fences itself too; when both
-// return, the operator promotes dc3.
+// RecoveryInProgress. Then dc2 is cut off and fences itself too. Both are
+// possible old primaries (dc1 is promotable and unreachable), so the
+// operator demotes both and promotes dc3 once the gate has proven both
+// (the lease bound, which dc3's sidecar vouches for); then both return.
+// They stay cut off until the grant: a dc2 that returned first, fenced and
+// GTID-complete, would be re-asserted as the last failover target instead,
+// which is the better outcome and not this history.
 //
 // The DST reported FenceAfterPromote because old-primary recovery fenced
 // dc1 after dc3's grant. That was its checker's artefact: dc1 was
@@ -109,6 +114,8 @@ func TestDSTRegression_Seed619SecondFailoverOverSelfFencedRecoveringSite(t *test
 		newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk)
 	tm.SetLastFailoverTarget("dc2")
 	tm.SetRecoveryInProgress("dc1")
+	// A process that has run for a while (a warm gate), as in the trial.
+	tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
 
 	// The sidecars: each asks /active-site every tick while it reaches the
 	// operator, reports its pod fenced once it is, and echoes the token of
@@ -174,11 +181,8 @@ func TestDSTRegression_Seed619SecondFailoverOverSelfFencedRecoveringSite(t *test
 		t.Fatal("dc3 was granted writes while dc2 was cut off and its fence unproven")
 	}
 
-	// Both return, fenced. The operator promotes dc3 and recovers the
-	// others.
-	dc1.setError(nil)
-	dc2.setError(nil)
-	reachable["dc1"], reachable["dc2"] = true, true
+	// The operator promotes dc3 once dc1 and dc2 are proven fenced, while
+	// both are still cut off.
 	granted := -1
 	for i := 0; i < 90 && granted < 0; i++ {
 		tick()
@@ -187,9 +191,14 @@ func TestDSTRegression_Seed619SecondFailoverOverSelfFencedRecoveringSite(t *test
 		}
 	}
 	if granted < 0 {
-		t.Fatalf("dc3 was not promoted within 180s of the heal; active site %q", tm.Status().ActiveSite)
+		t.Fatalf("dc3 was not promoted within 180s of dc2's cut; active site %q", tm.Status().ActiveSite)
 	}
-	for i := 0; i < 10; i++ {
+
+	// Both return, fenced. The operator recovers them.
+	dc1.setError(nil)
+	dc2.setError(nil)
+	reachable["dc1"], reachable["dc2"] = true, true
+	for i := 0; i < 20; i++ {
 		tick()
 	}
 

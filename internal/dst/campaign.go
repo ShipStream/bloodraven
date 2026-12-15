@@ -107,6 +107,9 @@ func fingerprint(violations []Violation) string {
 			(v.Invariant == "AntiFlapStateLost" || v.Invariant == "CooldownViolated" || v.Invariant == "WedgedNoPrimary") {
 			key = v.Invariant + "(replacement)"
 		}
+		if v.Invariant == "WedgedNoPrimary" && strings.Contains(v.Detail, noHistoryWedgeMarker) {
+			key = "WedgedNoPrimary(noHistory)"
+		}
 		if v.Invariant == "DualWritableUnresolved" && strings.Contains(v.Detail, confirmedClaimMarker) {
 			key = "DualWritableUnresolved(confirmedClaim)"
 		}
@@ -133,7 +136,7 @@ func fingerprint(violations []Violation) string {
 		// (grants.go), so a sweep tells the shapes the operator's fixes
 		// close apart from the rest.
 		if v.Invariant == "TwoWritersAtGrant" {
-			for _, shape := range []string{grantShapeNoGate, grantShapeRestartNoHistory} {
+			for _, shape := range []string{grantShapeLegacyPossible, grantShapeRestartNoHistory} {
 				if strings.Contains(v.Detail, grantShapeMarker(shape)) {
 					key = "TwoWritersAtGrant(" + shape + ")"
 				}

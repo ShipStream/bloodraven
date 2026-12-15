@@ -27,7 +27,12 @@ func init() {
 // without ever needing to fail over.
 //
 // We therefore assert *invariants*, not identity-of-primary:
-//   - cluster eventually reports exactly one writable site
+//   - cluster eventually reports exactly one writable site, within the
+//     cold-start bound of the fence gate after the new operator is
+//     Available (coldFailoverBound, about 93s with the defaults): the new
+//     process has heard no pod yet, so the failover (or the re-assert of
+//     the respawned primary's new pod) waits for a witness sidecar to
+//     vouch for the pods it never heard; the measured time is reported
 //   - the Ready condition becomes True
 //   - no RecoveryBlocked entries
 //   - neither sidecar self-fenced because every authority was unreachable
@@ -47,7 +52,8 @@ func scenario05OperatorKillDuringFailover() runner.Scenario {
 		Title: "Operator kill during active failover converges safely",
 		Hypothesis: "Killing the operator within ~1s of scaling the primary to 0 must NOT produce a " +
 			"split-brain or wedge the cluster. After the operator restarts, exactly one site is writable, " +
-			"Ready=True, and neither sidecar self-fenced because the operator gap exceeded leaseTimeout.",
+			"Ready=True, within the fence gate's cold-start bound of the operator becoming Available, " +
+			"and neither sidecar self-fenced because the operator gap exceeded leaseTimeout.",
 		Risk:     "medium",
 		DocLink:  "playground/chaos-scenarios.md#5-operator-kill-during-active-failover",
 		Timeout:  5 * time.Minute,
@@ -164,6 +170,7 @@ func s05ObserveSafeConvergence() runner.Step {
 			if err := env.Chaos.WaitForOperatorAvailable(waitCtx); err != nil {
 				return fmt.Errorf("operator pod did not become available: %w", err)
 			}
+			availableAt := time.Now()
 			env.Capture.Note("new operator pod is Available; waiting for stable converged state")
 
 			// Now wait for the cluster to actually converge. Require the
@@ -173,6 +180,7 @@ func s05ObserveSafeConvergence() runner.Step {
 			convergeCtx, convergeCancel := context.WithTimeout(ctx, 4*time.Minute)
 			defer convergeCancel()
 			var healthySince time.Time
+			var bound time.Duration
 			_, err := env.Wait.UntilCR(convergeCtx, env.Namespace,
 				"writable=1 read-only=N-1 ready=True blocked=0 (stable for 10s)",
 				func(mfg *v1beta1.MysqlFailoverGroup) (bool, string, error) {
@@ -214,6 +222,7 @@ func s05ObserveSafeConvergence() runner.Step {
 						stable = time.Since(healthySince)
 					}
 					done := healthy && stable >= 10*time.Second
+					bound = coldFailoverBound(fenceGateTiming(mfg))
 					msg := fmt.Sprintf(
 						"active=%q writable=%v read-only=%v other=%v blocked=%v ready=%s stable=%s/10s",
 						mfg.Status.ActiveSite, writable, readOnly, other, blocked, ready, stable.Round(time.Second),
@@ -221,7 +230,20 @@ func s05ObserveSafeConvergence() runner.Step {
 					return done, msg, nil
 				},
 			)
-			return err
+			if err != nil {
+				return err
+			}
+			// The cold bound (plans/final.md §7): the converged state
+			// began within it of the operator becoming Available.
+			took := max(healthySince.Sub(availableAt), 0)
+			env.Capture.Measure(fmt.Sprintf("converged %s after the restarted operator became Available (cold-start bound %s)",
+				took.Round(100*time.Millisecond), bound))
+			env.Logger.Info("cold failover measured", "convergedAfterAvailableMs", took.Milliseconds(), "boundMs", bound.Milliseconds())
+			if took > bound {
+				return fmt.Errorf("the group converged %s after the restarted operator became Available, past the fence gate's cold-start bound %s",
+					took.Round(100*time.Millisecond), bound)
+			}
+			return nil
 		},
 	}
 }

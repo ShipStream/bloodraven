@@ -2,6 +2,7 @@ package dst
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -98,9 +99,10 @@ func TestStatusWriteInFlightAcrossAPromotionIsNotADrop(t *testing.T) {
 // order, and so is fencing a site an external writer made writable after
 // the grant. A site that was fenced when the grant landed (its sidecar
 // fenced it in an earlier poll, nobody unfenced it since) owes nothing: a
-// later fence of it is old-primary recovery's defensive fence (seed 619).
-// A site first fenced after the grant that was writable at it is still out
-// of order, and so is any such fence of a grant the model has no record of.
+// later fence of it is old-primary recovery's defensive fence (seed 619);
+// so does one that booted read_only=ON (residual R1). A site first fenced
+// after the grant that was writable at it is still out of order, and so is
+// any such fence of a grant the model has no record of.
 func TestCheckPoll_FenceAfterPromote(t *testing.T) {
 	fence := func(seq int, outcome string) Event {
 		return Event{Seq: seq, Site: "beta", Kind: EvSetSuperRO, Detail: "on=true", Outcome: outcome}
@@ -122,7 +124,10 @@ func TestCheckPoll_FenceAfterPromote(t *testing.T) {
 		want int
 	}{
 		{"fencedOnlyAfterTheGrant", append([]Event{}, append(promotion, fence(5, ""))...), &writable, 1},
-		{"bootReadOnlyFencedOnlyAfterTheGrant", append([]Event{}, append(promotion, fence(5, ""))...), &bootReadOnly, 1},
+		// read_only=ON without super_read_only takes no application
+		// write (residual R1): recovery's fence after the grant is in
+		// order (seed 34506 of the #394 work's saturation).
+		{"bootReadOnlyFencedOnlyAfterTheGrant", append([]Event{}, append(promotion, fence(5, ""))...), &bootReadOnly, 0},
 		{"retryOfAnAttemptBeforeTheGrant", append([]Event{fence(1, "unreachable")}, append(promotion, fence(5, "unreachable"))...), &writable, 0},
 		{"externalWriterAfterTheGrant", append([]Event{}, append(promotion, rogue(5), fence(6, ""))...), &bootReadOnly, 0},
 		{"externalWriterBeforeTheGrant", append([]Event{rogue(1)}, append(promotion, fence(5, ""))...), &writable, 1},
@@ -166,8 +171,14 @@ func TestCheckGrant_TwoWritersOnTruth(t *testing.T) {
 		{"otherSiteDown", GrantRecord{Site: "alpha", Others: []SiteTruth{down}}, 0},
 		{"ghostOfAnotherSite", GrantRecord{Site: "alpha", Others: []SiteTruth{down}, Ghosts: []string{"beta"}}, 1},
 		{"ghostOfTheGrantedSite", GrantRecord{Site: "alpha", Others: []SiteTruth{fenced}, Ghosts: []string{"alpha"}}, 1},
-		{"legacyPathExempt", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, Path: grantPathLegacy}, 0},
-		{"otherPathNotExempt", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, Path: "early"}, 1},
+		{"legacyPathExempt", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, Path: grantPathLegacy,
+			Legacy: map[string]string{"beta": "deadline"}}, 0},
+		{"legacyPathExemptsItsOldPod", GrantRecord{Site: "alpha", Others: []SiteTruth{down}, Ghosts: []string{"beta"},
+			Path: grantPathLegacy, Legacy: map[string]string{"beta": "early"}}, 0},
+		{"legacyPathPastAnotherSite", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, Path: grantPathLegacy,
+			Legacy: map[string]string{"gamma": "deadline"}}, 1},
+		{"otherPathNotExempt", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, Path: "early",
+			Legacy: map[string]string{"beta": "early"}}, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -182,10 +193,14 @@ func TestCheckGrant_TwoWritersOnTruth(t *testing.T) {
 
 // TestGrantRecord_CapturesTruthAtTheGrant: the model records a grant with
 // the other sites' truth before it applies, and only for a site that was
-// not writable already; the grant hook stamps the path.
+// not writable already. The operator's legacy promotion line labels the
+// grant on its candidate (and only the old primary it names is exempt); a
+// line with no such grant is a violation of its own.
 func TestGrantRecord_CapturesTruthAtTheGrant(t *testing.T) {
 	r := handRunner(t, false)
-	r.grantPath = func(GrantRecord) string { return grantPathLegacy }
+	notes := &legacyGrantNotes{}
+	r.legacyNotes = notes
+	logger := slog.New(&legacyGrantTap{inner: slog.DiscardHandler, notes: notes}).With("fg", "sim/sim")
 	r.cluster.BeginPoll(1)
 	alpha := r.cluster.NewChecker("alpha")
 	beta := r.cluster.NewChecker("beta")
@@ -199,7 +214,8 @@ func TestGrantRecord_CapturesTruthAtTheGrant(t *testing.T) {
 	if err := beta.SetReadOnly(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
-	grants := r.cluster.PollGrants()
+	logger.Warn(legacyGrantMsg, "oldPrimary", "alpha", "candidate", "beta", "path", "deadline")
+	grants := r.labelLegacyGrants(1, r.cluster.PollGrants())
 	if len(grants) != 1 {
 		t.Fatalf("grants %+v, want one", grants)
 	}
@@ -211,14 +227,16 @@ func TestGrantRecord_CapturesTruthAtTheGrant(t *testing.T) {
 	if len(g.Others) != 1 || g.Others[0].Name != "alpha" || !g.Others[0].Writable() {
 		t.Fatalf("grant truth %+v, want alpha writable", g.Others)
 	}
-	if g.Path != grantPathLegacy || g.At.IsZero() {
-		t.Fatalf("the hook did not stamp the grant: %+v", g)
+	if g.Path != grantPathLegacy || g.Legacy["alpha"] != "deadline" || g.At.IsZero() {
+		t.Fatalf("the operator's line did not label the grant: %+v", g)
+	}
+	if c := r.cluster.PollGrants()[0]; c.Path != grantPathLegacy || c.Legacy["alpha"] != "deadline" {
+		t.Fatalf("the recorded grant was not labelled: %+v", c)
 	}
 	r.checkGrants(1, grants)
 	if v := violationsNamed(r.violations, "TwoWritersAtGrant"); len(v) != 0 {
 		t.Fatalf("a legacy-labelled grant was judged: %v", v)
 	}
-	r.grantPath = nil
 	r.cluster.BeginPoll(2)
 	if err := beta.SetSuperReadOnly(context.Background(), true); err != nil {
 		t.Fatal(err)
@@ -226,9 +244,15 @@ func TestGrantRecord_CapturesTruthAtTheGrant(t *testing.T) {
 	if err := beta.SetReadOnly(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
-	r.checkGrants(2, r.cluster.PollGrants())
+	r.checkGrants(2, r.labelLegacyGrants(2, r.cluster.PollGrants()))
 	if v := violationsNamed(r.violations, "TwoWritersAtGrant"); len(v) != 1 {
 		t.Fatalf("TwoWritersAtGrant %v, want one", v)
+	}
+	r.cluster.BeginPoll(3)
+	logger.Warn(legacyGrantMsg, "oldPrimary", "alpha", "candidate", "beta", "path", "early")
+	r.labelLegacyGrants(3, r.cluster.PollGrants())
+	if v := violationsNamed(r.violations, "LegacyLabelWithoutGrant"); len(v) != 1 {
+		t.Fatalf("LegacyLabelWithoutGrant %v, want one", v)
 	}
 }
 

@@ -707,6 +707,7 @@ func (pl *plannedHarness) applyOp(op Op, poll int) {
 		pl.restart = &restartArm{k: op.K}
 	case OpReplacePod:
 		r.cluster.ReplacePod(op.Site, op.K)
+		r.notePodActivity(op.Site, poll)
 	case OpRestartOperator:
 		r.restartOperator(poll)
 	default:
@@ -907,8 +908,11 @@ func (pl *plannedHarness) replaceCurrentManager(polls int) bool {
 	if old != nil {
 		inFlight = old.OrderedUpdateClaimedForSim
 		// As the runner's startManager: the replacement takes over
-		// its predecessor's own-loss reports, with their kind.
+		// its predecessor's own-loss reports, with their kind, and its
+		// fence gate (the coverage start, every pod it heard, its
+		// failures and a publication in progress).
 		tm.CarryOwnLossReportsForSim(old)
+		tm.InheritFenceGateForSim(old)
 	}
 	ok := pl.reg.replace(tm, pl.wiringFrom(view), polls, inFlight)
 	pl.builtSinceRestart = true
@@ -1107,7 +1111,7 @@ func (pl *plannedHarness) tickOneSidecar(ctx context.Context) {
 		i := pl.sidecarNext % n
 		pl.sidecarNext++
 		name := r.trial.SiteNames[i]
-		if r.cluster.SiteCrashed(name) {
+		if r.cluster.PodDown(name) {
 			r.sidecars[i] = nil
 			continue
 		}

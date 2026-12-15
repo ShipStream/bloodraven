@@ -59,10 +59,14 @@ func scenario57HungPrimary() runner.Scenario {
 		Hypothesis: fmt.Sprintf("With the primary's mysqld frozen by SIGSTOP for %s, the operator promotes the peer "+
 			"within %s, the frozen site's sidecar is never restarted, and the old primary is read-only within %s "+
 			"of resuming.", s57FreezeHold, s57DetectBudget, s57FenceBudget),
-		Risk:     "high",
-		DocLink:  "playground/chaos-scenarios.md#57-hung-primary",
-		Timeout:  6 * time.Minute,
-		Precheck: AssertHealthyBaseline,
+		Risk:    "high",
+		DocLink: "playground/chaos-scenarios.md#57-hung-primary",
+		// The precheck may wait fenceGateArmedWait for a cold fence gate
+		// to arm.
+		Timeout: 6*time.Minute + fenceGateArmedWait,
+		// s57DetectBudget is the warm one: the fence gate must be able to
+		// prove the hung primary's fence from its pods.
+		Precheck: AssertWarmFenceGate,
 		Steps: []runner.Step{
 			s57Freeze(st),
 			s57ObserveFailover(st),

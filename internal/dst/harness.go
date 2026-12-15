@@ -137,18 +137,24 @@ type trialRunner struct {
 	// races are sampled from every site first, rather than permanently
 	// privileging declaration order.
 	sidecarTick int
-	// podGen numbers each site's pods (fence protocol 3 reports the pod's
-	// name): a restarted container keeps its pod's name, a replaced pod
-	// (OpTerminatePod, OpGhostPod) gets the next one.
-	podGen map[string]int
 	// ghosts are the old pods that still run writable after their site's
 	// pod was replaced (OpGhostPod), by site; see sidecar.go.
 	ghosts map[string]*ghostPod
-	// grantPath labels a write grant with the path the operator took
-	// (grants.go): grantPathLegacy exempts it from TwoWritersAtGrant. nil
-	// labels nothing, which is every trial until the operator exposes the
-	// path of its legacy promotion (plans §4.4, D5).
-	grantPath func(g GrantRecord) string
+	// legacyNotes are the operator's legacy promotion lines (grants.go),
+	// which label the poll's grants (labelLegacyGrants).
+	legacyNotes *legacyGrantNotes
+	// lastGrantPoll is, per site, the poll of its last write grant
+	// (checkGrants); NonConvergence gives the peers of a primary granted
+	// late convergeSettlePolls to converge.
+	lastGrantPoll map[string]int
+	// podActivity is, per site, the last poll at which the operator may
+	// have heard of a pod other than the site's current one
+	// (notePodActivity).
+	podActivity map[string]int
+	// sidecarOpCut are the sites whose sidecar cannot reach the operator
+	// while the operator still reaches their MySQL (a RelayRenewed ghost's
+	// asymmetric phase, pod_faults.go).
+	sidecarOpCut map[string]bool
 	// managerStarts counts the managers built (the first, every restart and
 	// every replacement); armsAtManagerStart is promotionArms when the last
 	// one was built. Only grant shapes read them.
@@ -288,9 +294,11 @@ func RunTrial(trial Trial, capture bool, handler slog.Handler) (result TrialResu
 	if handler == nil {
 		handler = slog.DiscardHandler
 	}
+	notes := &legacyGrantNotes{}
 	r := &trialRunner{
 		trial:             trial,
-		logger:            slog.New(handler),
+		logger:            slog.New(&legacyGrantTap{inner: handler, notes: notes}),
+		legacyNotes:       notes,
 		kindsSeen:         make(map[string]struct{}),
 		reasonsSeen:       make(map[string]struct{}),
 		operatorDeadUntil: -1,
@@ -352,14 +360,26 @@ func (r *trialRunner) setup(capture bool) {
 		FailoverCooldown:  int64(time.Duration(t.CooldownSec) * time.Second),
 		SitePriorities:    t.Priorities,
 	}
-	if t.SidecarTopology {
-		// The emergency failover gate needs the sidecars' operator lease,
-		// which only topology-aware sidecars hold. The sim sidecars run
-		// with these durations unclamped (newSidecar), and so does the gate.
-		r.cfg.SidecarFence = sidecar.FenceTiming{
-			LeaseTimeout:  time.Duration(t.SidecarLeasePolls) * simPollInterval,
-			CheckInterval: simPollInterval,
-			Peers:         len(t.SiteNames) - 1,
+	// The emergency failover gate runs in every trial, as in production.
+	// The sim sidecars run with these durations unclamped (newSidecar),
+	// and so does the gate.
+	r.cfg.SidecarFence = sidecar.FenceTiming{
+		LeaseTimeout:  time.Duration(t.SidecarLeasePolls) * simPollInterval,
+		CheckInterval: simPollInterval,
+		Peers:         len(t.SiteNames) - 1,
+	}
+	if !t.SidecarTopology {
+		// Lease-only sidecars (rule 4) hold no operator lease: they stand
+		// for the sidecar of v1.10.0 and older, which the operator's gate
+		// promotes past only on its labelled legacy path (plans §4.4,
+		// decision D5). The operator learns that from the timing ceiling
+		// (status.fenceGate.sidecarTiming.legacyPossible), which stays set
+		// while such a pod may run.
+		r.cfg.LegacyPossible = true
+		if r.legacyNotes != nil {
+			// Its grants may need the `initiating failover` line
+			// (labelLegacyGrants). Set before any manager logs.
+			r.legacyNotes.wantInitiating = true
 		}
 	}
 
@@ -382,7 +402,14 @@ func (r *trialRunner) setup(capture bool) {
 		r.pl = newPlannedHarness(r)
 	}
 	r.buildSidecars()
-	r.buildManager()
+	if r.buildManager() && r.tm != nil {
+		// The trial's first process stands for one that ran long before
+		// the trial, as its first sidecars do (newSidecar): its fence gate
+		// has heard every pod for an hour (a warm gate). A process started
+		// later (an operator restart) starts its coverage then: the cold
+		// window is the production one.
+		r.tm.SetFenceGateCoverageForTest(r.clk.Now().Add(-time.Hour))
+	}
 }
 
 // buildManager constructs a fresh TopologyManager (initial start or an
@@ -742,7 +769,7 @@ func (r *trialRunner) run() {
 		events := r.cluster.PollEvents()
 		r.checkPoll(p, st, events)
 		r.checkGhosts(p, events)
-		r.checkGrants(p, r.cluster.PollGrants())
+		r.checkGrants(p, r.labelLegacyGrants(p, r.cluster.PollGrants()))
 		r.clk.Advance(simPollInterval)
 
 		if p == r.trial.WarmupPolls-1 {
