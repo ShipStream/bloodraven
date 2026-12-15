@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -52,10 +51,11 @@ func (b *lockedLogBuffer) lines(t *testing.T, msg string) []map[string]any {
 	return out
 }
 
-// captureMonitorLogs sends the rig's monitor's log to a buffer.
+// captureMonitorLogs sends the rig's monitor's log to a buffer, through a
+// logger that carries the pod as cmd/sidecar's does.
 func captureMonitorLogs(r *fenceRig) *lockedLogBuffer {
 	b := &lockedLogBuffer{}
-	r.fm.logger = slog.New(slog.NewJSONHandler(b, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	r.fm.logger = productionSidecarLogger(b, r.fm.pod)
 	return b
 }
 
@@ -314,7 +314,7 @@ func runStartupSafetyNet(t *testing.T, answer ActiveSiteAnswer, pod string) (cle
 	op := newStartupOperator(t, answer)
 	logs = &lockedLogBuffer{}
 	mock := &mockMysqlQuerier{connectable: true}
-	srv := NewServer(mock, ":0", slog.New(slog.NewJSONHandler(logs, nil)))
+	srv := NewServer(mock, ":0", productionSidecarLogger(logs, pod))
 	srv.SetTopology(&TopologyCache{})
 	if !srv.RunSafetyNet(context.Background(), startupConfig(op, pod)) {
 		t.Fatal("the startup safety net did not settle")
@@ -464,7 +464,7 @@ func TestRearmKeepsTheDemotionSet(t *testing.T) {
 	})
 	rig.fm.syncDemotionFromCache()
 	rig.clk.Advance(time.Second)
-	rig.fm.rearm()
+	rig.fm.rearm(0)
 	snap := rig.fm.topology.Snapshot()
 	if snap.ActiveSite != "" || snap.ActivePod != "" {
 		t.Errorf("rearm kept the active-site view: %+v", snap)
@@ -478,7 +478,7 @@ func TestRearmKeepsTheDemotionSet(t *testing.T) {
 	// Nothing to keep: the view is cleared.
 	empty := newPodRig(t)
 	empty.fm.topology.SetView(TopologySnapshot{ActiveSite: "pdx", Protocol: FenceProtocol, ObservedAt: empty.clk.Now()})
-	empty.fm.rearm()
+	empty.fm.rearm(0)
 	if snap := empty.fm.topology.Snapshot(); snap.ActiveSite != "" || len(snap.Demotes) != 0 {
 		t.Errorf("rearm left %+v", snap)
 	}

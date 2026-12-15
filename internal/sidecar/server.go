@@ -416,7 +416,7 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	// has not promoted) stays fenced.
 	if pod := reportedPod(cfg); !PodMatches(answer.ActivePod, pod) {
 		s.logger.Info("safety net: the operator names another pod of this site active, staying fenced",
-			"site", cfg.MySite, "activePod", answer.ActivePod, "pod", pod)
+			"site", cfg.MySite, "activePod", answer.ActivePod)
 		return true
 	}
 

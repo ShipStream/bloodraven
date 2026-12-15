@@ -563,7 +563,7 @@ func TestRearmPreservesSameTickDemotion(t *testing.T) {
 	rig := newFenceRig(t)
 	rig.fm.operatorAnswered = true
 	rig.fm.operatorDemotes = []Demotion{{Site: rig.fm.mySite}}
-	rig.fm.rearm()
+	rig.fm.rearm(0)
 	if got, _ := demotedSite(t, rig.fm.topology.Snapshot().Demotes); got != rig.fm.mySite {
 		t.Fatalf("rearm() cleared same-tick demotion: got %q, want %q", got, rig.fm.mySite)
 	}

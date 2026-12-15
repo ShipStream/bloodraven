@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -215,6 +216,9 @@ func (m *LiveMysql) ClearSuperReadOnly(ctx context.Context) error {
 // share this filter. Its call sites want the applier gone: the bootstrap
 // path kills connections so CLONE's DROP DATA phase is not blocked on
 // open table handles. Do not "unify" the two.
+//
+// The operator's own sessions are spared too, by their connection
+// attribute rather than here (operatorSessionIDs).
 func killableConnection(user, command string) bool {
 	switch user {
 	case "", "system user", "event_scheduler":
@@ -262,6 +266,47 @@ func isNoSuchTable(err error) bool {
 	return errors.As(err, &mysqlErr) && mysqlErr.Number == erNoSuchTable
 }
 
+// operatorSessionsSQL lists the sessions that carry a program_name
+// connection attribute, with its value.
+const operatorSessionsSQL = "SELECT PROCESSLIST_ID, ATTR_VALUE FROM performance_schema.session_connect_attrs WHERE ATTR_NAME = 'program_name'"
+
+// operatorSessionIDs returns the processlist ids of the operator's own
+// sessions: those whose program_name connection attribute is
+// bloodraven-operator (internalmysql.ProgramNameOperator, set by the
+// operator's checker on every connection). ok is false when the attributes
+// cannot be read (no performance_schema, no privilege, a broken
+// connection); the caller then spares none, as before the attribute
+// existed.
+//
+// The fence evicts application sessions; the operator's are not. During an
+// emergency failover the operator reads the fenced old primary on a pinned
+// session (its catch-up), and the old primary's sidecar fences on the
+// demotion the operator published just before: killing that session broke
+// the catch-up. Sparing a session that sets the attribute itself is
+// harmless: super_read_only already stops its writes.
+func (m *LiveMysql) operatorSessionIDs(ctx context.Context) (ids map[int64]bool, ok bool) {
+	rows, err := m.db.QueryContext(ctx, operatorSessionsSQL)
+	if err != nil {
+		return nil, false
+	}
+	defer rows.Close()
+	ids = make(map[int64]bool)
+	for rows.Next() {
+		var id sql.NullInt64
+		var value sql.NullString
+		if err := rows.Scan(&id, &value); err != nil {
+			return nil, false
+		}
+		if id.Valid && value.String == internalmysql.ProgramNameOperator {
+			ids[id.Int64] = true
+		}
+	}
+	if rows.Err() != nil {
+		return nil, false
+	}
+	return ids, true
+}
+
 func (m *LiveMysql) KillConnections(ctx context.Context) (int, error) {
 	// The operator's CLONE INSTANCE is not an application session; spare
 	// it. If clone status cannot be read, evict as before rather than
@@ -301,6 +346,12 @@ func (m *LiveMysql) KillConnections(ctx context.Context) (int, error) {
 	// KILL while rows are still streaming — the session feeding this very
 	// result set is a candidate. Close is idempotent with the defer above.
 	rows.Close()
+
+	// Read after the list, so every listed operator session already has its
+	// attributes. Processlist ids are never reused while the server runs.
+	if operator, ok := m.operatorSessionIDs(ctx); ok && len(operator) > 0 {
+		targets = slices.DeleteFunc(targets, func(id int64) bool { return operator[id] })
+	}
 
 	var killed, failed int
 	var killErrs []error

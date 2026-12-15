@@ -330,7 +330,9 @@ func TestOperatorWatchRunsOnlyWhenNeeded(t *testing.T) {
 // The watch shares nothing with the tick but the cache and the report: it
 // never writes the tick's record of the operator's answer, the operator's
 // reachability or the lease, and of its answers applies only a demotion of
-// this site.
+// this site. (A withdrawal of this site's own membership is the one other
+// answer it applies, renewing the lease as the tick would:
+// TestOperatorWatch_AppliesWithdrawalOfOwnMembership.)
 func TestOperatorWatchLeavesTheTickAlone(t *testing.T) {
 	rig := newFenceRig(t)
 	rig.setOperator(activeIs("iad"))
@@ -631,7 +633,7 @@ func TestRearmKeepsATokenedDemotion(t *testing.T) {
 	rig := newFenceRig(t)
 	rig.fm.topology.SetView(TopologySnapshot{ActiveSite: "pdx", Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
 	rig.clk.Advance(time.Second)
-	rig.fm.rearm()
+	rig.fm.rearm(0)
 	got := rig.fm.topology.Snapshot()
 	if !isDemotion(got.Demotes, "iad", "t1") || !got.ObservedAt.Equal(rig.clk.Now()) {
 		t.Fatalf("rearm dropped a tokened demotion: %+v", got)
@@ -639,7 +641,7 @@ func TestRearmKeepsATokenedDemotion(t *testing.T) {
 
 	rig.fm.topology.SetView(TopologySnapshot{Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocolLease, ObservedAt: rig.clk.Now()})
 	rig.fm.operatorAnswered = false
-	rig.fm.rearm()
+	rig.fm.rearm(0)
 	if got := rig.fm.topology.Snapshot(); len(got.Demotes) != 0 || got.ActiveSite != "" {
 		t.Fatalf("rearm kept a protocol 2 demotion from an earlier tick: %+v", got)
 	}

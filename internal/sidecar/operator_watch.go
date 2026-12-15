@@ -74,14 +74,26 @@ func (f *FencingMonitor) noteOperatorProtocolLocked(seq uint64, p int) {
 //
 // It shares nothing with the tick but the cache and the report. It never
 // writes the tick's own record of the operator's answer (operatorAnswered,
-// operatorActiveSite, operatorDemotes), the operator's reachability
-// (operatorReachable, reachableSince) or the lease (lastBloodravenOK): those
-// stay the tick's, once per checkInterval, as peers and the operator expect.
-// Of its answers it applies only one that carries a demotion (of any site)
-// with a publication the cache does not hold, through the same ordered path
-// as the tick (applyOperatorAnswer): the operator counts the demotion as
-// served to this sidecar once it answered, so the sidecar must hold and
-// relay it, or a peer it serves would go on attesting an operator outage.
+// operatorActiveSite, operatorDemotes) or the operator's reachability
+// (operatorReachable, reachableSince): those stay the tick's, once per
+// checkInterval, as peers and the operator expect. Of its answers it
+// applies, through the same ordered path as the tick (applyOperatorAnswer):
+//
+//   - one that carries a demotion (of any site) with a publication the
+//     cache does not hold: the operator counts the demotion as served to
+//     this sidecar once it answered, so the sidecar must hold and relay it,
+//     or a peer it serves would go on attesting an operator outage;
+//   - one that withdraws this site's own membership, to a request sent
+//     after the monitor learned that membership. The operator withdraws a
+//     site's demotion before it lifts that site's fence (the re-assert of a
+//     self-fenced primary, the release of an old primary, the candidate it
+//     promotes), and a sidecar that still held the membership when MySQL
+//     turned writable would fence the lift again. Such an answer also renews
+//     the lease when it names this site and pod (or no site), as the tick's
+//     would (renewsLease): the operator counts every answer it serves as a
+//     renewal of the pod it names, and a former member's lease is otherwise
+//     stale until the next tick (members renew nothing), which would expire
+//     it the moment the lift is observed.
 func (f *FencingMonitor) OperatorWatchCheck(ctx context.Context) {
 	if !f.operatorLease() {
 		return
@@ -113,9 +125,11 @@ func (f *FencingMonitor) nextViewSeq() uint64 {
 
 // applyOperatorAnswer writes an operator answer to the cache and reports
 // whether it did. The tick offers every answer (watchOnly false); the
-// operator watch offers only one that carries a demotion with a publication
-// the cache does not hold (watchOnly true), so it changes nothing else the
-// tick decides on. Every write goes through viewMu.
+// operator watch (watchOnly true) applies only one that carries a demotion
+// with a publication the cache does not hold, or one that withdraws this
+// site's tokened membership (the second rule below guarantees its request
+// was sent after the monitor learned that membership), so it changes
+// nothing else the tick decides on. Every write goes through viewMu.
 //
 // Answers are ordered by when their requests were sent, which is only an
 // approximation of when the operator served them: the tick and the watch
@@ -164,7 +178,11 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 		Protocol:   answer.Protocol,
 		ObservedAt: now,
 	}
-	if watchOnly {
+	// withdrawsOwn: the answer drops this site's tokened membership. Past
+	// dropsCachedMemberLocked, its request was sent after the monitor
+	// learned that membership (seq > cachedDemotes[mySite].seq).
+	withdrawsOwn := !ownDemotion && curMember && curTok != "" && !ansMember
+	if watchOnly && !withdrawsOwn {
 		if len(answer.Demotes) == 0 {
 			return false
 		}
@@ -180,6 +198,15 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 		f.viewApplied = seq
 	}
 	f.syncDemotionLocked()
+	if watchOnly && withdrawsOwn && f.renewsLease(answer.ActiveSite, answer.ActivePod, answer.Demotes, true) {
+		// The tick renews the lease from the same answer; a former member
+		// renewed nothing while it was one (OperatorWatchCheck).
+		f.mu.Lock()
+		if now.After(f.lastBloodravenOK) {
+			f.lastBloodravenOK = now
+		}
+		f.mu.Unlock()
+	}
 	return true
 }
 
@@ -205,9 +232,19 @@ func (f *FencingMonitor) adoptPeerView(view TopologySnapshot) bool {
 // (that site's sidecar would read this one's outage report as an
 // attestation again). A later operator answer that withdraws a member
 // replaces the set as usual.
-func (f *FencingMonitor) resetView(now time.Time) {
+//
+// freshFrom, when not 0, is the first request sequence number sent after
+// MySQL was read writable (recheckOperatorAfterLift). When the cache holds
+// the operator's answer to such a request, that view does not predate the
+// write: it is kept whole, so an active site or pod it names other than
+// this one, or a demotion it still carries, fences at once.
+func (f *FencingMonitor) resetView(now time.Time, freshFrom uint64) {
 	f.viewMu.Lock()
 	defer f.viewMu.Unlock()
+	if freshFrom != 0 && f.viewApplied >= freshFrom {
+		f.syncDemotionLocked()
+		return
+	}
 	cur := f.topology.Snapshot()
 	curTok, curMember := cur.DemotionOf(f.mySite)
 	_, operatorDemoted := demotionOf(f.operatorDemotes, f.mySite)
