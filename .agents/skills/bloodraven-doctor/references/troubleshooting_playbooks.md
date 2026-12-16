@@ -2344,3 +2344,48 @@ Common causes of a wait: no healthy primary; the operator's topology manager not
 - Never roll the operator back to a release before #393 while any site has `unsealReason: Rotation` or any group carries a `bloodraven.shipstream.io/rotate-keyring` annotation (a deferred request is admitted by the outgoing operator as soon as its blocker ends): let each rotation reach `Sealed`, or remove the annotation of a request whose site is still `Sealed` (an admission being written at that moment is withdrawn with it), then rerun the check after the next reconcile: a site it now lists with `unsealReason: Rotation` was admitted first and must reach `Sealed`. The check is in "Rolling the operator back to a release before #393" in the encryption-at-rest docs.
 - Do not remove the `rotate-keyring` annotation of a site that is still `Unsealed` or `Failed` with `unsealReason: Rotation`: the rotation stays admitted (the site stays promotion-blocked) whatever the annotation says.
 - Do not patch `status.encryptionAtRest` (`rotationBaseline` included).
+
+## 64. Emergency promotion attempt unresolved or its store unavailable
+
+### Symptoms
+
+- Warning `FailoverAttemptUnresolved` on the group, operator WARN `emergency promotion attempt unresolved` (`attempt`, `candidate`, `reason`), `bloodraven_failover_attempt_unresolved` 1. Often after ERROR `promotion succeeded but writable confirmation failed; DNS not flipped` with `recorded=false` and an `attempt` id, or after an operator restart or leader change during a failover.
+- Warning `FailoverAttemptDiverged` / ERROR `emergency promotion attempt unresolved` with `gtidExecuted` and `watermark`.
+- Warning `FailoverAttemptStoreUnavailable`, ERROR `emergency promotion held: attempt marker not durable` (`attempt`, `phase`, `annotationError`, `configMapError`): the group lost its primary and the operator does not fail over. Or the leader's probe: ERROR `emergency promotion attempt store unavailable` (`namespace`, `annotation`, `configMap`), `bloodraven_failover_attempt_store_ready{store=…}` 0.
+- ERROR `emergency promotion held: leadership not provably valid` (`heldSince`): the operator could not prove it still leads when it was about to clear; a new leader decides.
+
+### Cause
+
+No emergency promotion clears a candidate's `super_read_only`/`read_only` until an attempt marker naming it is durable: in the group's annotation `bloodraven.shipstream.io/emergency-promotion-attempt`, or, when that write fails, in the group's `<group>-emergency-attempt-<hash>` ConfigMap. A promotion whose clear or confirmation answer was lost leaves its marker; every poll (of this or any later operator process) resolves markers before it decides anything else:
+
+- the candidate is writable, or holds transactions past the marker's watermark: the promotion landed and is recorded at the attempt's time (`outcome=landed`);
+- read-only at exactly the watermark: it did not land (`notLanded`; a `super_read_only` the clear removed is set again first), and the failover decision runs again;
+- another `server_uuid` (a clone): `superseded`; already recorded or older than a later failover: `stale`;
+- the promotion's connection is still listed on the same boot: it is ended with `KILL` first;
+- unreachable, unidentifiable, or a connection that outlives the `KILL`: unresolved; a read-only set that neither equals nor contains the watermark: diverged.
+
+While an attempt is unresolved its candidate is a possible writer: the re-assert lifts no other site, old-primary recovery, DNS steering, bootstrap and auto-clone wait, the split-brain rule keeps the candidate, the anti-flap cooldown counts from the attempt, and a failover to another site must fence and prove the candidate fenced first.
+
+### Diagnose (read-only)
+
+1. Read the marker(s), without changing them:
+   `kubectl get mfg <group> -n <ns> -o jsonpath='{.metadata.annotations.bloodraven\.shipstream\.io/emergency-promotion-attempt}'` and
+   `kubectl get configmap -n <ns> -l bloodraven.shipstream.io/resource=emergency-attempt -o yaml`. Each marker names `candidate.site`, `candidate.serverUUID`, `candidate.connID`, `phase`, `attemptAt` and the `watermark` (or `watermarkRef`).
+2. The candidate: is its pod running and its `mysqld` answering? `kubectl get pods -o wide -l bloodraven.shipstream.io/site=<candidate>`, `sidecar-probe.sh <group> <ns> <candidate> ping`.
+3. The operator log for the attempt id: `emergency promotion attempt recorded` (which store, which phase), `… unresolved` (`reason`), `… ending the attempt's session`.
+4. Diverged: `gtid-audit.sh` between the candidate and the other sites.
+5. Store unavailable: `kubectl auth can-i patch mysqlfailovergroups.shipstream.io -n <group-ns> --as=system:serviceaccount:<operator-ns>:<operator-sa>`, and `get`/`create`/`update`/`delete` on `configmaps`; then admission webhooks, quotas or policies that reject the operator's writes (the `annotationError`/`configMapError` text says which).
+
+### Fix (each change needs approval)
+
+- **Candidate unreachable**: restore it (its node, pod, network path). The next poll resolves the attempt by itself. If the candidate is gone for good (its data is lost), a reclone of that site gives it a new `server_uuid`, and the attempt resolves as `superseded`.
+- **Session outlives the KILL**: wait; a statement that stays listed is still running on the server. If it never ends, restarting the candidate's `mysqld` ends it (the next boot resolves the attempt).
+- **Diverged**: decide with a human which set is authoritative, as for any divergence. The attempt does not resolve by itself.
+- **Stores unavailable**: restore the operator's ClusterRole from the chart (it grants `patch` on `mysqlfailovergroups` and the ConfigMap verbs), or remove what blocks the writes. The held failover runs on the next poll; a marker that landed late is reused.
+- **Leadership not provably valid**: check the operator's leader Lease renewals (API server latency, the operator's CPU throttling). The next leader decides; nothing was cleared.
+
+### What NOT to do
+
+- Do not edit or delete the attempt annotation or ConfigMap by hand: an attempt removed while it is unresolved lets the operator lift the old primary beside a candidate that may have taken writes.
+- Do not make the old primary writable by hand while an attempt is unresolved, and do not hand-`SET` `read_only=OFF` on the candidate: the resolution records a promotion that landed, and it fences one that did not.
+- Do not restart the operator to "clear" the attempt: the marker is durable, and a new leader resolves it the same way.
