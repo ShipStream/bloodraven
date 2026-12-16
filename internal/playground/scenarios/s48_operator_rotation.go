@@ -21,8 +21,12 @@ import (
 // Issue #393: the operator, not the replica's sidecar, rotates the
 // replica's InnoDB master key, so the rotation completes whatever the
 // sidecar's safety net does. Scenario 48 pins it three ways: the replica
-// is seen fenced (super_read_only=1) while it is rotating, the sidecar is
-// restarted alone once the unseal roll is ready (its safety net then
+// is seen fenced (super_read_only=1) at some point of its keyring
+// rotation (from the unseal roll to the re-seal; not during the rotation
+// statement itself, for which the operator lifts super_read_only, and
+// which neither the operator nor the sidecar fences again while it runs
+// because the fence would wait behind it for the global read lock), the
+// sidecar is restarted alone once the unseal roll is ready (its safety net then
 // fences a running mysqld, the exact failure of #393), and after the
 // re-seal the new escrow holds a key of the replica's own identity that
 // the pre-rotation escrow lacks, the replica is fenced, and its

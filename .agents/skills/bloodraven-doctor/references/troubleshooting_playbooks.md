@@ -2331,7 +2331,7 @@ Common causes of a wait: no healthy primary; the operator's topology manager not
 
 ### Safe remediation
 - **No healthy primary**: restore it (the rotation target cannot be promoted meanwhile). The rotation proceeds on the first poll with one healthy primary.
-- **Rotation running in MySQL**: wait. It cannot be killed (a `KILL` does not stop it), and the operator sends no fence write while it runs, because one would wait behind it for the global read lock and stall the applier. Size `spec.encryptionAtRest.keyring.escrowTimeout` above the expected rotation time if the site keeps turning `Failed` (it still completes).
+- **Rotation running in MySQL**: wait. It cannot be killed (a `KILL` does not stop it), and neither the operator nor the replica's sidecar sends a fence write to a `read_only=ON` server while it runs, because one would wait behind it for the global read lock and stall the applier; the sidecar fences on its first attempt after the rotation ends. A server that reads `read_only=OFF` is always fenced: its sidecar's write gives up after 2s behind the rotation and the sidecar restarts `mysqld` (playbook 65). Size `spec.encryptionAtRest.keyring.escrowTimeout` above the expected rotation time if the site keeps turning `Failed` (it still completes).
 - **Repeated failures**: fix what the error names (privileges of the operator account, a site the operator does not observe as a reachable read-only replica). The operator retries on its own.
 - **`Escrowed`, waiting for the request to be cleared**: the operator removes the `rotate-keyring` annotation itself; if a patch keeps failing, look for an admission webhook or RBAC rejecting metadata patches of the group. Removing the annotation by hand is safe only when it still names this site and the site is `Escrowed`.
 - **After an operator restart mid-rotation**: nothing; the new process checks the server first and does not rotate again when the new key exists, and its fence audit raises a fence a lift left down.
@@ -2344,3 +2344,34 @@ Common causes of a wait: no healthy primary; the operator's topology manager not
 - Never roll the operator back to a release before #393 while any site has `unsealReason: Rotation` or any group carries a `bloodraven.shipstream.io/rotate-keyring` annotation (a deferred request is admitted by the outgoing operator as soon as its blocker ends): let each rotation reach `Sealed`, or remove the annotation of a request whose site is still `Sealed` (an admission being written at that moment is withdrawn with it), then rerun the check after the next reconcile: a site it now lists with `unsealReason: Rotation` was admitted first and must reach `Sealed`. The check is in "Rolling the operator back to a release before #393" in the encryption-at-rest docs.
 - Do not remove the `rotate-keyring` annotation of a site that is still `Unsealed` or `Failed` with `unsealReason: Rotation`: the rotation stays admitted (the site stays promotion-blocked) whatever the annotation says.
 - Do not patch `status.encryptionAtRest` (`rotationBaseline` included).
+
+## 65. A sidecar's fence deferred, or mysqld restarted, behind a master key rotation
+
+### Symptoms
+- Sidecar WARN `SELF-FENCING: deferred behind a master key rotation on a read-only server` (fields `reason`, `sessions`), or INFO `safety net: master key rotation running; super_read_only deferred` (field `sessions`), once per rotation.
+- The site's sidecar `/status` reports `rotation_in_flight: true`; its fence state reported to the operator is `readOnly`, not `fenced`.
+- Or, on a site that was writable: ERROR `SELF-FENCING: watchdog super_read_only write failed; killing mysqld` with `error` naming `1205` (`Lock wait timeout exceeded`), then `SELF-FENCED: killed mysqld; it restarts read-only`. The startup line `safety net: could not set initial super_read_only; the fencing monitor will retry` may carry `outcome=timedOutBehindRotation`.
+- Sidecar INFO `keyring: master key rotation held while a fence is owed` (fields `rotation`, `reason`).
+
+### Cause
+`ALTER INSTANCE ROTATE INNODB MASTER KEY` re-wraps every encrypted tablespace key and cannot be killed. A `SET GLOBAL super_read_only=ON` sent while it runs waits for the global read lock, and every statement that needs the lock (the replica's applier included) queues behind the waiting `SET` until the rotation ends. The sidecar therefore reads the flags and the running rotations before it writes (its account holds `PROCESS`, as the operator's account does):
+- a `read_only=ON` server that rotates gets no write: it takes no application writes, so nothing is at risk, and the fence is written once the rotation ends (the safety net stays armed; the fence rules try again each second);
+- a `read_only=OFF` server always gets the write, with a 2s `lock_wait_timeout`. Behind a rotation it gives up with 1205, and the watchdog kills `mysqld`, which restarts `read_only=ON`: a rotation never keeps a writable server unfenced past the fence budget. This is data-safe (InnoDB recovers; the rotation's stored key stays in the keyring), but the site restarts.
+
+The sidecar also holds its own rotations (the InnoDB master key bootstrap, the legacy requested rotation) while it owes a fence (`reason`: `selfFenced`, `safetyNetPending`, `demoted`, or a fence rule), so it never starts one that a fence it owes would then wait behind.
+
+### Diagnostic steps
+1. On the site: `SELECT ID, TIME, STATE, INFO FROM information_schema.PROCESSLIST WHERE REGEXP_LIKE(INFO, 'ROTATE[[:space:]]+INNODB[[:space:]]+MASTER[[:space:]]+KEY', 'i');` and `SELECT @@read_only, @@super_read_only;`. The `sessions` in the log are these IDs.
+2. `SELECT COUNT(*) FROM performance_schema.processlist WHERE STATE = 'Waiting for global read lock';` should be `0`. A waiter means a fence write from something other than this release's sidecar or operator (a hand-run `SET GLOBAL`, an older sidecar).
+3. `./.agents/skills/bloodraven-doctor/scripts/sidecar-probe.sh -n <ns> <group> status` for `rotation_in_flight` and `self_fenced`.
+4. Who started the rotation: an operator rotation carries `/* bloodraven:follower-key-rotation */` (see "A replica's keyring rotation waits or fails"); any other is by hand or by a sidecar of an older release.
+
+### Safe remediation
+- **Deferred on a read-only replica**: wait for the rotation. The fence follows within a second of its end; the operator's fence audit also raises it. Nothing to do.
+- **mysqld restarted on a writable site**: the restart is the fence. Let the operator finish its failover or re-assert; the restarted server boots `read_only=ON` and the safety net fences it. Then find out why a rotation ran on a server that had to be fenced (step 4).
+- **Rotation held**: it starts by itself once the fence is no longer owed (the operator names the site active again, the safety net settles). If the site is self-fenced, only the operator restores it.
+
+### What NOT to do
+- Never run `SET GLOBAL super_read_only=ON` by hand on a server that runs a rotation: it stalls the applier (and every writer) until the rotation ends.
+- Never run `ALTER INSTANCE ROTATE INNODB MASTER KEY` by hand on a primary or a demoted site; never lower `read_only` on a rotating replica.
+- Do not `KILL` the rotating session: it stays listed until the rotation completes.
