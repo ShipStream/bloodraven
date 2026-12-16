@@ -122,7 +122,7 @@ func TestActiveSiteAnswerWireRoundTrip(t *testing.T) {
 	}
 
 	// An answer with no pod and no demotion omits both keys.
-	raw, err = json.Marshal(ActiveSiteAnswer{Namespace: "ns", Group: "fg", ActiveSite: "pdx", Protocol: FenceProtocol})
+	raw, err = json.Marshal(ActiveSiteAnswer{Namespace: "ns", Group: "fg", ActiveSite: "pdx", Protocol: FenceProtocol, Accepted: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ func TestAddingADemotionMemberKeepsTheOthersSequence(t *testing.T) {
 	if !rig.fm.adoptPeerView(TopologySnapshot{Demotes: both, Protocol: FenceProtocol, ObservedAt: rig.clk.Now()}) {
 		t.Fatal("the relayed set of pdx and dfw was not adopted")
 	}
-	dropsPDX := ActiveSiteAnswer{Demotes: []Demotion{{Site: "dfw", Token: "t1"}}, Protocol: FenceProtocol}
+	dropsPDX := ActiveSiteAnswer{Demotes: []Demotion{{Site: "dfw", Token: "t1"}}, Protocol: FenceProtocol, Accepted: true}
 	if rig.fm.applyOperatorAnswer(beforePDX, dropsPDX, rig.clk.Now(), false) {
 		t.Fatal("an answer to a request sent before pdx's demotion was learned dropped it")
 	}
