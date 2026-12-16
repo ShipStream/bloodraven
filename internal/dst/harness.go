@@ -250,6 +250,10 @@ type trialRunner struct {
 
 	// watch is the trial's progress for its stall guard (stall_guard.go).
 	watch *trialWatch
+
+	// attempts is the emergency promotion attempt markers' two stores and
+	// their invariants' state (wrap-up P2, emergency_attempt.go).
+	attempts *simAttemptStore
 }
 
 // simFailoverStore is the out-of-band anti-flap store: a
@@ -565,6 +569,7 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 		// restoreFailoverState and restorePlannedFailoverState) from an
 		// uncached read of the simulated object.
 		r.rehydrated = r.pl.restoreManager(tm, &simFailoverStore{r: r}, view)
+		r.wireAttemptStore(tm) // wrap-up P2
 		r.restoreSites(tm)
 		r.wireStatus(tm)
 		return tm
@@ -578,6 +583,7 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 	// convergence and recovery state come from CR status too (restoreSites).
 	stored := r.restoreView()
 	tm.RestoreFailoverStateForSim(stored, &simFailoverStore{r: r})
+	r.wireAttemptStore(tm) // wrap-up P2
 	rehydrated, _, _ := controller.EffectiveFailoverRecord(stored, r.clk.Now())
 	r.rehydrated = rehydrated
 
@@ -768,6 +774,7 @@ func (r *trialRunner) run() {
 		}
 		r.driveRecloneWait(p)
 		r.driveGhosts(p)
+		r.cluster.releaseHeldClears(p) // wrap-up P2: OpHoldClear
 
 		// A process killed mid-Execute is replaced at the start of the poll
 		// its down window expires in — before that poll's sidecar ticks, so
@@ -971,6 +978,12 @@ func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
 	if r.lastPromotionAt.IsZero() || !r.rehydrated.LastFailover.Before(r.lastPromotionAt.Truncate(time.Second)) {
 		return
 	}
+	// wrap-up P2: a promotion whose prepared attempt marker is durable is
+	// not lost: the new process's first poll resolves and records it, and
+	// its cooldown counts from the attempt meanwhile.
+	if r.attempts != nil && r.attempts.preparedFor(r.currentTarget, 0) {
+		return
+	}
 	r.lostStatePolls = append(r.lostStatePolls, poll)
 	if r.stateDeniedSincePromotion && !r.statusDroppedPromotion {
 		return
@@ -993,6 +1006,10 @@ func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
 // applyOp applies one schedule op to the model (or restarts the operator).
 func (r *trialRunner) applyOp(op Op, poll int) {
 	switch op.Kind {
+	// wrap-up P2
+	case OpDenyAttemptStore, OpLoseClearAnswer, OpHoldClear, OpWipeAttemptStore:
+		r.applyAttemptOp(op, poll)
+	// end wrap-up P2
 	case OpCrash:
 		r.cluster.Crash(op.Site)
 	case OpTerminatePod:

@@ -381,6 +381,10 @@ type Cluster struct {
 	// onEvent observes every event as it is recorded, with c.mu held, so
 	// attempts that did not land are visible too.
 	onEvent func(e Event)
+
+	// wrap-up P2: the emergency promotion attempt faults and session ids
+	// (emergency_attempt.go).
+	attempt attemptSim
 }
 
 // SiteSpec configures one simulated site.

@@ -537,6 +537,9 @@ func GenerateTrial(seed uint64) Trial {
 		}
 	}
 
+	// wrap-up P2
+	ops = append(ops, attemptFaults(seed, warmup, faultWindow)...)
+	// end wrap-up P2
 	ops = append(ops, flushFaults(seed, names, warmup, faultWindow)...)
 	ops = append(ops, ownLossFaults(seed, names, warmup, faultWindow, healAt)...)
 	ops = append(ops, ownLossEvidenceFaults(seed, names, warmup, faultWindow, healAt)...)

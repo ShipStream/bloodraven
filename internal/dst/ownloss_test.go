@@ -25,6 +25,11 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 		kept := tr.Ops[:0:0]
 		var regressAt, bootAt = -1, -1
 		for _, op := range tr.Ops {
+			if isAttemptFaultOp(op) {
+				// wrap-up P2: a later stream of their own
+				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
+				continue
+			}
 			switch op.Kind {
 			case OpRegressSite:
 				regress++

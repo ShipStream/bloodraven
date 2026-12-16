@@ -25,6 +25,11 @@ func TestGenerateTrial_SessionFaultsOnlyAdd(t *testing.T) {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
+			if isAttemptFaultOp(op) {
+				// wrap-up P2: a later stream of their own
+				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
+				continue
+			}
 			if op.Kind == OpBreakPinnedSession {
 				breaks++
 				if op.Site == tr.SiteNames[0] {

@@ -136,10 +136,17 @@ func TestAntiFlapSurvivesStateOutageAcrossRestart(t *testing.T) {
 // regression. If this ever starts reporting AntiFlapStateLost, the
 // classification has drifted and the expected class would start masking real
 // findings.
+//
+// An emergency promotion's prepared attempt marker is a third carrier: the
+// next process resolves it and records the promotion, cooldown included
+// (TestAttemptMarker_CarriesTheCooldownWhenBothRecordPathsAreDenied). The
+// marker outlives a denial, so the residue needs it removed too (wrap-up
+// P2: OpWipeAttemptStore, after the promotion and before the restart).
 func TestAntiFlapLostWhenEveryDurablePathIsDenied(t *testing.T) {
 	trial := antiFlapTrial(
 		Op{At: 9, Kind: OpStatusOutage},
 		Op{At: 9, Kind: OpStateOutage},
+		Op{At: 58, Kind: OpWipeAttemptStore}, // wrap-up P2
 	)
 	r := RunTrial(trial, true, nil)
 
