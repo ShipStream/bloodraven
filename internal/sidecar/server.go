@@ -27,6 +27,9 @@ type Server struct {
 	keyring              *KeyringAgent
 	fencing              *FencingMonitor
 	safetyNetConnRefused bool
+	// startupClient is the startup safety net's operator client when no
+	// monitor was attached yet: /status reports its acceptance record.
+	startupClient atomic.Pointer[operatorClient]
 }
 
 // NewServer creates a new sidecar HTTP server.
@@ -229,7 +232,12 @@ type sidecarStatusResponse struct {
 // the monitor is attached.
 func (s *Server) operatorReport() *OperatorReportStatus {
 	if s.fencing != nil {
-		return s.fencing.OperatorReport()
+		if r := s.fencing.OperatorReport(); r != nil {
+			return r
+		}
+	}
+	if c := s.startupClient.Load(); c != nil {
+		return c.reportStatus()
 	}
 	return nil
 }
@@ -496,7 +504,14 @@ func (s *Server) startupOperatorClient() *operatorClient {
 	if s.fencing != nil {
 		return s.fencing.opClient.withOwnTransport()
 	}
-	return newOperatorClient(nil, auxTokenFile(), s.logger, nil)
+	if c := s.startupClient.Load(); c != nil {
+		return c
+	}
+	c := newOperatorClient(nil, auxTokenFile(), s.logger, nil)
+	if !s.startupClient.CompareAndSwap(nil, c) {
+		return s.startupClient.Load()
+	}
+	return c
 }
 
 func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAnswer, error) {

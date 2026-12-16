@@ -56,6 +56,7 @@ func (b *lockedLogBuffer) lines(t *testing.T, msg string) []map[string]any {
 func captureMonitorLogs(r *fenceRig) *lockedLogBuffer {
 	b := &lockedLogBuffer{}
 	r.fm.logger = productionSidecarLogger(b, r.fm.pod)
+	r.fm.opClient.logger = r.fm.logger
 	return b
 }
 
