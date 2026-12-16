@@ -235,3 +235,49 @@ func TestSidecarProbeArchiverDivergence(t *testing.T) {
 		})
 	}
 }
+
+// sidecar-probe.sh status summarizes /status's operatorReport (plans/final.md
+// item 1): accepted, not accepted with the reason and the playbook, and
+// absent as "not reported", never accepted.
+func TestSidecarProbeStatusOperatorReport(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not on PATH")
+	}
+	for _, tc := range []struct {
+		name, endpoint, body, want, never string
+	}{
+		{
+			name: "accepted", endpoint: "status",
+			body: `{"self_fenced":false,"operatorReport":{"accepted":true,"since":"2026-12-15T10:00:00Z"}}`,
+			want: "operatorReport: accepted since 2026-12-15T10:00:00Z", never: "not accepted",
+		},
+		{
+			name: "rejected", endpoint: "fencing",
+			body: `{"self_fenced":true,"operatorReport":{"accepted":false,"rejectReason":"unverifiable","since":"2026-12-15T10:00:00Z"}}`,
+			want: "operatorReport: not accepted (unverifiable) since 2026-12-15T10:00:00Z: its fence evidence does not count and its safety net stays fenced, playbook 63",
+			never: "accepted since",
+		},
+		{
+			name: "absent", endpoint: "status",
+			body: `{"self_fenced":false}`,
+			want: "operatorReport: not reported", never: "accepted since",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRuleEnv(t)
+			e.rule(t, "get pods -n orders -l app.kubernetes.io/instance=lion -o jsonpath=*", "mysql-lion-dc1-0", false)
+			e.rule(t, "get pod mysql-lion-dc1-0 -n orders -o jsonpath=*", "sidecar", false)
+			e.rule(t, "exec -n orders mysql-lion-dc1-0 -c sidecar -- wget *", tc.body, false)
+			out, err := e.run(t, scriptPath("sidecar-probe.sh"), "-n", "orders", "lion", tc.endpoint)
+			if err != nil {
+				t.Fatalf("sidecar-probe.sh failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("output lacks %q:\n%s", tc.want, out)
+			}
+			if strings.Contains(out, tc.never) {
+				t.Errorf("output has %q:\n%s", tc.never, out)
+			}
+		})
+	}
+}

@@ -125,7 +125,7 @@ func TestAuxTokenReview(t *testing.T) {
 		if err := k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil {
 			t.Fatal(err)
 		}
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		for {
 			var got corev1.Pod
 			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: pod.Name}, &got)
@@ -137,8 +137,13 @@ func TestAuxTokenReview(t *testing.T) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		if r := review(token); r.Status.Authenticated {
-			t.Fatalf("review after the pod's deletion %+v, want unauthenticated", r.Status)
+		// The API server's token lookup reads pods from its own informer,
+		// which follows the delete within moments.
+		for r := review(token); r.Status.Authenticated; r = review(token) {
+			if time.Now().After(deadline) {
+				t.Fatalf("review after the pod's deletion %+v, want unauthenticated", r.Status)
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
 		if res := verify(v, token); !res.Accepted {
 			t.Fatalf("verify %+v from the bound cache entry, want accepted", res)
