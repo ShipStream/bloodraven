@@ -8,6 +8,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/shipstream/bloodraven/internal/auxauth"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
@@ -153,5 +154,17 @@ func TestSpecHash_PinnedSidecarImageRollsForTheAuxToken(t *testing.T) {
 		if got := ComputeSpecHash(fg, fg.Spec.Sites[0], "", testPITRRender(fg)); got == v9[encrypted] {
 			t.Fatalf("encrypted=%v: a group pinning spec.sidecar.image keeps its v9 hash %s and would not roll to the aux token", encrypted, got)
 		}
+	}
+}
+
+// The verifier (internal/auxauth) binds a report to the pod's ReplicaSet
+// by the site Deployment's name and to its sidecar container by name: they
+// must be the controller's.
+func TestAuxauthNamesMatchTheRender(t *testing.T) {
+	if got, want := auxauth.SiteDeploymentName("lion", "dc1"), resourceName("lion", "dc1"); got != want {
+		t.Fatalf("auxauth.SiteDeploymentName = %q, the controller renders %q", got, want)
+	}
+	if auxauth.SidecarContainerName != sidecarContainerName {
+		t.Fatalf("auxauth.SidecarContainerName = %q, the controller renders %q", auxauth.SidecarContainerName, sidecarContainerName)
 	}
 }

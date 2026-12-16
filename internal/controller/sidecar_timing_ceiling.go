@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/auxauth"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
@@ -427,39 +428,13 @@ func templateMatchesSpec(fg *v1beta1.MysqlFailoverGroup, site string, spec *core
 	return ok && t.timing == sidecarFenceTiming(fg) && slices.Equal(t.peers, otherSites(fg, site)) && sidecarHasAuxToken(spec)
 }
 
-// sidecarHasAuxToken reports whether a pod spec's sidecar container mounts
-// the projected aux token (sidecar.AuxTokenVolumeName, audience
-// sidecar.AuxAudience) at sidecar.AuxTokenMountPath. A pod without it runs
-// a template from before authenticated reports: its sidecar may be a
-// legacy one, and cannot send an accepted report (legacyEvidence clause
-// a). Only the sidecar container counts: an extra container may project
-// tokens of its own.
+// sidecarHasAuxToken reports whether a pod spec's sidecar container
+// mounts the projected aux token (auxauth.SidecarMountsAuxToken, the rule
+// the operator's verifier binds a report with). A pod without it runs a
+// template from before authenticated reports: its sidecar may be a legacy
+// one, and cannot send an accepted report (legacyEvidence clause a).
 func sidecarHasAuxToken(spec *corev1.PodSpec) bool {
-	projected := false
-	for _, v := range spec.Volumes {
-		if v.Name != sidecar.AuxTokenVolumeName || v.Projected == nil {
-			continue
-		}
-		for _, src := range v.Projected.Sources {
-			if src.ServiceAccountToken != nil && src.ServiceAccountToken.Audience == sidecar.AuxAudience {
-				projected = true
-			}
-		}
-	}
-	if !projected {
-		return false
-	}
-	for _, c := range spec.Containers {
-		if c.Name != sidecarContainerName {
-			continue
-		}
-		for _, m := range c.VolumeMounts {
-			if m.Name == sidecar.AuxTokenVolumeName && m.MountPath == sidecar.AuxTokenMountPath {
-				return true
-			}
-		}
-	}
-	return false
+	return auxauth.SidecarMountsAuxToken(spec)
 }
 
 // timingAtMost reports whether t is set and no part of it exceeds limit.
