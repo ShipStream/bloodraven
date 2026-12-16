@@ -39,10 +39,11 @@ type eatStore struct {
 	markers map[AttemptStoreKind][]EmergencyAttempt
 	deny    map[AttemptStoreKind]error
 	readErr map[AttemptStoreKind]error
+	delErr  map[AttemptStoreKind]error
 }
 
 func newEatStore() *eatStore {
-	return &eatStore{markers: map[AttemptStoreKind][]EmergencyAttempt{}, deny: map[AttemptStoreKind]error{}, readErr: map[AttemptStoreKind]error{}}
+	return &eatStore{markers: map[AttemptStoreKind][]EmergencyAttempt{}, deny: map[AttemptStoreKind]error{}, readErr: map[AttemptStoreKind]error{}, delErr: map[AttemptStoreKind]error{}}
 }
 
 func (s *eatStore) SynchronousAttemptWrites() bool { return true }
@@ -73,6 +74,9 @@ func (s *eatStore) ReadAttempts(_ context.Context, kind AttemptStoreKind) ([]Eme
 func (s *eatStore) DeleteAttempt(_ context.Context, kind AttemptStoreKind, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.delErr[kind]; err != nil {
+		return err
+	}
 	s.markers[kind], _ = withoutAttempt(s.markers[kind], id)
 	return nil
 }
@@ -368,6 +372,36 @@ func TestEmergencyAttemptResolve_WritableCandidateLanded(t *testing.T) {
 	}
 	if !eatHasEvent(f.events(), v1beta1.EventFailoverAttemptResolved) {
 		t.Error("no FailoverAttemptResolved Event")
+	}
+}
+
+// A landed attempt whose marker removal failed after its record became
+// durable is removed by the next resolution of the same process, so it
+// does not hold one of the store's slots until the next process starts.
+func TestEmergencyAttemptResolve_RecordedMarkerRemovalIsRetried(t *testing.T) {
+	f := newEatFixture(t)
+	f.dc2.mockMySQL.readOnly, f.dc2.mockMySQL.superReadOnly = false, false
+	f.restore(t, f.prepared())
+	f.store.mu.Lock()
+	f.store.delErr[AttemptStoreAnnotation] = errors.New("conflict")
+	f.store.mu.Unlock()
+	if got := f.resolve(t); got != AttemptLanded {
+		t.Fatalf("outcome %q, want %q", got, AttemptLanded)
+	}
+	if f.store.count() != 1 || len(f.tm.trackedAttempts()) != 1 {
+		t.Fatalf("store holds %d markers, %d tracked; want the failed removal kept for a retry", f.store.count(), len(f.tm.trackedAttempts()))
+	}
+	f.store.mu.Lock()
+	delete(f.store.delErr, AttemptStoreAnnotation)
+	f.store.mu.Unlock()
+	if got := f.resolve(t); got != attemptKept {
+		t.Fatalf("outcome %q, want %q", got, attemptKept)
+	}
+	if f.store.count() != 0 || len(f.tm.trackedAttempts()) != 0 {
+		t.Fatalf("store holds %d markers, %d tracked after the retry; want none", f.store.count(), len(f.tm.trackedAttempts()))
+	}
+	if _, target, _ := f.record(); target != "dc2" {
+		t.Fatalf("record target %q, want dc2", target)
 	}
 }
 

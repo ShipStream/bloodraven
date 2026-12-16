@@ -161,6 +161,11 @@ type trackedAttempt struct {
 	// committed: the attempt landed and is recorded in memory; the
 	// marker is removed with the durable record (flushFailoverState).
 	committed bool
+	// recorded: the durable failover record holds the attempt, so only
+	// its marker's removal is left; every resolution retries a removal
+	// that failed. deleting: a removal is in flight.
+	recorded bool
+	deleting bool
 	// touched is when this process last used the attempt (reuse window).
 	touched time.Time
 	// unresolvedReason is why its outcome is unproven, "" when it is not
@@ -469,7 +474,26 @@ func attemptWriteErrors(errs map[AttemptStoreKind]error) error {
 // else off the poll goroutine.
 func (tm *TopologyManager) deleteAttemptMarker(ctx context.Context, id string) {
 	store := tm.attempt.store
+	tm.mu.RLock()
+	t := tm.attempt.tracked[id]
+	tm.mu.RUnlock()
+	if t != nil {
+		t.mu.Lock()
+		busy := t.deleting
+		t.deleting = true
+		t.mu.Unlock()
+		if busy {
+			return
+		}
+	}
 	run := func() {
+		if t != nil {
+			defer func() {
+				t.mu.Lock()
+				t.deleting = false
+				t.mu.Unlock()
+			}()
+		}
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
 		defer cancel()
 		ok := true
@@ -750,6 +774,7 @@ func (tm *TopologyManager) commitEmergencyPromotion(ctx context.Context, run *em
 	tm.recordFailover(ctx, at, candidate, promotionGtid)
 	if run != nil && tm.failoverState == nil {
 		// No durable record to remove it with.
+		tm.markAttemptRecorded(id)
 		tm.deleteAttemptMarker(ctx, id)
 	}
 	tm.mu.Lock()
@@ -795,8 +820,24 @@ func (tm *TopologyManager) writeFailoverRecord(ctx context.Context, rec Failover
 		return err
 	}
 	// The record is durable: the marker is stale now (§2.4 step 1).
+	tm.markAttemptRecorded(id)
 	tm.deleteAttemptMarker(ctx, id)
 	return err
+}
+
+// markAttemptRecorded notes that the durable failover record holds the
+// attempt id: from now on only its marker's removal is left, and every
+// resolution retries one that failed.
+func (tm *TopologyManager) markAttemptRecorded(id string) {
+	tm.mu.RLock()
+	t := tm.attempt.tracked[id]
+	tm.mu.RUnlock()
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.recorded = true
+	t.mu.Unlock()
 }
 
 // setAttemptUnresolvedGauge publishes whether an attempt is unresolved.
@@ -945,6 +986,15 @@ func (tm *TopologyManager) resolveEmergencyAttempt(ctx context.Context, t *track
 	a, local, sent, committed := t.snapshot()
 	if committed {
 		// Recorded in memory; its marker goes with the durable record.
+		// Once that record is durable a marker whose removal failed is
+		// removed again here, so it does not hold one of the store's
+		// slots until the next process.
+		t.mu.Lock()
+		retry := t.recorded && !t.deleting
+		t.mu.Unlock()
+		if retry {
+			tm.deleteAttemptMarker(ctx, a.ID)
+		}
 		return attemptKept
 	}
 	t.mu.Lock()
