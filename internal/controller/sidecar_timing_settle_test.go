@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -35,15 +36,24 @@ type settleFixture struct {
 	log  *writeLog
 	logs *bytes.Buffer
 	tm   *TopologyManager
+	rec  *record.FakeRecorder
 }
 
 func newSettleFixture(t *testing.T, lease time.Duration, rec *v1beta1.SidecarFenceTimingRecord) *settleFixture {
 	t.Helper()
+	return newSettleFixtureStatus(t, lease, rec, false)
+}
+
+// newSettleFixtureStatus is newSettleFixture whose status writes are
+// refused when failStatus is set (scenario 32: the operator lost its
+// status permission).
+func newSettleFixtureStatus(t *testing.T, lease time.Duration, rec *v1beta1.SidecarFenceTimingRecord, failStatus bool) *settleFixture {
+	t.Helper()
 	fg := newTestFG()
 	fg.Spec.Sidecar.LeaseTimeout = &metav1.Duration{Duration: lease}
 	fg.Status.FenceGate = &v1beta1.FenceGateStatus{SidecarTiming: rec}
-	r, c, log, _ := ceilingReconciler(t, false, fg)
-	f := &settleFixture{t: t, fg: fg, r: r, c: c, log: log, logs: &bytes.Buffer{}}
+	r, c, log, events := ceilingReconciler(t, failStatus, fg)
+	f := &settleFixture{t: t, fg: fg, r: r, c: c, log: log, logs: &bytes.Buffer{}, rec: events}
 	r.Logger = slog.New(slog.NewTextHandler(f.logs, nil))
 	for _, s := range []string{"dc1", "dc2"} {
 		if err := renderSite(t, r, fg, s); err != nil {

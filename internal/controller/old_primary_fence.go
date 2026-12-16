@@ -1445,6 +1445,18 @@ func (tm *TopologyManager) podProofLocked(name string, p *podContact, m *demotio
 // under member m. The text names no time that moves with every report: a
 // wait is logged and evented once per reason.
 func (tm *TopologyManager) podUnprovenWhyLocked(name string, p *podContact, m *demotionMember) string {
+	why := tm.podUnprovenStateLocked(name, p, m)
+	if rj, ok := tm.fence.rejected[name]; ok && !rj.last.Before(m.added) {
+		// Its sidecar is asking, but its reports are not authenticated (a
+		// TokenReview outage, a token bound to another pod).
+		why += fmt.Sprintf("; no accepted report from its sidecar since the demotion (rejected: %s)", rj.reason)
+	}
+	return why
+}
+
+// podUnprovenStateLocked is podUnprovenWhyLocked's account of the pod's
+// own evidence.
+func (tm *TopologyManager) podUnprovenStateLocked(name string, p *podContact, m *demotionMember) string {
 	switch {
 	case p.tokenProof != "" && p.tokenProof == m.token && !p.proofStands(p.tokenSeen):
 		return fmt.Sprintf("pod %s's proof is superseded by a later state that does not prove the fence (latest: %s)", name, stateName(p.fence.state))
@@ -1453,7 +1465,7 @@ func (tm *TopologyManager) podUnprovenWhyLocked(name string, p *podContact, m *d
 	case p.fence.state.Proves():
 		return fmt.Sprintf("pod %s reports it %s, not confirmed after the demotion by the request timeouts yet", name, p.fence.state)
 	case p.own == nil && p.fence.state == sidecar.FenceStateUnknown:
-		return fmt.Sprintf("pod %s was heard over SQL or named by the operator, and its sidecar has not proven its fence", name)
+		return fmt.Sprintf("pod %s was heard over SQL or named by the operator, and no accepted report of its sidecar has proven its fence", name)
 	default:
 		return fmt.Sprintf("pod %s has not proven its fence (it reports %s)", name, stateName(p.fence.state))
 	}
