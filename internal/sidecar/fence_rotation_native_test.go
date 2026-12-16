@@ -90,7 +90,7 @@ func TestSidecarFenceRotationNative(t *testing.T) {
 		have = n
 		took := r.rotate(t, ctx)
 		t.Logf("rotation at %d encrypted tablespaces (innodb_open_files=10): %v", n, took.Round(time.Millisecond))
-		if took >= 5*time.Second || n >= 32000 {
+		if took >= 4*time.Second || n >= 32000 {
 			if took < 3*time.Second {
 				t.Fatalf("the longest rotation took %v; r7 and r8 need one of several seconds", took)
 			}
