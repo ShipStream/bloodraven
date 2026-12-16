@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/clock"
+	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 )
 
 // mockFencer implements the Fencer interface for testing.
@@ -22,7 +23,9 @@ type mockFencer struct {
 	readOnly      bool
 	readOnlyErr   error
 	superReadOnly bool
-	setReadOnlyCh chan struct{} // closed on SetSuperReadOnly call
+	setReadOnlyCh chan struct{} // signalled on each fence write sent
+	// rotations are the master key rotations the fence's probe lists.
+	rotations []uint64
 }
 
 func newMockFencer(readOnly bool) *mockFencer {
@@ -45,7 +48,17 @@ func (m *mockFencer) IsSuperReadOnly(_ context.Context) (bool, error) {
 	return m.superReadOnly, nil
 }
 
-func (m *mockFencer) SetSuperReadOnly(_ context.Context) error {
+func (m *mockFencer) FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error) {
+	return fenceVia(ctx, mode, func(ctx context.Context) (internalmysql.FenceState, error) {
+		if m.readOnlyErr != nil {
+			return internalmysql.FenceState{}, m.readOnlyErr
+		}
+		return internalmysql.FenceState{ReadOnly: m.readOnly, SuperReadOnly: m.superReadOnly, Rotations: m.rotations}, nil
+	}, m.rawSet, m.IsSuperReadOnly)
+}
+
+// rawSet is the fake's SET GLOBAL super_read_only = ON.
+func (m *mockFencer) rawSet(_ context.Context) error {
 	m.superReadOnly = true
 	m.readOnly = true
 	select {
@@ -915,9 +928,9 @@ type deadlineRecordingFencer struct {
 	setHadDeadline bool
 }
 
-func (d *deadlineRecordingFencer) SetSuperReadOnly(ctx context.Context) error {
+func (d *deadlineRecordingFencer) FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error) {
 	_, d.setHadDeadline = ctx.Deadline()
-	return d.mockFencer.SetSuperReadOnly(ctx)
+	return d.mockFencer.FenceSuperReadOnly(ctx, mode)
 }
 
 func (d *deadlineRecordingFencer) KillConnections(ctx context.Context) (int, error) {
@@ -935,7 +948,11 @@ type ambiguousFencer struct {
 	killed     bool
 }
 
-func (a *ambiguousFencer) SetSuperReadOnly(_ context.Context) error {
+func (a *ambiguousFencer) FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error) {
+	return fenceVia(ctx, mode, flagsReader(a.IsReadOnly, a.IsSuperReadOnly), a.rawSet, a.IsSuperReadOnly)
+}
+
+func (a *ambiguousFencer) rawSet(_ context.Context) error {
 	if a.applyWrite {
 		a.superReadOnly = true
 		a.readOnly = true
@@ -1026,7 +1043,7 @@ func TestFencingResolvesAnAmbiguousFenceWrite(t *testing.T) {
 		fm, _ := newMonitor(a)
 		a.readOnlyErr = fmt.Errorf("connection refused")
 
-		fm.doFence(context.Background())
+		fm.doFence(context.Background(), fenceReasonMismatch)
 
 		if fm.IsFenced() {
 			t.Error("IsFenced() is true although the confirming read failed; the outcome is unknown")

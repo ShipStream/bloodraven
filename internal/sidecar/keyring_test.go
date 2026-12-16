@@ -1067,5 +1067,5 @@ func (f *fakeMysqlForKeyring) queryStatus(context.Context) (*StatusInfo, error) 
 }
 func (f *fakeMysqlForKeyring) isConnectable(context.Context) bool       { return true }
 func (f *fakeMysqlForKeyring) IsReadOnly(context.Context) (bool, error) { return false, nil }
-func (f *fakeMysqlForKeyring) SetSuperReadOnly(context.Context) error   { return nil }
+func (f *fakeMysqlForKeyring) rawSet(context.Context) error             { return nil }
 func (f *fakeMysqlForKeyring) ClearSuperReadOnly(context.Context) error { return nil }

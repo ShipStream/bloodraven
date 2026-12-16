@@ -26,6 +26,8 @@ type netMysql struct {
 	sets          int
 	clears        int
 	kills         int
+	// rotations are the master key rotations the fence's probe lists.
+	rotations []uint64
 }
 
 var errMysqlDown = errors.New("context deadline exceeded (mysqld not answering)")
@@ -51,7 +53,7 @@ func (m *netMysql) IsSuperReadOnly(context.Context) (bool, error) {
 	return m.superReadOnly, nil
 }
 
-func (m *netMysql) SetSuperReadOnly(context.Context) error {
+func (m *netMysql) rawSet(context.Context) error {
 	m.sets++
 	if m.down {
 		return m.downError()

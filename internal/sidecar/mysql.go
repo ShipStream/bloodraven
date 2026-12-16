@@ -35,6 +35,14 @@ type StatusInfo struct {
 	// super_read_only for whether the instance is fenced; read this for
 	// whether this monitor is the one that fenced it.
 	SelfFenced bool `json:"self_fenced"`
+	// RotationInFlight reports whether an InnoDB master key rotation is
+	// known to run on this server: one this sidecar issued, or one its
+	// latest fence attempt found listed (any actor's) and deferred or timed
+	// out behind. It explains a fence that is owed but not written: the
+	// sidecar sends no super_read_only write to a read-only server while a
+	// rotation runs, because the write would wait behind it for the global
+	// read lock and stall the replica's applier.
+	RotationInFlight bool `json:"rotation_in_flight"`
 }
 
 // mysqlQuerier abstracts MySQL queries for testing.
@@ -42,7 +50,7 @@ type mysqlQuerier interface {
 	queryStatus(ctx context.Context) (*StatusInfo, error)
 	isConnectable(ctx context.Context) bool
 	IsReadOnly(ctx context.Context) (bool, error)
-	SetSuperReadOnly(ctx context.Context) error
+	FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error)
 	ClearSuperReadOnly(ctx context.Context) error
 }
 
@@ -173,12 +181,24 @@ func (m *LiveMysql) IsSuperReadOnly(ctx context.Context) (bool, error) {
 	return superReadOnly == 1, nil
 }
 
-func (m *LiveMysql) SetSuperReadOnly(ctx context.Context) error {
-	_, err := m.db.ExecContext(ctx, "SET GLOBAL super_read_only = ON")
+// FenceSuperReadOnly sets super_read_only ON with
+// internalmysql.FenceSuperReadOnly, on a connection pinned for it: it
+// reads the flags and the running master key rotations first, sends no
+// write to a read-only server that rotates, and bounds the write to the
+// server's 2s lock wait. A connection that cannot be pinned (mysqld
+// refuses, or the pool's connections are all stuck) is a failed probe,
+// whatever the mode: nothing can be sent.
+func (m *LiveMysql) FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error) {
+	conn, err := m.db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("set super_read_only: %w", err)
+		return internalmysql.FenceOutcome{Kind: internalmysql.FenceProbeFailed}, fmt.Errorf("set super_read_only: pin connection: %w", err)
 	}
-	return nil
+	defer conn.Close()
+	out, err := internalmysql.FenceSuperReadOnly(ctx, conn, mode)
+	if err != nil {
+		return out, fmt.Errorf("set super_read_only: %w", err)
+	}
+	return out, nil
 }
 
 func (m *LiveMysql) ClearSuperReadOnly(ctx context.Context) error {

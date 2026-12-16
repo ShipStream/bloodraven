@@ -746,7 +746,7 @@ func (m *fenceCounter) IsSuperReadOnly(context.Context) (bool, error) {
 	return m.superReadOnly, nil
 }
 
-func (m *fenceCounter) SetSuperReadOnly(context.Context) error {
+func (m *fenceCounter) rawSet(context.Context) error {
 	m.mu.Lock()
 	m.readOnly, m.superReadOnly = true, true
 	m.mu.Unlock()
@@ -1074,7 +1074,7 @@ func TestKillExceptionHoldsOnlyUnderItsPublication(t *testing.T) {
 	}
 }
 
-// hookMysql runs onSet inside SetSuperReadOnly, before it returns: the
+// hookMysql runs onSet inside its fence write, before it returns: the
 // write's answer is delayed while the operator withdraws the demotion and
 // publishes a new one.
 type hookMysql struct {
@@ -1090,11 +1090,11 @@ func (m *hookMysql) IsSuperReadOnly(ctx context.Context) (bool, error) {
 	return m.netMysql.IsSuperReadOnly(ctx)
 }
 
-func (m *hookMysql) SetSuperReadOnly(ctx context.Context) error {
+func (m *hookMysql) rawSet(ctx context.Context) error {
 	if m.onSet != nil {
 		m.onSet()
 	}
-	return m.netMysql.SetSuperReadOnly(ctx)
+	return m.netMysql.rawSet(ctx)
 }
 
 // hookKiller runs onKill inside the kill.

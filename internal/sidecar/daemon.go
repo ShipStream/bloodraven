@@ -146,6 +146,12 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 		fm.WithKiller(opts.killer)
 	}
 	srv.SetFencing(fm)
+	if keyringAgent != nil {
+		// The sidecar's own master key rotations (the bootstrap, the
+		// legacy rotate request) wait while a fence is owed, and report
+		// themselves to the monitor.
+		keyringAgent.WithFenceState(fm)
+	}
 
 	// Run the HTTP server, fencing monitor, and the optional archiver
 	// and keyring agent concurrently. The HTTP server failing cancels
@@ -174,11 +180,21 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 	// is bounded, so a hung mysqld cannot hold startup here. If it could
 	// not settle, the monitor finishes it once MySQL answers.
 	if !srv.RunSafetyNet(ctx, cfg) {
-		if srv.SafetyNetConnRefused() {
+		deferred, out := srv.SafetyNetDeferred()
+		switch {
+		case deferred:
+			fm.ArmSafetyNetDeferred(out)
+		case srv.SafetyNetConnRefused():
 			fm.ArmSafetyNetBooting()
-		} else {
+		default:
 			fm.ArmSafetyNet()
 		}
+	}
+	if srv.StartupGraceWithheld() {
+		// The server read writable and its startup fence did not land:
+		// the lease grace would keep it unfenced past the lease the
+		// operator counts, so the fence rules apply from the start.
+		fm.WithholdStartupGrace()
 	}
 
 	// The lease runs from here for the monitor and its watchdog alike;

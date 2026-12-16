@@ -47,9 +47,10 @@ func TestGenerateTrial_PodFaultsOnlyAdd(t *testing.T) {
 					relayRenewed++
 				}
 				continue
-			case OpBreakPinnedSession:
+			case OpBreakPinnedSession, OpSidecarRotation, OpSidecarRotationHeal:
 				// Drawn from a stream of their own, after the pod faults
-				// existed (TestGenerateTrial_SessionFaultsOnlyAdd).
+				// existed (TestGenerateTrial_SessionFaultsOnlyAdd,
+				// TestGenerateTrial_SidecarRotationFaultsOnlyAdd).
 				continue
 			}
 			kept = append(kept, op)

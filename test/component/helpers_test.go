@@ -1137,7 +1137,11 @@ func (m *mockSidecarMySQL) IsSuperReadOnly(_ context.Context) (bool, error) {
 	return m.superReadOnly, nil
 }
 
-func (m *mockSidecarMySQL) SetSuperReadOnly(_ context.Context) error {
+func (m *mockSidecarMySQL) FenceSuperReadOnly(ctx context.Context, mode mysql.FenceMode) (mysql.FenceOutcome, error) {
+	return mysql.RunFence(ctx, sidecarFenceSession{readOnly: m.IsReadOnly, superReadOnly: m.IsSuperReadOnly, raise: m.raiseSuperReadOnly}, mode)
+}
+
+func (m *mockSidecarMySQL) raiseSuperReadOnly(_ context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.superReadOnly = true

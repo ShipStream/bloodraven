@@ -235,8 +235,8 @@ func TestFenceSuperReadOnlyReadBack(t *testing.T) {
 			return nil
 		}
 		out, err := runFenceOn(t, s, FenceRequired)
-		if out.Kind != FenceRaised || err != nil {
-			t.Fatalf("outcome = %+v, %v", out, err)
+		if out.Kind != FenceRaised || err != nil || out.WriteErr == nil {
+			t.Fatalf("outcome = %+v, %v: want raised, with the write's error kept", out, err)
 		}
 	})
 	t.Run("error and not landed", func(t *testing.T) {
@@ -263,7 +263,7 @@ func TestFenceSuperReadOnlyReadBack(t *testing.T) {
 			return nil
 		}
 		out, err := runFenceOn(t, s, FenceRequired)
-		if out.Kind != FenceRaised || err != nil {
+		if out.Kind != FenceRaised || err != nil || out.WriteErr != nil {
 			t.Fatalf("outcome = %+v, %v: the server acknowledged the SET", out, err)
 		}
 	})

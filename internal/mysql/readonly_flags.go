@@ -299,6 +299,10 @@ type FenceOutcome struct {
 	RotationSessions []uint64
 	// Sent: SET GLOBAL super_read_only = ON was sent.
 	Sent bool
+	// WriteErr is the error the write returned although the fence was
+	// read back ON afterwards (Raised): its answer was lost, so the
+	// connection that carried it may be gone too. Nil otherwise.
+	WriteErr error
 }
 
 // Fenced reports whether super_read_only is known to be ON.
@@ -385,7 +389,7 @@ func RunFence(ctx context.Context, s FenceSession, mode FenceMode) (FenceOutcome
 		on, readErr := s.ReadSuperReadOnly(ctx)
 		if raisedConfirmed(setErr, on, readErr) {
 			out.Kind = FenceRaised
-			out.SuperReadOnly = true
+			out.WriteErr = setErr
 			return out, nil
 		}
 		out.Kind = FenceProbeFailed
@@ -421,6 +425,7 @@ func RunFence(ctx context.Context, s FenceSession, mode FenceMode) (FenceOutcome
 	after, readErr := s.ReadFenceState(ctx)
 	if readErr == nil && after.SuperReadOnly {
 		out.Kind = FenceRaised
+		out.WriteErr = setErr
 		return out, nil
 	}
 	if isLockWaitTimeout(setErr) {

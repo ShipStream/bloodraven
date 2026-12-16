@@ -27,6 +27,9 @@ type Server struct {
 	keyring              *KeyringAgent
 	fencing              *FencingMonitor
 	safetyNetConnRefused bool
+	// safetyNetFence is the outcome of the last RunSafetyNet's initial
+	// fence.
+	safetyNetFence mysql.FenceOutcome
 }
 
 // NewServer creates a new sidecar HTTP server.
@@ -210,6 +213,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status.SelfFenced = s.fencing != nil && s.fencing.IsFenced()
+	status.RotationInFlight = s.fencing != nil && s.fencing.RotationInFlight()
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(status)
@@ -340,8 +344,27 @@ func (s *Server) SafetyNetConnRefused() bool {
 	return s.safetyNetConnRefused
 }
 
+// SafetyNetDeferred reports whether the last RunSafetyNet did not fence
+// because the server reads read_only=ON and runs a master key rotation,
+// and that fence's outcome. The caller arms the monitor's deferred safety
+// net with it (FencingMonitor.ArmSafetyNetDeferred).
+func (s *Server) SafetyNetDeferred() (bool, mysql.FenceOutcome) {
+	return s.safetyNetFence.Kind == mysql.FenceDeferredRotation, s.safetyNetFence
+}
+
+// StartupGraceWithheld reports whether the last RunSafetyNet read the
+// server writable (read_only=OFF) and could not confirm its fence. The
+// monitor must then grant no startup lease grace
+// (FencingMonitor.WithholdStartupGrace): the grace is safe only on a
+// fenced server.
+func (s *Server) StartupGraceWithheld() bool {
+	out := s.safetyNetFence
+	return out.Probed && !out.ReadOnly && !out.Fenced()
+}
+
 func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	s.safetyNetConnRefused = false
+	s.safetyNetFence = mysql.FenceOutcome{}
 	if cfg.MySite == "" || cfg.PodNamespace == "" || cfg.FailoverGroup == "" || cfg.BloodravenAddress == "" {
 		s.logger.Info("safety net skipped: required identity not configured",
 			"site", cfg.MySite, "namespace", cfg.PodNamespace,
@@ -350,16 +373,26 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	}
 
 	// Fence immediately — prevent any writes until we confirm our role.
+	// Precautionary: a read-only server that runs a master key rotation
+	// gets no write, which would wait behind the rotation and stall the
+	// replica's applier; the monitor's deferred safety net raises the
+	// fence once the rotation ends. A writable server always gets the
+	// write, bounded by the server's 2s lock wait.
 	fenceCtx, cancelFence := context.WithTimeout(ctx, SafetyNetMySQLTimeout)
-	err := s.mysql.SetSuperReadOnly(fenceCtx)
+	out, err := s.mysql.FenceSuperReadOnly(fenceCtx, mysql.FencePrecautionary)
 	cancelFence()
-	fenced := err == nil
-	if fenced {
+	s.safetyNetFence = out
+	fenced := out.Fenced()
+	switch {
+	case fenced:
 		s.logger.Info("safety net: set super_read_only=ON as precaution on startup")
-	} else {
+	case out.Kind == mysql.FenceDeferredRotation:
+		s.logger.Info("safety net: master key rotation running; super_read_only deferred",
+			"site", cfg.MySite, "sessions", out.RotationSessions)
+	default:
 		s.safetyNetConnRefused = errors.Is(err, syscall.ECONNREFUSED)
 		s.logger.Warn("safety net: could not set initial super_read_only; the fencing monitor will retry",
-			"error", err, "timeout", SafetyNetMySQLTimeout)
+			"error", err, "timeout", SafetyNetMySQLTimeout, "outcome", string(out.Kind), "readOnly", startupReadOnly(out))
 	}
 
 	answer, err := s.queryActiveSite(ctx, cfg)
@@ -432,6 +465,18 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 		s.fencing.ObserveWritable()
 	}
 	return true
+}
+
+// startupReadOnly is the read_only the startup fence read: "ON", "OFF",
+// or "unknown" when its probe failed.
+func startupReadOnly(out mysql.FenceOutcome) string {
+	switch {
+	case !out.Probed:
+		return "unknown"
+	case out.ReadOnly:
+		return "ON"
+	}
+	return "OFF"
 }
 
 // startupTiming is the fence timing the startup request reports: the

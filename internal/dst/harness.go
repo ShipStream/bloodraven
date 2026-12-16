@@ -1001,6 +1001,8 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.startGhost(op, poll)
 	case OpRotateKeyring, OpUnfenceFollower:
 		r.applyFollowerKeyOp(op)
+	case OpSidecarRotation, OpSidecarRotationHeal: // wrap-up P3
+		r.applySidecarRotationOp(op)
 	case OpRecover:
 		r.cluster.Recover(op.Site, op.Fenced, op.BootWritable)
 	case OpBootReplacement:

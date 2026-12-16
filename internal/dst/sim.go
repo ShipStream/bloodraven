@@ -280,6 +280,11 @@ type siteData struct {
 	innodbKeys      int
 	keyRotating     bool
 	rotationsStored int
+	// wrap-up P3: a rotation OpSidecarRotation holds until this poll
+	// (sidecar_rotation.go), and whether its K=1 partition is still in
+	// place.
+	rotationHeldUntil int
+	rotationCutOff    bool
 }
 
 // Cluster is the shared virtual MySQL cluster plus fault state. The operator

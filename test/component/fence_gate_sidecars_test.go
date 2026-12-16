@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
@@ -65,7 +66,11 @@ func (m *fakeMySQLD) IsSuperReadOnly(context.Context) (bool, error) {
 	return m.superReadOnly, nil
 }
 
-func (m *fakeMySQLD) SetSuperReadOnly(context.Context) error {
+func (m *fakeMySQLD) FenceSuperReadOnly(ctx context.Context, mode mysql.FenceMode) (mysql.FenceOutcome, error) {
+	return mysql.RunFence(ctx, sidecarFenceSession{readOnly: m.IsReadOnly, superReadOnly: m.IsSuperReadOnly, raise: m.raiseSuperReadOnly}, mode)
+}
+
+func (m *fakeMySQLD) raiseSuperReadOnly(context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.state(); err != nil {

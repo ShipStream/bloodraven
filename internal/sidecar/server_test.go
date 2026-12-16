@@ -52,7 +52,7 @@ func (m *mockMysqlQuerier) IsReadOnly(_ context.Context) (bool, error) {
 	return m.readOnly, nil
 }
 
-func (m *mockMysqlQuerier) SetSuperReadOnly(_ context.Context) error {
+func (m *mockMysqlQuerier) rawSet(_ context.Context) error {
 	m.setReadOnlyCalled = true
 	if m.setReadOnlyErr != nil {
 		return m.setReadOnlyErr

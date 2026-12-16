@@ -25,6 +25,11 @@ func TestGenerateTrial_SessionFaultsOnlyAdd(t *testing.T) {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
+			if isSidecarRotationOp(op) {
+				// Drawn from a stream of their own, after the session
+				// faults existed (TestGenerateTrial_SidecarRotationFaultsOnlyAdd).
+				continue
+			}
 			if op.Kind == OpBreakPinnedSession {
 				breaks++
 				if op.Site == tr.SiteNames[0] {

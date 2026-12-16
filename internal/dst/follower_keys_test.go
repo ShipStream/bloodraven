@@ -35,9 +35,10 @@ func TestGenerateTrial_FollowerKeyFaultsOnlyAdd(t *testing.T) {
 					t.Fatalf("seed %d: unfence outside its shape: %s", seed, op)
 				}
 				continue
-			case OpBreakPinnedSession:
+			case OpBreakPinnedSession, OpSidecarRotation, OpSidecarRotationHeal:
 				// Drawn from a stream of their own, after the follower
-				// key ops existed (TestGenerateTrial_SessionFaultsOnlyAdd).
+				// key ops existed (TestGenerateTrial_SessionFaultsOnlyAdd,
+				// TestGenerateTrial_SidecarRotationFaultsOnlyAdd).
 				continue
 			}
 			kept = append(kept, op)

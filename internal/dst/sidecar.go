@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
@@ -228,28 +229,18 @@ func (f *simFencer) IsSuperReadOnly(_ context.Context) (bool, error) {
 	return s.superReadOnly, nil
 }
 
-func (f *simFencer) SetSuperReadOnly(_ context.Context) error {
-	f.c.mu.Lock()
-	defer f.c.mu.Unlock()
-	s := f.c.byName[f.site]
-	if s.crashed {
-		f.c.eventBy(f.site, EvSidecarFence, "", "unreachable", ActorSidecar)
-		return errSidecarSiteDown
+// FenceSuperReadOnly is the sidecar's fence: production's decision
+// (mysql.RunFence) over the model's server (simFenceSession,
+// sidecar_rotation.go), so a trial exercises the same deferral behind a
+// master key rotation that a pod does.
+func (f *simFencer) FenceSuperReadOnly(ctx context.Context, mode mysql.FenceMode) (mysql.FenceOutcome, error) {
+	out, err := mysql.RunFence(ctx, simFenceSession{f}, mode)
+	if out.Kind == mysql.FenceDeferredRotation {
+		f.c.mu.Lock()
+		f.c.eventBy(f.site, EvSidecarFenceDeferred, mode.String(), "deferred", ActorSidecar)
+		f.c.mu.Unlock()
 	}
-	if f.c.failMuts[f.site] > 0 {
-		f.c.failMuts[f.site]--
-		f.c.eventBy(f.site, EvSidecarFence, "", "failed", ActorSidecar)
-		return errNotApplied
-	}
-	s.superReadOnly = true
-	s.readOnly = true // super_read_only=ON implies read_only=ON
-	if f.c.ambiguousMuts[f.site] > 0 {
-		f.c.ambiguousMuts[f.site]--
-		f.c.eventBy(f.site, EvSidecarFence, "", "ambiguous", ActorSidecar)
-		return errAmbiguous
-	}
-	f.c.eventBy(f.site, EvSidecarFence, "", "", ActorSidecar)
-	return nil
+	return out, err
 }
 
 var _ sidecar.SuperReadOnlyClearer = (*simFencer)(nil)
