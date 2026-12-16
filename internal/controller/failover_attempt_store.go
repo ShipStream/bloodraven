@@ -1,0 +1,579 @@
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/shipstream/bloodraven/api/v1beta1"
+)
+
+// The emergency promotion's attempt marker (plans/final.md §2.1, D2 = B):
+// the clears are sent only after a marker in phase `prepared` is durable in
+// at least one of two stores, so a promotion whose answer and confirmation
+// were both lost is found by the next poll, by a restarted operator or by
+// another leader, and resolved (emergency_attempt.go) before anything else
+// decides about the group. A marker in phase `intent` proves that no clear
+// was sent.
+//
+// The two stores are the group's own annotation (EmergencyPromotionAttemptAnnotation)
+// and a ConfigMap the group controls: a different resource, RBAC rule and
+// admission chain, so one being denied does not hold the promotion. Nothing
+// goes to status: a status outage (scenario 32) must not hold an emergency
+// failover.
+
+// AttemptPhase is an attempt marker's phase.
+type AttemptPhase string
+
+const (
+	// AttemptPhaseIntent: the marker was written before STOP REPLICA; no
+	// clear was sent.
+	AttemptPhaseIntent AttemptPhase = "intent"
+	// AttemptPhasePrepared: the marker holds the candidate's session and
+	// watermark; the clears may have been sent.
+	AttemptPhasePrepared AttemptPhase = "prepared"
+)
+
+// AttemptStoreKind names one of the two attempt stores.
+type AttemptStoreKind string
+
+const (
+	// AttemptStoreAnnotation is the group's EmergencyPromotionAttemptAnnotation.
+	AttemptStoreAnnotation AttemptStoreKind = "annotation"
+	// AttemptStoreConfigMap is the group's attempt ConfigMap.
+	AttemptStoreConfigMap AttemptStoreKind = "configMap"
+)
+
+// attemptStoreKinds are the stores in the order they are tried.
+var attemptStoreKinds = []AttemptStoreKind{AttemptStoreAnnotation, AttemptStoreConfigMap}
+
+const (
+	// emergencyAttemptVersion is the marker's schema version.
+	emergencyAttemptVersion = 1
+	// emergencyAttemptResource is the ResourceLabel value of the attempt
+	// ConfigMap.
+	emergencyAttemptResource = "emergency-attempt"
+	// emergencyAttemptDataKey is the attempt ConfigMap's data key.
+	emergencyAttemptDataKey = "attempt.json"
+	// attemptWriteBound bounds the wait for each phase's marker write,
+	// from the write's start. The relay-log drain (phase 1) and the binary
+	// log rotation (phase 2) usually hide it.
+	attemptWriteBound = 2 * time.Second
+	// attemptClearBudget is how long the clears may take after the
+	// leadership check: the check requires now+attemptClearBudget to fall
+	// before heldSince+RenewDeadline.
+	attemptClearBudget = 2 * time.Second
+)
+
+// EmergencyAttempt is the attempt marker, stored as JSON.
+type EmergencyAttempt struct {
+	V     int          `json:"v"`
+	ID    string       `json:"id"`
+	Phase AttemptPhase `json:"phase"`
+	// GroupUID is the incarnation of the group the attempt was made for.
+	GroupUID string `json:"groupUID"`
+	// PriorSequence and PriorEvent are the failover record the attempt
+	// was made against: a record numbered above it names a later event.
+	PriorSequence int64             `json:"priorSequence"`
+	PriorEvent    AttemptPriorEvent `json:"priorEvent"`
+	Candidate     AttemptCandidate  `json:"candidate"`
+	// AttemptAt is the attempt's time: the event time the failover is
+	// recorded with (so a commit retried after a crash is the same event)
+	// and where the cooldown counts from while it is unresolved.
+	AttemptAt time.Time `json:"attemptAt"`
+	// Members are the old primaries the gate proved.
+	Members []string `json:"members,omitempty"`
+	// LegacyPaths are the members proven on the legacy path, with the
+	// path (noteLegacyGrant).
+	LegacyPaths map[string]string `json:"legacyPaths,omitempty"`
+	// CandidateWasWritable: the candidate was writable already (a
+	// split-brain winner); the promotion grants no writes.
+	CandidateWasWritable bool `json:"candidateWasWritable,omitempty"`
+	// Watermark is the candidate's GTID_EXECUTED after RESET REPLICA ALL
+	// and before the clears (phase prepared), when WatermarkKnown. A set
+	// above 64 KiB is stored in the failover watermark ConfigMap and named
+	// by WatermarkRef instead.
+	Watermark      string `json:"watermark,omitempty"`
+	WatermarkRef   string `json:"watermarkRef,omitempty"`
+	WatermarkKnown bool   `json:"watermarkKnown"`
+	// LeaderIdentity is the operator process that made the attempt, for
+	// a person reading the marker.
+	LeaderIdentity string `json:"leaderIdentity,omitempty"`
+}
+
+// AttemptPriorEvent is the failover record an attempt was made against.
+type AttemptPriorEvent struct {
+	Time   time.Time `json:"time,omitzero"`
+	Target string    `json:"target,omitempty"`
+}
+
+// AttemptCandidate identifies the candidate and the session that sent the
+// clears: the server (ServerUUID), its incarnation (BootTime, Unix
+// seconds; 0 unknown) and the session (ConnID; 0 unknown).
+type AttemptCandidate struct {
+	Site        string `json:"site"`
+	DecisionPod string `json:"decisionPod,omitempty"`
+	Hostname    string `json:"hostname,omitempty"`
+	ServerUUID  string `json:"serverUUID,omitempty"`
+	BootTime    int64  `json:"bootTime,omitempty"`
+	ConnID      uint64 `json:"connID,omitempty"`
+}
+
+// event is the failover record the attempt becomes when it landed.
+func (a EmergencyAttempt) event() FailoverRecord {
+	return FailoverRecord{LastFailover: a.AttemptAt.UTC().Truncate(time.Second), LastFailoverTarget: a.Candidate.Site}
+}
+
+// newerAttempt reports whether a is newer than b, by (priorSequence,
+// attemptAt, id).
+func newerAttempt(a, b EmergencyAttempt) bool {
+	if a.PriorSequence != b.PriorSequence {
+		return a.PriorSequence > b.PriorSequence
+	}
+	if !a.AttemptAt.Equal(b.AttemptAt) {
+		return a.AttemptAt.After(b.AttemptAt)
+	}
+	return a.ID > b.ID
+}
+
+// maxStoredAttempts bounds the markers one store holds. Markers of
+// phase prepared that are not resolved are never dropped to make room;
+// intent markers are, oldest first.
+const maxStoredAttempts = 4
+
+// errAttemptStoreFull says a store holds maxStoredAttempts unresolved
+// prepared markers already.
+var errAttemptStoreFull = errors.New("the attempt store holds the maximum number of unresolved markers")
+
+// encodeEmergencyAttempts is the stored form of a store's markers: a JSON
+// array of versioned markers.
+func encodeEmergencyAttempts(as []EmergencyAttempt) (string, error) {
+	out := make([]EmergencyAttempt, len(as))
+	for i, a := range as {
+		if a.ID == "" || a.Candidate.Site == "" {
+			return "", errors.New("emergency attempt marker without an id or candidate")
+		}
+		a.V = emergencyAttemptVersion
+		out[i] = a
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return "", fmt.Errorf("encode emergency attempt markers: %w", err)
+	}
+	return string(b), nil
+}
+
+// decodeEmergencyAttempts parses a store's markers ("" holds none). A
+// marker of another schema version, or without an id, candidate or known
+// phase, makes the whole value an error: it proves nothing, and a writer
+// must not drop it by rewriting the list.
+func decodeEmergencyAttempts(raw string) ([]EmergencyAttempt, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var as []EmergencyAttempt
+	if err := json.Unmarshal([]byte(raw), &as); err != nil {
+		return nil, fmt.Errorf("parse emergency attempt markers: %w", err)
+	}
+	for _, a := range as {
+		if a.V != emergencyAttemptVersion {
+			return nil, fmt.Errorf("emergency attempt marker has schema version %d, this operator reads %d", a.V, emergencyAttemptVersion)
+		}
+		if a.ID == "" || a.Candidate.Site == "" {
+			return nil, errors.New("emergency attempt marker has no id or candidate")
+		}
+		switch a.Phase {
+		case AttemptPhaseIntent, AttemptPhasePrepared:
+		default:
+			return nil, fmt.Errorf("emergency attempt marker has unknown phase %q", a.Phase)
+		}
+	}
+	return as, nil
+}
+
+// upsertAttempt returns as with a in place of the marker of its id, or
+// added; intent markers of other ids are dropped, oldest first, to stay
+// within maxStoredAttempts.
+func upsertAttempt(as []EmergencyAttempt, a EmergencyAttempt) ([]EmergencyAttempt, error) {
+	out := make([]EmergencyAttempt, 0, len(as)+1)
+	for _, o := range as {
+		if o.ID != a.ID {
+			out = append(out, o)
+		}
+	}
+	out = append(out, a)
+	for len(out) > maxStoredAttempts {
+		drop := -1
+		for i, o := range out {
+			if o.ID != a.ID && o.Phase == AttemptPhaseIntent && (drop < 0 || newerAttempt(out[drop], o)) {
+				drop = i
+			}
+		}
+		if drop < 0 {
+			return nil, errAttemptStoreFull
+		}
+		out = append(out[:drop], out[drop+1:]...)
+	}
+	return out, nil
+}
+
+// withoutAttempt returns as without the marker id, and whether it held it.
+func withoutAttempt(as []EmergencyAttempt, id string) ([]EmergencyAttempt, bool) {
+	out := make([]EmergencyAttempt, 0, len(as))
+	found := false
+	for _, o := range as {
+		if o.ID == id {
+			found = true
+			continue
+		}
+		out = append(out, o)
+	}
+	return out, found
+}
+
+// emergencyAttemptID derives an attempt id. It is deterministic for its
+// inputs (the simulator's fake clock gives reproducible ids); the leader
+// identity and the time make it unique in production.
+func emergencyAttemptID(leader, candidate string, at time.Time, seq uint64) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%d", leader, candidate, at.UnixNano(), seq)))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// AttemptStore holds attempt markers in one or both stores. Every read is
+// uncached. Implemented in production by apiAttemptStore and in the
+// deterministic simulator by a model whose two stores fail independently.
+type AttemptStore interface {
+	// WriteAttempt makes a durable in the store kind, in place of the
+	// marker with its id or beside the others (upsertAttempt), as a
+	// create or an update conditioned on what it read. It returns nil
+	// only once the store acknowledged the write.
+	WriteAttempt(ctx context.Context, kind AttemptStoreKind, a EmergencyAttempt) error
+	// ReadAttempts returns the markers the store kind holds.
+	ReadAttempts(ctx context.Context, kind AttemptStoreKind) ([]EmergencyAttempt, error)
+	// DeleteAttempt removes the marker with id from the store kind,
+	// conditioned on what it read; the others stay. A store without it
+	// is left alone and nil is returned.
+	DeleteAttempt(ctx context.Context, kind AttemptStoreKind, id string) error
+}
+
+// attemptWatermarkStore is the optional part of an AttemptStore that keeps
+// a watermark too large for the marker (above 64 KiB) in the failover
+// watermark ConfigMap (failover_watermark_store.go).
+type attemptWatermarkStore interface {
+	// putAttemptWatermark stores a.Watermark and returns its reference.
+	putAttemptWatermark(ctx context.Context, a EmergencyAttempt) (string, error)
+	// getAttemptWatermark reads the set a.WatermarkRef names.
+	getAttemptWatermark(ctx context.Context, a EmergencyAttempt) (string, error)
+}
+
+// AttemptClearingRecorder is the optional part of a FailoverStateRecorder
+// that writes the failover record and removes the attempt marker with
+// attemptID from the group's annotation in the same patch (M22): a commit
+// that crashes leaves either both (the marker is then stale, step 1 of the
+// resolution) or neither.
+type AttemptClearingRecorder interface {
+	RecordFailoverStateClearingAttempt(ctx context.Context, rec FailoverRecord, attemptID string) error
+}
+
+// errAttemptStoreConflict says the attempt ConfigMap's name is taken by an
+// object the group does not control.
+var errAttemptStoreConflict = errors.New("a ConfigMap with the emergency attempt's name exists and is not the group's")
+
+// failoverAttemptObjectName is the name of the attempt ConfigMap of the
+// incarnation uid of the group named group: the group's name, then the
+// first failoverWatermarkNameDigits hex digits of SHA-256("<uid>/emergency-attempt").
+func failoverAttemptObjectName(group string, uid types.UID) string {
+	const suffix = "-emergency-attempt-"
+	id := sha256.Sum256([]byte(string(uid) + "/" + emergencyAttemptResource))
+	short := hex.EncodeToString(id[:])[:failoverWatermarkNameDigits]
+	const maxName = 253
+	if over := len(group) + len(suffix) + len(short) - maxName; over > 0 {
+		group = strings.TrimRight(group[:len(group)-over], "-.")
+	}
+	return group + suffix + short
+}
+
+// apiAttemptStore is the production AttemptStore over the API server.
+type apiAttemptStore struct {
+	client client.Client
+	reader client.Reader // uncached
+	nn     types.NamespacedName
+	uid    types.UID
+	// watermarks keeps an oversized watermark.
+	watermarks *failoverWatermarkStore
+}
+
+// NewAPIAttemptStore returns the attempt store of the incarnation uid of the
+// group nn: its annotation and its attempt ConfigMap. reader must be
+// uncached (nil: c).
+func NewAPIAttemptStore(c client.Client, reader client.Reader, nn types.NamespacedName, uid types.UID) AttemptStore {
+	if reader == nil {
+		reader = c
+	}
+	return &apiAttemptStore{client: c, reader: reader, nn: nn, uid: uid, watermarks: newFailoverWatermarkStore(c, reader)}
+}
+
+// readGroup reads the group uncached and refuses another incarnation.
+func (s *apiAttemptStore) readGroup(ctx context.Context) (*v1beta1.MysqlFailoverGroup, error) {
+	var fg v1beta1.MysqlFailoverGroup
+	if err := s.reader.Get(ctx, s.nn, &fg); err != nil {
+		return nil, err
+	}
+	if s.uid != "" && fg.UID != s.uid {
+		return nil, fmt.Errorf("%w: %s has UID %s, the attempt is of UID %s", errFailoverGroupReplaced, s.nn, fg.UID, s.uid)
+	}
+	return &fg, nil
+}
+
+func (s *apiAttemptStore) WriteAttempt(ctx context.Context, kind AttemptStoreKind, a EmergencyAttempt) error {
+	return s.mutate(ctx, kind, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) { return upsertAttempt(as, a) })
+}
+
+func (s *apiAttemptStore) DeleteAttempt(ctx context.Context, kind AttemptStoreKind, id string) error {
+	return s.mutate(ctx, kind, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) {
+		out, found := withoutAttempt(as, id)
+		if !found {
+			return as, nil
+		}
+		return out, nil
+	})
+}
+
+func (s *apiAttemptStore) ReadAttempts(ctx context.Context, kind AttemptStoreKind) ([]EmergencyAttempt, error) {
+	switch kind {
+	case AttemptStoreAnnotation:
+		fg, err := s.readGroup(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return decodeEmergencyAttempts(fg.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation])
+	case AttemptStoreConfigMap:
+		cm, err := s.readConfigMap(ctx)
+		if err != nil || cm == nil {
+			return nil, err
+		}
+		return decodeEmergencyAttempts(cm.Data[emergencyAttemptDataKey])
+	}
+	return nil, fmt.Errorf("unknown attempt store %q", kind)
+}
+
+// mutate applies fn to the markers the store kind holds and writes the
+// result when it differs, conditioned on what it read (a conflict re-reads
+// and retries). An empty result removes the annotation or deletes the
+// ConfigMap. A value that does not parse is never rewritten: the write
+// fails, so the other store is tried.
+func (s *apiAttemptStore) mutate(ctx context.Context, kind AttemptStoreKind, fn func([]EmergencyAttempt) ([]EmergencyAttempt, error)) error {
+	next := func(cur string) (string, bool, error) {
+		as, err := decodeEmergencyAttempts(cur)
+		if err != nil {
+			return "", false, err
+		}
+		out, err := fn(as)
+		if err != nil {
+			return "", false, err
+		}
+		if len(out) == 0 {
+			return "", cur != "", nil
+		}
+		raw, err := encodeEmergencyAttempts(out)
+		if err != nil {
+			return "", false, err
+		}
+		return raw, raw != cur, nil
+	}
+	switch kind {
+	case AttemptStoreAnnotation:
+		return s.patchAnnotation(ctx, next)
+	case AttemptStoreConfigMap:
+		return s.mutateConfigMap(ctx, next)
+	}
+	return fmt.Errorf("unknown attempt store %q", kind)
+}
+
+// patchAnnotation sets the annotation to what next returns for its current
+// value ("" absent; change=false: leave it), as a patch conditioned on the
+// resourceVersion read, retried on a conflict. A next value "" deletes it.
+func (s *apiAttemptStore) patchAnnotation(ctx context.Context, next func(cur string) (string, bool, error)) error {
+	var lastErr error
+	for attempt := 0; attempt < failoverStateConflictRetries; attempt++ {
+		fg, err := s.readGroup(ctx)
+		if err != nil {
+			return err
+		}
+		val, change, err := next(fg.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation])
+		if err != nil {
+			return fmt.Errorf("emergency attempt annotation of %s: %w", s.nn, err)
+		}
+		if !change {
+			return nil
+		}
+		base := fg.DeepCopy()
+		ann := make(map[string]string, len(fg.GetAnnotations())+1)
+		for k, v := range fg.GetAnnotations() {
+			ann[k] = v
+		}
+		if val == "" {
+			delete(ann, v1beta1.EmergencyPromotionAttemptAnnotation)
+		} else {
+			ann[v1beta1.EmergencyPromotionAttemptAnnotation] = val
+		}
+		fg.SetAnnotations(ann)
+		err = s.client.Patch(ctx, fg, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+		if apierrors.IsConflict(err) {
+			lastErr = err
+			continue
+		}
+		return err
+	}
+	return fmt.Errorf("emergency attempt annotation kept conflicting: %w", lastErr)
+}
+
+// attemptConfigMapLabels are the attempt ConfigMap's labels.
+func (s *apiAttemptStore) attemptConfigMapLabels() map[string]string {
+	labels := map[string]string{
+		v1beta1.ResourceLabel:         emergencyAttemptResource,
+		v1beta1.FailoverGroupUIDLabel: string(s.uid),
+	}
+	if len(s.nn.Name) <= 63 {
+		labels[v1beta1.FailoverGroupLabel] = s.nn.Name
+	}
+	return labels
+}
+
+// ours reports whether cm is the group's attempt ConfigMap.
+func (s *apiAttemptStore) ours(cm *corev1.ConfigMap) bool {
+	return controlledByGroup(cm, s.uid) && cm.Labels[v1beta1.ResourceLabel] == emergencyAttemptResource &&
+		cm.Labels[v1beta1.FailoverGroupUIDLabel] == string(s.uid)
+}
+
+func (s *apiAttemptStore) configMapKey() types.NamespacedName {
+	return types.NamespacedName{Namespace: s.nn.Namespace, Name: failoverAttemptObjectName(s.nn.Name, s.uid)}
+}
+
+// readConfigMap reads the attempt ConfigMap uncached: nil when there is
+// none. One with the name that the group does not control is an error
+// (errAttemptStoreConflict): it is neither read nor replaced.
+func (s *apiAttemptStore) readConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
+	key := s.configMapKey()
+	var cm corev1.ConfigMap
+	if err := s.reader.Get(ctx, key, &cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read emergency attempt ConfigMap %s: %w", key, err)
+	}
+	if !s.ours(&cm) {
+		return nil, fmt.Errorf("%w: %s", errAttemptStoreConflict, key)
+	}
+	return &cm, nil
+}
+
+// mutateConfigMap is patchAnnotation for the attempt ConfigMap: a create,
+// an update conditioned on the resourceVersion read, or a delete
+// conditioned on its UID and resourceVersion when no marker is left.
+func (s *apiAttemptStore) mutateConfigMap(ctx context.Context, next func(cur string) (string, bool, error)) error {
+	if s.uid == "" {
+		return fmt.Errorf("emergency attempt ConfigMap of %s: the group has no UID to own it", s.nn)
+	}
+	key := s.configMapKey()
+	var lastErr error
+	for attempt := 0; attempt < failoverStateConflictRetries; attempt++ {
+		cur, err := s.readConfigMap(ctx)
+		if err != nil {
+			return err
+		}
+		var raw string
+		if cur != nil {
+			raw = cur.Data[emergencyAttemptDataKey]
+		}
+		val, change, err := next(raw)
+		if err != nil {
+			return fmt.Errorf("emergency attempt ConfigMap %s: %w", key, err)
+		}
+		if !change {
+			return nil
+		}
+		switch {
+		case cur == nil:
+			controller, blockDeletion := true, true
+			err = s.client.Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: key.Namespace,
+					Name:      key.Name,
+					Labels:    s.attemptConfigMapLabels(),
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: v1beta1.GroupVersion.String(), Kind: "MysqlFailoverGroup", Name: s.nn.Name, UID: s.uid,
+						Controller: &controller, BlockOwnerDeletion: &blockDeletion,
+					}},
+				},
+				Data: map[string]string{emergencyAttemptDataKey: val},
+			})
+			if apierrors.IsAlreadyExists(err) {
+				lastErr = err
+				continue
+			}
+		case val == "":
+			uid, rv := cur.UID, cur.ResourceVersion
+			err = s.client.Delete(ctx, cur, client.Preconditions{UID: &uid, ResourceVersion: &rv})
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+		default:
+			cur.Data = map[string]string{emergencyAttemptDataKey: val}
+			err = s.client.Update(ctx, cur) // conditioned on cur's resourceVersion
+		}
+		if apierrors.IsConflict(err) {
+			lastErr = err
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("write emergency attempt ConfigMap %s: %w", key, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("emergency attempt ConfigMap kept conflicting: %w", lastErr)
+}
+
+// attemptWatermarkRecord is the record a watermark ConfigMap of the attempt
+// is written for: the event the attempt becomes when it landed, so the
+// record's own reference names the same object.
+func attemptWatermarkRecord(a EmergencyAttempt) FailoverRecord {
+	rec := a.event()
+	rec.PromotionGtidExecuted = a.Watermark
+	return rec
+}
+
+func (s *apiAttemptStore) putAttemptWatermark(ctx context.Context, a EmergencyAttempt) (string, error) {
+	fg, err := s.readGroup(ctx)
+	if err != nil {
+		return "", err
+	}
+	ref, err := s.watermarks.Put(ctx, fg, attemptWatermarkRecord(a))
+	if err != nil {
+		return "", err
+	}
+	return ref.String(), nil
+}
+
+func (s *apiAttemptStore) getAttemptWatermark(ctx context.Context, a EmergencyAttempt) (string, error) {
+	ref, err := parseFailoverWatermarkRef(a.WatermarkRef)
+	if err != nil {
+		return "", err
+	}
+	fg, err := s.readGroup(ctx)
+	if err != nil {
+		return "", err
+	}
+	return s.watermarks.Get(ctx, fg, ref)
+}

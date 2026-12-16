@@ -770,6 +770,10 @@ type TopologyManager struct {
 	desiredFailoverState *FailoverRecord
 	failoverStateDirty   bool
 
+	// attempt is the emergency promotion attempt marker state
+	// (emergency_attempt.go).
+	attempt attemptState
+
 	// failoverStateWriteMu serializes out-of-band writes so two concurrent
 	// flushes cannot reach the API server out of order. Never held with mu.
 	failoverStateWriteMu sync.Mutex
@@ -2219,7 +2223,7 @@ func (tm *TopologyManager) flushFailoverState(ctx context.Context, wait bool) {
 	// shutdown work.
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
 	defer cancel()
-	err := tm.failoverState.RecordFailoverState(writeCtx, write)
+	err := tm.writeFailoverRecord(writeCtx, write)
 	if errors.Is(err, errFailoverWatermarkTooLarge) {
 		// The rest of the record is written, with a reference that says a
 		// watermark exists. Retrying cannot store it, so the write is
@@ -2857,6 +2861,16 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	}
 	tm.mu.Unlock()
 
+	// Emergency promotion attempts whose outcome this process does not
+	// know (emergency_attempt.go, §2.4) are resolved before anything else
+	// decides about the group: a landed one is recorded (which moves the
+	// authority, so this poll stops at the authority check below and the
+	// decisions run again on the recorded failover), a provably failed one
+	// removed, and an unproven one keeps its candidate a possible writer.
+	if tm.resolveEmergencyAttempts(ctx) {
+		tm.armCrossSiteRetryFor(CrossSiteRetryPromotionUnobserved)
+	}
+
 	tm.reconcilePrimaryObservation(ctx)
 
 	// Apply per-site transitions (outside the lock).
@@ -2893,11 +2907,18 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	if tm.promotedSite != "" {
 		tm.reconcilePendingPromotionLocked()
 	}
+	adoptedUnrecorded, adoptedRecordedTarget := "", ""
 	if active := tm.activeSiteLocked(); active != "" && active != tm.lastActiveSite {
+		if tm.adoptionUnrecordedLocked(active) {
+			adoptedUnrecorded, adoptedRecordedTarget = active, tm.lastFailoverTarget
+		}
 		tm.nameActiveSiteLocked(active, false)
 	}
 	tm.noteLastPrimaryLocked()
 	tm.mu.Unlock()
+	if adoptedUnrecorded != "" {
+		tm.noteUnrecordedAdoption(adoptedUnrecorded, adoptedRecordedTarget)
+	}
 	// The holds this observation settles (operator_fence_hold.go): another
 	// site observed active, or a promotion that holds a fenced source and
 	// lapsed unobserved.
@@ -3079,8 +3100,16 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// emergency detection by more than one probe timeout.
 	auditChanged := tm.auditFollowerDivergence(ctx, siteRepl, replicaProbeFailed)
 
+	// While an emergency promotion attempt is unresolved its candidate may
+	// be the newest writer (emergency_attempt.go): nothing is repointed,
+	// recloned or steered to until the attempt resolves.
+	attemptUnresolved := len(tm.possibleWriterAttempts()) > 0
+
 	// Check if old primary recovery is needed.
-	recoveryChanged := tm.checkRecoveryWithConvergence(ctx, siteRepl, handledConvergence) || auditChanged
+	recoveryChanged := auditChanged
+	if !attemptUnresolved {
+		recoveryChanged = tm.checkRecoveryWithConvergence(ctx, siteRepl, handledConvergence) || recoveryChanged
+	}
 	// Compare the sites whose own-loss report rests on a witness with
 	// that witness again.
 	recoveryChanged = tm.reviewOwnLossReports(ctx) || recoveryChanged
@@ -3106,7 +3135,9 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// write) heals once the write is permitted again — without a fresh
 	// failover, and without replaying a target that a later promotion has
 	// already superseded.
-	tm.reconcileDNS(ctx)
+	if !attemptUnresolved {
+		tm.reconcileDNS(ctx)
+	}
 
 	// Give a clone that finished without this manager's check (it outlived
 	// the manager that issued it) its server_uuid verdict.
@@ -3127,7 +3158,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// Auto-clone any empty site even outside of split-brain (e.g. the
 	// sidecar fenced the empty site to read-only after a PVC wipe).
 	autoCloneStarted := false
-	if !recloneStarted && !tm.isBootstrapping() && !tm.isTopologyFrozen() && tm.bootstrap != nil && tm.bootstrapCfg.ReplUser != "" {
+	if !recloneStarted && !attemptUnresolved && !tm.isBootstrapping() && !tm.isTopologyFrozen() && tm.bootstrap != nil && tm.bootstrapCfg.ReplUser != "" {
 		tm.mu.RLock()
 		suppressed := tm.autoBootstrapSuppressed
 		phase := tm.bootstrapPhase
@@ -3942,6 +3973,14 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 	if awaitingPrimary {
 		return
 	}
+	// The candidate of an unresolved emergency promotion attempt is the
+	// newest authority this process knows of (emergency_attempt.go): a
+	// split brain keeps it and fences the rest, and no bootstrap or
+	// auto-clone runs, as after a recorded failover.
+	attemptCandidate, _ := tm.unresolvedAttemptAuthority()
+	if attemptCandidate != "" {
+		lastFailoverTarget = attemptCandidate
+	}
 
 	// In-place restore is mutating the cluster right now; every
 	// cross-site decision (promotion, fencing a "returning" primary,
@@ -3980,7 +4019,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 
 	// Detect split-brain requiring auto-bootstrap: one or more sites are
 	// empty (post-PVC-wipe or new site) or every site is empty (fresh deploy).
-	if action.SplitBrain && tm.bootstrap != nil && tm.bootstrapCfg.ReplUser != "" {
+	if action.SplitBrain && tm.bootstrap != nil && tm.bootstrapCfg.ReplUser != "" && attemptCandidate == "" {
 		tm.mu.RLock()
 		phase := tm.bootstrapPhase
 		suppressed := tm.autoBootstrapSuppressed
@@ -4011,7 +4050,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 	// active site, so a fresh deploy can also show every site read-only.
 	// Same bootstrap, same guards. retryFreshDeployBootstrap repeats this
 	// check between transitions.
-	if action.Reason == "NoPrimary" && tm.maybeStartFreshDeployBootstrap(ctx, lastFailoverTarget) {
+	if action.Reason == "NoPrimary" && attemptCandidate == "" && tm.maybeStartFreshDeployBootstrap(ctx, lastFailoverTarget) {
 		return
 	}
 
@@ -4149,9 +4188,20 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			lastFailover = tm.cooldownAnchor
 		}
 		tm.mu.RUnlock()
+		// An unresolved attempt counts as a failover at its attemptAt.
+		lastFailover = tm.attemptCooldownStart(lastFailover)
 		if promotedSite != "" {
 			tm.clearKeyringRotationBlockedDirty()
 			tm.armCrossSiteRetryFor(CrossSiteRetryPromotionUnobserved)
+			return
+		}
+		if promote == attemptCandidate || tm.unresolvedAttemptCandidate(promote) {
+			// Its earlier attempt may have landed: promoting it again
+			// would record a second failover for one promotion, and the
+			// resolution, not a new attempt, decides what it is.
+			tm.logger.Warn("promotion refused: an emergency promotion attempt to the candidate is unresolved",
+				"site", promote)
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryFailoverFailed, tm.clock.Now().Add(failoverRetryBackoff))
 			return
 		}
 		if !lastFailover.IsZero() && tm.clock.Since(lastFailover) < tm.failoverCooldown {
@@ -4339,7 +4389,11 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		if tm.fenceGateEnabled() {
 			publish = func() { tm.publishDemotion(members, candidate.name) }
 		}
-		promotionGtid, err := tm.failover.ExecuteWithOptions(ctx, candidate.mysql, oldPrimaryChecker, candidate.name,
+		// The attempt marker (emergency_attempt.go): durable before the
+		// clears, so a promotion whose answer is lost is resolved by the
+		// next poll of this or any later leader. nil without a store.
+		hooks, attemptRun := tm.newEmergencyAttempt(ctx, candidate.name, selfPod, members, &grant, &candidateWritable)
+		promotionGtid, err := tm.failover.executeEmergency(ctx, candidate.mysql, oldPrimaryChecker, candidate.name,
 			FailoverOptions{
 				OldPrimarySite:           oldPrimaryName,
 				OldPrimaries:             olds,
@@ -4364,7 +4418,22 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				WritableElsewhere: func(site string, fenced []string) string {
 					return tm.writableElsewhereText(site, fenced...)
 				},
-			})
+			}, hooks)
+		if err != nil {
+			// A refusal before the clears removes the marker, unless the
+			// marker itself was the reason: that one is reused.
+			tm.settleAttemptAfterRefusal(ctx, attemptRun, err)
+		}
+		if notDurable := (*AttemptMarkerNotDurableError)(nil); errors.As(err, &notDurable) {
+			tm.refuseAttemptNotDurable(attemptRun, notDurable)
+			return
+		}
+		if unproven := (*LeadershipUnprovenError)(nil); errors.As(err, &unproven) {
+			tm.logger.Error("emergency promotion held: leadership not provably valid",
+				"attempt", attemptRun.id(), "heldSince", unproven.HeldSince)
+			tm.armCrossSiteRetryForAfter(CrossSiteRetryFailoverFailed, tm.clock.Now().Add(failoverRetryBackoff))
+			return
+		}
 		if refusal := (*CandidateNotCaughtUpError)(nil); errors.As(err, &refusal) {
 			tm.recordCatchUpRefusal(refusal)
 			return
@@ -4393,7 +4462,8 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		if unconfirmed := (*PromotionUnconfirmedError)(nil); errors.As(err, &unconfirmed) {
 			tm.deploymentPromotionExecuted(candidate.name)
 			tm.logger.Error("promotion succeeded but writable confirmation failed; DNS not flipped",
-				"site", candidate.name, "error", unconfirmed.Err, "recorded", unconfirmed.ClearsAcknowledged)
+				"site", candidate.name, "error", unconfirmed.Err, "recorded", unconfirmed.ClearsAcknowledged,
+				"attempt", attemptRun.id())
 			if unconfirmed.ClearsAcknowledged {
 				// The server the promotion identified and gated
 				// acknowledged both clears; only the read that confirms
@@ -4404,21 +4474,17 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 				// last target while the candidate takes writes. Its pod
 				// was not confirmed, so the answers name none; DNS follows
 				// from the next poll that reads it writable (reconcileDNS).
-				if !candidateWritable {
-					tm.noteLegacyGrant(candidate.name, grant)
-				}
-				tm.recordFailover(ctx, tm.clock.Now(), candidate.name, promotionGtid)
-				tm.mu.Lock()
-				tm.splitBrainHeld = ""
-				tm.mu.Unlock()
-				metrics.FailoversTotal.WithLabelValues(candidate.name).Inc()
-				tm.resetCatchUpRefusals()
-				tm.clearDemotion()
-				if tm.EmergencyFailoverCallback != nil {
+				if tm.commitEmergencyPromotion(ctx, attemptRun, candidate.name, promotionGtid, candidateWritable, grant) &&
+					tm.EmergencyFailoverCallback != nil {
 					tm.EmergencyFailoverCallback(ctx, candidate.name, oldPrimaryName)
 				}
 				return
 			}
+			// The clears may have landed (one errored, or the candidate
+			// answered read-only or from another pod): the marker stays,
+			// its candidate is a possible writer, and the next poll
+			// resolves it before any other decision (§2.4).
+			tm.noteAttemptUnconfirmed(attemptRun, unconfirmed.Error())
 			// Nothing was recorded, and the demotion stays published. With
 			// the old primary still unreachable and the candidate read-only
 			// no state transition follows and the re-assert refuses, so the
@@ -4427,17 +4493,13 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			return
 		}
 		if err != nil {
+			if attemptRun.sentClears() {
+				tm.noteAttemptUnconfirmed(attemptRun, err.Error())
+			}
 			retryAt := tm.clock.Now().Add(failoverRetryBackoff)
 			tm.logger.Error("failover failed", "error", err, "retryAt", retryAt)
 			tm.armCrossSiteRetryForAfter(CrossSiteRetryFailoverFailed, retryAt)
 			return
-		}
-		tm.deploymentPromotionExecuted(candidate.name)
-		// The legacy label marks a grant past an old primary whose fence is
-		// unproven; a candidate that was writable already (a split-brain
-		// winner, whose losers the policy fenced) was granted nothing.
-		if !candidateWritable {
-			tm.noteLegacyGrant(candidate.name, grant)
 		}
 
 		// Promotion + writable confirmation both succeeded: the candidate
@@ -4448,17 +4510,12 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 		// fact that a promotion happened. The DNS flip below is then
 		// best-effort for state tracking — its failure is logged and the
 		// success-only DNSFlipCount metric is left unincremented, but the
-		// operator no longer forgets the promotion.
-		tm.recordFailover(ctx, tm.clock.Now(), candidate.name, promotionGtid)
-		tm.mu.Lock()
-		tm.splitBrainHeld = ""
-		tm.mu.Unlock()
-		metrics.FailoversTotal.WithLabelValues(candidate.name).Inc()
-		tm.resetCatchUpRefusals()
-		// The candidate is the active site now: rule #1 fences the old
-		// primaries from here on. Clear silently (this is a completed
-		// promotion, not a withdrawal without promotion).
-		tm.clearDemotion()
+		// operator no longer forgets the promotion. The commit also labels
+		// a legacy-path grant (a candidate that was writable already, a
+		// split-brain winner, was granted nothing) and clears the
+		// demotion: the candidate is the active site now and rule #1
+		// fences the old primaries from here on.
+		tm.commitEmergencyPromotion(ctx, attemptRun, candidate.name, promotionGtid, candidateWritable, grant)
 
 		if err := tm.applyDNS(ctx, candidate.name, candidate.lbIP); err != nil {
 			tm.logger.Error("DNS flip failed after successful promotion", "site", candidate.name, "error", err)
@@ -4587,6 +4644,10 @@ func (tm *TopologyManager) fenceReturningOldPrimary(ctx context.Context, action 
 	}
 	lastFailoverTarget := tm.lastFailoverTarget
 	tm.mu.RUnlock()
+	if candidate, _ := tm.unresolvedAttemptAuthority(); candidate != "" {
+		// The newest authority (emergency_attempt.go).
+		lastFailoverTarget = candidate
+	}
 	if !action.SplitBrain && writableCandidates < 2 {
 		return false
 	}
@@ -5496,6 +5557,9 @@ const (
 	CrossSiteRetryCatchUp             CrossSiteRetryReason = "catchUp"
 	CrossSiteRetryPrimaryObservation  CrossSiteRetryReason = "primaryObservation"
 	CrossSiteRetryClaimReleased       CrossSiteRetryReason = "claimReleased"
+	// CrossSiteRetryAttemptStore: an emergency promotion was held because
+	// its attempt marker was not durable [D2-a2]; retried the next poll.
+	CrossSiteRetryAttemptStore CrossSiteRetryReason = "attemptStore"
 )
 
 func (tm *TopologyManager) armCrossSiteRetryFor(reason CrossSiteRetryReason) {
@@ -6362,6 +6426,10 @@ func (tm *TopologyManager) maybeStartFreshDeployBootstrap(ctx context.Context, l
 func (tm *TopologyManager) retryFreshDeployBootstrap(ctx context.Context, action state.CrossSiteAction) {
 	if action.Reason != "NoPrimary" || tm.isTopologyFrozen() || tm.plannedClaimHeld() ||
 		tm.bootstrapBlocksCrossSite() || tm.isUpdating() {
+		return
+	}
+	if len(tm.possibleWriterAttempts()) > 0 {
+		// An unresolved emergency promotion attempt is history.
 		return
 	}
 	tm.mu.RLock()
@@ -7660,6 +7728,14 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 		named = true
 	}
 	if target == "" {
+		return false
+	}
+	// While an emergency promotion attempt is unresolved its candidate may
+	// hold writes the target lacks: no other site is lifted until the
+	// attempt resolves (emergency_attempt.go).
+	if candidate, _ := tm.unresolvedAttemptAuthority(); candidate != "" && candidate != target {
+		tm.logger.Debug("primary re-assert refused: an emergency promotion attempt is unresolved",
+			"site", target, "candidate", candidate)
 		return false
 	}
 	// A pending promotion is still being confirmed by

@@ -2359,6 +2359,28 @@ func setWedgedTopology(tm *TopologyManager, target string) {
 	tm.sites[1].state = state.StateReadOnly
 	tm.lastFailoverTarget = target
 	tm.mu.Unlock()
+	if target != "" {
+		fenceReassertPeers(tm, target)
+	}
+}
+
+// fenceReassertPeers gives every read-only mock but target's
+// super_read_only=1, as a replica the operator or its sidecar fenced
+// reads: the re-assert proves a peer read-only only with both flags
+// [D2-a3].
+func fenceReassertPeers(tm *TopologyManager, target string) {
+	for i := range tm.sites {
+		if tm.sites[i].name == target {
+			continue
+		}
+		if m, ok := tm.sites[i].mysql.(*mockMySQL); ok {
+			m.mu.Lock()
+			if m.readOnly {
+				m.superReadOnly = true
+			}
+			m.mu.Unlock()
+		}
+	}
 }
 
 func TestPrimaryReassert_RestoresFencedPromotedTarget(t *testing.T) {
@@ -2445,6 +2467,7 @@ func TestPrimaryReassert_LastActiveSiteWithoutFailoverHistory(t *testing.T) {
 	site1 := &mockMySQL{readOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10"}
 	tm, _, _ := newTestTopologyManager(site0, site1)
 	setWedgedTopology(tm, "")
+	fenceReassertPeers(tm, "dc1")
 	tm.mu.Lock()
 	tm.lastActiveSite = "dc1"
 	tm.mu.Unlock()
@@ -2470,6 +2493,7 @@ func TestPrimaryReassert_ObservedSiteLiftedFromFence(t *testing.T) {
 	site1 := &mockMySQL{readOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10", hostname: "mysql-dc2-a"}
 	tm, _, _ := newTestTopologyManager(site0, site1)
 	setWedgedTopology(tm, "")
+	fenceReassertPeers(tm, "dc1")
 	tm.mu.Lock()
 	tm.lastActiveSite = "dc1"
 	tm.lastPrimarySite, tm.lastPrimaryPod = "dc1", "mysql-dc1-a"
@@ -2497,6 +2521,7 @@ func TestPrimaryReassert_NamedSiteLiftedFromFence(t *testing.T) {
 	site1 := &mockMySQL{readOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10"}
 	tm, _, _ := newTestTopologyManager(site0, site1)
 	setWedgedTopology(tm, "")
+	fenceReassertPeers(tm, "dc1")
 	tm.mu.Lock()
 	tm.lastActiveSite, tm.lastActiveSiteNamed = "dc1", true
 	tm.mu.Unlock()

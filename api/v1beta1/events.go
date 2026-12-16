@@ -334,6 +334,45 @@ const (
 	EventMetadataVersionUnsupported = ReasonMetadataVersionUnsupported
 )
 
+// Events: Emergency promotion attempts. On: MysqlFailoverGroup.
+//
+// Before an emergency promotion clears the candidate's read-only flags it
+// writes an attempt marker (the `emergency-promotion-attempt` annotation,
+// or a ConfigMap when the annotation is refused). See [Failover](/docs/operations/failover).
+const (
+	// An emergency promotion attempt's outcome cannot be proven yet: the
+	// candidate is unreachable, a session of the attempt is still listed
+	// after a KILL, or a partial clear could not be fenced again. Until it
+	// resolves the candidate is treated as a possible writer: the re-assert
+	// of any other site is refused, and a failover to another site must
+	// fence it first. Rate-limited.
+	EventFailoverAttemptUnresolved = "FailoverAttemptUnresolved"
+	// An emergency promotion attempt was resolved; the message gives the
+	// outcome: `landed` (recorded as a failover), `notLanded` (the
+	// candidate is read-only with the recorded GTID set; the decision is
+	// retried), `notSent`, `superseded` (a clone replaced the candidate's
+	// data) or `stale`.
+	EventFailoverAttemptResolved = "FailoverAttemptResolved"
+	// The attempt marker could not be made durable in either store (the
+	// group's annotation or the attempt ConfigMap), or RBAC denies both
+	// writes in the namespace. Automatic emergency failover waits, with
+	// the candidate untouched or read-only with its replication reset,
+	// until a write succeeds. Restore the operator's `patch` on
+	// mysqlfailovergroups or its ConfigMap permissions. At most once per
+	// hour per group from the permission probe.
+	EventFailoverAttemptStoreUnavailable = "FailoverAttemptStoreUnavailable"
+	// The candidate of an unresolved attempt is read-only and holds a GTID
+	// set that neither equals nor contains the watermark the attempt
+	// recorded. The operator never resolves it automatically: compare the
+	// sets and decide which site holds the data.
+	EventFailoverAttemptDiverged = "FailoverAttemptDiverged"
+	// A poll adopted a single writable site that is neither the recorded
+	// failover target nor the candidate of an attempt: a promotion the
+	// operator did not make (by hand or by another tool). Nothing is
+	// recorded for it.
+	EventFailoverAdoptedUnrecorded = "FailoverAdoptedUnrecorded"
+)
+
 // Events: Planned failover. On: MysqlFailoverGroup.
 //
 // See [Planned failover](/docs/operations/planned-failover) for the phases,
