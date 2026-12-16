@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/shipstream/bloodraven/internal/auxreason"
 )
 
 // FenceProtocol is the version of the fencing protocol between sidecars and
@@ -292,35 +294,36 @@ const (
 )
 
 // Why the operator did not accept a report (ActiveSiteAnswer.RejectReason):
-// a bounded set, used as a metric label.
+// a bounded set, the values of internal/auxreason's catalog. Metric labels
+// are spelled with auxreason.Label, never with these.
 const (
 	// RejectNoReport: the request carried no report (a sidecar before
 	// protocol 2, or a request by hand).
-	RejectNoReport = "no-report"
+	RejectNoReport = string(auxreason.NoReport)
 	// RejectNoToken: no bearer token.
-	RejectNoToken = "no-token"
+	RejectNoToken = string(auxreason.NoToken)
 	// RejectMalformed: the token is not a JWT of the aux audience that has
 	// not expired, or the Authorization header is malformed.
-	RejectMalformed = "malformed"
+	RejectMalformed = string(auxreason.Malformed)
 	// RejectInvalid: the API server did not authenticate the token, or its
 	// identity is not a pod's ServiceAccount.
-	RejectInvalid = "invalid"
+	RejectInvalid = string(auxreason.Invalid)
 	// RejectWrongAudience: the API server authenticated the token for
 	// another audience.
-	RejectWrongAudience = "wrong-audience"
+	RejectWrongAudience = string(auxreason.WrongAudience)
 	// RejectPodMismatch: the token belongs to another pod than the report
 	// names, or to a pod that is not the group's (UID, labels, owner,
 	// ServiceAccount, projection).
-	RejectPodMismatch = "pod-mismatch"
+	RejectPodMismatch = string(auxreason.PodMismatch)
 	// RejectSiteMismatch: the token's pod belongs to another site than the
 	// report names.
-	RejectSiteMismatch = "site-mismatch"
+	RejectSiteMismatch = string(auxreason.SiteMismatch)
 	// RejectUnverifiable: the review failed (API error, timeout, the 1s
 	// bound): nothing is known about the token, and nothing is cached.
-	RejectUnverifiable = "unverifiable"
+	RejectUnverifiable = string(auxreason.Unverifiable)
 	// RejectRateLimited: the review was not attempted, its rate lane was
 	// exhausted.
-	RejectRateLimited = "rate-limited"
+	RejectRateLimited = string(auxreason.RateLimited)
 )
 
 // RejectReasons lists every RejectReason value.

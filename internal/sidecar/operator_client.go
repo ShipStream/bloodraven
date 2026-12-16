@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/auxreason"
 	"github.com/shipstream/bloodraven/internal/metrics"
 )
 
@@ -180,7 +181,7 @@ func (c *operatorClient) noteAnswer(a ActiveSiteAnswer, operator string) {
 		if reason == "" {
 			reason = RejectInvalid
 		}
-		metrics.SidecarOperatorReportRejectedTotal.WithLabelValues(reason).Inc()
+		metrics.SidecarOperatorReportRejectedTotal.WithLabelValues(string(auxreason.Label(reason))).Inc()
 	}
 	now := c.now()
 	r := c.rec

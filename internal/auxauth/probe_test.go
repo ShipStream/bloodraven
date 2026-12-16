@@ -109,7 +109,7 @@ func TestProbe_FailuresAndRecovery(t *testing.T) {
 			if check, _ := p.Round(context.Background()); check != "" {
 				t.Fatalf("healthy round failed the %s check", check)
 			}
-			if testutil.ToFloat64(metrics.AuxAuthReady) != 1 {
+			if testutil.ToFloat64(metrics.AuxAuthReady.WithLabelValues()) != 1 {
 				t.Fatal("ready is not 1 after a passing round")
 			}
 			if tc.mutate != nil {
@@ -120,7 +120,7 @@ func TestProbe_FailuresAndRecovery(t *testing.T) {
 			if check != tc.check || !strings.Contains(reason, tc.reason) {
 				t.Fatalf("round failed %q: %q, want %q containing %q", check, reason, tc.check, tc.reason)
 			}
-			if testutil.ToFloat64(metrics.AuxAuthReady) != 0 {
+			if testutil.ToFloat64(metrics.AuxAuthReady.WithLabelValues()) != 0 {
 				t.Fatal("ready is not 0 after a failing round")
 			}
 			if !strings.Contains(logs.String(), `level=ERROR msg="aux authentication unavailable" check=`+tc.check) {
@@ -132,7 +132,7 @@ func TestProbe_FailuresAndRecovery(t *testing.T) {
 			if check, _ := p.Round(context.Background()); check != "" {
 				t.Fatalf("recovered round failed the %s check", check)
 			}
-			if testutil.ToFloat64(metrics.AuxAuthReady) != 1 {
+			if testutil.ToFloat64(metrics.AuxAuthReady.WithLabelValues()) != 1 {
 				t.Fatal("ready is not 1 after recovery")
 			}
 			if n := strings.Count(logs.String(), `msg="aux authentication available"`); n != 2 {
@@ -184,13 +184,13 @@ func TestProbe_BusyLaneIsInconclusive(t *testing.T) {
 	v := NewVerifier(Config{Now: func() time.Time { return testNow }})
 	for v.TakeReserved() {
 	}
-	metrics.AuxAuthReady.Set(1)
+	metrics.AuxAuthReady.WithLabelValues().Set(1)
 	p := &Probe{SSAR: cs.AuthorizationV1().SelfSubjectAccessReviews(), Reviews: cs.AuthenticationV1().TokenReviews(),
 		TokenFile: tokenFile, Verifier: v, Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
 	if check, reason := p.Round(context.Background()); check != "" || reason == "" {
 		t.Fatalf("round %q %q, want inconclusive", check, reason)
 	}
-	if testutil.ToFloat64(metrics.AuxAuthReady) != 1 {
+	if testutil.ToFloat64(metrics.AuxAuthReady.WithLabelValues()) != 1 {
 		t.Fatal("an inconclusive round changed the gauge")
 	}
 }

@@ -3099,7 +3099,7 @@ func (tm *TopologyManager) NoteLegacyEvidence(ev LegacyEvidence) {
 	switch {
 	case ev.Evidence:
 		if !h.fence.legacyInMemory {
-			h.logger.Warn("fence gate: legacy sidecar evidence; emergency failovers take the labelled legacy path until the group settles")
+			h.logger.Warn("fence gate: legacy sidecar evidence; emergency failovers take the labelled legacy path until the group settles", "fg", h.cfg.Name)
 		}
 		h.fence.legacyInMemory = true
 	case ev.Settled:

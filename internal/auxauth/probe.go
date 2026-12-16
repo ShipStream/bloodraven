@@ -179,7 +179,7 @@ func (p *Probe) record(ctx context.Context, check, reason string) {
 	p.failing, p.reported = check != "", true
 	p.mu.Unlock()
 	if check == "" {
-		metrics.AuxAuthReady.Set(1)
+		metrics.AuxAuthReady.WithLabelValues().Set(1)
 		if was || !reported {
 			logger.Info("aux authentication available")
 		}
@@ -188,7 +188,7 @@ func (p *Probe) record(ctx context.Context, check, reason string) {
 		p.mu.Unlock()
 		return
 	}
-	metrics.AuxAuthReady.Set(0)
+	metrics.AuxAuthReady.WithLabelValues().Set(0)
 	logger.Error("aux authentication unavailable", "check", check, "reason", reason)
 	p.raiseEvents(ctx, check, reason)
 }

@@ -2102,8 +2102,12 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 		// so it does not account for a clear the answer would start: an
 		// unaccepted answer never clears a fence (plans/final.md §1.6). A
 		// lone primary left fenced is lifted by the operator's re-assert.
+		reason := ""
+		if st := f.OperatorReport(); st != nil {
+			reason = st.RejectReason
+		}
 		f.logger.Info("safety net: the operator did not accept this sidecar's report; staying fenced",
-			"site", f.mySite)
+			"site", f.mySite, "reason", reason)
 		confirmsSite = false
 	}
 	if confirmsSite && !PodMatches(f.operatorActivePod, f.pod) {

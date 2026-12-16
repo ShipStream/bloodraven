@@ -9,6 +9,28 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
+  # The capability probe failing pages after 5 minutes; a standby replica
+  # exports no series and never fires.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_aux_auth_ready{pod="op-a"}'
+        values: '1x2 0x10 1x5'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BloodravenAuxAuthenticationUnavailable
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: BloodravenAuxAuthenticationUnavailable
+        exp_alerts:
+          - exp_labels: {severity: critical, pod: op-a}
+            exp_annotations:
+              summary: Bloodraven cannot authenticate sidecar reports
+              description: "The operator's capability probe has failed for 5 minutes: it cannot review the sidecars' projected aux tokens. Reports from tokens it has not cached do not count as fence evidence, so once the caches go cold an emergency failover that needs sidecar evidence waits until this resolves. Check the operator's create permission on tokenreviews, the API server and the operator log line \"aux authentication unavailable\" (check, reason)."
+              runbook_url: https://bloodraven.dev/docs/configuration/security-model#authenticated-sidecar-reports
+      - eval_time: 15m
+        alertname: BloodravenAuxAuthenticationUnavailable
+        exp_alerts: []
+
   # A source left fenced pages per group after a minute, and keeps firing
   # across a leader change; it resolves once the source takes writes.
   - interval: 1m

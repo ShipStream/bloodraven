@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/auxreason"
 	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
@@ -538,18 +539,18 @@ func TestVerify_BoundedFromArrival(t *testing.T) {
 // once per pod and reason.
 func TestVerify_MetricsAndRejectionLog(t *testing.T) {
 	r := newRig(t)
-	ok := testutil.ToFloat64(metrics.AuxAuthTotal.WithLabelValues(resultAccepted, reasonOK))
-	mis := testutil.ToFloat64(metrics.AuxAuthTotal.WithLabelValues(resultAccepted, reasonRemoteMismatch))
+	ok := testutil.ToFloat64(metrics.AuxAuthTotal.WithLabelValues(resultAccepted, string(auxreason.OK)))
+	mis := testutil.ToFloat64(metrics.AuxAuthTotal.WithLabelValues(resultAccepted, string(auxreason.RemoteMismatch)))
 	rej := testutil.ToFloat64(metrics.AuxAuthTotal.WithLabelValues(resultRejected, sidecar.RejectPodMismatch))
 	wantResult(t, r.verify(report("dc1", "mysql-lion-dc1-a"), r.tokens["mysql-lion-dc1-a"], "10.244.1.5"), true, "")
 	wantResult(t, r.verify(report("dc1", "mysql-lion-dc1-a"), r.tokens["mysql-lion-dc1-a"], "100.64.0.1"), true, "")
 	for i := 0; i < 3; i++ {
 		r.verify(report("dc2", "mysql-lion-dc2-a"), r.tokens["mysql-lion-dc1-a"], "10.0.9.9")
 	}
-	if got := testutil.ToFloat64(metrics.AuxAuthTotal.WithLabelValues(resultAccepted, reasonOK)) - ok; got != 1 {
+	if got := testutil.ToFloat64(metrics.AuxAuthTotal.WithLabelValues(resultAccepted, string(auxreason.OK))) - ok; got != 1 {
 		t.Errorf("accepted/ok +%v, want +1", got)
 	}
-	if got := testutil.ToFloat64(metrics.AuxAuthTotal.WithLabelValues(resultAccepted, reasonRemoteMismatch)) - mis; got != 1 {
+	if got := testutil.ToFloat64(metrics.AuxAuthTotal.WithLabelValues(resultAccepted, string(auxreason.RemoteMismatch))) - mis; got != 1 {
 		t.Errorf("accepted/remote-mismatch +%v, want +1", got)
 	}
 	if got := testutil.ToFloat64(metrics.AuxAuthTotal.WithLabelValues(resultRejected, sidecar.RejectPodMismatch)) - rej; got != 3 {

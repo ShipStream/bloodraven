@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/auxreason"
 	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
@@ -65,10 +66,6 @@ const (
 const (
 	resultAccepted = "accepted"
 	resultRejected = "rejected"
-	reasonOK       = "ok"
-	// reasonRemoteMismatch: accepted, but not from an IP of the token's
-	// pod (SNAT, a mesh, a proxy). Observed, never rejected (§1.1).
-	reasonRemoteMismatch = "remote-mismatch"
 )
 
 // Request is one /active-site request as the operator's handler received
@@ -521,14 +518,14 @@ func findPod(pods []corev1.Pod, name string) *corev1.Pod {
 // report is counted, never logged: a runbook's curl is no event.
 func (v *Verifier) count(req Request, res Result, pods []corev1.Pod) {
 	if res.Accepted {
-		reason := reasonOK
+		reason := auxreason.OK
 		if p := findPod(pods, req.Report.Pod); p == nil || !podHasIP(p, req.Remote) {
-			reason = reasonRemoteMismatch
+			reason = auxreason.RemoteMismatch
 		}
-		metrics.AuxAuthTotal.WithLabelValues(resultAccepted, reason).Inc()
+		metrics.AuxAuthTotal.WithLabelValues(resultAccepted, string(reason)).Inc()
 		return
 	}
-	metrics.AuxAuthTotal.WithLabelValues(resultRejected, res.Reason).Inc()
+	metrics.AuxAuthTotal.WithLabelValues(resultRejected, string(auxreason.Label(res.Reason))).Inc()
 	if req.Report == nil {
 		return
 	}

@@ -32,11 +32,14 @@ var AuxTokenReviewDurationSeconds = prometheus.NewHistogram(prometheus.Histogram
 // passes (SelfSubjectAccessReview for tokenreviews, and a TokenReview of
 // the operator's own aux-audience token), 0 while it fails. While it is 0
 // and the token caches are cold, an emergency failover that needs sidecar
-// evidence waits.
-var AuxAuthReady = prometheus.NewGauge(prometheus.GaugeOpts{
+// evidence waits. Only the leader runs the probe: the series exists once
+// its first round has finished, so a standby replica (or a leader before
+// its first round) exports none rather than a 0 that would alert. Set it
+// with AuxAuthReady.WithLabelValues().
+var AuxAuthReady = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Name: "bloodraven_aux_auth_ready",
-	Help: "1 while the operator can authenticate sidecar reports (capability probe passes), 0 while it cannot.",
-})
+	Help: "1 while the operator can authenticate sidecar reports (capability probe passes), 0 while it cannot. Exported by the leader only, after its first probe round.",
+}, nil)
 
 // AuxAuthProbeDurationSeconds is the duration of each capability probe
 // round.
