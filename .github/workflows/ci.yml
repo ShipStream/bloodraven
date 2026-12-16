@@ -405,7 +405,7 @@ jobs:
             exit 1
           fi
       - name: Check chart CRD drift
-        # CLAUDE.md requires charts/bloodraven/crds/ to mirror
+        # AGENTS.md requires charts/bloodraven/crds/ to mirror
         # config/crd/bases/. The two paths are edited separately so drift
         # happens without tooling. This catches it at PR time rather than
         # during a broken install (AUDIT L5).
