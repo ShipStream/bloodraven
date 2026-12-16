@@ -33,7 +33,7 @@ func newActiveSiteHandler(runner *controller.TopologyManagerRunner, verifier rep
 		group := r.URL.Query().Get("group")
 		if ns == "" || group == "" {
 			rw.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(rw).Encode(map[string]string{"error": "namespace and group query parameters are required"})
+			_ = json.NewEncoder(rw).Encode(map[string]string{"error": "namespace and group query parameters are required"})
 			return
 		}
 		nn := types.NamespacedName{Namespace: ns, Name: group}
@@ -74,7 +74,7 @@ func newActiveSiteHandler(runner *controller.TopologyManagerRunner, verifier rep
 			return
 		}
 		answer.Namespace, answer.Group = ns, group
-		json.NewEncoder(rw).Encode(answer)
+		_ = json.NewEncoder(rw).Encode(answer)
 	})
 }
 
@@ -87,9 +87,9 @@ func writeNoActiveSiteManager(rw http.ResponseWriter, runner *controller.Topolog
 		// to a non-leader replica behind the aux Service.
 		rw.Header().Set("Connection", "close")
 		rw.WriteHeader(http.StatusServiceUnavailable)
-		json.NewEncoder(rw).Encode(map[string]string{"error": "no active topology managers"})
+		_ = json.NewEncoder(rw).Encode(map[string]string{"error": "no active topology managers"})
 		return
 	}
 	rw.WriteHeader(http.StatusNotFound)
-	json.NewEncoder(rw).Encode(map[string]string{"error": "failover group not found"})
+	_ = json.NewEncoder(rw).Encode(map[string]string{"error": "failover group not found"})
 }
