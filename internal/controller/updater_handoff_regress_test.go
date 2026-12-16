@@ -288,3 +288,16 @@ func TestWaitForCandidateGTIDs_CanceledContextReturnsErrorEvenWhenCaughtUp(t *te
 		})
 	}
 }
+
+// The handoff's pinned source session reaches the override.
+func (s *regressedSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}
+
+func (s *restartingSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}
+
+func (s *writableRegressedSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}

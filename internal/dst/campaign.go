@@ -107,6 +107,9 @@ func fingerprint(violations []Violation) string {
 			(v.Invariant == "AntiFlapStateLost" || v.Invariant == "CooldownViolated" || v.Invariant == "WedgedNoPrimary") {
 			key = v.Invariant + "(replacement)"
 		}
+		if v.Invariant == "WedgedNoPrimary" && strings.Contains(v.Detail, noHistoryWedgeMarker) {
+			key = "WedgedNoPrimary(noHistory)"
+		}
 		if v.Invariant == "DualWritableUnresolved" && strings.Contains(v.Detail, confirmedClaimMarker) {
 			key = "DualWritableUnresolved(confirmedClaim)"
 		}
@@ -128,6 +131,16 @@ func fingerprint(violations []Violation) string {
 			key = "OutcomeDishonest(rolledBackAfterClear)"
 		case v.Invariant == "OutcomeDishonest" && strings.Contains(v.Detail, rolledBackFencedSourceMarker):
 			key = "OutcomeDishonest(rolledBackFencedSource)"
+		}
+		// TwoWritersAtGrant is classed by the known shape at the grant
+		// (grants.go), so a sweep tells the shapes the operator's fixes
+		// close apart from the rest.
+		if v.Invariant == "TwoWritersAtGrant" {
+			for _, shape := range []string{grantShapeLegacyPossible, grantShapeRestartNoHistory} {
+				if strings.Contains(v.Detail, grantShapeMarker(shape)) {
+					key = "TwoWritersAtGrant(" + shape + ")"
+				}
+			}
 		}
 		set[key] = struct{}{}
 	}
@@ -228,7 +241,9 @@ func RunCampaign(cfg CampaignConfig, progress func(string)) CampaignResult {
 	res.Signatures = len(signatures)
 	for _, fp := range failureOrder {
 		f := failures[fp]
-		if cfg.ShrinkFailures {
+		// A stalled trial is not shrunk: every attempt that still stalls
+		// waits out the stall guard's bound.
+		if cfg.ShrinkFailures && fp != stalledInvariant {
 			progress("shrinking " + fp + " (seed " + fmt.Sprint(f.FirstSeed) + ")")
 			f.Repro, f.ReproViolations = ShrinkTrial(cfg.generate()(f.FirstSeed), fp)
 		} else {

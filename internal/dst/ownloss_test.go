@@ -44,7 +44,7 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 				}
 				continue
 			case OpFailedClone, OpSilentWitness, OpSilentWitnessHeal, OpTerminatePod, OpGhostPod, OpBootReplacement,
-				OpRotateKeyring, OpUnfenceFollower:
+				OpRotateKeyring, OpUnfenceFollower, OpBreakPinnedSession:
 				// Drawn from a stream of their own, after the regress
 				// faults existed
 				// (TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd,
@@ -278,14 +278,18 @@ func TestModel_RegressSite(t *testing.T) {
 	}
 }
 
-// Over the quick range the regress fault reaches the operator's whole
-// answer: sites reported as lacking their own transactions, reclones the
-// operator requested and the model applied, and no trial in which such a
-// site was made writable beside a readable holder (TestDST_Quick fails on
-// that too; here it is counted).
+// Over twice the quick range the regress fault reaches the operator's
+// whole answer: sites reported as lacking their own transactions, reclones
+// the operator requested and the model applied, and no trial in which such
+// a site was made writable beside a readable holder (TestDST_Quick fails
+// on that too; here it is counted). The trials whose sidecars hold no
+// operator lease run the fence gate's legacy path (D5), which promotes
+// only at the old primary's lease deadline: a regressed primary is back
+// before it, so those trials rarely fail over and reclone, and the range
+// is twice the quick one to keep the count of reclones.
 func TestSweep_RegressedSitesAreRecloned(t *testing.T) {
 	applied, reclones, reported := 0, 0, 0
-	for seed := uint64(1); seed <= 400; seed++ {
+	for seed := uint64(1); seed <= 800; seed++ {
 		tr := GenerateTrial(seed)
 		hasRegress := false
 		for _, op := range tr.Ops {
@@ -321,7 +325,7 @@ func TestSweep_RegressedSitesAreRecloned(t *testing.T) {
 		}
 	}
 	if applied < 20 {
-		t.Fatalf("regresses that lost own transactions: %d over 400 seeds, want at least 20", applied)
+		t.Fatalf("regresses that lost own transactions: %d over 800 seeds, want at least 20", applied)
 	}
 	if reclones < 10 {
 		t.Fatalf("reclones applied: %d (of %d regresses that lost own transactions), want at least 10", reclones, applied)

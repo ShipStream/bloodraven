@@ -44,6 +44,12 @@ func (s *simSession) open() error {
 	if s.broken {
 		return errSessionLost
 	}
+	if s.m.c.takePinBreak(s.m.s.name) {
+		// OpBreakPinnedSession: this statement finds the connection
+		// broken; the server is untouched.
+		s.broken = true
+		return errConnBroken
+	}
 	return nil
 }
 
@@ -61,7 +67,7 @@ func transportErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, errNotApplied) || errors.Is(err, errAmbiguous) || errors.Is(err, errSessionLost) ||
+	return errors.Is(err, errNotApplied) || errors.Is(err, errAmbiguous) || errors.Is(err, errSessionLost) || errors.Is(err, errConnBroken) ||
 		errors.Is(err, errOperatorDead) || strings.HasPrefix(err.Error(), "dial tcp ")
 }
 

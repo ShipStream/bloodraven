@@ -14,7 +14,7 @@ const scheduleGoldenBeforePodFaults = "cd763dc76dd09d9d8df67ae4017b32ea22cea3add
 // out, every seed's schedule is what it was before they existed.
 func TestGenerateTrial_PodFaultsOnlyAdd(t *testing.T) {
 	h := sha256.New()
-	terminated, boots, ghosts := 0, 0, 0
+	terminated, boots, ghosts, relayRenewed := 0, 0, 0, 0
 	for seed := uint64(1); seed <= 2000; seed++ {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
@@ -40,9 +40,16 @@ func TestGenerateTrial_PodFaultsOnlyAdd(t *testing.T) {
 				continue
 			case OpGhostPod:
 				ghosts++
-				if op.At < tr.WarmupPolls || op.At >= tr.HealAt || op.Site != tr.SiteNames[0] || op.N < 5 || op.N > 30 {
+				if op.At < tr.WarmupPolls || op.At >= tr.HealAt || op.Site != tr.SiteNames[0] || op.N < 5 || op.N > 30 || op.K < 0 || op.K > 10 {
 					t.Fatalf("seed %d: ghost pod outside its shape: %s", seed, op)
 				}
+				if op.K > 0 {
+					relayRenewed++
+				}
+				continue
+			case OpBreakPinnedSession:
+				// Drawn from a stream of their own, after the pod faults
+				// existed (TestGenerateTrial_SessionFaultsOnlyAdd).
 				continue
 			}
 			kept = append(kept, op)
@@ -53,9 +60,9 @@ func TestGenerateTrial_PodFaultsOnlyAdd(t *testing.T) {
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforePodFaults {
 		t.Fatalf("the pod faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforePodFaults)
 	}
-	if terminated < 300 || terminated > 500 || boots < terminated/2 || ghosts < 120 || ghosts > 280 {
-		t.Fatalf("pod faults over 2000 seeds: %d terminations (%d replacement boots), %d ghosts; want about one trial in five and one in ten",
-			terminated, boots, ghosts)
+	if terminated < 300 || terminated > 500 || boots < terminated/2 || ghosts < 120 || ghosts > 280 || relayRenewed < ghosts/4 || relayRenewed > 3*ghosts/4 {
+		t.Fatalf("pod faults over 2000 seeds: %d terminations (%d replacement boots), %d ghosts (%d relay-renewed); want about one trial in five and one in ten, half of the ghosts relay-renewed",
+			terminated, boots, ghosts, relayRenewed)
 	}
 }
 

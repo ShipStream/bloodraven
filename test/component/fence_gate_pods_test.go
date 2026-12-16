@@ -29,10 +29,19 @@ var gateTiming = sidecar.NewFenceTiming(20*time.Second, 5*time.Second, 1)
 // the gate on and no anti-flap cooldown.
 func newFenceGateHarness(t *testing.T) *testHarness {
 	t.Helper()
+	return newFenceGateHarnessPods(t, "mysql-dc1-a", "mysql-dc2-a", true)
+}
+
+// newFenceGateHarnessPods is newFenceGateHarness whose MySQL servers run in
+// the pods dc1Pod and dc2Pod (their @@hostname). A warm harness's gate
+// has run for an hour; a cold one starts with the harness, as after an
+// operator restart.
+func newFenceGateHarnessPods(t *testing.T, dc1Pod, dc2Pod string, warm bool) *testHarness {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	clk := clock.NewFakeClock(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
-	dc1 := &mockMySQL{readOnly: false}
-	dc2 := &mockMySQL{readOnly: true}
+	dc1 := &mockMySQL{readOnly: false, hostname: dc1Pod}
+	dc2 := &mockMySQL{readOnly: true, hostname: dc2Pod}
 	cfg := controller.TopologyConfig{
 		Name:              "lion",
 		Sites:             defaultTwoSiteConfig(),
@@ -52,6 +61,9 @@ func newFenceGateHarness(t *testing.T) *testHarness {
 	}
 	h.tm = controller.NewTopologyManagerWithClock(cfg, []mysql.Checker{dc1, dc2}, controller.NewFailoverControllerWithClock(logger, clk),
 		nil, nil, controller.BootstrapConfig{}, h.tainter, h.hub, h.dns, logger, clk)
+	if warm {
+		h.tm.SetFenceGateCoverageForTest(clk.Now().Add(-time.Hour))
+	}
 	h.pollN(2)
 	if got := h.tm.Status().ActiveSite; got != "dc1" {
 		t.Fatalf("active site %q before the fault, want dc1", got)
@@ -127,17 +139,18 @@ func TestFenceGatePods_PodGoneFailsOverAtDetection(t *testing.T) {
 func TestFenceGatePods_SidecarKillWakesTheFailover(t *testing.T) {
 	h := newFenceGateHarness(t)
 	h.dc1MySQL.setError(errDown)
-	for i := 0; i < 5 && h.demoted().Demote == ""; i++ {
+	for i := 0; i < 5 && len(h.demoted().Demotes) == 0; i++ {
 		h.tick()
 	}
 	a := h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateWritable, "", false)
-	if a.Demote != "dc1" || a.DemoteToken == "" {
+	site, token := soleDemotion(t, a)
+	if site != "dc1" || token == "" {
 		t.Fatalf("answer %+v does not demote dc1 with a token", a)
 	}
 	if h.dc2Granted() {
 		t.Fatal("dc2 promoted before dc1's fence was proven")
 	}
-	h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateKilled, a.DemoteToken, false)
+	h.ask("dc1", "mysql-dc1-a", sidecar.FenceStateKilled, token, false)
 	start := h.clock.Now()
 	if !h.tm.ServeFenceWakeForSim(context.Background()) {
 		t.Fatal("the proving report did not wake the failover")
@@ -157,12 +170,12 @@ func TestFenceGatePods_SidecarKillWakesTheFailover(t *testing.T) {
 // the publication, request timeout plus lease plus fence budget and slack,
 // 30s) lets the failover go ahead without its proof.
 func TestFenceGatePods_ReplacementPodDoesNotProveTheOldOne(t *testing.T) {
-	h := newFenceGateHarness(t)
+	h := newFenceGateHarnessPods(t, "mysql-dc1-old", "mysql-dc2-a", true)
 	h.dc1MySQL.setError(errDown)
 	var token string
 	for i := 0; i < 5 && token == ""; i++ {
 		h.tick()
-		token = h.demoted().DemoteToken
+		_, token = soleDemotion(t, h.demoted())
 	}
 	if token == "" {
 		t.Fatal("no demotion published after dc1 was lost")
@@ -219,14 +232,17 @@ func TestFenceGatePods_ReplacementPodDoesNotProveTheOldOne(t *testing.T) {
 	}
 }
 
-// A sidecar that predates protocol 3 (no pod) keeps the earlier rules: its
-// fence report proves the site's fence as before.
-func TestFenceGatePods_Protocol2SidecarKeepsTheSiteRule(t *testing.T) {
+// A sidecar that predates protocol 3 names no pod, so its fence report
+// cannot tell the old primary's pod from a replacement (#394): it proves
+// nothing, and the failover waits for the lease bound (protocol 2 was
+// never released).
+func TestFenceGatePods_Protocol2SidecarWaitsForTheLease(t *testing.T) {
 	h := newFenceGateHarness(t)
 	h.dc1MySQL.setError(errDown)
-	for i := 0; i < 5 && h.demoted().Demote == ""; i++ {
+	for i := 0; i < 5 && len(h.demoted().Demotes) == 0; i++ {
 		h.tick()
 	}
+	published := h.clock.Now()
 	h.clock.Advance(3 * time.Second)
 	h.tm.SidecarActiveSite(&sidecar.SidecarReport{
 		Site:           "dc1",
@@ -235,8 +251,19 @@ func TestFenceGatePods_Protocol2SidecarKeepsTheSiteRule(t *testing.T) {
 		Fence:          sidecar.FenceReport{State: sidecar.FenceStateFenced},
 	})
 	h.tick()
+	if h.dc2Granted() {
+		t.Fatal("dc2 promoted on a protocol 2 sidecar's site-keyed fence report")
+	}
+	bound := published.Add(gateTiming.RequestTimeout() + gateTiming.LeaseTimeout + gateTiming.FenceBudget() + 3*time.Second)
+	for i := 0; i < 30 && !h.dc2Granted(); i++ {
+		h.demoted()
+		h.tick()
+	}
 	if !h.dc2Granted() {
-		t.Fatal("dc2 not promoted on a protocol 2 sidecar's fence report")
+		t.Fatal("dc2 not promoted past the lease bound")
+	}
+	if h.clock.Now().Before(bound) {
+		t.Fatalf("dc2 promoted %s after the publication, before the lease bound", h.clock.Now().Sub(published))
 	}
 }
 
@@ -245,13 +272,13 @@ func TestFenceGatePods_Protocol2SidecarKeepsTheSiteRule(t *testing.T) {
 // is not acknowledged, even as the only known pod of the old site; the
 // lingering sidecar's next report, echoing the demotion's token, does.
 func TestFenceGatePods_InFlightTerminationReportDoesNotCount(t *testing.T) {
-	h := newFenceGateHarness(t)
+	h := newFenceGateHarnessPods(t, "mysql-dc1-b", "mysql-dc2-a", true)
 	h.demoted()
 	h.dc1MySQL.setError(errDown)
 	var token string
 	for i := 0; i < 6 && token == ""; i++ {
 		h.tick()
-		token = h.demoted().DemoteToken
+		_, token = soleDemotion(t, h.demoted())
 	}
 	if token == "" {
 		t.Fatal("no demotion published")
@@ -277,4 +304,19 @@ func TestFenceGatePods_InFlightTerminationReportDoesNotCount(t *testing.T) {
 	if !h.tm.ServeFenceWakeForSim(context.Background()) || !h.dc2Granted() {
 		t.Fatal("dc2 not promoted on the token-bound termination report")
 	}
+}
+
+// soleDemotion is the only member of an answer's demotion set, with its
+// token; "" when the set is empty. The operator publishes at most one
+// member here, so a larger set fails the test.
+func soleDemotion(t testing.TB, a sidecar.ActiveSiteAnswer) (site, token string) {
+	t.Helper()
+	switch len(a.Demotes) {
+	case 0:
+		return "", ""
+	case 1:
+		return a.Demotes[0].Site, a.Demotes[0].Token
+	}
+	t.Errorf("answer %+v demotes more than one site", a)
+	return "", ""
 }

@@ -7,10 +7,11 @@ import (
 	"testing"
 )
 
-// scheduleGoldenBeforeFollowerKeyFaults is scheduleGolden at the commit
-// before the follower key ops (rotateKeyring, unfenceFollower, issue #393)
-// were added.
-const scheduleGoldenBeforeFollowerKeyFaults = "52f9e6083c6c2cb288fd391bd7132cb045306a48e6073cc062393acc7ff1589b"
+// scheduleGoldenBeforeFollowerKeyFaults is scheduleGolden before the
+// follower key ops (rotateKeyring, unfenceFollower, issue #393) were added,
+// with the ghost pod's RelayRenewed draw (issue #394 item 6) in place and
+// the later session faults (breakPinnedSession) left out.
+const scheduleGoldenBeforeFollowerKeyFaults = "7159bb03bc6705c89fd5c0aa48400acd27228349ca125a743ed16b275a5b73a3"
 
 // The follower key ops come from a PRNG stream of their own: with them
 // taken out, every seed's schedule is what it was before they existed.
@@ -33,6 +34,10 @@ func TestGenerateTrial_FollowerKeyFaultsOnlyAdd(t *testing.T) {
 				if op.At < tr.WarmupPolls || op.At >= tr.HealAt || op.Site == "" {
 					t.Fatalf("seed %d: unfence outside its shape: %s", seed, op)
 				}
+				continue
+			case OpBreakPinnedSession:
+				// Drawn from a stream of their own, after the follower
+				// key ops existed (TestGenerateTrial_SessionFaultsOnlyAdd).
 				continue
 			}
 			kept = append(kept, op)

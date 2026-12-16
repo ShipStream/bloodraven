@@ -727,26 +727,24 @@ func TestPacedRollout_BadBuildHaltsTheFleetAcrossAnOperatorRestart(t *testing.T)
 }
 
 // A finding of the paced-rollout simulation (internal/dst, README "Paced
-// rollouts"; first seen as rollout seed 77), outside the pacing itself.
+// rollouts"; first seen as rollout seed 77), outside the pacing itself, and
+// fixed with #391.
 //
 // A Recreate roll replaces the pods of both sites at once. While they are
 // away the group has no primary and its status says so: status.activeSite
 // is empty. The operator that rolled them remembers which site was the
 // primary (lastActiveSite) and makes it writable again once mysqld is back
 // with the read_only=ON it boots with. An operator that restarts in
-// between (a second helm upgrade, an eviction, a change of leader) has
-// only the status to go by, and a group that never failed over has no
-// failover record either: it finds two read-only sites and no authority on
-// record, and elects nobody. The group stays without a primary until a
-// human acts (the documented needs-human state of the failover trials,
-// checkWedge: no history), and the rollout stays halted behind it: the
-// group's roll started and cannot complete.
+// between (a second helm upgrade, an eviction, a change of leader) has only
+// the status to go by, and a group that never failed over has no failover
+// record either. It used to find two read-only sites and no authority, and
+// leave the group without a primary for a human; it now has the last
+// unique primary status recorded (status.fenceGate.lastPrimary), which
+// NoPrimary never clears, and re-asserts it.
 //
-// The first case is the limitation; it fails when a restarted operator
-// re-asserts the primary, and README and rolloutSim.needsHuman then need
-// the same update. The second case is the control: without the restart the
-// same roll heals by itself.
-func TestKnownLimitationOperatorRestartDuringRecreateRollLeavesNoPrimary(t *testing.T) {
+// Both cases heal: the operator that keeps running, and the one that
+// restarts while the pods are away.
+func TestOperatorRestartDuringRecreateRollReassertsThePrimary(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		restart bool
@@ -767,10 +765,12 @@ func TestKnownLimitationOperatorRestartDuringRecreateRollLeavesNoPrimary(t *test
 			if fg := f.failoverGroup("lion"); fg.Status.LastFailover != nil {
 				t.Fatalf("lion has a failover record before the upgrade: %+v", fg.Status.LastFailover)
 			}
+			if fg := f.failoverGroup("lion"); fg.Status.FenceGate == nil || fg.Status.FenceGate.LastPrimary == nil || fg.Status.FenceGate.LastPrimary.Site != "dc1" {
+				t.Fatalf("lion's status.fenceGate.lastPrimary = %+v before the upgrade, want dc1", fg.Status.FenceGate)
+			}
 
 			f.mysqlDownOnRoll = true
 			f.upgrade(pacedSidecarAfter)
-			tiger := f.snapshot("tiger")
 			f.passUntil("lion's pods replaced and its status without an active site", func() bool {
 				return f.record("lion").Started() && f.failoverGroup("lion").Status.ActiveSite == ""
 			})
@@ -786,33 +786,16 @@ func TestKnownLimitationOperatorRestartDuringRecreateRollLeavesNoPrimary(t *test
 
 			lion := f.group("lion")
 			fg := f.failoverGroup("lion")
-			if !tc.restart {
-				if lion.mysql["dc1"].isReadOnly() || fg.Status.ActiveSite != "dc1" {
-					t.Fatalf("the operator that rolled lion did not make dc1 writable again: readOnly=%v status.activeSite=%q",
-						lion.mysql["dc1"].isReadOnly(), fg.Status.ActiveSite)
-				}
-				f.passUntil("both groups complete", func() bool {
-					return f.record("lion").Phase == v1beta1.RolloutPhaseComplete && f.record("tiger").Phase == v1beta1.RolloutPhaseComplete
-				})
-				return
+			if lion.mysql["dc1"].isReadOnly() || fg.Status.ActiveSite != "dc1" {
+				t.Fatalf("dc1 was not made writable again: readOnly=%v status.activeSite=%q",
+					lion.mysql["dc1"].isReadOnly(), fg.Status.ActiveSite)
 			}
-			if !lion.mysql["dc1"].isReadOnly() || !lion.mysql["dc2"].isReadOnly() {
-				t.Fatalf("lion has a writable site again (dc1 readOnly=%v, dc2 readOnly=%v): the limitation is gone; "+
-					"update this test, internal/dst/README.md and rolloutSim.needsHuman",
-					lion.mysql["dc1"].isReadOnly(), lion.mysql["dc2"].isReadOnly())
+			if !lion.mysql["dc2"].isReadOnly() {
+				t.Fatal("dc2 was made writable too")
 			}
-			if got := controller.DeploymentUnstableReason(fg); got != v1beta1.UnstableReasonNoPrimary || fg.Status.ActiveSite != "" {
-				t.Fatalf("lion: unstable=%q status.activeSite=%q, want NoPrimary and no active site", got, fg.Status.ActiveSite)
-			}
-			// The rollout is halted behind it, as behind any roll that
-			// started and cannot complete.
-			if rec := f.record("lion"); !rec.Started() || rec.StalledTime == nil {
-				t.Fatalf("lion's record is %+v, want its roll started and stalled", rec)
-			}
-			if rec := f.record("tiger"); rec.Phase != v1beta1.RolloutPhasePending || rec.Reason != "RolloutHalted" {
-				t.Fatalf("tiger's record is %+v, want Pending/RolloutHalted", rec)
-			}
-			f.requireUntouched("tiger", tiger, "behind the group without a primary")
+			f.passUntil("both groups complete", func() bool {
+				return f.record("lion").Phase == v1beta1.RolloutPhaseComplete && f.record("tiger").Phase == v1beta1.RolloutPhaseComplete
+			})
 		})
 	}
 }

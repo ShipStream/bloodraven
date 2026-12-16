@@ -47,7 +47,7 @@
 
 **Front:** The verbatim `msg` the operator logs when it restores writability on a fenced promoted primary
 
-**Back:** `re-asserting fenced promoted primary: no site is writable and the last failover target is GTID-complete; restoring writability`, at WARN, with fields `site` and `authority` (`lastFailoverTarget`, or `lastActiveSite` in a group that has never failed over).
+**Back:** `re-asserting fenced promoted primary: no site is writable and the last failover target is GTID-complete; restoring writability`, at WARN, with fields `site`, `authority` (`lastFailoverTarget`; `lastActiveSite` or `lastPrimary` in a group that has never failed over), `pod` and `podCheck`.
 
 ---
 

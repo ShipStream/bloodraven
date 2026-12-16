@@ -144,8 +144,8 @@ func principalNames(ps []managedPrincipal) []string {
 // transientSQLError distinguishes connectivity weather from a MySQL verdict.
 // It exists because an unplanned failover can land between the dial and the
 // exec: the group watch re-enqueues every tenant the moment ActiveSite moves,
-// which can be up to 30s before the promoted site is actually writable
-// (pendingPromotionActiveSiteTTL). DDL against that primary fails with 1290;
+// which can be up to 30s (longer with a pollInterval over 10s) before the
+// promoted site is actually writable (pendingPromotionTTL). DDL against that primary fails with 1290;
 // a connection killed mid-promotion surfaces as a driver/net error. Neither
 // is a fact about the CR, so neither may latch Phase=Failed — a healthy
 // tenant must not go red for every ordinary failover. The reconcile budget

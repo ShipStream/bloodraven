@@ -41,6 +41,12 @@ type identityMockMySQL struct {
 	afterReads int
 }
 
+// PinSession routes pinned sessions (the primary re-assert's) through the
+// mock's identity reads.
+func (m *identityMockMySQL) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(m), nil
+}
+
 func (m *identityMockMySQL) ReadGTIDSnapshot(context.Context) (mysql.GTIDSnapshot, error) {
 	m.mockMySQL.mu.Lock()
 	cloned := m.mockMySQL.cloneCalls > 0

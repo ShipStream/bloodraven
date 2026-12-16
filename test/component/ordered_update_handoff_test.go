@@ -27,6 +27,12 @@ const (
 // and 1-100 from then on.
 type commitsUntilFenced struct{ *mockMySQL }
 
+// PinSession routes the handoff's pinned source session through the
+// override.
+func (s commitsUntilFenced) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}
+
 func (s commitsUntilFenced) GetGtidExecuted(context.Context) (string, error) {
 	if s.isSuperReadOnly() {
 		return handoffFenced, nil

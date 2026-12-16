@@ -106,23 +106,52 @@ const (
 	// 30s (or its applier or receiver stopped short of it). Nothing was
 	// sent to the candidate. An old primary that was writable before the
 	// fence was unfenced and keeps serving; one that was already read-only
-	// stays fenced for the primary re-assert. The message names both sites,
+	// stays fenced for the primary re-assert. With several old primaries
+	// writable before the fence only the first, in the catch-up's order,
+	// gets its writes back: the others stay fenced beside it (`left fenced:
+	// it was writable, and old primary <site> got its writes back`) and keep
+	// what they committed, so compare them with it before any reclone.
+	// When that first one's release refused or failed, nobody gets writes
+	// back (`left fenced: it was writable, and so was old primary <site>,
+	// whose release did not unfence it`): neither is to be recloned before
+	// their transactions are compared. The message names both sites,
 	// the missing transaction count, what was done with the old primary and
 	// when the failover is tried again: consecutive refusals of the same
 	// pair back off from 10s to 2 minutes, unless the old primary stops
 	// answering. See [Catch-up with a reachable old
 	// primary](/docs/operations/failover#catch-up-with-a-reachable-old-primary).
 	EventPromotionRefusedCandidateBehind = "PromotionRefusedCandidateBehind"
-	// Emergency failover held back: the old primary did not answer the
-	// operator's fence, and its sidecar is not proven to have fenced it or
-	// killed its mysqld yet. The operator has told every sidecar that the
-	// old primary is being demoted, and promotes once its sidecar reports
-	// the fence or its operator lease has run out (sidecar.leaseTimeout plus
-	// about 10s after the first fence attempt; longer right after an
-	// operator restart). The message names both sites and what the failover
-	// waits for. See [Fencing an old primary the operator cannot
+	// Emergency failover held back: the fence of an old primary (a site
+	// that may still take writes) is not proven yet, whether or not the
+	// operator's own fence reached it. The operator has told every sidecar
+	// that the old primary is being demoted, and promotes once every pod of
+	// its site proves its fence, or once a peer sidecar vouches that its
+	// operator lease has run out (sidecar.leaseTimeout plus about 10s after
+	// the demotion; up to about 55s after an operator start). With no
+	// witness sidecar it waits. The message names both sites and what the
+	// failover waits for. See [Fencing an old primary the operator cannot
 	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
 	EventFailoverAwaitingOldPrimaryFence = "FailoverAwaitingOldPrimaryFence"
+	// Emergency failover promoted past an old primary without a lease
+	// proof: a pod of the group may still run a sidecar without the
+	// operator lease (v1.10.0 or older), so the gate could not prove the
+	// old primary fenced and promoted at the legacy deadline, or on its
+	// pods' evidence alone. One Event per promotion: the message names the
+	// candidate, every old primary promoted past this way and each one's
+	// path (`early` or `deadline`). Let the ordered update hand the primary off
+	// to a current sidecar; `bloodraven_fence_gate_legacy_primary` shows
+	// the exposure beforehand. See [Fencing an old primary the operator
+	// cannot reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
+	EventFailoverLegacyOldPrimaryUnproven = "FailoverLegacyOldPrimaryUnproven"
+	// A sidecar template update is held: before it writes a Deployment
+	// whose sidecar lease, check interval or peer list changes, the
+	// operator records the longest fence timing a sidecar may still run
+	// (status.fenceGate.sidecarTiming), and that status write failed. The
+	// Deployment keeps its template until the write succeeds on a later
+	// reconcile; the message carries the error. See [Fencing an old primary
+	// the operator cannot
+	// reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
+	EventSidecarFenceTimingRecordFailed = "SidecarFenceTimingRecordFailed"
 	// Emergency failover blocked: the old primary's sidecar reports that it
 	// had to fence its MySQL and could neither set super_read_only nor kill
 	// mysqld. Promoting would leave two writable primaries, so the failover

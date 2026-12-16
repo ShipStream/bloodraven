@@ -1042,6 +1042,144 @@ type MysqlFailoverGroupStatus struct {
 	// observation.
 	// +optional
 	Storage *StorageStatus `json:"storage,omitempty"`
+
+	// FenceGate is the operator's durable record for the emergency
+	// failover's fence gate and the primary re-assert: the last unique
+	// writable primary pod, the longest fence timing a sidecar of the group
+	// may still run, and the pods whose sidecar reported a fence failure.
+	// Durable: losing lastPrimary leaves a self-fenced primary for a human
+	// after an operator outage; losing sidecarTiming lets a restarted
+	// operator wait a shorter lease than a running sidecar holds; losing a
+	// fence failure lets a failover promote past a writable old primary.
+	// +optional
+	FenceGate *FenceGateStatus `json:"fenceGate,omitempty"`
+}
+
+// FenceGateStatus is status.fenceGate. Each field has one writer: the
+// topology status merge writes lastPrimary and unresolvedFenceFailures, the
+// group reconciler writes sidecarTiming.
+type FenceGateStatus struct {
+	// LastPrimary is the last pod the operator saw as the group's unique
+	// writable primary. NoPrimary never clears it. Written by the topology
+	// merge.
+	// +optional
+	LastPrimary *LastPrimaryPod `json:"lastPrimary,omitempty"`
+
+	// SidecarTiming is the longest fence timing, and the narrowest peer
+	// set, a sidecar of the group may still run. Written by the group
+	// reconciler only: raised before it writes a sidecar template that
+	// changes them and when a pod reports a longer timing, and lowered to
+	// the spec once every pod runs the current template and reported fence
+	// protocol 3 itself.
+	// +optional
+	SidecarTiming *SidecarFenceTimingRecord `json:"sidecarTiming,omitempty"`
+
+	// UnresolvedFenceFailures are pods whose sidecar reported that it could
+	// neither set super_read_only nor kill mysqld, with no later proof of
+	// the same pod. Each blocks every emergency promotion past its site.
+	// Written by the topology merge; cleared by a later proof of the pod, or
+	// by an administrator who confirmed the pod's mysqld is gone. At most 32
+	// are recorded; the operator keeps blocking on any it could not record.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	UnresolvedFenceFailures []PodFenceFailure `json:"unresolvedFenceFailures,omitempty"`
+}
+
+// LastPrimaryPod is the last pod the operator saw as the group's unique
+// writable primary.
+type LastPrimaryPod struct {
+	// Site is the primary's site.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Site string `json:"site"`
+
+	// Pod is the primary's pod (its MySQL @@hostname). Empty when the
+	// hostname did not name one pod.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	Pod string `json:"pod,omitempty"`
+
+	// ObservedAt is when the operator last saw that pod writable as the
+	// unique primary.
+	// +required
+	ObservedAt metav1.Time `json:"observedAt"`
+}
+
+// SidecarFenceTimingRecord is the fence timing ceiling: the longest lease
+// and peer check interval, and the most peers, any sidecar of the group
+// may still run with, and the sites every such sidecar pings.
+type SidecarFenceTimingRecord struct {
+	// LeaseTimeout is the longest operator lease a sidecar may run with.
+	// +required
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s') && duration(self) <= duration('10m')",message="fenceGate.sidecarTiming.leaseTimeout must be between 0s and 10m"
+	LeaseTimeout metav1.Duration `json:"leaseTimeout"`
+
+	// PeerCheckInterval is the longest peer check interval a sidecar may
+	// run with.
+	// +required
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s') && duration(self) <= duration('1m')",message="fenceGate.sidecarTiming.peerCheckInterval must be between 0s and 1m"
+	PeerCheckInterval metav1.Duration `json:"peerCheckInterval"`
+
+	// Peers is the most peer sidecars a sidecar may ping.
+	// +required
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=15
+	Peers int32 `json:"peers"`
+
+	// WitnessSites are the sites every sidecar template that may still run
+	// pings. Only their sidecars can vouch that an old primary's lease is
+	// no longer extended by a peer's attestation.
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	WitnessSites []string `json:"witnessSites,omitempty"`
+
+	// LegacyPossible is true while a pod of the group may still run a
+	// sidecar without the operator lease (v1.10.0 or older). While it is
+	// true the lease rule and the unheard-pod bound never prove an old
+	// primary fenced: an emergency failover past it is promoted on the
+	// labelled legacy path, on its pods' own evidence (early) or at the
+	// legacy deadline (unproven). Set when the record is initialised and
+	// again on positive evidence of such a sidecar; cleared only when the
+	// record is lowered to the spec.
+	// +optional
+	LegacyPossible bool `json:"legacyPossible,omitempty"`
+
+	// SettledSpecHash is the spec hash every pod of the group ran (each
+	// site's, combined in site order) when the record was last lowered to
+	// the spec. Empty while a rollout that changes the timing runs, and
+	// after LegacyPossible was set again.
+	// +optional
+	SettledSpecHash string `json:"settledSpecHash,omitempty"`
+
+	// UpdatedAt is when the record last changed.
+	// +required
+	UpdatedAt metav1.Time `json:"updatedAt"`
+}
+
+// PodFenceFailure is a pod whose sidecar reported that it could neither
+// set super_read_only nor kill mysqld.
+type PodFenceFailure struct {
+	// Site is the pod's site.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Site string `json:"site"`
+
+	// Pod is the pod's name.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Pod string `json:"pod"`
+
+	// ReportedAt is when the failure was last reported, rounded up to the
+	// minute.
+	// +required
+	ReportedAt metav1.Time `json:"reportedAt"`
 }
 
 // SiteStatus describes the observed state of a single site.

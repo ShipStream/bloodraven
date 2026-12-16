@@ -284,7 +284,10 @@ type updateActor struct {
 	state     pauseKind
 	waitTimer *quiesceTimer
 	done      bool
-	stopOnce  sync.Once
+	// stopping is set when shutdown releases the goroutine: from then on
+	// it unwinds on its own, and the actor is never stepped again.
+	stopping bool
+	stopOnce sync.Once
 }
 
 // startUpdateActor prepares a real ordered update on tm (refused wherever
@@ -426,7 +429,7 @@ func (a *updateActor) claimed() bool { return !a.done && a.tm.OrderedUpdateClaim
 
 // ready reports whether the update actor can advance now without blocking.
 func (a *updateActor) ready() bool {
-	if a.done || a.r.cluster.OperatorDead() {
+	if a.done || a.stopping || a.r.cluster.OperatorDead() {
 		return false
 	}
 	now := a.r.clk.Now()
@@ -516,8 +519,14 @@ func (a *updateActor) handlePause(ev pauseEvent) {
 
 // shutdown cancels and joins the updater goroutine so no goroutine leaks
 // across operator restarts or after a trial finishes.
+//
+// The released goroutine runs on its own until it returns, outside the
+// lockstep: callers suspend the yield scheduler around it
+// (plannedHarness.shutdownActors), and stepOnce refuses to send on resume,
+// which only that goroutine receives.
 func (a *updateActor) shutdown() {
 	a.stopOnce.Do(func() {
+		a.stopping = true
 		a.cancel()
 		close(a.stopCh)
 		a.clk.abortAll()

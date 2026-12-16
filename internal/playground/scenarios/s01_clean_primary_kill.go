@@ -95,8 +95,9 @@ func scenario01CleanPrimaryKill() runner.Scenario {
 		// One minute more than before the load and the measurement were
 		// added: they take a few seconds before the fault and wait at most
 		// s01LogWait twice after it, and the existing waits keep their
-		// budgets.
-		Timeout: 4 * time.Minute,
+		// budgets. The precheck may wait fenceGateArmedWait for a cold
+		// fence gate to arm.
+		Timeout: 4*time.Minute + fenceGateArmedWait,
 		// The repair wait, plus two minutes for the revert, the schema
 		// drop and the executor's reconverge wait.
 		CleanupTimeout: s01RepairTimeout + 2*time.Minute,
@@ -104,7 +105,9 @@ func scenario01CleanPrimaryKill() runner.Scenario {
 			// A retried run (--auto-reset) starts without the last one's
 			// load and probe.
 			*st = s01State{}
-			return AssertHealthyBaseline(ctx, env)
+			// The failover budget is the warm one: the fence gate must
+			// be able to prove the lost primary's fence from its pods.
+			return AssertWarmFenceGate(ctx, env)
 		},
 		Steps: []runner.Step{
 			s01StartLoad(st),

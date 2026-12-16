@@ -1944,7 +1944,8 @@ The operator declared the primary `Unreachable` (`failureThreshold` failed polls
 1. Read the outcome in the Event or the `oldPrimaryFence` log field:
    - `unfenced`: the old primary was writable and serves again; the group is up on it.
    - `leftFenced`: it was read-only before the failover (its sidecar's fence, or a restarted `mysqld`); the group is `NoPrimary` until the re-assert restores it or the candidate catches up and the next attempt promotes it.
-   - `notReleased`: it was writable, but it restarted, no longer holds the set it was fenced with, or could not be unfenced; the ERROR `emergency failover: …` line before the refusal says which.
+   - `leftFencedBesideAnother`: it was writable before the fence, but another old primary that was writable too got its writes back (Event: `left fenced: it was writable, and old primary <site> got its writes back`; WARN `emergency failover aborted; old primary left fenced: another old primary keeps its writes`, field `keeps`). Two writable sites were a split brain; at most one of a refused failover's old primaries serves again. With `keepsReleased=false` (Event: `left fenced: it was writable, and so was old primary <site>, whose release did not unfence it`) that release refused or failed, nobody was released in its place, and neither serves writes: read the release's ERROR line before it; the primary re-assert or a human decides. The left-fenced site still holds what it committed before its fence, which the other one may lack.
+   - `notReleased`: it was writable, but it restarted, no longer holds the set it was fenced with, or could not be unfenced (its identity read kept failing, or its GTID set could not be read); the ERROR `emergency failover: …` line before the refusal says which (every such line names it in `oldPrimary`).
 2. On the candidate, `SHOW REPLICA STATUS\G`: `Last_SQL_Error`, `Last_IO_Error`, `Replica_IO_Running`, `Retrieved_Gtid_Set` and `Executed_Gtid_Set`. Compare with the old primary's `SELECT @@global.gtid_executed`.
 3. On the operator, why the primary's polls failed: `state transition` lines for the site, probe errors, the network path from the operator to the primary, its load.
 
@@ -1958,6 +1959,7 @@ The operator declared the primary `Unreachable` (`failureThreshold` failed polls
 
 - Do not make the candidate writable by hand while the old primary answers: that discards the transactions only the old primary holds and makes two primaries.
 - Do not unfence a `leftFenced` old primary by hand without comparing its `GTID_EXECUTED` with the candidate's; the re-assert does that comparison.
+- Do not reclone a `leftFencedBesideAnother` site to clear the state before comparing its `GTID_EXECUTED` with the site named in `keeps` (`gtid-audit.sh`): it may hold transactions only it committed. Let old primary recovery report them (`divergentGtid`), and decide with the application owner which history to keep.
 
 ## 54. An encrypted site's roll is held for its keyring, or its pod crash-loops with `MY-013279` after an ordered update
 
@@ -2096,38 +2098,6 @@ The operator then auto-clones the site from the active site. It unseals the site
 - Do not patch `status.encryptionAtRest` to unseal the site. The clone's own unseal is what makes the roll safe and binds it to the clone.
 - Do not use `Recreate` while another site with a running mysqld is in `driftSites`: it restarts that site too, the active one included.
 
-## 54. Emergency failover held back until the old primary is fenced
-
-### Symptoms
-
-- Normal Event `FailoverAwaitingOldPrimaryFence`, or Warning `FailoverBlockedOldPrimaryFenceFailed` when blocked: `emergency failover to <candidate> held back until the old primary <site> is fenced: ...`.
-- Operator WARN `emergency failover: demoting the old primary before promoting; its sidecar fences it`, then WARN (ERROR with `blocked=true`) `emergency failover waits for the old primary's fence` with a `reason`.
-- The group is `NoPrimary` or `SiteUnhealthy` with no promotion yet.
-
-### Cause
-
-The old primary did not answer the operator's fence, so nothing the operator sent proves it stopped taking writes: it may have lost only the operator (issue #316) or its `mysqld` may hang with client statements queued (issue #318). The operator demoted it in every `/active-site` answer, the sidecars relay that, and the old primary's sidecar fences it or kills `mysqld`. Since fence protocol 3 (issue #389) every report names its pod. The operator promotes once every pod of the old primary's site that it heard from in the last lease window has proven its own fence: its sidecar reported `fenced`, `killed` or `absent` with the demotion's token (or observed after the demotion), or reported during its pod's shutdown that `mysqld` stopped (INFO `emergency failover: a sidecar reported its pod's mysqld stopped during termination`). A replacement pod's report proves only the replacement. Otherwise it promotes once the old primary's operator lease must have run out: `sidecar.leaseTimeout` + about 10s after the decision. Sidecars that predate protocol 3 are judged per site, as before. After an operator restart or outage the wait can be longer (about 45s with the defaults), because the replica's sidecar reported the operator down meanwhile, which could have kept an isolated old primary writable.
-
-### Diagnostic steps
-
-1. Read `reason`: `no sidecar has received the demotion yet` (no sidecar reaches the operator's `/active-site`; check the auxiliary Service and NetworkPolicy), `waiting until <time> ...` (bounded; wait), or `blocked` (the old primary's sidecar reports `failed`).
-2. `bash ./.agents/skills/bloodraven-doctor/scripts/sidecar-probe.sh -n <namespace> <group> ping` on every site: the candidate's sidecar should show `operatorReachable: true` and a `view` with `demote: <old primary>`; the old primary's, if it answers, its `fence.state`.
-3. For `blocked`: the old primary's sidecar logs (`SELF-FENCING FAILED: could not kill mysqld`, with the error). Check that the pod has `shareProcessNamespace: true` and that the `sidecar` and `mysql` containers run as the same uid (`kubectl get pod <pod> -o jsonpath='{.spec.shareProcessNamespace} {.spec.containers[*].securityContext}'`). A pod rendered by an operator before this protection has neither, until the group rolls.
-
-### Safe remediation
-
-- Bounded wait: nothing to do; the failover proceeds at the deadline or sooner.
-- Blocked: with approval, stop the old primary's pod gracefully (`kubectl delete pod <pod>` without `--force`, or scale its site down). Its sidecar keeps running until `mysqld` has exited (it kills a `mysqld` that was writable and, 5s after `SIGTERM`, still runs without answering its probe or while the site is demoted and not yet fenced) and reports that to the operator, which proves that pod's fence (sidecar logs `sidecar terminating: mysqld stopped`, then `sidecar terminating: done reason=acknowledged`). That report lifts the block, which is kept per pod. A force delete (`--grace-period=0 --force`) skips that report, so the pod that reported `failed` keeps the failover blocked. Then let the group roll onto the current pod template.
-- No sidecar received the demotion: restore the sidecars' path to the operator's auxiliary Service. Until then the operator cannot rule out that the old primary still takes writes.
-
-### What NOT to do
-
-- Do not make the replica writable by hand while the old primary may still take writes: that is the dual-writable window the wait exists to prevent, and every transaction the old primary commits meanwhile becomes divergent.
-- Do not lower `sidecar.leaseTimeout` mid-incident to shorten the wait: the sidecars apply the new value only when their pods roll.
-- Do not restart or kill the old primary's sidecar: it is the agent that fences it.
-- Do not force-delete the old primary's pod to speed the failover up: a force delete gives no shutdown report, so the gate waits the full lease (or stays blocked when that pod reported `failed`), and on a partitioned node the pod's `mysqld` may keep serving its clients meanwhile.
-
-
 ## 59. Tenant databases not verified, stalled, or repaired after a failover
 
 After every change of primary (failover, planned failover, reclone of the primary, in-place restore), the operator checks each `Ready` `MysqlDatabase` on the new primary with one bulk, read-only query set per group, and repairs a tenant only when it drifted. Tenants stay `Ready` while that runs. `status.verifiedEpoch`, `status.verifiedTime` and `status.activeSite` are a tenant's receipt for the primary it was last applied or verified on. See [Tenant databases: Failover](https://bloodraven.dev/docs/configuration/tenant-databases#failover).
@@ -2248,6 +2218,90 @@ For a `Sealed` site without a key, follow this order. Each rotation is a pod rol
 - Never lower a replica's `super_read_only` by hand. The operator serializes that with planned failover, ordered updates, promotion and clones; a manual lift races them.
 - Never skip the stopped event on a replica (`sql_replica_skip_counter`, an empty transaction for its GTID). The replica would silently miss the DDL.
 - Do not patch `status.encryptionAtRest` to unseal or seal a site.
+
+## 62. Emergency failover held back until the old primary is fenced
+
+### Symptoms
+
+- Normal Event `FailoverAwaitingOldPrimaryFence` (`emergency failover to <candidate> held back until the old primary <site> is fenced: its fence is not proven yet; <reason>`), or Warning `FailoverBlockedOldPrimaryFenceFailed` when blocked.
+- Operator WARN `emergency failover: demoting the old primary before promoting; its sidecar fences it` (once per site added to the demotion set), then WARN (ERROR with `blocked=true`) `emergency failover waits for the old primary's fence` with `oldPrimary` and a `reason`, per old primary.
+- The group is `NoPrimary` or `SiteUnhealthy` with no promotion yet.
+- Warning `FailoverLegacyOldPrimaryUnproven` and WARN `emergency failover: promoting past an old primary whose sidecar may predate the operator lease` after a promotion during the first roll after an upgrade from v1.10.0.
+- Every site read-only after an operator outage (`NoPrimary`), with `status.fenceGate.lastPrimary` set: the self-fenced last primary of issue #391.
+- INFO `emergency failover deferred: another pod of the candidate's site may still be writable` (`candidate`, `otherPods`) or `emergency failover deferred: pods of the candidate's site the operator has not heard may still hold a lease` (`candidate`, `armedAt`): the old primaries may be proven, but the promotion would leave a second writable pod on the candidate's own site.
+- INFO `fence gate: a silent witness pod no longer exists; it no longer keeps its site from vouching` (`site`, `pod`): a witness pod that left without a termination report was looked up and is gone from the API; the gate no longer waits for it.
+- INFO `split-brain auto-resolve: promoting the policy's winner the fence gate held back` (`winner`): with `sitePriorities`, the winner is promoted once the losers are proven fenced.
+- WARN `emergency failover aborted; old primary left fenced: another old primary keeps its writes` with a `PromotionRefusedCandidateBehind` outcome `leftFencedBesideAnother`: a refused failover had several writable old primaries and gave the writes back to one (`keeps`); with `keepsReleased=false` that release refused or failed and neither serves writes; see playbook 53.
+- INFO `operator fence hold: the source is demoted while the operator holds its fence` (`site`, `owner`) and `operator fence hold ended` (`site`, `reason`): a maintenance handoff or planned failover holds the fence it set on its source. The source's sidecars report it demoted and fenced, renew no lease and do not clear the fence. Not an emergency failover; the gate does not wait on it.
+- INFO `maintenance handoff: waiting for a safety-net clear of the source's fence that may still land` (`candidate`, `until`), or a planned failover attempt retried with `a sidecar of the source "<site>" may still clear its fence until <time>`: the grant waits up to about 8s, then re-proves the source's fence. An abort whose `error` contains `the source's fence is not proven right before the grant` granted nothing.
+- INFO `emergency failover: restarted the candidate's replication after a refused promotion`, WARN `… could not restart …`, or WARN `emergency failover: the refused promotion left the candidate without a replication channel; old-primary recovery re-points it`: the gate refused a promotion after `STOP REPLICA` (restarted) or after `RESET REPLICA ALL` (no channel until recovery re-points it).
+- INFO `primary re-assert: its last lift was undone; re-asserting again before the cooldown` (`site`): the re-asserted primary was fenced again; retried after 10s, at most twice per cooldown.
+- Sidecars briefly report the operator answering `503` on `/active-site` right after a spec edit: the replaced (or retired) topology manager answers nothing and records nothing; the sidecar asks again and its successor answers. Not an incident unless it lasts.
+
+### Cause
+
+Every emergency failover waits for the fence gate, whether or not the operator's own `super_read_only` write landed: its connection reaches the site's address, which may already reach a replacement pod while the old pod still runs (#394). The operator demotes every site that may still be writable (the last failover target, every writable site, `status.fenceGate.lastPrimary`, the last active site, every promotable `Unreachable` or `Unknown` site) in one publication; each sidecar of a demoted site fences its MySQL or kills `mysqld`. The candidate is promoted once every old primary is proven:
+
+- **Pod proof.** Every pod of the site the operator heard from in the fence window (its own report, a peer's relay, the operator's SQL `@@hostname` read, or an answer naming it `activePod`) reported `fenced`, `killed` or `absent` with its member's token or confirmed after the demotion, or reported during its shutdown that `mysqld` stopped. A replacement pod's report proves only the replacement. And a **witness** (a peer site's sidecar) must vouch, from what it reported later, that no pod the operator never heard can still hold a lease.
+- **Lease bound.** Otherwise, `sidecar.leaseTimeout` + about 10s after the demotion (30s with the defaults), once a witness vouches that no peer kept the old primary writable past its lease.
+- **No witness:** the gate waits until one reports. In a two-site group the only witness is the candidate's own sidecar.
+- **Cold window:** a new operator process (restart, leader change) proves nothing from before its start; a failover within about 55s of the start waits until about 55s after it (`bloodraven_fence_gate_pod_proof_armed` 0).
+- **Legacy window:** while `status.fenceGate.sidecarTiming.legacyPossible` is true (`bloodraven_fence_gate_legacy_primary` 1; a v1.10.0 sidecar may still run), the gate promotes on the labelled legacy path: `early` on the pods' proofs or a pinned `super_read_only=1` read-back, `deadline` at the lease deadline, unproven.
+- **Blocked:** a pod's sidecar reported `failed` (it could neither set `super_read_only` nor kill `mysqld`). The failure is kept in `status.fenceGate.unresolvedFenceFailures`, survives operator restarts, never ages out, and is lifted only by a later proof of the same pod or by an administrator. A failure beyond the 32 status entries keeps blocking in memory.
+- **The candidate's own site:** before the clears the gate also requires that no other pod of the candidate's site may be writable: every other pod of it heard in the window has a standing proof of its fence, and, unless the promoted pod is the one last seen writable there, the site's unheard pods are bounded. A split-brain winner's own pod is excluded.
+- **Witness pods that left:** every heard pod of a witness site must vouch. A witness pod silent for longer than its check interval plus the request timeout is looked up (uncached `GET`); NotFound means its containers stopped (a force deletion is the exception), so it no longer blocks. It counts from the lookup plus the attestation lifetime (about 38s with the defaults), whether its last report came before or after the demotion: until it went it may have told the old primary's pods the operator was down.
+- The old primary set counts the last failover target, `lastPrimary`, the last active site and every writable site whatever their role now; only the `Unreachable`/`Unknown` expansion is limited to `PrimaryCandidate` sites. A read-only site whose latest probe answered writable (someone lifted its fence) holds the promotion back until it is classified: INFO `emergency failover deferred: a site answered writable and is not classified yet` (`candidate`, `site`), a few seconds.
+
+### Diagnostic steps
+
+1. Run `triage.sh`: section 2b prints `status.fenceGate` (last primary, timing ceiling with `legacyPossible`, unresolved failures), this group's fence gate gauges and the gate's Events.
+2. Read the wait's `reason`:
+   - `no peer sidecar vouches that the old primary's operator-outage attestations have ended (witnesses: <sites>, last heard <time>)`: no witness. Find why every other site's sidecar is silent: `sidecar-probe.sh -n <ns> <group> ping` (`operatorReachable`), the pods' sidecar containers (crash loop, image pull), the auxiliary Service and NetworkPolicy between the sidecars and the operator.
+   - `pods of <site> this operator has not heard may still hold a lease (pod proof armed at <time>)`: the cold window after an operator start. Bounded; wait.
+   - `waiting until <time> for its sidecar to fence it`: the lease bound. Bounded; wait. A `; no pod proof: pod <pod> ...` tail names the pod that keeps the pod proof from holding (a pod heard only over SQL, an old pod beside its replacement).
+   - `legacy sidecar possible: waiting until <time>`: the legacy deadline. Bounded.
+   - `its sidecar still reports it writable past the fence deadline` or `blocked=true`: a pod is not fenced. Go to step 4.
+3. `sidecar-probe.sh -n <ns> <group> ping` on every site: the candidate's sidecar should show `operatorReachable: true` and a `view` whose `demotes` lists the old primary; the old primary's, if it answers, its `fence.state`. `... peer` prints each pod's view with its `activePod` and says which pod is the active pod.
+4. For `blocked`: the failing pod's sidecar logs (`SELF-FENCING FAILED: could not kill mysqld`, with the error). Check `shareProcessNamespace: true` and that the `sidecar` and `mysql` containers run as the same uid (`kubectl get pod <pod> -o jsonpath='{.spec.shareProcessNamespace} {.spec.containers[*].securityContext}'`). For a pod listed in `unresolvedFenceFailures` that no longer exists, confirm where it ran: `kubectl get pod <pod>` (gone?), its node (`NotReady`, deleted, or powered off as confirmed by the infrastructure).
+5. An ERROR `two pods of one site answered writable`: check both pods; only the active pod may be writable. It is logged only while the earlier pod's latest read is still writable, so a replacement after the old pod was fenced does not log it.
+6. An INFO `emergency failover deferred: …candidate's site…`: list the candidate's site's pods (`kubectl get pods -l bloodraven.shipstream.io/site=<candidate>`). `otherPods` names pods without a standing fence proof: usually an old pod beside its replacement, or a pod on a lost node. A pod that is gone (`NotFound`) stops counting once it leaves the fence window; a running one needs its sidecar to report a fence or its graceful shutdown. `armedAt` empty means no witness vouches yet (as in step 2).
+7. A WARN `pod identity unavailable: MySQL @@hostname may be truncated`: `len(group) + len(site)` exceeds 39; that site's failovers always take the lease bound. Not an incident; a naming limit.
+8. After an operator outage with every site read-only: look for `re-asserting fenced promoted primary` (`authority=lastPrimary`, `podCheck=samePod`; `podCheck=ghostFree` or, while `legacyPossible` is true, `sameSite` with an empty `pod` for a site whose hostname may be truncated) or INFO `primary re-assert deferred: ...` (another pod of the site may still be writable, or unheard pods may still hold a lease). The re-assert needs every peer reachable and read-only and holding nothing the last primary lacks. Legacy sidecars that still poll elsewhere in the group do not stop the `samePod` re-assert.
+9. A re-asserted primary that its own sidecar fenced again right away: the sidecar's logs around the lift. A sidecar that had proven its fence asks the operator again before it treats a writable read as a lift to undo, so a re-fence means the operator still demoted the site, named another pod, or did not answer (check `operatorReachable`). From just before the lift the operator's answers already name the re-asserted site, so a sidecar that restarted while it was fenced does not fence the lift with its safety net. A lift that was undone is re-asserted again after 10s, at most twice per `failoverCooldown` (INFO `primary re-assert: its last lift was undone; re-asserting again before the cooldown`); after that the next re-assert waits the cooldown.
+10. A maintenance handoff or planned failover in progress: INFO `operator fence hold: …` names the held source. Its sidecars show it in `demotes` (`sidecar-probe.sh ... ping`); that is the operator's own hold, not an emergency failover. Once the promotion is recorded the answers name its target while it is pending (until a poll observes it; at most 30s, or `2×pollInterval+10s` when longer), never the source from a read made before the promotion; the recorded promotion keeps the source held until a poll observes another site active (`operator fence hold ended`, `reason` `another site is the active site`), or lapses it at the first poll after that window when the target was never observed (`the promotion that held it lapsed before a poll observed it`). A spec edit during the handoff hands the promotion to the successor (INFO `took over a promotion a retired topology manager recorded`). If `operator fence hold ended` never follows after the operation ended, check whether the handoff's `read_only=OFF` was unconfirmed (`ordered update: handoff promotion returned an error …`), its release was left fenced beside another writable site (step 12), or the planned run ended in an automation hold; the hold ends once the topology settles or the automation hold is acknowledged. With a `pollInterval` longer than a pod's replacement time, the source's replacement pod may boot while the hold stands: its sidecar logs WARN `SELF-FENCING: mysqld refuses connections (booting or stopping); not killing it, fencing again when it answers` and fences `mysqld` once it answers; it no longer kills the booting `mysqld`.
+11. A refused promotion (`failover failed` after the gate no longer held): `emergency failover: restarted the candidate's replication after a refused promotion` is normal. With `… left the candidate without a replication channel …` the candidate has no channel until a primary is confirmed and old-primary recovery re-points it; check `SHOW REPLICA STATUS` on it, and expect its lag to grow until then.
+12. A write grant held beside a writable site: WARN `maintenance handoff: source left fenced: another site answers writable`, `emergency failover: old primary left fenced: another site answers writable` (`oldPrimaryFence=notReleased`) or `planned failover: rollback leaves the source fenced: another site answers writable` (run `SourceLeftFenced`), or INFO `primary re-assert deferred: another site answers writable`. `sites` names a site the operator last observed writable (its poll, a sidecar report or relay, a SQL read). The operator gives no writes beside it: find who made it writable (`gtid-audit.sh`, the site's `@@read_only`, audit of hand edits). The split-brain policy or the next emergency failover resolves the group, then the source rejoins or the re-assert lifts it. Never unfence the source by hand while a site in `sites` may still be writable. An ERROR `primary re-assert: failed to restore super_read_only after deferring the lift` leaves the target `read_only=ON` without `super_read_only`; check it (its sidecar's safety net fences it again).
+
+### Safe remediation
+
+- Bounded waits (lease, cold window, legacy deadline): nothing to do.
+- No witness: restore a peer sidecar's path to the operator (fix its image or crash loop, the auxiliary Service, NetworkPolicy). The failover proceeds within a few seconds of its first report.
+- Blocked, the pod still exists: with approval, stop it gracefully (`kubectl delete pod <pod>` without `--force`, or scale its site down). Its sidecar keeps running until `mysqld` has exited and reports that, which proves that pod's fence and lifts its failure (sidecar logs `sidecar terminating: mysqld stopped`, then `sidecar terminating: done reason=acknowledged`). Then let the group roll onto the current pod template.
+- Blocked, the pod is gone for good (its node was lost and you have confirmed its `mysqld` is not running): with approval, remove its entry from status, a break-glass status write that needs RBAC on `mysqlfailovergroups/status` (the `test` guards the index):
+  <!-- bloodraven:break-glass-status-write:start -->
+  ```bash
+  kubectl -n <ns> get mysqlfailovergroup <group> -o jsonpath='{.status.fenceGate.unresolvedFenceFailures}'
+  kubectl -n <ns> patch mysqlfailovergroup <group> --subresource=status --type=json -p \
+    '[{"op":"test","path":"/status/fenceGate/unresolvedFenceFailures/<i>/pod","value":"<pod>"},
+      {"op":"remove","path":"/status/fenceGate/unresolvedFenceFailures/<i>"}]'
+  ```
+  <!-- bloodraven:break-glass-status-write:end -->
+  The operator logs WARN `fence gate: an unresolved fence failure was removed from status; it no longer blocks failover`. A sidecar that still runs and still cannot fence reports the failure again within a second.
+- Legacy window: let the ordered update replace the old sidecars and hand off each primary promptly; avoid maintenance on primary nodes until `legacyPossible` clears. After a `FailoverLegacyOldPrimaryUnproven` promotion, check that the old primary is not writable (`gtid-audit.sh`, its `@@read_only`/`@@super_read_only`).
+- Self-fenced last primary (#391): nothing to do; the operator re-asserts it. If the re-assert is deferred because a peer is unreachable or its sidecar is down, fix that peer.
+- Operator fence hold, handoff waiting for a safety-net clear, refused promotion that restarted the candidate's replication: nothing to do. A candidate left without a channel: let old-primary recovery re-point it; do not re-create the channel by hand.
+
+### What NOT to do
+
+- Do not make the replica writable by hand while the old primary may still take writes: that is the dual-writable window the wait exists to prevent, and every transaction the old primary commits meanwhile becomes divergent.
+- Do not `SET GLOBAL super_read_only=OFF` (or `read_only=OFF`) by hand on a self-fenced unique primary: the operator re-asserts it with the checks a hand edit skips (every peer read-only and behind, no other pod of the site writable).
+- Do not lower `sidecar.leaseTimeout` mid-incident to shorten the wait: the gate waits the longest timing any running sidecar may still have, until the rollout finishes.
+- Do not restart or kill the old primary's sidecar: it is the agent that fences it.
+- Do not force-delete a pod on a partitioned or unreachable node: a force delete gives no shutdown report, so the gate waits the full lease (or stays blocked when that pod reported `failed`), and the pod's `mysqld` may keep serving its clients meanwhile.
+- Do not remove an `unresolvedFenceFailures` entry before confirming that pod's `mysqld` is not running.
+- Do not query the operator's `/active-site` by hand (`curl`) during an incident: an anonymous request looks like a v1.10.0 sidecar, so it turns the pod proof off for a fence window (a failover in the next minute or so waits for the lease bound, about 30s, instead of detection). Repeated anonymous requests at a sidecar's cadence from a pod of the group (a script in a pod, say) also set `status.fenceGate.sidecarTiming.legacyPossible` again, and failovers then take the labelled legacy path. Read the group's status or a sidecar's `/status` instead.
+- Do not force-delete a witness pod (any pod of a site other than the old primary's) whose node may still run it: the gate takes a pod the API no longer has for stopped (residual 4).
+- Do not grant `SUPER` or `CONNECTION_ADMIN` to application users: `read_only`, which a restarted `mysqld` boots with, does not stop them.
 
 ## PITR binlog seal waiting or failed
 

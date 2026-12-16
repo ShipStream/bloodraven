@@ -94,6 +94,9 @@ type managedTopology struct {
 	// lastFenceWaitSeq is the Seq of the last
 	// FailoverAwaitingOldPrimaryFence Event emitted.
 	lastFenceWaitSeq uint64
+	// lastLegacyGrantSeq is the Seq of the last
+	// FailoverLegacyOldPrimaryUnproven Event emitted.
+	lastLegacyGrantSeq uint64
 	// eventOutboxMu guards eventAnnouncedSeq and ownLossAnnounced. Status is
 	// written from the poll loop and from an ordered update's goroutine, so
 	// they have a lock of their own.
@@ -159,6 +162,11 @@ type TopologyManagerRunner struct {
 	// rolloutPacing mirrors MysqlFailoverGroupReconciler.RolloutPacing: the
 	// drift check holds the sites the write path would refuse.
 	rolloutPacing bool
+
+	// beforeActiveSiteAnswer, when set (tests), runs in SidecarActiveSite
+	// between the manager lookup and the call to it: the window in which a
+	// spec edit may replace the manager.
+	beforeActiveSiteAnswer func()
 
 	// deployReconciler is set after the reconciler is created (circular dependency).
 	// Used by the ordered update callback to reconcile a single site's Deployment.
@@ -780,6 +788,7 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 			// After the reclone request: a hold it wants is claimed.
 			existing.tm.SetCloneHeldSites(cloneHeldSites(fg))
 			existing.tm.SetResealSites(resealSites(fg))
+			r.syncFenceFailureRemovals(ctx, nn, fg, existing.tm)
 			// Detect spec drift for ordered rolling updates.
 			r.checkSpecDrift(ctx, fg, existing.tm)
 			// The running manager is now current for this generation: an
@@ -904,6 +913,10 @@ func (r *TopologyManagerRunner) sync(ctx context.Context) error {
 	for _, mt := range stopping {
 		stopManagedTopology(mt)
 		clearManagedSiteGauges(mt.tm)
+		// The group is gone: its fence gate counter goes too (V27, Sol-11).
+		if mt.tm != nil {
+			metrics.DeleteFenceGateGroup(mt.tm.metricsGroup())
+		}
 	}
 	for nn, managers := range deletedGroups {
 		r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
@@ -1454,6 +1467,25 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		return err
 	}
 	r.restorePlannedFailoverState(tm, plannedView, nn)
+	// A manager that replaces another in this process (a spec edit) takes
+	// over its fence gate: the coverage start, every contact, pod and
+	// failure, and a publication in progress. Without it, every spec edit
+	// would start a cold gate (plans/final.md §4.3h).
+	if prev != nil && prev.tm != nil && sameIncarnation(prev.uid, fg.UID) {
+		tm.inheritFenceGate(prev.tm)
+	}
+	// The fence gate's lookup of a silent witness pod (V9): an uncached
+	// GET, NotFound meaning the pod is gone.
+	if r.clientset != nil {
+		pods := r.clientset.CoreV1().Pods(fg.Namespace)
+		tm.SetPodGoneLookup(func(ctx context.Context, pod string) (bool, error) {
+			_, err := pods.Get(ctx, pod, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			return false, err
+		})
+	}
 	if plannedView == nil && prev != nil {
 		// The uncached read failed, so nothing re-derived the planned
 		// naming; the predecessor's live naming (a source a run left
@@ -1956,6 +1988,7 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 	tm.deploymentActiveSite = fg.Status.ActiveSite
 	// Observed, not named: this process did not make that site primary.
 	tm.lastActiveSite = fg.Status.ActiveSite
+	tm.restoreFenceGateStatus(fg.Status.FenceGate)
 	// The promotion GTID gates which candidates are safe to promote and how
 	// a returning old primary is judged, so it must survive a restart. It
 	// is taken from the newer record below; this is the status copy.
@@ -2142,13 +2175,49 @@ func (r *TopologyManagerRunner) Status(nn types.NamespacedName) (StatusResponse,
 // nn and records the report it carries (nil from a sidecar that predates
 // protocol 2). It returns false when no manager runs the group.
 func (r *TopologyManagerRunner) SidecarActiveSite(nn types.NamespacedName, report *sidecar.SidecarReport) (sidecar.ActiveSiteAnswer, bool) {
+	return r.SidecarActiveSiteFrom(nn, report, "")
+}
+
+// SidecarActiveSiteFrom is SidecarActiveSite for a request from remote, the
+// client's IP address ("" when unknown).
+func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, report *sidecar.SidecarReport, remote string) (sidecar.ActiveSiteAnswer, bool) {
 	r.mu.RLock()
 	mt, ok := r.managers[nn]
 	r.mu.RUnlock()
-	if !ok {
+	if r.beforeActiveSiteAnswer != nil {
+		r.beforeActiveSiteAnswer()
+	}
+	// The manager is called after r.mu is released, so it may have been
+	// stopped (replaced or retired) in between: a stopped manager answers
+	// nothing (503), and the sidecar asks again.
+	if !ok || mt.tm.Stopped() {
 		return sidecar.ActiveSiteAnswer{}, false
 	}
-	return mt.tm.SidecarActiveSite(report), true
+	return mt.tm.AnswerActiveSiteFrom(report, remote)
+}
+
+// ManagesGroup reports whether a manager is registered for group nn (a
+// stopped one that is being replaced included).
+func (r *TopologyManagerRunner) ManagesGroup(nn types.NamespacedName) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.managers[nn]
+	return ok
+}
+
+// FenceGateView returns the fence gate's evidence for group nn's timing
+// ceiling (TopologyManager.FenceGateView), and whether a manager runs the
+// group. The reconciler lowers the sidecar timing ceiling only when every
+// live pod of the group reported protocol 3 itself
+// (sidecar_timing_ceiling.go).
+func (r *TopologyManagerRunner) FenceGateView(nn types.NamespacedName) (FenceGateView, bool) {
+	r.mu.RLock()
+	mt, ok := r.managers[nn]
+	r.mu.RUnlock()
+	if !ok || mt.tm == nil || mt.tm.Stopped() {
+		return FenceGateView{}, false
+	}
+	return mt.tm.FenceGateView(), true
 }
 
 // AllStatuses returns a map of all active topology manager statuses.
@@ -2501,6 +2570,10 @@ func (r *TopologyManagerRunner) StopManager(nn types.NamespacedName) {
 		if len(managers) > 0 {
 			r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
 		}
+		// A manager retired earlier (a failed replacement, or a sync that
+		// saw the group gone) may have left the group's fence gate series:
+		// the group is being deleted, so they go now (Sol-11).
+		metrics.DeleteFenceGateGroup(nn.Namespace + "/" + nn.Name)
 		return
 	}
 	r.logger.Info("stopping topology manager via StopManager", "fg", nn)
@@ -2512,6 +2585,10 @@ func (r *TopologyManagerRunner) StopManager(nn types.NamespacedName) {
 	// The finalizer's path: the group is being deleted, and the runner's
 	// sync will find no manager of it to clean up after.
 	r.clearDeletedGroupFollowerKeyMetrics(nn, managers)
+	// The group is gone: its fence gate counter goes too (V27).
+	if mt.tm != nil {
+		metrics.DeleteFenceGateGroup(mt.tm.metricsGroup())
+	}
 }
 
 // clearManagedSiteGauges drops site-scoped gauge series for every site
@@ -2524,6 +2601,10 @@ func clearManagedSiteGauges(tm *TopologyManager) {
 		metrics.DeleteSiteGauges(tm.cfg.Namespace, tm.cfg.Name, tm.sites[i].name)
 	}
 	metrics.SetRestoreReclonePending(tm.cfg.Namespace, tm.cfg.Name, "", nil)
+	// The fence gate gauges: a replacement sets them again on its first
+	// poll (V27). The legacy promotions counter stays until the group is
+	// deleted (StopManager).
+	metrics.DeleteFenceGateGauges(tm.metricsGroup())
 }
 
 // deletedGroupManagersLocked returns the managers of nn, a group being
@@ -3158,6 +3239,10 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 	// Update replaced, so the reissue warning fires exactly for the
 	// transition this write persisted (not one another writer persisted).
 	var persistedActiveFrom string
+	// forgottenFenceFailures are the fence failures an administrator
+	// removed from status since this manager persisted them; the write
+	// leaves them out, and the manager forgets them once it lands.
+	var forgottenFenceFailures, cappedFenceFailures []FenceFailureEntry
 	if err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
 		var fresh v1beta1.MysqlFailoverGroup
 		if err := r.client.Get(ctx, nn, &fresh); err != nil {
@@ -3283,6 +3368,10 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 		fresh.Status.Storage = siteStorage
 		fresh.Status.Dragonfly = dragonfly
 		fresh.Status.Rollout = rollout
+		// status.fenceGate: sidecarTiming is the reconciler's and is kept
+		// live; lastPrimary and the fence failures are this write's, less
+		// any failure an administrator removed since it was persisted.
+		fresh.Status.FenceGate, forgottenFenceFailures, cappedFenceFailures = keepFenceGateStatus(fresh.Status.FenceGate, live.FenceGate, snap)
 		for i, c := range reconcilerConds {
 			if c != nil {
 				setCondition(&fresh.Status.Conditions, *c)
@@ -3304,6 +3393,12 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 		keepConditionTransitionTimes(live.Conditions, fresh.Status.Conditions)
 		stampTopologyProblems(&fresh, causes, gen)
 		sentLost := statusLostGtid(&fresh.Status)
+		if origin != nil && origin.tm != nil {
+			// The write and the bookkeeping of the fence failures it left
+			// out, as one step for the removal check (Sol-10).
+			origin.tm.fenceStatusMu.Lock()
+			defer origin.tm.fenceStatusMu.Unlock()
+		}
 		if err := r.client.Status().Update(ctx, &fresh); err != nil {
 			// A CRD from before this operator's enum values refuses the
 			// whole write (active site, failover record and conditions
@@ -3322,6 +3417,10 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 			// CRD prunes it, and a status that carries it would be written
 			// again on every poll.
 			r.noteStatusDegradedForOlderCRD(nn, statusMT, errStatusLostGtidPruned)
+		}
+		if origin != nil && origin.tm != nil {
+			origin.tm.forgetFenceFailures(forgottenFenceFailures)
+			origin.tm.noteFenceGateStatus(fresh.Status.FenceGate, cappedFenceFailures...)
 		}
 		freshFG = fresh
 		return nil
@@ -3449,6 +3548,7 @@ func MergeTopologySnapshotStatus(st *v1beta1.MysqlFailoverGroupStatus, snap Topo
 
 	st.UpdatePhase = snap.UpdatePhase
 	stripActiveSiteSourceStatus(st)
+	mergeFenceGateStatus(st, snap)
 	return true
 }
 
@@ -4141,7 +4241,7 @@ func (r *TopologyManagerRunner) emitKeyringPromotionEvents(fg *v1beta1.MysqlFail
 		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventPromotionRefusedCandidateBehind,
 			"emergency failover to %s refused: the old primary %s answered the fence and %s did not catch up with it (%d transactions missing, waited %s: %s); old primary %s; next attempt at %s",
 			c.Candidate, c.OldPrimary, c.Candidate, c.MissingTransactions, c.Waited.Round(time.Millisecond), c.Reason,
-			catchUpOldPrimaryOutcomeText(c.OldPrimaryOutcome), c.RetryAt.UTC().Format(time.RFC3339))
+			catchUpOldPrimaryOutcomeText(c.OldPrimaryOutcome, c.Keeps, c.KeepsReleased), c.RetryAt.UTC().Format(time.RFC3339))
 		mt.lastCatchUpRefusalSeq = c.Seq
 	}
 	if w := snap.OldPrimaryFenceWait; w != nil && w.Seq != mt.lastFenceWaitSeq {
@@ -4151,10 +4251,27 @@ func (r *TopologyManagerRunner) emitKeyringPromotionEvents(fg *v1beta1.MysqlFail
 				w.Candidate, w.OldPrimary, w.Reason)
 		} else {
 			r.recorder.Eventf(fg, corev1.EventTypeNormal, v1beta1.EventFailoverAwaitingOldPrimaryFence,
-				"emergency failover to %s held back until the old primary %s is fenced: it did not answer the operator's fence; %s",
+				"emergency failover to %s held back until the old primary %s is fenced: its fence is not proven yet; %s",
 				w.Candidate, w.OldPrimary, w.Reason)
 		}
 		mt.lastFenceWaitSeq = w.Seq
+	}
+	if g := snap.LegacyFenceGrant; g != nil && g.Seq != mt.lastLegacyGrantSeq {
+		// One Event per promotion, naming every member proven on the
+		// legacy path (V26); a single member keeps the original wording.
+		paths, verb := g.Path, "is"
+		if len(g.Members) > 1 {
+			parts := make([]string, len(g.Members))
+			for i, m := range g.Members {
+				parts[i] = m.OldPrimary + ": " + m.Path
+			}
+			paths, verb = strings.Join(parts, ", "), "are"
+		}
+		r.recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventFailoverLegacyOldPrimaryUnproven,
+			"emergency failover from %s promoted %s without a lease proof: a sidecar without the operator lease (<= v1.10.0) may run there (%s); "+
+				"let the ordered update hand off the primary to a current sidecar, and check that %s %s not writable",
+			g.OldPrimary, g.Candidate, paths, g.OldPrimary, verb)
+		mt.lastLegacyGrantSeq = g.Seq
 	}
 	if snap.BootstrapRefusedRestoreHold != mt.lastBootstrapRefusedRestoreHold {
 		if snap.BootstrapRefusedRestoreHold != "" {
@@ -4738,13 +4855,21 @@ func buildSiteDSNFromCreds(username, password string, fg *v1beta1.MysqlFailoverG
 }
 
 // catchUpOldPrimaryOutcomeText words CandidateNotCaughtUpError.OldPrimary
-// for the PromotionRefusedCandidateBehind Event.
-func catchUpOldPrimaryOutcomeText(outcome string) string {
+// for the PromotionRefusedCandidateBehind Event; keeps is the old primary
+// whose writes were to go back (CandidateNotCaughtUpError.Keeps), and
+// keepsReleased whether its release confirmed it.
+func catchUpOldPrimaryOutcomeText(outcome, keeps string, keepsReleased bool) string {
 	switch outcome {
 	case OldPrimaryUnfenced:
 		return "unfenced and serving writes again"
 	case OldPrimaryLeftFenced:
 		return "left fenced: it was read-only before the failover fenced it"
+	case OldPrimaryLeftFencedBesideAnother:
+		if !keepsReleased {
+			return fmt.Sprintf("left fenced: it was writable, and so was old primary %s, whose release did not unfence it "+
+				"(see the operator log); neither holds writes, and neither is to be recloned before their transactions are compared", keeps)
+		}
+		return fmt.Sprintf("left fenced: it was writable, and old primary %s got its writes back", keeps)
 	default:
 		return "not unfenced (see the operator log: it restarted, lost transactions, or the unfence failed)"
 	}

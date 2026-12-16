@@ -114,6 +114,11 @@ func (tm *TopologyManager) auditFollowerFences(ctx context.Context, action state
 	res, err := fencer.FenceReadOnlyFollower(c)
 	cancel()
 	release()
+	if err == nil && !res.ReadOnly {
+		// It turned writable since the probe: nothing is written, and
+		// the write grants weigh what was read (writableElsewhere).
+		tm.noteFlagsWritable(name, tm.clock.Now())
+	}
 
 	ns, group := tm.cfg.Namespace, tm.cfg.Name
 	switch {

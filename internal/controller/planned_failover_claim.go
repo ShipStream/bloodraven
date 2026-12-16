@@ -951,6 +951,9 @@ func (r *TopologyManagerRunner) restorePlannedFailoverState(tm *TopologyManager,
 	if failoverRecordedAfterRun(tm.inMemoryFailoverRecordLocked(), src) {
 		return
 	}
+	if tm.plannedNamingSupersededLocked(src.RunID, src.SourceSite, src.TargetSite, plannedRunStartTime(src)) {
+		return
+	}
 	tm.nameFencedSourceLocked(src.RunID, src.SourceSite, src.Fence.SourceServerUUID, plannedFenceGtidString(src))
 }
 
@@ -1058,6 +1061,35 @@ func (tm *TopologyManager) reassertNamedSourceCheck(target, serverUUID string, i
 func (tm *TopologyManager) nameActiveSiteLocked(site string, named bool) {
 	tm.lastActiveSite, tm.lastActiveSiteNamed = site, named
 	tm.plannedFencedSource = plannedFencedSource{}
+}
+
+// plannedNamingSupersededLocked reports whether a run that left its source
+// fenced must not name it for the re-assert, and logs why: after the run
+// started, the operator observed another site, neither the run's source
+// nor its target, as the group's unique writable primary
+// (lastPrimarySite, lastPrimaryAt; compared to the second, as status
+// stores both times). The run was admitted with the source as the only
+// writable primary, so that site was made writable around the run (an
+// external write the run found as ForeignWritable, say) and the topology
+// manager took it as the primary: fenced or repointed the source, and
+// replicated to it. The authority is that site's from then on. Named, the
+// source would take it back: the re-assert would target it, at every
+// manager start, after the observed primary was lost, and refuse it for
+// lacking what that primary wrote, or (legacy sidecars, whose pods it
+// never lifts but the last primary's) for its pod; the group would stay
+// without a writable site (a DST finding of the #394 work). A run start
+// that is not known names the source as before. Callers hold tm.mu.
+func (tm *TopologyManager) plannedNamingSupersededLocked(runID, source, target string, runStart time.Time) bool {
+	primary := tm.lastPrimarySite
+	if primary == "" || primary == source || primary == target || runStart.IsZero() || tm.lastPrimaryAt.IsZero() {
+		return false
+	}
+	if !tm.lastPrimaryAt.UTC().Truncate(time.Second).After(runStart.UTC().Truncate(time.Second)) {
+		return false
+	}
+	tm.logger.Info("planned failover: fenced source not named for re-assert: the operator observed another primary since the run started",
+		"runId", runID, "site", source, "primary", primary)
+	return true
 }
 
 // nameFencedSourceLocked names source for the re-assert on behalf of run

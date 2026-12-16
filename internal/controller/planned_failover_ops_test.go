@@ -486,7 +486,7 @@ func TestPromoteVerifiedFrom_StatementSequence(t *testing.T) {
 	})
 	t.Run("maintenance handoff unchanged", func(t *testing.T) {
 		m := &opsMySQL{uuid: opsUUIDB, ro: true, sro: true, gtid: opsF, repl: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true}}
-		if _, _, err := NewFailoverController(testLogger()).promoteVerified(context.Background(), m, "dc2", F); err != nil {
+		if _, _, err := NewFailoverController(testLogger()).promoteVerified(context.Background(), m, "dc2", F, nil); err != nil {
 			t.Fatal(err)
 		}
 		if got, want := m.statements(), []string{"stop", "reset", "sro=OFF", "ro=OFF"}; !slices.Equal(got, want) {
@@ -944,7 +944,9 @@ func TestPF_SourceLeftFencedIsNamedAndReasserted(t *testing.T) {
 		{"the server the fence names, fenced", opsUUIDA, true, true},
 		{"the server the fence names, boot read_only", opsUUIDA, false, true},
 		{"another server, fenced", opsUUIDC, true, false},
-		{"another server, boot read_only", opsUUIDC, false, true},
+		// R3 lifts an observed site from a fence too, so the binding
+		// refuses another server outright (F2), at boot read_only as well.
+		{"another server, boot read_only", opsUUIDC, false, false},
 		{"no identity, fenced", "", true, false},
 	}
 	for _, tc := range cases {

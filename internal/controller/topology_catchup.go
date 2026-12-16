@@ -48,6 +48,8 @@ func (tm *TopologyManager) recordCatchUpRefusal(e *CandidateNotCaughtUpError) {
 		Waited:              e.Waited,
 		Reason:              e.Reason,
 		OldPrimaryOutcome:   e.OldPrimary,
+		Keeps:               e.Keeps,
+		KeepsReleased:       e.KeepsReleased,
 		RetryAt:             retryAt,
 	}
 	tm.mu.Unlock()

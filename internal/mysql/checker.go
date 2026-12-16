@@ -362,12 +362,16 @@ func BinlogFileSeq(name string) (base string, seq uint64, ok bool) {
 }
 
 // primaryDSN derives the primary pool's DSN from the operational DSN by
-// stamping a hard dial/read/write deadline (statusNetTimeout) onto it.
+// stamping a hard dial/read/write deadline (statusNetTimeout) onto it. It
+// also tags every connection with program_name=bloodraven-operator, which
+// the cohort drain (DrainAppSessions) leaves alone. The one-shot connector
+// (FlushBinaryLogs, the identity sample) is built from this DSN too.
 func primaryDSN(dsn string) (string, error) {
 	cfg, err := ParseDSN(dsn)
 	if err != nil {
 		return "", fmt.Errorf("parse dsn: %w", err)
 	}
+	cfg.ConnectionAttributes = WithProgramName(cfg.ConnectionAttributes, ProgramNameOperator)
 	cfg.Timeout = statusNetTimeout
 	cfg.ReadTimeout = statusNetTimeout
 	cfg.WriteTimeout = statusNetTimeout
@@ -409,6 +413,7 @@ func cloneDSN(dsn string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("parse clone dsn: %w", err)
 	}
+	cfg.ConnectionAttributes = WithProgramName(cfg.ConnectionAttributes, ProgramNameOperator)
 	cfg.ReadTimeout = 0
 	cfg.WriteTimeout = 0
 	if cfg.Timeout == 0 {

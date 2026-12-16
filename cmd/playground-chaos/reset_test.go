@@ -212,23 +212,74 @@ func TestMFGStatusFieldsToClear(t *testing.T) {
 		"encryptionAtRest":    "cleared by the wipe pass only (asserted above)",
 		"pitrArchiveBindings": "cleared by the wipe pass only (asserted above)",
 		"rollout":             "the paced-rollout record of the group's workloads, which the reset keeps; the pacer re-derives it every pass",
+		// fenceGate is split: its fields are classified below.
+		"fenceGate":               "split: its pod records are cleared, its timing record is kept",
+		"fenceGate/sidecarTiming": "the reconciler's record of the sidecar templates the reset leaves running; dropping it re-initialises it with legacyPossible set",
 	}
-	statusType := reflect.TypeOf(v1beta1.MysqlFailoverGroupStatus{})
 	all := map[string]bool{}
-	for i := 0; i < statusType.NumField(); i++ {
-		name, _, _ := strings.Cut(statusType.Field(i).Tag.Get("json"), ",")
-		if name == "" || name == "-" {
-			continue
-		}
-		all[name] = true
-		if _, ok := kept[name]; !ok && !slices.Contains(wipe, name) {
-			t.Errorf("status field %q is neither cleared by the reset nor listed as kept", name)
+	classify := func(prefix string, typ reflect.Type) {
+		for i := 0; i < typ.NumField(); i++ {
+			name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+			if name == "" || name == "-" {
+				continue
+			}
+			name = prefix + name
+			all[name] = true
+			if _, ok := kept[name]; !ok && !slices.Contains(wipe, name) {
+				t.Errorf("status field %q is neither cleared by the reset nor listed as kept", name)
+			}
 		}
 	}
+	classify("", reflect.TypeOf(v1beta1.MysqlFailoverGroupStatus{}))
+	classify("fenceGate/", reflect.TypeOf(v1beta1.FenceGateStatus{}))
 	for _, f := range wipe {
 		if !all[f] {
 			t.Errorf("reset clears %q, which is not a MysqlFailoverGroup status field", f)
 		}
+	}
+
+	// The fence gate's pod records describe pods both passes delete; its
+	// timing record describes the templates both passes keep.
+	for _, f := range []string{"fenceGate/lastPrimary", "fenceGate/unresolvedFenceFailures"} {
+		if !slices.Contains(wipe, f) || !slices.Contains(normalize, f) {
+			t.Errorf("status field %q must be cleared by both passes (wipe %v, normalize %v)", f, wipe, normalize)
+		}
+	}
+	for _, f := range []string{"fenceGate", "fenceGate/sidecarTiming"} {
+		if slices.Contains(wipe, f) || slices.Contains(normalize, f) {
+			t.Errorf("status field %q must survive both passes: the reconciler owns the timing record", f)
+		}
+	}
+}
+
+func TestStatusRemoveOps(t *testing.T) {
+	status := map[string]any{
+		"activeSite": "dc1",
+		"fenceGate": map[string]any{
+			"lastPrimary":   map[string]any{"site": "dc1", "pod": "mysql-a"},
+			"sidecarTiming": map[string]any{"peers": 1},
+		},
+		"updatePhase": "",
+	}
+	got := statusRemoveOps(status, []string{
+		"activeSite", "lastFailover", "updatePhase",
+		"fenceGate/lastPrimary", "fenceGate/unresolvedFenceFailures",
+		"sites/lastPrimary", // a path through a field that is absent
+		"activeSite/x",      // a path through a field that is not an object
+	})
+	var paths []string
+	for _, op := range got {
+		if op.Op != "remove" {
+			t.Errorf("op %+v is not a remove", op)
+		}
+		paths = append(paths, op.Path)
+	}
+	want := []string{"/status/activeSite", "/status/updatePhase", "/status/fenceGate/lastPrimary"}
+	if !reflect.DeepEqual(paths, want) {
+		t.Fatalf("remove paths = %v, want %v (only fields present, sidecarTiming untouched)", paths, want)
+	}
+	if ops := statusRemoveOps(map[string]any{}, mfgStatusFieldsToClear(false)); len(ops) != 0 {
+		t.Fatalf("an empty status needs no patch, got %v", ops)
 	}
 }
 

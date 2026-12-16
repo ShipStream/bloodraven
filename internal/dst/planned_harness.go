@@ -271,6 +271,7 @@ func newPlannedHarness(r *trialRunner) *plannedHarness {
 	pl.mon.onRecorded = r.armRecordedPromotion
 	pl.mon.noManager = pl.noManager
 	pl.mon.activeSite = pl.managerActiveSite
+	pl.mon.gateGrace = fenceGateGracePolls(r.cfg.SidecarFence)
 	pl.store.dead = r.cluster.OperatorDead
 	pl.store.yield = pl.yield
 	pl.store.clusterStatusDenied = r.cluster.StatusDenied
@@ -324,6 +325,8 @@ func newPlannedHarness(r *trialRunner) *plannedHarness {
 	pl.sched.onSwitch = pl.attributeReleases
 	pl.sched.observe(pl.mon.onYield)
 	pl.sched.observe(pl.onYield)
+	// OpStaleAnswerAtLift (lift_recheck.go); a no-op unless it is armed.
+	pl.sched.observe(pl.r.onLiftYield)
 	pl.registerSchedActors()
 	return pl
 }
@@ -346,9 +349,14 @@ func (pl *plannedHarness) shutdownActors() {
 	if pl.follower != nil {
 		pl.follower.drop()
 	}
+	// A stopped goroutine's yields go nowhere while it is joined (see
+	// yieldScheduler.suspend).
+	pl.activeUpd = nil
+	resume := pl.sched.suspend()
 	for _, a := range pl.updates {
 		a.shutdown()
 	}
+	resume()
 	pl.updates = nil
 	pl.activeUpd = nil
 }
@@ -707,6 +715,7 @@ func (pl *plannedHarness) applyOp(op Op, poll int) {
 		pl.restart = &restartArm{k: op.K}
 	case OpReplacePod:
 		r.cluster.ReplacePod(op.Site, op.K)
+		r.notePodActivity(op.Site, poll)
 	case OpRestartOperator:
 		r.restartOperator(poll)
 	default:
@@ -907,8 +916,11 @@ func (pl *plannedHarness) replaceCurrentManager(polls int) bool {
 	if old != nil {
 		inFlight = old.OrderedUpdateClaimedForSim
 		// As the runner's startManager: the replacement takes over
-		// its predecessor's own-loss reports, with their kind.
+		// its predecessor's own-loss reports, with their kind, and its
+		// fence gate (the coverage start, every pod it heard, its
+		// failures and a publication in progress).
 		tm.CarryOwnLossReportsForSim(old)
+		tm.InheritFenceGateForSim(old)
 	}
 	ok := pl.reg.replace(tm, pl.wiringFrom(view), polls, inFlight)
 	pl.builtSinceRestart = true
@@ -1107,7 +1119,7 @@ func (pl *plannedHarness) tickOneSidecar(ctx context.Context) {
 		i := pl.sidecarNext % n
 		pl.sidecarNext++
 		name := r.trial.SiteNames[i]
-		if r.cluster.SiteCrashed(name) {
+		if r.cluster.PodDown(name) {
 			r.sidecars[i] = nil
 			continue
 		}

@@ -1,6 +1,7 @@
 package sidecar
 
 import (
+	"slices"
 	"sync"
 	"time"
 )
@@ -29,21 +30,28 @@ type TopologyCache struct {
 // sender's clock reading at the moment the value was last updated
 // from an authoritative source.
 type TopologySnapshot struct {
-	ActiveSite string    `json:"activeSite"`
+	ActiveSite string `json:"activeSite"`
+	// ActivePod is the operator's ActiveSiteAnswer.ActivePod: the pod of
+	// ActiveSite it last observed writable; "" when the view names none.
+	ActivePod  string    `json:"activePod,omitempty"`
 	ObservedAt time.Time `json:"observedAt"`
-	// Demote is the site the operator's view demotes (ActiveSiteAnswer.Demote).
-	Demote string `json:"demote,omitempty"`
+	// Demotes is the demotion set of the operator's view
+	// (ActiveSiteAnswer.Demotes).
+	Demotes []Demotion `json:"demotes,omitempty"`
 	// Protocol is the FenceProtocol of the operator answer the view came
 	// from; 0 when it predates protocol 2, or was relayed by a peer that
 	// does. Only a protocol 2 view says anything by not demoting a site.
 	Protocol int `json:"protocol,omitempty"`
-	// DemoteToken is the ActiveSiteAnswer.DemoteToken of Demote (protocol
-	// 3); empty when Demote is, or when the answer predates protocol 3.
-	DemoteToken string `json:"demoteToken,omitempty"`
 	// AgeMs is set on the wire only: how long before the response the view
 	// was observed, on the sender's clock. Receivers prefer it to
 	// ObservedAt, which another node's clock skews.
 	AgeMs *int64 `json:"ageMs,omitempty"`
+}
+
+// DemotionOf returns the token of site's membership in the view's demotion
+// set, and whether site is a member.
+func (s TopologySnapshot) DemotionOf(site string) (token string, member bool) {
+	return demotionOf(s.Demotes, site)
 }
 
 // Set unconditionally overwrites the cached view with one that carries no
@@ -56,6 +64,7 @@ func (c *TopologyCache) Set(activeSite string, observedAt time.Time) {
 // SetView unconditionally overwrites the cached view.
 func (c *TopologyCache) SetView(v TopologySnapshot) {
 	v.AgeMs = nil
+	v.Demotes = slices.Clone(v.Demotes)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.view = v
@@ -72,6 +81,7 @@ func (c *TopologyCache) Adopt(activeSite string, observedAt time.Time) bool {
 // AdoptView is Adopt for a whole view.
 func (c *TopologyCache) AdoptView(v TopologySnapshot) bool {
 	v.AgeMs = nil
+	v.Demotes = slices.Clone(v.Demotes)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !v.ObservedAt.After(c.view.ObservedAt) {

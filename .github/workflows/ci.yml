@@ -228,7 +228,9 @@ jobs:
   # replica that lost its own transactions from one that is behind, against
   # two real servers. And the native tenant verification tests: the
   # caching_sha2_password vectors, the verifier's equivalence with a full
-  # apply, and a lossy failover between two real servers.
+  # apply, and a lossy failover between two real servers. And the native
+  # cohort drain test: the post-fence drain's connection attributes,
+  # processlist ids and restart detection against a real server.
   test-pitr-native:
     needs: changes
     if: needs.changes.outputs.pitr == 'true'
@@ -268,6 +270,10 @@ jobs:
         env:
           BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
         run: go test ./internal/controller -run 'TestInnoDBMasterKeyNative' -v -timeout 20m
+      - name: Run native cohort drain test
+        env:
+          BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
+        run: go test ./internal/mysql -run 'TestAppSessionDrainNative' -v -timeout 10m
 
   # Opt-in native Dragonfly tests, against real Dragonfly servers at the
   # supported floor: the client's replication positions (two

@@ -318,7 +318,8 @@ const SafetyNetMySQLTimeout = 3 * time.Second
 
 // RunSafetyNet prevents GTID divergence when a previously-primary pod restarts.
 // It immediately fences MySQL (super_read_only=ON) before querying the operator,
-// then clears the fence only if the operator confirms this is the active site.
+// then clears the fence only if the operator confirms this is the active site,
+// names this pod or no pod, and does not demote it.
 // This "fence first, ask questions later" approach closes the race window where
 // MySQL could commit internal transactions before the operator detects and fences
 // the returning pod.
@@ -370,21 +371,18 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	}
 
 	// Seed the shared topology cache with the operator's answer, fenced or
-	// not — including demote-only answers (ActiveSite == "" with Demote != "").
+	// not — including demote-only answers (ActiveSite == "" with Demotes set).
 	// The fencing monitor re-polls on its own cadence, but this guarantees
 	// the cache is warm from the first tick onward and gives peers a usable
 	// relayed view immediately.
-	if err == nil && (activeSite != "" || answer.Demote != "") && s.topology != nil {
-		v := TopologySnapshot{
+	if err == nil && (activeSite != "" || len(answer.Demotes) > 0) && s.topology != nil {
+		s.topology.SetView(TopologySnapshot{
 			ActiveSite: activeSite,
-			Demote:     answer.Demote,
+			ActivePod:  answer.ActivePod,
+			Demotes:    answer.Demotes,
 			Protocol:   answer.Protocol,
 			ObservedAt: time.Now(),
-		}
-		if answer.Demote != "" {
-			v.DemoteToken = answer.DemoteToken
-		}
-		s.topology.SetView(v)
+		})
 	}
 
 	if !fenced {
@@ -407,9 +405,18 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 		return true
 	}
 
-	if answer.Demote == cfg.MySite {
+	if _, demoted := answer.DemotionOf(cfg.MySite); demoted {
 		s.logger.Info("safety net: the operator is failing over away from this site, staying fenced",
 			"site", cfg.MySite)
+		return true
+	}
+
+	// The operator names the pod of this site it last observed writable:
+	// another pod (the old pod of a replaced primary, or a replacement it
+	// has not promoted) stays fenced.
+	if pod := reportedPod(cfg); !PodMatches(answer.ActivePod, pod) {
+		s.logger.Info("safety net: the operator names another pod of this site active, staying fenced",
+			"site", cfg.MySite, "activePod", answer.ActivePod)
 		return true
 	}
 
@@ -427,13 +434,35 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	return true
 }
 
+// startupTiming is the fence timing the startup request reports: the
+// monitor's, or, without one, the configuration's as the monitor would
+// clamp it.
+func (s *Server) startupTiming(cfg *Config) FenceTiming {
+	if s.fencing != nil {
+		return s.fencing.timing
+	}
+	peers := 0
+	for _, p := range cfg.PeerAddresses {
+		if p != "" {
+			peers++
+		}
+	}
+	return NewFenceTiming(cfg.LeaseTimeout, cfg.PeerCheckInterval, peers)
+}
+
+// StartupRequestTimeout bounds the startup safety net's /active-site
+// request: an answer later than that is abandoned, so the operator knows
+// when an answer it served can no longer start a clear.
+const StartupRequestTimeout = 2 * time.Second
+
 func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAnswer, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, StartupRequestTimeout)
 	defer cancel()
 
 	// The startup request reports this sidecar's identity, so the operator
 	// counts it as the site's contact like the monitor's requests.
 	report := &SidecarReport{Site: cfg.MySite, Protocol: FenceProtocol, Pod: reportedPod(cfg)}
+	s.startupTiming(cfg).reportInto(report)
 	url := activeSiteURL(cfg.BloodravenAddress, cfg.PodNamespace, cfg.FailoverGroup, report)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {

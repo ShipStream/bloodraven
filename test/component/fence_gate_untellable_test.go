@@ -1,0 +1,71 @@
+package component
+
+import (
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/shipstream/bloodraven/internal/clock"
+	"github.com/shipstream/bloodraven/internal/sidecar"
+)
+
+// #391 in a group whose pod names are long (V1, residual R8): the group
+// and site names leave a pod hostname of 63 characters or more, which the
+// kubelet truncates, so the operator can name no pod over SQL. The first
+// operator sees dc1 primary, dc1 self-fences while no operator runs, the
+// second writes NoPrimary status and stops, and the third, a new process
+// (its gate cold), re-asserts dc1 once no unheard pod of it can hold a
+// lease. It used to wedge forever: every SQL read of the site counted as a
+// pod that cannot be told apart.
+func TestPrimaryReassert_LongGroupNameAfterOperatorOutage(t *testing.T) {
+	const prefix = "mysql-a-very-long-failover-group-name-for-tenants-"
+	pod := func(site string) string { return prefix + site + "-7c9d8f6b5d-x2p4q" }
+	host := func(site string) string { return pod(site)[:63] }
+	var mu sync.Mutex
+	fg := durableTestGroup(nil)
+	clk := clock.NewFakeClock(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC))
+	gtid := "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-100"
+	dc1 := &mockMySQL{readOnly: false, hostname: host("dc1"), gtidExecuted: gtid}
+	dc2 := &mockMySQL{readOnly: true, superReadOnly: true, hostname: host("dc2"), gtidExecuted: gtid}
+	sidecars := func(h *testHarness, dc1State sidecar.FenceState) {
+		h.ask("dc1", pod("dc1"), dc1State, "", false)
+		h.ask("dc2", pod("dc2"), sidecar.FenceStateFenced, "", false)
+	}
+
+	p1 := gateProcess(t, dc1, dc2, clk, fg, &mu, true)
+	for i := 0; i < 3; i++ {
+		sidecars(p1, sidecar.FenceStateWritable)
+		p1.tick()
+	}
+	p1.tm.Stop()
+	dc1.setRO(true, true) // its sidecar fenced it during the outage
+	p2 := gateProcess(t, dc1, dc2, clk, fg, &mu, true)
+	p2.tick()
+	p2.tm.Stop()
+	mu.Lock()
+	active := fg.Status.ActiveSite
+	lastPrimary := fg.Status.FenceGate
+	mu.Unlock()
+	if active != "" {
+		t.Fatalf("setup: status.activeSite = %q after the second process, want NoPrimary's blank", active)
+	}
+	if lastPrimary == nil || lastPrimary.LastPrimary == nil || lastPrimary.LastPrimary.Site != "dc1" || lastPrimary.LastPrimary.Pod != "" {
+		t.Fatalf("setup: status.fenceGate = %+v, want lastPrimary dc1 with no pod (its hostname is truncated)", lastPrimary)
+	}
+
+	p3 := gateProcess(t, dc1, dc2, clk, fg, &mu, false)
+	start := clk.Now()
+	for i := 0; i < 45 && dc1.isReadOnly(); i++ {
+		sidecars(p3, sidecar.FenceStateFenced)
+		p3.tick()
+		if !dc1.isReadOnly() && !dc2.isReadOnly() {
+			t.Fatal("two writable sites")
+		}
+	}
+	if dc1.isReadOnly() {
+		t.Fatalf("the third operator left the self-fenced last primary fenced %s after its start: NO PRIMARY", clk.Now().Sub(start))
+	}
+	if !dc2.isReadOnly() {
+		t.Fatal("dc2 was made writable")
+	}
+}

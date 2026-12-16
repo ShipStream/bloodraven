@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -122,7 +123,36 @@ func activeIs(site string) *ActiveSiteAnswer {
 }
 
 func peerView(activeSite, demote string, ageMs int64) *TopologySnapshot {
-	return &TopologySnapshot{ActiveSite: activeSite, Demote: demote, Protocol: FenceProtocol, ObservedAt: time.Unix(0, 0), AgeMs: &ageMs}
+	return &TopologySnapshot{ActiveSite: activeSite, Demotes: demotionSet(demote, ""), Protocol: FenceProtocol, ObservedAt: time.Unix(0, 0), AgeMs: &ageMs}
+}
+
+// demotionSet is the demotion set of one site with token, or none when
+// site is empty.
+func demotionSet(site, token string) []Demotion {
+	if site == "" {
+		return nil
+	}
+	return []Demotion{{Site: site, Token: token}}
+}
+
+// isDemotion reports whether demotes is exactly the one member site with
+// token.
+func isDemotion(demotes []Demotion, site, token string) bool {
+	return slices.Equal(demotes, []Demotion{{Site: site, Token: token}})
+}
+
+// demotedSite is the only member of a demotion set of at most one member,
+// with its token.
+func demotedSite(t testing.TB, demotes []Demotion) (site, token string) {
+	t.Helper()
+	switch len(demotes) {
+	case 0:
+		return "", ""
+	case 1:
+		return demotes[0].Site, demotes[0].Token
+	}
+	t.Fatalf("demotion set %+v has more than one member", demotes)
+	return "", ""
 }
 
 // Issue #316: the primary loses the operator but keeps its peer, and the
@@ -219,7 +249,7 @@ func TestFencingRelayedDemotionFencesAtOnce(t *testing.T) {
 // A direct answer that demotes this site fences it in the same tick.
 func TestFencingDirectDemotionFences(t *testing.T) {
 	rig := newFenceRig(t)
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Demote: "iad", Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol})
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()
 	if !rig.db.superReadOnly {
@@ -262,7 +292,7 @@ func TestSafetyNet_StaysFencedWhileDemoted(t *testing.T) {
 	rig := newFenceRig(t)
 	rig.db.readOnly, rig.db.superReadOnly = true, true
 	rig.fm.WithSafetyNet(rig.db).ArmSafetyNet()
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Demote: "iad", Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol})
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()
 	if rig.db.clears != 0 || !rig.db.superReadOnly {
@@ -294,7 +324,7 @@ func TestWatchdogKillsAHungWritableMySQLThatMustFence(t *testing.T) {
 	rig.tick() // writable, observed
 
 	rig.db.down = true // hung: every call times out
-	rig.setOperator(&ActiveSiteAnswer{Demote: "iad", Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol})
 	rig.tick()
 	rig.fm.WatchdogCheck(context.Background())
 	if killer.calls != 1 {
@@ -373,7 +403,7 @@ func TestWatchdogReportsAFailedFenceWithoutAKiller(t *testing.T) {
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()
 	rig.db.down = true
-	rig.setOperator(&ActiveSiteAnswer{Demote: "iad", Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol})
 	rig.tick()
 	rig.fm.WatchdogCheck(context.Background())
 	if got := rig.fm.Report().Fence.State; got != FenceStateFailed {
@@ -425,11 +455,11 @@ func TestFencingReportsToTheOperator(t *testing.T) {
 
 func TestPeerPingRelaysADemotionWithoutAnActiveSite(t *testing.T) {
 	rig := newFenceRig(t)
-	rig.setOperator(&ActiveSiteAnswer{Demote: "pdx", Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx"}}, Protocol: FenceProtocol})
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()
 	ping := rig.fm.PeerPing()
-	if ping.View == nil || ping.View.Demote != "pdx" || ping.View.AgeMs == nil {
+	if ping.View == nil || !isDemotion(ping.View.Demotes, "pdx", "") || ping.View.AgeMs == nil {
 		t.Fatalf("PeerPing view %+v: the demotion is not relayed with its age", ping.View)
 	}
 	body, _ := json.Marshal(ping)
@@ -521,7 +551,7 @@ func TestWatchdogDemotionOverridesStaleReadOnlySample(t *testing.T) {
 	rig.fm.WithKiller(killer)
 	rig.fm.observeMySQL(true)
 	rig.db.down = true
-	rig.fm.topology.SetView(TopologySnapshot{ActiveSite: rig.fm.mySite, Demote: rig.fm.mySite, Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
+	rig.fm.topology.SetView(TopologySnapshot{ActiveSite: rig.fm.mySite, Demotes: []Demotion{{Site: rig.fm.mySite}}, Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
 
 	rig.fm.WatchdogCheck(context.Background())
 	if killer.calls != 1 {
@@ -532,9 +562,9 @@ func TestWatchdogDemotionOverridesStaleReadOnlySample(t *testing.T) {
 func TestRearmPreservesSameTickDemotion(t *testing.T) {
 	rig := newFenceRig(t)
 	rig.fm.operatorAnswered = true
-	rig.fm.operatorDemote = rig.fm.mySite
-	rig.fm.rearm()
-	if got := rig.fm.topology.Snapshot().Demote; got != rig.fm.mySite {
+	rig.fm.operatorDemotes = []Demotion{{Site: rig.fm.mySite}}
+	rig.fm.rearm(0)
+	if got, _ := demotedSite(t, rig.fm.topology.Snapshot().Demotes); got != rig.fm.mySite {
 		t.Fatalf("rearm() cleared same-tick demotion: got %q, want %q", got, rig.fm.mySite)
 	}
 }

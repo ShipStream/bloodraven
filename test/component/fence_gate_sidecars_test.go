@@ -165,7 +165,7 @@ type sidecarGate struct {
 
 func newSidecarGate(t *testing.T) *sidecarGate {
 	t.Helper()
-	g := &sidecarGate{testHarness: newFenceGateHarness(t), acks: make(map[string]int)}
+	g := &sidecarGate{testHarness: newFenceGateHarnessPods(t, "mysql-lion-dc1-a", "mysql-lion-dc2-a", true), acks: make(map[string]int)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	mux.HandleFunc("/active-site", func(w http.ResponseWriter, r *http.Request) {
@@ -261,6 +261,13 @@ func TestFenceGateSidecars_DeletedPodFailsOverAtDetection(t *testing.T) {
 // detection.
 func (g *sidecarGate) deletePrimaryPod(t *testing.T) {
 	t.Helper()
+	g.deletePrimaryPodWithin(t, 4*2*time.Second)
+}
+
+// deletePrimaryPodWithin is deletePrimaryPod that allows the failover up
+// to within after the termination.
+func (g *sidecarGate) deletePrimaryPodWithin(t *testing.T, within time.Duration) time.Duration {
+	t.Helper()
 	g.dc1.fm.BeginTermination()
 	g.dc1.procs.exit()
 	g.dc1.db.mu.Lock()
@@ -268,7 +275,14 @@ func (g *sidecarGate) deletePrimaryPod(t *testing.T) {
 	g.dc1.db.mu.Unlock()
 	g.dc1MySQL.setError(errDown)
 	start := g.clock.Now()
-	for i := 0; i < 16 && !g.dc2Granted(); i++ {
+	for i := 0; time.Duration(i)*time.Second < within+2*time.Second && !g.dc2Granted(); i++ {
+		// The peer's monitor tick (every check interval) reports its run
+		// of answered requests, as the sidecar does beside its 1s loops.
+		if i%5 == 4 {
+			ctx := context.Background()
+			g.dc2.fm.Check(ctx)
+			g.dc2.fm.WatchdogCheck(ctx)
+		}
 		g.watchAll()
 		g.tm.ServeFenceWakeForSim(context.Background())
 		g.clock.Advance(time.Second)
@@ -279,8 +293,9 @@ func (g *sidecarGate) deletePrimaryPod(t *testing.T) {
 	if !g.dc2Granted() {
 		t.Fatal("dc2 not promoted within the failure threshold: the gate waited for the lease")
 	}
-	if took := g.clock.Now().Sub(start); took > 4*2*time.Second {
-		t.Errorf("the failover took %s after the termination, more than detection", took)
+	took := g.clock.Now().Sub(start)
+	if took > within {
+		t.Errorf("the failover took %s after the termination, more than %s", took, within)
 	}
 	g.mu.Lock()
 	acked := g.acks[g.dc1.pod]
@@ -295,6 +310,7 @@ func (g *sidecarGate) deletePrimaryPod(t *testing.T) {
 	if !g.dc1.terminated() {
 		t.Fatal("dc1's sidecar did not end its termination once acknowledged")
 	}
+	return took
 }
 
 // (2) The old primary's mysqld hangs: the operator's probe fails and it
@@ -310,10 +326,10 @@ func TestFenceGateSidecars_HungMySQLDKilledAndWokenPromotion(t *testing.T) {
 	g.dc1MySQL.setError(errDown)
 	// The sidecar's own probe times out.
 	g.checkAll()
-	for i := 0; i < 5 && g.demoted().Demote == ""; i++ {
+	for i := 0; i < 5 && len(g.demoted().Demotes) == 0; i++ {
 		g.tick()
 	}
-	if g.demoted().Demote != "dc1" {
+	if site, _ := soleDemotion(t, g.demoted()); site != "dc1" {
 		t.Fatal("no demotion of dc1 published")
 	}
 	if g.dc2Granted() {
@@ -385,9 +401,14 @@ func TestFenceGateSidecars_SidecarOnlyRestartKillsNothing(t *testing.T) {
 }
 
 // The peer site's pod was replaced shortly before the old primary's pod is
-// deleted (a rollout, or the cascade after an earlier failover). With the
-// pod census gone (round 5) the peer's restart does not matter: the
-// failover takes the pod proof at detection, not the lease.
+// deleted (a rollout, or the cascade after an earlier failover). The old
+// primary's pod proves its fence at detection, but a pod of dc1 the
+// operator never heard is bounded only by the witness rule: the new peer
+// pod's run of answered requests began 10s before, and before it the pod
+// may have told such a pod that the operator was down too. The failover
+// waits until that attestation must have run out (the run's start + rtt +
+// TTL + B + s), well short of a lease wait from the publication plus the
+// TTL.
 func TestFenceGateSidecars_PeerPodRestartedJustBefore(t *testing.T) {
 	g := newSidecarGate(t)
 	// dc2's pod is deleted: its mysqld (read-only) exits, its sidecar
@@ -407,9 +428,17 @@ func TestFenceGateSidecars_PeerPodRestartedJustBefore(t *testing.T) {
 	}
 	// Its replacement starts and runs for 10s before dc1's pod goes.
 	g.dc2 = g.newPodProcess(t, "dc2", "mysql-lion-dc2-b", true)
+	g.dc2MySQL.mu.Lock()
+	g.dc2MySQL.hostname = "mysql-lion-dc2-b"
+	g.dc2MySQL.mu.Unlock()
+	runStart := g.clock.Now()
 	for i := 0; i < 2; i++ {
 		g.checkAll()
 		g.clock.Advance(5 * time.Second)
 	}
-	g.deletePrimaryPod(t)
+	bound := runStart.Add(gateTiming.RequestTimeout() + gateTiming.AttestationTTL() + gateTiming.FenceBudget() + 3*time.Second)
+	took := g.deletePrimaryPodWithin(t, bound.Sub(g.clock.Now())+5*time.Second)
+	if took < 4*2*time.Second {
+		t.Errorf("the failover took %s: the new peer pod vouched before its run covered the attestation bound", took)
+	}
 }

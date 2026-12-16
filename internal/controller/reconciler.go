@@ -539,6 +539,10 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// by the per-site loops below, so it is dropped here.
 	r.pruneRemovedSiteSelectorRefusals(&fg)
 
+	// The fence gate's timing ceiling, before any sidecar template is
+	// written.
+	ceilingRequeue := r.maintainSidecarTiming(ctx, &fg)
+
 	// Reconcile per-site resources
 	storageSites := make([]v1beta1.SiteStorageStatus, 0, len(fg.Spec.Sites))
 	var storageRequeue, keyringRollRequeue time.Duration
@@ -586,6 +590,10 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 					// Refused, not retried: the next reconcile checks again
 					// without writing.
 					r.noteWorkloadSelector(&fg, "Deployment", deployName, mismatch)
+				} else if stderrors.Is(err, errSidecarTimingRecordFailed) {
+					// Logged and evented; the template is written once the
+					// ceiling is recorded.
+					keyringRollRequeue = minPositiveDuration(keyringRollRequeue, 10*time.Second)
 				} else if stderrors.Is(err, errRolloutHeld) {
 					// The site keeps its pods until the pacer admits the
 					// group; its status write wakes this reconcile.
@@ -826,6 +834,8 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// A site mid-keyring-lifecycle is waiting on a pod roll or on the
 	// sidecar's escrow push, neither of which enqueues the CR.
 	deferredRequeue = minPositiveDuration(deferredRequeue, encryptionRequeueAfter)
+	// A timing ceiling that waits only on the fence gate's evidence.
+	deferredRequeue = minPositiveDuration(deferredRequeue, ceilingRequeue)
 	if deferredRequeue > 0 {
 		return ctrl.Result{RequeueAfter: deferredRequeue}, nil
 	}
@@ -2110,9 +2120,20 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// unsealed keyring the new pod starts from the escrow the status
 		// records, so it must hold every key the running pod's does.
 		if running != nil {
-			return r.guardSiteRoll(ctx, fg, site.Name, running, deploy, write)
+			if err := r.guardSiteRoll(ctx, fg, site.Name, running, deploy, write); err != nil {
+				return err
+			}
 		}
-		return nil
+		// The paced rollout's dry run writes nothing, the ceiling included.
+		if !write {
+			return nil
+		}
+		// A sidecar whose lease, check interval or peers change is not
+		// written until the fence timing ceiling covers both templates
+		// (sidecar_timing_ceiling.go). This runs on every real write, of a
+		// new Deployment and of an existing one, after the keyring guard
+		// allowed it.
+		return r.raiseSidecarTimingForTemplate(ctx, fg, site.Name, running, deploy)
 	}
 	mutate := func() error { return render(true) }
 	// A Deployment another operator release rendered is written only once
@@ -3009,6 +3030,7 @@ func CRConfigToTopologyConfig(fg *v1beta1.MysqlFailoverGroup) (TopologyConfig, e
 		}
 	}
 
+	ceiling, witnesses, legacy := fenceCeilingFromStatus(fg)
 	return TopologyConfig{
 		Namespace:              fg.Namespace,
 		Name:                   fg.Name,
@@ -3023,6 +3045,9 @@ func CRConfigToTopologyConfig(fg *v1beta1.MysqlFailoverGroup) (TopologyConfig, e
 		SitePriorities:         sitePriorities,
 		DragonflyEnabled:       dragonflyEnabled(fg),
 		SidecarFence:           sidecarFenceTiming(fg),
+		SidecarFenceCeiling:    ceiling,
+		WitnessSites:           witnesses,
+		LegacyPossible:         legacy,
 	}, nil
 }
 

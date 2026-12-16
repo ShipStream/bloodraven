@@ -208,17 +208,19 @@ func (tm *TopologyManager) admitTopologyHandoff(ctx context.Context, publish fun
 	return tm.followerMutationGate.admit(ctx, publish)
 }
 
-// pauseRecoveryDrains restarts the budget of every unfinished recovery
-// connection drain. A drain deferred behind a handoff must not age out
-// meanwhile: the first pass afterwards would otherwise report a timeout
-// without evicting anything. Clearing drainStartedAt also makes
-// initiateRecovery re-fence (idempotently) before it resumes.
+// pauseRecoveryDrains restarts every unfinished recovery connection drain.
+// A drain deferred behind a handoff must not age out meanwhile: the first
+// pass afterwards would otherwise report a timeout without evicting
+// anything. Clearing drainStartedAt also makes initiateRecovery re-fence
+// (idempotently) before it resumes, and the resumed drain takes a new
+// cohort: the handoff may have moved the site's sessions, or its server.
 func (tm *TopologyManager) pauseRecoveryDrains() {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
-	for _, rec := range tm.recovery {
+	for name, rec := range tm.recovery {
 		if rec != nil && !rec.drainComplete {
 			rec.drainStartedAt = time.Time{}
+			delete(tm.appDrains, name)
 		}
 	}
 }
@@ -272,10 +274,17 @@ func (tm *TopologyManager) rewriteOldPrimary(ctx context.Context, oldPrimaryIdx,
 // runner calls it before unregistering the manager, so an update can only
 // be in flight on a retired manager if it began earlier, and rotation
 // admission can see it there (see orderedUpdateInFlight).
+//
+// A retired manager also answers no /active-site request (Stopped): the
+// runner retires it before it unregisters it, so a handler that looked it
+// up just before is refused (V11).
 func (tm *TopologyManager) retire() {
 	tm.mu.Lock()
 	tm.retired = true
 	tm.mu.Unlock()
+	tm.fence.mu.Lock()
+	tm.stopped.Store(true)
+	tm.fence.mu.Unlock()
 }
 
 // orderedUpdateClaimed reports whether this manager has an ordered update

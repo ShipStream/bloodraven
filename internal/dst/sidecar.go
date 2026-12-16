@@ -39,7 +39,10 @@ import (
 
 // simSidecar is one site's fencing actor.
 type simSidecar struct {
-	site    string
+	site string
+	// pod is the pod the sidecar runs in (and names in its reports); a
+	// replaced pod gets a new sidecar (tickSidecars).
+	pod     string
 	monitor *sidecar.FencingMonitor
 	cache   *sidecar.TopologyCache
 }
@@ -59,6 +62,7 @@ func (r *trialRunner) buildSidecars() {
 func (r *trialRunner) newSidecar(site string) *simSidecar {
 	s := &simSidecar{
 		site:  site,
+		pod:   r.podName(site),
 		cache: &sidecar.TopologyCache{},
 	}
 
@@ -69,8 +73,9 @@ func (r *trialRunner) newSidecar(site string) *simSidecar {
 		}
 	}
 
+	fencer := &simFencer{c: r.cluster, site: site}
 	s.monitor = sidecar.NewFencingMonitorFull(
-		&simFencer{c: r.cluster, site: site},
+		fencer,
 		operatorAddr,
 		peers,
 		simPollInterval,
@@ -79,8 +84,14 @@ func (r *trialRunner) newSidecar(site string) *simSidecar {
 		r.clk,
 		&http.Client{Transport: &simTransport{r: r, from: site}},
 	)
+	// As RunDaemon: the sidecar can kill mysqld when a required fence does
+	// not land (simKiller).
+	s.monitor = s.monitor.WithKiller(&simKiller{c: r.cluster, site: site})
 	if r.trial.SidecarTopology {
-		s.monitor = s.monitor.WithTopology(site, "sim", "sim", s.cache).WithPod(r.podName(site))
+		// As RunDaemon: the safety net keeps MySQL super-fenced unless the
+		// operator confirms this pod of this site active, and its clear is
+		// a write grant (simFencer.ClearSuperReadOnly).
+		s.monitor = s.monitor.WithTopology(site, "sim", "sim", s.cache).WithPod(s.pod).WithSafetyNet(fencer)
 	}
 
 	// Run seeds the lease timestamps before its first tick; the harness
@@ -92,6 +103,14 @@ func (r *trialRunner) newSidecar(site string) *simSidecar {
 		// down to a peer recently. A sidecar rebuilt after a crash is a
 		// restarted container and starts its run now.
 		s.monitor.SetRunningSinceForSim(r.clk.Now().Add(-time.Hour))
+	} else {
+		// A restarted container runs the startup safety net before its
+		// lease grace means anything (RunSafetyNet: fence, then clear only
+		// on the operator's word for this pod). The harness runs no
+		// Server, so the monitor's deferred safety net does it on its
+		// first tick where MySQL answers, which is what RunDaemon hands
+		// over when the startup check could not settle.
+		s.monitor.ArmSafetyNet()
 	}
 	return s
 }
@@ -111,12 +130,14 @@ func (r *trialRunner) tickSidecars(ctx context.Context) {
 	for offset := 0; offset < n; offset++ {
 		i := (start + offset) % n
 		name := r.trial.SiteNames[i]
-		if r.cluster.SiteCrashed(name) {
+		if r.cluster.PodDown(name) {
 			// Mark it for reconstruction on return.
 			r.sidecars[i] = nil
 			continue
 		}
-		if r.sidecars[i] == nil {
+		if r.sidecars[i] == nil || r.sidecars[i].pod != r.podName(name) {
+			// A new container: after a crash, or in the pod that replaced
+			// the old one (OpReplacePod replaces a pod without a crash).
 			r.sidecars[i] = r.newSidecar(name)
 		}
 		r.sidecars[i].monitor.Check(ctx)
@@ -128,17 +149,29 @@ func (r *trialRunner) tickSidecars(ctx context.Context) {
 
 // podName is the name of site's current pod: the same across container
 // restarts (a crash and its recovery), the next one once the pod was
-// replaced (replacePodName).
+// replaced (replacePodName). It is the @@hostname the site's MySQL
+// reports (session_identity.go).
 func (r *trialRunner) podName(site string) string {
-	return fmt.Sprintf("mysql-%s-%d", site, r.podGen[site])
+	return r.cluster.PodName(site)
 }
 
 // replacePodName gives site's next pod a new name.
 func (r *trialRunner) replacePodName(site string) {
-	if r.podGen == nil {
-		r.podGen = make(map[string]int)
+	r.cluster.NextPod(site)
+	r.notePodActivity(site, r.cluster.Poll())
+}
+
+// notePodActivity records that at poll the operator may have heard of a
+// pod of site other than the one it runs now (a pod replaced, a ghost
+// relayed, a terminating pod's report): the re-assert's pod condition
+// waits for such a pod to be out of the gate's window (checkWedge).
+func (r *trialRunner) notePodActivity(site string, poll int) {
+	if r.podActivity == nil {
+		r.podActivity = make(map[string]int)
 	}
-	r.podGen[site]++
+	if poll > r.podActivity[site] {
+		r.podActivity[site] = poll
+	}
 }
 
 // serveFenceWake runs the operator's fence-gate wake, as Run's select would
@@ -219,6 +252,32 @@ func (f *simFencer) SetSuperReadOnly(_ context.Context) error {
 	return nil
 }
 
+var _ sidecar.SuperReadOnlyClearer = (*simFencer)(nil)
+
+// EvSidecarClear is a safety net's attempt to clear its site's fence on
+// the operator's word, which the model refuses (ClearSuperReadOnly).
+const EvSidecarClear EventKind = "sidecarSafetyNetClear"
+
+// errSafetyNetClearNotModelled is the refusal of every safety-net clear.
+var errSafetyNetClearNotModelled = errors.New("sim: the safety net's clear is not modelled")
+
+// ClearSuperReadOnly is the safety net's clear of super_read_only and
+// read_only when the operator names this pod of this site active and does
+// not demote it. The model refuses it: the site stays as it is and the
+// operator makes it writable itself (its re-assert or promotion), through
+// every check it runs, so the trials' write grants are the operator's.
+// The safety net's fence, which the gate's lease reasoning rests on (a
+// restarted container's lease grace keeps no unconfirmed pod writable),
+// is modelled. The clear's rule is the sidecar's own and its unit tests'
+// (internal/sidecar); it does not re-check the site's history the way the
+// operator's grants do.
+func (f *simFencer) ClearSuperReadOnly(_ context.Context) error {
+	f.c.mu.Lock()
+	defer f.c.mu.Unlock()
+	f.c.eventBy(f.site, EvSidecarClear, "", "notModelled", ActorSidecar)
+	return errSafetyNetClearNotModelled
+}
+
 func (f *simFencer) KillConnections(_ context.Context) (int, error) {
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()
@@ -227,6 +286,88 @@ func (f *simFencer) KillConnections(_ context.Context) (int, error) {
 	}
 	f.c.eventBy(f.site, EvSidecarKill, "", "", ActorSidecar)
 	return 0, nil
+}
+
+// simKiller is the sidecar's mysqld killer (sidecar.ProcKiller in
+// production, which RunDaemon always wires): when a required fence write
+// does not land, the sidecar kills mysqld, and the container starts it again
+// read_only=ON (Cluster.SidecarKillMySQLD). Without it every failed or
+// ambiguous fence write of a sidecar would end in a fence failure report,
+// which production sends only when the kill fails too, and which blocks
+// every promotion past the site until a human clears it.
+type simKiller struct {
+	c    *Cluster
+	site string
+}
+
+var (
+	_ sidecar.MySQLDKiller         = (*simKiller)(nil)
+	_ sidecar.MySQLDProcessLister  = (*simKiller)(nil)
+	_ sidecar.MySQLDProcessChecker = (*simKiller)(nil)
+)
+
+// mysqldProcess is the site's running mysqld, identified by its server
+// incarnation (a pid's start time in production).
+func mysqldProcess(inc int) sidecar.MySQLDProcess {
+	return sidecar.MySQLDProcess{PID: 1, StartTime: uint64(inc)}
+}
+
+func (k *simKiller) MySQLDProcesses() ([]sidecar.MySQLDProcess, error) {
+	k.c.mu.Lock()
+	defer k.c.mu.Unlock()
+	s := k.c.byName[k.site]
+	if s.crashed {
+		return nil, nil
+	}
+	return []sidecar.MySQLDProcess{mysqldProcess(s.incarnation)}, nil
+}
+
+func (k *simKiller) KillMySQLDProcesses() ([]sidecar.MySQLDProcess, error) {
+	inc, ok := k.c.SidecarKillMySQLD(k.site)
+	if !ok {
+		return nil, nil
+	}
+	return []sidecar.MySQLDProcess{mysqldProcess(inc)}, nil
+}
+
+func (k *simKiller) KillMySQLD() (int, error) {
+	procs, err := k.KillMySQLDProcesses()
+	return len(procs), err
+}
+
+func (k *simKiller) MySQLDRunning() (bool, error) {
+	procs, err := k.MySQLDProcesses()
+	return len(procs) > 0, err
+}
+
+// EvSidecarKillMySQLD is a sidecar's kill of its site's mysqld; Detail
+// names the incarnation killed.
+const EvSidecarKillMySQLD EventKind = "sidecarKillMySQLD"
+
+// mysqldRestartPolls is how long a mysqld its sidecar killed stays down
+// before its container started it again: a container restart and the
+// server's start take seconds.
+const mysqldRestartPolls = 3
+
+// SidecarKillMySQLD kills site's mysqld at its sidecar's request. The site
+// is down (its connections broken, a new incarnation next) while its pod
+// and sidecar run, and its container starts mysqld again
+// mysqldRestartPolls later (Tick), booted read_only=ON with
+// super_read_only OFF and its data kept. It returns the incarnation
+// killed, and false when no mysqld ran.
+func (c *Cluster) SidecarKillMySQLD(site string) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.byName[site]
+	if s.crashed {
+		return 0, false
+	}
+	killed := s.incarnation
+	c.eventBy(site, EvSidecarKillMySQLD, fmt.Sprintf("incarnation=%d", killed), "", ActorSidecar)
+	s.crashed, s.killed = true, true
+	s.restartAt = c.poll + mysqldRestartPolls
+	s.incarnation++
+	return killed, true
 }
 
 // ---------------------------------------------------------------------------
@@ -332,10 +473,16 @@ func (t *simTransport) modelError(err error) error {
 // partition cuts both. A dead operator process answers nothing — which is
 // the whole point of running these actors alongside mid-Execute crashes.
 func (t *simTransport) operatorReachable() bool {
+	if t.r.sidecarOpCut[t.from] {
+		// Only the sidecar's path to the operator is cut (a RelayRenewed
+		// ghost's asymmetric phase, pod_faults.go).
+		return false
+	}
 	c := t.r.cluster
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return !c.operatorDead && !c.opLinkDown[t.from] && !c.byName[t.from].crashed
+	s := c.byName[t.from]
+	return !c.operatorDead && !c.opLinkDown[t.from] && (!s.crashed || s.killed)
 }
 
 // peerReachable: sidecar-to-sidecar traffic follows the same directed
@@ -344,7 +491,8 @@ func (t *simTransport) peerReachable(peer string) bool {
 	c := t.r.cluster
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return !c.byName[peer].crashed && !c.dirLinkDown[dirKey(t.from, peer)]
+	s := c.byName[peer]
+	return (!s.crashed || s.killed) && !c.dirLinkDown[dirKey(t.from, peer)]
 }
 
 // serveOperator mirrors the operator's auxiliary mux (cmd/bloodraven:
@@ -371,14 +519,42 @@ func (t *simTransport) serveOperator(w *simResponse, u *url.URL) error {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return json.NewEncoder(w).Encode(map[string]string{"error": "no active topology managers"})
 		}
+		t.r.countRequest(t.from)
+		if a, ok := t.r.takeStaleAnswer(t.from); ok {
+			// OpStaleAnswerAtLift: the answer to a request the operator
+			// served before it withdrew this site's demotion.
+			return json.NewEncoder(w).Encode(a)
+		}
 		var report *sidecar.SidecarReport
 		if rep, ok := sidecar.ParseSidecarReport(q); ok {
 			// A ghost pod (OpGhostPod) is reached by its peers' sidecars
 			// only; they relay it.
 			rep.Peers = append(rep.Peers, t.r.ghostRelays(rep.Site)...)
 			report = &rep
+			t.r.noteSidecarReport(t.from, report)
 		}
-		return json.NewEncoder(w).Encode(t.r.tm.SidecarActiveSite(report))
+		answer, ok := t.r.tm.AnswerActiveSite(report)
+		if ok && report != nil {
+			// The operator recorded the report: what it says about
+			// writable sites, its own and its peers', is the
+			// operator's evidence now (TwoWritersAtGrant).
+			if report.Fence.State == sidecar.FenceStateWritable {
+				t.r.cluster.NoteWritableEvidence(report.Site)
+			}
+			for _, p := range report.Peers {
+				if p.Fence.State == sidecar.FenceStateWritable {
+					t.r.cluster.NoteWritableEvidence(p.Site)
+				}
+			}
+		}
+		if !ok {
+			// As the runner's handler for a manager that was stopped,
+			// retired or replaced after the lookup: it answers nothing and
+			// records nothing (503), and the sidecar asks again.
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return json.NewEncoder(w).Encode(map[string]string{"error": "no active topology managers"})
+		}
+		return json.NewEncoder(w).Encode(answer)
 	default:
 		return fmt.Errorf("dst: unmodeled operator endpoint %q", u.Path)
 	}
@@ -407,11 +583,18 @@ func (t *simTransport) servePeer(w *simResponse, u *url.URL, peer string) error 
 			w.WriteHeader(http.StatusNoContent)
 			return nil
 		}
+		// As relayView: a view that names an active site or a demotion
+		// set is relayed, with its age on the peer's clock.
 		snap := sc.cache.Snapshot()
-		if snap.ActiveSite == "" || snap.ObservedAt.IsZero() {
+		if (snap.ActiveSite == "" && len(snap.Demotes) == 0) || snap.ObservedAt.IsZero() {
 			w.WriteHeader(http.StatusNoContent)
 			return nil
 		}
+		age := t.r.clk.Now().Sub(snap.ObservedAt).Milliseconds()
+		if age < 0 {
+			age = 0
+		}
+		snap.AgeMs = &age
 		w.Header().Set("Content-Type", "application/json")
 		return json.NewEncoder(w).Encode(snap)
 	default:

@@ -1,0 +1,640 @@
+package dst
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/shipstream/bloodraven/internal/state"
+)
+
+// Write grants, judged on model truth.
+//
+// A write grant is a statement that makes a site writable that was not: a
+// promotion's read_only=0, a re-assert of a fenced primary, the clear of a
+// fence. The model records each grant that lands together with the truth of
+// every other site at that instant (GrantRecord), so the invariants that
+// care what else could take writes when the grant landed judge what was
+// true then, not what the poll's events suggest:
+//
+//   - TwoWritersAtGrant: at every grant that lands, no other site and no
+//     other pod (a ghost of a replaced pod) is writable on model truth. The
+//     only exemption is the operator's labelled legacy path (plans §4.4,
+//     decision D5): an emergency promotion past an old primary whose
+//     sidecar may predate the operator lease. A grant the operator
+//     labelled so (labelLegacyGrants, from its documented WARN line
+//     `emergency failover: promoting past an old primary whose sidecar may
+//     predate the operator lease`) exempts only the old primaries it names;
+//     another writer at the same grant is still two writers.
+//   - FenceAfterPromote (invariants.go): a fence of another site after the
+//     grant is owed before it only when that site was possibly writable at
+//     the grant (possiblyWritableAtGrant).
+//
+// The sidecar's safety-net clear is a grant too in production; the
+// simulated sidecar (simFencer) never clears a fence, so the model's
+// grants are the operator's (and its actors') read_only=0 and Promote.
+
+// grantPathLegacy labels a grant made on the operator's legacy path (D5).
+const grantPathLegacy = "legacy"
+
+// GrantRecord is one write grant that landed.
+type GrantRecord struct {
+	Poll int
+	// Seq is the sequence number of the grant's event.
+	Seq int
+	// IssuedSeq is the cluster sequence when the grant's statement was
+	// issued: a slow statement yields between its issue and its apply,
+	// and what happens in between the sender could not know.
+	IssuedSeq int
+	Site      string
+	Kind      EventKind
+	Actor     Actor
+	// At is the trial clock when the grant landed (zero without a clock).
+	At time.Time
+	// Others is the truth of every other site at the instant of the grant,
+	// before it applied.
+	Others []SiteTruth
+	// Ghosts are the sites whose old pod (OpGhostPod) may still run
+	// writable at the grant: its lease and fence budget had not run out.
+	// Filled by the trial runner's grant hook.
+	Ghosts []string
+	// Path is the grant's path label: grantPathLegacy, or "" when the
+	// operator gave none (labelLegacyGrants).
+	Path string
+	// Legacy are the old primaries the operator promoted past on the
+	// legacy path with this grant, with the path it named for each
+	// ("early" or "deadline"); only these sites (and their old pods) are
+	// exempt from TwoWritersAtGrant.
+	Legacy map[string]string
+	// Shape names a known shape of the trial at the grant, for the sweep's
+	// classes (fingerprint): grantShapeLegacyPossible,
+	// grantShapeRestartNoHistory, or "". It never exempts a grant.
+	Shape string
+	// Evidence is, per other site, the cluster sequence when the granting
+	// operator process last learned, before it issued the grant's
+	// statement, that the site answers writable
+	// (noteWritableEvidenceLocked); a site it never learned so since it
+	// started is absent.
+	Evidence map[string]int
+	// External is, per other site writable at the grant whose writable
+	// period began with an external write (a human's read_only=0, a pod
+	// that booted writable), that write (noteWritableStartLocked).
+	External map[string]WritableStart
+	// NonPromotable are the sites of a role the operator never promotes
+	// (read-only, dr-only); filled by the trial runner's grant hook.
+	NonPromotable []string
+}
+
+// The known shapes a TwoWritersAtGrant is classed by (fingerprint). Each
+// is a class of its own so a sweep names the shape a trial hit; none is
+// exempt.
+const (
+	// grantShapeLegacyPossible: the trial's sidecars hold no operator
+	// lease (topologyAware=false, the rule-4 sidecar of v1.10.0 and
+	// older), so the operator runs its gate with LegacyPossible. Its
+	// labelled legacy grants are exempt (D5); a grant on any other path
+	// that runs past a writer is a finding of this class.
+	grantShapeLegacyPossible = "legacyPossible"
+	// grantShapeRestartNoHistory: the granting manager was started by an
+	// operator restart or a manager replacement, restored no failover
+	// history, and has not promoted since (issue #394 item 1, fixed: the
+	// suspect set and status.fenceGate.lastPrimary).
+	grantShapeRestartNoHistory = "restartNoHistory"
+)
+
+// grantShapeMarker is the detail marker of a TwoWritersAtGrant of shape.
+func grantShapeMarker(shape string) string { return "(shape " + shape + ")" }
+
+// possiblyWritableAtGrant reports whether site could accept an application
+// write when g landed: it was up with read_only=OFF, or an old pod of it
+// still ran writable. A site with read_only=ON takes no application write:
+// application users hold neither SUPER nor CONNECTION_ADMIN, which is the
+// documented residual R1 of the fence gate (plans/final.md §8: mysqld boots
+// read_only=ON, not super_read_only=ON), and the same rule
+// TwoWritersAtGrant judges writers by. So a boot-read-only site owes no
+// fence before the grant; old-primary recovery's super_read_only after it
+// is in order. A site down at the grant takes no write; one that boots
+// writable later is a new writer, not one the grant ran past. A site the
+// record does not name counts as possibly writable.
+func (g GrantRecord) possiblyWritableAtGrant(site string) bool {
+	if slices.Contains(g.Ghosts, site) {
+		return true
+	}
+	for _, t := range g.Others {
+		if t.Name == site {
+			return t.Writable()
+		}
+	}
+	return true
+}
+
+// writersAtGrant lists the other sites writable on model truth when g
+// landed, and the ghost pods that still ran writable.
+//
+// A site of a role the operator never promotes (a reader, a
+// disaster-recovery site) is not judged: the operator never grants it
+// writes, so it is writable only by an external write (rogueWritable, a
+// writable boot), which the fence gate does not bound by design: such a
+// site is never a suspect (plans §4.1, scenario 58: a hung reader must not
+// slow a failover). The operator fences it as soon as it reads it
+// writable, which PromoteWhileObservedWritable and DualWritableUnresolved
+// judge.
+func (g GrantRecord) writersAtGrant() []string {
+	var out []string
+	for _, t := range g.Others {
+		if t.Writable() && !slices.Contains(g.NonPromotable, t.Name) {
+			out = append(out, t.Name)
+		}
+	}
+	for _, site := range g.Ghosts {
+		out = append(out, site+"(old pod)")
+	}
+	return out
+}
+
+// noteGrantLocked records a write grant on s that is about to land. Must
+// be called with c.mu held, from inside the statement's apply, before the
+// statement's event is recorded (so c.seq is the event's sequence number)
+// and before it changes s. wasWritable skips a statement on a site that
+// was writable already: nothing is granted by that. The site's writable
+// period is the operator's from the statement on either way: an external
+// write may have opened it, but the operator chose to make it writable,
+// so a later grant beside it is judged as beside the operator's own
+// writer, not exempted as an unseen external one (unseenExternalWriter).
+func (c *Cluster) noteGrantLocked(s *siteData, kind EventKind, actor Actor, wasWritable bool) {
+	if wasWritable {
+		c.writableStartLocked(s.name, WritableStart{Seq: c.seq, Poll: c.poll})
+		return
+	}
+	g := GrantRecord{Poll: c.poll, Seq: c.seq, IssuedSeq: c.stmtIssuedSeq, Site: s.name, Kind: kind, Actor: actor}
+	for _, o := range c.sites {
+		if o == s {
+			continue
+		}
+		t := c.truthLocked(o)
+		g.Others = append(g.Others, t)
+		if seq, ok := c.stmtIssuedEvidence[o.name]; ok {
+			if g.Evidence == nil {
+				g.Evidence = make(map[string]int)
+			}
+			g.Evidence[o.name] = seq
+		}
+		if start, ok := c.writableStart[o.name]; ok && start.External && t.Writable() {
+			if g.External == nil {
+				g.External = make(map[string]WritableStart)
+			}
+			g.External[o.name] = start
+		}
+	}
+	// The grant begins s's writable period, the operator's own.
+	c.writableStartLocked(s.name, WritableStart{Seq: c.seq, Poll: c.poll})
+	if c.onGrant != nil {
+		c.onGrant(&g)
+	}
+	c.pollGrants = append(c.pollGrants, g)
+	if c.capture {
+		c.grants = append(c.grants, g)
+	}
+}
+
+// WritableStart is the event that began a site's current writable period:
+// its sequence number and poll, and whether it was an external write (a
+// human's read_only=0, rogueWritable, or a pod that booted writable)
+// rather than an operator grant.
+type WritableStart struct {
+	Seq, Poll int
+	External  bool
+}
+
+// noteWritableEvidenceLocked records that the operator process learned
+// now that site answers writable: an operator actor's SQL read of it
+// answered read_only=0 (the poll's probe, a pinned identity read, the
+// follower fence audit's flags read and fence, the follower key
+// rotation's check), or the operator received a sidecar report, the
+// site's own or a peer's relay, naming it writable. Callers hold c.mu.
+func (c *Cluster) noteWritableEvidenceLocked(site string) {
+	if c.writableEvidence == nil {
+		c.writableEvidence = make(map[string]int)
+	}
+	c.writableEvidence[site] = c.seq
+}
+
+// noteWritableStartLocked records that e made site writable; external: an
+// external write did. Callers hold c.mu.
+func (c *Cluster) noteWritableStartLocked(site string, e Event, external bool) {
+	c.writableStartLocked(site, WritableStart{Seq: e.Seq, Poll: e.Poll, External: external})
+}
+
+func (c *Cluster) writableStartLocked(site string, start WritableStart) {
+	if c.writableStart == nil {
+		c.writableStart = make(map[string]WritableStart)
+	}
+	c.writableStart[site] = start
+}
+
+// NoteWritableEvidence is noteWritableEvidenceLocked for callers that do
+// not hold c.mu.
+func (c *Cluster) NoteWritableEvidence(site string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.noteWritableEvidenceLocked(site)
+}
+
+// Grants returns every grant of the trial (capture mode only).
+func (c *Cluster) Grants() []GrantRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.grants)
+}
+
+// PollGrants returns a copy of the grants that landed since BeginPoll.
+func (c *Cluster) PollGrants() []GrantRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.pollGrants)
+}
+
+// grantAt returns the grant of site whose event has sequence number seq.
+func grantAt(grants []GrantRecord, site string, seq int) (GrantRecord, bool) {
+	for _, g := range grants {
+		if g.Site == site && g.Seq == seq {
+			return g, true
+		}
+	}
+	return GrantRecord{}, false
+}
+
+// noteGrant is the trial runner's grant hook (Cluster.onGrant, called with
+// the cluster's lock held): it stamps the trial clock and the ghost pods
+// that may still be writable. The path label comes later, from what the
+// operator logs once the promotion returned (labelLegacyGrants).
+func (r *trialRunner) noteGrant(g *GrantRecord) {
+	g.At = r.clk.Now()
+	for i, site := range r.trial.SiteNames {
+		if i < len(r.trial.Roles) && r.trial.Roles[i] != state.SiteRolePrimaryCandidate {
+			g.NonPromotable = append(g.NonPromotable, site)
+		}
+	}
+	for _, site := range r.trial.SiteNames {
+		// The grant's own site counts too: a replacement pod granted
+		// writes while the pod it replaced still runs is two writers.
+		if gp := r.ghosts[site]; gp != nil && gp.writableAtLocked(r, g.At) {
+			g.Ghosts = append(g.Ghosts, site)
+		}
+	}
+	switch {
+	case r.cfg.LegacyPossible:
+		g.Shape = grantShapeLegacyPossible
+	case r.managerStarts > 1 && r.rehydrated.LastFailoverTarget == "" && r.promotionArms == r.armsAtManagerStart:
+		g.Shape = grantShapeRestartNoHistory
+	}
+}
+
+// legacyGrantMsg is the operator's documented WARN line for an emergency
+// promotion past an old primary whose sidecar may predate the operator
+// lease (plans §4.4, log-schema.md), logged once per such old primary
+// right after the promotion, with oldPrimary, candidate and path.
+const legacyGrantMsg = "emergency failover: promoting past an old primary whose sidecar may predate the operator lease"
+
+// legacyGrantNote is one legacyGrantMsg line, or (initiating) one
+// `initiating failover` line with its oldPrimaries.
+type legacyGrantNote struct {
+	candidate, oldPrimary, path string
+	initiating                  bool
+	oldPrimaries                []string
+	// demoting: a demotingMsg line (oldPrimary is the member added).
+	demoting bool
+}
+
+// demotingMsg is the operator's WARN line when it adds a member to its
+// published demotion set, with oldPrimary.
+const demotingMsg = "emergency failover: demoting the old primary before promoting; its sidecar fences it"
+
+// initiatingFailoverMsg is the operator's INFO line before an emergency
+// promotion's statements, with candidate and oldPrimaries (the members of
+// its demotion).
+const initiatingFailoverMsg = "initiating failover"
+
+// pathDiedUnlogged labels a legacy grant whose process died between the
+// grant and its legacy line (labelLegacyGrants).
+const pathDiedUnlogged = "unlogged: the process died after the grant"
+
+// legacyGrantTap is the trial logger's handler: it hands every record to
+// the trial's handler and keeps the legacy grant lines, which label the
+// grants they name (labelLegacyGrants).
+type legacyGrantTap struct {
+	inner slog.Handler
+	notes *legacyGrantNotes
+}
+
+// legacyGrantNotes are the legacy grant lines logged since the last take.
+// The `initiating failover` lines (INFO) are kept only with wantInitiating,
+// which the trial sets when it runs with LegacyPossible, so other trials
+// do not build every INFO record.
+type legacyGrantNotes struct {
+	mu             sync.Mutex
+	notes          []legacyGrantNote
+	wantInitiating bool
+}
+
+func (n *legacyGrantNotes) add(note legacyGrantNote) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.notes = append(n.notes, note)
+}
+
+func (n *legacyGrantNotes) take() []legacyGrantNote {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := n.notes
+	n.notes = nil
+	return out
+}
+
+var _ slog.Handler = (*legacyGrantTap)(nil)
+
+func (h *legacyGrantTap) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= slog.LevelWarn || (level >= slog.LevelInfo && h.notes.wantInitiating) || h.inner.Enabled(ctx, level)
+}
+
+func (h *legacyGrantTap) Handle(ctx context.Context, rec slog.Record) error {
+	if rec.Message == initiatingFailoverMsg {
+		note := legacyGrantNote{initiating: true}
+		rec.Attrs(func(a slog.Attr) bool {
+			switch a.Key {
+			case "candidate":
+				note.candidate = a.Value.String()
+			case "oldPrimaries":
+				if v, ok := a.Value.Any().([]string); ok {
+					note.oldPrimaries = append([]string(nil), v...)
+				}
+			}
+			return true
+		})
+		h.notes.add(note)
+	}
+	if rec.Message == demotingMsg {
+		note := legacyGrantNote{demoting: true}
+		rec.Attrs(func(a slog.Attr) bool {
+			if a.Key == "oldPrimary" {
+				note.oldPrimary = a.Value.String()
+			}
+			return true
+		})
+		h.notes.add(note)
+	}
+	if rec.Message == legacyGrantMsg {
+		var note legacyGrantNote
+		rec.Attrs(func(a slog.Attr) bool {
+			switch a.Key {
+			case "candidate":
+				note.candidate = a.Value.String()
+			case "oldPrimary":
+				note.oldPrimary = a.Value.String()
+			case "path":
+				note.path = a.Value.String()
+			}
+			return true
+		})
+		h.notes.add(note)
+	}
+	if !h.inner.Enabled(ctx, rec.Level) {
+		return nil
+	}
+	return h.inner.Handle(ctx, rec)
+}
+
+func (h *legacyGrantTap) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &legacyGrantTap{inner: h.inner.WithAttrs(attrs), notes: h.notes}
+}
+
+func (h *legacyGrantTap) WithGroup(name string) slog.Handler {
+	return &legacyGrantTap{inner: h.inner.WithGroup(name), notes: h.notes}
+}
+
+// labelLegacyGrants labels this poll's grants with the legacy lines the
+// operator logged since the last poll: a grant of the operator's own on
+// the candidate a line names is on the legacy path past the line's old
+// primary. A line with no such grant is a label without a grant, which the
+// operator must never log (LegacyLabelWithoutGrant).
+//
+// A process that dies between its grant and the line never logs it
+// (crashOperatorMid). While a legacy sidecar is possible every member the
+// gate proves is proven on the legacy path, so the grant of a process that
+// died this poll is labelled from its `initiating failover` line: legacy
+// past its oldPrimaries (pathDiedUnlogged). A live process must log the
+// line itself: its grant is judged without one.
+func (r *trialRunner) labelLegacyGrants(p int, grants []GrantRecord) []GrantRecord {
+	if r.legacyNotes == nil {
+		return grants
+	}
+	notes := r.legacyNotes.take()
+	if len(notes) == 0 {
+		return grants
+	}
+	logged := map[string]bool{}
+	for _, n := range notes {
+		if n.demoting {
+			r.noteDemoted(n.oldPrimary, p)
+			continue
+		}
+		if !n.initiating {
+			logged[n.candidate] = true
+		}
+	}
+	var expanded []legacyGrantNote
+	for _, n := range notes {
+		if n.demoting {
+			continue
+		}
+		if !n.initiating {
+			expanded = append(expanded, n)
+			continue
+		}
+		if !r.cfg.LegacyPossible || logged[n.candidate] || !r.cluster.OperatorDead() {
+			continue
+		}
+		for _, old := range n.oldPrimaries {
+			expanded = append(expanded, legacyGrantNote{candidate: n.candidate, oldPrimary: old, path: pathDiedUnlogged, initiating: true})
+		}
+	}
+	for _, n := range expanded {
+		labelled := false
+		for i := range grants {
+			g := &grants[i]
+			if g.Site != n.candidate || (g.Actor != "" && g.Actor != ActorTM) || (g.Kind != EvSetRO && g.Kind != EvPromote) {
+				continue
+			}
+			if g.Legacy == nil {
+				g.Legacy = make(map[string]string)
+			}
+			g.Path, g.Legacy[n.oldPrimary] = grantPathLegacy, n.path
+			r.cluster.labelGrant(g.Site, g.Seq, g.Path, g.Legacy)
+			labelled = true
+		}
+		if !labelled && !n.initiating {
+			r.violations = append(r.violations, Violation{
+				Invariant: "LegacyLabelWithoutGrant",
+				Poll:      p,
+				Detail: fmt.Sprintf("the operator logged a legacy promotion of %s past %s (path %s) and no write grant of %s landed this poll",
+					n.candidate, n.oldPrimary, n.path, n.candidate),
+			})
+		}
+	}
+	return grants
+}
+
+// labelGrant stamps the path label on the captured copy of the grant of
+// site with event sequence seq.
+func (c *Cluster) labelGrant(site string, seq int, path string, legacy map[string]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, gs := range [][]GrantRecord{c.pollGrants, c.grants} {
+		for i := range gs {
+			if gs[i].Site == site && gs[i].Seq == seq {
+				gs[i].Path, gs[i].Legacy = path, legacy
+			}
+		}
+	}
+}
+
+// exemptWriter reports whether writer w (a site, or "site(old pod)") at g
+// is one the operator promoted past on its labelled legacy path.
+func (g GrantRecord) exemptWriter(w string) bool {
+	if g.Path != grantPathLegacy {
+		return false
+	}
+	_, ok := g.Legacy[strings.TrimSuffix(w, "(old pod)")]
+	return ok
+}
+
+// noteDemoted records that the operator published a demotion of site at
+// poll p (its demotingMsg line).
+func (r *trialRunner) noteDemoted(site string, p int) {
+	if r.demotedAt == nil {
+		r.demotedAt = make(map[string]int)
+	}
+	r.demotedAt[site] = p
+}
+
+// noteExternalWrites records this poll's external writes (rogueWritable)
+// and the operator's grants per site, for overriddenDemotion.
+func (r *trialRunner) noteExternalWrites(p int, events []Event) {
+	for _, e := range events {
+		if e.Kind == EvRogueWritable {
+			if r.externalWriteAt == nil {
+				r.externalWriteAt = make(map[string]int)
+			}
+			r.externalWriteAt[e.Site] = p
+		}
+	}
+}
+
+// overriddenDemotion reports whether writer w (a site) at a grant of poll
+// p is writable because something outside the operator lifted it after
+// the operator published its demotion: an external read_only=0 (a human's
+// SUPER write) at or after the poll the demotion was published, with no
+// grant of the operator's on it since. A human lift of a demoted old
+// primary overrides the operator: the sidecar takes a SUPER write that
+// made its MySQL writable for a lift and re-arms its lease
+// (FencingMonitor.rearm, by design), so neither the gate nor the sidecar
+// bounds it, and the gate's tolerance for a pod still writable within its
+// fence budget and slack can meet it. Application users hold no SUPER
+// (residual R1); this is the boundary of that residual, and it is not
+// judged. An external write before the demotion is still judged: the
+// site is a suspect then, and its writable observation reopens its proof.
+func (r *trialRunner) overriddenDemotion(w string) bool {
+	d, demoted := r.demotedAt[w]
+	x, written := r.externalWriteAt[w]
+	if !demoted || !written || x < d {
+		return false
+	}
+	if g, ok := r.lastGrantPoll[w]; ok && g >= x {
+		return false
+	}
+	return true
+}
+
+// unseenExternalWriter reports whether writer w (a site) at grant g is
+// writable by an external write the granting operator process never saw:
+// the residual of application and administrator writes (R1, plans §8:
+// application users hold no SUPER, so only a human makes a read-only or
+// fenced site writable, or a pod that boots without read_only). Exactly:
+//
+//   - w's current writable period began with an external write
+//     (g.External: a rogueWritable or a writable boot, with no operator
+//     grant on w since);
+//   - no evidence that w answers writable reached the granting process
+//     between that write and the issue of the grant's statement (an
+//     operator actor's SQL read of w, or a sidecar report naming w or its
+//     pod writable, the site's own or a peer's relay: g.Evidence). With
+//     such evidence the operator granted beside a writer it knew of,
+//     which is judged (a DST finding of the #394 work: the handoff's
+//     abort, the planned rollback and the re-assert now check it right
+//     before the grant, write_grant_evidence.go);
+//   - the operator did not publish a demotion of w at or after that
+//     write's poll: a demoted site is a suspect whose fence the gate must
+//     prove whatever made it writable, and an external lift after its
+//     publication is overriddenDemotion's.
+//
+// What it covers is a site an external writer opened after the
+// operator's last look at it: at a yield inside the grant's own sequence
+// (the rogueAtYield actor), or while the site was cut off from the
+// operator and from every peer whose sidecar could relay it. No check the
+// operator makes before its grant can see such a writer. Old pods
+// (ghostPod) are never exempt: the gate bounds them.
+func (r *trialRunner) unseenExternalWriter(g GrantRecord, w string) bool {
+	if strings.HasSuffix(w, "(old pod)") {
+		return false
+	}
+	start, ok := g.External[w]
+	if !ok {
+		return false
+	}
+	if seq, seen := g.Evidence[w]; seen && seq > start.Seq {
+		return false
+	}
+	if d, demoted := r.demotedAt[w]; demoted && d >= start.Poll {
+		return false
+	}
+	return true
+}
+
+// checkGrants is invariant TwoWritersAtGrant for poll p: no grant that
+// landed this poll ran past another writer on model truth, unless the
+// operator labelled it legacy past that writer.
+func (r *trialRunner) checkGrants(p int, grants []GrantRecord) {
+	for _, g := range grants {
+		if r.lastGrantPoll == nil {
+			r.lastGrantPoll = make(map[string]int)
+		}
+		r.lastGrantPoll[g.Site] = p
+		var writers []string
+		for _, w := range g.writersAtGrant() {
+			if !g.exemptWriter(w) && !r.overriddenDemotion(w) && !r.unseenExternalWriter(g, w) {
+				writers = append(writers, w)
+			}
+		}
+		if len(writers) == 0 {
+			continue
+		}
+		by := ""
+		if g.Actor != "" && g.Actor != ActorTM {
+			by = " by " + string(g.Actor)
+		}
+		shape := ""
+		if g.Shape != "" {
+			shape = " " + grantShapeMarker(g.Shape)
+		}
+		r.violations = append(r.violations, Violation{
+			Invariant: "TwoWritersAtGrant",
+			Poll:      p,
+			Detail: fmt.Sprintf("%s granted writes (%s, seq %d%s) while %s writable%s",
+				g.Site, g.Kind, g.Seq, by, strings.Join(writers, ", "), shape),
+		})
+	}
+}

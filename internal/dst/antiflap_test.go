@@ -268,6 +268,12 @@ func TestStatusLossHoldsPromotionAcrossReplacement(t *testing.T) {
 	trial := antiFlapTrial()
 	trial.SeedHistory = true
 	trial.Actors.Enabled = true
+	// The history needs alpha to come back writable and stay so without
+	// the operator's word (its status is lost). A sidecar with topology
+	// runs the startup safety net, which fences a pod the operator does
+	// not name active; a lease-only sidecar (no topology, no safety net)
+	// leaves the writable boot alone.
+	trial.SidecarTopology = false
 	trial.Ops = []Op{
 		{At: 10, Kind: OpCrash, Site: "alpha", Fenced: true},
 		{At: 10, Kind: OpLoseGroupStatus},

@@ -4,64 +4,81 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/metrics"
+	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
-// The emergency failover gate (issues #316 and #318).
+// The emergency failover gate (issues #316, #318, #389 and #394).
 //
-// An emergency failover promotes a candidate while the old primary may
-// still run: it lost the operator but not its clients (a partition between
-// it and the control plane), or its mysqld hangs with statements queued in
-// its sockets that run the moment it resumes. When the operator's own
-// super_read_only write on the old primary is not confirmed, promoting is
-// safe only once the old primary cannot take writes any more: its sidecar
-// fenced it or killed its mysqld.
+// Rule: before any write grant (an emergency promotion, a primary
+// re-assert), the operator identifies every pod that may still accept
+// writes and excludes each one with evidence it produces under the
+// protocol it actually runs; otherwise it waits for the conservative
+// bound. The only exception is the labelled legacy path (D5 below).
 //
-// The operator publishes the demotion first, before it promotes anything:
-// every /active-site answer demotes the old primary (ActiveSiteAnswer.Demote)
-// and every sidecar relays that to its peers. The old primary's sidecar
-// fences when it learns it, and otherwise when its operator lease runs
-// out. The gate then promotes when one of these holds:
+// Suspects and the demotion set (old_primary_set.go). An emergency failover
+// demotes every site that may still be writable, in one publication: a set
+// of members {site, token, added}, each with its own token and its own
+// clock. Every /active-site answer carries the set (ActiveSiteAnswer.Demotes)
+// and every sidecar relays it; a member's sidecar fences when it learns it,
+// and renews its operator lease (directly or through a relay) only while it
+// is not a member. Adding a member never resets another member's proofs.
+// The grant needs every member proven, checked before the relay-log drain
+// and again after it; a proven member reopens on any writable observation
+// of its pods after its proof.
 //
-//   - the old primary's sidecar reports, directly or through a peer, a fence
-//     state that proves it (sidecar.FenceState.Proves) observed after the
-//     demotion was published;
-//   - the old primary's sidecar was served the demotion: it fences in that
-//     tick, so the deadline is that answer plus the sidecar's FenceBudget;
-//   - the old primary's lease must have run out: no answer served after the
-//     demotion renewed it, so it ran out a lease after the publication (plus
-//     the request timeout, the latest the sidecar can have observed an
-//     answer). The old primary stays writable past its lease only while
-//     every peer attests that the operator is down for it too; a peer that
-//     was served the demotion attests no longer, and an attestation it made
-//     before lasts AttestationTTL. The operator knows when a peer could last
-//     have attested: each request says how long the sidecar's requests have
-//     all been answered. Plus FenceBudget.
+// Pod-bound evidence. The pods of a member's site that may run its mysqld
+// are the pods heard in its window (fenceGateWindow before the member was
+// added, up to now): named by their own /active-site report, by a peer's
+// relay, by the operator's SQL identity probe (@@hostname, the "SQL-heard
+// pods"), or by an answer that named them ActivePod. The pod proof holds
+// when every one of them reported that its mysqld stopped during its
+// termination, echoed the member's token with a fence it confirmed after
+// learning it, or reports a proving state confirmed after the member was
+// added by the request-timeout margin; and no pod of the site that this
+// operator never heard can still hold a lease (ghostFreeLocked). A SQL
+// super_read_only=1 read proves nothing about the pod (it is neutral); a
+// SQL writable or read_only-without-super_read_only read supersedes the
+// pod's earlier proofs.
 //
-// A sidecar that reports its fence failed (it could neither write
-// super_read_only nor kill mysqld) blocks the gate: promoting then would
-// leave two writable primaries.
+// The lease rule. A member's pods are renewed by no answer served after it
+// was added, so each pod's lease runs out by added + the request timeout +
+// L*. A pod stays writable past its lease only while every peer attests
+// that the operator is down for it too. The witness rule bounds those
+// attestations from what a witness site reported later, never from an
+// answer the operator served (which may have been lost): a witness pod
+// whose requests have all been answered since aU cannot have attested
+// since then, and attestations last AttestationTTL. With no witness, the
+// gate waits.
 //
-// Fence protocol 3 binds that evidence to a pod (issue #389). The first
-// rule above keys reports by site, so it cannot tell the old primary's pod
-// from its replacement: a replacement's read-only mysqld proves nothing
-// about a pod that may still run. Once protocol 3 pods of the old
-// primary's site are known, the gate proves the fence from per-pod
-// evidence instead (podFenceProofLocked): every pod of the site heard of
-// in the window (fenceGateWindow before the demotion, up to now) either
-// reported that its mysqld stopped during its termination, or confirmed a
-// fence after it learned this very demotion (it echoes the demotion's
-// token). A mysqld that starts later boots read-only and is not a writer
-// until the operator makes it one. Anything else falls back to the
-// deadlines.
+// Failures. A pod whose sidecar reported that it could neither set
+// super_read_only nor kill mysqld blocks every promotion past its site
+// until a later proof of the same pod lifts it, or an administrator
+// removes it from status.fenceGate.unresolvedFenceFailures. It is never
+// aged out, and it survives operator restarts (old_primary_fence_status.go).
+//
+// Maximum timing (L*, I*, peers*, TTL*, B*, W*): the elementwise maximum of
+// the spec, the durable ceiling (status.fenceGate.sidecarTiming) and every
+// timing a sidecar reported, so a pod that still runs a longer lease than
+// the spec is waited for.
+//
+// Legacy (D5). While a pod of the group may still run a sidecar without the
+// operator lease (v1.10.0 or older; TopologyConfig.LegacyPossible), the
+// lease rule and the unheard-pod bound prove nothing: a member is proven by
+// its pods' evidence ("early") or promoted at added + rtt + L* + B* + s
+// with no writable observation after it ("deadline"), and either grant is
+// labelled: a Warning Event, a counter and a WARN line.
 const (
 	// fenceGateSlack covers scheduling delay and the clock rate difference
 	// between the operator and a sidecar over a gate.
@@ -74,87 +91,127 @@ const (
 	// more pods heard of in the window counts as one whose pods cannot all
 	// be told apart: the pod proof is off for it until they age out.
 	maxPodsPerSite = 32
+	// sidecarWatchdogTick is the sidecar's watchdog interval: a sidecar
+	// whose lease and attestations have run out fences within one tick
+	// plus its FenceBudget.
+	sidecarWatchdogTick = time.Second
+	// maxPodHostnameLen: the kubelet truncates a pod's hostname to 63
+	// characters, so a hostname that long may name another pod with the
+	// same prefix.
+	maxPodHostnameLen = 63
 )
 
-// fenceObservation is a sidecar's fence state and when it was last
-// confirmed, on the operator's clock: at is a lower bound (a proof must be
-// newer than the demotion by it), seen an upper bound (a reported failure
-// blocks the gate if it may be newer than the demotion).
+// Legacy grant paths (fenceProof.path), the label of a promotion past an
+// old primary whose sidecar may predate the operator lease.
+const (
+	legacyPathEarly    = "early"
+	legacyPathDeadline = "deadline"
+)
+
+// fenceObservation is a fence state and when it was last confirmed, on the
+// operator's clock: at is a lower bound (a proof must be newer than the
+// demotion by it), seen an upper bound (a reported failure blocks the gate
+// if it may be newer than the demotion).
 type fenceObservation struct {
 	state sidecar.FenceState
 	at    time.Time
 	seen  time.Time
 }
 
-// sidecarContact is what the operator knows of one site's sidecar from the
-// /active-site requests it served.
+// sidecarContact is what the operator knows of one site's sidecars from
+// the /active-site requests it served.
 type sidecarContact struct {
 	protocol int
-	// attestableUntil is the latest time the sidecar may have told its
-	// peers it cannot reach the operator: the start of its current run of
-	// answered requests (SidecarReport.ReachableForMs), plus the request
-	// timeout.
-	attestableUntil time.Time
-	// intentSince is the publication of the demotion this sidecar was
-	// first served at intentServedAt; intentAttestEnd is attestableUntil
-	// at that answer. After it the sidecar relays the demotion and no
-	// longer attests.
-	intentSince     time.Time
-	intentServedAt  time.Time
-	intentAttestEnd time.Time
-	fence           fenceObservation
-	// heard is when the sidecar's latest request arrived.
+	// heard is when the site's latest request arrived.
 	heard time.Time
 }
 
-// podContact is what the operator knows of one pod's sidecar from the
-// protocol 3 reports that named it, its own or relayed by a peer.
+// ownReport is what a pod's own latest /active-site request said about its
+// operator link: the witness rule's input.
+type ownReport struct {
+	protocol int
+	heard    time.Time
+	// attestableUntil (aU) is the latest time the sidecar may have answered
+	// a peer's ping "operator unreachable": the start of its current run of
+	// answered requests plus the request timeout.
+	attestableUntil time.Time
+	// reachableUntil (rU) is the latest time the sidecar was certainly in
+	// that run; zero when the request said the previous one was not
+	// answered (ReachableForMs 0).
+	reachableUntil time.Time
+	// timing is the fence timing the request said the sidecar runs with
+	// (zero when it said none). The maximum timing counts it while the gate
+	// tracks the pod, so it ages out with the pod (V5).
+	timing sidecar.FenceTiming
+}
+
+// podContact is what the operator knows of one pod: its sidecar's reports
+// (its own or relayed by a peer) and the operator's own SQL reads of it.
 //
-// Observations carry bounds on when the sidecar confirmed them (at, the
-// earliest; seen, the latest). A proof is cleared only by a state that
-// does not prove the fence and was confirmed after it for certain (its at
-// after the proof's seen), so a request that was sent before the proof but
-// arrived after it, or a peer's stale relay, leaves it standing; the
-// sidecar repeats a state that really superseded the proof. A failure is
+// Observations carry bounds on when they were confirmed (at, the earliest;
+// seen, the latest). A proof is cleared only by a state that does not prove
+// the fence and was confirmed after it for certain (its at after the
+// proof's seen), so a request that was sent before the proof but arrived
+// after it, or a peer's stale relay, leaves it standing. A failure is
 // lifted the same way: only by a proof confirmed after it for certain.
 type podContact struct {
-	// heard is the latest time the pod was heard of: when its own request
-	// arrived, or when a relayed observation of it was confirmed.
+	// heard is the latest time the pod was heard of.
 	heard time.Time
-	// fence is its latest fence observation, own or relayed.
+	// fence is its sidecar's latest fence observation, own or relayed.
 	fence fenceObservation
 	// nonProvingAt is the latest lower bound of a confirmed state that does
-	// not prove a fence (writable, read-only, failed, or no state yet). A
-	// proof confirmed before it for certain no longer holds.
+	// not prove a fence (writable, read-only without super_read_only,
+	// failed, or no state yet), from a report or a SQL read.
 	nonProvingAt time.Time
+	// writableSeen is the latest upper bound of a writable observation of
+	// the pod (a report, a relay or a SQL read); notWritableSeen the same
+	// for an observation that it is not writable (read-only, fenced,
+	// killed or absent). The pod answers writable now while writableSeen
+	// is the later.
+	writableSeen    time.Time
+	notWritableSeen time.Time
 	// tokenProof is the demotion token the pod's own latest token-bound
 	// report echoed with a proving state (tokenState), confirmed at the
-	// latest at tokenSeen; empty when there is none. It proves the fence
-	// only while it is the current publication's token.
+	// latest at tokenSeen; empty when there is none. It proves the fence of
+	// the member whose token it is.
 	tokenProof string
 	tokenState sidecar.FenceState
 	tokenSeen  time.Time
 	// terminatedSeen is the latest confirmation of the pod's own report
 	// that it received SIGTERM and its mysqld is gone (absent or killed);
-	// zero when it has not, or a non-proving state confirmed after it
-	// cleared it (a container restart reuses the pod name).
-	terminatedSeen time.Time
-	// terminatedSince is the publication (demotionIntent.since) the
-	// termination report arrived under; it proves the fence only for
-	// that publication.
-	terminatedSince time.Time
+	// terminatedAt its lower bound and terminatedToken the token the report
+	// echoed. It counts for a member whose token it echoes, or that was
+	// added no later than terminatedAt.
+	terminatedSeen  time.Time
+	terminatedAt    time.Time
+	terminatedToken string
 	// failedSeen and failedAt bound the confirmation of the pod's latest
-	// FenceStateFailed (it could neither fence nor kill mysqld); zero when
-	// none, or a proof confirmed after it for certain lifted it.
+	// FenceStateFailed; zero when none, or a proof confirmed after it for
+	// certain lifted it.
 	failedSeen time.Time
 	failedAt   time.Time
+	// failedPersisted: status.fenceGate.unresolvedFenceFailures held this
+	// failure (old_primary_fence_status.go).
+	failedPersisted bool
 	// proofAt is the latest lower bound of a proving observation of the
 	// pod: a failure confirmed no later than it is ignored.
 	proofAt time.Time
-	// runningAt is the latest lower bound of an observation whose state
-	// says mysqld runs (anything but killed or absent): a proof that
-	// mysqld stopped, confirmed before it for certain, no longer says so.
+	// runningAt is the latest lower bound of an observation that says
+	// mysqld runs (anything but killed or absent, a SQL answer included).
 	runningAt time.Time
+	// readBackToken and readBackSeen are a legacy pinned SQL read-back of
+	// the pod (super_read_only=1, after the member's added + margin) under
+	// the member whose token it is: a proof only while LegacyPossible.
+	readBackToken string
+	readBackSeen  time.Time
+	// own is the pod's own latest request (nil when only relayed or
+	// SQL-heard).
+	own *ownReport
+	// goneAt is when the Kubernetes API answered that the pod no longer
+	// exists (lookupGoneWitnessPods, V9). While it is later than heard, the
+	// pod keeps no witness site from vouching; hearing the pod again ends
+	// that.
+	goneAt time.Time
 }
 
 // observe records a fence observation of the pod.
@@ -168,29 +225,49 @@ func (p *podContact) observe(obs fenceObservation) {
 	if !stopsMySQLD(obs.state) && obs.at.After(p.runningAt) {
 		p.runningAt = obs.at
 	}
+	switch obs.state {
+	case sidecar.FenceStateWritable:
+		if obs.seen.After(p.writableSeen) {
+			p.writableSeen = obs.seen
+		}
+	case sidecar.FenceStateUnknown, sidecar.FenceStateFailed:
+	default:
+		if obs.seen.After(p.notWritableSeen) {
+			p.notWritableSeen = obs.seen
+		}
+	}
 	if obs.state.Proves() {
 		if obs.at.After(p.proofAt) {
 			p.proofAt = obs.at
 		}
 		if !p.failedSeen.IsZero() && obs.at.After(p.failedSeen) {
-			p.failedSeen, p.failedAt = time.Time{}, time.Time{}
+			p.failedSeen, p.failedAt, p.failedPersisted = time.Time{}, time.Time{}, false
 		}
 		return
 	}
-	if obs.at.After(p.nonProvingAt) {
-		p.nonProvingAt = obs.at
-	}
+	p.supersede(obs.at)
 	// A failure confirmed no later than a proof of the pod was certainly
 	// confirmed (a peer's stale relay, a late request) is history the
 	// proof superseded, not a new failure.
 	if obs.state == sidecar.FenceStateFailed && obs.seen.After(p.failedSeen) && obs.seen.After(p.proofAt) {
 		p.failedSeen, p.failedAt = obs.seen, obs.at
 	}
-	if !p.tokenSeen.IsZero() && obs.at.After(p.tokenSeen) {
+}
+
+// supersede records a state that does not prove the fence, confirmed no
+// earlier than at: proofs confirmed before it for certain no longer hold.
+func (p *podContact) supersede(at time.Time) {
+	if at.After(p.nonProvingAt) {
+		p.nonProvingAt = at
+	}
+	if !p.tokenSeen.IsZero() && at.After(p.tokenSeen) {
 		p.tokenProof, p.tokenState, p.tokenSeen = "", "", time.Time{}
 	}
-	if !p.terminatedSeen.IsZero() && obs.at.After(p.terminatedSeen) {
-		p.terminatedSeen = time.Time{}
+	if !p.terminatedSeen.IsZero() && at.After(p.terminatedSeen) {
+		p.terminatedSeen, p.terminatedAt, p.terminatedToken = time.Time{}, time.Time{}, ""
+	}
+	if !p.readBackSeen.IsZero() && at.After(p.readBackSeen) {
+		p.readBackToken, p.readBackSeen = "", time.Time{}
 	}
 }
 
@@ -200,21 +277,53 @@ func (p *podContact) proofStands(seen time.Time) bool {
 	return !seen.IsZero() && !p.nonProvingAt.After(seen)
 }
 
-// failedAfter reports whether the pod's failure, not lifted, may have been
-// confirmed at or after since.
-func (p *podContact) failedAfter(since time.Time) bool {
-	return !p.failedSeen.IsZero() && !p.failedSeen.Before(since)
+// terminatedFor reports whether the pod's standing termination report
+// counts for member m.
+func (p *podContact) terminatedFor(m *demotionMember) bool {
+	if p.terminatedSeen.IsZero() || !p.proofStands(p.terminatedSeen) {
+		return false
+	}
+	return (p.terminatedToken != "" && p.terminatedToken == m.token) || !p.terminatedAt.Before(m.added)
 }
 
-// demotionIntent is a published demotion: an emergency failover from site is
-// under way. since is its publication, refreshed its latest confirmation by
-// the emergency path. token identifies the publication on the wire
-// (ActiveSiteAnswer.DemoteToken); a new publication gets a new one.
+// demotionMember is one site of a published demotion set: its token on the
+// wire (sidecar.Demotion.Token), when it joined the set, and its latched
+// proof.
+type demotionMember struct {
+	site  string
+	token string
+	added time.Time
+	// proof is the member's latched verdict once proven: a fence that has
+	// happened is not undone when a witness's run later breaks. A writable
+	// observation of a pod of the site at or after provenAt clears it.
+	proof    *fenceProof
+	provenAt time.Time
+}
+
+// demotionIntent is the published demotion set: an emergency failover from
+// its members to candidate is under way. refreshed is the emergency path's
+// latest confirmation; members are in publication order.
 type demotionIntent struct {
-	site      string
-	since     time.Time
 	refreshed time.Time
-	token     string
+	members   []*demotionMember
+	candidate string
+}
+
+func (in *demotionIntent) member(site string) *demotionMember {
+	for _, m := range in.members {
+		if m.site == site {
+			return m
+		}
+	}
+	return nil
+}
+
+func (in *demotionIntent) sites() []string {
+	out := make([]string, len(in.members))
+	for i, m := range in.members {
+		out[i] = m.site
+	}
+	return out
 }
 
 // demoteTokenNonce is this operator process's part of every demotion token,
@@ -225,78 +334,208 @@ var demoteTokenNonce = sync.OnceValue(func() string {
 	return hex.EncodeToString(b)
 })
 
-// demoteTokenSeq numbers the publications of this process, so two
-// publications at the same instant (a fake clock) still differ.
+// demoteTokenSeq numbers the tokens of this process, so two members added
+// at the same instant (a fake clock) still differ.
 var demoteTokenSeq atomic.Uint64
 
-// newDemoteToken returns the token of a publication at at: the process
-// nonce, a sequence number and the publication time.
+// newDemoteToken returns a member's token: the process nonce, a sequence
+// number and the time it was added.
 func newDemoteToken(at time.Time) string {
 	return fmt.Sprintf("%s.%d.%d", demoteTokenNonce(), demoteTokenSeq.Add(1), at.UnixNano())
 }
 
 // fenceGate is the operator's side of the protocol. Its own mutex keeps the
-// /active-site handler off the topology manager's lock.
+// /active-site handler off the topology manager's lock; it is taken after
+// tm.mu, never before.
 type fenceGate struct {
-	mu       sync.Mutex
-	contacts map[string]*sidecarContact
-	// relayed is the latest fence state peers relayed for each site.
-	relayed map[string]fenceObservation
-	// pods holds each site's protocol 3 pods by name (podContact). Pods
-	// not heard of within the gate's window are pruned on access.
+	mu sync.Mutex
+	// createdAt is the coverage start C: when this process's gate was
+	// created, inherited by a manager that replaces another in the same
+	// process (inheritFenceGate).
+	createdAt time.Time
+	contacts  map[string]*sidecarContact
+	// pods holds each site's pods by name. Pods not heard of within the
+	// gate's window are pruned on access, unless their fence failure
+	// stands.
 	pods map[string]map[string]*podContact
+	// noPod holds, per site, the evidence of reports that name no pod (a
+	// sidecar before protocol 3, its own or relayed): its failures block
+	// the site until a later no-pod proof lifts them.
+	noPod map[string]*podContact
 	// legacyHeard is, per site, the latest time a report of that site that
-	// names no pod was heard (a sidecar before protocol 3, its own or
-	// relayed), or a pod beyond maxPodsPerSite. legacyAnyHeard is the
+	// names no pod was heard, or a pod beyond maxPodsPerSite.
+	// identityUnavailable is, per site, the latest SQL read whose hostname
+	// cannot name a pod (truncated, residual R8). legacyAnyHeard is the
 	// latest request without a report at all (before protocol 2), whose
-	// site is unknown. Either in the window turns the pod proof off.
-	legacyHeard    map[string]time.Time
-	legacyAnyHeard time.Time
-	// wake is set when a report may have proven the demoted site's fence;
+	// site is unknown. Any of them in the window turns a member's pod proof
+	// off; the re-assert and the legacy early exit weigh them separately
+	// (reassertPodCheckLocked, memberVerdictLocked).
+	legacyHeard         map[string]time.Time
+	identityUnavailable map[string]time.Time
+	legacyAnyHeard      time.Time
+	// anonymous holds, per remote address ("" when unknown), the recent
+	// times of requests without a report (anonymousLocked): the durable
+	// legacyPossible counts them only at a sidecar's cadence (N3).
+	anonymous map[string][]time.Time
+	// modern is, per pod name (one pod incarnation: a Deployment never
+	// reuses one), the latest time the pod reported fence protocol 3 or
+	// later itself. It outlives the window: a pod whose own reports aged
+	// out while it is still heard over SQL or a relay is no evidence of a
+	// legacy sidecar (Sol-8).
+	modern map[string]time.Time
+	// unaddressedAt is, per site, the latest answer served that named the
+	// site active without naming its pod (ActivePod ""): a relay of it may
+	// renew any pod of the site, so the unheard-pod bound counts from it.
+	unaddressedAt map[string]time.Time
+	// sqlWritable is, per site, the pod of the latest SQL writable read and
+	// when; two pods of a site answering writable within the window is
+	// logged as an error.
+	sqlWritable map[string]sqlWritablePod
+	// identityWarned: the truncated-hostname warning was logged for the
+	// site.
+	identityWarned map[string]bool
+	// wake is set when a report may have proven a member's fence;
 	// SidecarActiveSite signals the topology manager's wake after it
 	// releases mu.
 	wake   bool
 	intent demotionIntent
-	// legacyContactSince records the demotion publication (intent.since)
-	// when a pre-protocol-2 /active-site request was served during that
-	// demotion, so rolling upgrades fall back to the full lease deadline
-	// instead of deadlocking.
-	legacyContactSince time.Time
-	// failedSince records the demotion publication (intent.since) when a
-	// post-demotion FenceStateFailed report that names no pod was observed
-	// for intent.site (protocol < 3, or a relay without a pod). It stays
-	// for the publication. A protocol 3 pod's failure is the pod's
-	// (podContact.failedSeen), lifted by a later proof of that pod.
-	failedSince time.Time
-	// waitLogged is the publication and reason of the last gate wait that
-	// was logged, so a wait is logged once per change.
-	waitLogged string
-	// provenLogged is the publication whose proof was last logged, so the
-	// gate's two checks in one failover (before and after the relay-log
-	// drain) and a later held attempt log it once.
-	provenLogged time.Time
+	// waitLogged and provenLogged are, per member site, the token and
+	// reason of the last logged wait and the token of the last logged
+	// proof, so each is logged once per change.
+	waitLogged   map[string]string
+	provenLogged map[string]string
+	// armedLogged: the pod proof's readiness was logged for this gate.
+	armedLogged bool
+	// reassertLogged is, per site, the last deferred re-assert reason
+	// logged at INFO.
+	reassertLogged map[string]string
+	// goneChecked is, per pod, when its existence was last looked up
+	// (lookupGoneWitnessPods): at most once per poll interval.
+	goneChecked map[string]time.Time
+	// holds are the sites whose fence a maintenance handoff or a planned
+	// run holds (operator_fence_hold.go): members of the demotion set the
+	// answers publish, apart from the emergency publication (intent).
+	holds map[string]*fenceHold
+	// safetyNetAnswered is, per site, when every safety-net clear an
+	// answer let a sidecar of the site start has landed or been abandoned
+	// (noteSafetyNetAnswerLocked).
+	safetyNetAnswered map[string]time.Time
+	// flagsWritable is, per site, the latest read of a follower's flags
+	// outside the poll's probe (the follower fence audit, a rotation's
+	// fence restore, the key rotation's check) that answered
+	// read_only=OFF: evidence for the write grants (writableElsewhere)
+	// until a later probe of the site answers.
+	flagsWritable map[string]time.Time
 }
 
-// fenceProof is the gate's verdict for one old primary.
+type sqlWritablePod struct {
+	pod string
+	at  time.Time
+}
+
+// fenceProof is the gate's verdict for one member, or for a whole
+// publication (fenceGateVerdictLocked).
 type fenceProof struct {
 	proven bool
-	// blocked: the old primary's sidecar reports its fence failed.
+	// blocked: a sidecar reports its fence failed, or a pod still answers
+	// writable past the deadline.
 	blocked bool
 	// retryAt is when the verdict may change without a new report.
 	retryAt time.Time
 	reason  string
-	// mysqldGone: proven by evidence that no mysqld of the old primary's
-	// site runs (every pod terminated, killed or absent, per pod), so the
-	// failover need not reach the old primary at all.
+	// mysqldGone: proven by evidence that no mysqld of the site runs (every
+	// pod terminated, killed or absent), so the failover need not reach it.
+	// For a publication: every member's.
 	mysqldGone bool
+	// path is the legacy grant label of a member proven while a legacy
+	// sidecar is possible ("" otherwise).
+	path string
+	// members are the per-member verdicts of a publication, by site.
+	members map[string]fenceProof
+}
+
+// gone reports whether member site was proven with mysqld stopped.
+func (p fenceProof) gone(site string) bool {
+	if m, ok := p.members[site]; ok {
+		return m.proven && m.mysqldGone
+	}
+	return false
 }
 
 func (tm *TopologyManager) fenceGateEnabled() bool {
 	return tm.cfg.SidecarFence.LeaseTimeout > 0
 }
 
-func (tm *TopologyManager) demotionTTL() time.Duration {
-	ttl := 3 * tm.cfg.SidecarFence.CheckInterval
+// maxTimingLocked is the maximum timing (L*, I*, peers*): the elementwise
+// maximum of the spec, the durable ceiling and the timing every pod the
+// gate tracks reported in its own latest request (reportedTimingLocked).
+// Callers hold tm.fence.mu.
+func (tm *TopologyManager) maxTimingLocked() sidecar.FenceTiming {
+	return maxFenceTiming(maxFenceTiming(tm.cfg.SidecarFence, tm.cfg.SidecarFenceCeiling), tm.reportedTimingLocked())
+}
+
+// reportedTimingLocked is the elementwise maximum of the timing the pods
+// the gate tracks reported in their own latest requests: a pod not heard of
+// within the window is pruned (prunePodsLocked), and its timing with it, so
+// a lowered lease stops counting once the pods that ran the longer one are
+// gone (V5). A report naming no pod counts while it was heard within the
+// window of the timing so far. Callers hold tm.fence.mu.
+func (tm *TopologyManager) reportedTimingLocked() sidecar.FenceTiming {
+	var out sidecar.FenceTiming
+	for _, pods := range tm.fence.pods {
+		for _, p := range pods {
+			if p.own != nil {
+				out = maxFenceTiming(out, p.own.timing)
+			}
+		}
+	}
+	if len(tm.fence.noPod) == 0 {
+		return out
+	}
+	from := tm.clock.Now().Add(-windowFor(maxFenceTiming(maxFenceTiming(tm.cfg.SidecarFence, tm.cfg.SidecarFenceCeiling), out)))
+	for _, p := range tm.fence.noPod {
+		if p.own != nil && !p.own.heard.Before(from) {
+			out = maxFenceTiming(out, p.own.timing)
+		}
+	}
+	return out
+}
+
+// maxFenceTiming is the elementwise maximum of a and b.
+func maxFenceTiming(a, b sidecar.FenceTiming) sidecar.FenceTiming {
+	out := a
+	if b.LeaseTimeout > out.LeaseTimeout {
+		out.LeaseTimeout = b.LeaseTimeout
+	}
+	if b.CheckInterval > out.CheckInterval {
+		out.CheckInterval = b.CheckInterval
+	}
+	if b.Peers > out.Peers {
+		out.Peers = b.Peers
+	}
+	return out
+}
+
+// windowFor is W for timing t: a pod not heard of within it before a
+// member was added has not renewed its lease within it, and no attestation
+// it may have had outlasts it.
+func windowFor(t sidecar.FenceTiming) time.Duration {
+	return t.LeaseTimeout + t.AttestationTTL() + fenceGateSlack
+}
+
+// fenceGateWindow is W* under tm.fence.mu.
+func (tm *TopologyManager) fenceGateWindow() time.Duration {
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	return tm.fenceGateWindowLocked()
+}
+
+func (tm *TopologyManager) fenceGateWindowLocked() time.Duration {
+	return windowFor(tm.maxTimingLocked())
+}
+
+func (tm *TopologyManager) demotionTTLLocked() time.Duration {
+	ttl := 3 * tm.maxTimingLocked().CheckInterval
 	if p := 3 * tm.cfg.PollIntervalDuration(); p > ttl {
 		ttl = p
 	}
@@ -307,131 +546,245 @@ func (tm *TopologyManager) demotionTTL() time.Duration {
 	return ttl
 }
 
-// currentDemotionLocked returns the published demotion, or "" when there is
-// none: never published, withdrawn, not refreshed within its TTL, or
-// overtaken by another active site. An expired demotion is dropped, so the
-// next publication starts a new one. Callers hold tm.fence.mu.
-func (tm *TopologyManager) currentDemotionLocked(now time.Time, active string) string {
-	in := tm.fence.intent
-	if in.site == "" {
-		return ""
-	}
-	if now.Sub(in.refreshed) > tm.demotionTTL() || (active != "" && active != in.site) {
-		tm.fence.intent = demotionIntent{}
-		return ""
-	}
-	return in.site
-}
-
-// publishDemotion publishes, or refreshes, the demotion of site for an
-// emergency failover to candidate. It returns the publication (its since).
-func (tm *TopologyManager) publishDemotion(site, candidate string) (since time.Time) {
-	now := tm.clock.Now()
-	tm.mu.RLock()
-	active := tm.effectiveActiveSiteLocked()
-	tm.mu.RUnlock()
+// demotionTTL is how long a publication stays without a refresh.
+func (tm *TopologyManager) demotionTTL() time.Duration {
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
-	if tm.currentDemotionLocked(now, active) == site {
-		tm.fence.intent.refreshed = now
-		return tm.fence.intent.since
-	}
-	tm.fence.intent = demotionIntent{site: site, since: now, refreshed: now, token: newDemoteToken(now)}
-	tm.fence.legacyContactSince = time.Time{}
-	tm.fence.failedSince = time.Time{}
-	tm.resetTokenProofsLocked()
-	tm.logger.Warn("emergency failover: demoting the old primary before promoting; its sidecar fences it",
-		"oldPrimary", site, "candidate", candidate)
-	return now
+	return tm.demotionTTLLocked()
 }
 
-// clearDemotion silently clears a published demotion of site after the
-// failover has succeeded (unlike withdrawDemotion, which logs a withdrawal
-// without promotion).
-func (tm *TopologyManager) clearDemotion(site string) {
-	tm.fence.mu.Lock()
-	defer tm.fence.mu.Unlock()
-	if tm.fence.intent.site == "" || tm.fence.intent.site != site {
-		return
+// currentDemotionLocked returns the published demotion's members, or nil
+// when there is none: never published, withdrawn, not refreshed within its
+// TTL, or overtaken by an active site that is neither a member nor the
+// failover's candidate. A split-brain winner is the active site as soon as
+// the losers it fenced read read-only, before its promotion is recorded
+// (V7): its failover is still under way. A dropped publication is
+// forgotten, so the next one starts new members. Callers hold tm.fence.mu.
+func (tm *TopologyManager) currentDemotionLocked(now time.Time, active string) []*demotionMember {
+	in := &tm.fence.intent
+	if len(in.members) == 0 {
+		return nil
 	}
-	tm.fence.intent = demotionIntent{}
-	tm.fence.legacyContactSince = time.Time{}
-	tm.fence.failedSince = time.Time{}
-	tm.resetTokenProofsLocked()
-}
-
-// resetTokenProofsLocked forgets every pod's token-bound proof when a
-// publication starts or ends. The token comparison already rejects a
-// proof of another publication; this keeps none around. Termination
-// reports stay: they are about the pod, not the publication. Callers hold
-// tm.fence.mu.
-func (tm *TopologyManager) resetTokenProofsLocked() {
-	for _, pods := range tm.fence.pods {
-		for _, p := range pods {
-			p.tokenProof, p.tokenSeen = "", time.Time{}
+	if now.Sub(in.refreshed) > tm.demotionTTLLocked() || (active != "" && in.member(active) == nil && active != in.candidate) {
+		for _, m := range in.members {
+			tm.resetTokenProofsLocked(m.site)
 		}
+		tm.fence.intent = demotionIntent{}
+		return nil
 	}
+	return in.members
 }
 
-// withdrawDemotion ends a published demotion of site, before the operator
-// gives that site its writes back or keeps it as the primary.
-func (tm *TopologyManager) withdrawDemotion(site, why string) {
-	tm.fence.mu.Lock()
-	defer tm.fence.mu.Unlock()
-	if tm.fence.intent.site == "" || tm.fence.intent.site != site {
-		return
-	}
-	tm.fence.intent = demotionIntent{}
-	tm.fence.legacyContactSince = time.Time{}
-	tm.fence.failedSince = time.Time{}
-	tm.resetTokenProofsLocked()
-	tm.logger.Info("emergency failover: demotion withdrawn", "site", site, "reason", why)
-}
-
-// demotionPending names the site a published demotion applies to.
-func (tm *TopologyManager) demotionPending() string {
+// publishDemotion publishes the demotion of sites for an emergency failover
+// to candidate, or refreshes it: a site not yet a member joins with a new
+// token and its own clock; existing members keep theirs, with their proofs.
+func (tm *TopologyManager) publishDemotion(sites []string, candidate string) {
 	now := tm.clock.Now()
-	tm.mu.RLock()
+	tm.mu.Lock()
 	active := tm.effectiveActiveSiteLocked()
-	tm.mu.RUnlock()
+	if n := tm.reassertNamed.site; n != "" && n != candidate && slices.Contains(sites, n) {
+		// A site being demoted is not named active by a re-assert any more.
+		tm.reassertNamed = reassertNaming{}
+	}
+	tm.mu.Unlock()
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
-	return tm.currentDemotionLocked(now, active)
-}
-
-// withdrawDemotionOfServingPrimary ends a demotion once the operator sees
-// the demoted site as the group's only writable site again: the failover is
-// no longer wanted, and the site keeps its writes. A demoted site its
-// sidecar already fenced is not writable, and the failover goes on.
-func (tm *TopologyManager) withdrawDemotionOfServingPrimary() {
-	site := tm.demotionPending()
-	if site == "" {
-		return
-	}
-	tm.mu.RLock()
-	writable, others := false, false
-	for i := range tm.sites {
-		if tm.sites[i].state != state.StateWritable {
+	tm.currentDemotionLocked(now, active)
+	in := &tm.fence.intent
+	in.refreshed = now
+	in.candidate = candidate
+	for _, site := range sites {
+		if site == "" || site == candidate || in.member(site) != nil {
 			continue
 		}
-		if tm.sites[i].name == site {
-			writable = true
-		} else {
-			others = true
+		m := &demotionMember{site: site, token: newDemoteToken(now), added: now}
+		if h := tm.fence.holds[site]; h != nil {
+			// The operator already holds the site's fence (a handoff or a
+			// planned run): its sidecars were told the hold's token from
+			// h.added on, so the member takes both and a proof given for
+			// the hold counts.
+			m.token, m.added = h.token, h.added
+		}
+		in.members = append(in.members, m)
+		tm.logger.Warn("emergency failover: demoting the old primary before promoting; its sidecar fences it",
+			"oldPrimary", site, "candidate", candidate)
+	}
+}
+
+// clearDemotion silently ends the publication after the failover has
+// succeeded (unlike withdrawDemotion, which logs a withdrawal without
+// promotion).
+func (tm *TopologyManager) clearDemotion() {
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	for _, m := range tm.fence.intent.members {
+		tm.resetTokenProofsLocked(m.site)
+	}
+	tm.fence.intent = demotionIntent{}
+}
+
+// resetTokenProofsLocked forgets the token-bound proofs of site's pods when
+// its membership ends. The token comparison already rejects a proof of
+// another member; this keeps none around. Termination reports stay: they
+// are about the pod. Callers hold tm.fence.mu.
+func (tm *TopologyManager) resetTokenProofsLocked(site string) {
+	for _, p := range tm.fence.pods[site] {
+		p.tokenProof, p.tokenSeen = "", time.Time{}
+		p.readBackToken, p.readBackSeen = "", time.Time{}
+	}
+}
+
+// withdrawDemotion ends site's membership of the published demotion, before
+// the operator gives that site its writes back or promotes it. The
+// publication ends when no member is left. A hold of the site's fence
+// (operator_fence_hold.go) ends with it: the site is about to be written.
+func (tm *TopologyManager) withdrawDemotion(site, why string) {
+	tm.fence.mu.Lock()
+	tm.withdrawDemotionLocked(site, why)
+	tm.fence.mu.Unlock()
+	if h := tm.fenceHolder(); h != tm {
+		h.fence.mu.Lock()
+		h.endHoldLocked(site, why)
+		h.fence.mu.Unlock()
+	} else {
+		tm.fence.mu.Lock()
+		tm.endHoldLocked(site, why)
+		tm.fence.mu.Unlock()
+	}
+}
+
+func (tm *TopologyManager) withdrawDemotionLocked(site, why string) {
+	in := &tm.fence.intent
+	for i, m := range in.members {
+		if m.site != site {
+			continue
+		}
+		in.members = append(in.members[:i:i], in.members[i+1:]...)
+		tm.resetTokenProofsLocked(site)
+		tm.logger.Info("emergency failover: demotion withdrawn", "site", site, "reason", why)
+		if len(in.members) == 0 {
+			tm.fence.intent = demotionIntent{}
+		}
+		return
+	}
+}
+
+// demotionPendingSites names the members of the published demotion.
+func (tm *TopologyManager) demotionPendingSites() []string {
+	now := tm.clock.Now()
+	tm.mu.RLock()
+	active := tm.effectiveActiveSiteLocked()
+	tm.mu.RUnlock()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	members := tm.currentDemotionLocked(now, active)
+	out := make([]string, len(members))
+	for i, m := range members {
+		out[i] = m.site
+	}
+	return out
+}
+
+// demotionCandidate names the candidate of the published demotion's
+// failover, "" when none is published.
+func (tm *TopologyManager) demotionCandidate() string {
+	now := tm.clock.Now()
+	tm.mu.RLock()
+	active := tm.effectiveActiveSiteLocked()
+	tm.mu.RUnlock()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	if len(tm.currentDemotionLocked(now, active)) == 0 {
+		return ""
+	}
+	return tm.fence.intent.candidate
+}
+
+// demotionPending names the first member of the published demotion, "" when
+// none is published.
+func (tm *TopologyManager) demotionPending() string {
+	if sites := tm.demotionPendingSites(); len(sites) > 0 {
+		return sites[0]
+	}
+	return ""
+}
+
+// withdrawDemotionOfServingPrimary ends the publication once the operator
+// sees one of its members as the group's only writable site again: the
+// failover is no longer wanted, and that site keeps its writes. Every
+// member is withdrawn, each logged. A member its sidecar already fenced is
+// not writable, and the failover goes on.
+func (tm *TopologyManager) withdrawDemotionOfServingPrimary() {
+	members := tm.demotionPendingSites()
+	if len(members) == 0 {
+		return
+	}
+	tm.mu.RLock()
+	var writable []string
+	for i := range tm.sites {
+		if tm.sites[i].state == state.StateWritable {
+			writable = append(writable, tm.sites[i].name)
 		}
 	}
 	tm.mu.RUnlock()
-	if writable && !others {
-		tm.withdrawDemotion(site, "the site is the only writable site again")
+	if len(writable) != 1 {
+		return
+	}
+	isMember := false
+	for _, m := range members {
+		if m == writable[0] {
+			isMember = true
+		}
+	}
+	if !isMember {
+		return
+	}
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	for _, m := range members {
+		tm.withdrawDemotionLocked(m, "the site is the only writable site again")
 	}
 }
 
 // SidecarActiveSite answers a sidecar's /active-site request and records the
-// report it carries (nil from a sidecar that predates protocol 2).
+// report it carries (nil from a sidecar that predates protocol 2). A
+// stopped manager returns the zero answer and records nothing; a caller
+// that must not answer then (the runner's handler) uses AnswerActiveSite.
 func (tm *TopologyManager) SidecarActiveSite(report *sidecar.SidecarReport) sidecar.ActiveSiteAnswer {
+	a, _ := tm.AnswerActiveSite(report)
+	return a
+}
+
+// AnswerActiveSite is SidecarActiveSite that reports, as ok, whether this
+// manager answered. A manager that was stopped, retired or replaced (its
+// fence gate handed to a successor, inheritFenceGate) answers nothing and
+// records nothing: it is checked under fence.mu, which the hand-over holds,
+// so a handler that looked the manager up before the replacement cannot
+// answer without the publication or record into a gate nobody reads (V11).
+func (tm *TopologyManager) AnswerActiveSite(report *sidecar.SidecarReport) (sidecar.ActiveSiteAnswer, bool) {
+	return tm.AnswerActiveSiteFrom(report, "")
+}
+
+// AnswerActiveSiteFrom is AnswerActiveSite for a request from remote, the
+// client's IP address ("" when unknown): a request without a report is
+// recorded against it (anonymousLocked).
+func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, remote string) (sidecar.ActiveSiteAnswer, bool) {
 	now := tm.clock.Now()
 	tm.mu.RLock()
 	active := tm.effectiveActiveSiteLocked()
+	// The holds end only on a site the polls observe active, not on one a
+	// pending promotion names (holdsLocked).
+	observed := tm.activeSiteLocked()
+	answerActive := active
+	activePod := ""
+	if s := tm.getSite(answerActive); s != nil {
+		activePod = s.writablePod
+	}
+	if site, pod := tm.reassertNamedLocked(active, now); site != "" {
+		// A primary re-assert lifts site right now: named from before the
+		// lift, so its sidecar's pending safety net does not fence it.
+		answerActive, activePod = site, pod
+	}
 	known := report != nil && tm.getSite(report.Site) != nil
 	var knownPeers map[string]bool
 	if known && len(report.Peers) > 0 {
@@ -445,27 +798,67 @@ func (tm *TopologyManager) SidecarActiveSite(report *sidecar.SidecarReport) side
 	tm.mu.RUnlock()
 
 	tm.fence.mu.Lock()
-	demote := tm.currentDemotionLocked(now, active)
+	if tm.stopped.Load() {
+		tm.fence.mu.Unlock()
+		return sidecar.ActiveSiteAnswer{}, false
+	}
+	members := tm.currentDemotionLocked(now, active)
 	answer := sidecar.ActiveSiteAnswer{
 		Namespace:  tm.cfg.Namespace,
 		Group:      tm.cfg.Name,
-		ActiveSite: active,
-		Demote:     demote,
+		ActiveSite: answerActive,
+		ActivePod:  activePod,
 		Protocol:   sidecar.FenceProtocol,
 	}
-	if demote != "" {
-		answer.DemoteToken = tm.fence.intent.token
+	for _, m := range members {
+		answer.Demotes = append(answer.Demotes, sidecar.Demotion{Site: m.site, Token: m.token})
+	}
+	// The sites whose fence the operator holds are members too, under the
+	// hold's token (operator_fence_hold.go): their sidecars neither renew
+	// a lease nor clear the fence through a safety net while it stands.
+	for _, site := range tm.holdsLocked(observed) {
+		if !slices.ContainsFunc(members, func(m *demotionMember) bool { return m.site == site }) {
+			answer.Demotes = append(answer.Demotes, sidecar.Demotion{Site: site, Token: tm.fence.holds[site].token})
+		}
+	}
+	if known && safetyNetClears(answer, report.Site, report.Pod) {
+		// A sidecar that has observed nothing of its MySQL yet (its
+		// startup request), or whose monitor has its deferred safety net
+		// armed, clears its fence on this answer through that safety net,
+		// some time after it arrives: a grant resting on the operator's own
+		// fence of the site waits that clear out (sourceClearsSettledAt).
+		var bound time.Duration
+		if report.Fence.State == sidecar.FenceStateUnknown {
+			bound = tm.safetyNetClearBound()
+		}
+		if report.SafetyNetPending {
+			bound = max(bound, tm.deferredSafetyNetClearBound())
+		}
+		if bound > 0 {
+			tm.noteSafetyNetAnswerLocked(report.Site, now.Add(bound))
+		}
+	}
+	if answerActive != "" {
+		if activePod != "" {
+			// The pod the answer names: it may renew its lease from it
+			// directly or through a relay, so it is heard.
+			if p := tm.podLocked(answerActive, activePod, now); p != nil && now.After(p.heard) {
+				p.heard = now
+			}
+		} else {
+			if tm.fence.unaddressedAt == nil {
+				tm.fence.unaddressedAt = make(map[string]time.Time)
+			}
+			tm.fence.unaddressedAt[answerActive] = now
+		}
 	}
 	if known {
-		answer.AckTerminated = tm.recordSidecarReportLocked(now, report, demote, knownPeers)
-		if demote != "" && report.Protocol < sidecar.FenceProtocolLease && !tm.fence.legacyContactSince.Equal(tm.fence.intent.since) {
-			tm.fence.legacyContactSince = tm.fence.intent.since
-		}
+		answer.AckTerminated = tm.recordSidecarReportLocked(now, report, knownPeers)
 	} else if report == nil {
+		// Turns the pod proof off for the window, in memory (as before);
+		// the durable legacyPossible needs a sidecar's cadence (N3).
 		tm.fence.legacyAnyHeard = now
-		if demote != "" && !tm.fence.legacyContactSince.Equal(tm.fence.intent.since) {
-			tm.fence.legacyContactSince = tm.fence.intent.since
-		}
+		tm.noteAnonymousLocked(remote, now)
 	}
 	wake := tm.fence.wake
 	tm.fence.wake = false
@@ -475,18 +868,17 @@ func (tm *TopologyManager) SidecarActiveSite(report *sidecar.SidecarReport) side
 	if wake {
 		tm.signalFenceWake()
 	}
-	return answer
+	return answer, true
 }
 
 // recordSidecarReportLocked records one sidecar's report. It returns the
-// report's pod when the report is a termination the gate recorded
-// (ActiveSiteAnswer.AckTerminated), and sets tm.fence.wake when the report
-// may prove the fence of the demoted site.
-func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.SidecarReport, demote string, knownPeers map[string]bool) (ackTerminated string) {
+// report's pod when the report is a termination the gate recorded for a
+// current member (ActiveSiteAnswer.AckTerminated), and sets tm.fence.wake
+// when the report may prove a member's fence.
+func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.SidecarReport, knownPeers map[string]bool) (ackTerminated string) {
 	rtt := tm.cfg.SidecarFence.RequestTimeout()
 	if tm.fence.contacts == nil {
 		tm.fence.contacts = make(map[string]*sidecarContact)
-		tm.fence.relayed = make(map[string]fenceObservation)
 	}
 	tm.prunePodsLocked(now)
 	c := tm.fence.contacts[r.Site]
@@ -494,34 +886,42 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 		c = &sidecarContact{}
 		tm.fence.contacts[r.Site] = c
 	}
+	c.protocol = r.Protocol
+	c.heard = now
+
+	// The pod this request came from, when the sidecar names it; the
+	// site's no-pod evidence otherwise.
+	var pod *podContact
+	named := r.Protocol >= sidecar.FenceProtocolPodEvidence && r.Pod != ""
+	if named {
+		pod = tm.podLocked(r.Site, r.Pod, now)
+		tm.noteModernPodLocked(r.Pod, now)
+	}
+	if pod == nil {
+		named = false
+		tm.noteLegacyLocked(r.Site, now)
+		pod = tm.noPodLocked(r.Site)
+	}
+	if now.After(pod.heard) {
+		pod.heard = now
+	}
 	// The sidecar reported the operator down to its peers at most until
 	// its current run of answered requests began: ReachableForMs before the
 	// request was sent, which took at most the request timeout to arrive.
 	// Before protocol 2 nothing is known.
-	c.attestableUntil = now.Add(rtt)
+	own := &ownReport{protocol: r.Protocol, heard: now, attestableUntil: now.Add(rtt), timing: sidecar.FenceTiming{
+		LeaseTimeout:  time.Duration(r.LeaseTimeoutMs) * time.Millisecond,
+		CheckInterval: time.Duration(r.CheckIntervalMs) * time.Millisecond,
+		Peers:         r.PeerCount,
+	}}
 	if r.Protocol >= sidecar.FenceProtocolLease {
-		c.attestableUntil = now.Add(rtt - time.Duration(r.ReachableForMs)*time.Millisecond)
-	}
-	c.protocol = r.Protocol
-	c.heard = now
-	if demote != "" && !c.intentSince.Equal(tm.fence.intent.since) {
-		c.intentSince = tm.fence.intent.since
-		c.intentServedAt = now
-		c.intentAttestEnd = c.attestableUntil
-	}
-
-	// The pod this request came from, when the sidecar names it.
-	var pod *podContact
-	if r.Protocol >= sidecar.FenceProtocolPodEvidence && r.Pod != "" {
-		pod = tm.podLocked(r.Site, r.Pod, now)
-	} else {
-		tm.noteLegacyLocked(r.Site, now)
-	}
-	if pod != nil {
-		if now.After(pod.heard) {
-			pod.heard = now
+		reach := time.Duration(r.ReachableForMs) * time.Millisecond
+		own.attestableUntil = now.Add(rtt - reach)
+		if reach > 0 {
+			own.reachableUntil = now.Add(-rtt)
 		}
 	}
+	pod.own = own
 
 	if r.Fence.State != sidecar.FenceStateUnknown {
 		// The state was confirmed AgeMs before the request was sent, and
@@ -535,53 +935,36 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 			seen = now
 		}
 		obs := fenceObservation{state: r.Fence.State, at: seen.Add(-rtt), seen: seen}
-		c.fence = obs
-		if pod == nil && demote != "" && r.Site == demote && r.Fence.State == sidecar.FenceStateFailed && !seen.Before(tm.fence.intent.since) {
-			tm.fence.failedSince = tm.fence.intent.since
-		}
-		if pod != nil {
-			pod.observe(obs)
-			if r.Fence.State.Proves() && pod.proofStands(seen) {
-				// A fence the sidecar confirmed after it learned the
-				// publication this token names: the token proves the
-				// order, with no request-timeout margin.
-				if r.DemoteToken != "" {
-					pod.tokenProof, pod.tokenState, pod.tokenSeen = r.DemoteToken, r.Fence.State, seen
+		pod.observe(obs)
+		if named && r.Fence.State.Proves() && pod.proofStands(seen) {
+			// A fence the sidecar confirmed after it learned the member
+			// whose token it echoes: the token proves the order, with no
+			// request-timeout margin.
+			if r.DemoteToken != "" {
+				pod.tokenProof, pod.tokenState, pod.tokenSeen = r.DemoteToken, r.Fence.State, seen
+			}
+			// SIGTERM received and mysqld gone: the pod will not run
+			// mysqld again. It counts for a member whose token it echoes,
+			// or that was added no later than its lower bound (a report in
+			// flight when the member was added says nothing the operator
+			// could not have missed about other pods: review 4, item 4).
+			if r.Terminating && stopsMySQLD(r.Fence.State) {
+				if pod.terminatedSeen.IsZero() {
+					tm.logger.Info("emergency failover: a sidecar reported its pod's mysqld stopped during termination",
+						"site", r.Site, "pod", r.Pod, "fenceState", string(r.Fence.State))
 				}
-				// SIGTERM received and mysqld gone: the pod will not run
-				// mysqld again. It counts only for the publication it was
-				// observed under (a demotion of this pod's site), so that
-				// every proof the gate takes was observed after the
-				// demotion: a report from before it says nothing the
-				// operator could not have missed about other pods.
-				// A report in flight when the demotion was published can
-				// arrive after it (review 4, item 4), so arriving under the
-				// publication is not enough: the report must echo its token
-				// (the sidecar learned the demotion before it confirmed
-				// mysqld gone) or have been confirmed after the publication
-				// by the request-timeout margin (at, the site-keyed rule).
-				current := (r.DemoteToken != "" && r.DemoteToken == tm.fence.intent.token) || !obs.at.Before(tm.fence.intent.since)
-				if r.Terminating && demote != "" && r.Site == demote && current &&
-					(r.Fence.State == sidecar.FenceStateAbsent || r.Fence.State == sidecar.FenceStateKilled) {
-					if !pod.terminatedSince.Equal(tm.fence.intent.since) {
-						tm.logger.Info("emergency failover: a sidecar reported its pod's mysqld stopped during termination",
-							"site", r.Site, "pod", r.Pod, "fenceState", string(r.Fence.State))
-					}
-					pod.terminatedSeen, pod.terminatedSince = seen, tm.fence.intent.since
-					// The sidecar stops reporting once acknowledged, so
-					// only a termination that counts for this publication
-					// and also lifted the pod's failure is: otherwise it
-					// keeps reporting, every second, until one does.
-					if pod.failedSeen.IsZero() {
-						ackTerminated = r.Pod
-					}
+				pod.terminatedSeen, pod.terminatedAt, pod.terminatedToken = seen, obs.at, r.DemoteToken
+				// The sidecar stops reporting once acknowledged, so only a
+				// termination that counts for a current member and also
+				// lifted the pod's failure is: otherwise it keeps
+				// reporting, every second, until one does.
+				if m := tm.fence.intent.member(r.Site); m != nil && pod.terminatedFor(m) && pod.failedSeen.IsZero() {
+					ackTerminated = r.Pod
 				}
 			}
 		}
-		if demote != "" && r.Site == demote && r.Fence.State.Proves() {
-			tm.fence.wake = true
-		}
-	} else if pod != nil {
+		tm.afterObservationLocked(r.Site, r.Fence.State, seen)
+	} else {
 		// A sidecar with no observation of its MySQL yet (a restarted
 		// container) proves nothing, and says the pod runs.
 		pod.observe(fenceObservation{state: sidecar.FenceStateUnknown, at: now.Add(-rtt), seen: now})
@@ -602,43 +985,205 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 			seen = now
 		}
 		obs := fenceObservation{state: p.Fence.State, at: seen.Add(-2 * rtt), seen: seen}
-		if prev, ok := tm.fence.relayed[p.Site]; !ok || obs.seen.After(prev.seen) {
-			tm.fence.relayed[p.Site] = obs
-		}
 		// A relayed observation names the pod. It carries no token and no
 		// termination (only the pod's own request does), so it proves the
-		// pod's fence by the timestamp rule alone (podFenceProofLocked). It
-		// counts the pod as heard of; a state that does not prove the fence
-		// clears the pod's proofs only when it was confirmed after them for
-		// certain (podContact.observe), so a peer's stale view of a pod that
-		// has since exited does not. A failure it relays is the pod's.
-		named := r.Protocol >= sidecar.FenceProtocolPodEvidence && p.Pod != ""
-		if named {
-			if peer := tm.podLocked(p.Site, p.Pod, now); peer != nil {
-				peer.observe(obs)
-			} else {
-				named = false
-			}
-		} else {
+		// pod's fence by the timestamp rule alone. It counts the pod as
+		// heard of; a state that does not prove the fence clears the pod's
+		// proofs only when it was confirmed after them for certain, so a
+		// peer's stale view of a pod that has since exited does not.
+		var peer *podContact
+		if r.Protocol >= sidecar.FenceProtocolPodEvidence && p.Pod != "" {
+			peer = tm.podLocked(p.Site, p.Pod, now)
+		}
+		if peer == nil {
 			tm.noteLegacyLocked(p.Site, seen)
+			peer = tm.noPodLocked(p.Site)
 		}
-		if !named && demote != "" && p.Site == demote && p.Fence.State == sidecar.FenceStateFailed && !seen.Before(tm.fence.intent.since) {
-			tm.fence.failedSince = tm.fence.intent.since
-		}
-		if demote != "" && p.Site == demote && p.Fence.State.Proves() {
-			tm.fence.wake = true
-		}
+		peer.observe(obs)
+		tm.afterObservationLocked(p.Site, p.Fence.State, seen)
 	}
 	return ackTerminated
 }
 
-// fenceGateWindow is how long before a demotion's publication a pod heard
-// of still counts as one that may run the old primary's mysqld. A pod not
-// heard of since then has not renewed its operator lease within it, and
-// no attestation it may have had outlasts it.
-func (tm *TopologyManager) fenceGateWindow() time.Duration {
-	timing := tm.cfg.SidecarFence
-	return timing.LeaseTimeout + timing.AttestationTTL() + fenceGateSlack
+// afterObservationLocked wakes the decision when an observation may prove a
+// member's fence, and reopens a proven member when one of its pods was
+// observed writable at or after its proof. Callers hold tm.fence.mu.
+func (tm *TopologyManager) afterObservationLocked(site string, st sidecar.FenceState, seen time.Time) {
+	m := tm.fence.intent.member(site)
+	if m == nil {
+		return
+	}
+	if st.Proves() {
+		tm.fence.wake = true
+	}
+	if st == sidecar.FenceStateWritable {
+		tm.reopenMemberLocked(m, seen)
+	}
+}
+
+// reopenMemberLocked clears a proven member's latched proof when its site
+// was observed writable at seen, at or after the proof.
+func (tm *TopologyManager) reopenMemberLocked(m *demotionMember, seen time.Time) {
+	if m.proof == nil || seen.Before(m.provenAt) {
+		return
+	}
+	tm.logger.Warn("emergency failover: a pod of a proven old primary answers writable; its fence is not proven any more",
+		"oldPrimary", m.site, "observedAt", seen)
+	m.proof, m.provenAt = nil, time.Time{}
+	delete(tm.fence.provenLogged, m.site)
+}
+
+// observeSQL records the operator's own identity read of site's MySQL,
+// answered between start and end: the SQL census. A hostname that cannot
+// name a pod turns the site's pod evidence off for the window. A read
+// that names a pod marks it heard and running; a writable answer, or
+// read_only without super_read_only, supersedes the pod's earlier proofs
+// and a writable one reopens a proven member; super_read_only=1 proves
+// nothing by itself (it is neutral). It returns the pod the read named
+// ("" when none).
+//
+// The read goes to the gate of the manager that holds tm's gate now
+// (fenceHolder): a manager a successor replaced (inheritFenceGate) still
+// finishes a poll in flight, and an operation that outlived it (an
+// ordered update's handoff) still reads the sites. What they read is the
+// gate's evidence, which the successor's grants weigh (a site that
+// answered writable, write_grant_evidence.go); recorded on the emptied
+// gate of the replaced manager it would reach nobody.
+func (tm *TopologyManager) observeSQL(site string, probe mysql.IdentityProbe, start, end time.Time) string {
+	h := tm.fenceHolder()
+	h.fence.mu.Lock()
+	defer h.fence.mu.Unlock()
+	return h.observeSQLLocked(site, probe, start, end)
+}
+
+func (tm *TopologyManager) observeSQLLocked(site string, probe mysql.IdentityProbe, start, end time.Time) string {
+	host := probe.Hostname
+	if host == "" || len(host) >= maxPodHostnameLen {
+		if tm.fence.identityUnavailable == nil {
+			tm.fence.identityUnavailable = make(map[string]time.Time)
+		}
+		if end.After(tm.fence.identityUnavailable[site]) {
+			tm.fence.identityUnavailable[site] = end
+		}
+		if tm.fence.identityWarned == nil {
+			tm.fence.identityWarned = make(map[string]bool)
+		}
+		if !tm.fence.identityWarned[site] {
+			tm.fence.identityWarned[site] = true
+			tm.logger.Warn("pod identity unavailable: MySQL @@hostname may be truncated; pod-bound fence evidence is off for this site",
+				"site", site, "hostname", host)
+		}
+		return ""
+	}
+	p := tm.podLocked(site, host, end)
+	if p == nil {
+		return ""
+	}
+	if end.After(p.heard) {
+		p.heard = end
+	}
+	if start.After(p.runningAt) {
+		p.runningAt = start
+	}
+	if probe.ReadOnly && end.After(p.notWritableSeen) {
+		p.notWritableSeen = end
+	}
+	if probe.ReadOnly && tm.fence.sqlWritable[site].pod == host {
+		// The site's last SQL-writable pod answers read-only now: a pod
+		// that answers writable later is no second writer beside it (V20).
+		delete(tm.fence.sqlWritable, site)
+	}
+	if probe.SuperReadOnly {
+		return host
+	}
+	p.supersede(start)
+	if probe.ReadOnly {
+		return host
+	}
+	if end.After(p.writableSeen) {
+		p.writableSeen = end
+	}
+	if m := tm.fence.intent.member(site); m != nil {
+		tm.reopenMemberLocked(m, end)
+	}
+	if tm.fence.sqlWritable == nil {
+		tm.fence.sqlWritable = make(map[string]sqlWritablePod)
+	}
+	// Two writers: the site's previous SQL-writable pod, within the window,
+	// whose latest observation (a SQL read, a report or a relay) is still
+	// writable and that has not reported its termination. A replacement
+	// after the old pod was seen fenced or gone is not one (V20).
+	prev := tm.fence.sqlWritable[site]
+	if prev.pod != "" && prev.pod != host && end.Sub(prev.at) <= tm.fenceGateWindowLocked() {
+		pp := tm.fence.pods[site][prev.pod]
+		stillWritable := pp != nil && pp.writableSeen.After(pp.notWritableSeen) &&
+			(pp.terminatedSeen.IsZero() || !pp.proofStands(pp.terminatedSeen))
+		if stillWritable {
+			tm.logger.Error("two pods of one site answered writable", "site", site, "pods", []string{prev.pod, host})
+		}
+	}
+	tm.fence.sqlWritable[site] = sqlWritablePod{pod: host, at: end}
+	return host
+}
+
+// namedPod is namedPodLocked under tm.fence.mu.
+func (tm *TopologyManager) namedPod(site, host string) string {
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	return tm.namedPodLocked(site, host)
+}
+
+// namedPodLocked is the pod of site a SQL read's @@hostname names, for
+// naming an emergency promotion's own pod (candidatePodCheckLocked), never
+// as fence evidence (observeSQLLocked keeps a truncated read off the pod
+// evidence, residual R8) and never as the site's writable pod: that one is
+// persisted as status.fenceGate.lastPrimary, and the re-assert's R8 path
+// for a site whose pod the operator never knew needs it empty. It is host
+// itself when that is a full pod name; when the kubelet truncated it to 63
+// characters, the one pod of the site the gate tracks (named by its own
+// sidecar or a peer's relay) whose name it prefixes. None or several such
+// pods name none, so two pods are never conflated (N2). Callers hold
+// tm.fence.mu.
+func (tm *TopologyManager) namedPodLocked(site, host string) string {
+	if host == "" {
+		return ""
+	}
+	if len(host) < maxPodHostnameLen {
+		return host
+	}
+	match := ""
+	for name := range tm.fence.pods[site] {
+		if len(name) > len(host) && strings.HasPrefix(name, host) {
+			if match != "" {
+				return ""
+			}
+			match = name
+		}
+	}
+	return match
+}
+
+// recordLegacyReadBack records a pinned SQL read-back of member site's pod
+// that answered super_read_only=1 at start: while a legacy sidecar is
+// possible it proves that pod's fence under the member, once it was taken
+// at or after added + rtt + B* + s (past any clear an answer served before
+// the publication may have triggered). It proves only the pod it names.
+func (tm *TopologyManager) recordLegacyReadBack(site string, probe mysql.IdentityProbe, start, end time.Time) {
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	host := tm.observeSQLLocked(site, probe, start, end)
+	m := tm.fence.intent.member(site)
+	if host == "" || m == nil || !probe.SuperReadOnly {
+		return
+	}
+	timing := tm.maxTimingLocked()
+	if start.Before(m.added.Add(timing.RequestTimeout() + timing.FenceBudget() + fenceGateSlack)) {
+		return
+	}
+	if p := tm.fence.pods[site][host]; p != nil {
+		p.readBackToken, p.readBackSeen = m.token, end
+		tm.fence.wake = true
+	}
 }
 
 // podLocked returns site's pod named pod, tracked from now on, or nil when
@@ -665,6 +1210,19 @@ func (tm *TopologyManager) podLocked(site, pod string, now time.Time) *podContac
 	return p
 }
 
+// noPodLocked is site's no-pod evidence. Callers hold tm.fence.mu.
+func (tm *TopologyManager) noPodLocked(site string) *podContact {
+	if tm.fence.noPod == nil {
+		tm.fence.noPod = make(map[string]*podContact)
+	}
+	p := tm.fence.noPod[site]
+	if p == nil {
+		p = &podContact{}
+		tm.fence.noPod[site] = p
+	}
+	return p
+}
+
 // noteLegacyLocked records that a report of site naming no pod was heard
 // at t. Callers hold tm.fence.mu.
 func (tm *TopologyManager) noteLegacyLocked(site string, t time.Time) {
@@ -677,72 +1235,26 @@ func (tm *TopologyManager) noteLegacyLocked(site string, t time.Time) {
 }
 
 // prunePodsLocked forgets the pods not heard of within the window: before
-// the published demotion's window, or the window before now when none is
-// published. Callers hold tm.fence.mu.
+// the earliest member's window, or the window before now when none is
+// published. A pod whose failure stands is kept. Callers hold
+// tm.fence.mu.
 func (tm *TopologyManager) prunePodsLocked(now time.Time) {
 	from := now
-	if in := tm.fence.intent; in.site != "" && in.since.Before(from) {
-		from = in.since
+	for _, m := range tm.fence.intent.members {
+		if m.added.Before(from) {
+			from = m.added
+		}
 	}
-	from = from.Add(-tm.fenceGateWindow())
+	from = from.Add(-tm.fenceGateWindowLocked())
 	for site, pods := range tm.fence.pods {
 		for name, p := range pods {
-			if p.heard.Before(from) {
+			if p.heard.Before(from) && p.failedSeen.IsZero() {
 				delete(pods, name)
 			}
 		}
 		if len(pods) == 0 {
 			delete(tm.fence.pods, site)
 		}
-	}
-}
-
-// podVerdict is the gate's per-pod view of the old primary's site under
-// one publication (podFenceProofLocked).
-type podVerdict struct {
-	// known: protocol 3 pods of the site were heard of in the window. The
-	// site-keyed proof, failure and deadline are then not used: they
-	// cannot tell the pods apart.
-	known bool
-	// legacy: a report of the site that names no pod was heard in the
-	// window, so some pod of it cannot be told apart.
-	legacy bool
-	// failed: a pod in the window reported, after the publication, that
-	// it could neither fence nor kill mysqld, and no later proof of the
-	// same pod lifted it.
-	failed bool
-	// proven: known, not legacy, no pod failed, and every
-	// pod proves the fence; reason says which pod proves it how. gone:
-	// every pod's proof also says its mysqld is not running.
-	proven bool
-	gone   bool
-	reason string
-	// why says, when known but not proven, what keeps the pod proof from
-	// holding: a report naming no pod, a pod's failure, or which pod has
-	// not proven its fence and how its evidence stands.
-	why string
-	// pods are the pods heard of in the window, in name order.
-	pods []*podContact
-}
-
-// podUnprovenWhyLocked says why pod p's evidence does not prove its fence
-// under publication in. The text names no time that moves with every
-// report: a wait is logged and evented once per reason. Callers hold
-// tm.fence.mu.
-func (tm *TopologyManager) podUnprovenWhyLocked(name string, p *podContact, in demotionIntent) string {
-	switch {
-	case !p.terminatedSeen.IsZero() && !p.terminatedSince.Equal(in.since):
-		return fmt.Sprintf("pod %s reported its termination under an earlier demotion; it must report it again", name)
-	case !p.terminatedSeen.IsZero() || (p.tokenProof == in.token && in.token != "" && !p.tokenSeen.IsZero()):
-		return fmt.Sprintf("pod %s's proof is superseded by a later state that does not prove the fence (latest: %s)", name, stateName(p.fence.state))
-	case p.tokenProof != "" && p.tokenProof != in.token:
-		return fmt.Sprintf("pod %s echoed the token of another demotion", name)
-	case p.fence.state.Proves():
-		// A termination reported before the demotion lands here too: it
-		// counts only once reported again after the demotion.
-		return fmt.Sprintf("pod %s reports it %s, not confirmed after the demotion by the request timeouts yet", name, p.fence.state)
-	default:
-		return fmt.Sprintf("pod %s has not proven its fence (it reports %s)", name, stateName(p.fence.state))
 	}
 }
 
@@ -754,230 +1266,527 @@ func stateName(s sidecar.FenceState) string {
 	return string(s)
 }
 
-// podFenceProofLocked is the pod proof for site under the publication in:
-// every protocol 3 pod of the site heard of in the window (from
-// fenceGateWindow before the publication up to now) either reported, in a
-// request that arrived under this publication, that its mysqld stopped
-// during its termination, or confirmed a fence after it learned this
-// publication (its token), or its latest state (own or relayed) proves the
-// fence and was confirmed after the publication by the request-timeout
-// margin (the site-keyed rule, per pod); none confirmed a state that does
-// not prove the fence after its proof for certain, or a failure after the
-// publication that no later proof lifted. Callers hold tm.fence.mu.
-//
-// Every proof it takes was observed after the publication. For a pod the
-// operator heard of, that is at least as strict as the site-keyed rule
-// (which takes any pod's proof for the site's); for a pod it never heard
-// of, it is exactly that rule: such a pod is not judged (issue #394; the
-// pod census that tried to judge it was dropped as unsound).
-func (tm *TopologyManager) podFenceProofLocked(site string, in demotionIntent, now time.Time) podVerdict {
-	tm.prunePodsLocked(now)
-	from := in.since.Add(-tm.fenceGateWindow())
-	names := make([]string, 0, len(tm.fence.pods[site]))
-	for name, p := range tm.fence.pods[site] {
-		if !p.heard.Before(from) {
-			names = append(names, name)
-		}
-	}
-	if len(names) == 0 {
-		return podVerdict{}
-	}
-	sort.Strings(names)
-	v := podVerdict{known: true, gone: true}
-	v.legacy = !tm.fence.legacyHeard[site].Before(from) || !tm.fence.legacyAnyHeard.Before(from)
-	var why []string
-	if v.legacy {
-		why = append(why, "a report of "+site+" naming no pod (a sidecar before fence protocol 3) was heard in the window")
-	}
-	proven := !v.legacy
-	var reasons []string
-	for _, name := range names {
-		p := tm.fence.pods[site][name]
-		v.pods = append(v.pods, p)
-		if p.failedAfter(in.since) {
-			v.failed, proven = true, false
-			why = append(why, fmt.Sprintf("pod %s reported a fence failure", name))
-			continue
-		}
-		// Each proof also says whether mysqld is stopped: only when its
-		// state is killed or absent and no state saying mysqld runs was
-		// confirmed after it for certain (a mysqld that started again).
-		switch {
-		case p.terminatedSince.Equal(in.since) && p.proofStands(p.terminatedSeen):
-			reasons = append(reasons, fmt.Sprintf("its pod %s reported mysqld stopped during its termination", name))
-			v.gone = v.gone && !p.runningAt.After(p.terminatedSeen)
-		case in.token != "" && p.tokenProof == in.token && p.proofStands(p.tokenSeen):
-			reasons = append(reasons, fmt.Sprintf("its sidecar on %s fenced it after the demotion", name))
-			v.gone = v.gone && stopsMySQLD(p.tokenState) && !p.runningAt.After(p.tokenSeen)
-		case p.fence.state.Proves() && !p.fence.at.Before(in.since):
-			// The earlier rule, bound to the pod: its latest state, own or
-			// relayed, proves the fence and was confirmed after the
-			// publication even at the earliest the request timeouts allow.
-			reasons = append(reasons, fmt.Sprintf("its sidecar on %s reports it %s", name, p.fence.state))
-			v.gone = v.gone && stopsMySQLD(p.fence.state) && !p.runningAt.After(p.fence.seen)
-		default:
-			proven = false
-			why = append(why, tm.podUnprovenWhyLocked(name, p, in))
-		}
-	}
-	if proven {
-		v.proven, v.reason = true, strings.Join(reasons, "; ")
-	} else {
-		v.why = strings.Join(why, "; ")
-	}
-	v.gone = v.gone && v.proven
-	return v
-}
-
 // stopsMySQLD reports whether a proving fence state says mysqld is not
 // running: the sidecar killed it, or found none.
 func stopsMySQLD(s sidecar.FenceState) bool {
 	return s == sidecar.FenceStateKilled || s == sidecar.FenceStateAbsent
 }
 
-// oldPrimaryFenceProof is the gate's verdict for site, the old primary of
-// the published demotion.
-func (tm *TopologyManager) oldPrimaryFenceProof(site string) fenceProof {
-	now := tm.clock.Now()
-	timing := tm.cfg.SidecarFence
-	// Decided again every poll: a sidecar's report can prove the fence at
-	// any time.
-	step := tm.cfg.PollIntervalDuration()
-	if step <= 0 {
-		step = timing.CheckInterval
-	}
-	retry := now.Add(step)
-
-	tm.fence.mu.Lock()
-	defer tm.fence.mu.Unlock()
-	in := tm.fence.intent
-	if in.site != site {
-		return fenceProof{retryAt: retry, reason: "the demotion is not published"}
-	}
-	since := in.since
-
-	// Protocol 3: every pod of the site that may run its mysqld proves
-	// the fence (podFenceProofLocked).
-	pv := tm.podFenceProofLocked(site, in, now)
-	if pv.proven {
-		return fenceProof{proven: true, reason: pv.reason, mysqldGone: pv.gone}
-	}
-
-	// The latest report of the old primary's fence, its own or relayed.
-	var latest fenceObservation
-	if c := tm.fence.contacts[site]; c != nil {
-		latest = c.fence
-	}
-	if r, ok := tm.fence.relayed[site]; ok && r.seen.After(latest.seen) {
-		latest = r
-	}
-	// Keyed by site, a report cannot tell the old primary's pod from a
-	// replacement: it proves the fence only while no protocol 3 pod of
-	// the site is known.
-	if !pv.known && latest.state.Proves() && !latest.at.Before(since) {
-		return fenceProof{proven: true, reason: fmt.Sprintf("its sidecar reports it %s", latest.state)}
-	}
-	// A failure blocks: a pod's, until a later proof of the same pod lifts
-	// it; one that names no pod, for the publication.
-	failed := pv.failed || tm.fence.failedSince.Equal(since)
-	if !pv.known && latest.state == sidecar.FenceStateFailed && !latest.seen.Before(since) {
-		failed = true
-	}
-	if failed {
-		return fenceProof{blocked: true, retryAt: retry,
-			reason: "its sidecar reports that it could neither set super_read_only nor kill mysqld"}
-	}
-
-	rtt := timing.RequestTimeout()
-	budget := timing.FenceBudget() + fenceGateSlack
-	var deadline time.Time
-	consider := func(t time.Time) {
-		if deadline.IsZero() || t.Before(deadline) {
-			deadline = t
+// heardPodsLocked returns site's pods heard of since from, in name order.
+func (tm *TopologyManager) heardPodsLocked(site string, from time.Time) []string {
+	var names []string
+	for name, p := range tm.fence.pods[site] {
+		if !p.heard.Before(from) {
+			names = append(names, name)
 		}
 	}
-	// Served the demotion itself: it fences in that tick, plus one check
-	// interval so a live sidecar can report FenceStateFailed on its next
-	// tick before the deadline fires. Only for a site whose pods are not
-	// known (protocol 2): a protocol 3 pod proves its fence with the
-	// demotion's token within about a second of learning it, and without
-	// that proof the served answer may have been lost on its way (review
-	// 4, item 1), so it waits for the lease.
-	if !pv.known {
-		if c := tm.fence.contacts[site]; c != nil && c.intentSince.Equal(since) && c.protocol >= sidecar.FenceProtocolLease {
-			consider(c.intentServedAt.Add(2*rtt + budget + timing.CheckInterval))
-		}
-	}
-	// Its lease ran out, and no peer can keep it writable by attesting.
-	var attestEnd time.Time
-	for name, c := range tm.fence.contacts {
-		if name == site || c.protocol < sidecar.FenceProtocolLease || !c.intentSince.Equal(since) {
-			continue
-		}
-		if attestEnd.IsZero() || c.intentAttestEnd.Before(attestEnd) {
-			attestEnd = c.intentAttestEnd
-		}
-	}
-	if !attestEnd.IsZero() {
-		leaseEnd := since.Add(rtt + timing.LeaseTimeout)
-		if a := attestEnd.Add(timing.AttestationTTL()); a.After(leaseEnd) {
-			leaseEnd = a
-		}
-		consider(leaseEnd.Add(budget))
-	}
-	// Rolling upgrade fallback: when only pre-protocol-2 sidecars have
-	// queried /active-site during this demotion, fall back to the full
-	// lease deadline rather than deadlocking (legacy peers never send
-	// operator-outage attestations).
-	if deadline.IsZero() && tm.fence.legacyContactSince.Equal(since) {
-		consider(since.Add(rtt + timing.LeaseTimeout + budget))
-	}
-	if deadline.IsZero() {
-		return fenceProof{retryAt: retry, reason: "no sidecar has received the demotion yet"}
-	}
-	if !now.Before(deadline) {
-		writable := latest.state == sidecar.FenceStateWritable && !latest.at.Before(deadline)
-		for _, p := range pv.pods {
-			if p.fence.state == sidecar.FenceStateWritable && !p.fence.at.Before(deadline) {
-				writable = true
-			}
-		}
-		if writable {
-			return fenceProof{blocked: true, retryAt: retry,
-				reason: "its sidecar still reports it writable past the fence deadline"}
-		}
-		return fenceProof{proven: true, reason: "its lease has run out and its sidecar must have fenced it or killed mysqld"}
-	}
-	if deadline.Before(retry) {
-		retry = deadline
-	}
-	reason := fmt.Sprintf("waiting until %s for its sidecar to fence it", deadline.UTC().Format(time.RFC3339))
-	if pv.known {
-		reason += "; no pod proof: " + pv.why
-	}
-	return fenceProof{retryAt: retry, reason: reason}
+	sort.Strings(names)
+	return names
 }
 
-// logFenceWait logs a gate wait once per publication and reason.
-func (tm *TopologyManager) logFenceWait(oldPrimary, candidate string, p fenceProof) {
-	tm.fence.mu.Lock()
-	key := tm.fence.intent.since.String() + "|" + p.reason
-	first := tm.fence.waitLogged != key
-	tm.fence.waitLogged = key
-	tm.fence.mu.Unlock()
-	log := tm.logger.Debug
-	if first {
-		log = tm.logger.Warn
+// podLegacyLocked reports whether some pod of site heard since from cannot
+// be told apart: a report naming no pod, a request with no report at all,
+// more than maxPodsPerSite pods, or a hostname that cannot name a pod.
+func (tm *TopologyManager) podLegacyLocked(site string, from time.Time) bool {
+	return tm.siteUntellableLocked(site, from) || !tm.fence.legacyAnyHeard.Before(from)
+}
+
+// siteUntellableLocked is podLegacyLocked without the group-wide anonymous
+// requests: evidence, scoped to site, of a pod of site the gate cannot tell
+// apart (a report naming no pod, more than maxPodsPerSite pods, or a SQL
+// hostname that names no pod). A request with no report at all comes from
+// a sidecar before protocol 2 of any site, and every sidecar of the group
+// sends one each check interval until it is upgraded.
+func (tm *TopologyManager) siteUntellableLocked(site string, from time.Time) bool {
+	return !tm.fence.legacyHeard[site].Before(from) || !tm.fence.identityUnavailable[site].Before(from)
+}
+
+// podProofLocked says whether pod p proves its fence under member m, how,
+// and whether the proof also says mysqld stopped.
+func (tm *TopologyManager) podProofLocked(name string, p *podContact, m *demotionMember, legacy bool) (ok bool, reason string, gone bool) {
+	switch {
+	case p.terminatedFor(m):
+		return true, fmt.Sprintf("its pod %s reported mysqld stopped during its termination", name), !p.runningAt.After(p.terminatedSeen)
+	case p.tokenProof != "" && p.tokenProof == m.token && p.proofStands(p.tokenSeen):
+		return true, fmt.Sprintf("its sidecar on %s fenced it after the demotion", name), stopsMySQLD(p.tokenState) && !p.runningAt.After(p.tokenSeen)
+	case p.fence.state.Proves() && !p.fence.at.Before(m.added) && p.proofStands(p.fence.seen):
+		// The earlier rule, bound to the pod: its latest state, own or
+		// relayed, proves the fence and was confirmed after the member was
+		// added even at the earliest the request timeouts allow.
+		return true, fmt.Sprintf("its sidecar on %s reports it %s", name, p.fence.state), stopsMySQLD(p.fence.state) && !p.runningAt.After(p.fence.seen)
+	case legacy && p.readBackToken != "" && p.readBackToken == m.token && p.proofStands(p.readBackSeen):
+		return true, fmt.Sprintf("legacy sidecar: pod %s answered super_read_only=1 on a pinned read-back after the demotion", name), false
 	}
-	if p.blocked {
-		log = tm.logger.Error
-		if !first {
-			log = tm.logger.Debug
+	return false, "", false
+}
+
+// podUnprovenWhyLocked says why pod p's evidence does not prove its fence
+// under member m. The text names no time that moves with every report: a
+// wait is logged and evented once per reason.
+func (tm *TopologyManager) podUnprovenWhyLocked(name string, p *podContact, m *demotionMember) string {
+	switch {
+	case p.tokenProof != "" && p.tokenProof == m.token && !p.proofStands(p.tokenSeen):
+		return fmt.Sprintf("pod %s's proof is superseded by a later state that does not prove the fence (latest: %s)", name, stateName(p.fence.state))
+	case p.tokenProof != "" && p.tokenProof != m.token:
+		return fmt.Sprintf("pod %s echoed the token of another demotion", name)
+	case p.fence.state.Proves():
+		return fmt.Sprintf("pod %s reports it %s, not confirmed after the demotion by the request timeouts yet", name, p.fence.state)
+	case p.own == nil && p.fence.state == sidecar.FenceStateUnknown:
+		return fmt.Sprintf("pod %s was heard over SQL or named by the operator, and its sidecar has not proven its fence", name)
+	default:
+		return fmt.Sprintf("pod %s has not proven its fence (it reports %s)", name, stateName(p.fence.state))
+	}
+}
+
+// failedLocked reports whether site is blocked by a fence failure: a pod of
+// the site whose failure no later proof of the same pod lifted (whatever
+// publication it was reported under, and whether or not the pod is still
+// heard), or a no-pod failure of the site not lifted since.
+func (tm *TopologyManager) failedLocked(site string) (bool, string) {
+	var pods []string
+	for name, p := range tm.fence.pods[site] {
+		if !p.failedSeen.IsZero() {
+			pods = append(pods, name)
 		}
 	}
-	log("emergency failover waits for the old primary's fence",
-		"oldPrimary", oldPrimary, "candidate", candidate, "blocked", p.blocked, "reason", p.reason, "retryAt", p.retryAt)
-	if !first {
+	if p := tm.fence.noPod[site]; len(pods) == 0 && p != nil && !p.failedSeen.IsZero() {
+		return true, "its sidecar reports that it could neither set super_read_only nor kill mysqld"
+	}
+	if len(pods) == 0 {
+		return false, ""
+	}
+	sort.Strings(pods)
+	return true, fmt.Sprintf("its sidecar on %s reports that it could neither set super_read_only nor kill mysqld", strings.Join(pods, ", "))
+}
+
+// writableSinceLocked reports whether a pod of site answers writable now,
+// in an observation (a report, a relay or a SQL read) made at or after t:
+// its latest observation is writable. A pod that answered writable after t
+// and was then seen fenced does not count.
+func (tm *TopologyManager) writableSinceLocked(site string, t time.Time) bool {
+	writable := func(p *podContact) bool {
+		return !p.writableSeen.IsZero() && !p.writableSeen.Before(t) && p.writableSeen.After(p.notWritableSeen)
+	}
+	for _, p := range tm.fence.pods[site] {
+		if writable(p) {
+			return true
+		}
+	}
+	if p := tm.fence.noPod[site]; p != nil && writable(p) {
+		return true
+	}
+	return false
+}
+
+// witnessSitesLocked are the sites whose sidecars may vouch for site x:
+// TopologyConfig.WitnessSites (every site when nil), without x.
+func (tm *TopologyManager) witnessSitesLocked(x string) []string {
+	var out []string
+	if tm.cfg.WitnessSites == nil {
+		for _, s := range tm.cfg.Sites {
+			if s.Name != x {
+				out = append(out, s.Name)
+			}
+		}
+		return out
+	}
+	for _, s := range tm.cfg.WitnessSites {
+		if s != x {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// witnessBound is what the witness rule gives for one instant E.
+type witnessBound struct {
+	// ok: some witness vouches for E; at is then fencedBy(E) and witness
+	// the site that gives it.
+	ok      bool
+	at      time.Time
+	witness string
+	// sites are the eligible witness sites; lastHeard the latest report of
+	// any of their pods; nextReport the earliest a witness pod is next
+	// expected to report.
+	sites      []string
+	lastHeard  time.Time
+	nextReport time.Time
+}
+
+// fencedByLocked applies the witness rule (plans/final.md §1) for an old
+// primary of site x whose pods have neither a lease nor a renewal past E:
+//
+//	aU_p = heard_p + rtt − ReachableForMs      (p's attestableUntil)
+//	rU_p = heard_p − rtt  if ReachableForMs > 0
+//	FP(E, p) = max(E, aU_p + TTL*)
+//	p vouches for E  ⇔  rU_p ≥ FP(E, p) + 1s + s
+//	fencedBy(E) = min over vouching sites w of (max over w's pods of FP) + B* + s
+//
+// A site vouches only when every pod of it heard since from vouches from
+// its own reports (protocol 2 or later): x's sidecar may ping any of them,
+// and a pod of the site that cannot reach the operator is exactly one the
+// operator does not hear. A pod of the site heard only through a relay or
+// SQL keeps the site from vouching; a pod that reported its termination
+// does not. Callers hold tm.fence.mu.
+func (tm *TopologyManager) fencedByLocked(x string, e, from time.Time) witnessBound {
+	timing := tm.maxTimingLocked()
+	rtt := timing.RequestTimeout()
+	ttl := timing.AttestationTTL()
+	interval := timing.CheckInterval
+	var b witnessBound
+	b.sites = tm.witnessSitesLocked(x)
+	for _, w := range b.sites {
+		var fp time.Time
+		vouches, any := true, false
+		consider := func(p *podContact) {
+			if p.own != nil {
+				if p.own.heard.After(b.lastHeard) {
+					b.lastHeard = p.own.heard
+				}
+				next := p.own.heard.Add(interval + rtt)
+				if b.nextReport.IsZero() || next.Before(b.nextReport) {
+					b.nextReport = next
+				}
+			}
+			if !p.terminatedSeen.IsZero() && p.proofStands(p.terminatedSeen) {
+				return
+			}
+			// A pod the API no longer has, not heard since: its containers
+			// stopped before its object went (V9; a force deletion is the
+			// exception, residual R4), so it answers no ping after goneAt.
+			// It may have told the member's pods the operator was down
+			// until then, though, and nothing it reported bounds that: its
+			// attestations run out by goneAt + TTL*, and it vouches from
+			// there (Sol-5).
+			if p.goneAt.After(p.heard) {
+				any = true
+				f := e
+				if a := p.goneAt.Add(ttl); a.After(f) {
+					f = a
+				}
+				if f.After(fp) {
+					fp = f
+				}
+				return
+			}
+			any = true
+			if p.own == nil || p.own.protocol < sidecar.FenceProtocolLease || p.own.reachableUntil.IsZero() {
+				vouches = false
+				return
+			}
+			f := e
+			if a := p.own.attestableUntil.Add(ttl); a.After(f) {
+				f = a
+			}
+			if p.own.reachableUntil.Before(f.Add(sidecarWatchdogTick + fenceGateSlack)) {
+				vouches = false
+				return
+			}
+			if f.After(fp) {
+				fp = f
+			}
+		}
+		for _, p := range tm.fence.pods[w] {
+			if !p.heard.Before(from) {
+				consider(p)
+			}
+		}
+		if p := tm.fence.noPod[w]; p != nil && p.own != nil && !p.heard.Before(from) {
+			consider(p)
+		}
+		if !any || !vouches {
+			continue
+		}
+		at := fp.Add(timing.FenceBudget() + fenceGateSlack)
+		if !b.ok || at.Before(b.at) {
+			b.ok, b.at, b.witness = true, at, w
+		}
+	}
+	return b
+}
+
+// ghostFreeLocked is GhostFree(x, since): no pod of x that this gate never
+// heard can still be writable. Such a pod was renewed last before
+// max(C, since − W*, the latest answer that named x active without its
+// pod): a renewal after that would have made it heard. Its lease runs out
+// by then + rtt + L*, and the witness rule bounds the attestations. It
+// never holds while a legacy sidecar is possible. armedAt is when it
+// holds, zero when no witness vouches. Callers hold tm.fence.mu.
+func (tm *TopologyManager) ghostFreeLocked(x string, since, now time.Time) (ok bool, armedAt time.Time, b witnessBound) {
+	timing := tm.maxTimingLocked()
+	base := since.Add(-windowFor(timing))
+	if tm.fence.createdAt.After(base) {
+		base = tm.fence.createdAt
+	}
+	if u := tm.fence.unaddressedAt[x]; u.After(base) {
+		base = u
+	}
+	e := base.Add(timing.RequestTimeout() + timing.LeaseTimeout)
+	b = tm.fencedByLocked(x, e, since.Add(-windowFor(timing)))
+	if !b.ok {
+		return false, time.Time{}, b
+	}
+	return !tm.cfg.LegacyPossible && !now.Before(b.at), b.at, b
+}
+
+// memberVerdictLocked is the gate's verdict for member m (plans/final.md
+// §4.2), latched once proven. Callers hold tm.fence.mu.
+func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time) fenceProof {
+	step := tm.cfg.PollIntervalDuration()
+	if step <= 0 {
+		step = tm.cfg.SidecarFence.CheckInterval
+	}
+	retry := now.Add(step)
+	earliest := func(ts ...time.Time) time.Time {
+		r := retry
+		for _, t := range ts {
+			if !t.IsZero() && t.After(now) && t.Before(r) {
+				r = t
+			}
+		}
+		return r
+	}
+	site := m.site
+	// 0. A fence failure blocks, whatever publication it came under.
+	if failed, why := tm.failedLocked(site); failed {
+		return fenceProof{blocked: true, retryAt: retry, reason: why}
+	}
+	// 1. Latched. A proof that said mysqld is stopped says so only while
+	// no pod of the site was observed running after it.
+	if m.proof != nil {
+		p := *m.proof
+		if p.mysqldGone {
+			for _, pc := range tm.fence.pods[site] {
+				if pc.runningAt.After(m.provenAt) {
+					p.mysqldGone = false
+					break
+				}
+			}
+		}
+		return p
+	}
+	timing := tm.maxTimingLocked()
+	rtt := timing.RequestTimeout()
+	from := m.added.Add(-windowFor(timing))
+	tm.prunePodsLocked(now)
+	legacy := tm.cfg.LegacyPossible
+	// A pod of the site that answers writable after its lease must have run
+	// out blocks: it is not fenced, whatever keeps it writable.
+	leaseDeadline := m.added.Add(rtt + timing.LeaseTimeout + timing.FenceBudget() + fenceGateSlack)
+	if !now.Before(leaseDeadline) && tm.writableSinceLocked(site, leaseDeadline) {
+		return fenceProof{blocked: true, retryAt: retry, reason: "its sidecar still reports it writable past the fence deadline"}
+	}
+
+	// 2. The pod proof over every pod heard in the window. While a legacy
+	// sidecar is possible only site-scoped evidence of an untellable pod
+	// turns it off (V24): the anonymous requests every v1.10.0 sidecar of
+	// the group sends name no site, and they would keep the labelled early
+	// exit off for the whole upgrade window.
+	names := tm.heardPodsLocked(site, from)
+	podLegacy := tm.podLegacyLocked(site, from)
+	if legacy {
+		podLegacy = tm.siteUntellableLocked(site, from)
+	}
+	allProven := len(names) > 0 && !podLegacy
+	gone := allProven
+	var reasons, why []string
+	if podLegacy {
+		why = append(why, "a report of "+site+" naming no pod (a sidecar before fence protocol 3, or a hostname that names no pod) was heard in the window")
+	}
+	for _, name := range names {
+		p := tm.fence.pods[site][name]
+		ok, reason, g := tm.podProofLocked(name, p, m, legacy)
+		if !ok {
+			allProven = false
+			why = append(why, tm.podUnprovenWhyLocked(name, p, m))
+			continue
+		}
+		reasons = append(reasons, reason)
+		gone = gone && g
+	}
+	gone = gone && allProven
+
+	prove := func(p fenceProof) fenceProof {
+		p.proven = true
+		cp := p
+		m.proof, m.provenAt = &cp, now
+		return p
+	}
+
+	// 3. A legacy sidecar is possible: the pods' evidence ("early") or the
+	// deadline ("deadline"), both labelled.
+	if legacy {
+		if allProven {
+			return prove(fenceProof{reason: strings.Join(reasons, "; "), mysqldGone: gone, path: legacyPathEarly})
+		}
+		deadline := leaseDeadline
+		if !now.Before(deadline) {
+			return prove(fenceProof{reason: "legacy sidecar: no operator lease; promoted at the lease deadline (unproven)", path: legacyPathDeadline})
+		}
+		reason := fmt.Sprintf("legacy sidecar possible: waiting until %s", deadline.UTC().Format(time.RFC3339))
+		if len(why) > 0 {
+			reason += "; no pod proof: " + strings.Join(why, "; ")
+		}
+		return fenceProof{retryAt: earliest(deadline), reason: reason}
+	}
+
+	// 4. The pod proof needs the unheard pods bounded too.
+	ghostFree, armedAt, gb := tm.ghostFreeLocked(site, m.added, now)
+	if allProven && ghostFree {
+		return prove(fenceProof{reason: strings.Join(reasons, "; "), mysqldGone: gone})
+	}
+	if len(names) == 0 && !podLegacy && ghostFree {
+		return prove(fenceProof{reason: fmt.Sprintf("no pod of %s heard since %s; its lease is bounded", site, from.UTC().Format(time.RFC3339))})
+	}
+	lb := tm.fencedByLocked(site, m.added.Add(rtt+timing.LeaseTimeout), from)
+	if lb.ok && !now.Before(lb.at) {
+		if tm.writableSinceLocked(site, lb.at) {
+			return fenceProof{blocked: true, retryAt: retry, reason: "its sidecar still reports it writable past the fence deadline"}
+		}
+		return prove(fenceProof{reason: fmt.Sprintf("its lease (%s) has run out and %s's sidecar vouches that no peer kept it writable since %s",
+			timing.LeaseTimeout, lb.witness, lb.at.Add(-timing.FenceBudget()-fenceGateSlack).UTC().Format(time.RFC3339))})
+	}
+	noWitness := ""
+	if !lb.ok {
+		last := "never"
+		if !lb.lastHeard.IsZero() {
+			last = lb.lastHeard.UTC().Format(time.RFC3339)
+		}
+		witnesses := strings.Join(lb.sites, ", ")
+		if witnesses == "" {
+			witnesses = "none"
+		}
+		noWitness = fmt.Sprintf("no peer sidecar vouches that the old primary's operator-outage attestations have ended (witnesses: %s, last heard %s)", witnesses, last)
+	}
+	if !lb.ok && !gb.ok {
+		reason := noWitness
+		if len(why) > 0 {
+			reason += "; no pod proof: " + strings.Join(why, "; ")
+		}
+		return fenceProof{retryAt: earliest(lb.nextReport), reason: reason}
+	}
+	var reason string
+	switch {
+	case allProven || (len(names) == 0 && !podLegacy):
+		armed := "an unknown time"
+		if !armedAt.IsZero() {
+			armed = armedAt.UTC().Format(time.RFC3339)
+		}
+		reason = fmt.Sprintf("pods of %s this operator has not heard may still hold a lease (pod proof armed at %s)", site, armed)
+	case lb.ok:
+		reason = fmt.Sprintf("waiting until %s for its sidecar to fence it", lb.at.UTC().Format(time.RFC3339))
+		if len(why) > 0 {
+			reason += "; no pod proof: " + strings.Join(why, "; ")
+		}
+	default:
+		reason = "no pod proof: " + strings.Join(why, "; ")
+		if noWitness != "" {
+			reason = noWitness + "; " + reason
+		}
+	}
+	return fenceProof{retryAt: earliest(lb.at, armedAt, lb.nextReport, gb.nextReport), reason: reason}
+}
+
+// fenceGateVerdictLocked is the verdict over every member of the current
+// publication: proven when each member is, blocked when one is. Callers
+// hold tm.fence.mu.
+func (tm *TopologyManager) fenceGateVerdictLocked(members []*demotionMember, now time.Time) fenceProof {
+	if len(members) == 0 {
+		return fenceProof{retryAt: now.Add(tm.cfg.PollIntervalDuration()), reason: "the demotion is not published"}
+	}
+	agg := fenceProof{proven: true, mysqldGone: true, members: make(map[string]fenceProof, len(members))}
+	var unproven []string
+	for _, m := range members {
+		p := tm.memberVerdictLocked(m, now)
+		agg.members[m.site] = p
+		if !p.proven {
+			agg.proven = false
+			unproven = append(unproven, m.site+": "+p.reason)
+			if agg.retryAt.IsZero() || p.retryAt.Before(agg.retryAt) {
+				agg.retryAt = p.retryAt
+			}
+		}
+		agg.blocked = agg.blocked || p.blocked
+		agg.mysqldGone = agg.mysqldGone && p.proven && p.mysqldGone
+	}
+	if len(members) == 1 {
+		p := agg.members[members[0].site]
+		agg.reason, agg.path = p.reason, p.path
+		return agg
+	}
+	agg.reason = strings.Join(unproven, "; ")
+	return agg
+}
+
+// oldPrimaryFenceProof is the gate's verdict for member site alone.
+func (tm *TopologyManager) oldPrimaryFenceProof(site string) fenceProof {
+	now := tm.clock.Now()
+	tm.mu.RLock()
+	active := tm.effectiveActiveSiteLocked()
+	tm.mu.RUnlock()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	tm.currentDemotionLocked(now, active)
+	m := tm.fence.intent.member(site)
+	if m == nil {
+		return fenceProof{retryAt: now.Add(tm.cfg.PollIntervalDuration()), reason: "the demotion is not published"}
+	}
+	return tm.memberVerdictLocked(m, now)
+}
+
+// fenceGateVerdict is the verdict over the current publication.
+func (tm *TopologyManager) fenceGateVerdict() fenceProof {
+	now := tm.clock.Now()
+	tm.mu.RLock()
+	active := tm.effectiveActiveSiteLocked()
+	tm.mu.RUnlock()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	return tm.fenceGateVerdictLocked(tm.currentDemotionLocked(now, active), now)
+}
+
+// logFenceWait logs a wait once per member, token and reason.
+func (tm *TopologyManager) logFenceWait(candidate string, p fenceProof) {
+	type wait struct {
+		site  string
+		p     fenceProof
+		first bool
+	}
+	var waits []wait
+	tm.fence.mu.Lock()
+	if tm.fence.waitLogged == nil {
+		tm.fence.waitLogged = make(map[string]string)
+	}
+	for _, m := range tm.fence.intent.members {
+		mp, ok := p.members[m.site]
+		if !ok || mp.proven {
+			continue
+		}
+		key := m.token + "|" + mp.reason
+		first := tm.fence.waitLogged[m.site] != key
+		tm.fence.waitLogged[m.site] = key
+		waits = append(waits, wait{m.site, mp, first})
+	}
+	tm.fence.mu.Unlock()
+	var ev *wait
+	for i := range waits {
+		w := &waits[i]
+		log := tm.logger.Debug
+		if w.first {
+			log = tm.logger.Warn
+			if w.p.blocked {
+				log = tm.logger.Error
+			}
+			// The Event names the first member whose wait changed; a
+			// blocked one wins.
+			if ev == nil || (w.p.blocked && !ev.p.blocked) {
+				ev = w
+			}
+		}
+		log("emergency failover waits for the old primary's fence",
+			"oldPrimary", w.site, "candidate", candidate, "blocked", w.p.blocked, "reason", w.p.reason, "retryAt", w.p.retryAt)
+	}
+	if ev == nil {
 		return
 	}
 	tm.mu.Lock()
@@ -985,81 +1794,235 @@ func (tm *TopologyManager) logFenceWait(oldPrimary, candidate string, p fencePro
 	if tm.fenceWait != nil {
 		seq = tm.fenceWait.Seq + 1
 	}
-	tm.fenceWait = &OldPrimaryFenceWait{Seq: seq, Candidate: candidate, OldPrimary: oldPrimary, Reason: p.reason, Blocked: p.blocked}
+	tm.fenceWait = &OldPrimaryFenceWait{Seq: seq, Candidate: candidate, OldPrimary: ev.site, Reason: ev.p.reason, Blocked: ev.p.blocked}
 	tm.mu.Unlock()
 	tm.RequestStatusRefresh()
 }
 
+// logFenceProven logs each member's proof once per token, whichever check
+// found it.
+func (tm *TopologyManager) logFenceProven(candidate string, p fenceProof) {
+	type proven struct{ site, proof string }
+	var out []proven
+	tm.fence.mu.Lock()
+	if tm.fence.provenLogged == nil {
+		tm.fence.provenLogged = make(map[string]string)
+	}
+	for _, m := range tm.fence.intent.members {
+		mp, ok := p.members[m.site]
+		if !ok || !mp.proven || tm.fence.provenLogged[m.site] == m.token {
+			continue
+		}
+		tm.fence.provenLogged[m.site] = m.token
+		out = append(out, proven{m.site, mp.reason})
+	}
+	tm.fence.mu.Unlock()
+	for _, x := range out {
+		tm.logger.Info("emergency failover: the old primary's fence is proven", "oldPrimary", x.site,
+			"candidate", candidate, "proof", x.proof)
+	}
+}
+
 // awaitOldPrimaryFence is the gate in the emergency path before anything is
-// claimed, once an earlier attempt published the demotion of oldPrimary
-// because its fence was not confirmed. While the old primary still does not
-// answer, it holds the failover back until the fence is proven, without
-// another fence write and claim per poll; it returns true when the failover
-// must wait, with the cross-site retry armed for when the verdict may
-// change. The first attempt, and any attempt while the old primary answers,
-// goes on to the failover: its own fence write either confirms the fence or
-// publishes the demotion and asks the same gate (fenceGateFor). An old
-// primary that answers the fence is never demoted, so a flapping primary
-// keeps the catch-up gate's behaviour.
+// claimed, once a publication exists. It adds every suspect to the set and
+// holds the failover while any member is unproven, reachable or not,
+// without a fence write or a kill per poll: it arms the cross-site retry
+// for when the verdict may change and returns wait. The first attempt goes
+// on to the failover, which publishes the set before its own fence writes
+// (FailoverOptions.PublishDemotion).
 //
-// gone reports that the gate proved the fence with evidence that no mysqld
-// of the old primary's site runs (fenceProof.mysqldGone): the failover
-// then sends the old primary nothing (FailoverOptions.OldPrimaryGone), so
-// a decision woken by that proof does not spend the old primary's probe
-// and fence-write timeouts on a server that is gone or hung.
-func (tm *TopologyManager) awaitOldPrimaryFence(oldPrimary, candidate string) (wait, gone bool) {
-	if oldPrimary == "" || !tm.fenceGateEnabled() || tm.demotionPending() != oldPrimary {
-		return false, false
+// gone names the members proven with mysqld stopped
+// (fenceProof.mysqldGone): the failover sends them nothing, so a decision
+// woken by that proof does not spend their probe and fence-write timeouts
+// on a server that is gone or hung.
+//
+// While a legacy sidecar is possible, a reachable member that is held is
+// read back on a pinned session each poll: super_read_only=1 well after it
+// was added proves its pod (recordLegacyReadBack).
+func (tm *TopologyManager) awaitOldPrimaryFence(ctx context.Context, members []string, candidate string) (wait bool, gone map[string]bool) {
+	if len(members) == 0 || !tm.fenceGateEnabled() || len(tm.demotionPendingSites()) == 0 {
+		return false, nil
 	}
-	tm.publishDemotion(oldPrimary, candidate)
-	tm.mu.RLock()
-	site := tm.getSite(oldPrimary)
-	unreachable := site != nil && site.state == state.StateUnreachable
-	tm.mu.RUnlock()
-	if !unreachable {
-		return false, false
+	tm.publishDemotion(members, candidate)
+	if tm.cfg.LegacyPossible {
+		tm.legacyReadBacks(ctx)
 	}
-	p := tm.oldPrimaryFenceProof(oldPrimary)
+	tm.lookupGoneWitnessPods(ctx)
+	p := tm.fenceGateVerdict()
 	if p.proven {
-		tm.logFenceProven(oldPrimary, candidate, p)
-		return false, p.mysqldGone
+		tm.logFenceProven(candidate, p)
+		gone = make(map[string]bool)
+		for site := range p.members {
+			gone[site] = p.gone(site)
+		}
+		return false, gone
 	}
-	tm.logFenceWait(oldPrimary, candidate, p)
+	tm.logFenceWait(candidate, p)
 	tm.armCrossSiteRetryForAfter(CrossSiteRetryFenceGate, p.retryAt)
-	return true, false
+	return true, nil
+}
+
+// SetPodGoneLookup installs the lookup of a pod of the group by name: gone
+// is true when the Kubernetes API answers that the pod does not exist (an
+// uncached GET; NotFound). The runner installs it; without it no pod is
+// ever taken as gone. Call before Run.
+func (tm *TopologyManager) SetPodGoneLookup(lookup func(ctx context.Context, pod string) (gone bool, err error)) {
+	tm.podGone = lookup
+}
+
+// podGoneLookupTimeout bounds one pod lookup.
+const podGoneLookupTimeout = 2 * time.Second
+
+// lookupGoneWitnessPods looks up, outside the locks, the witness pods that
+// may keep their site from vouching for a member and have not reported for
+// longer than a check interval and a request timeout, whether they last
+// reported before the member was added or after (V9, Sol-5): a pod of a
+// witness site that was deleted without a termination report (its sidecar
+// was cut off) would otherwise keep that site from vouching for good, since
+// a member's window starts at its addition and never moves. A pod the API
+// no longer has is marked gone (podContact.goneAt), and vouches from goneAt
+// plus the attestation TTL (fencedByLocked). An API error is no answer.
+// Each pod is looked up at most once per poll interval.
+func (tm *TopologyManager) lookupGoneWitnessPods(ctx context.Context) {
+	lookup := tm.podGone
+	if lookup == nil {
+		return
+	}
+	type candidate struct{ site, pod string }
+	now := tm.clock.Now()
+	poll := tm.cfg.PollIntervalDuration()
+	tm.fence.mu.Lock()
+	timing := tm.maxTimingLocked()
+	stale := timing.CheckInterval + timing.RequestTimeout()
+	if tm.fence.goneChecked == nil {
+		tm.fence.goneChecked = make(map[string]time.Time)
+	}
+	for name, at := range tm.fence.goneChecked {
+		if now.Sub(at) > windowFor(timing) {
+			delete(tm.fence.goneChecked, name)
+		}
+	}
+	var look []candidate
+	seen := map[string]bool{}
+	for _, m := range tm.fence.intent.members {
+		from := m.added.Add(-windowFor(timing))
+		for _, w := range tm.witnessSitesLocked(m.site) {
+			for name, p := range tm.fence.pods[w] {
+				if seen[name] || p.heard.Before(from) || p.goneAt.After(p.heard) {
+					continue
+				}
+				if !p.terminatedSeen.IsZero() && p.proofStands(p.terminatedSeen) {
+					continue
+				}
+				// A pod whose own reports stopped: one heard after the
+				// member was added too, which a replacement's reports never
+				// make up for (Sol-5).
+				var last time.Time
+				if p.own != nil {
+					last = p.own.heard
+				}
+				if now.Sub(last) <= stale {
+					continue
+				}
+				if at, ok := tm.fence.goneChecked[name]; ok && now.Sub(at) < poll {
+					continue
+				}
+				seen[name] = true
+				tm.fence.goneChecked[name] = now
+				look = append(look, candidate{w, name})
+			}
+		}
+	}
+	tm.fence.mu.Unlock()
+	for _, c := range look {
+		lookCtx, cancel := context.WithTimeout(ctx, podGoneLookupTimeout)
+		gone, err := lookup(lookCtx, c.pod)
+		cancel()
+		if err != nil || !gone {
+			continue
+		}
+		tm.fence.mu.Lock()
+		p := tm.fence.pods[c.site][c.pod]
+		marked := p != nil && !p.goneAt.After(p.heard)
+		if marked {
+			p.goneAt = now
+		}
+		tm.fence.mu.Unlock()
+		if marked {
+			tm.logger.Info("fence gate: a silent witness pod no longer exists; it no longer keeps its site from vouching",
+				"site", c.site, "pod", c.pod)
+		}
+	}
+}
+
+// legacyReadBacks reads back every reachable member on a pinned session
+// (recordLegacyReadBack).
+func (tm *TopologyManager) legacyReadBacks(ctx context.Context) {
+	for _, site := range tm.demotionPendingSites() {
+		tm.mu.RLock()
+		s := tm.getSite(site)
+		reachable := s != nil && s.state != state.StateUnreachable
+		var checker mysql.Checker
+		if s != nil {
+			checker = s.mysql
+		}
+		tm.mu.RUnlock()
+		if !reachable || checker == nil {
+			continue
+		}
+		start := tm.clock.Now()
+		var probe mysql.IdentityProbe
+		err := withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+			sess, err := checker.PinSession(probeCtx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = sess.Close() }()
+			probe, err = sess.ProbeIdentity(probeCtx)
+			return err
+		})
+		if err != nil {
+			continue
+		}
+		tm.recordLegacyReadBack(site, probe, start, tm.clock.Now())
+	}
 }
 
 // fenceGateFor is FailoverOptions.OldPrimaryFenceGate for an emergency
-// failover from oldPrimary, nil when the gate is disabled.
-func (tm *TopologyManager) fenceGateFor(oldPrimary, candidate string) func() fenceProof {
-	if oldPrimary == "" || !tm.fenceGateEnabled() {
+// failover to candidate: the verdict over the whole publication, nil when
+// the gate is disabled. It stores each verdict it gives in last, so a
+// promotion it allowed can be labelled. A publication proven is still
+// refused while another pod of the candidate's own site may be writable
+// (candidatePodsWait), before the relay-log drain, after it and before the
+// promotion's clears: selfPod is the candidate's own pod, which never
+// counts (a split-brain winner's pod answers writable; the promotion names
+// the pod it identified on its pinned connection), "" when it is not
+// known.
+func (tm *TopologyManager) fenceGateFor(candidate string, last *fenceProof, selfWritable bool) func(selfPod string) fenceProof {
+	if !tm.fenceGateEnabled() {
 		return nil
 	}
-	return func() fenceProof {
-		tm.publishDemotion(oldPrimary, candidate)
-		p := tm.oldPrimaryFenceProof(oldPrimary)
+	return func(selfPod string) fenceProof {
+		p := tm.fenceGateVerdict()
+		if p.proven {
+			if wait, retryAt, reason := tm.candidatePodsWait(candidate, selfPod, selfWritable); wait {
+				p = fenceProof{retryAt: retryAt, reason: reason}
+				if last != nil {
+					*last = p
+				}
+				return p
+			}
+		}
 		if !p.proven {
-			tm.logFenceWait(oldPrimary, candidate, p)
+			tm.logFenceWait(candidate, p)
 		} else {
-			tm.logFenceProven(oldPrimary, candidate, p)
+			tm.logFenceProven(candidate, p)
+		}
+		if last != nil {
+			*last = p
 		}
 		return p
 	}
-}
-
-// logFenceProven logs the gate's proof once per publication of the
-// demotion, whichever check found it.
-func (tm *TopologyManager) logFenceProven(oldPrimary, candidate string, p fenceProof) {
-	tm.fence.mu.Lock()
-	since := tm.fence.intent.since
-	first := since.IsZero() || !tm.fence.provenLogged.Equal(since)
-	tm.fence.provenLogged = since
-	tm.fence.mu.Unlock()
-	if !first {
-		return
-	}
-	tm.logger.Info("emergency failover: the old primary's fence is proven", "oldPrimary", oldPrimary,
-		"candidate", candidate, "proof", p.reason)
 }
 
 // signalFenceWake wakes Run for decideOnFenceWake. It never blocks, and
@@ -1072,29 +2035,38 @@ func (tm *TopologyManager) signalFenceWake() {
 }
 
 // decideOnFenceWake runs the emergency decision the fence gate holds back,
-// as soon as a sidecar's report proves the old primary's fence, instead of
-// at the next poll. It acts only when the cross-site retry was last armed
-// by the gate, a demotion is published and the gate now proves it. It then
-// polls at once, without the retry's time bound, which the proof
-// supersedes, and without probing the old primary: it is Unreachable
-// already, and probing it again can cost a full probe timeout on a hung
-// server. Every other site is probed as in any poll, so the decision rests
-// on a fresh observation (a claim also needs one after the held attempt),
-// and every guard of the retry still applies. It reports whether it polled.
+// as soon as a sidecar's report proves the publication, instead of at the
+// next poll. It acts only when the cross-site retry was last armed by the
+// gate, a demotion is published and the gate now proves it. It then polls
+// at once, without the retry's time bound, which the proof supersedes, and
+// without probing an Unreachable member: probing it again can cost a full
+// probe timeout on a hung server. Every other site is probed as in any
+// poll, so the decision rests on a fresh observation, and every guard of
+// the retry still applies. It reports whether it polled.
 func (tm *TopologyManager) decideOnFenceWake(ctx context.Context) bool {
-	site := tm.demotionPending()
-	if site == "" {
+	sites := tm.demotionPendingSites()
+	if len(sites) == 0 {
 		return false
 	}
 	tm.mu.RLock()
 	armed := tm.crossSiteRetry && tm.crossSiteRetryReason == CrossSiteRetryFenceGate
+	skip := ""
+	for _, site := range sites {
+		if s := tm.getSite(site); s != nil && s.state == state.StateUnreachable {
+			skip = site
+			break
+		}
+	}
 	tm.mu.RUnlock()
-	if !armed || !tm.oldPrimaryFenceProof(site).proven {
+	if !armed {
+		return false
+	}
+	if p := tm.fenceGateVerdict(); !p.proven {
 		return false
 	}
 	tm.logger.Info("emergency failover: a sidecar report proved the old primary's fence; deciding now",
-		"oldPrimary", site)
-	tm.pollWith(ctx, pollOptions{backoff: true, skipProbe: site, retryNow: true})
+		"oldPrimary", sites[0])
+	tm.pollWith(ctx, pollOptions{backoff: true, skipProbe: skip, retryNow: true})
 	return true
 }
 
@@ -1109,4 +2081,699 @@ func (tm *TopologyManager) ServeFenceWakeForSim(ctx context.Context) bool {
 	default:
 		return false
 	}
+}
+
+// updatePodProofArmed sets bloodraven_fence_gate_pod_proof_armed: 1 when
+// GhostFree(activeSite, now) holds and no legacy sidecar is possible, the
+// readiness of a failover at detection time; and
+// bloodraven_fence_gate_legacy_primary. It logs once per gate when the
+// pod proof first holds. Called every poll.
+func (tm *TopologyManager) updatePodProofArmed() {
+	if !tm.fenceGateEnabled() {
+		return
+	}
+	now := tm.clock.Now()
+	tm.mu.RLock()
+	active := tm.activeSiteLocked()
+	tm.mu.RUnlock()
+	tm.fence.mu.Lock()
+	armed := false
+	var b witnessBound
+	if active != "" {
+		armed, _, b = tm.ghostFreeLocked(active, now, now)
+	}
+	logArmed := armed && !tm.fence.armedLogged
+	if logArmed {
+		tm.fence.armedLogged = true
+	}
+	coverage := tm.fence.createdAt
+	tm.fence.mu.Unlock()
+	v := 0.0
+	if armed {
+		v = 1
+	}
+	metrics.FenceGatePodProofArmed.WithLabelValues(tm.metricsGroup()).Set(v)
+	legacy := 0.0
+	if tm.cfg.LegacyPossible {
+		legacy = 1
+	}
+	metrics.FenceGateLegacyPrimary.WithLabelValues(tm.metricsGroup()).Set(legacy)
+	if logArmed {
+		tm.logger.Info("fence gate pod proof armed", "witness", b.witness, "coverageSince", coverage)
+	}
+}
+
+// SetFenceGateCoverageForTest sets the gate's coverage start C, as if this
+// process had run since t (a warm gate). Tests only, before Run.
+func (tm *TopologyManager) SetFenceGateCoverageForTest(t time.Time) {
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	tm.fence.createdAt = t
+}
+
+// metricsGroup is the fg label of the fence gate metrics.
+func (tm *TopologyManager) metricsGroup() string {
+	return tm.cfg.Namespace + "/" + tm.cfg.Name
+}
+
+// FenceGatePod is what the fence gate knows of one pod of the group, for
+// the reconciler's timing ceiling (sidecar_timing_ceiling.go).
+type FenceGatePod struct {
+	// Protocol and Timing are what the pod's own latest request within the
+	// window said: its fence protocol and the timing it runs with (0 and
+	// zero when it sent none in the window, being only relayed or
+	// SQL-heard).
+	Protocol int
+	Timing   sidecar.FenceTiming
+	// Modern: the pod reported fence protocol 3 or later itself at some
+	// point, within the window or before it (Sol-8): its sidecar is no
+	// legacy one.
+	Modern bool
+}
+
+// FenceGateView is the fence gate's evidence for the reconciler's timing
+// ceiling. Every field is relative to the gate's own clock.
+type FenceGateView struct {
+	// Pods are the group's pods heard within the window, by any means.
+	Pods map[string]FenceGatePod
+	// CoveredFor is how long the gate has listened (since its coverage
+	// start).
+	CoveredFor time.Duration
+	// Anonymous: a request with no report at all (a sidecar before fence
+	// protocol 2, or a hand-made one) arrived within the window.
+	Anonymous bool
+	// AnonymousCadence are the remote addresses ("" when unknown) whose
+	// requests without a report came at a sidecar's cadence within the
+	// window: two or more, at least a check interval apart. A legacy
+	// sidecar asks every check interval; a hand-made request (a curl in a
+	// runbook) once. Only these, from a pod of the group, are evidence of
+	// a legacy sidecar (legacyEvidence, N3).
+	AnonymousCadence []string
+	// Reported is the elementwise maximum of the timing the tracked pods
+	// reported (reportedTimingLocked).
+	Reported sidecar.FenceTiming
+}
+
+// FenceGateView returns the gate's evidence for the timing ceiling: the
+// reconciler lowers the ceiling, and clears legacyPossible, only once every
+// live pod reported protocol 3 itself with a timing no longer than the
+// spec, and sets legacyPossible again only on positive evidence of a legacy
+// sidecar.
+func (tm *TopologyManager) FenceGateView() FenceGateView {
+	now := tm.clock.Now()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	tm.prunePodsLocked(now)
+	from := now.Add(-tm.fenceGateWindowLocked())
+	v := FenceGateView{
+		Pods:       map[string]FenceGatePod{},
+		CoveredFor: now.Sub(tm.fence.createdAt),
+		Anonymous:  !tm.fence.legacyAnyHeard.IsZero() && !tm.fence.legacyAnyHeard.Before(from),
+		Reported:   tm.reportedTimingLocked(),
+	}
+	v.AnonymousCadence = tm.anonymousCadenceLocked(from, tm.maxTimingLocked().CheckInterval)
+	for _, pods := range tm.fence.pods {
+		for name, p := range pods {
+			if p.heard.Before(from) {
+				continue
+			}
+			var gp FenceGatePod
+			if p.own != nil && !p.own.heard.Before(from) {
+				gp.Protocol, gp.Timing = p.own.protocol, p.own.timing
+			}
+			_, gp.Modern = tm.fence.modern[name]
+			v.Pods[name] = gp
+		}
+	}
+	return v
+}
+
+// inheritFenceGate takes over prev's gate when this manager replaces prev
+// in the same process (a spec edit): the coverage start C, every contact,
+// pod and failure, and the publication. prev is stopped. Called before Run.
+func (tm *TopologyManager) inheritFenceGate(prev *TopologyManager) {
+	if prev == nil || prev == tm {
+		return
+	}
+	// The split-brain winner whose promotion the gate held back goes with
+	// the publication that names it the candidate (Sol-7): the successor
+	// resumes it only while the fresh topology still shows it the group's
+	// only writable site, with the policy still set (heldSplitBrainWinner).
+	prev.mu.RLock()
+	held := prev.splitBrainHeld
+	prev.mu.RUnlock()
+	if held != "" {
+		tm.mu.Lock()
+		resume := tm.splitBrainHeld == "" && tm.getSite(held) != nil
+		if resume {
+			tm.splitBrainHeld = held
+		}
+		tm.mu.Unlock()
+		if resume {
+			// The predecessor's gate retry goes with it: arm this manager's,
+			// so its polls decide again without waiting for a transition.
+			tm.armCrossSiteRetryFor(CrossSiteRetryFenceGate)
+		}
+	}
+	tm.takeFenceGate(prev)
+	// A promotion prev recorded that no poll of prev has observed yet is
+	// pending here too (adoptRecordedPromotion): its hold came with the
+	// gate. Read after prev.heir is set, so a promotion prev records
+	// concurrently is either seen here or forwards itself to this manager
+	// (recordPromotion), whichever way the two interleave.
+	prev.mu.RLock()
+	recorded := prev.lastRecordedPromotion
+	pending := recorded.target != "" && prev.promotedSite == recorded.target &&
+		prev.promotedAt.Equal(recorded.at) && prev.pendingPromotionFreshLocked()
+	prev.mu.RUnlock()
+	if pending {
+		tm.adoptRecordedPromotion(recorded)
+	}
+}
+
+// takeFenceGate is inheritFenceGate's hand-over of prev's gate under both
+// managers' fence.mu.
+func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
+	prev.fence.mu.Lock()
+	defer prev.fence.mu.Unlock()
+	// From here prev answers no /active-site request (AnswerActiveSite
+	// checks this under prev.fence.mu): its gate is this manager's now. An
+	// operation still running on prev (an ordered update's handoff) reaches
+	// the gate's holds here (fenceHolder).
+	prev.stopped.Store(true)
+	prev.heir.Store(tm)
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	g, p := &tm.fence, &prev.fence
+	g.createdAt = p.createdAt
+	g.contacts, p.contacts = p.contacts, nil
+	g.noPod, p.noPod = p.noPod, nil
+	g.legacyHeard, p.legacyHeard = p.legacyHeard, nil
+	g.identityUnavailable, p.identityUnavailable = p.identityUnavailable, nil
+	g.legacyAnyHeard = p.legacyAnyHeard
+	g.anonymous, p.anonymous = p.anonymous, nil
+	g.modern, p.modern = p.modern, nil
+	g.unaddressedAt, p.unaddressedAt = p.unaddressedAt, nil
+	g.sqlWritable, p.sqlWritable = p.sqlWritable, nil
+	g.identityWarned, p.identityWarned = p.identityWarned, nil
+	g.intent, p.intent = p.intent, demotionIntent{}
+	g.holds, p.holds = p.holds, nil
+	g.safetyNetAnswered, p.safetyNetAnswered = p.safetyNetAnswered, nil
+	g.flagsWritable, p.flagsWritable = p.flagsWritable, nil
+	g.waitLogged, p.waitLogged = p.waitLogged, nil
+	g.provenLogged, p.provenLogged = p.provenLogged, nil
+	g.armedLogged = p.armedLogged
+	// Pods: the predecessor's, and what was restored from status for a pod
+	// the predecessor does not track. A pod it tracks keeps its precise
+	// state: the restored entry is the predecessor's own failure, stored
+	// rounded up, or one a later proof of the pod already lifted (V10).
+	restored := g.pods
+	g.pods, p.pods = p.pods, nil
+	for site, pods := range restored {
+		for name, rc := range pods {
+			if g.pods == nil {
+				g.pods = make(map[string]map[string]*podContact)
+			}
+			if g.pods[site] == nil {
+				g.pods[site] = make(map[string]*podContact)
+			}
+			if g.pods[site][name] == nil {
+				g.pods[site][name] = rc
+			}
+		}
+	}
+}
+
+// Re-assert pod-check results (reassertPodVerdict.podCheck).
+const (
+	podCheckSamePod   = "samePod"
+	podCheckGhostFree = "ghostFree"
+	// podCheckSameSite: the target's pod cannot be named (a truncated
+	// hostname, residual R8) while a legacy sidecar is possible, and the
+	// target is the site the operator last saw as the unique primary, whose
+	// pod it never knew either (residuals R7 and R8).
+	podCheckSameSite = "sameSite"
+)
+
+// reassertPodVerdict is the pod condition of a primary re-assert
+// (plans/final.md §4.5): whether the pod a lift would make writable is the
+// site's only possible writer.
+type reassertPodVerdict struct {
+	ok bool
+	// podCheck says how the other pods were excluded: samePod (the pod is
+	// the last primary's) or ghostFree (no unheard pod can hold a lease).
+	podCheck string
+	// otherPods are the site's other pods heard in the window that have no
+	// standing proof of their fence (or a fence failure); armedAt, when
+	// the unheard pods are not bounded yet, is when they may be.
+	otherPods []string
+	armedAt   time.Time
+}
+
+// reassertPodCheckLocked is the pod condition for lifting pod of site at
+// now (plans/final.md §4.5, V1). Callers hold tm.fence.mu; lastSite and
+// lastPod are the last primary.
+//
+// With the target's pod identified (pod != ""):
+//
+//   - every other pod of site heard in the window has a standing proving
+//     observation (fenced, killed, absent or terminated) and no unresolved
+//     failure, and no evidence scoped to site says a pod of it cannot be
+//     told apart (a report naming no pod, more than maxPodsPerSite pods, a
+//     hostname that names no pod);
+//   - and pod is the last primary's pod (samePod), or no pod the operator
+//     never heard can still hold a lease (ghostFree, never while a legacy
+//     sidecar is possible or an anonymous request is in the window).
+//
+// The anonymous requests of sidecars before protocol 2 name no site: every
+// v1.10.0 sidecar of the group sends one each check interval until it is
+// upgraded, so they keep only the unheard-pod bound off, never samePod.
+//
+// With the target's pod unknown (pod "", its hostname truncated: R8), no
+// heard pod can be told to be the target:
+//
+//   - any unresolved failure defers, and so does more than one heard pod
+//     without a standing proof (one may be the target, through a report
+//     older than its fence), or one whose latest observation is writable;
+//   - then it is lifted with ghostFree when no legacy sidecar is possible,
+//     and no anonymous request or untellable report of the site is in the
+//     window;
+//   - or, only while a legacy sidecar is possible, with sameSite when the
+//     target is the last primary's site and that pod was not known either
+//     (residuals R7 and R8).
+func (tm *TopologyManager) reassertPodCheckLocked(site, pod, lastSite, lastPod string, now time.Time) reassertPodVerdict {
+	timing := tm.maxTimingLocked()
+	from := now.Add(-windowFor(timing))
+	tm.prunePodsLocked(now)
+	var v reassertPodVerdict
+	var unproven []string
+	writableUnproven := false
+	for name, p := range tm.fence.pods[site] {
+		if pod != "" && name == pod {
+			continue
+		}
+		if !p.failedSeen.IsZero() {
+			v.otherPods = append(v.otherPods, name)
+			continue
+		}
+		if p.heard.Before(from) {
+			continue
+		}
+		standing := (!p.terminatedSeen.IsZero() && p.proofStands(p.terminatedSeen)) ||
+			(p.fence.state.Proves() && p.proofStands(p.fence.seen))
+		if !standing {
+			unproven = append(unproven, name)
+			if !p.writableSeen.IsZero() && p.writableSeen.After(p.notWritableSeen) {
+				writableUnproven = true
+			}
+		}
+	}
+	if p := tm.fence.noPod[site]; p != nil && !p.failedSeen.IsZero() {
+		v.otherPods = append(v.otherPods, "(a pod its report does not name)")
+	}
+	anonymous := !tm.fence.legacyAnyHeard.Before(from)
+	siteLegacy := !tm.fence.legacyHeard[site].Before(from)
+	ghostAllowed := !tm.cfg.LegacyPossible && !anonymous && !siteLegacy
+	if pod == "" {
+		if len(unproven) > 1 || writableUnproven {
+			v.otherPods = append(v.otherPods, unproven...)
+		}
+		if siteLegacy {
+			v.otherPods = append(v.otherPods, "(a pod that cannot be told apart)")
+		}
+		sort.Strings(v.otherPods)
+		if len(v.otherPods) > 0 {
+			return v
+		}
+		if ghostAllowed {
+			ok, armedAt, _ := tm.ghostFreeLocked(site, now, now)
+			v.armedAt = armedAt
+			if ok {
+				v.ok, v.podCheck = true, podCheckGhostFree
+			}
+			return v
+		}
+		if tm.cfg.LegacyPossible && site == lastSite && lastPod == "" {
+			v.ok, v.podCheck = true, podCheckSameSite
+		}
+		return v
+	}
+	v.otherPods = append(v.otherPods, unproven...)
+	if tm.siteUntellableLocked(site, from) {
+		v.otherPods = append(v.otherPods, "(a pod that cannot be told apart)")
+	}
+	sort.Strings(v.otherPods)
+	if len(v.otherPods) > 0 {
+		return v
+	}
+	if site == lastSite && pod == lastPod {
+		v.ok, v.podCheck = true, podCheckSamePod
+		return v
+	}
+	if !ghostAllowed {
+		return v
+	}
+	ok, armedAt, _ := tm.ghostFreeLocked(site, now, now)
+	v.armedAt = armedAt
+	if ok {
+		v.ok, v.podCheck = true, podCheckGhostFree
+	}
+	return v
+}
+
+// candidatePodsWait is the pod condition for granting writes to an
+// emergency failover's candidate (a DST finding of the #394 work,
+// TestDSTRegression_CandidateSiteOtherPodWritableBlocksTheGrant). The
+// candidate is no suspect of its own failover, so the gate never asks for
+// its own site's pods; but the candidate can be the old primary's own
+// site, back on a replacement pod while the old pod, cut off, still runs.
+// So, as for a re-assert of a fenced primary:
+//
+//   - no other pod of the candidate's site heard in the window may have a
+//     latest observation that is writable, or an unresolved fence failure.
+//     selfPod, the candidate's own pod when known, never counts: a
+//     split-brain winner's own pod answers writable (V7), and a pinned
+//     promotion names the pod it is about to make writable;
+//   - when the candidate is the site of the last primary, its pod must
+//     have been heard not writable in the window, or be selfPod, or no
+//     unheard pod of the site may still hold a lease (GhostFree). While a
+//     legacy sidecar is possible GhostFree never holds and this part is not
+//     applied: the candidate is promoted as before (decision D5's window).
+//
+// It reports whether the promotion must wait, until when at the latest
+// before it is asked again, and why, and logs the deferral.
+func (tm *TopologyManager) candidatePodsWait(candidate, selfPod string, selfWritable bool) (wait bool, retryAt time.Time, reason string) {
+	now := tm.clock.Now()
+	tm.mu.RLock()
+	lastSite, lastPod := tm.lastPrimarySite, tm.lastPrimaryPod
+	tm.mu.RUnlock()
+	tm.fence.mu.Lock()
+	v := tm.candidatePodCheckLocked(candidate, selfPod, lastSite, lastPod, now, selfWritable)
+	tm.fence.mu.Unlock()
+	if v.ok {
+		return false, time.Time{}, ""
+	}
+	tm.logCandidateDeferred(candidate, v)
+	retryAt = now.Add(tm.cfg.PollIntervalDuration())
+	if !v.armedAt.IsZero() && v.armedAt.After(now) && v.armedAt.Before(retryAt) {
+		retryAt = v.armedAt
+	}
+	if len(v.otherPods) > 0 {
+		return true, retryAt, "another pod of the candidate's site may still be writable: " + strings.Join(v.otherPods, ", ")
+	}
+	return true, retryAt, "pods of the candidate's site this operator has not heard may still hold a lease"
+}
+
+// candidatePodCheckLocked is candidatePodsWait's verdict. Callers hold
+// tm.fence.mu.
+func (tm *TopologyManager) candidatePodCheckLocked(site, selfPod, lastSite, lastPod string, now time.Time, selfWritable bool) reassertPodVerdict {
+	from := now.Add(-tm.fenceGateWindowLocked())
+	tm.prunePodsLocked(now)
+	// A truncated @@hostname (residual R8) names the candidate's pod when
+	// exactly one pod of the site the gate tracks carries that prefix
+	// (namedPodLocked): the split-brain winner's own pod reports under its
+	// full name (N2).
+	if named := tm.namedPodLocked(site, selfPod); named != "" {
+		selfPod = named
+	}
+	var v reassertPodVerdict
+	var writable []string
+	failed := false
+	for name, p := range tm.fence.pods[site] {
+		if selfPod != "" && name == selfPod {
+			continue
+		}
+		if !p.failedSeen.IsZero() {
+			v.otherPods = append(v.otherPods, name)
+			failed = true
+			continue
+		}
+		if p.heard.Before(from) {
+			continue
+		}
+		if !p.writableSeen.IsZero() && !p.writableSeen.Before(from) && p.writableSeen.After(p.notWritableSeen) {
+			v.otherPods = append(v.otherPods, name)
+			writable = append(writable, name)
+		}
+	}
+	if p := tm.fence.noPod[site]; p != nil && !p.failedSeen.IsZero() {
+		v.otherPods = append(v.otherPods, "(a pod its report does not name)")
+		failed = true
+	}
+	if selfWritable && !failed && len(writable) == 1 &&
+		(selfPod == "" || (len(selfPod) >= maxPodHostnameLen && tm.fence.pods[site][selfPod] == nil &&
+			strings.HasPrefix(writable[0], selfPod))) {
+		// A split-brain winner whose own pod cannot be named (an
+		// unidentified read, or a truncated hostname that several tracked
+		// pods carry as their prefix): the one pod of its site that answers
+		// writable is taken as its own; a second one still holds it. A
+		// full hostname names its pod for certain, tracked or not (its
+		// sidecar may not have reported yet), so a writable pod of
+		// another name is another writer. So does a truncated one for a
+		// pod that does not start with it: the kubelet keeps the first 63
+		// characters of the name, so that pod is certainly another one
+		// (fixed review 3, finding 3).
+		v.otherPods = nil
+	}
+	sort.Strings(v.otherPods)
+	if len(v.otherPods) > 0 {
+		return v
+	}
+	if site != lastSite || lastPod == "" || tm.cfg.LegacyPossible {
+		v.ok = true
+		return v
+	}
+	if selfPod != "" && selfPod == lastPod {
+		v.ok, v.podCheck = true, podCheckSamePod
+		return v
+	}
+	if p := tm.fence.pods[site][lastPod]; p != nil && !p.heard.Before(from) && !p.notWritableSeen.Before(from) && !p.writableSeen.After(p.notWritableSeen) {
+		v.ok, v.podCheck = true, podCheckSamePod
+		return v
+	}
+	ok, armedAt, _ := tm.ghostFreeLocked(site, now, now)
+	v.armedAt = armedAt
+	if ok {
+		v.ok, v.podCheck = true, podCheckGhostFree
+	}
+	return v
+}
+
+// logCandidateDeferred logs an emergency promotion candidatePodsWait holds
+// back: at INFO once per candidate and reason, at DEBUG after.
+func (tm *TopologyManager) logCandidateDeferred(candidate string, v reassertPodVerdict) {
+	msg := "emergency failover deferred: pods of the candidate's site the operator has not heard may still hold a lease"
+	fields := []any{"candidate", candidate}
+	key := "ghost"
+	if len(v.otherPods) > 0 {
+		msg = "emergency failover deferred: another pod of the candidate's site may still be writable"
+		fields = append(fields, "otherPods", v.otherPods)
+		key = strings.Join(v.otherPods, ",")
+	} else {
+		fields = append(fields, "armedAt", v.armedAt)
+	}
+	tm.fence.mu.Lock()
+	if tm.fence.reassertLogged == nil {
+		tm.fence.reassertLogged = make(map[string]string)
+	}
+	slot := "candidate|" + candidate
+	first := tm.fence.reassertLogged[slot] != key
+	tm.fence.reassertLogged[slot] = key
+	tm.fence.mu.Unlock()
+	if first {
+		tm.logger.Info(msg, fields...)
+	} else {
+		tm.logger.Debug(msg, fields...)
+	}
+}
+
+// peerPodsNotWritableLocked reports whether every pod of peer site heard in
+// the window, other than the pod the operator just read read-only, has a
+// latest observation that is not writable. Callers hold tm.fence.mu.
+func (tm *TopologyManager) peerPodsNotWritableLocked(site, readPod string, now time.Time) (bool, []string) {
+	from := now.Add(-tm.fenceGateWindowLocked())
+	var writable []string
+	for name, p := range tm.fence.pods[site] {
+		if name == readPod || p.heard.Before(from) {
+			continue
+		}
+		if !p.writableSeen.IsZero() && !p.writableSeen.Before(from) && p.writableSeen.After(p.notWritableSeen) {
+			writable = append(writable, name)
+		}
+	}
+	sort.Strings(writable)
+	return len(writable) == 0, writable
+}
+
+// readSessionGTIDSnapshot is readSiteGTIDSnapshot on a pinned session.
+func readSessionGTIDSnapshot(ctx context.Context, sess mysql.Session) (mysql.GTIDSnapshot, bool, error) {
+	snap, err := sess.ReadGTIDSnapshot(ctx)
+	if err == nil {
+		return snap, snap.ServerUUID != "", nil
+	}
+	if !errors.Is(err, mysql.ErrSessionUnsupported) {
+		return mysql.GTIDSnapshot{}, false, err
+	}
+	raw, err := sess.GetGtidExecuted(ctx)
+	return mysql.GTIDSnapshot{GtidExecuted: raw}, false, err
+}
+
+// readReassertPeer reads a re-assert's peer on a pinned session: whether it
+// answers read-only (rerr when not read), and its GTID_EXECUTED (gerr when
+// not read). The pod it names is SQL-heard; every other pod of the peer the
+// operator heard in the window must not answer writable either, or the
+// peer does not count as read-only.
+func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker) (readOnly bool, gtid string, rerr, gerr error) {
+	var sess mysql.Session
+	if rerr = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		var err error
+		sess, err = s.mysql.PinSession(probeCtx)
+		return err
+	}); rerr != nil {
+		return false, "", rerr, nil
+	}
+	defer func() { _ = sess.Close() }()
+	start := tm.clock.Now()
+	id, rerr := probeSessionIdentity(ctx, sess)
+	if rerr != nil {
+		return false, "", rerr, nil
+	}
+	if !id.probe.ReadOnly {
+		return false, "", nil, nil
+	}
+	if id.identified {
+		pod := tm.observeSQL(s.name, id.probe, start, tm.clock.Now())
+		tm.fence.mu.Lock()
+		ok, writable := tm.peerPodsNotWritableLocked(s.name, pod, tm.clock.Now())
+		tm.fence.mu.Unlock()
+		if !ok {
+			return false, "", fmt.Errorf("pods %s of the site answer writable", strings.Join(writable, ", ")), nil
+		}
+	}
+	gerr = withMySQLSafetyTimeout(ctx, func(probeCtx context.Context) error {
+		var err error
+		gtid, err = sess.GetGtidExecuted(probeCtx)
+		return err
+	})
+	return true, gtid, nil, gerr
+}
+
+// logReassertDeferred logs a deferred re-assert once per site, pod and
+// reason.
+func (tm *TopologyManager) logReassertDeferred(site, pod string, v reassertPodVerdict) {
+	msg := "primary re-assert deferred: pods of the site the operator has not heard may still hold a lease"
+	fields := []any{"site", site, "pod", pod}
+	key := site + "|" + pod + "|ghost"
+	if len(v.otherPods) > 0 {
+		msg = "primary re-assert deferred: another pod of the site may still be writable"
+		fields = append(fields, "otherPods", v.otherPods)
+		key = site + "|" + pod + "|" + strings.Join(v.otherPods, ",")
+	} else {
+		fields = append(fields, "armedAt", v.armedAt)
+	}
+	tm.fence.mu.Lock()
+	if tm.fence.reassertLogged == nil {
+		tm.fence.reassertLogged = make(map[string]string)
+	}
+	first := tm.fence.reassertLogged[site] != key
+	tm.fence.reassertLogged[site] = key
+	tm.fence.mu.Unlock()
+	if first {
+		tm.logger.Info(msg, fields...)
+	} else {
+		tm.logger.Debug(msg, fields...)
+	}
+}
+
+// Bounds of the anonymous-request record: a hand-made request from many
+// clients must not grow it without limit.
+const (
+	maxAnonymousRemotes   = 64
+	maxAnonymousPerRemote = 8
+)
+
+// noteAnonymousLocked records a request without a report from remote at
+// now. Callers hold tm.fence.mu.
+func (tm *TopologyManager) noteAnonymousLocked(remote string, now time.Time) {
+	if tm.fence.anonymous == nil {
+		tm.fence.anonymous = make(map[string][]time.Time)
+	}
+	from := now.Add(-tm.fenceGateWindowLocked())
+	for r, times := range tm.fence.anonymous {
+		if len(times) == 0 || times[len(times)-1].Before(from) {
+			delete(tm.fence.anonymous, r)
+		}
+	}
+	times := tm.fence.anonymous[remote]
+	if times == nil && len(tm.fence.anonymous) >= maxAnonymousRemotes {
+		// Make room by dropping the remote heard longest ago.
+		oldest, at := "", now
+		for r, ts := range tm.fence.anonymous {
+			if last := ts[len(ts)-1]; last.Before(at) {
+				oldest, at = r, last
+			}
+		}
+		delete(tm.fence.anonymous, oldest)
+	}
+	times = append(times, now)
+	if len(times) > maxAnonymousPerRemote {
+		times = times[len(times)-maxAnonymousPerRemote:]
+	}
+	tm.fence.anonymous[remote] = times
+}
+
+// anonymousCadenceLocked returns the remotes whose requests without a
+// report since from include two at least interval apart, sorted. Callers
+// hold tm.fence.mu.
+func (tm *TopologyManager) anonymousCadenceLocked(from time.Time, interval time.Duration) []string {
+	var out []string
+	for remote, times := range tm.fence.anonymous {
+		first := time.Time{}
+		for _, t := range times {
+			if t.Before(from) {
+				continue
+			}
+			if first.IsZero() {
+				first = t
+				continue
+			}
+			if t.Sub(first) >= interval {
+				out = append(out, remote)
+				break
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// modernPodRetention and maxModernPods bound the record of pods that
+// reported fence protocol 3 (fenceGate.modern).
+const (
+	modernPodRetention = 24 * time.Hour
+	maxModernPods      = 256
+)
+
+// noteModernPodLocked records that pod reported fence protocol 3 or later
+// itself at now. Callers hold tm.fence.mu.
+func (tm *TopologyManager) noteModernPodLocked(pod string, now time.Time) {
+	if tm.fence.modern == nil {
+		tm.fence.modern = make(map[string]time.Time)
+	}
+	if _, ok := tm.fence.modern[pod]; !ok && len(tm.fence.modern) >= maxModernPods {
+		oldest, at := "", now
+		for name, t := range tm.fence.modern {
+			if now.Sub(t) > modernPodRetention {
+				delete(tm.fence.modern, name)
+				continue
+			}
+			if t.Before(at) {
+				oldest, at = name, t
+			}
+		}
+		if len(tm.fence.modern) >= maxModernPods {
+			delete(tm.fence.modern, oldest)
+		}
+	}
+	tm.fence.modern[pod] = now
 }
