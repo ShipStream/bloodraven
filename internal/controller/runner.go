@@ -2173,14 +2173,19 @@ func (r *TopologyManagerRunner) Status(nn types.NamespacedName) (StatusResponse,
 
 // SidecarActiveSite answers a sidecar's /active-site request for the group
 // nn and records the report it carries (nil from a sidecar that predates
-// protocol 2). It returns false when no manager runs the group.
+// protocol 2), as an accepted in-process report. It returns false when no
+// manager runs the group.
 func (r *TopologyManagerRunner) SidecarActiveSite(nn types.NamespacedName, report *sidecar.SidecarReport) (sidecar.ActiveSiteAnswer, bool) {
-	return r.SidecarActiveSiteFrom(nn, report, "")
+	req := AuxRequest{Accepted: report != nil}
+	if report == nil {
+		req.Reason = sidecar.RejectNoReport
+	}
+	return r.SidecarActiveSiteFrom(nn, report, req)
 }
 
-// SidecarActiveSiteFrom is SidecarActiveSite for a request from remote, the
-// client's IP address ("" when unknown).
-func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, report *sidecar.SidecarReport, remote string) (sidecar.ActiveSiteAnswer, bool) {
+// SidecarActiveSiteFrom is SidecarActiveSite for a request as the operator's
+// handler received and authenticated it (AuxRequest).
+func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
 	r.mu.RLock()
 	mt, ok := r.managers[nn]
 	r.mu.RUnlock()
@@ -2193,7 +2198,32 @@ func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, r
 	if !ok || mt.tm.Stopped() {
 		return sidecar.ActiveSiteAnswer{}, false
 	}
-	return mt.tm.AnswerActiveSiteFrom(report, remote)
+	return mt.tm.AnswerActiveSiteFrom(report, req)
+}
+
+// NoteLegacyEvidence hands the reconciler's legacy evidence for group nn to
+// its running manager (TopologyManager.NoteLegacyEvidence): the gate uses
+// it at once, whether or not the reconciler could record it in status
+// (M9). No-op when no manager runs the group.
+func (r *TopologyManagerRunner) NoteLegacyEvidence(nn types.NamespacedName, ev LegacyEvidence) {
+	r.mu.RLock()
+	mt, ok := r.managers[nn]
+	r.mu.RUnlock()
+	if ok {
+		mt.tm.NoteLegacyEvidence(ev)
+	}
+}
+
+// AnswersActiveSite reports whether a running manager would answer an
+// /active-site request for group nn now. The handler asks before it
+// authenticates the request, so a non-leader, or a group no manager runs,
+// is answered 503 or 404 without a TokenReview (M14). The answer itself
+// checks again: a manager stopped in between answers nothing.
+func (r *TopologyManagerRunner) AnswersActiveSite(nn types.NamespacedName) bool {
+	r.mu.RLock()
+	mt, ok := r.managers[nn]
+	r.mu.RUnlock()
+	return ok && !mt.tm.Stopped()
 }
 
 // ManagesGroup reports whether a manager is registered for group nn (a

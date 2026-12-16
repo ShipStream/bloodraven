@@ -212,9 +212,11 @@ func TestSidecarTimingCeiling_SilentPodDoesNotSetLegacy(t *testing.T) {
 	}
 }
 
-// V4, positive evidence: a running pod whose sidecar runs, that the gate
-// heard over SQL but that never reported protocol 3 itself, sets
-// legacyPossible; so does an anonymous request.
+// V4, positive evidence (legacyEvidence): (c) a running pod whose sidecar
+// runs, that the gate heard over SQL but that never sent an accepted
+// protocol 3 report itself; (b) requests without a report at a sidecar's
+// cadence from a listed pod's own IP; (a) a pod whose sidecar lacks the
+// aux token projection, at once.
 func TestSidecarTimingCeiling_HeardPodWithoutReportSetsLegacy(t *testing.T) {
 	t.Run("SQL-heard pod", func(t *testing.T) {
 		f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
@@ -228,31 +230,87 @@ func TestSidecarTimingCeiling_HeardPodWithoutReportSetsLegacy(t *testing.T) {
 			t.Fatal("a pod heard over SQL without a protocol 3 report of its own did not set legacyPossible")
 		}
 	})
-	t.Run("anonymous requests at a sidecar's cadence from a pod of the group", func(t *testing.T) {
+	t.Run("requests without a report at a sidecar's cadence from a listed pod's own IP", func(t *testing.T) {
 		f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
 		f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
-		legacy := f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
-		legacy.Status.PodIP = "10.244.1.7"
-		if err := f.c.Status().Update(context.Background(), legacy); err != nil {
+		f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+		f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+		poll := AuxRequest{Remote: "10.244.1.7", RemotePod: "mysql-lion-dc2-a", Reason: sidecar.RejectNoReport}
+		f.tm.AnswerActiveSiteFrom(nil, poll)
+		f.tm.clock.(interface{ Advance(time.Duration) }).Advance(5 * time.Second)
+		f.tm.AnswerActiveSiteFrom(nil, poll)
+		f.maintain()
+		if !f.record().LegacyPossible {
+			t.Fatal("a listed pod asking without a report every check interval (a v1.10.0 sidecar) did not set legacyPossible")
+		}
+	})
+	t.Run("a pod whose sidecar lacks the aux token projection", func(t *testing.T) {
+		f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
+		f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+		p := withoutAuxToken(groupPod(f.fg, "dc2", "mysql-lion-dc2-old", f.hash("dc2"), 20*time.Second, 5*time.Second, time.Now()))
+		if err := f.c.Create(context.Background(), p); err != nil {
 			t.Fatal(err)
 		}
 		f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
-		f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
-		f.tm.AnswerActiveSiteFrom(nil, "10.244.1.7")
-		f.tm.clock.(interface{ Advance(time.Duration) }).Advance(5 * time.Second)
-		f.tm.AnswerActiveSiteFrom(nil, "10.244.1.7")
 		f.maintain()
 		if !f.record().LegacyPossible {
-			t.Fatal("a pod of the group asking without a report every check interval (a v1.10.0 sidecar) did not set legacyPossible")
+			t.Fatal("a pod of a template without the aux token did not set legacyPossible")
+		}
+		if !f.tm.legacyPossible() {
+			t.Fatal("the gate did not take the legacy path from the reconciler's evidence")
+		}
+	})
+	t.Run("an unaccepted protocol 3 report from another address hides nothing", func(t *testing.T) {
+		f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
+		f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+		f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+		f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+		now := f.tm.clock.Now()
+		f.tm.observeSQL("dc2", mysql.IdentityProbe{ReadOnly: true, SuperReadOnly: true, Hostname: "mysql-lion-dc2-a"}, now, now)
+		forged := &sidecar.SidecarReport{Site: "dc2", Pod: "mysql-lion-dc2-a", Protocol: sidecar.FenceProtocol,
+			Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}}
+		f.tm.AnswerActiveSiteFrom(forged, AuxRequest{Remote: "10.0.9.9", Reason: sidecar.RejectInvalid})
+		f.maintain()
+		if !f.record().LegacyPossible {
+			t.Fatal("a forged protocol 3 report from an address outside the group hid a legacy sidecar")
 		}
 	})
 }
 
-// N3: an anonymous /active-site request by hand (a runbook's curl) does not
-// set the durable legacyPossible: one request, or requests at a sidecar's
-// cadence from a client that is not a pod of the group. Its in-memory
-// effect (the pod proof is off for the window) is unchanged.
-func TestSidecarTimingCeiling_StrayAnonymousRequestDoesNotSetLegacy(t *testing.T) {
+// D1-B: an unaccepted protocol 3 report from the IP of the pod it names
+// says the pod runs a current sidecar (unverifiedModern): it is no legacy
+// evidence, although the report proves nothing.
+func TestSidecarTimingCeiling_UnverifiedModernIsNoLegacyEvidence(t *testing.T) {
+	f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
+	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+	f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+	f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+	now := f.tm.clock.Now()
+	f.tm.observeSQL("dc2", mysql.IdentityProbe{ReadOnly: true, SuperReadOnly: true, Hostname: "mysql-lion-dc2-a"}, now, now)
+	r := &sidecar.SidecarReport{Site: "dc2", Pod: "mysql-lion-dc2-a", Protocol: sidecar.FenceProtocol,
+		Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}}
+	answer, _ := f.tm.AnswerActiveSiteFrom(r, AuxRequest{Remote: "10.244.1.7", RemotePod: "mysql-lion-dc2-a", Reason: sidecar.RejectUnverifiable})
+	if answer.Accepted || answer.RejectReason != sidecar.RejectUnverifiable {
+		t.Fatalf("answer accepted=%v reason=%q, want unaccepted for %q", answer.Accepted, answer.RejectReason, sidecar.RejectUnverifiable)
+	}
+	f.maintain()
+	if f.record().LegacyPossible {
+		t.Fatal("a pod whose protocol 3 report came unaccepted from its own IP set legacyPossible")
+	}
+	gate := f.tm.FenceGateView()
+	if gp := gate.Pods["mysql-lion-dc2-a"]; gp.Authenticated || !gp.UnverifiedModern {
+		t.Fatalf("pod %+v, want unverifiedModern and not authenticated", gp)
+	}
+	if rj := gate.Rejected["mysql-lion-dc2-a"]; rj.Reason != sidecar.RejectUnverifiable {
+		t.Fatalf("rejection %+v, want %q", rj, sidecar.RejectUnverifiable)
+	}
+}
+
+// N3: an /active-site request by hand (a runbook's curl) carries no weight:
+// one request, requests at a sidecar's cadence from a client that is not a
+// pod of the group, or two within a check interval set neither the durable
+// legacyPossible nor the gate's in-memory legacy path.
+func TestSidecarTimingCeiling_StrayReportlessRequestDoesNotSetLegacy(t *testing.T) {
 	setup := func(t *testing.T) *settleFixture {
 		f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
 		f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
@@ -261,40 +319,39 @@ func TestSidecarTimingCeiling_StrayAnonymousRequestDoesNotSetLegacy(t *testing.T
 		f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
 		return f
 	}
-	t.Run("one request", func(t *testing.T) {
-		f := setup(t)
-		f.tm.AnswerActiveSiteFrom(nil, "")
+	check := func(t *testing.T, f *settleFixture, what string) {
+		t.Helper()
 		f.maintain()
 		if f.record().LegacyPossible {
-			t.Fatal("one anonymous request set legacyPossible")
+			t.Fatalf("%s set legacyPossible", what)
 		}
-		f.tm.fence.mu.Lock()
-		off := !f.tm.fence.legacyAnyHeard.IsZero()
-		f.tm.fence.mu.Unlock()
-		if !off {
-			t.Fatal("the anonymous request no longer turns the pod proof off for the window")
+		if f.tm.legacyPossible() {
+			t.Fatalf("%s put the gate on the legacy path", what)
 		}
+	}
+	t.Run("one request", func(t *testing.T) {
+		f := setup(t)
+		f.tm.AnswerActiveSiteFrom(nil, AuxRequest{Remote: "10.0.9.9", Reason: sidecar.RejectNoReport})
+		check(t, f, "one request without a report")
 	})
 	t.Run("a cadence from a client outside the group", func(t *testing.T) {
 		f := setup(t)
 		for i := 0; i < 4; i++ {
-			f.tm.AnswerActiveSiteFrom(nil, "10.0.9.9")
+			f.tm.AnswerActiveSiteFrom(nil, AuxRequest{Remote: "10.0.9.9", Reason: sidecar.RejectNoReport})
 			f.tm.clock.(interface{ Advance(time.Duration) }).Advance(5 * time.Second)
 		}
-		f.maintain()
-		if f.record().LegacyPossible {
-			t.Fatal("anonymous requests from a client that is no pod of the group set legacyPossible")
+		if pods := f.tm.FenceGateView().LegacyCadencePods; len(pods) != 0 {
+			t.Fatalf("legacy cadence %v from a client that is no pod of the group", pods)
 		}
+		check(t, f, "requests from a client that is no pod of the group")
 	})
 	t.Run("two requests within a check interval", func(t *testing.T) {
 		f := setup(t)
-		f.tm.AnswerActiveSiteFrom(nil, "")
+		poll := AuxRequest{Remote: "10.244.1.7", RemotePod: "mysql-lion-dc2-a", Reason: sidecar.RejectNoReport}
+		f.tm.AnswerActiveSiteFrom(nil, poll)
 		f.tm.clock.(interface{ Advance(time.Duration) }).Advance(time.Second)
-		f.tm.AnswerActiveSiteFrom(nil, "")
-		f.maintain()
-		if f.record().LegacyPossible {
-			t.Fatal("two anonymous requests a second apart set legacyPossible")
-		}
+		f.tm.AnswerActiveSiteFrom(nil, poll)
+		check(t, f, "two requests a second apart")
 	})
 }
 

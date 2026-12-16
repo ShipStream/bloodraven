@@ -702,7 +702,7 @@ func newAuxMuxWithLogger(runner *controller.TopologyManagerRunner, hub *platform
 		if host, _, err := net.SplitHostPort(remote); err == nil {
 			remote = host
 		}
-		answer, found := runner.SidecarActiveSiteFrom(nn, report, remote)
+		answer, found := runner.SidecarActiveSiteFrom(nn, report, controller.AuxRequest{Remote: remote, Reason: sidecar.RejectNoToken})
 		if !found {
 			// No manager, or a stopped one (replaced or retired while the
 			// request was served): nothing answers for the group now, and a
