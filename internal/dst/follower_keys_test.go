@@ -22,9 +22,11 @@ func TestGenerateTrial_FollowerKeyFaultsOnlyAdd(t *testing.T) {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
-			if isAuxAuthOp(op) {
+			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
 				// wrap-up P1: a stream of its own, drawn later
 				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
+				// wrap-up P2: a later stream of their own
+				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
 				continue
 			}
 			switch op.Kind {

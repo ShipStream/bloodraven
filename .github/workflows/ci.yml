@@ -278,6 +278,10 @@ jobs:
         env:
           BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
         run: go test ./internal/sidecar -run 'TestSidecarFenceRotationNative' -v -timeout 30m
+      - name: Run native promotion session identity test
+        env:
+          BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
+        run: go test ./internal/mysql -run 'TestPromotionSessionIdentityNative' -v -timeout 10m
 
   # Opt-in native Dragonfly tests, against real Dragonfly servers at the
   # supported floor: the client's replication positions (two

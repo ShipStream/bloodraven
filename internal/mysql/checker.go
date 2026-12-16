@@ -486,9 +486,18 @@ func (m *checker) ReadIdentitySample(ctx context.Context) (GTIDSnapshot, error) 
 
 // GTIDSnapshot is one server's identity and executed GTID set, read
 // together.
+//
+// ConnectionID, BootTime and Hostname are filled only by
+// PromotionSnapshotReader.ReadPromotionSnapshot (promotion_identity.go):
+// the session the statement ran on (CONNECTION_ID()), the server's start
+// in Unix seconds (UNIX_TIMESTAMP() - Uptime, 0 when performance_schema
+// cannot be read) and @@hostname. Every other read leaves them zero.
 type GTIDSnapshot struct {
 	ServerUUID   string
 	GtidExecuted string
+	ConnectionID uint64
+	BootTime     int64
+	Hostname     string
 }
 
 func (m *checker) Promote(ctx context.Context) error {

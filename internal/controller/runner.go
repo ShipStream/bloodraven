@@ -249,6 +249,11 @@ type TopologyManagerRunner struct {
 	// Degraded.
 	refusalMu sync.Mutex
 	refusals  map[types.NamespacedName]map[string]groupRefusal
+
+	// leadershipHeldSince is the leader lease's last holder write
+	// (SetLeadershipCheck), handed to every manager for the emergency
+	// promotion's leadership check; nil without leader election.
+	leadershipHeldSince func() time.Time
 }
 
 // NewTopologyManagerRunner creates a new runner.
@@ -1914,7 +1919,35 @@ func (r *TopologyManagerRunner) restoreFailoverStateFrom(ctx context.Context, tm
 			"The promotion watermark of the last failover (to %s) cannot be read: %s. No site is promoted automatically until it can be, "+
 				"or until a planned failover records a new one", tm.promotionWatermarkEvent.LastFailoverTarget, why)
 	}
+	// The emergency promotion attempt markers (emergency_attempt.go): wired
+	// before anything can promote, and every marker a predecessor left read
+	// uncached, so the first poll resolves it and, until then, its
+	// candidate is a possible writer. A store that cannot be read fails the
+	// start, which is retried: not knowing a marker could let the
+	// re-assert lift the old primary beside a candidate that took writes.
+	if r.client != nil {
+		tm.SetAttemptStore(NewAPIAttemptStore(r.client, reader, nn, fg.UID), attemptLeaderIdentity())
+		tm.SetAttemptEvents(r.recorder, fg)
+		if r.leadershipHeldSince != nil {
+			tm.SetLeadershipHeldSince(r.leadershipHeldSince)
+		}
+		readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
+		err := tm.RestoreAttempts(readCtx)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// SetLeadershipCheck wires the leader lease's last holder write
+// (leaderlease.Lock.HeldSince) into every manager started after it: an
+// emergency promotion sends its clears only while they end before the
+// lease's renew deadline [D2-a4]. Call once at startup, before the
+// manager starts groups.
+func (r *TopologyManagerRunner) SetLeadershipCheck(heldSince func() time.Time) {
+	r.leadershipHeldSince = heldSince
 }
 
 // resolvePromotionWatermark reads the group uncached and returns the
@@ -2718,6 +2751,7 @@ func (r *TopologyManagerRunner) clearDeletedGroupFollowerKeyMetrics(nn types.Nam
 			}
 		}
 		metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, nn.Name)
+		metrics.DeleteFailoverAttemptGroupMetrics(nn.Namespace, nn.Name)
 	}()
 	return done
 }

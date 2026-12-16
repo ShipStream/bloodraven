@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/state"
@@ -339,6 +340,10 @@ type legacyGrantNotes struct {
 	mu             sync.Mutex
 	notes          []legacyGrantNote
 	wantInitiating bool
+	// wrap-up P2: the attempt resolutions (INFO), kept once the trial has
+	// an unread grant (armUnreadAttempts, emergency_attempt.go).
+	wantResolutions atomic.Bool
+	resolutions     []attemptResolution
 }
 
 func (n *legacyGrantNotes) add(note legacyGrantNote) {
@@ -358,10 +363,23 @@ func (n *legacyGrantNotes) take() []legacyGrantNote {
 var _ slog.Handler = (*legacyGrantTap)(nil)
 
 func (h *legacyGrantTap) Enabled(ctx context.Context, level slog.Level) bool {
-	return level >= slog.LevelWarn || (level >= slog.LevelInfo && h.notes.wantInitiating) || h.inner.Enabled(ctx, level)
+	return level >= slog.LevelWarn || (level >= slog.LevelInfo && (h.notes.wantInitiating || h.notes.wantResolutions.Load())) || h.inner.Enabled(ctx, level)
 }
 
 func (h *legacyGrantTap) Handle(ctx context.Context, rec slog.Record) error {
+	if rec.Message == attemptResolvedMsg && h.notes.wantResolutions.Load() { // wrap-up P2
+		var res attemptResolution
+		rec.Attrs(func(a slog.Attr) bool {
+			switch a.Key {
+			case "attempt":
+				res.id = a.Value.String()
+			case "outcome":
+				res.outcome = a.Value.String()
+			}
+			return true
+		})
+		h.notes.addResolution(res)
+	}
 	if rec.Message == initiatingFailoverMsg {
 		note := legacyGrantNote{initiating: true}
 		rec.Attrs(func(a slog.Attr) bool {
@@ -455,11 +473,19 @@ func (r *trialRunner) labelLegacyGrants(p int, grants []GrantRecord) []GrantReco
 			expanded = append(expanded, n)
 			continue
 		}
-		if !r.cfg.LegacyPossible || logged[n.candidate] || !r.cluster.OperatorDead() {
+		// wrap-up P2: a live process that never read its clear's answer
+		// logs its line only when a later resolution commits
+		// (answerUnread, emergency_attempt.go).
+		unread := r.answerUnread(n.candidate, p)
+		if !r.cfg.LegacyPossible || logged[n.candidate] || !(r.cluster.OperatorDead() || unread) {
 			continue
 		}
+		path := pathDiedUnlogged
+		if !r.cluster.OperatorDead() {
+			path = pathAnswerUnread
+		}
 		for _, old := range n.oldPrimaries {
-			expanded = append(expanded, legacyGrantNote{candidate: n.candidate, oldPrimary: old, path: pathDiedUnlogged, initiating: true})
+			expanded = append(expanded, legacyGrantNote{candidate: n.candidate, oldPrimary: old, path: path, initiating: true})
 		}
 	}
 	for _, n := range expanded {

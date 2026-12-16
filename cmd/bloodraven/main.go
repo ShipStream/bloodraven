@@ -232,6 +232,17 @@ func main() {
 	// This is leader-election-aware: polling and failover only run on the leader.
 	recorder := mgr.GetEventRecorderFor("bloodraven")
 	runner := controller.NewTopologyManagerRunner(mgr.GetClient(), clientset, hub, recorder, logger)
+	// An emergency promotion clears its candidate's fence only while the
+	// clears end before the lease's renew deadline [D2-a4], and its attempt
+	// marker's stores are probed for permission every minute on the
+	// leader [D2-a3].
+	if leaderLock != nil {
+		runner.SetLeadershipCheck(leaderLock.HeldSince)
+	}
+	if err := mgr.Add(controller.NewAttemptStoreProbe(mgr.GetClient(), clientset.AuthorizationV1().SelfSubjectAccessReviews(), recorder, logger)); err != nil {
+		logger.Error("unable to add the attempt store probe", "error", err)
+		os.Exit(1)
+	}
 	// Dragonfly managers read the group they act on uncached: the informer
 	// cache can lag the previous Dragonfly gate holder's writes.
 	runner.SetAPIReader(mgr.GetAPIReader())

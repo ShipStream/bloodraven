@@ -1,0 +1,510 @@
+package component
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/shipstream/bloodraven/internal/clock"
+	"github.com/shipstream/bloodraven/internal/controller"
+	"github.com/shipstream/bloodraven/internal/mysql"
+	"github.com/shipstream/bloodraven/internal/platform"
+)
+
+// The emergency promotion attempt marker across operator processes
+// (plans/final.md §2.5): a promotion whose answer is lost is recorded, or
+// proven not to have landed, by the next leader, and a statement the dead
+// leader's session still holds can never land after the successor decided.
+
+// attemptMemStore is an in-memory controller.AttemptStore whose writes
+// complete inline, shared by the processes of a test like the API server.
+type attemptMemStore struct {
+	mu      sync.Mutex
+	markers map[controller.AttemptStoreKind][]controller.EmergencyAttempt
+	deny    map[controller.AttemptStoreKind]error
+}
+
+func newAttemptMemStore() *attemptMemStore {
+	return &attemptMemStore{markers: map[controller.AttemptStoreKind][]controller.EmergencyAttempt{},
+		deny: map[controller.AttemptStoreKind]error{}}
+}
+
+func (s *attemptMemStore) SynchronousAttemptWrites() bool { return true }
+
+func (s *attemptMemStore) WriteAttempt(_ context.Context, kind controller.AttemptStoreKind, a controller.EmergencyAttempt) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.deny[kind]; err != nil {
+		return err
+	}
+	for i := range s.markers[kind] {
+		if s.markers[kind][i].ID == a.ID {
+			s.markers[kind][i] = a
+			return nil
+		}
+	}
+	s.markers[kind] = append(s.markers[kind], a)
+	return nil
+}
+
+func (s *attemptMemStore) ReadAttempts(_ context.Context, kind controller.AttemptStoreKind) ([]controller.EmergencyAttempt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]controller.EmergencyAttempt(nil), s.markers[kind]...), nil
+}
+
+func (s *attemptMemStore) DeleteAttempt(_ context.Context, kind controller.AttemptStoreKind, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var keep []controller.EmergencyAttempt
+	for _, a := range s.markers[kind] {
+		if a.ID != id {
+			keep = append(keep, a)
+		}
+	}
+	s.markers[kind] = keep
+	return nil
+}
+
+func (s *attemptMemStore) all() []controller.EmergencyAttempt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []controller.EmergencyAttempt
+	for _, as := range s.markers {
+		out = append(out, as...)
+	}
+	return out
+}
+
+// attemptMySQL is a server whose sessions have connection ids it lists,
+// can end with KILL, and can hold the next SET super_read_only=OFF
+// unexecuted (a statement delayed on its socket), or apply the next
+// SET read_only=OFF and lose its answer.
+type attemptMySQL struct {
+	*mockMySQL
+	uuid string
+	boot int64
+
+	mu        sync.Mutex
+	next      uint64
+	listed    map[uint64]bool
+	killed    map[uint64]chan struct{}
+	holdClear bool
+	held      chan uint64 // the id of a session whose clear is held
+	release   chan struct{}
+	loseAns   bool
+	applied   map[uint64]bool // sessions whose clear applied
+}
+
+func newAttemptMySQL(m *mockMySQL, uuid string) *attemptMySQL {
+	return &attemptMySQL{mockMySQL: m, uuid: uuid, boot: 1_700_000_000, next: 100, listed: map[uint64]bool{},
+		killed: map[uint64]chan struct{}{}, held: make(chan uint64, 1), release: make(chan struct{}), applied: map[uint64]bool{}}
+}
+
+func (m *attemptMySQL) PinSession(ctx context.Context) (mysql.Session, error) {
+	s, err := m.mockMySQL.PinSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	m.next++
+	id := m.next
+	m.listed[id] = true
+	m.killed[id] = make(chan struct{})
+	m.mu.Unlock()
+	return &attemptSession{mockSession: s.(*mockSession), parent: m, id: id}, nil
+}
+
+func (m *attemptMySQL) appliedBy(id uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.applied[id]
+}
+
+type attemptSession struct {
+	*mockSession
+	parent *attemptMySQL
+	id     uint64
+}
+
+func (s *attemptSession) ReadSessionIdentity(context.Context) (mysql.SessionIdentity, error) {
+	if s.closed {
+		return mysql.SessionIdentity{}, errMockSessionClosed
+	}
+	s.parent.mockMySQL.mu.Lock()
+	host := s.parent.mockMySQL.hostname
+	s.parent.mockMySQL.mu.Unlock()
+	return mysql.SessionIdentity{ServerUUID: s.parent.uuid, Hostname: host, BootTime: s.parent.boot, ConnectionID: s.id}, nil
+}
+
+func (s *attemptSession) ConnectionListed(_ context.Context, id uint64) (bool, error) {
+	s.parent.mu.Lock()
+	defer s.parent.mu.Unlock()
+	return s.parent.listed[id], nil
+}
+
+func (s *attemptSession) KillConnection(_ context.Context, id uint64) error {
+	s.parent.mu.Lock()
+	defer s.parent.mu.Unlock()
+	if s.parent.listed[id] {
+		delete(s.parent.listed, id)
+		close(s.parent.killed[id])
+	}
+	return nil
+}
+
+func (s *attemptSession) SetSuperReadOnly(ctx context.Context, on bool) error {
+	if !on {
+		p := s.parent
+		p.mu.Lock()
+		hold := p.holdClear
+		p.holdClear = false
+		killed := p.killed[s.id]
+		p.mu.Unlock()
+		if hold {
+			p.held <- s.id
+			select {
+			case <-killed:
+				// ERROR 2013: the statement never ran.
+				return errors.New("Lost connection to MySQL server during query")
+			case <-p.release:
+			}
+		}
+	}
+	err := s.mockSession.SetSuperReadOnly(ctx, on)
+	if err == nil && !on {
+		s.parent.mu.Lock()
+		s.parent.applied[s.id] = true
+		s.parent.mu.Unlock()
+	}
+	return err
+}
+
+func (s *attemptSession) SetReadOnly(ctx context.Context, on bool) error {
+	err := s.mockSession.SetReadOnly(ctx, on)
+	if err == nil && !on {
+		s.parent.mu.Lock()
+		lose := s.parent.loseAns
+		s.parent.loseAns = false
+		s.parent.mu.Unlock()
+		if lose {
+			return errors.New("invalid connection")
+		}
+	}
+	return err
+}
+
+func (s *attemptSession) Close() error {
+	s.parent.mu.Lock()
+	delete(s.parent.listed, s.id)
+	s.parent.mu.Unlock()
+	return s.mockSession.Close()
+}
+
+// attemptProcess is one operator process of a test: a manager wired to
+// the shared store and failover record.
+func attemptProcess(t *testing.T, name string, clk *clock.FakeClock, store *attemptMemStore, rec controller.FailoverStateRecorder,
+	sites ...mysql.Checker) *controller.TopologyManager {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	cfg := controller.TopologyConfig{
+		Name:              "lion",
+		Sites:             defaultTwoSiteConfig(),
+		PollInterval:      int64(50 * time.Millisecond),
+		FailureThreshold:  3,
+		RecoveryThreshold: 2,
+		FailoverCooldown:  int64(5 * time.Minute),
+	}
+	tm := controller.NewTopologyManagerWithClock(cfg, sites, controller.NewFailoverController(logger),
+		nil, nil, controller.BootstrapConfig{}, newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk)
+	tm.SetFailoverStateRecorder(rec)
+	tm.SetAttemptStore(store, name)
+	if err := tm.RestoreAttempts(context.Background()); err != nil {
+		t.Fatalf("%s: restore the attempt markers: %v", name, err)
+	}
+	return tm
+}
+
+// attemptRecords collects the failover records written.
+type attemptRecords struct {
+	mu   sync.Mutex
+	recs []controller.FailoverRecord
+}
+
+func (r *attemptRecords) RecordFailoverState(_ context.Context, rec controller.FailoverRecord) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recs = append(r.recs, rec)
+	return nil
+}
+
+func (r *attemptRecords) last() controller.FailoverRecord {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.recs) == 0 {
+		return controller.FailoverRecord{}
+	}
+	return r.recs[len(r.recs)-1]
+}
+
+const (
+	attemptUUIDdc1 = "11111111-1111-1111-1111-111111111111"
+	attemptUUIDdc2 = "22222222-2222-2222-2222-222222222222"
+)
+
+// Leader A's promotion of dc2 lands, but the answer to its last clear is
+// lost: A records nothing and keeps the marker. A dies. Its successor B
+// restores the marker, finds dc2 writable, and records the failover at the
+// attempt's time: the old primary, back read-only, is never lifted beside
+// dc2, and no second promotion follows.
+func TestEmergencyAttempt_SuccessorRecordsALostPromotion(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	ctx := context.Background()
+
+	a := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
+	a.Poll(ctx)
+	a.Poll(ctx)
+	dc2.mu.Lock()
+	dc2.loseAns = true
+	dc2.mu.Unlock()
+	dc1.setError(errDown)
+	for i := 0; i < 10 && dc2.isReadOnly(); i++ {
+		a.Poll(ctx)
+	}
+	if dc2.isReadOnly() {
+		t.Fatal("setup: dc2 was not promoted")
+	}
+	if got := rec.last(); got.LastFailoverTarget == "dc2" {
+		t.Fatal("setup: A recorded the promotion; the answer was not lost")
+	}
+	markers := store.all()
+	if len(markers) != 1 || markers[0].Phase != controller.AttemptPhasePrepared {
+		t.Fatalf("A left markers %+v, want one prepared marker", markers)
+	}
+
+	// A dies; dc1 comes back fenced. B starts from the durable state.
+	dc1.respawn(true)
+	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
+	for i := 0; i < 6; i++ {
+		b.Poll(ctx)
+		clk.Advance(50 * time.Millisecond)
+	}
+	got := rec.last()
+	if got.LastFailoverTarget != "dc2" || !got.LastFailover.Equal(markers[0].AttemptAt.UTC().Truncate(time.Second)) {
+		t.Fatalf("record %+v, want dc2 at the attempt's time %s", got, markers[0].AttemptAt)
+	}
+	if !dc1.isReadOnly() {
+		t.Fatal("the old primary was lifted beside the promoted dc2")
+	}
+	if dc2.isReadOnly() {
+		t.Fatal("dc2 lost its writes")
+	}
+	if left := store.all(); len(left) != 0 {
+		t.Fatalf("markers %+v left after the record", left)
+	}
+}
+
+// [D2-a5] Leader A sends SET GLOBAL super_read_only=OFF on its pinned
+// session and the statement is held on its way (a delayed socket). A dies.
+// Successor B restores the prepared marker, finds the session still listed
+// on the same boot, ends it with KILL, and only then reads the candidate:
+// read-only at the watermark, the attempt did not land. The held
+// statement can never apply after that decision.
+func TestCrossLeaderDelayedClearAfterSuccessorResolution(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	ctx := context.Background()
+
+	a := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
+	a.Poll(ctx)
+	a.Poll(ctx)
+	dc2.mu.Lock()
+	dc2.holdClear = true
+	dc2.mu.Unlock()
+	dc1.setError(errDown)
+
+	var stopA sync.WaitGroup
+	stopA.Add(1)
+	var aStopped sync.Mutex
+	aDone := false
+	go func() {
+		defer stopA.Done()
+		for i := 0; i < 20; i++ {
+			aStopped.Lock()
+			done := aDone
+			aStopped.Unlock()
+			if done {
+				return
+			}
+			a.Poll(ctx)
+		}
+	}()
+	var heldID uint64
+	select {
+	case heldID = <-dc2.held:
+	case <-time.After(10 * time.Second):
+		t.Fatal("setup: A never sent its clear")
+	}
+	aStopped.Lock()
+	aDone = true // A's process is gone: it polls no more
+	aStopped.Unlock()
+	markers := store.all()
+	if len(markers) != 1 || markers[0].Phase != controller.AttemptPhasePrepared || markers[0].Candidate.ConnID != heldID {
+		t.Fatalf("markers %+v, want a prepared marker naming session %d", markers, heldID)
+	}
+
+	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
+	b.Poll(ctx)
+	stopA.Wait() // A's held statement was ended by B's KILL
+	if dc2.appliedBy(heldID) {
+		t.Fatal("A's delayed clear applied after B's resolution")
+	}
+	for _, m := range store.all() {
+		if m.ID == markers[0].ID {
+			t.Fatalf("B kept the marker of an attempt it proved did not land: %+v", m)
+		}
+	}
+	// B decides again, with dc1 still down: it promotes dc2 itself, on
+	// its own session, and records it. A's statement is gone for good.
+	for i := 0; i < 10 && dc2.isReadOnly(); i++ {
+		b.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	if dc2.appliedBy(heldID) {
+		t.Fatal("A's delayed clear applied")
+	}
+	if dc2.isReadOnly() || rec.last().LastFailoverTarget != "dc2" {
+		t.Fatalf("B did not promote dc2 after the attempt resolved not landed (record %+v)", rec.last())
+	}
+}
+
+// [D2-a3] A lost clear left dc2 at read_only=1, super_read_only=0, and
+// its marker is gone (discarded by hand). The re-assert of the recorded
+// target dc1 does not lift it while dc2 reads super_read_only=0: dc2 is
+// fenced first, and dc1 is lifted only past a peer proven read-only.
+func TestReassertRefusesPartiallyClearedPeer(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	// Unidentified servers: the re-assert's pod gate (another pod of dc1
+	// unheard) is not what this test is about.
+	dc1m := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10"}
+	dc2m := &mockMySQL{readOnly: true, superReadOnly: false, gtidExecuted: "uuid1:1-10"}
+	var mu sync.Mutex
+	liftedPastUnfenced := false
+	lifts := 0
+	dc1 := &liftSpyMySQL{mockMySQL: dc1m, onLift: func() {
+		mu.Lock()
+		defer mu.Unlock()
+		lifts++
+		if !dc2m.isSuperReadOnly() {
+			liftedPastUnfenced = true
+		}
+	}}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	cfg := controller.TopologyConfig{
+		Name:              "lion",
+		Sites:             defaultTwoSiteConfig(),
+		PollInterval:      int64(50 * time.Millisecond),
+		FailureThreshold:  3,
+		RecoveryThreshold: 2,
+	}
+	tm := controller.NewTopologyManagerWithClock(cfg, []mysql.Checker{dc1, dc2m}, controller.NewFailoverController(logger),
+		nil, nil, controller.BootstrapConfig{}, newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk)
+	tm.SetLastFailover(clk.Now().Add(-time.Hour))
+	tm.SetLastFailoverTarget("dc1")
+	ctx := context.Background()
+	for i := 0; i < 10; i++ {
+		tm.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if liftedPastUnfenced {
+		t.Fatal("dc1 was lifted while dc2 read super_read_only=0")
+	}
+	if !dc2m.isSuperReadOnly() {
+		t.Fatal("the partially cleared peer was not fenced")
+	}
+	if lifts == 0 || dc1m.isReadOnly() {
+		t.Fatal("dc1 was never lifted once dc2 was fenced")
+	}
+}
+
+// liftSpyMySQL runs onLift before a pinned session clears read_only.
+type liftSpyMySQL struct {
+	*mockMySQL
+	onLift func()
+}
+
+func (m *liftSpyMySQL) PinSession(ctx context.Context) (mysql.Session, error) {
+	s, err := m.mockMySQL.PinSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &liftSpySession{mockSession: s.(*mockSession), onLift: m.onLift}, nil
+}
+
+type liftSpySession struct {
+	*mockSession
+	onLift func()
+}
+
+func (s *liftSpySession) SetReadOnly(ctx context.Context, on bool) error {
+	if !on {
+		s.onLift()
+	}
+	return s.mockSession.SetReadOnly(ctx, on)
+}
+
+func (s *liftSpySession) SetSuperReadOnly(ctx context.Context, on bool) error {
+	if !on {
+		s.onLift()
+	}
+	return s.mockSession.SetSuperReadOnly(ctx, on)
+}
+
+// A marker neither store accepts holds the promotion: the candidate is
+// sent nothing, and the promotion runs on the poll after a store accepts
+// the write again.
+func TestEmergencyAttempt_StoresDownHoldThePromotion(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	store.deny[controller.AttemptStoreAnnotation] = errors.New("forbidden")
+	store.deny[controller.AttemptStoreConfigMap] = errors.New("forbidden")
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	ctx := context.Background()
+	tm := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
+	tm.Poll(ctx)
+	tm.Poll(ctx)
+	dc1.setError(errDown)
+	for i := 0; i < 8; i++ {
+		tm.Poll(ctx)
+	}
+	if !dc2.isReadOnly() || dc2.mockMySQL.stoppedReplica {
+		t.Fatal("the candidate was touched without a durable marker")
+	}
+	store.mu.Lock()
+	delete(store.deny, controller.AttemptStoreConfigMap)
+	store.mu.Unlock()
+	for i := 0; i < 3 && dc2.isReadOnly(); i++ {
+		tm.Poll(ctx)
+	}
+	if dc2.isReadOnly() {
+		t.Fatal("the promotion did not run once the ConfigMap store accepted the marker")
+	}
+	if got := rec.last(); got.LastFailoverTarget != "dc2" {
+		t.Fatalf("record %+v, want dc2", got)
+	}
+}

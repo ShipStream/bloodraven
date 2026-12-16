@@ -253,6 +253,33 @@ const (
 	// Stability: Operator-owned read-only.
 	FailoverSequenceAnnotation = "bloodraven.shipstream.io/failover-sequence"
 
+	// EmergencyPromotionAttemptAnnotation holds the attempt markers of
+	// emergency promotions: each written before its promotion clears the
+	// candidate's read_only and super_read_only, so a promotion whose
+	// answer and confirmation were both lost is recorded (or proven not
+	// to have landed) by the next poll, also after an operator restart or
+	// a change of leader. It is a list, at most 4 markers, so a failover
+	// to a third site does not overwrite an earlier attempt that is still
+	// unresolved. When the annotation cannot be written the same marker
+	// goes to a ConfigMap controlled by the group, named
+	// `<group>-emergency-attempt-<24 hex digits>` and labelled
+	// ResourceLabel=`emergency-attempt` and FailoverGroupUIDLabel, under
+	// data key `attempt.json`. Phase `intent` proves no clear was sent;
+	// phase `prepared` means the clears may have been sent. The operator
+	// removes the marker in the same patch that records the failover, or
+	// once it has proven the attempt did not land. While a `prepared`
+	// marker is unresolved its candidate is treated as a possible writer.
+	// Never edit or delete it by hand: that can let the operator lift the
+	// old primary beside a candidate that took writes.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: JSON array of versioned markers (`[{"v":1,"id":…,
+	// "phase":"intent"|"prepared","groupUID":…,"candidate":{…},
+	// "attemptAt":…,…}]`).
+	// Stability: Internal (may change).
+	EmergencyPromotionAttemptAnnotation = "bloodraven.shipstream.io/emergency-promotion-attempt"
+
 	// AwaitingPrimaryObservationAnnotation is the UID-scoped promotion hold after status loss.
 	//
 	// On: MysqlFailoverGroup.
@@ -703,12 +730,12 @@ const (
 	// ResourceLabel classifies an operator-created Job, CronJob, Secret or
 	// ConfigMap.
 	//
-	// On: operator-created Jobs, CronJobs, Secrets and the failover
-	// watermark ConfigMap.
+	// On: operator-created Jobs, CronJobs, Secrets, the failover
+	// watermark ConfigMap and the emergency promotion attempt ConfigMap.
 	// Writer: operator.
 	// Value: `backup`, `backup-cleanup`, `backup-schedule`, `restore`,
 	// `backup-verification`, `backup-verification-schedule`,
-	// `pitr-archive-check` or `failover-watermark`.
+	// `pitr-archive-check`, `failover-watermark` or `emergency-attempt`.
 	// Stability: Operator-owned read-only.
 	ResourceLabel = "bloodraven.shipstream.io/resource"
 

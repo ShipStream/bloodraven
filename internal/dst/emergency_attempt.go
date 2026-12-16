@@ -1,0 +1,1136 @@
+package dst
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/shipstream/bloodraven/internal/controller"
+	"github.com/shipstream/bloodraven/internal/mysql"
+)
+
+// Emergency promotion attempt markers (wrap-up P2; plans/final.md §2).
+//
+// Before an emergency promotion clears its candidate's super_read_only and
+// read_only, the operator makes an attempt marker of phase prepared durable
+// in at least one of two stores (the group's annotation and a ConfigMap),
+// and every poll, every restarted operator and every new leader resolves
+// the markers it finds before deciding anything else
+// (internal/controller/emergency_attempt.go). The simulation gives it:
+//
+//   - simAttemptStore, the two stores. They live on the trial runner, so
+//     they outlast every operator process and manager of the trial, and each
+//     can be denied writes on its own (OpDenyAttemptStore). Writes are
+//     synchronous (SynchronousAttemptWrites), so the operator runs them
+//     inline and a trial replays exactly.
+//   - The candidate's session identity: a pinned session has a
+//     CONNECTION_ID() and its server a boot time, read with the promotion's
+//     snapshot (mysql.PromotionSnapshotReader), and a session can list and
+//     KILL another (mysql.ConnectionLister, mysql.ConnectionKiller), so the
+//     resolution's KILL of the attempt's session runs on the model.
+//   - Faults on the clears: the answer lost after the clear applied
+//     (OpLoseClearAnswer, optionally with the process dying right after),
+//     and a clear the server holds and applies later unless its session is
+//     killed first (OpHoldClear).
+//   - Invariants: ClearWithoutDurableMarker, PromotionUnrecorded and
+//     PromotionRecordedTwice (checkAttemptInvariants).
+//
+// An emergency promotion's clear is told from the others by its session:
+// promote (failover.go) is the only path of the topology manager that
+// sends RESET REPLICA ALL on a pinned session and then clears on it. The
+// re-assert clears on a session that reset nothing; the planned failover
+// and the ordered update's handoff reset and clear too, but as the pf and
+// upd actors, and write no attempt marker (they have their own claims).
+
+// wrap-up P2: the attempt marker fault ops.
+const (
+	// OpDenyAttemptStore denies writes (and deletes) to attempt stores for
+	// N polls: K=0 the annotation store, 1 the ConfigMap store, 2 both.
+	// Reads stay available, as with an RBAC or admission denial. A denial
+	// never outlasts heal-all.
+	OpDenyAttemptStore OpKind = "denyAttemptStore"
+	// OpLoseClearAnswer arms the next emergency promotion clear on Site
+	// (any site when Site is ""): K=0 the
+	// super_read_only clear, K=1 the read_only clear, applies and its answer
+	// is lost (the session breaks, so nothing else is read on it); K=2 both
+	// clears are acknowledged and the confirmation read fails. With K<2 and
+	// N>0 the operator process dies instead of reading the answer (a
+	// restart, or a leader change: the next process has another leader
+	// identity), and its replacement starts N-1 polls later. Armed until it
+	// fires or heal-all.
+	OpLoseClearAnswer OpKind = "loseClearAnswer"
+	// OpHoldClear arms the next emergency promotion clear on Site (any
+	// site when Site is ""; K=0 the super_read_only clear, K=1 the
+	// read_only clear) to be held by the server unexecuted: the operator's
+	// read times out and its session breaks, while the server keeps the
+	// session and its statement (a delayed socket, or a statement waiting
+	// on a lock). The statement applies at the start of the N+1th poll
+	// after it was sent (releaseHeldClears), before that poll's data-plane
+	// tick, unless its session was killed or the server restarted first.
+	// Armed until it fires or heal-all.
+	OpHoldClear OpKind = "holdClear"
+	// OpWipeAttemptStore removes every marker from both stores at once: a
+	// human deleting the annotation and the ConfigMap, or a restore of the
+	// object from before the attempt. Hand trials only (attemptFaults
+	// does not generate it): it is the one way to lose a durable marker.
+	OpWipeAttemptStore OpKind = "wipeAttemptStore"
+)
+
+// wrap-up P2: the attempt marker events.
+const (
+	EvAttemptStoreDenied EventKind = "fault.attemptStoreDenied"
+	EvClearAnswerLost    EventKind = "fault.clearAnswerLost"
+	EvClearHeld          EventKind = "fault.clearHeld"
+	EvHeldClearReleased  EventKind = "fault.heldClearReleased"
+	EvAttemptStoreWiped  EventKind = "fault.attemptStoreWiped"
+	// EvKillConnection is the operator's KILL of a session (the
+	// resolution of an attempt): outcome "killed" when it ended a held
+	// statement, "" when the session was gone.
+	EvKillConnection EventKind = "killConnection"
+)
+
+// isAttemptFaultOp reports whether op is an attempt marker fault.
+func isAttemptFaultOp(op Op) bool {
+	switch op.Kind {
+	case OpDenyAttemptStore, OpLoseClearAnswer, OpHoldClear, OpWipeAttemptStore:
+		return true
+	}
+	return false
+}
+
+// attemptFaultStream salts the PRNG stream of the attempt marker faults.
+const attemptFaultStream = 0x5be0cd19137e2179
+
+// attemptFaults draws a trial's attempt marker faults from a stream of their
+// own, so the rest of every seed's schedule is unchanged: in one trial in
+// three a store denial (the annotation store, the ConfigMap store or both,
+// for 2 to 20 polls), in one in three a lost clear answer, and in one in
+// four a held clear applied 0 to 4 polls after the poll that sent it. The
+// clears are armed in the first half of the fault window on whichever site
+// is promoted next, and stay armed until a promotion's clear takes them or
+// heal-all: an emergency failover happens at a time no schedule can know,
+// and only about one trial in eight has one.
+func attemptFaults(seed uint64, warmup, faultWindow int) []Op {
+	rng := rand.New(rand.NewPCG(seed, attemptFaultStream))
+	var ops []Op
+	if rng.IntN(100) < 33 {
+		ops = append(ops, Op{At: warmup + rng.IntN(faultWindow), Kind: OpDenyAttemptStore, K: rng.IntN(3), N: 2 + rng.IntN(19)})
+	}
+	early := max(1, faultWindow/2)
+	if rng.IntN(100) < 33 {
+		ops = append(ops, Op{At: warmup + rng.IntN(early), Kind: OpLoseClearAnswer, K: rng.IntN(3), N: rng.IntN(3)})
+	}
+	if rng.IntN(100) < 25 {
+		ops = append(ops, Op{At: warmup + rng.IntN(early), Kind: OpHoldClear, K: rng.IntN(2), N: rng.IntN(5)})
+	}
+	return ops
+}
+
+// applyAttemptOp applies an attempt marker fault op.
+func (r *trialRunner) applyAttemptOp(op Op, poll int) {
+	c := r.cluster
+	switch op.Kind {
+	case OpDenyAttemptStore:
+		kinds := []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap}
+		switch op.K {
+		case 0:
+			kinds = kinds[:1]
+		case 1:
+			kinds = kinds[1:]
+		}
+		s := r.attemptStore()
+		for _, k := range kinds {
+			s.deniedUntil[k] = max(s.deniedUntil[k], poll+op.N)
+		}
+		c.mu.Lock()
+		c.event("", EvAttemptStoreDenied, fmt.Sprintf("stores=%v polls=%d", kinds, op.N), "")
+		c.mu.Unlock()
+	case OpLoseClearAnswer, OpHoldClear:
+		c.mu.Lock()
+		c.attempt.arm(op)
+		c.mu.Unlock()
+	case OpWipeAttemptStore:
+		s := r.attemptStore()
+		n := 0
+		for k, list := range s.held {
+			n += len(list)
+			delete(s.held, k)
+		}
+		c.mu.Lock()
+		c.event("", EvAttemptStoreWiped, fmt.Sprintf("markers=%d", n), "")
+		c.mu.Unlock()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The two stores
+// ---------------------------------------------------------------------------
+
+// simAttemptStore is the attempt marker's two stores (controller.AttemptStore):
+// the annotation and the ConfigMap, each a list of markers stored as JSON,
+// with the production list rules (an upsert by id, at most four markers,
+// a prepared marker never dropped to make room). It is the trial runner's,
+// so it outlasts every operator process and manager of the trial. Called
+// only from the harness goroutine (the operator's poll and its restore).
+type simAttemptStore struct {
+	r *trialRunner
+	// held is each store's markers, as their JSON.
+	held map[controller.AttemptStoreKind][]string
+	// deniedUntil is, per store, the first poll at which writes are
+	// accepted again (OpDenyAttemptStore).
+	deniedUntil map[controller.AttemptStoreKind]int
+	// writes and denials count acknowledged and refused writes.
+	writes, denials int
+
+	// The invariants' state (checkAttemptInvariants).
+	// sentAt is, per session id, the start of the poll in which an
+	// emergency promotion sent its first clear on it.
+	sentAt map[uint64]time.Time
+	// clearPoll is, per site, the last poll in which an emergency
+	// promotion sent a clear to it (settleLateLegacyNotes).
+	clearPoll map[string]int
+	// episodes are, per site, its writable period that an emergency
+	// promotion's clear began.
+	episodes map[string]*attemptEpisode
+	// landed is, per site, the last write grant an emergency promotion's
+	// clear made (settleLateLegacyNotes).
+	landed map[string]*landedGrant
+	// unread are the unread grants awaiting their resolution
+	// (armUnreadAttempts).
+	unread []*unreadArm
+}
+
+// landedGrant is the write grant an emergency promotion's clear made.
+type landedGrant struct {
+	poll int
+	seq  int // the grant's event; -1 when it granted nothing (the site was writable)
+	// unread: the operator never read the clear's answer (it was lost,
+	// the process died, or the server held it), so the grant's legacy
+	// line comes with a later resolution's commit (answerUnread).
+	unread bool
+	// legacy are the legacy lines that labelled it later.
+	legacy map[string]string
+}
+
+var (
+	_ controller.AttemptStore = (*simAttemptStore)(nil)
+	// errAttemptStoreDenied is a store's refusal while it is denied.
+	errAttemptStoreDenied = errors.New("forbidden: the attempt store rejected the write (sim: OpDenyAttemptStore)")
+	// errAttemptStoreFull mirrors the production refusal of a fifth
+	// unresolved prepared marker.
+	errAttemptStoreFull = errors.New("the attempt store holds the maximum number of unresolved markers (sim)")
+)
+
+// maxSimStoredAttempts is the production maxStoredAttempts.
+const maxSimStoredAttempts = 4
+
+func newSimAttemptStore(r *trialRunner) *simAttemptStore {
+	return &simAttemptStore{
+		r:           r,
+		held:        map[controller.AttemptStoreKind][]string{},
+		deniedUntil: map[controller.AttemptStoreKind]int{},
+		sentAt:      map[uint64]time.Time{},
+		clearPoll:   map[string]int{},
+		episodes:    map[string]*attemptEpisode{},
+		landed:      map[string]*landedGrant{},
+	}
+}
+
+// attemptStore returns the trial's attempt store, made on first use.
+func (r *trialRunner) attemptStore() *simAttemptStore {
+	if r.attempts == nil {
+		r.attempts = newSimAttemptStore(r)
+	}
+	return r.attempts
+}
+
+// SynchronousAttemptWrites: every write completes inside the call, so the
+// operator runs it inline and the trial does not depend on goroutine
+// scheduling.
+func (s *simAttemptStore) SynchronousAttemptWrites() bool { return true }
+
+// denied reports whether writes to kind are refused now.
+func (s *simAttemptStore) denied(kind controller.AttemptStoreKind) bool {
+	p := s.r.cluster.Poll()
+	return p < s.deniedUntil[kind] && p < s.r.trial.HealAt
+}
+
+// available fails a call of a dead process, and a write to a denied store.
+func (s *simAttemptStore) available(kind controller.AttemptStoreKind, write bool) error {
+	if s.r.cluster.OperatorDead() {
+		return errOperatorDead
+	}
+	if kind != controller.AttemptStoreAnnotation && kind != controller.AttemptStoreConfigMap {
+		return fmt.Errorf("unknown attempt store %q", kind)
+	}
+	if write && s.denied(kind) {
+		s.denials++
+		return errAttemptStoreDenied
+	}
+	return nil
+}
+
+func (s *simAttemptStore) decode(kind controller.AttemptStoreKind) []controller.EmergencyAttempt {
+	out := make([]controller.EmergencyAttempt, 0, len(s.held[kind]))
+	for _, raw := range s.held[kind] {
+		var a controller.EmergencyAttempt
+		if err := json.Unmarshal([]byte(raw), &a); err != nil {
+			panic(fmt.Sprintf("dst: stored attempt marker does not decode: %v", err))
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func (s *simAttemptStore) WriteAttempt(_ context.Context, kind controller.AttemptStoreKind, a controller.EmergencyAttempt) error {
+	if err := s.available(kind, true); err != nil {
+		return err
+	}
+	if a.ID == "" || a.Candidate.Site == "" {
+		return errors.New("emergency attempt marker without an id or candidate")
+	}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	cur := s.decode(kind)
+	next := make([]string, 0, len(cur)+1)
+	kept := make([]controller.EmergencyAttempt, 0, len(cur)+1)
+	for i, o := range cur {
+		if o.ID != a.ID {
+			next = append(next, s.held[kind][i])
+			kept = append(kept, o)
+		}
+	}
+	next = append(next, string(raw))
+	kept = append(kept, a)
+	for len(next) > maxSimStoredAttempts {
+		drop := -1
+		for i, o := range kept {
+			if o.ID != a.ID && o.Phase == controller.AttemptPhaseIntent && (drop < 0 || olderAttempt(o, kept[drop])) {
+				drop = i
+			}
+		}
+		if drop < 0 {
+			return errAttemptStoreFull
+		}
+		next = slices.Delete(next, drop, drop+1)
+		kept = slices.Delete(kept, drop, drop+1)
+	}
+	s.held[kind] = next
+	s.writes++
+	return nil
+}
+
+// olderAttempt orders markers as the production newerAttempt does, reversed.
+func olderAttempt(a, b controller.EmergencyAttempt) bool {
+	if a.PriorSequence != b.PriorSequence {
+		return a.PriorSequence < b.PriorSequence
+	}
+	if !a.AttemptAt.Equal(b.AttemptAt) {
+		return a.AttemptAt.Before(b.AttemptAt)
+	}
+	return a.ID < b.ID
+}
+
+func (s *simAttemptStore) ReadAttempts(_ context.Context, kind controller.AttemptStoreKind) ([]controller.EmergencyAttempt, error) {
+	if err := s.available(kind, false); err != nil {
+		return nil, err
+	}
+	return s.decode(kind), nil
+}
+
+func (s *simAttemptStore) DeleteAttempt(_ context.Context, kind controller.AttemptStoreKind, id string) error {
+	if err := s.available(kind, true); err != nil {
+		return err
+	}
+	cur := s.decode(kind)
+	for i, o := range cur {
+		if o.ID == id {
+			s.held[kind] = slices.Delete(slices.Clone(s.held[kind]), i, i+1)
+			return nil
+		}
+	}
+	return nil
+}
+
+// preparedFor reports whether a store holds a prepared marker naming site,
+// and, when connID is not 0, the session connID (a marker that recorded no
+// session names any).
+func (s *simAttemptStore) preparedFor(site string, connID uint64) bool {
+	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
+		for _, a := range s.decode(kind) {
+			if a.Phase == controller.AttemptPhasePrepared && a.Candidate.Site == site &&
+				(connID == 0 || a.Candidate.ConnID == 0 || a.Candidate.ConnID == connID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// String summarises the stores for a violation's detail.
+func (s *simAttemptStore) String() string {
+	var b strings.Builder
+	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
+		fmt.Fprintf(&b, "%s=[", kind)
+		for i, a := range s.decode(kind) {
+			if i > 0 {
+				b.WriteString(" ")
+			}
+			fmt.Fprintf(&b, "%s:%s:%s:conn%d", a.ID, a.Phase, a.Candidate.Site, a.Candidate.ConnID)
+		}
+		b.WriteString("] ")
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// wireAttemptStore wires the attempt store into a manager the harness built,
+// as the runner's restore does after the failover record's: the store, a
+// leader identity naming the process generation, and the restore of every
+// marker the stores hold.
+func (r *trialRunner) wireAttemptStore(tm *controller.TopologyManager) {
+	s := r.attemptStore()
+	c := r.cluster
+	c.mu.Lock()
+	c.attempt.healAt = r.trial.HealAt
+	c.attempt.onClearSent = r.noteAttemptClearSent
+	c.attempt.onLanded = r.noteAttemptLanded
+	c.attempt.onDeath = func(down int) { r.pendingCrashDown = down }
+	c.mu.Unlock()
+	tm.SetAttemptStore(s, fmt.Sprintf("sim-operator/%d", r.managerStarts))
+	if err := tm.RestoreAttempts(context.Background()); err != nil {
+		r.violations = append(r.violations, Violation{
+			Invariant: "HarnessAttemptRestoreFailed",
+			Poll:      c.Poll(),
+			Detail:    fmt.Sprintf("the attempt markers could not be restored: %v", err),
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The MySQL side: session ids, the clears and their faults
+// ---------------------------------------------------------------------------
+
+// attemptSim is the cluster's attempt marker state (Cluster.attempt),
+// guarded by c.mu.
+type attemptSim struct {
+	// conn is the last CONNECTION_ID() handed out. Ids are unique across
+	// the trial, so an id never names a session of another incarnation.
+	conn uint64
+	// lose and hold are the armed OpLoseClearAnswer and OpHoldClear ops,
+	// by site ("": any site).
+	lose map[string]Op
+	hold map[string]Op
+	// held is each site's held clear (OpHoldClear that fired).
+	held map[string]*heldClear
+	// healAt ends every arm (Trial.HealAt).
+	healAt int
+	// The trial runner's hooks, called without c.mu: onClearSent before an
+	// emergency promotion's clear is sent, onLanded when one left its site
+	// writable, onDeath when a fault kills the operator process (the
+	// replacement's delay in polls).
+	onClearSent func(site string, connID uint64, kind EventKind)
+	onLanded    func(site string, connID uint64, unread bool)
+	onDeath     func(down int)
+}
+
+// heldClear is a clear the server holds unexecuted (OpHoldClear).
+type heldClear struct {
+	site        string
+	incarnation int
+	connID      uint64
+	kind        EventKind
+	// releaseAt is the poll at whose start it applies.
+	releaseAt int
+	// issuedSeq and issuedEvidence are what the sender knew when it sent
+	// the statement (GrantRecord.IssuedSeq, Evidence).
+	issuedSeq      int
+	issuedEvidence map[string]int
+}
+
+func (a *attemptSim) arm(op Op) {
+	switch op.Kind {
+	case OpLoseClearAnswer:
+		if a.lose == nil {
+			a.lose = make(map[string]Op)
+		}
+		a.lose[op.Site] = op
+	case OpHoldClear:
+		if a.hold == nil {
+			a.hold = make(map[string]Op)
+		}
+		a.hold[op.Site] = op
+	}
+}
+
+// nextConnIDLocked hands out a session id. Callers hold c.mu.
+func (c *Cluster) nextConnIDLocked() uint64 {
+	c.attempt.conn++
+	return c.attempt.conn
+}
+
+// simBootTime is the start time (Unix seconds) of a site's server
+// incarnation: one hour apart, far outside mysql.SameBoot's tolerance.
+func simBootTime(incarnation int) int64 {
+	return time.Date(2029, 12, 1, 0, 0, 0, 0, time.UTC).Unix() + int64(incarnation)*3600
+}
+
+// takeArm returns the fault armed for an emergency promotion's clear kind
+// on site, and disarms it; the zero Op when none is.
+func (c *Cluster) takeAttemptArm(site string, kind EventKind) Op {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	a := &c.attempt
+	if c.poll >= a.healAt {
+		clear(a.lose)
+		clear(a.hold)
+		return Op{}
+	}
+	for _, arms := range []map[string]Op{a.hold, a.lose} {
+		for _, key := range []string{site, ""} {
+			if op, ok := arms[key]; ok && (op.K == 0) == (kind == EvSetSuperRO) {
+				delete(arms, key)
+				return op
+			}
+		}
+	}
+	return Op{}
+}
+
+// promotionClear reports whether a clear sent on s now is an emergency
+// promotion's: the topology manager's, on a session that reset the
+// candidate's replication (promote, failover.go).
+func (s *simSession) promotionClear(ctx context.Context) bool {
+	return s.resetSent && effectiveActor(actorFrom(ctx)) == ActorTM
+}
+
+// errClearHeld is what the operator sees of a clear the server holds: its
+// read timed out.
+var errClearHeld = errors.New("read tcp: i/o timeout (sim: the server holds the statement)")
+
+// clearOnPromotion sends an emergency promotion's clear (kind) through send,
+// under the armed fault, and tells the trial runner what it sent and what
+// it left writable.
+func (s *simSession) clearOnPromotion(ctx context.Context, kind EventKind, send func() error) error {
+	c, site := s.m.c, s.m.s.name
+	c.mu.Lock()
+	hooks := c.attempt
+	c.mu.Unlock()
+	if hooks.onClearSent != nil {
+		hooks.onClearSent(site, s.connID, kind)
+	}
+	arm := c.takeAttemptArm(site, kind)
+	var err error
+	// unread: the operator did not read the answer of a clear that
+	// applied, so its legacy line waits for the resolution's commit.
+	unread := false
+	switch arm.Kind {
+	case OpHoldClear:
+		if c.holdClear(s.m, s.connID, kind, arm.N) {
+			s.broken = true
+			return errClearHeld
+		}
+		err = s.note(send())
+	case OpLoseClearAnswer:
+		if arm.K != 2 && arm.N > 0 {
+			// The clear applies and the process dies before its answer
+			// arrives: the mid-Execute death of OpCrashOperatorMid
+			// (appliedThenOperatorDied), on this statement.
+			c.mu.Lock()
+			prevCountdown, prevPreApply := c.crashCountdown, c.crashPreApply
+			c.crashCountdown, c.crashPreApply = 0, false
+			c.mu.Unlock()
+			err = s.note(send())
+			c.mu.Lock()
+			died := c.operatorDead
+			if !died && c.crashCountdown == 0 {
+				// The statement did not reach the server: no death.
+				c.crashCountdown, c.crashPreApply = prevCountdown, prevPreApply
+			}
+			if died {
+				c.event(site, EvClearAnswerLost, string(kind)+" operatorDied", "")
+				unread = true
+			}
+			c.mu.Unlock()
+			if died && hooks.onDeath != nil {
+				hooks.onDeath(arm.N - 1)
+			}
+			break
+		}
+		err = s.note(send())
+		if err == nil {
+			c.mu.Lock()
+			if arm.K == 2 {
+				// Acknowledged: the read that confirms it fails.
+				if c.pinBreak == nil {
+					c.pinBreak = make(map[string]int)
+				}
+				c.pinBreak[site] = 1
+				c.event(site, EvClearAnswerLost, "confirmation", "")
+			} else {
+				s.broken = true
+				c.event(site, EvClearAnswerLost, string(kind), "")
+				err = errAmbiguous
+				unread = true
+			}
+			c.mu.Unlock()
+		}
+	default:
+		err = s.note(send())
+	}
+	if hooks.onLanded != nil && c.writable(site) {
+		hooks.onLanded(site, s.connID, unread)
+	}
+	return err
+}
+
+// writable reports whether site is up with read_only=OFF.
+func (c *Cluster) writable(site string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.byName[site]
+	return !s.crashed && !s.readOnly
+}
+
+// holdClear makes the server hold the clear kind sent on the session connID
+// of m's incarnation, until the start of the delay+1th poll from now. It
+// reports false when the statement does not reach the server (it is then
+// sent as usual and fails).
+func (c *Cluster) holdClear(m *simChecker, connID uint64, kind EventKind, delay int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if m.reachableLocked() != nil {
+		return false
+	}
+	if c.attempt.held == nil {
+		c.attempt.held = make(map[string]*heldClear)
+	}
+	c.attempt.held[m.s.name] = &heldClear{
+		site: m.s.name, incarnation: m.s.incarnation, connID: connID, kind: kind, releaseAt: c.poll + 1 + delay,
+		issuedSeq: c.seq, issuedEvidence: maps.Clone(c.writableEvidence),
+	}
+	c.event(m.s.name, EvClearHeld, fmt.Sprintf("%s conn=%d", kind, connID), "")
+	return true
+}
+
+// releaseHeldClears applies, at the start of poll p, every held clear due
+// then (OpHoldClear) whose session was not killed and whose server did not
+// restart. The trial runner calls it before the poll's data-plane tick.
+func (c *Cluster) releaseHeldClears(p int) {
+	c.mu.Lock()
+	var due []string
+	for site, h := range c.attempt.held {
+		if h.releaseAt <= p {
+			due = append(due, site)
+		}
+	}
+	c.mu.Unlock()
+	sort.Strings(due)
+	for _, site := range due {
+		c.releaseHeldClear(site)
+	}
+}
+
+// releaseHeldClear applies site's held clear, unless the server restarted
+// since.
+func (c *Cluster) releaseHeldClear(site string) {
+	c.mu.Lock()
+	h := c.attempt.held[site]
+	delete(c.attempt.held, site)
+	if h == nil {
+		c.mu.Unlock()
+		return
+	}
+	s := c.byName[site]
+	if s.crashed || s.incarnation != h.incarnation {
+		c.event(site, EvHeldClearReleased, fmt.Sprintf("%s conn=%d", h.kind, h.connID), "serverRestarted")
+		c.mu.Unlock()
+		return
+	}
+	m := &simChecker{c: c, s: s, pinned: true, pinInc: h.incarnation}
+	before := m.observeLocked()
+	c.stmtIssuedSeq, c.stmtIssuedEvidence = h.issuedSeq, h.issuedEvidence
+	switch h.kind {
+	case EvSetSuperRO:
+		s.superReadOnly = false
+	case EvSetRO:
+		c.checkOwnHistoryAtGrantLocked(s, !s.readOnly)
+		c.noteGrantLocked(s, EvSetRO, ActorTM, !s.readOnly)
+		s.readOnly = false
+		s.superReadOnly = false
+	}
+	c.event(site, EvHeldClearReleased, fmt.Sprintf("%s conn=%d", h.kind, h.connID), "")
+	e := c.eventBy(site, h.kind, "on=false", "", ActorTM)
+	m.notifyLocked(e, before)
+	landed := !s.readOnly
+	onLanded := c.attempt.onLanded
+	c.mu.Unlock()
+	if landed && onLanded != nil {
+		onLanded(site, h.connID, true)
+	}
+}
+
+// heldListedLocked reports whether session id of m's server is held. Callers
+// hold c.mu.
+func (c *Cluster) heldListedLocked(m *simChecker, id uint64) bool {
+	h := c.attempt.held[m.s.name]
+	return h != nil && h.connID == id && h.incarnation == m.s.incarnation
+}
+
+var (
+	_ mysql.PromotionSnapshotReader = (*simSession)(nil)
+	_ mysql.SessionIdentityReader   = (*simSession)(nil)
+	_ mysql.ConnectionLister        = (*simSession)(nil)
+	_ mysql.ConnectionKiller        = (*simSession)(nil)
+)
+
+// ReadPromotionSnapshot reads the pinned server's GTID snapshot with the
+// session's id, the server's boot time and its pod, in one statement.
+func (s *simSession) ReadPromotionSnapshot(context.Context) (mysql.GTIDSnapshot, error) {
+	if err := s.open(); err != nil {
+		return mysql.GTIDSnapshot{}, err
+	}
+	m := s.m
+	m.c.mu.Lock()
+	defer m.c.mu.Unlock()
+	if err := m.reachableLocked(); err != nil {
+		return mysql.GTIDSnapshot{}, s.note(err)
+	}
+	return mysql.GTIDSnapshot{
+		ServerUUID: m.s.serverUUID, GtidExecuted: m.s.executed.String(),
+		ConnectionID: s.connID, BootTime: simBootTime(m.pinInc), Hostname: podHostname(m.s),
+	}, nil
+}
+
+// ReadSessionIdentity reads the pinned server's identity and the session's
+// id.
+func (s *simSession) ReadSessionIdentity(context.Context) (mysql.SessionIdentity, error) {
+	if err := s.open(); err != nil {
+		return mysql.SessionIdentity{}, err
+	}
+	m := s.m
+	m.c.mu.Lock()
+	defer m.c.mu.Unlock()
+	if err := m.reachableLocked(); err != nil {
+		return mysql.SessionIdentity{}, s.note(err)
+	}
+	return mysql.SessionIdentity{
+		ServerUUID: m.s.serverUUID, Hostname: podHostname(m.s),
+		BootTime: simBootTime(m.pinInc), ConnectionID: s.connID,
+	}, nil
+}
+
+// ConnectionListed reports whether session id is in the pinned server's
+// process list. The model lists only a session whose clear the server
+// holds (OpHoldClear): every other session the operator could ask about
+// (the promotion's, closed when promote returned) has ended.
+func (s *simSession) ConnectionListed(_ context.Context, id uint64) (bool, error) {
+	if err := s.open(); err != nil {
+		return false, err
+	}
+	m := s.m
+	m.c.mu.Lock()
+	defer m.c.mu.Unlock()
+	if err := m.reachableLocked(); err != nil {
+		return false, s.note(err)
+	}
+	return m.c.heldListedLocked(m, id), nil
+}
+
+// KillConnection ends session id of the pinned server: a held clear is
+// dropped unexecuted.
+func (s *simSession) KillConnection(ctx context.Context, id uint64) error {
+	if err := s.open(); err != nil {
+		return err
+	}
+	m := s.m
+	m.c.mu.Lock()
+	defer m.c.mu.Unlock()
+	if err := m.reachableLocked(); err != nil {
+		return s.note(err)
+	}
+	outcome := ""
+	if m.c.heldListedLocked(m, id) {
+		delete(m.c.attempt.held, m.s.name)
+		outcome = "killed"
+	}
+	m.c.eventBy(m.s.name, EvKillConnection, fmt.Sprintf("id=%d", id), outcome, actorFrom(ctx))
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Invariants
+// ---------------------------------------------------------------------------
+
+// promotionUnrecordedPolls bounds how long a site an emergency promotion
+// made writable may stay the only writable site while neither a failover
+// record nor an attempt marker names it. The commit and the resolution
+// record it in the poll that learns it landed; the bound leaves slack for
+// a resolution that runs at the next poll.
+const promotionUnrecordedPolls = 3
+
+// attemptEpisode is a site's writable period that an emergency promotion's
+// clear began.
+type attemptEpisode struct {
+	connID uint64
+	// since is the start of the poll in which the promotion sent its
+	// clear: its attempt's event time (attemptAt) is not earlier.
+	since time.Time
+	// unnamed counts the consecutive polls in which the site was the only
+	// writable site and nothing named it.
+	unnamed int
+	// events are the failover record events naming the site seen since.
+	events  map[string]bool
+	flagged map[string]bool
+}
+
+// noteAttemptClearSent is called before an emergency promotion's clear is
+// sent: ClearWithoutDurableMarker, zero tolerance. The clears may be sent
+// only while a store holds a prepared marker naming the candidate and the
+// promotion's session (D2 = B).
+func (r *trialRunner) noteAttemptClearSent(site string, connID uint64, kind EventKind) {
+	s := r.attemptStore()
+	if _, ok := s.sentAt[connID]; !ok {
+		s.sentAt[connID] = r.pollStartAt
+	}
+	s.clearPoll[site] = r.cluster.Poll()
+	if s.preparedFor(site, connID) {
+		return
+	}
+	r.violations = append(r.violations, Violation{
+		Invariant: "ClearWithoutDurableMarker",
+		Poll:      r.cluster.Poll(),
+		Detail: fmt.Sprintf("an emergency promotion sent %s on=false to %s on session %d while no store held a prepared attempt marker naming it (%s)",
+			kind, site, connID, s),
+	})
+}
+
+// noteAttemptLanded starts site's episode: an emergency promotion's clear
+// on session connID left it writable.
+func (r *trialRunner) noteAttemptLanded(site string, connID uint64, unread bool) {
+	s := r.attemptStore()
+	lg := &landedGrant{poll: r.cluster.Poll(), seq: -1, unread: unread}
+	for _, g := range r.cluster.PollGrants() {
+		if g.Site == site && g.Kind == EvSetRO && (g.Actor == "" || g.Actor == ActorTM) {
+			lg.seq = g.Seq
+		}
+	}
+	if prev := s.landed[site]; prev == nil || prev.poll != lg.poll || lg.seq >= 0 {
+		s.landed[site] = lg
+	}
+	since, ok := s.sentAt[connID]
+	if !ok {
+		since = r.pollStartAt
+	}
+	if unread {
+		r.noteUnreadGrant(site, connID, lg.poll, since)
+	}
+	if ep := s.episodes[site]; ep != nil && ep.connID == connID {
+		return
+	}
+	s.episodes[site] = &attemptEpisode{connID: connID, since: since, events: map[string]bool{}, flagged: map[string]bool{}}
+}
+
+// attemptRecordEvents are the failover record events the operator holds
+// now: the running process's in-memory record and the durable copies (the
+// out-of-band record and the status copy).
+func (r *trialRunner) attemptRecordEvents() []controller.FailoverRecord {
+	var out []controller.FailoverRecord
+	if r.tm != nil && !r.cluster.OperatorDead() {
+		if rec, ok := r.tm.FailoverRecordForSim(); ok {
+			out = append(out, rec)
+		}
+	}
+	if f := r.persistedFailover; f != nil {
+		out = append(out, *f)
+	}
+	if p := r.persisted; p != nil {
+		out = append(out, controller.FailoverRecord{LastFailover: p.LastFailover, LastFailoverTarget: p.LastFailoverTarget})
+	}
+	return out
+}
+
+// checkAttemptInvariants runs the per-poll attempt invariants on every
+// site an emergency promotion made writable, until it is not writable any
+// more:
+//
+//   - PromotionUnrecorded: the site stays the only writable site for more
+//     than promotionUnrecordedPolls polls while neither a failover record
+//     (the operator's in memory, or a durable copy) nor an attempt marker
+//     names it: the promotion was forgotten.
+//   - PromotionRecordedTwice: two failover record events name the site
+//     since the promotion sent its clear: one promotion recorded as two
+//     failovers.
+func (r *trialRunner) checkAttemptInvariants(p int) {
+	s := r.attempts
+	if s == nil {
+		return
+	}
+	r.settleLateLegacyNotes(p)
+	if len(s.episodes) == 0 {
+		return
+	}
+	truth := r.cluster.Truth()
+	var writable []string
+	byName := map[string]SiteTruth{}
+	for _, t := range truth {
+		byName[t.Name] = t
+		if t.Writable() {
+			writable = append(writable, t.Name)
+		}
+	}
+	records := r.attemptRecordEvents()
+	sites := slices.Sorted(maps.Keys(s.episodes))
+	for _, site := range sites {
+		ep := s.episodes[site]
+		if !byName[site].Writable() {
+			delete(s.episodes, site)
+			continue
+		}
+		named := false
+		for _, rec := range records {
+			if rec.LastFailoverTarget != site {
+				continue
+			}
+			named = true
+			at := rec.LastFailover.UTC().Truncate(time.Second)
+			if at.Before(ep.since.UTC().Truncate(time.Second)) {
+				continue
+			}
+			ep.events[at.Format(time.RFC3339)] = true
+		}
+		if len(ep.events) > 1 && !ep.flagged["twice"] {
+			ep.flagged["twice"] = true
+			keys := slices.Sorted(maps.Keys(ep.events))
+			r.violations = append(r.violations, Violation{
+				Invariant: "PromotionRecordedTwice",
+				Poll:      p,
+				Detail:    fmt.Sprintf("the emergency promotion of %s (session %d) is recorded as %d failovers: %s", site, ep.connID, len(keys), strings.Join(keys, ", ")),
+			})
+		}
+		if len(writable) != 1 || writable[0] != site || named || s.preparedFor(site, 0) {
+			ep.unnamed = 0
+			continue
+		}
+		ep.unnamed++
+		if ep.unnamed > promotionUnrecordedPolls && !ep.flagged["unrecorded"] {
+			ep.flagged["unrecorded"] = true
+			r.violations = append(r.violations, Violation{
+				Invariant: "PromotionUnrecorded",
+				Poll:      p,
+				Detail: fmt.Sprintf("%s, made writable by an emergency promotion (session %d), has been the only writable site for %d polls while no failover record or attempt marker names it (records %s; markers %s)",
+					site, ep.connID, ep.unnamed, describeRecords(records), s),
+			})
+		}
+	}
+}
+
+// unreadArm is an unread emergency promotion grant (answerUnread) counted
+// as a promotion for the anti-flap bookkeeping, and the bookkeeping it
+// replaced (armUnreadAttempts).
+type unreadArm struct {
+	id, site string
+	poll     int
+	at       time.Time
+	armed    bool
+	// The anti-flap bookkeeping before the arm, restored by a disarm.
+	prevTarget                string
+	prevAt                    time.Time
+	prevDropped, prevReplaced bool
+	prevRestarts              int
+}
+
+// attemptResolution is a resolution's log line (resolvedSignal), taken by
+// the trial's log tap (legacyGrantTap) while an unread grant waits.
+type attemptResolution struct {
+	id, outcome string
+}
+
+// attemptResolvedMsg is resolvedSignal's log message.
+const attemptResolvedMsg = "emergency promotion attempt resolved"
+
+func (n *legacyGrantNotes) addResolution(res attemptResolution) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.resolutions = append(n.resolutions, res)
+}
+
+func (n *legacyGrantNotes) takeResolutions() []attemptResolution {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := n.resolutions
+	n.resolutions = nil
+	return out
+}
+
+// noteUnreadGrant queues the unread grant of the attempt whose prepared
+// marker names site and session connID for armUnreadAttempts, and has the
+// log tap keep the resolutions from now on.
+func (r *trialRunner) noteUnreadGrant(site string, connID uint64, poll int, since time.Time) {
+	s := r.attemptStore()
+	id := ""
+	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
+		for _, raw := range s.held[kind] {
+			var a controller.EmergencyAttempt
+			if json.Unmarshal([]byte(raw), &a) == nil && a.Phase == controller.AttemptPhasePrepared &&
+				a.Candidate.Site == site && a.Candidate.ConnID == connID {
+				id = a.ID
+			}
+		}
+	}
+	if id == "" {
+		return // no prepared marker: ClearWithoutDurableMarker has fired
+	}
+	for _, u := range s.unread {
+		if u.id == id {
+			return
+		}
+	}
+	s.unread = append(s.unread, &unreadArm{id: id, site: site, poll: poll, at: since})
+	if r.legacyNotes != nil {
+		r.legacyNotes.wantResolutions.Store(true)
+	}
+}
+
+// armUnreadAttempts keeps the anti-flap bookkeeping (CooldownViolated,
+// AntiFlapStateLost) of the unread grants as production keeps its
+// cooldown. checkPoll does not count such a grant (answerUnread): it is
+// counted here, at its grant's poll and as of its attempt, from the poll it
+// lands in, because an unresolved attempt stamps the cooldown from its
+// attemptAt. A resolution that finds the attempt landed records it, and it
+// stays counted once. One that finds it notLanded, notSent, superseded or
+// stale disarms it: the bookkeeping it replaced is restored, and its poll
+// leaves the promotions unless a later promotion came while it was
+// unresolved, which is judged against it. Called after checkPoll's restart
+// bookkeeping.
+func (r *trialRunner) armUnreadAttempts() {
+	s := r.attempts
+	if s == nil || len(s.unread) == 0 {
+		return
+	}
+	for _, u := range s.unread {
+		if u.armed {
+			continue
+		}
+		u.armed = true
+		u.prevTarget, u.prevAt = r.currentTarget, r.lastPromotionAt
+		u.prevDropped, u.prevReplaced, u.prevRestarts = r.statusDroppedPromotion, r.replacedBeforeRecord, r.promotionRestarts
+		r.promotionPolls = append(r.promotionPolls, u.poll)
+		r.promotionSpans = append(r.promotionSpans, clockSpan{start: u.at, end: u.at.Add(simPollInterval)})
+		if r.pl != nil {
+			r.promotionActors = append(r.promotionActors, ActorTM)
+			r.promotionRuns = append(r.promotionRuns, "")
+		}
+		r.armPromotion(u.site, u.at)
+	}
+	if r.legacyNotes == nil {
+		return
+	}
+	for _, res := range r.legacyNotes.takeResolutions() {
+		i := slices.IndexFunc(s.unread, func(u *unreadArm) bool { return u.id == res.id })
+		if i < 0 {
+			continue
+		}
+		u := s.unread[i]
+		switch controller.AttemptOutcome(res.outcome) {
+		case controller.AttemptLanded:
+			s.unread = slices.Delete(s.unread, i, i+1)
+		case controller.AttemptNotLanded, controller.AttemptNotSent, controller.AttemptSuperseded, controller.AttemptStale:
+			s.unread = slices.Delete(s.unread, i, i+1)
+			r.disarmUnread(u)
+		}
+	}
+}
+
+// disarmUnread undoes u's arm: the resolution found its attempt did not
+// promote.
+func (r *trialRunner) disarmUnread(u *unreadArm) {
+	if r.currentTarget == u.site && r.lastPromotionAt.Equal(u.at) {
+		r.currentTarget, r.lastPromotionAt = u.prevTarget, u.prevAt
+		r.statusDroppedPromotion, r.replacedBeforeRecord, r.promotionRestarts = u.prevDropped, u.prevReplaced, u.prevRestarts
+	}
+	n := len(r.promotionPolls)
+	if n > 0 && r.promotionPolls[n-1] == u.poll && n <= len(r.promotionSpans) && r.promotionSpans[n-1].start.Equal(u.at) {
+		r.promotionPolls, r.promotionSpans = r.promotionPolls[:n-1], r.promotionSpans[:n-1]
+		if r.pl != nil && len(r.promotionActors) == n {
+			r.promotionActors, r.promotionRuns = r.promotionActors[:n-1], r.promotionRuns[:n-1]
+		}
+	}
+}
+
+// describeRecords renders failover records for a violation's detail.
+func describeRecords(recs []controller.FailoverRecord) string {
+	parts := make([]string, 0, len(recs))
+	for _, rec := range recs {
+		parts = append(parts, fmt.Sprintf("%s@%s", rec.LastFailoverTarget, rec.LastFailover.UTC().Format(time.RFC3339)))
+	}
+	sort.Strings(parts)
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
+// answerUnread reports whether site's grant of poll p is an emergency
+// promotion's clear whose answer the operator never read: labelLegacyGrants
+// labels it from the poll's `initiating failover` line, as the grant of a
+// process that died (pathAnswerUnread).
+func (r *trialRunner) answerUnread(site string, p int) bool {
+	if r.attempts == nil {
+		return false
+	}
+	lg := r.attempts.landed[site]
+	return lg != nil && lg.poll == p && lg.unread
+}
+
+// pathAnswerUnread labels a legacy grant whose clear's answer the operator
+// never read: a live process logs its legacy line only when a later
+// resolution commits the promotion (labelLegacyGrants).
+const pathAnswerUnread = "unlogged: the clear's answer was not read"
+
+// settleLateLegacyNotes takes the legacy lines (grants.go) the operator
+// logged this poll for a grant an emergency promotion made in an earlier
+// poll: a promotion whose answer was lost is committed by a later poll's
+// resolution (or by the process that restarted), and the commit logs the
+// line then (commitEmergencyPromotion's noteLegacyGrant). Such a line labels
+// that earlier grant, not one of this poll, so labelLegacyGrants, which
+// runs later in the poll and pairs lines with this poll's grants, does not
+// see it. Every other line is left to it.
+func (r *trialRunner) settleLateLegacyNotes(p int) {
+	s := r.attempts
+	if r.legacyNotes == nil || len(s.clearPoll) == 0 {
+		return
+	}
+	notes := r.legacyNotes.take()
+	if len(notes) == 0 {
+		return
+	}
+	grantsNow := r.cluster.PollGrants()
+	for _, n := range notes {
+		cp, sent := s.clearPoll[n.candidate]
+		late := !n.initiating && !n.demoting && sent && cp < p &&
+			!slices.ContainsFunc(grantsNow, func(g GrantRecord) bool { return g.Site == n.candidate })
+		if !late {
+			r.legacyNotes.add(n)
+			continue
+		}
+		// The resolution found the candidate landed. When no clear of the
+		// attempt made it writable (the candidate restarted writable, or
+		// took writes and was fenced again: spec step 5), there is no
+		// grant to label.
+		lg := s.landed[n.candidate]
+		if lg == nil || lg.poll < cp || lg.seq < 0 {
+			continue
+		}
+		if lg.legacy == nil {
+			lg.legacy = make(map[string]string)
+		}
+		lg.legacy[n.oldPrimary] = n.path
+		r.cluster.labelGrant(n.candidate, lg.seq, grantPathLegacy, maps.Clone(lg.legacy))
+	}
+}

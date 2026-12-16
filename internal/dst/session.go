@@ -30,6 +30,13 @@ type simSession struct {
 	m      *simChecker // pinned copy
 	closed bool
 	broken bool
+
+	// wrap-up P2 (emergency_attempt.go): connID is the session's
+	// CONNECTION_ID(), and resetSent records that it sent RESET REPLICA
+	// ALL, which tells an emergency promotion's clears from the
+	// re-assert's.
+	connID    uint64
+	resetSent bool
 }
 
 var _ mysql.Session = (*simSession)(nil)
@@ -82,6 +89,7 @@ func (s *simSession) ResetReplicaAll(ctx context.Context) error {
 	if err := s.open(); err != nil {
 		return err
 	}
+	s.resetSent = true // wrap-up P2
 	return s.note(s.m.ResetReplicaAll(ctx))
 }
 
@@ -97,12 +105,18 @@ func (s *simSession) SetSuperReadOnly(ctx context.Context, on bool) error {
 	if err := s.open(); err != nil {
 		return err
 	}
+	if !on && s.promotionClear(ctx) { // wrap-up P2
+		return s.clearOnPromotion(ctx, EvSetSuperRO, func() error { return s.m.SetSuperReadOnly(ctx, false) })
+	}
 	return s.note(s.m.SetSuperReadOnly(ctx, on))
 }
 
 func (s *simSession) SetReadOnly(ctx context.Context, on bool) error {
 	if err := s.open(); err != nil {
 		return err
+	}
+	if !on && s.promotionClear(ctx) { // wrap-up P2
+		return s.clearOnPromotion(ctx, EvSetRO, func() error { return s.m.SetReadOnly(ctx, false) })
 	}
 	return s.note(s.m.SetReadOnly(ctx, on))
 }

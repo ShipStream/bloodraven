@@ -1286,6 +1286,90 @@ that was stopped, retired or replaced answers `503` and records nothing,
 as the runner's handler does (V11), and a lingering pod's termination
 report or a ghost's report sent to it counts for nothing.
 
+## Emergency promotion attempt marker
+
+`emergency_attempt.go` gives every manager the harness builds a
+`simAttemptStore` (`SetAttemptStore` with a holder of
+`sim-operator/<start>`, then `RestoreAttempts`). The store lives on the
+trial runner, so markers survive a restart or a leader change. It keeps
+the annotation and ConfigMap copies apart, so either can be denied alone.
+It fails every call while the operator is dead and writes inline
+(`SynchronousAttemptWrites`). Each pinned session has a connection ID.
+The candidate's boot time follows its incarnation, so the resolution's
+identify, list and kill steps run against the model.
+
+Three faults come from a stream of their own (`attemptFaults`;
+`TestGenerateTrial_AttemptFaultsOnlyAdd` pins that the stream only adds
+ops, and `scheduleGolden` moved with it):
+
+- **`denyAttemptStore K N`** rejects writes to the annotation (K=0), the
+  ConfigMap (1) or both (2) for N polls, never past `HealAt`. Reads still
+  work.
+- **`loseClearAnswer site K N`** arms the next emergency promotion's
+  clears. K=0 applies `super_read_only=0` and loses its answer. K=1
+  applies `read_only=0` and loses its answer. K=2 lets both land and
+  breaks the confirmation read. With K<2 and N>0 the operator process dies
+  right after the lost answer, and a new process starts N-1 polls later.
+- **`holdClear site K N`** holds the clear on the server: the operator
+  gets a broken connection, and the statement applies at the start of
+  poll f+1+N unless the connection was killed or the server restarted
+  first. Until then `ConnectionListed` lists it, and `KillConnection`
+  drops it.
+
+Three invariants, checked every poll:
+
+- **`ClearWithoutDurableMarker`** (zero tolerance) fails when an emergency
+  promotion's clear reaches the server while the store holds no prepared
+  marker that names its candidate and connection.
+- **`PromotionUnrecorded`** fails when a promotion clear made a site the
+  only writable one, and for more than 3 polls neither a failover record
+  (in memory, status or out-of-band) names it nor a prepared marker
+  covers it.
+- **`PromotionRecordedTwice`** fails when more than one distinct record
+  event for the same landed grant names the site.
+
+A fourth fault, **`wipeAttemptStore`** (hand trials only), removes every
+marker from both stores. It models a human deleting the annotation and the
+ConfigMap, or a restore from before the attempt.
+
+The prepared marker is a third durable carrier of an emergency
+promotion's cooldown, alongside status and the out-of-band record. The
+next process resolves it as landed and records the promotion as of the
+attempt. `checkRehydratedAntiFlap` therefore does not raise
+`AntiFlapStateLost` while a durable prepared marker covers the current
+target. `TestAttemptMarker_CarriesTheCooldownWhenBothRecordPathsAreDenied`
+pins this behaviour, and `TestAntiFlapLostWhenEveryDurablePathIsDenied`
+now wipes the marker so that it still reaches the inherent residue.
+
+A grant whose clear's answer the operator never read (a lost answer, a
+death after the clear, a held clear's release) is an "unread" grant
+(`answerUnread`). The resolution decides its fate in a later poll, so the
+harness treats it as follows:
+
+- It counts for the anti-flap bookkeeping (`CooldownViolated`,
+  `AntiFlapStateLost`) from the poll it lands in, as of its attempt,
+  because production stamps the cooldown from an unresolved attempt's
+  `attemptAt` (`armUnreadAttempts`). When the resolution logs `notLanded`,
+  `notSent`, `superseded` or `stale` for the attempt (the trial's log tap
+  keeps those lines once a trial has an unread grant), the grant is
+  disarmed: the target it replaced is restored, and its poll leaves the
+  promotions unless a later promotion came while it was unresolved, which
+  is then judged against it. A landed attempt stays counted once.
+- While a legacy sidecar is possible, `labelLegacyGrants` labels it from
+  the poll's `initiating failover` line, as it labels the grant of a
+  process that died (`pathAnswerUnread`).
+- The resolution's legacy line comes in a later poll.
+  `settleLateLegacyNotes` takes it for any candidate an emergency
+  promotion sent clears to earlier. It labels the earlier grant when one
+  of the attempt's clears made one. A candidate that became writable
+  otherwise (it restarted writable: spec step 5 records it as landed) has
+  no grant to label.
+
+The hand trials in `emergency_attempt_test.go` pin each path: a lost
+answer, a death after the clear, a partial clear (not landed, retried), a
+held clear killed before it applies, both stores denied (the promotion is
+held), and one store denied (the promotion goes ahead).
+
 ## Model fidelity notes
 
 Faithful where correctness depends on it: `super_read_only=ON` forces

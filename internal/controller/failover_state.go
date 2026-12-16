@@ -280,6 +280,24 @@ func NewAnnotationFailoverStateRecorderFor(c client.Client, reader client.Reader
 // The zero record deletes the owned annotations unconditionally (an
 // intentional clear, see ClearFailoverState).
 func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Context, rec FailoverRecord) error {
+	return s.recordFailoverState(ctx, rec, "")
+}
+
+// RecordFailoverStateClearingAttempt is RecordFailoverState that also
+// removes the emergency attempt marker with attemptID from the annotations
+// in the same patch (AttemptClearingRecorder, M22). A marker with another
+// id is left alone. When the stored record already is rec, the patch only
+// removes the marker.
+func (s *annotationFailoverStateRecorder) RecordFailoverStateClearingAttempt(ctx context.Context, rec FailoverRecord, attemptID string) error {
+	if rec.LastFailover.IsZero() || attemptID == "" {
+		return fmt.Errorf("an attempt is cleared only with the record of its failover")
+	}
+	return s.recordFailoverState(ctx, rec, attemptID)
+}
+
+// recordFailoverState is RecordFailoverState; clearAttempt, when set, is the
+// id of the attempt marker the same patch removes.
+func (s *annotationFailoverStateRecorder) recordFailoverState(ctx context.Context, rec FailoverRecord, clearAttempt string) error {
 	clearing := rec.LastFailover.IsZero()
 	if clearing {
 		if rec.LastFailoverTarget != "" {
@@ -300,6 +318,21 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 		}
 		var encoded map[string]string
 		var unstored error // the watermark has no object; the reference is written all the same
+		// The markers left once the attempt clearAttempt is removed: ""
+		// removes the annotation.
+		dropMarker, markersLeft := false, ""
+		if clearAttempt != "" {
+			if as, err := decodeEmergencyAttempts(cur.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation]); err == nil {
+				if left, found := withoutAttempt(as, clearAttempt); found {
+					dropMarker = true
+					if len(left) > 0 {
+						if markersLeft, err = encodeEmergencyAttempts(left); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
 		if !clearing {
 			view, err := s.watermarks.Resolve(ctx, &cur)
 			if err != nil && !errors.Is(err, errFailoverWatermarkUnavailable) {
@@ -312,10 +345,14 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 				stored = FailoverRecord{}
 			}
 			write := mergeFailoverRecord(stored, rec, tieTakesIncoming)
-			if write == stored {
+			if write == stored && !dropMarker {
 				return nil
 			}
-			if !write.inlineWatermark() {
+			if write == stored {
+				// The record is stored already: the patch only removes the
+				// marker.
+				encoded = ownedFailoverAnnotations(cur.GetAnnotations())
+			} else if !write.inlineWatermark() {
 				switch _, err := s.watermarks.Put(ctx, &cur, write); {
 				case errors.Is(err, errFailoverWatermarkTooLarge), errors.Is(err, errFailoverWatermarkConflict):
 					unstored = err
@@ -323,8 +360,10 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 					return err
 				}
 			}
-			if encoded, err = FailoverRecordAnnotations(write); err != nil {
-				return err
+			if write != stored {
+				if encoded, err = FailoverRecordAnnotations(write); err != nil {
+					return err
+				}
 			}
 			if unresolved && write.PromotionGtidExecuted == "" && !stored.IsZero() && stored.sameEvent(write) {
 				// The stored event has a watermark this write does not know
@@ -338,7 +377,7 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 					encoded[v1beta1.FailoverSequenceAnnotation] = raw
 				}
 			}
-			if maps.Equal(encoded, ownedFailoverAnnotations(cur.GetAnnotations())) {
+			if !dropMarker && maps.Equal(encoded, ownedFailoverAnnotations(cur.GetAnnotations())) {
 				// The difference is a watermark the annotations name by
 				// reference.
 				return unstored
@@ -354,6 +393,13 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 		}
 		for k, v := range encoded {
 			ann[k] = v
+		}
+		if dropMarker {
+			if markersLeft == "" {
+				delete(ann, v1beta1.EmergencyPromotionAttemptAnnotation)
+			} else {
+				ann[v1beta1.EmergencyPromotionAttemptAnnotation] = markersLeft
+			}
 		}
 		cur.SetAnnotations(ann)
 		err := s.client.Patch(ctx, &cur, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))

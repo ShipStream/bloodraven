@@ -2420,6 +2420,10 @@ func (tm *TopologyManager) inheritFenceGate(prev *TopologyManager) {
 	if pending {
 		tm.adoptRecordedPromotion(recorded)
 	}
+	// The emergency promotion attempts prev knows, as the same tracked
+	// objects: a marker write or promotion of prev that ends later updates
+	// them here (emergency_attempt.go).
+	tm.inheritAttempts(prev)
 }
 
 // takeFenceGate is inheritFenceGate's hand-over of prev's gate under both
@@ -2811,6 +2815,17 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 	}
 	if !id.probe.ReadOnly {
 		return false, "", nil, nil
+	}
+	// [D2-a3] For the re-assert a peer is proven read-only only with
+	// super_read_only=1 too: read_only=1 alone is a partially cleared
+	// candidate (a lost emergency promotion whose marker is gone) as much
+	// as mysqld's boot state. The lift waits a poll, and the peer is fenced
+	// here, in the safe direction (bounded by lock_wait_timeout): the
+	// follower fence audit does not run while no site is writable, which
+	// is when the re-assert runs.
+	if id.sroKnown && !id.probe.SuperReadOnly {
+		tm.raiseReassertPeerFence(ctx, s.name, sess)
+		return false, "", fmt.Errorf("peer %s reads super_read_only=0: not proven read-only", s.name), nil
 	}
 	if id.identified {
 		pod := tm.observeSQL(s.name, id.probe, start, tm.clock.Now())

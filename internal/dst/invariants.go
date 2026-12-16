@@ -103,6 +103,11 @@ func (r *trialRunner) splitBrainResolvable(truth []SiteTruth) bool {
 
 // checkPoll runs the per-poll invariants.
 func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Event) {
+	// wrap-up P2: the emergency promotion attempt invariants
+	// (emergency_attempt.go; ClearWithoutDurableMarker is checked as each
+	// clear is sent).
+	r.checkAttemptInvariants(p)
+	// end wrap-up P2
 	for _, e := range events {
 		// Fault-injection events are INPUT shape, not observed behavior:
 		// folding them into the signature multiplies the signature space by
@@ -168,13 +173,14 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 			r.promotionRuns = append(r.promotionRuns, pr.runID)
 		}
 		physical = tmEvents(events)
-		if target, _ := promotionTarget(physical, effectiveOutcome); target != "" {
+		// wrap-up P2: an unread clear is armed by armUnreadAttempts.
+		if target, _ := promotionTarget(physical, effectiveOutcome); target != "" && !r.answerUnread(target, p) {
 			r.notePromotionPoll(p)
 			r.promotionActors = append(r.promotionActors, ActorTM)
 			r.promotionRuns = append(r.promotionRuns, "")
 			r.armPromotion(target, r.pollStartAt)
 		}
-	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" {
+	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" && !r.answerUnread(target, p) { // wrap-up P2
 		r.notePromotionPoll(p)
 		// The operator stamped the promotion during this poll, so at or
 		// after the poll's start (a slow binary log rotation may have
@@ -183,6 +189,8 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 		// the record.
 		r.armPromotion(target, r.pollStartAt)
 	}
+
+	r.armUnreadAttempts() // wrap-up P2
 
 	// Promotion detection for physical writable/fencing invariants includes
 	// a grant that applied immediately before the operator died.
