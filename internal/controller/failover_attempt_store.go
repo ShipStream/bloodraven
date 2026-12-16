@@ -463,8 +463,15 @@ func (s *apiAttemptStore) configMapKey() types.NamespacedName {
 
 // readConfigMap reads the attempt ConfigMap uncached: nil when there is
 // none. One with the name that the group does not control is an error
-// (errAttemptStoreConflict): it is neither read nor replaced.
+// (errAttemptStoreConflict): it is neither read nor replaced. The group is
+// read first, as by the annotation store: a store of a group that was
+// deleted (and perhaps created again) holds no marker of the group that
+// exists now, and must not report one durable (errFailoverGroupReplaced,
+// or NotFound).
 func (s *apiAttemptStore) readConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
+	if _, err := s.readGroup(ctx); err != nil {
+		return nil, err
+	}
 	key := s.configMapKey()
 	var cm corev1.ConfigMap
 	if err := s.reader.Get(ctx, key, &cm); err != nil {

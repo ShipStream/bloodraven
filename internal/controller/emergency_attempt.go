@@ -11,6 +11,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/tools/record"
 
 	"github.com/shipstream/bloodraven/api/v1beta1"
@@ -821,6 +822,11 @@ func (tm *TopologyManager) RestoreAttempts(ctx context.Context) error {
 	merged := map[string]*trackedAttempt{}
 	for _, kind := range attemptStoreKinds {
 		as, err := tm.attempt.store.ReadAttempts(ctx, kind)
+		if errors.Is(err, errFailoverGroupReplaced) || apierrors.IsNotFound(err) {
+			// The group is gone or another incarnation: its markers are not
+			// this manager's, and it cannot write any.
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("read the emergency attempt markers (%s): %w", kind, err)
 		}

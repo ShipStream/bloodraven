@@ -117,7 +117,14 @@ func TestInvariant_NeverAutoUnfenceSelfFencedPrimary(t *testing.T) {
 		}},
 		{name: "a peer writable", setup: func(_ *TopologyManager, _, site1 *mockMySQL, _ *clock.FakeClock) {
 			site1.mu.Lock()
-			site1.readOnly = false
+			site1.readOnly, site1.superReadOnly = false, false
+			site1.mu.Unlock()
+		}},
+		// [D2-a3] read_only=1 alone is a partially cleared candidate as
+		// much as a booting replica: not proven read-only.
+		{name: "a peer at read_only=1, super_read_only=0", setup: func(_ *TopologyManager, _, site1 *mockMySQL, _ *clock.FakeClock) {
+			site1.mu.Lock()
+			site1.superReadOnly = false
 			site1.mu.Unlock()
 		}},
 		{name: "a peer ahead", setup: func(_ *TopologyManager, _, site1 *mockMySQL, _ *clock.FakeClock) {
@@ -136,7 +143,7 @@ func TestInvariant_NeverAutoUnfenceSelfFencedPrimary(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			site0 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: gtid, hostname: "mysql-dc1-a"}
-			site1 := &mockMySQL{readOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-8", hostname: "mysql-dc2-a"}
+			site1 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-8", hostname: "mysql-dc2-a"}
 			tm, _, _, clk := newSafetyTestTM(site0, site1)
 			tm.cfg.SidecarFence = gateTiming
 			// The operator restarted: its gate is cold, so the unheard pods
