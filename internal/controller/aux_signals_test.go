@@ -1,0 +1,178 @@
+package controller
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/metrics"
+	"github.com/shipstream/bloodraven/internal/mysql"
+	"github.com/shipstream/bloodraven/internal/sidecar"
+)
+
+// plans/final.md item 1, §1.6 and §1.9: the reconciler's authentication
+// signals (the unauthenticated-pods gauge and Warning, the pod-IP signal),
+// the SNAT fallback to the labelled legacy path, scenario 32's in-memory
+// evidence, and the settle that needs accepted reports.
+
+// recordedEvents drains a fixture's recorder.
+func (f *settleFixture) recordedEvents() []string {
+	var out []string
+	for {
+		select {
+		case e := <-f.rec.Events:
+			out = append(out, e)
+		default:
+			return out
+		}
+	}
+}
+
+// hasEvent reports whether events hold a Warning with reason.
+func hasEvent(events []string, reason string) bool {
+	for _, e := range events {
+		if strings.HasPrefix(e, "Warning "+reason+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+// natReport is an accepted report of pod that arrived from an address that
+// is no pod's (SNAT, a mesh, a proxy).
+func (f *settleFixture) natReport(site, pod string) {
+	f.tm.AnswerActiveSiteFrom(&sidecar.SidecarReport{Site: site, Pod: pod, Protocol: sidecar.FenceProtocol,
+		ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly},
+		LeaseTimeoutMs: (20 * time.Second).Milliseconds(), CheckIntervalMs: (5 * time.Second).Milliseconds(), PeerCount: 1},
+		AuxRequest{Remote: "100.64.0.1", Accepted: true})
+}
+
+// A running pod whose sidecar mounts the token but has sent no accepted
+// report for longer than the grace raises SidecarReportsUnauthenticated
+// with the latest rejection, and counts in the gauge; an accepted report
+// clears both.
+func TestAuxSignals_UnauthenticatedPod(t *testing.T) {
+	f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
+	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+	f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+	f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+	r := &sidecar.SidecarReport{Site: "dc2", Pod: "mysql-lion-dc2-a", Protocol: sidecar.FenceProtocol,
+		Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}}
+	f.tm.AnswerActiveSiteFrom(r, AuxRequest{Remote: "10.244.2.5", RemotePod: "mysql-lion-dc2-a", Reason: sidecar.RejectWrongAudience})
+	f.maintain()
+	gauge := metrics.FenceGateUnauthenticatedPods.WithLabelValues(f.fg.Namespace, f.fg.Name)
+	if got := testutil.ToFloat64(gauge); got != 1 {
+		t.Fatalf("unauthenticated pods gauge %v, want 1", got)
+	}
+	events := f.recordedEvents()
+	if !hasEvent(events, v1beta1.EventSidecarReportsUnauthenticated) {
+		t.Fatalf("events %q, want %s", events, v1beta1.EventSidecarReportsUnauthenticated)
+	}
+	for _, e := range events {
+		if strings.Contains(e, v1beta1.EventSidecarReportsUnauthenticated) && (!strings.Contains(e, "mysql-lion-dc2-a") || !strings.Contains(e, sidecar.RejectWrongAudience)) {
+			t.Fatalf("event %q does not name the pod and its rejection", e)
+		}
+	}
+	// Rate-limited: the next pass raises nothing new.
+	f.maintain()
+	if events := f.recordedEvents(); hasEvent(events, v1beta1.EventSidecarReportsUnauthenticated) {
+		t.Fatalf("the Warning was raised again within the hour: %q", events)
+	}
+	f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
+	f.maintain()
+	if got := testutil.ToFloat64(gauge); got != 0 {
+		t.Fatalf("unauthenticated pods gauge %v after an accepted report, want 0", got)
+	}
+}
+
+// D1-a3: when nearly every accepted report arrives from an address that is
+// not its pod's IP, the pod-IP signal is unavailable: the gauge reads 0 and
+// SidecarPodIPSignalUnavailable is raised. A pod with no accepted report
+// whose rejected reports come through the same address is then legacy
+// evidence, and the gate takes the labelled legacy path.
+func TestAuxSignals_PodIPSignalUnavailable(t *testing.T) {
+	f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
+	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+	f.pod("dc2", "mysql-lion-dc2-b", f.hash("dc2"), 20*time.Second, "")
+	for i := 0; i < remoteMatchMinSamples; i++ {
+		f.natReport("dc1", "mysql-lion-dc1-a")
+	}
+	if f.tm.FenceGateView().PodIPSignalAvailable {
+		t.Fatal("the pod-IP signal stayed available")
+	}
+	// An authentication fault: dc2's new pod, heard over SQL, has no
+	// accepted report, and its rejected ones come through the NAT.
+	now := f.tm.clock.Now()
+	f.tm.observeSQL("dc2", mysql.IdentityProbe{ReadOnly: true, SuperReadOnly: true, Hostname: "mysql-lion-dc2-b"}, now, now)
+	f.tm.AnswerActiveSiteFrom(&sidecar.SidecarReport{Site: "dc2", Pod: "mysql-lion-dc2-b", Protocol: sidecar.FenceProtocol,
+		Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}}, AuxRequest{Remote: "100.64.0.1", Reason: sidecar.RejectUnverifiable})
+	f.maintain()
+	if got := testutil.ToFloat64(metrics.AuxPodIPSignalAvailable.WithLabelValues(f.fg.Namespace, f.fg.Name)); got != 0 {
+		t.Fatalf("pod-IP signal gauge %v, want 0", got)
+	}
+	if events := f.recordedEvents(); !hasEvent(events, v1beta1.EventSidecarPodIPSignalUnavailable) {
+		t.Fatalf("events %q, want %s", events, v1beta1.EventSidecarPodIPSignalUnavailable)
+	}
+	if !f.tm.legacyPossible() {
+		t.Fatal("a pod without the pod-IP signal and no accepted report did not put the gate on the legacy path")
+	}
+}
+
+// Scenario 32's condition: with status writes refused, a pod without the
+// aux token projection appears; the durable record cannot change, but the
+// reconciler's in-memory evidence puts the next failover on the labelled
+// legacy path.
+func TestSidecarTimingCeiling_StatusDeniedLegacyPodTakesTheLabelledPath(t *testing.T) {
+	f := newSettleFixtureStatus(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"), true)
+	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+	f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+	old := withoutAuxToken(groupPod(f.fg, "dc1", "mysql-lion-dc1-old", f.hash("dc1"), 20*time.Second, 5*time.Second, time.Now()))
+	if err := f.c.Create(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+	f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
+	pollN(f.tm, 2)
+	f.maintain()
+	if f.record().LegacyPossible {
+		t.Fatal("the record changed although status writes are refused")
+	}
+	if !f.tm.legacyPossible() {
+		t.Fatal("the in-memory evidence did not reach the gate")
+	}
+	f.tm.publishDemotion([]string{"dc1"}, "dc2")
+	token := currentToken(t, f.tm)
+	for _, pod := range []string{oldPod, "mysql-lion-dc1-a"} {
+		podReport{site: "dc1", pod: pod, state: sidecar.FenceStateAbsent, terminating: true, token: token}.ask(f.tm)
+	}
+	if p := f.tm.oldPrimaryFenceProof("dc1"); !p.proven || p.path != legacyPathEarly {
+		t.Fatalf("proof %+v, want the labelled early legacy path", p)
+	}
+}
+
+// settleOf needs every live pod's own accepted report: unaccepted reports,
+// even from the pods' own IPs, keep legacyPossible standing.
+func TestSidecarTimingCeiling_UnacceptedReportsDoNotSettle(t *testing.T) {
+	f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, true, "dc1", "dc2"))
+	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+	f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+	for _, p := range []struct{ site, pod, ip string }{{"dc1", "mysql-lion-dc1-a", "10.244.1.5"}, {"dc2", "mysql-lion-dc2-a", "10.244.2.5"}} {
+		f.tm.AnswerActiveSiteFrom(&sidecar.SidecarReport{Site: p.site, Pod: p.pod, Protocol: sidecar.FenceProtocol,
+			ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly},
+			LeaseTimeoutMs: (20 * time.Second).Milliseconds(), CheckIntervalMs: (5 * time.Second).Milliseconds(), PeerCount: 1},
+			AuxRequest{Remote: p.ip, RemotePod: p.pod, Reason: sidecar.RejectUnverifiable})
+	}
+	f.maintain()
+	if rec := f.record(); !rec.LegacyPossible || rec.SettledSpecHash != "" {
+		t.Fatalf("record %+v settled on unaccepted reports", rec)
+	}
+	f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+	f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
+	f.maintain()
+	if rec := f.record(); rec.LegacyPossible {
+		t.Fatalf("record %+v did not settle on accepted reports", rec)
+	}
+}

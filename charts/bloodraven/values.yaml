@@ -236,16 +236,31 @@ auxiliary:
     # Its certificate SAN must cover the auxiliary Service FQDN and its issuer
     # must be trusted by every encrypted group's spec.tls Secret ca.crt.
     existingSecret: ""
+  networkPolicy:
+    # -- Restrict ingress to the auxiliary endpoint (pod port 8082) to the
+    # managed MySQL pods of every namespace (their sidecars' /active-site
+    # reports and /pitr-cutoff) plus additionalIngress. Metrics (8080) and
+    # probes (8081) stay open, and so does the escrow TLS port unless
+    # deployAPI.networkPolicy governs it. Needs a CNI that enforces
+    # NetworkPolicy.
+    enabled: false
+    # -- Additional ingress rules for the auxiliary policy: dashboards,
+    # bloodraven-doctor, and other consumers of /status and /ws/status.
+    # Rules are additive; an unrestricted rule undoes the policy.
+    additionalIngress: []
   service:
     # -- Create a Service for the auxiliary HTTP/WebSocket endpoint.
-    # This endpoint exposes /status, /active-site, /pitr-cutoff, and
-    # /ws/status. It currently has NO authentication or authorization
-    # (see AUDIT H2); anything on the pod network can read failover-group
-    # state for arbitrary namespaces and open unbounded WebSockets.
+    # This endpoint exposes /active-site, /status, /pitr-cutoff, and
+    # /ws/status. Sidecar reports to /active-site are authenticated with
+    # each pod's projected ServiceAccount token (audience bloodraven-aux),
+    # so a report from anything else carries no weight in a failover; every
+    # caller still gets the answer. /status, /ws/status and /pitr-cutoff
+    # are unauthenticated reads: anything on the pod network can read
+    # failover-group state for arbitrary namespaces (see AUDIT H2).
     # The sidecar self-fencing monitor and PITR retention sweeper need this
     # endpoint unless every MysqlFailoverGroup sets spec.sidecar.operatorEndpoint
-    # to a reachable alternative. Pair with a NetworkPolicy that limits ingress
-    # to sidecars, dashboards, and observability namespaces that require it.
+    # to a reachable alternative. auxiliary.networkPolicy limits ingress to
+    # the managed MySQL pods and the consumers you list.
     enabled: true
     # -- Stable auxiliary Service name. The operator passes this Service FQDN
     # to sidecars as BLOODRAVEN_ADDRESS by default; changing it requires a

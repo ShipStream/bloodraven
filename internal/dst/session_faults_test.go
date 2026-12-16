@@ -25,9 +25,11 @@ func TestGenerateTrial_SessionFaultsOnlyAdd(t *testing.T) {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
-			if isSidecarRotationOp(op) {
+			if isSidecarRotationOp(op) || isAuxAuthOp(op) {
 				// Drawn from a stream of their own, after the session
 				// faults existed (TestGenerateTrial_SidecarRotationFaultsOnlyAdd).
+				// wrap-up P1: a stream of its own, drawn later
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
 				continue
 			}
 			if op.Kind == OpBreakPinnedSession {

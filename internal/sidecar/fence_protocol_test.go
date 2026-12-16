@@ -119,7 +119,7 @@ func (r *fenceRig) tick() {
 }
 
 func activeIs(site string) *ActiveSiteAnswer {
-	return &ActiveSiteAnswer{ActiveSite: site, Protocol: FenceProtocol}
+	return &ActiveSiteAnswer{ActiveSite: site, Protocol: FenceProtocol, Accepted: true}
 }
 
 func peerView(activeSite, demote string, ageMs int64) *TopologySnapshot {
@@ -249,7 +249,7 @@ func TestFencingRelayedDemotionFencesAtOnce(t *testing.T) {
 // A direct answer that demotes this site fences it in the same tick.
 func TestFencingDirectDemotionFences(t *testing.T) {
 	rig := newFenceRig(t)
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol, Accepted: true})
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()
 	if !rig.db.superReadOnly {
@@ -292,7 +292,7 @@ func TestSafetyNet_StaysFencedWhileDemoted(t *testing.T) {
 	rig := newFenceRig(t)
 	rig.db.readOnly, rig.db.superReadOnly = true, true
 	rig.fm.WithSafetyNet(rig.db).ArmSafetyNet()
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol, Accepted: true})
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()
 	if rig.db.clears != 0 || !rig.db.superReadOnly {
@@ -324,7 +324,7 @@ func TestWatchdogKillsAHungWritableMySQLThatMustFence(t *testing.T) {
 	rig.tick() // writable, observed
 
 	rig.db.down = true // hung: every call times out
-	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol, Accepted: true})
 	rig.tick()
 	rig.fm.WatchdogCheck(context.Background())
 	if killer.calls != 1 {
@@ -403,7 +403,7 @@ func TestWatchdogReportsAFailedFenceWithoutAKiller(t *testing.T) {
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()
 	rig.db.down = true
-	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad"}}, Protocol: FenceProtocol, Accepted: true})
 	rig.tick()
 	rig.fm.WatchdogCheck(context.Background())
 	if got := rig.fm.Report().Fence.State; got != FenceStateFailed {
@@ -455,7 +455,7 @@ func TestFencingReportsToTheOperator(t *testing.T) {
 
 func TestPeerPingRelaysADemotionWithoutAnActiveSite(t *testing.T) {
 	rig := newFenceRig(t)
-	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx"}}, Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx"}}, Protocol: FenceProtocol, Accepted: true})
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()
 	ping := rig.fm.PeerPing()

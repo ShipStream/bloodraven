@@ -785,6 +785,7 @@ func DeleteFenceGateGauges(fg string) {
 func DeleteFenceGateGroup(fg string) {
 	DeleteFenceGateGauges(fg)
 	FenceGateLegacyPromotionsTotal.DeletePartialMatch(prometheus.Labels{"fg": fg})
+	deleteAuxAuthFenceGateGroup(fg)
 }
 
 // DeleteKeyringSiteMetrics removes every gauge series for a site that is
@@ -803,6 +804,7 @@ func DeleteKeyringSiteMetrics(namespace, group, site string) {
 // Register registers all metrics with the given registerer.
 func Register(reg prometheus.Registerer) {
 	registerFollowerKeyMetrics(reg)
+	registerAuxAuthMetrics(reg)
 	reg.MustRegister(PollLatency, StateTransitions, TaintOperations, WSClientCount, DNSFlipCount, FailoversTotal, FailoverCatchUpRefusalsTotal,
 		PlannedFailoversTotal, PlannedFailoverDurationSeconds, PlannedFailoverLagWaitSeconds,
 		PlannedFailoverOutcomesTotal, PlannedFailoverAdmissionWaitSeconds, PlannedFailoverWritePauseSeconds,

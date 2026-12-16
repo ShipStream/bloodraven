@@ -98,6 +98,8 @@ var releaseScenarios = map[string]bool{
 	"73-paced-rollout-bad-build-halt": true, // a bad release halts at the first group; a good one rolls one group at a time
 	// operator outage with the only peer's sidecar down (#391)
 	"84-operator-outage-self-fenced-primary-reasserted": true, // a self-fenced lone primary is re-asserted when the operator returns
+	// authenticated /active-site reports (wrap-up P1)
+	"85-forged-aux-reports-rejected": true, // forged and mis-bound reports rejected; no failover from them, s01 RTO under a flood
 }
 
 // Profiles returns the list of valid profile names for CLI help and

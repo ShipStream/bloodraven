@@ -9,10 +9,11 @@ import (
 	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
-// scheduleGoldenBeforeSidecarRotationFaults is scheduleGolden before the
-// long master key rotations (sidecarRotation, sidecarRotationHeal) were
-// added.
-const scheduleGoldenBeforeSidecarRotationFaults = "a33dd1c0bffc116570771503033eb5632dfc143d185ea77b4edbe20a7612ea6f"
+// scheduleGoldenBeforeSidecarRotationFaults is scheduleGolden without the
+// long master key rotations (sidecarRotation, sidecarRotationHeal): every
+// other stream of the wrap-up PR included, so removing this one stream must
+// give it back.
+const scheduleGoldenBeforeSidecarRotationFaults = "73c81b41385caa9c960abe23591f3fb181186b54358d98280537242422a91542"
 
 // The long rotations come from a PRNG stream of their own: with them taken
 // out, every seed's schedule is what it was before they existed.

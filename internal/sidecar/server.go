@@ -30,6 +30,9 @@ type Server struct {
 	// safetyNetFence is the outcome of the last RunSafetyNet's initial
 	// fence.
 	safetyNetFence mysql.FenceOutcome
+	// startupClient is the startup safety net's operator client when no
+	// monitor was attached yet: /status reports its acceptance record.
+	startupClient atomic.Pointer[operatorClient]
 }
 
 // NewServer creates a new sidecar HTTP server.
@@ -216,7 +219,31 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	status.RotationInFlight = s.fencing != nil && s.fencing.RotationInFlight()
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(status)
+	json.NewEncoder(w).Encode(sidecarStatusResponse{StatusInfo: status, OperatorReport: s.operatorReport()})
+}
+
+// sidecarStatusResponse is the /status body: MySQL's status and what the
+// operator last said about this sidecar's reports.
+type sidecarStatusResponse struct {
+	*StatusInfo
+	// OperatorReport is whether the operator accepted this sidecar's
+	// latest /active-site report, why not, and since when; absent before
+	// the first answer of an operator that authenticates reports.
+	OperatorReport *OperatorReportStatus `json:"operatorReport,omitempty"`
+}
+
+// operatorReport is the fencing monitor's, or the startup client's before
+// the monitor is attached.
+func (s *Server) operatorReport() *OperatorReportStatus {
+	if s.fencing != nil {
+		if r := s.fencing.OperatorReport(); r != nil {
+			return r
+		}
+	}
+	if c := s.startupClient.Load(); c != nil {
+		return c.reportStatus()
+	}
+	return nil
 }
 
 // handlePeerPing answers a peer's liveness check. With a fencing monitor
@@ -415,6 +442,9 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 			Demotes:    answer.Demotes,
 			Protocol:   answer.Protocol,
 			ObservedAt: time.Now(),
+			// A relay of an unaccepted answer that names no pod renews no
+			// lease (relayRenewsLease).
+			Unaccounted: !answer.ReportAccepted(),
 		})
 	}
 
@@ -450,6 +480,16 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	if pod := reportedPod(cfg); !PodMatches(answer.ActivePod, pod) {
 		s.logger.Info("safety net: the operator names another pod of this site active, staying fenced",
 			"site", cfg.MySite, "activePod", answer.ActivePod)
+		return true
+	}
+
+	// The operator recorded nothing from a report it did not accept, so it
+	// does not account for a clear this answer would start (its safety-net
+	// clear bound): an unaccepted answer never clears the fence. A lone
+	// primary left fenced is lifted by the operator's re-assert.
+	if !answer.ReportAccepted() {
+		s.logger.Info("safety net: the operator did not accept this sidecar's report; staying fenced",
+			"site", cfg.MySite, "reason", answer.RejectReason)
 		return true
 	}
 
@@ -500,6 +540,25 @@ func (s *Server) startupTiming(cfg *Config) FenceTiming {
 // when an answer it served can no longer start a clear.
 const StartupRequestTimeout = 2 * time.Second
 
+// startupOperatorClient is the operator client of the startup request: one
+// with its own transport that shares the fencing monitor's token file and
+// acceptance record, or one of its own without a monitor. Never
+// http.DefaultClient: the request carries the aux token, which must not
+// follow a redirect.
+func (s *Server) startupOperatorClient() *operatorClient {
+	if s.fencing != nil {
+		return s.fencing.opClient.withOwnTransport()
+	}
+	if c := s.startupClient.Load(); c != nil {
+		return c
+	}
+	c := newOperatorClient(nil, auxTokenFile(), s.logger, nil)
+	if !s.startupClient.CompareAndSwap(nil, c) {
+		return s.startupClient.Load()
+	}
+	return c
+}
+
 func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAnswer, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, StartupRequestTimeout)
 	defer cancel()
@@ -514,7 +573,8 @@ func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAn
 		return ActiveSiteAnswer{}, fmt.Errorf("create request: %w", err)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	client := s.startupOperatorClient()
+	resp, err := client.do(req)
 	if err != nil {
 		return ActiveSiteAnswer{}, fmt.Errorf("request operator: %w", err)
 	}
@@ -526,6 +586,7 @@ func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAn
 		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 			return ActiveSiteAnswer{}, fmt.Errorf("decode response: %w", err)
 		}
+		client.noteAnswer(result, cfg.BloodravenAddress)
 		return result, nil
 	case http.StatusServiceUnavailable:
 		return ActiveSiteAnswer{}, fmt.Errorf("operator not ready (503)")

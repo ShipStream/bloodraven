@@ -150,7 +150,7 @@ func (r *trialRunner) reportTermination(l *lingeringPod) bool {
 	}
 	// A stopped manager answers nothing (the handler's 503): not an
 	// acknowledgement.
-	a, ok := r.tm.AnswerActiveSite(&sidecar.SidecarReport{
+	a, ok := r.answerAux(&sidecar.SidecarReport{
 		Site:        l.site,
 		Protocol:    sidecar.FenceProtocol,
 		Fence:       sidecar.FenceReport{State: sidecar.FenceStateAbsent},
@@ -293,7 +293,7 @@ func (r *trialRunner) tickGhosts() {
 		if g.token != "" {
 			report.Fence.State, report.DemoteToken = sidecar.FenceStateFenced, g.token
 		}
-		a, ok := r.tm.AnswerActiveSite(report)
+		a, ok := r.answerAux(report)
 		if !ok {
 			// A stopped manager's 503: the ghost learns nothing.
 			continue

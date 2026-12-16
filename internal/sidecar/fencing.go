@@ -268,6 +268,11 @@ type FencingMonitor struct {
 	logger     *slog.Logger
 	httpClient *http.Client
 	clock      clock.Clock
+	// opClient is the client of every request to the operator's
+	// /active-site (the tick's, the operator watch's and the startup safety
+	// net's): it carries the aux token and follows no redirect. httpClient
+	// serves the peers and never carries the token.
+	opClient *operatorClient
 
 	// Topology-aware fields. Populated by WithTopology; zero values
 	// disable rules 1 to 3 above. mySite/namespace/group are the identity
@@ -288,6 +293,12 @@ type FencingMonitor struct {
 	operatorActiveSite string
 	operatorActivePod  string
 	operatorDemotes    []Demotion
+	// operatorAccepted: this tick's answer accepted the report it replies
+	// to (ActiveSiteAnswer.ReportAccepted). The deferred safety net clears
+	// the fence only on such an answer: the operator accounts for a clear
+	// it let start (its safety-net clear bound) only from a report it
+	// recorded.
+	operatorAccepted bool
 	// operatorAnswerSeq and operatorAnswerAt are the request sequence
 	// number and the time of this tick's applied answer: resetView restores
 	// a demotion from it only while no newer view replaced it (Sol-3).
@@ -479,6 +490,7 @@ func NewFencingMonitorFull(
 		logger:         logger,
 		clock:          clk,
 		httpClient:     httpClient,
+		opClient:       newOperatorClient(httpClient, auxTokenFile(), logger, clk.Now),
 		lastPeerOK:     make(map[string]time.Time, len(cleaned)),
 		peers:          peers,
 		// Before the first /active-site request nothing says the operator
@@ -489,6 +501,21 @@ func NewFencingMonitorFull(
 		wdWake:            make(chan struct{}, 1),
 		watchWake:         make(chan struct{}, 1),
 	}
+}
+
+// WithAuxTokenFile sets the file the aux token is read from on each operator
+// request (BLOODRAVEN_AUX_TOKEN_FILE by default). For tests. Call before
+// Run. Returns the receiver for chaining.
+func (f *FencingMonitor) WithAuxTokenFile(path string) *FencingMonitor {
+	f.opClient.tokenFile = path
+	return f
+}
+
+// OperatorReport is what the operator last said about this sidecar's
+// reports (/status operatorReport); nil before the first answer of an
+// operator that authenticates them.
+func (f *FencingMonitor) OperatorReport() *OperatorReportStatus {
+	return f.opClient.reportStatus()
 }
 
 // WithPod sets the pod name this sidecar reports to the operator and its
@@ -839,6 +866,7 @@ func (f *FencingMonitor) Check(ctx context.Context) {
 	f.operatorActiveSite = ""
 	f.operatorActivePod = ""
 	f.operatorDemotes = nil
+	f.operatorAccepted = false
 	f.operatorAnswerSeq, f.operatorAnswerAt = 0, time.Time{}
 	if f.operatorLease() {
 		// The /active-site answer is the operator contact rule 3 counts;
@@ -991,7 +1019,7 @@ func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent t
 	}
 	view.ObservedAt = observed
 
-	if f.operatorLease() && view.Protocol >= FenceProtocolLease && f.renewsLease(view.ActiveSite, view.ActivePod, view.Demotes, false) {
+	if f.operatorLease() && view.Protocol >= FenceProtocolLease && f.relayRenewsLease(view) {
 		f.mu.Lock()
 		if observed.After(f.lastBloodravenOK) {
 			f.lastBloodravenOK = observed
@@ -1040,6 +1068,34 @@ func (f *FencingMonitor) renewsLease(activeSite, activePod string, demotes []Dem
 		return direct
 	}
 	return activeSite == f.mySite && PodMatches(activePod, f.pod)
+}
+
+// relayRenewsLease reports whether a relayed operator view renews this
+// sidecar's lease: renewsLease, and, for a view of an answer the operator
+// did not accept (TopologySnapshot.Unaccounted), only when it names this
+// pod. The operator accounts for a relayed renewal of every pod of a site
+// (the unheard-pod bound) only from an answer to a request it accepted.
+func (f *FencingMonitor) relayRenewsLease(view TopologySnapshot) bool {
+	if !f.renewsLease(view.ActiveSite, view.ActivePod, view.Demotes, false) {
+		return false
+	}
+	return !view.Unaccounted || (view.ActivePod != "" && view.ActivePod == f.pod)
+}
+
+// answerRenewsLease reports whether a direct operator answer renews this
+// sidecar's lease: renewsLease, and, for an answer to a report the
+// operator did not accept, only when it names this site and this pod
+// (plans/final.md §1.6). The operator counts every answer that names a pod
+// as that pod's renewal, whoever asked; an answer that names no pod it
+// counts for the asking pod only when it recorded the request.
+func (f *FencingMonitor) answerRenewsLease(a ActiveSiteAnswer) bool {
+	if !f.renewsLease(a.ActiveSite, a.ActivePod, a.Demotes, true) {
+		return false
+	}
+	if a.ReportAccepted() {
+		return true
+	}
+	return a.ActiveSite == f.mySite && f.pod != "" && a.ActivePod == f.pod
 }
 
 // Report is what this sidecar tells the operator with each /active-site
@@ -1188,8 +1244,9 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	f.operatorActiveSite = answer.ActiveSite
 	f.operatorActivePod = answer.ActivePod
 	f.operatorDemotes = answer.Demotes
+	f.operatorAccepted = answer.ReportAccepted()
 	f.operatorAnswerSeq, f.operatorAnswerAt = sent.seq, now
-	if f.renewsLease(answer.ActiveSite, answer.ActivePod, answer.Demotes, true) {
+	if f.answerRenewsLease(answer) {
 		f.mu.Lock()
 		f.lastBloodravenOK = now
 		f.mu.Unlock()
@@ -1218,7 +1275,7 @@ func (f *FencingMonitor) queryOperator(ctx context.Context) (ActiveSiteAnswer, s
 	}
 	s.sent = true
 
-	resp, err := f.httpClient.Do(req)
+	resp, err := f.opClient.do(req)
 	if err != nil {
 		f.logger.Debug("fencing: operator /active-site unreachable", "error", err)
 		return ActiveSiteAnswer{}, s, false
@@ -1241,6 +1298,7 @@ func (f *FencingMonitor) queryOperator(ctx context.Context) (ActiveSiteAnswer, s
 		f.logger.Warn("fencing: decode /active-site response", "error", err)
 		return ActiveSiteAnswer{}, s, false
 	}
+	f.opClient.noteAnswer(body, f.bloodravenAddr)
 	return body, s, true
 }
 
@@ -2125,6 +2183,19 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 
 	_, demoted := demotionOf(f.operatorDemotes, f.mySite)
 	confirmsSite := f.operatorAnswered && f.operatorActiveSite == f.mySite && !demoted
+	if confirmsSite && !f.operatorAccepted {
+		// The operator did not record the report this answer replies to,
+		// so it does not account for a clear the answer would start: an
+		// unaccepted answer never clears a fence (plans/final.md §1.6). A
+		// lone primary left fenced is lifted by the operator's re-assert.
+		reason := ""
+		if st := f.OperatorReport(); st != nil {
+			reason = st.RejectReason
+		}
+		f.logger.Info("safety net: the operator did not accept this sidecar's report; staying fenced",
+			"site", f.mySite, "reason", reason)
+		confirmsSite = false
+	}
 	if confirmsSite && !PodMatches(f.operatorActivePod, f.pod) {
 		// The operator names this site and another pod of it: this one
 		// stays fenced, as the rules below require.

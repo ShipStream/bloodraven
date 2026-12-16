@@ -15,16 +15,17 @@ import (
 // pins that adding them, or any later actor-stream change, leaves every
 // existing seed's fault schedule byte-identical. A deliberate change to the
 // fault generator updates it knowingly. It last changed when the long
-// master key rotations (sidecarRotation, sidecarRotationHeal) were added;
-// before that, when the pinned-session break (breakPinnedSession, #394
-// V2) was added; before that, when the ghost pod's RelayRenewed variant (issue #394 item 6) drew
+// master key rotations (sidecarRotation, sidecarRotationHeal) and the
+// authentication faults (authOutage, authHeal, forgeReports) were added in
+// the wrap-up PR; before that, when the pinned-session break
+// (breakPinnedSession, #394 V2) was added; before that, when the ghost pod's RelayRenewed variant (issue #394 item 6) drew
 // its asymmetric phase (k) last in the ghost's own draws, and the follower
 // key ops (rotateKeyring, unfenceFollower, issue #393) were added; and
 // before that, when the pod faults (terminatePod, ghostPod, issue #389)
 // were added. Like the own-loss evidence faults, the binary log rotation
 // faults and the data-directory regress before them, they come from a
 // stream of their own and only add ops, which the OnlyAdd tests pin.
-const scheduleGolden = "e5b85c59ddebcf5593c01bef69ae2f50601d5180f01a6fac90feb1eeb524be57"
+const scheduleGolden = "38926dbd8978f7d657008ba00d5107da8608a283a5519681c5a3ceaf03a6d719"
 
 // scheduleGoldenBeforeFlushFaults is the same hash at the commit before the
 // planned-failover actors and the rotation faults existed. The rotation
@@ -43,6 +44,11 @@ func TestGenerateTrial_FlushFaultsOnlyAdd(t *testing.T) {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
+			if isAuxAuthOp(op) {
+				// wrap-up P1: a stream of its own, drawn later
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
+				continue
+			}
 			if op.Kind == OpRecloneWait {
 				kinds[op.Kind]++
 				if op.At < tr.WarmupPolls || op.At >= tr.HealAt || op.N < 5 || op.N > 34 || op.K < 0 || op.K > 3 {

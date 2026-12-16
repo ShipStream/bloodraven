@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/auxauth"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
@@ -420,10 +421,20 @@ func otherSites(fg *v1beta1.MysqlFailoverGroup, site string) []string {
 }
 
 // templateMatchesSpec reports whether a sidecar template of site runs the
-// spec's timing and pings every other site.
+// spec's timing, pings every other site, and mounts the aux token its
+// reports are authenticated with.
 func templateMatchesSpec(fg *v1beta1.MysqlFailoverGroup, site string, spec *corev1.PodSpec) bool {
 	t, ok := sidecarTemplateOf(fg, spec)
-	return ok && t.timing == sidecarFenceTiming(fg) && slices.Equal(t.peers, otherSites(fg, site))
+	return ok && t.timing == sidecarFenceTiming(fg) && slices.Equal(t.peers, otherSites(fg, site)) && sidecarHasAuxToken(spec)
+}
+
+// sidecarHasAuxToken reports whether a pod spec's sidecar container
+// mounts the projected aux token (auxauth.SidecarMountsAuxToken, the rule
+// the operator's verifier binds a report with). A pod without it runs a
+// template from before authenticated reports: its sidecar may be a legacy
+// one, and cannot send an accepted report (legacyEvidence clause a).
+func sidecarHasAuxToken(spec *corev1.PodSpec) bool {
+	return auxauth.SidecarMountsAuxToken(spec)
 }
 
 // timingAtMost reports whether t is set and no part of it exceeds limit.
@@ -453,13 +464,13 @@ type ceilingSettle struct {
 //     and none belongs to a site outside the spec;
 //   - each of those pods runs its site's current spec hash and its own
 //     sidecar env matches the spec;
-//   - each of them reported fence protocol 3 or later itself within the
-//     gate's window, with a timing no longer than the spec's; every other
-//     pod the gate heard within the window (one that left, or one the API
-//     no longer lists) did too, or ages out of the window first; no pod
-//     the gate tracks reported a longer timing; and no pod of the group
-//     asked without a report at a sidecar's cadence within the window (a
-//     legacy sidecar, anonymousLegacy).
+//   - each of them sent an accepted report of fence protocol 3 or later
+//     itself within the gate's window, with a timing no longer than the
+//     spec's; every other pod the gate heard within the window (one that
+//     left, or one the API no longer lists) did too, or ages out of the
+//     window first; no pod the gate tracks reported a longer timing; and
+//     no pod of the group asked without a report at a sidecar's cadence
+//     within the window (a legacy sidecar, legacyCadence).
 func settleOf(fg *v1beta1.MysqlFailoverGroup, obs ceilingObservation) ceilingSettle {
 	if !obs.running {
 		return ceilingSettle{}
@@ -506,7 +517,7 @@ func settleOf(fg *v1beta1.MysqlFailoverGroup, obs ceilingObservation) ceilingSet
 			waiting = true
 		}
 	}
-	if anonymousLegacy(obs) || (obs.gate.Reported != (sidecar.FenceTiming{}) && !timingAtMost(obs.gate.Reported, specT)) {
+	if legacyCadence(obs) || (obs.gate.Reported != (sidecar.FenceTiming{}) && !timingAtMost(obs.gate.Reported, specT)) {
 		waiting = true
 	}
 	if waiting {
@@ -515,30 +526,24 @@ func settleOf(fg *v1beta1.MysqlFailoverGroup, obs ceilingObservation) ceilingSet
 	return ceilingSettle{settled: true, hash: groupSpecHash(siteHashes)}
 }
 
-// anonymousLegacy reports whether requests without a report are evidence of
-// a legacy sidecar of the group (N3): some client asked at a sidecar's
-// cadence within the gate's window (FenceGateView.AnonymousCadence), from
-// the IP address of a pod of the group, or from an address the gate does
-// not know. A one-off request by hand (a runbook's curl), or requests from
-// a client that is not a pod of the group (a monitoring job), are not: they
-// turn the gate's pod proof off for the window, in memory, and nothing
-// else.
-func anonymousLegacy(obs ceilingObservation) bool {
-	if len(obs.gate.AnonymousCadence) == 0 {
+// legacyCadence reports whether requests without a report are evidence of
+// a legacy sidecar of the group (legacyEvidence clause b): a pod the API
+// lists sent them from its own IP at a sidecar's cadence within the gate's
+// window (FenceGateView.LegacyCadencePods). A request by hand (a runbook's
+// curl), or requests from any client that is not a pod of the group (a
+// monitoring job), are recorded nowhere.
+func legacyCadence(obs ceilingObservation) bool {
+	if len(obs.gate.LegacyCadencePods) == 0 {
 		return false
 	}
-	ips := map[string]bool{}
+	listed := map[string]bool{}
 	for i := range obs.pods {
-		p := &obs.pods[i]
-		if p.Status.PodIP != "" {
-			ips[p.Status.PodIP] = true
-		}
-		for _, ip := range p.Status.PodIPs {
-			ips[ip.IP] = true
+		if !podTerminal(&obs.pods[i]) {
+			listed[obs.pods[i].Name] = true
 		}
 	}
-	for _, remote := range obs.gate.AnonymousCadence {
-		if remote == "" || ips[remote] {
+	for _, pod := range obs.gate.LegacyCadencePods {
+		if listed[pod] {
 			return true
 		}
 	}
@@ -546,20 +551,34 @@ func anonymousLegacy(obs ceilingObservation) bool {
 }
 
 // legacyEvidence reports positive evidence that a pod of the group runs a
-// sidecar without the operator lease (V4): requests with no report at all
-// at a sidecar's cadence from a pod of the group (anonymousLegacy), or a
-// running pod whose sidecar container runs, that the gate heard of within
-// the window (over SQL or a peer's relay) but that never sent a protocol 3
-// report of its own (Sol-8: not even one that has aged out of the window
-// since), for longer than grace since both the pod started and the gate
-// began listening. A pod the gate never
-// heard is no evidence: silence (a pod on a lost node, an evicted pod) says
-// nothing about the sidecar it runs.
+// sidecar without the operator lease (V4, M2, M13), by any of:
+//
+//   - (a) a listed pod that is not terminal whose sidecar container lacks
+//     the aux token projection (a template from before authenticated
+//     reports), at once: it may run a legacy sidecar, and cannot send an
+//     accepted report;
+//   - (b) requests with no report at all at a sidecar's cadence from a
+//     listed pod's own IP (legacyCadence);
+//   - (c) a running pod whose sidecar container runs, that the gate heard
+//     of within the window (over SQL or a peer's relay) but that never
+//     sent an accepted protocol 3 report of its own (Sol-8: not even one
+//     that has aged out of the window since) and was not marked
+//     unverifiedModern within the window (D1-B: an unaccepted protocol 3
+//     report from its own IP), for longer than grace since both the pod
+//     started and the gate began listening. A pod the gate never heard is
+//     no evidence: silence (a pod on a lost node, an evicted pod) says
+//     nothing about the sidecar it runs.
 func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) bool {
+	for i := range obs.pods {
+		p := &obs.pods[i]
+		if !podTerminal(p) && p.DeletionTimestamp == nil && !sidecarHasAuxToken(&p.Spec) {
+			return true
+		}
+	}
 	if !obs.running {
 		return false
 	}
-	if anonymousLegacy(obs) {
+	if legacyCadence(obs) {
 		return true
 	}
 	if obs.gate.CoveredFor <= grace {
@@ -571,10 +590,12 @@ func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) 
 			continue
 		}
 		gp, heard := obs.gate.Pods[p.Name]
-		if !heard || gp.Protocol >= sidecar.FenceProtocolPodEvidence || gp.Modern {
-			// Not heard (silence says nothing), or a pod that reported
-			// protocol 3 itself, now or before its own reports aged out
-			// of the window (Sol-8): no legacy sidecar.
+		if !heard || gp.Authenticated || gp.UnverifiedModern {
+			// Not heard (silence says nothing), a pod that sent an
+			// accepted protocol 3 report, now or before its own reports
+			// aged out of the window (Sol-8), or one whose unaccepted
+			// protocol 3 report came from its own IP (D1-B): no legacy
+			// sidecar.
 			continue
 		}
 		started := p.CreationTimestamp.Time
@@ -653,8 +674,7 @@ func nextSidecarTiming(fg *v1beta1.MysqlFailoverGroup, cur *v1beta1.SidecarFence
 			rec, change = raised, ceilingRaised
 		}
 	}
-	check := maxFenceTiming(maxFenceTiming(recordTiming(rec), sidecarFenceTiming(fg)), obs.gate.Reported)
-	grace := 2*check.CheckInterval + 30*time.Second
+	grace := ceilingLegacyGrace(fg, rec, obs)
 	if !rec.LegacyPossible && legacyEvidence(obs, grace, now) {
 		rec = rec.DeepCopy()
 		rec.LegacyPossible, rec.SettledSpecHash = true, ""
@@ -665,6 +685,15 @@ func nextSidecarTiming(fg *v1beta1.MysqlFailoverGroup, cur *v1beta1.SidecarFence
 		return nil, ceilingUnchanged, settle
 	}
 	return rec, change, settle
+}
+
+// ceilingLegacyGrace is how long a pod, and the gate, must have run before
+// the absence of an accepted report from the pod counts (legacyEvidence
+// clause c, unauthenticatedPods): two check intervals of the longest
+// timing a sidecar may run, plus 30s.
+func ceilingLegacyGrace(fg *v1beta1.MysqlFailoverGroup, rec *v1beta1.SidecarFenceTimingRecord, obs ceilingObservation) time.Duration {
+	check := maxFenceTiming(maxFenceTiming(recordTiming(rec), sidecarFenceTiming(fg)), obs.gate.Reported)
+	return 2*check.CheckInterval + 30*time.Second
 }
 
 // ceilingSettleRequeue is how soon a group whose ceiling waits only on the
@@ -722,6 +751,13 @@ func (r *MysqlFailoverGroupReconciler) maintainSidecarTiming(ctx context.Context
 	if settle.waiting {
 		requeue = ceilingSettleRequeue
 	}
+	// The gate uses the evidence at once, in memory, whether or not the
+	// record below can be written (status writes denied, M9).
+	grace := ceilingLegacyGrace(fg, fg.Status.FenceGate.SidecarTiming, cached)
+	if running && r.Runner != nil {
+		r.Runner.NoteLegacyEvidence(nn, LegacyEvidence{Evidence: legacyEvidence(cached, grace, now), Settled: settle.settled})
+	}
+	requeue = minPositiveDuration(requeue, r.auxSignals(fg, cached, grace, now))
 	if change == ceilingUnchanged {
 		return requeue
 	}

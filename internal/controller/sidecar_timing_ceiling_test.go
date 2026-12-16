@@ -209,9 +209,20 @@ func groupPod(fg *v1beta1.MysqlFailoverGroup, site, name, hash string, lease, in
 			{Name: "LEASE_TIMEOUT", Value: lease.String()},
 			{Name: "PEER_CHECK_INTERVAL", Value: interval.String()},
 			{Name: "PEER_ADDRESSES", Value: strings.Join(peers, ",")},
-		}}}},
+		}, VolumeMounts: []corev1.VolumeMount{{Name: sidecar.AuxTokenVolumeName, MountPath: sidecar.AuxTokenMountPath, ReadOnly: true}}}},
+			Volumes: []corev1.Volume{auxTokenVolume()}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, StartTime: &metav1.Time{Time: started}},
 	}
+}
+
+// withoutAuxToken strips the aux token projection from p: a pod of a
+// template from before authenticated reports.
+func withoutAuxToken(p *corev1.Pod) *corev1.Pod {
+	p.Spec.Volumes = nil
+	for i := range p.Spec.Containers {
+		p.Spec.Containers[i].VolumeMounts = nil
+	}
+	return p
 }
 
 // W4: a group with no record (upgraded from a release before it) gets one

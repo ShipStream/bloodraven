@@ -25,6 +25,11 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 		kept := tr.Ops[:0:0]
 		var regressAt, bootAt = -1, -1
 		for _, op := range tr.Ops {
+			if isAuxAuthOp(op) {
+				// wrap-up P1: a stream of its own, drawn later
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
+				continue
+			}
 			switch op.Kind {
 			case OpRegressSite:
 				regress++

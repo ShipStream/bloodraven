@@ -141,7 +141,8 @@ rules:
   - apiGroups: [policy]
     resources: [poddisruptionbudgets]
     verbs: [create, delete, get, list, patch, update, watch]
-  # Deployment API ServiceAccount authentication
+  # Deployment API and sidecar report (/active-site) ServiceAccount token
+  # authentication. Unconditional: sidecar reports are always authenticated.
   - apiGroups: [authentication.k8s.io]
     resources: [tokenreviews]
     verbs: [create]

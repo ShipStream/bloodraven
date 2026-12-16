@@ -233,6 +233,26 @@ summarize_archiver_divergence() {
         end' 2>/dev/null || true
 }
 
+# The /status operatorReport: whether the operator accepted this sidecar's
+# latest /active-site report (authenticated with its projected aux token and
+# bound to its pod), the reason when not, and since when. Only accepted
+# reports count as fence evidence, and a sidecar whose reports are not
+# accepted does not lift its own fence on the operator's word. Absent means
+# no answer yet from an operator that authenticates reports (or a sidecar
+# that predates the field): "not reported", never accepted.
+summarize_operator_report() {
+    command -v jq >/dev/null 2>&1 || return 0
+    local body
+    body=$(printf '%s\n' "$1" | sed '/^(HTTP [0-9]*)$/d')
+    printf '%s\n' "$body" | jq -r '
+        if type != "object" then empty
+        elif (.operatorReport | type) != "object" then "   operatorReport: not reported (no answer yet from an operator that authenticates reports, or the sidecar predates it)"
+        elif .operatorReport.accepted == true then "   operatorReport: accepted since " + (.operatorReport.since // "?")
+        else "   operatorReport: not accepted (" + (.operatorReport.rejectReason // "unknown") + ") since " + (.operatorReport.since // "?")
+            + ": its fence evidence does not count and its safety net stays fenced, playbook 63"
+        end' 2>/dev/null || true
+}
+
 # The operator view a sidecar holds (/peer/active-site, or the "view" of
 # /peer/ping): the active site, the pod of it the operator names active
 # (activePod; "" or absent is "any pod of the site", the operator did not
@@ -291,6 +311,9 @@ for pod in $PODS; do
     if [[ -n "$RESULT" ]]; then
         echo "   (queried via container: $SUCCESSFUL_CONTAINER)"
         echo "$RESULT"
+        if [[ "$ENDPOINT" == "status" || "$ENDPOINT" == "fencing" ]]; then
+            summarize_operator_report "$RESULT"
+        fi
         if [[ "$ENDPOINT" == "keyring" ]]; then
             summarize_keyring_coverage "$RESULT"
             summarize_keyring_master_key "$RESULT"

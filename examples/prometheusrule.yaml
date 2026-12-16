@@ -15,6 +15,25 @@ spec:
           annotations:
             summary: Bloodraven operator metrics target is down
             runbook_url: https://bloodraven.dev/docs/operations/runbooks#operator-unavailable
+        - alert: BloodravenAuxAuthenticationUnavailable
+          # The leader's capability probe cannot review sidecar aux tokens
+          # (its tokenreviews grant, the API server, or its probe token).
+          # Warm caches keep failovers working for up to an hour; after
+          # that, emergency failovers that need sidecar evidence wait.
+          expr: bloodraven_aux_auth_ready == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Bloodraven cannot authenticate sidecar reports
+            description: >-
+              The operator's capability probe has failed for 5 minutes: it cannot
+              review the sidecars' projected aux tokens. Reports from tokens it has not
+              cached do not count as fence evidence, so once the caches go cold an
+              emergency failover that needs sidecar evidence waits until this resolves.
+              Check the operator's create permission on tokenreviews, the API server and
+              the operator log line "aux authentication unavailable" (check, reason).
+            runbook_url: https://bloodraven.dev/docs/configuration/security-model#authenticated-sidecar-reports
         - alert: BloodravenBackupVerificationStale
           expr: time() - bloodraven_backup_verified_timestamp_seconds > 172800
           for: 15m

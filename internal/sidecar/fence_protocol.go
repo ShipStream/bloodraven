@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/shipstream/bloodraven/internal/auxreason"
 )
 
 // FenceProtocol is the version of the fencing protocol between sidecars and
@@ -244,6 +246,90 @@ type ActiveSiteAnswer struct {
 	// recorded while serving this request (protocol 3). The sidecar of that
 	// pod may stop lingering.
 	AckTerminated string `json:"ackTerminated,omitempty"`
+	// Accepted: the request's report was authenticated (a projected
+	// ServiceAccount token of audience AuxAudience, reviewed by the API
+	// server), bound to the pod it names, and recorded as fence evidence.
+	// An answer without it is still the operator's view, and the fence
+	// rules apply to it as to any other, but the operator recorded nothing
+	// from the request: the sidecar clears no fence through a safety net on
+	// it, and renews its lease from it only when it names this pod.
+	Accepted bool `json:"accepted,omitempty"`
+	// RejectReason says why the report was not accepted (one of the
+	// Reject* values); empty when it was.
+	RejectReason string `json:"rejectReason,omitempty"`
+}
+
+// ReportAccepted reports whether the operator recorded the report this
+// answer replies to. An operator before fence protocol 3 (a v1.10.0
+// release after a rollback) authenticates nothing and accounts for no
+// report, so its answers keep the rules they always had.
+func (a ActiveSiteAnswer) ReportAccepted() bool {
+	return a.Accepted || a.Protocol < FenceProtocolPodEvidence
+}
+
+// Authentication of sidecar reports on /active-site (plans/final.md §1).
+// Each sidecar container mounts a projected ServiceAccount token of
+// audience AuxAudience and sends it as a bearer token on every request to
+// the operator, never to a peer. The operator reviews it (TokenReview),
+// binds it to the pod the report names, and records only an accepted
+// report as fence evidence.
+const (
+	// AuxAudience is the audience of the projected token.
+	AuxAudience = "bloodraven-aux"
+	// AuxTokenVolumeName is the projected volume of the token in a MySQL
+	// pod; the operator's legacy evidence looks for it on the sidecar
+	// container.
+	AuxTokenVolumeName = "bloodraven-aux-token"
+	// AuxTokenMountPath is where the sidecar container mounts it.
+	AuxTokenMountPath = "/var/run/secrets/bloodraven/aux"
+	// AuxTokenFileEnv names the token file; DefaultAuxTokenFile when unset.
+	AuxTokenFileEnv     = "BLOODRAVEN_AUX_TOKEN_FILE"
+	DefaultAuxTokenFile = AuxTokenMountPath + "/token"
+	// AuxTokenExpirationSeconds is the token's requested lifetime: the
+	// kubelet refreshes it at 80%.
+	AuxTokenExpirationSeconds = 3600
+	// MaxAuxTokenBytes bounds a token the sidecar sends and the operator
+	// reads.
+	MaxAuxTokenBytes = 16 << 10
+)
+
+// Why the operator did not accept a report (ActiveSiteAnswer.RejectReason):
+// a bounded set, the values of internal/auxreason's catalog. Metric labels
+// are spelled with auxreason.Label, never with these.
+const (
+	// RejectNoReport: the request carried no report (a sidecar before
+	// protocol 2, or a request by hand).
+	RejectNoReport = string(auxreason.NoReport)
+	// RejectNoToken: no bearer token.
+	RejectNoToken = string(auxreason.NoToken)
+	// RejectMalformed: the token is not a JWT of the aux audience that has
+	// not expired, or the Authorization header is malformed.
+	RejectMalformed = string(auxreason.Malformed)
+	// RejectInvalid: the API server did not authenticate the token, or its
+	// identity is not a pod's ServiceAccount.
+	RejectInvalid = string(auxreason.Invalid)
+	// RejectWrongAudience: the API server authenticated the token for
+	// another audience.
+	RejectWrongAudience = string(auxreason.WrongAudience)
+	// RejectPodMismatch: the token belongs to another pod than the report
+	// names, or to a pod that is not the group's (UID, labels, owner,
+	// ServiceAccount, projection).
+	RejectPodMismatch = string(auxreason.PodMismatch)
+	// RejectSiteMismatch: the token's pod belongs to another site than the
+	// report names.
+	RejectSiteMismatch = string(auxreason.SiteMismatch)
+	// RejectUnverifiable: the review failed (API error, timeout, the 1s
+	// bound): nothing is known about the token, and nothing is cached.
+	RejectUnverifiable = string(auxreason.Unverifiable)
+	// RejectRateLimited: the review was not attempted, its rate lane was
+	// exhausted.
+	RejectRateLimited = string(auxreason.RateLimited)
+)
+
+// RejectReasons lists every RejectReason value.
+var RejectReasons = []string{
+	RejectNoReport, RejectNoToken, RejectMalformed, RejectInvalid, RejectWrongAudience,
+	RejectPodMismatch, RejectSiteMismatch, RejectUnverifiable, RejectRateLimited,
 }
 
 // DemotionOf returns the token of site's membership in the answer's

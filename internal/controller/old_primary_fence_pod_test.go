@@ -95,6 +95,17 @@ func TestFenceGate_PodProof(t *testing.T) {
 			peers: []sidecar.PeerFenceReport{{Site: "dc1", Pod: pod, Fence: sidecar.FenceReport{State: s}}}}
 	}
 
+	// listedRelay is relay(pod, s) as the operator's handler passes it:
+	// accepted, with the API's listing of the group's pods.
+	listedRelay := func(pod string, s sidecar.FenceState, listed ...ListedPod) step {
+		return func(_ *testing.T, tm *TopologyManager, _ string) {
+			r := relay(pod, s)
+			tm.AnswerActiveSiteFrom(&sidecar.SidecarReport{Site: r.site, Pod: r.pod, Protocol: sidecar.FenceProtocol,
+				ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: r.state}, Peers: r.peers},
+				AuxRequest{Remote: "10.244.2.3", RemotePod: r.pod, Accepted: true, Listed: listed})
+		}
+	}
+
 	cases := []struct {
 		name string
 		// hostname is dc1's MySQL @@hostname, the pod the operator's SQL
@@ -156,6 +167,24 @@ func TestFenceGate_PodProof(t *testing.T) {
 			steps:  []step{advance(5 * time.Second), report(relay(oldPod, sidecar.FenceStateFenced))},
 			proven: true,
 			reason: "its sidecar on " + oldPod + " reports it fenced",
+		},
+		{
+			// M10: a relay is not authenticated by its origin. Of a pod
+			// the API lists for the site, it proves.
+			name:   "a peer relays a listed pod fenced after the demotion",
+			steps:  []step{advance(5 * time.Second), listedRelay(oldPod, sidecar.FenceStateFenced, ListedPod{Name: oldPod, Site: "dc1"}, ListedPod{Name: "mysql-dc2-0", Site: "dc2"})},
+			proven: true,
+			reason: "its sidecar on " + oldPod + " reports it fenced",
+		},
+		{
+			// Of a pod the API does not list, it proves nothing.
+			name:  "a peer relays an unlisted pod fenced after the demotion",
+			steps: []step{advance(5 * time.Second), listedRelay(oldPod, sidecar.FenceStateFenced, ListedPod{Name: "mysql-dc2-0", Site: "dc2"})},
+		},
+		{
+			// Nor of a pod listed for another site.
+			name:  "a peer relays a pod listed for another site",
+			steps: []step{advance(5 * time.Second), listedRelay(oldPod, sidecar.FenceStateFenced, ListedPod{Name: oldPod, Site: "dc2"}, ListedPod{Name: "mysql-dc2-0", Site: "dc2"})},
 		},
 		{
 			name:  "a peer relays the pod fenced, possibly before the demotion",
@@ -242,9 +271,23 @@ func TestFenceGate_PodProof(t *testing.T) {
 				peers: []sidecar.PeerFenceReport{{Site: "dc1", Fence: sidecar.FenceReport{State: sidecar.FenceStateFenced}}}})},
 		},
 		{
-			name: "a request without a report",
+			// A request without a report (a runbook's curl) carries no
+			// weight: the pod proof stands.
+			name: "a request without a report changes nothing",
 			steps: []step{withToken(terminated(oldPod)), func(_ *testing.T, tm *TopologyManager, _ string) {
 				tm.SidecarActiveSite(nil)
+				tm.AnswerActiveSiteFrom(nil, AuxRequest{Remote: "10.0.9.9", Reason: sidecar.RejectNoReport})
+			}},
+			proven: true,
+		},
+		{
+			// A forged report (not accepted) proves nothing, even when it
+			// names the pod and echoes the token.
+			name: "an unaccepted report with the token",
+			steps: []step{func(_ *testing.T, tm *TopologyManager, token string) {
+				tm.AnswerActiveSiteFrom(&sidecar.SidecarReport{Site: "dc1", Pod: oldPod, Protocol: sidecar.FenceProtocol,
+					Fence: sidecar.FenceReport{State: sidecar.FenceStateKilled}, DemoteToken: token, Terminating: true},
+					AuxRequest{Remote: "10.0.9.9", Reason: sidecar.RejectInvalid})
 			}},
 		},
 		{

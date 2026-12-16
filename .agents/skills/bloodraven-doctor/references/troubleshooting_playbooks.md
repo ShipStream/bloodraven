@@ -2299,9 +2299,47 @@ Every emergency failover waits for the fence gate, whether or not the operator's
 - Do not restart or kill the old primary's sidecar: it is the agent that fences it.
 - Do not force-delete a pod on a partitioned or unreachable node: a force delete gives no shutdown report, so the gate waits the full lease (or stays blocked when that pod reported `failed`), and the pod's `mysqld` may keep serving its clients meanwhile.
 - Do not remove an `unresolvedFenceFailures` entry before confirming that pod's `mysqld` is not running.
-- Do not query the operator's `/active-site` by hand (`curl`) during an incident: an anonymous request looks like a v1.10.0 sidecar, so it turns the pod proof off for a fence window (a failover in the next minute or so waits for the lease bound, about 30s, instead of detection). Repeated anonymous requests at a sidecar's cadence from a pod of the group (a script in a pod, say) also set `status.fenceGate.sidecarTiming.legacyPossible` again, and failovers then take the labelled legacy path. Read the group's status or a sidecar's `/status` instead.
+- Do not remove the `bloodraven-aux-token` projection from the group's pods or the operator's `create tokenreviews` grant to quiet rejected reports: without the projection the group takes the legacy path, without the grant no report is accepted (playbook 63). A `curl` of `/active-site` by hand is harmless now: without the pod's token it carries no weight.
 - Do not force-delete a witness pod (any pod of a site other than the old primary's) whose node may still run it: the gate takes a pod the API no longer has for stopped (residual 4).
 - Do not grant `SUPER` or `CONNECTION_ADMIN` to application users: `read_only`, which a restarted `mysqld` boots with, does not stop them.
+
+## 63. Sidecar reports not authenticated
+
+The operator counts a sidecar's `/active-site` report as fence evidence only when the report carries the sidecar's projected ServiceAccount token (audience `bloodraven-aux`, mounted at `/var/run/secrets/bloodraven/aux/token` in the sidecar container only), a TokenReview accepts the token, and the token's pod is the pod, site and group the report names. Reports without it are answered (the sidecar still learns the active site) but prove nothing: the old primary's fence then needs the lease bound (about 30s) instead of its pod's own report, and the sidecar's safety net does not lift its fence on an unaccepted answer.
+
+**Signals**
+- Warning `SidecarReportsUnauthenticated` on the group (hourly per pod), `bloodraven_fence_gate_unauthenticated_pods` > 0.
+- Sidecar WARN `operator did not accept this sidecar's report` (`reason`, `operator`), or `aux token unreadable; reporting to the operator without it`; its `/status` `operatorReport` shows `accepted: false` and the reason.
+- Operator WARN `aux report rejected` (`namespace`, `group`, `site`, `pod`, `reason`), at most once per 10 minutes per pod and reason; `bloodraven_aux_auth_total{result="rejected"}` by `reason`.
+- Operator ERROR `aux authentication unavailable` (`check`, `reason`), `bloodraven_aux_auth_ready` 0, Warning `AuxAuthenticationUnavailable`: the operator cannot review any token.
+- Warning `SidecarPodIPSignalUnavailable`, `bloodraven_aux_pod_ip_signal_available` 0: requests arrive through SNAT, a mesh or a proxy.
+
+**Diagnose**
+```bash
+# Each pod's view of the operator's verdict.
+./scripts/sidecar-probe.sh -n <ns> <group> status
+# Why the operator rejected them.
+kubectl -n <operator-ns> logs deploy/bloodraven | grep 'aux report rejected' | tail
+# Whether the operator can review tokens at all.
+kubectl auth can-i create tokenreviews.authentication.k8s.io --as=system:serviceaccount:<operator-ns>:<operator-sa>
+kubectl -n <operator-ns> logs deploy/bloodraven | grep 'aux authentication' | tail
+```
+
+**By reason**
+- `no-token`, `malformed`: the sidecar sent no usable token. Check that the pod has the `bloodraven-aux-token` projected volume and that the sidecar container mounts it (a pod of a template from before authenticated reports sets `legacyPossible` instead; let its rollout finish). A proxy or mesh in `spec.sidecar.operatorEndpoint` that strips the `Authorization` header does the same: exempt the operator's port 8082 from it.
+- `wrong-audience`, `invalid`: the token is not one the cluster issued for `bloodraven-aux` (a hand-made token, a token of another cluster, or the API server's service account issuer changed). Restart the pod only after checking the issuer.
+- `pod-mismatch`, `site-mismatch`: a valid token of another pod or site. Either something replays tokens (treat as a security incident: find the client in the operator's `aux report rejected` lines) or a proxy merges requests. Never "fix" it by relabelling pods.
+- `unverifiable`: the TokenReview failed, timed out (1s), or the pod is not listed yet. Transient right after a pod starts; persistent together with `aux authentication unavailable` means the operator lost the `create tokenreviews` grant (restore the chart's ClusterRole) or cannot reach the API server.
+- `rate-limited`: more requests than the review budget (pod IPs of the group have a reserved lane). Look for a flood from outside the group.
+
+**Effects to expect**
+- With warm caches (tokens reviewed within the last hour) an authentication outage changes nothing.
+- During a group-wide outage with cold caches, every emergency failover that needs sidecar evidence waits until authentication works: the gate's wait reason names `no accepted report from its sidecar`. Restoring authentication lets the next report prove, within a poll.
+- With `SidecarPodIPSignalUnavailable`, the same outage puts the group on the labelled legacy path (`deadline` ~30s) instead.
+
+**Do not**
+- Do not remove the aux token projection or the `tokenreviews` grant to silence the Warnings.
+- Do not hand-clear a sidecar's fence because its reports are rejected: it stays fenced on purpose until the operator accepts a report naming its pod as active.
 
 ## PITR binlog seal waiting or failed
 

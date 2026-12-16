@@ -47,7 +47,10 @@ type TrialResult struct {
 	// FenceWakes counts the fence-gate wakes that ran a decision
 	// (TopologyManager.ServeFenceWakeForSim).
 	FenceWakes int
-	Events     []Event // populated only in capture mode
+	// ForgedReports counts the attacker's forged reports
+	// (OpForgeReports; wrap-up P1).
+	ForgedReports int
+	Events        []Event // populated only in capture mode
 	// Grants are the write grants that landed, with the truth at each
 	// (grants.go); populated only in capture mode.
 	Grants []GrantRecord
@@ -250,6 +253,10 @@ type trialRunner struct {
 
 	// watch is the trial's progress for its stall guard (stall_guard.go).
 	watch *trialWatch
+
+	// wrap-up P1: the operator's verifier of sidecar reports, its outage
+	// and the forging attacker (aux_auth.go).
+	aux auxState
 }
 
 // simFailoverStore is the out-of-band anti-flap store: a
@@ -1097,6 +1104,9 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.cluster.SetDNSDenied(true)
 	case OpDNSHeal:
 		r.cluster.SetDNSDenied(false)
+	// wrap-up P1
+	case OpAuthOutage, OpAuthHeal, OpForgeReports:
+		r.applyAuxAuthOp(op, poll)
 	default:
 		panic(fmt.Sprintf("dst: applyOp unhandled kind %q", op.Kind))
 	}
@@ -1128,6 +1138,7 @@ func (r *trialRunner) healAll() {
 	r.cluster.SetStatusDenied(false)
 	r.cluster.SetStateDenied(false)
 	r.cluster.ClearInjectedCallFaults()
+	r.healAuxAuth() // wrap-up P1
 	if r.pl != nil {
 		r.pl.healAll()
 	}
@@ -1185,6 +1196,7 @@ func (r *trialRunner) finish() TrialResult {
 	if r.sidecars != nil {
 		res.SelfFenced = r.selfFencedSites()
 		res.FenceWakes = r.fenceWakes
+		res.ForgedReports = r.aux.forged // wrap-up P1
 		res.StaleAnswerPolls, res.StaleAnswersOverLift = r.lift.servedAt, r.lift.overLift
 		res.ActiveSiteRequests = r.lift.requests
 	}

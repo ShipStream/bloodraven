@@ -56,6 +56,7 @@ func (b *lockedLogBuffer) lines(t *testing.T, msg string) []map[string]any {
 func captureMonitorLogs(r *fenceRig) *lockedLogBuffer {
 	b := &lockedLogBuffer{}
 	r.fm.logger = productionSidecarLogger(b, r.fm.pod)
+	r.fm.opClient.logger = r.fm.logger
 	return b
 }
 
@@ -71,7 +72,7 @@ func newPodRig(t *testing.T) *fenceRig {
 }
 
 func activePodIs(site, pod string) *ActiveSiteAnswer {
-	return &ActiveSiteAnswer{ActiveSite: site, ActivePod: pod, Protocol: FenceProtocol}
+	return &ActiveSiteAnswer{ActiveSite: site, ActivePod: pod, Protocol: FenceProtocol, Accepted: true}
 }
 
 func (r *fenceRig) leaseRenewedAt() time.Time {
@@ -91,10 +92,10 @@ func TestLease_NonMemberRenewsMemberDoesNot(t *testing.T) {
 	}{
 		{"this site, no pod named", activeIs("iad"), true},
 		{"this site and this pod", activePodIs("iad", testPod), true},
-		{"no active site", &ActiveSiteAnswer{Protocol: FenceProtocol}, true},
-		{"another site demoted", &ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "pdx", Token: "t1"}}, Protocol: FenceProtocol}, true},
-		{"sole member", &ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol}, false},
-		{"second member of a set", &ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t1"}, {Site: "iad", Token: "t2"}}, Protocol: FenceProtocol}, false},
+		{"no active site", &ActiveSiteAnswer{Protocol: FenceProtocol, Accepted: true}, true},
+		{"another site demoted", &ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "pdx", Token: "t1"}}, Protocol: FenceProtocol, Accepted: true}, true},
+		{"sole member", &ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, Accepted: true}, false},
+		{"second member of a set", &ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t1"}, {Site: "iad", Token: "t2"}}, Protocol: FenceProtocol, Accepted: true}, false},
 		{"this site, another pod", activePodIs("iad", otherIadPod), false},
 		{"another site", activeIs("pdx"), false},
 	} {
@@ -385,6 +386,7 @@ func TestSafetyNet_DoesNotClearForAnotherActivePod(t *testing.T) {
 		rig.db.readOnly, rig.db.superReadOnly = true, true
 		rig.fm.WithSafetyNet(rig.db).ArmSafetyNet()
 		rig.fm.operatorAnswered, rig.fm.operatorActiveSite, rig.fm.operatorActivePod = true, "iad", testPod
+		rig.fm.operatorAccepted = true
 		rig.fm.topology.SetView(TopologySnapshot{ActiveSite: "iad", ActivePod: otherIadPod, Protocol: FenceProtocol, ObservedAt: rig.clk.Now()})
 		if !rig.fm.resolveSafetyNet(context.Background(), true) {
 			t.Fatal("resolveSafetyNet handed the tick on")
@@ -399,7 +401,7 @@ func TestSafetyNet_DoesNotClearForAnotherActivePod(t *testing.T) {
 // set, wherever it stands in the set.
 func TestSafetyNet_DoesNotClearForAMember(t *testing.T) {
 	set := []Demotion{{Site: "pdx", Token: "t1"}, {Site: "iad", Token: "t2"}}
-	answer := ActiveSiteAnswer{ActiveSite: "iad", ActivePod: testPod, Demotes: set, Protocol: FenceProtocol}
+	answer := ActiveSiteAnswer{ActiveSite: "iad", ActivePod: testPod, Demotes: set, Protocol: FenceProtocol, Accepted: true}
 	if cleared, _ := runStartupSafetyNet(t, answer, testPod); cleared {
 		t.Fatal("the startup safety net cleared super_read_only on a member of the set")
 	}
@@ -425,7 +427,7 @@ func TestOperatorWatch_OlderAnswerDoesNotShrinkMembership(t *testing.T) {
 		t.Fatal("the relayed demotion of pdx was not adopted")
 	}
 	rig.clk.Advance(time.Second)
-	own := ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: "ti"}}, Protocol: FenceProtocol}
+	own := ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: "ti"}}, Protocol: FenceProtocol, Accepted: true}
 	if !rig.fm.applyOperatorAnswer(older, own, rig.clk.Now(), true) {
 		t.Fatal("an answer demoting this site was not applied")
 	}
@@ -489,7 +491,7 @@ func TestRearmKeepsTheDemotionSet(t *testing.T) {
 func TestTokenProof_EchoesOwnMembershipToken(t *testing.T) {
 	rig := newPodRig(t)
 	rig.tick()
-	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "tp"}, {Site: "iad", Token: "ti"}}, Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "tp"}, {Site: "iad", Token: "ti"}}, Protocol: FenceProtocol, Accepted: true})
 	rig.tick()
 	rig.fm.WatchdogCheck(context.Background())
 	if !rig.db.superReadOnly {
@@ -502,7 +504,7 @@ func TestTokenProof_EchoesOwnMembershipToken(t *testing.T) {
 	// A set that does not name this site leaves nothing to echo.
 	other := newPodRig(t)
 	other.db.readOnly, other.db.superReadOnly = true, true
-	other.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "pdx", Token: "tp"}}, Protocol: FenceProtocol})
+	other.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Demotes: []Demotion{{Site: "pdx", Token: "tp"}}, Protocol: FenceProtocol, Accepted: true})
 	other.tick()
 	if got := other.fm.Report().DemoteToken; got != "" {
 		t.Fatalf("a non-member echoes %q", got)
