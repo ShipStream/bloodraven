@@ -241,3 +241,25 @@ func (s checkerSession) ConnectionListed(ctx context.Context, id uint64) (bool, 
 	}
 	return false, ErrSessionUnsupported
 }
+
+// SuperReadOnlyRaiser is the optional part of a Session that raises
+// super_read_only with the session's lock_wait_timeout bounded first, so
+// the statement gives up at that bound instead of queueing behind a lock
+// (a long transaction's commit) for the server's default year. The
+// session's variables change, so its connection is discarded at Close.
+type SuperReadOnlyRaiser interface {
+	RaiseSuperReadOnly(ctx context.Context, lockWaitSeconds int) error
+}
+
+// RaiseSuperReadOnly sets the session's lock_wait_timeout, then
+// super_read_only=ON, on the pinned connection.
+func (s *connSession) RaiseSuperReadOnly(ctx context.Context, lockWaitSeconds int) error {
+	s.discard = true
+	if lockWaitSeconds < 1 {
+		lockWaitSeconds = 1
+	}
+	if _, err := s.conn.ExecContext(ctx, fmt.Sprintf("SET SESSION lock_wait_timeout = %d", lockWaitSeconds)); err != nil {
+		return fmt.Errorf("set lock_wait_timeout: %w", err)
+	}
+	return setSuperReadOnly(ctx, s.conn, true)
+}
