@@ -33,6 +33,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/auxauth"
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/leaderlease"
 	"github.com/shipstream/bloodraven/internal/license"
@@ -136,6 +137,7 @@ func main() {
 	telemetryEnabled := fs.Bool("telemetry", telemetryDefault, "send the daily anonymous usage report (install ID, version, group, site and node counts); default from BLOODRAVEN_TELEMETRY. DO_NOT_TRACK=1 also turns it off. See https://bloodraven.dev/docs/configuration/usage-reporting")
 	mysqlDatabaseWorkers := registerMysqlDatabaseConcurrencyFlag(fs)
 	snapshotBudget := registerTenantSnapshotBudgetFlag(fs)
+	auxProbeTokenFile := fs.String("aux-probe-token-file", auxauth.DefaultProbeTokenFile, "the operator's own projected ServiceAccount token of audience "+sidecar.AuxAudience+", which the aux authentication capability probe reviews")
 	crdCheck := fs.String("crd-check", crdCheckEnforce, `what to do when the installed CRDs are older than this operator needs or a stored object does not fit them: "enforce" (exit) or "warn" (log and start; break-glass only)`)
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "parse flags: %v\n", err)
@@ -396,7 +398,29 @@ func main() {
 
 	// Start a separate HTTP server for websocket and status on :8082
 	// (controller-runtime handles metrics on :8080 and probes on :8081)
-	mux := newAuxMuxWithLogger(runner, hub, mgr.GetClient(), mgr.GetAPIReader(), logger)
+	// Sidecar reports to /active-site are authenticated with their pods'
+	// projected tokens (internal/auxauth): TokenReviews, bound to the pod
+	// through the informer cache.
+	auxVerifier := auxauth.NewVerifier(auxauth.Config{
+		Reviews: clientset.AuthenticationV1().TokenReviews(),
+		Pods:    mgr.GetClient(),
+		Logger:  logger,
+	})
+	// The capability probe runs on the leader, through leaderWork, so a
+	// failure alerts before a failover needs a fresh review.
+	if err := mgr.Add(&auxauth.Probe{
+		SSAR:      clientset.AuthorizationV1().SelfSubjectAccessReviews(),
+		Reviews:   clientset.AuthenticationV1().TokenReviews(),
+		TokenFile: *auxProbeTokenFile,
+		Verifier:  auxVerifier,
+		Groups:    mgr.GetClient(),
+		Recorder:  recorder,
+		Logger:    logger,
+	}); err != nil {
+		logger.Error("unable to add the aux authentication probe", "error", err)
+		os.Exit(1)
+	}
+	mux := newAuxMuxWithVerifier(runner, hub, mgr.GetClient(), mgr.GetAPIReader(), logger, auxVerifier)
 
 	auxSrv := &http.Server{
 		Addr:              ":8082",
@@ -660,6 +684,13 @@ func newAuxMux(runner *controller.TopologyManagerRunner, hub *platform.Hub, k8sC
 // uncached reader for decisions that must not trust the informer cache
 // (verification readers of a backup being deleted); nil uses k8sClient.
 func newAuxMuxWithLogger(runner *controller.TopologyManagerRunner, hub *platform.Hub, k8sClient, apiReader client.Reader, logger *slog.Logger) *http.ServeMux {
+	return newAuxMuxWithVerifier(runner, hub, k8sClient, apiReader, logger, nil)
+}
+
+// newAuxMuxWithVerifier is newAuxMuxWithLogger with the verifier of
+// /active-site reports. A nil verifier accepts no report (fail closed):
+// every caller still gets its answer, and no report is evidence.
+func newAuxMuxWithVerifier(runner *controller.TopologyManagerRunner, hub *platform.Hub, k8sClient, apiReader client.Reader, logger *slog.Logger, verifier reportVerifier) *http.ServeMux {
 	if apiReader == nil {
 		apiReader = k8sClient
 	}
@@ -681,47 +712,7 @@ func newAuxMuxWithLogger(runner *controller.TopologyManagerRunner, hub *platform
 		}
 		json.NewEncoder(rw).Encode(statuses)
 	})))
-	mux.Handle("/active-site", auxLoggingMiddleware(logger, "active-site", http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		rw.Header().Set("Content-Type", "application/json")
-		ns := r.URL.Query().Get("namespace")
-		group := r.URL.Query().Get("group")
-		if ns == "" || group == "" {
-			rw.WriteHeader(http.StatusBadRequest)
-			json.NewEncoder(rw).Encode(map[string]string{"error": "namespace and group query parameters are required"})
-			return
-		}
-		nn := types.NamespacedName{Namespace: ns, Name: group}
-		var report *sidecar.SidecarReport
-		if rep, ok := sidecar.ParseSidecarReport(r.URL.Query()); ok {
-			report = &rep
-		}
-		// The client's address: a request without a report counts as a
-		// legacy sidecar's only at a sidecar's cadence from a pod of the
-		// group (N3), never a one-off request by hand.
-		remote := r.RemoteAddr
-		if host, _, err := net.SplitHostPort(remote); err == nil {
-			remote = host
-		}
-		answer, found := runner.SidecarActiveSiteFrom(nn, report, controller.AuxRequest{Remote: remote, Reason: sidecar.RejectNoToken})
-		if !found {
-			// No manager, or a stopped one (replaced or retired while the
-			// request was served): nothing answers for the group now, and a
-			// stale manager's view must not reach a sidecar.
-			if len(runner.AllStatuses()) == 0 || runner.ManagesGroup(nn) {
-				// Close the keep-alive connection so sidecars do not stay
-				// pinned to a non-leader replica behind the aux Service.
-				rw.Header().Set("Connection", "close")
-				rw.WriteHeader(http.StatusServiceUnavailable)
-				json.NewEncoder(rw).Encode(map[string]string{"error": "no active topology managers"})
-				return
-			}
-			rw.WriteHeader(http.StatusNotFound)
-			json.NewEncoder(rw).Encode(map[string]string{"error": "failover group not found"})
-			return
-		}
-		answer.Namespace, answer.Group = ns, group
-		json.NewEncoder(rw).Encode(answer)
-	})))
+	mux.Handle("/active-site", auxLoggingMiddleware(logger, "active-site", newActiveSiteHandler(runner, verifier)))
 	// Retention requires GTID lower bounds from every retained backup. Legacy
 	// clients receive no cutoff, preventing unsafe time-only deletion during skew.
 	// AUDIT H2: informer reads, bounded deferral caching and singleflight avoid
