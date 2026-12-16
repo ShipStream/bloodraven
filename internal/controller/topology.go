@@ -4460,7 +4460,17 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			return
 		}
 		if unconfirmed := (*PromotionUnconfirmedError)(nil); errors.As(err, &unconfirmed) {
-			tm.deploymentPromotionExecuted(candidate.name)
+			if unconfirmed.ClearsAcknowledged {
+				// Both clears acknowledged: the candidate is writable even
+				// though the confirming read failed. An ambiguous or held
+				// clear may never have applied, and naming its candidate
+				// the active site would persist an authority the attempt's
+				// resolution can find not landed, after which the
+				// re-assert would target a site that never took writes
+				// past the last primary. A landed one is named by
+				// commitEmergencyPromotion when the resolution records it.
+				tm.deploymentPromotionExecuted(candidate.name)
+			}
 			tm.logger.Error("promotion succeeded but writable confirmation failed; DNS not flipped",
 				"site", candidate.name, "error", unconfirmed.Err, "recorded", unconfirmed.ClearsAcknowledged,
 				"attempt", attemptRun.id())
