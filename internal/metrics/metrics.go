@@ -834,6 +834,7 @@ func Register(reg prometheus.Registerer) {
 		MysqlDatabaseVerificationsTotal, MysqlDatabaseUnverified, MysqlDatabaseSnapshotDurationSeconds,
 		MysqlDatabaseSnapshotRows, MysqlDatabasePeerWakesDeferredTotal)
 	registerSnapshotBudgetMetrics(reg)
+	registerFailoverAttemptMetrics(reg)
 }
 
 // SetAutomaticFailoverHeld records a standing hold on the group.

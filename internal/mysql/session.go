@@ -72,6 +72,9 @@ type connSession struct {
 	// then, so the pool never hands out a session whose mode differs from
 	// the server's.
 	sqlModePinned bool
+	// discard is set by DiscardOnClose (promotion_identity.go): Close
+	// discards the connection, so the server ends its thread.
+	discard bool
 }
 
 func (s *connSession) StopReplica(ctx context.Context) error {
@@ -126,7 +129,7 @@ func (s *connSession) ChangeReplicationSource(ctx context.Context, opts Replicat
 }
 
 func (s *connSession) Close() error {
-	if s.sqlModePinned {
+	if s.sqlModePinned || s.discard {
 		discardConn(s.conn)
 		return nil
 	}
