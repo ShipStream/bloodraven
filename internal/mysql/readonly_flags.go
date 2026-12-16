@@ -2,10 +2,14 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
 // CheckReadOnlyFlags reads @@global.read_only and @@global.super_read_only
@@ -42,7 +46,7 @@ const keyRotationStatementPattern = `^\s*(/\*.*?\*/\s*)*ALTER\s+INSTANCE\s+ROTAT
 // the replica's applier: no fence write is sent to a server for which this
 // is not empty. Seeing other users' sessions needs the PROCESS privilege,
 // which the operator account has.
-func runningKeyRotations(ctx context.Context, q sqlRunner) ([]uint64, error) {
+func runningKeyRotations(ctx context.Context, q RowsQuerier) ([]uint64, error) {
 	rows, err := q.QueryContext(ctx,
 		"SELECT ID FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() AND REGEXP_LIKE(INFO, ?, 'i')",
 		keyRotationStatementPattern)
@@ -210,4 +214,307 @@ func keyRotationQuiescence(ctx context.Context, q sqlRunner, serverUUID string, 
 		res.SessionListed = listed > 0
 	}
 	return res, nil
+}
+
+// RowsQuerier is the one method RunningKeyRotations needs: a pool or a
+// pinned connection.
+type RowsQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// RunningKeyRotations is runningKeyRotations for callers outside this
+// package (the sidecar's native test): the PROCESSLIST ids of the sessions
+// running ALTER INSTANCE ROTATE INNODB MASTER KEY, any actor's. Seeing
+// other users' sessions needs the PROCESS privilege.
+func RunningKeyRotations(ctx context.Context, q RowsQuerier) ([]uint64, error) {
+	return runningKeyRotations(ctx, q)
+}
+
+// FenceMode is how much a caller of FenceSuperReadOnly needs the fence.
+type FenceMode int
+
+const (
+	// FencePrecautionary is a safety net's fence: the startup safety net
+	// and the deferred one. Nothing is sent when the server's state
+	// cannot be read; the caller retries.
+	FencePrecautionary FenceMode = iota + 1
+	// FenceRequired is a fence the sidecar owes now (its watchdog, its
+	// monitor's fence rules): a possibly writable server cannot wait, so
+	// the bounded write is sent even when the probe failed.
+	FenceRequired
+)
+
+func (m FenceMode) String() string {
+	switch m {
+	case FencePrecautionary:
+		return "precautionary"
+	case FenceRequired:
+		return "required"
+	}
+	return fmt.Sprintf("FenceMode(%d)", int(m))
+}
+
+// FenceOutcomeKind is what FenceSuperReadOnly found and did.
+type FenceOutcomeKind string
+
+const (
+	// FenceAlreadyFenced: the server read super_read_only=ON; nothing was
+	// sent.
+	FenceAlreadyFenced FenceOutcomeKind = "alreadyFenced"
+	// FenceRaised: super_read_only=ON was set and read back ON (or the
+	// server acknowledged the SET).
+	FenceRaised FenceOutcomeKind = "raised"
+	// FenceDeferredRotation: the server reads read_only=ON and runs a
+	// master key rotation. No write is left queued behind the rotation:
+	// none was sent, or the one sent gave up at its lock wait. The server
+	// takes no application writes; the fence is still owed, and a later
+	// call raises it once the rotation has ended.
+	FenceDeferredRotation FenceOutcomeKind = "deferredRotation"
+	// FenceTimedOutBehindRotation: a writable server's SET waited behind a
+	// running rotation and gave up at its 2s lock wait (error 1205). The
+	// fence is not in place.
+	FenceTimedOutBehindRotation FenceOutcomeKind = "timedOutBehindRotation"
+	// FenceProbeFailed: the server's state could not be read. A
+	// precautionary fence sent nothing; a required one sent the write,
+	// which was not confirmed.
+	FenceProbeFailed FenceOutcomeKind = "probeFailed"
+	// FenceAmbiguous: the write was sent and not confirmed: it failed,
+	// or its read-back failed or read OFF. It may still land: a write the
+	// client gave up on runs on in the server until its lock wait ends.
+	FenceAmbiguous FenceOutcomeKind = "ambiguous"
+)
+
+// FenceOutcome reports what FenceSuperReadOnly found and did.
+type FenceOutcome struct {
+	Kind FenceOutcomeKind
+	// Probed: the first read answered, and ServerUUID, ReadOnly and
+	// SuperReadOnly are what it read. After a write that timed out behind
+	// a rotation, ReadOnly is the re-read's.
+	Probed        bool
+	ServerUUID    string
+	ReadOnly      bool
+	SuperReadOnly bool
+	// RotationSessions are the PROCESSLIST ids of the master key
+	// rotations listed, at the probe or after a write that timed out.
+	RotationSessions []uint64
+	// Sent: SET GLOBAL super_read_only = ON was sent.
+	Sent bool
+}
+
+// Fenced reports whether super_read_only is known to be ON.
+func (o FenceOutcome) Fenced() bool {
+	return o.Kind == FenceAlreadyFenced || o.Kind == FenceRaised
+}
+
+// FenceState is what one read of a server's fence finds: its identity,
+// both read-only flags and the running master key rotations.
+type FenceState struct {
+	ServerUUID    string
+	ReadOnly      bool
+	SuperReadOnly bool
+	Rotations     []uint64
+}
+
+// FenceSession is the server session a fence runs on: one pinned
+// connection in production (FenceSuperReadOnly), the simulated server in
+// the deterministic simulation. RunFence holds the decisions; a session
+// only runs statements.
+type FenceSession interface {
+	// ReadFenceState reads @@server_uuid, @@global.read_only,
+	// @@global.super_read_only and the running rotations.
+	ReadFenceState(ctx context.Context) (FenceState, error)
+	// RaiseSuperReadOnly shortens the session's lock_wait_timeout to
+	// FenceLockWaitSeconds, then sends SET GLOBAL super_read_only = ON. It
+	// sends the second statement only when the first succeeded.
+	RaiseSuperReadOnly(ctx context.Context) error
+	// ReadSuperReadOnly reads @@global.super_read_only.
+	ReadSuperReadOnly(ctx context.Context) (bool, error)
+	// Discard ends the session once a write was sent on it: its variables
+	// (the lock wait) are never handed back to a pool.
+	Discard()
+}
+
+// FenceLockWaitSeconds is the lock_wait_timeout of a fence write: a SET
+// GLOBAL super_read_only=ON queued behind a running master key rotation
+// (or anything else holding the global read lock) gives up in the server
+// after this long, with error 1205, instead of waiting for the rotation's
+// end while it holds up every writer of the server, the replica's applier
+// included. It fits the sidecar's watchdog write bound (3s).
+const FenceLockWaitSeconds = followerMasterKeyLockWaitSeconds
+
+// FenceSuperReadOnly sets super_read_only ON on conn, one pinned session,
+// unless a master key rotation forbids it:
+//
+//  1. read @@server_uuid, both flags and the running rotations;
+//  2. super_read_only=ON: AlreadyFenced, nothing sent;
+//  3. read_only=ON and a rotation listed: DeferredRotation, in both
+//     modes, nothing sent. A write would wait behind the rotation for the
+//     global read lock and stall the replica's applier, and a read-only
+//     server takes no application writes;
+//  4. otherwise (read_only=OFF whether or not a rotation runs, or no
+//     rotation): SET SESSION lock_wait_timeout = 2, SET GLOBAL
+//     super_read_only = ON, and read it back. A writable server is never
+//     skipped. Error 1205 with a rotation listed (at step 1 or in a
+//     re-read right after) is TimedOutBehindRotation, or DeferredRotation
+//     when the re-read finds the server read-only; any other write that is
+//     not read back ON is Ambiguous;
+//  5. when step 1 fails: Precautionary sends nothing (ProbeFailed);
+//     Required sends the bounded write of step 4 anyway, since a possibly
+//     writable server cannot wait, and reports ProbeFailed unless it is
+//     read back ON.
+//
+// The session is discarded after any write. ctx bounds every step; the
+// server bounds the write itself to FenceLockWaitSeconds whatever the
+// client does, since a cancelled client does not dequeue a statement the
+// server is waiting to run. The error is nil for AlreadyFenced, Raised and
+// DeferredRotation, and says what failed otherwise.
+func FenceSuperReadOnly(ctx context.Context, conn pinnedConn, mode FenceMode) (FenceOutcome, error) {
+	return RunFence(ctx, sqlFenceSession{conn}, mode)
+}
+
+// RunFence runs FenceSuperReadOnly's steps on s.
+func RunFence(ctx context.Context, s FenceSession, mode FenceMode) (FenceOutcome, error) {
+	st, probeErr := s.ReadFenceState(ctx)
+	if probeErr != nil {
+		if mode != FenceRequired {
+			return FenceOutcome{Kind: FenceProbeFailed}, probeErr
+		}
+		out := FenceOutcome{Sent: true}
+		defer s.Discard()
+		setErr := s.RaiseSuperReadOnly(ctx)
+		on, readErr := s.ReadSuperReadOnly(ctx)
+		if raisedConfirmed(setErr, on, readErr) {
+			out.Kind = FenceRaised
+			out.SuperReadOnly = true
+			return out, nil
+		}
+		out.Kind = FenceProbeFailed
+		return out, errors.Join(probeErr, setErr, readBackError(on, readErr))
+	}
+	out := FenceOutcome{
+		Probed: true, ServerUUID: st.ServerUUID, ReadOnly: st.ReadOnly, SuperReadOnly: st.SuperReadOnly,
+		RotationSessions: st.Rotations,
+	}
+	switch {
+	case st.SuperReadOnly:
+		out.Kind = FenceAlreadyFenced
+		return out, nil
+	case st.ReadOnly && len(st.Rotations) > 0:
+		out.Kind = FenceDeferredRotation
+		return out, nil
+	}
+	out.Sent = true
+	defer s.Discard()
+	setErr := s.RaiseSuperReadOnly(ctx)
+	if setErr == nil {
+		on, readErr := s.ReadSuperReadOnly(ctx)
+		if raisedConfirmed(nil, on, readErr) {
+			out.Kind = FenceRaised
+			return out, nil
+		}
+		out.Kind = FenceAmbiguous
+		return out, readBackError(on, readErr)
+	}
+	// The write failed. Read the server again on the same session: the
+	// write may have landed all the same, and a lock wait that gave up may
+	// have queued behind a rotation that started after step 1.
+	after, readErr := s.ReadFenceState(ctx)
+	if readErr == nil && after.SuperReadOnly {
+		out.Kind = FenceRaised
+		return out, nil
+	}
+	if isLockWaitTimeout(setErr) {
+		rotations := mergeSessions(st.Rotations, after.Rotations)
+		if len(rotations) > 0 {
+			out.RotationSessions = rotations
+			if readErr == nil {
+				out.ReadOnly = after.ReadOnly
+			}
+			if readErr == nil && after.ReadOnly {
+				out.Kind = FenceDeferredRotation
+				return out, nil
+			}
+			out.Kind = FenceTimedOutBehindRotation
+			return out, errors.Join(setErr, readErr)
+		}
+	}
+	out.Kind = FenceAmbiguous
+	if readErr == nil {
+		readErr = errors.New("super_read_only reads OFF")
+	}
+	return out, errors.Join(setErr, readErr)
+}
+
+// raisedConfirmed reports whether a fence write is in place: the
+// read-back reads ON, or the server acknowledged the SET and the read-back
+// could not be made (a SET GLOBAL the server answered took effect).
+func raisedConfirmed(setErr error, on bool, readErr error) bool {
+	if readErr == nil {
+		return on
+	}
+	return setErr == nil
+}
+
+// readBackError is the error of a read-back that did not confirm the
+// fence.
+func readBackError(on bool, readErr error) error {
+	if readErr != nil {
+		return readErr
+	}
+	if !on {
+		return errors.New("super_read_only reads OFF")
+	}
+	return nil
+}
+
+// isLockWaitTimeout reports whether err is MySQL's ER_LOCK_WAIT_TIMEOUT
+// (1205): the statement gave up at its session's lock_wait_timeout.
+func isLockWaitTimeout(err error) bool {
+	var myErr *mysqldriver.MySQLError
+	return errors.As(err, &myErr) && myErr.Number == 1205
+}
+
+// mergeSessions is a ∪ b, in a's order then b's new ids.
+func mergeSessions(a, b []uint64) []uint64 {
+	out := slices.Clone(a)
+	for _, id := range b {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// sqlFenceSession is FenceSession on a pinned connection.
+type sqlFenceSession struct{ conn pinnedConn }
+
+func (s sqlFenceSession) ReadFenceState(ctx context.Context) (FenceState, error) {
+	var st FenceState
+	var ro, sro int
+	if err := s.conn.QueryRowContext(ctx, "SELECT @@server_uuid, @@global.read_only, @@global.super_read_only").Scan(&st.ServerUUID, &ro, &sro); err != nil {
+		return st, fmt.Errorf("query server identity and read-only flags: %w", err)
+	}
+	st.ServerUUID = strings.TrimSpace(st.ServerUUID)
+	st.ReadOnly, st.SuperReadOnly = ro == 1, sro == 1
+	running, err := runningKeyRotations(ctx, s.conn)
+	if err != nil {
+		return st, err
+	}
+	st.Rotations = running
+	return st, nil
+}
+
+func (s sqlFenceSession) RaiseSuperReadOnly(ctx context.Context) error {
+	if _, err := s.conn.ExecContext(ctx, fmt.Sprintf("SET SESSION lock_wait_timeout = %d", FenceLockWaitSeconds)); err != nil {
+		return fmt.Errorf("shorten the session's lock wait: %w", err)
+	}
+	return setSuperReadOnly(ctx, s.conn, true)
+}
+
+func (s sqlFenceSession) ReadSuperReadOnly(ctx context.Context) (bool, error) {
+	return checkSuperReadOnly(ctx, s.conn)
+}
+
+func (s sqlFenceSession) Discard() {
+	_ = s.conn.Raw(func(any) error { return driver.ErrBadConn })
 }
