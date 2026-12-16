@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
@@ -18,6 +19,39 @@ func init() {
 
 const s32ID = "32-mfg-status-write-denial-emergency-promotion"
 
+// s32DenyMFGPatchEnv selects the scenario's patch-denial variant: with
+// S32_DENY_MFG_PATCH=1 the operator is also denied patch on
+// mysqlfailovergroups itself, so neither the out-of-band failover record
+// nor the emergency promotion's attempt marker can be written to the
+// group's annotations. The promotion must still run, with its marker in
+// the group's attempt ConfigMap (the second store), and the operator log
+// must say so.
+const s32DenyMFGPatchEnv = "S32_DENY_MFG_PATCH"
+
+// s32DenyMFGPatch reports whether the patch-denial variant is selected.
+func s32DenyMFGPatch(getenv func(string) string) bool {
+	switch getenv(s32DenyMFGPatchEnv) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
+// s32Denials is what the scenario denies the operator.
+func s32Denials(denyMFGPatch bool) []pgchaos.VerbDenial {
+	d := []pgchaos.VerbDenial{{APIGroup: "shipstream.io", Resource: "mysqlfailovergroups/status", Verbs: []string{"patch", "update"}}}
+	if denyMFGPatch {
+		d = append(d, pgchaos.VerbDenial{APIGroup: "shipstream.io", Resource: "mysqlfailovergroups", Verbs: []string{"patch"}})
+	}
+	return d
+}
+
+// s32MarkerInConfigMap is the operator log line that shows the attempt
+// marker went to the ConfigMap store.
+func s32MarkerInConfigMap(line string) bool {
+	return pglogs.And(pglogs.Substring("emergency promotion attempt recorded"), pglogs.Substring("configMap"))(line)
+}
+
 // scenario32MFGStatusWriteDenial denies the operator patch/update on
 // shipstream.io/mysqlfailovergroups/status, then triggers an emergency
 // promotion by scaling the active MySQL Deployment to 0. MySQL promotion must
@@ -32,6 +66,7 @@ func scenario32MFGStatusWriteDenial() runner.Scenario {
 		peerSite        string
 		failoversBefore float64
 		restoreRBAC     func(context.Context) error
+		denyMFGPatch    = s32DenyMFGPatch(os.Getenv)
 	)
 
 	return runner.Scenario{
@@ -40,7 +75,9 @@ func scenario32MFGStatusWriteDenial() runner.Scenario {
 		Hypothesis: "Denying the operator patch/update on mysqlfailovergroups/status then scaling the active " +
 			"primary to 0 still completes MySQL promotion (exactly one writable site, no split-brain, " +
 			"failovers_total increments), while the CR status stays stale. After RBAC is restored the status " +
-			"catches up to the promoted site within 90s without another failover.",
+			"catches up to the promoted site within 90s without another failover. With S32_DENY_MFG_PATCH=1 " +
+			"patch on mysqlfailovergroups is denied too: the emergency promotion's attempt marker goes to the " +
+			"group's attempt ConfigMap and the promotion still completes.",
 		Risk:              "high",
 		DocLink:           "playground/chaos-scenarios.md#32-mfg-status-write-denial-during-emergency-promotion",
 		Timeout:           8 * time.Minute,
@@ -75,7 +112,7 @@ func scenario32MFGStatusWriteDenial() runner.Scenario {
 					}
 
 					res, restore, err := env.Chaos.DenyOperatorClusterRoleVerbs(ctx, env.Namespace, operatorServiceAccount,
-						[]pgchaos.VerbDenial{{APIGroup: "shipstream.io", Resource: "mysqlfailovergroups/status", Verbs: []string{"patch", "update"}}})
+						s32Denials(denyMFGPatch))
 					if err != nil {
 						return fmt.Errorf("deny status writes: %w", err)
 					}
@@ -83,6 +120,9 @@ func scenario32MFGStatusWriteDenial() runner.Scenario {
 					_ = env.Capture.WriteFile("s32-clusterrole-original.json", []byte(res.OriginalRules))
 					_ = env.Capture.WriteFile("s32-clusterrole-patched.json", []byte(res.PatchedRules))
 					env.Capture.Note(fmt.Sprintf("denied patch/update on mysqlfailovergroups/status on ClusterRole %s (binding %s)", res.RoleName, res.BindingName))
+					if denyMFGPatch {
+						env.Capture.Note("variant " + s32DenyMFGPatchEnv + "=1: patch on mysqlfailovergroups denied too; the attempt marker must use its ConfigMap")
+					}
 
 					env.Capture.Note(fmt.Sprintf("scaling active primary %s to 0 to force emergency promotion", activeSite))
 					return env.Chaos.ScaleSiteToZero(ctx, activeSite)
@@ -118,6 +158,21 @@ func scenario32MFGStatusWriteDenial() runner.Scenario {
 						} else {
 							env.Capture.Note("did not observe an 'update fg status' error line (denial may have been briefer than the poll window)")
 						}
+					}
+
+					// The variant: the marker could only be made durable in
+					// the ConfigMap store, so the promotion above proves the
+					// fallback; the log says which store took it.
+					if denyMFGPatch {
+						tail, err := env.Logs("operator")
+						if err != nil {
+							return fmt.Errorf("read the operator log: %w", err)
+						}
+						hit, line := firstMatchSince(tail, env.StartTime, s32MarkerInConfigMap)
+						if !hit {
+							return fmt.Errorf("no %q line with store=configMap in the operator log", "emergency promotion attempt recorded")
+						}
+						env.Capture.Note("attempt marker recorded in the ConfigMap store: " + line)
 					}
 
 					// Snapshot the (expected-stale) CR status during denial.

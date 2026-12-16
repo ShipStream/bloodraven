@@ -911,6 +911,8 @@ Three of these (§32, §36, §38) exposed a real operator defect and shipped a m
 
 **Verify**: The peer becomes writable at the MySQL layer (direct probe, not the frozen CR); `bloodraven_failovers_total{target_site=<peer>}` increments; the operator logs a forbidden `update fg status` error. After RBAC restore: `status.activeSite`, `lastFailover.target`, and `lastFailover.promotionGtidExecuted` heal to the promoted site within 90s and Ready returns True; the old primary rejoins without `RecoveryBlocked`.
 
+**Variant `S32_DENY_MFG_PATCH=1`**: also removes `patch` on `mysqlfailovergroups` itself, so the emergency promotion's attempt marker cannot go to the group's annotation (nor the out-of-band failover record). The promotion must still complete with the marker in the group's attempt ConfigMap: the observe step also requires an `emergency promotion attempt recorded` line with `store=configMap` in the operator log. Run it with `S32_DENY_MFG_PATCH=1 make chaos-run SCENARIO=32-mfg-status-write-denial-emergency-promotion`.
+
 **Timing**: 8-minute timeout; 90s status-heal budget after RBAC restore.
 
 **Cleanup**: LIFO RBAC restore (idempotent closure), scale old primary back to 1, global recover, wait out anti-flap cooldown to a healthy baseline.
