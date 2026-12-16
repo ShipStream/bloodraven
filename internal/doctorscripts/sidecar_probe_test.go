@@ -253,8 +253,8 @@ func TestSidecarProbeStatusOperatorReport(t *testing.T) {
 		},
 		{
 			name: "rejected", endpoint: "fencing",
-			body: `{"self_fenced":true,"operatorReport":{"accepted":false,"rejectReason":"unverifiable","since":"2026-12-15T10:00:00Z"}}`,
-			want: "operatorReport: not accepted (unverifiable) since 2026-12-15T10:00:00Z: its fence evidence does not count and its safety net stays fenced, playbook 63",
+			body:  `{"self_fenced":true,"operatorReport":{"accepted":false,"rejectReason":"unverifiable","since":"2026-12-15T10:00:00Z"}}`,
+			want:  "operatorReport: not accepted (unverifiable) since 2026-12-15T10:00:00Z: its fence evidence does not count and its safety net stays fenced, playbook 63",
 			never: "accepted since",
 		},
 		{
