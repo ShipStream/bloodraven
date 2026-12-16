@@ -69,6 +69,10 @@ spec:
             # A missing key is what `helm upgrade --reuse-values` from a
             # release before v1.8.0 renders with.
             - --crd-check={{ .Values.crdCheck | default "enforce" }}
+            # The authentication capability probe reviews this pod's own
+            # aux-audience token (the aux-probe-token volume): a failure
+            # alerts before a failover needs a fresh review of a sidecar's.
+            - --aux-probe-token-file=/var/run/secrets/bloodraven/aux-probe/token
             - --mysqldatabase-max-concurrent-reconciles={{ include "bloodraven.mysqlDatabaseMaxConcurrentReconciles" . }}
             {{- /* mysqlDatabase.snapshotMemoryBudget: a byte quantity; empty
             or missing (values of a release before it) leaves the operator's
@@ -233,6 +237,9 @@ spec:
               mountPath: /etc/bloodraven/escrow-tls
               readOnly: true
             {{- end }}
+            - name: aux-probe-token
+              mountPath: /var/run/secrets/bloodraven/aux-probe
+              readOnly: true
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -248,6 +255,15 @@ spec:
           secret:
             secretName: {{ required "auxiliary.escrowTLS.existingSecret is required when escrow TLS is enabled" .Values.auxiliary.escrowTLS.existingSecret }}
         {{- end }}
+        # The operator's own token of the sidecars' aux audience, for the
+        # authentication capability probe's canary TokenReview.
+        - name: aux-probe-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: bloodraven-aux
+                  expirationSeconds: 3600
+                  path: token
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
