@@ -82,7 +82,7 @@ func (r *trialRunner) onLiftYield(point string) {
 		return
 	}
 	// The request was sent now: the operator records it and answers.
-	answer, ok := r.tm.AnswerActiveSite(&report)
+	answer, ok := r.answerAux(&report)
 	if !ok {
 		return
 	}

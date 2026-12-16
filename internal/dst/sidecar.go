@@ -519,6 +519,9 @@ func (t *simTransport) serveOperator(w *simResponse, u *url.URL) error {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return json.NewEncoder(w).Encode(map[string]string{"error": "no active topology managers"})
 		}
+		// OpForgeReports: the attacker's forged reports land before this
+		// sidecar's request (aux_auth.go).
+		t.r.forgeReports(t.r.cluster.Poll())
 		t.r.countRequest(t.from)
 		if a, ok := t.r.takeStaleAnswer(t.from); ok {
 			// OpStaleAnswerAtLift: the answer to a request the operator
@@ -533,8 +536,10 @@ func (t *simTransport) serveOperator(w *simResponse, u *url.URL) error {
 			report = &rep
 			t.r.noteSidecarReport(t.from, report)
 		}
-		answer, ok := t.r.tm.AnswerActiveSite(report)
-		if ok && report != nil {
+		// The operator's handler authenticates the report first
+		// (aux_auth.go): only an accepted one is recorded.
+		answer, ok := t.r.answerAux(report)
+		if ok && report != nil && answer.Accepted {
 			// The operator recorded the report: what it says about
 			// writable sites, its own and its peers', is the
 			// operator's evidence now (TwoWritersAtGrant).

@@ -25,6 +25,11 @@ func TestGenerateTrial_SessionFaultsOnlyAdd(t *testing.T) {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
+			if isAuxAuthOp(op) {
+				// wrap-up P1: a stream of its own, drawn later
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
+				continue
+			}
 			if op.Kind == OpBreakPinnedSession {
 				breaks++
 				if op.Site == tr.SiteNames[0] {

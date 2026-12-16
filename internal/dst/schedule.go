@@ -543,6 +543,8 @@ func GenerateTrial(seed uint64) Trial {
 	ops = append(ops, podFaults(seed, names, warmup, faultWindow, healAt)...)
 	ops = append(ops, followerKeyFaults(seed, names, warmup, faultWindow)...)
 	ops = append(ops, sessionFaults(seed, names, warmup, faultWindow)...)
+	// wrap-up P1
+	ops = append(ops, auxAuthFaults(seed, names, warmup, faultWindow, healAt)...)
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].At < ops[j].At })
 
 	return Trial{
