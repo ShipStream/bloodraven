@@ -1,0 +1,285 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/mysql"
+	"github.com/shipstream/bloodraven/internal/platform"
+)
+
+// Fix round 5 of the emergency promotion attempt marker.
+
+// eatAnnotationTooLarge is the API server's refusal of a group whose
+// annotations exceed their size limit.
+func eatAnnotationTooLarge() error {
+	return apierrors.NewInvalid(schema.GroupKind{Group: v1beta1.GroupVersion.Group, Kind: "MysqlFailoverGroup"}, "lion",
+		field.ErrorList{field.TooLong(field.NewPath("metadata", "annotations"), "", 262144)})
+}
+
+// codex F3 (review 4): the annotation takes the small intent marker and
+// refuses the prepared one (a 60 KiB watermark past the annotations' size
+// limit); the ConfigMap takes the prepared one. A clear whose answer was
+// lost is then proven not landed. The retired marker must reach the
+// ConfigMap only: the annotation never held the prepared marker, and the
+// retired copy, as large, would be refused there for good.
+func TestEmergencyAttemptFix5_RetireSkipsAStoreThatHoldsOnlyTheIntent(t *testing.T) {
+	ctx := context.Background()
+	f := newEatFixture(t)
+	hooks, run := f.tm.newEmergencyAttempt(ctx, "dc2", "", []string{"dc1"}, nil, nil)
+	if err := hooks.intent().await(ctx, f.clk, attemptWriteBound); err != nil {
+		t.Fatalf("intent: %v", err)
+	}
+	f.store.mu.Lock()
+	f.store.deny[AttemptStoreAnnotation] = eatAnnotationTooLarge()
+	f.store.mu.Unlock()
+	p := attemptPrepared{hostname: "mysql-dc2-a", serverUUID: eatUUID, bootTime: eatBoot, connID: eatConnID, watermark: eatWatermark, watermarkKnown: true}
+	if err := hooks.prepare(p).await(ctx, f.clk, attemptWriteBound); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	id := run.id()
+	if got := eatStoredPhases(t, f.store, id); got[AttemptStoreAnnotation] != AttemptPhaseIntent || got[AttemptStoreConfigMap] != AttemptPhasePrepared {
+		t.Fatalf("setup: stored phases %v, want the intent in the annotation and the prepared marker in the ConfigMap", got)
+	}
+	hooks.clearsSent(f.clk.Now().Add(attemptClearBudget))
+	f.tm.noteAttemptUnconfirmed(run, "the read_only clear's answer was lost")
+	if f.tm.attemptHold() == "" {
+		t.Fatal("setup: the unconfirmed attempt holds nothing")
+	}
+	if got := f.resolve(t); got != AttemptNotLanded {
+		t.Fatalf("outcome %q, want %q: the retired marker was required where only the intent was", got, AttemptNotLanded)
+	}
+	if h := f.tm.attemptHold(); h != "" {
+		t.Fatalf("the group is still held after the attempt was proven not landed: %s", h)
+	}
+	if n := f.store.count(); n != 0 {
+		t.Fatalf("%d markers left; the annotation's intent must be cleaned up with the rest", n)
+	}
+}
+
+// A prepared write whose outcome is unknown still makes its store one the
+// retired marker must reach, whatever the intent there.
+func TestEmergencyAttemptFix5_RetireKinds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		durable map[AttemptStoreKind]AttemptPhase
+		mayHold map[AttemptStoreKind]AttemptPhase
+		want    []AttemptStoreKind
+	}{
+		{"intent only", map[AttemptStoreKind]AttemptPhase{AttemptStoreAnnotation: AttemptPhaseIntent}, nil, nil},
+		{"intent beside prepared", map[AttemptStoreKind]AttemptPhase{AttemptStoreAnnotation: AttemptPhaseIntent, AttemptStoreConfigMap: AttemptPhasePrepared},
+			nil, []AttemptStoreKind{AttemptStoreConfigMap}},
+		{"intent with a prepared write unknown", map[AttemptStoreKind]AttemptPhase{AttemptStoreAnnotation: AttemptPhaseIntent},
+			map[AttemptStoreKind]AttemptPhase{AttemptStoreAnnotation: AttemptPhasePrepared}, []AttemptStoreKind{AttemptStoreAnnotation}},
+		{"an intent write unknown", nil, map[AttemptStoreKind]AttemptPhase{AttemptStoreConfigMap: AttemptPhaseIntent}, nil},
+		{"retired already", map[AttemptStoreKind]AttemptPhase{AttemptStoreAnnotation: AttemptPhaseRetired}, nil, []AttemptStoreKind{AttemptStoreAnnotation}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &trackedAttempt{durable: tc.durable, mayHold: tc.mayHold}
+			tr.mu.Lock()
+			got := tr.retireKindsLocked()
+			tr.mu.Unlock()
+			if len(got) != len(tc.want) {
+				t.Fatalf("retire kinds %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("retire kinds %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// eatAPIStore is the production attempt store over a fake API server
+// holding the group (UID eatGroupUID).
+func eatAPIStore(t *testing.T) (client.Client, AttemptStore, types.NamespacedName) {
+	t.Helper()
+	fg := newTestFG()
+	fg.UID = eatGroupUID
+	c := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(fg).Build()
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	return c, NewAPIAttemptStore(c, c, nn, fg.UID), nn
+}
+
+// eatHoldConfigMap adds a finalizer to the attempt ConfigMap, as a policy
+// or another tool may: a DELETE then only marks it for deletion.
+func eatHoldConfigMap(t *testing.T, c client.Client, nn types.NamespacedName) {
+	t.Helper()
+	cm, ok := astGetCM(t, c, nn, eatGroupUID)
+	if !ok {
+		t.Fatal("no attempt ConfigMap")
+	}
+	cm.Finalizers = append(cm.Finalizers, "example.com/hold")
+	if err := c.Update(context.Background(), cm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// eatSuccessorOn is eatSuccessor on another store.
+func eatSuccessorOn(t *testing.T, f *eatFixture, store AttemptStore, identity string) *TopologyManager {
+	t.Helper()
+	tm := NewTopologyManagerWithClock(testTopologyConfig(), []mysql.Checker{f.dc1, f.dc2}, NewFailoverController(testLogger()), nil, nil,
+		BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), f.clk)
+	tm.failoverCooldown = 0
+	tm.SetAttemptStore(store, identity)
+	if err := tm.RestoreAttempts(context.Background()); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	return tm
+}
+
+// codex F5 (review 4): a crash left a retired annotation beside a
+// prepared ConfigMap that has a finalizer. The restarted operator removes
+// the ConfigMap's copy first and the retired one last; the ConfigMap is
+// only marked for deletion. Replication then moves the candidate past the
+// watermark, and another restart before the finalizer goes must not find
+// the prepared copy in the terminating ConfigMap and record a promotion
+// that never happened.
+func TestEmergencyAttemptFix5_TerminatingConfigMapResurrectsNothing(t *testing.T) {
+	ctx := context.Background()
+	f := newEatFixture(t)
+	c, store, nn := eatAPIStore(t)
+	a := f.prepared()
+	r := a
+	r.Phase, r.Outcome = AttemptPhaseRetired, AttemptNotLanded
+	if err := store.WriteAttempt(ctx, AttemptStoreAnnotation, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteAttempt(ctx, AttemptStoreConfigMap, a); err != nil {
+		t.Fatal(err)
+	}
+	eatHoldConfigMap(t, c, nn)
+	first := eatSuccessorOn(t, f, store, "leader-b")
+	eatNoRecord(t, first, "first process")
+	first.detachedWork.Wait()
+	cm, ok := astGetCM(t, c, nn, eatGroupUID)
+	if !ok || cm.DeletionTimestamp == nil {
+		t.Fatalf("setup: the ConfigMap is not waiting for its finalizer (present %v)", ok)
+	}
+	if raw := cm.Data[emergencyAttemptDataKey]; raw != "" {
+		t.Fatalf("the ConfigMap being deleted still holds %s", raw)
+	}
+	if as, err := store.ReadAttempts(ctx, AttemptStoreAnnotation); err != nil || len(as) != 0 {
+		t.Fatalf("annotation markers %+v (%v), want none", as, err)
+	}
+	f.dc2.mu.Lock()
+	f.dc2.gtidExecuted = eatPastWatermark
+	f.dc2.mu.Unlock()
+	eatNoRecord(t, eatSuccessorOn(t, f, store, "leader-c"), "a process restored while the ConfigMap waits for its finalizer")
+
+	// A new marker is not acknowledged by the ConfigMap being deleted: the
+	// refusal is definite, so the promotion falls back on (or waits for)
+	// the annotation.
+	other := f.prepared()
+	other.ID = "attempt-2"
+	err := store.WriteAttempt(ctx, AttemptStoreConfigMap, other)
+	if !errors.Is(err, errAttemptStoreTerminating) || !attemptWriteRefused(err) {
+		t.Fatalf("write to the terminating ConfigMap: %v, want a definite errAttemptStoreTerminating", err)
+	}
+	if as, err := store.ReadAttempts(ctx, AttemptStoreConfigMap); err != nil || len(as) != 0 {
+		t.Fatalf("ConfigMap markers %+v (%v), want none", as, err)
+	}
+}
+
+// A ConfigMap that holds a prepared marker and is being deleted (someone
+// deleted it; a finalizer keeps it) refuses the retired marker. The retire
+// removes the attempt's copy from it instead, so the attempt is not held
+// for good, and nothing is left there to resurrect.
+func TestEmergencyAttemptFix5_RetireRemovesTheMarkerFromATerminatingConfigMap(t *testing.T) {
+	ctx := context.Background()
+	f := newEatFixture(t)
+	c, store, nn := eatAPIStore(t)
+	a := f.prepared()
+	for _, kind := range attemptStoreKinds {
+		if err := store.WriteAttempt(ctx, kind, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eatHoldConfigMap(t, c, nn)
+	cm, _ := astGetCM(t, c, nn, eatGroupUID)
+	if err := c.Delete(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	tm := eatSuccessorOn(t, f, store, "leader-b")
+	ts := tm.trackedAttempts()
+	if len(ts) != 1 {
+		t.Fatalf("%d attempts restored, want 1", len(ts))
+	}
+	if got := tm.resolveEmergencyAttempt(ctx, ts[0]); got != AttemptNotLanded {
+		t.Fatalf("outcome %q, want %q", got, AttemptNotLanded)
+	}
+	tm.detachedWork.Wait()
+	if h := tm.attemptHold(); h != "" {
+		t.Fatalf("still held: %s", h)
+	}
+	for _, kind := range attemptStoreKinds {
+		if as, err := store.ReadAttempts(ctx, kind); err != nil || len(as) != 0 {
+			t.Fatalf("%s markers %+v (%v), want none", kind, as, err)
+		}
+	}
+}
+
+// The ConfigMap is emptied before it is deleted, also without a finalizer,
+// and an empty one a removal finds is deleted.
+func TestAttemptStoreAPIConfigMapEmptiedBeforeDelete(t *testing.T) {
+	ctx := context.Background()
+	c, store, nn := eatAPIStore(t)
+	a := astAttempt("a1", AttemptPhasePrepared, 1, 0)
+	if err := store.WriteAttempt(ctx, AttemptStoreConfigMap, a); err != nil {
+		t.Fatal(err)
+	}
+	var deletes []string
+	ic := &eatRecordingClient{Client: c, deletes: &deletes}
+	s2 := NewAPIAttemptStore(ic, c, nn, eatGroupUID)
+	if err := s2.DeleteAttempt(ctx, AttemptStoreConfigMap, a); err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 1 || deletes[0] != "" {
+		t.Fatalf("deletes %q, want one delete of an object holding no marker", deletes)
+	}
+	if _, ok := astGetCM(t, c, nn, eatGroupUID); ok {
+		t.Fatal("the emptied ConfigMap was not deleted")
+	}
+	// An empty ConfigMap left behind is deleted by the next removal.
+	if err := store.WriteAttempt(ctx, AttemptStoreConfigMap, a); err != nil {
+		t.Fatal(err)
+	}
+	cm, _ := astGetCM(t, c, nn, eatGroupUID)
+	cm.Data = map[string]string{}
+	if err := c.Update(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteAttempt(ctx, AttemptStoreConfigMap, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := astGetCM(t, c, nn, eatGroupUID); ok {
+		t.Fatal("an empty ConfigMap a removal found was left")
+	}
+}
+
+// eatRecordingClient records the marker data of every ConfigMap deleted.
+type eatRecordingClient struct {
+	client.Client
+	deletes *[]string
+}
+
+func (c *eatRecordingClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if cm, ok := obj.(*corev1.ConfigMap); ok {
+		var stored corev1.ConfigMap
+		if err := c.Get(ctx, client.ObjectKeyFromObject(cm), &stored); err == nil {
+			*c.deletes = append(*c.deletes, stored.Data[emergencyAttemptDataKey])
+		}
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}

@@ -269,10 +269,13 @@ const (
 	// `retired` records that a `prepared` attempt did not land.
 	// `supersedable` marks a `prepared` attempt that only its candidate's
 	// data leaves open (an administrator's reclone of the candidate ends
-	// it). The operator removes the marker once a durable copy of the
-	// failover record holds the attempt (a record write counts only when
-	// the object the API server admitted holds it as written), or once it
-	// has proven, and written down, that the attempt did not land. While a
+	// it). The ConfigMap is emptied by an update before it is deleted,
+	// and a ConfigMap that is being deleted (one a finalizer keeps) takes
+	// no new marker. The operator removes the marker once a durable copy
+	// of the failover record holds the attempt (a record write counts
+	// only when the object the API server admitted holds it as written),
+	// or once it has proven, and written down, that the attempt did not
+	// land. While a
 	// `prepared` marker is unresolved its candidate is treated as a
 	// possible writer. Never edit or delete it by hand: that can let the
 	// operator lift the old primary beside a candidate that took writes.
