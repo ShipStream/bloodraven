@@ -903,8 +903,17 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 	}) {
 		// The candidate of an emergency promotion attempt whose outcome is
 		// unproven is no authority until the resolution records it
-		// (emergency_attempt.go): no answer names it or its pod, so its
-		// sidecars renew no lease on a writability nobody recorded.
+		// (emergency_attempt.go): no answer names it or its pod, so no
+		// peer relays it as active, no safety net clears a fence on it, and
+		// no other pod of its site is renewed. Its own sidecar still
+		// renews its lease on the direct answer, as every sidecar does on
+		// an answer that names no active site (sidecar.renewsLease): a
+		// candidate that did land keeps the writes it serves while the
+		// resolution cannot read it, and is fenced the moment anything
+		// else is granted writes, because a failover to another site
+		// demotes it first (old_primary_set.go: the candidate of every
+		// unresolved attempt is an old primary) and proves its fence with
+		// the promotion sessions ended (attemptCandidatePodProofLocked).
 		answerActive, activePod = "", ""
 	}
 	known := report != nil && tm.getSite(report.Site) != nil
