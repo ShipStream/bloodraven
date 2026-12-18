@@ -952,8 +952,11 @@ func (r *trialRunner) restartOperator(poll int) {
 		r.pl.restartProcess()
 	}
 	// The old process has stopped, its cleanup included: the new one
-	// starts knowing nothing it learned.
+	// starts knowing nothing it learned, its verifier's token caches
+	// included (a new process, or a new leader, builds a new verifier). A
+	// manager replaced inside the process (OpReplaceManager) keeps them.
 	r.cluster.ForgetOperatorEvidence()
+	r.aux.forgetProcess()
 	if !r.buildManager() {
 		// The start failed; the restart's rehydration is judged when a
 		// later start succeeds (plannedHarness.retryStart).
