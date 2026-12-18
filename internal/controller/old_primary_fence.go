@@ -513,6 +513,16 @@ type fenceProof struct {
 	// path is the legacy grant label of a member proven while a legacy
 	// sidecar is possible ("" otherwise).
 	path string
+	// sessionsEnded is the provenance of a member's proof: a pod proof
+	// that also says no promotion session of the site runs any more
+	// (every pod heard proved it under attemptCandidatePodProofLocked: its
+	// sidecar ended the promotion sessions, or mysqld stopped; or every
+	// pod reported mysqld stopped). Only such a proof stays latched while
+	// the operator's resolution finds an attempt's session listed on the
+	// site after its KILL (memberVerdictLocked, fix round 6, codex F1);
+	// a proof by a time bound, or a pod proof without that evidence, is
+	// dropped then and the member decided again.
+	sessionsEnded bool
 	// members are the per-member verdicts of a publication, by site.
 	members map[string]fenceProof
 }
@@ -1915,7 +1925,18 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 		return fenceProof{blocked: true, retryAt: retry, reason: why}
 	}
 	// 1. Latched. A proof that said mysqld is stopped says so only while
-	// no pod of the site was observed running after it.
+	// no pod of the site was observed running after it. A proof latched
+	// before a resolution found the site's attempt session still listed
+	// after its KILL stands then only if it proved the sessions ended
+	// (sessionsEnded): a time bound assumed a sidecar that ends the
+	// session, and the operator has since read it alive, so a clear the
+	// server evaluated in time may still install (fix round 6, codex F1).
+	if m.proof != nil && tm.fence.attemptCandidates[site] && tm.fence.attemptSessionListed[site] && !m.proof.sessionsEnded {
+		tm.logger.Warn("emergency failover: the attempt candidate's session is listed after KILL; its latched fence proof is dropped",
+			"oldPrimary", site, "proof", m.proof.reason)
+		m.proof, m.provenAt = nil, time.Time{}
+		delete(tm.fence.provenLogged, site)
+	}
 	if m.proof != nil {
 		p := *m.proof
 		if p.mysqldGone {
@@ -1975,7 +1996,8 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 	// deadline ("deadline"), both labelled.
 	if legacy {
 		if allProven {
-			return prove(fenceProof{reason: strings.Join(reasons, "; "), mysqldGone: gone, path: legacyPathEarly})
+			return prove(fenceProof{reason: strings.Join(reasons, "; "), mysqldGone: gone, path: legacyPathEarly,
+				sessionsEnded: tm.fence.attemptCandidates[site] || gone})
 		}
 		deadline := leaseDeadline
 		end, timeBound := tm.attemptSessionsEndedByLocked(site, timing)
@@ -2002,7 +2024,8 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 	// 4. The pod proof needs the unheard pods bounded too.
 	ghostFree, armedAt, gb := tm.ghostFreeLocked(site, m.added, now)
 	if allProven && ghostFree {
-		return prove(fenceProof{reason: strings.Join(reasons, "; "), mysqldGone: gone})
+		return prove(fenceProof{reason: strings.Join(reasons, "; "), mysqldGone: gone,
+			sessionsEnded: tm.fence.attemptCandidates[site] || gone})
 	}
 	// The proofs below rest on a time bound, which assumes the site's
 	// sidecar runs. For the candidate of an unresolved attempt it must also

@@ -204,3 +204,109 @@ func TestFenceGate_AttemptCandidateWithAListedSessionNeedsAPodProof(t *testing.T
 		})
 	}
 }
+
+// Fix round 6, codex F1: a proof latched before a resolution found the
+// attempt's session still listed after its KILL is dropped then unless it
+// proved the sessions ended. A time bound (the lease with a witness, no pod
+// heard) latched while the session was not known listed proves nothing
+// once the operator reads it alive: the next verdict decides again and
+// waits for a pod proof. A pod proof with the promotion sessions ended
+// stays latched.
+func TestFenceGate_AttemptCandidateLatchedTimeBoundDroppedWhenTheSessionIsListed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// podProof: the member is proven by its sidecar's token proof with
+		// the promotion sessions ended (else by its lease with a witness).
+		podProof bool
+	}{
+		{name: "lease with a witness"},
+		{name: "pod proof with the sessions ended", podProof: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, _, _, clk := newGateTopologyManager(t)
+			pollN(tm, 2)
+			// The clears are long dead for the lease case; for the pod
+			// proof case the time bound waits far past the pod proof, so
+			// only the pod proof latches.
+			dead := clk.Now().Add(-time.Minute)
+			if tc.podProof {
+				dead = clk.Now().Add(time.Hour)
+			}
+			ta := &trackedAttempt{a: EmergencyAttempt{ID: "a1", Phase: AttemptPhasePrepared,
+				Candidate: AttemptCandidate{Site: "dc1"}}, clearsDeadAt: dead}
+			tm.mu.Lock()
+			tm.attempt.tracked = map[string]*trackedAttempt{"a1": ta}
+			tm.mu.Unlock()
+			podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateReadOnly}.ask(tm)
+			tm.publishDemotion([]string{"dc1"}, "dc2")
+			token := currentToken(t, tm)
+			var latched fenceProof
+			for i := 0; i < 300 && !latched.proven; i++ {
+				clk.Advance(time.Second)
+				tm.publishDemotion([]string{"dc1"}, "dc2")
+				sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
+				if tc.podProof && i >= 30 {
+					podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFenced, token: token, promoEnded: true}.ask(tm)
+				}
+				latched = tm.oldPrimaryFenceProof("dc1")
+			}
+			if !latched.proven {
+				t.Fatalf("setup: dc1 never proven: %+v", tm.oldPrimaryFenceProof("dc1"))
+			}
+			if tc.podProof != strings.Contains(latched.reason, "ended the promotion sessions") {
+				t.Fatalf("setup: dc1 proven by %q", latched.reason)
+			}
+			// The resolution now KILLs the session and finds it still
+			// listed; dc1 answers read-only, so nothing else reopens it.
+			ta.mu.Lock()
+			ta.sessionListedSince = clk.Now()
+			ta.mu.Unlock()
+			clk.Advance(time.Second)
+			tm.publishDemotion([]string{"dc1"}, "dc2")
+			sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
+			p := tm.oldPrimaryFenceProof("dc1")
+			if tc.podProof {
+				if !p.proven {
+					t.Fatalf("the latched pod proof with the sessions ended was dropped: %+v", p)
+				}
+				return
+			}
+			if p.proven {
+				t.Fatalf("dc1's latched time-bound proof (%q) stands while its attempt's session is listed after KILL", p.reason)
+			}
+			if !strings.Contains(p.reason, "found still listed after its KILL") {
+				t.Fatalf("wait reason %q does not name the listed session", p.reason)
+			}
+			for _, v := range []fenceProof{tm.fenceGateVerdict(), tm.oldPrimaryFenceProof("dc1")} {
+				if v.proven {
+					t.Fatalf("the verdict is proven again after the drop: %+v", v)
+				}
+			}
+		})
+	}
+}
+
+// Fix round 6, codex F1, provenance: a pod proof latched while the site was
+// no attempt's candidate (a token proof without the promotion sessions
+// ended) is no evidence that an attempt's session ended either. Once the
+// site is the candidate of an unresolved attempt whose session the
+// resolution found listed after its KILL, that proof is dropped too.
+func TestFenceGate_LatchedPodProofWithoutTheSessionsEndedDroppedWhenAnAttemptSessionIsListed(t *testing.T) {
+	tm, _, _, clk := newGateTopologyManager(t)
+	pollN(tm, 2)
+	tm.publishDemotion([]string{"dc1"}, "dc2")
+	token := currentToken(t, tm)
+	clk.Advance(30 * time.Second)
+	podReport{site: "dc1", pod: oldPod, state: sidecar.FenceStateFenced, token: token}.ask(tm)
+	if p := tm.oldPrimaryFenceProof("dc1"); !p.proven || p.sessionsEnded {
+		t.Fatalf("setup: dc1 not proven by its plain token proof: %+v", p)
+	}
+	tm.mu.Lock()
+	tm.attempt.tracked = map[string]*trackedAttempt{"a1": {a: EmergencyAttempt{ID: "a1", Phase: AttemptPhasePrepared,
+		Candidate: AttemptCandidate{Site: "dc1"}}, sessionListedSince: clk.Now()}}
+	tm.mu.Unlock()
+	clk.Advance(time.Second)
+	if p := tm.oldPrimaryFenceProof("dc1"); p.proven {
+		t.Fatalf("dc1's latched pod proof without the sessions ended (%q) stands while its attempt's session is listed after KILL", p.reason)
+	}
+}
