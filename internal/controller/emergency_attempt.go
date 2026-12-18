@@ -188,6 +188,12 @@ type trackedAttempt struct {
 	// none, or not committed). Once a durable copy of the record holds a
 	// number at least as high, the marker is removed.
 	committedSeq int64
+	// recordWatermark is set on an attempt the failover record already
+	// holds, but without the attempt's watermark (an admission that
+	// stripped it from the record's annotation, fix round 5, codex F4):
+	// the watermark the record must hold before the marker, its only
+	// durable copy, is removed (recordCoversLocked).
+	recordWatermark string
 	// recorded: the durable failover record holds the attempt, so only
 	// its marker's removal is left; every resolution retries a removal
 	// that failed. deleting: a removal is in flight.
@@ -364,6 +370,11 @@ type attemptState struct {
 	// a durable copy of: restored, written out of band, or written to
 	// status (noteDurableFailoverRecord).
 	durableSeq int64
+	// durableRecord is the newest failover record this manager knows a
+	// durable copy of, with the watermark the durable copies hold for it
+	// ("" when none does): restored at start (noteRestoredFailoverRecord),
+	// then merged with every record noted durable since.
+	durableRecord FailoverRecord
 	// restoreErr is why the markers could not be read: until a read
 	// succeeds (every poll retries), no marker is known, so every decision
 	// an unresolved attempt holds is held (attemptsUnknown).
@@ -1588,26 +1599,31 @@ func (tm *TopologyManager) writeFailoverRecord(ctx context.Context, rec Failover
 	if err != nil && !errors.Is(err, errFailoverWatermarkTooLarge) {
 		return err
 	}
-	tm.noteDurableFailoverRecord(ctx, rec.Sequence)
+	if errors.Is(err, errFailoverWatermarkTooLarge) {
+		// Written with a reference to a watermark no object holds: the
+		// record is durable, its watermark is not.
+		rec.PromotionGtidExecuted = ""
+	}
+	tm.noteDurableFailoverRecord(ctx, rec)
 	return err
 }
 
 // noteDurableFailoverRecord notes that a durable copy of the failover
-// record holds number seq (the out-of-band record, the status copy, or the
-// one restored at start). Every committed attempt numbered at or below it
-// is recorded, and every ended attempt kept for a record up to it may go:
-// their markers are removed (and retried by later resolutions). The note
-// reaches the manager that holds this one's fence gate too, which took its
-// attempts over.
-func (tm *TopologyManager) noteDurableFailoverRecord(ctx context.Context, seq int64) {
-	if seq <= 0 {
-		return
-	}
+// record holds rec (the out-of-band record, the status copy, or the one
+// restored at start). Every committed attempt it covers is recorded
+// (recordCoversLocked), and every ended attempt kept for a record up to
+// its number may go: their markers are removed (and retried by later
+// resolutions). The note reaches the manager that holds this one's fence
+// gate too, which took its attempts over.
+func (tm *TopologyManager) noteDurableFailoverRecord(ctx context.Context, rec FailoverRecord) {
 	for _, m := range uniqueManagers(tm, tm.fenceHolder()) {
 		m.mu.Lock()
+		seq := rec.Sequence
 		if seq > m.attempt.durableSeq {
 			m.attempt.durableSeq = seq
 		}
+		m.attempt.durableRecord = mergeFailoverRecord(m.attempt.durableRecord, rec, tieTakesIncoming)
+		durableSeq, durable := m.attempt.durableSeq, m.attempt.durableRecord
 		ts := make([]*trackedAttempt, 0, len(m.attempt.tracked))
 		for _, t := range m.attempt.tracked {
 			ts = append(ts, t)
@@ -1618,11 +1634,11 @@ func (tm *TopologyManager) noteDurableFailoverRecord(ctx context.Context, seq in
 		}
 		for _, t := range ts {
 			t.mu.Lock()
-			covered := t.committed && t.committedSeq > 0 && t.committedSeq <= seq
+			covered := t.committed && t.recordCoversLocked(durableSeq, durable)
 			if covered {
 				t.recorded = true
 			}
-			release := t.ended && t.deleteAfterSeq > 0 && t.deleteAfterSeq <= seq
+			release := seq > 0 && t.ended && t.deleteAfterSeq > 0 && t.deleteAfterSeq <= seq
 			if release {
 				t.deleteAfterSeq = 0
 			}
@@ -1632,6 +1648,39 @@ func (tm *TopologyManager) noteDurableFailoverRecord(ctx context.Context, seq in
 			}
 		}
 	}
+}
+
+// noteRestoredFailoverRecord records rec, the failover record restored at
+// start from the group's durable copies, as durable, with the watermark
+// those copies hold for it ("" when none does, also when the restore
+// stood an older copy's watermark in for it).
+func (tm *TopologyManager) noteRestoredFailoverRecord(rec FailoverRecord) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if validFailoverSequence(rec.Sequence) && rec.Sequence > tm.attempt.durableSeq {
+		tm.attempt.durableSeq = rec.Sequence
+	}
+	tm.attempt.durableRecord = mergeFailoverRecord(tm.attempt.durableRecord, rec, tieTakesIncoming)
+}
+
+// recordCoversLocked reports whether a durable failover record, as far as
+// this manager knows (durableSeq, durable), covers t's commit, so that its
+// marker may go. An attempt whose record was repaired from its marker
+// (recordWatermark) is covered only by a durable record of its event that
+// holds that watermark, or by a durable record of a later event: the
+// marker is the watermark's only durable copy until then. Any other
+// commit is covered by a durable record numbered at or above its own.
+// Callers hold t.mu.
+func (t *trackedAttempt) recordCoversLocked(durableSeq int64, durable FailoverRecord) bool {
+	if t.recordWatermark != "" {
+		ev := t.a.event()
+		if durable.sameEvent(ev) {
+			return durable.PromotionGtidExecuted == t.recordWatermark
+		}
+		ev.Sequence = t.committedSeq
+		return !durable.IsZero() && compareFailoverRecords(durable, ev) > 0
+	}
+	return t.committedSeq > 0 && t.committedSeq <= durableSeq
 }
 
 // uniqueManagers returns ms without repeats.
@@ -1902,10 +1951,10 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	a, local, sent, committed := t.snapshot()
 	t.mu.Lock()
 	ended, deleting, keepUntil := t.ended, t.deleting, t.deleteAfterSeq
-	recorded, committedSeq, preparing, touched := t.recorded, t.committedSeq, t.preparing, t.touched
+	recorded, preparing, touched := t.recorded, t.preparing, t.touched
 	t.mu.Unlock()
 	tm.mu.RLock()
-	durableSeq, recordDirty := tm.attempt.durableSeq, tm.failoverStateDirty
+	durableSeq, recordDirty, durable := tm.attempt.durableSeq, tm.failoverStateDirty, tm.attempt.durableRecord
 	tm.mu.RUnlock()
 	if ended {
 		// Proven already; only its marker's removal is left, retried here
@@ -1925,7 +1974,10 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 		// Once a durable record covers it (its own write, a later one, or
 		// the status copy) a marker whose removal failed is removed again
 		// here, so it does not hold one of the store's slots.
-		if !recorded && committedSeq > 0 && committedSeq <= durableSeq {
+		t.mu.Lock()
+		covers := t.recordCoversLocked(durableSeq, durable)
+		t.mu.Unlock()
+		if !recorded && covers {
 			tm.markAttemptRecorded(t)
 			recorded = true
 		}
@@ -1955,6 +2007,9 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 		return tm.endAttempt(ctx, t, a, AttemptStale, "the marker belongs to another incarnation of the group")
 	}
 	if rec.sameEvent(a.event()) {
+		if out, held := tm.recordLacksAttemptWatermark(ctx, t, a, rec); held {
+			return out
+		}
 		return tm.endAttemptKeeping(ctx, t, a, AttemptStale, "the failover record holds this attempt", keep)
 	}
 	if rec.Sequence > a.PriorSequence {
@@ -2115,6 +2170,73 @@ func (tm *TopologyManager) attemptWatermark(ctx context.Context, a EmergencyAtte
 		return "", false, err
 	}
 	return w, true, nil
+}
+
+// recordLacksAttemptWatermark handles a prepared attempt the failover
+// record already holds (the record in memory, rec, is its event) whose
+// watermark no durable copy of the record holds (fix round 5, codex F4).
+// An admission that stripped only the watermark from the record's
+// annotations makes that write fail (errFailoverRecordNotAdmitted), but
+// the time, target and number it kept are read back by a restarted
+// operator, which then stands the status copy's watermark (an older
+// event's, or none) in for the event's. The marker is then the only
+// durable copy of the watermark: it is not removed as stale. Instead the
+// watermark is read from it and installed as the record's in memory (the
+// picker, the re-assert and the reclone exit judge sites by it from now
+// on), the record is written again with it, and the attempt is kept, no
+// longer a possible writer, until a durable copy of the record of its
+// event holds the watermark, or one of a later event exists
+// (recordCoversLocked). A marker whose watermark cannot be read keeps the
+// attempt unresolved, as when it was restored: every decision it holds
+// waits. It reports whether the attempt was kept, with the outcome.
+func (tm *TopologyManager) recordLacksAttemptWatermark(ctx context.Context, t *trackedAttempt, a EmergencyAttempt,
+	rec FailoverRecord) (AttemptOutcome, bool) {
+	if a.Phase != AttemptPhasePrepared || !a.WatermarkKnown {
+		return "", false
+	}
+	tm.mu.RLock()
+	durable := tm.attempt.durableRecord
+	tm.mu.RUnlock()
+	holds := func(w string) bool { return durable.sameEvent(a.event()) && durable.PromotionGtidExecuted == w }
+	if a.WatermarkRef == "" && holds(a.Watermark) {
+		return "", false
+	}
+	w, known, err := tm.attemptWatermark(ctx, a)
+	if err != nil {
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf(
+			"the failover record holds this attempt without its watermark, and the marker's watermark could not be read: %v", err)), true
+	}
+	if !known || w == "" || holds(w) {
+		return "", false
+	}
+	tm.mu.Lock()
+	installed := false
+	if cur := tm.inMemoryFailoverRecordLocked(); cur.sameEvent(rec) {
+		tm.promotionGtidExecuted = w
+		tm.groupHasData = true
+		if tm.promotionWatermarkUnavailable != "" && tm.promotionWatermarkEvent.sameEvent(rec) {
+			tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = "", FailoverRecord{}
+		}
+		write := tm.inMemoryFailoverRecordLocked()
+		tm.desiredFailoverState = &write
+		tm.failoverStateDirty = true
+		// The status copy takes the watermark with the next write too.
+		tm.statusWriteFailed = true
+		installed = true
+	}
+	seq := tm.lastFailoverSequence
+	tm.mu.Unlock()
+	t.mu.Lock()
+	first := t.recordWatermark == ""
+	t.committed, t.committedSeq, t.recordWatermark = true, seq, w
+	t.unresolvedReason, t.supersedable, t.reached, t.landedProven = "", false, false, false
+	t.mu.Unlock()
+	if first {
+		tm.logger.Warn("emergency promotion attempt: the failover record lacks the attempt's watermark; restored from the marker",
+			"attempt", a.ID, "candidate", a.Candidate.Site, "sequence", seq, "installed", installed, "bytes", len(w))
+	}
+	tm.setAttemptUnresolvedGauge()
+	return attemptKept, true
 }
 
 // killAttemptSession ends the attempt's session connID and waits up to

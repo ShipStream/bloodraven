@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/mysql"
@@ -282,4 +285,166 @@ func (c *eatRecordingClient) Delete(ctx context.Context, obj client.Object, opts
 		}
 	}
 	return c.Client.Delete(ctx, obj, opts...)
+}
+
+// eatStripWatermark is an admission that strips only the record's
+// watermark from every patch of the group while strip is set: the time,
+// target and number are stored.
+func eatStripWatermark(strip *bool) interceptor.Funcs {
+	return interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if *strip {
+				ann := obj.GetAnnotations()
+				delete(ann, v1beta1.PromotionGtidExecutedAnnotation)
+				obj.SetAnnotations(ann)
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		}}
+}
+
+// codex F4 (review 4): the record of a landed attempt is written with
+// its watermark stripped by admission (time, target and number stored),
+// status writes fail, and the operator restarts before the retry. The
+// restart takes the record from the annotation and the watermark from the
+// status copy of an older event. The marker, the only durable copy of the
+// event's watermark, must not be removed as stale: its watermark is
+// restored as the record's and written again, and the marker goes only
+// once a durable record holds it.
+func TestEmergencyAttemptFix5_RestartKeepsTheWatermarkAnAdmissionStripped(t *testing.T) {
+	ctx := context.Background()
+	const olderWatermark = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-5"
+	f := newEatFixture(t)
+	fg := newTestFG()
+	fg.UID = eatGroupUID
+	older := metav1.NewTime(f.at.Add(-24 * time.Hour))
+	fg.Status.SetLastFailover(&older, "dc1", olderWatermark)
+	fg.Status.SetLastFailoverSequence(1)
+	base := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(fg).Build()
+	strip := false
+	c := interceptor.NewClient(base, eatStripWatermark(&strip))
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	store := NewAPIAttemptStore(c, base, nn, fg.UID)
+	a := f.prepared()
+	a.PriorSequence, a.PriorEvent = 1, AttemptPriorEvent{Time: older.Time, Target: "dc1"}
+	if err := store.WriteAttempt(ctx, AttemptStoreAnnotation, a); err != nil {
+		t.Fatal(err)
+	}
+	start := func(identity string) *TopologyManager {
+		t.Helper()
+		tm := NewTopologyManagerWithClock(testTopologyConfig(), []mysql.Checker{f.dc1, f.dc2}, NewFailoverController(testLogger()), nil, nil,
+			BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), f.clk)
+		tm.failoverCooldown = 0
+		tm.SetFailoverStateRecorder(NewAnnotationFailoverStateRecorderFor(c, base, nn, fg.UID, f.clk))
+		tm.restoreFailoverRecordFrom(getFGByKey(t, base, nn), nn, testLogger(), nil)
+		tm.SetAttemptStore(store, identity)
+		if err := tm.RestoreAttempts(ctx); err != nil {
+			t.Fatalf("restore: %v", err)
+		}
+		return tm
+	}
+	markers := func() []EmergencyAttempt {
+		t.Helper()
+		as, err := store.ReadAttempts(ctx, AttemptStoreAnnotation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return as
+	}
+
+	// The attempt landed; its record's watermark is stripped at admission.
+	first := start("leader-a")
+	f.dc2.mu.Lock()
+	f.dc2.readOnly, f.dc2.superReadOnly = false, false
+	f.dc2.mu.Unlock()
+	strip = true
+	if !first.resolveEmergencyAttempts(ctx) {
+		t.Fatal("setup: the landed attempt was not recorded")
+	}
+	first.flushFailoverState(ctx, true)
+	first.detachedWork.Wait()
+	stored, err := FailoverRecordFromAnnotations(getFGByKey(t, base, nn).Annotations)
+	if err != nil || stored.LastFailoverTarget != "dc2" || stored.Sequence != 2 || stored.PromotionGtidExecuted != "" {
+		t.Fatalf("setup: stored record %+v (%v), want dc2 numbered 2 without its watermark", stored, err)
+	}
+	if got := markers(); len(got) != 1 {
+		t.Fatalf("setup: markers %+v after a record write admission stripped", got)
+	}
+
+	// Restarts before the retry: each keeps the marker and judges by the
+	// attempt's watermark, not the older event's.
+	for _, identity := range []string{"leader-b", "leader-c"} {
+		tm := start(identity)
+		tm.mu.RLock()
+		restored := tm.promotionGtidExecuted
+		tm.mu.RUnlock()
+		if restored != olderWatermark {
+			t.Fatalf("%s: setup: restored watermark %q, want the status copy's %q", identity, restored, olderWatermark)
+		}
+		// Two polls: the second finds the attempt committed and must not
+		// take the restored number for a durable copy of its watermark.
+		for range 2 {
+			if tm.resolveEmergencyAttempts(ctx) {
+				t.Fatalf("%s: the recorded attempt was recorded again", identity)
+			}
+			tm.detachedWork.Wait()
+		}
+		tm.mu.RLock()
+		w, dirty, desired := tm.promotionGtidExecuted, tm.failoverStateDirty, tm.desiredFailoverState
+		tm.mu.RUnlock()
+		if w != eatWatermark {
+			t.Fatalf("%s: the manager judges by watermark %q, want the attempt's %q", identity, w, eatWatermark)
+		}
+		if !dirty || desired == nil || desired.PromotionGtidExecuted != eatWatermark || desired.Sequence != 2 {
+			t.Fatalf("%s: the record is not written again with the watermark (dirty %v, desired %+v)", identity, dirty, desired)
+		}
+		if got := markers(); len(got) != 1 || got[0].ID != a.ID {
+			t.Fatalf("%s: markers %+v: the watermark's only durable copy was removed", identity, got)
+		}
+		if h := tm.attemptHold(); h != "" {
+			t.Fatalf("%s: the recorded attempt holds the group: %s", identity, h)
+		}
+		if identity == "leader-c" {
+			// The write is admitted as sent: the marker goes.
+			strip = false
+			tm.flushFailoverState(ctx, true)
+			tm.detachedWork.Wait()
+			stored, err := FailoverRecordFromAnnotations(getFGByKey(t, base, nn).Annotations)
+			if err != nil || stored.PromotionGtidExecuted != eatWatermark || stored.Sequence != 2 {
+				t.Fatalf("stored record %+v (%v), want the attempt's watermark", stored, err)
+			}
+			if got := markers(); len(got) != 0 {
+				t.Fatalf("markers %+v once the record holds the watermark, want none", got)
+			}
+		}
+	}
+}
+
+// A repaired attempt is covered by a durable record of its event that
+// holds its watermark, or by one of a later event; a record of its event
+// without the watermark, or an older one, covers nothing.
+func TestEmergencyAttemptFix5_RecordCovers(t *testing.T) {
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	tr := &trackedAttempt{a: EmergencyAttempt{AttemptAt: at, Candidate: AttemptCandidate{Site: "dc2"}}, committedSeq: 2, recordWatermark: eatWatermark}
+	ev := FailoverRecord{LastFailover: at, LastFailoverTarget: "dc2", Sequence: 2}
+	for _, tc := range []struct {
+		name    string
+		durable FailoverRecord
+		want    bool
+	}{
+		{"the event without its watermark", ev, false},
+		{"the event with another watermark", FailoverRecord{LastFailover: at, LastFailoverTarget: "dc2", Sequence: 2, PromotionGtidExecuted: "x:1"}, false},
+		{"the event with its watermark", FailoverRecord{LastFailover: at, LastFailoverTarget: "dc2", Sequence: 2, PromotionGtidExecuted: eatWatermark}, true},
+		{"a later event", FailoverRecord{LastFailover: at.Add(time.Minute), LastFailoverTarget: "dc1", Sequence: 3}, true},
+		{"an older event", FailoverRecord{LastFailover: at.Add(-time.Hour), LastFailoverTarget: "dc1", Sequence: 1, PromotionGtidExecuted: eatWatermark}, false},
+		{"nothing", FailoverRecord{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr.mu.Lock()
+			got := tr.recordCoversLocked(tc.durable.Sequence, tc.durable)
+			tr.mu.Unlock()
+			if got != tc.want {
+				t.Fatalf("covers %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

@@ -2084,6 +2084,11 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 	// restore ignores included: the next promotion must number above every
 	// number that is still stored.
 	tm.SetLastFailoverSequence(failoverRecord.Sequence, FailoverSequenceFloor(fg))
+	// What the durable copies hold, the watermark included: an emergency
+	// promotion attempt's marker is removed only once they hold its
+	// watermark (recordLacksAttemptWatermark). A watermark the status copy
+	// of an older event stands in for below is not the event's.
+	tm.noteRestoredFailoverRecord(failoverRecord)
 	if !failoverRecord.LastFailover.IsZero() {
 		tm.SetLastFailover(failoverRecord.LastFailover)
 		if fromAnnotations {
@@ -3326,7 +3331,7 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 		r.logger.Debug("status unchanged, skipping update", "fg", nn)
 		if origin != nil && origin.tm != nil {
 			// The stored status holds the record: durable.
-			origin.tm.noteDurableFailoverRecord(ctx, statusFailoverRecord(&freshFG.Status).Sequence)
+			origin.tm.noteDurableFailoverRecord(ctx, statusFailoverRecord(&freshFG.Status))
 		}
 		r.emitKeyringPromotionEvents(&freshFG, snap)
 		r.announceTopologyEvents(origin, &freshFG, existingStatus, snap)
@@ -3548,7 +3553,7 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 	}
 
 	if statusRecordStored && origin != nil && origin.tm != nil {
-		origin.tm.noteDurableFailoverRecord(ctx, statusFailoverRecord(&freshFG.Status).Sequence)
+		origin.tm.noteDurableFailoverRecord(ctx, statusFailoverRecord(&freshFG.Status))
 	}
 	// Emit Kubernetes Events only after the status update succeeds,
 	// so events are not emitted for transitions that failed to persist.

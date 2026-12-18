@@ -273,7 +273,11 @@ func TestEmergencyAttemptResolve_StaleWhenTheRecordHoldsIt(t *testing.T) {
 	a := f.prepared()
 	f.tm.mu.Lock()
 	f.tm.lastFailover, f.tm.lastFailoverTarget, f.tm.lastFailoverSequence = a.AttemptAt, "dc2", 1
+	f.tm.promotionGtidExecuted = eatWatermark
 	f.tm.mu.Unlock()
+	// Restored from a durable copy that holds the attempt's watermark too
+	// (one without it keeps the marker: fix round 5, codex F4).
+	f.tm.noteRestoredFailoverRecord(FailoverRecord{LastFailover: a.AttemptAt, LastFailoverTarget: "dc2", PromotionGtidExecuted: eatWatermark, Sequence: 1})
 	f.restore(t, a)
 	if got := f.resolve(t); got != AttemptStale {
 		t.Fatalf("outcome %q, want %q", got, AttemptStale)

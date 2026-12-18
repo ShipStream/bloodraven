@@ -303,7 +303,7 @@ func TestEmergencyAttemptFix_CommittedMarkersLeaveWithTheDurableRecord(t *testin
 		f.tm.mu.Lock()
 		f.tm.trackAttemptLocked(tr)
 		f.tm.mu.Unlock()
-		f.tm.noteDurableFailoverRecord(ctx, int64(i)) // the status copy, say
+		f.tm.noteDurableFailoverRecord(ctx, FailoverRecord{Sequence: int64(i)}) // the status copy, say
 		if n := f.store.count(); n != 0 {
 			t.Fatalf("promotion %d: %d markers left after a durable record covers them", i, n)
 		}
