@@ -1091,14 +1091,14 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		// The site stops answering the operator, and the operator process
 		// restarts (K=0) or replaces the group's manager (K=1) in the same
 		// poll: the new manager starts from status, without the site.
-		r.cluster.SetOperatorLink(op.Site, true)
+		r.cluster.SetOperatorLinkCause(op.Site, opLinkSilentWitness, true)
 		if op.K == 1 && r.pl != nil {
 			r.pl.applyOp(Op{At: op.At, Kind: OpReplaceManager, N: op.N % 4}, poll)
 		} else {
 			r.restartOperator(poll)
 		}
 	case OpSilentWitnessHeal:
-		r.cluster.SetOperatorLink(op.Site, false)
+		r.cluster.SetOperatorLinkCause(op.Site, opLinkSilentWitness, false)
 	case OpFailFlush:
 		r.cluster.AddFlushFailures(op.Site, op.N)
 	case OpSlowFlush:
@@ -1151,7 +1151,7 @@ func (r *trialRunner) healAll() {
 	}
 	for _, s := range r.trial.SiteNames {
 		r.cluster.Recover(s, boot[s].Fenced, boot[s].BootWritable)
-		r.cluster.SetOperatorLink(s, false)
+		r.cluster.HealOperatorLink(s)
 		r.cluster.SetApplyStalled(s, false)
 		r.cluster.SetFetchStalled(s, false)
 		r.cluster.SetDrainStalled(s, false)

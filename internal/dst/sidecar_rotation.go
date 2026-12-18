@@ -184,25 +184,17 @@ func (c *Cluster) StartHeldRotation(site string, n int) bool {
 	return true
 }
 
-// applySidecarRotationOp applies a sidecar rotation op.
+// applySidecarRotationOp applies a sidecar rotation op. A K=1 rotation's
+// partition is a cause of its own (opLinkRotation): its heal releases only
+// that cause, so an ordinary partition or a silent witness that overlaps it
+// keeps the site cut off.
 func (r *trialRunner) applySidecarRotationOp(op Op) {
 	switch op.Kind {
 	case OpSidecarRotation:
 		if r.cluster.StartHeldRotation(op.Site, op.N) && op.K == 1 {
-			r.cluster.mu.Lock()
-			r.cluster.byName[op.Site].rotationCutOff = true
-			r.cluster.mu.Unlock()
-			r.cluster.SetOperatorLink(op.Site, true)
+			r.cluster.SetOperatorLinkCause(op.Site, opLinkRotation, true)
 		}
 	case OpSidecarRotationHeal:
-		// Only the partition its own rotation made.
-		r.cluster.mu.Lock()
-		s := r.cluster.byName[op.Site]
-		cut := s.rotationCutOff
-		s.rotationCutOff = false
-		r.cluster.mu.Unlock()
-		if cut {
-			r.cluster.SetOperatorLink(op.Site, false)
-		}
+		r.cluster.SetOperatorLinkCause(op.Site, opLinkRotation, false)
 	}
 }
