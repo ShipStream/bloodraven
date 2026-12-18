@@ -201,6 +201,14 @@ type trackedAttempt struct {
 	ended          bool
 	outcome        AttemptOutcome
 	deleteAfterSeq int64
+	// retirePending is the outcome (notLanded, notSent) a prepared
+	// attempt was given whose retired marker no store acknowledged yet
+	// (retireAttempt). Until one does, the attempt is not ended, and it
+	// holds the group's topology decisions as an unresolved one does:
+	// replication into its candidate could move the candidate's GTID set
+	// past the watermark, and a later process that found the prepared
+	// marker would then record a promotion that never happened.
+	retirePending AttemptOutcome
 	// clearsDeadAt is when, on the manager's clock, no clear of the
 	// attempt can apply any more: the guarded clears' deadline plus
 	// clearDeadlineSlack, or, for a marker restored from a store, the
@@ -232,7 +240,7 @@ func (t *trackedAttempt) durableAt(p AttemptPhase) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, got := range t.durable {
-		if got == p || got == AttemptPhasePrepared {
+		if attemptPhaseRank(got) >= attemptPhaseRank(p) {
 			return true
 		}
 	}
@@ -509,6 +517,18 @@ func (tm *TopologyManager) attemptHoldLocked() string {
 	if as := tm.possibleWriterAttemptsLocked(); len(as) > 0 {
 		return fmt.Sprintf("the emergency promotion attempt %s to %s is unresolved", as[0].ID, as[0].Candidate.Site)
 	}
+	for _, t := range tm.attempt.tracked {
+		t.mu.Lock()
+		var pending AttemptOutcome
+		if !t.ended {
+			pending = t.retirePending
+		}
+		id, site := t.a.ID, t.a.Candidate.Site
+		t.mu.Unlock()
+		if pending != "" {
+			return fmt.Sprintf("the emergency promotion attempt %s to %s resolved %s, which no store has recorded yet", id, site, pending)
+		}
+	}
 	return ""
 }
 
@@ -562,7 +582,7 @@ func (tm *TopologyManager) noteAttemptDurable(t *trackedAttempt, kind AttemptSto
 	if t.durable == nil {
 		t.durable = make(map[AttemptStoreKind]AttemptPhase)
 	}
-	if t.a.ID == a.ID && (t.durable[kind] != AttemptPhasePrepared || a.Phase == AttemptPhasePrepared) {
+	if got, ok := t.durable[kind]; t.a.ID == a.ID && (!ok || attemptPhaseRank(a.Phase) >= attemptPhaseRank(got)) {
 		t.durable[kind] = a.Phase
 	}
 	t.mu.Unlock()
@@ -898,8 +918,53 @@ func (tm *TopologyManager) settleAttemptAfterRefusal(ctx context.Context, run *e
 	if notDurable := (*AttemptMarkerNotDurableError)(nil); errors.As(err, &notDurable) {
 		return
 	}
+	if err := tm.retireAttempt(ctx, run.t, AttemptNotSent); err != nil {
+		// Kept: the resolution retries the retired write (its own branch
+		// for an attempt of this process that sent no clear), and the
+		// group is held meanwhile (retirePending).
+		a, _, _, _ := run.t.snapshot()
+		tm.logger.Warn("emergency promotion attempt: the refused promotion's prepared marker could not be retired; topology decisions held until it is",
+			"attempt", a.ID, "candidate", a.Candidate.Site, "error", err)
+		tm.setAttemptUnresolvedGauge()
+		return
+	}
 	run.t.end(AttemptNotSent, 0)
 	tm.deleteAttemptMarker(ctx, run.t)
+}
+
+// retireAttempt makes the end of a prepared attempt durable before it is
+// ended in memory: a copy of its marker in phase retired, with outcome,
+// written like a phase (annotation, then ConfigMap) and awaited for
+// attemptWriteBound. An attempt whose phase-2 write never started needs
+// none (its intent marker proves no clear), and neither does any other
+// outcome: stale and superseded are proven again by any later process,
+// and a landed one is recorded. On failure retirePending holds the group
+// until a later resolution retires it.
+func (tm *TopologyManager) retireAttempt(ctx context.Context, t *trackedAttempt, outcome AttemptOutcome) error {
+	if outcome != AttemptNotLanded && outcome != AttemptNotSent {
+		return nil
+	}
+	t.mu.Lock()
+	a := t.a
+	need := a.Phase == AttemptPhasePrepared || t.preparing
+	t.mu.Unlock()
+	if !need || tm.attempt.store == nil {
+		return nil
+	}
+	a.Phase, a.Outcome = AttemptPhaseRetired, outcome
+	if err := tm.startAttemptWrite(ctx, t, a).await(ctx, tm.clock, attemptWriteBound); err != nil {
+		t.mu.Lock()
+		t.retirePending = outcome
+		t.mu.Unlock()
+		return err
+	}
+	t.mu.Lock()
+	if t.a.ID == a.ID {
+		t.a = a
+	}
+	t.retirePending = ""
+	t.mu.Unlock()
+	return nil
 }
 
 // noteAttemptUnconfirmed keeps the marker of a promotion whose clears may
@@ -1244,6 +1309,11 @@ func (tm *TopologyManager) RestoreAttempts(ctx context.Context) error {
 			// more (whether it sent the clears).
 			delete(merged, id)
 			continue
+		}
+		if t.a.Phase == AttemptPhaseRetired {
+			// Resolved by an earlier process, which wrote it down before
+			// it released anything: only the marker's removal is left.
+			t.ended, t.outcome = true, t.a.Outcome
 		}
 		if t.a.Phase == AttemptPhasePrepared {
 			t.unresolvedReason, t.unresolvedSince = "restored at operator start; not resolved yet", now
@@ -1715,6 +1785,11 @@ func (tm *TopologyManager) endAttempt(ctx context.Context, t *trackedAttempt, a 
 // failover record numbered keepUntilSeq exists (0: remove it now).
 func (tm *TopologyManager) endAttemptKeeping(ctx context.Context, t *trackedAttempt, a EmergencyAttempt, outcome AttemptOutcome, why string,
 	keepUntilSeq int64) AttemptOutcome {
+	if err := tm.retireAttempt(ctx, t, outcome); err != nil {
+		// The outcome is proven but not durable: nothing the attempt holds
+		// is released until a store records it (integration F3).
+		return tm.unresolved(t, a, fmt.Sprintf("%s (%s), but no store recorded the retired marker: %v", outcome, why, err))
+	}
 	if t.end(outcome, keepUntilSeq) {
 		tm.resolvedSignal(a, outcome, why)
 	}
@@ -1727,9 +1802,11 @@ func (tm *TopologyManager) endAttemptKeeping(ctx context.Context, t *trackedAtte
 // notLanded removes the marker of an attempt proven not to have landed and
 // arms the decision's retry. The demotion stays published.
 func (tm *TopologyManager) notLanded(ctx context.Context, t *trackedAttempt, a EmergencyAttempt) AttemptOutcome {
-	tm.endAttempt(ctx, t, a, AttemptNotLanded, "the candidate is read-only and holds exactly the attempt's watermark")
-	tm.armCrossSiteRetryFor(CrossSiteRetryFailoverFailed)
-	return AttemptNotLanded
+	out := tm.endAttempt(ctx, t, a, AttemptNotLanded, "the candidate is read-only and holds exactly the attempt's watermark")
+	if out == AttemptNotLanded {
+		tm.armCrossSiteRetryFor(CrossSiteRetryFailoverFailed)
+	}
+	return out
 }
 
 // landedBehind is landed, unless an unresolved newer attempt (newer, ""

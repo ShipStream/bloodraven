@@ -297,3 +297,71 @@ func TestEmergencyAttemptFix2_OlderLandedWaitsForNewerUnresolved(t *testing.T) {
 		t.Fatalf("the record names %q, want dc2", target)
 	}
 }
+
+// integration F3: an attempt proven not landed is retired in a store
+// before it releases anything; a marker whose removal failed is then never
+// resolved again from GTIDs, so replication into the candidate after the
+// release cannot turn it into a promotion in the next process. With no
+// store accepting the retired marker, nothing is released.
+func TestEmergencyAttemptFix2_RetiredBeforeRelease(t *testing.T) {
+	ctx := context.Background()
+	f := newEatFixture(t)
+	f.restore(t, f.prepared())
+	f.store.mu.Lock()
+	f.store.delErr[AttemptStoreAnnotation] = errors.New("forbidden")
+	f.store.delErr[AttemptStoreConfigMap] = errors.New("forbidden")
+	f.store.mu.Unlock()
+	if got := f.resolve(t); got != AttemptNotLanded {
+		t.Fatalf("outcome %q, want %q", got, AttemptNotLanded)
+	}
+	as, _ := f.store.ReadAttempts(ctx, AttemptStoreAnnotation)
+	if len(as) != 1 || as[0].Phase != AttemptPhaseRetired || as[0].Outcome != AttemptNotLanded {
+		t.Fatalf("stored markers %+v, want one retired notLanded marker", as)
+	}
+	// Recovery replicates into dc2 past the watermark, and a new process
+	// restores the marker it could not remove.
+	f.dc2.mu.Lock()
+	f.dc2.gtidExecuted = eatWatermark + ",8a94f357-aab4-11df-86ab-c80aa9429563:1-30"
+	f.dc2.mu.Unlock()
+	tm2 := NewTopologyManagerWithClock(testTopologyConfig(), []mysql.Checker{f.dc1, f.dc2}, NewFailoverController(testLogger()), nil, nil,
+		BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), f.clk)
+	tm2.SetAttemptStore(f.store, "leader-c")
+	if err := tm2.RestoreAttempts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if h := tm2.attemptHold(); h != "" {
+		t.Fatalf("a retired marker holds the group: %q", h)
+	}
+	if tm2.resolveEmergencyAttempts(ctx) {
+		t.Fatal("a retired marker was recorded as a promotion")
+	}
+	tm2.mu.RLock()
+	target := tm2.lastFailoverTarget
+	tm2.mu.RUnlock()
+	if target != "" {
+		t.Fatalf("failover record names %q after a retired marker", target)
+	}
+
+	// No store accepts the retired marker: the attempt stays held.
+	g := newEatFixture(t)
+	g.restore(t, g.prepared())
+	g.store.mu.Lock()
+	g.store.deny[AttemptStoreAnnotation] = errors.New("forbidden")
+	g.store.deny[AttemptStoreConfigMap] = errors.New("forbidden")
+	g.store.mu.Unlock()
+	if got := g.resolve(t); got != attemptUnresolved {
+		t.Fatalf("outcome %q with both stores denied, want unresolved", got)
+	}
+	if h := g.tm.attemptHold(); h == "" {
+		t.Fatal("the attempt released its holds before its end was durable")
+	}
+	g.store.mu.Lock()
+	clear(g.store.deny)
+	g.store.mu.Unlock()
+	if got := g.resolve(t); got != AttemptNotLanded {
+		t.Fatalf("outcome %q once a store accepts the retired marker, want %q", got, AttemptNotLanded)
+	}
+	if h := g.tm.attemptHold(); h != "" {
+		t.Fatalf("hold %q after the retired marker was recorded", h)
+	}
+}

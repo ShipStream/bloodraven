@@ -43,6 +43,14 @@ const (
 	// AttemptPhasePrepared: the marker holds the candidate's session and
 	// watermark; the clears may have been sent.
 	AttemptPhasePrepared AttemptPhase = "prepared"
+	// AttemptPhaseRetired: a resolution proved the prepared attempt did
+	// not land (Outcome notLanded) or sent no clear (notSent), and wrote
+	// that down before it released anything the attempt held. A later
+	// process ends it as such and only removes the marker: it never
+	// resolves it again from the candidate's GTID set, which replication
+	// may have moved past the watermark since (fix round 2, integration
+	// F3).
+	AttemptPhaseRetired AttemptPhase = "retired"
 )
 
 // AttemptStoreKind names one of the two attempt stores.
@@ -110,6 +118,8 @@ type EmergencyAttempt struct {
 	// LeaderIdentity is the operator process that made the attempt, for
 	// a person reading the marker.
 	LeaderIdentity string `json:"leaderIdentity,omitempty"`
+	// Outcome is a retired marker's outcome (notLanded or notSent).
+	Outcome AttemptOutcome `json:"outcome,omitempty"`
 }
 
 // AttemptPriorEvent is the failover record an attempt was made against.
@@ -196,7 +206,7 @@ func DecodeEmergencyAttempts(raw string) ([]EmergencyAttempt, error) {
 			return nil, errors.New("emergency attempt marker has no id or candidate")
 		}
 		switch a.Phase {
-		case AttemptPhaseIntent, AttemptPhasePrepared:
+		case AttemptPhaseIntent, AttemptPhasePrepared, AttemptPhaseRetired:
 		default:
 			return nil, fmt.Errorf("emergency attempt marker has unknown phase %q", a.Phase)
 		}
@@ -204,10 +214,13 @@ func DecodeEmergencyAttempts(raw string) ([]EmergencyAttempt, error) {
 	return as, nil
 }
 
-// attemptPhaseRank orders the phases: intent before prepared.
+// attemptPhaseRank orders the phases: intent, prepared, retired.
 func attemptPhaseRank(p AttemptPhase) int {
-	if p == AttemptPhasePrepared {
+	switch p {
+	case AttemptPhasePrepared:
 		return 1
+	case AttemptPhaseRetired:
+		return 2
 	}
 	return 0
 }
@@ -216,7 +229,7 @@ func attemptPhaseRank(p AttemptPhase) int {
 // than b: a later phase, or the same phase written later. One attempt id
 // is one promotion session (newEmergencyAttempt never reuses an id once
 // its phase-2 write started), so its stored state only moves forward:
-// intent, then prepared.
+// intent, then prepared, then retired.
 func attemptStateNewer(a, b EmergencyAttempt) bool {
 	if ra, rb := attemptPhaseRank(a.Phase), attemptPhaseRank(b.Phase); ra != rb {
 		return ra > rb
@@ -228,9 +241,10 @@ func attemptStateNewer(a, b EmergencyAttempt) bool {
 // marker of its id, or added. The stored state of an attempt only moves
 // forward (attemptStateNewer): a write that lands after a later state of
 // its id (a phase-1 write that stalled and lands, or is retried on a
-// conflict, after the phase-2 write) leaves the list as it is. Intent
-// markers of other ids are dropped, oldest first, to stay within
-// maxStoredAttempts; a prepared marker is never dropped (errAttemptStoreFull).
+// conflict, after the phase-2 write) leaves the list as it is. Intent and
+// retired markers of other ids (neither names a possible writer) are
+// dropped, oldest first, to stay within maxStoredAttempts; a prepared
+// marker is never dropped (errAttemptStoreFull).
 // It is the one list rule of every store: the production stores apply it
 // in their read-modify-write (on every conflict retry, to what they read
 // again), and the simulator's model applies it too.
@@ -250,7 +264,7 @@ func ApplyAttemptWrite(as []EmergencyAttempt, a EmergencyAttempt) ([]EmergencyAt
 	for len(out) > maxStoredAttempts {
 		drop := -1
 		for i, o := range out {
-			if o.ID != a.ID && o.Phase == AttemptPhaseIntent && (drop < 0 || newerAttempt(out[drop], o)) {
+			if o.ID != a.ID && o.Phase != AttemptPhasePrepared && (drop < 0 || newerAttempt(out[drop], o)) {
 				drop = i
 			}
 		}
