@@ -355,6 +355,24 @@ type AttemptClearingRecorder interface {
 	RecordFailoverStateClearingAttempt(ctx context.Context, rec FailoverRecord, attemptID string) error
 }
 
+// errAttemptStoreNotAdmitted says the API server accepted a marker write
+// but the object it admitted does not hold the marker as written (a
+// mutating admission policy removed or rewrote it): the write is no
+// durable marker, and the other store is tried.
+var errAttemptStoreNotAdmitted = errors.New("the API server admitted the write without the emergency attempt marker as written")
+
+// admittedAs checks that the admitted value of a marker store (what) is
+// want, the value the write sent.
+func admittedAs(what, got, want string) error {
+	if got == want {
+		return nil
+	}
+	if want == "" {
+		return fmt.Errorf("%w: %s still holds markers after their removal", errAttemptStoreNotAdmitted, what)
+	}
+	return fmt.Errorf("%w: %s holds %d bytes, not the %d written", errAttemptStoreNotAdmitted, what, len(got), len(want))
+}
+
 // errAttemptStoreConflict says the attempt ConfigMap's name is taken by an
 // object the group does not control.
 var errAttemptStoreConflict = errors.New("a ConfigMap with the emergency attempt's name exists and is not the group's")
@@ -503,7 +521,13 @@ func (s *apiAttemptStore) patchAnnotation(ctx context.Context, next func(cur str
 			lastErr = err
 			continue
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		// The client decodes the object the API server admitted into fg:
+		// a success is a durable marker only when that object holds it as
+		// written (integration F7).
+		return admittedAs("the annotation of "+s.nn.String(), fg.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation], val)
 	}
 	return fmt.Errorf("emergency attempt annotation kept conflicting: %w", lastErr)
 }
@@ -580,10 +604,11 @@ func (s *apiAttemptStore) mutateConfigMap(ctx context.Context, next func(cur str
 		if !change {
 			return nil
 		}
+		admitted := cur
 		switch {
 		case cur == nil:
 			controller, blockDeletion := true, true
-			err = s.client.Create(ctx, &corev1.ConfigMap{
+			admitted = &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: key.Namespace,
 					Name:      key.Name,
@@ -594,7 +619,8 @@ func (s *apiAttemptStore) mutateConfigMap(ctx context.Context, next func(cur str
 					}},
 				},
 				Data: map[string]string{emergencyAttemptDataKey: val},
-			})
+			}
+			err = s.client.Create(ctx, admitted)
 			if apierrors.IsAlreadyExists(err) {
 				lastErr = err
 				continue
@@ -616,7 +642,11 @@ func (s *apiAttemptStore) mutateConfigMap(ctx context.Context, next func(cur str
 		if err != nil {
 			return fmt.Errorf("write emergency attempt ConfigMap %s: %w", key, err)
 		}
-		return nil
+		if val == "" {
+			return nil
+		}
+		// The admitted object, as the create or update returned it.
+		return admittedAs("ConfigMap "+key.String(), admitted.Data[emergencyAttemptDataKey], val)
 	}
 	return fmt.Errorf("emergency attempt ConfigMap kept conflicting: %w", lastErr)
 }
