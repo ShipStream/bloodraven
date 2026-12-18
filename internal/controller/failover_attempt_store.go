@@ -237,6 +237,10 @@ func attemptStateNewer(a, b EmergencyAttempt) bool {
 	return a.AttemptAt.After(b.AttemptAt)
 }
 
+// AttemptsBeside reads the markers the other store holds, for a write's
+// capacity eviction (ApplyAttemptWrite). nil: no other store holds any.
+type AttemptsBeside func() ([]EmergencyAttempt, error)
+
 // ApplyAttemptWrite returns as after a write of a: a in place of the
 // marker of its id, or added. The stored state of an attempt only moves
 // forward (attemptStateNewer): a write that lands after a later state of
@@ -244,11 +248,18 @@ func attemptStateNewer(a, b EmergencyAttempt) bool {
 // conflict, after the phase-2 write) leaves the list as it is. Intent and
 // retired markers of other ids (neither names a possible writer) are
 // dropped, oldest first, to stay within maxStoredAttempts; a prepared
-// marker is never dropped (errAttemptStoreFull).
+// marker is never dropped (errAttemptStoreFull), and neither is a retired
+// one while the other store (beside) may still hold a lower state of its
+// id: that retired copy is then the only record that the prepared one
+// there did not land, and a later process that found the prepared copy
+// alone would resolve it again from a GTID set replication may have moved
+// past the watermark (fix round 3, integration F3). beside is read once,
+// and only when a retired marker is the one to drop; a read that fails
+// protects every retired marker.
 // It is the one list rule of every store: the production stores apply it
 // in their read-modify-write (on every conflict retry, to what they read
 // again), and the simulator's model applies it too.
-func ApplyAttemptWrite(as []EmergencyAttempt, a EmergencyAttempt) ([]EmergencyAttempt, error) {
+func ApplyAttemptWrite(as []EmergencyAttempt, a EmergencyAttempt, beside AttemptsBeside) ([]EmergencyAttempt, error) {
 	for _, o := range as {
 		if o.ID == a.ID && attemptStateNewer(o, a) {
 			return as, nil
@@ -261,10 +272,39 @@ func ApplyAttemptWrite(as []EmergencyAttempt, a EmergencyAttempt) ([]EmergencyAt
 		}
 	}
 	out = append(out, a)
+	var others []EmergencyAttempt
+	othersRead, othersUnknown := false, false
+	lowerBeside := func(o EmergencyAttempt) bool {
+		if beside == nil {
+			return false
+		}
+		if !othersRead {
+			othersRead = true
+			var err error
+			if others, err = beside(); err != nil {
+				othersUnknown = true
+			}
+		}
+		if othersUnknown {
+			return true
+		}
+		for _, x := range others {
+			if x.ID == o.ID && attemptPhaseRank(x.Phase) < attemptPhaseRank(o.Phase) {
+				return true
+			}
+		}
+		return false
+	}
 	for len(out) > maxStoredAttempts {
 		drop := -1
 		for i, o := range out {
-			if o.ID != a.ID && o.Phase != AttemptPhasePrepared && (drop < 0 || newerAttempt(out[drop], o)) {
+			if o.ID == a.ID || o.Phase == AttemptPhasePrepared {
+				continue
+			}
+			if o.Phase == AttemptPhaseRetired && lowerBeside(o) {
+				continue
+			}
+			if drop < 0 || newerAttempt(out[drop], o) {
 				drop = i
 			}
 		}
@@ -424,7 +464,16 @@ func (s *apiAttemptStore) readGroup(ctx context.Context) (*v1beta1.MysqlFailover
 }
 
 func (s *apiAttemptStore) WriteAttempt(ctx context.Context, kind AttemptStoreKind, a EmergencyAttempt) error {
-	return s.mutate(ctx, kind, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) { return ApplyAttemptWrite(as, a) })
+	beside := func() ([]EmergencyAttempt, error) { return s.ReadAttempts(ctx, otherAttemptStore(kind)) }
+	return s.mutate(ctx, kind, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) { return ApplyAttemptWrite(as, a, beside) })
+}
+
+// otherAttemptStore is the store beside kind.
+func otherAttemptStore(kind AttemptStoreKind) AttemptStoreKind {
+	if kind == AttemptStoreAnnotation {
+		return AttemptStoreConfigMap
+	}
+	return AttemptStoreAnnotation
 }
 
 func (s *apiAttemptStore) DeleteAttempt(ctx context.Context, kind AttemptStoreKind, a EmergencyAttempt) error {

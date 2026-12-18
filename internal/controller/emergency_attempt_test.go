@@ -40,6 +40,12 @@ type eatStore struct {
 	deny    map[AttemptStoreKind]error
 	readErr map[AttemptStoreKind]error
 	delErr  map[AttemptStoreKind]error
+	// lost applies a write to the store and then fails it: its answer
+	// was lost, so the writer does not know it landed.
+	lost map[AttemptStoreKind]error
+	// afterDelete runs after each successful delete, with the store
+	// unlocked.
+	afterDelete func(kind AttemptStoreKind)
 }
 
 func newEatStore() *eatStore {
@@ -54,12 +60,13 @@ func (s *eatStore) WriteAttempt(_ context.Context, kind AttemptStoreKind, a Emer
 	if err := s.deny[kind]; err != nil {
 		return err
 	}
-	next, err := ApplyAttemptWrite(s.markers[kind], a)
+	beside := func() ([]EmergencyAttempt, error) { return s.markers[otherAttemptStore(kind)], nil }
+	next, err := ApplyAttemptWrite(s.markers[kind], a, beside)
 	if err != nil {
 		return err
 	}
 	s.markers[kind] = next
-	return nil
+	return s.lost[kind]
 }
 
 func (s *eatStore) ReadAttempts(_ context.Context, kind AttemptStoreKind) ([]EmergencyAttempt, error) {
@@ -73,11 +80,16 @@ func (s *eatStore) ReadAttempts(_ context.Context, kind AttemptStoreKind) ([]Eme
 
 func (s *eatStore) DeleteAttempt(_ context.Context, kind AttemptStoreKind, a EmergencyAttempt) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.delErr[kind]; err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.markers[kind], _ = ApplyAttemptDelete(s.markers[kind], a)
+	after := s.afterDelete
+	s.mu.Unlock()
+	if after != nil {
+		after(kind)
+	}
 	return nil
 }
 

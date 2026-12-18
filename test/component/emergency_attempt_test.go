@@ -42,7 +42,12 @@ func (s *attemptMemStore) WriteAttempt(_ context.Context, kind controller.Attemp
 	if err := s.deny[kind]; err != nil {
 		return err
 	}
-	next, err := controller.ApplyAttemptWrite(s.markers[kind], a)
+	other := controller.AttemptStoreConfigMap
+	if kind == other {
+		other = controller.AttemptStoreAnnotation
+	}
+	beside := func() ([]controller.EmergencyAttempt, error) { return s.markers[other], nil }
+	next, err := controller.ApplyAttemptWrite(s.markers[kind], a, beside)
 	if err != nil {
 		return err
 	}

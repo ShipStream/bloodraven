@@ -12,6 +12,8 @@ import (
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
@@ -292,8 +294,11 @@ type landedGrant struct {
 
 var (
 	_ controller.AttemptStore = (*simAttemptStore)(nil)
-	// errAttemptStoreDenied is a store's refusal while it is denied.
-	errAttemptStoreDenied = errors.New("forbidden: the attempt store rejected the write (sim: OpDenyAttemptStore)")
+	// errAttemptStoreDenied is a store's refusal while it is denied: a
+	// Forbidden answer, as the API server gives it, so the operator knows
+	// the write cannot land later (controller.attemptWriteRefused).
+	errAttemptStoreDenied = apierrors.NewForbidden(schema.GroupResource{Group: "shipstream.io", Resource: "mysqlfailovergroups"}, "",
+		errors.New("the attempt store rejected the write (sim: OpDenyAttemptStore)"))
 	// errAttemptStoreTimeout is a delayed store's answer: the change was
 	// sent and lands later (OpDelayAttemptStore).
 	errAttemptStoreTimeout = errors.New("context deadline exceeded: the attempt store did not answer (sim: OpDelayAttemptStore)")
@@ -380,9 +385,16 @@ func (s *simAttemptStore) change(kind controller.AttemptStoreKind, fn func([]con
 	return nil
 }
 
-func applyWrite(a controller.EmergencyAttempt) func([]controller.EmergencyAttempt) ([]controller.EmergencyAttempt, error) {
+// applyWrite is a write of a to kind; its capacity eviction reads the
+// other store as it holds the markers then.
+func (s *simAttemptStore) applyWrite(kind controller.AttemptStoreKind, a controller.EmergencyAttempt) func([]controller.EmergencyAttempt) ([]controller.EmergencyAttempt, error) {
+	other := controller.AttemptStoreConfigMap
+	if kind == other {
+		other = controller.AttemptStoreAnnotation
+	}
+	beside := func() ([]controller.EmergencyAttempt, error) { return s.decode(other), nil }
 	return func(as []controller.EmergencyAttempt) ([]controller.EmergencyAttempt, error) {
-		return controller.ApplyAttemptWrite(as, a)
+		return controller.ApplyAttemptWrite(as, a, beside)
 	}
 }
 
@@ -437,7 +449,7 @@ func (r *trialRunner) landLateAttemptWrites(p int) {
 			slices.Reverse(mine)
 		}
 		for _, l := range mine {
-			fn := applyWrite(l.a)
+			fn := s.applyWrite(kind, l.a)
 			if l.delete {
 				fn = applyDelete(l.a)
 			}
@@ -464,7 +476,7 @@ func (s *simAttemptStore) WriteAttempt(_ context.Context, kind controller.Attemp
 	if s.delayed(kind) {
 		return s.sendLate(kind, a, false)
 	}
-	if err := s.change(kind, applyWrite(a)); err != nil {
+	if err := s.change(kind, s.applyWrite(kind, a)); err != nil {
 		return err
 	}
 	s.writes++

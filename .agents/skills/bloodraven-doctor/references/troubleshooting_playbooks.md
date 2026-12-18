@@ -2403,7 +2403,7 @@ Common causes of a wait: no healthy primary; the operator's topology manager not
 No emergency promotion clears a candidate's `super_read_only`/`read_only` until an attempt marker naming it is durable: in the group's annotation `bloodraven.shipstream.io/emergency-promotion-attempt`, or, when that write fails, in the group's `<group>-emergency-attempt-<hash>` ConfigMap. A promotion whose clear or confirmation answer was lost leaves its marker; every poll (of this or any later operator process) resolves markers before it decides anything else:
 
 - the candidate is writable, or holds transactions past the marker's watermark: the promotion landed and is recorded at the attempt's time (`outcome=landed`);
-- read-only at exactly the watermark: it did not land (`notLanded`; a `super_read_only` the clear removed is set again first, and the outcome is written to a store as phase `retired` before anything is released), and the failover decision runs again;
+- read-only at exactly the watermark: it did not land (`notLanded`; a `super_read_only` the clear removed is set again first, and the outcome is written as phase `retired` to every store that holds the marker before anything is released; the `retired` copy is removed last), and the failover decision runs again;
 - another `server_uuid` (a clone): `superseded`; already recorded or older than a later failover: `stale`;
 - the promotion's connection is still listed on the same boot: it is ended with `KILL` first, and the attempt stays unresolved while it is listed (a clear the server already evaluated installs before the session ends);
 - unreachable, unidentifiable, or a connection that outlives the `KILL`: unresolved; a read-only set that neither equals nor contains the watermark: diverged.

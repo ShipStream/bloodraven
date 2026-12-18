@@ -245,7 +245,7 @@ func TestAttemptStoreUpsertAndWithout(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			before := append([]EmergencyAttempt(nil), tc.stored...)
-			got, err := ApplyAttemptWrite(tc.stored, tc.add)
+			got, err := ApplyAttemptWrite(tc.stored, tc.add, nil)
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("upsert err = %v, want %v", err, tc.wantErr)

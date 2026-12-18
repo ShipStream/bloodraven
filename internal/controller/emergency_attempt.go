@@ -223,6 +223,18 @@ type trackedAttempt struct {
 	// returned: a removal waits for them, so it never runs before a write
 	// of the same attempt that could land after it.
 	writes sync.WaitGroup
+	// phaseWrites counts the intent and prepared writes among them: the
+	// retired marker's write waits for them (startRetireWrite), so every
+	// store a lower state of the id may have reached is known to it.
+	phaseWrites sync.WaitGroup
+	// mayHold are the stores a write of the attempt was sent to that
+	// neither acknowledged it nor refused it outright
+	// (attemptWriteRefused): the write may have landed, or land later, so
+	// the retired marker goes there too (fix round 3, integration F3).
+	mayHold map[AttemptStoreKind]bool
+	// retireW is the retired marker's write; a resolution that retires the
+	// attempt again while it runs waits for it instead of sending another.
+	retireW *attemptWrite
 	// touched is when this process last used the attempt (reuse window).
 	touched time.Time
 	// unresolvedReason is why its outcome is unproven, "" when it is not
@@ -694,8 +706,10 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 	w := &attemptWrite{start: tm.clock.Now(), done: make(chan struct{})}
 	store := tm.attempt.store
 	t.writes.Add(1)
+	t.phaseWrites.Add(1)
 	run := func() {
 		defer t.writes.Done()
+		defer t.phaseWrites.Done()
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
 		defer cancel()
 		errs := map[AttemptStoreKind]error{}
@@ -710,6 +724,7 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 		fail := func(kind AttemptStoreKind, err error) {
 			errs[kind] = err
 			metrics.FailoverAttemptMarkerWriteFailuresTotal.WithLabelValues(tm.cfg.Namespace, tm.cfg.Name, string(a.Phase), string(kind)).Inc()
+			tm.noteAttemptWriteUnknown(t, kind, err)
 		}
 		if tm.attemptIOInline() {
 			for _, kind := range attemptStoreKinds {
@@ -780,6 +795,97 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 	return w
 }
 
+// attemptWriteRefused reports whether a store refused a marker write
+// outright, so nothing of it can land later: an answer of the API server
+// that rejects the request (forbidden, invalid, not found, bad request)
+// or a refusal of the store's own list rule. Any other error (a timeout,
+// a connection lost, an admitted object that differs) leaves the write's
+// outcome unknown.
+func attemptWriteRefused(err error) bool {
+	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsNotFound(err) || apierrors.IsBadRequest(err) ||
+		errors.Is(err, errAttemptStoreFull) || errors.Is(err, errAttemptStoreConflict) || errors.Is(err, errFailoverGroupReplaced)
+}
+
+// noteAttemptWriteUnknown records that a write of t to kind failed with
+// err: one whose outcome is unknown may hold the marker (mayHold).
+func (tm *TopologyManager) noteAttemptWriteUnknown(t *trackedAttempt, kind AttemptStoreKind, err error) {
+	if attemptWriteRefused(err) {
+		return
+	}
+	t.mu.Lock()
+	if t.mayHold == nil {
+		t.mayHold = make(map[AttemptStoreKind]bool)
+	}
+	t.mayHold[kind] = true
+	t.mu.Unlock()
+}
+
+// startRetireWrite writes a, t's marker in phase retired, to every store
+// that holds t's marker or may (durable, mayHold), once every intent and
+// prepared write of t has returned. It completes when each of them
+// acknowledged it, and fails otherwise: a store that may still hold the
+// prepared marker beside a retired copy elsewhere would leave a later
+// process the prepared one alone once the retired copy is removed (fix
+// round 3, integration F3). A store that holds nothing of t is not
+// written, so a store that refused every write of t does not hold the
+// end. A retire write still running is returned instead of a new one.
+func (tm *TopologyManager) startRetireWrite(ctx context.Context, t *trackedAttempt, a EmergencyAttempt) *attemptWrite {
+	t.mu.Lock()
+	if w := t.retireW; w != nil {
+		select {
+		case <-w.done:
+		default:
+			t.mu.Unlock()
+			return w
+		}
+	}
+	w := &attemptWrite{start: tm.clock.Now(), done: make(chan struct{})}
+	t.retireW = w
+	t.mu.Unlock()
+	store := tm.attempt.store
+	t.writes.Add(1)
+	run := func() {
+		defer t.writes.Done()
+		t.phaseWrites.Wait()
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
+		defer cancel()
+		t.mu.Lock()
+		var kinds []AttemptStoreKind
+		for _, kind := range attemptStoreKinds {
+			if _, held := t.durable[kind]; held || t.mayHold[kind] {
+				kinds = append(kinds, kind)
+			}
+		}
+		t.mu.Unlock()
+		errs := map[AttemptStoreKind]error{}
+		for _, kind := range kinds {
+			if err := store.WriteAttempt(wctx, kind, a); err != nil {
+				errs[kind] = err
+				metrics.FailoverAttemptMarkerWriteFailuresTotal.WithLabelValues(tm.cfg.Namespace, tm.cfg.Name, string(a.Phase), string(kind)).Inc()
+				continue
+			}
+			tm.noteAttemptDurable(t, kind, a)
+			t.mu.Lock()
+			delete(t.mayHold, kind)
+			t.mu.Unlock()
+		}
+		if len(errs) > 0 {
+			w.err = attemptWriteErrors(errs)
+		}
+		close(w.done)
+	}
+	if tm.attemptIOInline() {
+		run()
+	} else {
+		tm.detachedWork.Add(1)
+		go func() {
+			defer tm.detachedWork.Done()
+			run()
+		}()
+	}
+	return w
+}
+
 // attemptWriteErrors joins the stores' errors for the refusal.
 func attemptWriteErrors(errs map[AttemptStoreKind]error) error {
 	var parts []string
@@ -792,6 +898,29 @@ func attemptWriteErrors(errs map[AttemptStoreKind]error) error {
 		return errors.New("no store acknowledged the marker")
 	}
 	return errors.New(strings.Join(parts, "; "))
+}
+
+// removalOrder returns the stores in the order t's marker is removed
+// from them, with the rank of the state each holds (-1: none known):
+// lower states first, so a retired copy is removed last and a removal
+// that fails part way never leaves a prepared copy without it (fix round
+// 3, integration F3).
+func (t *trackedAttempt) removalOrder() ([]AttemptStoreKind, []int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	kinds := append([]AttemptStoreKind(nil), attemptStoreKinds...)
+	rank := func(kind AttemptStoreKind) int {
+		if p, ok := t.durable[kind]; ok {
+			return attemptPhaseRank(p)
+		}
+		return -1
+	}
+	sort.SliceStable(kinds, func(i, j int) bool { return rank(kinds[i]) < rank(kinds[j]) })
+	ranks := make([]int, len(kinds))
+	for i, kind := range kinds {
+		ranks[i] = rank(kind)
+	}
+	return kinds, ranks
 }
 
 // deleteAttemptMarker removes t's marker from both stores, best effort,
@@ -824,13 +953,25 @@ func (tm *TopologyManager) deleteAttemptMarker(ctx context.Context, t *trackedAt
 		a, _, _, _ := t.snapshot()
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
 		defer cancel()
+		kinds, ranks := t.removalOrder()
 		ok := true
-		for _, kind := range attemptStoreKinds {
+		for i, kind := range kinds {
 			if err := store.DeleteAttempt(dctx, kind, a); err != nil {
 				ok = false
 				tm.logger.Warn("emergency promotion attempt marker not removed; retried by the next resolution",
 					"attempt", a.ID, "store", string(kind), "error", err)
+				if slices.ContainsFunc(ranks[i+1:], func(r int) bool { return r > ranks[i] }) {
+					// A later store holds a later state of the id (a retired
+					// copy beside the prepared one this store may still
+					// hold): it stays until this one is removed.
+					break
+				}
+				continue
 			}
+			t.mu.Lock()
+			delete(t.durable, kind)
+			delete(t.mayHold, kind)
+			t.mu.Unlock()
 		}
 		if ok {
 			tm.untrackAttempt(t)
@@ -1027,8 +1168,8 @@ func (tm *TopologyManager) settleAttemptAfterRefusal(ctx context.Context, run *e
 
 // retireAttempt makes the end of a prepared attempt durable before it is
 // ended in memory: a copy of its marker in phase retired, with outcome,
-// written like a phase (annotation, then ConfigMap) and awaited for
-// attemptWriteBound. An attempt whose phase-2 write never started needs
+// written to every store that holds the marker or may
+// (startRetireWrite) and awaited for attemptWriteBound. An attempt whose phase-2 write never started needs
 // none (its intent marker proves no clear), and neither does any other
 // outcome: stale and superseded are proven again by any later process,
 // and a landed one is recorded. On failure retirePending holds the group
@@ -1045,7 +1186,7 @@ func (tm *TopologyManager) retireAttempt(ctx context.Context, t *trackedAttempt,
 		return nil
 	}
 	a.Phase, a.Outcome = AttemptPhaseRetired, outcome
-	if err := tm.startAttemptWrite(ctx, t, a).await(ctx, tm.clock, attemptWriteBound); err != nil {
+	if err := tm.startRetireWrite(ctx, t, a).await(ctx, tm.clock, attemptWriteBound); err != nil {
 		t.mu.Lock()
 		t.retirePending = outcome
 		t.mu.Unlock()
