@@ -78,7 +78,7 @@ func netMysqlState(m *netMysql, sro func(context.Context) (bool, error)) func(co
 		if err != nil {
 			return internalmysql.FenceState{}, err
 		}
-		return internalmysql.FenceState{ReadOnly: ro, SuperReadOnly: s, Rotations: m.rotations}, nil
+		return internalmysql.FenceState{ReadOnly: ro, SuperReadOnly: s, Rotations: m.rotations, RotationsErr: m.rotationsErr}, nil
 	}
 }
 

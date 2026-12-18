@@ -144,9 +144,12 @@ type FencingMonitor struct {
 	// proof whose generation is still current, so an operation that began
 	// before the monitor learned the demotion (a fence write whose answer
 	// was delayed past a withdrawal and a new publication) never answers it.
-	// fenceStateAt is also refreshed by weaker evidence (a read_only=ON
-	// answer while fenced, a failed probe without a /proc check), which does
-	// not touch proofGen.
+	// fenceStateAt of a killed or absent state is also refreshed by weaker
+	// evidence (a failed probe without a /proc check), which does not touch
+	// proofGen. A fenced state is dated only by a read of super_read_only
+	// itself, or a write it confirmed: a read_only=ON answer keeps it, with
+	// its time, and any read that finds super_read_only OFF withdraws it
+	// (noteFenceDownLocked).
 	proofGen uint64
 
 	// liftCheck is set while evaluate asks the operator again after MySQL
@@ -1415,14 +1418,16 @@ func (f *FencingMonitor) observeMySQL(readOnly bool) {
 	f.observeMySQLAt(readOnly, f.clock.Now())
 }
 
-// observeMySQLAt is observeMySQL for a probe that started at at: the state
-// it confirms is dated from the probe's start.
+// observeMySQLAt is observeMySQL for a probe that started at at.
 //
-// Only a proving observation is dated from the probe's start (a read-only
-// answer that keeps an established fenced state). A state that does not
-// prove is dated when the probe answered, and a failed fence keeps its own
-// time: a probe that began before the failure must not backdate it, or the
-// operator would read the failure as older than it is.
+// A read-only answer keeps an established fenced state as it is, with the
+// time of the read that proved it: read_only=ON says nothing about
+// super_read_only (the operator lowers it for a follower's master key
+// rotation and leaves read_only=ON), so it never makes a proof look newer
+// than it is, and the operator never takes it for a fence confirmed after a
+// demotion. Another state is dated when the probe answered, and a failed
+// fence keeps its own time: a probe that began before the failure must not
+// backdate it, or the operator would read the failure as older than it is.
 //
 // A read-only observation from a probe that started before the latest
 // writable one recorded (writableSeenAt) is not recorded: the newer read
@@ -1447,12 +1452,11 @@ func (f *FencingMonitor) observeMySQLLocked(readOnly, sroOff bool, at time.Time)
 	// The mysqld answering is not one a kill left behind.
 	f.killedProcs, f.killTracked, f.restartedAfterKill = nil, false, false
 	if readOnly {
-		// Preserve an already-proven FenceStateFenced rather than
-		// downgrading it to FenceStateReadOnly before confirmFenceForReport,
-		// unless this read found the fence down.
-		if f.fenceState == FenceStateFenced && !sroOff {
-			f.fenceStateAt = at
-		} else {
+		// Keep an already-proven FenceStateFenced, and its time, rather
+		// than downgrading it to FenceStateReadOnly before
+		// confirmFenceForReport reads super_read_only, unless this read
+		// found the fence down.
+		if f.fenceState != FenceStateFenced || sroOff {
 			f.fenceState, f.fenceStateAt = FenceStateReadOnly, answered
 		}
 		return true
@@ -1467,6 +1471,51 @@ func (f *FencingMonitor) observeMySQLLocked(readOnly, sroOff bool, at time.Time)
 		f.fenceState, f.fenceStateAt = FenceStateWritable, answered
 	}
 	return true
+}
+
+// noteFenceDown records an answered read that found super_read_only OFF:
+// an established fenced state no longer holds, and is withdrawn at once,
+// whatever the operation that read it does next (a fence write that fails,
+// a safety net that cannot list the rotations). flagsKnown says whether the
+// same read found read_only too: the state becomes readOnly or writable
+// then, and unknown otherwise. Other states, and what arms the watchdog,
+// are left to the observations that record them (observeMySQLAt).
+//
+// It does not compare times with the proof: a proof confirmed while this
+// read ran cannot be ordered against it, and keeping one that may predate
+// the read would let the operator count a fence that is down. Withdrawing
+// one that was newer costs one more read: the next tick or the watchdog
+// confirms it again.
+func (f *FencingMonitor) noteFenceDown(flagsKnown, readOnly bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.noteFenceDownLocked(flagsKnown, readOnly)
+}
+
+// noteFenceDownLocked is noteFenceDown under mu.
+func (f *FencingMonitor) noteFenceDownLocked(flagsKnown, readOnly bool) {
+	if f.fenceState != FenceStateFenced {
+		return
+	}
+	switch {
+	case !flagsKnown:
+		f.fenceState, f.fenceStateAt = FenceStateUnknown, time.Time{}
+	case readOnly:
+		f.fenceState, f.fenceStateAt = FenceStateReadOnly, f.clock.Now()
+	default:
+		f.fenceState, f.fenceStateAt = FenceStateWritable, f.clock.Now()
+	}
+}
+
+// noteFenceAttemptFlags records the flags a fence attempt that did not
+// fence read: one whose probe answered read super_read_only OFF (an
+// outcome that read it ON is AlreadyFenced), so an established fenced
+// state is withdrawn (noteFenceDown). A deferral records its read itself
+// (noteFenceDeferred).
+func (f *FencingMonitor) noteFenceAttemptFlags(out internalmysql.FenceOutcome) {
+	if out.Probed && !out.Fenced() {
+		f.noteFenceDown(true, out.ReadOnly)
+	}
 }
 
 // proofStamp is what a proving operation reads before it starts: the
@@ -1589,6 +1638,9 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 			return
 		}
 		f.fencePending = false
+		if !superReadOnly {
+			f.noteFenceDown(true, readOnly)
+		}
 		if superReadOnly {
 			f.fenced.Store(true)
 			f.noteFenceState(FenceStateFenced, st)
@@ -1725,11 +1777,7 @@ func (f *FencingMonitor) confirmFenceForReport(ctx context.Context) {
 		// The fence is down (an actor with SUPER lowered it, the
 		// operator for a follower's master key rotation): a fenced state
 		// established before no longer holds, and is not reported.
-		f.mu.Lock()
-		if f.fenceState == FenceStateFenced {
-			f.fenceState, f.fenceStateAt = FenceStateReadOnly, f.clock.Now()
-		}
-		f.mu.Unlock()
+		f.noteFenceDown(true, true)
 		return
 	}
 	f.noteFenceState(FenceStateFenced, st)
@@ -1881,6 +1929,7 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 		return
 	}
 	f.noteRotationOutcome(out, true)
+	f.noteFenceAttemptFlags(out)
 	if out.Fenced() {
 		f.clearRefusedSpare()
 		f.fenced.Store(true)
@@ -2303,6 +2352,11 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 		f.logger.Warn("safety net: could not read super_read_only; will retry", "error", err)
 		return true
 	}
+	if !superReadOnly {
+		// A fenced state from before (a restart re-armed the net) no
+		// longer holds, whatever the rest of this tick does.
+		f.noteFenceDown(true, readOnly)
+	}
 
 	_, demoted := demotionOf(f.operatorDemotes, f.mySite)
 	confirmsSite := f.operatorAnswered && f.operatorActiveSite == f.mySite && !demoted
@@ -2421,6 +2475,7 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 		return true
 	}
 	f.noteRotationOutcome(out, false)
+	f.noteFenceAttemptFlags(out)
 	f.writeMu.Unlock()
 	if !out.Fenced() {
 		// As in doFence, a write that was sent and not confirmed has an
@@ -2478,6 +2533,7 @@ func (f *FencingMonitor) doFence(ctx context.Context, reason string) internalmys
 		return out
 	}
 	f.noteRotationOutcome(out, true)
+	f.noteFenceAttemptFlags(out)
 	if !out.Fenced() {
 		// A write that reports an error may still have landed. Cancelling
 		// the context tears down the client connection; it does not roll
@@ -2581,6 +2637,9 @@ func (f *FencingMonitor) fenceLanded(ctx context.Context) (bool, error) {
 	if err != nil {
 		f.logger.Warn("fencing: could not confirm whether the super_read_only write landed", "error", err)
 		return false, err
+	}
+	if !superReadOnly {
+		f.noteFenceDown(false, false)
 	}
 	return superReadOnly, nil
 }
