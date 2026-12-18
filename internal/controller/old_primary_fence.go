@@ -366,6 +366,12 @@ type fenceGate struct {
 	// (tm.mu is never taken under mu): their pods prove a fence only with
 	// evidence that no promotion session runs (attemptCandidatePodProofLocked).
 	attemptCandidates map[string]bool
+	// attemptClearsDead is, by candidate, the latest clearsDeadAt of
+	// those attempts: a member that is one is proven by a time bound (its
+	// lease, no pod heard, the legacy deadline) only once its sidecar has
+	// had the time to end the attempt's sessions after the clears could
+	// last apply (attemptSessionsEndedByLocked).
+	attemptClearsDead map[string]time.Time
 	// pods holds each site's pods by name. Pods not heard of within the
 	// gate's window are pruned on access, unless their fence failure
 	// stands.
@@ -1581,6 +1587,58 @@ func (tm *TopologyManager) attemptCandidatePodProofLocked(name string, p *podCon
 	return false, "", false
 }
 
+// attemptCandidateClearsDead returns, by candidate site, the latest time
+// at which a clear of an attempt whose outcome is unproven may still be
+// evaluated (trackedAttempt.clearsDeadAt), nil when none is unresolved.
+func (tm *TopologyManager) attemptCandidateClearsDead() map[string]time.Time {
+	tm.mu.RLock()
+	ts := make([]*trackedAttempt, 0, len(tm.attempt.tracked))
+	for _, t := range tm.attempt.tracked {
+		ts = append(ts, t)
+	}
+	tm.mu.RUnlock()
+	var out map[string]time.Time
+	for _, t := range ts {
+		if !t.possibleWriter() {
+			continue
+		}
+		t.mu.Lock()
+		site, dead := t.a.Candidate.Site, t.clearsDeadAt
+		t.mu.Unlock()
+		if out == nil {
+			out = make(map[string]time.Time)
+		}
+		if dead.After(out[site]) {
+			out[site] = dead
+		}
+	}
+	return out
+}
+
+// attemptSessionsEndedByLocked is, for a member site that is the candidate
+// of an unresolved attempt, the time by which its running sidecar has
+// ended every session of the attempt or fenced what one installed (zero
+// for any other site): its clears are evaluated by clearsDeadAt at the
+// latest, and a sidecar that cannot reach the operator ends the promotion
+// sessions when it loses contact, and again every time it reads the fence
+// down (internal/sidecar/promotion_sessions.go), so within two monitor
+// ticks and two fence budgets of it a clear that stalled after its
+// evaluation is gone or was installed and fenced
+// (sidecar.FenceTiming.PromotionSessionEndBound). A proof by a time bound
+// (the lease, no pod heard, the legacy deadline) of such a member waits for
+// it; the lease rule's own bound counts from the demotion, which a
+// same-process attempt may not precede. Callers hold tm.fence.mu.
+func (tm *TopologyManager) attemptSessionsEndedByLocked(site string, timing sidecar.FenceTiming) time.Time {
+	if !tm.fence.attemptCandidates[site] {
+		return time.Time{}
+	}
+	dead := tm.fence.attemptClearsDead[site]
+	if dead.IsZero() {
+		return time.Time{}
+	}
+	return dead.Add(timing.PromotionSessionEndBound() + fenceGateSlack)
+}
+
 // podUnprovenWhyLocked says why pod p's evidence does not prove its fence
 // under member m. The text names no time that moves with every report: a
 // wait is logged and evented once per reason.
@@ -1891,6 +1949,9 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 			return prove(fenceProof{reason: strings.Join(reasons, "; "), mysqldGone: gone, path: legacyPathEarly})
 		}
 		deadline := leaseDeadline
+		if end := tm.attemptSessionsEndedByLocked(site, timing); end.After(deadline) {
+			deadline = end
+		}
 		if !now.Before(deadline) {
 			return prove(fenceProof{reason: "legacy sidecar: no operator lease; promoted at the lease deadline (unproven)", path: legacyPathDeadline})
 		}
@@ -1906,15 +1967,28 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 	if allProven && ghostFree {
 		return prove(fenceProof{reason: strings.Join(reasons, "; "), mysqldGone: gone})
 	}
+	// The proofs below rest on a time bound, which assumes the site's
+	// sidecar runs. For the candidate of an unresolved attempt it must also
+	// have ended the attempt's sessions after their clears could last
+	// apply: until then a clear the server evaluated in time can still
+	// install (attemptSessionsEndedByLocked).
+	sessionsEnd := tm.attemptSessionsEndedByLocked(site, timing)
+	sessionsWait := func(p fenceProof) fenceProof {
+		if now.Before(sessionsEnd) {
+			return fenceProof{retryAt: earliest(sessionsEnd), reason: fmt.Sprintf("%s is the candidate of an unresolved emergency promotion attempt: waiting until %s for its sidecar to end the attempt's sessions (%s)",
+				site, sessionsEnd.UTC().Format(time.RFC3339), p.reason)}
+		}
+		return prove(p)
+	}
 	if len(names) == 0 && !podLegacy && ghostFree {
-		return prove(fenceProof{reason: fmt.Sprintf("no pod of %s heard since %s; its lease is bounded", site, from.UTC().Format(time.RFC3339))})
+		return sessionsWait(fenceProof{reason: fmt.Sprintf("no pod of %s heard since %s; its lease is bounded", site, from.UTC().Format(time.RFC3339))})
 	}
 	lb := tm.fencedByLocked(site, m.added.Add(rtt+timing.LeaseTimeout), from)
 	if lb.ok && !now.Before(lb.at) {
 		if tm.writableSinceLocked(site, lb.at) {
 			return fenceProof{blocked: true, retryAt: retry, reason: "its sidecar still reports it writable past the fence deadline"}
 		}
-		return prove(fenceProof{reason: fmt.Sprintf("its lease (%s) has run out and %s's sidecar vouches that no peer kept it writable since %s",
+		return sessionsWait(fenceProof{reason: fmt.Sprintf("its lease (%s) has run out and %s's sidecar vouches that no peer kept it writable since %s",
 			timing.LeaseTimeout, lb.witness, lb.at.Add(-timing.FenceBudget()-fenceGateSlack).UTC().Format(time.RFC3339))})
 	}
 	noWitness := ""
@@ -1995,10 +2069,10 @@ func (tm *TopologyManager) oldPrimaryFenceProof(site string) fenceProof {
 	tm.mu.RLock()
 	active := tm.effectiveActiveSiteLocked()
 	tm.mu.RUnlock()
-	candidates := tm.unresolvedAttemptCandidates()
+	candidates, dead := tm.unresolvedAttemptCandidates(), tm.attemptCandidateClearsDead()
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
-	tm.fence.attemptCandidates = candidates
+	tm.fence.attemptCandidates, tm.fence.attemptClearsDead = candidates, dead
 	tm.currentDemotionLocked(now, active)
 	m := tm.fence.intent.member(site)
 	if m == nil {
@@ -2013,10 +2087,10 @@ func (tm *TopologyManager) fenceGateVerdict() fenceProof {
 	tm.mu.RLock()
 	active := tm.effectiveActiveSiteLocked()
 	tm.mu.RUnlock()
-	candidates := tm.unresolvedAttemptCandidates()
+	candidates, dead := tm.unresolvedAttemptCandidates(), tm.attemptCandidateClearsDead()
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
-	tm.fence.attemptCandidates = candidates
+	tm.fence.attemptCandidates, tm.fence.attemptClearsDead = candidates, dead
 	return tm.fenceGateVerdictLocked(tm.currentDemotionLocked(now, active), now)
 }
 

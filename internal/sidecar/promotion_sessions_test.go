@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 )
@@ -158,5 +159,131 @@ func TestPromotionSessionsEndedOnTheWire(t *testing.T) {
 	q.Del("promoEnded")
 	if got, ok := ParseSidecarReport(q); !ok || got.PromotionSessionsEnded {
 		t.Fatalf("an absent flag parsed as %+v (ok=%v)", got, ok)
+	}
+}
+
+// pendingClear is a promoMysql whose promotion session runs a read_only
+// clear the server evaluated in time and has not installed: release
+// installs it unless the session was ended first.
+func (m *promoMysql) release() {
+	if m.sessions > 0 {
+		m.netMysql.readOnly, m.netMysql.superReadOnly = false, false
+	}
+}
+
+// watchdogFor runs the watchdog once a second for d, as RunWatchdog does.
+func (r *fenceRig) watchdogFor(d time.Duration) {
+	for elapsed := time.Duration(0); elapsed < d; elapsed += time.Second {
+		r.clk.Advance(time.Second)
+		r.fm.WatchdogCheck(context.Background())
+	}
+}
+
+// Fix round 3, verify F1: an emergency promotion of a replica cleared
+// super_read_only, and its read_only clear was evaluated before its
+// deadline and stalled. The replica is then cut off from the operator and
+// its peers, so its sidecar never learns a demotion, and it reads its
+// server read-only, so it writes no fence. The operator promotes another
+// site on the lease bound, which assumes only that this sidecar runs.
+// Before fix round 3 nothing ended the stalled session, and its clear made
+// the replica writable beside the new primary. Now the sidecar ends the
+// promotion sessions when its contact with the operator runs out, within
+// the fence budget of the lease, and the clear never installs.
+func TestPromotionSessions_PartitionedReadOnlyReplicaEndsThem(t *testing.T) {
+	pm := &promoMysql{}
+	rig := newPromoRig(t, pm)
+	rig.setOperator(activeIs("pdx"))
+	rig.db.readOnly, rig.db.superReadOnly = true, true
+	// A healthy replica: one end for the episode its reason starts, none
+	// per tick after it.
+	for range 4 {
+		rig.tick()
+		rig.watchdogFor(0)
+	}
+	if pm.ends != 1 {
+		t.Fatalf("a healthy replica ended the promotion sessions %d times over four ticks; want once for the episode", pm.ends)
+	}
+
+	// The attempt: its super_read_only clear installed, its read_only
+	// clear stalls; then the partition.
+	pm.sessions = 1
+	rig.db.superReadOnly = false
+	rig.setOperator(nil)
+	rig.setPeer(nil)
+	lastAnswer := rig.clk.Now()
+	budget := (FenceTiming{}).FenceBudget()
+	for rig.clk.Now().Sub(lastAnswer) < 20*time.Second+budget {
+		rig.clk.Advance(time.Second)
+		rig.fm.WatchdogCheck(context.Background())
+		if rig.clk.Now().Sub(lastAnswer)%(5*time.Second) == 0 {
+			rig.fm.Check(context.Background())
+		}
+	}
+	if pm.sessions != 0 {
+		t.Fatalf("the partitioned replica's sidecar has not ended the stalled promotion session within the lease and the fence budget (ends=%d)", pm.ends)
+	}
+	pm.release()
+	if !rig.db.readOnly {
+		t.Fatal("the stalled clear installed after the lease bound")
+	}
+}
+
+// Out of the operator's contact a read that finds super_read_only OFF
+// (a promotion's first clear installed) ends the promotion sessions at
+// once; a session that outlives the end kills mysqld.
+func TestPromotionSessions_FenceDownOutOfContactEndsThem(t *testing.T) {
+	pm := &promoMysql{}
+	rig := newPromoRig(t, pm)
+	killer := &recordingKiller{n: 1}
+	rig.fm.WithKiller(killer)
+	rig.setOperator(activeIs("pdx"))
+	rig.db.readOnly, rig.db.superReadOnly = true, true
+	rig.tick()
+	rig.setOperator(nil)
+	rig.setPeer(nil)
+	for range 6 {
+		rig.tick()
+	}
+	ends := pm.ends
+	if ends < 2 {
+		t.Fatalf("ends=%d: the loss of the operator's contact started no episode", ends)
+	}
+	for range 3 {
+		rig.tick()
+	}
+	if pm.ends != ends {
+		t.Fatalf("ends %d -> %d: a partitioned replica must pay one end per episode, not one per tick", ends, pm.ends)
+	}
+	// An attempt that reached the server anyway: its first clear
+	// installed, its second is stuck behind the server's lock.
+	pm.sessions, pm.stuck = 1, true
+	rig.db.superReadOnly = false
+	rig.tick()
+	if pm.ends != ends+1 || killer.calls != 1 {
+		t.Fatalf("ends=%d kills=%d: the fence read down out of contact must end the sessions and kill mysqld when one is stuck", pm.ends-ends, killer.calls)
+	}
+}
+
+// In the operator's contact a replica's read of super_read_only OFF (a
+// promotion of it between its two clears, or a follower's master key
+// rotation) ends nothing: the operator is promoting it, and would learn
+// of any failover past it through a demotion first.
+func TestPromotionSessions_InContactFenceDownEndsNothing(t *testing.T) {
+	pm := &promoMysql{}
+	rig := newPromoRig(t, pm)
+	killer := &recordingKiller{n: 1}
+	rig.fm.WithKiller(killer)
+	rig.setOperator(activeIs("pdx"))
+	rig.db.readOnly, rig.db.superReadOnly = true, true
+	rig.tick()
+	ends := pm.ends
+	pm.sessions = 1
+	rig.db.superReadOnly = false
+	for range 3 {
+		rig.tick()
+		rig.watchdogFor(time.Second)
+	}
+	if pm.ends != ends || pm.sessions != 1 || killer.calls != 0 {
+		t.Fatalf("ends %d -> %d, sessions=%d, kills=%d: a replica in the operator's contact ended a promotion of it", ends, pm.ends, pm.sessions, killer.calls)
 	}
 }

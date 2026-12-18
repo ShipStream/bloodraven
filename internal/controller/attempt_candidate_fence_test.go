@@ -56,3 +56,55 @@ func TestFenceGate_AttemptCandidateNeedsThePromotionSessionsEnded(t *testing.T) 
 		})
 	}
 }
+
+// Fix round 3, verify F1: a member that is the candidate of an unresolved
+// attempt and is proven by a time bound (here its lease, with the peer's
+// sidecar as witness) waits until its running sidecar must have ended the
+// attempt's sessions after their clears could last be evaluated: the
+// attempt's clearsDeadAt plus sidecar.FenceTiming.PromotionSessionEndBound
+// and the gate's slack. A clear the server evaluated in time and that
+// stalled is gone by then, or was installed and fenced. Any other member
+// is proven at its lease bound as before.
+func TestFenceGate_AttemptCandidateLeaseBoundWaitsForTheSessionsEnd(t *testing.T) {
+	for _, candidate := range []bool{false, true} {
+		t.Run(map[bool]string{false: "not a candidate", true: "candidate"}[candidate], func(t *testing.T) {
+			tm, _, _, clk := newGateTopologyManager(t)
+			pollN(tm, 2)
+			dead := clk.Now().Add(40 * time.Second)
+			if candidate {
+				tm.mu.Lock()
+				tm.attempt.tracked = map[string]*trackedAttempt{"a1": {a: EmergencyAttempt{ID: "a1", Phase: AttemptPhasePrepared,
+					Candidate: AttemptCandidate{Site: "dc1"}}, clearsDeadAt: dead}}
+				tm.mu.Unlock()
+			}
+			tm.publishDemotion([]string{"dc1"}, "dc2")
+			tm.fence.mu.Lock()
+			since := memberAddedLocked(tm, "dc1")
+			tm.fence.mu.Unlock()
+			leaseAt := since.Add(gateTiming.RequestTimeout() + gateTiming.LeaseTimeout + gateTiming.FenceBudget() + fenceGateSlack)
+			endAt := dead.Add(gateTiming.PromotionSessionEndBound() + fenceGateSlack)
+			if !endAt.After(leaseAt) {
+				t.Fatalf("fixture: the sessions' end %s does not follow the lease bound %s", endAt, leaseAt)
+			}
+			var provenAt time.Time
+			for clk.Now().Before(endAt.Add(5 * time.Second)) {
+				clk.Advance(time.Second)
+				// The emergency path refreshes the publication while it waits.
+				tm.publishDemotion([]string{"dc1"}, "dc2")
+				sidecarAsks(tm, "dc2", time.Hour, sidecar.FenceReport{State: sidecar.FenceStateReadOnly})
+				if p := tm.oldPrimaryFenceProof("dc1"); p.proven {
+					provenAt = clk.Now()
+					break
+				}
+			}
+			switch {
+			case provenAt.IsZero():
+				t.Fatalf("dc1 never proven (until %s): %+v", clk.Now(), tm.oldPrimaryFenceProof("dc1"))
+			case candidate && provenAt.Before(endAt):
+				t.Fatalf("the attempt's candidate was proven at %s by its lease, before its sidecar must have ended the attempt's sessions (%s)", provenAt, endAt)
+			case !candidate && provenAt.After(leaseAt.Add(2*time.Second)):
+				t.Fatalf("dc1 proven at %s, long after its lease bound %s", provenAt, leaseAt)
+			}
+		})
+	}
+}

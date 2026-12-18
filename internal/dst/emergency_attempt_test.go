@@ -27,7 +27,7 @@ const scheduleGoldenBeforeAttemptFaults = "38926dbd8978f7d657008ba00d5107da8608a
 func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 	h := sha256.New()
 	counts := map[OpKind]int{}
-	deaths, both, reordered := 0, 0, 0
+	deaths, both, reordered, isolated := 0, 0, 0, 0
 	for seed := uint64(1); seed <= 2000; seed++ {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
@@ -54,8 +54,13 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 					deaths++
 				}
 			case OpHoldClear:
-				if op.At < tr.WarmupPolls || op.At >= early || op.K < 0 || op.K > 1 || op.N < 0 || op.N > 4 || op.Site != "" {
+				short := op.N >= 0 && op.N <= 4 && op.Down == 0
+				long := op.Fenced && op.N >= 30 && op.N <= 79 && op.Down == op.N
+				if op.At < tr.WarmupPolls || op.At >= early || op.K < 0 || op.K > 1 || !(short || long) || op.Site != "" {
 					t.Fatalf("seed %d: held clear outside its shape: %s", seed, op)
+				}
+				if long {
+					isolated++
 				}
 			case OpDelayAttemptStore:
 				if op.At < tr.WarmupPolls || op.At >= early || op.K < 0 || op.K > 2 || op.N < 1 || op.N > 6 || op.Site != "" {
@@ -74,10 +79,10 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 	}
 	if counts[OpDenyAttemptStore] < 560 || counts[OpDenyAttemptStore] > 760 || both < counts[OpDenyAttemptStore]/5 ||
 		counts[OpLoseClearAnswer] < 560 || counts[OpLoseClearAnswer] > 760 || deaths < counts[OpLoseClearAnswer]/4 ||
-		counts[OpHoldClear] < 400 || counts[OpHoldClear] > 600 ||
+		counts[OpHoldClear] < 400 || counts[OpHoldClear] > 600 || isolated < counts[OpHoldClear]/10 || isolated > counts[OpHoldClear]/4 ||
 		counts[OpDelayAttemptStore] < 400 || counts[OpDelayAttemptStore] > 600 || reordered < counts[OpDelayAttemptStore]/3 {
-		t.Fatalf("attempt faults over 2000 seeds: %v (%d denials of both stores, %d lost answers with a death, %d reordered delays); want about one trial in three, three, four and four",
-			counts, both, deaths, reordered)
+		t.Fatalf("attempt faults over 2000 seeds: %v (%d denials of both stores, %d lost answers with a death, %d reordered delays, %d long held clears with an isolated site); want about one trial in three, three, four and four, and one held clear in six long",
+			counts, both, deaths, reordered, isolated)
 	}
 }
 
@@ -93,6 +98,7 @@ func TestAttemptFaults_SweepReachesTheResolution(t *testing.T) {
 		string(EvClearHeld),
 		string(EvKillConnection) + ":killed",
 		string(EvAttemptStoreLateLanded),
+		string(EvSiteIsolated),
 	} {
 		if counts[key] == 0 {
 			t.Errorf("no trial of the sweep produced %s", key)

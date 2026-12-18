@@ -142,7 +142,8 @@ type Op struct {
 	// statement reaches the server rather than after it applied.
 	PreApply bool
 	// Down (OpCrashOperatorMid) is how many polls the operator stays dead
-	// before its replacement starts.
+	// before its replacement starts; for OpHoldClear, how many polls the
+	// held clear's site is cut off whole from the next poll.
 	Down int
 	// K is the second count of an actor-stream op: the late-commit delay
 	// (OpPFWriteLate), the yield countdown (OpRestartPromotedTarget), or
@@ -172,6 +173,9 @@ func (o Op) String() string {
 	}
 	if o.Kind == OpHoldClear && o.Fenced {
 		s += " evaluated=true"
+	}
+	if o.Kind == OpHoldClear && o.Down > 0 {
+		s += fmt.Sprintf(" isolate=%d", o.Down)
 	}
 	if o.Kind == OpTerminatePod || o.Kind == OpGhostPod || o.Kind == OpBootReplacement {
 		s += fmt.Sprintf(" bootFenced=%v", o.Fenced)

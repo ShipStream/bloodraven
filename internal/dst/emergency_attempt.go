@@ -82,6 +82,10 @@ const (
 	// and only the server's restart does. A sidecar that ends the
 	// promotion sessions (sidecar.PromotionSessionEnder) sees it install
 	// at once when N is 0, and still listed past its bound otherwise.
+	// With Down > 0 the site the clear was held on is cut off whole (from
+	// the operator and from every peer) from the next poll for Down polls
+	// (or until heal-all): its sidecar runs, learns no demotion and reads
+	// its server read-only, the shape of fix round 3's verify F1.
 	// Armed until it fires or heal-all.
 	OpHoldClear OpKind = "holdClear"
 	// OpWipeAttemptStore removes every marker from both stores at once: a
@@ -106,7 +110,9 @@ const (
 	EvClearAnswerLost    EventKind = "fault.clearAnswerLost"
 	EvClearHeld          EventKind = "fault.clearHeld"
 	EvHeldClearReleased  EventKind = "fault.heldClearReleased"
-	EvAttemptStoreWiped  EventKind = "fault.attemptStoreWiped"
+	// EvSiteIsolated is a whole-site cut an OpHoldClear with Down made.
+	EvSiteIsolated      EventKind = "fault.siteIsolated"
+	EvAttemptStoreWiped EventKind = "fault.attemptStoreWiped"
 	// EvAttemptStoreDelayed is a store change whose answer timed out;
 	// EvAttemptStoreLateLanded is its landing (outcome "refused" when
 	// the list rules refused it then).
@@ -161,6 +167,17 @@ func attemptFaults(seed uint64, warmup, faultWindow int) []Op {
 	for i := range ops {
 		if ops[i].Kind == OpHoldClear {
 			ops[i].Fenced = rng.IntN(2) == 1
+		}
+	}
+	// Drawn after everything above (fix round 3, verify F1): in one in
+	// three trials with an evaluated held clear, the clear stalls for 30
+	// to 79 polls, past every lease bound, and its site is cut off whole
+	// for as long, so another site's promotion rests on the lease bound
+	// while the clear is pending.
+	for i := range ops {
+		if ops[i].Kind == OpHoldClear && ops[i].Fenced && rng.IntN(3) == 0 {
+			ops[i].N = 30 + rng.IntN(50)
+			ops[i].Down = ops[i].N
 		}
 	}
 	return ops
@@ -565,6 +582,7 @@ func (r *trialRunner) wireAttemptStore(tm *controller.TopologyManager) {
 	c.attempt.onClearSent = r.noteAttemptClearSent
 	c.attempt.onLanded = r.noteAttemptLanded
 	c.attempt.onDeath = func(down int) { r.pendingCrashDown = down }
+	c.attempt.onIsolate = r.isolateSite
 	c.mu.Unlock()
 	r.attemptHooksWired = true
 	tm.SetAttemptStore(s, fmt.Sprintf("sim-operator/%d", r.managerStarts))
@@ -602,6 +620,9 @@ type attemptSim struct {
 	onClearSent func(site string, connID uint64, kind EventKind)
 	onLanded    func(site string, connID uint64, unread bool)
 	onDeath     func(down int)
+	// onIsolate cuts site off whole for polls polls from the next one (an
+	// OpHoldClear with Down).
+	onIsolate func(site string, polls int)
 	// now is the trial's clock, which every server's clock reads too (nil:
 	// a harness that wired none; the servers' clocks then stand still).
 	now func() time.Time
@@ -737,6 +758,9 @@ func (s *simSession) clearOnPromotion(ctx context.Context, kind EventKind, deadl
 	case OpHoldClear:
 		if c.holdClear(s.m, s.connID, kind, arm.N, deadline, arm.Fenced) {
 			s.broken = true
+			if arm.Down > 0 && hooks.onIsolate != nil {
+				hooks.onIsolate(site, arm.Down)
+			}
 			return errClearHeld
 		}
 		err = s.note(send())
@@ -791,6 +815,54 @@ func (s *simSession) clearOnPromotion(ctx context.Context, kind EventKind, deadl
 		hooks.onLanded(site, s.connID, unread)
 	}
 	return err
+}
+
+// siteIsolation is a whole-site cut (OpHoldClear with Down): from the
+// start of poll from until the start of poll until.
+type siteIsolation struct {
+	site        string
+	from, until int
+	applied     bool
+}
+
+// isolateSite schedules site's whole cut for polls polls from the next
+// poll. Called from a poll, without c.mu.
+func (r *trialRunner) isolateSite(site string, polls int) {
+	p := r.cluster.Poll() + 1
+	if p >= r.trial.HealAt {
+		return
+	}
+	r.isolations = append(r.isolations, siteIsolation{site: site, from: p, until: min(p+polls, r.trial.HealAt)})
+}
+
+// driveIsolations applies and heals the scheduled whole-site cuts at the
+// start of poll p, before the poll's data-plane tick. Heal-all heals them
+// too.
+func (r *trialRunner) driveIsolations(p int) {
+	kept := r.isolations[:0]
+	for _, iso := range r.isolations {
+		set := func(cut bool) {
+			r.cluster.SetOperatorLink(iso.site, cut)
+			for _, o := range r.trial.SiteNames {
+				if o != iso.site {
+					r.cluster.SetPairLink(iso.site, o, cut)
+				}
+			}
+		}
+		if !iso.applied && p >= iso.from {
+			set(true)
+			iso.applied = true
+			r.cluster.mu.Lock()
+			r.cluster.event(iso.site, EvSiteIsolated, fmt.Sprintf("until=p%03d", iso.until), "")
+			r.cluster.mu.Unlock()
+		}
+		if p >= iso.until {
+			set(false)
+			continue
+		}
+		kept = append(kept, iso)
+	}
+	r.isolations = kept
 }
 
 // writable reports whether site is up with read_only=OFF.

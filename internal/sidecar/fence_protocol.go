@@ -143,6 +143,18 @@ func (t FenceTiming) FenceBudget() time.Duration {
 	return watchdogInterval + watchdogFenceTimeout + time.Second
 }
 
+// PromotionSessionEndBound is how long after the last moment an emergency
+// promotion's clear can be evaluated (its deadline) a running sidecar that
+// must fence and cannot reach the operator has ended that promotion's
+// sessions, or fenced what one of them installed: within one monitor tick
+// it reads the fence down (the super_read_only clear installed) and ends
+// the sessions within a fence budget, and a read_only clear that installed
+// before that is read writable within one more tick and fenced within one
+// more budget (promotion_sessions.go). Two ticks are AttestationTTL.
+func (t FenceTiming) PromotionSessionEndBound() time.Duration {
+	return t.AttestationTTL() + 2*t.FenceBudget()
+}
+
 // FenceState is what a sidecar knows of its own MySQL's fence.
 type FenceState string
 

@@ -248,6 +248,9 @@ type trialRunner struct {
 	recloneWait      *simRecloneWait
 	recloneTold      *controller.TopologyManager
 	pendingCrashDown int
+	// isolations are the whole-site cuts OpHoldClear with Down scheduled
+	// (driveIsolations).
+	isolations []siteIsolation
 
 	// fk drives the trial's follower key ops (follower_keys.go).
 	fk followerKeyDriver
@@ -801,6 +804,7 @@ func (r *trialRunner) run() {
 		r.driveGhosts(p)
 		r.landLateAttemptWrites(p)     // OpDelayAttemptStore
 		r.cluster.releaseHeldClears(p) // wrap-up P2: OpHoldClear
+		r.driveIsolations(p)           // fix round 3: OpHoldClear with Down
 
 		// A process killed mid-Execute is replaced at the start of the poll
 		// its down window expires in — before that poll's sidecar ticks, so

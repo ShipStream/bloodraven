@@ -157,6 +157,11 @@ type FencingMonitor struct {
 	// by mu; the ends run under writeMu).
 	proofEnded bool
 	promoEnd   promoEndRecord
+	// promoEp is the fence episodes that owe an end of the promotion
+	// sessions, and lastOperatorAnswer when the latest /active-site
+	// request was answered (both guarded by mu; promotion_sessions.go).
+	promoEp            promoEpisodeState
+	lastOperatorAnswer time.Time
 
 	// liftCheck is set while evaluate asks the operator again after MySQL
 	// turned writable under a demotion of this site that this monitor had
@@ -825,6 +830,11 @@ func (f *FencingMonitor) SeedStartupGrace(now time.Time) {
 	f.seedReachableLocked(now)
 }
 
+// seedReachableLocked starts the run of answered operator requests at the
+// process's start: before its first request fails, this process has never
+// reported the operator down to a peer, and its contact with the operator
+// is counted from its start (operatorContactLostLocked).
+
 // WithholdStartupGrace makes SeedStartupGrace grant no lease grace. The
 // daemon calls it when the startup safety net could not confirm its fence
 // and could not exclude that the server is writable
@@ -860,11 +870,10 @@ func (f *FencingMonitor) NoteStartupAnswer(a ActiveSiteAnswer, sent time.Time) {
 	}
 	f.mu.Unlock()
 }
-
-// seedReachableLocked starts the run of answered operator requests at the
-// process's start: before its first request fails, this process has never
-// reported the operator down to a peer.
 func (f *FencingMonitor) seedReachableLocked(since time.Time) {
+	if f.lastOperatorAnswer.IsZero() {
+		f.lastOperatorAnswer = since
+	}
 	if f.reachableSince.IsZero() {
 		f.operatorReachable = true
 		f.reachableSince = since
@@ -1376,6 +1385,14 @@ func (f *FencingMonitor) queryOperator(ctx context.Context) (ActiveSiteAnswer, s
 		return ActiveSiteAnswer{}, s, false
 	}
 	f.opClient.noteAnswer(body, f.bloodravenAddr)
+	// The operator answered: any demotion of this site it publishes
+	// reaches this monitor, so the promotion sessions are ended on that
+	// (promotion_sessions.go: operatorContactLostLocked).
+	f.mu.Lock()
+	if now := f.clock.Now(); now.After(f.lastOperatorAnswer) {
+		f.lastOperatorAnswer = now
+	}
+	f.mu.Unlock()
 	return body, s, true
 }
 
@@ -1736,7 +1753,9 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 		}
 	}
 
-	reason := f.fenceReason(f.clock.Now())
+	reasonAt := f.clock.Now()
+	reason := f.fenceReason(reasonAt)
+	f.notePromoEpisode(reason, reasonAt)
 	switch reason {
 	case "":
 		return
@@ -1804,8 +1823,18 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 // confirmFenceForReport reads super_read_only on a read-only MySQL while a
 // fence is required, so the report to the operator can prove the fence. A
 // site that need not fence reports read-only without the extra read.
+//
+// The flags are read only once the episode's end of the promotion sessions
+// is done (promotion_sessions.go): a server read-only now may still have a
+// clear pending that its sessions evaluated in time.
 func (f *FencingMonitor) confirmFenceForReport(ctx context.Context) {
-	if f.fenceReason(f.clock.Now()) == "" {
+	now := f.clock.Now()
+	reason := f.fenceReason(now)
+	f.notePromoEpisode(reason, now)
+	if reason == "" {
+		return
+	}
+	if ended, _ := f.endOwedPromotionSessions(ctx, reason, true); !ended {
 		return
 	}
 	st := f.proofStart()
@@ -1818,6 +1847,12 @@ func (f *FencingMonitor) confirmFenceForReport(ctx context.Context) {
 		// operator for a follower's master key rotation): a fenced state
 		// established before no longer holds, and is not reported.
 		f.noteFenceDown(true, true)
+		// Out of the operator's contact, that may be a promotion's
+		// super_read_only clear installed with its read_only clear
+		// pending: its sessions are ended at once.
+		if f.notePromoFenceDown(f.clock.Now()) {
+			f.endOwedPromotionSessions(ctx, reason, true)
+		}
 		return
 	}
 	f.noteFenceState(FenceStateFenced, st)
@@ -1845,6 +1880,7 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 	f.syncDemotionFromCache()
 	now := f.clock.Now()
 	reason := f.fenceReason(now)
+	f.notePromoEpisode(reason, now)
 	if reason == "" {
 		f.wdBusySince = time.Time{}
 		f.mu.Lock()
@@ -1871,6 +1907,13 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 		// demotion is the one this monitor proved fenced before the lift, so
 		// no fence budget runs for it; a new publication, or a withdrawal,
 		// changes demoteGen and ends the hold.
+		f.wdBusySince = time.Time{}
+		return
+	}
+	// A fence episode owes an end of the promotion sessions, whether or
+	// not a write follows, within the fence budget: a failed end kills
+	// mysqld (promotion_sessions.go). A write in progress runs its own.
+	if ended, busy := f.endOwedPromotionSessions(ctx, reason, false); !ended && !busy {
 		f.wdBusySince = time.Time{}
 		return
 	}
@@ -2051,6 +2094,27 @@ func (f *FencingMonitor) kill(reason string) {
 	if !f.killable(reason) {
 		return
 	}
+	f.killLocked(reason)
+}
+
+// killForPromotionSessions kills mysqld because a promotion session could
+// not be ended (promotion_sessions.go): the server may be read-only and no
+// kill armed, but a clear it evaluated may still install. Only a mysqld
+// the container started after this publication's kill is spared.
+func (f *FencingMonitor) killForPromotionSessions(reason string) {
+	f.killMu.Lock()
+	defer f.killMu.Unlock()
+	f.mu.Lock()
+	suppressed := f.restartSuppressedLocked()
+	f.mu.Unlock()
+	if suppressed {
+		return
+	}
+	f.killLocked(reason)
+}
+
+// killLocked kills mysqld. The caller holds killMu.
+func (f *FencingMonitor) killLocked(reason string) {
 	if f.killer == nil {
 		f.noteFenceState(FenceStateFailed, proofStamp{})
 		f.logger.Error("SELF-FENCING FAILED: the fence did not land and this sidecar cannot kill mysqld",
@@ -2081,6 +2145,8 @@ func (f *FencingMonitor) kill(reason string) {
 	f.liftSeenAt = time.Time{}
 	f.killedProcs, f.killTracked, f.killGen, f.killState = procs, tracked, st.gen, state
 	f.killSeq++
+	// A killed mysqld runs no session: the episode owes no end.
+	f.promoEnd = promoEndRecord{ok: true, gen: st.gen, episode: f.promoEp.episode, done: st.at}
 	f.restartedAfterKill, f.restartNoted = false, false
 	f.mu.Unlock()
 	f.proofChanged()
