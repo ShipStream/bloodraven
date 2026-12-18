@@ -175,6 +175,13 @@ type trialRunner struct {
 	// have heard of a pod other than the site's current one
 	// (notePodActivity).
 	podActivity map[string]int
+	// unaddressedFlagged are the sites an UnaddressedAnswer was reported
+	// for (noteUnaddressedAnswer), once each.
+	unaddressedFlagged map[string]bool
+	// regressPolls is, per site, the last poll an OpRegressSite rolled its
+	// data directory back in (attemptDivergedInTruth): the event log is
+	// kept only in capture mode.
+	regressPolls map[string]int
 	// sidecarOpCut are the sites whose sidecar cannot reach the operator
 	// while the operator still reaches their MySQL (a RelayRenewed ghost's
 	// asymmetric phase, pod_faults.go).
@@ -852,7 +859,6 @@ func (r *trialRunner) run() {
 		grants := r.labelLegacyGrants(p, r.cluster.PollGrants())
 		r.judgeDeferredGrants(false)
 		r.checkGrants(p, grants)
-		r.noteUnaddressedAnswers(p)
 		r.clk.Advance(simPollInterval)
 
 		if p == r.trial.WarmupPolls-1 {
@@ -1104,7 +1110,12 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.recloneWait = &simRecloneWait{site: op.Site, until: poll + op.N, sidecar: op.K}
 		r.recloneTold = nil
 	case OpRegressSite:
-		r.cluster.RegressSite(op.Site, op.K)
+		if r.cluster.RegressSite(op.Site, op.K) {
+			if r.regressPolls == nil {
+				r.regressPolls = make(map[string]int)
+			}
+			r.regressPolls[op.Site] = poll
+		}
 	case OpRegressBoot:
 		r.cluster.Recover(op.Site, op.Fenced, false)
 	case OpFailedClone:

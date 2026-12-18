@@ -1116,8 +1116,19 @@ At end of trial (post-heal, post-settle):
   fence), and a restarted operator until its gate's coverage bounds the
   unheard pods: a trial that ends within that window plus a lease bound of
   the last such pod's activity (`podActivity`: a replacement, a ghost's
-  relays, a terminating pod's reports) or of the last restart is not
-  judged (`reassertPodWindowOver`). **StatusClaimMismatch** and
+  relays, a terminating pod's reports, an accepted answer that named the
+  site without its pod) or of the last restart is not judged
+  (`reassertPodWindowOver`). Such an answer counts only while a promotion
+  the operator recorded names the site and no poll has read its pod, at
+  most `pendingPromotionTTL` after the record; any other is
+  **UnaddressedAnswer** (zero tolerance) and excuses nothing. A candidate
+  the operator holds for an administrator's reclone
+  (`AttemptAwaitsRecloneForSim`) is excused from **NonConvergence** only
+  when the harness's truth agrees (`attemptDivergedInTruth`): a prepared
+  marker names it under its current `server_uuid` with a known
+  watermark, an `OpRegressSite` rolled its data back after that marker
+  was sent, and its executed set does not contain the watermark.
+  **StatusClaimMismatch** and
   **DNSStale** give a primary granted in the trial's last
   `claimSettlePolls` (3) polls the next poll's status write and DNS flip.
   **NonConvergence** gives the peers of a

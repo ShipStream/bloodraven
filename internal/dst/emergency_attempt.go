@@ -275,6 +275,10 @@ type simAttemptStore struct {
 	// clearPoll is, per site, the last poll in which an emergency
 	// promotion sent a clear to it (settleLateLegacyNotes).
 	clearPoll map[string]int
+	// preparedPoll is, per attempt id, the poll in which the operator
+	// first sent its prepared marker: the attempt's watermark was read
+	// before it (attemptDivergedInTruth).
+	preparedPoll map[string]int
 	// episodes are, per site, its writable period that an emergency
 	// promotion's clear began.
 	episodes map[string]*attemptEpisode
@@ -325,6 +329,7 @@ func newSimAttemptStore(r *trialRunner) *simAttemptStore {
 		reorder:      map[controller.AttemptStoreKind]bool{},
 		sentAt:       map[uint64]time.Time{},
 		clearPoll:    map[string]int{},
+		preparedPoll: map[string]int{},
 		episodes:     map[string]*attemptEpisode{},
 		landed:       map[string]*landedGrant{},
 	}
@@ -472,6 +477,11 @@ func (r *trialRunner) landLateAttemptWrites(p int) {
 }
 
 func (s *simAttemptStore) WriteAttempt(_ context.Context, kind controller.AttemptStoreKind, a controller.EmergencyAttempt) error {
+	if _, seen := s.preparedPoll[a.ID]; !seen && a.Phase == controller.AttemptPhasePrepared {
+		// Recorded at the first send, whatever its answer: a marker a
+		// store holds was sent no earlier.
+		s.preparedPoll[a.ID] = s.r.cluster.Poll()
+	}
 	if err := s.available(kind, true); err != nil {
 		return err
 	}

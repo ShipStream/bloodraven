@@ -2435,6 +2435,16 @@ func (tm *TopologyManager) UnaddressedAtForSim(site string) time.Time {
 	return tm.fence.unaddressedAt[site]
 }
 
+// PendingPromotionForSim returns the promotion this manager names from its
+// record until a poll observes it: the target and the record's instant
+// (zero when none is pending), with how long after that instant the
+// answers may name it (pendingPromotionTTL).
+func (tm *TopologyManager) PendingPromotionForSim() (site string, at time.Time, ttl time.Duration) {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.promotedSite, tm.promotedAt, tm.pendingPromotionTTL()
+}
+
 // ServeFenceWakeForSim takes a pending fence-gate wake, if any, and runs
 // what Run runs for it (decideOnFenceWake). The deterministic simulation
 // drives Poll itself instead of Run and calls this at a fixed point of

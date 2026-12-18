@@ -499,11 +499,14 @@ func (r *trialRunner) checkConvergedPeers(p SiteTruth, byName map[string]SiteTru
 		if r.reportedBlocked(name, t, p, final) {
 			continue
 		}
-		if r.tm != nil && r.tm.AttemptAwaitsRecloneForSim(name) {
+		if r.tm != nil && r.tm.AttemptAwaitsRecloneForSim(name) && r.attemptDivergedInTruth(name, t) {
 			// The site is the candidate of an emergency promotion attempt
 			// that only its data leaves open (its set diverged from the
 			// watermark after a restart on older data): the operator holds
-			// it for an administrator's reclone and reports that hold.
+			// it for an administrator's reclone and reports that hold. The
+			// operator's verdict alone excuses nothing: a resolution that
+			// called an intact candidate diverged would hold it forever
+			// (review 3, opus F5), so the harness's own truth must agree.
 			continue
 		}
 		if g, ok := r.lastGrantPoll[p.Name]; ok && endPoll-g < convergeSettlePolls {
@@ -523,6 +526,44 @@ func (r *trialRunner) checkConvergedPeers(p SiteTruth, byName map[string]SiteTru
 		})
 	}
 	return out
+}
+
+// attemptDivergedInTruth reports whether the harness's own truth agrees
+// that site's emergency promotion attempt is open only by its data: a
+// prepared marker names site under the server_uuid it runs now with a
+// known watermark, a restart on older data (OpRegressSite, which keeps the
+// server_uuid) hit the site in or after the poll that marker was first
+// sent, and the site's executed set does not contain the watermark.
+func (r *trialRunner) attemptDivergedInTruth(site string, t SiteTruth) bool {
+	if r.attempts == nil {
+		return false
+	}
+	have, err := mysql.ParseGTIDSet(t.Executed.String())
+	if err != nil {
+		return false
+	}
+	regressed, ok := r.regressPolls[site]
+	regressedSince := func(poll int) bool { return ok && regressed >= poll }
+	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
+		for _, a := range r.attempts.decode(kind) {
+			if a.Phase != controller.AttemptPhasePrepared || a.Candidate.Site != site ||
+				a.Candidate.ServerUUID != t.ServerUUID || !a.WatermarkKnown || a.WatermarkRef != "" {
+				continue
+			}
+			sent, ok := r.attempts.preparedPoll[a.ID]
+			if !ok || !regressedSince(sent) {
+				continue
+			}
+			want, err := mysql.ParseGTIDSet(a.Watermark)
+			if err != nil {
+				continue
+			}
+			if !have.Contains(want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reportedBlocked reports whether the operator's final persisted status

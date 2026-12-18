@@ -146,7 +146,11 @@ func (r *trialRunner) auxRequestFor(report *sidecar.SidecarReport) controller.Au
 // answerAux answers a simulated sidecar's report as the operator's handler
 // would: authenticated (auxRequestFor), then answered.
 func (r *trialRunner) answerAux(report *sidecar.SidecarReport) (sidecar.ActiveSiteAnswer, bool) {
-	return r.tm.AnswerActiveSiteFrom(report, r.auxRequestFor(report))
+	a, ok := r.tm.AnswerActiveSiteFrom(report, r.auxRequestFor(report))
+	if a.ActiveSite != "" && a.ActivePod == "" {
+		r.noteUnaddressedAnswer(a.ActiveSite)
+	}
+	return a, ok
 }
 
 // forgeReports sends the attacker's forged reports while its window lasts,
