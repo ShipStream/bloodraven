@@ -518,6 +518,7 @@ func (r *trialRunner) wireAttemptStore(tm *controller.TopologyManager) {
 	c.attempt.onLanded = r.noteAttemptLanded
 	c.attempt.onDeath = func(down int) { r.pendingCrashDown = down }
 	c.mu.Unlock()
+	r.attemptHooksWired = true
 	tm.SetAttemptStore(s, fmt.Sprintf("sim-operator/%d", r.managerStarts))
 	if err := tm.RestoreAttempts(context.Background()); err != nil {
 		r.violations = append(r.violations, Violation{
@@ -1326,11 +1327,25 @@ func (r *trialRunner) disarmUnread(u *unreadArm) {
 		r.lastPromotionTarget, r.lastPromotionAt = u.prevPromoted, u.prevAt
 		r.statusDroppedPromotion, r.replacedBeforeRecord, r.promotionRestarts = u.prevDropped, u.prevReplaced, u.prevRestarts
 	}
+	// The arm's poll leaves the promotions when no promotion came while
+	// it was unresolved: every later one is of the resolution's poll,
+	// where production resolves the markers before it decides anything
+	// (seed 403691: the candidate crashed back to read-only at its
+	// watermark and was promoted again right after the resolution).
+	resPoll := r.cluster.Poll()
 	n := len(r.promotionPolls)
-	if n > 0 && r.promotionPolls[n-1] == u.poll && n <= len(r.promotionSpans) && r.promotionSpans[n-1].start.Equal(u.at) {
-		r.promotionPolls, r.promotionSpans = r.promotionPolls[:n-1], r.promotionSpans[:n-1]
-		if r.pl != nil && len(r.promotionActors) == n {
-			r.promotionActors, r.promotionRuns = r.promotionActors[:n-1], r.promotionRuns[:n-1]
+	for i := n - 1; i >= 0; i-- {
+		if r.promotionPolls[i] == u.poll && i < len(r.promotionSpans) && r.promotionSpans[i].start.Equal(u.at) {
+			r.promotionPolls = slices.Delete(r.promotionPolls, i, i+1)
+			r.promotionSpans = slices.Delete(r.promotionSpans, i, i+1)
+			if r.pl != nil && len(r.promotionActors) == n {
+				r.promotionActors = slices.Delete(r.promotionActors, i, i+1)
+				r.promotionRuns = slices.Delete(r.promotionRuns, i, i+1)
+			}
+			break
+		}
+		if r.promotionPolls[i] < resPoll {
+			break // a promotion while it was unresolved: judged against it
 		}
 	}
 }
@@ -1343,6 +1358,24 @@ func describeRecords(recs []controller.FailoverRecord) string {
 	}
 	sort.Strings(parts)
 	return "[" + strings.Join(parts, " ") + "]"
+}
+
+// promotionSessionLanded reports whether a promotion that promotionTarget
+// found on site in poll p is one: a clear sent on the session that reset
+// the candidate's replication (simSession.promotionClear) left it
+// writable in p. promotionTarget pairs a replication reset with any
+// read_only=OFF of the site in the poll, so without this a promotion whose
+// clear did not land, resolved not landed in the same poll (a cross-site
+// retry polls again at once), followed by the primary re-assert's lift of
+// the same site, counted as a promotion the re-assert never records (seed
+// 351839, AntiFlapStateLost). Trials without the attempt hooks keep the
+// event pairing.
+func (r *trialRunner) promotionSessionLanded(site string, p int) bool {
+	if !r.attemptHooksWired || r.attempts == nil {
+		return true
+	}
+	lg := r.attempts.landed[site]
+	return lg != nil && lg.poll == p
 }
 
 // answerUnread reports whether site's grant of poll p is an emergency

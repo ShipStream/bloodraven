@@ -550,11 +550,14 @@ func TestPromotionUnrecordedAndRecordedTwice_Checker(t *testing.T) {
 // attemptAt. A resolution that finds it not landed disarms it: it leaves
 // the promotions, and the target it replaced is restored. A promotion made
 // while it was still unresolved keeps it, so the cooldown judges that
-// promotion against it.
+// promotion against it; one made in the resolution's poll came after the
+// resolution (production resolves the markers first) and does not (seed
+// 403691).
 func TestArmUnreadAttempts_DisarmOnlyWhatNothingFollowed(t *testing.T) {
+	const resPoll = 20
 	for _, tc := range []struct {
 		name      string
-		laterPoll int // a promotion of alpha before the resolution; 0: none
+		laterPoll int // a later promotion of alpha; 0: none
 		outcome   controller.AttemptOutcome
 		wantPolls []int
 		wantTgt   string
@@ -563,6 +566,7 @@ func TestArmUnreadAttempts_DisarmOnlyWhatNothingFollowed(t *testing.T) {
 		{name: "stale", outcome: controller.AttemptStale, wantPolls: nil, wantTgt: "alpha"},
 		{name: "landed", outcome: controller.AttemptLanded, wantPolls: []int{10}, wantTgt: "beta"},
 		{name: "promoted while unresolved", laterPoll: 15, outcome: controller.AttemptNotLanded, wantPolls: []int{10, 15}, wantTgt: "alpha"},
+		{name: "promoted after the resolution, in its poll", laterPoll: resPoll, outcome: controller.AttemptNotLanded, wantPolls: []int{resPoll}, wantTgt: "alpha"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := attemptCheckRunner()
@@ -584,11 +588,36 @@ func TestArmUnreadAttempts_DisarmOnlyWhatNothingFollowed(t *testing.T) {
 				r.notePromotionPoll(tc.laterPoll)
 				r.armPromotion("alpha", r.pollStartAt)
 			}
+			r.cluster.BeginPoll(resPoll)
 			r.legacyNotes.addResolution(attemptResolution{id: "a1", outcome: string(tc.outcome)})
 			r.armUnreadAttempts()
 			if !slices.Equal(r.promotionPolls, tc.wantPolls) || r.currentTarget != tc.wantTgt {
 				t.Errorf("promotions %v, target %q; want %v, %q", r.promotionPolls, r.currentTarget, tc.wantPolls, tc.wantTgt)
 			}
 		})
+	}
+}
+
+// A replication reset and a read_only=OFF of one site in one poll are a
+// promotion only when the promotion session's clear left the site
+// writable: a not-landed attempt resolved in the poll and the re-assert's
+// lift after it are not one (seed 351839).
+func TestPromotionSessionLanded_OnlyThePromotionSessionsClear(t *testing.T) {
+	r := attemptCheckRunner()
+	if !r.promotionSessionLanded("alpha", 30) {
+		t.Fatal("without the attempt hooks the event pairing must stand")
+	}
+	r.attemptHooksWired = true
+	s := r.attemptStore()
+	if r.promotionSessionLanded("alpha", 30) {
+		t.Fatal("no promotion clear landed, yet a promotion is counted")
+	}
+	s.landed["alpha"] = &landedGrant{poll: 29}
+	if r.promotionSessionLanded("alpha", 30) {
+		t.Fatal("an earlier poll's landing counted for this poll")
+	}
+	s.landed["alpha"] = &landedGrant{poll: 30}
+	if !r.promotionSessionLanded("alpha", 30) {
+		t.Fatal("the promotion session's landing in this poll is not counted")
 	}
 }

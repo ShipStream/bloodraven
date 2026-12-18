@@ -174,13 +174,13 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 		}
 		physical = tmEvents(events)
 		// wrap-up P2: an unread clear is armed by armUnreadAttempts.
-		if target, _ := promotionTarget(physical, effectiveOutcome); target != "" && !r.answerUnread(target, p) {
+		if target, _ := promotionTarget(physical, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) {
 			r.notePromotionPoll(p)
 			r.promotionActors = append(r.promotionActors, ActorTM)
 			r.promotionRuns = append(r.promotionRuns, "")
 			r.armPromotion(target, r.pollStartAt)
 		}
-	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" && !r.answerUnread(target, p) { // wrap-up P2
+	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) { // wrap-up P2
 		r.notePromotionPoll(p)
 		// The operator stamped the promotion during this poll, so at or
 		// after the poll's start (a slow binary log rotation may have

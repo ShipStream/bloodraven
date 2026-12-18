@@ -224,6 +224,10 @@ type trialRunner struct {
 	// whatever the new process knows (seed 37761).
 	lastPromotionTarget string
 	lostStatePolls      []int
+	// attemptHooksWired: the cluster reports the emergency promotion
+	// session's clears (wireAttemptStore), so checkPoll counts a
+	// promotion only when one landed (promotionSessionLanded).
+	attemptHooksWired bool
 
 	// rehydrated is the anti-flap record the current operator process
 	// started from — what buildManager merged out of the two durable paths.
