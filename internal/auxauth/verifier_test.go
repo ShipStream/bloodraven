@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -95,6 +96,9 @@ type reviewer struct {
 	block  chan struct{}
 	calls  atomic.Int32
 	delay  time.Duration
+	// statusErr: every review answers authenticated=false with this
+	// status.error (an authenticator error).
+	statusErr string
 }
 
 func newReviewer() *reviewer { return &reviewer{valid: map[string]tokenSpec{}, extras: true} }
@@ -132,9 +136,14 @@ func (r *reviewer) clientset() *k8sfake.Clientset {
 			return true, nil, r.err
 		}
 		tr := a.(k8stesting.CreateAction).GetObject().(*authv1.TokenReview).DeepCopy()
+		if r.statusErr != "" {
+			tr.Status = authv1.TokenReviewStatus{Authenticated: false, Error: r.statusErr}
+			return true, tr, nil
+		}
 		s, ok := r.valid[tr.Spec.Token]
 		if !ok {
-			tr.Status = authv1.TokenReviewStatus{Authenticated: false, Error: "invalid bearer token"}
+			// No authenticator recognised the token: no error text.
+			tr.Status = authv1.TokenReviewStatus{Authenticated: false}
 			return true, tr, nil
 		}
 		tr.Status = authv1.TokenReviewStatus{Authenticated: true, Audiences: s.aud,
@@ -152,7 +161,7 @@ func groupPod(name, uid, site, ip string) *corev1.Pod {
 	ctrl := true
 	p := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNS, UID: types.UID(uid),
-			Labels: map[string]string{v1beta1.FailoverGroupLabel: testGroup, v1beta1.SiteLabel: site},
+			Labels: map[string]string{v1beta1.FailoverGroupLabel: testGroup, v1beta1.SiteLabel: site, "app.kubernetes.io/name": SitePodAppName},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: SiteDeploymentName(testGroup, site) + "-6d4f", UID: "rs", Controller: &ctrl}}},
 		Spec: corev1.PodSpec{
@@ -568,4 +577,170 @@ func TestVerify_MetricsAndRejectionLog(t *testing.T) {
 	if n := strings.Count(r.logs.String(), `msg="aux report rejected"`); n != 1 {
 		t.Fatal("a request without a report was logged as a rejection")
 	}
+}
+
+// A review whose status carries an authenticator error is not cached: the
+// API server reports a check it could not complete there as well as a
+// definitive rejection, so the next request is reviewed again and is
+// accepted as soon as the authenticator answers. The error text reaches
+// the rejection log.
+func TestVerify_StatusErrorIsNotCached(t *testing.T) {
+	r := newRig(t)
+	tok := r.tokens["mysql-lion-dc1-a"]
+	r.rev.statusErr = "webhook authenticator: Post \"https://authn.example\": context deadline exceeded"
+	wantResult(t, r.verify(report("dc1", "mysql-lion-dc1-a"), tok, "10.244.1.5"), false, sidecar.RejectInvalid)
+	if !strings.Contains(r.logs.String(), `reviewError="webhook authenticator`) {
+		t.Errorf("the rejection line lacks the review's error:\n%s", r.logs.String())
+	}
+	r.rev.statusErr = ""
+	wantResult(t, r.verify(report("dc1", "mysql-lion-dc1-a"), tok, "10.244.1.5"), true, "")
+	if n := r.rev.calls.Load(); n != 2 {
+		t.Fatalf("%d reviews, want 2: the failure with an error was cached", n)
+	}
+}
+
+// opus-auth F2: a cache entry validated for one group's pod accepts that
+// token in no other group of the namespace, a group with a site of the
+// same name included, also once the pod is no longer listed.
+func TestVerify_ValidatedEntryIsBoundToItsGroup(t *testing.T) {
+	other := groupPod("mysql-tiger-dc1-a", "uid-t1", "dc1", "10.244.3.5")
+	other.Labels[v1beta1.FailoverGroupLabel] = "tiger"
+	other.OwnerReferences[0].Name = SiteDeploymentName("tiger", "dc1") + "-7c9a"
+	r := newRig(t, groupPod("mysql-lion-dc1-a", "uid-1", "dc1", "10.244.1.5"), other)
+	tok := r.tokens["mysql-tiger-dc1-a"]
+	verifyAs := func(group string) Result {
+		return r.v.Verify(context.Background(), Request{Namespace: testNS, Group: group, Report: report("dc1", "mysql-tiger-dc1-a"),
+			Authorization: "Bearer " + tok, Remote: "10.244.3.5", Arrival: r.clk.Now()})
+	}
+	wantResult(t, verifyAs("tiger"), true, "")
+	wantResult(t, verifyAs(testGroup), false, sidecar.RejectPodMismatch)
+
+	// The pod is deleted: its validated entry still proves for its own
+	// group (M5), never for the other one.
+	if err := r.pods.Delete(context.Background(), other); err != nil {
+		t.Fatal(err)
+	}
+	wantResult(t, verifyAs("tiger"), true, "")
+	wantResult(t, verifyAs(testGroup), false, sidecar.RejectPodMismatch)
+}
+
+// opus-auth F4: the listing holds the group's MySQL site pods only, and
+// the remote pod is never a terminal pod or a Job pod that kept its IP; of
+// several pods with the address, the one the report names wins.
+func TestVerify_RemotePodIsALiveSitePod(t *testing.T) {
+	job := groupPod("lion-backup-29xk", "uid-job", "dc1", "10.244.1.5")
+	job.Labels["app.kubernetes.io/name"] = "mysql-backup"
+	job.Status.Phase = corev1.PodSucceeded
+	evicted := groupPod("mysql-lion-dc1-0ld", "uid-old", "dc1", "10.244.1.5")
+	evicted.Status.Phase = corev1.PodFailed
+	live := groupPod("mysql-lion-dc1-a", "uid-1", "dc1", "10.244.1.5")
+	r := newRig(t, job, evicted, live, groupPod("mysql-lion-dc2-a", "uid-2", "dc2", "10.244.2.5"))
+	res := r.verify(report("dc1", "mysql-lion-dc1-a"), r.tokens["mysql-lion-dc1-a"], "10.244.1.5")
+	wantResult(t, res, true, "")
+	if res.RemotePod != "mysql-lion-dc1-a" {
+		t.Fatalf("remote pod %q, want the live pod mysql-lion-dc1-a", res.RemotePod)
+	}
+	// A request without a report (the legacy cadence) from the address
+	// names the live pod, not the evicted one listed before it.
+	if res := r.verify(nil, "", "10.244.1.5"); res.RemotePod != "mysql-lion-dc1-a" {
+		t.Fatalf("remote pod %q of a report-less request, want the live pod mysql-lion-dc1-a", res.RemotePod)
+	}
+	names := map[string]bool{}
+	for _, p := range res.Listed {
+		names[p.Name] = true
+	}
+	if names["lion-backup-29xk"] || !names["mysql-lion-dc1-0ld"] || len(names) != 3 {
+		t.Fatalf("listed %v, want the three site pods and no Job pod", names)
+	}
+
+	twin := groupPod("mysql-lion-dc1-b", "uid-1b", "dc1", "10.244.1.5")
+	r2 := newRig(t, groupPod("mysql-lion-dc1-a", "uid-1", "dc1", "10.244.1.5"), twin)
+	if res := r2.verify(report("dc1", "mysql-lion-dc1-b"), r2.tokens["mysql-lion-dc1-b"], "10.244.1.5"); res.RemotePod != "mysql-lion-dc1-b" {
+		t.Fatalf("remote pod %q, want the reporting pod mysql-lion-dc1-b", res.RemotePod)
+	}
+}
+
+// opus-auth F3: the sidecars of a group behind SNAT never send from their
+// pods' IPs, so their misses share the shared lane with any flood. Their
+// tokens' claims name their listed pods by UID, which gives each pod its
+// own allowance: a flood of bogus tokens from the same address, naming
+// the group's pods without their UIDs, still leaves every pod its review.
+func TestVerify_PodLaneSurvivesAFloodBehindSNAT(t *testing.T) {
+	r := newRig(t)
+	const snat = "100.64.0.1"
+	limited := 0
+	for i := 0; i < 500; i++ {
+		pod := []string{"mysql-lion-dc1-a", "mysql-lion-dc2-a"}[i%2]
+		bogus := mintToken(tokenSpec{ns: testNS, sa: "default", pod: pod, uid: "guessed"})
+		if res := r.verify(report("dc1", pod), bogus, snat); res.Reason == sidecar.RejectRateLimited {
+			limited++
+		}
+	}
+	if limited == 0 {
+		t.Fatal("the flood was never rate-limited")
+	}
+	wantResult(t, r.verify(report("dc1", "mysql-lion-dc1-a"), r.tokens["mysql-lion-dc1-a"], snat), true, "")
+	wantResult(t, r.verify(report("dc2", "mysql-lion-dc2-a"), r.tokens["mysql-lion-dc2-a"], snat), true, "")
+
+	// Forgeries that do carry a pod's UID spend that pod's allowance only.
+	r2 := newRig(t)
+	for i := 0; i < 50; i++ {
+		r2.verify(report("dc1", "mysql-lion-dc1-a"), mintToken(tokenSpec{ns: testNS, sa: "default", pod: "mysql-lion-dc1-a", uid: "uid-1"}), snat)
+	}
+	wantResult(t, r2.verify(report("dc2", "mysql-lion-dc2-a"), r2.tokens["mysql-lion-dc2-a"], snat), true, "")
+	// A claim of a pod the report does not name gets no allowance.
+	if got := len(r2.v.lanes(Request{Namespace: testNS, Report: report("dc2", "mysql-lion-dc2-a")},
+		claimsOf(t, r2.tokens["mysql-lion-dc1-a"]), listPods(t, r2), "")); got != 1 {
+		t.Fatalf("%d lanes for a token of another pod than the report's, want the shared lane only", got)
+	}
+}
+
+// opus-auth F5: after an operator restart every pod of every group misses
+// the cache at once; each pod's own allowance reviews it, so warm-up does
+// not grow with the size of the fleet.
+func TestVerify_WarmUpDoesNotQueueBehindOtherPods(t *testing.T) {
+	var objs []client.Object
+	for i := 0; i < 300; i++ {
+		objs = append(objs, groupPod(fmt.Sprintf("mysql-lion-dc1-%03d", i), fmt.Sprintf("uid-%03d", i), "dc1", fmt.Sprintf("10.244.%d.%d", 10+i/200, i%200+1)))
+	}
+	r := newRig(t, objs...)
+	for _, o := range objs {
+		p := o.(*corev1.Pod)
+		wantResult(t, r.verify(report("dc1", p.Name), r.tokens[p.Name], p.Status.PodIP), true, "")
+	}
+}
+
+// opus-auth F6: reports naming pods the group does not list share one log
+// limiter key per group and reason, so made-up names cannot crowd a
+// listed pod's rejection out of the log.
+func TestVerify_RejectionLogKeysMadeUpNamesPerGroup(t *testing.T) {
+	r := newRig(t)
+	for i := 0; i < maxRejectLog+10; i++ {
+		r.verify(report("dc1", fmt.Sprintf("ghost-%d", i)), "", "10.0.9.9")
+	}
+	if n := strings.Count(r.logs.String(), `msg="aux report rejected"`); n != 1 {
+		t.Fatalf("%d rejection lines for made-up pods, want 1", n)
+	}
+	r.verify(report("dc1", "mysql-lion-dc1-a"), "", "10.244.1.5")
+	if !strings.Contains(r.logs.String(), "pod=mysql-lion-dc1-a") {
+		t.Fatalf("the listed pod's rejection was not logged:\n%s", r.logs.String())
+	}
+}
+
+func claimsOf(t *testing.T, token string) tokenClaims {
+	t.Helper()
+	c, ok := decodeClaims(token)
+	if !ok {
+		t.Fatal("undecodable token")
+	}
+	return c
+}
+
+func listPods(t *testing.T, r *rig) []corev1.Pod {
+	t.Helper()
+	pods, err := r.v.groupPods(context.Background(), testNS, testGroup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pods
 }

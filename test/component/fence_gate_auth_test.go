@@ -122,7 +122,7 @@ func (r *authRig) pod(name string) *corev1.Pod {
 	ip := authPodIPs[name]
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: authNS, UID: types.UID(uid),
-			Labels: map[string]string{v1beta1.FailoverGroupLabel: "lion", v1beta1.SiteLabel: site},
+			Labels: map[string]string{v1beta1.FailoverGroupLabel: "lion", v1beta1.SiteLabel: site, "app.kubernetes.io/name": auxauth.SitePodAppName},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: auxauth.SiteDeploymentName("lion", site) + "-6d4f", UID: "rs-" + types.UID(site), Controller: &ctrl}}},
 		Spec: corev1.PodSpec{
