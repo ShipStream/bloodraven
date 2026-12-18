@@ -168,6 +168,9 @@ type trialRunner struct {
 	// (checkGrants); NonConvergence gives the peers of a primary granted
 	// late convergeSettlePolls to converge.
 	lastGrantPoll map[string]int
+	// deferredGrants are the Late grants whose attempt waits for its
+	// resolution (checkGrants, judgeDeferredGrants).
+	deferredGrants []GrantRecord
 	// podActivity is, per site, the last poll at which the operator may
 	// have heard of a pod other than the site's current one
 	// (notePodActivity).
@@ -842,13 +845,19 @@ func (r *trialRunner) run() {
 		r.checkPoll(p, st, events)
 		r.checkGhosts(p, events)
 		r.noteExternalWrites(p, events)
-		r.checkGrants(p, r.labelLegacyGrants(p, r.cluster.PollGrants()))
+		grants := r.labelLegacyGrants(p, r.cluster.PollGrants())
+		r.judgeDeferredGrants(false)
+		r.checkGrants(p, grants)
+		r.noteUnaddressedAnswers(p)
 		r.clk.Advance(simPollInterval)
 
 		if p == r.trial.WarmupPolls-1 {
 			r.checkBaseline(p, st)
 		}
 	}
+
+	// A Late grant whose attempt never resolved is judged with what it has.
+	r.judgeDeferredGrants(true)
 
 	// A trial that ends with the operator still dead would judge its end
 	// state against a cluster nobody is driving. The heal window is

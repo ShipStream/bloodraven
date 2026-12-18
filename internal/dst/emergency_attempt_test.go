@@ -718,3 +718,49 @@ func TestPromotionSessionLanded_OnlyThePromotionSessionsClear(t *testing.T) {
 		t.Fatal("the promotion session's landing in this poll is not counted")
 	}
 }
+
+// DST seed 58020: an evaluated read_only clear installs after its process
+// restarted, past an old primary the promotion passed on the legacy path.
+// The grant lands unlabelled (no live process read its answer); the
+// resolution that commits it logs the legacy line later, and only then is
+// it judged. One that never gets its label is judged at the trial's end.
+func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
+	late := func() GrantRecord {
+		return GrantRecord{Poll: 40, Seq: 16, Site: "beta", Kind: EvSetRO, Actor: ActorTM, Late: true,
+			Others: []SiteTruth{{Name: "alpha"}}}
+	}
+	t.Run("labelled by the resolution", func(t *testing.T) {
+		r := &trialRunner{}
+		s := r.attemptStore()
+		s.unread = []*unreadArm{{id: "attempt-1", site: "beta", poll: 40}}
+		r.checkGrants(40, []GrantRecord{late()})
+		if len(r.violations) != 0 {
+			t.Fatalf("judged before its attempt resolved: %v", r.violations)
+		}
+		r.labelDeferredGrant("beta", 16, grantPathLegacy, map[string]string{"alpha": "deadline"})
+		s.unread = nil
+		r.judgeDeferredGrants(false)
+		if len(r.violations) != 0 || len(r.deferredGrants) != 0 {
+			t.Fatalf("violations %v, deferred %d: the labelled late grant was not exempt", r.violations, len(r.deferredGrants))
+		}
+	})
+	t.Run("never labelled", func(t *testing.T) {
+		r := &trialRunner{}
+		r.attemptStore().unread = []*unreadArm{{id: "attempt-1", site: "beta", poll: 40}}
+		r.checkGrants(40, []GrantRecord{late()})
+		r.judgeDeferredGrants(true)
+		if len(r.violations) != 1 || r.violations[0].Invariant != "TwoWritersAtGrant" || r.violations[0].Poll != 40 {
+			t.Fatalf("violations %v, want one TwoWritersAtGrant at p040", r.violations)
+		}
+	})
+	t.Run("not late: judged at once", func(t *testing.T) {
+		r := &trialRunner{}
+		r.attemptStore().unread = []*unreadArm{{id: "attempt-1", site: "beta", poll: 40}}
+		g := late()
+		g.Late = false
+		r.checkGrants(40, []GrantRecord{g})
+		if len(r.violations) != 1 {
+			t.Fatalf("violations %v, want the grant judged in its poll", r.violations)
+		}
+	})
+}

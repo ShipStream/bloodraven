@@ -356,6 +356,8 @@ type Cluster struct {
 	// (grants.go, GrantRecord.IssuedSeq and Evidence).
 	stmtIssuedSeq      int
 	stmtIssuedEvidence map[string]int
+	// stmtLate marks the grant being applied as GrantRecord.Late.
+	stmtLate bool
 	// writableEvidence is, per site, c.seq when the operator process last
 	// learned that the site answers writable (grants.go,
 	// noteWritableEvidenceLocked): what it learned follows every event

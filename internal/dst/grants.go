@@ -71,6 +71,13 @@ type GrantRecord struct {
 	// ("early" or "deadline"); only these sites (and their old pods) are
 	// exempt from TwoWritersAtGrant.
 	Legacy map[string]string
+	// Late: an evaluated clear the server installed after the promotion
+	// that sent it stopped waiting for its answer (OpHoldClear with
+	// Fenced). The operator labels such a grant when a resolution commits
+	// it, in a later poll (settleLateLegacyNotes), so TwoWritersAtGrant
+	// judges it once its attempt is resolved, or at the trial's end
+	// (judgeDeferredGrants).
+	Late bool
 	// Shape names a known shape of the trial at the grant, for the sweep's
 	// classes (fingerprint): grantShapeLegacyPossible,
 	// grantShapeRestartNoHistory, or "". It never exempts a grant.
@@ -171,7 +178,7 @@ func (c *Cluster) noteGrantLocked(s *siteData, kind EventKind, actor Actor, wasW
 		c.writableStartLocked(s.name, WritableStart{Seq: c.seq, Poll: c.poll})
 		return
 	}
-	g := GrantRecord{Poll: c.poll, Seq: c.seq, IssuedSeq: c.stmtIssuedSeq, Site: s.name, Kind: kind, Actor: actor}
+	g := GrantRecord{Poll: c.poll, Seq: c.seq, IssuedSeq: c.stmtIssuedSeq, Site: s.name, Kind: kind, Actor: actor, Late: c.stmtLate}
 	for _, o := range c.sites {
 		if o == s {
 			continue
@@ -639,28 +646,70 @@ func (r *trialRunner) checkGrants(p int, grants []GrantRecord) {
 			r.lastGrantPoll = make(map[string]int)
 		}
 		r.lastGrantPoll[g.Site] = p
-		var writers []string
-		for _, w := range g.writersAtGrant() {
-			if !g.exemptWriter(w) && !r.overriddenDemotion(w) && !r.unseenExternalWriter(g, w) {
-				writers = append(writers, w)
-			}
-		}
-		if len(writers) == 0 {
+		if g.Late && g.Path != grantPathLegacy && r.unreadAttemptOf(g.Site) {
+			r.deferredGrants = append(r.deferredGrants, g)
 			continue
 		}
-		by := ""
-		if g.Actor != "" && g.Actor != ActorTM {
-			by = " by " + string(g.Actor)
-		}
-		shape := ""
-		if g.Shape != "" {
-			shape = " " + grantShapeMarker(g.Shape)
-		}
-		r.violations = append(r.violations, Violation{
-			Invariant: "TwoWritersAtGrant",
-			Poll:      p,
-			Detail: fmt.Sprintf("%s granted writes (%s, seq %d%s) while %s writable%s",
-				g.Site, g.Kind, g.Seq, by, strings.Join(writers, ", "), shape),
-		})
+		r.judgeGrant(p, g)
 	}
+}
+
+// unreadAttemptOf reports whether an unread grant of an emergency
+// promotion attempt to site waits for its resolution (armUnreadAttempts).
+func (r *trialRunner) unreadAttemptOf(site string) bool {
+	s := r.attempts
+	return s != nil && slices.ContainsFunc(s.unread, func(u *unreadArm) bool { return u.site == site })
+}
+
+// judgeDeferredGrants judges the Late grants checkGrants set aside whose
+// attempt is resolved now, with the label the resolution's commit gave
+// them (labelDeferredGrant), or every one of them when final (the trial's
+// end): a grant still unlabelled then is judged without a label.
+func (r *trialRunner) judgeDeferredGrants(final bool) {
+	kept := r.deferredGrants[:0]
+	for _, g := range r.deferredGrants {
+		if !final && r.unreadAttemptOf(g.Site) {
+			kept = append(kept, g)
+			continue
+		}
+		r.judgeGrant(g.Poll, g)
+	}
+	r.deferredGrants = kept
+}
+
+// labelDeferredGrant stamps a late label (settleLateLegacyNotes) on the
+// set-aside copy of the grant of site with event sequence seq.
+func (r *trialRunner) labelDeferredGrant(site string, seq int, path string, legacy map[string]string) {
+	for i := range r.deferredGrants {
+		if g := &r.deferredGrants[i]; g.Site == site && g.Seq == seq {
+			g.Path, g.Legacy = path, legacy
+		}
+	}
+}
+
+// judgeGrant is TwoWritersAtGrant for grant g of poll p.
+func (r *trialRunner) judgeGrant(p int, g GrantRecord) {
+	var writers []string
+	for _, w := range g.writersAtGrant() {
+		if !g.exemptWriter(w) && !r.overriddenDemotion(w) && !r.unseenExternalWriter(g, w) {
+			writers = append(writers, w)
+		}
+	}
+	if len(writers) == 0 {
+		return
+	}
+	by := ""
+	if g.Actor != "" && g.Actor != ActorTM {
+		by = " by " + string(g.Actor)
+	}
+	shape := ""
+	if g.Shape != "" {
+		shape = " " + grantShapeMarker(g.Shape)
+	}
+	r.violations = append(r.violations, Violation{
+		Invariant: "TwoWritersAtGrant",
+		Poll:      p,
+		Detail: fmt.Sprintf("%s granted writes (%s, seq %d%s) while %s writable%s",
+			g.Site, g.Kind, g.Seq, by, strings.Join(writers, ", "), shape),
+	})
 }

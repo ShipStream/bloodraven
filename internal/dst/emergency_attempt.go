@@ -877,6 +877,8 @@ func (c *Cluster) releaseHeldClear(site string) {
 	m := &simChecker{c: c, s: s, pinned: true, pinInc: h.incarnation}
 	before := m.observeLocked()
 	c.stmtIssuedSeq, c.stmtIssuedEvidence = h.issuedSeq, h.issuedEvidence
+	c.stmtLate = h.evaluated
+	defer func() { c.stmtLate = false }()
 	switch h.kind {
 	case EvSetSuperRO:
 		s.superReadOnly = false
@@ -1520,5 +1522,6 @@ func (r *trialRunner) settleLateLegacyNotes(p int) {
 		}
 		lg.legacy[n.oldPrimary] = n.path
 		r.cluster.labelGrant(n.candidate, lg.seq, grantPathLegacy, maps.Clone(lg.legacy))
+		r.labelDeferredGrant(n.candidate, lg.seq, grantPathLegacy, maps.Clone(lg.legacy))
 	}
 }

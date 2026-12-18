@@ -2351,6 +2351,16 @@ func (tm *TopologyManager) decideOnFenceWake(ctx context.Context) bool {
 	return true
 }
 
+// UnaddressedAtForSim is when this gate last gave an accepted answer that
+// named site active without its pod (zero when never): a relay of it may
+// renew any pod of site, an unheard one too, so GhostFree counts its
+// bound from there (ghostFreeLocked).
+func (tm *TopologyManager) UnaddressedAtForSim(site string) time.Time {
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	return tm.fence.unaddressedAt[site]
+}
+
 // ServeFenceWakeForSim takes a pending fence-gate wake, if any, and runs
 // what Run runs for it (decideOnFenceWake). The deterministic simulation
 // drives Poll itself instead of Run and calls this at a fixed point of

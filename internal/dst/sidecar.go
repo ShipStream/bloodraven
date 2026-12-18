@@ -175,6 +175,25 @@ func (r *trialRunner) notePodActivity(site string, poll int) {
 	}
 }
 
+// noteUnaddressedAnswers records, as pod activity of poll p, every site the
+// running manager named active in an accepted answer without naming its
+// pod during p: a relay of such an answer may renew any pod of the site,
+// one the operator never heard too, so GhostFree, and the re-assert of a
+// pod that is not the last primary's, counts its bound from that answer
+// (seed 323078: a promotion recorded by its attempt's resolution, whose
+// pod no confirmation read named, was named active without a pod until
+// its pending window ran out, and the trial ended inside the bound).
+func (r *trialRunner) noteUnaddressedAnswers(p int) {
+	if r.tm == nil || r.cluster.OperatorDead() {
+		return
+	}
+	for _, site := range r.trial.SiteNames {
+		if u := r.tm.UnaddressedAtForSim(site); !u.IsZero() && !u.Before(r.pollStartAt) {
+			r.notePodActivity(site, p)
+		}
+	}
+}
+
 // serveFenceWake runs the operator's fence-gate wake, as Run's select would
 // right after the sidecars' requests that signalled it. Only the plain
 // emergency harness drives it: the actor harnesses poll their managers
