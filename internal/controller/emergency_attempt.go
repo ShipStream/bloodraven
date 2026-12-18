@@ -603,23 +603,34 @@ func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
 	return found
 }
 
-// attemptBlocksLift returns an attempt candidate other than target whose
-// outcome is unproven ("<unknown>" when the markers could not be read):
-// the re-assert lifts no other site beside it. A supersedable attempt
-// does not block the lift (DST seed 408074): its latest resolution found
-// the attempt's session ended and the candidate read-only under the
-// attempt's server_uuid, so no clear of the attempt can apply any more,
-// and what the candidate holds now is read by the re-assert like any
-// peer's (it must answer read-only on a pinned session and hold nothing
-// the target lacks). Only the candidate's past is open, and no lift
-// changes that: holding the lift for the administrator's reclone of the
-// candidate would leave the group without a primary until then. The
-// candidate itself stays held (attemptHold), and the next resolution
-// that cannot reach it, or finds its session listed again, makes the
-// attempt block the lift once more.
+// attemptBlocksLift returns the candidate of an attempt whose outcome is
+// unproven that keeps the re-assert from lifting target ("<unknown>" when
+// the markers could not be read): target itself when it is the candidate
+// of any such attempt, else another candidate whose attempt is not
+// supersedable. The re-assert never lifts an attempt's own candidate while
+// the attempt is unresolved, supersedable or not (fix round 3, opus F1):
+// the re-assert compares the candidate with the recorded watermark and its
+// peers, not with the attempt's watermark, so a candidate that restarted
+// on data older than the attempt's would be lifted although it lost
+// transactions the attempt may have taken, and the next resolution would
+// take that lift for the attempt's own landing. A supersedable attempt of
+// another candidate does not block the lift of target (DST seed 408074):
+// its latest resolution found the attempt's session ended and the
+// candidate read-only under the attempt's server_uuid, so no clear of the
+// attempt can apply any more, and what the candidate holds now is read by
+// the re-assert like any peer's (it must answer read-only on a pinned
+// session and hold nothing the target lacks). Only the candidate's past is
+// open, and no lift of another site changes that: holding the lift for
+// the administrator's reclone of the candidate would leave the group
+// without a primary until then. The candidate itself stays held
+// (attemptHold), and a resolution that finds evidence against the
+// supersedable condition makes the attempt block the lift once more.
 func (tm *TopologyManager) attemptBlocksLift(target string) string {
 	if tm.attemptsUnknown() {
 		return "<unknown>"
+	}
+	if tm.unresolvedAttemptCandidate(target) {
+		return target
 	}
 	for _, a := range tm.liveWriterAttempts() {
 		if a.Candidate.Site != target {

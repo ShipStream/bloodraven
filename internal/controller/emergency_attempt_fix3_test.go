@@ -14,6 +14,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/state"
 )
 
 // Fix round 3 of the emergency promotion attempt marker.
@@ -363,5 +364,61 @@ func TestEmergencyAttemptFix3_MarkerStaysUntilTheAdmittedRecordHoldsIt(t *testin
 	}
 	if as, err := store.ReadAttempts(ctx, AttemptStoreAnnotation); err != nil || len(as) != 0 {
 		t.Fatalf("annotation markers %+v (%v) after the record is durable, want none", as, err)
+	}
+}
+
+// opus F1 (verify): the recorded failover target is the attempt's own
+// candidate. It restarted on data older than the attempt's watermark (the
+// attempt is supersedable: diverged), and its peer holds less. The
+// re-assert compares it with the recorded watermark and the peer, both of
+// which it passes, but it is the unresolved candidate: it is not lifted.
+func TestEmergencyAttemptFix3_ReassertNeverLiftsTheAttemptsOwnCandidate(t *testing.T) {
+	ctx := context.Background()
+	f := newEatFixture(t)
+	f.dc2.mu.Lock()
+	f.dc2.gtidExecuted = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-8" // the attempt's watermark is 1-10
+	f.dc2.mu.Unlock()
+	f.dc1.mu.Lock()
+	f.dc1.gtidExecuted = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-7"
+	f.dc1.mu.Unlock()
+	f.tm.mu.Lock()
+	f.tm.lastFailoverTarget = "dc2"
+	f.tm.lastFailover = f.at.Add(-time.Hour)
+	f.tm.promotionGtidExecuted = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-5"
+	for i := range f.tm.sites {
+		f.tm.sites[i].state = state.StateReadOnly
+	}
+	f.tm.mu.Unlock()
+	f.restore(t, f.prepared())
+	if got := f.resolve(t); got != attemptUnresolved {
+		t.Fatalf("outcome %q, want unresolved (diverged)", got)
+	}
+	if got := f.tm.attemptBlocksLift("dc2"); got != "dc2" {
+		t.Fatalf("attemptBlocksLift(dc2) = %q, want dc2 (its own unresolved attempt)", got)
+	}
+	// dc2's pod is the last primary's: the lift's pod check passes.
+	f.tm.mu.Lock()
+	f.tm.lastPrimarySite, f.tm.lastPrimaryPod = "dc2", "mysql-dc2-a"
+	f.tm.mu.Unlock()
+	f.tm.checkPrimaryReassert(ctx)
+	f.dc2.mu.Lock()
+	ro := f.dc2.readOnly
+	f.dc2.mu.Unlock()
+	if !ro {
+		t.Fatal("the re-assert lifted the candidate of an unresolved attempt")
+	}
+	// The administrator's exit: the reclone of dc2 takes dc1's data, the
+	// data the re-assert accepts once dc2 holds it under a new server_uuid.
+	donor, err := f.tm.recloneDonor(ctx, "dc2", true)
+	if err != nil || donor.name != "dc1" {
+		t.Fatalf("exit donor %v (%v), want dc1", donor, err)
+	}
+	// A peer that lacks the recorded promotion watermark is no donor: the
+	// lift would refuse the recloned candidate too.
+	f.tm.mu.Lock()
+	f.tm.promotionGtidExecuted = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-8"
+	f.tm.mu.Unlock()
+	if donor, err := f.tm.recloneDonor(ctx, "dc2", true); !errors.Is(err, errNoRecloneExitDonor) {
+		t.Fatalf("exit donor %v (%v) lacking the recorded watermark, want errNoRecloneExitDonor", donor, err)
 	}
 }

@@ -7811,7 +7811,8 @@ func (tm *TopologyManager) checkPrimaryReassert(ctx context.Context) bool {
 	}
 	// While an emergency promotion attempt is unresolved its candidate may
 	// hold writes the target lacks: no other site is lifted until the
-	// attempt resolves (emergency_attempt.go).
+	// attempt resolves, and the candidate itself is never lifted while it
+	// is unresolved (emergency_attempt.go, attemptBlocksLift).
 	if candidate := tm.attemptBlocksLift(target); candidate != "" {
 		tm.logger.Debug("primary re-assert refused: an emergency promotion attempt is unresolved",
 			"site", target, "candidate", candidate)
