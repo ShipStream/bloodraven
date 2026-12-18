@@ -856,7 +856,8 @@ func TestVerify_PodLaneOverflowStaysRateLimited(t *testing.T) {
 	if taken != podLaneBurst {
 		t.Fatalf("an overflowing pod got %d reviews at one instant, want its allowance's burst %d", taken, podLaneBurst)
 	}
-	if v.podLane(extra) != v.podLane(extra) {
+	first, again := v.podLane(extra), v.podLane(extra)
+	if first != again {
 		t.Fatal("an overflowing pod's allowance is not persistent")
 	}
 	v.mu.Lock()
