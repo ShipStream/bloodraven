@@ -147,12 +147,77 @@ func TestFenceSuperReadOnlyLockWaitFirst(t *testing.T) {
 		return nil
 	}
 	out, err := runFenceOn(t, s, FenceRequired)
-	if out.Kind != FenceAmbiguous || err == nil || !out.Sent {
+	if out.Kind != FenceAmbiguous || err == nil || !errors.Is(err, ErrFenceNotSent) {
 		t.Fatalf("outcome = %+v, %v", out, err)
+	}
+	if out.Sent {
+		t.Fatalf("outcome = %+v: Sent although SET GLOBAL super_read_only was never sent", out)
 	}
 	if got := s.writes(); !slices.Equal(got, []string{fenceLockWait}) {
 		t.Fatalf("statements = %q: the SET was sent without its lock wait", got)
 	}
+}
+
+// The rotation listing can fail after the flags were read (a statement
+// timeout on a busy server, a regexp limit hit by one session's INFO).
+// The flags still decide: a writable server is always sent the bounded
+// write and reported writable; a read-only one gets nothing from a safety
+// net (which retries) and the bounded write from a required fence, which
+// cannot wait.
+func TestFenceSuperReadOnlyRotationListingFails(t *testing.T) {
+	listingFails := func(stmt string) error {
+		if strings.Contains(stmt, "information_schema.PROCESSLIST") {
+			return errors.New("Error 3699: Timeout exceeded in regular expression match")
+		}
+		return nil
+	}
+	writes := []string{fenceLockWait, fenceSet}
+	for _, tc := range []struct {
+		name       string
+		mode       FenceMode
+		ro, sro    bool
+		want       FenceOutcomeKind
+		wantErr    bool
+		wantWrites []string
+	}{
+		{name: "writable, precautionary", mode: FencePrecautionary, want: FenceRaised, wantWrites: writes},
+		{name: "writable, required", mode: FenceRequired, want: FenceRaised, wantWrites: writes},
+		{name: "fenced, precautionary", mode: FencePrecautionary, ro: true, sro: true, want: FenceAlreadyFenced},
+		{name: "read-only, precautionary", mode: FencePrecautionary, ro: true, want: FenceProbeFailed, wantErr: true},
+		{name: "read-only, required", mode: FenceRequired, ro: true, want: FenceRaised, wantWrites: writes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newMKServer()
+			s.readOnly, s.superReadOnly = tc.ro, tc.sro
+			s.fail = listingFails
+			out, err := runFenceOn(t, s, tc.mode)
+			if out.Kind != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("outcome = %+v, %v; want %s (error %v)", out, err, tc.want, tc.wantErr)
+			}
+			if got := s.writes(); !slices.Equal(got, tc.wantWrites) {
+				t.Fatalf("statements sent = %q, want %q", got, tc.wantWrites)
+			}
+			if !out.Probed || out.ReadOnly != tc.ro || out.SuperReadOnly != tc.sro || !out.RotationsUnknown {
+				t.Fatalf("outcome = %+v: want the flags read and the rotations unknown", out)
+			}
+		})
+	}
+	t.Run("writable, write times out with the rotations unknown", func(t *testing.T) {
+		// The 1205 cannot be put on a rotation: Ambiguous, and the
+		// caller's kill path, as for any unconfirmed write.
+		s := newMKServer()
+		s.readOnly, s.superReadOnly = false, false
+		s.fail = func(stmt string) error {
+			if stmt == fenceSet {
+				return fenceLockWaitTimeout
+			}
+			return listingFails(stmt)
+		}
+		out, err := runFenceOn(t, s, FenceRequired)
+		if out.Kind != FenceAmbiguous || err == nil || !out.Sent || out.ReadOnly || !out.RotationsUnknown {
+			t.Fatalf("outcome = %+v, %v", out, err)
+		}
+	})
 }
 
 // Error 1205: the write gave up behind a rotation.
