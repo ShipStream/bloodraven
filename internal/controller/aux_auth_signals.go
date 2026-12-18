@@ -1,12 +1,15 @@
 package controller
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/metrics"
@@ -180,4 +183,92 @@ func pendingUnauthenticated(obs ceilingObservation, grace time.Duration, now tim
 func (r *MysqlFailoverGroupReconciler) auxEventLimiterOf() *auxEventLimiter {
 	r.auxEventsOnce.Do(func() { r.auxEvents = &auxEventLimiter{} })
 	return r.auxEvents
+}
+
+// auxSignalSweepInterval is how often the leader re-evaluates every running
+// group's authentication signals and in-memory legacy evidence between
+// reconciles.
+const auxSignalSweepInterval = 30 * time.Second
+
+// auxSignalSweeper re-evaluates, on the leader, the fence gate's signals of
+// every group whose topology manager runs (gateSignals): the authentication
+// gauges and Warnings and the in-memory legacy evidence. A reconcile
+// evaluates them too, but a settled, quiet group is reconciled only when
+// something it watches changes, and nothing it watches changes when a
+// sidecar's token stops being accepted or its requests start arriving
+// through SNAT (gpt-auth F3). When the timing record needs a change, the
+// sweeper enqueues the group so the reconcile writes it. It runs only on
+// the leader (NeedLeaderElection) and returns when its context ends.
+type auxSignalSweeper struct {
+	r        *MysqlFailoverGroupReconciler
+	enqueue  chan<- event.GenericEvent
+	interval time.Duration
+	now      func() time.Time
+}
+
+// NeedLeaderElection: the topology managers whose gates it reads run on
+// the leader only.
+func (s *auxSignalSweeper) NeedLeaderElection() bool { return true }
+
+// Start sweeps every interval until ctx ends.
+func (s *auxSignalSweeper) Start(ctx context.Context) error {
+	interval := s.interval
+	if interval <= 0 {
+		interval = auxSignalSweepInterval
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+			s.sweep(ctx)
+		}
+	}
+}
+
+// sweep evaluates every running group once.
+func (s *auxSignalSweeper) sweep(ctx context.Context) {
+	r := s.r
+	if r.Runner == nil {
+		return
+	}
+	var groups v1beta1.MysqlFailoverGroupList
+	if err := r.List(ctx, &groups); err != nil {
+		if r.Logger != nil {
+			r.Logger.Warn("aux signal sweep: groups not listed", "error", err)
+		}
+		return
+	}
+	now := time.Now
+	if s.now != nil {
+		now = s.now
+	}
+	for i := range groups.Items {
+		if ctx.Err() != nil {
+			return
+		}
+		fg := &groups.Items[i]
+		if fg.DeletionTimestamp != nil || fg.Status.FenceGate == nil || fg.Status.FenceGate.SidecarTiming == nil {
+			continue
+		}
+		nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+		gate, running := r.Runner.FenceGateView(nn)
+		if !running {
+			continue
+		}
+		_, change, _, err := r.gateSignals(ctx, fg, gate, running, now())
+		if err != nil {
+			r.ceilingLogger(nn).Warn("aux signal sweep: group not evaluated", "error", err)
+			continue
+		}
+		if change != ceilingUnchanged && s.enqueue != nil {
+			select {
+			case s.enqueue <- event.GenericEvent{Object: fg}:
+			default:
+				// The queue is full: the next sweep enqueues it again.
+			}
+		}
+	}
 }

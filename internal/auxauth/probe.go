@@ -29,7 +29,9 @@ import (
 const (
 	// ProbeInterval is the time between rounds, jittered by ±10%.
 	ProbeInterval = time.Minute
-	// probeCallTimeout bounds each API call of a round.
+	// probeCallTimeout bounds the permission check of a round. The canary
+	// review has the deadline of a sidecar report's review instead
+	// (reviewDeadline).
 	probeCallTimeout = 5 * time.Second
 	// probeEventInterval rate-limits the Warning Event per group while
 	// the failure lasts.
@@ -140,11 +142,19 @@ func (p *Probe) check(ctx context.Context) (string, string) {
 	if p.Verifier != nil && !p.Verifier.TakeReserved() {
 		return "", "reserved lane busy"
 	}
-	rctx, rcancel := context.WithTimeout(ctx, probeCallTimeout)
+	// The canary has the deadline a sidecar report's review has: a
+	// TokenReview API that answers, but slower than that, fails every
+	// fresh review of a sidecar's token, so it fails the canary too.
+	deadline := p.reviewDeadline()
+	rctx, rcancel := context.WithTimeout(ctx, deadline)
 	defer rcancel()
+	start := time.Now()
 	review, err := p.Reviews.Create(rctx, &authv1.TokenReview{Spec: authv1.TokenReviewSpec{
 		Token: token, Audiences: []string{sidecar.AuxAudience},
 	}}, metav1.CreateOptions{})
+	if took := time.Since(start); err == nil && took > deadline {
+		return "canary", fmt.Sprintf("the token review took %s, more than the %s a sidecar report's review may take", took.Round(time.Millisecond), deadline)
+	}
 	if err != nil {
 		return "canary", "token review failed: " + err.Error()
 	}
@@ -165,6 +175,15 @@ func (p *Probe) check(ctx context.Context) (string, string) {
 		return "canary", "the review carries no pod identity"
 	}
 	return "", ""
+}
+
+// reviewDeadline is how long a sidecar report's TokenReview may take: the
+// verifier's bound (ReviewTimeout).
+func (p *Probe) reviewDeadline() time.Duration {
+	if p.Verifier != nil && p.Verifier.timeout > 0 {
+		return p.Verifier.timeout
+	}
+	return ReviewTimeout
 }
 
 // record sets the gauge, logs, and raises the Warning Event on each

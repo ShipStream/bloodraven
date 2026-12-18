@@ -1,8 +1,9 @@
 // Package auxreason is the catalog of reasons the operator gives for a
 // sidecar's /active-site report: accepted (ok, or accepted from another
 // address than its pod's IP) or why it was not accepted. The sidecar,
-// which does not import api/v1beta1, and the operator's verifier spell
-// metric labels with these constants; internal/apiregistry pins the
+// which does not import api/v1beta1, spells its reject reasons with these
+// constants, and the operator's verifier its metric labels;
+// internal/apiregistry pins the
 // catalog to api/v1beta1's AuxAuthReason constants
 // (TestAuxReasonCatalogMatchesAPI).
 package auxreason

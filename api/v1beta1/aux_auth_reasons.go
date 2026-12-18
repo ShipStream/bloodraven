@@ -1,12 +1,11 @@
 package v1beta1
 
 // AuxAuthReason is the reason label of the operator's
-// bloodraven_aux_auth_total and the sidecar's
-// bloodraven_sidecar_operator_report_rejected_total: whether a sidecar's
-// /active-site report was accepted, or why not (ActiveSiteAnswer's
-// rejectReason). The values are internal/auxreason's catalog, which the
-// sidecar uses because it does not import this package; the two are
-// pinned together (internal/apiregistry TestAuxReasonCatalogMatchesAPI).
+// bloodraven_aux_auth_total: whether a sidecar's /active-site report was
+// accepted, or why not (ActiveSiteAnswer's rejectReason). The values are
+// internal/auxreason's catalog, which the sidecar uses because it does not
+// import this package; the two are pinned together (internal/apiregistry
+// TestAuxReasonCatalogMatchesAPI).
 type AuxAuthReason string
 
 const (

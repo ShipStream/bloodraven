@@ -99,7 +99,7 @@ var releaseScenarios = map[string]bool{
 	// operator outage with the only peer's sidecar down (#391)
 	"84-operator-outage-self-fenced-primary-reasserted": true, // a self-fenced lone primary is re-asserted when the operator returns
 	// authenticated /active-site reports (wrap-up P1)
-	"85-forged-aux-reports-rejected": true, // forged and mis-bound reports rejected; no failover from them, s01 RTO under a flood
+	"85-forged-aux-reports-rejected": true, // forged and mis-bound reports rejected; no failover from them, fast-path RTO under a sustained flood
 }
 
 // Profiles returns the list of valid profile names for CLI help and
