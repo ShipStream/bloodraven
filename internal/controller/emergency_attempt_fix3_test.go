@@ -4,7 +4,14 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
 )
@@ -268,5 +275,93 @@ func TestApplyAttemptWrite_KeepsARetiredCopyBesideALowerOne(t *testing.T) {
 		return []EmergencyAttempt{astAttempt("r", AttemptPhasePrepared, 1, 0)}, nil
 	}); !errors.Is(err, errAttemptStoreFull) {
 		t.Fatalf("err %v, want errAttemptStoreFull", err)
+	}
+}
+
+// eatStripRecord is an admission that strips the failover record's
+// annotations from every patch of the group while strip is set.
+func eatStripRecord(strip *bool) interceptor.Funcs {
+	return interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if *strip {
+				ann := obj.GetAnnotations()
+				for _, k := range failoverRecordAnnotationKeys {
+					delete(ann, k)
+				}
+				obj.SetAnnotations(ann)
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		}}
+}
+
+// codex F6 (integration F7): a record write whose admitted object lacks
+// the record is no durable record.
+func TestRecordFailoverStateRefusesAnAdmittedObjectWithoutTheRecord(t *testing.T) {
+	fg := newTestFG()
+	base := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(fg).Build()
+	strip := true
+	c := interceptor.NewClient(base, eatStripRecord(&strip))
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	r := NewAnnotationFailoverStateRecorderFor(c, base, nn, fg.UID, clock.NewFakeClock(astBase.Add(time.Hour)))
+	rec := FailoverRecord{LastFailover: astBase, LastFailoverTarget: "dc2", PromotionGtidExecuted: "uuid:1-10", Sequence: 2}
+	if err := r.RecordFailoverState(context.Background(), rec); !errors.Is(err, errFailoverRecordNotAdmitted) {
+		t.Fatalf("record: %v, want errFailoverRecordNotAdmitted", err)
+	}
+	strip = false
+	if err := r.RecordFailoverState(context.Background(), rec); err != nil {
+		t.Fatalf("record once admitted as written: %v", err)
+	}
+}
+
+// codex F6 (integration F7): the record of a landed attempt whose marker
+// only the annotation holds. Admission strips the record from the patch:
+// the record is not durable, so the marker stays (it is the attempt's only
+// durable trace) and the record stays dirty. Once the record is admitted
+// as written, the marker is removed.
+func TestEmergencyAttemptFix3_MarkerStaysUntilTheAdmittedRecordHoldsIt(t *testing.T) {
+	ctx := context.Background()
+	fg := newTestFG()
+	fg.UID = eatGroupUID
+	base := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(fg).Build()
+	strip := false
+	c := interceptor.NewClient(base, eatStripRecord(&strip))
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	f := newEatFixture(t)
+	store := NewAPIAttemptStore(c, base, nn, fg.UID)
+	f.tm.SetAttemptStore(store, "leader-b")
+	f.tm.SetFailoverStateRecorder(NewAnnotationFailoverStateRecorderFor(c, base, nn, fg.UID, f.clk))
+	a := f.prepared()
+	if err := store.WriteAttempt(ctx, AttemptStoreAnnotation, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.tm.RestoreAttempts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.dc2.mu.Lock()
+	f.dc2.readOnly, f.dc2.superReadOnly = false, false
+	f.dc2.mu.Unlock()
+	strip = true
+	if got := f.resolve(t); got != AttemptLanded {
+		t.Fatalf("outcome %q, want %q", got, AttemptLanded)
+	}
+	f.tm.flushFailoverState(ctx, true)
+	f.tm.detachedWork.Wait()
+	if as, err := store.ReadAttempts(ctx, AttemptStoreAnnotation); err != nil || len(as) != 1 || as[0].ID != a.ID {
+		t.Fatalf("annotation markers %+v (%v): the attempt's only copy went with a record admission stripped", as, err)
+	}
+	f.tm.mu.RLock()
+	dirty, durable := f.tm.failoverStateDirty, f.tm.attempt.durableSeq
+	f.tm.mu.RUnlock()
+	if !dirty || durable != 0 {
+		t.Fatalf("dirty=%v durableSeq=%d after a stripped record write, want dirty and nothing durable", dirty, durable)
+	}
+	strip = false
+	f.tm.flushFailoverState(ctx, true)
+	f.tm.detachedWork.Wait() // the marker's removal
+	if rec, err := FailoverRecordFromAnnotations(getFGByKey(t, base, nn).Annotations); err != nil || rec.LastFailoverTarget != "dc2" {
+		t.Fatalf("stored record %+v (%v), want dc2", rec, err)
+	}
+	if as, err := store.ReadAttempts(ctx, AttemptStoreAnnotation); err != nil || len(as) != 0 {
+		t.Fatalf("annotation markers %+v (%v) after the record is durable, want none", as, err)
 	}
 }

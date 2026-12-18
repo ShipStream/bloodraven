@@ -280,24 +280,6 @@ func NewAnnotationFailoverStateRecorderFor(c client.Client, reader client.Reader
 // The zero record deletes the owned annotations unconditionally (an
 // intentional clear, see ClearFailoverState).
 func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Context, rec FailoverRecord) error {
-	return s.recordFailoverState(ctx, rec, "")
-}
-
-// RecordFailoverStateClearingAttempt is RecordFailoverState that also
-// removes the emergency attempt marker with attemptID from the annotations
-// in the same patch (AttemptClearingRecorder, M22). A marker with another
-// id is left alone. When the stored record already is rec, the patch only
-// removes the marker.
-func (s *annotationFailoverStateRecorder) RecordFailoverStateClearingAttempt(ctx context.Context, rec FailoverRecord, attemptID string) error {
-	if rec.LastFailover.IsZero() || attemptID == "" {
-		return fmt.Errorf("an attempt is cleared only with the record of its failover")
-	}
-	return s.recordFailoverState(ctx, rec, attemptID)
-}
-
-// recordFailoverState is RecordFailoverState; clearAttempt, when set, is the
-// id of the attempt marker the same patch removes.
-func (s *annotationFailoverStateRecorder) recordFailoverState(ctx context.Context, rec FailoverRecord, clearAttempt string) error {
 	clearing := rec.LastFailover.IsZero()
 	if clearing {
 		if rec.LastFailoverTarget != "" {
@@ -318,21 +300,6 @@ func (s *annotationFailoverStateRecorder) recordFailoverState(ctx context.Contex
 		}
 		var encoded map[string]string
 		var unstored error // the watermark has no object; the reference is written all the same
-		// The markers left once the attempt clearAttempt is removed: ""
-		// removes the annotation.
-		dropMarker, markersLeft := false, ""
-		if clearAttempt != "" {
-			if as, err := DecodeEmergencyAttempts(cur.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation]); err == nil {
-				if left, found := withoutAttempt(as, clearAttempt); found {
-					dropMarker = true
-					if len(left) > 0 {
-						if markersLeft, err = EncodeEmergencyAttempts(left); err != nil {
-							return err
-						}
-					}
-				}
-			}
-		}
 		if !clearing {
 			view, err := s.watermarks.Resolve(ctx, &cur)
 			if err != nil && !errors.Is(err, errFailoverWatermarkUnavailable) {
@@ -345,14 +312,10 @@ func (s *annotationFailoverStateRecorder) recordFailoverState(ctx context.Contex
 				stored = FailoverRecord{}
 			}
 			write := mergeFailoverRecord(stored, rec, tieTakesIncoming)
-			if write == stored && !dropMarker {
+			if write == stored {
 				return nil
 			}
-			if write == stored {
-				// The record is stored already: the patch only removes the
-				// marker.
-				encoded = ownedFailoverAnnotations(cur.GetAnnotations())
-			} else if !write.inlineWatermark() {
+			if !write.inlineWatermark() {
 				switch _, err := s.watermarks.Put(ctx, &cur, write); {
 				case errors.Is(err, errFailoverWatermarkTooLarge), errors.Is(err, errFailoverWatermarkConflict):
 					unstored = err
@@ -360,10 +323,8 @@ func (s *annotationFailoverStateRecorder) recordFailoverState(ctx context.Contex
 					return err
 				}
 			}
-			if write != stored {
-				if encoded, err = FailoverRecordAnnotations(write); err != nil {
-					return err
-				}
+			if encoded, err = FailoverRecordAnnotations(write); err != nil {
+				return err
 			}
 			if unresolved && write.PromotionGtidExecuted == "" && !stored.IsZero() && stored.sameEvent(write) {
 				// The stored event has a watermark this write does not know
@@ -377,7 +338,7 @@ func (s *annotationFailoverStateRecorder) recordFailoverState(ctx context.Contex
 					encoded[v1beta1.FailoverSequenceAnnotation] = raw
 				}
 			}
-			if !dropMarker && maps.Equal(encoded, ownedFailoverAnnotations(cur.GetAnnotations())) {
+			if maps.Equal(encoded, ownedFailoverAnnotations(cur.GetAnnotations())) {
 				// The difference is a watermark the annotations name by
 				// reference.
 				return unstored
@@ -394,13 +355,6 @@ func (s *annotationFailoverStateRecorder) recordFailoverState(ctx context.Contex
 		for k, v := range encoded {
 			ann[k] = v
 		}
-		if dropMarker {
-			if markersLeft == "" {
-				delete(ann, v1beta1.EmergencyPromotionAttemptAnnotation)
-			} else {
-				ann[v1beta1.EmergencyPromotionAttemptAnnotation] = markersLeft
-			}
-		}
 		cur.SetAnnotations(ann)
 		err := s.client.Patch(ctx, &cur, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 		if apierrors.IsConflict(err) {
@@ -410,10 +364,24 @@ func (s *annotationFailoverStateRecorder) recordFailoverState(ctx context.Contex
 		if err != nil {
 			return err
 		}
+		// The client decodes the object the API server admitted into cur:
+		// the record is durable only when that object holds it as written.
+		// A mutating admission policy that strips or rewrites it makes the
+		// write fail, so the caller keeps the record dirty and every
+		// emergency attempt marker it would cover (fix round 3,
+		// integration F7).
+		if got := ownedFailoverAnnotations(cur.GetAnnotations()); !maps.Equal(got, encoded) {
+			return fmt.Errorf("%w: %s holds %v, not the %v written", errFailoverRecordNotAdmitted, s.nn, got, encoded)
+		}
 		return unstored
 	}
 	return fmt.Errorf("out-of-band failover record kept conflicting: %w", lastErr)
 }
+
+// errFailoverRecordNotAdmitted says the API server accepted a failover
+// record write but the object it admitted does not hold the record as
+// written: the record is not durable there.
+var errFailoverRecordNotAdmitted = errors.New("the API server admitted the write without the failover record as written")
 
 // ownedFailoverAnnotations is the subset of annotations the out-of-band
 // record owns.

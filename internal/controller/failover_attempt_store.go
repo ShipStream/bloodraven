@@ -386,15 +386,6 @@ type attemptWatermarkStore interface {
 	getAttemptWatermark(ctx context.Context, a EmergencyAttempt) (string, error)
 }
 
-// AttemptClearingRecorder is the optional part of a FailoverStateRecorder
-// that writes the failover record and removes the attempt marker with
-// attemptID from the group's annotation in the same patch (M22): a commit
-// that crashes leaves either both (the marker is then stale, step 1 of the
-// resolution) or neither.
-type AttemptClearingRecorder interface {
-	RecordFailoverStateClearingAttempt(ctx context.Context, rec FailoverRecord, attemptID string) error
-}
-
 // errAttemptStoreNotAdmitted says the API server accepted a marker write
 // but the object it admitted does not hold the marker as written (a
 // mutating admission policy removed or rewrote it): the write is no

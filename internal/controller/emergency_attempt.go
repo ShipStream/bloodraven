@@ -181,7 +181,8 @@ type trackedAttempt struct {
 	local      bool
 	clearsSent bool
 	// committed: the attempt landed and is recorded in memory; the
-	// marker is removed with the durable record (flushFailoverState).
+	// marker is removed once a durable record holds it
+	// (writeFailoverRecord, noteDurableFailoverRecord).
 	committed bool
 	// committedSeq is the failover record number the commit took (0:
 	// none, or not committed). Once a durable copy of the record holds a
@@ -1270,7 +1271,7 @@ func orNone(s string) string {
 // failover is counted once per attempt id; the pending promotion and the
 // holds start now (installAt), so a resolution long after the attempt
 // still gets the observation window every promotion gets. The marker is
-// removed in the patch that writes the durable record (flushFailoverState).
+// removed once a durable record holds it (writeFailoverRecord).
 // A commit the record refuses (an older event than the record this
 // process holds, durable or not) has no side effect at all: nothing names
 // the candidate, counts it or moves the cache to it, and the attempt ends
@@ -1390,31 +1391,16 @@ func (tm *TopologyManager) keepForRecordLocked(seq int64) int64 {
 	return seq
 }
 
-// committedAttemptFor returns the id of the committed attempt whose event
-// rec is, "" for none: the record write that removes its marker.
-func (tm *TopologyManager) committedAttemptFor(rec FailoverRecord) string {
-	for _, t := range tm.fenceHolder().trackedAttempts() {
-		a, _, _, committed := t.snapshot()
-		if committed && a.event().sameEvent(rec) {
-			return a.ID
-		}
-	}
-	return ""
-}
-
-// writeFailoverRecord writes rec through the recorder, removing the marker
-// of the committed attempt it records in the same patch when the recorder
-// can (M22). Once the record is durable, every committed attempt it
-// covers (its number or a lower one) has its markers removed and is
-// forgotten (noteDurableFailoverRecord).
+// writeFailoverRecord writes rec through the recorder. Once the record is
+// durable (the recorder checked that the object the API server admitted
+// holds it), every committed attempt it covers (its number or a lower
+// one) has its markers removed and is forgotten
+// (noteDurableFailoverRecord). The markers are removed only after that,
+// never in the record's own patch: a patch whose record admission strips
+// would otherwise remove the only durable copy of the attempt with it
+// (fix round 3, integration F7).
 func (tm *TopologyManager) writeFailoverRecord(ctx context.Context, rec FailoverRecord) error {
-	id := tm.committedAttemptFor(rec)
-	var err error
-	if c, ok := tm.failoverState.(AttemptClearingRecorder); ok && id != "" {
-		err = c.RecordFailoverStateClearingAttempt(ctx, rec, id)
-	} else {
-		err = tm.failoverState.RecordFailoverState(ctx, rec)
-	}
+	err := tm.failoverState.RecordFailoverState(ctx, rec)
 	if err != nil && !errors.Is(err, errFailoverWatermarkTooLarge) {
 		return err
 	}
