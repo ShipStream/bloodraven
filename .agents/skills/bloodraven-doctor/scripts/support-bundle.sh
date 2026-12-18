@@ -231,10 +231,10 @@ if [[ -z "$STANDBY_ONLY" ]]; then
         echo "status.fenceGate:"
         kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.fenceGate}' 2>/dev/null || echo "(unreadable)"
         echo ""
-        echo "operator fence gate metrics (fg=$NAMESPACE/$MFG_NAME):"
+        echo "operator fence gate and promotion session metrics (fg=$NAMESPACE/$MFG_NAME):"
         for op in $(kubectl get pods -A -l app.kubernetes.io/name=bloodraven -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{" "}{end}' 2>/dev/null || true); do
             kubectl get --raw "/api/v1/namespaces/${op%%/*}/pods/${op#*/}:8080/proxy/metrics" 2>/dev/null \
-                | grep -E "^bloodraven_fence_gate_[a-z_]+\{[^}]*fg=\"$NAMESPACE/$MFG_NAME\"" | sed "s|^|$op |" || true
+                | grep -E "^bloodraven_fence_gate_[a-z_]+\{[^}]*fg=\"$NAMESPACE/$MFG_NAME\"|^bloodraven_promotion_session_discoverable\{group=\"$MFG_NAME\",namespace=\"$NAMESPACE\"," | sed "s|^|$op |" || true
         done
     } > "$OUTPUT_DIR/fence-gate.txt" 2>/dev/null || true
 fi

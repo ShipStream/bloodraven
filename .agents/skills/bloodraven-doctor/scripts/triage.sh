@@ -461,7 +461,7 @@ fi
 FG_METRICS=""
 for op in $(kubectl get pods -A -l app.kubernetes.io/name=bloodraven -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{" "}{end}' 2>/dev/null || true); do
     FG_METRICS+=$(kubectl get --raw "/api/v1/namespaces/${op%%/*}/pods/${op#*/}:8080/proxy/metrics" 2>/dev/null \
-        | grep -E "^bloodraven_fence_gate_[a-z_]+\{[^}]*fg=\"$NAMESPACE/$MFG_NAME\"" || true)
+        | grep -E "^bloodraven_fence_gate_[a-z_]+\{[^}]*fg=\"$NAMESPACE/$MFG_NAME\"|^bloodraven_promotion_session_discoverable\{group=\"$MFG_NAME\",namespace=\"$NAMESPACE\"," || true)
     FG_METRICS+=$'\n'
 done
 if [[ -n "${FG_METRICS//[[:space:]]/}" ]]; then
@@ -471,12 +471,18 @@ if [[ -n "${FG_METRICS//[[:space:]]/}" ]]; then
         echo "  Pod proof not armed: the operator started or changed leader within about a minute (the gate is cold for ~55s), or no witness sidecar"
         echo "  is heard. A failover now waits for the lease bound or for a witness. Check the other sites' sidecars (sidecar-probe.sh ... ping)."
     fi
+    FG_UNDISCOVERABLE=$(grep -E '^bloodraven_promotion_session_discoverable\{[^}]*\} 0$' <<<"$FG_METRICS" | sed -E 's/.*site="([^"]*)".*/\1/' | sort -u | tr '\n' ' ' || true)
+    if [[ -n "${FG_UNDISCOVERABLE// /}" ]]; then
+        echo "  🔴 Emergency promotion held on site(s): ${FG_UNDISCOVERABLE% }. The server keeps no connection attributes for the promotion's"
+        echo "     session (performance_schema off, or performance_schema_session_connect_attrs_size too small), so no emergency failover"
+        echo "     promotes there. Remove that spec.mysqlConf override (the sites restart). See playbook 66."
+    fi
 else
     echo "Fence gate metrics: unavailable (operator /metrics not reachable through the API server's pod proxy, or no leader has set them)"
 fi
 FG_EVENTS=$(kubectl get events -n "$NAMESPACE" --field-selector "involvedObject.name=$MFG_NAME" --sort-by=.lastTimestamp \
     -o 'custom-columns=LAST:.lastTimestamp,TYPE:.type,REASON:.reason,COUNT:.count,MESSAGE:.message' --no-headers 2>/dev/null \
-    | grep -E 'FailoverAwaitingOldPrimaryFence|FailoverBlockedOldPrimaryFenceFailed|FailoverLegacyOldPrimaryUnproven|SidecarFenceTimingRecordFailed' | tail -n 5 || true)
+    | grep -E 'FailoverAwaitingOldPrimaryFence|FailoverBlockedOldPrimaryFenceFailed|FailoverLegacyOldPrimaryUnproven|SidecarFenceTimingRecordFailed|PromotionSessionUndiscoverable' | tail -n 5 || true)
 if [[ -n "$FG_EVENTS" ]]; then
     echo "Fence gate Events (latest 5; playbook 62):"
     printf '%s\n' "$FG_EVENTS" | awk '{ print "  " substr($0, 1, 400) }'

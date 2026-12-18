@@ -374,6 +374,9 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 		if _, ok := ps.(mysql.GuardedClearer); !ok {
 			t.Fatal("the promotion session does not implement GuardedClearer")
 		}
+		// The operator's own check (fix round 4) reads it discoverable, on
+		// this server that keeps the attributes.
+		promoNativeCheckDiscoverability(t, dsn, true, "")
 		// An idle promotion session is ended too, and only it: the
 		// checker's own sessions (program_name bloodraven-operator) stay.
 		ended, err := mysql.EndPromotionSessions(ctx, admin)
@@ -522,6 +525,60 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 			promoNativeNoAttributes(t, docker, image, c.args, c.noPFS)
 		})
 	}
+
+	// (vii) A server that keeps the operator's pool attributes but not the
+	// promotion's, which differ only by the longer program_name (fix round
+	// 4): the server truncates a session's attributes from the end, so the
+	// promotion session lists no tag while the pool's does. Both the
+	// promotion's own check and the poll's probe, which measures the
+	// promotion's attributes from the pool's, read it undiscoverable.
+	t.Run("promotion attributes larger than the server keeps", func(t *testing.T) {
+		// checker2: the default server's port may have moved at its restart.
+		probe, err := checker2.(mysql.PromotionDiscoverabilityProber).ProbePromotionDiscoverability(ctx)
+		if err != nil || !probe.Discoverable || probe.ConnectAttrsNeeded == 0 {
+			t.Fatalf("probe of the default server = %+v, %v", probe, err)
+		}
+		size := probe.ConnectAttrsNeeded - 1
+		dsn := promoNativeStart(t, docker, image, fmt.Sprintf("--performance-schema-session-connect-attrs-size=%d", size))
+		promoNativeCheckDiscoverability(t, dsn, false, mysql.PromotionUndiscoverableConnectAttrsSize)
+		// The pool's tag is kept: the boundary is the promotion's longer
+		// name, not a server that keeps nothing.
+		tight, err := mysql.NewChecker(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tight.Close()
+		pool, err := tight.PinSession(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		got, err := pool.(mysql.PromotionTagVerifier).VerifyPromotionTag(ctx)
+		if err != nil || got.Reason != mysql.PromotionUndiscoverableTagMismatch || got.ProgramName != mysql.ProgramNameOperator {
+			t.Fatalf("a pool session on a server keeping %d bytes = %+v, %v; want its operator tag kept", size, got, err)
+		}
+	})
+}
+
+// promoNativeStart starts a server with args, removed at the end of t, and
+// returns its DSN.
+func promoNativeStart(t *testing.T, docker, image string, args ...string) string {
+	t.Helper()
+	name := fmt.Sprintf("bloodraven-promo-attrs-native-%d", time.Now().UnixNano())
+	run := append([]string{"run", "-d", "--name", name, "-p", "127.0.0.1::3306",
+		"-e", "MYSQL_ROOT_PASSWORD=" + drainNativePassword, "-e", "MYSQL_ROOT_HOST=%", image}, args...)
+	if out, err := exec.Command(docker, run...).CombinedOutput(); err != nil {
+		t.Fatalf("docker run: %v\n%s", err, out)
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			if logs, err := exec.Command(docker, "logs", "--tail", "40", name).CombinedOutput(); err == nil {
+				t.Logf("%s log:\n%s", name, logs)
+			}
+		}
+		_ = exec.Command(docker, "rm", "-f", "-v", name).Run()
+	})
+	return drainNativeWaitUp(t, docker, name)
 }
 
 // promoNativeNoAttributes runs subtest (vi) on a server started with args.
@@ -567,6 +624,15 @@ func promoNativeNoAttributes(t *testing.T, docker, image string, args []string, 
 		t.Fatalf("performance_schema=%d, performance_schema_session_connect_attrs_size=%d: not the case's server", pfs, size)
 	}
 
+	// The operator's own check (fix round 4): on this server its promotion
+	// session reads undiscoverable, before it would change anything, and
+	// the poll's probe says so ahead of time.
+	wantReason := mysql.PromotionUndiscoverableConnectAttrsSize
+	if noPFS {
+		wantReason = mysql.PromotionUndiscoverablePerformanceSchemaOff
+	}
+	promoNativeCheckDiscoverability(t, dsn, false, wantReason)
+
 	promoNativeLock(t, holder)
 	done := make(chan error, 1)
 	go func() {
@@ -602,6 +668,61 @@ func promoNativeNoAttributes(t *testing.T, docker, image string, args []string, 
 	time.Sleep(time.Second)
 	if !promoNativeSuperReadOnly(t, admin) {
 		t.Fatal("the ended clear installed super_read_only=OFF")
+	}
+}
+
+// promoNativeCheckDiscoverability checks the operator's checks of its
+// promotion session on the server at dsn: the session PinPromotionSession
+// pins reads its own tag (PromotionTagVerifier) as discoverable, or not for
+// wantReason; a session pinned from the pool, which carries the operator's
+// tag, never is; and the poll's probe (PromotionDiscoverabilityProber)
+// gives the same answer through the pool.
+func promoNativeCheckDiscoverability(t *testing.T, dsn string, want bool, wantReason mysql.PromotionUndiscoverableReason) {
+	t.Helper()
+	ctx := context.Background()
+	checker, err := mysql.NewChecker(dsn)
+	if err != nil {
+		t.Fatalf("checker: %v", err)
+	}
+	defer checker.Close()
+	ps, err := checker.(mysql.PromotionSessionPinner).PinPromotionSession(ctx)
+	if err != nil {
+		t.Fatalf("pin the promotion session: %v", err)
+	}
+	defer ps.Close()
+	got, err := ps.(mysql.PromotionTagVerifier).VerifyPromotionTag(ctx)
+	if err != nil {
+		t.Fatalf("VerifyPromotionTag on the promotion session: %v", err)
+	}
+	t.Logf("promotion session: %+v", got)
+	if got.Discoverable != want || got.Reason != wantReason {
+		t.Fatalf("VerifyPromotionTag on the promotion session = %+v; want discoverable=%v reason %q", got, want, wantReason)
+	}
+	if want && got.ProgramName != mysql.ProgramNamePromotion {
+		t.Fatalf("the promotion session lists program_name %q", got.ProgramName)
+	}
+	pool, err := checker.PinSession(ctx)
+	if err != nil {
+		t.Fatalf("pin: %v", err)
+	}
+	defer pool.Close()
+	poolGot, err := pool.(mysql.PromotionTagVerifier).VerifyPromotionTag(ctx)
+	if err != nil || poolGot.Discoverable {
+		t.Fatalf("VerifyPromotionTag on a pool session = %+v, %v; want undiscoverable", poolGot, err)
+	}
+	if want && (poolGot.Reason != mysql.PromotionUndiscoverableTagMismatch || poolGot.ProgramName != mysql.ProgramNameOperator) {
+		t.Fatalf("VerifyPromotionTag on a pool session = %+v; want tagMismatch naming %q", poolGot, mysql.ProgramNameOperator)
+	}
+	probed, err := checker.(mysql.PromotionDiscoverabilityProber).ProbePromotionDiscoverability(ctx)
+	if err != nil {
+		t.Fatalf("ProbePromotionDiscoverability: %v", err)
+	}
+	t.Logf("probe: %+v", probed)
+	if probed.Discoverable != want || probed.Reason != wantReason {
+		t.Fatalf("ProbePromotionDiscoverability = %+v; want discoverable=%v reason %q", probed, want, wantReason)
+	}
+	if want && (probed.ConnectAttrsNeeded == 0 || probed.ConnectAttrsSize > 0 && int64(probed.ConnectAttrsNeeded) > probed.ConnectAttrsSize) {
+		t.Fatalf("ProbePromotionDiscoverability = %+v; want the promotion's attributes measured and fitting", probed)
 	}
 }
 

@@ -370,7 +370,10 @@ const (
 // path, all on one pinned connection to the candidate (plans/final.md
 // §4.3f, V13, V14):
 //
-//  1. identify the candidate (its flags and pod, h_c);
+//  1. identify the candidate (its flags and pod, h_c), and require the
+//     server to list the session as program_name=
+//     bloodraven-operator-promotion, so the candidate's sidecar can end it
+//     (verifyPromotionSessionDiscoverable; a refusal changes nothing);
 //  2. STOP REPLICA;
 //  3. read its GTID_EXECUTED and require it to contain every fenced set
 //     the catch-up reached (o.required): the catch-up read the candidate
@@ -447,6 +450,16 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 		return err
 	}); err != nil {
 		return "", fmt.Errorf("identify the candidate %q on the promotion's connection: %w", candidateSite, err)
+	}
+	// Nothing changes the candidate unless its sidecar can find this
+	// session by its tag (promotion_session_discoverability.go): a server
+	// that keeps no connection attributes for it would let a sidecar's end
+	// of the promotion sessions miss it, and a guarded clear sent later
+	// could install after that sidecar reported its fence. The refusal
+	// comes before the intent marker's wait and STOP REPLICA, so the
+	// candidate keeps replicating, and the next poll tries again.
+	if err := verifyPromotionSessionDiscoverable(ctx, sess, candidateSite); err != nil {
+		return "", err
 	}
 	if o.before != nil {
 		o.before(hc.probe, hc.identified)
@@ -983,7 +996,9 @@ func guardProvenPassed(prep attemptPrepared, deadline, ackAt time.Time) bool {
 // can end it before it reports its fence: a guarded clear the server
 // evaluated before its deadline can still install its value after it, and
 // only the session's end rules that out (internal/mysql/promotion_sessions.go).
-// A checker without it (a test fake, the simulation) pins from its pool.
+// A checker without it (a test fake, the simulation) pins from its pool;
+// a production session pinned from the pool carries the operator's own tag,
+// which promote refuses (verifyPromotionSessionDiscoverable).
 func pinPromotionSession(ctx context.Context, candidate mysql.Checker) (mysql.Session, error) {
 	if p, ok := candidate.(mysql.PromotionSessionPinner); ok {
 		sess, err := p.PinPromotionSession(ctx)

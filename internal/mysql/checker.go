@@ -182,6 +182,16 @@ func NewCheckerFromPools(db, cloneDB *sql.DB, oneShot driver.Connector) Checker 
 	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot}
 }
 
+// NewCheckerWithPromotion is NewCheckerFromPools with the connector of the
+// emergency promotion's own connections (PinPromotionSession), which a
+// production checker tags program_name=ProgramNamePromotion. Without one
+// the checker pins its promotions from the pool, whose sessions carry the
+// operator's tag, and an emergency promotion on them is refused
+// (PromotionTagVerifier).
+func NewCheckerWithPromotion(db, cloneDB *sql.DB, oneShot, promotion driver.Connector) Checker {
+	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot, promotion: promotion}
+}
+
 // oneShotConnector returns the connector for single-statement connections.
 // Its DSN is the primary pool's (primaryDSN), so a dial, read or write on a
 // blackholed address ends within statusNetTimeout whatever the caller's

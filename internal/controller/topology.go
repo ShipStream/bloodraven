@@ -578,6 +578,10 @@ type siteTracker struct {
 	gtidSampledWritable bool
 	sampleInFlight      bool
 	sampleSlow          bool
+	// promotionSession is the site's latest probe of whether an emergency
+	// promotion session there would be discoverable by its tag
+	// (startPromotionSessionProbes). Protected by TopologyManager.mu.
+	promotionSession promotionSessionProbe
 }
 
 // isHealthyReplica reports whether the site is a read-only replica with debounced
@@ -3007,6 +3011,10 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	// Sample every site that answered: its server_uuid and executed set.
 	// The reads run alongside the rest of the poll.
 	awaitSiteSamples := tm.startSiteSamples(ctx)
+	// And, at most every minute, whether an emergency promotion session on
+	// each primary-candidate site would be discoverable by its tag
+	// (bloodraven_promotion_session_discoverable). Not waited for.
+	tm.startPromotionSessionProbes(ctx)
 
 	// Emit site state metrics every poll cycle. Delete first so a role
 	// change cannot leave a stale one-hot set under the previous role.
@@ -4486,6 +4494,12 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			tm.refuseAttemptNotDurable(attemptRun, notDurable)
 			return
 		}
+		if undiscoverable := (*PromotionSessionUndiscoverableError)(nil); errors.As(err, &undiscoverable) {
+			// Refused before anything was sent to the candidate: the
+			// marker was removed above (or was never written).
+			tm.refusePromotionSessionUndiscoverable(attemptRun, undiscoverable)
+			return
+		}
 		if unproven := (*LeadershipUnprovenError)(nil); errors.As(err, &unproven) {
 			tm.logger.Error("emergency promotion held: leadership not provably valid",
 				"attempt", attemptRun.id(), "heldSince", unproven.HeldSince)
@@ -5635,6 +5649,11 @@ const (
 	// CrossSiteRetryAttemptStore: an emergency promotion was held because
 	// its attempt marker was not durable [D2-a2]; retried the next poll.
 	CrossSiteRetryAttemptStore CrossSiteRetryReason = "attemptStore"
+	// CrossSiteRetryPromotionSession: an emergency promotion was held
+	// because the candidate's server does not list its session by the
+	// promotion's program_name, or the check could not read it
+	// (PromotionSessionUndiscoverableError); retried the next poll.
+	CrossSiteRetryPromotionSession CrossSiteRetryReason = "promotionSession"
 )
 
 func (tm *TopologyManager) armCrossSiteRetryFor(reason CrossSiteRetryReason) {

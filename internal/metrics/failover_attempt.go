@@ -74,11 +74,25 @@ var FailoverAdoptedUnrecordedTotal = prometheus.NewCounterVec(prometheus.Counter
 	Help: "Writable sites adopted as the primary without a recorded promotion or attempt (a promotion the operator did not make).",
 }, []string{"namespace", "group"})
 
+// PromotionSessionDiscoverable is 1 while an emergency promotion on the
+// primary-candidate site would run on a session the site's sidecar can
+// find by its tag (program_name=bloodraven-operator-promotion), 0 while the
+// server would not keep the tag (performance_schema off, or
+// performance_schema_session_connect_attrs_size 0 or too small for the
+// operator's connection attributes), so an emergency promotion there would
+// be held. The leader reads it at most every minute per site; no series
+// until a read answered. Leader only: the series is dropped when the
+// group's topology manager stops.
+var PromotionSessionDiscoverable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "bloodraven_promotion_session_discoverable",
+	Help: "1 while an emergency promotion on the site would run on a session its sidecar can find by its program_name tag, 0 while the server keeps no connection attributes for it (the promotion would be held).",
+}, []string{"namespace", "group", "site"})
+
 // registerFailoverAttemptMetrics registers the attempt marker metrics
 // (Register).
 func registerFailoverAttemptMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(FailoverAttemptUnresolved, FailoverAttemptResolutionsTotal, FailoverAttemptMarkerWriteFailuresTotal,
-		FailoverAttemptStoreReady, FailoverAttemptRestoreReady, FailoverAdoptedUnrecordedTotal)
+		FailoverAttemptStoreReady, FailoverAttemptRestoreReady, FailoverAdoptedUnrecordedTotal, PromotionSessionDiscoverable)
 }
 
 // DeleteFailoverAttemptGroupMetrics deletes the attempt marker series of a

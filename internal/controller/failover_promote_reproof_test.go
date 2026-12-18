@@ -29,6 +29,12 @@ func (p pinElsewhere) PinSession(ctx context.Context) (mysql.Session, error) {
 	return p.pinned.Checker().PinSession(ctx)
 }
 
+// PinPromotionSession pins the promotion's own session on the replacement
+// too, as production's tagged connector reaches whatever pod answers.
+func (p pinElsewhere) PinPromotionSession(ctx context.Context) (mysql.Session, error) {
+	return p.pinned.Checker().(mysql.PromotionSessionPinner).PinPromotionSession(ctx)
+}
+
 func TestEmergencyPromote_PinnedCandidateWithoutTheFencedSetIsNotPromoted(t *testing.T) {
 	old := catchUpOldPrimary(false)
 	pooled := catchUpCandidate(catchUpFenced)

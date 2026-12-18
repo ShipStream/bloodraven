@@ -265,18 +265,23 @@ const (
 	// `<group>-emergency-attempt-<24 hex digits>` and labelled
 	// ResourceLabel=`emergency-attempt` and FailoverGroupUIDLabel, under
 	// data key `attempt.json`. Phase `intent` proves no clear was sent;
-	// phase `prepared` means the clears may have been sent. The operator
-	// removes the marker in the same patch that records the failover, or
-	// once it has proven the attempt did not land. While a `prepared`
-	// marker is unresolved its candidate is treated as a possible writer.
-	// Never edit or delete it by hand: that can let the operator lift the
-	// old primary beside a candidate that took writes.
+	// phase `prepared` means the clears may have been sent. Phase
+	// `retired` records that a `prepared` attempt did not land.
+	// `supersedable` marks a `prepared` attempt that only its candidate's
+	// data leaves open (an administrator's reclone of the candidate ends
+	// it). The operator removes the marker once a durable copy of the
+	// failover record holds the attempt (a record write counts only when
+	// the object the API server admitted holds it as written), or once it
+	// has proven, and written down, that the attempt did not land. While a
+	// `prepared` marker is unresolved its candidate is treated as a
+	// possible writer. Never edit or delete it by hand: that can let the
+	// operator lift the old primary beside a candidate that took writes.
 	//
 	// On: MysqlFailoverGroup.
 	// Writer: operator.
 	// Value: JSON array of versioned markers (`[{"v":1,"id":…,
-	// "phase":"intent"|"prepared","groupUID":…,"candidate":{…},
-	// "attemptAt":…,…}]`).
+	// "phase":"intent"|"prepared"|"retired","groupUID":…,"candidate":{…},
+	// "attemptAt":…,"supersedable":true,…}]`).
 	// Stability: Internal (may change).
 	EmergencyPromotionAttemptAnnotation = "bloodraven.shipstream.io/emergency-promotion-attempt"
 
