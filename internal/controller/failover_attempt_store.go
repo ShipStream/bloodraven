@@ -417,6 +417,12 @@ func admittedAs(what, got, want string) error {
 // object the group does not control.
 var errAttemptStoreConflict = errors.New("a ConfigMap with the emergency attempt's name exists and is not the group's")
 
+// errAttemptStoreTerminating says the attempt ConfigMap is being deleted
+// (it has a deletionTimestamp and waits for its finalizers): a marker
+// written there would go with it, so no write that adds or advances a
+// marker is sent to it (fix round 5, codex F5). Removals still are.
+var errAttemptStoreTerminating = errors.New("the emergency attempt ConfigMap is being deleted")
+
 // failoverAttemptObjectName is the name of the attempt ConfigMap of the
 // incarnation uid of the group named group: the group's name, then the
 // first failoverWatermarkNameDigits hex digits of SHA-256("<uid>/emergency-attempt").
@@ -465,7 +471,7 @@ func (s *apiAttemptStore) readGroup(ctx context.Context) (*v1beta1.MysqlFailover
 
 func (s *apiAttemptStore) WriteAttempt(ctx context.Context, kind AttemptStoreKind, a EmergencyAttempt) error {
 	beside := func() ([]EmergencyAttempt, error) { return s.ReadAttempts(ctx, otherAttemptStore(kind)) }
-	return s.mutate(ctx, kind, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) { return ApplyAttemptWrite(as, a, beside) })
+	return s.mutate(ctx, kind, false, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) { return ApplyAttemptWrite(as, a, beside) })
 }
 
 // otherAttemptStore is the store beside kind.
@@ -477,7 +483,7 @@ func otherAttemptStore(kind AttemptStoreKind) AttemptStoreKind {
 }
 
 func (s *apiAttemptStore) DeleteAttempt(ctx context.Context, kind AttemptStoreKind, a EmergencyAttempt) error {
-	return s.mutate(ctx, kind, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) {
+	return s.mutate(ctx, kind, true, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) {
 		out, found := ApplyAttemptDelete(as, a)
 		if !found {
 			return as, nil
@@ -506,10 +512,13 @@ func (s *apiAttemptStore) ReadAttempts(ctx context.Context, kind AttemptStoreKin
 
 // mutate applies fn to the markers the store kind holds and writes the
 // result when it differs, conditioned on what it read (a conflict re-reads
-// and retries). An empty result removes the annotation or deletes the
-// ConfigMap. A value that does not parse is never rewritten: the write
-// fails, so the other store is tried.
-func (s *apiAttemptStore) mutate(ctx context.Context, kind AttemptStoreKind, fn func([]EmergencyAttempt) ([]EmergencyAttempt, error)) error {
+// and retries). An empty result removes the annotation or empties and
+// deletes the ConfigMap. A value that does not parse is never rewritten:
+// the write fails, so the other store is tried. removal says that fn only
+// removes markers (DeleteAttempt), which a ConfigMap being deleted still
+// takes.
+func (s *apiAttemptStore) mutate(ctx context.Context, kind AttemptStoreKind, removal bool,
+	fn func([]EmergencyAttempt) ([]EmergencyAttempt, error)) error {
 	next := func(cur string) (string, bool, error) {
 		as, err := DecodeEmergencyAttempts(cur)
 		if err != nil {
@@ -532,7 +541,7 @@ func (s *apiAttemptStore) mutate(ctx context.Context, kind AttemptStoreKind, fn 
 	case AttemptStoreAnnotation:
 		return s.patchAnnotation(ctx, next)
 	case AttemptStoreConfigMap:
-		return s.mutateConfigMap(ctx, next)
+		return s.mutateConfigMap(ctx, removal, next)
 	}
 	return fmt.Errorf("unknown attempt store %q", kind)
 }
@@ -629,9 +638,23 @@ func (s *apiAttemptStore) readConfigMap(ctx context.Context) (*corev1.ConfigMap,
 }
 
 // mutateConfigMap is patchAnnotation for the attempt ConfigMap: a create,
-// an update conditioned on the resourceVersion read, or a delete
-// conditioned on its UID and resourceVersion when no marker is left.
-func (s *apiAttemptStore) mutateConfigMap(ctx context.Context, next func(cur string) (string, bool, error)) error {
+// an update conditioned on the resourceVersion read, or, when no marker is
+// left, an update that empties it followed by a delete conditioned on its
+// UID and the emptied resourceVersion.
+//
+// The data goes before the object (fix round 5, codex F5). A DELETE of a
+// ConfigMap that has a finalizer (one a policy or another tool adds) only
+// marks it for deletion, and it keeps its data until the finalizer is
+// removed: a marker left in it would be read by a later process as a
+// durable one, a prepared marker whose retired copy was removed meanwhile
+// included. So markers are removed by an update conditioned on what was
+// read, and the delete only ever removes an empty object. A ConfigMap that
+// is being deleted (deletionTimestamp set) takes removals (removal: an
+// update that removes markers, never a delete) and refuses every write
+// that adds or advances a marker (errAttemptStoreTerminating): such a
+// write would be acknowledged on an object about to go, and the other
+// store is tried instead. An empty ConfigMap a removal finds is deleted.
+func (s *apiAttemptStore) mutateConfigMap(ctx context.Context, removal bool, next func(cur string) (string, bool, error)) error {
 	if s.uid == "" {
 		return fmt.Errorf("emergency attempt ConfigMap of %s: the group has no UID to own it", s.nn)
 	}
@@ -646,11 +669,19 @@ func (s *apiAttemptStore) mutateConfigMap(ctx context.Context, next func(cur str
 		if cur != nil {
 			raw = cur.Data[emergencyAttemptDataKey]
 		}
+		terminating := cur != nil && cur.DeletionTimestamp != nil
+		if terminating && !removal {
+			return fmt.Errorf("%w: %s (deletion requested at %s, finalizers %v)", errAttemptStoreTerminating, key,
+				cur.DeletionTimestamp.UTC().Format(time.RFC3339), cur.Finalizers)
+		}
 		val, change, err := next(raw)
 		if err != nil {
 			return fmt.Errorf("emergency attempt ConfigMap %s: %w", key, err)
 		}
-		if !change {
+		// An empty ConfigMap a removal finds (an earlier removal emptied it
+		// and its delete failed) is deleted now.
+		leftEmpty := removal && val == "" && cur != nil && !terminating
+		if !change && !leftEmpty {
 			return nil
 		}
 		admitted := cur
@@ -675,11 +706,36 @@ func (s *apiAttemptStore) mutateConfigMap(ctx context.Context, next func(cur str
 				continue
 			}
 		case val == "":
-			uid, rv := cur.UID, cur.ResourceVersion
-			err = s.client.Delete(ctx, cur, client.Preconditions{UID: &uid, ResourceVersion: &rv})
-			if apierrors.IsNotFound(err) {
+			if raw != "" {
+				cur.Data = map[string]string{}
+				err = s.client.Update(ctx, cur) // conditioned on cur's resourceVersion
+				if apierrors.IsConflict(err) {
+					lastErr = err
+					continue
+				}
+				if err != nil {
+					return fmt.Errorf("empty emergency attempt ConfigMap %s: %w", key, err)
+				}
+				if err := admittedAs("ConfigMap "+key.String(), cur.Data[emergencyAttemptDataKey], ""); err != nil {
+					return err
+				}
+			}
+			if terminating {
+				// Its deletion is under way; it holds no marker now.
 				return nil
 			}
+			uid, rv := cur.UID, cur.ResourceVersion
+			err = s.client.Delete(ctx, cur, client.Preconditions{UID: &uid, ResourceVersion: &rv})
+			if apierrors.IsConflict(err) {
+				// Written since it was emptied: read it again.
+				lastErr = err
+				continue
+			}
+			// The markers are gone with the update: a delete that fails
+			// leaves an empty object, which the next removal deletes, and
+			// one that waits for a finalizer leaves an empty one being
+			// deleted.
+			return nil
 		default:
 			cur.Data = map[string]string{emergencyAttemptDataKey: val}
 			err = s.client.Update(ctx, cur) // conditioned on cur's resourceVersion
@@ -690,9 +746,6 @@ func (s *apiAttemptStore) mutateConfigMap(ctx context.Context, next func(cur str
 		}
 		if err != nil {
 			return fmt.Errorf("write emergency attempt ConfigMap %s: %w", key, err)
-		}
-		if val == "" {
-			return nil
 		}
 		// The admitted object, as the create or update returned it.
 		return admittedAs("ConfigMap "+key.String(), admitted.Data[emergencyAttemptDataKey], val)

@@ -209,6 +209,10 @@ func (tm *TopologyManager) bootstrapClaimRefusedForLocked(recloneExit string) st
 		return "an ordered update is in progress"
 	case tm.deploymentChanging > 0:
 		return "a promotion is in flight"
+	case tm.recloneExitRoll != "":
+		// Its wait for the rolled pod fences the recipient (fencedSiteReady),
+		// which a clone must not have lowered super_read_only on.
+		return "the clone recipient's keyring roll is in progress"
 	}
 	// A clone could replace the data of a site an unresolved emergency
 	// promotion may have made writable, or of the site its resolution

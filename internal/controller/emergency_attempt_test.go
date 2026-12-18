@@ -116,9 +116,31 @@ type eatMySQL struct {
 	afterKill func()
 	// onClone runs after CLONE INSTANCE was issued into this server.
 	onClone func()
+	// onDonorList runs after clone_valid_donor_list was set, which
+	// BootstrapReplica does after it lowered super_read_only and before
+	// CLONE INSTANCE.
+	onDonorList func()
 }
 
+func (m *eatMySQL) SetCloneDonorList(ctx context.Context, donor string) error {
+	err := m.mockMySQL.SetCloneDonorList(ctx, donor)
+	m.mu.Lock()
+	hook := m.onDonorList
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return err
+}
+
+// CloneInstance refuses, as MySQL does, while super_read_only is ON.
 func (m *eatMySQL) CloneInstance(ctx context.Context, user, host, password string, useSSL bool, timeoutSec int) error {
+	m.mockMySQL.mu.Lock()
+	sro := m.mockMySQL.superReadOnly
+	m.mockMySQL.mu.Unlock()
+	if sro {
+		return errors.New("Error 1290 (HY000): The MySQL server is running with the --super-read-only option so it cannot execute this statement")
+	}
 	err := m.mockMySQL.CloneInstance(ctx, user, host, password, useSSL, timeoutSec)
 	m.mu.Lock()
 	hook := m.onClone
@@ -142,6 +164,20 @@ func (m *eatMySQL) ReadSessionIdentity(context.Context) (mysql.SessionIdentity, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.identity, nil
+}
+
+// ReadGTIDSnapshot answers @@server_uuid from the session identity, as a
+// real server does on one session.
+func (m *eatMySQL) ReadGTIDSnapshot(ctx context.Context) (mysql.GTIDSnapshot, error) {
+	m.mockMySQL.mu.Lock()
+	gtid, err := m.mockMySQL.gtidExecuted, m.mockMySQL.err
+	m.mockMySQL.mu.Unlock()
+	if err != nil {
+		return mysql.GTIDSnapshot{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return mysql.GTIDSnapshot{ServerUUID: m.identity.ServerUUID, GtidExecuted: gtid, ConnectionID: m.identity.ConnectionID, BootTime: m.identity.BootTime}, nil
 }
 
 func (m *eatMySQL) ConnectionListed(_ context.Context, id uint64) (bool, error) {
@@ -273,7 +309,11 @@ func TestEmergencyAttemptResolve_StaleWhenTheRecordHoldsIt(t *testing.T) {
 	a := f.prepared()
 	f.tm.mu.Lock()
 	f.tm.lastFailover, f.tm.lastFailoverTarget, f.tm.lastFailoverSequence = a.AttemptAt, "dc2", 1
+	f.tm.promotionGtidExecuted = eatWatermark
 	f.tm.mu.Unlock()
+	// Restored from a durable copy that holds the attempt's watermark too
+	// (one without it keeps the marker: fix round 5, codex F4).
+	f.tm.noteRestoredFailoverRecord(FailoverRecord{LastFailover: a.AttemptAt, LastFailoverTarget: "dc2", PromotionGtidExecuted: eatWatermark, Sequence: 1})
 	f.restore(t, a)
 	if got := f.resolve(t); got != AttemptStale {
 		t.Fatalf("outcome %q, want %q", got, AttemptStale)

@@ -1077,6 +1077,13 @@ type TopologyManager struct {
 	// rolls it on this record instead (cloneUnsealIntentLiveLocked,
 	// UpdateTarget.CloneRecipient). Protected by mu.
 	cloneUnseal *cloneUnsealIntent
+	// recloneExitRoll is the clone recipient whose keyring roll for the
+	// administrator's reclone that supersedes an emergency promotion
+	// attempt is running (attempt_reclone_exit_roll.go), or "";
+	// recloneExitRollRetryAt holds off the next one after a roll that did
+	// not complete. Protected by mu.
+	recloneExitRoll        string
+	recloneExitRollRetryAt time.Time
 
 	// pollSeq counts polls; a clone deferral is recorded with the poll
 	// that made it. Protected by mu.
@@ -1213,6 +1220,10 @@ type TopologyManager struct {
 	// keyring hold release) and the background load of the server_uuid
 	// history. joinWork waits for it.
 	detachedWork sync.WaitGroup
+	// cloneRecipient serializes a bootstrap's work on its recipient with
+	// the resolution of an emergency promotion attempt naming that site
+	// (clone_recipient_guard.go). Its own mutex; never taken under mu.
+	cloneRecipient cloneRecipientGuard
 
 	// predecessorUpdateInFlight is set on a manager that replaced one
 	// whose ordered-update goroutine was still running: that goroutine
@@ -5623,7 +5634,7 @@ func (tm *TopologyManager) cloningReaderSite() string {
 // between fencing and promoting.
 func (tm *TopologyManager) isUpdating() bool {
 	tm.mu.RLock()
-	running := tm.deploymentUpdateRunning || tm.predecessorUpdateInFlight
+	running := tm.deploymentUpdateRunning || tm.predecessorUpdateInFlight || tm.recloneExitRoll != ""
 	tm.mu.RUnlock()
 	return running || tm.updater != nil && tm.updater.IsUpdating()
 }
@@ -7144,6 +7155,11 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 			tm.noteCloneUnsealWait(gateCtx, gate, nn, donor, recipient, source)
 			tm.logger.Info("bootstrap deferred: waiting for the recipient keyring to be unsealed",
 				"recipient", recipient, "source", source)
+			if exitSite != "" {
+				// The ordered update cannot roll this recipient: it needs an
+				// active site, and the attempt's hold refuses its claim.
+				tm.startRecloneExitRoll(ctx, donorSite, recipientSite, request)
+			}
 			return false
 		}
 	}
@@ -7207,7 +7223,13 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 			if exitSite != "" {
 				readOnlyDonor = func() bool { return tm.recloneExitStill(recipient) }
 			}
+			// From here the clone lowers the recipient's super_read_only:
+			// no attempt naming the recipient is resolved (and fenced)
+			// until the bootstrap is over, and one being resolved now is
+			// finished first.
+			release := tm.ownCloneRecipient(recipient)
 			err = tm.runBootstrapWith(ctx, donorSite.mysql, recipientSite.mysql, donorSite.host, recipient, allowSkipClone, readOnlyDonor)
+			release()
 		}
 		if gate := tm.getKeyringGate(); gate == nil {
 			// No hold to release.
