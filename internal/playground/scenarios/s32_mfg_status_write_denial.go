@@ -6,7 +6,12 @@ import (
 	"os"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	brcontroller "github.com/shipstream/bloodraven/internal/controller"
 	pgchaos "github.com/shipstream/bloodraven/internal/playground/chaos"
 	pglogs "github.com/shipstream/bloodraven/internal/playground/logs"
 	pgmetrics "github.com/shipstream/bloodraven/internal/playground/metrics"
@@ -20,12 +25,13 @@ func init() {
 const s32ID = "32-mfg-status-write-denial-emergency-promotion"
 
 // s32DenyMFGPatchEnv selects the scenario's patch-denial variant: with
-// S32_DENY_MFG_PATCH=1 the operator is also denied patch on
+// S32_DENY_MFG_PATCH=1 the operator is also denied patch and update on
 // mysqlfailovergroups itself, so neither the out-of-band failover record
 // nor the emergency promotion's attempt marker can be written to the
-// group's annotations. The promotion must still run, with its marker in
-// the group's attempt ConfigMap (the second store), and the operator log
-// must say so.
+// group's annotations. The promotion must still run, with its prepared
+// marker in the group's attempt ConfigMap (the second store) for as long
+// as the failover record cannot be made durable, and removed from it once
+// the record is.
 const s32DenyMFGPatchEnv = "S32_DENY_MFG_PATCH"
 
 // s32DenyMFGPatch reports whether the patch-denial variant is selected.
@@ -41,15 +47,53 @@ func s32DenyMFGPatch(getenv func(string) string) bool {
 func s32Denials(denyMFGPatch bool) []pgchaos.VerbDenial {
 	d := []pgchaos.VerbDenial{{APIGroup: "shipstream.io", Resource: "mysqlfailovergroups/status", Verbs: []string{"patch", "update"}}}
 	if denyMFGPatch {
-		d = append(d, pgchaos.VerbDenial{APIGroup: "shipstream.io", Resource: "mysqlfailovergroups", Verbs: []string{"patch"}})
+		d = append(d, pgchaos.VerbDenial{APIGroup: "shipstream.io", Resource: "mysqlfailovergroups", Verbs: []string{"patch", "update"}})
 	}
 	return d
 }
 
-// s32MarkerInConfigMap is the operator log line that shows the attempt
-// marker went to the ConfigMap store.
+// s32MarkerInConfigMap is the operator log line that shows the prepared
+// attempt marker (the one the clears need) went to the ConfigMap store.
 func s32MarkerInConfigMap(line string) bool {
-	return pglogs.And(pglogs.Substring("emergency promotion attempt recorded"), pglogs.Substring("configMap"))(line)
+	return pglogs.And(pglogs.Substring("emergency promotion attempt recorded"), pglogs.Substring("configMap"),
+		pglogs.Substring("prepared"))(line)
+}
+
+// s32PreparedMarker returns the prepared attempt marker naming candidate
+// that the group's attempt ConfigMaps hold (cms, the ConfigMaps labelled
+// as the group's attempt store), "" when none does.
+func s32PreparedMarker(cms []corev1.ConfigMap, uid types.UID, candidate string) (string, error) {
+	for _, cm := range cms {
+		if cm.Labels[v1beta1.FailoverGroupUIDLabel] != string(uid) {
+			continue
+		}
+		markers, err := brcontroller.DecodeEmergencyAttempts(cm.Data["attempt.json"])
+		if err != nil {
+			return "", fmt.Errorf("decode the attempt markers of ConfigMap %s: %w", cm.Name, err)
+		}
+		for _, a := range markers {
+			if a.Phase == brcontroller.AttemptPhasePrepared && a.Candidate.Site == candidate {
+				return fmt.Sprintf("%s (ConfigMap %s, attempt %s, session %d)", a.Phase, cm.Name, a.ID, a.Candidate.ConnID), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// s32ReadPreparedMarker reads the group's attempt ConfigMaps and returns
+// the prepared marker naming candidate ("" when none).
+func s32ReadPreparedMarker(ctx context.Context, env *runner.Env, candidate string) (string, error) {
+	mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+	if err != nil {
+		return "", err
+	}
+	list, err := env.Kube.Kubernetes.CoreV1().ConfigMaps(mfg.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: v1beta1.ResourceLabel + "=emergency-attempt," + v1beta1.FailoverGroupUIDLabel + "=" + string(mfg.UID),
+	})
+	if err != nil {
+		return "", fmt.Errorf("list the attempt ConfigMaps: %w", err)
+	}
+	return s32PreparedMarker(list.Items, mfg.UID, candidate)
 }
 
 // scenario32MFGStatusWriteDenial denies the operator patch/update on
@@ -121,7 +165,7 @@ func scenario32MFGStatusWriteDenial() runner.Scenario {
 					_ = env.Capture.WriteFile("s32-clusterrole-patched.json", []byte(res.PatchedRules))
 					env.Capture.Note(fmt.Sprintf("denied patch/update on mysqlfailovergroups/status on ClusterRole %s (binding %s)", res.RoleName, res.BindingName))
 					if denyMFGPatch {
-						env.Capture.Note("variant " + s32DenyMFGPatchEnv + "=1: patch on mysqlfailovergroups denied too; the attempt marker must use its ConfigMap")
+						env.Capture.Note("variant " + s32DenyMFGPatchEnv + "=1: patch and update on mysqlfailovergroups denied too; the attempt marker must use its ConfigMap")
 					}
 
 					env.Capture.Note(fmt.Sprintf("scaling active primary %s to 0 to force emergency promotion", activeSite))
@@ -170,9 +214,20 @@ func scenario32MFGStatusWriteDenial() runner.Scenario {
 						}
 						hit, line := firstMatchSince(tail, env.StartTime, s32MarkerInConfigMap)
 						if !hit {
-							return fmt.Errorf("no %q line with store=configMap in the operator log", "emergency promotion attempt recorded")
+							return fmt.Errorf("no %q line with phase=prepared store=configMap in the operator log", "emergency promotion attempt recorded")
 						}
 						env.Capture.Note("attempt marker recorded in the ConfigMap store: " + line)
+						// The failover record cannot be made durable while
+						// the group's status and annotations are denied, so
+						// the prepared marker must still be in the ConfigMap.
+						marker, err := s32ReadPreparedMarker(ctx, env, peerSite)
+						if err != nil {
+							return err
+						}
+						if marker == "" {
+							return fmt.Errorf("no prepared attempt marker naming %s in the group's attempt ConfigMap during the denial", peerSite)
+						}
+						env.Capture.Note("prepared attempt marker held in the ConfigMap during the denial: " + marker)
 					}
 
 					// Snapshot the (expected-stale) CR status during denial.
@@ -231,7 +286,30 @@ func scenario32MFGStatusWriteDenial() runner.Scenario {
 						return fmt.Errorf("status did not heal to promoted site within 90s after RBAC restore: %w", err)
 					}
 					env.Capture.Note("CR status healed to promoted site after RBAC restore")
-					return nil
+					if !denyMFGPatch {
+						return nil
+					}
+					// The record is durable now: the marker must leave the
+					// ConfigMap store.
+					deadline := time.Now().Add(60 * time.Second)
+					for {
+						marker, err := s32ReadPreparedMarker(ctx, env, peerSite)
+						if err != nil {
+							return err
+						}
+						if marker == "" {
+							env.Capture.Note("the prepared attempt marker left the ConfigMap once the failover record was durable")
+							return nil
+						}
+						if time.Now().After(deadline) {
+							return fmt.Errorf("the prepared attempt marker is still in the ConfigMap 60s after the failover record became durable: %s", marker)
+						}
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-time.After(2 * time.Second):
+						}
+					}
 				},
 			},
 			{
