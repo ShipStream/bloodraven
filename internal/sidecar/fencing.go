@@ -710,6 +710,26 @@ func (f *FencingMonitor) ArmSafetyNetDeferred(out internalmysql.FenceOutcome) {
 	f.mu.Unlock()
 }
 
+// ArmSafetyNetReadOnly records that the startup safety net did not fence
+// a server it read read_only=ON (Server.SafetyNetReadOnly): its rotations
+// could not be listed, so nothing was sent, or the write it sent failed.
+// The monitor raises the fence on the first tick it can, unless the
+// operator confirms this site active. No kill is armed, as for a deferral:
+// the server takes no application writes, and a write retried behind a
+// rotation that could not be listed may time out without the server ever
+// having been writable. A later writable read or a demotion of this site
+// arms the kill as always. Call before Run, from the goroutine that starts
+// it.
+func (f *FencingMonitor) ArmSafetyNetReadOnly() {
+	if !f.safetyNetEnabled() {
+		return
+	}
+	f.observeMySQL(true)
+	f.mu.Lock()
+	f.safetyNetPending = true
+	f.mu.Unlock()
+}
+
 // ObserveWritable records that the safety net just cleared super_read_only on
 // the confirmed active site, arming the watchdog immediately in case mysqld
 // hangs before the first monitor probe.

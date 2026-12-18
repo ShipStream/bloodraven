@@ -381,6 +381,17 @@ func (s *Server) SafetyNetDeferred() (bool, mysql.FenceOutcome) {
 	return s.safetyNetFence.Kind == mysql.FenceDeferredRotation, s.safetyNetFence
 }
 
+// SafetyNetReadOnly reports whether the last RunSafetyNet's fence did not
+// land on a server it read read_only=ON (and not deferred behind a listed
+// rotation, SafetyNetDeferred): the rotations could not be listed, so the
+// precautionary fence sent nothing, or a write it sent failed. Such a
+// server takes no application writes, so the caller arms the monitor's
+// deferred safety net without a kill (FencingMonitor.ArmSafetyNetReadOnly).
+func (s *Server) SafetyNetReadOnly() bool {
+	out := s.safetyNetFence
+	return s.safetyNetFenceRan && out.Probed && out.ReadOnly && !out.Fenced() && out.Kind != mysql.FenceDeferredRotation
+}
+
 // StartupGraceWithheld reports whether the last RunSafetyNet could not
 // confirm its fence and could not exclude that the server is writable: it
 // read read_only=OFF, or did not read the flags at all, other than by a
