@@ -84,11 +84,16 @@ const (
 	// and only the server's restart does. A sidecar that ends the
 	// promotion sessions (sidecar.PromotionSessionEnder) sees it install
 	// at once when N is 0, and still listed past its bound otherwise.
-	// With Down > 0 the site the clear was held on is cut off whole (from
-	// the operator and from every peer) from the next poll for Down polls
-	// (or until heal-all): its sidecar runs, learns no demotion and reads
-	// its server read-only, the shape of fix round 3's verify F1.
-	// Armed until it fires or heal-all.
+	// With Down > 0 the site the clear was held on loses what Cut names
+	// from the next poll for Down polls (or until heal-all): with
+	// holdCutSite it is cut off whole (from the operator and from every
+	// peer), so its sidecar runs, learns no demotion and reads its server
+	// read-only, the shape of fix round 3's verify F1; with
+	// holdCutSidecarOperator only its sidecar's path to the operator is
+	// cut; with holdCutSidecarStopped its sidecar container is down. In
+	// the last two the operator reaches the candidate's MySQL while the
+	// clear is pending and no sidecar ends the session (review 4, opus
+	// verify F1 and F2). Armed until it fires or heal-all.
 	OpHoldClear OpKind = "holdClear"
 	// OpWipeAttemptStore removes every marker from both stores at once: a
 	// human deleting the annotation and the ConfigMap, or a restore of the
@@ -112,9 +117,11 @@ const (
 	EvClearAnswerLost    EventKind = "fault.clearAnswerLost"
 	EvClearHeld          EventKind = "fault.clearHeld"
 	EvHeldClearReleased  EventKind = "fault.heldClearReleased"
-	// EvSiteIsolated is a whole-site cut an OpHoldClear with Down made.
-	EvSiteIsolated      EventKind = "fault.siteIsolated"
-	EvAttemptStoreWiped EventKind = "fault.attemptStoreWiped"
+	// EvSiteIsolated is a cut an OpHoldClear with Down made (outcome: its
+	// Cut, "" for the whole site); EvSiteIsolationEnded is its end.
+	EvSiteIsolated       EventKind = "fault.siteIsolated"
+	EvSiteIsolationEnded EventKind = "fault.siteIsolationEnded"
+	EvAttemptStoreWiped  EventKind = "fault.attemptStoreWiped"
 	// EvAttemptStoreDelayed is a store change whose answer timed out;
 	// EvAttemptStoreLateLanded is its landing (outcome "refused" when
 	// the list rules refused it then).
@@ -173,16 +180,65 @@ func attemptFaults(seed uint64, warmup, faultWindow int) []Op {
 	}
 	// Drawn after everything above (fix round 3, verify F1): in one in
 	// three trials with an evaluated held clear, the clear stalls for 30
-	// to 79 polls, past every lease bound, and its site is cut off whole
-	// for as long, so another site's promotion rests on the lease bound
-	// while the clear is pending.
+	// to 79 polls, past every lease bound, and its site is cut off for
+	// as long, so another site's promotion rests on the lease bound while
+	// the clear is pending.
 	for i := range ops {
 		if ops[i].Kind == OpHoldClear && ops[i].Fenced && rng.IntN(3) == 0 {
 			ops[i].N = 30 + rng.IntN(50)
 			ops[i].Down = ops[i].N
 		}
 	}
+	// Drawn after everything above (fix round 5, review 4 opus verify
+	// F2): what such a long hold cuts, and for how long. One in three
+	// cuts the site off whole, one in three only its sidecar's path to
+	// the operator, and one in three stops its sidecar container; in the
+	// last two the operator reads the candidate's MySQL, and the
+	// resolution finds the session still listed after its KILL, while no
+	// sidecar ends it. In half of each the cut ends before the clear is
+	// released (Down < N), so the candidate (or its sidecar) is back
+	// while the clear is still pending.
+	for i := range ops {
+		if ops[i].Kind == OpHoldClear && ops[i].Down > 0 {
+			ops[i].Cut = HoldCut(rng.IntN(int(holdCuts)))
+			if rng.IntN(2) == 0 {
+				ops[i].Down = 1 + rng.IntN(ops[i].N-1)
+			}
+		}
+	}
 	return ops
+}
+
+// HoldCut is what an OpHoldClear with Down cuts (Op.Cut).
+type HoldCut uint8
+
+const (
+	// holdCutSite cuts the held clear's site off whole: from the operator
+	// and from every peer (both directions).
+	holdCutSite HoldCut = iota
+	// holdCutSidecarOperator cuts only the site's sidecar's path to the
+	// operator: the operator still reaches the site's MySQL, and the
+	// peers' sidecars still reach it and it them.
+	holdCutSidecarOperator
+	// holdCutSidecarStopped stops the site's sidecar container (a
+	// CrashLoopBackOff between restarts): mysqld runs on and answers the
+	// operator, nothing answers the peers' sidecars, and the container
+	// that starts when the cut ends is a new one (ArmSafetyNet).
+	holdCutSidecarStopped
+	// holdCuts counts the cuts.
+	holdCuts
+)
+
+func (c HoldCut) String() string {
+	switch c {
+	case holdCutSite:
+		return "site"
+	case holdCutSidecarOperator:
+		return "sidecarOperator"
+	case holdCutSidecarStopped:
+		return "sidecarStopped"
+	}
+	return fmt.Sprintf("HoldCut(%d)", uint8(c))
 }
 
 // applyAttemptOp applies an attempt marker fault op.
@@ -642,9 +698,9 @@ type attemptSim struct {
 	onClearSent func(site string, connID uint64, kind EventKind)
 	onLanded    func(site string, connID uint64, unread bool)
 	onDeath     func(down int)
-	// onIsolate cuts site off whole for polls polls from the next one (an
-	// OpHoldClear with Down).
-	onIsolate func(site string, polls int)
+	// onIsolate cuts what op.Cut names of site for op.Down polls from the
+	// next one (an OpHoldClear with Down).
+	onIsolate func(site string, op Op)
 	// now is the trial's clock, which every server's clock reads too (nil:
 	// a harness that wired none; the servers' clocks then stand still).
 	now func() time.Time
@@ -781,7 +837,7 @@ func (s *simSession) clearOnPromotion(ctx context.Context, kind EventKind, deadl
 		if c.holdClear(s.m, s.connID, kind, arm.N, deadline, arm.Fenced) {
 			s.broken = true
 			if arm.Down > 0 && hooks.onIsolate != nil {
-				hooks.onIsolate(site, arm.Down)
+				hooks.onIsolate(site, arm)
 			}
 			return errClearHeld
 		}
@@ -839,52 +895,112 @@ func (s *simSession) clearOnPromotion(ctx context.Context, kind EventKind, deadl
 	return err
 }
 
-// siteIsolation is a whole-site cut (OpHoldClear with Down): from the
-// start of poll from until the start of poll until.
+// siteIsolation is a held clear's cut (OpHoldClear with Down): what cut
+// names, of site, from the start of poll from until the start of poll
+// until.
 type siteIsolation struct {
 	site        string
+	cut         HoldCut
 	from, until int
 	applied     bool
 }
 
-// isolateSite schedules site's whole cut for polls polls from the next
+// isolateSite schedules op's cut of site for op.Down polls from the next
 // poll. Called from a poll, without c.mu.
-func (r *trialRunner) isolateSite(site string, polls int) {
+func (r *trialRunner) isolateSite(site string, op Op) {
 	p := r.cluster.Poll() + 1
 	if p >= r.trial.HealAt {
 		return
 	}
-	r.isolations = append(r.isolations, siteIsolation{site: site, from: p, until: min(p+polls, r.trial.HealAt)})
+	r.isolations = append(r.isolations, siteIsolation{site: site, cut: op.Cut, from: p, until: min(p+op.Down, r.trial.HealAt)})
 }
 
-// driveIsolations applies and heals the scheduled whole-site cuts at the
-// start of poll p, before the poll's data-plane tick. Heal-all heals them
-// too.
+// driveIsolations applies and ends the scheduled cuts at the start of
+// poll p, before the poll's data-plane tick. Heal-all ends them too
+// (healIsolations).
+//
+// A whole-site cut holds causes of its own on the site's operator link
+// (opLinkIsolation) and on both directions of every pair link with it
+// (dirLinkIsolation), and releases only those when it ends: an ordinary
+// partition that heals while the isolation stands does not reconnect the
+// site, and the isolation's end does not heal an ordinary partition that
+// still stands (review 4, codex verify F9). The sidecar cuts are read
+// from the applied isolations (isolatedBy) by the sidecar's transport and
+// tick, apart from the ghost's sidecar cut (sidecarOpCut).
 func (r *trialRunner) driveIsolations(p int) {
+	touched := map[string]bool{}
 	kept := r.isolations[:0]
 	for _, iso := range r.isolations {
-		set := func(cut bool) {
-			r.cluster.SetOperatorLink(iso.site, cut)
-			for _, o := range r.trial.SiteNames {
-				if o != iso.site {
-					r.cluster.SetPairLink(iso.site, o, cut)
-				}
-			}
-		}
-		if !iso.applied && p >= iso.from {
-			set(true)
+		if !iso.applied && p >= iso.from && p < iso.until {
 			iso.applied = true
-			r.cluster.mu.Lock()
-			r.cluster.event(iso.site, EvSiteIsolated, fmt.Sprintf("until=p%03d", iso.until), "")
-			r.cluster.mu.Unlock()
+			touched[iso.site] = true
+			r.isolationEvent(iso, EvSiteIsolated)
 		}
 		if p >= iso.until {
-			set(false)
+			if iso.applied {
+				touched[iso.site] = true
+				r.isolationEvent(iso, EvSiteIsolationEnded)
+			}
 			continue
 		}
 		kept = append(kept, iso)
 	}
 	r.isolations = kept
+	r.applyIsolationCauses(touched)
+}
+
+// healIsolations ends every scheduled cut (heal-all).
+func (r *trialRunner) healIsolations() {
+	touched := map[string]bool{}
+	for _, iso := range r.isolations {
+		if iso.applied {
+			touched[iso.site] = true
+			r.isolationEvent(iso, EvSiteIsolationEnded)
+		}
+	}
+	r.isolations = nil
+	r.applyIsolationCauses(touched)
+}
+
+// isolationEvent records a cut's start or end.
+func (r *trialRunner) isolationEvent(iso siteIsolation, kind EventKind) {
+	outcome := ""
+	if iso.cut != holdCutSite {
+		outcome = iso.cut.String()
+	}
+	r.cluster.mu.Lock()
+	r.cluster.event(iso.site, kind, fmt.Sprintf("until=p%03d", iso.until), outcome)
+	r.cluster.mu.Unlock()
+}
+
+// applyIsolationCauses sets the whole-site cuts' link causes of the sites
+// touched from the isolations that stand now.
+func (r *trialRunner) applyIsolationCauses(touched map[string]bool) {
+	for _, site := range r.trial.SiteNames {
+		if !touched[site] {
+			continue
+		}
+		whole := r.isolatedBy(site, holdCutSite)
+		r.cluster.SetOperatorLinkCause(site, opLinkIsolation, whole)
+		for _, o := range r.trial.SiteNames {
+			if o != site {
+				r.cluster.SetPairLinkCause(site, o, dirLinkIsolation, whole || r.isolatedBy(o, holdCutSite))
+			}
+		}
+	}
+}
+
+// isolatedBy reports whether an applied cut of kind cut of site stands.
+func (r *trialRunner) isolatedBy(site string, cut HoldCut) bool {
+	return slices.ContainsFunc(r.isolations, func(iso siteIsolation) bool {
+		return iso.applied && iso.site == site && iso.cut == cut
+	})
+}
+
+// sidecarStopped reports whether site's sidecar container is down while
+// its mysqld runs (holdCutSidecarStopped).
+func (r *trialRunner) sidecarStopped(site string) bool {
+	return r.isolatedBy(site, holdCutSidecarStopped)
 }
 
 // writable reports whether site is up with read_only=OFF.

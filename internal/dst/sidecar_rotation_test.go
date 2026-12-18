@@ -13,7 +13,7 @@ import (
 // long master key rotations (sidecarRotation, sidecarRotationHeal): every
 // other stream of the wrap-up PR included, so removing this one stream must
 // give it back.
-const scheduleGoldenBeforeSidecarRotationFaults = "8d58c145f865159b9442f6fbc8b67a95572bb3241d652cab03d0c7afb369e456"
+const scheduleGoldenBeforeSidecarRotationFaults = "050d647ccfd89af1dd9c8ea424ab1f516f557ffa25a89cb34ac9290529c4b6b2"
 
 // The long rotations come from a PRNG stream of their own: with them taken
 // out, every seed's schedule is what it was before they existed.

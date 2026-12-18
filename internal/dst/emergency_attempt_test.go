@@ -27,7 +27,8 @@ const scheduleGoldenBeforeAttemptFaults = "38926dbd8978f7d657008ba00d5107da8608a
 func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 	h := sha256.New()
 	counts := map[OpKind]int{}
-	deaths, both, reordered, isolated := 0, 0, 0, 0
+	deaths, both, reordered, isolated, shorter := 0, 0, 0, 0, 0
+	cuts := map[HoldCut]int{}
 	for seed := uint64(1); seed <= 2000; seed++ {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
@@ -54,13 +55,20 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 					deaths++
 				}
 			case OpHoldClear:
-				short := op.N >= 0 && op.N <= 4 && op.Down == 0
-				long := op.Fenced && op.N >= 30 && op.N <= 79 && op.Down == op.N
+				short := op.N >= 0 && op.N <= 4 && op.Down == 0 && op.Cut == holdCutSite
+				// Review 4, opus verify F2: a long hold's cut is drawn
+				// apart from its stall (Down <= N), and is the whole site,
+				// the sidecar's path to the operator, or the sidecar.
+				long := op.Fenced && op.N >= 30 && op.N <= 79 && op.Down >= 1 && op.Down <= op.N && op.Cut < holdCuts
 				if op.At < tr.WarmupPolls || op.At >= early || op.K < 0 || op.K > 1 || !(short || long) || op.Site != "" {
 					t.Fatalf("seed %d: held clear outside its shape: %s", seed, op)
 				}
 				if long {
 					isolated++
+					cuts[op.Cut]++
+					if op.Down < op.N {
+						shorter++
+					}
 				}
 			case OpDelayAttemptStore:
 				if op.At < tr.WarmupPolls || op.At >= early || op.K < 0 || op.K > 2 || op.N < 1 || op.N > 6 || op.Site != "" {
@@ -80,9 +88,11 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 	if counts[OpDenyAttemptStore] < 560 || counts[OpDenyAttemptStore] > 760 || both < counts[OpDenyAttemptStore]/5 ||
 		counts[OpLoseClearAnswer] < 560 || counts[OpLoseClearAnswer] > 760 || deaths < counts[OpLoseClearAnswer]/4 ||
 		counts[OpHoldClear] < 400 || counts[OpHoldClear] > 600 || isolated < counts[OpHoldClear]/10 || isolated > counts[OpHoldClear]/4 ||
-		counts[OpDelayAttemptStore] < 400 || counts[OpDelayAttemptStore] > 600 || reordered < counts[OpDelayAttemptStore]/3 {
-		t.Fatalf("attempt faults over 2000 seeds: %v (%d denials of both stores, %d lost answers with a death, %d reordered delays, %d long held clears with an isolated site); want about one trial in three, three, four and four, and one held clear in six long",
-			counts, both, deaths, reordered, isolated)
+		counts[OpDelayAttemptStore] < 400 || counts[OpDelayAttemptStore] > 600 || reordered < counts[OpDelayAttemptStore]/3 ||
+		shorter < isolated/4 || shorter > isolated*3/4 ||
+		cuts[holdCutSite] < isolated/6 || cuts[holdCutSidecarOperator] < isolated/6 || cuts[holdCutSidecarStopped] < isolated/6 {
+		t.Fatalf("attempt faults over 2000 seeds: %v (%d denials of both stores, %d lost answers with a death, %d reordered delays, %d long held clears, %d cut shorter than the stall, cuts %v); want about one trial in three, three, four and four, one held clear in six long, half of those cut shorter, and a third of each cut",
+			counts, both, deaths, reordered, isolated, shorter, cuts)
 	}
 }
 
@@ -812,20 +822,15 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 		}
 	})
 	// Review 3, codex verify F9: the exemptions other than the label are
-	// read when the grant lands. An external write on alpha after the
-	// grant (with alpha's demotion published before it) would make
-	// overriddenDemotion excuse alpha if read at judgement; the poll-40
-	// violation must stand.
+	// read as of the grant. An external write on alpha after the grant
+	// (with alpha's demotion published before it) excuses nothing: the
+	// poll-40 violation must stand.
 	t.Run("an external write after the grant excuses nothing", func(t *testing.T) {
 		r := &trialRunner{}
 		s := r.attemptStore()
 		s.unread = []*unreadArm{{id: "attempt-1", site: "beta", poll: 40}}
-		r.noteDemoted("alpha", 30)
+		r.noteDemoted("alpha", 30, 5)
 		r.checkGrants(40, []GrantRecord{late()})
-		r.noteExternalWrites(41, []Event{{Kind: EvRogueWritable, Site: "alpha"}})
-		if !r.overriddenDemotion("alpha") {
-			t.Fatal("fixture: the later external write does not lift alpha's demotion")
-		}
 		s.unread = nil
 		r.judgeDeferredGrants(false)
 		if len(r.violations) != 1 || r.violations[0].Invariant != "TwoWritersAtGrant" || r.violations[0].Poll != 40 {
@@ -836,12 +841,14 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 		r := &trialRunner{}
 		s := r.attemptStore()
 		s.unread = []*unreadArm{{id: "attempt-1", site: "beta", poll: 40}}
-		r.noteDemoted("alpha", 30)
-		r.noteExternalWrites(35, []Event{{Kind: EvRogueWritable, Site: "alpha"}})
-		r.checkGrants(40, []GrantRecord{late()})
-		// A later grant of the operator's on alpha would end the
-		// exemption if read at judgement.
+		r.noteDemoted("alpha", 30, 5)
+		g := late()
+		g.External = map[string]WritableStart{"alpha": {Seq: 8, Poll: 35, External: true, Kind: EvRogueWritable}}
+		r.checkGrants(40, []GrantRecord{g})
+		// A later grant of the operator's on alpha, and a later demotion
+		// of it, are no part of the poll-40 grant.
 		r.checkGrants(41, []GrantRecord{{Poll: 41, Seq: 17, Site: "alpha", Kind: EvSetRO, Actor: ActorTM}})
+		r.noteDemoted("alpha", 41, 18)
 		s.unread = nil
 		r.judgeDeferredGrants(false)
 		for _, v := range r.violations {
@@ -869,4 +876,196 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 func unextended(tr Trial) Trial {
 	tr.Polls = tr.HealAt + settlePolls(tr.CooldownSec)
 	return tr
+}
+
+// Review 4, codex verify F8: an exemption of TwoWritersAtGrant is ordered
+// by event sequence against the grant, on the model's own records. alpha's
+// demotion is published (the operator's demotingMsg line) and beta is
+// granted writes while alpha is still writable from the operator's own
+// grant. An external read_only=0 on alpha later in the grant's own poll
+// (rogueAtYield) excused it when the exemption read the poll's events
+// after the fact; it must not, whether alpha was writable already (the
+// write begins no writable period) or was fenced and lifted again after
+// the grant. A lift between the demotion and the grant still excuses it.
+func TestCheckGrant_SamePollExternalWriteAfterTheGrant(t *testing.T) {
+	ctx := context.Background()
+	demote := func(r *trialRunner, p int) {
+		notes := &legacyGrantNotes{seqNow: r.cluster.SeqNow}
+		r.legacyNotes = notes
+		r.cluster.BeginPoll(p)
+		slog.New(&legacyGrantTap{inner: slog.DiscardHandler, notes: notes}).Warn(demotingMsg, "oldPrimary", "alpha")
+		r.checkGrants(p, r.labelLegacyGrants(p, r.cluster.PollGrants()))
+	}
+	grantBeta := func(t *testing.T, r *trialRunner) {
+		t.Helper()
+		if err := r.cluster.NewChecker("beta").SetReadOnly(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	judge := func(r *trialRunner, p int) []Violation {
+		r.checkGrants(p, r.labelLegacyGrants(p, r.cluster.PollGrants()))
+		return violationsNamed(r.violations, "TwoWritersAtGrant")
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, r *trialRunner)
+		want int
+	}{
+		{"a write on a writable site after the grant", func(t *testing.T, r *trialRunner) {
+			grantBeta(t, r)
+			r.cluster.RogueWritable("alpha")
+		}, 1},
+		{"a fence and a lift after the grant", func(t *testing.T, r *trialRunner) {
+			grantBeta(t, r)
+			r.cluster.RogueFence("alpha")
+			r.cluster.RogueWritable("alpha")
+		}, 1},
+		{"a lift between the demotion and the grant", func(t *testing.T, r *trialRunner) {
+			r.cluster.RogueFence("alpha")
+			r.cluster.RogueWritable("alpha")
+			r.cluster.NoteWritableEvidence("alpha") // heard: unseenExternalWriter does not apply
+			grantBeta(t, r)
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := handRunner(t, false)
+			demote(r, 30)
+			r.cluster.BeginPoll(40)
+			tc.run(t, r)
+			if got := judge(r, 40); len(got) != tc.want {
+				t.Fatalf("TwoWritersAtGrant %d, want %d: %v", len(got), tc.want, got)
+			}
+		})
+	}
+}
+
+// Review 4, codex verify F9: a held clear's cut holds link causes of its
+// own. An ordinary partition that heals while the isolation stands does
+// not reconnect the site, and the isolation's end does not heal an
+// ordinary partition that still stands, on the operator link, on both
+// directions of a pair link and on a one-way cut; the sidecar cuts stand
+// apart from a ghost's sidecar cut; heal-all ends them all.
+func TestIsolation_HoldsLinkCausesOfItsOwn(t *testing.T) {
+	setup := func(t *testing.T, cut HoldCut) *trialRunner {
+		r := handRunner(t, false)
+		r.trial.HealAt = 100
+		r.cluster.BeginPoll(10)
+		r.isolateSite("beta", Op{Kind: OpHoldClear, Down: 20, Cut: cut}) // polls 11 to 30
+		return r
+	}
+	opDown := func(r *trialRunner) bool {
+		r.cluster.mu.Lock()
+		defer r.cluster.mu.Unlock()
+		return r.cluster.opLinkDown["beta"]
+	}
+	pairDown := func(r *trialRunner) (bool, bool) {
+		return r.cluster.linkDown("alpha", "beta"), r.cluster.linkDown("beta", "alpha")
+	}
+	at := func(r *trialRunner, p int, ops ...Op) {
+		r.cluster.BeginPoll(p)
+		for _, op := range ops {
+			r.applyOp(op, p)
+		}
+		r.driveIsolations(p)
+	}
+	part := []Op{{Kind: OpPartOpSite, Site: "beta"}, {Kind: OpPartPair, Site: "alpha", Peer: "beta"}}
+	heal := []Op{{Kind: OpHealOpSite, Site: "beta"}, {Kind: OpHealPair, Site: "alpha", Peer: "beta"}}
+
+	t.Run("an ordinary heal inside the isolation", func(t *testing.T) {
+		r := setup(t, holdCutSite)
+		at(r, 11)
+		at(r, 15, part...)
+		at(r, 20, heal...)
+		if ab, ba := pairDown(r); !opDown(r) || !ab || !ba {
+			t.Fatalf("p020: operator link down %v, alpha→beta %v, beta→alpha %v: an ordinary heal ended the isolation", opDown(r), ab, ba)
+		}
+		at(r, 31)
+		if ab, ba := pairDown(r); opDown(r) || ab || ba {
+			t.Fatalf("p031: operator link down %v, alpha→beta %v, beta→alpha %v after both ended", opDown(r), ab, ba)
+		}
+	})
+	t.Run("the isolation ends inside an ordinary partition", func(t *testing.T) {
+		r := setup(t, holdCutSite)
+		at(r, 11)
+		at(r, 15, part...)
+		at(r, 31)
+		if ab, ba := pairDown(r); !opDown(r) || !ab || !ba {
+			t.Fatalf("p031: operator link down %v, alpha→beta %v, beta→alpha %v: the isolation's end healed an ordinary partition", opDown(r), ab, ba)
+		}
+		at(r, 35, heal...)
+		if ab, ba := pairDown(r); opDown(r) || ab || ba {
+			t.Fatalf("p035: operator link down %v, alpha→beta %v, beta→alpha %v after both ended", opDown(r), ab, ba)
+		}
+	})
+	t.Run("a one-way cut in both orders", func(t *testing.T) {
+		r := setup(t, holdCutSite)
+		at(r, 11)
+		at(r, 12, Op{Kind: OpPartOneWay, Site: "alpha", Peer: "beta"})
+		at(r, 13, Op{Kind: OpHealOneWay, Site: "alpha", Peer: "beta"})
+		if !r.cluster.linkDown("alpha", "beta") {
+			t.Fatal("p013: a one-way heal ended the isolation's cut of alpha→beta")
+		}
+		at(r, 25, Op{Kind: OpPartOneWay, Site: "alpha", Peer: "beta"})
+		at(r, 31)
+		if !r.cluster.linkDown("alpha", "beta") || r.cluster.linkDown("beta", "alpha") {
+			t.Fatalf("p031: alpha→beta %v (want the one-way cut to stand), beta→alpha %v (want healed)",
+				r.cluster.linkDown("alpha", "beta"), r.cluster.linkDown("beta", "alpha"))
+		}
+	})
+	t.Run("heal-all ends both", func(t *testing.T) {
+		r := setup(t, holdCutSite)
+		at(r, 11)
+		at(r, 15, part...)
+		r.healAll()
+		if ab, ba := pairDown(r); opDown(r) || ab || ba || len(r.isolations) != 0 {
+			t.Fatalf("after heal-all: operator link down %v, alpha→beta %v, beta→alpha %v, isolations %v", opDown(r), ab, ba, r.isolations)
+		}
+	})
+	t.Run("the sidecar's operator cut stands apart from a ghost's", func(t *testing.T) {
+		reach := func(r *trialRunner) bool { return (&simTransport{r: r, from: "beta"}).operatorReachable() }
+		for _, ghostFirst := range []bool{false, true} {
+			r := setup(t, holdCutSidecarOperator)
+			if ghostFirst {
+				r.setSidecarOperatorCut("beta", true)
+			}
+			at(r, 11)
+			if opDown(r) || reach(r) {
+				t.Fatalf("p011: operator link down %v (want up: only the sidecar is cut), sidecar reaches the operator %v", opDown(r), reach(r))
+			}
+			if !ghostFirst {
+				r.setSidecarOperatorCut("beta", true)
+			}
+			r.setSidecarOperatorCut("beta", false)
+			if reach(r) {
+				t.Fatalf("ghostFirst=%v: the ghost's heal ended the held clear's sidecar cut", ghostFirst)
+			}
+			r.setSidecarOperatorCut("beta", true)
+			at(r, 31)
+			if reach(r) {
+				t.Fatalf("ghostFirst=%v: the held clear's sidecar cut ended the ghost's", ghostFirst)
+			}
+			r.setSidecarOperatorCut("beta", false)
+			if !reach(r) {
+				t.Fatalf("ghostFirst=%v: the sidecar is still cut after both ended", ghostFirst)
+			}
+		}
+	})
+	t.Run("a stopped sidecar answers nothing and restarts as a new container", func(t *testing.T) {
+		r := setup(t, holdCutSidecarStopped)
+		ctx := context.Background()
+		before := r.sidecarFor("beta")
+		at(r, 11)
+		r.tickSidecars(ctx)
+		if r.sidecarFor("beta") != nil || (&simTransport{r: r, from: "alpha"}).peerReachable("beta") {
+			t.Fatal("p011: beta's stopped sidecar still runs or answers its peer")
+		}
+		if opDown(r) || r.cluster.linkDown("alpha", "beta") || r.cluster.SiteCrashed("beta") {
+			t.Fatal("p011: a stopped sidecar cut beta's MySQL off, or crashed it")
+		}
+		at(r, 31)
+		r.tickSidecars(ctx)
+		if sc := r.sidecarFor("beta"); sc == nil || sc == before || !(&simTransport{r: r, from: "alpha"}).peerReachable("beta") {
+			t.Fatal("p031: beta's sidecar did not start again as a new container")
+		}
+	})
 }

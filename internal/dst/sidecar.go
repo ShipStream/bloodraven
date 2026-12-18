@@ -131,8 +131,10 @@ func (r *trialRunner) tickSidecars(ctx context.Context) {
 	for offset := 0; offset < n; offset++ {
 		i := (start + offset) % n
 		name := r.trial.SiteNames[i]
-		if r.cluster.PodDown(name) {
-			// Mark it for reconstruction on return.
+		if r.cluster.PodDown(name) || r.sidecarStopped(name) {
+			// Mark it for reconstruction on return: a pod that is down,
+			// or a sidecar container that stopped while mysqld runs on
+			// (holdCutSidecarStopped) and starts again as a new one.
 			r.sidecars[i] = nil
 			continue
 		}
@@ -550,9 +552,11 @@ func (t *simTransport) modelError(err error) error {
 // partition cuts both. A dead operator process answers nothing — which is
 // the whole point of running these actors alongside mid-Execute crashes.
 func (t *simTransport) operatorReachable() bool {
-	if t.r.sidecarOpCut[t.from] {
+	if t.r.sidecarOpCut[t.from] || t.r.isolatedBy(t.from, holdCutSidecarOperator) {
 		// Only the sidecar's path to the operator is cut (a RelayRenewed
-		// ghost's asymmetric phase, pod_faults.go).
+		// ghost's asymmetric phase, pod_faults.go, or a held clear's
+		// sidecar cut, emergency_attempt.go): two causes of their own,
+		// so the end of one does not end the other.
 		return false
 	}
 	c := t.r.cluster
@@ -563,8 +567,12 @@ func (t *simTransport) operatorReachable() bool {
 }
 
 // peerReachable: sidecar-to-sidecar traffic follows the same directed
-// site-to-site link replication does (from → peer).
+// site-to-site link replication does (from → peer). A peer whose sidecar
+// container is stopped (holdCutSidecarStopped) answers nothing.
 func (t *simTransport) peerReachable(peer string) bool {
+	if t.r.sidecarStopped(peer) {
+		return false
+	}
 	c := t.r.cluster
 	c.mu.Lock()
 	defer c.mu.Unlock()

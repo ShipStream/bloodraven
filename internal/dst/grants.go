@@ -225,6 +225,9 @@ func (c *Cluster) noteGrantLocked(s *siteData, kind EventKind, actor Actor, wasW
 type WritableStart struct {
 	Seq, Poll int
 	External  bool
+	// Kind is the event that began it (EvRogueWritable, EvRecoverSite)
+	// when External.
+	Kind EventKind
 }
 
 // noteWritableEvidenceLocked records that the operator process learned
@@ -243,7 +246,7 @@ func (c *Cluster) noteWritableEvidenceLocked(site string) {
 // noteWritableStartLocked records that e made site writable; external: an
 // external write did. Callers hold c.mu.
 func (c *Cluster) noteWritableStartLocked(site string, e Event, external bool) {
-	c.writableStartLocked(site, WritableStart{Seq: e.Seq, Poll: e.Poll, External: external})
+	c.writableStartLocked(site, WritableStart{Seq: e.Seq, Poll: e.Poll, External: external, Kind: e.Kind})
 }
 
 func (c *Cluster) writableStartLocked(site string, start WritableStart) {
@@ -325,6 +328,9 @@ type legacyGrantNote struct {
 	oldPrimaries                []string
 	// demoting: a demotingMsg line (oldPrimary is the member added).
 	demoting bool
+	// seq is the cluster's SeqNow when the line was logged (0 without a
+	// cluster): the events before it have a lower Seq.
+	seq int
 }
 
 // demotingMsg is the operator's WARN line when it adds a member to its
@@ -360,6 +366,10 @@ type legacyGrantNotes struct {
 	// an unread grant (armUnreadAttempts, emergency_attempt.go).
 	wantResolutions atomic.Bool
 	resolutions     []attemptResolution
+	// seqNow stamps a demotingMsg line with the cluster's event sequence
+	// (Cluster.SeqNow), so a demotion is ordered against the events of
+	// its own poll (overriddenDemotion); nil leaves it 0.
+	seqNow func() int
 }
 
 func (n *legacyGrantNotes) add(note legacyGrantNote) {
@@ -413,6 +423,9 @@ func (h *legacyGrantTap) Handle(ctx context.Context, rec slog.Record) error {
 	}
 	if rec.Message == demotingMsg {
 		note := legacyGrantNote{demoting: true}
+		if h.notes.seqNow != nil {
+			note.seq = h.notes.seqNow()
+		}
 		rec.Attrs(func(a slog.Attr) bool {
 			if a.Key == "oldPrimary" {
 				note.oldPrimary = a.Value.String()
@@ -473,7 +486,7 @@ func (r *trialRunner) labelLegacyGrants(p int, grants []GrantRecord) []GrantReco
 	logged := map[string]bool{}
 	for _, n := range notes {
 		if n.demoting {
-			r.noteDemoted(n.oldPrimary, p)
+			r.noteDemoted(n.oldPrimary, p, n.seq)
 			continue
 		}
 		if !n.initiating {
@@ -554,51 +567,60 @@ func (g GrantRecord) exemptWriter(w string) bool {
 	return ok
 }
 
+// demotion is one publication of a site's demotion: the poll and the
+// cluster's event sequence (SeqNow) when the operator logged it.
+type demotion struct{ poll, seq int }
+
 // noteDemoted records that the operator published a demotion of site at
-// poll p (its demotingMsg line).
-func (r *trialRunner) noteDemoted(site string, p int) {
-	if r.demotedAt == nil {
-		r.demotedAt = make(map[string]int)
+// poll p, at event sequence seq (its demotingMsg line).
+func (r *trialRunner) noteDemoted(site string, p, seq int) {
+	if r.demotions == nil {
+		r.demotions = make(map[string][]demotion)
 	}
-	r.demotedAt[site] = p
+	r.demotions[site] = append(r.demotions[site], demotion{poll: p, seq: seq})
 }
 
-// noteExternalWrites records this poll's external writes (rogueWritable)
-// and the operator's grants per site, for overriddenDemotion.
-func (r *trialRunner) noteExternalWrites(p int, events []Event) {
-	for _, e := range events {
-		if e.Kind == EvRogueWritable {
-			if r.externalWriteAt == nil {
-				r.externalWriteAt = make(map[string]int)
-			}
-			r.externalWriteAt[e.Site] = p
+// lastDemotionBefore returns the latest demotion of site published before
+// the event with sequence seq (a demotion logged at SeqNow d precedes the
+// events whose Seq is d or higher).
+func (r *trialRunner) lastDemotionBefore(site string, seq int) (demotion, bool) {
+	ds := r.demotions[site]
+	for i := len(ds) - 1; i >= 0; i-- {
+		if ds[i].seq <= seq {
+			return ds[i], true
 		}
 	}
+	return demotion{}, false
 }
 
-// overriddenDemotion reports whether writer w (a site) at a grant of poll
-// p is writable because something outside the operator lifted it after
-// the operator published its demotion: an external read_only=0 (a human's
-// SUPER write) at or after the poll the demotion was published, with no
-// grant of the operator's on it since. A human lift of a demoted old
-// primary overrides the operator: the sidecar takes a SUPER write that
-// made its MySQL writable for a lift and re-arms its lease
-// (FencingMonitor.rearm, by design), so neither the gate nor the sidecar
-// bounds it, and the gate's tolerance for a pod still writable within its
-// fence budget and slack can meet it. Application users hold no SUPER
-// (residual R1); this is the boundary of that residual, and it is not
-// judged. An external write before the demotion is still judged: the
-// site is a suspect then, and its writable observation reopens its proof.
-func (r *trialRunner) overriddenDemotion(w string) bool {
-	d, demoted := r.demotedAt[w]
-	x, written := r.externalWriteAt[w]
-	if !demoted || !written || x < d {
+// overriddenDemotion reports whether writer w (a site) at grant g is
+// writable because something outside the operator lifted it after the
+// operator published its demotion: w's writable period at the grant began
+// with an external read_only=0 (rogueWritable, a human's SUPER write;
+// g.External, so no grant of the operator's on w since), and the last
+// demotion of w the operator published before the grant was published
+// before that write. A human lift of a demoted old primary overrides the
+// operator: the sidecar takes a SUPER write that made its MySQL writable
+// for a lift and re-arms its lease (FencingMonitor.rearm, by design), so
+// neither the gate nor the sidecar bounds it, and the gate's tolerance
+// for a pod still writable within its fence budget and slack can meet
+// it. Application users hold no SUPER (residual R1); this is the boundary
+// of that residual, and it is not judged. An external write before the
+// demotion is still judged: the site is a suspect then, and its writable
+// observation reopens its proof.
+//
+// Everything it reads is ordered by event sequence against the grant
+// (review 4, codex verify F9): an external write later in the grant's own
+// poll, or one on a site that was writable already (which begins no
+// writable period, so g.External does not hold it), excuses nothing, and
+// neither does a demotion published after the grant.
+func (r *trialRunner) overriddenDemotion(g GrantRecord, w string) bool {
+	start, ok := g.External[w]
+	if !ok || start.Kind != EvRogueWritable || start.Seq >= g.Seq {
 		return false
 	}
-	if g, ok := r.lastGrantPoll[w]; ok && g >= x {
-		return false
-	}
-	return true
+	d, demoted := r.lastDemotionBefore(w, g.Seq)
+	return demoted && d.seq <= start.Seq
 }
 
 // unseenExternalWriter reports whether writer w (a site) at grant g is
@@ -619,9 +641,9 @@ func (r *trialRunner) overriddenDemotion(w string) bool {
 //     abort, the planned rollback and the re-assert now check it right
 //     before the grant, write_grant_evidence.go);
 //   - the operator did not publish a demotion of w at or after that
-//     write's poll: a demoted site is a suspect whose fence the gate must
-//     prove whatever made it writable, and an external lift after its
-//     publication is overriddenDemotion's.
+//     write's poll and before the grant: a demoted site is a suspect
+//     whose fence the gate must prove whatever made it writable, and an
+//     external lift after its publication is overriddenDemotion's.
 //
 // What it covers is a site an external writer opened after the
 // operator's last look at it: at a yield inside the grant's own sequence
@@ -640,7 +662,7 @@ func (r *trialRunner) unseenExternalWriter(g GrantRecord, w string) bool {
 	if seq, seen := g.Evidence[w]; seen && seq > start.Seq {
 		return false
 	}
-	if d, demoted := r.demotedAt[w]; demoted && d >= start.Poll {
+	if d, demoted := r.lastDemotionBefore(w, g.Seq); demoted && d.poll >= start.Poll {
 		return false
 	}
 	return true
@@ -703,7 +725,7 @@ func (r *trialRunner) labelDeferredGrant(site string, seq int, path string, lega
 func (r *trialRunner) unexcusedWriters(g GrantRecord) []string {
 	var writers []string
 	for _, w := range g.writersAtGrant() {
-		if !r.overriddenDemotion(w) && !r.unseenExternalWriter(g, w) {
+		if !r.overriddenDemotion(g, w) && !r.unseenExternalWriter(g, w) {
 			writers = append(writers, w)
 		}
 	}

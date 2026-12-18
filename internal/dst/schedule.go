@@ -143,8 +143,14 @@ type Op struct {
 	PreApply bool
 	// Down (OpCrashOperatorMid) is how many polls the operator stays dead
 	// before its replacement starts; for OpHoldClear, how many polls the
-	// held clear's site is cut off whole from the next poll.
+	// held clear's site loses what Cut names, from the next poll.
 	Down int
+	// Cut (OpHoldClear with Down) is what the held clear's site loses:
+	// holdCutSite (the zero value) cuts it off whole, from the operator
+	// and from every peer; holdCutSidecarOperator cuts only its sidecar's
+	// path to the operator; holdCutSidecarStopped stops its sidecar
+	// container while mysqld runs on and answers the operator.
+	Cut HoldCut
 	// K is the second count of an actor-stream op: the late-commit delay
 	// (OpPFWriteLate), the yield countdown (OpRestartPromotedTarget), or
 	// the regress depth (OpReplacePod).
@@ -176,6 +182,9 @@ func (o Op) String() string {
 	}
 	if o.Kind == OpHoldClear && o.Down > 0 {
 		s += fmt.Sprintf(" isolate=%d", o.Down)
+		if o.Cut != holdCutSite {
+			s += " cut=" + o.Cut.String()
+		}
 	}
 	if o.Kind == OpTerminatePod || o.Kind == OpGhostPod || o.Kind == OpBootReplacement {
 		s += fmt.Sprintf(" bootFenced=%v", o.Fenced)

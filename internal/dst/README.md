@@ -103,13 +103,18 @@ dimension rather than one per statement.
    (`terminatePod` with its `bootReplacementPod`, and `ghostPod`) from a
    fifth (`podFaults`, `TestGenerateTrial_PodFaultsOnlyAdd`; see
    [Pod faults](#pod-faults-389)). Execution consumes no randomness after
-   generation. Three faults cut a site off from the operator: an ordinary
-   partition (`partitionOperatorSite`/`healOperatorSite`), a silent witness
-   and a long master key rotation with `K=1`
-   (`sidecarRotation`/`sidecarRotationHeal`). Each is a cause of its own:
+   generation. Four faults cut a site off from the operator: an ordinary
+   partition (`partitionOperatorSite`/`healOperatorSite`), a silent witness,
+   a long master key rotation with `K=1`
+   (`sidecarRotation`/`sidecarRotationHeal`) and a held clear's whole-site
+   cut (`holdClear` with `isolate`). Each is a cause of its own:
    the link is down while any cause holds, and a heal releases only its
    own, so overlapping faults never end each other's cut
-   (`TestSidecarRotation_HealReleasesOnlyItsOwnPartition`).
+   (`TestSidecarRotation_HealReleasesOnlyItsOwnPartition`). The directed
+   site-to-site links work the same way: the ordinary pair and one-way
+   partitions are one cause, the held clear's cut another, and the
+   sidecar's own cut from the operator (a ghost's, a held clear's) is kept
+   per fault too (`TestIsolation_HoldsLinkCausesOfItsOwn`).
 2. The harness builds a production `TopologyManager` via
    `NewTopologyManagerWithClock` with a `FakeClock`, the simulated
    `mysql.Checker`s, DNS updater/reader, tainter, and out-of-band anti-flap
@@ -1037,7 +1042,12 @@ Per poll:
   PromoteWhileObservedWritable and DualWritableUnresolved judge. Nor is a
   site that an external `read_only=0` (`rogueWritable`, a human's `SUPER`
   write) lifted after the operator published its demotion, with no grant
-  of the operator's on it since (`overriddenDemotion`): a human lift of a
+  of the operator's on it since (`overriddenDemotion`). Both are read from
+  the grant's own record and ordered by event sequence: the lift must have
+  begun the writer's writable period before the grant, and the last
+  demotion published before the grant must precede the lift, so a write
+  later in the grant's own poll, or one on a site that was writable
+  already, excuses nothing (review 4, codex verify F8). A human lift of a
   demoted old primary overrides the operator, its sidecar takes the
   `SUPER` write for a lift and re-arms its lease (by design), and nothing
   bounds it; the gate's tolerance for a pod still writable inside its
@@ -1334,11 +1344,20 @@ ops, and `scheduleGolden` moved with it):
   drops it. An evaluated hold (`evaluated=true`) is a clear the server
   computed before its deadline: it still installs when released, and only
   ending its session first (or a restart) stops it. One evaluated hold in
-  three stalls for 30 to 79 polls, past every lease bound, with its site
-  cut off from the operator and every peer for as long, until heal-all at
-  the latest (`isolate`, `fault.siteIsolated`). Such a trial runs its
-  settle after the latest release (heal-all plus N), so its end state is
-  judged with the clear released.
+  three stalls for 30 to 79 polls, past every lease bound, and its site
+  loses something for `isolate` polls from the next one, until heal-all at
+  the latest (`fault.siteIsolated`, `fault.siteIsolationEnded`): in a third
+  of them the site is cut off whole, from the operator and every peer; in
+  a third (`cut=sidecarOperator`) only its sidecar's path to the operator
+  is cut; in a third (`cut=sidecarStopped`) its sidecar container is down
+  while mysqld runs on, answers the operator and its resolution's `KILL`
+  (which an evaluated clear outlives), and a new container starts when the
+  cut ends. In half of each the cut is shorter than the stall, so the
+  candidate or its sidecar is back while the clear is still pending
+  (review 4, opus verify F2). The last two are the shape of a long stall
+  on a candidate the operator reads whose sidecar cannot act. Such a trial
+  runs its settle after the latest release (heal-all plus N), so its end
+  state is judged with the clear released.
 
 Three invariants, checked every poll:
 

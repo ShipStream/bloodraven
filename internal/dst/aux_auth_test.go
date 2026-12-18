@@ -13,7 +13,7 @@ import (
 // authentication faults (authOutage, authHeal, forgeReports): every other
 // stream of the wrap-up PR included, so removing this one stream must give
 // it back.
-const scheduleGoldenBeforeAuxAuthFaults = "d708487419f0eb548be8c3a477cbed06e3d61d96ab1cc7cd429cda33d10b4fd8"
+const scheduleGoldenBeforeAuxAuthFaults = "f2de95fe777958974fff135f4b115ed88dfff629fdfea94e6dffeaf3791127c0"
 
 // The authentication faults come from a PRNG stream of their own: with
 // them taken out, every seed's schedule is what it was before they
