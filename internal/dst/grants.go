@@ -601,11 +601,15 @@ func (r *trialRunner) lastDemotionBefore(site string, seq int) (demotion, bool) 
 // demotion of w the operator published before the grant was published
 // before that write. A human lift of a demoted old primary overrides the
 // operator: the sidecar takes a SUPER write that made its MySQL writable
-// for a lift and re-arms its lease (FencingMonitor.rearm, by design), so
-// neither the gate nor the sidecar bounds it, and the gate's tolerance
-// for a pod still writable within its fence budget and slack can meet
-// it. Application users hold no SUPER (residual R1); this is the boundary
-// of that residual, and it is not judged. An external write before the
+// for a lift, drops its view and any fence it owed (FencingMonitor.rearm,
+// by design) and asks the operator again before it fences
+// (recheckOperatorAfterLift). The re-arm renews no lease since fix round
+// 5 (codex F1): the lease runs from the operator's latest answer, never
+// from the lift. But the human can lift again after every fence, so
+// neither the gate nor the sidecar bounds the writes, and the gate's
+// tolerance for a pod still writable within its fence budget and slack
+// can meet them. Application users hold no SUPER (residual R1); this is
+// the boundary of that residual, and it is not judged. An external write before the
 // demotion is still judged: the site is a suspect then, and its writable
 // observation reopens its proof.
 //
