@@ -14,7 +14,10 @@ import (
 // 1..2000. The actors draw from a stream of their own (§15.1, D18); this
 // pins that adding them, or any later actor-stream change, leaves every
 // existing seed's fault schedule byte-identical. A deliberate change to the
-// fault generator updates it knowingly. It last changed when the wrap-up
+// fault generator updates it knowingly. It last changed when a trial with
+// such a long held clear was made to run its settle after the clear's
+// latest release (Polls; the OnlyAdd tests compare the schedule at its
+// unextended length); before that, when the wrap-up
 // PR's third fix round let an evaluated held clear stall past every lease
 // bound with its site cut off whole (holdClear's isolate, drawn last in
 // the attempt marker stream); before that, when the second fix round let a
@@ -33,7 +36,7 @@ import (
 // were added. Like the own-loss evidence faults, the binary log rotation
 // faults and the data-directory regress before them, they come from a
 // stream of their own and only add ops, which the OnlyAdd tests pin.
-const scheduleGolden = "037a0bb8569cf693119591ac41cfebfd493a95b963c3fec1b93bcc4ce09c76ce"
+const scheduleGolden = "056aee431cbd0d04eafa64bc3a42b9e312a8ba1dd431c21af72852e12cb07b04"
 
 // scheduleGoldenBeforeFlushFaults is the same hash at the commit before the
 // planned-failover actors and the rotation faults existed. The rotation
@@ -91,7 +94,7 @@ func TestGenerateTrial_FlushFaultsOnlyAdd(t *testing.T) {
 			kept = append(kept, op)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeFlushFaults {
 		t.Fatalf("the rotation faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeFlushFaults)

@@ -51,7 +51,7 @@ func TestGenerateTrial_AuxAuthFaultsOnlyAdd(t *testing.T) {
 			kept = append(kept, op)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeAuxAuthFaults {
 		t.Fatalf("the authentication faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeAuxAuthFaults)
