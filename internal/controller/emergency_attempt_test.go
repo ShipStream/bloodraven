@@ -460,6 +460,16 @@ func TestEmergencyAttemptResolve_DivergedStaysUnresolved(t *testing.T) {
 	if !eatHasEvent(f.events(), v1beta1.EventFailoverAttemptDiverged) {
 		t.Error("no FailoverAttemptDiverged Event")
 	}
+	// Every later poll finds it diverged again: the Event (and the ERROR
+	// line) are not repeated on each of them.
+	for i := 0; i < 3; i++ {
+		if got := f.resolve(t); got != attemptUnresolved {
+			t.Fatalf("outcome %q, want unresolved", got)
+		}
+	}
+	if eatHasEvent(f.events(), v1beta1.EventFailoverAttemptDiverged) {
+		t.Error("FailoverAttemptDiverged repeated on every poll")
+	}
 }
 
 func TestEmergencyAttemptResolve_UnknownWatermarkLandedWithoutOne(t *testing.T) {

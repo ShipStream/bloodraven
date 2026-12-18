@@ -131,3 +131,25 @@ func TestAttemptRecloneExit_AnotherUnresolvedAttemptKeepsTheHold(t *testing.T) {
 		t.Fatalf("clones %v", *clones)
 	}
 }
+
+// DST seed 408074: a supersedable attempt does not keep the re-assert from
+// lifting another site (the re-assert reads its candidate like any peer),
+// and blocks it again once a resolution cannot reach the candidate.
+func TestAttemptRecloneExit_SupersedableAttemptDoesNotBlockTheLift(t *testing.T) {
+	f, _ := rxFixture(t)
+	if got := f.tm.attemptBlocksLift("dc1"); got != "" {
+		t.Fatalf("attemptBlocksLift(dc1) = %q for a supersedable attempt, want none", got)
+	}
+	if f.tm.attemptHold() == "" {
+		t.Fatal("the supersedable attempt no longer holds the candidate's remedies")
+	}
+	f.dc2.mu.Lock()
+	f.dc2.pinErr = errors.New("connection refused")
+	f.dc2.mu.Unlock()
+	if got := f.resolve(t); got != attemptUnresolved {
+		t.Fatalf("outcome %q, want unresolved", got)
+	}
+	if got := f.tm.attemptBlocksLift("dc1"); got != "dc2" {
+		t.Fatalf("attemptBlocksLift(dc1) = %q with the candidate unreachable, want dc2", got)
+	}
+}

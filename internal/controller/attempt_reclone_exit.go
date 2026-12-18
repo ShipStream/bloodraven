@@ -11,14 +11,18 @@ import (
 // session is ended and whose data alone leaves the outcome open (a GTID
 // set that diverged from the watermark) is never resolved automatically:
 // no read the operator can make settles which set is authoritative. It
-// holds every topology decision, and it keeps the old primary demoted, so
-// the group has no writer until a person decides. The decision has one
-// form: an administrator's reclone of the candidate (kubectl bloodraven
-// reclone), which discards the candidate's data. That one reclone runs
-// past the hold (attemptRecloneExitLocked); the clone gives the candidate
-// a new server_uuid, the next resolution ends the attempt as superseded,
-// and the re-assert lifts the old primary. An automatic reclone, a
-// restore queue's and every other remedy stay held.
+// holds every topology decision (attemptHold). It does not keep the old
+// primary demoted (attemptBlocksLift, DST seed 408074): no clear of the
+// attempt can apply any more, and the re-assert reads the candidate like
+// any peer, so it lifts the old primary only while the candidate answers
+// read-only and holds nothing the old primary lacks; a candidate that
+// holds more still needs a person. The decision has one form: an
+// administrator's reclone of the candidate (kubectl bloodraven reclone),
+// which discards the candidate's data. That one reclone runs past the
+// hold (attemptRecloneExitLocked); the clone gives the candidate a new
+// server_uuid, the next resolution ends the attempt as superseded, and
+// the hold ends. An automatic reclone, a restore queue's and every other
+// remedy stay held.
 
 // errNoRecloneExitDonor is recloneExitDonor's error when no site can give
 // the candidate its data.
@@ -102,4 +106,15 @@ func (tm *TopologyManager) recloneExitStill(recipient string) bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	return tm.attemptRecloneExitLocked(recipient)
+}
+
+// AttemptAwaitsRecloneForSim reports whether the only attempts holding the
+// group are supersedable ones whose candidate is site: the operator holds
+// site for an administrator's reclone and says so (FailoverAttemptDiverged,
+// FailoverAttemptUnresolved, bloodraven_failover_attempt_unresolved). The
+// simulation's convergence check counts such a site as reported.
+func (tm *TopologyManager) AttemptAwaitsRecloneForSim(site string) bool {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.attemptRecloneExitLocked(site)
 }

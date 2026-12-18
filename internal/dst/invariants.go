@@ -499,6 +499,13 @@ func (r *trialRunner) checkConvergedPeers(p SiteTruth, byName map[string]SiteTru
 		if r.reportedBlocked(name, t, p, final) {
 			continue
 		}
+		if r.tm != nil && r.tm.AttemptAwaitsRecloneForSim(name) {
+			// The site is the candidate of an emergency promotion attempt
+			// that only its data leaves open (its set diverged from the
+			// watermark after a restart on older data): the operator holds
+			// it for an administrator's reclone and reports that hold.
+			continue
+		}
 		if g, ok := r.lastGrantPoll[p.Name]; ok && endPoll-g < convergeSettlePolls {
 			// The final primary got its writes too late for the old
 			// primary's recovery (a reclone, the recovery's 30s

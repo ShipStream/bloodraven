@@ -592,17 +592,52 @@ func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
 
 // attemptBlocksLift returns an attempt candidate other than target whose
 // outcome is unproven ("<unknown>" when the markers could not be read):
-// the re-assert lifts no other site beside it.
+// the re-assert lifts no other site beside it. A supersedable attempt
+// does not block the lift (DST seed 408074): its latest resolution found
+// the attempt's session ended and the candidate read-only under the
+// attempt's server_uuid, so no clear of the attempt can apply any more,
+// and what the candidate holds now is read by the re-assert like any
+// peer's (it must answer read-only on a pinned session and hold nothing
+// the target lacks). Only the candidate's past is open, and no lift
+// changes that: holding the lift for the administrator's reclone of the
+// candidate would leave the group without a primary until then. The
+// candidate itself stays held (attemptHold), and the next resolution
+// that cannot reach it, or finds its session listed again, makes the
+// attempt block the lift once more.
 func (tm *TopologyManager) attemptBlocksLift(target string) string {
 	if tm.attemptsUnknown() {
 		return "<unknown>"
 	}
-	for _, a := range tm.possibleWriterAttempts() {
+	for _, a := range tm.liveWriterAttempts() {
 		if a.Candidate.Site != target {
 			return a.Candidate.Site
 		}
 	}
 	return ""
+}
+
+// liveWriterAttempts is possibleWriterAttempts without the supersedable
+// attempts, newest first: those whose candidate may still be made
+// writable by the attempt's clears or may be writable now unseen. A
+// supersedable attempt's latest resolution found its session ended and
+// the candidate read-only (attemptBlocksLift).
+func (tm *TopologyManager) liveWriterAttempts() []EmergencyAttempt {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	var out []EmergencyAttempt
+	for _, t := range tm.attempt.tracked {
+		if !t.possibleWriter() {
+			continue
+		}
+		t.mu.Lock()
+		a, supersedable := t.a, t.supersedable
+		t.mu.Unlock()
+		if !supersedable {
+			out = append(out, a)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return newerAttempt(out[i], out[j]) })
+	return out
 }
 
 // attemptClearsLiveUntil returns the latest time at which a clear of an
@@ -1417,12 +1452,15 @@ func (tm *TopologyManager) noteAttemptsUnknown(err error) {
 }
 
 // publishUnresolvedDemotions keeps the demotion of every unresolved
-// attempt's members published while its candidate may be writable.
+// attempt's members published while its candidate may be writable. A
+// supersedable attempt's candidate may not (liveWriterAttempts): its
+// members are not demoted for it, so the re-assert's lift of one of them
+// is not undone by the next poll (DST seed 408074).
 func (tm *TopologyManager) publishUnresolvedDemotions() {
 	if !tm.fenceGateEnabled() {
 		return
 	}
-	for _, a := range tm.possibleWriterAttempts() {
+	for _, a := range tm.liveWriterAttempts() {
 		if len(a.Members) > 0 {
 			tm.publishDemotion(a.Members, a.Candidate.Site)
 		}
@@ -1693,8 +1731,8 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	case have.Contains(want):
 		return tm.landedBehind(ctx, t, a, newer, "the candidate holds transactions past the watermark: it took writes and was fenced again")
 	default:
-		tm.diverged(a, raw, watermark)
-		return tm.unresolvedData(t, a, "the candidate's GTID set neither equals nor contains the attempt's watermark")
+		tm.diverged(t, a, raw, watermark)
+		return tm.unresolvedData(t, a, attemptDivergedReason)
 	}
 }
 
@@ -1965,15 +2003,28 @@ func (tm *TopologyManager) unresolvedData(t *trackedAttempt, a EmergencyAttempt,
 	return out
 }
 
+// attemptDivergedReason is the unresolved reason of an attempt whose
+// candidate's set diverged from its watermark.
+const attemptDivergedReason = "the candidate's GTID set neither equals nor contains the attempt's watermark"
+
 // diverged records an attempt whose candidate's set diverged from its
 // watermark. It is never resolved automatically: an administrator's
-// reclone of the candidate supersedes it (attemptRecloneExitLocked).
-func (tm *TopologyManager) diverged(a EmergencyAttempt, have, watermark string) {
-	tm.logger.Error("emergency promotion attempt unresolved",
+// reclone of the candidate supersedes it (attemptRecloneExitLocked). The
+// ERROR line and the FailoverAttemptDiverged Event are given when the
+// attempt turns diverged; each later poll that finds it so logs at DEBUG.
+func (tm *TopologyManager) diverged(t *trackedAttempt, a EmergencyAttempt, have, watermark string) {
+	t.mu.Lock()
+	repeat := t.unresolvedReason == attemptDivergedReason
+	t.mu.Unlock()
+	log := tm.logger.Error
+	if repeat {
+		log = tm.logger.Debug
+	}
+	log("emergency promotion attempt unresolved",
 		"attempt", a.ID, "candidate", a.Candidate.Site,
 		"reason", "the candidate's GTID set diverged from the attempt's watermark",
 		"gtidExecuted", truncateGtidHint(have), "watermark", truncateGtidHint(watermark))
-	if tm.attempt.recorder != nil && tm.attempt.object != nil {
+	if !repeat && tm.attempt.recorder != nil && tm.attempt.object != nil {
 		tm.attempt.recorder.Eventf(tm.attempt.object, corev1.EventTypeWarning, v1beta1.EventFailoverAttemptDiverged,
 			"emergency promotion attempt %s to %s: the candidate is read-only and its GTID set (%s) neither equals nor contains the recorded watermark (%s); "+
 				"it is not resolved automatically", a.ID, a.Candidate.Site, truncateGtidHint(have), truncateGtidHint(watermark))

@@ -1474,3 +1474,50 @@ func TestDSTRegression_HeldClearPastItsDeadlineGrantsNothing(t *testing.T) {
 		t.Fatal("the old primary lost its writes")
 	}
 }
+
+// DST seed 408074: an emergency promotion of dc2 left a prepared marker,
+// dc2 then restarted on an older data directory (its set lost part of the
+// watermark), and the recorded target dc1 came back fenced. The attempt is
+// never resolved automatically (only an administrator's reclone of dc2
+// supersedes it), but the attempt's session died with dc2's restart and
+// dc2 reads read-only holding nothing dc1 lacks: it cannot be the writer
+// the hold protects, so the re-assert lifts dc1 instead of leaving the
+// group without a primary until someone reclones dc2. dc2 itself stays
+// held, and the marker stays.
+func TestDSTRegression_DivergedAttemptLetsTheRecordedTargetBeReasserted(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	// Unidentified dc1: the re-assert's pod gate is not what this test is
+	// about.
+	dc1 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10"}
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-8", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	marker := controller.EmergencyAttempt{V: 1, ID: "attempt-408074", Phase: controller.AttemptPhasePrepared,
+		Candidate: controller.AttemptCandidate{Site: "dc2", Hostname: "mysql-dc2-a", ServerUUID: attemptUUIDdc2,
+			BootTime: dc2.boot - 600, ConnID: 7},
+		AttemptAt: clk.Now().Add(-time.Hour), Members: []string{"dc1"},
+		Watermark: "uuid1:1-10", WatermarkKnown: true, LeaderIdentity: "leader-a"}
+	ctx := context.Background()
+	if err := store.WriteAttempt(ctx, controller.AttemptStoreAnnotation, marker); err != nil {
+		t.Fatal(err)
+	}
+	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
+	b.SetLastFailover(clk.Now().Add(-2 * time.Hour))
+	b.SetLastFailoverTarget("dc1")
+	for i := 0; i < 90 && dc1.isReadOnly(); i++ {
+		b.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	if dc1.isReadOnly() {
+		t.Fatal("the recorded target stayed read-only behind an attempt whose candidate cannot write")
+	}
+	if !dc2.isReadOnly() {
+		t.Fatal("the attempt's candidate became writable")
+	}
+	if left := store.all(); len(left) != 1 || left[0].ID != marker.ID {
+		t.Fatalf("markers %+v, want the diverged attempt's marker kept for the administrator's reclone", left)
+	}
+	if got := rec.last(); got.LastFailoverTarget == "dc2" {
+		t.Fatalf("the diverged attempt was recorded as a failover: %+v", got)
+	}
+}
