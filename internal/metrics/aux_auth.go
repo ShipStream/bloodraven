@@ -41,6 +41,15 @@ var AuxAuthReady = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Help: "1 while the operator can authenticate sidecar reports (capability probe passes), 0 while it cannot. Exported by the leader only, after its first probe round.",
 }, nil)
 
+// AuxAuthCanarySlow is 1 while the capability probe's latest canary
+// TokenReview answered successfully but slower than a sidecar report's
+// review may take (1s), 0 otherwise. One slow round only sets it; two in a
+// row also set AuxAuthReady to 0. Leader only, like AuxAuthReady.
+var AuxAuthCanarySlow = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "bloodraven_aux_auth_canary_slow",
+	Help: "1 while the operator's latest canary TokenReview answered successfully but slower than the 1s a sidecar report's review may take. Exported by the leader only, after its first probe round.",
+}, nil)
+
 // AuxAuthProbeDurationSeconds is the duration of each capability probe
 // round.
 var AuxAuthProbeDurationSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -82,7 +91,7 @@ var AuxPodIPSignalAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 // registerAuxAuthMetrics registers the aux authentication metrics
 // (Register).
 func registerAuxAuthMetrics(reg prometheus.Registerer) {
-	reg.MustRegister(AuxAuthTotal, AuxTokenReviewDurationSeconds, AuxAuthReady, AuxAuthProbeDurationSeconds,
+	reg.MustRegister(AuxAuthTotal, AuxTokenReviewDurationSeconds, AuxAuthReady, AuxAuthCanarySlow, AuxAuthProbeDurationSeconds,
 		AuxTokenCacheEntries, FenceGateUnauthenticatedPods, AuxPodIPSignalAvailable)
 }
 
