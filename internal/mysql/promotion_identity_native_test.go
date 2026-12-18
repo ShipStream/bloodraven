@@ -225,6 +225,11 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 		if promoNativeSuperReadOnly(t, admin) {
 			t.Fatal("super_read_only is still ON: the queued SET did not apply, so the kill case proves nothing")
 		}
+		// The victim's GET_LOCK took the lock: release it for the cases
+		// below.
+		if _, err := victim.ExecContext(context.Background(), "DO RELEASE_LOCK('"+promoNativeLockName+"')"); err != nil {
+			t.Fatalf("release the victim's lock: %v", err)
+		}
 		promoNativeExec(t, admin, "SET GLOBAL super_read_only = ON")
 	})
 	if t.Failed() {
@@ -319,6 +324,11 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 			}
 			if applied := !promoNativeSuperReadOnly(t, admin); applied != c.wantApply {
 				t.Fatalf("%s: applied = %v, want %v", c.name, applied, c.wantApply)
+			}
+			// The queued GET_LOCK took the lock once the holder released
+			// it: release it, or the next case's holder waits for it.
+			if _, err := victim.ExecContext(context.Background(), "DO RELEASE_LOCK('"+promoNativeLockName+"')"); err != nil {
+				t.Fatalf("%s: release the victim's lock: %v", c.name, err)
 			}
 			promoNativeExec(t, admin, "SET GLOBAL super_read_only = ON")
 		}
