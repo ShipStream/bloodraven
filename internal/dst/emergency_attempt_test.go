@@ -759,6 +759,45 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 			t.Fatalf("violations %v, want one TwoWritersAtGrant at p040", r.violations)
 		}
 	})
+	// Review 3, codex verify F9: the exemptions other than the label are
+	// read when the grant lands. An external write on alpha after the
+	// grant (with alpha's demotion published before it) would make
+	// overriddenDemotion excuse alpha if read at judgement; the poll-40
+	// violation must stand.
+	t.Run("an external write after the grant excuses nothing", func(t *testing.T) {
+		r := &trialRunner{}
+		s := r.attemptStore()
+		s.unread = []*unreadArm{{id: "attempt-1", site: "beta", poll: 40}}
+		r.noteDemoted("alpha", 30)
+		r.checkGrants(40, []GrantRecord{late()})
+		r.noteExternalWrites(41, []Event{{Kind: EvRogueWritable, Site: "alpha"}})
+		if !r.overriddenDemotion("alpha") {
+			t.Fatal("fixture: the later external write does not lift alpha's demotion")
+		}
+		s.unread = nil
+		r.judgeDeferredGrants(false)
+		if len(r.violations) != 1 || r.violations[0].Invariant != "TwoWritersAtGrant" || r.violations[0].Poll != 40 {
+			t.Fatalf("violations %v, want the p040 TwoWritersAtGrant to stand", r.violations)
+		}
+	})
+	t.Run("an exemption read at the grant still holds", func(t *testing.T) {
+		r := &trialRunner{}
+		s := r.attemptStore()
+		s.unread = []*unreadArm{{id: "attempt-1", site: "beta", poll: 40}}
+		r.noteDemoted("alpha", 30)
+		r.noteExternalWrites(35, []Event{{Kind: EvRogueWritable, Site: "alpha"}})
+		r.checkGrants(40, []GrantRecord{late()})
+		// A later grant of the operator's on alpha would end the
+		// exemption if read at judgement.
+		r.checkGrants(41, []GrantRecord{{Poll: 41, Seq: 17, Site: "alpha", Kind: EvSetRO, Actor: ActorTM}})
+		s.unread = nil
+		r.judgeDeferredGrants(false)
+		for _, v := range r.violations {
+			if v.Poll == 40 {
+				t.Fatalf("violations %v: the external lift of alpha's demotion before the grant no longer excused it", r.violations)
+			}
+		}
+	})
 	t.Run("not late: judged at once", func(t *testing.T) {
 		r := &trialRunner{}
 		r.attemptStore().unread = []*unreadArm{{id: "attempt-1", site: "beta", poll: 40}}

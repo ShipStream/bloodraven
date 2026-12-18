@@ -78,6 +78,15 @@ type GrantRecord struct {
 	// judges it once its attempt is resolved, or at the trial's end
 	// (judgeDeferredGrants).
 	Late bool
+	// suspects, for a grant set aside (Late), are the writers at the grant
+	// that no exemption but the legacy label excused when it landed
+	// (checkGrants): the other exemptions read what the trial did up to
+	// then (external writes, demotions, the operator's grants), and an
+	// event after the grant must not excuse it. Only the label the
+	// resolution's commit gives it later applies (exemptWriter). deferred
+	// says suspects were taken.
+	suspects []string
+	deferred bool
 	// Shape names a known shape of the trial at the grant, for the sweep's
 	// classes (fingerprint): grantShapeLegacyPossible,
 	// grantShapeRestartNoHistory, or "". It never exempts a grant.
@@ -647,6 +656,7 @@ func (r *trialRunner) checkGrants(p int, grants []GrantRecord) {
 		}
 		r.lastGrantPoll[g.Site] = p
 		if g.Late && g.Path != grantPathLegacy && r.unreadAttemptOf(g.Site) {
+			g.suspects, g.deferred = r.unexcusedWriters(g), true
 			r.deferredGrants = append(r.deferredGrants, g)
 			continue
 		}
@@ -687,11 +697,30 @@ func (r *trialRunner) labelDeferredGrant(site string, seq int, path string, lega
 	}
 }
 
-// judgeGrant is TwoWritersAtGrant for grant g of poll p.
-func (r *trialRunner) judgeGrant(p int, g GrantRecord) {
+// unexcusedWriters returns the writers at grant g that neither an external
+// lift of a demotion (overriddenDemotion) nor an external write the
+// granting process never saw (unseenExternalWriter) excuses, read now.
+func (r *trialRunner) unexcusedWriters(g GrantRecord) []string {
 	var writers []string
 	for _, w := range g.writersAtGrant() {
-		if !g.exemptWriter(w) && !r.overriddenDemotion(w) && !r.unseenExternalWriter(g, w) {
+		if !r.overriddenDemotion(w) && !r.unseenExternalWriter(g, w) {
+			writers = append(writers, w)
+		}
+	}
+	return writers
+}
+
+// judgeGrant is TwoWritersAtGrant for grant g of poll p. A grant set aside
+// (checkGrants) is judged on the writers its own poll left unexcused, with
+// the legacy label it has now.
+func (r *trialRunner) judgeGrant(p int, g GrantRecord) {
+	suspects := g.suspects
+	if !g.deferred {
+		suspects = r.unexcusedWriters(g)
+	}
+	var writers []string
+	for _, w := range suspects {
+		if !g.exemptWriter(w) {
 			writers = append(writers, w)
 		}
 	}
