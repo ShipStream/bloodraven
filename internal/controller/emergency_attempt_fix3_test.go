@@ -532,3 +532,146 @@ func TestEmergencyAttemptFix3_RestoredFlagNeedsEveryCopy(t *testing.T) {
 		t.Fatalf("live writer attempts %v, want the attempt: one copy lacks the flag", got)
 	}
 }
+
+// fix round 3, codex F8 / opus-verify F1: an older attempt that landed
+// (dc2 took writes past its watermark) waits behind a newer attempt whose
+// candidate diverged (dc1), and the diverged attempt waits for an
+// administrator's reclone, which another unresolved attempt used to refuse:
+// the two held each other for good. The reclone of the diverged candidate
+// is admitted once the resolution proved the older attempt landed with its
+// candidate fenced (super_read_only raised on a partial clear), and its
+// donor is that candidate, read-only. The older marker stays until its
+// record is made, after the newer attempt is superseded; an unreachable
+// landed candidate, or a reclone of the landed candidate itself, stays
+// held. A restarted operator derives the same from its first resolution.
+func TestEmergencyAttemptFix3_DivergedNewerAndLandedOlderHaveAnExit(t *testing.T) {
+	f := newEatFixture(t)
+	ctx := context.Background()
+	older := f.prepared() // dc2: took writes, was fenced again partially
+	newer := f.prepared() // dc1: diverged from its watermark
+	newer.ID, newer.AttemptAt = "attempt-2", older.AttemptAt.Add(5*time.Second)
+	newer.Candidate = AttemptCandidate{Site: "dc1", Hostname: "mysql-dc1-a", ServerUUID: eatOtherUUID, BootTime: eatBoot, ConnID: 77}
+	newer.Members = []string{"dc2"}
+	for _, a := range []EmergencyAttempt{older, newer} {
+		if err := f.store.WriteAttempt(ctx, AttemptStoreAnnotation, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	landedSet := eatWatermark + ",8a94f357-aab4-11df-86ab-c80aa9429563:1-3"
+	f.dc2.mu.Lock()
+	f.dc2.gtidExecuted, f.dc2.superReadOnly = landedSet, false
+	f.dc2.mu.Unlock()
+	f.dc1.mu.Lock()
+	f.dc1.gtidExecuted = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-9,bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb:1-2"
+	f.dc1.mu.Unlock()
+	f.tm.mu.Lock()
+	f.tm.bootstrap = NewBootstrapController(testLogger())
+	f.tm.bootstrapCfg.ReplUser = "repl"
+	f.tm.mu.Unlock()
+	if err := f.tm.RestoreAttempts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f.tm.resolveEmergencyAttempts(ctx) {
+		t.Fatal("the older attempt was recorded behind the newer unresolved one")
+	}
+	if sro, _ := f.dc2.CheckSuperReadOnly(ctx); !sro {
+		t.Fatal("the landed candidate's partial clear was not fenced again")
+	}
+	admitted := func(tm *TopologyManager, site string) bool {
+		t.Helper()
+		tm.mu.RLock()
+		defer tm.mu.RUnlock()
+		return tm.attemptRecloneExitLocked(site)
+	}
+	if !admitted(f.tm, "dc1") {
+		t.Fatal("the administrator's reclone of the diverged candidate is refused behind the landed attempt")
+	}
+	if admitted(f.tm, "dc2") {
+		t.Fatal("a reclone of the landed candidate is admitted: it would discard the landed transactions")
+	}
+	// The landed candidate unreachable: no donor is proven, the exit shuts.
+	f.dc2.mu.Lock()
+	f.dc2.pinErr = errors.New("connection refused")
+	f.dc2.mu.Unlock()
+	f.tm.resolveEmergencyAttempts(ctx)
+	if admitted(f.tm, "dc1") {
+		t.Fatal("the exit stays open while the landed candidate does not answer")
+	}
+	f.dc2.mu.Lock()
+	f.dc2.pinErr = nil
+	f.dc2.mu.Unlock()
+
+	// A restarted operator decides the same from its first resolution.
+	f2tm := eatSuccessor(t, f, "leader-c")
+	if admitted(f2tm, "dc1") {
+		t.Fatal("a restored operator admits the exit before any resolution")
+	}
+	f2tm.resolveEmergencyAttempts(ctx)
+	if !admitted(f2tm, "dc1") {
+		t.Fatal("a restarted operator refuses the exit after its first resolution")
+	}
+
+	// The administrator's reclone of dc1, through the production
+	// bootstrap, from the read-only landed candidate.
+	f.tm.resolveEmergencyAttempts(ctx)
+	f.dc1.mu.Lock()
+	f.dc1.onClone = func() {
+		f.dc1.mu.Lock()
+		f.dc1.identity.ServerUUID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+		f.dc1.gtidExecuted = landedSet
+		f.dc1.mu.Unlock()
+	}
+	f.dc1.mu.Unlock()
+	if !f.tm.SetRecloneSiteFor("dc1", "") {
+		t.Fatal("the request was not queued")
+	}
+	if !f.tm.recloneExitPending() {
+		t.Fatal("the administrator's reclone is not admitted past the hold")
+	}
+	if !f.tm.checkReclone(ctx) {
+		t.Fatal("the reclone did not start")
+	}
+	f.tm.detachedWork.Wait()
+	f.dc1.mu.Lock()
+	clones, host := f.dc1.cloneCalls, f.dc1.clonePrimaryHost
+	f.dc1.mu.Unlock()
+	if clones != 1 || host != "mysql-dc2" {
+		t.Fatalf("CLONE INSTANCE ran %d times from %q, want once from the landed candidate dc2 (bootstrap error: %v)", clones, host, f.tm.bootstrapErr)
+	}
+	if ro, _ := f.dc2.CheckReadOnly(ctx); !ro {
+		t.Fatal("the donor was made writable by the clone")
+	}
+	if got := eatStoredPhases(t, f.store, older.ID); len(got) == 0 {
+		t.Fatal("the landed attempt's marker is gone before its record is made")
+	}
+	// The next poll supersedes the diverged attempt and records the landed
+	// one: dc2 is the authority.
+	if !f.tm.resolveEmergencyAttempts(ctx) {
+		t.Fatal("the landed attempt was not recorded once the diverged one was superseded")
+	}
+	if _, target, _ := f.record(); target != "dc2" {
+		t.Fatalf("the record names %q, want dc2", target)
+	}
+}
+
+// codex F8's "both sites fenced": a diverged candidate that reads
+// read-only without super_read_only (a partial clear) is fenced again
+// before the attempt counts as supersedable.
+func TestEmergencyAttemptFix3_DivergedCandidateIsFencedAgain(t *testing.T) {
+	f := newEatFixture(t)
+	f.dc2.mockMySQL.gtidExecuted = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-9,bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb:1-2"
+	f.dc2.mockMySQL.superReadOnly = false
+	f.restore(t, f.prepared())
+	if got := f.resolve(t); got != attemptUnresolved {
+		t.Fatalf("outcome %q, want unresolved", got)
+	}
+	if sro, _ := f.dc2.CheckSuperReadOnly(context.Background()); !sro {
+		t.Fatal("the diverged candidate's partial clear was not fenced again")
+	}
+	f.tm.mu.RLock()
+	exit := f.tm.attemptRecloneExitLocked("dc2")
+	f.tm.mu.RUnlock()
+	if !exit {
+		t.Fatal("the fenced diverged attempt does not admit the administrator's reclone")
+	}
+}

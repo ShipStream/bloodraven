@@ -55,8 +55,18 @@ func (tm *TopologyManager) recloneDonor(ctx context.Context, recipient string, e
 // data is what the group keeps, so the clone copies it. When that site is
 // the candidate itself (the attempt promoted the recorded target again),
 // the re-assert lifts the candidate once it is recloned, so the donor is
-// the peer whose data the lift would accept (recloneExitPeerDonor).
+// the peer whose data the lift would accept (recloneExitPeerDonor). When
+// an older attempt to another candidate was proven landed and waits only
+// for the recipient's attempt (landedProven), that candidate is the donor
+// instead: once the recipient's attempt is superseded, the older one is
+// recorded and its candidate is the authority (fix round 3, codex F8).
 func (tm *TopologyManager) recloneExitDonor(ctx context.Context, recipient string) (*siteTracker, error) {
+	tm.mu.RLock()
+	landed := tm.recloneExitLandedDonorLocked(recipient)
+	tm.mu.RUnlock()
+	if landed != "" {
+		return tm.recloneExitAnswering(ctx, landed, "the landed attempt's candidate")
+	}
 	tm.mu.RLock()
 	target := tm.lastFailoverTarget
 	if target == "" {
@@ -72,23 +82,30 @@ func (tm *TopologyManager) recloneExitDonor(ctx context.Context, recipient strin
 	if target == recipient {
 		return tm.recloneExitPeerDonor(ctx, recipient)
 	}
-	site := tm.getSite(target)
-	if site == nil || !site.isPromotable() || site.host == "" {
-		return nil, fmt.Errorf("%w: the recorded authority %s is not a valid donor", errNoRecloneExitDonor, target)
-	}
 	if tm.unresolvedAttemptCandidate(target) {
 		return nil, fmt.Errorf("%w: the recorded authority %s is the candidate of an unresolved attempt", errNoRecloneExitDonor, target)
+	}
+	return tm.recloneExitAnswering(ctx, target, "the recorded authority")
+}
+
+// recloneExitAnswering returns the site name as the exit's donor when it
+// is a promotable site with a host that this poll's probe reached and a
+// fresh read answers; what names it (role) goes into the error.
+func (tm *TopologyManager) recloneExitAnswering(ctx context.Context, name, role string) (*siteTracker, error) {
+	site := tm.getSite(name)
+	if site == nil || !site.isPromotable() || site.host == "" {
+		return nil, fmt.Errorf("%w: %s %s is not a valid donor", errNoRecloneExitDonor, role, name)
 	}
 	tm.mu.RLock()
 	probeFailed := site.probeFailed
 	tm.mu.RUnlock()
 	if probeFailed {
-		return nil, fmt.Errorf("%w: the recorded authority %s failed its liveness probe this poll", errNoRecloneExitDonor, target)
+		return nil, fmt.Errorf("%w: %s %s failed its liveness probe this poll", errNoRecloneExitDonor, role, name)
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if _, err := site.mysql.CheckReadOnly(readCtx); err != nil {
-		return nil, fmt.Errorf("%w: the recorded authority %s does not answer: %v", errNoRecloneExitDonor, target, err)
+		return nil, fmt.Errorf("%w: %s %s does not answer: %v", errNoRecloneExitDonor, role, name, err)
 	}
 	return site, nil
 }

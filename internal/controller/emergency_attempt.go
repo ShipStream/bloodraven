@@ -263,6 +263,15 @@ type trackedAttempt struct {
 	// that cannot reach the candidate, and a clone into a candidate that
 	// does not answer cannot start.
 	reached bool
+	// landedProven: the latest resolution proved the attempt landed (its
+	// candidate writable, or read-only past the watermark or with an
+	// unknown one, with its session ended and super_read_only confirmed
+	// ON) but did not record it, behind a newer unresolved attempt
+	// (landedBehind). Its candidate is then the one donor of the
+	// administrator's reclone exit of that newer attempt's candidate
+	// (fix round 3, codex F8): the newer attempt cannot resolve by itself,
+	// and this one is recorded only once it has.
+	landedProven bool
 }
 
 // snapshot returns the marker and its flags.
@@ -587,10 +596,15 @@ func (tm *TopologyManager) attemptHoldLocked() string {
 // attemptRecloneExitLocked reports whether the only thing holding the
 // group's topology decisions is unresolved attempts whose candidate is
 // site and that are supersedable, as the latest resolution found on the
-// candidate itself (reached): an administrator's reclone of site may then
-// run past the hold (checkReclone, claimBootstrap). Every other
-// remedy stays held, and so does an automatic or restore-queue reclone.
-// Callers hold tm.mu.
+// candidate itself (reached), beside older attempts to other candidates
+// that the latest resolution proved landed and that wait only for those
+// (landedProven): an administrator's reclone of site may then run past
+// the hold (checkReclone, claimBootstrap), from the newest landed one's
+// candidate when there is one (recloneExitDonor). The landed attempts
+// cannot be recorded while the newer one is unresolved, and the newer one
+// cannot resolve by itself, so without this the two hold each other for
+// good (fix round 3, codex F8). Every other remedy stays held, and so does
+// an automatic or restore-queue reclone. Callers hold tm.mu.
 func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
 	if site == "" || tm.attempt.restoreErr != nil {
 		return false
@@ -599,7 +613,7 @@ func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
 	for _, t := range tm.attempt.tracked {
 		t.mu.Lock()
 		pending := !t.ended && t.retirePending != ""
-		candidate, supersedable := t.a.Candidate.Site, t.supersedable && t.reached
+		candidate, supersedable, landed := t.a.Candidate.Site, t.supersedable && t.reached, t.landedProven
 		t.mu.Unlock()
 		if pending {
 			return false
@@ -607,12 +621,40 @@ func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
 		if !t.possibleWriter() {
 			continue
 		}
-		if candidate != site || !supersedable {
+		switch {
+		case candidate == site && supersedable:
+			found = true
+		case candidate != site && landed:
+		default:
 			return false
 		}
-		found = true
 	}
 	return found
+}
+
+// recloneExitLandedDonorLocked returns the candidate of the newest attempt
+// that attemptRecloneExitLocked admits as landed behind site's attempt
+// ("" none). Callers hold tm.mu.
+func (tm *TopologyManager) recloneExitLandedDonorLocked(site string) string {
+	var newest *EmergencyAttempt
+	for _, t := range tm.attempt.tracked {
+		if !t.possibleWriter() {
+			continue
+		}
+		t.mu.Lock()
+		a, landed := t.a, t.landedProven
+		t.mu.Unlock()
+		if !landed || a.Candidate.Site == site {
+			continue
+		}
+		if newest == nil || newerAttempt(a, *newest) {
+			newest = &a
+		}
+	}
+	if newest == nil {
+		return ""
+	}
+	return newest.Candidate.Site
 }
 
 // attemptBlocksLift returns the candidate of an attempt whose outcome is
@@ -1928,7 +1970,23 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's flags could not be read: %v", err))
 	}
 	if !id.probe.ReadOnly {
-		return tm.landedBehind(ctx, t, a, newer, "the candidate is writable")
+		return tm.landedBehind(ctx, t, a, newer, "the candidate is writable", nil)
+	}
+	// fence raises super_read_only on a candidate that reads read-only
+	// without it (a partial clear) before an outcome that leaves it
+	// read-only and alone holds the attempt (supersedable, landedProven).
+	fence := func() error {
+		if !id.sroKnown || id.probe.SuperReadOnly {
+			return nil
+		}
+		return tm.raiseSuperReadOnlyOn(ctx, sess)
+	}
+	// data is unresolvedData once the candidate is fenced.
+	data := func(reason string) AttemptOutcome {
+		if err := fence(); err != nil {
+			return tm.unresolved(t, a, fmt.Sprintf("%s, and the candidate reads super_read_only=0 and could not be fenced again: %v", reason, err))
+		}
+		return tm.unresolvedData(t, a, reason)
 	}
 	if listed {
 		return tm.unresolved(t, a, fmt.Sprintf("the attempt's session %d is still listed after KILL", a.Candidate.ConnID))
@@ -1940,7 +1998,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	if !known {
 		// Read-only, watermark unknown: recorded as landed with an empty
 		// watermark, as the promotion itself does when its GTID read fails.
-		return tm.landedBehind(ctx, t, a, newer, "the candidate is read-only and the attempt's watermark is unknown")
+		return tm.landedBehind(ctx, t, a, newer, "the candidate is read-only and the attempt's watermark is unknown", fence)
 	}
 	raw, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (string, error) { return sess.GetGtidExecuted(c) })
 	if err != nil {
@@ -1948,27 +2006,25 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	}
 	have, err := mysql.ParseGTIDSet(raw)
 	if err != nil {
-		return tm.unresolvedData(t, a, fmt.Sprintf("the candidate's GTID set does not parse: %v", err))
+		return data(fmt.Sprintf("the candidate's GTID set does not parse: %v", err))
 	}
 	want, err := mysql.ParseGTIDSet(watermark)
 	if err != nil {
-		return tm.unresolvedData(t, a, fmt.Sprintf("the attempt's watermark does not parse: %v", err))
+		return data(fmt.Sprintf("the attempt's watermark does not parse: %v", err))
 	}
 	switch {
 	case have.Contains(want) && want.Contains(have):
-		if id.sroKnown && !id.probe.SuperReadOnly {
-			// A partial clear: raise super_read_only again before the
-			// attempt counts as not landed.
-			if err := tm.raiseSuperReadOnlyOn(ctx, sess); err != nil {
-				return tm.unresolved(t, a, fmt.Sprintf("the candidate reads super_read_only=0 and could not be fenced again: %v", err))
-			}
+		// A partial clear: raise super_read_only again before the
+		// attempt counts as not landed.
+		if err := fence(); err != nil {
+			return tm.unresolved(t, a, fmt.Sprintf("the candidate reads super_read_only=0 and could not be fenced again: %v", err))
 		}
 		return tm.notLanded(ctx, t, a)
 	case have.Contains(want):
-		return tm.landedBehind(ctx, t, a, newer, "the candidate holds transactions past the watermark: it took writes and was fenced again")
+		return tm.landedBehind(ctx, t, a, newer, "the candidate holds transactions past the watermark: it took writes and was fenced again", fence)
 	default:
 		tm.diverged(t, a, raw, watermark)
-		return tm.unresolvedData(t, a, attemptDivergedReason)
+		return data(attemptDivergedReason)
 	}
 }
 
@@ -2148,12 +2204,25 @@ func (tm *TopologyManager) notLanded(ctx context.Context, t *trackedAttempt, a E
 }
 
 // landedBehind is landed, unless an unresolved newer attempt (newer, ""
-// none) holds the record: then t stays unresolved.
-func (tm *TopologyManager) landedBehind(ctx context.Context, t *trackedAttempt, a EmergencyAttempt, newer, why string) AttemptOutcome {
-	if newer != "" {
-		return tm.unresolved(t, a, fmt.Sprintf("%s, but the newer emergency promotion attempt %s is unresolved: this one is recorded only once that one resolves", why, newer))
+// none) holds the record: then t stays unresolved, and is landedProven
+// once fence (nil for a writable candidate) confirms the read-only
+// candidate's super_read_only ON: the newer attempt's candidate may then
+// be recloned from it (attemptRecloneExitLocked, fix round 3, codex F8).
+func (tm *TopologyManager) landedBehind(ctx context.Context, t *trackedAttempt, a EmergencyAttempt, newer, why string, fence func() error) AttemptOutcome {
+	if newer == "" {
+		return tm.landed(ctx, t, a, why)
 	}
-	return tm.landed(ctx, t, a, why)
+	why = fmt.Sprintf("%s, but the newer emergency promotion attempt %s is unresolved: this one is recorded only once that one resolves", why, newer)
+	if fence != nil {
+		if err := fence(); err != nil {
+			return tm.unresolved(t, a, fmt.Sprintf("%s; the candidate reads super_read_only=0 and could not be fenced again: %v", why, err))
+		}
+	}
+	out := tm.unresolved(t, a, why)
+	t.mu.Lock()
+	t.landedProven = true
+	t.mu.Unlock()
+	return out
 }
 
 // landed commits the attempt (§2.4 step 6). A watermark it cannot read
@@ -2225,7 +2294,7 @@ func (tm *TopologyManager) unresolvedUnknown(t *trackedAttempt, a EmergencyAttem
 		t.unresolvedSince = now
 	}
 	t.unresolvedReason = reason
-	t.reached = false
+	t.reached, t.landedProven = false, false
 	t.mu.Unlock()
 	if changed {
 		tm.logger.Warn("emergency promotion attempt unresolved",
