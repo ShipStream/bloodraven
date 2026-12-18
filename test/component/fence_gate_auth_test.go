@@ -35,7 +35,10 @@ import (
 // /active-site handler (cmd/bloodraven/active_site.go) does.
 
 const (
-	authNS       = "shop"
+	authNS = "shop"
+	// authGroupUID is the incarnation of group lion the harness answers
+	// for, which its pods carry in v1beta1.FailoverGroupUIDLabel.
+	authGroupUID = "mfg-lion"
 	authDC1      = "mysql-lion-dc1-a"
 	authDC2      = "mysql-lion-dc2-a"
 	authAttacker = "10.66.0.9"
@@ -122,7 +125,8 @@ func (r *authRig) pod(name string) *corev1.Pod {
 	ip := authPodIPs[name]
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: authNS, UID: types.UID(uid),
-			Labels: map[string]string{v1beta1.FailoverGroupLabel: "lion", v1beta1.SiteLabel: site, "app.kubernetes.io/name": auxauth.SitePodAppName},
+			Labels: map[string]string{v1beta1.FailoverGroupLabel: "lion", v1beta1.SiteLabel: site, "app.kubernetes.io/name": auxauth.SitePodAppName,
+				v1beta1.FailoverGroupUIDLabel: authGroupUID},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: auxauth.SiteDeploymentName("lion", site) + "-6d4f", UID: "rs-" + types.UID(site), Controller: &ctrl}}},
 		Spec: corev1.PodSpec{
@@ -185,7 +189,7 @@ func (r *authRig) send(rep *sidecar.SidecarReport, token, remote string) sidecar
 	if token != "" {
 		auth = "Bearer " + token
 	}
-	res := r.v.Verify(context.Background(), auxauth.Request{Namespace: authNS, Group: "lion", Report: rep,
+	res := r.v.Verify(context.Background(), auxauth.Request{Namespace: authNS, Group: "lion", GroupUID: authGroupUID, Report: rep,
 		Authorization: auth, Remote: remote, Arrival: arrival})
 	req := controller.AuxRequest{Remote: remote, Arrival: arrival, Accepted: res.Accepted, Reason: res.Reason, RemotePod: res.RemotePod}
 	if res.Listed != nil {

@@ -54,9 +54,10 @@ func specHashAPIDefaults(fg *v1beta1.MysqlFailoverGroup) {
 // move with any change that rolls every group (a render version, the
 // launcher, the mysqld flags); updating them is the decision to roll the
 // fleet. The current values are those of
-// deployment-pod-render-v10-sidecar-aux-token (each sidecar gets a projected
-// ServiceAccount token for its reports to the operator), which rolls every
-// group, those that pin spec.sidecar.image included
+// deployment-pod-render-v10-sidecar-aux-token-group-uid (each sidecar gets
+// a projected ServiceAccount token for its reports to the operator, and
+// each pod its group's UID label, which the hash covers as groupUID),
+// which rolls every group, those that pin spec.sidecar.image included
 // (TestSpecHash_PinnedSidecarImageRollsForTheAuxToken).
 func TestComputeSpecHash_UnsetPodTemplateInputsKeepTheHash(t *testing.T) {
 	t.Setenv("BLOODRAVEN_DEFAULT_ESCROW_URL", "")
@@ -66,14 +67,15 @@ func TestComputeSpecHash_UnsetPodTemplateInputsKeepTheHash(t *testing.T) {
 		mutate    func(*v1beta1.MysqlFailoverGroup)
 		want      string
 	}{
-		{name: "unset", want: "e1d6afd85b363f46"},
-		{name: "API defaults", mutate: specHashAPIDefaults, want: "e1d6afd85b363f46"},
-		{name: "only keys the operator sets itself", want: "e1d6afd85b363f46", mutate: func(fg *v1beta1.MysqlFailoverGroup) {
-			fg.Spec.PodLabels = map[string]string{labelAppName: "other", v1beta1.RoleLabel: "primary", v1beta1.HealthyLabel: "true"}
+		{name: "unset", want: "2458cc7a73e74062"},
+		{name: "API defaults", mutate: specHashAPIDefaults, want: "2458cc7a73e74062"},
+		{name: "only keys the operator sets itself", want: "2458cc7a73e74062", mutate: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.PodLabels = map[string]string{labelAppName: "other", v1beta1.RoleLabel: "primary", v1beta1.HealthyLabel: "true",
+				v1beta1.FailoverGroupUIDLabel: "forged"}
 			fg.Spec.PodAnnotations = map[string]string{v1beta1.StorageRestartAnnotation: "dc1/1", v1beta1.SpecHashAnnotation: "x"}
 		}},
-		{name: "encrypted, unset", encrypted: true, want: "f91e86c831338292"},
-		{name: "encrypted, API defaults", encrypted: true, mutate: specHashAPIDefaults, want: "f91e86c831338292"},
+		{name: "encrypted, unset", encrypted: true, want: "4102b1ffccb6390a"},
+		{name: "encrypted, API defaults", encrypted: true, mutate: specHashAPIDefaults, want: "4102b1ffccb6390a"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

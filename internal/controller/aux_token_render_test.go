@@ -8,6 +8,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/auxauth"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
@@ -166,5 +167,41 @@ func TestAuxauthNamesMatchTheRender(t *testing.T) {
 	}
 	if auxauth.SidecarContainerName != sidecarContainerName {
 		t.Fatalf("auxauth.SidecarContainerName = %q, the controller renders %q", auxauth.SidecarContainerName, sidecarContainerName)
+	}
+}
+
+// review3 F7: every site pod carries its group's metadata.uid in
+// FailoverGroupUIDLabel, which the report verifier requires to match the
+// incarnation it answers for; spec.podLabels cannot set it, and it is not
+// a selector key (the selector is immutable). The spec hash covers it, so
+// a recreated group that finds the old incarnation's Deployment rewrites
+// the label (OrderedUpdate writes a template only when the hash moves).
+func TestRender_PodsCarryTheGroupIncarnation(t *testing.T) {
+	fg := newTestFG()
+	fg.UID = "mfg-render-1"
+	fg.Spec.PodLabels = map[string]string{v1beta1.FailoverGroupUIDLabel: "forged", "team": "db"}
+	r, c, _, _ := ceilingReconciler(t, false, fg)
+	if err := renderSite(t, r, fg, "dc1"); err != nil {
+		t.Fatal(err)
+	}
+	var d appsv1.Deployment
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: fg.Namespace, Name: resourceName(fg.Name, "dc1")}, &d); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Spec.Template.Labels[v1beta1.FailoverGroupUIDLabel]; got != string(fg.UID) {
+		t.Fatalf("pod template %s=%q, want the group's UID %q", v1beta1.FailoverGroupUIDLabel, got, fg.UID)
+	}
+	if d.Spec.Template.Labels["team"] != "db" {
+		t.Fatalf("pod template labels %v lost the user's label", d.Spec.Template.Labels)
+	}
+	if _, ok := d.Spec.Selector.MatchLabels[v1beta1.FailoverGroupUIDLabel]; ok {
+		t.Fatalf("selector %v carries the incarnation label: the selector is immutable", d.Spec.Selector.MatchLabels)
+	}
+
+	other := fg.DeepCopy()
+	other.UID = "mfg-render-2"
+	site := fg.Spec.Sites[0]
+	if ComputeSpecHash(fg, site, "", testPITRRender(fg)) == ComputeSpecHash(other, site, "", testPITRRender(other)) {
+		t.Fatal("the spec hash does not move with the group's UID: a recreated group would keep the old incarnation's label")
 	}
 }

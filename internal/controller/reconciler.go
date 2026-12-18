@@ -77,8 +77,14 @@ const (
 	// /active-site reports to the operator. A pod without it cannot send
 	// an accepted report and counts as a possible legacy sidecar
 	// (legacyEvidence clause a), so every group rolls once, pinned
-	// sidecar images included.
-	deploymentPodRenderVersion = "deployment-pod-render-v10-sidecar-aux-token"
+	// sidecar images included. The same render labels every pod with its
+	// group's metadata.uid (v1beta1.FailoverGroupUIDLabel): the report
+	// verifier binds a token only to a pod of the incarnation it answers
+	// for, so a pod of a group deleted and recreated under the same name
+	// never proves for the new one while it terminates (review3 F7). Both
+	// arrive in one render, so a pod that mounts the token carries the
+	// label, and the release rolls each group once for both.
+	deploymentPodRenderVersion = "deployment-pod-render-v10-sidecar-aux-token-group-uid"
 
 	// sidecarLivenessPath is the sidecar's liveness probe target. It must
 	// not depend on MySQL: the sidecar fences MySQL when MySQL misbehaves,
@@ -1706,6 +1712,12 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// otherwise every status change triggers a Deployment rollout.
 		podLabels[v1beta1.RoleLabel] = "replica"
 		podLabels[v1beta1.HealthyLabel] = v1beta1.LabelValueFalse
+		// The incarnation the pod belongs to: the report verifier binds a
+		// sidecar's token only to a pod labelled with the UID of the group
+		// it answers for (auxauth.Verifier.bind). Not a selector key: the
+		// selector is immutable, so a new key there would refuse every
+		// existing Deployment (workload_selector.go).
+		podLabels[v1beta1.FailoverGroupUIDLabel] = string(fg.UID)
 
 		configMapName := desiredSiteConfigMapName(fg, site, pitr.inputs)
 
@@ -2834,6 +2846,11 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 func ComputeSpecHash(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec, secretDigest string, pitr pitrRenderInputs) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "deploymentPodRenderVersion=%s\n", deploymentPodRenderVersion)
+	// The pod template's FailoverGroupUIDLabel. A group recreated under
+	// its name may find (and adopt) the old incarnation's Deployment
+	// before the garbage collector removes it; only a moved hash makes the
+	// ordered updater write the new label, so its pods can authenticate.
+	fmt.Fprintf(h, "groupUID=%s\n", fg.UID)
 	fmt.Fprintf(h, "image=%s\n", fg.Spec.Image)
 	// The server ID is rendered into --server-id and server-id.cnf. It
 	// cannot change in place, but a site removed and re-added under its
@@ -2991,7 +3008,7 @@ func userPodLabels(fg *v1beta1.MysqlFailoverGroup, siteName string) map[string]s
 	operator := commonLabels(fg.Name, siteName)
 	out := make(map[string]string, len(fg.Spec.PodLabels))
 	for k, v := range fg.Spec.PodLabels {
-		if _, ok := operator[k]; ok || k == v1beta1.RoleLabel || k == v1beta1.HealthyLabel {
+		if _, ok := operator[k]; ok || k == v1beta1.RoleLabel || k == v1beta1.HealthyLabel || k == v1beta1.FailoverGroupUIDLabel {
 			continue
 		}
 		out[k] = v

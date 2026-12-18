@@ -34,6 +34,9 @@ import (
 const (
 	testNS    = "shop"
 	testGroup = "lion"
+	// testGroupUID is the incarnation of testGroup the requests are
+	// answered for, which its pods carry in v1beta1.FailoverGroupUIDLabel.
+	testGroupUID types.UID = "mfg-1"
 )
 
 var testNow = time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
@@ -161,7 +164,8 @@ func groupPod(name, uid, site, ip string) *corev1.Pod {
 	ctrl := true
 	p := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNS, UID: types.UID(uid),
-			Labels: map[string]string{v1beta1.FailoverGroupLabel: testGroup, v1beta1.SiteLabel: site, "app.kubernetes.io/name": SitePodAppName},
+			Labels: map[string]string{v1beta1.FailoverGroupLabel: testGroup, v1beta1.SiteLabel: site, "app.kubernetes.io/name": SitePodAppName,
+				v1beta1.FailoverGroupUIDLabel: string(testGroupUID)},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: SiteDeploymentName(testGroup, site) + "-6d4f", UID: "rs", Controller: &ctrl}}},
 		Spec: corev1.PodSpec{
@@ -214,7 +218,7 @@ func (r *rig) verify(rep *sidecar.SidecarReport, token, remote string) Result {
 	if token != "" {
 		auth = "Bearer " + token
 	}
-	return r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, Report: rep,
+	return r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, GroupUID: testGroupUID, Report: rep,
 		Authorization: auth, Remote: remote, Arrival: r.clk.Now()})
 }
 
@@ -264,10 +268,10 @@ func TestVerify_NoReviewBeforeThePrecheck(t *testing.T) {
 	wantResult(t, r.verify(nil, r.tokens["mysql-lion-dc1-a"], "10.244.1.5"), false, sidecar.RejectNoReport)
 	wantResult(t, r.verify(report("dc1", "mysql-lion-dc1-a"), "", "10.244.1.5"), false, sidecar.RejectNoToken)
 	wantResult(t, r.verify(report("dc1", "mysql-lion-dc1-a"), "not-a-jwt", "10.244.1.5"), false, sidecar.RejectMalformed)
-	res := r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, Report: report("dc1", "mysql-lion-dc1-a"),
+	res := r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, GroupUID: testGroupUID, Report: report("dc1", "mysql-lion-dc1-a"),
 		Authorization: "Basic " + r.tokens["mysql-lion-dc1-a"], Arrival: r.clk.Now()})
 	wantResult(t, res, false, sidecar.RejectMalformed)
-	res = r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, Report: report("dc1", "mysql-lion-dc1-a"),
+	res = r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, GroupUID: testGroupUID, Report: report("dc1", "mysql-lion-dc1-a"),
 		Authorization: "Bearer " + strings.Repeat("a", sidecar.MaxAuxTokenBytes+1), Arrival: r.clk.Now()})
 	wantResult(t, res, false, sidecar.RejectMalformed)
 	if n := r.rev.calls.Load(); n != 0 {
@@ -439,7 +443,7 @@ func TestVerify_Binding(t *testing.T) {
 			if c.ns != "" {
 				ns = c.ns
 			}
-			res := r.v.Verify(context.Background(), Request{Namespace: ns, Group: testGroup, Report: c.report,
+			res := r.v.Verify(context.Background(), Request{Namespace: ns, Group: testGroup, GroupUID: testGroupUID, Report: c.report,
 				Authorization: "Bearer " + r.tokens["mysql-lion-dc1-a"], Remote: "10.244.1.5", Arrival: r.clk.Now()})
 			wantResult(t, res, c.reason == "", c.reason)
 		})
@@ -538,7 +542,7 @@ func TestVerify_BoundedFromArrival(t *testing.T) {
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("took %s, want about the %s bound", took, r.v.timeout)
 	}
-	res := r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, Report: report("dc2", "mysql-lion-dc2-a"),
+	res := r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, GroupUID: testGroupUID, Report: report("dc2", "mysql-lion-dc2-a"),
 		Authorization: "Bearer " + r.tokens["mysql-lion-dc2-a"], Remote: "10.244.2.5", Arrival: r.clk.Now().Add(-time.Second)})
 	wantResult(t, res, false, sidecar.RejectUnverifiable)
 }
@@ -605,11 +609,13 @@ func TestVerify_StatusErrorIsNotCached(t *testing.T) {
 func TestVerify_ValidatedEntryIsBoundToItsGroup(t *testing.T) {
 	other := groupPod("mysql-tiger-dc1-a", "uid-t1", "dc1", "10.244.3.5")
 	other.Labels[v1beta1.FailoverGroupLabel] = "tiger"
+	other.Labels[v1beta1.FailoverGroupUIDLabel] = "mfg-tiger"
 	other.OwnerReferences[0].Name = SiteDeploymentName("tiger", "dc1") + "-7c9a"
 	r := newRig(t, groupPod("mysql-lion-dc1-a", "uid-1", "dc1", "10.244.1.5"), other)
 	tok := r.tokens["mysql-tiger-dc1-a"]
+	uids := map[string]types.UID{"tiger": "mfg-tiger", testGroup: testGroupUID}
 	verifyAs := func(group string) Result {
-		return r.v.Verify(context.Background(), Request{Namespace: testNS, Group: group, Report: report("dc1", "mysql-tiger-dc1-a"),
+		return r.v.Verify(context.Background(), Request{Namespace: testNS, Group: group, GroupUID: uids[group], Report: report("dc1", "mysql-tiger-dc1-a"),
 			Authorization: "Bearer " + tok, Remote: "10.244.3.5", Arrival: r.clk.Now()})
 	}
 	wantResult(t, verifyAs("tiger"), true, "")
@@ -834,6 +840,121 @@ func TestVerify_ValidatedEntryIsBoundToItsIncarnation(t *testing.T) {
 	r.rev.revoke(tok)
 	wantResult(t, verifyFor("mfg-1"), true, "")
 	wantResult(t, verifyFor("mfg-2"), false, sidecar.RejectPodMismatch)
+}
+
+// review3 F7: a group deleted and recreated under the same name while an
+// old pod is still listed (it terminates, or the informer lags). The old
+// pod carries the group's and site's labels and an owner of the site's
+// ReplicaSet name, so only its incarnation label tells it apart. Its
+// token proves nothing for the new incarnation, while it is listed and
+// after it is gone, whether its identity was cached for the old one or
+// is first seen under the new one; the new incarnation's pod is accepted.
+func TestVerify_RecreatedGroupRejectsTheStillListedOldPod(t *testing.T) {
+	const newUID types.UID = "mfg-2"
+	for _, cached := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cached for the old incarnation %v", cached), func(t *testing.T) {
+			r := newRig(t)
+			old := "mysql-lion-dc1-a"
+			tok := r.tokens[old]
+			verifyFor := func(pod, token string, uid types.UID) Result {
+				return r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, GroupUID: uid,
+					Report: report("dc1", pod), Authorization: "Bearer " + token, Remote: "10.244.1.5", Arrival: r.clk.Now()})
+			}
+			if cached {
+				wantResult(t, verifyFor(old, tok, testGroupUID), true, "")
+			}
+			// The group is recreated: its new pod for dc1 runs beside the
+			// old one, which is still listed.
+			fresh := groupPod("mysql-lion-dc1-b", "uid-1b", "dc1", "10.244.1.9")
+			fresh.Labels[v1beta1.FailoverGroupUIDLabel] = string(newUID)
+			if err := r.pods.Create(context.Background(), fresh); err != nil {
+				t.Fatal(err)
+			}
+			freshTok := r.rev.add(tokenSpec{ns: testNS, sa: "default", pod: fresh.Name, uid: string(fresh.UID)})
+
+			wantResult(t, verifyFor(old, tok, newUID), false, sidecar.RejectPodMismatch)
+			wantResult(t, verifyFor(fresh.Name, freshTok, newUID), true, "")
+			// Refused twice: a refusal rebinds nothing.
+			wantResult(t, verifyFor(old, tok, newUID), false, sidecar.RejectPodMismatch)
+
+			// The old pod is gone.
+			p := &corev1.Pod{}
+			if err := r.pods.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: old}, p); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.pods.Delete(context.Background(), p); err != nil {
+				t.Fatal(err)
+			}
+			r.rev.revoke(tok)
+			if cached {
+				// Validated for the old incarnation only.
+				wantResult(t, verifyFor(old, tok, newUID), false, sidecar.RejectPodMismatch)
+				wantResult(t, verifyFor(old, tok, testGroupUID), true, "")
+			} else {
+				// Never bound, and its token is no longer valid.
+				res := verifyFor(old, tok, newUID)
+				if res.Accepted {
+					t.Fatalf("the old pod's token was accepted for the new incarnation once gone: %+v", res)
+				}
+			}
+			wantResult(t, verifyFor(fresh.Name, freshTok, newUID), true, "")
+		})
+	}
+}
+
+// review3 F7: an identity validated for one incarnation never binds to
+// another, also when its listed pod's labels name the other one (a label
+// rewritten in place): the cached binding is refused before the pod is
+// looked at.
+func TestVerify_ValidatedIdentityNeverMovesIncarnation(t *testing.T) {
+	r := newRig(t)
+	old := "mysql-lion-dc1-a"
+	tok := r.tokens[old]
+	verifyFor := func(uid types.UID) Result {
+		return r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, GroupUID: uid,
+			Report: report("dc1", old), Authorization: "Bearer " + tok, Remote: "10.244.1.5", Arrival: r.clk.Now()})
+	}
+	wantResult(t, verifyFor(testGroupUID), true, "")
+	p := &corev1.Pod{}
+	if err := r.pods.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: old}, p); err != nil {
+		t.Fatal(err)
+	}
+	p.Labels[v1beta1.FailoverGroupUIDLabel] = "mfg-2"
+	if err := r.pods.Update(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	wantResult(t, verifyFor("mfg-2"), false, sidecar.RejectPodMismatch)
+}
+
+// review3 F7: the incarnation label is required. A pod without it (a
+// template from before the label, which also has no token mount in any
+// release) or with another value is not a pod of the incarnation, and a
+// request answered for no known incarnation binds nothing.
+func TestVerify_PodMustCarryTheIncarnationLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(labels map[string]string)
+		uid    types.UID
+		reason string
+	}{
+		{name: "labelled", uid: testGroupUID},
+		{name: "no label", mutate: func(l map[string]string) { delete(l, v1beta1.FailoverGroupUIDLabel) },
+			uid: testGroupUID, reason: sidecar.RejectPodMismatch},
+		{name: "another incarnation", mutate: func(l map[string]string) { l[v1beta1.FailoverGroupUIDLabel] = "mfg-0" },
+			uid: testGroupUID, reason: sidecar.RejectPodMismatch},
+		{name: "no incarnation known", uid: "", reason: sidecar.RejectUnverifiable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := groupPod("mysql-lion-dc1-a", "uid-1", "dc1", "10.244.1.5")
+			if tc.mutate != nil {
+				tc.mutate(p.Labels)
+			}
+			r := newRig(t, p, groupPod("mysql-lion-dc2-a", "uid-2", "dc2", "10.244.2.5"))
+			res := r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, GroupUID: tc.uid,
+				Report: report("dc1", p.Name), Authorization: "Bearer " + r.tokens[p.Name], Remote: "10.244.1.5", Arrival: r.clk.Now()})
+			wantResult(t, res, tc.reason == "", tc.reason)
+		})
+	}
 }
 
 // verify F10: past maxPodLanes retained allowances, a pod's misses spend a
