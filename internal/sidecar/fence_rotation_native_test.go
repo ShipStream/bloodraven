@@ -128,42 +128,52 @@ func TestSidecarFenceRotationNative(t *testing.T) {
 		fm.SeedStartupGrace(clk.Now())
 		fm.ArmSafetyNet()
 
-		ticks, applied := 0, false
-		for running := true; running; {
+		// Tick until the rotation ends. The rotation can leave PROCESSLIST
+		// between a check of done and the tick's own listing: that tick
+		// then fences, correctly, before done is closed. So a fence seen
+		// after a tick is a failure only while the rotation is still
+		// listed; otherwise it is the first tick after the rotation, and
+		// the loop ends there.
+		ticks, applied, settled := 0, false, false
+	loop:
+		for {
 			select {
 			case <-done:
-				running = false
-				continue
+				break loop
 			default:
 			}
 			clk.Advance(time.Second)
 			fm.Check(ctx)
 			ticks++
 			if r.query(t, "SELECT @@GLOBAL.super_read_only") != "0" {
-				select {
-				case <-done:
-				default:
-					t.Fatal("super_read_only was raised while the rotation ran")
+				if r.rotationListed(t, ctx) {
+					t.Fatal("super_read_only was raised while the rotation was listed")
 				}
+				settled = true
+				<-done
+				break loop
 			}
 			if !applied && r.query(t, fmt.Sprintf("SELECT GTID_SUBSET(@@GLOBAL.gtid_executed, '%s')", startGTID)) == "0" && r.rotationListed(t, ctx) {
 				applied = true
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		t.Logf("r7: %d monitor ticks during the rotation", ticks)
+		t.Logf("r7: %d monitor ticks during the rotation (fenced on the tick the rotation ended: %v)", ticks, settled)
 		if ticks < 3 {
 			t.Fatalf("only %d ticks ran during the rotation; it is too short to show the deferral", ticks)
 		}
 		if !applied {
 			t.Fatalf("the replica applied nothing while the rotation was listed (%s)", r.applierState(t))
 		}
-		if !fm.SafetyNetPending() {
-			t.Fatal("the safety net settled during the rotation without a fence")
+		if !settled {
+			// Every tick found the rotation listed: the net is still owed,
+			// and the first tick after the rotation raises the fence.
+			if !fm.SafetyNetPending() {
+				t.Fatal("the safety net settled during the rotation without a fence")
+			}
+			clk.Advance(time.Second)
+			fm.Check(ctx)
 		}
-
-		clk.Advance(time.Second)
-		fm.Check(ctx)
 		if got := r.query(t, "SELECT @@GLOBAL.super_read_only"); got != "1" {
 			t.Fatalf("super_read_only = %s on the first tick after the rotation, want 1", got)
 		}
