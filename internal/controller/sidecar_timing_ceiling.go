@@ -698,6 +698,34 @@ func ceilingLegacyGrace(fg *v1beta1.MysqlFailoverGroup, rec *v1beta1.SidecarFenc
 	return 2*check.CheckInterval + 30*time.Second
 }
 
+// gateSignals is the half of maintainSidecarTiming that needs no write:
+// from the cache, it hands the running gate the legacy evidence in memory
+// and sets the group's authentication gauges and Warnings (auxSignals). It
+// returns the observation, the change the record needs (written by
+// maintainSidecarTiming, on a reconcile) and how soon to reconcile again.
+// The aux signal sweeper runs it between reconciles too: nothing the
+// reconciler watches changes when the gate's evidence does.
+func (r *MysqlFailoverGroupReconciler) gateSignals(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, gate FenceGateView, running bool, now time.Time) (ceilingObservation, ceilingChange, time.Duration, error) {
+	cached, err := observeCeiling(ctx, r.Client, fg, gate, running)
+	if err != nil {
+		return cached, ceilingUnchanged, 0, err
+	}
+	_, change, settle := nextSidecarTiming(fg, fg.Status.FenceGate.SidecarTiming, cached, now)
+	requeue := time.Duration(0)
+	if settle.waiting {
+		requeue = ceilingSettleRequeue
+	}
+	// The gate uses the evidence at once, in memory, whether or not the
+	// record can be written (status writes denied, M9).
+	grace := ceilingLegacyGrace(fg, fg.Status.FenceGate.SidecarTiming, cached)
+	if running && r.Runner != nil {
+		r.Runner.NoteLegacyEvidence(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name},
+			LegacyEvidence{Evidence: legacyEvidence(cached, grace, now), Settled: settle.settled})
+	}
+	requeue = minPositiveDuration(requeue, r.auxSignals(fg, cached, grace, now))
+	return cached, change, requeue, nil
+}
+
 // ceilingSettleRequeue is how soon a group whose ceiling waits only on the
 // fence gate's evidence (ceilingSettle.waiting) is reconciled again:
 // nothing the reconciler watches changes when a pod reports to the gate.
@@ -743,23 +771,11 @@ func (r *MysqlFailoverGroupReconciler) maintainSidecarTiming(ctx context.Context
 		return 0
 	}
 	now := time.Now()
-	cached, err := observeCeiling(ctx, r.Client, fg, gate, running)
+	cached, change, requeue, err := r.gateSignals(ctx, fg, gate, running, now)
 	if err != nil {
 		log.Warn("fence gate timing ceiling not maintained", "error", err)
 		return 0
 	}
-	_, change, settle := nextSidecarTiming(fg, fg.Status.FenceGate.SidecarTiming, cached, now)
-	requeue := time.Duration(0)
-	if settle.waiting {
-		requeue = ceilingSettleRequeue
-	}
-	// The gate uses the evidence at once, in memory, whether or not the
-	// record below can be written (status writes denied, M9).
-	grace := ceilingLegacyGrace(fg, fg.Status.FenceGate.SidecarTiming, cached)
-	if running && r.Runner != nil {
-		r.Runner.NoteLegacyEvidence(nn, LegacyEvidence{Evidence: legacyEvidence(cached, grace, now), Settled: settle.settled})
-	}
-	requeue = minPositiveDuration(requeue, r.auxSignals(fg, cached, grace, now))
 	if change == ceilingUnchanged {
 		return requeue
 	}

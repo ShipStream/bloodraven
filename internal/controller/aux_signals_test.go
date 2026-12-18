@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -8,8 +9,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
@@ -245,5 +248,68 @@ func TestSidecarTimingCeiling_StatusDeniedTerminatingLegacyPod(t *testing.T) {
 	}
 	if !f.tm.legacyPossible() {
 		t.Fatal("a terminating pod without the aux token projection did not reach the gate as legacy evidence")
+	}
+}
+
+// gpt-auth F3: a settled, quiet group is reconciled only when something it
+// watches changes, and nothing does when a sidecar's token stops being
+// accepted. The leader's sweeper evaluates the group between reconciles:
+// the gauge and the per-pod Warning follow without any reconcile after
+// the fault, and a timing record that needs a write enqueues the group.
+func TestAuxSignalSweeper_QuietGroupGetsItsSignals(t *testing.T) {
+	f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
+	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+	f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+	f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+	f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
+	f.maintain()
+	f.recordedEvents()
+	gauge := metrics.FenceGateUnauthenticatedPods.WithLabelValues(f.fg.Namespace, f.fg.Name)
+	if got := testutil.ToFloat64(gauge); got != 0 {
+		t.Fatalf("setup: unauthenticated pods gauge %v, want 0", got)
+	}
+
+	// dc2's token stops being accepted; dc1 keeps reporting. No reconcile
+	// runs from here on.
+	enqueued := make(chan event.GenericEvent, 4)
+	sw := &auxSignalSweeper{r: f.r, enqueue: enqueued}
+	for i := 0; i < 24; i++ {
+		f.tm.clock.(*clock.FakeClock).Advance(5 * time.Second)
+		f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+		f.tm.AnswerActiveSiteFrom(&sidecar.SidecarReport{Site: "dc2", Pod: "mysql-lion-dc2-a", Protocol: sidecar.FenceProtocol,
+			Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}},
+			AuxRequest{Remote: "10.244.2.5", RemotePod: "mysql-lion-dc2-a", Reason: sidecar.RejectInvalid})
+	}
+	sw.sweep(context.Background())
+	if got := testutil.ToFloat64(gauge); got != 1 {
+		t.Fatalf("unauthenticated pods gauge %v after a sweep, want 1", got)
+	}
+	if events := f.recordedEvents(); !hasEvent(events, v1beta1.EventSidecarReportsUnauthenticated) {
+		t.Fatalf("events %q after a sweep, want %s", events, v1beta1.EventSidecarReportsUnauthenticated)
+	}
+	select {
+	case <-enqueued:
+		t.Fatal("enqueued a group whose record needs no write")
+	default:
+	}
+
+	// A pod of a template without the aux token appears (clause a): the
+	// gate gets the evidence in memory and the group is enqueued for the
+	// record's write.
+	old := withoutAuxToken(groupPod(f.fg, "dc1", "mysql-lion-dc1-old", f.hash("dc1"), 20*time.Second, 5*time.Second, time.Now()))
+	if err := f.c.Create(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	sw.sweep(context.Background())
+	if !f.tm.legacyPossible() {
+		t.Fatal("the sweep did not hand the gate the legacy evidence")
+	}
+	select {
+	case ev := <-enqueued:
+		if ev.Object.GetName() != f.fg.Name {
+			t.Fatalf("enqueued %s, want %s", ev.Object.GetName(), f.fg.Name)
+		}
+	default:
+		t.Fatal("the group whose record needs legacyPossible was not enqueued")
 	}
 }
