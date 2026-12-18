@@ -281,3 +281,22 @@ func TestSidecarProbeStatusOperatorReport(t *testing.T) {
 		})
 	}
 }
+
+// sidecar-probe.sh names each pod's site, so playbook 64 can read the
+// emergency promotion attempt's candidate from its ping output
+// (integration F12).
+func TestSidecarProbeNamesEachPodsSite(t *testing.T) {
+	e := newRuleEnv(t)
+	e.rule(t, "get pods -n orders -l app.kubernetes.io/instance=lion -o jsonpath=*", "mysql-lion-dc1-0@dc1 mysql-lion-dc2-0@dc2 ", false)
+	e.rule(t, "get pod mysql-lion-* -n orders -o jsonpath=*", "sidecar", false)
+	e.rule(t, "exec -n orders mysql-lion-* -c sidecar -- wget *", `{"reachable":true}`, false)
+	out, err := e.run(t, scriptPath("sidecar-probe.sh"), "-n", "orders", "lion", "ping")
+	if err != nil {
+		t.Fatalf("sidecar-probe.sh failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{"Pod: mysql-lion-dc1-0 (site dc1)", "Pod: mysql-lion-dc2-0 (site dc2)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}

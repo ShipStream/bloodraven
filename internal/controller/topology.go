@@ -3170,9 +3170,11 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	tm.requestOwnLossReclone()
 
 	// Process pending reclone annotation (kept for later while an attempt
-	// holds the group: bootstrapClaimRefusedLocked refuses the clone).
+	// holds the group: bootstrapClaimRefusedLocked refuses the clone),
+	// except an administrator's reclone of the candidate of attempts only
+	// its data leaves open, which supersedes them (attempt_reclone_exit.go).
 	recloneStarted := false
-	if !attemptHeld {
+	if !attemptHeld || tm.recloneExitPending() {
 		recloneStarted = tm.checkReclone(ctx)
 	}
 
@@ -7063,13 +7065,17 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 	// progress) and do not unseal the recipient for a clone that would be
 	// refused; claimBootstrap below decides.
 	tm.mu.RLock()
-	busy := tm.bootstrapClaimRefusedLocked() != ""
+	exitSite := ""
+	if source == "reclone" {
+		exitSite = tm.recloneExitForLocked(recipient, request)
+	}
+	busy := tm.bootstrapClaimRefusedForLocked(exitSite) != ""
 	tm.mu.RUnlock()
 	if busy {
 		return false
 	}
 	if source != "fresh-deploy" {
-		confirmed, err := tm.confirmedActivePrimary(ctx)
+		confirmed, err := tm.recloneDonor(ctx, recipient, exitSite != "")
 		if err != nil || confirmed.name != donorSite.name {
 			tm.logger.Error("bootstrap aborted: donor is not the confirmed active primary", "donor", donor, "error", err)
 			return false
@@ -7145,7 +7151,7 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 		allowSkipClone := source != "reclone"
 		var err error
 		if source != "fresh-deploy" {
-			confirmed, confirmErr := tm.confirmedActivePrimary(ctx)
+			confirmed, confirmErr := tm.recloneDonor(ctx, recipient, exitSite != "" && tm.recloneExitStill(recipient))
 			if confirmErr != nil {
 				err = fmt.Errorf("bootstrap donor authority lost before clone: %w", confirmErr)
 			} else if confirmed.name != donorSite.name {
@@ -9167,10 +9173,25 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 		return false
 	}
 
-	donor, donorErr := tm.confirmedActivePrimary(ctx)
+	// An administrator's reclone of the candidate of the supersedable
+	// attempts that alone hold the group runs past their hold, from the
+	// site the re-assert lifts once they are superseded when no site is
+	// writable (attempt_reclone_exit.go).
+	tm.mu.RLock()
+	exit := tm.recloneExitForLocked(site, request) != ""
+	tm.mu.RUnlock()
+	donor, donorErr := tm.recloneDonor(ctx, site, exit)
 	if donorErr != nil {
-		tm.logger.Error("reclone requested but no writable primary found")
+		if exit {
+			tm.logger.Error("reclone of the emergency promotion attempt's candidate deferred: no donor", "site", site, "error", donorErr)
+		} else {
+			tm.logger.Error("reclone requested but no writable primary found")
+		}
 		return false
+	}
+	if exit {
+		tm.logger.Warn("reclone of the emergency promotion attempt's candidate admitted: it discards the candidate's data and supersedes the attempt",
+			"site", site, "donor", donor.name)
 	}
 	if donor.name == recipient.name {
 		tm.logger.Error("cannot reclone the active primary", "site", site)
@@ -9189,7 +9210,11 @@ func (tm *TopologyManager) checkReclone(ctx context.Context) bool {
 	// (recloneTailStepReport says why that is harmless), and
 	// startBootstrapByName decides again below.
 	tm.mu.RLock()
-	busy := tm.bootstrapClaimRefusedLocked() != ""
+	exitSite := ""
+	if exit {
+		exitSite = tm.recloneExitForLocked(site, request)
+	}
+	busy := tm.bootstrapClaimRefusedForLocked(exitSite) != ""
 	tm.mu.RUnlock()
 	if busy {
 		return false

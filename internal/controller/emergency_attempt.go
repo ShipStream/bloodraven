@@ -226,6 +226,16 @@ type trackedAttempt struct {
 	// known to be unresolved.
 	unresolvedReason string
 	unresolvedSince  time.Time
+	// supersedable: the latest resolution reached the candidate under the
+	// attempt's server_uuid, found the attempt's session ended and the
+	// server read-only, and only its data leaves the outcome open (a set
+	// that diverged from the watermark, or one that does not parse). No
+	// clear of the attempt can apply any more, so an administrator's
+	// reclone of the candidate (kubectl bloodraven reclone) may run past
+	// the hold: it is the decision that the candidate's data is
+	// discarded, and the clone's new server_uuid supersedes the attempt
+	// (attemptRecloneExitLocked).
+	supersedable bool
 }
 
 // snapshot returns the marker and its flags.
@@ -530,6 +540,36 @@ func (tm *TopologyManager) attemptHoldLocked() string {
 		}
 	}
 	return ""
+}
+
+// attemptRecloneExitLocked reports whether the only thing holding the
+// group's topology decisions is unresolved attempts whose candidate is
+// site and that are supersedable: an administrator's reclone of site may
+// then run past the hold (checkReclone, claimBootstrap). Every other
+// remedy stays held, and so does an automatic or restore-queue reclone.
+// Callers hold tm.mu.
+func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
+	if site == "" || tm.attempt.restoreErr != nil {
+		return false
+	}
+	found := false
+	for _, t := range tm.attempt.tracked {
+		t.mu.Lock()
+		pending := !t.ended && t.retirePending != ""
+		candidate, supersedable := t.a.Candidate.Site, t.supersedable
+		t.mu.Unlock()
+		if pending {
+			return false
+		}
+		if !t.possibleWriter() {
+			continue
+		}
+		if candidate != site || !supersedable {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 // attemptBlocksLift returns an attempt candidate other than target whose
@@ -1616,11 +1656,11 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	}
 	have, err := mysql.ParseGTIDSet(raw)
 	if err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the candidate's GTID set does not parse: %v", err))
+		return tm.unresolvedData(t, a, fmt.Sprintf("the candidate's GTID set does not parse: %v", err))
 	}
 	want, err := mysql.ParseGTIDSet(watermark)
 	if err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the attempt's watermark does not parse: %v", err))
+		return tm.unresolvedData(t, a, fmt.Sprintf("the attempt's watermark does not parse: %v", err))
 	}
 	switch {
 	case have.Contains(want) && want.Contains(have):
@@ -1636,7 +1676,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 		return tm.landedBehind(ctx, t, a, newer, "the candidate holds transactions past the watermark: it took writes and was fenced again")
 	default:
 		tm.diverged(a, raw, watermark)
-		return tm.unresolved(t, a, "the candidate's GTID set neither equals nor contains the attempt's watermark")
+		return tm.unresolvedData(t, a, "the candidate's GTID set neither equals nor contains the attempt's watermark")
 	}
 }
 
@@ -1864,6 +1904,7 @@ func (tm *TopologyManager) unresolved(t *trackedAttempt, a EmergencyAttempt, rea
 		t.unresolvedSince = now
 	}
 	t.unresolvedReason = reason
+	t.supersedable = false
 	t.mu.Unlock()
 	if changed {
 		tm.logger.Warn("emergency promotion attempt unresolved",
@@ -1886,8 +1927,23 @@ func (tm *TopologyManager) unresolved(t *trackedAttempt, a EmergencyAttempt, rea
 	return attemptUnresolved
 }
 
+// unresolvedData is unresolved for an attempt whose candidate the
+// resolution reached under the attempt's server_uuid, with the attempt's
+// session ended and the server read-only: only the candidate's data
+// leaves the outcome open, and nothing the operator reads later will
+// settle it. An administrator's reclone of the candidate supersedes it
+// (supersedable).
+func (tm *TopologyManager) unresolvedData(t *trackedAttempt, a EmergencyAttempt, reason string) AttemptOutcome {
+	out := tm.unresolved(t, a, reason)
+	t.mu.Lock()
+	t.supersedable = true
+	t.mu.Unlock()
+	return out
+}
+
 // diverged records an attempt whose candidate's set diverged from its
-// watermark. It is never resolved automatically.
+// watermark. It is never resolved automatically: an administrator's
+// reclone of the candidate supersedes it (attemptRecloneExitLocked).
 func (tm *TopologyManager) diverged(a EmergencyAttempt, have, watermark string) {
 	tm.logger.Error("emergency promotion attempt unresolved",
 		"attempt", a.ID, "candidate", a.Candidate.Site,

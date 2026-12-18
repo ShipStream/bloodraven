@@ -89,7 +89,9 @@ echo "🔍 Probing Sidecar Endpoint: $TARGET_PATH"
 echo "Group: $MFG_NAME | Namespace: $NAMESPACE"
 echo "======================================================================="
 
-PODS=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
+# Each pod as <name>@<site>, so the output names the site of every pod
+# (playbook 64 reads the emergency promotion attempt's candidate from it).
+PODS=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" -o jsonpath='{range .items[*]}{.metadata.name}{"@"}{.metadata.labels.bloodraven\.shipstream\.io/site}{" "}{end}' 2>/dev/null || true)
 
 if [[ -z "$PODS" ]]; then
     echo "❌ No pods found for instance '$MFG_NAME'."
@@ -283,9 +285,16 @@ summarize_peer_view() {
           end' 2>/dev/null || true
 }
 
-for pod in $PODS; do
+for entry in $PODS; do
+    pod="${entry%%@*}"
+    site=""
+    [[ "$entry" == *@* ]] && site="${entry#*@}"
     echo ""
-    echo "📍 Pod: $pod"
+    if [[ -n "$site" ]]; then
+        echo "📍 Pod: $pod (site $site)"
+    else
+        echo "📍 Pod: $pod"
+    fi
 
     CANDIDATES=$(find_candidate_containers "$pod" "$NAMESPACE")
     RESULT=""
