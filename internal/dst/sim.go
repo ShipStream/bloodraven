@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -343,6 +344,8 @@ type Cluster struct {
 	events     []Event
 	pollEvents []Event
 	seq        int
+	// nextSeq mirrors seq for readers that cannot take c.mu (SeqNow).
+	nextSeq atomic.Int64
 	// pollGrants are the write grants that landed since BeginPoll
 	// (grants.go); onGrant lets the trial runner stamp each one, with
 	// c.mu held.
@@ -535,6 +538,7 @@ func (c *Cluster) eventBy(site string, kind EventKind, detail, outcome string, a
 		e.Incarnation = s.incarnation
 	}
 	c.seq++
+	c.nextSeq.Store(int64(c.seq))
 	c.pollEvents = append(c.pollEvents, e)
 	if c.capture {
 		c.events = append(c.events, e)
@@ -544,6 +548,12 @@ func (c *Cluster) eventBy(site string, kind EventKind, detail, outcome string, a
 	}
 	return e
 }
+
+// SeqNow is the sequence number the next event will get: an event with a
+// lower Seq happened before the call, one with this Seq or higher after
+// it. It takes no lock, so the operator's log handler can stamp a line
+// with it whatever the caller holds.
+func (c *Cluster) SeqNow() int { return int(c.nextSeq.Load()) }
 
 // violate must be called with c.mu held.
 func (c *Cluster) violate(invariant, detail string) {

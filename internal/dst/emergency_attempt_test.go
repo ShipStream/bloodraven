@@ -812,20 +812,15 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 		}
 	})
 	// Review 3, codex verify F9: the exemptions other than the label are
-	// read when the grant lands. An external write on alpha after the
-	// grant (with alpha's demotion published before it) would make
-	// overriddenDemotion excuse alpha if read at judgement; the poll-40
-	// violation must stand.
+	// read as of the grant. An external write on alpha after the grant
+	// (with alpha's demotion published before it) excuses nothing: the
+	// poll-40 violation must stand.
 	t.Run("an external write after the grant excuses nothing", func(t *testing.T) {
 		r := &trialRunner{}
 		s := r.attemptStore()
 		s.unread = []*unreadArm{{id: "attempt-1", site: "beta", poll: 40}}
-		r.noteDemoted("alpha", 30)
+		r.noteDemoted("alpha", 30, 5)
 		r.checkGrants(40, []GrantRecord{late()})
-		r.noteExternalWrites(41, []Event{{Kind: EvRogueWritable, Site: "alpha"}})
-		if !r.overriddenDemotion("alpha") {
-			t.Fatal("fixture: the later external write does not lift alpha's demotion")
-		}
 		s.unread = nil
 		r.judgeDeferredGrants(false)
 		if len(r.violations) != 1 || r.violations[0].Invariant != "TwoWritersAtGrant" || r.violations[0].Poll != 40 {
@@ -836,12 +831,14 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 		r := &trialRunner{}
 		s := r.attemptStore()
 		s.unread = []*unreadArm{{id: "attempt-1", site: "beta", poll: 40}}
-		r.noteDemoted("alpha", 30)
-		r.noteExternalWrites(35, []Event{{Kind: EvRogueWritable, Site: "alpha"}})
-		r.checkGrants(40, []GrantRecord{late()})
-		// A later grant of the operator's on alpha would end the
-		// exemption if read at judgement.
+		r.noteDemoted("alpha", 30, 5)
+		g := late()
+		g.External = map[string]WritableStart{"alpha": {Seq: 8, Poll: 35, External: true, Kind: EvRogueWritable}}
+		r.checkGrants(40, []GrantRecord{g})
+		// A later grant of the operator's on alpha, and a later demotion
+		// of it, are no part of the poll-40 grant.
 		r.checkGrants(41, []GrantRecord{{Poll: 41, Seq: 17, Site: "alpha", Kind: EvSetRO, Actor: ActorTM}})
+		r.noteDemoted("alpha", 41, 18)
 		s.unread = nil
 		r.judgeDeferredGrants(false)
 		for _, v := range r.violations {
@@ -869,4 +866,65 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 func unextended(tr Trial) Trial {
 	tr.Polls = tr.HealAt + settlePolls(tr.CooldownSec)
 	return tr
+}
+
+// Review 4, codex verify F8: an exemption of TwoWritersAtGrant is ordered
+// by event sequence against the grant, on the model's own records. alpha's
+// demotion is published (the operator's demotingMsg line) and beta is
+// granted writes while alpha is still writable from the operator's own
+// grant. An external read_only=0 on alpha later in the grant's own poll
+// (rogueAtYield) excused it when the exemption read the poll's events
+// after the fact; it must not, whether alpha was writable already (the
+// write begins no writable period) or was fenced and lifted again after
+// the grant. A lift between the demotion and the grant still excuses it.
+func TestCheckGrant_SamePollExternalWriteAfterTheGrant(t *testing.T) {
+	ctx := context.Background()
+	demote := func(r *trialRunner, p int) {
+		notes := &legacyGrantNotes{seqNow: r.cluster.SeqNow}
+		r.legacyNotes = notes
+		r.cluster.BeginPoll(p)
+		slog.New(&legacyGrantTap{inner: slog.DiscardHandler, notes: notes}).Warn(demotingMsg, "oldPrimary", "alpha")
+		r.checkGrants(p, r.labelLegacyGrants(p, r.cluster.PollGrants()))
+	}
+	grantBeta := func(t *testing.T, r *trialRunner) {
+		t.Helper()
+		if err := r.cluster.NewChecker("beta").SetReadOnly(ctx, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	judge := func(r *trialRunner, p int) []Violation {
+		r.checkGrants(p, r.labelLegacyGrants(p, r.cluster.PollGrants()))
+		return violationsNamed(r.violations, "TwoWritersAtGrant")
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, r *trialRunner)
+		want int
+	}{
+		{"a write on a writable site after the grant", func(t *testing.T, r *trialRunner) {
+			grantBeta(t, r)
+			r.cluster.RogueWritable("alpha")
+		}, 1},
+		{"a fence and a lift after the grant", func(t *testing.T, r *trialRunner) {
+			grantBeta(t, r)
+			r.cluster.RogueFence("alpha")
+			r.cluster.RogueWritable("alpha")
+		}, 1},
+		{"a lift between the demotion and the grant", func(t *testing.T, r *trialRunner) {
+			r.cluster.RogueFence("alpha")
+			r.cluster.RogueWritable("alpha")
+			r.cluster.NoteWritableEvidence("alpha") // heard: unseenExternalWriter does not apply
+			grantBeta(t, r)
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := handRunner(t, false)
+			demote(r, 30)
+			r.cluster.BeginPoll(40)
+			tc.run(t, r)
+			if got := judge(r, 40); len(got) != tc.want {
+				t.Fatalf("TwoWritersAtGrant %d, want %d: %v", len(got), tc.want, got)
+			}
+		})
+	}
 }

@@ -1720,31 +1720,42 @@ func TestOutcomeFindings_AreClassesOfTheirOwn(t *testing.T) {
 // TestCheckGrant_HumanLiftOfADemotedSite: a writer that an external write
 // (a human's SUPER read_only=0) lifted after the operator published its
 // demotion overrides the operator and is not judged; one lifted before the
-// demotion, or one the operator granted writes after the lift, is.
+// demotion, one the operator granted writes after the lift (its period is
+// the operator's then: no external start at the grant), and one whose
+// demotion was published again after the lift, are. Everything is ordered
+// by event sequence against the grant (seq 20), not by poll.
 func TestCheckGrant_HumanLiftOfADemotedSite(t *testing.T) {
 	writable := SiteTruth{Name: "beta"}
+	rogue := func(seq int) map[string]WritableStart {
+		return map[string]WritableStart{"beta": {Seq: seq, Poll: 5, External: true, Kind: EvRogueWritable}}
+	}
 	for _, tc := range []struct {
-		name                    string
-		demoted, written, grant int
-		hasDemotion, hasGrant   bool
-		want                    int
+		name      string
+		demotions []int // seqs
+		external  map[string]WritableStart
+		want      int
 	}{
-		{name: "liftedAfterTheDemotion", demoted: 5, written: 6, hasDemotion: true, want: 0},
-		{name: "liftedInThePollOfTheDemotion", demoted: 5, written: 5, hasDemotion: true, want: 0},
-		{name: "liftedBeforeTheDemotion", demoted: 5, written: 4, hasDemotion: true, want: 1},
-		{name: "neverDemoted", written: 6, want: 1},
-		{name: "grantedByTheOperatorSince", demoted: 5, written: 6, grant: 7, hasDemotion: true, hasGrant: true, want: 1},
+		{name: "liftedAfterTheDemotion", demotions: []int{10}, external: rogue(12), want: 0},
+		{name: "liftedRightAfterTheDemotion", demotions: []int{12}, external: rogue(12), want: 0},
+		{name: "liftedBeforeTheDemotion", demotions: []int{13}, external: rogue(12), want: 1},
+		{name: "demotedAgainAfterTheLift", demotions: []int{10, 15}, external: rogue(12), want: 1},
+		{name: "demotedAgainOnlyAfterTheGrant", demotions: []int{10, 25}, external: rogue(12), want: 0},
+		{name: "neverDemoted", external: rogue(12), want: 1},
+		{name: "grantedByTheOperatorSince", demotions: []int{10}, want: 1},
+		{name: "aWritableBootIsNoLift", demotions: []int{10},
+			external: map[string]WritableStart{"beta": {Seq: 12, Poll: 5, External: true, Kind: EvRecoverSite}}, want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &trialRunner{}
-			if tc.hasDemotion {
-				r.noteDemoted("beta", tc.demoted)
+			for _, d := range tc.demotions {
+				r.noteDemoted("beta", 5, d)
 			}
-			r.noteExternalWrites(tc.written, []Event{{Site: "beta", Kind: EvRogueWritable}})
-			if tc.hasGrant {
-				r.lastGrantPoll = map[string]int{"beta": tc.grant}
-			}
-			r.checkGrants(9, []GrantRecord{{Site: "alpha", Others: []SiteTruth{writable}}})
+			// The operator heard beta writable after its lift (seq 14),
+			// so only overriddenDemotion can excuse it, not
+			// unseenExternalWriter.
+			g := GrantRecord{Poll: 9, Seq: 20, Site: "alpha", Others: []SiteTruth{writable}, External: tc.external,
+				Evidence: map[string]int{"beta": 14}}
+			r.checkGrants(9, []GrantRecord{g})
 			if got := violationsNamed(r.violations, "TwoWritersAtGrant"); len(got) != tc.want {
 				t.Fatalf("TwoWritersAtGrant %d, want %d: %v", len(got), tc.want, r.violations)
 			}
