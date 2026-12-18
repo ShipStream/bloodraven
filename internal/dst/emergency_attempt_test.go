@@ -262,6 +262,39 @@ func TestAttemptFault_HeldClearPastItsDeadlineChangesNothing(t *testing.T) {
 	}
 }
 
+// The server evaluated the held read_only clear before it stalled (verify
+// F1): the resolution's KILL does not stop it, the session stays listed,
+// and the attempt stays unresolved until the statement installs its value,
+// past the clears' deadline. The resolution then finds beta writable and
+// records the failover; nothing else is granted writes meanwhile.
+func TestAttemptFault_EvaluatedHeldClearInstallsDespiteTheKill(t *testing.T) {
+	r, logs := runAttemptHandTrial(t, attemptHandTrial(Op{At: 8, Kind: OpHoldClear, K: 1, N: 4, Fenced: true}))
+	held := attemptEvents(r, EvClearHeld)
+	if len(held) != 1 || !strings.Contains(held[0].Detail, "evaluated") {
+		t.Fatalf("held clears %v, want one evaluated", held)
+	}
+	installing := 0
+	for _, e := range attemptEvents(r, EvKillConnection) {
+		if e.Outcome == "killed" {
+			t.Errorf("an evaluated clear was dropped by a kill: %v", e)
+		}
+		if e.Outcome == "killedInstalling" {
+			installing++
+		}
+	}
+	if installing == 0 {
+		t.Errorf("the resolution never killed the evaluated session")
+	}
+	rel := attemptEvents(r, EvHeldClearReleased)
+	if len(rel) != 1 || rel[0].Outcome == "pastDeadline" {
+		t.Fatalf("the held clear's release %v, want one that installed", rel)
+	}
+	wantAttemptLog(t, logs, `msg="emergency promotion attempt: ending the attempt's session"`, `candidate=beta outcome=landed`)
+	if r.FinalStatus.ActiveSite != "beta" {
+		t.Errorf("active site %q, want beta", r.FinalStatus.ActiveSite)
+	}
+}
+
 // Both stores reject writes for twenty polls from the crash: the emergency
 // failover waits (no clear is sent without a durable prepared marker), and
 // promotes on the first poll after the stores accept writes again.

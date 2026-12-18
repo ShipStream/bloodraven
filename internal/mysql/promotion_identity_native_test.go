@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -42,7 +43,13 @@ import (
 //     socket or behind a lock) is never applied once KILL ended the session
 //     and it left the process list. The control case sends the same packet
 //     without the KILL and shows the SET does apply when the lock is
-//     released, so the KILL is what prevents it.
+//     released, so the KILL is what prevents it;
+//   - a guarded clear evaluated inside its window installs its value past
+//     the deadline when the statement stalls after the evaluation (SET
+//     GLOBAL evaluates every assignment, then installs them; verify F1),
+//     and EndPromotionSessions, which finds the promotion's sessions by
+//     program_name (PinPromotionSession tags them) and returns once they
+//     left the process list, keeps it from ever installing.
 func TestPromotionSessionIdentityNative(t *testing.T) {
 	if os.Getenv("BLOODRAVEN_MYSQL_NATIVE_TEST") != "1" {
 		t.Skip("opt-in native promotion session identity test (BLOODRAVEN_MYSQL_NATIVE_TEST=1, docker)")
@@ -329,6 +336,123 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 			// it: release it, or the next case's holder waits for it.
 			if _, err := victim.ExecContext(context.Background(), "DO RELEASE_LOCK('"+promoNativeLockName+"')"); err != nil {
 				t.Fatalf("%s: release the victim's lock: %v", c.name, err)
+			}
+			promoNativeExec(t, admin, "SET GLOBAL super_read_only = ON")
+		}
+	})
+	if t.Failed() {
+		return
+	}
+
+	// (v) A guarded clear's deadline bounds the moment the server evaluates
+	// its value, not the moment it installs it (verify F1): SET GLOBAL
+	// evaluates every assignment of the statement, then installs them. Here
+	// the clear is evaluated inside its window and the statement then
+	// stalls in a later assignment's user lock wait, past the deadline.
+	// Released, it installs the 0 it evaluated (the control); ended by
+	// mysql.EndPromotionSessions while it waits, which finds it by the
+	// promotion's program_name and returns only once it left the process
+	// list, it never does. And PinPromotionSession's session carries that
+	// program_name, so the sidecar can find the operator's promotion.
+	t.Run("evaluated clear and the promotion sessions", func(t *testing.T) {
+		pinner, ok := checker.(mysql.PromotionSessionPinner)
+		if !ok {
+			t.Fatal("the production checker does not implement PromotionSessionPinner")
+		}
+		ps, err := pinner.PinPromotionSession(ctx)
+		if err != nil {
+			t.Fatalf("pin the promotion session: %v", err)
+		}
+		pid, err := ps.(mysql.SessionIdentityReader).ReadSessionIdentity(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var program string
+		if err := admin.QueryRowContext(ctx, "SELECT ATTR_VALUE FROM performance_schema.session_connect_attrs WHERE PROCESSLIST_ID = ? AND ATTR_NAME = 'program_name'", pid.ConnectionID).Scan(&program); err != nil || program != mysql.ProgramNamePromotion {
+			t.Fatalf("the promotion session %d has program_name %q (%v), want %q", pid.ConnectionID, program, err, mysql.ProgramNamePromotion)
+		}
+		if _, ok := ps.(mysql.GuardedClearer); !ok {
+			t.Fatal("the promotion session does not implement GuardedClearer")
+		}
+		// An idle promotion session is ended too, and only it: the
+		// checker's own sessions (program_name bloodraven-operator) stay.
+		ended, err := mysql.EndPromotionSessions(ctx, admin)
+		if err != nil || ended.Fallback || len(ended.IDs) != 1 || ended.IDs[0] != pid.ConnectionID {
+			t.Fatalf("EndPromotionSessions = %+v, %v; want the idle promotion session %d alone", ended, err, pid.ConnectionID)
+		}
+		if listed, err := lister.ConnectionListed(ctx, otherIdent.ConnectionID); err != nil || !listed {
+			t.Fatalf("the operator's own session %d was ended too (%v, %v)", otherIdent.ConnectionID, listed, err)
+		}
+		_ = ps.Close()
+
+		cfg, err := mysql.ParseDSN(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.ConnectionAttributes = mysql.WithProgramName(cfg.ConnectionAttributes, mysql.ProgramNamePromotion)
+		connector, err := mysqldriver.NewConnector(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		promoDB := sql.OpenDB(connector)
+		defer promoDB.Close()
+		stall := func(conn *sql.Conn, deadline int64) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				cctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+				defer cancel()
+				_, err := conn.ExecContext(cctx, fmt.Sprintf("SET GLOBAL super_read_only = IF(CAST(UNIX_TIMESTAMP() AS SIGNED) * 1000000 + MICROSECOND(NOW(6)) < %d, 0, @@global.super_read_only), "+
+					"@br_hold = GET_LOCK('%s', 60)", deadline, promoNativeLockName))
+				done <- err
+			}()
+			return done
+		}
+		for _, c := range []struct {
+			name      string
+			end       bool
+			wantApply bool
+		}{
+			{name: "control: evaluated in time, installed past the deadline", wantApply: true},
+			{name: "ended while it stalls: never installed", end: true},
+		} {
+			promoNativeLock(t, holder)
+			victim, victimID := drainNativeConn(t, promoDB)
+			done := stall(victim, promoNativeServerMicros(t, admin)+1_000_000)
+			promoNativeWaitLockWait(t, admin, victimID)
+			// Past the clear's deadline while it still stalls.
+			time.Sleep(2 * time.Second)
+			if !promoNativeSuperReadOnly(t, admin) {
+				t.Fatalf("%s: super_read_only is OFF while the statement still stalls", c.name)
+			}
+			if c.end {
+				ended, err := mysql.EndPromotionSessions(ctx, admin)
+				if err != nil || ended.Fallback || !slices.Contains(ended.IDs, uint64(victimID)) {
+					t.Fatalf("%s: EndPromotionSessions = %+v, %v; want session %d ended", c.name, ended, err, victimID)
+				}
+				if listed, err := lister.ConnectionListed(ctx, uint64(victimID)); err != nil || listed {
+					t.Fatalf("%s: session %d listed after EndPromotionSessions returned (%v, %v)", c.name, victimID, listed, err)
+				}
+			}
+			promoNativeUnlock(t, holder)
+			select {
+			case err := <-done:
+				if c.end && err == nil {
+					t.Fatalf("%s: the ended session's statement returned no error", c.name)
+				}
+				if !c.end && err != nil {
+					t.Fatalf("%s: %v", c.name, err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatalf("%s: the stalled statement did not return", c.name)
+			}
+			time.Sleep(time.Second)
+			if applied := !promoNativeSuperReadOnly(t, admin); applied != c.wantApply {
+				t.Fatalf("%s: applied = %v, want %v", c.name, applied, c.wantApply)
+			}
+			if !c.end {
+				if _, err := victim.ExecContext(context.Background(), "DO RELEASE_LOCK('"+promoNativeLockName+"')"); err != nil {
+					t.Fatalf("%s: release the victim's lock: %v", c.name, err)
+				}
 			}
 			promoNativeExec(t, admin, "SET GLOBAL super_read_only = ON")
 		}

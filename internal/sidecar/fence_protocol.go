@@ -54,7 +54,13 @@ import (
 //     (issue #394);
 //   - every report carries the fence timing the sidecar runs with
 //     (SidecarReport.LeaseTimeoutMs, CheckIntervalMs and PeerCount), so the
-//     operator's gate uses the timing a pod actually runs, not the spec's.
+//     operator's gate uses the timing a pod actually runs, not the spec's;
+//   - a report of a confirmed fence says whether the sidecar ended every
+//     emergency promotion session of its server before it
+//     (SidecarReport.PromotionSessionsEnded, query key promoEnded): a
+//     guarded clear the server evaluated in time installs after its
+//     deadline unless its session ended first, so the operator counts the
+//     fence of an unresolved promotion attempt's candidate only with it.
 //
 // Versions 2 and 3 were never released before these additions, so they
 // change the version 3 wire without a new version.
@@ -390,6 +396,16 @@ type SidecarReport struct {
 	// grant that rests on its own fence of the site. Absent means false:
 	// an older parser ignores the key.
 	SafetyNetPending bool
+	// PromotionSessionsEnded is set with DemoteToken when the echoed proof
+	// was confirmed by an operation that began after the sidecar ended
+	// every operator promotion session of its server (program_name
+	// bloodraven-operator-promotion) under the same demotion, or when
+	// mysqld is gone (killed or absent): no guarded clear of an earlier
+	// emergency promotion can land after it (promotion_sessions.go). Query
+	// key "promoEnded"; absent means false, and an older parser ignores
+	// it. The operator's gate needs it for a member that is the candidate
+	// of an unresolved emergency promotion attempt.
+	PromotionSessionsEnded bool
 }
 
 // Caps on the fence timing a report carries: the CRD's bounds on
@@ -419,6 +435,7 @@ const (
 	queryCheckMs    = "checkMs"
 	queryPeers      = "peers"
 	querySafetyNet  = "safetyNet"
+	queryPromoEnded = "promoEnded"
 )
 
 // ActiveSiteQuery encodes the /active-site request parameters.
@@ -463,6 +480,9 @@ func ActiveSiteQuery(namespace, group string, r *SidecarReport) url.Values {
 	}
 	if r.SafetyNetPending {
 		q.Set(querySafetyNet, "1")
+	}
+	if r.PromotionSessionsEnded {
+		q.Set(queryPromoEnded, "1")
 	}
 	return q
 }
@@ -540,6 +560,9 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 		return SidecarReport{}, false
 	}
 	if r.SafetyNetPending, ok = parseFlag(q.Get(querySafetyNet)); !ok {
+		return SidecarReport{}, false
+	}
+	if r.PromotionSessionsEnded, ok = parseFlag(q.Get(queryPromoEnded)); !ok {
 		return SidecarReport{}, false
 	}
 	if r.LeaseTimeoutMs, ok = parseCappedCount(q.Get(queryLeaseMs), maxReportedLease.Milliseconds()); !ok {

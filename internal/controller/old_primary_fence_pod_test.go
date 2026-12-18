@@ -27,7 +27,9 @@ type podReport struct {
 	ageMs       int64
 	token       string
 	terminating bool
-	peers       []sidecar.PeerFenceReport
+	// promoEnded is SidecarReport.PromotionSessionsEnded.
+	promoEnded bool
+	peers      []sidecar.PeerFenceReport
 	// reachableFor is the sidecar's run of answered requests (default an
 	// hour).
 	reachableFor time.Duration
@@ -51,6 +53,8 @@ func (r podReport) ask(tm *TopologyManager) sidecar.ActiveSiteAnswer {
 		Pod:            r.pod,
 		DemoteToken:    r.token,
 		Terminating:    r.terminating,
+
+		PromotionSessionsEnded: r.promoEnded,
 	})
 }
 

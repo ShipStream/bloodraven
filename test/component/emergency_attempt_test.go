@@ -99,6 +99,13 @@ type attemptMySQL struct {
 	// and expired counts those.
 	now     func() time.Time
 	expired int
+	// evaluate makes the next held clear one the server evaluated before
+	// it stalled (on LOCK_global_system_variables, verify F1): its guard is
+	// decided when it is sent, a KILL leaves it listed and it installs its
+	// value on release, past the deadline too. installing holds the ids of
+	// such sessions until they end, true once one was killed.
+	evaluate   bool
+	installing map[uint64]bool
 }
 
 func (m *attemptMySQL) serverMicros() int64 {
@@ -165,6 +172,12 @@ func (s *attemptSession) ConnectionListed(_ context.Context, id uint64) (bool, e
 func (s *attemptSession) KillConnection(_ context.Context, id uint64) error {
 	s.parent.mu.Lock()
 	defer s.parent.mu.Unlock()
+	if _, ok := s.parent.installing[id]; ok {
+		// MySQL installs the value it evaluated before the session ends:
+		// it stays listed until then.
+		s.parent.installing[id] = true
+		return nil
+	}
 	if s.parent.listed[id] {
 		delete(s.parent.listed, id)
 		close(s.parent.killed[id])
@@ -254,6 +267,9 @@ var _ mysql.GuardedClearer = (*attemptSession)(nil)
 // guarded runs a clear the server may hold, then decides it on its own
 // clock when it runs: at or past the deadline it changes nothing.
 func (s *attemptSession) guarded(ro bool, deadline int64, apply func() error) error {
+	if done, err := s.evaluated(ro, deadline, apply); done {
+		return err
+	}
 	if err := s.hold(ro); err != nil {
 		return err
 	}
@@ -264,6 +280,54 @@ func (s *attemptSession) guarded(ro bool, deadline int64, apply func() error) er
 		return nil
 	}
 	return apply()
+}
+
+// evaluated runs a guarded clear the server evaluates before it stalls
+// (evaluate): the guard is decided now, the statement waits for release
+// whatever a KILL does, then installs what it evaluated. It reports false
+// when the clear is no such statement.
+func (s *attemptSession) evaluated(ro bool, deadline int64, apply func() error) (bool, error) {
+	p := s.parent
+	p.mu.Lock()
+	hold := p.holdClear
+	if ro {
+		hold = p.holdRO
+	}
+	if !hold || !p.evaluate {
+		p.mu.Unlock()
+		return false, nil
+	}
+	p.evaluate = false
+	if ro {
+		p.holdRO = false
+	} else {
+		p.holdClear = false
+	}
+	install := p.serverMicros() < deadline
+	if p.installing == nil {
+		p.installing = map[uint64]bool{}
+	}
+	p.installing[s.id] = false // true once killed
+	p.mu.Unlock()
+	p.held <- s.id
+	<-p.release
+	var err error
+	if install {
+		err = apply()
+	} else {
+		p.mu.Lock()
+		p.expired++
+		p.mu.Unlock()
+	}
+	p.mu.Lock()
+	if p.installing[s.id] {
+		// The KILL that came meanwhile ends the session now.
+		delete(p.listed, s.id)
+		err = errors.New("Lost connection to MySQL server during query")
+	}
+	delete(p.installing, s.id)
+	p.mu.Unlock()
+	return true, err
 }
 
 func (s *attemptSession) ClearSuperReadOnlyBefore(ctx context.Context, deadline int64) error {
@@ -510,6 +574,96 @@ func TestCrossLeaderDelayedClearAfterSuccessorResolution(t *testing.T) {
 	}
 	if dc2.isReadOnly() || rec.last().LastFailoverTarget != "dc2" {
 		t.Fatalf("B did not promote dc2 after the attempt resolved not landed (record %+v)", rec.last())
+	}
+}
+
+// [verify F1] As TestCrossLeaderDelayedClearAfterSuccessorResolution, but
+// the server evaluated A's guarded clear inside its window before the
+// statement stalled (it waits for LOCK_global_system_variables): B's KILL
+// does not stop it, and the session stays listed. B must not decide the
+// attempt did not land: it keeps it unresolved (no promotion of its own,
+// no marker removed) until the statement installs its value, past the
+// deadline, and then records the failover the attempt made.
+func TestCrossLeaderEvaluatedClearOutlivesTheKill(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	dc1.now, dc2.now = clk.Now, clk.Now
+	ctx := context.Background()
+
+	a := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
+	a.Poll(ctx)
+	a.Poll(ctx)
+	dc2.mu.Lock()
+	dc2.holdRO, dc2.evaluate = true, true
+	dc2.mu.Unlock()
+	dc1.setError(errDown)
+	heldID := func() uint64 {
+		_, id, wait := pollUntilHeld(t, a, dc2)
+		t.Cleanup(func() {
+			select {
+			case <-dc2.release:
+			default:
+				close(dc2.release)
+			}
+			wait()
+		})
+		return id
+	}()
+	if !dc2.isReadOnly() || dc2.isSuperReadOnly() {
+		t.Fatal("setup: dc2 is not at read_only=1, super_read_only=0 with its read_only clear held")
+	}
+	markers := store.all()
+	if len(markers) != 1 || markers[0].Candidate.ConnID != heldID {
+		t.Fatalf("markers %+v, want a prepared marker naming session %d", markers, heldID)
+	}
+
+	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
+	// The kill's wait passes on B's clock: the session stays listed.
+	b.SetKillWaitSleepForSim(func(_ context.Context, d time.Duration) error {
+		clk.Advance(d)
+		return nil
+	})
+	for i := 0; i < 5; i++ {
+		b.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	dc2.mu.Lock()
+	stillListed := dc2.listed[heldID]
+	dc2.mu.Unlock()
+	if !stillListed {
+		t.Fatal("setup: the evaluated statement's session left the process list before it installed")
+	}
+	if !dc2.isReadOnly() {
+		t.Fatal("dc2 became writable while the attempt was unresolved and its clear still held")
+	}
+	if left := store.all(); len(left) != 1 || left[0].ID != markers[0].ID {
+		t.Fatalf("B removed or replaced the unresolved attempt's marker: %+v", left)
+	}
+	if rec.last().LastFailoverTarget != "" {
+		t.Fatalf("B recorded a failover while the attempt was unresolved: %+v", rec.last())
+	}
+
+	// The lock frees: the statement installs what it evaluated, past the
+	// clears' deadline, and its session ends.
+	close(dc2.release)
+	for i := 0; i < 20 && (store.all() != nil && len(store.all()) != 0); i++ {
+		b.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	if !dc2.appliedBy(heldID) || dc2.isReadOnly() {
+		t.Fatal("A's evaluated clear did not install")
+	}
+	if dc2.expiredClears() != 0 {
+		t.Fatal("the evaluated clear was decided on release, not when the server evaluated it")
+	}
+	if got := rec.last(); got.LastFailoverTarget != "dc2" {
+		t.Fatalf("the failover record is %+v, want the attempt's promotion of dc2", got)
+	}
+	if left := store.all(); len(left) != 0 {
+		t.Fatalf("markers %+v left after the record", left)
 	}
 }
 

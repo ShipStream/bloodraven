@@ -424,7 +424,7 @@ const (
 //     fences the other sites and runs this promotion on the preferred site,
 //     which is one of the writable ones.
 func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checker, candidateSite string, o promoteOptions) (_ string, retErr error) {
-	sess, err := candidate.PinSession(ctx)
+	sess, err := pinPromotionSession(ctx, candidate)
 	if err != nil {
 		return "", err
 	}
@@ -551,7 +551,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	// above. Nothing that does I/O runs between the two and the clears.
 	var leadership leadershipProof
 	if o.attempt != nil && o.attempt.leadershipValid != nil {
-		if leadership = o.attempt.leadershipValid(); !leadership.ok {
+		if leadership = o.attempt.leadershipValid(f.clk().Now()); !leadership.ok {
 			return "", &LeadershipUnprovenError{HeldSince: leadership.heldSince}
 		}
 	}
@@ -571,7 +571,8 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	// of this attempt that had not started can make the candidate
 	// writable; one the server evaluated in time and stalled before it
 	// changed the flag is ended by the candidate's sidecar before it
-	// reports a fence (internal/sidecar/promotion_sessions.go). Another
+	// reports a fence (internal/mysql/promotion_sessions.go; the session is
+	// tagged program_name=bloodraven-operator-promotion, pinPromotionSession). Another
 	// site's promotion waits for both (attemptClearsLiveUntil, and the
 	// fence gate's promotion-session proof for the candidate), and a
 	// successor that restored the marker knows the deadline ended before
@@ -944,4 +945,21 @@ func (c guardedClears) superReadOnly(ctx context.Context) error {
 }
 func (c guardedClears) readOnly(ctx context.Context) error {
 	return c.g.ClearReadOnlyBefore(ctx, c.deadline)
+}
+
+// pinPromotionSession pins the emergency promotion's session on a
+// connection of its own tagged program_name=bloodraven-operator-promotion
+// (mysql.PromotionSessionPinner), so the sidecar of a site that must fence
+// can end it before it reports its fence: a guarded clear the server
+// evaluated before its deadline can still install its value after it, and
+// only the session's end rules that out (internal/mysql/promotion_sessions.go).
+// A checker without it (a test fake, the simulation) pins from its pool.
+func pinPromotionSession(ctx context.Context, candidate mysql.Checker) (mysql.Session, error) {
+	if p, ok := candidate.(mysql.PromotionSessionPinner); ok {
+		sess, err := p.PinPromotionSession(ctx)
+		if !errors.Is(err, mysql.ErrSessionUnsupported) {
+			return sess, err
+		}
+	}
+	return candidate.PinSession(ctx)
 }

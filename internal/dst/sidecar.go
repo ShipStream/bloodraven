@@ -269,6 +269,46 @@ func (f *simFencer) ClearSuperReadOnly(_ context.Context) error {
 	return errSafetyNetClearNotModelled
 }
 
+var _ sidecar.PromotionSessionEnder = (*simFencer)(nil)
+
+// EndPromotionSessions ends the operator's promotion sessions of the site:
+// the model's only lasting one is a clear the server holds (OpHoldClear).
+// One held before the server evaluated it is dropped. One the server
+// evaluated installs its value before it ends: at once when its release is
+// due by the next poll, and otherwise it is still listed past the bound
+// (mysql.ErrPromotionSessionsListed), and the sidecar kills mysqld.
+func (f *simFencer) EndPromotionSessions(_ context.Context) (mysql.PromotionSessionsEnded, error) {
+	c := f.c
+	c.mu.Lock()
+	s := c.byName[f.site]
+	if s.crashed {
+		c.mu.Unlock()
+		return mysql.PromotionSessionsEnded{}, errSidecarSiteDown
+	}
+	h := c.attempt.held[f.site]
+	if h == nil || h.incarnation != s.incarnation {
+		c.mu.Unlock()
+		return mysql.PromotionSessionsEnded{}, nil
+	}
+	ended := mysql.PromotionSessionsEnded{IDs: []uint64{h.connID}}
+	if !h.evaluated {
+		delete(c.attempt.held, f.site)
+		c.eventBy(f.site, EvKillConnection, fmt.Sprintf("id=%d", h.connID), "killed", ActorSidecar)
+		c.mu.Unlock()
+		return ended, nil
+	}
+	h.killed = true
+	if h.releaseAt > c.poll+1 {
+		c.eventBy(f.site, EvKillConnection, fmt.Sprintf("id=%d", h.connID), "stillListed", ActorSidecar)
+		c.mu.Unlock()
+		return ended, fmt.Errorf("%w: [%d]", mysql.ErrPromotionSessionsListed, h.connID)
+	}
+	c.eventBy(f.site, EvKillConnection, fmt.Sprintf("id=%d", h.connID), "installed", ActorSidecar)
+	c.mu.Unlock()
+	c.releaseHeldClear(f.site)
+	return ended, nil
+}
+
 func (f *simFencer) KillConnections(_ context.Context) (int, error) {
 	f.c.mu.Lock()
 	defer f.c.mu.Unlock()

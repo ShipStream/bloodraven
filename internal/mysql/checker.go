@@ -105,6 +105,11 @@ type checker struct {
 	// pinned session or a mutation needs.
 	sampleOnce sync.Once
 	sampleDB   *sql.DB
+	// promotion dials the emergency promotion's own connections
+	// (PinPromotionSession): the primary pool's DSN with
+	// program_name=bloodraven-operator-promotion. nil for a checker over
+	// pools the caller opened.
+	promotion driver.Connector
 }
 
 // statusNetTimeout is the hard driver-level dial/read/write deadline applied to
@@ -158,7 +163,13 @@ func NewChecker(dsn string) (Checker, error) {
 		cloneDB.Close()
 		return nil, err
 	}
-	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot}, nil
+	promotion, err := promotionConnector(dsn)
+	if err != nil {
+		db.Close()
+		cloneDB.Close()
+		return nil, err
+	}
+	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot, promotion: promotion}, nil
 }
 
 // NewCheckerFromPools returns a Checker over pools the caller opened, such as

@@ -1524,6 +1524,11 @@ type TopologyManager struct {
 	// verifyDirectReplica) do not consume wall-clock time per trial.
 	sleep func(time.Duration)
 
+	// killWaitSleep, when set, replaces the wait between the reads of a
+	// killed attempt session's listing (SetKillWaitSleepForSim). Nil in
+	// production.
+	killWaitSleep func(ctx context.Context, d time.Duration) error
+
 	mu           sync.RWMutex
 	lastPollTime time.Time
 	ready        bool
@@ -1688,6 +1693,16 @@ func NewTopologyManagerWithClock(cfg TopologyConfig, siteCheckers []mysql.Checke
 // running manager is a data race.
 func (tm *TopologyManager) SetSleepForTest(fn func(time.Duration)) {
 	tm.sleep = fn
+}
+
+// SetKillWaitSleepForSim replaces the wait between the reads of a killed
+// attempt session's listing (killAttemptSession). The deterministic
+// simulation advances its fake clock there: its clock stands still during
+// a poll, and a session the server keeps listed after the KILL (a clear it
+// evaluated before it stalled) must use up the bound in simulated time.
+// Call it before the manager is used.
+func (tm *TopologyManager) SetKillWaitSleepForSim(fn func(ctx context.Context, d time.Duration) error) {
+	tm.killWaitSleep = fn
 }
 
 // SetLastFailoverTarget restores the failover target from persisted state.

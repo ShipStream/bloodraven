@@ -75,6 +75,13 @@ const (
 	// on a lock). The statement applies at the start of the N+1th poll
 	// after it was sent (releaseHeldClears), before that poll's data-plane
 	// tick, unless its session was killed or the server restarted first.
+	// With Fenced set the server evaluated the statement's value before it
+	// stalled (the clear waits for LOCK_global_system_variables, verify
+	// F1): a guarded clear's deadline no longer stops it, a KILL does not
+	// either (MySQL installs a value it evaluated, then ends the session),
+	// and only the server's restart does. A sidecar that ends the
+	// promotion sessions (sidecar.PromotionSessionEnder) sees it install
+	// at once when N is 0, and still listed past its bound otherwise.
 	// Armed until it fires or heal-all.
 	OpHoldClear OpKind = "holdClear"
 	// OpWipeAttemptStore removes every marker from both stores at once: a
@@ -148,6 +155,13 @@ func attemptFaults(seed uint64, warmup, faultWindow int) []Op {
 	// Drawn last, so the faults above keep every seed's values.
 	if rng.IntN(100) < 25 {
 		ops = append(ops, Op{At: warmup + rng.IntN(early), Kind: OpDelayAttemptStore, K: rng.IntN(3), N: 1 + rng.IntN(6), Fenced: rng.IntN(2) == 1})
+	}
+	// Drawn after everything above (fix round 2, verify F1): in half the
+	// trials with a held clear, the server evaluated it before it stalled.
+	for i := range ops {
+		if ops[i].Kind == OpHoldClear {
+			ops[i].Fenced = rng.IntN(2) == 1
+		}
 	}
 	return ops
 }
@@ -595,6 +609,12 @@ type heldClear struct {
 	// server's Unix microseconds: released at or past it, the statement
 	// leaves the flag as it is. 0: an unguarded clear.
 	deadline int64
+	// evaluated: the server computed the value before it stalled (an
+	// OpHoldClear with Fenced, sent before its deadline). It installs it
+	// at release whatever the deadline, and a KILL leaves it listed until
+	// then (killed).
+	evaluated bool
+	killed    bool
 }
 
 func (a *attemptSim) arm(op Op) {
@@ -676,7 +696,7 @@ func (s *simSession) clearOnPromotion(ctx context.Context, kind EventKind, deadl
 	unread := false
 	switch arm.Kind {
 	case OpHoldClear:
-		if c.holdClear(s.m, s.connID, kind, arm.N, deadline) {
+		if c.holdClear(s.m, s.connID, kind, arm.N, deadline, arm.Fenced) {
 			s.broken = true
 			return errClearHeld
 		}
@@ -746,7 +766,7 @@ func (c *Cluster) writable(site string) bool {
 // of m's incarnation, until the start of the delay+1th poll from now. It
 // reports false when the statement does not reach the server (it is then
 // sent as usual and fails).
-func (c *Cluster) holdClear(m *simChecker, connID uint64, kind EventKind, delay int, deadline int64) bool {
+func (c *Cluster) holdClear(m *simChecker, connID uint64, kind EventKind, delay int, deadline int64, evaluated bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if m.reachableLocked() != nil {
@@ -755,11 +775,18 @@ func (c *Cluster) holdClear(m *simChecker, connID uint64, kind EventKind, delay 
 	if c.attempt.held == nil {
 		c.attempt.held = make(map[string]*heldClear)
 	}
+	// A guarded clear that reaches the server past its deadline evaluates
+	// to the flag's own value: there is nothing to install.
+	evaluated = evaluated && (deadline <= 0 || c.serverMicrosLocked() < deadline)
 	c.attempt.held[m.s.name] = &heldClear{
 		site: m.s.name, incarnation: m.s.incarnation, connID: connID, kind: kind, releaseAt: c.poll + 1 + delay,
-		issuedSeq: c.seq, issuedEvidence: maps.Clone(c.writableEvidence), deadline: deadline,
+		issuedSeq: c.seq, issuedEvidence: maps.Clone(c.writableEvidence), deadline: deadline, evaluated: evaluated,
 	}
-	c.event(m.s.name, EvClearHeld, fmt.Sprintf("%s conn=%d", kind, connID), "")
+	detail := fmt.Sprintf("%s conn=%d", kind, connID)
+	if evaluated {
+		detail += " evaluated"
+	}
+	c.event(m.s.name, EvClearHeld, detail, "")
 	return true
 }
 
@@ -797,7 +824,7 @@ func (c *Cluster) releaseHeldClear(site string) {
 		c.mu.Unlock()
 		return
 	}
-	if h.deadline > 0 && c.serverMicrosLocked() >= h.deadline {
+	if !h.evaluated && h.deadline > 0 && c.serverMicrosLocked() >= h.deadline {
 		// The server computes the guarded value when it runs the
 		// statement: past the deadline it sets the flag to itself.
 		c.event(site, EvHeldClearReleased, fmt.Sprintf("%s conn=%d", h.kind, h.connID), "pastDeadline")
@@ -1012,8 +1039,15 @@ func (s *simSession) KillConnection(ctx context.Context, id uint64) error {
 	}
 	outcome := ""
 	if m.c.heldListedLocked(m, id) {
-		delete(m.c.attempt.held, m.s.name)
-		outcome = "killed"
+		if h := m.c.attempt.held[m.s.name]; h.evaluated {
+			// It installs the value it evaluated before the session
+			// ends: listed until its release.
+			h.killed = true
+			outcome = "killedInstalling"
+		} else {
+			delete(m.c.attempt.held, m.s.name)
+			outcome = "killed"
+		}
 	}
 	m.c.eventBy(m.s.name, EvKillConnection, fmt.Sprintf("id=%d", id), outcome, actorFrom(ctx))
 	return nil

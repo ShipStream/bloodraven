@@ -543,6 +543,12 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 		tm.SetSimYieldForSim(r.onLiftYield)
 	}
 	tm.SetSleepForTest(func(time.Duration) {})
+	// A killed attempt session the model keeps listed (a held clear the
+	// server evaluated) uses up the operator's wait in fake time.
+	tm.SetKillWaitSleepForSim(func(_ context.Context, d time.Duration) error {
+		r.clk.Advance(d)
+		return nil
+	})
 	// PITR archiving is "enabled" only while a reclone wait is scripted
 	// (OpRecloneWait); otherwise the source answers disabled and a reclone
 	// would skip the wait, as on a group without PITR. Production runs

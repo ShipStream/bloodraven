@@ -263,12 +263,19 @@ func (s checkerSession) ConnectionListed(ctx context.Context, id uint64) (bool, 
 //
 // so a clear that reaches the server late (held in a socket, behind a
 // partition, or queued behind another statement on its session) leaves the
-// flag as it finds it. Turning a flag OFF takes no lock in mysqld, and
-// setting one to the value it holds changes nothing, so the statement
-// cannot wait on a lock after its value was computed. An emergency
-// promotion sends its clears this way: past the deadline no statement of
-// the attempt can make its candidate writable, whatever happens to the
-// session (plans/final.md §2.4; emergency_attempt.go).
+// flag as it finds it. The bound is the moment the server evaluates the
+// value, not the moment it installs it: SET GLOBAL evaluates every value
+// first, then takes LOCK_global_system_variables and installs them, so a
+// thread that evaluated a clear before the deadline and then stalled can
+// still install it after the deadline (and a cleared read_only clears
+// super_read_only too). The deadline therefore bounds the clears only
+// together with the end of the session that sent them: the promotion runs
+// on a session the sidecars can find (PinPromotionSession), and a sidecar
+// that must fence ends it before it reads its flags (EndPromotionSessions,
+// promotion_sessions.go). The deadline remains the bound for the operator's
+// own waits (emergency_attempt.go: attemptClearsLiveUntil), and the
+// resolution's KILL ends the session where it reaches the candidate
+// (plans/final.md §2.4).
 type GuardedClearer interface {
 	ClearSuperReadOnlyBefore(ctx context.Context, serverDeadlineMicros int64) error
 	ClearReadOnlyBefore(ctx context.Context, serverDeadlineMicros int64) error

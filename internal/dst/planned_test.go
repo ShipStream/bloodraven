@@ -15,8 +15,11 @@ import (
 // pins that adding them, or any later actor-stream change, leaves every
 // existing seed's fault schedule byte-identical. A deliberate change to the
 // fault generator updates it knowingly. It last changed when the wrap-up
-// PR's fix round added the delayed attempt store (delayAttemptStore, drawn
-// last in the attempt marker stream); before that, when it added the
+// PR's second fix round let a held clear be already evaluated (holdClear's
+// evaluated flag, drawn last in the attempt marker stream); before that,
+// when the first fix round added the delayed attempt store
+// (delayAttemptStore, drawn last in the attempt marker stream); before
+// that, when it added the
 // attempt marker faults (denyAttemptStore, loseClearAnswer, holdClear), the long master key rotations (sidecarRotation,
 // sidecarRotationHeal) and the authentication faults (authOutage, authHeal,
 // forgeReports); before that, when the pinned-session break
@@ -27,7 +30,7 @@ import (
 // were added. Like the own-loss evidence faults, the binary log rotation
 // faults and the data-directory regress before them, they come from a
 // stream of their own and only add ops, which the OnlyAdd tests pin.
-const scheduleGolden = "4ee6de7252738e15ce17fcf1ae9aecfb82972da3154e19d4cce2da28bed58363"
+const scheduleGolden = "ee9af174581ae14acc3ca13e382c890b6b3b0f95d14619122f4e6343e94bd491"
 
 // scheduleGoldenBeforeFlushFaults is the same hash at the commit before the
 // planned-failover actors and the rotation faults existed. The rotation

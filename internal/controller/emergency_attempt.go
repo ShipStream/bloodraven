@@ -42,10 +42,11 @@ type attemptHooks struct {
 	// prepare starts the phase-2 write with what promote read of the
 	// candidate after RESET REPLICA ALL.
 	prepare func(p attemptPrepared) *attemptWrite
-	// leadershipValid is the leadership check [D2-a4], in memory. The
-	// proof carries the absolute deadline of the clears, from the clock
-	// sample the check itself was made with.
-	leadershipValid func() leadershipProof
+	// leadershipValid is the leadership check [D2-a4], in memory, made
+	// with now, the one clock sample promote takes for it on its own
+	// clock. The proof carries the absolute deadline of the clears, from
+	// that sample.
+	leadershipValid func(now time.Time) leadershipProof
 	// clearsSent runs, in memory, immediately before the first clear,
 	// with the time on the manager's clock after which no clear of the
 	// attempt can apply any more (the guarded clears' deadline).
@@ -375,9 +376,10 @@ type leadershipProof struct {
 // client-go's renew deadline of this process's last holder write, so no
 // other process can have been elected by then. Without leader election
 // it always holds. The deadline it returns is the clears' deadline, from
-// the same clock sample.
-func (tm *TopologyManager) leadershipValid() leadershipProof {
-	now := tm.clock.Now()
+// the same clock sample now, which the caller takes on the clock it then
+// compares the deadline with (the failover controller's: one clock for
+// the check, the window and the server's deadline).
+func (tm *TopologyManager) leadershipValid(now time.Time) leadershipProof {
 	deadline := now.Add(attemptClearBudget)
 	if tm.attempt.heldSince == nil {
 		return leadershipProof{ok: true, deadline: deadline}
@@ -474,6 +476,20 @@ func (tm *TopologyManager) unresolvedAttemptAuthority() (string, time.Time) {
 		}
 	}
 	return "", time.Time{}
+}
+
+// unresolvedAttemptCandidates returns the candidates of the attempts whose
+// outcome is unproven (nil when none). The markers that could not be read
+// name no candidate here: everything they hold waits anyway.
+func (tm *TopologyManager) unresolvedAttemptCandidates() map[string]bool {
+	var out map[string]bool
+	for _, a := range tm.possibleWriterAttempts() {
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[a.Candidate.Site] = true
+	}
+	return out
 }
 
 // unresolvedAttemptCandidate reports whether site is the candidate of an
@@ -1735,6 +1751,12 @@ func (tm *TopologyManager) killAttemptSession(ctx context.Context, sess mysql.Se
 		}
 		if !tm.clock.Now().Before(deadline) {
 			return true, nil
+		}
+		if tm.killWaitSleep != nil {
+			if err := tm.killWaitSleep(ctx, 100*time.Millisecond); err != nil {
+				return true, err
+			}
+			continue
 		}
 		t := tm.clock.NewTimer(100 * time.Millisecond)
 		select {

@@ -177,6 +177,11 @@ type podContact struct {
 	tokenProof string
 	tokenState sidecar.FenceState
 	tokenSeen  time.Time
+	// tokenPromoEnded: that report also said the proof began after the
+	// sidecar ended every emergency promotion session of its server
+	// (SidecarReport.PromotionSessionsEnded), which a member that is an
+	// unresolved attempt's candidate needs (podProofLocked).
+	tokenPromoEnded bool
 	// terminatedSeen is the latest confirmation of the pod's own report
 	// that it received SIGTERM and its mysqld is gone (absent or killed);
 	// terminatedAt its lower bound and terminatedToken the token the report
@@ -261,7 +266,7 @@ func (p *podContact) supersede(at time.Time) {
 		p.nonProvingAt = at
 	}
 	if !p.tokenSeen.IsZero() && at.After(p.tokenSeen) {
-		p.tokenProof, p.tokenState, p.tokenSeen = "", "", time.Time{}
+		p.tokenProof, p.tokenState, p.tokenSeen, p.tokenPromoEnded = "", "", time.Time{}, false
 	}
 	if !p.terminatedSeen.IsZero() && at.After(p.terminatedSeen) {
 		p.terminatedSeen, p.terminatedAt, p.terminatedToken = time.Time{}, time.Time{}, ""
@@ -354,6 +359,11 @@ type fenceGate struct {
 	// process (inheritFenceGate).
 	createdAt time.Time
 	contacts  map[string]*sidecarContact
+	// attemptCandidates are the candidates of the emergency promotion
+	// attempts whose outcome is unproven, as the latest verdict read them
+	// (tm.mu is never taken under mu): their pods prove a fence only with
+	// evidence that no promotion session runs (attemptCandidatePodProofLocked).
+	attemptCandidates map[string]bool
 	// pods holds each site's pods by name. Pods not heard of within the
 	// gate's window are pruned on access, unless their fence failure
 	// stands.
@@ -1082,7 +1092,7 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 			// whose token it echoes: the token proves the order, with no
 			// request-timeout margin.
 			if r.DemoteToken != "" {
-				pod.tokenProof, pod.tokenState, pod.tokenSeen = r.DemoteToken, r.Fence.State, seen
+				pod.tokenProof, pod.tokenState, pod.tokenSeen, pod.tokenPromoEnded = r.DemoteToken, r.Fence.State, seen, r.PromotionSessionsEnded
 			}
 			// SIGTERM received and mysqld gone: the pod will not run
 			// mysqld again. It counts for a member whose token it echoes,
@@ -1506,6 +1516,9 @@ func (tm *TopologyManager) siteUntellableLocked(site string, from time.Time) boo
 // podProofLocked says whether pod p proves its fence under member m, how,
 // and whether the proof also says mysqld stopped.
 func (tm *TopologyManager) podProofLocked(name string, p *podContact, m *demotionMember, legacy bool) (ok bool, reason string, gone bool) {
+	if tm.fence.attemptCandidates[m.site] {
+		return tm.attemptCandidatePodProofLocked(name, p, m)
+	}
 	switch {
 	case p.terminatedFor(m):
 		return true, fmt.Sprintf("its pod %s reported mysqld stopped during its termination", name), !p.runningAt.After(p.terminatedSeen)
@@ -1518,6 +1531,28 @@ func (tm *TopologyManager) podProofLocked(name string, p *podContact, m *demotio
 		return true, fmt.Sprintf("its sidecar on %s reports it %s", name, p.fence.state), stopsMySQLD(p.fence.state) && !p.runningAt.After(p.fence.seen)
 	case legacy && p.readBackToken != "" && p.readBackToken == m.token && p.proofStands(p.readBackSeen):
 		return true, fmt.Sprintf("legacy sidecar: pod %s answered super_read_only=1 on a pinned read-back after the demotion", name), false
+	}
+	return false, "", false
+}
+
+// attemptCandidatePodProofLocked is podProofLocked for a member that is
+// the candidate of an unresolved emergency promotion attempt: a clear of
+// the attempt that the server evaluated before its deadline can still
+// install its value after a fence, so only evidence that no session of the
+// attempt runs any more proves the fence: mysqld stopped (a termination
+// report, or a proving state that says it is gone), or a token proof whose
+// sidecar ended every promotion session before the proof began
+// (SidecarReport.PromotionSessionsEnded; internal/mysql/promotion_sessions.go).
+// A sidecar from before that report, a relayed fence and a legacy
+// read-back prove nothing here: the member waits for the lease bound.
+func (tm *TopologyManager) attemptCandidatePodProofLocked(name string, p *podContact, m *demotionMember) (ok bool, reason string, gone bool) {
+	switch {
+	case p.terminatedFor(m):
+		return true, fmt.Sprintf("its pod %s reported mysqld stopped during its termination", name), !p.runningAt.After(p.terminatedSeen)
+	case p.tokenProof != "" && p.tokenProof == m.token && p.proofStands(p.tokenSeen) && (p.tokenPromoEnded || stopsMySQLD(p.tokenState)):
+		return true, fmt.Sprintf("its sidecar on %s ended the promotion sessions and fenced it after the demotion", name), stopsMySQLD(p.tokenState) && !p.runningAt.After(p.tokenSeen)
+	case stopsMySQLD(p.fence.state) && !p.fence.at.Before(m.added) && p.proofStands(p.fence.seen):
+		return true, fmt.Sprintf("its sidecar on %s reports it %s", name, p.fence.state), !p.runningAt.After(p.fence.seen)
 	}
 	return false, "", false
 }
@@ -1538,6 +1573,9 @@ func (tm *TopologyManager) podUnprovenWhyLocked(name string, p *podContact, m *d
 // podUnprovenStateLocked is podUnprovenWhyLocked's account of the pod's
 // own evidence.
 func (tm *TopologyManager) podUnprovenStateLocked(name string, p *podContact, m *demotionMember) string {
+	if tm.fence.attemptCandidates[m.site] && p.fence.state == sidecar.FenceStateFenced {
+		return fmt.Sprintf("pod %s is the candidate of an unresolved emergency promotion attempt, and its sidecar has not reported a fence confirmed after it ended the promotion sessions", name)
+	}
 	switch {
 	case p.tokenProof != "" && p.tokenProof == m.token && !p.proofStands(p.tokenSeen):
 		return fmt.Sprintf("pod %s's proof is superseded by a later state that does not prove the fence (latest: %s)", name, stateName(p.fence.state))
@@ -1933,8 +1971,10 @@ func (tm *TopologyManager) oldPrimaryFenceProof(site string) fenceProof {
 	tm.mu.RLock()
 	active := tm.effectiveActiveSiteLocked()
 	tm.mu.RUnlock()
+	candidates := tm.unresolvedAttemptCandidates()
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
+	tm.fence.attemptCandidates = candidates
 	tm.currentDemotionLocked(now, active)
 	m := tm.fence.intent.member(site)
 	if m == nil {
@@ -1949,8 +1989,10 @@ func (tm *TopologyManager) fenceGateVerdict() fenceProof {
 	tm.mu.RLock()
 	active := tm.effectiveActiveSiteLocked()
 	tm.mu.RUnlock()
+	candidates := tm.unresolvedAttemptCandidates()
 	tm.fence.mu.Lock()
 	defer tm.fence.mu.Unlock()
+	tm.fence.attemptCandidates = candidates
 	return tm.fenceGateVerdictLocked(tm.currentDemotionLocked(now, active), now)
 }
 

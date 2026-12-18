@@ -148,6 +148,12 @@ type FencingMonitor struct {
 	// answer while fenced, a failed probe without a /proc check), which does
 	// not touch proofGen.
 	proofGen uint64
+	// proofEnded: the operation that last confirmed a proving fenceState
+	// began after the promotion sessions were ended under proofGen
+	// (promotion_sessions.go). promoEnd is the latest such end (guarded
+	// by mu; the ends run under writeMu).
+	proofEnded bool
+	promoEnd   promoEndRecord
 
 	// liftCheck is set while evaluate asks the operator again after MySQL
 	// turned writable under a demotion of this site that this monitor had
@@ -1158,6 +1164,9 @@ func (f *FencingMonitor) Report() SidecarReport {
 		Pod:         f.pod,
 		DemoteToken: f.tokenProofLocked(),
 		Terminating: f.term.active,
+		// The echoed proof began after the promotion sessions were ended
+		// under the same demotion, or mysqld is gone.
+		PromotionSessionsEnded: f.tokenProofLocked() != "" && (f.proofEnded || isGone(f.fenceState)),
 		// The answer may let the armed safety net clear the fence, which
 		// the operator must know before it grants writes elsewhere on its
 		// own fence of this site.
@@ -1167,7 +1176,7 @@ func (f *FencingMonitor) Report() SidecarReport {
 	if f.term.active && !f.term.gone && isGone(f.fenceState) {
 		// With Terminating, killed or absent means mysqld stopped for good;
 		// only a scan since SIGTERM that found no mysqld says that.
-		r.Fence, r.DemoteToken = FenceReport{State: FenceStateUnknown}, ""
+		r.Fence, r.DemoteToken, r.PromotionSessionsEnded = FenceReport{State: FenceStateUnknown}, "", false
 	}
 	if f.operatorReachable && !f.reachableSince.IsZero() {
 		if ms := now.Sub(f.reachableSince).Milliseconds(); ms > 0 {
@@ -1497,10 +1506,21 @@ func (f *FencingMonitor) proofStart() proofStamp {
 func (f *FencingMonitor) noteFenceState(s FenceState, st proofStamp) {
 	now := f.clock.Now()
 	f.mu.Lock()
+	if s == FenceStateFenced && f.demoteKnown && !f.promoEndedForLocked(st) {
+		// Under a demotion a fence proves nothing until the promotion
+		// sessions were ended before the operation that confirmed it
+		// began (promotion_sessions.go): recorded read-only, which arms
+		// the watchdog, whose write ends them first.
+		f.fenceState, f.fenceStateAt = FenceStateReadOnly, now
+		f.mu.Unlock()
+		wake(f.wdWake)
+		return
+	}
 	f.fenceState = s
 	f.fenceStateAt = now
 	stale := false
 	if s.Proves() {
+		f.proofEnded = s != FenceStateFenced || f.promoEndedForLocked(st)
 		f.fenceStateAt = st.at
 		f.lastSeenWritable = false
 		f.killArmed = false
@@ -1863,6 +1883,23 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 	if !f.refusedSpareQuiet(reason) && !f.fenceDeferQuiet(reason) {
 		f.logger.Error("SELF-FENCING: watchdog setting super_read_only=ON",
 			"site", f.mySite, "reason", reason)
+	}
+	// The promotion sessions end first, within the write's bound: one that
+	// outlives it leaves the fence unconfirmed, and mysqld is killed.
+	endStart := f.clock.Now()
+	if err := f.endPromotionSessions(ctx, writeTimeout, reason); err != nil {
+		if !f.spareRefusedMySQLD(reason, err) && f.killable(reason) {
+			f.logger.Error("SELF-FENCING: the operator's promotion sessions outlived the fence budget; killing mysqld",
+				"site", f.mySite, "reason", reason, "error", err)
+			f.kill(reason)
+		}
+		return
+	}
+	if writeTimeout -= f.clock.Since(endStart); writeTimeout <= 0 {
+		f.logger.Error("SELF-FENCING: fence write did not finish in time; killing mysqld",
+			"site", f.mySite, "reason", reason)
+		f.kill(reason)
+		return
 	}
 	st := f.proofStart()
 	wctx, cancel := context.WithTimeout(ctx, writeTimeout)
@@ -2466,6 +2503,11 @@ const fenceProbeTimeout = 5 * time.Second
 // worse than losing this attempt: a fence that times out is retried on the
 // next tick (or ends in a kill), whereas a wedged loop never fences again.
 func (f *FencingMonitor) doFence(ctx context.Context, reason string) internalmysql.FenceOutcome {
+	// A promotion session that outlives its end would install its clear
+	// after this fence: the fence is not confirmed, and the caller kills.
+	if err := f.endPromotionSessions(ctx, watchdogFenceTimeout, reason); err != nil {
+		return internalmysql.FenceOutcome{}
+	}
 	st := f.proofStart()
 	writeCtx, cancelWrite := context.WithTimeout(ctx, fenceWriteTimeout)
 	out, err := f.mysql.FenceSuperReadOnly(writeCtx, internalmysql.FenceRequired)

@@ -96,7 +96,7 @@ func fat2Run(t *testing.T, clk *clock.FakeClock, st *fat2State, pause time.Durat
 	log := &fatLog{}
 	cand := catchUpCandidate(catchUpFenced)
 	hooks := fatHooks(log, func() *attemptWrite { return fatDone(nil) }, func(attemptPrepared) *attemptWrite { return fatDone(nil) }, true)
-	hooks.leadershipValid = func() leadershipProof {
+	hooks.leadershipValid = func(time.Time) leadershipProof {
 		log.add("leadership")
 		p := leadershipProof{ok: true, heldSince: clk.Now(), deadline: clk.Now().Add(attemptClearBudget)}
 		clk.Advance(pause)
