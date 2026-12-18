@@ -28,8 +28,10 @@ type Server struct {
 	fencing              *FencingMonitor
 	safetyNetConnRefused bool
 	// safetyNetFence is the outcome of the last RunSafetyNet's initial
-	// fence.
-	safetyNetFence mysql.FenceOutcome
+	// fence, and safetyNetFenceRan whether that fence ran (it does not
+	// without the identity it needs).
+	safetyNetFence    mysql.FenceOutcome
+	safetyNetFenceRan bool
 	// startupClient is the startup safety net's operator client when no
 	// monitor was attached yet: /status reports its acceptance record.
 	startupClient atomic.Pointer[operatorClient]
@@ -379,19 +381,30 @@ func (s *Server) SafetyNetDeferred() (bool, mysql.FenceOutcome) {
 	return s.safetyNetFence.Kind == mysql.FenceDeferredRotation, s.safetyNetFence
 }
 
-// StartupGraceWithheld reports whether the last RunSafetyNet read the
-// server writable (read_only=OFF) and could not confirm its fence. The
+// StartupGraceWithheld reports whether the last RunSafetyNet could not
+// confirm its fence and could not exclude that the server is writable: it
+// read read_only=OFF, or did not read the flags at all, other than by a
+// refused connection (a booting mysqld, which boots read_only=ON). The
 // monitor must then grant no startup lease grace
 // (FencingMonitor.WithholdStartupGrace): the grace is safe only on a
-// fenced server.
+// server that is fenced or read-only. A server read read_only=ON (a
+// rotation deferring the fence, or one whose rotations could not be
+// listed) keeps the grace. The lease then runs from the startup answer
+// when it renewed it (FencingMonitor.NoteStartupAnswer).
 func (s *Server) StartupGraceWithheld() bool {
 	out := s.safetyNetFence
-	return out.Probed && !out.ReadOnly && !out.Fenced()
+	switch {
+	case !s.safetyNetFenceRan, out.Fenced():
+		return false
+	case out.Probed:
+		return !out.ReadOnly
+	}
+	return !s.safetyNetConnRefused
 }
 
 func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	s.safetyNetConnRefused = false
-	s.safetyNetFence = mysql.FenceOutcome{}
+	s.safetyNetFence, s.safetyNetFenceRan = mysql.FenceOutcome{}, false
 	if cfg.MySite == "" || cfg.PodNamespace == "" || cfg.FailoverGroup == "" || cfg.BloodravenAddress == "" {
 		s.logger.Info("safety net skipped: required identity not configured",
 			"site", cfg.MySite, "namespace", cfg.PodNamespace,
@@ -408,7 +421,7 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	fenceCtx, cancelFence := context.WithTimeout(ctx, SafetyNetMySQLTimeout)
 	out, err := s.mysql.FenceSuperReadOnly(fenceCtx, mysql.FencePrecautionary)
 	cancelFence()
-	s.safetyNetFence = out
+	s.safetyNetFence, s.safetyNetFenceRan = out, true
 	fenced := out.Fenced()
 	switch {
 	case fenced:
@@ -422,12 +435,17 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 			"error", err, "timeout", SafetyNetMySQLTimeout, "outcome", string(out.Kind), "readOnly", startupReadOnly(out))
 	}
 
+	sent := s.now()
 	answer, err := s.queryActiveSite(ctx, cfg)
 	activeSite := answer.ActiveSite
 	if err == nil && s.fencing != nil {
 		// The operator watch runs only for an operator that speaks protocol
 		// 3; this answer tells it before the monitor's first tick does.
 		s.fencing.noteOperatorProtocol(0, answer.Protocol)
+		// The answer renews the lease as the monitor's would, from the
+		// request's send: without a startup grace (an unconfirmed fence on
+		// a server that may be writable) a confirmed primary keeps it.
+		s.fencing.NoteStartupAnswer(answer, sent)
 	}
 
 	// Seed the shared topology cache with the operator's answer, fenced or
@@ -441,7 +459,7 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 			ActivePod:  answer.ActivePod,
 			Demotes:    answer.Demotes,
 			Protocol:   answer.Protocol,
-			ObservedAt: time.Now(),
+			ObservedAt: s.now(),
 			// A relay of an unaccepted answer that names no pod renews no
 			// lease (relayRenewsLease).
 			Unaccounted: !answer.ReportAccepted(),
@@ -505,6 +523,16 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 		s.fencing.ObserveWritable()
 	}
 	return true
+}
+
+// now is the fencing monitor's clock when one is attached, so what the
+// startup safety net records for the monitor (the lease's renewal, the
+// view's observation) is on the clock the monitor compares it with.
+func (s *Server) now() time.Time {
+	if s.fencing != nil {
+		return s.fencing.clock.Now()
+	}
+	return time.Now()
 }
 
 // startupReadOnly is the read_only the startup fence read: "ON", "OFF",
