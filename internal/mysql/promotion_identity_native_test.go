@@ -552,13 +552,19 @@ func promoNativeNoAttributes(t *testing.T, docker, image string, args []string, 
 	_, operatorID := drainNativeConn(t, operatorDB)
 	holder, _ := drainNativeConn(t, admin)
 	victim, victimID := drainNativeConn(t, promoDB)
+	// Neither server errs on the attributes: with performance_schema off
+	// its tables are there and answer empty, so only the settings tell
+	// that the attributes are not kept (AttributesUnavailable).
 	var tagged int
-	err := admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM performance_schema.session_connect_attrs WHERE ATTR_NAME = 'program_name' AND ATTR_VALUE = ?", mysql.ProgramNamePromotion).Scan(&tagged)
-	switch {
-	case noPFS && err == nil:
-		t.Fatal("performance_schema.session_connect_attrs answered with performance_schema off")
-	case !noPFS && (err != nil || tagged != 0):
-		t.Fatalf("the server kept %d promotion tags (%v); the case needs none", tagged, err)
+	if err := admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM performance_schema.session_connect_attrs WHERE ATTR_NAME = 'program_name' AND ATTR_VALUE = ?", mysql.ProgramNamePromotion).Scan(&tagged); err != nil || tagged != 0 {
+		t.Fatalf("the server kept %d promotion tags (%v); the case needs none and no error", tagged, err)
+	}
+	var pfs, size int64
+	if err := admin.QueryRowContext(ctx, "SELECT @@global.performance_schema, @@global.performance_schema_session_connect_attrs_size").Scan(&pfs, &size); err != nil {
+		t.Fatalf("read the attribute settings: %v", err)
+	}
+	if noPFS != (pfs == 0) || (!noPFS && size != 0) {
+		t.Fatalf("performance_schema=%d, performance_schema_session_connect_attrs_size=%d: not the case's server", pfs, size)
 	}
 
 	promoNativeLock(t, holder)
@@ -577,8 +583,8 @@ func promoNativeNoAttributes(t *testing.T, docker, image string, args []string, 
 		t.Fatal("super_read_only is OFF while the statement still stalls")
 	}
 	ended, err := mysql.EndPromotionSessions(ctx, admin)
-	if err != nil || ended.AttributesUnavailable != noPFS || !slices.Equal(ended.IDs, []uint64{uint64(victimID)}) {
-		t.Fatalf("EndPromotionSessions = %+v, %v; want session %d alone, attributes unavailable %v", ended, err, victimID, noPFS)
+	if err != nil || !ended.AttributesUnavailable || !slices.Equal(ended.IDs, []uint64{uint64(victimID)}) {
+		t.Fatalf("EndPromotionSessions = %+v, %v; want session %d alone, attributes unavailable", ended, err, victimID)
 	}
 	var n int
 	if err := admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ?", operatorID).Scan(&n); err != nil || n != 1 {

@@ -113,10 +113,42 @@ var ErrPromotionSessionsListed = errors.New("promotion sessions still listed aft
 type PromotionSessionsEnded struct {
 	// IDs are the sessions it KILLed.
 	IDs []uint64
-	// AttributesUnavailable: the connection attributes could not be read
-	// (performance_schema off, or no privilege on it), so the sessions
-	// were found by the statement they run alone (guardedClearSessionsSQL).
+	// AttributesUnavailable: the server does not keep every session's
+	// connection attributes, so a promotion session may lack its tag and
+	// was found by the statement it runs alone (guardedClearSessionsSQL):
+	// performance_schema is off (its tables answer empty) or cannot be
+	// read, performance_schema_session_connect_attrs_size is 0, or the
+	// server truncated a session's attributes since it started
+	// (Performance_schema_session_connect_attrs_lost), or the settings
+	// could not be read. Read only when a session was ended.
 	AttributesUnavailable bool
+}
+
+// connectAttrsSettingsSQL reads whether the server keeps connection
+// attributes at all.
+const connectAttrsSettingsSQL = "SELECT @@global.performance_schema, @@global.performance_schema_session_connect_attrs_size"
+
+// connectAttrsLostSQL reads how many sessions' attributes the server
+// truncated since it started.
+const connectAttrsLostSQL = "SHOW GLOBAL STATUS LIKE 'Performance_schema_session_connect_attrs_lost'"
+
+// connectAttrsUnavailable reports whether the server may have kept a
+// session without its connection attributes (AttributesUnavailable). A
+// read that fails counts as unavailable: nothing says they are kept.
+func connectAttrsUnavailable(ctx context.Context, db *sql.DB) bool {
+	var enabled, size int64
+	if err := db.QueryRowContext(ctx, connectAttrsSettingsSQL).Scan(&enabled, &size); err != nil || enabled == 0 || size == 0 {
+		return true
+	}
+	var name, lost string
+	switch err := db.QueryRowContext(ctx, connectAttrsLostSQL).Scan(&name, &lost); {
+	case errors.Is(err, sql.ErrNoRows):
+		return false
+	case err != nil:
+		return true
+	}
+	n, err := strconv.ParseUint(lost, 10, 64)
+	return err != nil || n > 0
 }
 
 // promotionSessionsSQL lists the promotion sessions by their attribute.
@@ -149,9 +181,9 @@ const promotionSessionPoll = 25 * time.Millisecond
 // EndPromotionSessions KILLs every session of db's server that carries
 // program_name=ProgramNamePromotion or runs a guarded clear (by its
 // statement text, whatever its attributes), then waits until none of them
-// is listed, or ctx ends (ErrPromotionSessionsListed). When the attributes
-// cannot be read (performance_schema off, no privilege) it ends the
-// sessions that run a guarded clear alone (AttributesUnavailable); it never
+// is listed, or ctx ends (ErrPromotionSessionsListed). When the server
+// keeps no attributes, or not all of them, it ends the sessions that run a
+// guarded clear alone (AttributesUnavailable says so); it never
 // ends any other session, so the operator's own sessions (a planned
 // failover's, the catch-up's) and the applications' survive it.
 //
@@ -184,6 +216,10 @@ func EndPromotionSessions(ctx context.Context, db *sql.DB) (PromotionSessionsEnd
 	}
 	if len(ids) == 0 {
 		return out, nil
+	}
+	if !out.AttributesUnavailable {
+		// After the KILLs, so the read delays no end.
+		out.AttributesUnavailable = connectAttrsUnavailable(ctx, db)
 	}
 	ticker := time.NewTicker(promotionSessionPoll)
 	defer ticker.Stop()
