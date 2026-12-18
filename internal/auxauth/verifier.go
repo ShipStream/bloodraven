@@ -97,9 +97,10 @@ const (
 type Request struct {
 	Namespace, Group string
 	// GroupUID is the UID of the group incarnation the answering manager
-	// runs ("" when unknown: a test). A cache entry validated for one
+	// runs. A report binds only to a pod labelled with it
+	// (v1beta1.FailoverGroupUIDLabel), and a cache entry validated for one
 	// incarnation proves nothing for a group recreated under the same name
-	// (verify F9).
+	// (verify F9). Empty, nothing binds: the report is unverifiable.
 	GroupUID types.UID
 	// Report is the sidecar's report (nil: a request without one).
 	Report *sidecar.SidecarReport
@@ -649,19 +650,26 @@ func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id ident
 	if id.namespace != req.Namespace || r.Pod == "" || r.Pod != id.podName {
 		return false, sidecar.RejectPodMismatch
 	}
+	if req.GroupUID == "" {
+		// No incarnation to bind to (a caller that does not know which
+		// group it answers for).
+		return false, sidecar.RejectUnverifiable
+	}
+	if id.bindingValidated && (id.group != req.Group || id.groupUID != req.GroupUID) {
+		// Validated as a pod of another group of the namespace, or of an
+		// earlier incarnation of this one (deleted and recreated under
+		// the same name): a token of that pod proves nothing here, whether
+		// the pod is gone or still listed (its labels match the new
+		// group's while it terminates). A validated identity never moves
+		// to another incarnation.
+		return false, sidecar.RejectPodMismatch
+	}
 	pod := findPod(pods, id.podName)
 	if pod == nil || !listed {
 		// Not listed for the group: a deleted pod (accepted only on an
 		// entry validated while it was listed, for this group incarnation
 		// and site), a pod of something else, or one the informer has not
 		// seen yet.
-		if id.bindingValidated && (id.group != req.Group || id.groupUID != req.GroupUID) {
-			// Validated as a pod of another group of the namespace, or of
-			// an earlier incarnation of this one (deleted and recreated
-			// under the same name): a token of that pod proves nothing
-			// here.
-			return false, sidecar.RejectPodMismatch
-		}
 		if id.bindingValidated && id.site == r.Site {
 			return true, ""
 		}
@@ -683,6 +691,16 @@ func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id ident
 	if pod.Labels[v1beta1.FailoverGroupLabel] != req.Group || pod.Labels[v1beta1.SiteLabel] != r.Site {
 		return false, sidecar.RejectSiteMismatch
 	}
+	if pod.Labels[v1beta1.FailoverGroupUIDLabel] != string(req.GroupUID) {
+		// A pod of another incarnation of the group, still listed under
+		// its name (a group deleted and recreated while the old pods
+		// terminate, or an informer that lags), or one rendered before the
+		// label existed. The label is in the same pod template render as
+		// the aux token mount checked below
+		// (deployment-pod-render-v10-sidecar-aux-token-group-uid), so a pod
+		// without it has no token to send either.
+		return false, sidecar.RejectPodMismatch
+	}
 	sa := pod.Spec.ServiceAccountName
 	if sa == "" {
 		sa = "default"
@@ -697,7 +715,10 @@ func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id ident
 	if !SidecarMountsAuxToken(&pod.Spec) {
 		return false, sidecar.RejectPodMismatch
 	}
-	if !inBound || !id.bindingValidated || id.group != req.Group || id.groupUID != req.GroupUID || id.site != r.Site {
+	// A validated entry of another group or incarnation was refused above,
+	// so this only binds a new entry or moves one to another site of the
+	// same incarnation.
+	if !inBound || !id.bindingValidated || id.site != r.Site {
 		id.bindingValidated, id.group, id.groupUID, id.site = true, req.Group, req.GroupUID, r.Site
 		v.putBound(key, id)
 	}

@@ -27,6 +27,10 @@ import (
 // token of another audience is rejected; once the pod is deleted a fresh
 // review rejects the token while the verifier's cached, bound entry still
 // accepts the pod's termination report.
+// auxGroupUID is the incarnation of group lion the verifier answers for,
+// which the pod carries in v1beta1.FailoverGroupUIDLabel.
+const auxGroupUID = "00000000-0000-4000-8000-0000000a0001"
+
 func TestAuxTokenReview(t *testing.T) {
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
@@ -40,7 +44,8 @@ func TestAuxTokenReview(t *testing.T) {
 	ctrl, noAutomount, hourSeconds := true, false, int64(3600)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "mysql-lion-dc1-6d4f-abcde", Namespace: ns,
-			Labels: map[string]string{v1beta1.FailoverGroupLabel: "lion", v1beta1.SiteLabel: "dc1", "app.kubernetes.io/name": auxauth.SitePodAppName},
+			Labels: map[string]string{v1beta1.FailoverGroupLabel: "lion", v1beta1.SiteLabel: "dc1", "app.kubernetes.io/name": auxauth.SitePodAppName,
+				v1beta1.FailoverGroupUIDLabel: auxGroupUID},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: auxauth.SiteDeploymentName("lion", "dc1") + "-6d4f", UID: "00000000-0000-0000-0000-00000000aaaa", Controller: &ctrl}}},
 		Spec: corev1.PodSpec{
@@ -100,7 +105,7 @@ func TestAuxTokenReview(t *testing.T) {
 
 	v := auxauth.NewVerifier(auxauth.Config{Reviews: cs.AuthenticationV1().TokenReviews(), Pods: k8sClient, Timeout: 5 * time.Second})
 	verify := func(v *auxauth.Verifier, token string) auxauth.Result {
-		return v.Verify(ctx, auxauth.Request{Namespace: ns, Group: "lion", Authorization: "Bearer " + token, Arrival: time.Now(),
+		return v.Verify(ctx, auxauth.Request{Namespace: ns, Group: "lion", GroupUID: auxGroupUID, Authorization: "Bearer " + token, Arrival: time.Now(),
 			Report: &sidecar.SidecarReport{Site: "dc1", Pod: pod.Name, Protocol: sidecar.FenceProtocol,
 				Fence: sidecar.FenceReport{State: sidecar.FenceStateAbsent}, Terminating: true}})
 	}
@@ -118,6 +123,25 @@ func TestAuxTokenReview(t *testing.T) {
 		}
 		if res := verify(v, other); res.Accepted || res.Reason != sidecar.RejectWrongAudience {
 			t.Fatalf("verify %+v, want %q", res, sidecar.RejectWrongAudience)
+		}
+	})
+
+	// review3 F7: the group recreated under its name while the pod is
+	// still listed (it carries the old incarnation's UID label): neither
+	// the verifier that bound the token nor a cold one accepts it for the
+	// new incarnation.
+	recreated := func(v *auxauth.Verifier) auxauth.Result {
+		return v.Verify(ctx, auxauth.Request{Namespace: ns, Group: "lion", GroupUID: "00000000-0000-4000-8000-0000000a0002",
+			Authorization: "Bearer " + token, Arrival: time.Now(),
+			Report: &sidecar.SidecarReport{Site: "dc1", Pod: pod.Name, Protocol: sidecar.FenceProtocol}})
+	}
+	t.Run("a recreated group rejects the old incarnation's listed pod", func(t *testing.T) {
+		if res := recreated(v); res.Accepted || res.Reason != sidecar.RejectPodMismatch {
+			t.Fatalf("the bound verifier: %+v, want %q", res, sidecar.RejectPodMismatch)
+		}
+		cold := auxauth.NewVerifier(auxauth.Config{Reviews: cs.AuthenticationV1().TokenReviews(), Pods: k8sClient, Timeout: 5 * time.Second})
+		if res := recreated(cold); res.Accepted || res.Reason != sidecar.RejectPodMismatch {
+			t.Fatalf("a cold verifier: %+v, want %q", res, sidecar.RejectPodMismatch)
 		}
 	})
 
@@ -148,8 +172,11 @@ func TestAuxTokenReview(t *testing.T) {
 		if res := verify(v, token); !res.Accepted {
 			t.Fatalf("verify %+v from the bound cache entry, want accepted", res)
 		}
+		if res := recreated(v); res.Accepted || res.Reason != sidecar.RejectPodMismatch {
+			t.Fatalf("the bound cache entry for a recreated group: %+v, want %q", res, sidecar.RejectPodMismatch)
+		}
 		cold := auxauth.NewVerifier(auxauth.Config{Reviews: cs.AuthenticationV1().TokenReviews(), Pods: k8sClient, Timeout: 5 * time.Second})
-		if res := cold.Verify(ctx, auxauth.Request{Namespace: ns, Group: "lion", Authorization: "Bearer " + token, Arrival: time.Now(),
+		if res := cold.Verify(ctx, auxauth.Request{Namespace: ns, Group: "lion", GroupUID: auxGroupUID, Authorization: "Bearer " + token, Arrival: time.Now(),
 			Report: &sidecar.SidecarReport{Site: "dc1", Pod: pod.Name, Protocol: sidecar.FenceProtocol}}); res.Accepted || res.Reason != sidecar.RejectInvalid {
 			t.Fatalf("a cold verifier: %+v, want %q", res, sidecar.RejectInvalid)
 		}
