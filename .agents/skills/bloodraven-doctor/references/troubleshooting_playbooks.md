@@ -2476,6 +2476,7 @@ The sidecar also holds its own rotations (the InnoDB master key bootstrap, the l
 ### Symptoms
 
 - Warning `FailoverPromotionSessionUndiscoverable` on the group, operator WARN `emergency promotion held: promotion session not discoverable` (`attempt`, `candidate`, `reason`, `programName`, `error`), repeated every poll: the primary is lost and the operator does not promote `candidate`. The candidate is untouched: still read-only and still replicating.
+- When another candidate holds every transaction the held one holds (an equal or larger executed GTID set), the poll after a definite refusal (any `reason` but `readFailed`) promotes that one instead: WARN `failover picker: passing over a candidate whose promotion session is not discoverable` (`site`, `reason`, `alternative`, `gtid`, `alternativeGtid`). The held one stays a replica; fix its settings all the same. The repeated hold above means no such candidate exists: promoting any other site would lose transactions only the held one has.
 - Ahead of any failover: `bloodraven_promotion_session_discoverable{namespace,group,site}` 0, WARN `promotion session not discoverable` (`site`, `reason`, `performanceSchema`, `connectAttrsSize`, `connectAttrsNeeded`, `connectAttrsLost`) and Warning `PromotionSessionUndiscoverable` when the answer changed; triage.sh section 2b prints `Emergency promotion held on site(s): …`.
 
 ### Cause

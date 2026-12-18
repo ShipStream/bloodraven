@@ -1053,6 +1053,70 @@ func TestEmergencyAttempt_UndiscoverableSessionHoldsThePromotion(t *testing.T) {
 	}
 }
 
+// [fix round 6, codex F4] Three sites: dc1 fails for good, and dc2 and
+// dc3 hold the same transactions. dc2 ranks first, but its server would
+// not list the promotion's session by its tag (a spec.mysqlConf override
+// of performance_schema). Its promotion is refused, definitely, and the
+// next selection passes it over for dc3, which holds everything dc2 holds:
+// dc3 is promoted and dc2 is never touched. A dc3 that lacks a transaction
+// dc2 holds is never chosen instead (the group stays without a writer
+// rather than lose it), and neither is one while dc2's refusal is only a
+// failed read of its tag.
+func TestEmergencyAttempt_UndiscoverableCandidateYieldsToAnEquallyCurrentOne(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		dc3GTID  string
+		reason   mysql.PromotionUndiscoverableReason
+		tagErr   error
+		promoted bool
+	}{
+		{"equal sets", "uuid1:1-10", mysql.PromotionUndiscoverablePerformanceSchemaOff, nil, true},
+		{"dc3 lacks a transaction of dc2", "uuid1:1-9", mysql.PromotionUndiscoverablePerformanceSchemaOff, nil, false},
+		{"dc2's tag read fails", "uuid1:1-10", "", errors.New("invalid connection"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+			store := newAttemptMemStore()
+			rec := &attemptRecords{}
+			dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+			dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+			dc3 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: tc.dc3GTID, hostname: "mysql-dc3-a"},
+				"33333333-3333-3333-3333-333333333333")
+			for _, m := range []*attemptMySQL{dc1, dc2, dc3} {
+				m.now = clk.Now
+			}
+			dc2.setUntagged(tc.reason, tc.tagErr)
+			ctx := context.Background()
+			tm := attemptProcessCooldown(t, "leader-a", clk, store, rec, 0, dc1, dc2, dc3)
+			tm.Poll(ctx)
+			tm.Poll(ctx)
+			dc1.setError(errDown)
+			for i := 0; i < 12 && dc3.isReadOnly(); i++ {
+				tm.Poll(ctx)
+				clk.Advance(250 * time.Millisecond)
+			}
+			if !dc2.isReadOnly() || dc2.mockMySQL.stoppedReplica {
+				t.Fatalf("dc2 was touched (read_only=%v, replica stopped=%v)", dc2.isReadOnly(), dc2.mockMySQL.stoppedReplica)
+			}
+			if !tc.promoted {
+				if !dc3.isReadOnly() {
+					t.Fatal("dc3 was promoted over dc2")
+				}
+				if got := rec.last(); got.LastFailoverTarget != "" {
+					t.Fatalf("a failover was recorded: %+v", got)
+				}
+				return
+			}
+			if dc3.isReadOnly() {
+				t.Fatal("dc3, as current as the refused dc2, was never promoted")
+			}
+			if got := rec.last(); got.LastFailoverTarget != "dc3" {
+				t.Fatalf("record %+v, want dc3", got)
+			}
+		})
+	}
+}
+
 // pollUntilHeld polls p in a goroutine (its promotion blocks in a held
 // clear) until a server of servers reports the held clear. It returns the
 // server, the held session and a stop function that ends the polling and

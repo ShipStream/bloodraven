@@ -97,7 +97,12 @@ func verifyPromotionSessionDiscoverable(ctx context.Context, sess mysql.Session,
 // refusePromotionSessionUndiscoverable signals an emergency promotion held
 // because its session is not discoverable, and arms the retry for the next
 // poll, like the attempt store's hold: a held promotion is retried, never
-// forced. The Warning Event is rate-limited.
+// forced. The Warning Event is rate-limited. A definite refusal (the
+// server's answer, not a failed read) is remembered on the site, so the
+// retry selects another candidate that holds every transaction the refused
+// one holds, when there is one (fix round 6, codex F4): otherwise every
+// poll would select the same candidate and be refused again, and the group
+// would stay without a writer beside an equally current replica.
 func (tm *TopologyManager) refusePromotionSessionUndiscoverable(run *emergencyAttemptRun, e *PromotionSessionUndiscoverableError) {
 	errText := ""
 	if e.Err != nil {
@@ -107,6 +112,16 @@ func (tm *TopologyManager) refusePromotionSessionUndiscoverable(run *emergencyAt
 		"attempt", run.id(), "candidate", e.Site, "reason", e.reasonLabel(), "programName", e.ProgramName, "error", errText)
 	now := tm.clock.Now()
 	tm.mu.Lock()
+	if !e.Transient() {
+		// The server answered that it does not list the session by its
+		// tag: that holds until mysqld restarts with other settings, so the
+		// next selection passes over the site for a candidate that holds
+		// every transaction it holds (pickFreshestCandidate). A failed read
+		// says nothing about the server and changes no selection.
+		if site := tm.getSite(e.Site); site != nil {
+			site.promotionSession.refused = e.Reason
+		}
+	}
 	emit := tm.attempt.lastUndiscoverableEvent.IsZero() || tm.clock.Since(tm.attempt.lastUndiscoverableEvent) >= attemptEventInterval
 	if emit {
 		tm.attempt.lastUndiscoverableEvent = now
@@ -149,6 +164,13 @@ type promotionSessionProbe struct {
 	known        bool
 	discoverable bool
 	reason       mysql.PromotionUndiscoverableReason
+	// refused is the reason of the site's latest definite refusal of an
+	// emergency promotion (refusePromotionSessionUndiscoverable), "" when
+	// none stands: pickFreshestCandidate passes over the site for an
+	// eligible candidate whose GTID set contains its own. A probe that
+	// answers discoverable (mysqld restarted without the override) ends
+	// it.
+	refused mysql.PromotionUndiscoverableReason
 }
 
 // startPromotionSessionProbes starts, on every primary-candidate site that
@@ -201,6 +223,9 @@ func (tm *TopologyManager) recordPromotionSessionProbe(i int, d mysql.PromotionD
 	changed := !p.known || p.discoverable != d.Discoverable || p.reason != d.Reason
 	wasKnown := p.known
 	p.known, p.discoverable, p.reason = true, d.Discoverable, d.Reason
+	if d.Discoverable {
+		p.refused = ""
+	}
 	name := site.name
 	tm.mu.Unlock()
 

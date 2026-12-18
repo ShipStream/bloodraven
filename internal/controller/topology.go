@@ -5121,6 +5121,40 @@ func (tm *TopologyManager) pickFreshestCandidate(ctx context.Context, candidates
 		}
 	}
 	tm.mu.RUnlock()
+	// A candidate whose emergency promotion was refused because the server
+	// does not list its promotion session by its tag
+	// (refusePromotionSessionUndiscoverable) would be refused again: it is
+	// passed over when another eligible candidate holds every transaction
+	// it holds (an equal set or a superset), one without such a refusal and
+	// not divergent unless it is divergent itself. That candidate then goes
+	// through every check this one would have. Without such a candidate the
+	// refused one stays selectable and its refusal stands: availability is
+	// never bought with transactions only it holds (fix round 6, codex F4).
+	tm.mu.RLock()
+	refused := make([]mysql.PromotionUndiscoverableReason, len(infos))
+	for i := range infos {
+		if site := tm.getSite(infos[i].name); site != nil {
+			refused[i] = site.promotionSession.refused
+		}
+	}
+	tm.mu.RUnlock()
+	for i := range infos {
+		if !infos[i].ok || refused[i] == "" {
+			continue
+		}
+		for j := range infos {
+			if j == i || !infos[j].ok || refused[j] != "" || (divergent[j] != nil && divergent[i] == nil) {
+				continue
+			}
+			if infos[j].gtid.Contains(infos[i].gtid) {
+				tm.logger.Warn("failover picker: passing over a candidate whose promotion session is not discoverable",
+					"site", infos[i].name, "reason", string(refused[i]), "alternative", infos[j].name,
+					"gtid", infos[i].gtid.String(), "alternativeGtid", infos[j].gtid.String())
+				infos[i].ok = false
+				break
+			}
+		}
+	}
 	freshest := func(wantDivergent bool) int {
 		best := -1
 		for i := range infos {

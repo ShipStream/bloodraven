@@ -218,3 +218,56 @@ func TestPromotionSessionProbeGauge(t *testing.T) {
 		t.Fatal("a halted manager wrote the gauge")
 	}
 }
+
+// fix round 6, codex F4: a definite refusal makes the picker pass the site
+// over for an eligible candidate whose set contains its own, never for a
+// candidate that lacks one of its transactions, a divergent one (the
+// refused candidate being clean) or another refused one; a failed read of
+// the tag changes no selection; a probe that answers discoverable ends it.
+func TestPickFreshestCandidate_PassesOverAnUndiscoverableRefusal(t *testing.T) {
+	const set = pickerUUID + ":1-100"
+	for _, tc := range []struct {
+		name       string
+		other      string // follower-b's set
+		divergent  bool   // follower-b carries a divergence report
+		transient  bool   // follower-a's refusal was a failed read
+		bothRefuse bool   // follower-b was refused too
+		want       string
+	}{
+		{"equal set", set, false, false, false, "follower-b"},
+		{"superset", pickerUUID + ":1-101", false, false, false, "follower-b"},
+		{"lacks a transaction", pickerUUID + ":1-99", false, false, false, "follower-a"},
+		{"divergent alternative", set, true, false, false, "follower-a"},
+		{"failed read", set, false, true, false, "follower-a"},
+		{"both refused", set, false, false, true, "follower-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &mockMySQL{readOnly: true, gtidExecuted: set}
+			a := &mockMySQL{readOnly: true, gtidExecuted: set}
+			b := &mockMySQL{readOnly: true, gtidExecuted: tc.other}
+			tm := newConvergenceManager(t, threeCandidates(), primary, a, b)
+			if tc.divergent {
+				blockSite(tm, "follower-b", pickerErr+":1-5", 5)
+			}
+			refusal := &PromotionSessionUndiscoverableError{Site: "follower-a", Reason: mysql.PromotionUndiscoverablePerformanceSchemaOff}
+			if tc.transient {
+				refusal = &PromotionSessionUndiscoverableError{Site: "follower-a", Err: errors.New("invalid connection")}
+			}
+			tm.refusePromotionSessionUndiscoverable(nil, refusal)
+			if tc.bothRefuse {
+				tm.refusePromotionSessionUndiscoverable(nil, &PromotionSessionUndiscoverableError{Site: "follower-b", Reason: mysql.PromotionUndiscoverableTagMissing})
+			}
+			if got := tm.pickFreshestCandidate(context.Background(), []string{"follower-a", "follower-b"}); got != tc.want {
+				t.Fatalf("winner %q, want %q", got, tc.want)
+			}
+			// The probe finds the site discoverable again (mysqld restarted
+			// without the override): the refusal no longer counts.
+			tm.recordPromotionSessionProbe(1, mysql.PromotionDiscoverability{Discoverable: true}, nil)
+			if tc.name == "equal set" {
+				if got := tm.pickFreshestCandidate(context.Background(), []string{"follower-a", "follower-b"}); got != "follower-a" {
+					t.Fatalf("winner %q after follower-a turned discoverable, want follower-a", got)
+				}
+			}
+		})
+	}
+}
