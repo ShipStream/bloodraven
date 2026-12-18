@@ -503,6 +503,40 @@ func (s *simAttemptStore) preparedFor(site string, connID uint64) bool {
 	return false
 }
 
+// preparedForSession reports whether a store holds a prepared marker of
+// the promotion that ran on session connID to site: the session, not only
+// the site, names the episode (fix round 2, integration F10).
+func (s *simAttemptStore) preparedForSession(site string, connID uint64) bool {
+	if connID == 0 {
+		return false
+	}
+	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
+		for _, a := range s.decode(kind) {
+			if a.Phase == controller.AttemptPhasePrepared && a.Candidate.Site == site && a.Candidate.ConnID == connID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// preparedSince reports whether a store holds a prepared marker naming
+// site whose attempt time is not before at (whole seconds, as the durable
+// record keeps it): the marker of that promotion or a later one, whose
+// resolution records a failover at least as recent (fix round 2,
+// integration F10).
+func (s *simAttemptStore) preparedSince(site string, at time.Time) bool {
+	floor := at.UTC().Truncate(time.Second)
+	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
+		for _, a := range s.decode(kind) {
+			if a.Phase == controller.AttemptPhasePrepared && a.Candidate.Site == site && !a.AttemptAt.UTC().Truncate(time.Second).Before(floor) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // String summarises the stores for a violation's detail.
 func (s *simAttemptStore) String() string {
 	var b strings.Builder
@@ -1195,16 +1229,19 @@ func (r *trialRunner) checkAttemptInvariants(p int) {
 			delete(s.episodes, site)
 			continue
 		}
+		// Only a record of this episode names it: one at or after the
+		// poll its clear was sent in. An older record of the same site is
+		// an earlier promotion's (fix round 2, integration F10).
 		named := false
 		for _, rec := range records {
 			if rec.LastFailoverTarget != site {
 				continue
 			}
-			named = true
 			at := rec.LastFailover.UTC().Truncate(time.Second)
 			if at.Before(ep.since.UTC().Truncate(time.Second)) {
 				continue
 			}
+			named = true
 			ep.events[at.Format(time.RFC3339)] = true
 		}
 		if len(ep.events) > 1 && !ep.flagged["twice"] {
@@ -1216,7 +1253,7 @@ func (r *trialRunner) checkAttemptInvariants(p int) {
 				Detail:    fmt.Sprintf("the emergency promotion of %s (session %d) is recorded as %d failovers: %s", site, ep.connID, len(keys), strings.Join(keys, ", ")),
 			})
 		}
-		if len(writable) != 1 || writable[0] != site || named || s.preparedFor(site, 0) {
+		if len(writable) != 1 || writable[0] != site || named || s.preparedForSession(site, ep.connID) {
 			ep.unnamed = 0
 			continue
 		}

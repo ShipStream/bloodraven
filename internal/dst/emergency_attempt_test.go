@@ -536,6 +536,70 @@ func TestClearWithoutDurableMarker_Checker(t *testing.T) {
 	}
 }
 
+// Only evidence of the episode itself names it (fix round 2, integration
+// F10): a record of an earlier promotion to the same site, or a prepared
+// marker of another session to it, does not keep PromotionUnrecorded quiet.
+func TestPromotionUnrecorded_OnlyTheEpisodesOwnEvidenceNamesIt(t *testing.T) {
+	r := attemptCheckRunner()
+	r.noteAttemptLanded("alpha", 9, false)
+	r.persistedFailover = &controller.FailoverRecord{LastFailover: r.pollStartAt.Add(-time.Hour), LastFailoverTarget: "alpha"}
+	for p := 0; p <= promotionUnrecordedPolls; p++ {
+		r.checkAttemptInvariants(p)
+	}
+	if len(r.violations) != 1 || r.violations[0].Invariant != "PromotionUnrecorded" {
+		t.Fatalf("an older record of the site named the new promotion: %v", r.violations)
+	}
+
+	r = attemptCheckRunner()
+	r.noteAttemptLanded("alpha", 9, false)
+	if err := r.attemptStore().WriteAttempt(context.Background(), controller.AttemptStoreConfigMap,
+		preparedAttemptMarker("old", "alpha", 4, r.pollStartAt.Add(-time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	for p := 0; p <= promotionUnrecordedPolls; p++ {
+		r.checkAttemptInvariants(p)
+	}
+	if len(r.violations) != 1 || r.violations[0].Invariant != "PromotionUnrecorded" {
+		t.Fatalf("another session's prepared marker named the new promotion: %v", r.violations)
+	}
+
+	r = attemptCheckRunner()
+	r.noteAttemptLanded("alpha", 9, false)
+	if err := r.attemptStore().WriteAttempt(context.Background(), controller.AttemptStoreConfigMap,
+		preparedAttemptMarker("own", "alpha", 9, r.pollStartAt)); err != nil {
+		t.Fatal(err)
+	}
+	for p := 0; p <= promotionUnrecordedPolls+2; p++ {
+		r.checkAttemptInvariants(p)
+	}
+	if len(r.violations) != 0 {
+		t.Fatalf("the episode's own prepared marker: %v", r.violations)
+	}
+}
+
+// The restart anti-flap exemption needs a marker of the lost promotion or
+// a later one to its target, not any prepared marker of the site.
+func TestSimAttemptStore_PreparedSince(t *testing.T) {
+	r := attemptCheckRunner()
+	s := r.attemptStore()
+	at := r.pollStartAt.Add(30 * time.Minute)
+	if err := s.WriteAttempt(context.Background(), controller.AttemptStoreConfigMap, preparedAttemptMarker("old", "beta", 4, r.pollStartAt)); err != nil {
+		t.Fatal(err)
+	}
+	if s.preparedSince("beta", at) {
+		t.Fatal("an earlier attempt's marker exempted a later promotion")
+	}
+	if err := s.WriteAttempt(context.Background(), controller.AttemptStoreConfigMap, preparedAttemptMarker("new", "beta", 5, at.Add(300*time.Millisecond))); err != nil {
+		t.Fatal(err)
+	}
+	if !s.preparedSince("beta", at) || s.preparedSince("alpha", at) {
+		t.Fatal("preparedSince does not match the promotion's marker by site and time")
+	}
+	if s.preparedForSession("beta", 0) || !s.preparedForSession("beta", 5) || s.preparedForSession("beta", 6) {
+		t.Fatal("preparedForSession does not match by session")
+	}
+}
+
 func TestPromotionUnrecordedAndRecordedTwice_Checker(t *testing.T) {
 	// alpha is the only writable site; an emergency promotion's clear on
 	// session 9 is what made it so.

@@ -1003,8 +1003,11 @@ func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
 	}
 	// wrap-up P2: a promotion whose prepared attempt marker is durable is
 	// not lost: the new process's first poll resolves and records it, and
-	// its cooldown counts from the attempt meanwhile.
-	if r.attempts != nil && r.lastPromotionTarget != "" && r.attempts.preparedFor(r.lastPromotionTarget, 0) {
+	// its cooldown counts from the attempt meanwhile. Only a marker of
+	// that promotion (or a later one) to that site counts: an earlier
+	// attempt's marker records an older failover (fix round 2,
+	// integration F10).
+	if r.attempts != nil && r.lastPromotionTarget != "" && r.attempts.preparedSince(r.lastPromotionTarget, r.lastPromotionAt) {
 		return
 	}
 	r.lostStatePolls = append(r.lostStatePolls, poll)
