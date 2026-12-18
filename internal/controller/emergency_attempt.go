@@ -63,10 +63,12 @@ type attemptPrepared struct {
 	watermark      string
 	watermarkKnown bool
 	// serverTimeMicros is the candidate's clock at the snapshot, on the
-	// promotion's session (0 unknown), and readAt the manager's clock
-	// when the snapshot's answer arrived: the guarded clears' deadline is
-	// computed from them.
+	// promotion's session (0 unknown), and sentAt and readAt the manager's
+	// clock when the snapshot was sent and when its answer arrived: the
+	// guarded clears' deadline is computed from them, and whether an
+	// acknowledged clear provably passed its guard (guardProvenPassed).
 	serverTimeMicros int64
+	sentAt           time.Time
 	readAt           time.Time
 }
 

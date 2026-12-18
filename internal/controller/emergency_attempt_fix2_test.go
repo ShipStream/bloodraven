@@ -37,6 +37,10 @@ type fat2State struct {
 	// confirmErr fails every identity probe after a clear was sent.
 	confirmErr error
 	cleared    bool
+	// clk and roAnswerAfter: the read_only clear's answer arrives
+	// roAnswerAfter later on clk.
+	clk           *clock.FakeClock
+	roAnswerAfter time.Duration
 }
 
 func (c fat2Checker) PinSession(ctx context.Context) (mysql.Session, error) {
@@ -73,8 +77,13 @@ func (s *fat2Session) ClearSuperReadOnlyBefore(ctx context.Context, d int64) err
 func (s *fat2Session) ClearReadOnlyBefore(ctx context.Context, d int64) error {
 	s.st.mu.Lock()
 	s.st.deadlines = append(s.st.deadlines, d)
+	clk, after := s.st.clk, s.st.roAnswerAfter
 	s.st.mu.Unlock()
-	return s.SetReadOnly(ctx, false)
+	err := s.SetReadOnly(ctx, false)
+	if clk != nil {
+		clk.Advance(after)
+	}
+	return err
 }
 
 func (s *fat2Session) ProbeIdentity(ctx context.Context) (mysql.IdentityProbe, error) {
@@ -152,19 +161,59 @@ func TestEmergencyAttemptFix2_NoClearAfterTheProvenDeadline(t *testing.T) {
 }
 
 // Both guarded clears acknowledged and the confirmation lost: an expired
-// guard answers OK too, so the promotion is ambiguous, not acknowledged,
-// and the marker's resolution decides.
+// guard answers OK too, so the acknowledgement proves the promotion only
+// when the read_only clear's answer arrived before the deadline (less the
+// snapshot's round trip, here none): then it is recorded as before; an
+// answer that arrived later leaves the promotion ambiguous, and the
+// marker's resolution decides.
 func TestEmergencyAttemptFix2_GuardedClearsAcknowledgedAreAmbiguous(t *testing.T) {
-	clk := clock.NewFakeClock(time.Unix(1_900_000_000, 0))
-	st := &fat2State{confirmErr: errors.New("read tcp: connection reset by peer")}
-	_, err := fat2Run(t, clk, st, 0)
-	var unconfirmed *PromotionUnconfirmedError
-	if !errors.As(err, &unconfirmed) {
-		t.Fatalf("err %v, want PromotionUnconfirmedError", err)
+	for _, tc := range []struct {
+		name          string
+		answerAfter   time.Duration
+		wantAmbiguous bool
+	}{
+		{"answered at once", 0, false},
+		{"answered inside the window", attemptClearBudget - 100*time.Millisecond, false},
+		{"answered at the deadline", attemptClearBudget, true},
+		{"answered past the deadline", attemptClearBudget + time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := clock.NewFakeClock(time.Unix(1_900_000_000, 0))
+			st := &fat2State{confirmErr: errors.New("read tcp: connection reset by peer"), clk: clk, roAnswerAfter: tc.answerAfter}
+			_, err := fat2Run(t, clk, st, 0)
+			var unconfirmed *PromotionUnconfirmedError
+			if !errors.As(err, &unconfirmed) {
+				t.Fatalf("err %v, want PromotionUnconfirmedError", err)
+			}
+			if unconfirmed.Ambiguous != tc.wantAmbiguous || unconfirmed.ClearsAcknowledged == tc.wantAmbiguous {
+				t.Fatalf("ClearsAcknowledged=%v Ambiguous=%v, want ambiguous=%v", unconfirmed.ClearsAcknowledged, unconfirmed.Ambiguous, tc.wantAmbiguous)
+			}
+		})
 	}
-	if unconfirmed.ClearsAcknowledged || !unconfirmed.Ambiguous {
-		t.Fatalf("guarded clears with a lost confirmation: ClearsAcknowledged=%v Ambiguous=%v, want false/true",
-			unconfirmed.ClearsAcknowledged, unconfirmed.Ambiguous)
+}
+
+// guardProvenPassed subtracts the snapshot's round trip: the server ran
+// the snapshot somewhere inside it, so its deadline may fall that much
+// before the manager's.
+func TestGuardProvenPassed(t *testing.T) {
+	t0 := time.Unix(1_900_000_000, 0)
+	deadline := t0.Add(3 * time.Second)
+	prep := attemptPrepared{sentAt: t0, readAt: t0.Add(500 * time.Millisecond)}
+	for _, tc := range []struct {
+		ack  time.Duration
+		want bool
+	}{
+		{time.Second, true},
+		{2400 * time.Millisecond, true},
+		{2500 * time.Millisecond, false},
+		{2600 * time.Millisecond, false},
+	} {
+		if got := guardProvenPassed(prep, deadline, t0.Add(tc.ack)); got != tc.want {
+			t.Errorf("answer at +%s: %v, want %v", tc.ack, got, tc.want)
+		}
+	}
+	if guardProvenPassed(attemptPrepared{readAt: t0}, deadline, t0) {
+		t.Error("a snapshot without its send time proved the guard")
 	}
 }
 

@@ -325,18 +325,21 @@ type PromotionUnconfirmedError struct {
 	// Ambiguous: a clear itself returned an error (with an attempt
 	// marker). It may have applied; the attempt's resolution decides.
 	Ambiguous bool
-	// ClearsAcknowledged: the server acknowledged both plain (unguarded)
-	// clears on the promotion's pinned connection, to the server the
-	// promotion identified and gated, and only the confirmation read
-	// failed (the connection broke, or the read timed out). The promotion
-	// took effect there: the caller records it as a failover, so a
-	// restart, the re-assert and the split-brain rule never take the old
-	// primary for the last failover target while the candidate serves (DST
-	// finding, fix round 1: AntiFlapStateLost and WedgedNoPrimary under
-	// breakPinnedSession). Guarded clears (an emergency promotion with an
-	// attempt marker) are never acknowledged this way: an expired guard
-	// answers OK too, so their unconfirmed promotion is Ambiguous and the
-	// attempt's resolution records it once it finds the candidate writable.
+	// ClearsAcknowledged: the server acknowledged both clears on the
+	// promotion's pinned connection, to the server the promotion
+	// identified and gated, the acknowledgements prove they applied, and
+	// only the confirmation read failed (the connection broke, or the read
+	// timed out). The promotion took effect there: the caller records it
+	// as a failover, so a restart, the re-assert and the split-brain rule
+	// never take the old primary for the last failover target while the
+	// candidate serves (DST finding, fix round 1: AntiFlapStateLost and
+	// WedgedNoPrimary under breakPinnedSession). A plain clear's
+	// acknowledgement proves it applied. A guarded one's (an emergency
+	// promotion with an attempt marker) proves it only when it arrived
+	// early enough (guardProvenPassed): an expired guard answers OK too, so
+	// a later one leaves the promotion Ambiguous, and the attempt's
+	// resolution records it once it finds the candidate writable (fix
+	// round 2: verify F4, and the DST regressions recording nothing caused).
 	ClearsAcknowledged bool
 }
 
@@ -490,8 +493,9 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	// with the session's id and the server's boot time for the attempt
 	// marker.
 	var promotionGtid string
+	snapSent := f.clk().Now()
 	snap, extended, err := readPromotionSnapshot(ctx, sess)
-	prep := attemptPrepared{hostname: hc.probe.Hostname, readAt: f.clk().Now()}
+	prep := attemptPrepared{hostname: hc.probe.Hostname, sentAt: snapSent, readAt: f.clk().Now()}
 	if err != nil {
 		f.logger.Warn("failed to record promotion GTID", "error", err)
 	} else {
@@ -509,6 +513,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 		// session that cannot say is a fake's (no id to record); one that
 		// fails to is refused: a marker without the id could not end a
 		// statement of this session that is still on its way.
+		idSent := f.clk().Now()
 		id, ierr := readSessionIdentity(ctx, sess)
 		if ierr != nil && !errors.Is(ierr, mysql.ErrSessionUnsupported) {
 			return "", fmt.Errorf("identify the promotion's session on %q: %w", candidateSite, ierr)
@@ -518,7 +523,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 				prep.serverUUID = id.ServerUUID
 			}
 			prep.bootTime, prep.connID = id.BootTime, id.ConnectionID
-			prep.serverTimeMicros, prep.readAt = id.ServerTimeMicros, f.clk().Now()
+			prep.serverTimeMicros, prep.sentAt, prep.readAt = id.ServerTimeMicros, idSent, f.clk().Now()
 			if id.Hostname != "" && prep.hostname == "" {
 				prep.hostname = id.Hostname
 			}
@@ -634,16 +639,20 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 		return "", err
 	}
 	start := f.clk().Now()
+	// A guarded clear may be acknowledged without changing the flag: past
+	// its deadline the server sets the flag to itself and answers OK. Its
+	// acknowledgement proves the guard passed only when it arrived early
+	// enough (guardProvenPassed): the read_only clear, which clears
+	// super_read_only with it, was then evaluated before the server's
+	// deadline (fix round 2, verify F4).
+	acknowledged := !guarded || guardProvenPassed(prep, deadline, start)
 	id, err := probeSessionIdentity(ctx, sess)
 	if err != nil {
-		// A plain clear that was acknowledged applied. A guarded one may
-		// have been acknowledged without changing the flag: past its
-		// deadline the server sets the flag to itself and answers OK, and
-		// the server's deadline falls before the operator's. Without the
-		// confirmation nothing proves the guard passed, so the attempt's
-		// resolution decides (fix round 2, verify F4).
+		// Acknowledged clears that provably applied took effect on the
+		// server the promotion identified and gated: the caller records
+		// them. Otherwise the attempt's resolution decides.
 		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("confirm writable on %q: %w", candidateSite, err),
-			ClearsAcknowledged: !guarded, Ambiguous: guarded}
+			ClearsAcknowledged: acknowledged, Ambiguous: !acknowledged}
 	}
 	if !id.probe.Writable() {
 		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("site %q still read_only after promotion", candidateSite)}
@@ -945,6 +954,27 @@ func (c guardedClears) superReadOnly(ctx context.Context) error {
 }
 func (c guardedClears) readOnly(ctx context.Context) error {
 	return c.g.ClearReadOnlyBefore(ctx, c.deadline)
+}
+
+// guardProvenPassed reports whether a guarded clear whose answer arrived at
+// ackAt (the manager's clock) was evaluated before its server deadline.
+// The server's deadline is prep.serverTimeMicros + (deadline - readAt),
+// and prep.serverTimeMicros is the server's clock when it ran the
+// snapshot, at some instant s0 between sentAt and readAt. The clear was
+// evaluated at some e before ackAt, when the server's clock read
+// prep.serverTimeMicros + (e - s0) at most (clocks that run at the same
+// rate over these seconds, the assumption the clears' slack rests on).
+// That is before the server's deadline whenever
+// e < deadline - (readAt - s0), which ackAt < deadline - (readAt - sentAt)
+// guarantees. A forward step of the candidate's clock inside the window
+// breaks it; the failover is then recorded while the candidate stayed
+// read-only, which the re-assert of the recorded target lifts (no second
+// writer can follow from it).
+func guardProvenPassed(prep attemptPrepared, deadline, ackAt time.Time) bool {
+	if prep.sentAt.IsZero() || prep.readAt.IsZero() || prep.readAt.Before(prep.sentAt) {
+		return false
+	}
+	return ackAt.Before(deadline.Add(-prep.readAt.Sub(prep.sentAt)))
 }
 
 // pinPromotionSession pins the emergency promotion's session on a
