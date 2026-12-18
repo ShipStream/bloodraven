@@ -75,6 +75,7 @@ func astProbe(t *testing.T, nsA, nsB string) (*AttemptStoreProbe, client.Client,
 			for _, kind := range attemptStoreKinds {
 				metrics.FailoverAttemptStoreReady.DeleteLabelValues(ns, string(kind))
 			}
+			metrics.FailoverAttemptRestoreReady.DeleteLabelValues(ns)
 		}
 	})
 	return p, c, reviewer, recorder, &now
@@ -150,9 +151,14 @@ func TestAttemptProbeAllAllowed(t *testing.T) {
 			}
 		}
 	}
-	// Two namespaces, six permissions each.
-	if reviewer.calls != 2*(len(attemptStoreVerbs[AttemptStoreAnnotation])+len(attemptStoreVerbs[AttemptStoreConfigMap])) {
+	// Two namespaces: each store's permissions and the restore's.
+	if reviewer.calls != 2*(len(attemptStoreVerbs[AttemptStoreAnnotation])+len(attemptStoreVerbs[AttemptStoreConfigMap])+len(attemptRestoreVerbs)) {
 		t.Errorf("access reviews = %d", reviewer.calls)
+	}
+	for _, ns := range []string{nsA, nsB} {
+		if got := astRestoreReady(ns); got != 1 {
+			t.Errorf("restore ready{%s} = %v, want 1", ns, got)
+		}
 	}
 	astWantProbeEvents(t, astEvents(recorder), 0)
 }
@@ -267,5 +273,48 @@ func TestAttemptProbeForgetsGoneNamespaces(t *testing.T) {
 	astWantProbeEvents(t, astEvents(recorder), 1)
 	if got := astReady(nsB, AttemptStoreConfigMap); got != 0 {
 		t.Errorf("configMap ready in %s = %v, want 0", nsB, got)
+	}
+}
+
+func astRestoreReady(ns string) float64 {
+	return testutil.ToFloat64(metrics.FailoverAttemptRestoreReady.WithLabelValues(ns))
+}
+
+// integration F8: each read denial on its own. Without get on the group
+// neither store can be written (the ConfigMap store reads the group
+// first) nor restored; without get on ConfigMaps the annotation store is
+// still written, but a restarted operator cannot restore and holds.
+func TestAttemptProbeReadDenials(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		group, resource       string
+		annotation, configMap float64
+		restore               float64
+		says                  []string
+	}{
+		{"group get", v1beta1.GroupVersion.Group, "mysqlfailovergroups", 0, 0, 0,
+			[]string{"get mysqlfailovergroups", "no emergency failover can run", "a restarted operator or a new leader cannot read the markers"}},
+		{"configmaps get", "", "configmaps", 1, 0, 0,
+			[]string{"annotation: available", "the other store still records attempts", "a restarted operator or a new leader cannot read the markers"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nsA, nsB := "ast-probe-read-a-"+strings.ReplaceAll(tc.name, " ", "-"), "ast-probe-read-b-"+strings.ReplaceAll(tc.name, " ", "-")
+			p, _, reviewer, recorder, _ := astProbe(t, nsA, nsB)
+			reviewer.denied[astPermission(nsB, tc.group, tc.resource, "get")] = true
+			p.ProbeOnce(context.Background())
+			if got := astReady(nsB, AttemptStoreAnnotation); got != tc.annotation {
+				t.Errorf("annotation ready = %v, want %v", got, tc.annotation)
+			}
+			if got := astReady(nsB, AttemptStoreConfigMap); got != tc.configMap {
+				t.Errorf("configMap ready = %v, want %v", got, tc.configMap)
+			}
+			if got := astRestoreReady(nsB); got != tc.restore {
+				t.Errorf("restore ready = %v, want %v", got, tc.restore)
+			}
+			if got := astRestoreReady(nsA); got != 1 {
+				t.Errorf("restore ready of the other namespace = %v, want 1", got)
+			}
+			astWantProbeEvents(t, astEvents(recorder), 1, tc.says...)
+		})
 	}
 }

@@ -50,18 +50,31 @@ type attemptStoreVerb struct {
 
 // attemptStoreVerbs is what each store's writes need: the annotation
 // store reads the group uncached and patches it; the ConfigMap store
-// reads, creates, updates and deletes the group's attempt ConfigMap.
+// reads the group uncached too (its incarnation check, before every read
+// and write: integration F8), then reads, creates, updates and deletes the
+// group's attempt ConfigMap.
 var attemptStoreVerbs = map[AttemptStoreKind][]attemptStoreVerb{
 	AttemptStoreAnnotation: {
 		{v1beta1.GroupVersion.Group, "mysqlfailovergroups", "get"},
 		{v1beta1.GroupVersion.Group, "mysqlfailovergroups", "patch"},
 	},
 	AttemptStoreConfigMap: {
+		{v1beta1.GroupVersion.Group, "mysqlfailovergroups", "get"},
 		{"", "configmaps", "get"},
 		{"", "configmaps", "create"},
 		{"", "configmaps", "update"},
 		{"", "configmaps", "delete"},
 	},
+}
+
+// attemptRestoreVerbs is what restoring the markers needs: a restarted
+// operator or a new leader reads both stores (RestoreAttempts), and until
+// it has read both it holds automatic failover and every topology decision
+// an unresolved attempt holds. Unlike the writes, which need one store of
+// the two, the restore needs both.
+var attemptRestoreVerbs = []attemptStoreVerb{
+	{v1beta1.GroupVersion.Group, "mysqlfailovergroups", "get"},
+	{"", "configmaps", "get"},
 }
 
 // AttemptStoreProbe is the leader-only runnable of the probe.
@@ -121,7 +134,7 @@ func (p *AttemptStoreProbe) ProbeOnce(ctx context.Context) {
 	for _, ns := range namespaces {
 		denied := map[AttemptStoreKind]string{}
 		for _, kind := range attemptStoreKinds {
-			why := p.storeDenied(ctx, ns, kind)
+			why := p.verbsDenied(ctx, ns, attemptStoreVerbs[kind])
 			ready := 1.0
 			if why != "" {
 				ready = 0
@@ -129,19 +142,25 @@ func (p *AttemptStoreProbe) ProbeOnce(ctx context.Context) {
 			}
 			metrics.FailoverAttemptStoreReady.WithLabelValues(ns, string(kind)).Set(ready)
 		}
-		if len(denied) == 0 {
+		restore := p.verbsDenied(ctx, ns, attemptRestoreVerbs)
+		restoreReady := 1.0
+		if restore != "" {
+			restoreReady = 0
+		}
+		metrics.FailoverAttemptRestoreReady.WithLabelValues(ns).Set(restoreReady)
+		if len(denied) == 0 && restore == "" {
 			continue
 		}
-		p.signal(ns, byNamespace[ns], denied)
+		p.signal(ns, byNamespace[ns], denied, restore)
 	}
 	p.forgetNamespaces(byNamespace)
 }
 
-// storeDenied returns why this operator may not write store kind in ns,
-// "" when it may.
-func (p *AttemptStoreProbe) storeDenied(ctx context.Context, ns string, kind AttemptStoreKind) string {
+// verbsDenied returns why this operator may not do verbs in ns, "" when
+// it may.
+func (p *AttemptStoreProbe) verbsDenied(ctx context.Context, ns string, verbs []attemptStoreVerb) string {
 	var missing []string
-	for _, v := range attemptStoreVerbs[kind] {
+	for _, v := range verbs {
 		review := &authv1.SelfSubjectAccessReview{Spec: authv1.SelfSubjectAccessReviewSpec{
 			ResourceAttributes: &authv1.ResourceAttributes{Namespace: ns, Group: v.group, Resource: v.resource, Verb: v.verb},
 		}}
@@ -159,10 +178,12 @@ func (p *AttemptStoreProbe) storeDenied(ctx context.Context, ns string, kind Att
 	return "denied: " + strings.Join(missing, ", ")
 }
 
-// signal logs and records a store that is unavailable in ns, at most once
-// per attemptStoreEventInterval per group.
-func (p *AttemptStoreProbe) signal(ns string, groups []v1beta1.MysqlFailoverGroup, denied map[AttemptStoreKind]string) {
+// signal logs and records a store that is unavailable in ns, or a restore
+// read that is (restore, "" when available), at most once per
+// attemptStoreEventInterval per group.
+func (p *AttemptStoreProbe) signal(ns string, groups []v1beta1.MysqlFailoverGroup, denied map[AttemptStoreKind]string, restore string) {
 	annotation, configMap := orAvailable(denied[AttemptStoreAnnotation]), orAvailable(denied[AttemptStoreConfigMap])
+	restoreState := orAvailable(restore)
 	now := p.now()
 	p.mu.Lock()
 	if p.lastEvent == nil {
@@ -179,22 +200,28 @@ func (p *AttemptStoreProbe) signal(ns string, groups []v1beta1.MysqlFailoverGrou
 	}
 	p.mu.Unlock()
 	if len(due) == 0 {
-		p.logger.Debug("emergency promotion attempt store unavailable", "namespace", ns, "annotation", annotation, "configMap", configMap)
+		p.logger.Debug("emergency promotion attempt store unavailable", "namespace", ns, "annotation", annotation, "configMap", configMap, "restore", restoreState)
 		return
 	}
-	p.logger.Error("emergency promotion attempt store unavailable", "namespace", ns, "annotation", annotation, "configMap", configMap)
+	p.logger.Error("emergency promotion attempt store unavailable", "namespace", ns, "annotation", annotation, "configMap", configMap, "restore", restoreState)
 	if p.recorder == nil {
 		return
 	}
-	both := denied[AttemptStoreAnnotation] != "" && denied[AttemptStoreConfigMap] != ""
-	consequence := "the other store still records attempts"
-	if both {
-		consequence = "no emergency failover can run until one of them is granted again"
+	var consequences []string
+	switch {
+	case denied[AttemptStoreAnnotation] != "" && denied[AttemptStoreConfigMap] != "":
+		consequences = append(consequences, "no emergency failover can run until one of them is granted again")
+	case len(denied) > 0:
+		consequences = append(consequences, "the other store still records attempts")
+	}
+	if restore != "" {
+		consequences = append(consequences, "a restarted operator or a new leader cannot read the markers ("+restore+
+			") and holds automatic failover and every topology decision until it can")
 	}
 	for i := range due {
 		p.recorder.Eventf(&due[i], corev1.EventTypeWarning, v1beta1.EventFailoverAttemptStoreUnavailable,
-			"The operator may not write the emergency promotion attempt marker (annotation: %s; ConfigMap: %s): %s",
-			annotation, configMap, consequence)
+			"The operator may not use the emergency promotion attempt marker stores (annotation: %s; ConfigMap: %s; restore: %s): %s",
+			annotation, configMap, restoreState, strings.Join(consequences, "; "))
 	}
 }
 
@@ -215,6 +242,7 @@ func (p *AttemptStoreProbe) forgetNamespaces(current map[string][]v1beta1.MysqlF
 			for _, kind := range attemptStoreKinds {
 				metrics.FailoverAttemptStoreReady.DeleteLabelValues(ns, string(kind))
 			}
+			metrics.FailoverAttemptRestoreReady.DeleteLabelValues(ns)
 		}
 	}
 	p.namespaces = map[string]bool{}

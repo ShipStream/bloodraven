@@ -42,9 +42,9 @@ var FailoverAttemptMarkerWriteFailuresTotal = prometheus.NewCounterVec(prometheu
 }, []string{"namespace", "group", "phase", "store"})
 
 // FailoverAttemptStoreReady is 1 while the operator's RBAC lets it write
-// the attempt marker to store (annotation: patch on the group;
-// configMap: get, create, update and delete ConfigMaps) in namespace, 0
-// when it does not. It reflects RBAC only (a SelfSubjectAccessReview every
+// the attempt marker to store (annotation: get and patch on the group;
+// configMap: get on the group, and get, create, update and delete
+// ConfigMaps) in namespace, 0 when it does not. It reflects RBAC only (a SelfSubjectAccessReview every
 // minute); admission rejections show in
 // FailoverAttemptMarkerWriteFailuresTotal. With both stores at 0 automatic
 // emergency failover in the namespace waits.
@@ -52,6 +52,18 @@ var FailoverAttemptStoreReady = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Name: "bloodraven_failover_attempt_store_ready",
 	Help: "1 while RBAC lets the operator write the emergency promotion attempt marker to store (annotation, configMap) in namespace, else 0.",
 }, []string{"namespace", "store"})
+
+// FailoverAttemptRestoreReady is 1 while the operator's RBAC lets it read
+// both attempt marker stores in namespace (get on the group and on
+// ConfigMaps), 0 when it does not. A restarted operator or a new leader
+// reads both before it decides anything (RestoreAttempts); without one of
+// the reads it holds automatic failover and every topology decision an
+// unresolved attempt holds. It reflects RBAC only, like
+// FailoverAttemptStoreReady.
+var FailoverAttemptRestoreReady = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "bloodraven_failover_attempt_restore_ready",
+	Help: "1 while RBAC lets the operator read both emergency promotion attempt marker stores in namespace (what a restart or new leader needs), else 0.",
+}, []string{"namespace"})
 
 // FailoverAdoptedUnrecordedTotal counts polls that found a single writable
 // site the operator had neither recorded as the failover target nor
@@ -66,7 +78,7 @@ var FailoverAdoptedUnrecordedTotal = prometheus.NewCounterVec(prometheus.Counter
 // (Register).
 func registerFailoverAttemptMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(FailoverAttemptUnresolved, FailoverAttemptResolutionsTotal, FailoverAttemptMarkerWriteFailuresTotal,
-		FailoverAttemptStoreReady, FailoverAdoptedUnrecordedTotal)
+		FailoverAttemptStoreReady, FailoverAttemptRestoreReady, FailoverAdoptedUnrecordedTotal)
 }
 
 // DeleteFailoverAttemptGroupMetrics deletes the attempt marker series of a
