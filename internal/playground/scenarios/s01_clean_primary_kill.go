@@ -128,50 +128,64 @@ func s01StartLoad(st *s01State) runner.Step {
 		Phase: runner.PhaseInject,
 		Name:  "start a write load on the primary and a write probe on the failover target",
 		Do: func(ctx context.Context, env *runner.Env) error {
-			mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
-			if err != nil {
-				return err
-			}
-			active := mfg.Status.ActiveSite
-			peer, err := PeerOf(mfg, active)
-			if err != nil {
-				return err
-			}
-			// Opened before the fault so the rotation line is buffered.
-			if _, err := env.Logs("operator"); err != nil {
-				return err
-			}
-			primary, err := pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, active, env.Creds)
-			if err != nil {
-				return fmt.Errorf("open %s: %w", active, err)
-			}
-			_, err = primary.Exec(ctx, writeProbeTableDDL(s01DB, s01ProbeTable))
-			_ = primary.Close()
-			if err != nil {
-				return fmt.Errorf("create the write-probe table on %s: %w", active, err)
-			}
-			if st.load, err = startAckedWriter(ctx, env, active, s01DB, s01LoadTable, s01LoadInterval); err != nil {
-				return err
-			}
-			// The probe's table, and the load, have reached the target.
-			if err := waitForReplicaGTID(ctx, env, active, peer); err != nil {
-				return err
-			}
-			if st.probe, err = startWriteProbe(ctx, env, peer, s01DB, s01ProbeTable, s01ProbeInterval); err != nil {
-				return err
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(s01LoadWarmup):
-			}
-			if len(st.load.ackedIDs()) == 0 {
-				return fmt.Errorf("the load acknowledged nothing in %s: %s", s01LoadWarmup, st.load.summary())
-			}
-			env.Capture.Note("before the fault: " + st.load.summary() + "; " + st.probe.summary())
-			return nil
+			var err error
+			st.load, st.probe, err = startFailoverLoad(ctx, env, s01DB)
+			return err
 		},
 	}
+}
+
+// startFailoverLoad starts s01's write load (one single-row transaction
+// every s01LoadInterval) on the primary and its write probe on the
+// failover target, in schema db, and lets the load run s01LoadWarmup. The
+// probe measures the RTO: the fault to the first write the new primary
+// acknowledges. A load or probe it started is returned with an error too,
+// so the caller's cleanup stops it.
+func startFailoverLoad(ctx context.Context, env *runner.Env, db string) (*ackedWriter, *writeProbe, error) {
+	mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+	if err != nil {
+		return nil, nil, err
+	}
+	active := mfg.Status.ActiveSite
+	peer, err := PeerOf(mfg, active)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Opened before the fault so the rotation line is buffered.
+	if _, err := env.Logs("operator"); err != nil {
+		return nil, nil, err
+	}
+	primary, err := pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, active, env.Creds)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %s: %w", active, err)
+	}
+	_, err = primary.Exec(ctx, writeProbeTableDDL(db, s01ProbeTable))
+	_ = primary.Close()
+	if err != nil {
+		return nil, nil, fmt.Errorf("create the write-probe table on %s: %w", active, err)
+	}
+	load, err := startAckedWriter(ctx, env, active, db, s01LoadTable, s01LoadInterval)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The probe's table, and the load, have reached the target.
+	if err := waitForReplicaGTID(ctx, env, active, peer); err != nil {
+		return load, nil, err
+	}
+	probe, err := startWriteProbe(ctx, env, peer, db, s01ProbeTable, s01ProbeInterval)
+	if err != nil {
+		return load, nil, err
+	}
+	select {
+	case <-ctx.Done():
+		return load, probe, ctx.Err()
+	case <-time.After(s01LoadWarmup):
+	}
+	if len(load.ackedIDs()) == 0 {
+		return load, probe, fmt.Errorf("the load acknowledged nothing in %s: %s", s01LoadWarmup, load.summary())
+	}
+	env.Capture.Note("before the fault: " + load.summary() + "; " + probe.summary())
+	return load, probe, nil
 }
 
 func injectScaleZero() runner.Step {
