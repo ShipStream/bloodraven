@@ -339,10 +339,13 @@ func TestModel_RegressSite(t *testing.T) {
 // operator lease run the fence gate's legacy path (D5), which promotes
 // only at the old primary's lease deadline: a regressed primary is back
 // before it, so those trials rarely fail over and reclone, and the range
-// is twice the quick one to keep the count of reclones.
+// is over twice the quick one to keep the count of reclones. A clear held
+// past every lease bound (attemptFaults, fix round 3) keeps its group
+// without a primary, and so without a reclone, for most of its trial: the
+// range grew from 800 to 1,000 seeds when it took seed 484's reclone.
 func TestSweep_RegressedSitesAreRecloned(t *testing.T) {
 	applied, reclones, reported := 0, 0, 0
-	for seed := uint64(1); seed <= 800; seed++ {
+	for seed := uint64(1); seed <= 1000; seed++ {
 		tr := GenerateTrial(seed)
 		hasRegress := false
 		for _, op := range tr.Ops {
@@ -378,7 +381,7 @@ func TestSweep_RegressedSitesAreRecloned(t *testing.T) {
 		}
 	}
 	if applied < 20 {
-		t.Fatalf("regresses that lost own transactions: %d over 800 seeds, want at least 20", applied)
+		t.Fatalf("regresses that lost own transactions: %d over 1,000 seeds, want at least 20", applied)
 	}
 	if reclones < 10 {
 		t.Fatalf("reclones applied: %d (of %d regresses that lost own transactions), want at least 10", reclones, applied)
