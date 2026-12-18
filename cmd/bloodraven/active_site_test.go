@@ -26,6 +26,8 @@ type fakeVerifier struct {
 	calls  []auxauth.Request
 	result auxauth.Result
 	delay  time.Duration
+	// during runs while the request is being verified.
+	during func()
 }
 
 func (f *fakeVerifier) Verify(_ context.Context, req auxauth.Request) auxauth.Result {
@@ -33,6 +35,9 @@ func (f *fakeVerifier) Verify(_ context.Context, req auxauth.Request) auxauth.Re
 	f.calls = append(f.calls, req)
 	f.mu.Unlock()
 	time.Sleep(f.delay)
+	if f.during != nil {
+		f.during()
+	}
 	return f.result
 }
 
@@ -175,5 +180,32 @@ func TestActiveSite_NoVerifierAcceptsNothing(t *testing.T) {
 	}
 	if rec.Code != http.StatusOK || a.Accepted || a.RejectReason != sidecar.RejectUnverifiable {
 		t.Fatalf("status %d answer %+v, want 200, unaccepted, unverifiable", rec.Code, a)
+	}
+}
+
+// verify F9: the verifier authenticates a request against the group
+// incarnation the answering manager runs, and a request authenticated for
+// one incarnation is not answered by the manager of a group recreated
+// under the same name meanwhile: its report never reaches the new gate.
+func TestActiveSite_AuthenticatedForTheManagersIncarnation(t *testing.T) {
+	runner, tm := activeSiteRunner(t, "orders")
+	nn := types.NamespacedName{Namespace: "default", Name: "orders"}
+	runner.SetManagerIncarnationForTest(nn, tm, "mfg-1")
+	v := &fakeVerifier{result: auxauth.Result{Accepted: true}}
+	rec := httptest.NewRecorder()
+	newActiveSiteHandler(runner, v).ServeHTTP(rec, activeSiteRequest(reportOf("iad", "mysql-orders-iad-a")))
+	if rec.Code != http.StatusOK || v.calls[0].GroupUID != "mfg-1" {
+		t.Fatalf("status %d, verified for incarnation %q, want 200 for mfg-1", rec.Code, v.calls[0].GroupUID)
+	}
+
+	_, recreated := activeSiteRunner(t, "orders")
+	v.during = func() { runner.SetManagerIncarnationForTest(nn, recreated, "mfg-2") }
+	rec = httptest.NewRecorder()
+	newActiveSiteHandler(runner, v).ServeHTTP(rec, activeSiteRequest(reportOf("iad", "mysql-orders-iad-a")))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d for a request authenticated for the deleted incarnation, want 503", rec.Code)
+	}
+	if _, heard := recreated.FenceGateView().AcceptedAgo["mysql-orders-iad-a"]; heard {
+		t.Fatal("the recreated group's gate recorded a report authenticated for the deleted incarnation")
 	}
 }

@@ -25,14 +25,32 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
+// Checks a probe round can fail: the permission check, the canary review
+// (an error, a timeout or a rejection), or a canary review that answered
+// successfully but slower than a sidecar report's review may take.
+const (
+	checkPermission = "permission"
+	checkCanary     = "canary"
+	checkSlow       = "slow"
+)
+
 // Probe defaults [D1-a1].
 const (
 	// ProbeInterval is the time between rounds, jittered by ±10%.
 	ProbeInterval = time.Minute
-	// probeCallTimeout bounds the permission check of a round. The canary
-	// review has the deadline of a sidecar report's review instead
-	// (reviewDeadline).
+	// probeCallTimeout bounds each call of a round. A canary review that
+	// answers within it, but after the deadline a sidecar report's review
+	// has (reviewDeadline), is slow (checkSlow), not failed: it is told
+	// apart from a review that does not answer at all.
 	probeCallTimeout = 5 * time.Second
+	// slowRoundsToFail is how many consecutive rounds must find the canary
+	// slow before the probe reports authentication unavailable (opus-verify
+	// F2): one TokenReview over the deadline (an etcd compaction, a busy
+	// API server) is a blip that fails no sidecar's cached token, and must
+	// not raise an ERROR and a Warning on every group. A round that fails
+	// outright (permission, a review error or rejection) still reports at
+	// once.
+	slowRoundsToFail = 2
 	// probeEventInterval rate-limits the Warning Event per group while
 	// the failure lasts.
 	probeEventInterval = time.Hour
@@ -71,7 +89,9 @@ type Probe struct {
 	mu       sync.Mutex
 	failing  bool
 	reported bool
-	events   map[types.NamespacedName]time.Time
+	// slowRounds counts the consecutive rounds whose canary was slow.
+	slowRounds int
+	events     map[types.NamespacedName]time.Time
 }
 
 // NeedLeaderElection: the probe runs on the leader only, the replica
@@ -110,7 +130,8 @@ func (p *Probe) Round(ctx context.Context) (check, reason string) {
 	return check, reason
 }
 
-// check runs the two checks: "permission" and "canary".
+// check runs the two checks: checkPermission and checkCanary (checkSlow
+// when the canary review succeeded after the review deadline).
 func (p *Probe) check(ctx context.Context) (string, string) {
 	cctx, cancel := context.WithTimeout(ctx, probeCallTimeout)
 	defer cancel()
@@ -118,61 +139,64 @@ func (p *Probe) check(ctx context.Context) (string, string) {
 		ResourceAttributes: &authzv1.ResourceAttributes{Group: "authentication.k8s.io", Resource: "tokenreviews", Verb: "create"},
 	}}, metav1.CreateOptions{})
 	if err != nil {
-		return "permission", "access review failed: " + err.Error()
+		return checkPermission, "access review failed: " + err.Error()
 	}
 	if !ssar.Status.Allowed {
 		reason := "not allowed to create tokenreviews.authentication.k8s.io"
 		if ssar.Status.Reason != "" {
 			reason += ": " + ssar.Status.Reason
 		}
-		return "permission", reason
+		return checkPermission, reason
 	}
 
 	if p.TokenFile == "" {
-		return "canary", "no --aux-probe-token-file: the operator has no aux-audience token of its own to review"
+		return checkCanary, "no --aux-probe-token-file: the operator has no aux-audience token of its own to review"
 	}
 	raw, err := os.ReadFile(p.TokenFile)
 	if err != nil {
-		return "canary", "read the probe token: " + err.Error()
+		return checkCanary, "read the probe token: " + err.Error()
 	}
 	token := strings.TrimSpace(string(raw))
 	if token == "" || len(token) > sidecar.MaxAuxTokenBytes {
-		return "canary", "the probe token file is empty or too large"
+		return checkCanary, "the probe token file is empty or too large"
 	}
 	if p.Verifier != nil && !p.Verifier.TakeReserved() {
 		return "", "reserved lane busy"
 	}
-	// The canary has the deadline a sidecar report's review has: a
-	// TokenReview API that answers, but slower than that, fails every
-	// fresh review of a sidecar's token, so it fails the canary too.
+	// The canary is measured against the deadline a sidecar report's
+	// review has: a TokenReview API that answers, but slower than that,
+	// fails every fresh review of a sidecar's token (checkSlow, once it
+	// lasts). It runs under the round's call bound, so a slow answer is
+	// told apart from none.
 	deadline := p.reviewDeadline()
-	rctx, rcancel := context.WithTimeout(ctx, deadline)
+	rctx, rcancel := context.WithTimeout(ctx, probeCallTimeout)
 	defer rcancel()
 	start := time.Now()
 	review, err := p.Reviews.Create(rctx, &authv1.TokenReview{Spec: authv1.TokenReviewSpec{
 		Token: token, Audiences: []string{sidecar.AuxAudience},
 	}}, metav1.CreateOptions{})
-	if took := time.Since(start); err == nil && took > deadline {
-		return "canary", fmt.Sprintf("the token review took %s, more than the %s a sidecar report's review may take", took.Round(time.Millisecond), deadline)
-	}
+	took := time.Since(start)
 	if err != nil {
-		return "canary", "token review failed: " + err.Error()
+		return checkCanary, "token review failed: " + err.Error()
 	}
 	if pod, why := IdentityFromReview(review, token); why != "" {
 		switch why {
 		case sidecar.RejectWrongAudience:
-			return "canary", "the review did not confirm audience " + sidecar.AuxAudience
+			return checkCanary, "the review did not confirm audience " + sidecar.AuxAudience
 		case sidecar.RejectPodMismatch:
-			return "canary", "the review carries no pod identity (neither pod extras nor pod claims)"
+			return checkCanary, "the review carries no pod identity (neither pod extras nor pod claims)"
 		default:
 			msg := "the canary token was not authenticated"
 			if review.Status.Error != "" {
 				msg += ": " + review.Status.Error
 			}
-			return "canary", msg
+			return checkCanary, msg
 		}
 	} else if pod == "" {
-		return "canary", "the review carries no pod identity"
+		return checkCanary, "the review carries no pod identity"
+	}
+	if took > deadline {
+		return checkSlow, fmt.Sprintf("the token review took %s, more than the %s a sidecar report's review may take", took.Round(time.Millisecond), deadline)
 	}
 	return "", ""
 }
@@ -193,7 +217,28 @@ func (p *Probe) record(ctx context.Context, check, reason string) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	slow := check == checkSlow
+	if slow {
+		metrics.AuxAuthCanarySlow.WithLabelValues().Set(1)
+	} else {
+		metrics.AuxAuthCanarySlow.WithLabelValues().Set(0)
+	}
 	p.mu.Lock()
+	if slow {
+		p.slowRounds++
+	} else {
+		p.slowRounds = 0
+	}
+	if slow && p.slowRounds < slowRoundsToFail && !p.failing {
+		// One slow canary: a blip until the next round confirms it. The
+		// state (available: the canary did authenticate) stands; only the
+		// slow gauge and a WARN say so.
+		p.reported = true
+		p.mu.Unlock()
+		metrics.AuxAuthReady.WithLabelValues().Set(1)
+		logger.Warn("aux authentication canary slow", "reason", reason)
+		return
+	}
 	was, reported := p.failing, p.reported
 	p.failing, p.reported = check != "", true
 	p.mu.Unlock()

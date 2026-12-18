@@ -2311,7 +2311,9 @@ The operator counts a sidecar's `/active-site` report as fence evidence only whe
 - Warning `SidecarReportsUnauthenticated` on the group (hourly per pod), `bloodraven_fence_gate_unauthenticated_pods` > 0.
 - Sidecar WARN `operator did not accept this sidecar's report` (`reason`, `operator`), or `aux token unreadable; reporting to the operator without it`; its `/status` `operatorReport` shows `accepted: false` and the reason.
 - Operator WARN `aux report rejected` (`namespace`, `group`, `site`, `pod`, `reason`), at most once per 10 minutes per pod and reason; `bloodraven_aux_auth_total{result="rejected"}` by `reason`.
-- Operator ERROR `aux authentication unavailable` (`check`, `reason`), `bloodraven_aux_auth_ready` 0, Warning `AuxAuthenticationUnavailable`: the operator cannot review any token.
+- Operator ERROR `aux authentication unavailable` (`check`, `reason`), `bloodraven_aux_auth_ready` 0, Warning `AuxAuthenticationUnavailable`: the operator cannot review any token. `check=slow` means its canary review worked but took longer than 1s in two rounds in a row: fresh reviews of sidecar tokens time out, so treat it like an outage and look at the API server's latency.
+- Operator WARN `aux authentication canary slow`, `bloodraven_aux_auth_canary_slow` 1 while `bloodraven_aux_auth_ready` stays 1: one slow round, a blip. Nothing to do unless it repeats.
+- `bloodraven_aux_token_cache_entries{cache="bound"}` near 4096: the fleet has more pod tokens than the cache holds, and those pods' reports each cost a TokenReview, so a TokenReview fault hits them at once. Tokens of pods outside the managed groups never count there (they go to `cache="unbound"`, which evicts its oldest).
 - Warning `SidecarPodIPSignalUnavailable`, `bloodraven_aux_pod_ip_signal_available` 0: requests arrive through SNAT, a mesh or a proxy.
 
 **Diagnose**

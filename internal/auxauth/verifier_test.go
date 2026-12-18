@@ -744,3 +744,126 @@ func listPods(t *testing.T, r *rig) []corev1.Pod {
 	}
 	return pods
 }
+
+// opus-integ F1: valid pod-bound aux tokens of pods outside every managed
+// group (another namespace's workload minting its own) never take a slot
+// of the bound cache. After 4096 of them, a group pod's new token is still
+// cached, and accepted through a TokenReview outage.
+func TestVerify_ForeignTokensCannotFillTheBoundCache(t *testing.T) {
+	r := newRig(t)
+	for i := 0; i < maxPositive; i++ {
+		if i > 0 && i%sharedBurst == 0 {
+			// Stay within the shared lane's rate.
+			r.clk.Advance(2 * time.Second)
+		}
+		tok := r.rev.add(tokenSpec{ns: "attacker", sa: "default", pod: fmt.Sprintf("minter-%d", i), uid: fmt.Sprintf("uid-m%d", i)})
+		res := r.verify(report("dc1", "mysql-lion-dc1-a"), tok, "10.99.0.7")
+		wantResult(t, res, false, sidecar.RejectPodMismatch)
+	}
+	if got := testutil.ToFloat64(metrics.AuxTokenCacheEntries.WithLabelValues("bound")); got != 0 {
+		t.Fatalf("bound cache gauge %v after foreign tokens only, want 0", got)
+	}
+	if got := testutil.ToFloat64(metrics.AuxTokenCacheEntries.WithLabelValues("unbound")); got != maxUnbound {
+		t.Fatalf("unbound cache gauge %v, want it full at %d (the oldest evicted)", got, maxUnbound)
+	}
+
+	// The kubelet refreshes dc1's token: the new one is reviewed, bound,
+	// and cached.
+	fresh := r.rev.add(tokenSpec{ns: testNS, sa: "default", pod: "mysql-lion-dc1-a", uid: "uid-1"})
+	wantResult(t, r.verify(report("dc1", "mysql-lion-dc1-a"), fresh, "10.244.1.5"), true, "")
+	if got := testutil.ToFloat64(metrics.AuxTokenCacheEntries.WithLabelValues("bound")); got != 1 {
+		t.Fatalf("bound cache gauge %v, want 1", got)
+	}
+	// More foreign tokens churn the unbound cache only.
+	for i := 0; i < 2*maxUnbound; i++ {
+		if i%sharedBurst == 0 {
+			r.clk.Advance(2 * time.Second)
+		}
+		tok := r.rev.add(tokenSpec{ns: "attacker", sa: "default", pod: fmt.Sprintf("late-%d", i), uid: fmt.Sprintf("uid-l%d", i)})
+		r.verify(report("dc1", "mysql-lion-dc1-a"), tok, "10.99.0.7")
+	}
+	// TokenReviews fail from now on: the bound token needs none.
+	r.rev.mu.Lock()
+	r.rev.err = errors.New("the API server is unavailable")
+	r.rev.mu.Unlock()
+	before := r.rev.calls.Load()
+	wantResult(t, r.verify(report("dc1", "mysql-lion-dc1-a"), fresh, "10.244.1.5"), true, "")
+	if r.rev.calls.Load() != before {
+		t.Fatal("the group pod's token was reviewed again: it was not cached")
+	}
+}
+
+// The unbound cache evicts its oldest entry, never a newer one.
+func TestVerify_UnboundCacheEvictsTheOldest(t *testing.T) {
+	v := NewVerifier(Config{Now: func() time.Time { return testNow }})
+	id := identity{namespace: "attacker", podName: "p", podUID: "u", expires: testNow.Add(time.Hour)}
+	key := func(i int) [32]byte { return [32]byte{byte(i & 0xff), byte(i >> 8)} }
+	v.mu.Lock()
+	for i := 0; i <= maxUnbound; i++ {
+		v.putUnboundLocked(key(i), id, testNow)
+	}
+	_, first := v.unbound[key(0)]
+	_, second := v.unbound[key(1)]
+	_, last := v.unbound[key(maxUnbound)]
+	n := len(v.unbound)
+	v.mu.Unlock()
+	if first || !second || !last || n != maxUnbound {
+		t.Fatalf("after %d inserts: oldest kept %v, second kept %v, newest kept %v, size %d", maxUnbound+1, first, second, last, n)
+	}
+}
+
+// verify F9: a cache entry validated for one incarnation of a group proves
+// nothing for a group recreated under the same name and site names: a
+// force-deleted pod's token is accepted for its own incarnation (M5) only.
+func TestVerify_ValidatedEntryIsBoundToItsIncarnation(t *testing.T) {
+	r := newRig(t)
+	tok := r.tokens["mysql-lion-dc1-a"]
+	verifyFor := func(uid types.UID) Result {
+		return r.v.Verify(context.Background(), Request{Namespace: testNS, Group: testGroup, GroupUID: uid,
+			Report: report("dc1", "mysql-lion-dc1-a"), Authorization: "Bearer " + tok, Remote: "10.244.1.5", Arrival: r.clk.Now()})
+	}
+	wantResult(t, verifyFor("mfg-1"), true, "")
+	// The group is deleted with its pods, and recreated under its name.
+	for _, name := range []string{"mysql-lion-dc1-a", "mysql-lion-dc2-a"} {
+		p := &corev1.Pod{}
+		_ = r.pods.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: name}, p)
+		if err := r.pods.Delete(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.rev.revoke(tok)
+	wantResult(t, verifyFor("mfg-1"), true, "")
+	wantResult(t, verifyFor("mfg-2"), false, sidecar.RejectPodMismatch)
+}
+
+// verify F10: past maxPodLanes retained allowances, a pod's misses spend a
+// persistent overflow allowance, so repeated misses stay rate-limited.
+func TestVerify_PodLaneOverflowStaysRateLimited(t *testing.T) {
+	v := NewVerifier(Config{Now: func() time.Time { return testNow }})
+	for i := 0; i < maxPodLanes; i++ {
+		b := v.podLane(types.UID(fmt.Sprintf("uid-%d", i)))
+		if !b.take(testNow) {
+			t.Fatalf("lane %d had no token", i)
+		}
+	}
+	extra := types.UID("uid-extra")
+	taken := 0
+	for i := 0; i < 50; i++ {
+		if v.podLane(extra).take(testNow) {
+			taken++
+		}
+	}
+	if taken != podLaneBurst {
+		t.Fatalf("an overflowing pod got %d reviews at one instant, want its allowance's burst %d", taken, podLaneBurst)
+	}
+	first, again := v.podLane(extra), v.podLane(extra)
+	if first != again {
+		t.Fatal("an overflowing pod's allowance is not persistent")
+	}
+	v.mu.Lock()
+	n := len(v.podLanes)
+	v.mu.Unlock()
+	if n != maxPodLanes {
+		t.Fatalf("%d retained lanes, want the bound %d", n, maxPodLanes)
+	}
+}

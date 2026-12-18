@@ -2219,11 +2219,29 @@ func (r *TopologyManagerRunner) SidecarActiveSite(nn types.NamespacedName, repor
 }
 
 // SidecarActiveSiteFrom is SidecarActiveSite for a request as the operator's
-// handler received and authenticated it (AuxRequest).
+// handler received and authenticated it (AuxRequest), whatever group
+// incarnation the manager runs.
 func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
+	return r.sidecarActiveSite(nn, nil, report, req)
+}
+
+// SidecarActiveSiteFor is SidecarActiveSiteFrom for a request
+// authenticated against group incarnation uid (ActiveSiteIncarnation): a
+// manager that runs another incarnation now (the group was deleted and
+// recreated under the same name while the request was authenticated)
+// answers nothing, so a report validated for the old incarnation never
+// reaches the new one's gate (verify F9).
+func (r *TopologyManagerRunner) SidecarActiveSiteFor(nn types.NamespacedName, uid types.UID, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
+	return r.sidecarActiveSite(nn, &uid, report, req)
+}
+
+func (r *TopologyManagerRunner) sidecarActiveSite(nn types.NamespacedName, uid *types.UID, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
 	r.mu.RLock()
 	mt, ok := r.managers[nn]
 	r.mu.RUnlock()
+	if ok && uid != nil && mt.uid != *uid {
+		return sidecar.ActiveSiteAnswer{}, false
+	}
 	if r.beforeActiveSiteAnswer != nil {
 		r.beforeActiveSiteAnswer()
 	}
@@ -2255,10 +2273,22 @@ func (r *TopologyManagerRunner) NoteLegacyEvidence(nn types.NamespacedName, ev L
 // is answered 503 or 404 without a TokenReview (M14). The answer itself
 // checks again: a manager stopped in between answers nothing.
 func (r *TopologyManagerRunner) AnswersActiveSite(nn types.NamespacedName) bool {
+	_, ok := r.ActiveSiteIncarnation(nn)
+	return ok
+}
+
+// ActiveSiteIncarnation is AnswersActiveSite with the UID of the group
+// incarnation the answering manager runs ("" for a manager a test
+// injected). The handler authenticates the request against it and answers
+// through SidecarActiveSiteFor with it.
+func (r *TopologyManagerRunner) ActiveSiteIncarnation(nn types.NamespacedName) (types.UID, bool) {
 	r.mu.RLock()
 	mt, ok := r.managers[nn]
 	r.mu.RUnlock()
-	return ok && !mt.tm.Stopped()
+	if !ok || mt.tm.Stopped() {
+		return "", false
+	}
+	return mt.uid, true
 }
 
 // ManagesGroup reports whether a manager is registered for group nn (a
@@ -2603,10 +2633,16 @@ func (r *TopologyManagerRunner) retiringUpdateInFlightLocked(nn types.Namespaced
 // The manager is wired to the group's planned-failover claim slot, as
 // registerManager wires every production manager.
 func (r *TopologyManagerRunner) SetManagerForTest(nn types.NamespacedName, tm *TopologyManager) {
+	r.SetManagerIncarnationForTest(nn, tm, "")
+}
+
+// SetManagerIncarnationForTest is SetManagerForTest for a manager of group
+// incarnation uid. Not for production use.
+func (r *TopologyManagerRunner) SetManagerIncarnationForTest(nn types.NamespacedName, tm *TopologyManager, uid types.UID) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	WireRegisteredManager(tm, ManagerWiring{Slot: r.slotLocked(nn)})
-	r.managers[nn] = &managedTopology{tm: tm}
+	r.managers[nn] = &managedTopology{tm: tm, uid: uid}
 }
 
 // RemoveRecloneAnnotationForTest removes the group's reclone annotation

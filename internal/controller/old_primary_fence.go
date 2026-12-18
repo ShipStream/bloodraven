@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
@@ -392,6 +394,14 @@ type fenceGate struct {
 	// authentication fault the gate waits for accepted evidence instead of
 	// taking the unproven legacy deadline.
 	unverifiedModern map[string]time.Time
+	// modernIncarnation is, per pod, the pod incarnation (UID) such an
+	// unaccepted protocol 3 report from its own IP last established, and
+	// when. Unlike unverifiedModern it outlives the window, as modern
+	// does: a pod that went silent (its node lost) while the operator
+	// still hears it over SQL is not taken for a legacy sidecar once its
+	// own reports age out (integ F5). Only a report whose pod UID the
+	// handler knew establishes one, and only for that UID.
+	modernIncarnation map[string]podIncarnation
 	// rejected is, per pod, the latest reason a report that named the pod
 	// from its own IP address was not accepted, and since when: for the
 	// SidecarReportsUnauthenticated Event. Diagnostics only.
@@ -836,6 +846,11 @@ type AuxRequest struct {
 	// a pod's own IP feeds the legacy cadence, and an unaccepted protocol 3
 	// report from the pod it names marks it unverifiedModern (D1-B).
 	RemotePod string
+	// RemotePodUID is RemotePod's UID ("" when unknown). An unaccepted
+	// protocol 3 report from its pod's own IP establishes, for that pod
+	// incarnation, that it runs a current sidecar (unverifiedModern), and
+	// the establishment outlives the window (integ F5).
+	RemotePodUID types.UID
 	// Listed are the group's pods the Kubernetes API lists, by name, with
 	// their site (nil when the caller has no listing: an in-process
 	// answer).
@@ -2370,6 +2385,13 @@ type FenceGatePod struct {
 	// current one whose report could not be authenticated, so it is no
 	// legacy sidecar either. A capability signal only.
 	UnverifiedModern bool
+	// ModernUID is the pod incarnation (UID) an unaccepted protocol 3
+	// report from the pod's own IP established as running a current
+	// sidecar, within the window or before it, up to a day ("" when none
+	// did). The reconciler counts it for the listed pod of that UID only:
+	// the establishment outlives the pod's silence (integ F5), never the
+	// pod.
+	ModernUID types.UID
 }
 
 // FenceGateRejection is the latest reason a pod's reports, sent from its
@@ -2448,6 +2470,14 @@ func (tm *TopologyManager) FenceGateView() FenceGateView {
 		}
 		gp := v.Pods[name]
 		gp.UnverifiedModern = true
+		v.Pods[name] = gp
+	}
+	for name, e := range tm.fence.modernIncarnation {
+		gp, heard := v.Pods[name]
+		if !heard || now.Sub(e.at) > modernPodRetention {
+			continue
+		}
+		gp.ModernUID = e.uid
 		v.Pods[name] = gp
 	}
 	v.AcceptedAgo = make(map[string]time.Duration, len(tm.fence.modern))
@@ -2535,6 +2565,7 @@ func (tm *TopologyManager) takeFenceGate(prev *TopologyManager) {
 	g.legacyCadence, p.legacyCadence = p.legacyCadence, nil
 	g.modern, p.modern = p.modern, nil
 	g.unverifiedModern, p.unverifiedModern = p.unverifiedModern, nil
+	g.modernIncarnation, p.modernIncarnation = p.modernIncarnation, nil
 	g.rejected, p.rejected = p.rejected, nil
 	g.listed, p.listed = p.listed, nil
 	g.listingSeen = p.listingSeen
@@ -3036,6 +3067,9 @@ func (tm *TopologyManager) noteUnacceptedLocked(r *sidecar.SidecarReport, req Au
 	}
 	if r.Protocol >= sidecar.FenceProtocolPodEvidence {
 		tm.fence.unverifiedModern = notePodTimeLocked(tm.fence.unverifiedModern, r.Pod, now)
+		if req.RemotePodUID != "" {
+			tm.fence.modernIncarnation = notePodIncarnationLocked(tm.fence.modernIncarnation, r.Pod, req.RemotePodUID, now)
+		}
 	}
 	if tm.fence.rejected == nil {
 		tm.fence.rejected = make(map[string]auxRejection)
@@ -3098,6 +3132,37 @@ func (tm *TopologyManager) relayedPodListedLocked(site, pod string, now time.Tim
 }
 
 // notePodTimeLocked sets m[pod] = now in a record bounded like modern.
+// podIncarnation is a pod incarnation (UID) and when it was last seen.
+type podIncarnation struct {
+	uid types.UID
+	at  time.Time
+}
+
+// notePodIncarnationLocked is notePodTimeLocked for a pod incarnation:
+// it records pod as uid, at now, bounded alike.
+func notePodIncarnationLocked(m map[string]podIncarnation, pod string, uid types.UID, now time.Time) map[string]podIncarnation {
+	if m == nil {
+		m = make(map[string]podIncarnation)
+	}
+	if _, ok := m[pod]; !ok && len(m) >= maxModernPods {
+		oldest, at := "", now
+		for name, e := range m {
+			if now.Sub(e.at) > modernPodRetention {
+				delete(m, name)
+				continue
+			}
+			if e.at.Before(at) {
+				oldest, at = name, e.at
+			}
+		}
+		if len(m) >= maxModernPods {
+			delete(m, oldest)
+		}
+	}
+	m[pod] = podIncarnation{uid: uid, at: now}
+	return m
+}
+
 func notePodTimeLocked(m map[string]time.Time, pod string, now time.Time) map[string]time.Time {
 	if m == nil {
 		m = make(map[string]time.Time)

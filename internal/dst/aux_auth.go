@@ -16,7 +16,10 @@ import (
 //   - A simulated sidecar's report is accepted: its pod's token is valid
 //     and bound to it. The verifier caches the reviewed identity
 //     (auxState.cached, by pod), so a report keeps being accepted during a
-//     TokenReview outage once its pod's token was reviewed.
+//     TokenReview outage once its pod's token was reviewed. The cache is
+//     the process's: an operator restart or a leader change (a new
+//     process here) starts it empty, a manager replaced in the process
+//     keeps it.
 //   - OpAuthOutage: TokenReviews fail (unverifiable) until OpAuthHeal or
 //     heal-all. The cache stays as it is (K=0, warm), or is lost (K=1,
 //     cold: an operator restart, or the tokens rotated). A report whose
@@ -86,6 +89,11 @@ type auxState struct {
 	// attacker ran).
 	forged int
 }
+
+// forgetProcess is an operator restart or leader change: the new
+// process's verifier has reviewed no token. An outage in progress stays
+// (it is the API's, not the process's), and so does the attacker.
+func (a *auxState) forgetProcess() { a.cached = nil }
 
 // applyAuxAuthOp applies an authentication fault at poll.
 func (r *trialRunner) applyAuxAuthOp(op Op, poll int) {
