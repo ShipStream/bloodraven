@@ -120,6 +120,15 @@ type EmergencyAttempt struct {
 	LeaderIdentity string `json:"leaderIdentity,omitempty"`
 	// Outcome is a retired marker's outcome (notLanded or notSent).
 	Outcome AttemptOutcome `json:"outcome,omitempty"`
+	// Supersedable is set on a prepared marker once a resolution reached
+	// the candidate under the attempt's server_uuid, found the attempt's
+	// session ended and the server read-only, and only its data leaves the
+	// outcome open (emergency_attempt.go, trackedAttempt.supersedable). A
+	// restarted operator or a new leader restores it, so it does not
+	// publish the demotion of the old primary the re-assert lifted beside
+	// such a candidate before its first resolution (fix round 3, opus F3).
+	// It is cleared when a resolution finds evidence against it.
+	Supersedable bool `json:"supersedable,omitempty"`
 }
 
 // AttemptPriorEvent is the failover record an attempt was made against.

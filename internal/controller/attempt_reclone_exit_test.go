@@ -133,8 +133,10 @@ func TestAttemptRecloneExit_AnotherUnresolvedAttemptKeepsTheHold(t *testing.T) {
 }
 
 // DST seed 408074: a supersedable attempt does not keep the re-assert from
-// lifting another site (the re-assert reads its candidate like any peer),
-// and blocks it again once a resolution cannot reach the candidate.
+// lifting another site (the re-assert reads its candidate like any peer).
+// A poll that cannot reach the candidate keeps it so (fix round 3, opus
+// F3); evidence against it, the attempt's session listed past its KILL,
+// makes it block the lift again.
 func TestAttemptRecloneExit_SupersedableAttemptDoesNotBlockTheLift(t *testing.T) {
 	f, _ := rxFixture(t)
 	if got := f.tm.attemptBlocksLift("dc1"); got != "" {
@@ -149,7 +151,19 @@ func TestAttemptRecloneExit_SupersedableAttemptDoesNotBlockTheLift(t *testing.T)
 	if got := f.resolve(t); got != attemptUnresolved {
 		t.Fatalf("outcome %q, want unresolved", got)
 	}
+	if got := f.tm.attemptBlocksLift("dc1"); got != "" {
+		t.Fatalf("attemptBlocksLift(dc1) = %q with the candidate unreachable, want none", got)
+	}
+	f.dc2.mu.Lock()
+	f.dc2.pinErr = nil
+	f.dc2.listed[eatConnID] = true
+	f.dc2.stuck = true
+	f.dc2.mu.Unlock()
+	f.tm.SetKillWaitSleepForSim(func(context.Context, time.Duration) error { f.clk.Advance(time.Second); return nil })
+	if got := f.resolve(t); got != attemptUnresolved {
+		t.Fatalf("outcome %q, want unresolved", got)
+	}
 	if got := f.tm.attemptBlocksLift("dc1"); got != "dc2" {
-		t.Fatalf("attemptBlocksLift(dc1) = %q with the candidate unreachable, want dc2", got)
+		t.Fatalf("attemptBlocksLift(dc1) = %q with the attempt's session listed, want dc2", got)
 	}
 }

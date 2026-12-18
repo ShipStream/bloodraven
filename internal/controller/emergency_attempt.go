@@ -236,6 +236,11 @@ type trackedAttempt struct {
 	// retireW is the retired marker's write; a resolution that retires the
 	// attempt again while it runs waits for it instead of sending another.
 	retireW *attemptWrite
+	// flagStored is, per store, the Supersedable value of the prepared
+	// copy it acknowledged (or the restore read): persistAttemptFlag
+	// writes supersedable to every store that holds the prepared marker
+	// with another value.
+	flagStored map[AttemptStoreKind]bool
 	// touched is when this process last used the attempt (reuse window).
 	touched time.Time
 	// unresolvedReason is why its outcome is unproven, "" when it is not
@@ -252,6 +257,12 @@ type trackedAttempt struct {
 	// discarded, and the clone's new server_uuid supersedes the attempt
 	// (attemptRecloneExitLocked).
 	supersedable bool
+	// reached: the latest resolution reached the candidate and found the
+	// supersedable condition. The administrator's reclone exit opens only
+	// then (attemptRecloneExitLocked): supersedable alone survives polls
+	// that cannot reach the candidate, and a clone into a candidate that
+	// does not answer cannot start.
+	reached bool
 }
 
 // snapshot returns the marker and its flags.
@@ -575,8 +586,9 @@ func (tm *TopologyManager) attemptHoldLocked() string {
 
 // attemptRecloneExitLocked reports whether the only thing holding the
 // group's topology decisions is unresolved attempts whose candidate is
-// site and that are supersedable: an administrator's reclone of site may
-// then run past the hold (checkReclone, claimBootstrap). Every other
+// site and that are supersedable, as the latest resolution found on the
+// candidate itself (reached): an administrator's reclone of site may then
+// run past the hold (checkReclone, claimBootstrap). Every other
 // remedy stays held, and so does an automatic or restore-queue reclone.
 // Callers hold tm.mu.
 func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
@@ -587,7 +599,7 @@ func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
 	for _, t := range tm.attempt.tracked {
 		t.mu.Lock()
 		pending := !t.ended && t.retirePending != ""
-		candidate, supersedable := t.a.Candidate.Site, t.supersedable
+		candidate, supersedable := t.a.Candidate.Site, t.supersedable && t.reached
 		t.mu.Unlock()
 		if pending {
 			return false
@@ -701,6 +713,12 @@ func (tm *TopologyManager) noteAttemptDurable(t *trackedAttempt, kind AttemptSto
 	}
 	if got, ok := t.durable[kind]; t.a.ID == a.ID && (!ok || attemptPhaseRank(a.Phase) >= attemptPhaseRank(got)) {
 		t.durable[kind] = a.Phase
+		if a.Phase == AttemptPhasePrepared {
+			if t.flagStored == nil {
+				t.flagStored = make(map[AttemptStoreKind]bool)
+			}
+			t.flagStored[kind] = a.Supersedable
+		}
 	}
 	t.mu.Unlock()
 	tm.logger.Info("emergency promotion attempt recorded",
@@ -896,6 +914,66 @@ func (tm *TopologyManager) startRetireWrite(ctx context.Context, t *trackedAttem
 		}()
 	}
 	return w
+}
+
+// persistAttemptFlag writes t's supersedable flag to every store that
+// holds its prepared marker with another value, without waiting: the flag
+// in memory is what this process acts on, and the stored one is what a
+// restarted operator or a new leader starts from (RestoreAttempts). The
+// writes are phase writes (writes, phaseWrites), so a retired write and a
+// removal of the attempt wait for them, and a write that fails is sent
+// again after the next resolution. An attempt that has ended, was
+// committed or awaits its retired write is left alone.
+func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAttempt) {
+	if tm.attempt.store == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.ended || t.committed || t.retirePending != "" || t.a.Phase != AttemptPhasePrepared {
+		t.mu.Unlock()
+		return
+	}
+	want := t.supersedable
+	var kinds []AttemptStoreKind
+	for _, kind := range attemptStoreKinds {
+		if t.durable[kind] == AttemptPhasePrepared && t.flagStored[kind] != want {
+			kinds = append(kinds, kind)
+		}
+	}
+	if len(kinds) == 0 {
+		t.mu.Unlock()
+		return
+	}
+	t.a.Supersedable = want
+	a := t.a
+	t.mu.Unlock()
+	store := tm.attempt.store
+	t.writes.Add(1)
+	t.phaseWrites.Add(1)
+	run := func() {
+		defer t.writes.Done()
+		defer t.phaseWrites.Done()
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
+		defer cancel()
+		for _, kind := range kinds {
+			if err := store.WriteAttempt(wctx, kind, a); err != nil {
+				tm.noteAttemptWriteUnknown(t, kind, err)
+				tm.logger.Warn("emergency promotion attempt: the marker's supersedable flag not stored; retried after the next resolution",
+					"attempt", a.ID, "store", string(kind), "supersedable", a.Supersedable, "error", err)
+				continue
+			}
+			tm.noteAttemptDurable(t, kind, a)
+		}
+	}
+	if tm.attemptIOInline() {
+		run()
+	} else {
+		tm.detachedWork.Add(1)
+		go func() {
+			defer tm.detachedWork.Done()
+			run()
+		}()
+	}
 }
 
 // attemptWriteErrors joins the stores' errors for the refusal.
@@ -1522,12 +1600,15 @@ func (tm *TopologyManager) RestoreAttempts(ctx context.Context) error {
 		for _, a := range as {
 			t := merged[a.ID]
 			if t == nil {
-				t = &trackedAttempt{a: a, durable: map[AttemptStoreKind]AttemptPhase{}}
+				t = &trackedAttempt{a: a, durable: map[AttemptStoreKind]AttemptPhase{}, flagStored: map[AttemptStoreKind]bool{}}
 				merged[a.ID] = t
 			} else if attemptStateNewer(a, t.a) {
 				t.a = a
 			}
 			t.durable[kind] = a.Phase
+			if a.Phase == AttemptPhasePrepared {
+				t.flagStored[kind] = a.Supersedable
+			}
 		}
 	}
 	now := tm.clock.Now()
@@ -1547,6 +1628,16 @@ func (tm *TopologyManager) RestoreAttempts(ctx context.Context) error {
 			t.ended, t.outcome = true, t.a.Outcome
 		}
 		if t.a.Phase == AttemptPhasePrepared {
+			// Supersedable only when every prepared copy says so: a copy
+			// without the flag (its write failed, or it was cleared) keeps
+			// the old primaries demoted until the first resolution decides.
+			t.supersedable = true
+			for kind, phase := range t.durable {
+				if phase == AttemptPhasePrepared && !t.flagStored[kind] {
+					t.supersedable = false
+				}
+			}
+			t.a.Supersedable = t.supersedable
 			t.unresolvedReason, t.unresolvedSince = "restored at operator start; not resolved yet", now
 			// The process that sent its clears gave up or lost its
 			// leadership before this one read the marker, and its clears
@@ -1687,6 +1778,7 @@ func (tm *TopologyManager) resolveEmergencyAttempts(ctx context.Context) bool {
 	newer := ""
 	for i := len(ts) - 1; i >= 0; i-- {
 		out := tm.resolveEmergencyAttemptBehind(ctx, ts[i], newer)
+		tm.persistAttemptFlag(ctx, ts[i])
 		if out == AttemptLanded {
 			changed = true
 			break
@@ -1777,7 +1869,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	}
 	site := tm.getSite(a.Candidate.Site)
 	if site == nil {
-		return tm.unresolved(t, a, "the candidate is not a site of the group any more")
+		return tm.unresolvedUnknown(t, a, "the candidate is not a site of the group any more")
 	}
 	// A candidate this poll's probe could not reach is not dialled again:
 	// its safety timeout would delay every decision of the poll.
@@ -1785,7 +1877,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	probeFailed := site.probeFailed
 	tm.mu.RUnlock()
 	if probeFailed {
-		return tm.unresolved(t, a, "the candidate is unreachable (this poll's probe failed)")
+		return tm.unresolvedUnknown(t, a, "the candidate is unreachable (this poll's probe failed)")
 	}
 	// Step 2: identify the candidate on a fresh pinned session.
 	var sess mysql.Session
@@ -1794,7 +1886,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 		sess, err = site.mysql.PinSession(c)
 		return err
 	}); err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the candidate is unreachable: %v", err))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate is unreachable: %v", err))
 	}
 	defer func() { _ = sess.Close() }()
 	cur, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (mysql.SessionIdentity, error) {
@@ -1809,7 +1901,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 		return id, err
 	})
 	if err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the candidate's identity could not be read: %v", err))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's identity could not be read: %v", err))
 	}
 	// Step 3: a clone replaced the data; nothing that landed survives.
 	if a.Candidate.ServerUUID != "" && cur.ServerUUID != "" && !strings.EqualFold(a.Candidate.ServerUUID, cur.ServerUUID) {
@@ -1821,13 +1913,19 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	if a.Candidate.ConnID != 0 && !differentBoot && a.Candidate.ConnID != cur.ConnectionID {
 		listed, err = tm.killAttemptSession(ctx, sess, a.Candidate.ConnID)
 		if err != nil {
-			return tm.unresolved(t, a, fmt.Sprintf("the attempt's session %d could not be ended: %v", a.Candidate.ConnID, err))
+			why := fmt.Sprintf("the attempt's session %d could not be ended: %v", a.Candidate.ConnID, err)
+			if listed {
+				// Listed: the session lives, which is evidence against the
+				// supersedable condition.
+				return tm.unresolved(t, a, why)
+			}
+			return tm.unresolvedUnknown(t, a, why)
 		}
 	}
 	// Step 5: the flags and the set, on this session.
 	id, err := probeSessionIdentity(ctx, sess)
 	if err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the candidate's flags could not be read: %v", err))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's flags could not be read: %v", err))
 	}
 	if !id.probe.ReadOnly {
 		return tm.landedBehind(ctx, t, a, newer, "the candidate is writable")
@@ -1837,7 +1935,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	}
 	watermark, known, err := tm.attemptWatermark(ctx, a)
 	if err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the attempt's watermark could not be read: %v", err))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the attempt's watermark could not be read: %v", err))
 	}
 	if !known {
 		// Read-only, watermark unknown: recorded as landed with an empty
@@ -1846,7 +1944,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	}
 	raw, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (string, error) { return sess.GetGtidExecuted(c) })
 	if err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the candidate's GTID set could not be read: %v", err))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's GTID set could not be read: %v", err))
 	}
 	have, err := mysql.ParseGTIDSet(raw)
 	if err != nil {
@@ -2095,8 +2193,31 @@ func (tm *TopologyManager) resolvedSignal(a EmergencyAttempt, outcome AttemptOut
 	}
 }
 
-// unresolved keeps t's marker: its candidate stays a possible writer.
+// unresolved keeps t's marker: its candidate stays a possible writer. It
+// is for a resolution that found evidence against the supersedable
+// condition (the attempt's session listed, the candidate writable or
+// holding more than the watermark, an outcome proven but not written
+// down): the attempt is no longer supersedable. A resolution that learnt
+// nothing (the candidate unreachable, a read that failed) is
+// unresolvedUnknown.
 func (tm *TopologyManager) unresolved(t *trackedAttempt, a EmergencyAttempt, reason string) AttemptOutcome {
+	t.mu.Lock()
+	t.supersedable = false
+	t.mu.Unlock()
+	return tm.unresolvedUnknown(t, a, reason)
+}
+
+// unresolvedUnknown is unresolved for a resolution that learnt nothing
+// about the candidate: the supersedable condition an earlier resolution
+// proved stands (fix round 3, opus F3). It was proven on the candidate's
+// own server: the attempt's session ended and the server read-only under
+// the attempt's server_uuid. Nothing but an operator decision makes that
+// server writable again (a restart boots read-only, and its sidecar's
+// safety net fences it), and the operator makes none while the attempt is
+// unresolved, so a poll that cannot reach it (an ordinary blip, or the
+// restart that installs the reclone exit's clone) does not demote the
+// primary the re-assert lifted beside it.
+func (tm *TopologyManager) unresolvedUnknown(t *trackedAttempt, a EmergencyAttempt, reason string) AttemptOutcome {
 	now := tm.clock.Now()
 	t.mu.Lock()
 	changed := t.unresolvedReason != reason
@@ -2104,7 +2225,7 @@ func (tm *TopologyManager) unresolved(t *trackedAttempt, a EmergencyAttempt, rea
 		t.unresolvedSince = now
 	}
 	t.unresolvedReason = reason
-	t.supersedable = false
+	t.reached = false
 	t.mu.Unlock()
 	if changed {
 		tm.logger.Warn("emergency promotion attempt unresolved",
@@ -2134,9 +2255,12 @@ func (tm *TopologyManager) unresolved(t *trackedAttempt, a EmergencyAttempt, rea
 // settle it. An administrator's reclone of the candidate supersedes it
 // (supersedable).
 func (tm *TopologyManager) unresolvedData(t *trackedAttempt, a EmergencyAttempt, reason string) AttemptOutcome {
-	out := tm.unresolved(t, a, reason)
 	t.mu.Lock()
 	t.supersedable = true
+	t.mu.Unlock()
+	out := tm.unresolvedUnknown(t, a, reason)
+	t.mu.Lock()
+	t.reached = true
 	t.mu.Unlock()
 	return out
 }

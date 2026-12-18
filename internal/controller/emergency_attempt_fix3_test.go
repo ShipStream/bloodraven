@@ -422,3 +422,113 @@ func TestEmergencyAttemptFix3_ReassertNeverLiftsTheAttemptsOwnCandidate(t *testi
 		t.Fatalf("exit donor %v (%v) lacking the recorded watermark, want errNoRecloneExitDonor", donor, err)
 	}
 }
+
+// eatStoredFlags returns the Supersedable flag of id's prepared copy in
+// each store that holds one.
+func eatStoredFlags(t *testing.T, s *eatStore, id string) map[AttemptStoreKind]bool {
+	t.Helper()
+	out := map[AttemptStoreKind]bool{}
+	for _, kind := range attemptStoreKinds {
+		as, err := s.ReadAttempts(context.Background(), kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range as {
+			if a.ID == id && a.Phase == AttemptPhasePrepared {
+				out[kind] = a.Supersedable
+			}
+		}
+	}
+	return out
+}
+
+// opus F3: a supersedable attempt stays supersedable through polls that
+// cannot reach its candidate (it publishes no demotion and keeps no lift
+// from the recorded target), loses it only on evidence against it, and
+// a restarted operator restores it from the marker before it publishes
+// any demotion.
+func TestEmergencyAttemptFix3_SupersedableSurvivesUnreachablePollsAndRestarts(t *testing.T) {
+	ctx := context.Background()
+	f, _ := rxFixture(t)
+	f.tm.resolveEmergencyAttempts(ctx)
+	if got := eatStoredFlags(t, f.store, "attempt-1"); !got[AttemptStoreAnnotation] {
+		t.Fatalf("stored flags %v, want the supersedable flag persisted", got)
+	}
+	live := func(tm *TopologyManager, when string) {
+		t.Helper()
+		if got := tm.liveWriterAttempts(); len(got) != 0 {
+			t.Fatalf("%s: live writer attempts %v, want none (supersedable)", when, got)
+		}
+		if got := tm.attemptBlocksLift("dc1"); got != "" {
+			t.Fatalf("%s: attemptBlocksLift(dc1) = %q, want none", when, got)
+		}
+	}
+
+	// The candidate unreachable: the dial fails, or this poll's probe did.
+	f.dc2.mu.Lock()
+	f.dc2.pinErr = errors.New("connection refused")
+	f.dc2.mu.Unlock()
+	f.tm.resolveEmergencyAttempts(ctx)
+	live(f.tm, "dial failed")
+	f.dc2.mu.Lock()
+	f.dc2.pinErr = nil
+	f.dc2.mu.Unlock()
+	f.tm.mu.Lock()
+	f.tm.sites[1].probeFailed = true
+	f.tm.mu.Unlock()
+	f.tm.resolveEmergencyAttempts(ctx)
+	live(f.tm, "probe failed")
+	f.tm.mu.Lock()
+	f.tm.sites[1].probeFailed = false
+	f.tm.mu.Unlock()
+
+	// A restart: the new process restores the flag, and with the fence
+	// gate on publishes no demotion of dc1 at its start.
+	cfg := testTopologyConfig()
+	cfg.SidecarFence.LeaseTimeout = 20 * time.Second
+	tm2 := NewTopologyManagerWithClock(cfg, []mysql.Checker{f.dc1, f.dc2}, NewFailoverController(testLogger()), nil, nil,
+		BootstrapConfig{}, newMockTainter(), platform.NewHub(testLogger()), &mockDNS{}, testLogger(), f.clk)
+	tm2.SetAttemptStore(f.store, "leader-c")
+	if err := tm2.RestoreAttempts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	live(tm2, "restored")
+	if got := tm2.demotionPendingSites(); len(got) != 0 {
+		t.Fatalf("the restarted operator demoted %v for a supersedable attempt", got)
+	}
+
+	// Evidence against it: the attempt's session is listed and outlives
+	// the KILL. The attempt blocks the lift again, and the flag is
+	// cleared in the store too.
+	f.dc2.mu.Lock()
+	f.dc2.listed[eatConnID] = true
+	f.dc2.stuck = true
+	f.dc2.mu.Unlock()
+	f.tm.SetKillWaitSleepForSim(func(context.Context, time.Duration) error { f.clk.Advance(time.Second); return nil })
+	f.tm.resolveEmergencyAttempts(ctx)
+	if got := f.tm.attemptBlocksLift("dc1"); got != "dc2" {
+		t.Fatalf("attemptBlocksLift(dc1) = %q with the attempt's session listed, want dc2", got)
+	}
+	if got := eatStoredFlags(t, f.store, "attempt-1"); got[AttemptStoreAnnotation] {
+		t.Fatalf("stored flags %v, want the flag cleared", got)
+	}
+}
+
+// A restore takes the flag only when every prepared copy carries it.
+func TestEmergencyAttemptFix3_RestoredFlagNeedsEveryCopy(t *testing.T) {
+	ctx := context.Background()
+	f := newEatFixture(t)
+	a := f.prepared()
+	flagged := a
+	flagged.Supersedable = true
+	if err := f.store.WriteAttempt(ctx, AttemptStoreAnnotation, flagged); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.WriteAttempt(ctx, AttemptStoreConfigMap, a); err != nil {
+		t.Fatal(err)
+	}
+	tm := eatSuccessor(t, f, "leader-c")
+	if got := tm.liveWriterAttempts(); len(got) != 1 {
+		t.Fatalf("live writer attempts %v, want the attempt: one copy lacks the flag", got)
+	}
+}
