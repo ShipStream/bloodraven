@@ -64,7 +64,7 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 			t.Fatalf("seed %d: regress at p%d, boot at p%d", seed, regressAt, bootAt)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeOwnLossFaults {
 		t.Fatalf("the regress faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeOwnLossFaults)

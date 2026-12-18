@@ -428,7 +428,7 @@ func GenerateTrial(seed uint64) Trial {
 	// Settle must outlast the anti-flap cooldown, the 30s recovery
 	// stabilization delay, and debounce thresholds, so a healed cluster that
 	// still fails to converge is a genuine wedge rather than a pending timer.
-	settle := cooldown + 55
+	settle := settlePolls(cooldown)
 	polls := healAt + settle
 
 	numOps := 1 + rng.IntN(6)
@@ -561,6 +561,17 @@ func GenerateTrial(seed uint64) Trial {
 	// wrap-up P3
 	ops = append(ops, sidecarRotationFaults(seed, names, warmup, faultWindow, healAt, sidecarLease)...)
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].At < ops[j].At })
+	// A clear held past every lease bound (attemptFaults, fix round 3)
+	// outlives heal-all by design: it is sent by heal-all at the latest and
+	// released N polls after it. The trial runs the settle after that
+	// release too, so the end state is judged with every fault healed
+	// (fix round 3 campaign: seeds 25305, 28863, 87856 and 183041 ended
+	// with the clear still held, or released in the last poll).
+	for _, op := range ops {
+		if op.Kind == OpHoldClear && op.Down > 0 {
+			polls = max(polls, healAt+op.N+settle)
+		}
+	}
 
 	return Trial{
 		Seed:              seed,
@@ -578,3 +589,7 @@ func GenerateTrial(seed uint64) Trial {
 		Ops:               ops,
 	}
 }
+
+// settlePolls is how long a trial runs after heal-all, for a trial with an
+// anti-flap cooldown of cooldown seconds (GenerateTrial).
+func settlePolls(cooldown int) int { return cooldown + 55 }

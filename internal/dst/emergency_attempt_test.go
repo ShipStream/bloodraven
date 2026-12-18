@@ -72,7 +72,7 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 			}
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeAttemptFaults {
 		t.Fatalf("the attempt marker faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeAttemptFaults)
@@ -808,4 +808,13 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 			t.Fatalf("violations %v, want the grant judged in its poll", r.violations)
 		}
 	})
+}
+
+// unextended is tr at the length GenerateTrial gives it before a clear held
+// past every lease bound extends it (fix round 3): the length follows the
+// attempt faults, so the tests that pin the rest of the schedule compare
+// it unextended.
+func unextended(tr Trial) Trial {
+	tr.Polls = tr.HealAt + settlePolls(tr.CooldownSec)
+	return tr
 }

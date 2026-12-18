@@ -47,7 +47,7 @@ func TestGenerateTrial_SessionFaultsOnlyAdd(t *testing.T) {
 			kept = append(kept, op)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeSessionFaults {
 		t.Fatalf("the session faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeSessionFaults)

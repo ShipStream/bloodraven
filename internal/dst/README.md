@@ -1331,7 +1331,14 @@ ops, and `scheduleGolden` moved with it):
   gets a broken connection, and the statement applies at the start of
   poll f+1+N unless the connection was killed or the server restarted
   first. Until then `ConnectionListed` lists it, and `KillConnection`
-  drops it.
+  drops it. An evaluated hold (`evaluated=true`) is a clear the server
+  computed before its deadline: it still installs when released, and only
+  ending its session first (or a restart) stops it. One evaluated hold in
+  three stalls for 30 to 79 polls, past every lease bound, with its site
+  cut off from the operator and every peer for as long, until heal-all at
+  the latest (`isolate`, `fault.siteIsolated`). Such a trial runs its
+  settle after the latest release (heal-all plus N), so its end state is
+  judged with the clear released.
 
 Three invariants, checked every poll:
 

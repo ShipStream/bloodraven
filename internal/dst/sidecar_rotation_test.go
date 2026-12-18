@@ -49,7 +49,7 @@ func TestGenerateTrial_SidecarRotationFaultsOnlyAdd(t *testing.T) {
 			kept = append(kept, op)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeSidecarRotationFaults {
 		t.Fatalf("the sidecar rotation ops changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeSidecarRotationFaults)

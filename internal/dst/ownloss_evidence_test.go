@@ -64,7 +64,7 @@ func TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd(t *testing.T) {
 			t.Fatalf("seed %d: silent at p%d, healed at p%d (heal-all at p%d)", seed, silentAt, healAt, tr.HealAt)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeOwnLossEvidenceFaults {
 		t.Fatalf("the evidence faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeOwnLossEvidenceFaults)
