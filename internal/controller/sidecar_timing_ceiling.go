@@ -556,7 +556,9 @@ func legacyCadence(obs ceilingObservation) bool {
 //   - (a) a listed pod that is not terminal whose sidecar container lacks
 //     the aux token projection (a template from before authenticated
 //     reports), at once: it may run a legacy sidecar, and cannot send an
-//     accepted report;
+//     accepted report. A terminating pod counts until it is terminal or
+//     gone: its containers may still run, or its node may be unreachable
+//     with them running (gpt-auth F8);
 //   - (b) requests with no report at all at a sidecar's cadence from a
 //     listed pod's own IP (legacyCadence);
 //   - (c) a running pod whose sidecar container runs, that the gate heard
@@ -571,7 +573,7 @@ func legacyCadence(obs ceilingObservation) bool {
 func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) bool {
 	for i := range obs.pods {
 		p := &obs.pods[i]
-		if !podTerminal(p) && p.DeletionTimestamp == nil && !sidecarHasAuxToken(&p.Spec) {
+		if !podTerminal(p) && !sidecarHasAuxToken(&p.Spec) {
 			return true
 		}
 	}

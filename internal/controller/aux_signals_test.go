@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/metrics"
@@ -174,5 +176,74 @@ func TestSidecarTimingCeiling_UnacceptedReportsDoNotSettle(t *testing.T) {
 	f.maintain()
 	if rec := f.record(); rec.LegacyPossible {
 		t.Fatalf("record %+v did not settle on accepted reports", rec)
+	}
+}
+
+// gpt-auth F8: clause (a) of legacyEvidence counts every listed pod that is
+// not terminal and lacks the aux token projection, terminating ones
+// included: a pod with a deletion timestamp may still run its containers,
+// or run them on a node the API cannot reach. A terminal pod runs nothing.
+func TestLegacyEvidence_TerminatingPodWithoutTheProjection(t *testing.T) {
+	fg := newTestFG()
+	now := time.Now()
+	deleted := metav1.NewTime(now.Add(-time.Minute))
+	cases := []struct {
+		name   string
+		mutate func(*corev1.Pod)
+		want   bool
+	}{
+		{name: "running", want: true},
+		{name: "terminating with its containers running", want: true, mutate: func(p *corev1.Pod) {
+			p.DeletionTimestamp = &deleted
+		}},
+		{name: "terminating on an unreachable node", want: true, mutate: func(p *corev1.Pod) {
+			p.DeletionTimestamp = &deleted
+			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionUnknown, Reason: "NodeLost"}}
+		}},
+		{name: "evicted (terminal)", want: false, mutate: func(p *corev1.Pod) {
+			p.Status.Phase, p.Status.Reason = corev1.PodFailed, "Evicted"
+		}},
+		{name: "terminating, terminal", want: false, mutate: func(p *corev1.Pod) {
+			p.DeletionTimestamp = &deleted
+			p.Status.Phase = corev1.PodSucceeded
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			old := withoutAuxToken(groupPod(fg, "dc1", "mysql-lion-dc1-old", "h", 20*time.Second, 5*time.Second, now.Add(-time.Hour)))
+			if tc.mutate != nil {
+				tc.mutate(old)
+			}
+			obs := ceilingObservation{pods: []corev1.Pod{*old}, running: true}
+			if got := legacyEvidence(obs, time.Minute, now); got != tc.want {
+				t.Fatalf("legacyEvidence = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// gpt-auth F8 with status writes denied (scenario 32's condition): a
+// terminating pod without the projection still reaches the gate in memory.
+func TestSidecarTimingCeiling_StatusDeniedTerminatingLegacyPod(t *testing.T) {
+	f := newSettleFixtureStatus(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"), true)
+	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+	f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+	old := withoutAuxToken(groupPod(f.fg, "dc1", "mysql-lion-dc1-old", f.hash("dc1"), 20*time.Second, 5*time.Second, time.Now()))
+	old.Finalizers = []string{"test.bloodraven/keep"}
+	if err := f.c.Create(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.Delete(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+	f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
+	pollN(f.tm, 2)
+	f.maintain()
+	if f.record().LegacyPossible {
+		t.Fatal("the record changed although status writes are refused")
+	}
+	if !f.tm.legacyPossible() {
+		t.Fatal("a terminating pod without the aux token projection did not reach the gate as legacy evidence")
 	}
 }
