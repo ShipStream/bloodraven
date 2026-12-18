@@ -29,8 +29,13 @@ import (
 // connection of its own whose program_name connection attribute is
 // ProgramNamePromotion (PinPromotionSession), and the sidecar of a site
 // that must fence (it is demoted, or it self-fences) ends every such
-// session (EndPromotionSessions) and reads its flags only once none is
-// listed. A session KILLed while it evaluates its statement never installs
+// session, and every session whose running statement is a guarded clear
+// (EndPromotionSessions), and reads its flags only once none is listed.
+// The statement text finds a clear the server evaluated and has not
+// installed whatever the session's attributes: the server keeps no more of
+// them than performance_schema_session_connect_attrs_size allows, and none
+// with performance_schema off. The attribute finds a promotion session
+// between its statements, whose next clear the server has not evaluated. A session KILLed while it evaluates its statement never installs
 // it; one KILLed while it installs finishes the install first, and the
 // read that follows sees it. The fence the sidecar then reports to the
 // operator holds against every promotion session that existed when it
@@ -108,45 +113,69 @@ var ErrPromotionSessionsListed = errors.New("promotion sessions still listed aft
 type PromotionSessionsEnded struct {
 	// IDs are the sessions it KILLed.
 	IDs []uint64
-	// Fallback: the connection attributes could not be read, so every
-	// session but the server's own threads, the replication feeds and
-	// the caller's was KILLed.
-	Fallback bool
+	// AttributesUnavailable: the connection attributes could not be read
+	// (performance_schema off, or no privilege on it), so the sessions
+	// were found by the statement they run alone (guardedClearSessionsSQL).
+	AttributesUnavailable bool
 }
 
 // promotionSessionsSQL lists the promotion sessions by their attribute.
 const promotionSessionsSQL = "SELECT PROCESSLIST_ID FROM performance_schema.session_connect_attrs " +
 	"WHERE ATTR_NAME = '" + programNameAttr + "' AND ATTR_VALUE = '" + ProgramNamePromotion + "' AND PROCESSLIST_ID <> CONNECTION_ID()"
 
-// promotionFallbackSQL lists every session a fence may end when the
-// attributes cannot be read.
-const promotionFallbackSQL = "SELECT ID, COALESCE(USER, ''), COALESCE(COMMAND, '') FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID()"
+// guardedClearSessionsSQL lists the sessions that run a guarded clear
+// (guardedClearSQL), by the statement's text: information_schema.PROCESSLIST
+// is always there, whatever performance_schema collects. A guarded clear
+// the server evaluated but did not install yet is still running, so its
+// text is listed; its session may lack the promotion's attribute when the
+// server truncated or dropped the connection attributes
+// (performance_schema_session_connect_attrs_size), or when
+// performance_schema is off.
+var guardedClearSessionsSQL = "SELECT ID FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() AND (" +
+	guardedClearInfoMatch("super_read_only") + " OR " + guardedClearInfoMatch("read_only") + ")"
+
+// guardedClearInfoMatch is the condition on PROCESSLIST.INFO of a running
+// guarded clear of variable: its text starts with guardedClearPrefix. The
+// prefix holds no quote, so it is a plain literal.
+func guardedClearInfoMatch(variable string) string {
+	prefix := guardedClearPrefix(variable)
+	return fmt.Sprintf("LEFT(INFO, %d) = '%s'", len(prefix), prefix)
+}
 
 // promotionSessionPoll is how often EndPromotionSessions looks whether the
 // sessions it KILLed are gone.
 const promotionSessionPoll = 25 * time.Millisecond
 
 // EndPromotionSessions KILLs every session of db's server that carries
-// program_name=ProgramNamePromotion, then waits until none of them is
-// listed, or ctx ends (ErrPromotionSessionsListed). When the attributes
-// cannot be read (performance_schema off, no privilege) it KILLs every
-// session but the server's own threads, the replication feeds and its own,
-// and waits for those: a promotion session cannot be told apart then.
+// program_name=ProgramNamePromotion or runs a guarded clear (by its
+// statement text, whatever its attributes), then waits until none of them
+// is listed, or ctx ends (ErrPromotionSessionsListed). When the attributes
+// cannot be read (performance_schema off, no privilege) it ends the
+// sessions that run a guarded clear alone (AttributesUnavailable); it never
+// ends any other session, so the operator's own sessions (a planned
+// failover's, the catch-up's) and the applications' survive it.
 //
-// The caller reads its server's flags after it returns nil: no statement
-// of a session it ended can change them any more (promotion_sessions.go).
+// The caller reads its server's flags after it returns nil: no clear of a
+// promotion session it ended can change them any more, and no clear the
+// server evaluated before is still pending (promotion_sessions.go). A
+// session whose clear was not sent yet is found only by its attribute: the
+// operator's promotion verifies its own session carries it.
 func EndPromotionSessions(ctx context.Context, db *sql.DB) (PromotionSessionsEnded, error) {
 	var out PromotionSessionsEnded
-	ids, err := listPromotionSessions(ctx, db)
+	tagged, err := listSessionIDs(ctx, db, promotionSessionsSQL, "list promotion sessions")
 	if err != nil {
 		if !performanceSchemaUnavailable(err) {
 			return out, err
 		}
-		out.Fallback = true
-		if ids, err = listFenceableSessions(ctx, db); err != nil {
-			return out, err
-		}
+		out.AttributesUnavailable = true
 	}
+	clearing, err := listSessionIDs(ctx, db, guardedClearSessionsSQL, "list guarded clears")
+	if err != nil {
+		return out, err
+	}
+	ids := append(tagged, clearing...)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
 	for _, id := range ids {
 		if err := killConnection(ctx, db, id); err != nil {
 			return out, err
@@ -174,49 +203,25 @@ func EndPromotionSessions(ctx context.Context, db *sql.DB) (PromotionSessionsEnd
 	}
 }
 
-func listPromotionSessions(ctx context.Context, db *sql.DB) ([]uint64, error) {
-	rows, err := db.QueryContext(ctx, promotionSessionsSQL)
+// listSessionIDs runs query, which lists one session id per row.
+func listSessionIDs(ctx context.Context, db *sql.DB, query, what string) ([]uint64, error) {
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
-		return nil, fmt.Errorf("list promotion sessions: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	defer rows.Close()
 	var ids []uint64
 	for rows.Next() {
 		var id sql.NullInt64
 		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("list promotion sessions: %w", err)
+			return nil, fmt.Errorf("%s: %w", what, err)
 		}
 		if id.Valid && id.Int64 > 0 {
 			ids = append(ids, uint64(id.Int64))
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list promotion sessions: %w", err)
-	}
-	return ids, nil
-}
-
-func listFenceableSessions(ctx context.Context, db *sql.DB) ([]uint64, error) {
-	rows, err := db.QueryContext(ctx, promotionFallbackSQL)
-	if err != nil {
-		return nil, fmt.Errorf("list sessions: %w", err)
-	}
-	defer rows.Close()
-	var ids []uint64
-	for rows.Next() {
-		var s ProcessSession
-		if err := rows.Scan(&s.ID, &s.User, &s.Command); err != nil {
-			return nil, fmt.Errorf("list sessions: %w", err)
-		}
-		switch {
-		case s.User == "", s.User == "system user", s.User == "event_scheduler":
-		case s.Command == "Daemon", s.Command == "Binlog Dump", s.Command == "Binlog Dump GTID":
-		default:
-			ids = append(ids, s.ID)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list sessions: %w", err)
+		return nil, fmt.Errorf("%s: %w", what, err)
 	}
 	return ids, nil
 }

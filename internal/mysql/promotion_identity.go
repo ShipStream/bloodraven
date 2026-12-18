@@ -281,9 +281,17 @@ type GuardedClearer interface {
 	ClearReadOnlyBefore(ctx context.Context, serverDeadlineMicros int64) error
 }
 
-// guardedClearSQL is the statement of a guarded clear of variable.
+// guardedClearSQL is the statement of a guarded clear of variable. It
+// starts with guardedClearPrefix, by which a sidecar finds a running clear
+// whatever its session's attributes (EndPromotionSessions).
 func guardedClearSQL(variable string, deadlineMicros int64) string {
-	return fmt.Sprintf("SET GLOBAL %s = IF(%s < %d, 0, @@global.%s)", variable, serverTimeMicrosExpr, deadlineMicros, variable)
+	return fmt.Sprintf("%s%d, 0, @@global.%s)", guardedClearPrefix(variable), deadlineMicros, variable)
+}
+
+// guardedClearPrefix is the fixed start of a guarded clear of variable,
+// up to its deadline.
+func guardedClearPrefix(variable string) string {
+	return fmt.Sprintf("SET GLOBAL %s = IF(%s < ", variable, serverTimeMicrosExpr)
 }
 
 // ClearSuperReadOnlyBefore clears super_read_only unless the server's clock

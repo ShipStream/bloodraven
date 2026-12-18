@@ -67,7 +67,7 @@ func (f *FencingMonitor) endPromotionSessions(ctx context.Context, bound time.Du
 	cancel()
 	if len(res.IDs) > 0 {
 		f.logger.Warn("fencing: ended the operator's promotion sessions before the fence",
-			"site", f.mySite, "reason", reason, "sessions", res.IDs, "fallback", res.Fallback)
+			"site", f.mySite, "reason", reason, "sessions", res.IDs, "attributesUnavailable", res.AttributesUnavailable)
 	}
 	if err != nil {
 		f.logger.Error("fencing: the operator's promotion sessions could not be ended; the fence is not confirmed",

@@ -377,7 +377,7 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 		// An idle promotion session is ended too, and only it: the
 		// checker's own sessions (program_name bloodraven-operator) stay.
 		ended, err := mysql.EndPromotionSessions(ctx, admin)
-		if err != nil || ended.Fallback || len(ended.IDs) != 1 || ended.IDs[0] != pid.ConnectionID {
+		if err != nil || ended.AttributesUnavailable || len(ended.IDs) != 1 || ended.IDs[0] != pid.ConnectionID {
 			t.Fatalf("EndPromotionSessions = %+v, %v; want the idle promotion session %d alone", ended, err, pid.ConnectionID)
 		}
 		if listed, err := lister.ConnectionListed(ctx, otherIdent.ConnectionID); err != nil || !listed {
@@ -426,7 +426,7 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 			}
 			if c.end {
 				ended, err := mysql.EndPromotionSessions(ctx, admin)
-				if err != nil || ended.Fallback || !slices.Contains(ended.IDs, uint64(victimID)) {
+				if err != nil || ended.AttributesUnavailable || !slices.Contains(ended.IDs, uint64(victimID)) {
 					t.Fatalf("%s: EndPromotionSessions = %+v, %v; want session %d ended", c.name, ended, err, victimID)
 				}
 				if listed, err := lister.ConnectionListed(ctx, uint64(victimID)); err != nil || listed {
@@ -498,6 +498,104 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 	admin2 := drainNativeOpen(t, dsn, "")
 	if b := promoNativeBootTime(t, admin2); !mysql.SameBoot(after.BootTime, b) {
 		t.Fatalf("boot time after the restart %d; the server reports %d", after.BootTime, b)
+	}
+
+	// (vi) A server that keeps no connection attributes (codex verify F2,
+	// opus verify F4, fix round 3): a group may set
+	// performance_schema_session_connect_attrs_size=0, which leaves every
+	// session without its program_name, or run with performance_schema
+	// off. EndPromotionSessions still finds the stalled clear, by its
+	// statement text in information_schema.PROCESSLIST, and keeps it from
+	// installing; and it ends no other session (before fix round 3 the
+	// first server answered "no promotion session" and the sidecar
+	// reported promoEnded over a pending clear, and the second ended every
+	// session, the operator's planned-failover session included).
+	for _, c := range []struct {
+		name  string
+		args  []string
+		noPFS bool
+	}{
+		{name: "connection attributes not kept", args: []string{"--performance-schema-session-connect-attrs-size=0"}},
+		{name: "performance_schema off", args: []string{"--performance-schema=OFF"}, noPFS: true},
+	} {
+		t.Run("evaluated clear without attributes: "+c.name, func(t *testing.T) {
+			promoNativeNoAttributes(t, docker, image, c.args, c.noPFS)
+		})
+	}
+}
+
+// promoNativeNoAttributes runs subtest (vi) on a server started with args.
+func promoNativeNoAttributes(t *testing.T, docker, image string, args []string, noPFS bool) {
+	ctx := context.Background()
+	name := fmt.Sprintf("bloodraven-promo-noattrs-native-%d", time.Now().UnixNano())
+	run := append([]string{"run", "-d", "--name", name, "-p", "127.0.0.1::3306",
+		"-e", "MYSQL_ROOT_PASSWORD=" + drainNativePassword, "-e", "MYSQL_ROOT_HOST=%", image}, args...)
+	if out, err := exec.Command(docker, run...).CombinedOutput(); err != nil {
+		t.Fatalf("docker run: %v\n%s", err, out)
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			if logs, err := exec.Command(docker, "logs", "--tail", "40", name).CombinedOutput(); err == nil {
+				t.Logf("%s log:\n%s", name, logs)
+			}
+		}
+		_ = exec.Command(docker, "rm", "-f", "-v", name).Run()
+	})
+	dsn := drainNativeWaitUp(t, docker, name)
+	admin := drainNativeOpen(t, dsn, "")
+	promoNativeExec(t, admin, "SET GLOBAL super_read_only = ON")
+
+	// The promotion's and the operator's sessions, as the production
+	// checker tags them; the server keeps neither tag.
+	promoDB := drainNativeOpen(t, dsn, mysql.ProgramNamePromotion)
+	operatorDB := drainNativeOpen(t, dsn, mysql.ProgramNameOperator)
+	_, operatorID := drainNativeConn(t, operatorDB)
+	holder, _ := drainNativeConn(t, admin)
+	victim, victimID := drainNativeConn(t, promoDB)
+	var tagged int
+	err := admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM performance_schema.session_connect_attrs WHERE ATTR_NAME = 'program_name' AND ATTR_VALUE = ?", mysql.ProgramNamePromotion).Scan(&tagged)
+	switch {
+	case noPFS && err == nil:
+		t.Fatal("performance_schema.session_connect_attrs answered with performance_schema off")
+	case !noPFS && (err != nil || tagged != 0):
+		t.Fatalf("the server kept %d promotion tags (%v); the case needs none", tagged, err)
+	}
+
+	promoNativeLock(t, holder)
+	done := make(chan error, 1)
+	go func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		_, err := victim.ExecContext(cctx, fmt.Sprintf("SET GLOBAL super_read_only = IF(CAST(UNIX_TIMESTAMP() AS SIGNED) * 1000000 + MICROSECOND(NOW(6)) < %d, 0, @@global.super_read_only), "+
+			"@br_hold = GET_LOCK('%s', 60)", promoNativeServerMicros(t, admin)+1_000_000, promoNativeLockName))
+		done <- err
+	}()
+	promoNativeWaitLockWait(t, admin, victimID)
+	// Past the clear's deadline while it still stalls.
+	time.Sleep(2 * time.Second)
+	if !promoNativeSuperReadOnly(t, admin) {
+		t.Fatal("super_read_only is OFF while the statement still stalls")
+	}
+	ended, err := mysql.EndPromotionSessions(ctx, admin)
+	if err != nil || ended.AttributesUnavailable != noPFS || !slices.Equal(ended.IDs, []uint64{uint64(victimID)}) {
+		t.Fatalf("EndPromotionSessions = %+v, %v; want session %d alone, attributes unavailable %v", ended, err, victimID, noPFS)
+	}
+	var n int
+	if err := admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ?", operatorID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("the operator's session %d was ended too (%d, %v)", operatorID, n, err)
+	}
+	promoNativeUnlock(t, holder)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the ended session's statement returned no error")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the stalled statement did not return")
+	}
+	time.Sleep(time.Second)
+	if !promoNativeSuperReadOnly(t, admin) {
+		t.Fatal("the ended clear installed super_read_only=OFF")
 	}
 }
 
