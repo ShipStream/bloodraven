@@ -1,13 +1,18 @@
 package controller
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
@@ -174,5 +179,137 @@ func TestSidecarTimingCeiling_UnacceptedReportsDoNotSettle(t *testing.T) {
 	f.maintain()
 	if rec := f.record(); rec.LegacyPossible {
 		t.Fatalf("record %+v did not settle on accepted reports", rec)
+	}
+}
+
+// gpt-auth F8: clause (a) of legacyEvidence counts every listed pod that is
+// not terminal and lacks the aux token projection, terminating ones
+// included: a pod with a deletion timestamp may still run its containers,
+// or run them on a node the API cannot reach. A terminal pod runs nothing.
+func TestLegacyEvidence_TerminatingPodWithoutTheProjection(t *testing.T) {
+	fg := newTestFG()
+	now := time.Now()
+	deleted := metav1.NewTime(now.Add(-time.Minute))
+	cases := []struct {
+		name   string
+		mutate func(*corev1.Pod)
+		want   bool
+	}{
+		{name: "running", want: true},
+		{name: "terminating with its containers running", want: true, mutate: func(p *corev1.Pod) {
+			p.DeletionTimestamp = &deleted
+		}},
+		{name: "terminating on an unreachable node", want: true, mutate: func(p *corev1.Pod) {
+			p.DeletionTimestamp = &deleted
+			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionUnknown, Reason: "NodeLost"}}
+		}},
+		{name: "evicted (terminal)", want: false, mutate: func(p *corev1.Pod) {
+			p.Status.Phase, p.Status.Reason = corev1.PodFailed, "Evicted"
+		}},
+		{name: "terminating, terminal", want: false, mutate: func(p *corev1.Pod) {
+			p.DeletionTimestamp = &deleted
+			p.Status.Phase = corev1.PodSucceeded
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			old := withoutAuxToken(groupPod(fg, "dc1", "mysql-lion-dc1-old", "h", 20*time.Second, 5*time.Second, now.Add(-time.Hour)))
+			if tc.mutate != nil {
+				tc.mutate(old)
+			}
+			obs := ceilingObservation{pods: []corev1.Pod{*old}, running: true}
+			if got := legacyEvidence(obs, time.Minute, now); got != tc.want {
+				t.Fatalf("legacyEvidence = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// gpt-auth F8 with status writes denied (scenario 32's condition): a
+// terminating pod without the projection still reaches the gate in memory.
+func TestSidecarTimingCeiling_StatusDeniedTerminatingLegacyPod(t *testing.T) {
+	f := newSettleFixtureStatus(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"), true)
+	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+	f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+	old := withoutAuxToken(groupPod(f.fg, "dc1", "mysql-lion-dc1-old", f.hash("dc1"), 20*time.Second, 5*time.Second, time.Now()))
+	old.Finalizers = []string{"test.bloodraven/keep"}
+	if err := f.c.Create(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.Delete(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+	f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
+	pollN(f.tm, 2)
+	f.maintain()
+	if f.record().LegacyPossible {
+		t.Fatal("the record changed although status writes are refused")
+	}
+	if !f.tm.legacyPossible() {
+		t.Fatal("a terminating pod without the aux token projection did not reach the gate as legacy evidence")
+	}
+}
+
+// gpt-auth F3: a settled, quiet group is reconciled only when something it
+// watches changes, and nothing does when a sidecar's token stops being
+// accepted. The leader's sweeper evaluates the group between reconciles:
+// the gauge and the per-pod Warning follow without any reconcile after
+// the fault, and a timing record that needs a write enqueues the group.
+func TestAuxSignalSweeper_QuietGroupGetsItsSignals(t *testing.T) {
+	f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
+	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
+	f.pod("dc2", "mysql-lion-dc2-a", f.hash("dc2"), 20*time.Second, "")
+	f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+	f.report("dc2", "mysql-lion-dc2-a", 20*time.Second)
+	f.maintain()
+	f.recordedEvents()
+	gauge := metrics.FenceGateUnauthenticatedPods.WithLabelValues(f.fg.Namespace, f.fg.Name)
+	if got := testutil.ToFloat64(gauge); got != 0 {
+		t.Fatalf("setup: unauthenticated pods gauge %v, want 0", got)
+	}
+
+	// dc2's token stops being accepted; dc1 keeps reporting. No reconcile
+	// runs from here on.
+	enqueued := make(chan event.GenericEvent, 4)
+	sw := &auxSignalSweeper{r: f.r, enqueue: enqueued}
+	for i := 0; i < 24; i++ {
+		f.tm.clock.(*clock.FakeClock).Advance(5 * time.Second)
+		f.report("dc1", "mysql-lion-dc1-a", 20*time.Second)
+		f.tm.AnswerActiveSiteFrom(&sidecar.SidecarReport{Site: "dc2", Pod: "mysql-lion-dc2-a", Protocol: sidecar.FenceProtocol,
+			Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}},
+			AuxRequest{Remote: "10.244.2.5", RemotePod: "mysql-lion-dc2-a", Reason: sidecar.RejectInvalid})
+	}
+	sw.sweep(context.Background())
+	if got := testutil.ToFloat64(gauge); got != 1 {
+		t.Fatalf("unauthenticated pods gauge %v after a sweep, want 1", got)
+	}
+	if events := f.recordedEvents(); !hasEvent(events, v1beta1.EventSidecarReportsUnauthenticated) {
+		t.Fatalf("events %q after a sweep, want %s", events, v1beta1.EventSidecarReportsUnauthenticated)
+	}
+	select {
+	case <-enqueued:
+		t.Fatal("enqueued a group whose record needs no write")
+	default:
+	}
+
+	// A pod of a template without the aux token appears (clause a): the
+	// gate gets the evidence in memory and the group is enqueued for the
+	// record's write.
+	old := withoutAuxToken(groupPod(f.fg, "dc1", "mysql-lion-dc1-old", f.hash("dc1"), 20*time.Second, 5*time.Second, time.Now()))
+	if err := f.c.Create(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	sw.sweep(context.Background())
+	if !f.tm.legacyPossible() {
+		t.Fatal("the sweep did not hand the gate the legacy evidence")
+	}
+	select {
+	case ev := <-enqueued:
+		if ev.Object.GetName() != f.fg.Name {
+			t.Fatalf("enqueued %s, want %s", ev.Object.GetName(), f.fg.Name)
+		}
+	default:
+		t.Fatal("the group whose record needs legacyPossible was not enqueued")
 	}
 }

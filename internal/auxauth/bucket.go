@@ -37,3 +37,15 @@ func (b *tokenBucket) take(now time.Time) bool {
 	b.tokens--
 	return true
 }
+
+// full reports whether the bucket would hold its whole burst at now: it is
+// then the same as a fresh one.
+func (b *tokenBucket) full(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tokens := b.tokens
+	if !b.last.IsZero() && now.After(b.last) {
+		tokens = min(b.burst, tokens+now.Sub(b.last).Seconds()*b.rate)
+	}
+	return tokens >= b.burst
+}

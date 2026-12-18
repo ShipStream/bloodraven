@@ -33,6 +33,8 @@ type probeAPI struct {
 	ssarErr   error
 	reviewErr error
 	status    authv1.TokenReviewStatus
+	// reviewDelay: the review answers after this long.
+	reviewDelay time.Duration
 }
 
 func (a *probeAPI) clientset() *k8sfake.Clientset {
@@ -54,6 +56,7 @@ func (a *probeAPI) clientset() *k8sfake.Clientset {
 		if a.reviewErr != nil {
 			return true, nil, a.reviewErr
 		}
+		time.Sleep(a.reviewDelay)
 		r := act.(k8stesting.CreateAction).GetObject().(*authv1.TokenReview).DeepCopy()
 		r.Status = a.status
 		return true, r, nil
@@ -192,5 +195,40 @@ func TestProbe_BusyLaneIsInconclusive(t *testing.T) {
 	}
 	if testutil.ToFloat64(metrics.AuxAuthReady.WithLabelValues()) != 1 {
 		t.Fatal("an inconclusive round changed the gauge")
+	}
+}
+
+// gpt-auth F1: a TokenReview API that answers successfully, but after the
+// deadline a sidecar report's review has, fails the canary: every fresh
+// review of a sidecar's token would answer unverifiable. The permission
+// check keeps its own bound.
+func TestProbe_CanaryHasTheReviewDeadline(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(mintToken(tokenSpec{ns: "bloodraven-system", sa: "bloodraven"})), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api := &probeAPI{allowed: true, status: healthyCanary()}
+	cs := api.clientset()
+	v := NewVerifier(Config{Timeout: 100 * time.Millisecond})
+	logs := &bytes.Buffer{}
+	p := &Probe{SSAR: cs.AuthorizationV1().SelfSubjectAccessReviews(), Reviews: cs.AuthenticationV1().TokenReviews(),
+		TokenFile: tokenFile, Verifier: v, Logger: slog.New(slog.NewTextHandler(logs, nil))}
+	if check, reason := p.Round(context.Background()); check != "" {
+		t.Fatalf("healthy round failed the %s check: %s", check, reason)
+	}
+	api.reviewDelay = 250 * time.Millisecond // well inside probeCallTimeout
+	check, reason := p.Round(context.Background())
+	if check != "canary" || !strings.Contains(reason, "more than the 100ms") {
+		t.Fatalf("slow canary: round failed %q: %q, want the canary check over the review deadline", check, reason)
+	}
+	if testutil.ToFloat64(metrics.AuxAuthReady.WithLabelValues()) != 0 {
+		t.Fatal("ready is not 0 while reviews are slower than the deadline")
+	}
+	api.reviewDelay = 0
+	if check, reason := p.Round(context.Background()); check != "" {
+		t.Fatalf("recovered round failed the %s check: %s", check, reason)
+	}
+	if testutil.ToFloat64(metrics.AuxAuthReady.WithLabelValues()) != 1 {
+		t.Fatal("ready is not 1 after recovery")
 	}
 }

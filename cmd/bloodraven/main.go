@@ -417,8 +417,10 @@ func main() {
 		Pods:    mgr.GetClient(),
 		Logger:  logger,
 	})
-	// The capability probe runs on the leader, through leaderWork, so a
-	// failure alerts before a failover needs a fresh review.
+	// The capability probe runs on the leader only (NeedLeaderElection),
+	// so a failure alerts before a failover needs a fresh review. It is
+	// added through mgr, leaderWork's tracking manager, so the leader
+	// releases its Lease only after the probe has returned.
 	if err := mgr.Add(&auxauth.Probe{
 		SSAR:      clientset.AuthorizationV1().SelfSubjectAccessReviews(),
 		Reviews:   clientset.AuthenticationV1().TokenReviews(),

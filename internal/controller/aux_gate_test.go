@@ -222,9 +222,23 @@ func TestAuxGate_RemoteMatchWindow(t *testing.T) {
 	if tm.FenceGateView().PodIPSignalAvailable {
 		t.Fatal("available with 31 of 33 requests mismatched")
 	}
+	// gpt-auth F6: an authentication fault stops accepted requests; the
+	// samples age out but the network path has not changed, so the
+	// established posture stands.
 	clk.Advance(remoteMatchBuckets*remoteMatchBucket + time.Minute)
+	if tm.FenceGateView().PodIPSignalAvailable {
+		t.Fatal("available again once the samples aged out, with no accepted request since")
+	}
+	for i := 0; i < remoteMatchMinSamples-1; i++ {
+		tm.AnswerActiveSiteFrom(r, AuxRequest{Accepted: true, Remote: "10.244.2.3", RemotePod: "mysql-dc2-0"})
+	}
+	if tm.FenceGateView().PodIPSignalAvailable {
+		t.Fatal("available again on fewer than the minimum fresh samples")
+	}
+	// Enough fresh matched requests show the recovery.
+	tm.AnswerActiveSiteFrom(r, AuxRequest{Accepted: true, Remote: "10.244.2.3", RemotePod: "mysql-dc2-0"})
 	if !tm.FenceGateView().PodIPSignalAvailable {
-		t.Fatal("still unavailable after the window aged out")
+		t.Fatal("still unavailable after enough fresh requests from the pod's own IP")
 	}
 }
 

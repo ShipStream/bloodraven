@@ -122,7 +122,7 @@ func (r *authRig) pod(name string) *corev1.Pod {
 	ip := authPodIPs[name]
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: authNS, UID: types.UID(uid),
-			Labels: map[string]string{v1beta1.FailoverGroupLabel: "lion", v1beta1.SiteLabel: site},
+			Labels: map[string]string{v1beta1.FailoverGroupLabel: "lion", v1beta1.SiteLabel: site, "app.kubernetes.io/name": auxauth.SitePodAppName},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: auxauth.SiteDeploymentName("lion", site) + "-6d4f", UID: "rs-" + types.UID(site), Controller: &ctrl}}},
 		Spec: corev1.PodSpec{
@@ -154,6 +154,19 @@ func (r *authRig) mint(pod string, aud []string, valid bool) string {
 		r.mu.Unlock()
 	}
 	return tok
+}
+
+// mintFor is a token the API server never issued whose claims name pod
+// with uid.
+func (r *authRig) mintFor(pod, uid string) string {
+	claims := map[string]any{
+		"iss": "https://kubernetes.default.svc", "aud": []string{sidecar.AuxAudience}, "exp": r.h.clock.Now().Add(time.Hour).Unix(), "jti": authTokenSeq.Add(1),
+		"kubernetes.io": map[string]any{"namespace": authNS, "pod": map[string]string{"name": pod, "uid": uid},
+			"serviceaccount": map[string]string{"name": "default"}},
+	}
+	b, _ := json.Marshal(claims)
+	enc := base64.RawURLEncoding
+	return enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString(b) + ".c2ln"
 }
 
 // setDown starts or ends a TokenReview outage.
@@ -590,5 +603,43 @@ func TestFenceGateAuth_NonPodAddressLosesThePodIPSignal(t *testing.T) {
 	r2.send(authReport("dc2", authDC2, sidecar.FenceStateReadOnly, "", false), r2.tokens[authDC2], nat)
 	if gp := r2.h.tm.FenceGateView().Pods[authDC2]; gp.UnverifiedModern || gp.Authenticated {
 		t.Fatalf("gate pod %+v: a rejected report from a non-pod address must not count as unverifiedModern", gp)
+	}
+}
+
+// opus-auth F3: a group behind SNAT, after an operator restart (a cold
+// gate and cold caches), under a sustained flood of made-up tokens from the
+// same address. The sidecars' requests never come from their pods' IPs, so
+// they share the shared review lane with the flood; their tokens' claims
+// name their listed pods by UID, which gives each pod its own allowance.
+// Every pod's report is accepted, so the gate knows every pod runs a
+// current sidecar, and clause (c) of the legacy evidence (a pod heard with
+// no accepted report) cannot fire: the flood alone cannot put the group on
+// the legacy path.
+func TestFenceGateAuth_FloodBehindSNATCannotMakeTheGroupLegacy(t *testing.T) {
+	r := newAuthRig(t, false)
+	const nat = "100.64.0.1"
+	limited := 0
+	for sec := 0; sec < 30; sec++ {
+		for i := 0; i < 200; i++ {
+			pod := []string{authDC1, authDC2}[i%2]
+			site := map[string]string{authDC1: "dc1", authDC2: "dc2"}[pod]
+			a := r.send(authReport(site, pod, sidecar.FenceStateReadOnly, "", false), r.mintFor(pod, "guessed-uid"), nat)
+			if a.RejectReason == sidecar.RejectRateLimited {
+				limited++
+			}
+		}
+		for _, p := range []struct{ site, pod string }{{"dc1", authDC1}, {"dc2", authDC2}} {
+			r.send(authReport(p.site, p.pod, sidecar.FenceStateReadOnly, "", false), r.tokens[p.pod], nat)
+		}
+		r.h.clock.Advance(time.Second)
+	}
+	if limited == 0 {
+		t.Fatal("the flood was never rate-limited")
+	}
+	view := r.h.tm.FenceGateView()
+	for _, pod := range []string{authDC1, authDC2} {
+		if gp := view.Pods[pod]; !gp.Authenticated {
+			t.Fatalf("gate pod %s %+v: its sidecar's reports were starved by the flood", pod, gp)
+		}
 	}
 }

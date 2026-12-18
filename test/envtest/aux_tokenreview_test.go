@@ -40,7 +40,7 @@ func TestAuxTokenReview(t *testing.T) {
 	ctrl, noAutomount, hourSeconds := true, false, int64(3600)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "mysql-lion-dc1-6d4f-abcde", Namespace: ns,
-			Labels: map[string]string{v1beta1.FailoverGroupLabel: "lion", v1beta1.SiteLabel: "dc1"},
+			Labels: map[string]string{v1beta1.FailoverGroupLabel: "lion", v1beta1.SiteLabel: "dc1", "app.kubernetes.io/name": auxauth.SitePodAppName},
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: auxauth.SiteDeploymentName("lion", "dc1") + "-6d4f", UID: "00000000-0000-0000-0000-00000000aaaa", Controller: &ctrl}}},
 		Spec: corev1.PodSpec{

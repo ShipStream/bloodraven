@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,9 +44,19 @@ const (
 	// s85CadencePolls are the report-less requests, one a second, from
 	// outside the group.
 	s85CadencePolls = 12
+	// s85DB is the schema of the write load and the RTO probe.
+	s85DB = "chaos_s85"
+	// s85TrafficMaxGap is the longest the forger, or the flood, may go
+	// without an answered request between the fault and the first write on
+	// the new primary: one request that runs into its 3s client timeout,
+	// and the forger's interval after it. A longer gap means the traffic
+	// stalled (the port-forward, or the operator's endpoint), and the
+	// failover was not measured under it.
+	s85TrafficMaxGap = 4 * time.Second
 )
 
-// s85State is one run's forger and its counts.
+// s85State is one run's forger, its flood, their counts, and the write load
+// and probe that measure the failover.
 type s85State struct {
 	pf      *pgkube.PortForward
 	base    string
@@ -55,6 +66,89 @@ type s85State struct {
 	ackedOK atomic.Int64 // forged reports the operator accepted or acknowledged
 	primary string
 	pod     string
+	// forged and flood are when each answered request of the forger and
+	// of the flood came back.
+	forged, flood s85Answers
+	load          *ackedWriter
+	probe         *writeProbe
+}
+
+// s85Answers records when requests were answered.
+type s85Answers struct {
+	mu sync.Mutex
+	at []time.Time
+}
+
+func (a *s85Answers) note(t time.Time) {
+	a.mu.Lock()
+	a.at = append(a.at, t)
+	a.mu.Unlock()
+}
+
+func (a *s85Answers) coverage(from, to time.Time) (int, time.Duration) {
+	a.mu.Lock()
+	at := slices.Clone(a.at)
+	a.mu.Unlock()
+	return s85Coverage(at, from, to)
+}
+
+// s85Coverage counts the instants in [from, to] and returns the longest
+// stretch of that window without one, its ends included: a window with no
+// instant at all is one gap of its whole length.
+func s85Coverage(at []time.Time, from, to time.Time) (int, time.Duration) {
+	slices.SortFunc(at, func(a, b time.Time) int { return a.Compare(b) })
+	n, last, gap := 0, from, time.Duration(0)
+	for _, t := range at {
+		if t.Before(from) || t.After(to) {
+			continue
+		}
+		n++
+		gap = max(gap, t.Sub(last))
+		last = t
+	}
+	return n, max(gap, to.Sub(last))
+}
+
+// s85FastPathBound is the longest an emergency failover may take from the
+// fault to the first write on the new primary and still be one the fence
+// gate proved from the lost primary's pods. Without that proof the gate
+// waits for the lease deadline: the request timeout, the lease, the fence
+// budget and the slack after the demotion (the operator's leaseDeadline in
+// fenceProof), 30s with the defaults, and the demotion itself comes only
+// after detection. A failover over this bound took the lease path, so the
+// forged reports or the flood cost the gate its pod proof. A scale to 0
+// takes about 6 to 11s on the fast path.
+func s85FastPathBound(t sidecar.FenceTiming) time.Duration {
+	return t.RequestTimeout() + t.LeaseTimeout + t.FenceBudget() + fenceGateSlack
+}
+
+// s85Failover is the failover's measurement under the forged traffic.
+type s85Failover struct {
+	RTO, Bound                   time.Duration
+	Forged, Flood                int
+	ForgedMaxGap, FloodMaxGap    time.Duration
+	RateLimitedBefore, RateLimit float64
+}
+
+// check fails a failover that took the lease path, or one the forged
+// traffic did not run through.
+func (f s85Failover) check() error {
+	switch {
+	case f.RTO >= f.Bound:
+		return fmt.Errorf("the first write on the new primary came %s after the fault, not under the %s fast-path bound: the fence gate waited for the lease deadline", roundMs(f.RTO), f.Bound)
+	case f.Forged == 0 || f.ForgedMaxGap > s85TrafficMaxGap:
+		return fmt.Errorf("the forger was not sustained through the failover: %d answered, longest gap %s (bound %s)", f.Forged, roundMs(f.ForgedMaxGap), s85TrafficMaxGap)
+	case f.Flood == 0 || f.FloodMaxGap > s85TrafficMaxGap:
+		return fmt.Errorf("the flood was not sustained through the failover: %d answered, longest gap %s (bound %s)", f.Flood, roundMs(f.FloodMaxGap), s85TrafficMaxGap)
+	case f.RateLimit <= f.RateLimitedBefore:
+		return fmt.Errorf(`bloodraven_aux_auth_total{result="rejected",reason="rate-limited"} did not rise during the failover (%g, %g at the fault): the flood did not reach the review limit`, f.RateLimit, f.RateLimitedBefore)
+	}
+	return nil
+}
+
+func (f s85Failover) String() string {
+	return fmt.Sprintf("failover under forged reports and a bogus-token flood: rto=%s (fast-path bound %s); forger answered %d, longest gap %s; flood answered %d, longest gap %s; rate-limited rejections +%g",
+		roundMs(f.RTO), f.Bound, f.Forged, roundMs(f.ForgedMaxGap), f.Flood, roundMs(f.FloodMaxGap), f.RateLimit-f.RateLimitedBefore)
 }
 
 // scenario85ForgedAuxReports checks that /active-site reports carry no
@@ -73,8 +167,15 @@ type s85State struct {
 //   - forged termination, token-echo, fence, witness and writable reports
 //     for the primary, sent for s85Before with the primary healthy, cause
 //     no failover, and none is accepted or acknowledged;
-//   - with the forger and a flood of bogus tokens running, an s01-style
-//     kill (scale to 0) fails over within the s01 budget, to one writer;
+//   - with s01's write load and probe, the forger and a flood of bogus
+//     tokens running, an s01-style kill (scale to 0) fails over to one
+//     writer, and the new primary acknowledges its first write under
+//     s85FastPathBound of the fault: the fence gate proved the lost
+//     primary's fence from its pods and did not wait for the lease
+//     deadline;
+//   - the forger and the flood were answered all through that window
+//     (no gap over s85TrafficMaxGap), and the flood was rate-limited in
+//     it;
 //   - bloodraven_aux_auth_total{result="rejected"} rises, and the flood
 //     shows as reason="rate-limited".
 func scenario85ForgedAuxReports() runner.Scenario {
@@ -83,12 +184,12 @@ func scenario85ForgedAuxReports() runner.Scenario {
 		ID:    s85ID,
 		Title: "Forged and mis-bound /active-site reports are rejected and do not move a failover",
 		Hypothesis: "Unauthenticated /active-site reports, a valid token of another pod, report-less polling from outside the group " +
-			"and a flood of bogus tokens change no fence-gate verdict: no failover while the primary is healthy, the s01 RTO " +
-			"under the flood, one writer, and the rejections are counted.",
+			"and a flood of bogus tokens change no fence-gate verdict: no failover while the primary is healthy, and under the " +
+			"sustained flood a failover whose first write comes before the lease deadline could, to one writer, with the rejections counted.",
 		Risk:    "low",
 		DocLink: "site/content/docs/4.configuration/9.security-model.md",
-		// s01's budget plus the forged traffic before the fault and the
-		// cadence polls.
+		// s01's budget (its load and measurement included) plus the
+		// forged traffic before the fault and the cadence polls.
 		Timeout:        4*time.Minute + fenceGateArmedWait + s85Before + s85CadencePolls*time.Second,
 		CleanupTimeout: s01RepairTimeout + 2*time.Minute,
 		Precheck: func(ctx context.Context, env *runner.Env) error {
@@ -109,9 +210,12 @@ func scenario85ForgedAuxReports() runner.Scenario {
 			s85Open(st),
 			s85MisboundTokens(st),
 			s85ReportlessCadence(st),
+			s85StartLoad(st),
 			s85ForgeWhileHealthy(st),
+			s85MarkFault(),
 			injectScaleZero(),
 			observeFailover(),
+			s85MeasureFailover(st),
 			s85StopForging(st),
 			verifyFailoverMetric(),
 			s85VerifyRejectionsCounted(),
@@ -122,7 +226,20 @@ func scenario85ForgedAuxReports() runner.Scenario {
 			if st.pf != nil {
 				st.pf.Stop()
 			}
-			return s08AutoRecloneCleanup(ctx, env)
+			if st.load == nil {
+				return s08AutoRecloneCleanup(ctx, env)
+			}
+			// As s01's: the kill under load can leave the old primary
+			// diverged.
+			st.load.stop()
+			st.probe.stop()
+			if err := repairDivergentSites(ctx, env, s01RepairTimeout); err != nil {
+				return fmt.Errorf("s85 cleanup: %w", err)
+			}
+			if err := dropMarkerSchemaAndReplicate(ctx, env, s85DB); err != nil {
+				return fmt.Errorf("s85 cleanup: %w", err)
+			}
+			return nil
 		},
 	}
 }
@@ -335,6 +452,7 @@ func (st *s85State) start(env *runner.Env, peer string) {
 			for j := 0; j < 5; j++ {
 				r, tok := forged(i*5 + j)
 				if a, err := st.ask(ctx, env, r, tok); err == nil {
+					st.forged.note(time.Now())
 					st.sent.Add(1)
 					if a.Accepted || a.AckTerminated != "" {
 						st.ackedOK.Add(1)
@@ -357,6 +475,7 @@ func (st *s85State) start(env *runner.Env, peer string) {
 			defer t.Stop()
 			for {
 				if a, err := st.ask(ctx, env, s85Report(st.primary, st.pod, sidecar.FenceStateAbsent, true), s85BogusToken(st.pod, seq.Add(1))); err == nil {
+					st.flood.note(time.Now())
 					st.sent.Add(1)
 					if a.Accepted || a.AckTerminated != "" {
 						st.ackedOK.Add(1)
@@ -416,6 +535,71 @@ func s85ForgeWhileHealthy(st *s85State) runner.Step {
 			}
 			env.Capture.Note(fmt.Sprintf("forged requests sent before the fault: %d", st.sent.Load()))
 			return nil
+		},
+	}
+}
+
+// s85StartLoad starts s01's write load on the primary and its probe on the
+// failover target, before the forged traffic.
+func s85StartLoad(st *s85State) runner.Step {
+	return runner.Step{
+		Phase: runner.PhaseInject,
+		Name:  "start a write load on the primary and the write probe on its peer",
+		Do: func(ctx context.Context, env *runner.Env) error {
+			var err error
+			st.load, st.probe, err = startFailoverLoad(ctx, env, s85DB)
+			return err
+		},
+	}
+}
+
+// s85MarkFault notes the rate-limited rejections just before the fault.
+func s85MarkFault() runner.Step {
+	return runner.Step{
+		Phase: runner.PhaseInject,
+		Name:  "count the rate-limited rejections before the fault",
+		Do: func(ctx context.Context, env *runner.Env) error {
+			return stashMetricCounter(ctx, env, "auxRateLimitedAtFault", "bloodraven_aux_auth_total", map[string]string{"result": "rejected", "reason": sidecar.RejectRateLimited})
+		},
+	}
+}
+
+// s85MeasureFailover measures, with the forger and the flood still running,
+// the time from the fault to the first write the new primary acknowledged,
+// and how the forged traffic ran in that window.
+func s85MeasureFailover(st *s85State) runner.Step {
+	return runner.Step{
+		Phase: runner.PhaseVerify,
+		Name:  "first write on the new primary before the lease deadline could pass, under sustained forged traffic",
+		Do: func(ctx context.Context, env *runner.Env) error {
+			faultAt, err := time.Parse(time.RFC3339Nano, ctxFetch(env, faultInjectedAtKey))
+			if err != nil {
+				return fmt.Errorf("the fault's instant was not recorded: %w", err)
+			}
+			st.load.stop()
+			firstAck, err := s01AwaitFirstWrite(ctx, st.probe)
+			if err != nil {
+				return err
+			}
+			mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+			if err != nil {
+				return err
+			}
+			before, err := fetchStashedFloat(env, "auxRateLimitedAtFault")
+			if err != nil {
+				return err
+			}
+			limited, err := metricCounter(ctx, env, "bloodraven_aux_auth_total", map[string]string{"result": "rejected", "reason": sidecar.RejectRateLimited})
+			if err != nil {
+				return err
+			}
+			m := s85Failover{RTO: firstAck.Sub(faultAt), Bound: s85FastPathBound(fenceGateTiming(mfg)), RateLimitedBefore: before, RateLimit: limited}
+			m.Forged, m.ForgedMaxGap = st.forged.coverage(faultAt, firstAck)
+			m.Flood, m.FloodMaxGap = st.flood.coverage(faultAt, firstAck)
+			env.Capture.Measure(m.String())
+			env.Logger.Info("failover under forged reports measured", "rtoMs", m.RTO.Milliseconds(), "boundMs", m.Bound.Milliseconds(),
+				"forged", m.Forged, "forgedMaxGapMs", m.ForgedMaxGap.Milliseconds(), "flood", m.Flood, "floodMaxGapMs", m.FloodMaxGap.Milliseconds())
+			return m.check()
 		},
 	}
 }

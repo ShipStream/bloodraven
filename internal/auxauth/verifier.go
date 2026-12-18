@@ -46,10 +46,22 @@ const (
 	// review failures.
 	negativeTTL = 10 * time.Second
 	maxNegative = 1024
-	// The two TokenReview lanes [D1-a2]: misses from a listed pod IP of
-	// the group, and every other miss.
+	// The TokenReview lanes of a cache miss [D1-a2]: a per-pod allowance
+	// for a miss whose token's (unverified) claims name a listed,
+	// non-terminal pod of the queried group by name and UID, the reserved
+	// lane for a miss from a listed pod IP of the group, and the shared
+	// lane for every other miss. A pod's own sidecar needs one review per
+	// token (the kubelet rotates it about every 48 minutes) and one after
+	// an operator restart, so the per-pod allowance is generous for it,
+	// and no flood that does not know a pod's UID can spend it: the
+	// sidecars of a group behind SNAT or a mesh, whose requests never come
+	// from their pods' IPs, still get their reviews during a flood.
+	podLaneRate, podLaneBurst   = 0.5, 4
 	reservedRate, reservedBurst = 20, 40
 	sharedRate, sharedBurst     = 30, 60
+	// maxPodLanes bounds the per-pod allowances; a full allowance is the
+	// same as none, so those are dropped first.
+	maxPodLanes = 4096
 	// rejectLogInterval rate-limits the "aux report rejected" WARN per
 	// claimed pod and reason; maxRejectLog bounds its memory.
 	rejectLogInterval = 10 * time.Minute
@@ -83,7 +95,7 @@ type Request struct {
 	Arrival time.Time
 }
 
-// ListedPod is a pod of the group as the informer lists it.
+// ListedPod is a MySQL pod of the group as the informer lists it.
 type ListedPod struct {
 	Name string
 	Site string
@@ -95,11 +107,13 @@ type Result struct {
 	Accepted bool
 	// Reason is why not (sidecar.Reject*), "" when accepted.
 	Reason string
-	// RemotePod is the group's pod with Remote among its IPs, "" when none.
-	// A capability signal and a lane priority, never authentication.
+	// RemotePod is the group's non-terminal MySQL pod with Remote among
+	// its IPs, "" when none (the pod the report names when several have
+	// it). A capability signal and a lane priority, never authentication.
 	RemotePod string
-	// Listed are the group's pods the informer lists (nil when the listing
-	// failed).
+	// Listed are the group's MySQL pods the informer lists, its site pods
+	// only (no backup, verification or restore Job pod), terminal ones
+	// included (nil when the listing failed).
 	Listed []ListedPod
 }
 
@@ -110,11 +124,16 @@ type identity struct {
 	serviceAccount string
 	podName        string
 	podUID         string
-	site           string
-	expires        time.Time
+	// group and site are the failover group and site the binding was
+	// validated for (bindingValidated).
+	group   string
+	site    string
+	expires time.Time
 	// bindingValidated: the binding was checked against the informer's
-	// listing of the pod. Only such an entry is accepted once the pod is
-	// no longer listed (a force-deleted pod's last reports, M5).
+	// listing of the pod, as a pod of group at site. Only such an entry is
+	// accepted once the pod is no longer listed (a force-deleted pod's
+	// last reports, M5), and only for that group and site: another group
+	// of the namespace with a site of the same name never lists the pod.
 	bindingValidated bool
 }
 
@@ -130,6 +149,8 @@ type reviewOutcome struct {
 	reason string
 	// definitive: the failure is a property of the token (negative cache).
 	definitive bool
+	// detail is the review's status.error, for the rejection log.
+	detail string
 }
 
 // Verifier authenticates /active-site reports.
@@ -148,6 +169,8 @@ type Verifier struct {
 	flights  singleflight.Group
 	reserved *tokenBucket
 	shared   *tokenBucket
+	// podLanes are the per-pod allowances, by pod UID (under mu).
+	podLanes map[types.UID]*tokenBucket
 }
 
 // Config configures a Verifier.
@@ -176,6 +199,7 @@ func NewVerifier(cfg Config) *Verifier {
 		logged:   make(map[string]time.Time),
 		reserved: newTokenBucket(reservedRate, reservedBurst),
 		shared:   newTokenBucket(sharedRate, sharedBurst),
+		podLanes: make(map[types.UID]*tokenBucket),
 	}
 	if v.logger == nil {
 		v.logger = slog.Default()
@@ -210,33 +234,40 @@ func (v *Verifier) Verify(ctx context.Context, req Request) Result {
 		res.Listed = make([]ListedPod, 0, len(pods))
 		for i := range pods {
 			res.Listed = append(res.Listed, ListedPod{Name: pods[i].Name, Site: pods[i].Labels[v1beta1.SiteLabel]})
-			if res.RemotePod == "" && podHasIP(&pods[i], req.Remote) {
+			if podTerminal(&pods[i]) || !podHasIP(&pods[i], req.Remote) {
+				// A terminal pod keeps its IP in status while the IP may
+				// already serve another pod.
+				continue
+			}
+			if res.RemotePod == "" || (req.Report != nil && pods[i].Name == req.Report.Pod) {
 				res.RemotePod = pods[i].Name
 			}
 		}
 	}
-	res.Accepted, res.Reason = v.authenticate(ctx, req, pods, listErr == nil, res.RemotePod)
-	v.count(req, res, pods)
+	var detail string
+	res.Accepted, res.Reason, detail = v.authenticate(ctx, req, pods, listErr == nil, res.RemotePod)
+	v.count(req, res, pods, detail)
 	return res
 }
 
-// authenticate is Verify's decision.
-func (v *Verifier) authenticate(ctx context.Context, req Request, pods []corev1.Pod, listed bool, remotePod string) (bool, string) {
+// authenticate is Verify's decision: accepted, or the reason and the
+// review's error text (when a TokenReview gave one).
+func (v *Verifier) authenticate(ctx context.Context, req Request, pods []corev1.Pod, listed bool, remotePod string) (bool, string, string) {
 	if req.Report == nil {
-		return false, sidecar.RejectNoReport
+		return false, sidecar.RejectNoReport, ""
 	}
 	if strings.TrimSpace(req.Authorization) == "" {
-		return false, sidecar.RejectNoToken
+		return false, sidecar.RejectNoToken, ""
 	}
 	scheme, token, ok := strings.Cut(strings.TrimSpace(req.Authorization), " ")
 	token = strings.TrimSpace(token)
 	if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" || len(token) > sidecar.MaxAuxTokenBytes {
-		return false, sidecar.RejectMalformed
+		return false, sidecar.RejectMalformed, ""
 	}
 	now := v.now()
 	claims, reason := precheck(token, now)
 	if reason != "" {
-		return false, reason
+		return false, reason, ""
 	}
 	key := sha256.Sum256([]byte(token))
 
@@ -253,18 +284,19 @@ func (v *Verifier) authenticate(ctx context.Context, req Request, pods []corev1.
 	}
 	if !hit {
 		if reason, ok := v.negativeHit(key, now); ok {
-			return false, reason
+			return false, reason, ""
 		}
-		out, ok := v.review(ctx, req, key, token, claims, remotePod)
+		out, ok := v.review(ctx, req, key, token, claims, v.lanes(req, claims, pods, remotePod))
 		if !ok {
-			return false, sidecar.RejectUnverifiable
+			return false, sidecar.RejectUnverifiable, ""
 		}
 		if out.reason != "" {
-			return false, out.reason
+			return false, out.reason, out.detail
 		}
 		id = out.id
 	}
-	return v.bind(ctx, req, key, id, pods, listed)
+	accepted, reason := v.bind(ctx, req, key, id, pods, listed)
+	return accepted, reason, ""
 }
 
 // cached returns the positive cache entry for key, if it is live.
@@ -290,10 +322,70 @@ func (v *Verifier) negativeHit(key [32]byte, now time.Time) (string, bool) {
 	return n.reason, ok
 }
 
+// lanes are the TokenReview lanes a miss may spend, in order: the
+// allowance of the pod its token's claims name, when those claims name a
+// listed, non-terminal MySQL pod of the queried group and namespace by
+// name and UID and the report names the same pod; then the reserved lane
+// when it comes from a listed pod IP of the group, or else the shared
+// lane. The claims are not verified yet: they choose a lane, never an
+// identity. A pod's UID is in no answer of the operator or a sidecar, so
+// a flood that does not read the group's pods from the Kubernetes API
+// cannot spend a pod's allowance.
+func (v *Verifier) lanes(req Request, claims tokenClaims, pods []corev1.Pod, remotePod string) []*tokenBucket {
+	out := make([]*tokenBucket, 0, 2)
+	if pod := claimedPod(req, claims, pods); pod != nil {
+		out = append(out, v.podLane(pod.UID))
+	}
+	if remotePod != "" {
+		return append(out, v.reserved)
+	}
+	return append(out, v.shared)
+}
+
+// claimedPod is the listed, non-terminal pod a miss's unverified claims
+// name, by namespace, name and UID, when the report names it too.
+func claimedPod(req Request, claims tokenClaims, pods []corev1.Pod) *corev1.Pod {
+	k := claims.Kube
+	if req.Report == nil || k.Namespace != req.Namespace || k.Pod.Name == "" || k.Pod.UID == "" || k.Pod.Name != req.Report.Pod {
+		return nil
+	}
+	p := findPod(pods, k.Pod.Name)
+	if p == nil || podTerminal(p) || string(p.UID) != k.Pod.UID {
+		return nil
+	}
+	return p
+}
+
+// podLane is the allowance of the pod with uid.
+func (v *Verifier) podLane(uid types.UID) *tokenBucket {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if b, ok := v.podLanes[uid]; ok {
+		return b
+	}
+	if len(v.podLanes) >= maxPodLanes {
+		now := v.now()
+		for k, b := range v.podLanes {
+			if b.full(now) {
+				delete(v.podLanes, k)
+			}
+		}
+		if len(v.podLanes) >= maxPodLanes {
+			// Every allowance is in use: this miss shares a fresh one that
+			// is not kept.
+			return newTokenBucket(podLaneRate, podLaneBurst)
+		}
+	}
+	b := newTokenBucket(podLaneRate, podLaneBurst)
+	v.podLanes[uid] = b
+	return b
+}
+
 // review sends one TokenReview per token hash at a time (singleflight),
-// through the request's lane, and waits for it until the request's
-// deadline. ok is false when the deadline passed first.
-func (v *Verifier) review(ctx context.Context, req Request, key [32]byte, token string, claims tokenClaims, remotePod string) (reviewOutcome, bool) {
+// through the first of the request's lanes that has room, and waits for it
+// until the request's deadline. ok is false when the deadline passed
+// first.
+func (v *Verifier) review(ctx context.Context, req Request, key [32]byte, token string, claims tokenClaims, lanes []*tokenBucket) (reviewOutcome, bool) {
 	arrival := req.Arrival
 	if arrival.IsZero() {
 		arrival = v.now()
@@ -303,12 +395,9 @@ func (v *Verifier) review(ctx context.Context, req Request, key [32]byte, token 
 	if wait <= 0 {
 		return reviewOutcome{}, false
 	}
-	bucket := v.shared
-	if remotePod != "" {
-		bucket = v.reserved
-	}
 	ch := v.flights.DoChan(hex.EncodeToString(key[:]), func() (any, error) {
-		if !bucket.take(v.now()) {
+		now := v.now()
+		if !slices.ContainsFunc(lanes, func(b *tokenBucket) bool { return b.take(now) }) {
 			return reviewOutcome{reason: sidecar.RejectRateLimited}, nil
 		}
 		// The flight is not tied to one caller's request: a client that
@@ -341,7 +430,7 @@ func (v *Verifier) doReview(ctx context.Context, token string, claims tokenClaim
 	if err != nil {
 		// Transport errors, timeouts, 429 and 5xx say nothing about the
 		// token: never cached.
-		return reviewOutcome{reason: sidecar.RejectUnverifiable}
+		return reviewOutcome{reason: sidecar.RejectUnverifiable, detail: err.Error()}
 	}
 	out := identityFromReview(review, claims)
 	if out.reason == "" {
@@ -359,7 +448,15 @@ func (v *Verifier) doReview(ctx context.Context, token string, claims tokenClaim
 func identityFromReview(review *authv1.TokenReview, claims tokenClaims) reviewOutcome {
 	st := review.Status
 	if !st.Authenticated || st.Error != "" {
-		return reviewOutcome{reason: sidecar.RejectInvalid, definitive: true}
+		// The API server puts every authenticator's error in status.error,
+		// a definitive rejection (a bad signature, an expired or
+		// invalidated token) and a check it could not complete (a webhook
+		// authenticator or a lookup that failed) alike, so the text cannot
+		// tell them apart. Only a review that names no error, which no
+		// authenticator recognised, is cached; one with an error is
+		// reviewed again on the next request, so a transient fault costs
+		// no more than that request.
+		return reviewOutcome{reason: sidecar.RejectInvalid, definitive: st.Error == "", detail: st.Error}
 	}
 	if !slices.Contains(st.Audiences, sidecar.AuxAudience) {
 		return reviewOutcome{reason: sidecar.RejectWrongAudience, definitive: true}
@@ -444,8 +541,13 @@ func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id ident
 	pod := findPod(pods, id.podName)
 	if pod == nil || !listed {
 		// Not listed for the group: a deleted pod (accepted only on an
-		// entry validated while it was listed), a pod of something else,
-		// or one the informer has not seen yet.
+		// entry validated while it was listed, for this group and site), a
+		// pod of something else, or one the informer has not seen yet.
+		if id.bindingValidated && id.group != req.Group {
+			// Validated as a pod of another group of the namespace: a
+			// token of that group's pod proves nothing in this one.
+			return false, sidecar.RejectPodMismatch
+		}
 		if id.bindingValidated && id.site == r.Site {
 			return true, ""
 		}
@@ -481,8 +583,8 @@ func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id ident
 	if !SidecarMountsAuxToken(&pod.Spec) {
 		return false, sidecar.RejectPodMismatch
 	}
-	if !id.bindingValidated || id.site != r.Site {
-		id.bindingValidated, id.site = true, r.Site
+	if !id.bindingValidated || id.group != req.Group || id.site != r.Site {
+		id.bindingValidated, id.group, id.site = true, req.Group, r.Site
 		v.mu.Lock()
 		if _, ok := v.positive[key]; ok {
 			v.positive[key] = id
@@ -492,16 +594,28 @@ func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id ident
 	return true, ""
 }
 
-// groupPods lists the group's pods from the informer cache.
+// SitePodAppName is the app.kubernetes.io/name label of a group's MySQL
+// site pods. The group label alone also selects its backup, verification
+// and restore Job pods, which keep their IPs in status after they finish.
+const SitePodAppName = "mysql"
+
+// groupPods lists the group's MySQL site pods from the informer cache.
 func (v *Verifier) groupPods(ctx context.Context, ns, group string) ([]corev1.Pod, error) {
 	if v.pods == nil {
 		return nil, errors.New("no pod reader")
 	}
 	var list corev1.PodList
-	if err := v.pods.List(ctx, &list, client.InNamespace(ns), client.MatchingLabels{v1beta1.FailoverGroupLabel: group}); err != nil {
+	if err := v.pods.List(ctx, &list, client.InNamespace(ns), client.MatchingLabels{
+		v1beta1.FailoverGroupLabel: group, "app.kubernetes.io/name": SitePodAppName}); err != nil {
 		return nil, err
 	}
 	return list.Items, nil
+}
+
+// podTerminal reports whether p's containers have all stopped for good
+// (Succeeded or Failed, an evicted pod among them).
+func podTerminal(p *corev1.Pod) bool {
+	return p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
 }
 
 func findPod(pods []corev1.Pod, name string) *corev1.Pod {
@@ -514,9 +628,12 @@ func findPod(pods []corev1.Pod, name string) *corev1.Pod {
 }
 
 // count records the result in metrics.AuxAuthTotal and logs a rejected
-// report, rate-limited per claimed pod and reason. A request without a
-// report is counted, never logged: a runbook's curl is no event.
-func (v *Verifier) count(req Request, res Result, pods []corev1.Pod) {
+// report, rate-limited per claimed pod and reason for a pod the group
+// lists, and per group and reason for any other name, so names a client
+// makes up cannot crowd a listed pod's line out of the limiter. A request
+// without a report is counted, never logged: a runbook's curl is no event.
+// detail is the TokenReview's error text, when it gave one.
+func (v *Verifier) count(req Request, res Result, pods []corev1.Pod, detail string) {
 	if res.Accepted {
 		reason := auxreason.OK
 		if p := findPod(pods, req.Report.Pod); p == nil || !podHasIP(p, req.Remote) {
@@ -529,7 +646,10 @@ func (v *Verifier) count(req Request, res Result, pods []corev1.Pod) {
 	if req.Report == nil {
 		return
 	}
-	key := req.Namespace + "/" + req.Group + "/" + req.Report.Pod + "/" + res.Reason
+	key := req.Namespace + "/" + req.Group + "//" + res.Reason
+	if findPod(pods, req.Report.Pod) != nil {
+		key = req.Namespace + "/" + req.Group + "/" + req.Report.Pod + "/" + res.Reason
+	}
 	now := v.now()
 	v.mu.Lock()
 	last, seen := v.logged[key]
@@ -549,7 +669,11 @@ func (v *Verifier) count(req Request, res Result, pods []corev1.Pod) {
 	}
 	v.mu.Unlock()
 	if log {
-		v.logger.Warn("aux report rejected", "namespace", req.Namespace, "group", req.Group,
-			"site", req.Report.Site, "pod", req.Report.Pod, "reason", res.Reason)
+		attrs := []any{"namespace", req.Namespace, "group", req.Group,
+			"site", req.Report.Site, "pod", req.Report.Pod, "reason", res.Reason}
+		if detail != "" {
+			attrs = append(attrs, "reviewError", detail)
+		}
+		v.logger.Warn("aux report rejected", attrs...)
 	}
 }

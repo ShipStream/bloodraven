@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -202,5 +203,39 @@ func TestEmergencyFailover_SplitBrainWinnerWaitsForAnotherWritablePodWithTruncat
 	if got := recorded(); got != "dc2" {
 		t.Fatalf("failover target %q after the old pod fenced, want the policy's winner dc2 (dc1 writable=%v, dc2 writable=%v)",
 			got, mockWritable(site0), mockWritable(site1))
+	}
+}
+
+// gpt-auth F2: a hostname of exactly 63 characters is the whole name of a
+// pod whose generated name is that long (the API server truncates the
+// base of a generated name to 58 characters), so it names that pod once
+// the API lists it for the site, unless another known pod of the site has
+// a longer name the kubelet truncates to the same hostname. Without a pod
+// of that very name it names none.
+func TestSQLPod_SixtyThreeCharacterHostnameNamesTheListedPod(t *testing.T) {
+	name := strings.Repeat("m", 58) + "x2p4q"
+	tm, _, _, _ := newGateTopologyManager(t)
+	now := tm.clock.Now()
+	tm.fence.mu.Lock()
+	defer tm.fence.mu.Unlock()
+	if got := tm.sqlPodLocked("dc1", name); got != "" {
+		t.Fatalf("named %q before any listing, want none", got)
+	}
+	if got := tm.sqlPodLocked("dc1", "mysql-short-a"); got != "mysql-short-a" {
+		t.Fatalf("a short hostname named %q, want itself", got)
+	}
+	if got := tm.sqlPodLocked("dc1", name+"z"); got != "" {
+		t.Fatalf("a hostname longer than the kubelet's limit named %q", got)
+	}
+	tm.noteListedLocked([]ListedPod{{Name: name, Site: "dc1"}}, now)
+	if got := tm.sqlPodLocked("dc1", name); got != name {
+		t.Fatalf("named %q with the pod listed for dc1, want %s", got, name)
+	}
+	if got := tm.sqlPodLocked("dc2", name); got != "" {
+		t.Fatalf("named %q for another site", got)
+	}
+	tm.noteListedLocked([]ListedPod{{Name: name, Site: "dc1"}, {Name: name + "-long", Site: "dc1"}}, now)
+	if got := tm.sqlPodLocked("dc1", name); got != "" {
+		t.Fatalf("named %q while a longer listed name truncates to the same hostname, want none", got)
 	}
 }

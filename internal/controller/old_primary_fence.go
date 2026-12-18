@@ -1185,8 +1185,8 @@ func (tm *TopologyManager) observeSQL(site string, probe mysql.IdentityProbe, st
 }
 
 func (tm *TopologyManager) observeSQLLocked(site string, probe mysql.IdentityProbe, start, end time.Time) string {
-	host := probe.Hostname
-	if host == "" || len(host) >= maxPodHostnameLen {
+	host := tm.sqlPodLocked(site, probe.Hostname)
+	if host == "" {
 		if tm.fence.identityUnavailable == nil {
 			tm.fence.identityUnavailable = make(map[string]time.Time)
 		}
@@ -1196,10 +1196,13 @@ func (tm *TopologyManager) observeSQLLocked(site string, probe mysql.IdentityPro
 		if tm.fence.identityWarned == nil {
 			tm.fence.identityWarned = make(map[string]bool)
 		}
-		if !tm.fence.identityWarned[site] {
+		if !tm.fence.identityWarned[site] && (tm.fence.listingSeen || probe.Hostname == "" || len(probe.Hostname) > maxPodHostnameLen) {
+			// Logged once the operator has the group's pod listing (the
+			// first /active-site request brings it): a 63-character
+			// hostname read before then may still name a listed pod.
 			tm.fence.identityWarned[site] = true
 			tm.logger.Warn("pod identity unavailable: MySQL @@hostname may be truncated; pod-bound fence evidence is off for this site",
-				"site", site, "hostname", host)
+				"site", site, "hostname", probe.Hostname)
 		}
 		return ""
 	}
@@ -1254,6 +1257,63 @@ func (tm *TopologyManager) observeSQLLocked(site string, probe mysql.IdentityPro
 	return host
 }
 
+// podHostname is the hostname the kubelet gives a pod named name: the name
+// itself up to maxPodHostnameLen characters, else its first
+// maxPodHostnameLen characters without trailing '-' and '.'.
+func podHostname(name string) string {
+	if len(name) <= maxPodHostnameLen {
+		return name
+	}
+	return strings.TrimRight(name[:maxPodHostnameLen], "-.")
+}
+
+// sqlPodLocked is the pod a SQL read's @@hostname names as fence evidence
+// and as the site's writable pod (the answers' activePod), "" when it names
+// none. A hostname shorter than maxPodHostnameLen is the pod's full name.
+// One of exactly maxPodHostnameLen characters is the full name of a pod
+// whose name is that long, or the truncation of a longer name (residual
+// R8): it names the pod of that very name when the gate tracks one for
+// site or the Kubernetes API listed one for it within the window, and no
+// other pod of the site the gate knows has a name the kubelet truncates
+// to it. The API server truncates a generated name's base to 58
+// characters, so every pod a site's Deployment creates has a name of at
+// most 63 characters and its hostname is its whole name: a group whose
+// names are long keeps pod evidence, and its answers name the active pod,
+// so an authentication fault fences no healthy primary for want of one
+// (gpt-auth F2). Callers hold tm.fence.mu.
+func (tm *TopologyManager) sqlPodLocked(site, host string) string {
+	if host == "" || len(host) > maxPodHostnameLen {
+		return ""
+	}
+	if len(host) < maxPodHostnameLen {
+		return host
+	}
+	exact := false
+	note := func(name string) bool {
+		if name == host {
+			exact = true
+			return true
+		}
+		// Another known pod whose hostname is this one: the read cannot
+		// say which of them answered.
+		return podHostname(name) != host
+	}
+	for name := range tm.fence.pods[site] {
+		if !note(name) {
+			return ""
+		}
+	}
+	for name, lp := range tm.fence.listed {
+		if lp.site == site && !note(name) {
+			return ""
+		}
+	}
+	if !exact {
+		return ""
+	}
+	return host
+}
+
 // namedPod is namedPodLocked under tm.fence.mu.
 func (tm *TopologyManager) namedPod(site, host string) string {
 	tm.fence.mu.Lock()
@@ -1263,8 +1323,9 @@ func (tm *TopologyManager) namedPod(site, host string) string {
 
 // namedPodLocked is the pod of site a SQL read's @@hostname names, for
 // naming an emergency promotion's own pod (candidatePodCheckLocked), never
-// as fence evidence (observeSQLLocked keeps a truncated read off the pod
-// evidence, residual R8) and never as the site's writable pod: that one is
+// as fence evidence (observeSQLLocked names a pod only through
+// sqlPodLocked, which keeps a truncated read off the pod evidence,
+// residual R8) and never as the site's writable pod: that one is
 // persisted as status.fenceGate.lastPrimary, and the re-assert's R8 path
 // for a site whose pod the operator never knew needs it empty. It is host
 // itself when that is a full pod name; when the kubelet truncated it to 63
@@ -3043,11 +3104,18 @@ const (
 )
 
 // remoteMatchWindow counts accepted requests by whether their client
-// address matched the token's pod, in one-minute buckets.
+// address matched the token's pod, in one-minute buckets, and keeps the
+// posture the last window with enough of them established.
 type remoteMatchWindow struct {
 	start   [remoteMatchBuckets]time.Time
 	matched [remoteMatchBuckets]int
 	missed  [remoteMatchBuckets]int
+	// unavailable: the latest window with remoteMatchMinSamples accepted
+	// requests or more had remoteMismatchShare of them unmatched. It
+	// stands while later windows hold fewer samples (an authentication
+	// fault stops accepted requests; the network path has not changed),
+	// and only a window with enough samples clears it (gpt-auth F6).
+	unavailable bool
 }
 
 func (w *remoteMatchWindow) note(now time.Time, matched bool) {
@@ -3064,8 +3132,9 @@ func (w *remoteMatchWindow) note(now time.Time, matched bool) {
 }
 
 // available reports whether the pod-IP signal is available at now: fewer
-// than remoteMatchMinSamples requests in the window, or fewer than
-// remoteMismatchShare of them unmatched.
+// than remoteMismatchShare of the window's requests unmatched, when it
+// holds remoteMatchMinSamples or more; otherwise the posture the last
+// such window established (available before any did).
 func (w *remoteMatchWindow) available(now time.Time) bool {
 	from := now.Truncate(remoteMatchBucket).Add(-(remoteMatchBuckets - 1) * remoteMatchBucket)
 	matched, missed := 0, 0
@@ -3077,7 +3146,10 @@ func (w *remoteMatchWindow) available(now time.Time) bool {
 		missed += w.missed[i]
 	}
 	total := matched + missed
-	return total < remoteMatchMinSamples || float64(missed) < remoteMismatchShare*float64(total)
+	if total >= remoteMatchMinSamples {
+		w.unavailable = float64(missed) >= remoteMismatchShare*float64(total)
+	}
+	return !w.unavailable
 }
 
 // legacyPossibleLocked is whether a pod of the group may still run a sidecar

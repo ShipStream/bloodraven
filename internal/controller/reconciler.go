@@ -37,9 +37,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
@@ -879,7 +881,15 @@ func (r *MysqlFailoverGroupReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		maxConcurrent = DefaultMaxConcurrentReconciles
 	}
 	InitPlannedFailoverMetrics()
+	// The aux signal sweeper evaluates the fence gate's signals of quiet
+	// groups between reconciles, and enqueues a group whose timing record
+	// needs a write.
+	sweeps := make(chan event.GenericEvent, 64)
+	if err := mgr.Add(&auxSignalSweeper{r: r, enqueue: sweeps}); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
+		WatchesRawSource(source.Channel(sweeps, &handler.EnqueueRequestForObject{})).
 		For(&v1beta1.MysqlFailoverGroup{}).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Owns(&appsv1.Deployment{}).

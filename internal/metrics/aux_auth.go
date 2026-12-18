@@ -67,18 +67,11 @@ var AuxPodIPSignalAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Help: "1 while the group's sidecar requests arrive from their pods' own IPs, 0 when they arrive through SNAT, a mesh or a proxy.",
 }, []string{"namespace", "name"})
 
-// SidecarOperatorReportRejectedTotal counts, in a sidecar, the operator's
-// answers that did not accept its report, by reason.
-var SidecarOperatorReportRejectedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
-	Name: "bloodraven_sidecar_operator_report_rejected_total",
-	Help: "Operator /active-site answers that did not accept this sidecar's report, by reason.",
-}, []string{"reason"})
-
 // registerAuxAuthMetrics registers the aux authentication metrics
 // (Register).
 func registerAuxAuthMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(AuxAuthTotal, AuxTokenReviewDurationSeconds, AuxAuthReady, AuxAuthProbeDurationSeconds,
-		FenceGateUnauthenticatedPods, AuxPodIPSignalAvailable, SidecarOperatorReportRejectedTotal)
+		FenceGateUnauthenticatedPods, AuxPodIPSignalAvailable)
 }
 
 // DeleteAuxAuthGroupMetrics deletes a deleted group's aux authentication
