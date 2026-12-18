@@ -27,7 +27,8 @@ const scheduleGoldenBeforeAttemptFaults = "38926dbd8978f7d657008ba00d5107da8608a
 func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 	h := sha256.New()
 	counts := map[OpKind]int{}
-	deaths, both, reordered, isolated := 0, 0, 0, 0
+	deaths, both, reordered, isolated, shorter := 0, 0, 0, 0, 0
+	cuts := map[HoldCut]int{}
 	for seed := uint64(1); seed <= 2000; seed++ {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
@@ -54,13 +55,20 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 					deaths++
 				}
 			case OpHoldClear:
-				short := op.N >= 0 && op.N <= 4 && op.Down == 0
-				long := op.Fenced && op.N >= 30 && op.N <= 79 && op.Down == op.N
+				short := op.N >= 0 && op.N <= 4 && op.Down == 0 && op.Cut == holdCutSite
+				// Review 4, opus verify F2: a long hold's cut is drawn
+				// apart from its stall (Down <= N), and is the whole site,
+				// the sidecar's path to the operator, or the sidecar.
+				long := op.Fenced && op.N >= 30 && op.N <= 79 && op.Down >= 1 && op.Down <= op.N && op.Cut < holdCuts
 				if op.At < tr.WarmupPolls || op.At >= early || op.K < 0 || op.K > 1 || !(short || long) || op.Site != "" {
 					t.Fatalf("seed %d: held clear outside its shape: %s", seed, op)
 				}
 				if long {
 					isolated++
+					cuts[op.Cut]++
+					if op.Down < op.N {
+						shorter++
+					}
 				}
 			case OpDelayAttemptStore:
 				if op.At < tr.WarmupPolls || op.At >= early || op.K < 0 || op.K > 2 || op.N < 1 || op.N > 6 || op.Site != "" {
@@ -80,9 +88,11 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 	if counts[OpDenyAttemptStore] < 560 || counts[OpDenyAttemptStore] > 760 || both < counts[OpDenyAttemptStore]/5 ||
 		counts[OpLoseClearAnswer] < 560 || counts[OpLoseClearAnswer] > 760 || deaths < counts[OpLoseClearAnswer]/4 ||
 		counts[OpHoldClear] < 400 || counts[OpHoldClear] > 600 || isolated < counts[OpHoldClear]/10 || isolated > counts[OpHoldClear]/4 ||
-		counts[OpDelayAttemptStore] < 400 || counts[OpDelayAttemptStore] > 600 || reordered < counts[OpDelayAttemptStore]/3 {
-		t.Fatalf("attempt faults over 2000 seeds: %v (%d denials of both stores, %d lost answers with a death, %d reordered delays, %d long held clears with an isolated site); want about one trial in three, three, four and four, and one held clear in six long",
-			counts, both, deaths, reordered, isolated)
+		counts[OpDelayAttemptStore] < 400 || counts[OpDelayAttemptStore] > 600 || reordered < counts[OpDelayAttemptStore]/3 ||
+		shorter < isolated/4 || shorter > isolated*3/4 ||
+		cuts[holdCutSite] < isolated/6 || cuts[holdCutSidecarOperator] < isolated/6 || cuts[holdCutSidecarStopped] < isolated/6 {
+		t.Fatalf("attempt faults over 2000 seeds: %v (%d denials of both stores, %d lost answers with a death, %d reordered delays, %d long held clears, %d cut shorter than the stall, cuts %v); want about one trial in three, three, four and four, one held clear in six long, half of those cut shorter, and a third of each cut",
+			counts, both, deaths, reordered, isolated, shorter, cuts)
 	}
 }
 
@@ -927,4 +937,135 @@ func TestCheckGrant_SamePollExternalWriteAfterTheGrant(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Review 4, codex verify F9: a held clear's cut holds link causes of its
+// own. An ordinary partition that heals while the isolation stands does
+// not reconnect the site, and the isolation's end does not heal an
+// ordinary partition that still stands, on the operator link, on both
+// directions of a pair link and on a one-way cut; the sidecar cuts stand
+// apart from a ghost's sidecar cut; heal-all ends them all.
+func TestIsolation_HoldsLinkCausesOfItsOwn(t *testing.T) {
+	setup := func(t *testing.T, cut HoldCut) *trialRunner {
+		r := handRunner(t, false)
+		r.trial.HealAt = 100
+		r.cluster.BeginPoll(10)
+		r.isolateSite("beta", Op{Kind: OpHoldClear, Down: 20, Cut: cut}) // polls 11 to 30
+		return r
+	}
+	opDown := func(r *trialRunner) bool {
+		r.cluster.mu.Lock()
+		defer r.cluster.mu.Unlock()
+		return r.cluster.opLinkDown["beta"]
+	}
+	pairDown := func(r *trialRunner) (bool, bool) {
+		return r.cluster.linkDown("alpha", "beta"), r.cluster.linkDown("beta", "alpha")
+	}
+	at := func(r *trialRunner, p int, ops ...Op) {
+		r.cluster.BeginPoll(p)
+		for _, op := range ops {
+			r.applyOp(op, p)
+		}
+		r.driveIsolations(p)
+	}
+	part := []Op{{Kind: OpPartOpSite, Site: "beta"}, {Kind: OpPartPair, Site: "alpha", Peer: "beta"}}
+	heal := []Op{{Kind: OpHealOpSite, Site: "beta"}, {Kind: OpHealPair, Site: "alpha", Peer: "beta"}}
+
+	t.Run("an ordinary heal inside the isolation", func(t *testing.T) {
+		r := setup(t, holdCutSite)
+		at(r, 11)
+		at(r, 15, part...)
+		at(r, 20, heal...)
+		if ab, ba := pairDown(r); !opDown(r) || !ab || !ba {
+			t.Fatalf("p020: operator link down %v, alpha→beta %v, beta→alpha %v: an ordinary heal ended the isolation", opDown(r), ab, ba)
+		}
+		at(r, 31)
+		if ab, ba := pairDown(r); opDown(r) || ab || ba {
+			t.Fatalf("p031: operator link down %v, alpha→beta %v, beta→alpha %v after both ended", opDown(r), ab, ba)
+		}
+	})
+	t.Run("the isolation ends inside an ordinary partition", func(t *testing.T) {
+		r := setup(t, holdCutSite)
+		at(r, 11)
+		at(r, 15, part...)
+		at(r, 31)
+		if ab, ba := pairDown(r); !opDown(r) || !ab || !ba {
+			t.Fatalf("p031: operator link down %v, alpha→beta %v, beta→alpha %v: the isolation's end healed an ordinary partition", opDown(r), ab, ba)
+		}
+		at(r, 35, heal...)
+		if ab, ba := pairDown(r); opDown(r) || ab || ba {
+			t.Fatalf("p035: operator link down %v, alpha→beta %v, beta→alpha %v after both ended", opDown(r), ab, ba)
+		}
+	})
+	t.Run("a one-way cut in both orders", func(t *testing.T) {
+		r := setup(t, holdCutSite)
+		at(r, 11)
+		at(r, 12, Op{Kind: OpPartOneWay, Site: "alpha", Peer: "beta"})
+		at(r, 13, Op{Kind: OpHealOneWay, Site: "alpha", Peer: "beta"})
+		if !r.cluster.linkDown("alpha", "beta") {
+			t.Fatal("p013: a one-way heal ended the isolation's cut of alpha→beta")
+		}
+		at(r, 25, Op{Kind: OpPartOneWay, Site: "alpha", Peer: "beta"})
+		at(r, 31)
+		if !r.cluster.linkDown("alpha", "beta") || r.cluster.linkDown("beta", "alpha") {
+			t.Fatalf("p031: alpha→beta %v (want the one-way cut to stand), beta→alpha %v (want healed)",
+				r.cluster.linkDown("alpha", "beta"), r.cluster.linkDown("beta", "alpha"))
+		}
+	})
+	t.Run("heal-all ends both", func(t *testing.T) {
+		r := setup(t, holdCutSite)
+		at(r, 11)
+		at(r, 15, part...)
+		r.healAll()
+		if ab, ba := pairDown(r); opDown(r) || ab || ba || len(r.isolations) != 0 {
+			t.Fatalf("after heal-all: operator link down %v, alpha→beta %v, beta→alpha %v, isolations %v", opDown(r), ab, ba, r.isolations)
+		}
+	})
+	t.Run("the sidecar's operator cut stands apart from a ghost's", func(t *testing.T) {
+		reach := func(r *trialRunner) bool { return (&simTransport{r: r, from: "beta"}).operatorReachable() }
+		for _, ghostFirst := range []bool{false, true} {
+			r := setup(t, holdCutSidecarOperator)
+			if ghostFirst {
+				r.setSidecarOperatorCut("beta", true)
+			}
+			at(r, 11)
+			if opDown(r) || reach(r) {
+				t.Fatalf("p011: operator link down %v (want up: only the sidecar is cut), sidecar reaches the operator %v", opDown(r), reach(r))
+			}
+			if !ghostFirst {
+				r.setSidecarOperatorCut("beta", true)
+			}
+			r.setSidecarOperatorCut("beta", false)
+			if reach(r) {
+				t.Fatalf("ghostFirst=%v: the ghost's heal ended the held clear's sidecar cut", ghostFirst)
+			}
+			r.setSidecarOperatorCut("beta", true)
+			at(r, 31)
+			if reach(r) {
+				t.Fatalf("ghostFirst=%v: the held clear's sidecar cut ended the ghost's", ghostFirst)
+			}
+			r.setSidecarOperatorCut("beta", false)
+			if !reach(r) {
+				t.Fatalf("ghostFirst=%v: the sidecar is still cut after both ended", ghostFirst)
+			}
+		}
+	})
+	t.Run("a stopped sidecar answers nothing and restarts as a new container", func(t *testing.T) {
+		r := setup(t, holdCutSidecarStopped)
+		ctx := context.Background()
+		before := r.sidecarFor("beta")
+		at(r, 11)
+		r.tickSidecars(ctx)
+		if r.sidecarFor("beta") != nil || (&simTransport{r: r, from: "alpha"}).peerReachable("beta") {
+			t.Fatal("p011: beta's stopped sidecar still runs or answers its peer")
+		}
+		if opDown(r) || r.cluster.linkDown("alpha", "beta") || r.cluster.SiteCrashed("beta") {
+			t.Fatal("p011: a stopped sidecar cut beta's MySQL off, or crashed it")
+		}
+		at(r, 31)
+		r.tickSidecars(ctx)
+		if sc := r.sidecarFor("beta"); sc == nil || sc == before || !(&simTransport{r: r, from: "alpha"}).peerReachable("beta") {
+			t.Fatal("p031: beta's sidecar did not start again as a new container")
+		}
+	})
 }

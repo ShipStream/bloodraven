@@ -253,7 +253,7 @@ type trialRunner struct {
 	recloneWait      *simRecloneWait
 	recloneTold      *controller.TopologyManager
 	pendingCrashDown int
-	// isolations are the whole-site cuts OpHoldClear with Down scheduled
+	// isolations are the cuts OpHoldClear with Down scheduled
 	// (driveIsolations).
 	isolations []siteIsolation
 
@@ -1193,10 +1193,11 @@ func (r *trialRunner) healAll() {
 		r.cluster.SetDrainStalled(s, false)
 		for _, o := range r.trial.SiteNames {
 			if s < o {
-				r.cluster.SetPairLink(s, o, false)
+				r.cluster.HealPairLink(s, o)
 			}
 		}
 	}
+	r.healIsolations() // the held clears' cuts (OpHoldClear with Down)
 	r.cluster.SetDNSDenied(false)
 	r.cluster.SetStatusDenied(false)
 	r.cluster.SetStateDenied(false)

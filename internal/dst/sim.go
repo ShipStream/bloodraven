@@ -302,11 +302,14 @@ type Cluster struct {
 	// opLinkDown is whether a site is cut off from the operator: the
 	// union of opLinkCauses, the independent faults that cut it (each heal
 	// releases only its own cause).
-	opLinkDown    map[string]bool
-	opLinkCauses  map[string]opLinkCause
-	dirLinkDown   map[string]bool // key: dirKey(from, to) — from cannot reach to
-	ambiguousMuts map[string]int  // site -> next N mutations apply-but-error
-	failMuts      map[string]int  // site -> next N mutations error-without-apply
+	opLinkDown   map[string]bool
+	opLinkCauses map[string]opLinkCause
+	// dirLinkDown is whether from cannot reach to (key: dirKey(from, to)):
+	// the union of dirLinkCauses, as opLinkDown is of opLinkCauses.
+	dirLinkDown   map[string]bool
+	dirLinkCauses map[string]dirLinkCause
+	ambiguousMuts map[string]int // site -> next N mutations apply-but-error
+	failMuts      map[string]int // site -> next N mutations error-without-apply
 	// FLUSH BINARY LOGS faults, counted apart from failMuts/ambiguousMuts so
 	// a flush never uses up a fault meant for a promotion statement.
 	// flushFail: the next N flushes fail without rotating. flushSlow: the
@@ -420,6 +423,7 @@ func NewCluster(specs []SiteSpec, baselineTxns int64) *Cluster {
 		opLinkDown:    make(map[string]bool),
 		opLinkCauses:  make(map[string]opLinkCause),
 		dirLinkDown:   make(map[string]bool),
+		dirLinkCauses: make(map[string]dirLinkCause),
 		ambiguousMuts: make(map[string]int),
 		failMuts:      make(map[string]int),
 		flushFail:     make(map[string]int),
@@ -787,6 +791,9 @@ const (
 	opLinkSilentWitness
 	// opLinkRotation: a K=1 OpSidecarRotation (OpSidecarRotationHeal).
 	opLinkRotation
+	// opLinkIsolation: a held clear's whole-site cut (OpHoldClear with
+	// Down, driveIsolations), released when the isolation ends.
+	opLinkIsolation
 )
 
 // SetOperatorLink cuts or heals a site's ordinary partition from the
@@ -840,9 +847,27 @@ func (c *Cluster) setOperatorLinkLocked(site string) {
 	}
 }
 
+// dirLinkCause is one independent fault that cuts a directed site-to-site
+// link, as opLinkCause is for the operator link: the link is down while any
+// cause holds, and each fault's end releases only its own cause, so an
+// ordinary partition's heal does not end a held clear's isolation, nor the
+// reverse (review 4, codex verify F9).
+type dirLinkCause uint8
+
+const (
+	// dirLinkPartition: OpPartPair/OpHealPair and OpPartOneWay/
+	// OpHealOneWay (one cause: a pair heal also heals a one-way cut of the
+	// pair, as it always did), and the tests' SetDirLink and SetPairLink.
+	dirLinkPartition dirLinkCause = 1 << iota
+	// dirLinkIsolation: a held clear's whole-site cut (OpHoldClear with
+	// Down, driveIsolations).
+	dirLinkIsolation
+)
+
 // SetDirLink cuts or heals the directed link from → to. "down" means
 // requests initiated at from cannot reach to (replica IO, sidecar peer
-// HTTP). The reverse direction is unchanged.
+// HTTP). The reverse direction is unchanged. Another cause that holds
+// keeps the link down.
 func (c *Cluster) SetDirLink(from, to string, down bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -853,10 +878,41 @@ func (c *Cluster) SetDirLink(from, to string, down bool) {
 // event, two map keys. Implemented as sugar over the directional primitive
 // so there is one mechanism rather than two.
 func (c *Cluster) SetPairLink(a, b string, down bool) {
+	c.SetPairLinkCause(a, b, dirLinkPartition, down)
+}
+
+// SetPairLinkCause sets or releases one cause of both directed cuts
+// between a and b. The pair events record the links' own transitions.
+func (c *Cluster) SetPairLinkCause(a, b string, cause dirLinkCause, down bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	changed := c.setDirLinkStateLocked(a, b, down)
-	changed = c.setDirLinkStateLocked(b, a, down) || changed
+	changed := c.setDirLinkCauseLocked(a, b, cause, down)
+	changed = c.setDirLinkCauseLocked(b, a, cause, down) || changed
+	c.pairEventLocked(a, b, changed, down)
+}
+
+// HealPairLink releases every cause of both directed cuts between a and b
+// (the trial's final heal).
+func (c *Cluster) HealPairLink(a, b string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dirLinkCauses[dirKey(a, b)] = 0
+	c.dirLinkCauses[dirKey(b, a)] = 0
+	changed := c.deriveDirLinkLocked(a, b)
+	changed = c.deriveDirLinkLocked(b, a) || changed
+	c.pairEventLocked(a, b, changed, false)
+}
+
+// DirLinkCauseHeld reports whether cause holds for the link from → to.
+func (c *Cluster) DirLinkCauseHeld(from, to string, cause dirLinkCause) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dirLinkCauses[dirKey(from, to)]&cause != 0
+}
+
+// pairEventLocked records a pair transition when either link changed.
+// Caller holds c.mu.
+func (c *Cluster) pairEventLocked(a, b string, changed, down bool) {
 	if !changed {
 		return
 	}
@@ -867,10 +923,10 @@ func (c *Cluster) SetPairLink(a, b string, down bool) {
 	}
 }
 
-// setDirLinkLocked updates one directed link and emits the one-way event.
-// Caller holds c.mu.
+// setDirLinkLocked updates one directed link's partition cause and emits
+// the one-way event. Caller holds c.mu.
 func (c *Cluster) setDirLinkLocked(from, to string, down bool) {
-	if !c.setDirLinkStateLocked(from, to, down) {
+	if !c.setDirLinkCauseLocked(from, to, dirLinkPartition, down) {
 		return
 	}
 	if down {
@@ -880,9 +936,23 @@ func (c *Cluster) setDirLinkLocked(from, to string, down bool) {
 	}
 }
 
-// setDirLinkStateLocked writes the map only. Caller holds c.mu.
-func (c *Cluster) setDirLinkStateLocked(from, to string, down bool) bool {
+// setDirLinkCauseLocked sets or releases cause on from → to and reports
+// whether the link itself changed. Caller holds c.mu.
+func (c *Cluster) setDirLinkCauseLocked(from, to string, cause dirLinkCause, down bool) bool {
 	k := dirKey(from, to)
+	if down {
+		c.dirLinkCauses[k] |= cause
+	} else {
+		c.dirLinkCauses[k] &^= cause
+	}
+	return c.deriveDirLinkLocked(from, to)
+}
+
+// deriveDirLinkLocked derives from → to from its causes and reports
+// whether it changed. Caller holds c.mu.
+func (c *Cluster) deriveDirLinkLocked(from, to string) bool {
+	k := dirKey(from, to)
+	down := c.dirLinkCauses[k] != 0
 	if c.dirLinkDown[k] == down {
 		return false
 	}
