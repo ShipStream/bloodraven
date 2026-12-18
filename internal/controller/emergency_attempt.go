@@ -181,7 +181,8 @@ type trackedAttempt struct {
 	local      bool
 	clearsSent bool
 	// committed: the attempt landed and is recorded in memory; the
-	// marker is removed with the durable record (flushFailoverState).
+	// marker is removed once a durable record holds it
+	// (writeFailoverRecord, noteDurableFailoverRecord).
 	committed bool
 	// committedSeq is the failover record number the commit took (0:
 	// none, or not committed). Once a durable copy of the record holds a
@@ -223,6 +224,23 @@ type trackedAttempt struct {
 	// returned: a removal waits for them, so it never runs before a write
 	// of the same attempt that could land after it.
 	writes sync.WaitGroup
+	// phaseWrites counts the intent and prepared writes among them: the
+	// retired marker's write waits for them (startRetireWrite), so every
+	// store a lower state of the id may have reached is known to it.
+	phaseWrites sync.WaitGroup
+	// mayHold are the stores a write of the attempt was sent to that
+	// neither acknowledged it nor refused it outright
+	// (attemptWriteRefused): the write may have landed, or land later, so
+	// the retired marker goes there too (fix round 3, integration F3).
+	mayHold map[AttemptStoreKind]bool
+	// retireW is the retired marker's write; a resolution that retires the
+	// attempt again while it runs waits for it instead of sending another.
+	retireW *attemptWrite
+	// flagStored is, per store, the Supersedable value of the prepared
+	// copy it acknowledged (or the restore read): persistAttemptFlag
+	// writes supersedable to every store that holds the prepared marker
+	// with another value.
+	flagStored map[AttemptStoreKind]bool
 	// touched is when this process last used the attempt (reuse window).
 	touched time.Time
 	// unresolvedReason is why its outcome is unproven, "" when it is not
@@ -239,6 +257,21 @@ type trackedAttempt struct {
 	// discarded, and the clone's new server_uuid supersedes the attempt
 	// (attemptRecloneExitLocked).
 	supersedable bool
+	// reached: the latest resolution reached the candidate and found the
+	// supersedable condition. The administrator's reclone exit opens only
+	// then (attemptRecloneExitLocked): supersedable alone survives polls
+	// that cannot reach the candidate, and a clone into a candidate that
+	// does not answer cannot start.
+	reached bool
+	// landedProven: the latest resolution proved the attempt landed (its
+	// candidate writable, or read-only past the watermark or with an
+	// unknown one, with its session ended and super_read_only confirmed
+	// ON) but did not record it, behind a newer unresolved attempt
+	// (landedBehind). Its candidate is then the one donor of the
+	// administrator's reclone exit of that newer attempt's candidate
+	// (fix round 3, codex F8): the newer attempt cannot resolve by itself,
+	// and this one is recorded only once it has.
+	landedProven bool
 }
 
 // snapshot returns the marker and its flags.
@@ -562,10 +595,16 @@ func (tm *TopologyManager) attemptHoldLocked() string {
 
 // attemptRecloneExitLocked reports whether the only thing holding the
 // group's topology decisions is unresolved attempts whose candidate is
-// site and that are supersedable: an administrator's reclone of site may
-// then run past the hold (checkReclone, claimBootstrap). Every other
-// remedy stays held, and so does an automatic or restore-queue reclone.
-// Callers hold tm.mu.
+// site and that are supersedable, as the latest resolution found on the
+// candidate itself (reached), beside older attempts to other candidates
+// that the latest resolution proved landed and that wait only for those
+// (landedProven): an administrator's reclone of site may then run past
+// the hold (checkReclone, claimBootstrap), from the newest landed one's
+// candidate when there is one (recloneExitDonor). The landed attempts
+// cannot be recorded while the newer one is unresolved, and the newer one
+// cannot resolve by itself, so without this the two hold each other for
+// good (fix round 3, codex F8). Every other remedy stays held, and so does
+// an automatic or restore-queue reclone. Callers hold tm.mu.
 func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
 	if site == "" || tm.attempt.restoreErr != nil {
 		return false
@@ -574,7 +613,7 @@ func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
 	for _, t := range tm.attempt.tracked {
 		t.mu.Lock()
 		pending := !t.ended && t.retirePending != ""
-		candidate, supersedable := t.a.Candidate.Site, t.supersedable
+		candidate, supersedable, landed := t.a.Candidate.Site, t.supersedable && t.reached, t.landedProven
 		t.mu.Unlock()
 		if pending {
 			return false
@@ -582,31 +621,70 @@ func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
 		if !t.possibleWriter() {
 			continue
 		}
-		if candidate != site || !supersedable {
+		switch {
+		case candidate == site && supersedable:
+			found = true
+		case candidate != site && landed:
+		default:
 			return false
 		}
-		found = true
 	}
 	return found
 }
 
-// attemptBlocksLift returns an attempt candidate other than target whose
-// outcome is unproven ("<unknown>" when the markers could not be read):
-// the re-assert lifts no other site beside it. A supersedable attempt
-// does not block the lift (DST seed 408074): its latest resolution found
-// the attempt's session ended and the candidate read-only under the
-// attempt's server_uuid, so no clear of the attempt can apply any more,
-// and what the candidate holds now is read by the re-assert like any
-// peer's (it must answer read-only on a pinned session and hold nothing
-// the target lacks). Only the candidate's past is open, and no lift
-// changes that: holding the lift for the administrator's reclone of the
-// candidate would leave the group without a primary until then. The
-// candidate itself stays held (attemptHold), and the next resolution
-// that cannot reach it, or finds its session listed again, makes the
-// attempt block the lift once more.
+// recloneExitLandedDonorLocked returns the candidate of the newest attempt
+// that attemptRecloneExitLocked admits as landed behind site's attempt
+// ("" none). Callers hold tm.mu.
+func (tm *TopologyManager) recloneExitLandedDonorLocked(site string) string {
+	var newest *EmergencyAttempt
+	for _, t := range tm.attempt.tracked {
+		if !t.possibleWriter() {
+			continue
+		}
+		t.mu.Lock()
+		a, landed := t.a, t.landedProven
+		t.mu.Unlock()
+		if !landed || a.Candidate.Site == site {
+			continue
+		}
+		if newest == nil || newerAttempt(a, *newest) {
+			newest = &a
+		}
+	}
+	if newest == nil {
+		return ""
+	}
+	return newest.Candidate.Site
+}
+
+// attemptBlocksLift returns the candidate of an attempt whose outcome is
+// unproven that keeps the re-assert from lifting target ("<unknown>" when
+// the markers could not be read): target itself when it is the candidate
+// of any such attempt, else another candidate whose attempt is not
+// supersedable. The re-assert never lifts an attempt's own candidate while
+// the attempt is unresolved, supersedable or not (fix round 3, opus F1):
+// the re-assert compares the candidate with the recorded watermark and its
+// peers, not with the attempt's watermark, so a candidate that restarted
+// on data older than the attempt's would be lifted although it lost
+// transactions the attempt may have taken, and the next resolution would
+// take that lift for the attempt's own landing. A supersedable attempt of
+// another candidate does not block the lift of target (DST seed 408074):
+// its latest resolution found the attempt's session ended and the
+// candidate read-only under the attempt's server_uuid, so no clear of the
+// attempt can apply any more, and what the candidate holds now is read by
+// the re-assert like any peer's (it must answer read-only on a pinned
+// session and hold nothing the target lacks). Only the candidate's past is
+// open, and no lift of another site changes that: holding the lift for
+// the administrator's reclone of the candidate would leave the group
+// without a primary until then. The candidate itself stays held
+// (attemptHold), and a resolution that finds evidence against the
+// supersedable condition makes the attempt block the lift once more.
 func (tm *TopologyManager) attemptBlocksLift(target string) string {
 	if tm.attemptsUnknown() {
 		return "<unknown>"
+	}
+	if tm.unresolvedAttemptCandidate(target) {
+		return target
 	}
 	for _, a := range tm.liveWriterAttempts() {
 		if a.Candidate.Site != target {
@@ -677,6 +755,12 @@ func (tm *TopologyManager) noteAttemptDurable(t *trackedAttempt, kind AttemptSto
 	}
 	if got, ok := t.durable[kind]; t.a.ID == a.ID && (!ok || attemptPhaseRank(a.Phase) >= attemptPhaseRank(got)) {
 		t.durable[kind] = a.Phase
+		if a.Phase == AttemptPhasePrepared {
+			if t.flagStored == nil {
+				t.flagStored = make(map[AttemptStoreKind]bool)
+			}
+			t.flagStored[kind] = a.Supersedable
+		}
 	}
 	t.mu.Unlock()
 	tm.logger.Info("emergency promotion attempt recorded",
@@ -694,8 +778,10 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 	w := &attemptWrite{start: tm.clock.Now(), done: make(chan struct{})}
 	store := tm.attempt.store
 	t.writes.Add(1)
+	t.phaseWrites.Add(1)
 	run := func() {
 		defer t.writes.Done()
+		defer t.phaseWrites.Done()
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
 		defer cancel()
 		errs := map[AttemptStoreKind]error{}
@@ -710,6 +796,7 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 		fail := func(kind AttemptStoreKind, err error) {
 			errs[kind] = err
 			metrics.FailoverAttemptMarkerWriteFailuresTotal.WithLabelValues(tm.cfg.Namespace, tm.cfg.Name, string(a.Phase), string(kind)).Inc()
+			tm.noteAttemptWriteUnknown(t, kind, err)
 		}
 		if tm.attemptIOInline() {
 			for _, kind := range attemptStoreKinds {
@@ -780,6 +867,157 @@ func (tm *TopologyManager) startAttemptWrite(ctx context.Context, t *trackedAtte
 	return w
 }
 
+// attemptWriteRefused reports whether a store refused a marker write
+// outright, so nothing of it can land later: an answer of the API server
+// that rejects the request (forbidden, invalid, not found, bad request)
+// or a refusal of the store's own list rule. Any other error (a timeout,
+// a connection lost, an admitted object that differs) leaves the write's
+// outcome unknown.
+func attemptWriteRefused(err error) bool {
+	return apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsNotFound(err) || apierrors.IsBadRequest(err) ||
+		errors.Is(err, errAttemptStoreFull) || errors.Is(err, errAttemptStoreConflict) || errors.Is(err, errFailoverGroupReplaced)
+}
+
+// noteAttemptWriteUnknown records that a write of t to kind failed with
+// err: one whose outcome is unknown may hold the marker (mayHold).
+func (tm *TopologyManager) noteAttemptWriteUnknown(t *trackedAttempt, kind AttemptStoreKind, err error) {
+	if attemptWriteRefused(err) {
+		return
+	}
+	t.mu.Lock()
+	if t.mayHold == nil {
+		t.mayHold = make(map[AttemptStoreKind]bool)
+	}
+	t.mayHold[kind] = true
+	t.mu.Unlock()
+}
+
+// startRetireWrite writes a, t's marker in phase retired, to every store
+// that holds t's marker or may (durable, mayHold), once every intent and
+// prepared write of t has returned. It completes when each of them
+// acknowledged it, and fails otherwise: a store that may still hold the
+// prepared marker beside a retired copy elsewhere would leave a later
+// process the prepared one alone once the retired copy is removed (fix
+// round 3, integration F3). A store that holds nothing of t is not
+// written, so a store that refused every write of t does not hold the
+// end. A retire write still running is returned instead of a new one.
+func (tm *TopologyManager) startRetireWrite(ctx context.Context, t *trackedAttempt, a EmergencyAttempt) *attemptWrite {
+	t.mu.Lock()
+	if w := t.retireW; w != nil {
+		select {
+		case <-w.done:
+		default:
+			t.mu.Unlock()
+			return w
+		}
+	}
+	w := &attemptWrite{start: tm.clock.Now(), done: make(chan struct{})}
+	t.retireW = w
+	t.mu.Unlock()
+	store := tm.attempt.store
+	t.writes.Add(1)
+	run := func() {
+		defer t.writes.Done()
+		t.phaseWrites.Wait()
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
+		defer cancel()
+		t.mu.Lock()
+		var kinds []AttemptStoreKind
+		for _, kind := range attemptStoreKinds {
+			if _, held := t.durable[kind]; held || t.mayHold[kind] {
+				kinds = append(kinds, kind)
+			}
+		}
+		t.mu.Unlock()
+		errs := map[AttemptStoreKind]error{}
+		for _, kind := range kinds {
+			if err := store.WriteAttempt(wctx, kind, a); err != nil {
+				errs[kind] = err
+				metrics.FailoverAttemptMarkerWriteFailuresTotal.WithLabelValues(tm.cfg.Namespace, tm.cfg.Name, string(a.Phase), string(kind)).Inc()
+				continue
+			}
+			tm.noteAttemptDurable(t, kind, a)
+			t.mu.Lock()
+			delete(t.mayHold, kind)
+			t.mu.Unlock()
+		}
+		if len(errs) > 0 {
+			w.err = attemptWriteErrors(errs)
+		}
+		close(w.done)
+	}
+	if tm.attemptIOInline() {
+		run()
+	} else {
+		tm.detachedWork.Add(1)
+		go func() {
+			defer tm.detachedWork.Done()
+			run()
+		}()
+	}
+	return w
+}
+
+// persistAttemptFlag writes t's supersedable flag to every store that
+// holds its prepared marker with another value, without waiting: the flag
+// in memory is what this process acts on, and the stored one is what a
+// restarted operator or a new leader starts from (RestoreAttempts). The
+// writes are phase writes (writes, phaseWrites), so a retired write and a
+// removal of the attempt wait for them, and a write that fails is sent
+// again after the next resolution. An attempt that has ended, was
+// committed or awaits its retired write is left alone.
+func (tm *TopologyManager) persistAttemptFlag(ctx context.Context, t *trackedAttempt) {
+	if tm.attempt.store == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.ended || t.committed || t.retirePending != "" || t.a.Phase != AttemptPhasePrepared {
+		t.mu.Unlock()
+		return
+	}
+	want := t.supersedable
+	var kinds []AttemptStoreKind
+	for _, kind := range attemptStoreKinds {
+		if t.durable[kind] == AttemptPhasePrepared && t.flagStored[kind] != want {
+			kinds = append(kinds, kind)
+		}
+	}
+	if len(kinds) == 0 {
+		t.mu.Unlock()
+		return
+	}
+	t.a.Supersedable = want
+	a := t.a
+	t.mu.Unlock()
+	store := tm.attempt.store
+	t.writes.Add(1)
+	t.phaseWrites.Add(1)
+	run := func() {
+		defer t.writes.Done()
+		defer t.phaseWrites.Done()
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
+		defer cancel()
+		for _, kind := range kinds {
+			if err := store.WriteAttempt(wctx, kind, a); err != nil {
+				tm.noteAttemptWriteUnknown(t, kind, err)
+				tm.logger.Warn("emergency promotion attempt: the marker's supersedable flag not stored; retried after the next resolution",
+					"attempt", a.ID, "store", string(kind), "supersedable", a.Supersedable, "error", err)
+				continue
+			}
+			tm.noteAttemptDurable(t, kind, a)
+		}
+	}
+	if tm.attemptIOInline() {
+		run()
+	} else {
+		tm.detachedWork.Add(1)
+		go func() {
+			defer tm.detachedWork.Done()
+			run()
+		}()
+	}
+}
+
 // attemptWriteErrors joins the stores' errors for the refusal.
 func attemptWriteErrors(errs map[AttemptStoreKind]error) error {
 	var parts []string
@@ -792,6 +1030,29 @@ func attemptWriteErrors(errs map[AttemptStoreKind]error) error {
 		return errors.New("no store acknowledged the marker")
 	}
 	return errors.New(strings.Join(parts, "; "))
+}
+
+// removalOrder returns the stores in the order t's marker is removed
+// from them, with the rank of the state each holds (-1: none known):
+// lower states first, so a retired copy is removed last and a removal
+// that fails part way never leaves a prepared copy without it (fix round
+// 3, integration F3).
+func (t *trackedAttempt) removalOrder() ([]AttemptStoreKind, []int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	kinds := append([]AttemptStoreKind(nil), attemptStoreKinds...)
+	rank := func(kind AttemptStoreKind) int {
+		if p, ok := t.durable[kind]; ok {
+			return attemptPhaseRank(p)
+		}
+		return -1
+	}
+	sort.SliceStable(kinds, func(i, j int) bool { return rank(kinds[i]) < rank(kinds[j]) })
+	ranks := make([]int, len(kinds))
+	for i, kind := range kinds {
+		ranks[i] = rank(kind)
+	}
+	return kinds, ranks
 }
 
 // deleteAttemptMarker removes t's marker from both stores, best effort,
@@ -824,13 +1085,25 @@ func (tm *TopologyManager) deleteAttemptMarker(ctx context.Context, t *trackedAt
 		a, _, _, _ := t.snapshot()
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failoverStateWriteTimeout)
 		defer cancel()
+		kinds, ranks := t.removalOrder()
 		ok := true
-		for _, kind := range attemptStoreKinds {
+		for i, kind := range kinds {
 			if err := store.DeleteAttempt(dctx, kind, a); err != nil {
 				ok = false
 				tm.logger.Warn("emergency promotion attempt marker not removed; retried by the next resolution",
 					"attempt", a.ID, "store", string(kind), "error", err)
+				if slices.ContainsFunc(ranks[i+1:], func(r int) bool { return r > ranks[i] }) {
+					// A later store holds a later state of the id (a retired
+					// copy beside the prepared one this store may still
+					// hold): it stays until this one is removed.
+					break
+				}
+				continue
 			}
+			t.mu.Lock()
+			delete(t.durable, kind)
+			delete(t.mayHold, kind)
+			t.mu.Unlock()
 		}
 		if ok {
 			tm.untrackAttempt(t)
@@ -1027,8 +1300,8 @@ func (tm *TopologyManager) settleAttemptAfterRefusal(ctx context.Context, run *e
 
 // retireAttempt makes the end of a prepared attempt durable before it is
 // ended in memory: a copy of its marker in phase retired, with outcome,
-// written like a phase (annotation, then ConfigMap) and awaited for
-// attemptWriteBound. An attempt whose phase-2 write never started needs
+// written to every store that holds the marker or may
+// (startRetireWrite) and awaited for attemptWriteBound. An attempt whose phase-2 write never started needs
 // none (its intent marker proves no clear), and neither does any other
 // outcome: stale and superseded are proven again by any later process,
 // and a landed one is recorded. On failure retirePending holds the group
@@ -1045,7 +1318,7 @@ func (tm *TopologyManager) retireAttempt(ctx context.Context, t *trackedAttempt,
 		return nil
 	}
 	a.Phase, a.Outcome = AttemptPhaseRetired, outcome
-	if err := tm.startAttemptWrite(ctx, t, a).await(ctx, tm.clock, attemptWriteBound); err != nil {
+	if err := tm.startRetireWrite(ctx, t, a).await(ctx, tm.clock, attemptWriteBound); err != nil {
 		t.mu.Lock()
 		t.retirePending = outcome
 		t.mu.Unlock()
@@ -1129,7 +1402,7 @@ func orNone(s string) string {
 // failover is counted once per attempt id; the pending promotion and the
 // holds start now (installAt), so a resolution long after the attempt
 // still gets the observation window every promotion gets. The marker is
-// removed in the patch that writes the durable record (flushFailoverState).
+// removed once a durable record holds it (writeFailoverRecord).
 // A commit the record refuses (an older event than the record this
 // process holds, durable or not) has no side effect at all: nothing names
 // the candidate, counts it or moves the cache to it, and the attempt ends
@@ -1249,31 +1522,16 @@ func (tm *TopologyManager) keepForRecordLocked(seq int64) int64 {
 	return seq
 }
 
-// committedAttemptFor returns the id of the committed attempt whose event
-// rec is, "" for none: the record write that removes its marker.
-func (tm *TopologyManager) committedAttemptFor(rec FailoverRecord) string {
-	for _, t := range tm.fenceHolder().trackedAttempts() {
-		a, _, _, committed := t.snapshot()
-		if committed && a.event().sameEvent(rec) {
-			return a.ID
-		}
-	}
-	return ""
-}
-
-// writeFailoverRecord writes rec through the recorder, removing the marker
-// of the committed attempt it records in the same patch when the recorder
-// can (M22). Once the record is durable, every committed attempt it
-// covers (its number or a lower one) has its markers removed and is
-// forgotten (noteDurableFailoverRecord).
+// writeFailoverRecord writes rec through the recorder. Once the record is
+// durable (the recorder checked that the object the API server admitted
+// holds it), every committed attempt it covers (its number or a lower
+// one) has its markers removed and is forgotten
+// (noteDurableFailoverRecord). The markers are removed only after that,
+// never in the record's own patch: a patch whose record admission strips
+// would otherwise remove the only durable copy of the attempt with it
+// (fix round 3, integration F7).
 func (tm *TopologyManager) writeFailoverRecord(ctx context.Context, rec FailoverRecord) error {
-	id := tm.committedAttemptFor(rec)
-	var err error
-	if c, ok := tm.failoverState.(AttemptClearingRecorder); ok && id != "" {
-		err = c.RecordFailoverStateClearingAttempt(ctx, rec, id)
-	} else {
-		err = tm.failoverState.RecordFailoverState(ctx, rec)
-	}
+	err := tm.failoverState.RecordFailoverState(ctx, rec)
 	if err != nil && !errors.Is(err, errFailoverWatermarkTooLarge) {
 		return err
 	}
@@ -1384,12 +1642,15 @@ func (tm *TopologyManager) RestoreAttempts(ctx context.Context) error {
 		for _, a := range as {
 			t := merged[a.ID]
 			if t == nil {
-				t = &trackedAttempt{a: a, durable: map[AttemptStoreKind]AttemptPhase{}}
+				t = &trackedAttempt{a: a, durable: map[AttemptStoreKind]AttemptPhase{}, flagStored: map[AttemptStoreKind]bool{}}
 				merged[a.ID] = t
 			} else if attemptStateNewer(a, t.a) {
 				t.a = a
 			}
 			t.durable[kind] = a.Phase
+			if a.Phase == AttemptPhasePrepared {
+				t.flagStored[kind] = a.Supersedable
+			}
 		}
 	}
 	now := tm.clock.Now()
@@ -1409,6 +1670,16 @@ func (tm *TopologyManager) RestoreAttempts(ctx context.Context) error {
 			t.ended, t.outcome = true, t.a.Outcome
 		}
 		if t.a.Phase == AttemptPhasePrepared {
+			// Supersedable only when every prepared copy says so: a copy
+			// without the flag (its write failed, or it was cleared) keeps
+			// the old primaries demoted until the first resolution decides.
+			t.supersedable = true
+			for kind, phase := range t.durable {
+				if phase == AttemptPhasePrepared && !t.flagStored[kind] {
+					t.supersedable = false
+				}
+			}
+			t.a.Supersedable = t.supersedable
 			t.unresolvedReason, t.unresolvedSince = "restored at operator start; not resolved yet", now
 			// The process that sent its clears gave up or lost its
 			// leadership before this one read the marker, and its clears
@@ -1549,6 +1820,7 @@ func (tm *TopologyManager) resolveEmergencyAttempts(ctx context.Context) bool {
 	newer := ""
 	for i := len(ts) - 1; i >= 0; i-- {
 		out := tm.resolveEmergencyAttemptBehind(ctx, ts[i], newer)
+		tm.persistAttemptFlag(ctx, ts[i])
 		if out == AttemptLanded {
 			changed = true
 			break
@@ -1639,7 +1911,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	}
 	site := tm.getSite(a.Candidate.Site)
 	if site == nil {
-		return tm.unresolved(t, a, "the candidate is not a site of the group any more")
+		return tm.unresolvedUnknown(t, a, "the candidate is not a site of the group any more")
 	}
 	// A candidate this poll's probe could not reach is not dialled again:
 	// its safety timeout would delay every decision of the poll.
@@ -1647,7 +1919,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	probeFailed := site.probeFailed
 	tm.mu.RUnlock()
 	if probeFailed {
-		return tm.unresolved(t, a, "the candidate is unreachable (this poll's probe failed)")
+		return tm.unresolvedUnknown(t, a, "the candidate is unreachable (this poll's probe failed)")
 	}
 	// Step 2: identify the candidate on a fresh pinned session.
 	var sess mysql.Session
@@ -1656,7 +1928,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 		sess, err = site.mysql.PinSession(c)
 		return err
 	}); err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the candidate is unreachable: %v", err))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate is unreachable: %v", err))
 	}
 	defer func() { _ = sess.Close() }()
 	cur, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (mysql.SessionIdentity, error) {
@@ -1671,7 +1943,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 		return id, err
 	})
 	if err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the candidate's identity could not be read: %v", err))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's identity could not be read: %v", err))
 	}
 	// Step 3: a clone replaced the data; nothing that landed survives.
 	if a.Candidate.ServerUUID != "" && cur.ServerUUID != "" && !strings.EqualFold(a.Candidate.ServerUUID, cur.ServerUUID) {
@@ -1683,56 +1955,76 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	if a.Candidate.ConnID != 0 && !differentBoot && a.Candidate.ConnID != cur.ConnectionID {
 		listed, err = tm.killAttemptSession(ctx, sess, a.Candidate.ConnID)
 		if err != nil {
-			return tm.unresolved(t, a, fmt.Sprintf("the attempt's session %d could not be ended: %v", a.Candidate.ConnID, err))
+			why := fmt.Sprintf("the attempt's session %d could not be ended: %v", a.Candidate.ConnID, err)
+			if listed {
+				// Listed: the session lives, which is evidence against the
+				// supersedable condition.
+				return tm.unresolved(t, a, why)
+			}
+			return tm.unresolvedUnknown(t, a, why)
 		}
 	}
 	// Step 5: the flags and the set, on this session.
 	id, err := probeSessionIdentity(ctx, sess)
 	if err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the candidate's flags could not be read: %v", err))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's flags could not be read: %v", err))
 	}
 	if !id.probe.ReadOnly {
-		return tm.landedBehind(ctx, t, a, newer, "the candidate is writable")
+		return tm.landedBehind(ctx, t, a, newer, "the candidate is writable", nil)
+	}
+	// fence raises super_read_only on a candidate that reads read-only
+	// without it (a partial clear) before an outcome that leaves it
+	// read-only and alone holds the attempt (supersedable, landedProven).
+	fence := func() error {
+		if !id.sroKnown || id.probe.SuperReadOnly {
+			return nil
+		}
+		return tm.raiseSuperReadOnlyOn(ctx, sess)
+	}
+	// data is unresolvedData once the candidate is fenced.
+	data := func(reason string) AttemptOutcome {
+		if err := fence(); err != nil {
+			return tm.unresolved(t, a, fmt.Sprintf("%s, and the candidate reads super_read_only=0 and could not be fenced again: %v", reason, err))
+		}
+		return tm.unresolvedData(t, a, reason)
 	}
 	if listed {
 		return tm.unresolved(t, a, fmt.Sprintf("the attempt's session %d is still listed after KILL", a.Candidate.ConnID))
 	}
 	watermark, known, err := tm.attemptWatermark(ctx, a)
 	if err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the attempt's watermark could not be read: %v", err))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the attempt's watermark could not be read: %v", err))
 	}
 	if !known {
 		// Read-only, watermark unknown: recorded as landed with an empty
 		// watermark, as the promotion itself does when its GTID read fails.
-		return tm.landedBehind(ctx, t, a, newer, "the candidate is read-only and the attempt's watermark is unknown")
+		return tm.landedBehind(ctx, t, a, newer, "the candidate is read-only and the attempt's watermark is unknown", fence)
 	}
 	raw, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (string, error) { return sess.GetGtidExecuted(c) })
 	if err != nil {
-		return tm.unresolved(t, a, fmt.Sprintf("the candidate's GTID set could not be read: %v", err))
+		return tm.unresolvedUnknown(t, a, fmt.Sprintf("the candidate's GTID set could not be read: %v", err))
 	}
 	have, err := mysql.ParseGTIDSet(raw)
 	if err != nil {
-		return tm.unresolvedData(t, a, fmt.Sprintf("the candidate's GTID set does not parse: %v", err))
+		return data(fmt.Sprintf("the candidate's GTID set does not parse: %v", err))
 	}
 	want, err := mysql.ParseGTIDSet(watermark)
 	if err != nil {
-		return tm.unresolvedData(t, a, fmt.Sprintf("the attempt's watermark does not parse: %v", err))
+		return data(fmt.Sprintf("the attempt's watermark does not parse: %v", err))
 	}
 	switch {
 	case have.Contains(want) && want.Contains(have):
-		if id.sroKnown && !id.probe.SuperReadOnly {
-			// A partial clear: raise super_read_only again before the
-			// attempt counts as not landed.
-			if err := tm.raiseSuperReadOnlyOn(ctx, sess); err != nil {
-				return tm.unresolved(t, a, fmt.Sprintf("the candidate reads super_read_only=0 and could not be fenced again: %v", err))
-			}
+		// A partial clear: raise super_read_only again before the
+		// attempt counts as not landed.
+		if err := fence(); err != nil {
+			return tm.unresolved(t, a, fmt.Sprintf("the candidate reads super_read_only=0 and could not be fenced again: %v", err))
 		}
 		return tm.notLanded(ctx, t, a)
 	case have.Contains(want):
-		return tm.landedBehind(ctx, t, a, newer, "the candidate holds transactions past the watermark: it took writes and was fenced again")
+		return tm.landedBehind(ctx, t, a, newer, "the candidate holds transactions past the watermark: it took writes and was fenced again", fence)
 	default:
 		tm.diverged(t, a, raw, watermark)
-		return tm.unresolvedData(t, a, attemptDivergedReason)
+		return data(attemptDivergedReason)
 	}
 }
 
@@ -1912,12 +2204,25 @@ func (tm *TopologyManager) notLanded(ctx context.Context, t *trackedAttempt, a E
 }
 
 // landedBehind is landed, unless an unresolved newer attempt (newer, ""
-// none) holds the record: then t stays unresolved.
-func (tm *TopologyManager) landedBehind(ctx context.Context, t *trackedAttempt, a EmergencyAttempt, newer, why string) AttemptOutcome {
-	if newer != "" {
-		return tm.unresolved(t, a, fmt.Sprintf("%s, but the newer emergency promotion attempt %s is unresolved: this one is recorded only once that one resolves", why, newer))
+// none) holds the record: then t stays unresolved, and is landedProven
+// once fence (nil for a writable candidate) confirms the read-only
+// candidate's super_read_only ON: the newer attempt's candidate may then
+// be recloned from it (attemptRecloneExitLocked, fix round 3, codex F8).
+func (tm *TopologyManager) landedBehind(ctx context.Context, t *trackedAttempt, a EmergencyAttempt, newer, why string, fence func() error) AttemptOutcome {
+	if newer == "" {
+		return tm.landed(ctx, t, a, why)
 	}
-	return tm.landed(ctx, t, a, why)
+	why = fmt.Sprintf("%s, but the newer emergency promotion attempt %s is unresolved: this one is recorded only once that one resolves", why, newer)
+	if fence != nil {
+		if err := fence(); err != nil {
+			return tm.unresolved(t, a, fmt.Sprintf("%s; the candidate reads super_read_only=0 and could not be fenced again: %v", why, err))
+		}
+	}
+	out := tm.unresolved(t, a, why)
+	t.mu.Lock()
+	t.landedProven = true
+	t.mu.Unlock()
+	return out
 }
 
 // landed commits the attempt (§2.4 step 6). A watermark it cannot read
@@ -1957,8 +2262,31 @@ func (tm *TopologyManager) resolvedSignal(a EmergencyAttempt, outcome AttemptOut
 	}
 }
 
-// unresolved keeps t's marker: its candidate stays a possible writer.
+// unresolved keeps t's marker: its candidate stays a possible writer. It
+// is for a resolution that found evidence against the supersedable
+// condition (the attempt's session listed, the candidate writable or
+// holding more than the watermark, an outcome proven but not written
+// down): the attempt is no longer supersedable. A resolution that learnt
+// nothing (the candidate unreachable, a read that failed) is
+// unresolvedUnknown.
 func (tm *TopologyManager) unresolved(t *trackedAttempt, a EmergencyAttempt, reason string) AttemptOutcome {
+	t.mu.Lock()
+	t.supersedable = false
+	t.mu.Unlock()
+	return tm.unresolvedUnknown(t, a, reason)
+}
+
+// unresolvedUnknown is unresolved for a resolution that learnt nothing
+// about the candidate: the supersedable condition an earlier resolution
+// proved stands (fix round 3, opus F3). It was proven on the candidate's
+// own server: the attempt's session ended and the server read-only under
+// the attempt's server_uuid. Nothing but an operator decision makes that
+// server writable again (a restart boots read-only, and its sidecar's
+// safety net fences it), and the operator makes none while the attempt is
+// unresolved, so a poll that cannot reach it (an ordinary blip, or the
+// restart that installs the reclone exit's clone) does not demote the
+// primary the re-assert lifted beside it.
+func (tm *TopologyManager) unresolvedUnknown(t *trackedAttempt, a EmergencyAttempt, reason string) AttemptOutcome {
 	now := tm.clock.Now()
 	t.mu.Lock()
 	changed := t.unresolvedReason != reason
@@ -1966,7 +2294,7 @@ func (tm *TopologyManager) unresolved(t *trackedAttempt, a EmergencyAttempt, rea
 		t.unresolvedSince = now
 	}
 	t.unresolvedReason = reason
-	t.supersedable = false
+	t.reached, t.landedProven = false, false
 	t.mu.Unlock()
 	if changed {
 		tm.logger.Warn("emergency promotion attempt unresolved",
@@ -1996,9 +2324,12 @@ func (tm *TopologyManager) unresolved(t *trackedAttempt, a EmergencyAttempt, rea
 // settle it. An administrator's reclone of the candidate supersedes it
 // (supersedable).
 func (tm *TopologyManager) unresolvedData(t *trackedAttempt, a EmergencyAttempt, reason string) AttemptOutcome {
-	out := tm.unresolved(t, a, reason)
 	t.mu.Lock()
 	t.supersedable = true
+	t.mu.Unlock()
+	out := tm.unresolvedUnknown(t, a, reason)
+	t.mu.Lock()
+	t.reached = true
 	t.mu.Unlock()
 	return out
 }

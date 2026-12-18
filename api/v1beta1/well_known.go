@@ -931,9 +931,15 @@ const (
 
 	// FailoverGroupUIDLabel is the group's metadata.uid. Snapshots have no
 	// owner reference, so it scopes every listing to one group
-	// incarnation. Same key as BackupJobFailoverGroupUIDAnnotation.
+	// incarnation. Same key as BackupJobFailoverGroupUIDAnnotation. On a
+	// MySQL site pod it names the incarnation the pod was rendered for:
+	// the operator accepts a sidecar's authenticated /active-site report
+	// only from a pod labelled with the UID of the group it answers for,
+	// so a pod of a group deleted and recreated under the same name never
+	// proves for the new one. It is not part of the Deployment selector.
 	//
-	// On: archive key and dump key snapshot Secrets.
+	// On: archive key and dump key snapshot Secrets; MySQL site pods (the
+	// pod template; spec.podLabels cannot set it).
 	// Writer: operator; doctor support-bundle.sh selects on it.
 	// Value: the group's metadata.uid.
 	// Stability: Internal (may change).
