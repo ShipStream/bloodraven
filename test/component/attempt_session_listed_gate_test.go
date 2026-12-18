@@ -76,6 +76,169 @@ func replicaSidecarAsks(tm *controller.TopologyManager, site, pod string) sideca
 	})
 }
 
+// [fix round 5, opus F1] Three sites. Leader A's emergency promotion of a
+// replica (X) has its read_only clear evaluated by the server in time, and
+// the statement stalls on a lock that does not free. A dies; X's mysqld
+// stays reachable, but X's sidecar does not run (crash looping), so
+// nothing on X ends the session. Leader B restores the marker, KILLs the
+// session and finds it still listed, and demotes X past the bound; no
+// sidecar acts on the demotion. Once the cooldown passes B decides a
+// failover to the other replica (Y), which demotes X too. Every time bound
+// the fence gate has for X (its lease with Y's sidecar as witness) assumes
+// a sidecar that ends the session; B has just read it alive, so the gate
+// proves X only by a pod proof, and Y is granted nothing while the session
+// is listed. Before the fix Y was granted writes on X's lease bound, and
+// the stalled clear, once it installed, made X a second writer.
+func TestEmergencyAttempt_ListedSessionHoldsTheFailoverElsewhere(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	pods := map[string]string{"dc1": "mysql-lion-dc1-a", "dc2": "mysql-lion-dc2-a", "dc3": "mysql-lion-dc3-a"}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: pods["dc1"]}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: pods["dc2"]}, attemptUUIDdc2)
+	dc3 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: pods["dc3"]},
+		"33333333-3333-3333-3333-333333333333")
+	servers := map[string]*attemptMySQL{"dc1": dc1, "dc2": dc2, "dc3": dc3}
+	for _, m := range servers {
+		m.now = clk.Now
+	}
+	ctx := context.Background()
+	const cooldown = 30 * time.Second
+
+	a := gatedAttemptProcess(t, "leader-a", clk, store, rec, cooldown, dc1, dc2, dc3)
+	// Every sidecar runs and reports.
+	for i := 0; i < 3; i++ {
+		for _, s := range []string{"dc2", "dc3"} {
+			replicaSidecarAsks(a, s, pods[s])
+		}
+		a.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	if got := a.Status().ActiveSite; got != "dc1" {
+		t.Fatalf("setup: active site %q, want dc1", got)
+	}
+	for _, s := range []string{"dc2", "dc3"} {
+		servers[s].mu.Lock()
+		servers[s].holdRO, servers[s].evaluate = true, true
+		servers[s].mu.Unlock()
+	}
+	dc1.setError(errDown)
+
+	// A fails over: its gate waits for dc1's lease with the replicas'
+	// sidecars as witnesses, then it promotes one of them, whose read_only
+	// clear the server evaluates and stalls on.
+	var mu sync.Mutex
+	stop := false
+	aDone := make(chan struct{})
+	go func() {
+		defer close(aDone)
+		for i := 0; i < 400; i++ {
+			mu.Lock()
+			s := stop
+			mu.Unlock()
+			if s {
+				return
+			}
+			for _, site := range []string{"dc2", "dc3"} {
+				replicaSidecarAsks(a, site, pods[site])
+			}
+			a.Poll(ctx)
+			clk.Advance(time.Second)
+		}
+	}()
+	var heldID uint64
+	var x *attemptMySQL
+	select {
+	case heldID = <-dc2.held:
+		x = dc2
+	case heldID = <-dc3.held:
+		x = dc3
+	case <-aDone:
+		t.Fatal("setup: A never promoted a replica")
+	}
+	mu.Lock()
+	stop = true // A dies: it polls no more
+	mu.Unlock()
+	t.Cleanup(func() {
+		for _, m := range []*attemptMySQL{dc2, dc3} {
+			select {
+			case <-m.release:
+			default:
+				close(m.release)
+			}
+		}
+		<-aDone
+	})
+	xSite, ySite := "dc2", "dc3"
+	if x == dc3 {
+		xSite, ySite = "dc3", "dc2"
+	}
+	y := servers[ySite]
+	for _, m := range []*attemptMySQL{dc2, dc3} {
+		m.mu.Lock()
+		m.holdRO, m.evaluate = false, false
+		m.mu.Unlock()
+	}
+	if !x.isReadOnly() || x.isSuperReadOnly() {
+		t.Fatal("setup: the candidate is not at read_only=1, super_read_only=0 with its read_only clear held")
+	}
+	// Y's applier catches up on the relay log it had received: Y is now
+	// the freshest replica, so a failover picks it (the picker would pick
+	// X again otherwise, which an unresolved attempt refuses).
+	y.mockMySQL.mu.Lock()
+	y.mockMySQL.gtidExecuted = "uuid1:1-11"
+	y.mockMySQL.mu.Unlock()
+
+	// B restores the marker. X's mysqld answers, its sidecar does not run;
+	// Y's sidecar runs and reports.
+	b := gatedAttemptProcess(t, "leader-b", clk, store, rec, cooldown, dc1, dc2, dc3)
+	b.SetKillWaitSleepForSim(func(_ context.Context, d time.Duration) error {
+		clk.Advance(d)
+		return nil
+	})
+	demotesX := false
+	for i := 0; i < 240; i++ {
+		replicaSidecarAsks(b, ySite, pods[ySite])
+		b.Poll(ctx)
+		if ans, _ := b.AnswerActiveSite(nil); !demotesX {
+			_, demotesX = ans.DemotionOf(xSite)
+		}
+		if !y.isReadOnly() {
+			t.Fatalf("B granted %s writes at poll %d while the attempt's session on %s is listed after KILL (its sidecar never ended it)", ySite, i, xSite)
+		}
+		clk.Advance(time.Second)
+	}
+	x.mu.Lock()
+	stillListed := x.listed[heldID]
+	x.mu.Unlock()
+	if !stillListed {
+		t.Fatal("setup: the evaluated statement's session left the process list")
+	}
+	if !demotesX {
+		t.Fatalf("setup: B never demoted %s although its session stayed listed after KILL", xSite)
+	}
+	if rec.last().LastFailoverTarget != "" {
+		t.Fatalf("B recorded a failover while the attempt's session was listed: %+v", rec.last())
+	}
+
+	// X's sidecar runs again and kills mysqld (the session outlives its
+	// end): the restart drops the statement. The attempt resolves, and
+	// the group gets one writer.
+	x.restart()
+	for i := 0; i < 120 && y.isReadOnly() && x.isReadOnly(); i++ {
+		replicaSidecarAsks(b, ySite, pods[ySite])
+		replicaSidecarAsks(b, xSite, pods[xSite])
+		b.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	if x.readOnlyClearedBy(heldID) {
+		t.Fatal("A's evaluated read_only clear applied after the restart")
+	}
+	if x.isReadOnly() == y.isReadOnly() {
+		t.Fatalf("after the restart %s read_only=%v and %s read_only=%v: want exactly one writer", xSite, x.isReadOnly(), ySite, y.isReadOnly())
+	}
+}
+
 // candidateSidecarDB is the candidate's MySQL as its sidecar sees it
 // (sidecar.Fencer and sidecar.PromotionSessionEnder): its flags, and the
 // promotion sessions its end KILLs. A session whose evaluated clear

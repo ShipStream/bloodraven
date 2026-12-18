@@ -21,9 +21,20 @@ import (
 // unresolved, and its candidate a possible writer, for as long as the
 // stall lasts. Nothing else ends it: the candidate's sidecar is in
 // contact with the operator and not demoted, so it starts no fence
-// episode, and no failover elsewhere is made while the attempt holds the
-// group. The group has no primary until the server finishes the stall on
-// its own, which a wedged server may never do.
+// episode. In a group of two sites no failover elsewhere can be made (the
+// old primary is down, the candidate the only other site), so the group
+// has no primary until the server finishes the stall on its own, which a
+// wedged server may never do. With three sites or more a failover to
+// another site can be decided once the cooldown passes: it demotes the
+// candidate first (old_primary_set.go), and its fence gate proves the
+// candidate fenced only by a pod proof while this state stands (the
+// sessions ended by its sidecar under that demotion, or mysqld stopped;
+// attemptSessionsEndedByLocked, fix round 5): every time bound (the
+// lease, no pod heard, the legacy deadline) assumes a sidecar that ends
+// the session, and the operator has just read the session alive. A
+// candidate whose sidecar does not run (crash looping, cut off) therefore
+// holds that failover until the sidecar runs again, the stall ends, or a
+// restart of mysqld ends the session.
 //
 // So once the session has stayed listed after a KILL for longer than a
 // sidecar would wait for it before killing mysqld (attemptSessionStuckBound),
@@ -164,4 +175,34 @@ func (tm *TopologyManager) settleAttemptHolds() {
 			h.endHoldLocked(site, attemptHoldEndedReason)
 		}
 	}
+}
+
+// attemptSessionsListed returns, by candidate site, whether the latest
+// resolution that read the candidate of an attempt whose outcome is
+// unproven found the attempt's session still listed after its KILL, on
+// the boot the attempt ran on (sessionListedSince), nil when none did.
+// The fence gate proves such a candidate only by a pod proof
+// (attemptSessionsEndedByLocked): the operator's own evidence says a
+// clear the server evaluated in time may still install, whatever time
+// has passed, and whether or not the candidate's sidecar runs to end it
+// (fix round 5, opus F1). The state is this process's: a new leader
+// learns it from its own first resolution that reaches the candidate.
+func (tm *TopologyManager) attemptSessionsListed() map[string]bool {
+	var out map[string]bool
+	for _, t := range tm.trackedAttempts() {
+		if !t.possibleWriter() {
+			continue
+		}
+		t.mu.Lock()
+		site, listed := t.a.Candidate.Site, !t.sessionListedSince.IsZero()
+		t.mu.Unlock()
+		if !listed {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[site] = true
+	}
+	return out
 }
