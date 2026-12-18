@@ -649,6 +649,11 @@ type heldClear struct {
 	// then (killed).
 	evaluated bool
 	killed    bool
+	// ownHistory is an evaluated read_only clear's PromotedWithoutOwnTransactions
+	// verdict, taken when the server evaluated it (ownHistoryViolationLocked):
+	// the grant was decided then, on what the operator could know then, and
+	// only installs at release. "" when it was sound.
+	ownHistory string
 }
 
 func (a *attemptSim) arm(op Op) {
@@ -812,10 +817,14 @@ func (c *Cluster) holdClear(m *simChecker, connID uint64, kind EventKind, delay 
 	// A guarded clear that reaches the server past its deadline evaluates
 	// to the flag's own value: there is nothing to install.
 	evaluated = evaluated && (deadline <= 0 || c.serverMicrosLocked() < deadline)
-	c.attempt.held[m.s.name] = &heldClear{
+	h := &heldClear{
 		site: m.s.name, incarnation: m.s.incarnation, connID: connID, kind: kind, releaseAt: c.poll + 1 + delay,
 		issuedSeq: c.seq, issuedEvidence: maps.Clone(c.writableEvidence), deadline: deadline, evaluated: evaluated,
 	}
+	if evaluated && kind == EvSetRO {
+		h.ownHistory = c.ownHistoryViolationLocked(m.s, !m.s.readOnly)
+	}
+	c.attempt.held[m.s.name] = h
 	detail := fmt.Sprintf("%s conn=%d", kind, connID)
 	if evaluated {
 		detail += " evaluated"
@@ -872,7 +881,13 @@ func (c *Cluster) releaseHeldClear(site string) {
 	case EvSetSuperRO:
 		s.superReadOnly = false
 	case EvSetRO:
-		c.checkOwnHistoryAtGrantLocked(s, !s.readOnly)
+		if h.evaluated {
+			if h.ownHistory != "" {
+				c.violate("PromotedWithoutOwnTransactions", h.ownHistory)
+			}
+		} else {
+			c.checkOwnHistoryAtGrantLocked(s, !s.readOnly)
+		}
 		c.noteGrantLocked(s, EvSetRO, ActorTM, !s.readOnly)
 		s.readOnly = false
 		s.superReadOnly = false

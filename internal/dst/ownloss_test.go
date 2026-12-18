@@ -186,6 +186,52 @@ func TestModel_PromotedWithoutOwnTransactions(t *testing.T) {
 			t.Fatal("a promotion without evidence was judged")
 		}
 	})
+	// DST seed 79265: a read_only clear the server evaluated while no
+	// holder answered installs later, after the holder is back. The grant
+	// was decided when the server evaluated it, on what the operator could
+	// know then (the KILL that followed cannot stop it): it is judged then.
+	t.Run("quiet: an evaluated clear installs after the holder answers again", func(t *testing.T) {
+		c, _, _ := lossyRejoin(t)
+		c.Crash("beta")
+		alpha := c.NewChecker("alpha").(*simChecker)
+		if !c.holdClear(alpha, 1, EvSetRO, 0, 0, true) {
+			t.Fatal("the clear was not held")
+		}
+		c.Recover("beta", true, false)
+		c.releaseHeldClear("alpha")
+		if c.NewChecker("alpha").(*simChecker).s.readOnly {
+			t.Fatal("setup: the evaluated clear did not install")
+		}
+		if fired(c) {
+			t.Fatal("an evaluated clear was judged on what the holder answered after the server evaluated it")
+		}
+	})
+	t.Run("fires: an evaluated clear the holder answered before", func(t *testing.T) {
+		c, _, _ := lossyRejoin(t)
+		c.RogueFence("beta")
+		alpha := c.NewChecker("alpha").(*simChecker)
+		if !c.holdClear(alpha, 1, EvSetRO, 0, 0, true) {
+			t.Fatal("the clear was not held")
+		}
+		c.Crash("beta")
+		c.releaseHeldClear("alpha")
+		if !fired(c) {
+			t.Fatal("no violation for a clear evaluated beside a readable holder")
+		}
+	})
+	t.Run("fires: a held clear the server had not evaluated", func(t *testing.T) {
+		c, _, _ := lossyRejoin(t)
+		c.Crash("beta")
+		alpha := c.NewChecker("alpha").(*simChecker)
+		if !c.holdClear(alpha, 1, EvSetRO, 0, 0, false) {
+			t.Fatal("the clear was not held")
+		}
+		c.Recover("beta", true, false)
+		c.releaseHeldClear("alpha")
+		if !fired(c) {
+			t.Fatal("no violation for a clear the server ran beside a readable holder")
+		}
+	})
 	t.Run("quiet: the site was writable already", func(t *testing.T) {
 		c, _, _ := lossyRejoin(t)
 		c.RogueFence("beta")
