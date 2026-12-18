@@ -2327,10 +2327,10 @@ kubectl -n <operator-ns> logs deploy/bloodraven | grep 'aux authentication' | ta
 
 **By reason**
 - `no-token`, `malformed`: the sidecar sent no usable token. Check that the pod has the `bloodraven-aux-token` projected volume and that the sidecar container mounts it (a pod of a template from before authenticated reports sets `legacyPossible` instead; let its rollout finish). A proxy or mesh in `spec.sidecar.operatorEndpoint` that strips the `Authorization` header does the same: exempt the operator's port 8082 from it.
-- `wrong-audience`, `invalid`: the token is not one the cluster issued for `bloodraven-aux` (a hand-made token, a token of another cluster, or the API server's service account issuer changed). Restart the pod only after checking the issuer.
+- `wrong-audience`, `invalid`: the token is not one the cluster issued for `bloodraven-aux` (a hand-made token, a token of another cluster, or the API server's service account issuer changed). Restart the pod only after checking the issuer. An `invalid` with a `reviewError` in the operator's `aux report rejected` line carries the TokenReview's own error: a bad signature, an expired or invalidated token is a credential problem; an authenticator that could not finish (a webhook timeout, a lookup error) is transient, is not cached, and the next request is reviewed again.
 - `pod-mismatch`, `site-mismatch`: a valid token of another pod or site. Either something replays tokens (treat as a security incident: find the client in the operator's `aux report rejected` lines) or a proxy merges requests. Never "fix" it by relabelling pods.
 - `unverifiable`: the TokenReview failed, timed out (1s), or the pod is not listed yet. Transient right after a pod starts; persistent together with `aux authentication unavailable` means the operator lost the `create tokenreviews` grant (restore the chart's ClusterRole) or cannot reach the API server.
-- `rate-limited`: more requests than the review budget (pod IPs of the group have a reserved lane). Look for a flood from outside the group.
+- `rate-limited`: more requests than the review budget. Each listed pod has its own allowance for tokens whose claims name it by UID, so a pod's own sidecar is rate-limited only by a client that names its pod UID (it read the group's pods from the API): find the client in the `aux report rejected` lines. Otherwise look for a flood from outside the group.
 
 **Effects to expect**
 - With warm caches (tokens reviewed within the last hour) an authentication outage changes nothing.

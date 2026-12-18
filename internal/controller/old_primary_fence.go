@@ -3104,11 +3104,18 @@ const (
 )
 
 // remoteMatchWindow counts accepted requests by whether their client
-// address matched the token's pod, in one-minute buckets.
+// address matched the token's pod, in one-minute buckets, and keeps the
+// posture the last window with enough of them established.
 type remoteMatchWindow struct {
 	start   [remoteMatchBuckets]time.Time
 	matched [remoteMatchBuckets]int
 	missed  [remoteMatchBuckets]int
+	// unavailable: the latest window with remoteMatchMinSamples accepted
+	// requests or more had remoteMismatchShare of them unmatched. It
+	// stands while later windows hold fewer samples (an authentication
+	// fault stops accepted requests; the network path has not changed),
+	// and only a window with enough samples clears it (gpt-auth F6).
+	unavailable bool
 }
 
 func (w *remoteMatchWindow) note(now time.Time, matched bool) {
@@ -3125,8 +3132,9 @@ func (w *remoteMatchWindow) note(now time.Time, matched bool) {
 }
 
 // available reports whether the pod-IP signal is available at now: fewer
-// than remoteMatchMinSamples requests in the window, or fewer than
-// remoteMismatchShare of them unmatched.
+// than remoteMismatchShare of the window's requests unmatched, when it
+// holds remoteMatchMinSamples or more; otherwise the posture the last
+// such window established (available before any did).
 func (w *remoteMatchWindow) available(now time.Time) bool {
 	from := now.Truncate(remoteMatchBucket).Add(-(remoteMatchBuckets - 1) * remoteMatchBucket)
 	matched, missed := 0, 0
@@ -3138,7 +3146,10 @@ func (w *remoteMatchWindow) available(now time.Time) bool {
 		missed += w.missed[i]
 	}
 	total := matched + missed
-	return total < remoteMatchMinSamples || float64(missed) < remoteMismatchShare*float64(total)
+	if total >= remoteMatchMinSamples {
+		w.unavailable = float64(missed) >= remoteMismatchShare*float64(total)
+	}
+	return !w.unavailable
 }
 
 // legacyPossibleLocked is whether a pod of the group may still run a sidecar
