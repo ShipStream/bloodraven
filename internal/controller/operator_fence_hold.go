@@ -2,6 +2,7 @@ package controller
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/sidecar"
@@ -43,7 +44,10 @@ import (
 //
 //   - when a poll observes another site active (settleHolds; the answers
 //     settle it too, holdsLocked): the answers name that site, and the held
-//     site's sidecars fence on the mismatch anyway. A recorded promotion
+//     site's sidecars fence on the mismatch anyway. Not an attempt's hold
+//     (holdOwnerAttempt): its sidecar may stand in a mismatch episode from
+//     before the promotion session opened, which ends nothing again, so
+//     only the demotion makes it end the session. A recorded promotion
 //     alone does not end the hold of the source it fenced: until a poll has
 //     read the sites again the trackers still show the source writable,
 //     and the hold is what keeps a restarted sidecar of the source from
@@ -317,15 +321,18 @@ func (tm *TopologyManager) endHoldLocked(site, why string) {
 // whose site another site has replaced as the active one. active is the
 // site the polls observe as the unique writable primary
 // (activeSiteLocked), not one a pending promotion only names: that one
-// ends no hold before a poll has read the sites since. Callers hold
+// ends no hold before a poll has read the sites since. An attempt's hold
+// (holdOwnerAttempt) is not ended here: it stands for a session the
+// resolution read alive, which another site's writes say nothing of, and
+// settleAttemptHolds alone ends it (fix round 5, codex F7). Callers hold
 // tm.fence.mu.
 func (tm *TopologyManager) holdsLocked(active string) []string {
 	if len(tm.fence.holds) == 0 {
 		return nil
 	}
 	sites := make([]string, 0, len(tm.fence.holds))
-	for site := range tm.fence.holds {
-		if active != "" && active != site {
+	for site, cur := range tm.fence.holds {
+		if active != "" && active != site && !strings.HasPrefix(cur.owner, holdOwnerAttempt) {
 			tm.endHoldLocked(site, "another site is the active site")
 			continue
 		}

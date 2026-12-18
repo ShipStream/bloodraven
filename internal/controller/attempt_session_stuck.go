@@ -55,7 +55,12 @@ import (
 // or the stall ended), or the attempt is no longer tracked or has ended;
 // a resolution that cannot read the candidate (its restart) keeps it. A
 // failover that promotes the candidate later withdraws it as any hold, and
-// one elsewhere takes its token.
+// one elsewhere takes its token. Another site the polls observe as the
+// unique writable primary does not end it (holdsLocked, fix round 5,
+// codex F7): the observation says nothing of the session, and the
+// candidate's sidecar may already stand in a mismatch episode from before
+// the session opened, which ends nothing again; only a demotion it has not
+// learned yet starts the episode that does.
 //
 // Cost: a mysqld restart of a candidate whose server is wedged on a lock,
 // the case where waiting may never end. A session that clears its stall

@@ -325,6 +325,117 @@ func (o *operatorTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
 }
 
+// [fix round 5, codex F7] The candidate's sidecar already stands in a
+// mismatch episode from before the promotion session opened: it fenced on
+// an operator answer naming dc1 active and ended the promotion sessions
+// then (there were none), so the same reason ends nothing again. Leader
+// A's emergency promotion of dc2 has its read_only clear evaluated and
+// stalled; A dies. Leader B restores the marker, finds the session listed
+// after its KILL past the bound, and demotes dc2, while dc1, writable
+// again, is the site B's polls observe as the only writable one. Before
+// the fix the publisher ended dc2's attempt hold on every answer because
+// another site was active, so the sidecar never learned a demotion and
+// the stalled session lived on. Now the real answer demotes dc2, its
+// sidecar ends the promotion sessions under that demotion, finds the
+// session stuck, and kills mysqld; the restart drops the statement.
+func TestEmergencyAttempt_AttemptHoldReachesASidecarInAMismatchEpisode(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	dc1.now, dc2.now = clk.Now, clk.Now
+	ctx := context.Background()
+
+	// dc2's sidecar, talking to leader A, which names dc1 active.
+	a := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
+	a.Poll(ctx)
+	a.Poll(ctx)
+	op := &operatorTransport{}
+	op.set(a)
+	db := &candidateSidecarDB{m: dc2}
+	procs := &fakeProcs{running: []sidecar.MySQLDProcess{{PID: 100, StartTime: 7}}}
+	procs.onKill = dc2.restart
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: attemptLogLevel})).With("site", "dc2")
+	fm := sidecar.NewFencingMonitorFull(db, "operator:9443", nil, gateTiming.CheckInterval, gateTiming.LeaseTimeout,
+		logger, clk, &http.Client{Transport: op}).
+		WithTopology("dc2", "default", "lion", &sidecar.TopologyCache{}).
+		WithPod("mysql-dc2-a").
+		WithKiller(procs)
+	fm.SeedStartupGrace(clk.Now())
+	fm.Check(ctx)
+	fm.WatchdogCheck(ctx)
+	if db.ends != 1 {
+		t.Fatalf("setup: the sidecar ended the promotion sessions %d times for its mismatch episode, want once", db.ends)
+	}
+
+	// A promotes dc2; the sidecar does not tick meanwhile (its view still
+	// names dc1, its episode stands).
+	dc2.mu.Lock()
+	dc2.holdRO, dc2.evaluate = true, true
+	dc2.mu.Unlock()
+	dc1.setError(errDown)
+	_, heldID, waitA := pollUntilHeld(t, a, dc2)
+	t.Cleanup(func() {
+		select {
+		case <-dc2.release:
+		default:
+			close(dc2.release)
+		}
+		waitA()
+	})
+
+	// dc1 is back, writable; B restores the marker, and the sidecar now
+	// talks to B.
+	dc1.setError(nil)
+	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
+	b.SetKillWaitSleepForSim(func(_ context.Context, d time.Duration) error {
+		clk.Advance(d)
+		return nil
+	})
+	// B's polls observe dc1 as the only writable site before the sidecar
+	// asks again: every answer it gets names dc1, as the last one did, so
+	// its mismatch episode stands and owes no end.
+	namesDC1 := func() bool {
+		ans, _ := b.AnswerActiveSite(nil)
+		return ans.ActiveSite == "dc1"
+	}
+	for i := 0; i < 10 && !namesDC1(); i++ {
+		b.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	if !namesDC1() {
+		t.Fatal("setup: B's answers never named dc1 active, so the sidecar's mismatch episode would not stand")
+	}
+	op.set(b)
+	ends := db.ends
+	for i := 0; i < 30 && !dc2.restarted(); i++ {
+		b.Poll(ctx)
+		if !namesDC1() {
+			t.Fatalf("setup: poll %d: B's answer no longer names dc1 active", i)
+		}
+		clk.Advance(time.Second)
+		fm.Check(ctx)
+		fm.WatchdogCheck(ctx)
+	}
+	if db.ends == ends {
+		t.Error("the sidecar never ended the promotion sessions after B took over")
+	}
+	if !dc2.restarted() {
+		t.Fatalf("dc2's sidecar never ended the stalled promotion session (ends=%d, kills=%d): the attempt's demotion did not reach it", db.ends, procs.killCount())
+	}
+	if dc2.readOnlyClearedBy(heldID) {
+		t.Fatal("A's evaluated read_only clear applied")
+	}
+}
+
+// restarted reports whether restart ran (the sidecar killed mysqld).
+func (m *attemptMySQL) restarted() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.rebooted
+}
+
 // [fix round 5, codex F1] Three sites, a 120s sidecar lease and a 30s
 // failover cooldown. Leader A promotes dc2 (X), whose read_only clear the
 // server evaluates in time and stalls on; X's sidecar has just heard an

@@ -159,3 +159,80 @@ func TestBeginAttemptHoldLeavesAnotherOwnersHold(t *testing.T) {
 		t.Fatal("an attempt hold without its attempt survived settleAttemptHolds")
 	}
 }
+
+// demotionToken is the token tm's answer demotes site with ("" when none).
+func demotionToken(tm *TopologyManager, site string) string {
+	ans, _ := tm.AnswerActiveSite(nil)
+	tok, _ := ans.DemotionOf(site)
+	return tok
+}
+
+// Fix round 5, codex F7: the attempt's hold of its candidate stands while
+// another site is the unique writable one. The polls observe dc1 writable
+// and active; before the fix the publisher ended dc2's attempt hold on
+// every answer and poll (holdsLocked), and each poll took it again under a
+// new token, so a candidate sidecar that already stood in a mismatch
+// episode never saw a demotion it could act on. The hold now keeps one
+// token across polls and answers until settleAttemptHolds ends it.
+func TestAttemptHold_StandsWhileAnotherSiteIsActive(t *testing.T) {
+	f := newEatFixture(t)
+	f.dc2.listed[eatConnID], f.dc2.stuck = true, true
+	f.restore(t, f.prepared())
+	f.tm.killWaitSleep = func(_ context.Context, d time.Duration) error {
+		f.clk.Advance(d)
+		return nil
+	}
+	ctx := context.Background()
+	f.tm.resolveEmergencyAttempts(ctx)
+	f.clk.Advance(attemptSessionStuckBound(f.tm.cfg.SidecarFence))
+	f.tm.resolveEmergencyAttempts(ctx)
+	if !f.tm.heldSite("dc2") {
+		t.Fatal("setup: dc2 is not held")
+	}
+
+	// dc1 is writable again, and the polls observe it as the only
+	// writable site.
+	f.dc1.mockMySQL.mu.Lock()
+	f.dc1.mockMySQL.readOnly, f.dc1.mockMySQL.superReadOnly = false, false
+	f.dc1.mockMySQL.mu.Unlock()
+	var token string
+	for i := 0; i < 4; i++ {
+		f.clk.Advance(time.Second)
+		f.tm.Poll(ctx)
+		f.tm.mu.RLock()
+		active := f.tm.activeSiteLocked()
+		f.tm.mu.RUnlock()
+		if active != "dc1" {
+			continue
+		}
+		got := demotionToken(f.tm, "dc2")
+		if got == "" {
+			t.Fatalf("poll %d: dc1 is observed active and dc2's attempt hold is gone from the answer, its session still listed", i)
+		}
+		if token != "" && got != token {
+			t.Fatalf("poll %d: dc2 is demoted under a new token %q (was %q): its sidecar would see a new demotion every poll", i, got, token)
+		}
+		token = got
+		// An answer between polls keeps it too.
+		if demotionToken(f.tm, "dc2") != token {
+			t.Fatal("an answer ended the attempt's hold")
+		}
+	}
+	if token == "" {
+		t.Fatal("setup: the polls never observed dc1 as the active site")
+	}
+	if !f.tm.unresolvedAttemptCandidate("dc2") {
+		t.Fatal("setup: the attempt resolved")
+	}
+
+	// The session ends (a restart of dc2): settleAttemptHolds ends the hold.
+	f.dc2.mu.Lock()
+	delete(f.dc2.listed, eatConnID)
+	f.dc2.identity.BootTime = eatBoot + 3600
+	f.dc2.mu.Unlock()
+	f.clk.Advance(time.Second)
+	f.tm.resolveEmergencyAttempts(ctx)
+	if f.tm.heldSite("dc2") {
+		t.Fatal("dc2 is still held after a resolution read its session gone")
+	}
+}
