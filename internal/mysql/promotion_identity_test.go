@@ -19,14 +19,15 @@ import (
 // The statements promotion_identity.go sends, copied: the tests pin the
 // exact text, so a change to it is a deliberate edit here too.
 const (
-	pidSnapshotSQL = "SELECT @@server_uuid, @@global.gtid_executed, CONNECTION_ID(), @@hostname, " +
+	pidServerTime  = "CAST(UNIX_TIMESTAMP() AS SIGNED) * 1000000 + MICROSECOND(NOW(6))"
+	pidSnapshotSQL = "SELECT @@server_uuid, @@global.gtid_executed, CONNECTION_ID(), @@hostname, " + pidServerTime + ", " +
 		"(SELECT CAST(UNIX_TIMESTAMP() - CAST(VARIABLE_VALUE AS UNSIGNED) AS SIGNED) " +
 		"FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Uptime')"
-	pidSnapshotFallbackSQL = "SELECT @@server_uuid, @@global.gtid_executed, CONNECTION_ID(), @@hostname"
-	pidIdentitySQL         = "SELECT @@server_uuid, @@hostname, CONNECTION_ID(), " +
+	pidSnapshotFallbackSQL = "SELECT @@server_uuid, @@global.gtid_executed, CONNECTION_ID(), @@hostname, " + pidServerTime
+	pidIdentitySQL         = "SELECT @@server_uuid, @@hostname, CONNECTION_ID(), " + pidServerTime + ", " +
 		"(SELECT CAST(UNIX_TIMESTAMP() - CAST(VARIABLE_VALUE AS UNSIGNED) AS SIGNED) " +
 		"FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Uptime')"
-	pidIdentityFallbackSQL = "SELECT @@server_uuid, @@hostname, CONNECTION_ID()"
+	pidIdentityFallbackSQL = "SELECT @@server_uuid, @@hostname, CONNECTION_ID(), " + pidServerTime
 	pidListedSQL           = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ?"
 )
 
@@ -204,8 +205,8 @@ func pidPin(t *testing.T, c mysql.Checker) mysql.Session {
 var pidPerfSchemaCodes = []uint16{1142, 1146, 1109, 1049, 1044, 1683, 1227}
 
 func TestReadPromotionSnapshot(t *testing.T) {
-	full := pidRow(" uuid-a\n", " uuid-a:1-5,\nuuid-b:1-3 \n", int64(42), " host-a\n", int64(1_700_000_000))
-	fallback := pidRow(" uuid-a\n", " uuid-a:1-5 ", int64(42), " host-a ")
+	full := pidRow(" uuid-a\n", " uuid-a:1-5,\nuuid-b:1-3 \n", int64(42), " host-a\n", int64(1_700_000_123_456_789), int64(1_700_000_000))
+	fallback := pidRow(" uuid-a\n", " uuid-a:1-5 ", int64(42), " host-a ", int64(1_700_000_123_000_001))
 	type tc struct {
 		name    string
 		script  map[string]pidResult
@@ -216,21 +217,22 @@ func TestReadPromotionSnapshot(t *testing.T) {
 	}
 	cases := []tc{
 		{
-			name:    "one statement",
-			script:  map[string]pidResult{pidSnapshotSQL: full},
-			want:    mysql.GTIDSnapshot{ServerUUID: "uuid-a", GtidExecuted: "uuid-a:1-5,\nuuid-b:1-3", ConnectionID: 42, Hostname: "host-a", BootTime: 1_700_000_000},
+			name:   "one statement",
+			script: map[string]pidResult{pidSnapshotSQL: full},
+			want: mysql.GTIDSnapshot{ServerUUID: "uuid-a", GtidExecuted: "uuid-a:1-5,\nuuid-b:1-3", ConnectionID: 42, Hostname: "host-a",
+				BootTime: 1_700_000_000, ServerTimeMicros: 1_700_000_123_456_789},
 			queries: []string{pidSnapshotSQL},
 		},
 		{
 			name:    "boot time NULL",
-			script:  map[string]pidResult{pidSnapshotSQL: pidRow("uuid-a", "", int64(7), "host-a", nil)},
-			want:    mysql.GTIDSnapshot{ServerUUID: "uuid-a", ConnectionID: 7, Hostname: "host-a"},
+			script:  map[string]pidResult{pidSnapshotSQL: pidRow("uuid-a", "", int64(7), "host-a", int64(5), nil)},
+			want:    mysql.GTIDSnapshot{ServerUUID: "uuid-a", ConnectionID: 7, Hostname: "host-a", ServerTimeMicros: 5},
 			queries: []string{pidSnapshotSQL},
 		},
 		{
 			name:    "boot time not positive",
-			script:  map[string]pidResult{pidSnapshotSQL: pidRow("uuid-a", "", int64(7), "host-a", int64(-3))},
-			want:    mysql.GTIDSnapshot{ServerUUID: "uuid-a", ConnectionID: 7, Hostname: "host-a"},
+			script:  map[string]pidResult{pidSnapshotSQL: pidRow("uuid-a", "", int64(7), "host-a", int64(5), int64(-3))},
+			want:    mysql.GTIDSnapshot{ServerUUID: "uuid-a", ConnectionID: 7, Hostname: "host-a", ServerTimeMicros: 5},
 			queries: []string{pidSnapshotSQL},
 		},
 		{
@@ -258,7 +260,7 @@ func TestReadPromotionSnapshot(t *testing.T) {
 		cases = append(cases, tc{
 			name:    fmt.Sprintf("falls back on %d", n),
 			script:  map[string]pidResult{pidSnapshotSQL: {err: pidMySQLErr(n)}, pidSnapshotFallbackSQL: fallback},
-			want:    mysql.GTIDSnapshot{ServerUUID: "uuid-a", GtidExecuted: "uuid-a:1-5", ConnectionID: 42, Hostname: "host-a"},
+			want:    mysql.GTIDSnapshot{ServerUUID: "uuid-a", GtidExecuted: "uuid-a:1-5", ConnectionID: 42, Hostname: "host-a", ServerTimeMicros: 1_700_000_123_000_001},
 			queries: []string{pidSnapshotSQL, pidSnapshotFallbackSQL},
 		})
 	}
@@ -301,8 +303,8 @@ func TestReadPromotionSnapshot(t *testing.T) {
 }
 
 func TestReadSessionIdentity(t *testing.T) {
-	full := pidRow(" uuid-a\n", " host-a ", int64(42), int64(1_700_000_000))
-	fallback := pidRow(" uuid-a ", "host-a\n", int64(42))
+	full := pidRow(" uuid-a\n", " host-a ", int64(42), int64(1_700_000_123_456_789), int64(1_700_000_000))
+	fallback := pidRow(" uuid-a ", "host-a\n", int64(42), int64(1_700_000_123_000_001))
 	type tc struct {
 		name    string
 		script  map[string]pidResult
@@ -313,15 +315,16 @@ func TestReadSessionIdentity(t *testing.T) {
 	}
 	cases := []tc{
 		{
-			name:    "one statement",
-			script:  map[string]pidResult{pidIdentitySQL: full},
-			want:    mysql.SessionIdentity{ServerUUID: "uuid-a", Hostname: "host-a", ConnectionID: 42, BootTime: 1_700_000_000},
+			name:   "one statement",
+			script: map[string]pidResult{pidIdentitySQL: full},
+			want: mysql.SessionIdentity{ServerUUID: "uuid-a", Hostname: "host-a", ConnectionID: 42, BootTime: 1_700_000_000,
+				ServerTimeMicros: 1_700_000_123_456_789},
 			queries: []string{pidIdentitySQL},
 		},
 		{
 			name:    "boot time NULL",
-			script:  map[string]pidResult{pidIdentitySQL: pidRow("uuid-a", "host-a", int64(9), nil)},
-			want:    mysql.SessionIdentity{ServerUUID: "uuid-a", Hostname: "host-a", ConnectionID: 9},
+			script:  map[string]pidResult{pidIdentitySQL: pidRow("uuid-a", "host-a", int64(9), int64(5), nil)},
+			want:    mysql.SessionIdentity{ServerUUID: "uuid-a", Hostname: "host-a", ConnectionID: 9, ServerTimeMicros: 5},
 			queries: []string{pidIdentitySQL},
 		},
 		{
@@ -349,7 +352,7 @@ func TestReadSessionIdentity(t *testing.T) {
 		cases = append(cases, tc{
 			name:    fmt.Sprintf("falls back on %d", n),
 			script:  map[string]pidResult{pidIdentitySQL: {err: pidMySQLErr(n)}, pidIdentityFallbackSQL: fallback},
-			want:    mysql.SessionIdentity{ServerUUID: "uuid-a", Hostname: "host-a", ConnectionID: 42},
+			want:    mysql.SessionIdentity{ServerUUID: "uuid-a", Hostname: "host-a", ConnectionID: 42, ServerTimeMicros: 1_700_000_123_000_001},
 			queries: []string{pidIdentitySQL, pidIdentityFallbackSQL},
 		})
 	}
@@ -397,9 +400,9 @@ func TestPromotionSnapshotAndIdentityShareTheSession(t *testing.T) {
 	conn, chk := newPIDChecker(t, func(id int, q string, _ []any) pidResult {
 		switch q {
 		case pidSnapshotSQL:
-			return pidRow("uuid-a", "uuid-a:1", int64(id), "host-a", int64(100))
+			return pidRow("uuid-a", "uuid-a:1", int64(id), "host-a", int64(7), int64(100))
 		case pidIdentitySQL:
-			return pidRow("uuid-a", "host-a", int64(id), int64(100))
+			return pidRow("uuid-a", "host-a", int64(id), int64(7), int64(100))
 		}
 		return pidResult{err: fmt.Errorf("unscripted %q", q)}
 	})
@@ -537,7 +540,7 @@ func TestDiscardOnClose(t *testing.T) {
 	}
 	handle := func(id int, q string, _ []any) pidResult {
 		if q == pidIdentitySQL {
-			return pidRow("uuid-a", "host-a", int64(id), int64(100))
+			return pidRow("uuid-a", "host-a", int64(id), int64(7), int64(100))
 		}
 		return pidResult{err: fmt.Errorf("unscripted %q", q)}
 	}
@@ -677,26 +680,23 @@ func TestCheckerSessionPromotionIdentity(t *testing.T) {
 	})
 }
 
-// TestRaiseSuperReadOnly proves the raise bounds the session's lock wait
-// before it sends the SET, stops when the bound cannot be set, and leaves
-// a connection whose session variables changed out of the pool.
+// TestRaiseSuperReadOnly proves the pinned session's FenceSession raise
+// bounds the session's lock wait to FenceLockWaitSeconds before it sends
+// the SET, stops when the bound cannot be set, and leaves a connection
+// whose session variables changed out of the pool.
 func TestRaiseSuperReadOnly(t *testing.T) {
 	const raise = "SET GLOBAL super_read_only = ON"
+	bound := fmt.Sprintf("SET SESSION lock_wait_timeout = %d", mysql.FenceLockWaitSeconds)
 	cases := []struct {
 		name     string
-		seconds  int
 		failOn   string
 		wantErr  bool
 		errNum   uint16
 		wantSent []string
 	}{
-		{name: "bounded then raised", seconds: 5, wantSent: []string{"SET SESSION lock_wait_timeout = 5", raise}},
-		{name: "zero becomes one", seconds: 0, wantSent: []string{"SET SESSION lock_wait_timeout = 1", raise}},
-		{name: "negative becomes one", seconds: -7, wantSent: []string{"SET SESSION lock_wait_timeout = 1", raise}},
-		{name: "bound fails: no raise", seconds: 5, failOn: "SET SESSION lock_wait_timeout = 5", wantErr: true, errNum: 1227,
-			wantSent: []string{"SET SESSION lock_wait_timeout = 5"}},
-		{name: "raise fails (lock wait timeout)", seconds: 5, failOn: raise, wantErr: true, errNum: 1205,
-			wantSent: []string{"SET SESSION lock_wait_timeout = 5", raise}},
+		{name: "bounded then raised", wantSent: []string{bound, raise}},
+		{name: "bound fails: no raise", failOn: bound, wantErr: true, errNum: 1227, wantSent: []string{bound}},
+		{name: "raise fails (lock wait timeout)", failOn: raise, wantErr: true, errNum: 1205, wantSent: []string{bound, raise}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -707,11 +707,11 @@ func TestRaiseSuperReadOnly(t *testing.T) {
 				return pidResult{}
 			})
 			sess := pidPin(t, chk)
-			r, ok := sess.(mysql.SuperReadOnlyRaiser)
+			r, ok := sess.(mysql.FenceSession)
 			if !ok {
-				t.Fatal("the pinned session does not implement SuperReadOnlyRaiser")
+				t.Fatal("the pinned session does not implement FenceSession")
 			}
-			err := r.RaiseSuperReadOnly(context.Background(), c.seconds)
+			err := r.RaiseSuperReadOnly(context.Background())
 			if c.wantErr != (err != nil) {
 				t.Fatalf("RaiseSuperReadOnly = %v, want error %v", err, c.wantErr)
 			}
@@ -747,5 +747,36 @@ func TestRaiseSuperReadOnly(t *testing.T) {
 				t.Fatalf("the next pin reused the raised session's connection %d", calls[0].conn)
 			}
 		})
+	}
+}
+
+// TestGuardedClears pins the statements of the promotion's clears: each
+// computes its value from the server's clock against the deadline when the
+// server starts to run it, keeps the flag as it is past the deadline, and
+// refuses to send anything without a deadline.
+func TestGuardedClears(t *testing.T) {
+	conn, chk := newPIDChecker(t, func(int, string, []any) pidResult { return pidResult{} })
+	sess := pidPin(t, chk)
+	defer sess.Close()
+	g, ok := sess.(mysql.GuardedClearer)
+	if !ok {
+		t.Fatal("the pinned session does not implement GuardedClearer")
+	}
+	ctx := context.Background()
+	if err := g.ClearSuperReadOnlyBefore(ctx, 1_700_000_002_000_000); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.ClearReadOnlyBefore(ctx, 1_700_000_002_000_000); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.ClearReadOnlyBefore(ctx, 0); err == nil {
+		t.Fatal("a clear without a deadline was sent")
+	}
+	want := []string{
+		"SET GLOBAL super_read_only = IF(" + pidServerTime + " < 1700000002000000, 0, @@global.super_read_only)",
+		"SET GLOBAL read_only = IF(" + pidServerTime + " < 1700000002000000, 0, @@global.read_only)",
+	}
+	if q := conn.queries(); !reflect.DeepEqual(q, want) {
+		t.Fatalf("statements = %q, want %q", q, want)
 	}
 }

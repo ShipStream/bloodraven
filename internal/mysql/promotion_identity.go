@@ -25,12 +25,15 @@ import (
 
 // SessionIdentity is a server's identity as one session reads it: its
 // server_uuid, @@hostname, start time (BootTime, Unix seconds; 0 when the
-// server did not report it) and the reading session's own id.
+// server did not report it), the reading session's own id, and the
+// server's clock at the statement (ServerTimeMicros, Unix microseconds;
+// 0 unknown), which bounds the promotion's clears (GuardedClearer).
 type SessionIdentity struct {
-	ServerUUID   string
-	Hostname     string
-	BootTime     int64
-	ConnectionID uint64
+	ServerUUID       string
+	Hostname         string
+	BootTime         int64
+	ConnectionID     uint64
+	ServerTimeMicros int64
 }
 
 // SameBoot reports whether two start times describe the same mysqld
@@ -82,15 +85,24 @@ type SessionDiscarder interface {
 	DiscardOnClose()
 }
 
+// serverTimeMicrosExpr is the server's clock at the start of the statement
+// it is part of, in Unix microseconds. UNIX_TIMESTAMP() (no argument) and
+// NOW(6) both read the statement's start time; the time zone of NOW(6)
+// shifts it by whole minutes only, so its microseconds are the start
+// time's. No time zone conversion is involved, so a daylight saving change
+// on the server cannot make it ambiguous.
+const serverTimeMicrosExpr = "CAST(UNIX_TIMESTAMP() AS SIGNED) * 1000000 + MICROSECOND(NOW(6))"
+
 const (
 	promotionSnapshotSQL = "SELECT @@server_uuid, @@global.gtid_executed, CONNECTION_ID(), @@hostname, " +
+		serverTimeMicrosExpr + ", " +
 		"(SELECT CAST(UNIX_TIMESTAMP() - CAST(VARIABLE_VALUE AS UNSIGNED) AS SIGNED) " +
 		"FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Uptime')"
-	promotionSnapshotFallbackSQL = "SELECT @@server_uuid, @@global.gtid_executed, CONNECTION_ID(), @@hostname"
-	sessionIdentitySQL           = "SELECT @@server_uuid, @@hostname, CONNECTION_ID(), " +
+	promotionSnapshotFallbackSQL = "SELECT @@server_uuid, @@global.gtid_executed, CONNECTION_ID(), @@hostname, " + serverTimeMicrosExpr
+	sessionIdentitySQL           = "SELECT @@server_uuid, @@hostname, CONNECTION_ID(), " + serverTimeMicrosExpr + ", " +
 		"(SELECT CAST(UNIX_TIMESTAMP() - CAST(VARIABLE_VALUE AS UNSIGNED) AS SIGNED) " +
 		"FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Uptime')"
-	sessionIdentityFallbackSQL = "SELECT @@server_uuid, @@hostname, CONNECTION_ID()"
+	sessionIdentityFallbackSQL = "SELECT @@server_uuid, @@hostname, CONNECTION_ID(), " + serverTimeMicrosExpr
 	connectionListedSQL        = "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ?"
 )
 
@@ -99,14 +111,14 @@ const (
 func readPromotionSnapshot(ctx context.Context, r sqlRunner) (GTIDSnapshot, error) {
 	var snap GTIDSnapshot
 	var boot sql.NullInt64
-	err := r.QueryRowContext(ctx, promotionSnapshotSQL).Scan(&snap.ServerUUID, &snap.GtidExecuted, &snap.ConnectionID, &snap.Hostname, &boot)
+	err := r.QueryRowContext(ctx, promotionSnapshotSQL).Scan(&snap.ServerUUID, &snap.GtidExecuted, &snap.ConnectionID, &snap.Hostname, &snap.ServerTimeMicros, &boot)
 	if err != nil {
 		if !performanceSchemaUnavailable(err) {
 			return GTIDSnapshot{}, fmt.Errorf("query server_uuid, gtid_executed, connection id and boot time: %w", err)
 		}
 		snap = GTIDSnapshot{}
 		boot = sql.NullInt64{}
-		if err := r.QueryRowContext(ctx, promotionSnapshotFallbackSQL).Scan(&snap.ServerUUID, &snap.GtidExecuted, &snap.ConnectionID, &snap.Hostname); err != nil {
+		if err := r.QueryRowContext(ctx, promotionSnapshotFallbackSQL).Scan(&snap.ServerUUID, &snap.GtidExecuted, &snap.ConnectionID, &snap.Hostname, &snap.ServerTimeMicros); err != nil {
 			return GTIDSnapshot{}, fmt.Errorf("query server_uuid, gtid_executed and connection id: %w", err)
 		}
 	}
@@ -123,14 +135,14 @@ func readPromotionSnapshot(ctx context.Context, r sqlRunner) (GTIDSnapshot, erro
 func readSessionIdentity(ctx context.Context, r sqlRunner) (SessionIdentity, error) {
 	var id SessionIdentity
 	var boot sql.NullInt64
-	err := r.QueryRowContext(ctx, sessionIdentitySQL).Scan(&id.ServerUUID, &id.Hostname, &id.ConnectionID, &boot)
+	err := r.QueryRowContext(ctx, sessionIdentitySQL).Scan(&id.ServerUUID, &id.Hostname, &id.ConnectionID, &id.ServerTimeMicros, &boot)
 	if err != nil {
 		if !performanceSchemaUnavailable(err) {
 			return SessionIdentity{}, fmt.Errorf("read session identity: %w", err)
 		}
 		id = SessionIdentity{}
 		boot = sql.NullInt64{}
-		if err := r.QueryRowContext(ctx, sessionIdentityFallbackSQL).Scan(&id.ServerUUID, &id.Hostname, &id.ConnectionID); err != nil {
+		if err := r.QueryRowContext(ctx, sessionIdentityFallbackSQL).Scan(&id.ServerUUID, &id.Hostname, &id.ConnectionID, &id.ServerTimeMicros); err != nil {
 			return SessionIdentity{}, fmt.Errorf("read session identity: %w", err)
 		}
 	}
@@ -242,24 +254,79 @@ func (s checkerSession) ConnectionListed(ctx context.Context, id uint64) (bool, 
 	return false, ErrSessionUnsupported
 }
 
-// SuperReadOnlyRaiser is the optional part of a Session that raises
-// super_read_only with the session's lock_wait_timeout bounded first, so
-// the statement gives up at that bound instead of queueing behind a lock
-// (a long transaction's commit) for the server's default year. The
-// session's variables change, so its connection is discarded at Close.
-type SuperReadOnlyRaiser interface {
-	RaiseSuperReadOnly(ctx context.Context, lockWaitSeconds int) error
+// GuardedClearer is the optional part of a Session that clears the
+// read-only flags only while the server's own clock is before a deadline
+// (Unix microseconds on that clock): each clear is one statement whose
+// value the server computes when it starts to run the statement,
+//
+//	SET GLOBAL super_read_only = IF(<server time> < deadline, 0, @@global.super_read_only)
+//
+// so a clear that reaches the server late (held in a socket, behind a
+// partition, or queued behind another statement on its session) leaves the
+// flag as it finds it. Turning a flag OFF takes no lock in mysqld, and
+// setting one to the value it holds changes nothing, so the statement
+// cannot wait on a lock after its value was computed. An emergency
+// promotion sends its clears this way: past the deadline no statement of
+// the attempt can make its candidate writable, whatever happens to the
+// session (plans/final.md §2.4; emergency_attempt.go).
+type GuardedClearer interface {
+	ClearSuperReadOnlyBefore(ctx context.Context, serverDeadlineMicros int64) error
+	ClearReadOnlyBefore(ctx context.Context, serverDeadlineMicros int64) error
 }
 
-// RaiseSuperReadOnly sets the session's lock_wait_timeout, then
-// super_read_only=ON, on the pinned connection.
-func (s *connSession) RaiseSuperReadOnly(ctx context.Context, lockWaitSeconds int) error {
-	s.discard = true
-	if lockWaitSeconds < 1 {
-		lockWaitSeconds = 1
-	}
-	if _, err := s.conn.ExecContext(ctx, fmt.Sprintf("SET SESSION lock_wait_timeout = %d", lockWaitSeconds)); err != nil {
-		return fmt.Errorf("set lock_wait_timeout: %w", err)
-	}
-	return setSuperReadOnly(ctx, s.conn, true)
+// guardedClearSQL is the statement of a guarded clear of variable.
+func guardedClearSQL(variable string, deadlineMicros int64) string {
+	return fmt.Sprintf("SET GLOBAL %s = IF(%s < %d, 0, @@global.%s)", variable, serverTimeMicrosExpr, deadlineMicros, variable)
 }
+
+// ClearSuperReadOnlyBefore clears super_read_only unless the server's clock
+// has reached deadline.
+func (s *connSession) ClearSuperReadOnlyBefore(ctx context.Context, deadline int64) error {
+	if deadline <= 0 {
+		return errors.New("clear super_read_only: no deadline")
+	}
+	if _, err := s.conn.ExecContext(ctx, guardedClearSQL("super_read_only", deadline)); err != nil {
+		return fmt.Errorf("SET GLOBAL super_read_only (until %d): %w", deadline, err)
+	}
+	return nil
+}
+
+// ClearReadOnlyBefore clears read_only unless the server's clock has
+// reached deadline.
+func (s *connSession) ClearReadOnlyBefore(ctx context.Context, deadline int64) error {
+	if deadline <= 0 {
+		return errors.New("clear read_only: no deadline")
+	}
+	if _, err := s.conn.ExecContext(ctx, guardedClearSQL("read_only", deadline)); err != nil {
+		return fmt.Errorf("SET GLOBAL read_only (until %d): %w", deadline, err)
+	}
+	return nil
+}
+
+// connSession is a FenceSession (readonly_flags.go) on its pinned
+// connection, so the operator's own raises of super_read_only run
+// RunFence: the bounded lock wait, the rotation check and the read-back
+// the sidecar's fence runs.
+var _ FenceSession = (*connSession)(nil)
+
+// ReadFenceState reads the pinned server's identity, both flags and its
+// running master key rotations.
+func (s *connSession) ReadFenceState(ctx context.Context) (FenceState, error) {
+	return sqlFenceSession{s.conn}.ReadFenceState(ctx)
+}
+
+// RaiseSuperReadOnly shortens the session's lock_wait_timeout to
+// FenceLockWaitSeconds, then sets super_read_only=ON. The session's
+// variables change, so its connection is discarded at Close.
+func (s *connSession) RaiseSuperReadOnly(ctx context.Context) error {
+	s.discard = true
+	return sqlFenceSession{s.conn}.RaiseSuperReadOnly(ctx)
+}
+
+// ReadSuperReadOnly reads @@global.super_read_only on the pinned session.
+func (s *connSession) ReadSuperReadOnly(ctx context.Context) (bool, error) {
+	return sqlFenceSession{s.conn}.ReadSuperReadOnly(ctx)
+}
+
+// Discard makes Close discard the connection.
+func (s *connSession) Discard() { s.discard = true }

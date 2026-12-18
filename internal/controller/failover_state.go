@@ -322,11 +322,11 @@ func (s *annotationFailoverStateRecorder) recordFailoverState(ctx context.Contex
 		// removes the annotation.
 		dropMarker, markersLeft := false, ""
 		if clearAttempt != "" {
-			if as, err := decodeEmergencyAttempts(cur.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation]); err == nil {
+			if as, err := DecodeEmergencyAttempts(cur.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation]); err == nil {
 				if left, found := withoutAttempt(as, clearAttempt); found {
 					dropMarker = true
 					if len(left) > 0 {
-						if markersLeft, err = encodeEmergencyAttempts(left); err != nil {
+						if markersLeft, err = EncodeEmergencyAttempts(left); err != nil {
 							return err
 						}
 					}

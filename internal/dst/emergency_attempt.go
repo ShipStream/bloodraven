@@ -2,7 +2,6 @@ package dst
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -11,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
@@ -81,6 +82,15 @@ const (
 	// object from before the attempt. Hand trials only (attemptFaults
 	// does not generate it): it is the one way to lose a durable marker.
 	OpWipeAttemptStore OpKind = "wipeAttemptStore"
+	// OpDelayAttemptStore makes every write and delete to attempt stores
+	// time out for N polls (K as OpDenyAttemptStore's) while the API
+	// server still applies it: each lands at the start of the next poll,
+	// in the order sent, or newest first with Fenced set (requests that
+	// overtook one another). The operator sees a failure of a change that
+	// happened: the late intent write after the prepared one, the late
+	// write after the delete, the delete of a marker it never saw land.
+	// A delay never outlasts heal-all.
+	OpDelayAttemptStore OpKind = "delayAttemptStore"
 )
 
 // wrap-up P2: the attempt marker events.
@@ -90,6 +100,11 @@ const (
 	EvClearHeld          EventKind = "fault.clearHeld"
 	EvHeldClearReleased  EventKind = "fault.heldClearReleased"
 	EvAttemptStoreWiped  EventKind = "fault.attemptStoreWiped"
+	// EvAttemptStoreDelayed is a store change whose answer timed out;
+	// EvAttemptStoreLateLanded is its landing (outcome "refused" when
+	// the list rules refused it then).
+	EvAttemptStoreDelayed    EventKind = "fault.attemptStoreDelayed"
+	EvAttemptStoreLateLanded EventKind = "fault.attemptStoreLateLanded"
 	// EvKillConnection is the operator's KILL of a session (the
 	// resolution of an attempt): outcome "killed" when it ended a held
 	// statement, "" when the session was gone.
@@ -99,7 +114,7 @@ const (
 // isAttemptFaultOp reports whether op is an attempt marker fault.
 func isAttemptFaultOp(op Op) bool {
 	switch op.Kind {
-	case OpDenyAttemptStore, OpLoseClearAnswer, OpHoldClear, OpWipeAttemptStore:
+	case OpDenyAttemptStore, OpLoseClearAnswer, OpHoldClear, OpWipeAttemptStore, OpDelayAttemptStore:
 		return true
 	}
 	return false
@@ -130,6 +145,10 @@ func attemptFaults(seed uint64, warmup, faultWindow int) []Op {
 	if rng.IntN(100) < 25 {
 		ops = append(ops, Op{At: warmup + rng.IntN(early), Kind: OpHoldClear, K: rng.IntN(2), N: rng.IntN(5)})
 	}
+	// Drawn last, so the faults above keep every seed's values.
+	if rng.IntN(100) < 25 {
+		ops = append(ops, Op{At: warmup + rng.IntN(early), Kind: OpDelayAttemptStore, K: rng.IntN(3), N: 1 + rng.IntN(6), Fenced: rng.IntN(2) == 1})
+	}
 	return ops
 }
 
@@ -152,6 +171,22 @@ func (r *trialRunner) applyAttemptOp(op Op, poll int) {
 		c.mu.Lock()
 		c.event("", EvAttemptStoreDenied, fmt.Sprintf("stores=%v polls=%d", kinds, op.N), "")
 		c.mu.Unlock()
+	case OpDelayAttemptStore:
+		kinds := []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap}
+		switch op.K {
+		case 0:
+			kinds = kinds[:1]
+		case 1:
+			kinds = kinds[1:]
+		}
+		s := r.attemptStore()
+		for _, k := range kinds {
+			s.delayedUntil[k] = max(s.delayedUntil[k], poll+op.N)
+			s.reorder[k] = op.Fenced
+		}
+		c.mu.Lock()
+		c.event("", EvAttemptStoreDelayed, fmt.Sprintf("stores=%v polls=%d reorder=%v", kinds, op.N, op.Fenced), "")
+		c.mu.Unlock()
 	case OpLoseClearAnswer, OpHoldClear:
 		c.mu.Lock()
 		c.attempt.arm(op)
@@ -159,9 +194,9 @@ func (r *trialRunner) applyAttemptOp(op Op, poll int) {
 	case OpWipeAttemptStore:
 		s := r.attemptStore()
 		n := 0
-		for k, list := range s.held {
-			n += len(list)
-			delete(s.held, k)
+		for k := range s.raw {
+			n += len(s.decode(k))
+			delete(s.raw, k)
 		}
 		c.mu.Lock()
 		c.event("", EvAttemptStoreWiped, fmt.Sprintf("markers=%d", n), "")
@@ -174,20 +209,33 @@ func (r *trialRunner) applyAttemptOp(op Op, poll int) {
 // ---------------------------------------------------------------------------
 
 // simAttemptStore is the attempt marker's two stores (controller.AttemptStore):
-// the annotation and the ConfigMap, each a list of markers stored as JSON,
-// with the production list rules (an upsert by id, at most four markers,
-// a prepared marker never dropped to make room). It is the trial runner's,
-// so it outlasts every operator process and manager of the trial. Called
-// only from the harness goroutine (the operator's poll and its restore).
+// the annotation and the ConfigMap, each one encoded value kept and changed
+// through the production list rules (controller.EncodeEmergencyAttempts,
+// DecodeEmergencyAttempts, ApplyAttemptWrite and ApplyAttemptDelete: an
+// upsert that never moves a marker back to an older state, at most four
+// markers, a prepared marker never dropped to make room, a delete only of
+// the state it names). It is the trial runner's, so it outlasts every
+// operator process and manager of the trial. Called only from the harness
+// goroutine (the operator's poll and its restore).
 type simAttemptStore struct {
 	r *trialRunner
-	// held is each store's markers, as their JSON.
-	held map[controller.AttemptStoreKind][]string
+	// raw is each store's value, as the API server holds it.
+	raw map[controller.AttemptStoreKind]string
 	// deniedUntil is, per store, the first poll at which writes are
 	// accepted again (OpDenyAttemptStore).
 	deniedUntil map[controller.AttemptStoreKind]int
-	// writes and denials count acknowledged and refused writes.
-	writes, denials int
+	// delayedUntil is, per store, the first poll at which a write or a
+	// delete answers again (OpDelayAttemptStore); before it every one
+	// times out and lands later (late).
+	delayedUntil map[controller.AttemptStoreKind]int
+	// reorder lands a delayed store's late changes newest first.
+	reorder map[controller.AttemptStoreKind]bool
+	// late are the changes whose answer was lost, in the order they were
+	// sent, each landing at the start of its poll (landLateAttemptWrites).
+	late []lateAttemptChange
+	// writes and denials count acknowledged and refused writes; lateLanded
+	// counts late changes that landed.
+	writes, denials, lateLanded int
 
 	// The invariants' state (checkAttemptInvariants).
 	// sentAt is, per session id, the start of the poll in which an
@@ -207,6 +255,15 @@ type simAttemptStore struct {
 	unread []*unreadArm
 }
 
+// lateAttemptChange is a write or delete whose answer timed out and which
+// the API server applies at the start of poll at.
+type lateAttemptChange struct {
+	kind   controller.AttemptStoreKind
+	a      controller.EmergencyAttempt
+	delete bool
+	at     int
+}
+
 // landedGrant is the write grant an emergency promotion's clear made.
 type landedGrant struct {
 	poll int
@@ -223,23 +280,22 @@ var (
 	_ controller.AttemptStore = (*simAttemptStore)(nil)
 	// errAttemptStoreDenied is a store's refusal while it is denied.
 	errAttemptStoreDenied = errors.New("forbidden: the attempt store rejected the write (sim: OpDenyAttemptStore)")
-	// errAttemptStoreFull mirrors the production refusal of a fifth
-	// unresolved prepared marker.
-	errAttemptStoreFull = errors.New("the attempt store holds the maximum number of unresolved markers (sim)")
+	// errAttemptStoreTimeout is a delayed store's answer: the change was
+	// sent and lands later (OpDelayAttemptStore).
+	errAttemptStoreTimeout = errors.New("context deadline exceeded: the attempt store did not answer (sim: OpDelayAttemptStore)")
 )
-
-// maxSimStoredAttempts is the production maxStoredAttempts.
-const maxSimStoredAttempts = 4
 
 func newSimAttemptStore(r *trialRunner) *simAttemptStore {
 	return &simAttemptStore{
-		r:           r,
-		held:        map[controller.AttemptStoreKind][]string{},
-		deniedUntil: map[controller.AttemptStoreKind]int{},
-		sentAt:      map[uint64]time.Time{},
-		clearPoll:   map[string]int{},
-		episodes:    map[string]*attemptEpisode{},
-		landed:      map[string]*landedGrant{},
+		r:            r,
+		raw:          map[controller.AttemptStoreKind]string{},
+		deniedUntil:  map[controller.AttemptStoreKind]int{},
+		delayedUntil: map[controller.AttemptStoreKind]int{},
+		reorder:      map[controller.AttemptStoreKind]bool{},
+		sentAt:       map[uint64]time.Time{},
+		clearPoll:    map[string]int{},
+		episodes:     map[string]*attemptEpisode{},
+		landed:       map[string]*landedGrant{},
 	}
 }
 
@@ -253,13 +309,20 @@ func (r *trialRunner) attemptStore() *simAttemptStore {
 
 // SynchronousAttemptWrites: every write completes inside the call, so the
 // operator runs it inline and the trial does not depend on goroutine
-// scheduling.
+// scheduling. A write that answers late is OpDelayAttemptStore's: the call
+// fails and the change lands at a later poll.
 func (s *simAttemptStore) SynchronousAttemptWrites() bool { return true }
 
 // denied reports whether writes to kind are refused now.
 func (s *simAttemptStore) denied(kind controller.AttemptStoreKind) bool {
 	p := s.r.cluster.Poll()
 	return p < s.deniedUntil[kind] && p < s.r.trial.HealAt
+}
+
+// delayed reports whether a change to kind times out now.
+func (s *simAttemptStore) delayed(kind controller.AttemptStoreKind) bool {
+	p := s.r.cluster.Poll()
+	return p < s.delayedUntil[kind] && p < s.r.trial.HealAt
 }
 
 // available fails a call of a dead process, and a write to a denied store.
@@ -278,15 +341,103 @@ func (s *simAttemptStore) available(kind controller.AttemptStoreKind, write bool
 }
 
 func (s *simAttemptStore) decode(kind controller.AttemptStoreKind) []controller.EmergencyAttempt {
-	out := make([]controller.EmergencyAttempt, 0, len(s.held[kind]))
-	for _, raw := range s.held[kind] {
-		var a controller.EmergencyAttempt
-		if err := json.Unmarshal([]byte(raw), &a); err != nil {
-			panic(fmt.Sprintf("dst: stored attempt marker does not decode: %v", err))
-		}
-		out = append(out, a)
+	as, err := controller.DecodeEmergencyAttempts(s.raw[kind])
+	if err != nil {
+		panic(fmt.Sprintf("dst: stored attempt markers do not decode: %v", err))
 	}
-	return out
+	return as
+}
+
+// change applies fn to kind's markers, as the production store's
+// read-modify-write does.
+func (s *simAttemptStore) change(kind controller.AttemptStoreKind, fn func([]controller.EmergencyAttempt) ([]controller.EmergencyAttempt, error)) error {
+	next, err := fn(s.decode(kind))
+	if err != nil {
+		return err
+	}
+	raw, err := controller.EncodeEmergencyAttempts(next)
+	if err != nil {
+		return err
+	}
+	if len(next) == 0 {
+		raw = ""
+	}
+	s.raw[kind] = raw
+	return nil
+}
+
+func applyWrite(a controller.EmergencyAttempt) func([]controller.EmergencyAttempt) ([]controller.EmergencyAttempt, error) {
+	return func(as []controller.EmergencyAttempt) ([]controller.EmergencyAttempt, error) {
+		return controller.ApplyAttemptWrite(as, a)
+	}
+}
+
+func applyDelete(a controller.EmergencyAttempt) func([]controller.EmergencyAttempt) ([]controller.EmergencyAttempt, error) {
+	return func(as []controller.EmergencyAttempt) ([]controller.EmergencyAttempt, error) {
+		next, _ := controller.ApplyAttemptDelete(as, a)
+		return next, nil
+	}
+}
+
+// sendLate queues a change whose answer is lost: it lands at the start of
+// the next poll (landLateAttemptWrites).
+func (s *simAttemptStore) sendLate(kind controller.AttemptStoreKind, a controller.EmergencyAttempt, del bool) error {
+	s.late = append(s.late, lateAttemptChange{kind: kind, a: a, delete: del, at: s.r.cluster.Poll() + 1})
+	c := s.r.cluster
+	c.mu.Lock()
+	what := "write"
+	if del {
+		what = "delete"
+	}
+	c.event("", EvAttemptStoreDelayed, fmt.Sprintf("%s %s %s:%s", kind, what, a.ID, a.Phase), "")
+	c.mu.Unlock()
+	return errAttemptStoreTimeout
+}
+
+// landLateAttemptWrites lands, at the start of poll p, every late change
+// due then: in the order they were sent, or newest first for a store whose
+// delay reorders them. Each goes through the same list rules as an
+// answered one, so a late write of an older state changes nothing.
+func (r *trialRunner) landLateAttemptWrites(p int) {
+	s := r.attempts
+	if s == nil || len(s.late) == 0 {
+		return
+	}
+	var due, keep []lateAttemptChange
+	for _, l := range s.late {
+		if l.at <= p {
+			due = append(due, l)
+		} else {
+			keep = append(keep, l)
+		}
+	}
+	s.late = keep
+	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
+		var mine []lateAttemptChange
+		for _, l := range due {
+			if l.kind == kind {
+				mine = append(mine, l)
+			}
+		}
+		if s.reorder[kind] {
+			slices.Reverse(mine)
+		}
+		for _, l := range mine {
+			fn := applyWrite(l.a)
+			if l.delete {
+				fn = applyDelete(l.a)
+			}
+			outcome := ""
+			if err := s.change(kind, fn); err != nil {
+				outcome = "refused"
+			} else {
+				s.lateLanded++
+			}
+			r.cluster.mu.Lock()
+			r.cluster.event("", EvAttemptStoreLateLanded, fmt.Sprintf("%s delete=%v %s:%s", kind, l.delete, l.a.ID, l.a.Phase), outcome)
+			r.cluster.mu.Unlock()
+		}
+	}
 }
 
 func (s *simAttemptStore) WriteAttempt(_ context.Context, kind controller.AttemptStoreKind, a controller.EmergencyAttempt) error {
@@ -296,48 +447,14 @@ func (s *simAttemptStore) WriteAttempt(_ context.Context, kind controller.Attemp
 	if a.ID == "" || a.Candidate.Site == "" {
 		return errors.New("emergency attempt marker without an id or candidate")
 	}
-	raw, err := json.Marshal(a)
-	if err != nil {
+	if s.delayed(kind) {
+		return s.sendLate(kind, a, false)
+	}
+	if err := s.change(kind, applyWrite(a)); err != nil {
 		return err
 	}
-	cur := s.decode(kind)
-	next := make([]string, 0, len(cur)+1)
-	kept := make([]controller.EmergencyAttempt, 0, len(cur)+1)
-	for i, o := range cur {
-		if o.ID != a.ID {
-			next = append(next, s.held[kind][i])
-			kept = append(kept, o)
-		}
-	}
-	next = append(next, string(raw))
-	kept = append(kept, a)
-	for len(next) > maxSimStoredAttempts {
-		drop := -1
-		for i, o := range kept {
-			if o.ID != a.ID && o.Phase == controller.AttemptPhaseIntent && (drop < 0 || olderAttempt(o, kept[drop])) {
-				drop = i
-			}
-		}
-		if drop < 0 {
-			return errAttemptStoreFull
-		}
-		next = slices.Delete(next, drop, drop+1)
-		kept = slices.Delete(kept, drop, drop+1)
-	}
-	s.held[kind] = next
 	s.writes++
 	return nil
-}
-
-// olderAttempt orders markers as the production newerAttempt does, reversed.
-func olderAttempt(a, b controller.EmergencyAttempt) bool {
-	if a.PriorSequence != b.PriorSequence {
-		return a.PriorSequence < b.PriorSequence
-	}
-	if !a.AttemptAt.Equal(b.AttemptAt) {
-		return a.AttemptAt.Before(b.AttemptAt)
-	}
-	return a.ID < b.ID
 }
 
 func (s *simAttemptStore) ReadAttempts(_ context.Context, kind controller.AttemptStoreKind) ([]controller.EmergencyAttempt, error) {
@@ -347,18 +464,14 @@ func (s *simAttemptStore) ReadAttempts(_ context.Context, kind controller.Attemp
 	return s.decode(kind), nil
 }
 
-func (s *simAttemptStore) DeleteAttempt(_ context.Context, kind controller.AttemptStoreKind, id string) error {
+func (s *simAttemptStore) DeleteAttempt(_ context.Context, kind controller.AttemptStoreKind, a controller.EmergencyAttempt) error {
 	if err := s.available(kind, true); err != nil {
 		return err
 	}
-	cur := s.decode(kind)
-	for i, o := range cur {
-		if o.ID == id {
-			s.held[kind] = slices.Delete(slices.Clone(s.held[kind]), i, i+1)
-			return nil
-		}
+	if s.delayed(kind) {
+		return s.sendLate(kind, a, true)
 	}
-	return nil
+	return s.change(kind, applyDelete(a))
 }
 
 // preparedFor reports whether a store holds a prepared marker naming site,
@@ -440,6 +553,29 @@ type attemptSim struct {
 	onClearSent func(site string, connID uint64, kind EventKind)
 	onLanded    func(site string, connID uint64, unread bool)
 	onDeath     func(down int)
+	// now is the trial's clock, which every server's clock reads too (nil:
+	// a harness that wired none; the servers' clocks then stand still).
+	now func() time.Time
+}
+
+// simServerEpoch is the time a server reads when no clock is wired.
+var simServerEpoch = time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// SetClockReader wires the trial's clock as every server's clock: the
+// promotion snapshot's server time, and the deadline of a guarded clear.
+func (c *Cluster) SetClockReader(now func() time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.attempt.now = now
+}
+
+// serverMicrosLocked is the servers' clock in Unix microseconds. Callers
+// hold c.mu.
+func (c *Cluster) serverMicrosLocked() int64 {
+	if c.attempt.now == nil {
+		return simServerEpoch.UnixMicro()
+	}
+	return c.attempt.now().UnixMicro()
 }
 
 // heldClear is a clear the server holds unexecuted (OpHoldClear).
@@ -454,6 +590,10 @@ type heldClear struct {
 	// the statement (GrantRecord.IssuedSeq, Evidence).
 	issuedSeq      int
 	issuedEvidence map[string]int
+	// deadline is a guarded clear's (mysql.GuardedClearer), in the
+	// server's Unix microseconds: released at or past it, the statement
+	// leaves the flag as it is. 0: an unguarded clear.
+	deadline int64
 }
 
 func (a *attemptSim) arm(op Op) {
@@ -519,8 +659,9 @@ var errClearHeld = errors.New("read tcp: i/o timeout (sim: the server holds the 
 // clearOnPromotion sends an emergency promotion's clear (kind) through send,
 // under the armed fault, and tells the trial runner what it sent and what
 // it left writable.
-func (s *simSession) clearOnPromotion(ctx context.Context, kind EventKind, send func() error) error {
+func (s *simSession) clearOnPromotion(ctx context.Context, kind EventKind, deadline int64, send func() error) error {
 	c, site := s.m.c, s.m.s.name
+	send = guardedSend(c, site, kind, deadline, send)
 	c.mu.Lock()
 	hooks := c.attempt
 	c.mu.Unlock()
@@ -534,7 +675,7 @@ func (s *simSession) clearOnPromotion(ctx context.Context, kind EventKind, send 
 	unread := false
 	switch arm.Kind {
 	case OpHoldClear:
-		if c.holdClear(s.m, s.connID, kind, arm.N) {
+		if c.holdClear(s.m, s.connID, kind, arm.N, deadline) {
 			s.broken = true
 			return errClearHeld
 		}
@@ -604,7 +745,7 @@ func (c *Cluster) writable(site string) bool {
 // of m's incarnation, until the start of the delay+1th poll from now. It
 // reports false when the statement does not reach the server (it is then
 // sent as usual and fails).
-func (c *Cluster) holdClear(m *simChecker, connID uint64, kind EventKind, delay int) bool {
+func (c *Cluster) holdClear(m *simChecker, connID uint64, kind EventKind, delay int, deadline int64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if m.reachableLocked() != nil {
@@ -615,7 +756,7 @@ func (c *Cluster) holdClear(m *simChecker, connID uint64, kind EventKind, delay 
 	}
 	c.attempt.held[m.s.name] = &heldClear{
 		site: m.s.name, incarnation: m.s.incarnation, connID: connID, kind: kind, releaseAt: c.poll + 1 + delay,
-		issuedSeq: c.seq, issuedEvidence: maps.Clone(c.writableEvidence),
+		issuedSeq: c.seq, issuedEvidence: maps.Clone(c.writableEvidence), deadline: deadline,
 	}
 	c.event(m.s.name, EvClearHeld, fmt.Sprintf("%s conn=%d", kind, connID), "")
 	return true
@@ -655,6 +796,13 @@ func (c *Cluster) releaseHeldClear(site string) {
 		c.mu.Unlock()
 		return
 	}
+	if h.deadline > 0 && c.serverMicrosLocked() >= h.deadline {
+		// The server computes the guarded value when it runs the
+		// statement: past the deadline it sets the flag to itself.
+		c.event(site, EvHeldClearReleased, fmt.Sprintf("%s conn=%d", h.kind, h.connID), "pastDeadline")
+		c.mu.Unlock()
+		return
+	}
 	m := &simChecker{c: c, s: s, pinned: true, pinInc: h.incarnation}
 	before := m.observeLocked()
 	c.stmtIssuedSeq, c.stmtIssuedEvidence = h.issuedSeq, h.issuedEvidence
@@ -690,7 +838,110 @@ var (
 	_ mysql.SessionIdentityReader   = (*simSession)(nil)
 	_ mysql.ConnectionLister        = (*simSession)(nil)
 	_ mysql.ConnectionKiller        = (*simSession)(nil)
+	_ mysql.GuardedClearer          = (*simSession)(nil)
+	_ mysql.FenceSession            = (*simSession)(nil)
 )
+
+// EvGuardedClearExpired is a guarded clear the server ran at or past its
+// deadline: it changed nothing.
+const EvGuardedClearExpired EventKind = "guardedClearExpired"
+
+// guardedSend wraps a clear's send with its deadline (0: none): the server
+// reads its clock when it runs the statement, and past the deadline the
+// statement sets the flag to its own value.
+func guardedSend(c *Cluster, site string, kind EventKind, deadline int64, send func() error) func() error {
+	if deadline <= 0 {
+		return send
+	}
+	return func() error {
+		c.mu.Lock()
+		expired := c.serverMicrosLocked() >= deadline
+		if expired {
+			c.event(site, EvGuardedClearExpired, string(kind), "")
+		}
+		c.mu.Unlock()
+		if expired {
+			return nil
+		}
+		return send()
+	}
+}
+
+// ClearSuperReadOnlyBefore is SET GLOBAL super_read_only = IF(now < D, 0,
+// @@global.super_read_only).
+func (s *simSession) ClearSuperReadOnlyBefore(ctx context.Context, deadline int64) error {
+	return s.guardedClear(ctx, EvSetSuperRO, deadline, func() error { return s.m.SetSuperReadOnly(ctx, false) })
+}
+
+// ClearReadOnlyBefore is SET GLOBAL read_only = IF(now < D, 0,
+// @@global.read_only).
+func (s *simSession) ClearReadOnlyBefore(ctx context.Context, deadline int64) error {
+	return s.guardedClear(ctx, EvSetRO, deadline, func() error { return s.m.SetReadOnly(ctx, false) })
+}
+
+func (s *simSession) guardedClear(ctx context.Context, kind EventKind, deadline int64, send func() error) error {
+	if deadline <= 0 {
+		return fmt.Errorf("guarded clear without a deadline")
+	}
+	if err := s.open(); err != nil {
+		return err
+	}
+	if s.promotionClear(ctx) {
+		return s.clearOnPromotion(ctx, kind, deadline, send)
+	}
+	return s.note(guardedSend(s.m.c, s.m.s.name, kind, deadline, send)())
+}
+
+// ReadFenceState reads the pinned server's flags and its running rotation.
+func (s *simSession) ReadFenceState(context.Context) (mysql.FenceState, error) {
+	if err := s.open(); err != nil {
+		return mysql.FenceState{}, err
+	}
+	m := s.m
+	m.c.mu.Lock()
+	defer m.c.mu.Unlock()
+	if err := m.reachableLocked(); err != nil {
+		return mysql.FenceState{}, s.note(err)
+	}
+	if !m.s.readOnly {
+		m.c.noteWritableEvidenceLocked(m.s.name)
+	}
+	st := mysql.FenceState{ServerUUID: m.s.serverUUID, ReadOnly: m.s.readOnly, SuperReadOnly: m.s.superReadOnly}
+	if m.s.keyRotating {
+		st.Rotations = []uint64{simRotationSession}
+	}
+	return st, nil
+}
+
+// RaiseSuperReadOnly is the operator's fence write on a pinned session.
+// Behind a running rotation it times out with 1205, as MySQL's bounded
+// lock wait does; one sent to a read-only server that rotates is the write
+// mysql.RunFence exists to withhold (FenceWriteBehindRotation).
+func (s *simSession) RaiseSuperReadOnly(ctx context.Context) error {
+	if err := s.open(); err != nil {
+		return err
+	}
+	m := s.m
+	m.c.mu.Lock()
+	if m.reachableLocked() == nil && m.s.keyRotating {
+		if m.s.readOnly {
+			m.c.violate("FenceWriteBehindRotation", fmt.Sprintf("operator fence write (pinned session) on %s, read_only=ON, while a master key rotation runs there", m.s.name))
+		}
+		m.c.eventBy(m.s.name, EvSidecarFenceDeferred, fmt.Sprintf("readOnly=%v", m.s.readOnly), "timedOut", actorFrom(ctx))
+		m.c.mu.Unlock()
+		return &mysqldriver.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded; try restarting transaction"}
+	}
+	m.c.mu.Unlock()
+	return s.note(s.m.SetSuperReadOnly(ctx, true))
+}
+
+// ReadSuperReadOnly reads @@global.super_read_only on the pinned session.
+func (s *simSession) ReadSuperReadOnly(ctx context.Context) (bool, error) {
+	return s.CheckSuperReadOnly(ctx)
+}
+
+// Discard: the model keeps no session variables to hand back to a pool.
+func (s *simSession) Discard() {}
 
 // ReadPromotionSnapshot reads the pinned server's GTID snapshot with the
 // session's id, the server's boot time and its pod, in one statement.
@@ -707,6 +958,7 @@ func (s *simSession) ReadPromotionSnapshot(context.Context) (mysql.GTIDSnapshot,
 	return mysql.GTIDSnapshot{
 		ServerUUID: m.s.serverUUID, GtidExecuted: m.s.executed.String(),
 		ConnectionID: s.connID, BootTime: simBootTime(m.pinInc), Hostname: podHostname(m.s),
+		ServerTimeMicros: m.c.serverMicrosLocked(),
 	}, nil
 }
 
@@ -724,7 +976,7 @@ func (s *simSession) ReadSessionIdentity(context.Context) (mysql.SessionIdentity
 	}
 	return mysql.SessionIdentity{
 		ServerUUID: m.s.serverUUID, Hostname: podHostname(m.s),
-		BootTime: simBootTime(m.pinInc), ConnectionID: s.connID,
+		BootTime: simBootTime(m.pinInc), ConnectionID: s.connID, ServerTimeMicros: m.c.serverMicrosLocked(),
 	}, nil
 }
 
@@ -823,9 +1075,22 @@ func (r *trialRunner) noteAttemptLanded(site string, connID uint64, unread bool)
 			lg.seq = g.Seq
 		}
 	}
-	if prev := s.landed[site]; prev == nil || prev.poll != lg.poll || lg.seq >= 0 {
-		s.landed[site] = lg
+	// Both clears of one promotion report here, in one poll. The answer
+	// the operator did not read is the promotion's (the first clear's
+	// answer was read only when a second clear followed it), so an unread
+	// answer of either clear makes the poll's landing unread; the grant is
+	// the clear that made the site writable, if one did. A site already
+	// writable is granted nothing, and its read super_read_only clear must
+	// not hide the unread read_only clear after it: checkPoll would count
+	// the promotion and armUnreadAttempts again (seed 33833).
+	if prev := s.landed[site]; prev != nil && prev.poll == lg.poll {
+		lg.unread = lg.unread || prev.unread
+		if lg.seq < 0 {
+			lg.seq = prev.seq
+		}
+		lg.legacy = prev.legacy
 	}
+	s.landed[site] = lg
 	since, ok := s.sentAt[connID]
 	if !ok {
 		since = r.pollStartAt
@@ -942,7 +1207,7 @@ type unreadArm struct {
 	at       time.Time
 	armed    bool
 	// The anti-flap bookkeeping before the arm, restored by a disarm.
-	prevTarget                string
+	prevTarget, prevPromoted  string
 	prevAt                    time.Time
 	prevDropped, prevReplaced bool
 	prevRestarts              int
@@ -978,10 +1243,8 @@ func (r *trialRunner) noteUnreadGrant(site string, connID uint64, poll int, sinc
 	s := r.attemptStore()
 	id := ""
 	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
-		for _, raw := range s.held[kind] {
-			var a controller.EmergencyAttempt
-			if json.Unmarshal([]byte(raw), &a) == nil && a.Phase == controller.AttemptPhasePrepared &&
-				a.Candidate.Site == site && a.Candidate.ConnID == connID {
+		for _, a := range s.decode(kind) {
+			if a.Phase == controller.AttemptPhasePrepared && a.Candidate.Site == site && a.Candidate.ConnID == connID {
 				id = a.ID
 			}
 		}
@@ -1021,7 +1284,7 @@ func (r *trialRunner) armUnreadAttempts() {
 			continue
 		}
 		u.armed = true
-		u.prevTarget, u.prevAt = r.currentTarget, r.lastPromotionAt
+		u.prevTarget, u.prevPromoted, u.prevAt = r.currentTarget, r.lastPromotionTarget, r.lastPromotionAt
 		u.prevDropped, u.prevReplaced, u.prevRestarts = r.statusDroppedPromotion, r.replacedBeforeRecord, r.promotionRestarts
 		r.promotionPolls = append(r.promotionPolls, u.poll)
 		r.promotionSpans = append(r.promotionSpans, clockSpan{start: u.at, end: u.at.Add(simPollInterval)})
@@ -1053,8 +1316,14 @@ func (r *trialRunner) armUnreadAttempts() {
 // disarmUnread undoes u's arm: the resolution found its attempt did not
 // promote.
 func (r *trialRunner) disarmUnread(u *unreadArm) {
-	if r.currentTarget == u.site && r.lastPromotionAt.Equal(u.at) {
-		r.currentTarget, r.lastPromotionAt = u.prevTarget, u.prevAt
+	// A restart since the arm cleared currentTarget (the new process
+	// knows only what it rehydrated), so the arm is recognised by the last
+	// promotion's target and time, which no restart clears (seed 37761).
+	if r.lastPromotionTarget == u.site && r.lastPromotionAt.Equal(u.at) {
+		if r.currentTarget == u.site {
+			r.currentTarget = u.prevTarget
+		}
+		r.lastPromotionTarget, r.lastPromotionAt = u.prevPromoted, u.prevAt
 		r.statusDroppedPromotion, r.replacedBeforeRecord, r.promotionRestarts = u.prevDropped, u.prevReplaced, u.prevRestarts
 	}
 	n := len(r.promotionPolls)

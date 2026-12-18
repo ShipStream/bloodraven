@@ -167,6 +167,9 @@ func (o Op) String() string {
 	if o.Kind == OpRegressBoot {
 		s += fmt.Sprintf(" bootFenced=%v", o.Fenced)
 	}
+	if o.Kind == OpDelayAttemptStore && o.Fenced {
+		s += " reorder=true"
+	}
 	if o.Kind == OpTerminatePod || o.Kind == OpGhostPod || o.Kind == OpBootReplacement {
 		s += fmt.Sprintf(" bootFenced=%v", o.Fenced)
 	}

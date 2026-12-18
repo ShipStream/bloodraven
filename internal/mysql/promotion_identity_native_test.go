@@ -231,6 +231,102 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 		return
 	}
 
+	// (iv) The promotion's clears are bounded by the server's own clock:
+	// the snapshot's ServerTimeMicros is the server's clock, a guarded
+	// clear before its deadline applies, one past it leaves the flag as
+	// it is, and a guarded clear that reaches the server late (queued
+	// behind a lock wait in one packet, as a held socket would deliver
+	// it) computes its value when it starts to run, so it does not apply
+	// past its deadline. The control case shows the same queued statement
+	// with a deadline it meets does apply.
+	t.Run("guarded clears", func(t *testing.T) {
+		if snap.ServerTimeMicros == 0 {
+			t.Fatal("the snapshot has no server time")
+		}
+		if d := time.Since(time.UnixMicro(snap.ServerTimeMicros)); d < -5*time.Second || d > 5*time.Minute {
+			t.Fatalf("snapshot server time %s is %s from the test's clock", time.UnixMicro(snap.ServerTimeMicros).UTC(), d)
+		}
+		g, err := checker.PinSession(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer g.Close()
+		clr, ok := g.(mysql.GuardedClearer)
+		if !ok {
+			t.Fatal("the production checker's pinned session does not implement GuardedClearer")
+		}
+		now := promoNativeServerMicros(t, admin)
+		promoNativeExec(t, admin, "SET GLOBAL super_read_only = ON")
+		if err := clr.ClearSuperReadOnlyBefore(ctx, now-1_000_000); err != nil {
+			t.Fatalf("clear past its deadline: %v", err)
+		}
+		if !promoNativeSuperReadOnly(t, admin) {
+			t.Fatal("a super_read_only clear past its deadline applied")
+		}
+		if err := clr.ClearReadOnlyBefore(ctx, now-1_000_000); err != nil {
+			t.Fatalf("read_only clear past its deadline: %v", err)
+		}
+		if !promoNativeFlag(t, admin, "read_only") {
+			t.Fatal("a read_only clear past its deadline applied")
+		}
+		now = promoNativeServerMicros(t, admin)
+		if err := clr.ClearSuperReadOnlyBefore(ctx, now+30_000_000); err != nil {
+			t.Fatalf("clear before its deadline: %v", err)
+		}
+		if promoNativeSuperReadOnly(t, admin) || !promoNativeFlag(t, admin, "read_only") {
+			t.Fatal("a super_read_only clear before its deadline did not apply (or moved read_only)")
+		}
+		if err := clr.ClearReadOnlyBefore(ctx, now+30_000_000); err != nil {
+			t.Fatalf("read_only clear before its deadline: %v", err)
+		}
+		if promoNativeFlag(t, admin, "read_only") {
+			t.Fatal("a read_only clear before its deadline did not apply")
+		}
+		promoNativeExec(t, admin, "SET GLOBAL super_read_only = ON")
+
+		queue := func(conn *sql.Conn, deadline int64) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				cctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+				defer cancel()
+				_, err := conn.ExecContext(cctx, "DO GET_LOCK('"+promoNativeLockName+"', 60); "+
+					fmt.Sprintf("SET GLOBAL super_read_only = IF(CAST(UNIX_TIMESTAMP() AS SIGNED) * 1000000 + MICROSECOND(NOW(6)) < %d, 0, @@global.super_read_only)", deadline))
+				done <- err
+			}()
+			return done
+		}
+		for _, c := range []struct {
+			name      string
+			budget    int64
+			wantApply bool
+		}{
+			{name: "late clear past its deadline", budget: 1_000_000},
+			{name: "control: queued clear within its deadline", budget: 60_000_000, wantApply: true},
+		} {
+			promoNativeLock(t, holder)
+			victim, victimID := drainNativeConn(t, victimDB)
+			done := queue(victim, promoNativeServerMicros(t, admin)+c.budget)
+			promoNativeWaitLockWait(t, admin, victimID)
+			time.Sleep(2 * time.Second)
+			promoNativeUnlock(t, holder)
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("%s: %v", c.name, err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatalf("%s: the queued clear did not return", c.name)
+			}
+			if applied := !promoNativeSuperReadOnly(t, admin); applied != c.wantApply {
+				t.Fatalf("%s: applied = %v, want %v", c.name, applied, c.wantApply)
+			}
+			promoNativeExec(t, admin, "SET GLOBAL super_read_only = ON")
+		}
+	})
+	if t.Failed() {
+		return
+	}
+
 	// (ii) A restart moves the boot time; server_uuid stays.
 	before, err := other.(mysql.SessionIdentityReader).ReadSessionIdentity(ctx)
 	if err != nil {
@@ -269,6 +365,27 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 	if b := promoNativeBootTime(t, admin2); !mysql.SameBoot(after.BootTime, b) {
 		t.Fatalf("boot time after the restart %d; the server reports %d", after.BootTime, b)
 	}
+}
+
+// promoNativeServerMicros reads the server's clock in Unix microseconds,
+// as the promotion's snapshot does.
+func promoNativeServerMicros(t *testing.T, db *sql.DB) int64 {
+	t.Helper()
+	var v int64
+	if err := db.QueryRowContext(context.Background(), "SELECT CAST(UNIX_TIMESTAMP() AS SIGNED) * 1000000 + MICROSECOND(NOW(6))").Scan(&v); err != nil {
+		t.Fatalf("read the server's clock: %v", err)
+	}
+	return v
+}
+
+// promoNativeFlag reads @@global.<name>.
+func promoNativeFlag(t *testing.T, db *sql.DB, name string) bool {
+	t.Helper()
+	var v int
+	if err := db.QueryRowContext(context.Background(), "SELECT @@global."+name).Scan(&v); err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return v == 1
 }
 
 func promoNativeBootTime(t *testing.T, db *sql.DB) int64 {

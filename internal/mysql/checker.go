@@ -491,13 +491,15 @@ func (m *checker) ReadIdentitySample(ctx context.Context) (GTIDSnapshot, error) 
 // PromotionSnapshotReader.ReadPromotionSnapshot (promotion_identity.go):
 // the session the statement ran on (CONNECTION_ID()), the server's start
 // in Unix seconds (UNIX_TIMESTAMP() - Uptime, 0 when performance_schema
-// cannot be read) and @@hostname. Every other read leaves them zero.
+// cannot be read), @@hostname and the server's clock at the statement
+// (ServerTimeMicros, Unix microseconds). Every other read leaves them zero.
 type GTIDSnapshot struct {
-	ServerUUID   string
-	GtidExecuted string
-	ConnectionID uint64
-	BootTime     int64
-	Hostname     string
+	ServerUUID       string
+	GtidExecuted     string
+	ConnectionID     uint64
+	BootTime         int64
+	Hostname         string
+	ServerTimeMicros int64
 }
 
 func (m *checker) Promote(ctx context.Context) error {

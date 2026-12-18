@@ -95,11 +95,11 @@ func TestAttemptStoreEncodeDecodeRoundTrip(t *testing.T) {
 			for i := range in {
 				in[i].V = 0 // the encoder stamps the version
 			}
-			raw, err := encodeEmergencyAttempts(in)
+			raw, err := EncodeEmergencyAttempts(in)
 			if err != nil {
 				t.Fatalf("encode: %v", err)
 			}
-			got, err := decodeEmergencyAttempts(raw)
+			got, err := DecodeEmergencyAttempts(raw)
 			if err != nil {
 				t.Fatalf("decode %s: %v", raw, err)
 			}
@@ -111,7 +111,7 @@ func TestAttemptStoreEncodeDecodeRoundTrip(t *testing.T) {
 
 	t.Run("empty value holds none", func(t *testing.T) {
 		for _, raw := range []string{"", "  \n"} {
-			got, err := decodeEmergencyAttempts(raw)
+			got, err := DecodeEmergencyAttempts(raw)
 			if err != nil || got != nil {
 				t.Fatalf("decode(%q) = %v, %v; want nil, nil", raw, got, err)
 			}
@@ -123,7 +123,7 @@ func TestAttemptStoreEncodeDecodeRoundTrip(t *testing.T) {
 		noSite := astAttempt("x", AttemptPhaseIntent, 1, 0)
 		noSite.Candidate.Site = ""
 		for _, a := range []EmergencyAttempt{noID, noSite} {
-			if _, err := encodeEmergencyAttempts([]EmergencyAttempt{a}); err == nil {
+			if _, err := EncodeEmergencyAttempts([]EmergencyAttempt{a}); err == nil {
 				t.Fatalf("encode(%+v) = nil error", a)
 			}
 		}
@@ -141,7 +141,7 @@ func TestAttemptStoreEncodeDecodeRoundTrip(t *testing.T) {
 	}
 	for name, raw := range malformed {
 		t.Run("malformed/"+name, func(t *testing.T) {
-			if got, err := decodeEmergencyAttempts(raw); err == nil {
+			if got, err := DecodeEmergencyAttempts(raw); err == nil {
 				t.Fatalf("decode(%s) = %+v, nil; want an error", raw, got)
 			}
 		})
@@ -245,7 +245,7 @@ func TestAttemptStoreUpsertAndWithout(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			before := append([]EmergencyAttempt(nil), tc.stored...)
-			got, err := upsertAttempt(tc.stored, tc.add)
+			got, err := ApplyAttemptWrite(tc.stored, tc.add)
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("upsert err = %v, want %v", err, tc.wantErr)
@@ -397,10 +397,24 @@ func TestAttemptStoreAPIWriteReadDelete(t *testing.T) {
 				t.Fatalf("the %s store holds %+v, %v", other, got, err)
 			}
 
-			if err := store.DeleteAttempt(ctx, kind, "a1"); err != nil {
+			// A late intent write of a1 (its answer lost, landing after
+			// the prepared one) and a delete conditioned on the intent
+			// state change nothing: the store's state only moves forward.
+			if err := store.WriteAttempt(ctx, kind, a1); err != nil {
+				t.Fatalf("late intent write a1: %v", err)
+			}
+			if err := store.DeleteAttempt(ctx, kind, a1); err != nil {
+				t.Fatalf("delete a1 intent: %v", err)
+			}
+			got, err = store.ReadAttempts(ctx, kind)
+			if err != nil || !reflect.DeepEqual(got, []EmergencyAttempt{a1p, a2}) {
+				t.Fatalf("a late intent write or an intent delete moved a1 back: %+v, %v", got, err)
+			}
+
+			if err := store.DeleteAttempt(ctx, kind, a1p); err != nil {
 				t.Fatalf("delete a1: %v", err)
 			}
-			if err := store.DeleteAttempt(ctx, kind, "absent"); err != nil {
+			if err := store.DeleteAttempt(ctx, kind, astAttempt("absent", AttemptPhaseIntent, 1, 1)); err != nil {
 				t.Fatalf("delete absent: %v", err)
 			}
 			got, err = store.ReadAttempts(ctx, kind)
@@ -408,7 +422,7 @@ func TestAttemptStoreAPIWriteReadDelete(t *testing.T) {
 				t.Fatalf("read after delete: %+v, %v", got, err)
 			}
 
-			if err := store.DeleteAttempt(ctx, kind, "a2"); err != nil {
+			if err := store.DeleteAttempt(ctx, kind, a2); err != nil {
 				t.Fatalf("delete a2: %v", err)
 			}
 			got, err = store.ReadAttempts(ctx, kind)
@@ -425,7 +439,7 @@ func TestAttemptStoreAPIWriteReadDelete(t *testing.T) {
 					t.Fatal("the ConfigMap stays after its last marker was deleted")
 				}
 			}
-			if err := store.DeleteAttempt(ctx, kind, "a2"); err != nil {
+			if err := store.DeleteAttempt(ctx, kind, a2); err != nil {
 				t.Fatalf("delete from an empty store: %v", err)
 			}
 		})
@@ -457,7 +471,7 @@ func TestAttemptStoreAPIConfigMapIsOwnedAndLabelled(t *testing.T) {
 			t.Errorf("label %s = %q, want %q", k, cm.Labels[k], v)
 		}
 	}
-	if _, err := decodeEmergencyAttempts(cm.Data[emergencyAttemptDataKey]); err != nil || cm.Data[emergencyAttemptDataKey] == "" {
+	if _, err := DecodeEmergencyAttempts(cm.Data[emergencyAttemptDataKey]); err != nil || cm.Data[emergencyAttemptDataKey] == "" {
 		t.Fatalf("data %q: %v", cm.Data[emergencyAttemptDataKey], err)
 	}
 }
@@ -507,7 +521,7 @@ func TestAttemptStoreAPIConfigMapNameTaken(t *testing.T) {
 			if _, err := store.ReadAttempts(ctx, AttemptStoreConfigMap); !errors.Is(err, errAttemptStoreConflict) {
 				t.Fatalf("read: %v, want errAttemptStoreConflict", err)
 			}
-			if err := store.DeleteAttempt(ctx, AttemptStoreConfigMap, "a1"); !errors.Is(err, errAttemptStoreConflict) {
+			if err := store.DeleteAttempt(ctx, AttemptStoreConfigMap, astAttempt("a1", AttemptPhaseIntent, 1, 0)); !errors.Is(err, errAttemptStoreConflict) {
 				t.Fatalf("delete: %v, want errAttemptStoreConflict", err)
 			}
 			after, ok := astGetCM(t, c, nn, "test-uid-123")
@@ -537,7 +551,7 @@ func TestAttemptStoreAPIMalformedValueIsNotRewritten(t *testing.T) {
 		if err := store.WriteAttempt(ctx, AttemptStoreAnnotation, astAttempt("a1", AttemptPhaseIntent, 1, 0)); err == nil {
 			t.Fatal("write over a malformed annotation succeeded")
 		}
-		if err := store.DeleteAttempt(ctx, AttemptStoreAnnotation, "future"); err == nil {
+		if err := store.DeleteAttempt(ctx, AttemptStoreAnnotation, astAttempt("future", AttemptPhaseIntent, 1, 0)); err == nil {
 			t.Fatal("delete from a malformed annotation succeeded")
 		}
 		if got := getFGByKey(t, c, nn).Annotations[v1beta1.EmergencyPromotionAttemptAnnotation]; got != bad {
@@ -565,7 +579,7 @@ func TestAttemptStoreAPIMalformedValueIsNotRewritten(t *testing.T) {
 		if err := store.WriteAttempt(ctx, AttemptStoreConfigMap, astAttempt("a2", AttemptPhaseIntent, 1, 0)); err == nil {
 			t.Fatal("write over a malformed ConfigMap succeeded")
 		}
-		if err := store.DeleteAttempt(ctx, AttemptStoreConfigMap, "future"); err == nil {
+		if err := store.DeleteAttempt(ctx, AttemptStoreConfigMap, astAttempt("future", AttemptPhaseIntent, 1, 0)); err == nil {
 			t.Fatal("delete from a malformed ConfigMap succeeded")
 		}
 		if got, ok := astGetCM(t, c, nn, "test-uid-123"); !ok || got.Data[emergencyAttemptDataKey] != bad {

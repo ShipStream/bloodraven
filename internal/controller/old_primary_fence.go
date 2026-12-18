@@ -744,7 +744,10 @@ func (tm *TopologyManager) demotionPending() string {
 // sees one of its members as the group's only writable site again: the
 // failover is no longer wanted, and that site keeps its writes. Every
 // member is withdrawn, each logged. A member its sidecar already fenced is
-// not writable, and the failover goes on.
+// not writable, and the failover goes on. A member of an emergency
+// promotion attempt whose outcome is unproven stays demoted, writable or
+// not: its candidate may hold writes it lacks (emergency_attempt.go), and
+// nothing is withdrawn while the attempt markers could not be read.
 func (tm *TopologyManager) withdrawDemotionOfServingPrimary() {
 	members := tm.demotionPendingSites()
 	if len(members) == 0 {
@@ -757,8 +760,16 @@ func (tm *TopologyManager) withdrawDemotionOfServingPrimary() {
 			writable = append(writable, tm.sites[i].name)
 		}
 	}
+	held := tm.attempt.restoreErr != nil
+	if len(writable) == 1 {
+		for _, a := range tm.possibleWriterAttemptsLocked() {
+			if slices.Contains(a.Members, writable[0]) {
+				held = true
+			}
+		}
+	}
 	tm.mu.RUnlock()
-	if len(writable) != 1 {
+	if len(writable) != 1 || held {
 		return
 	}
 	isMember := false
@@ -876,6 +887,15 @@ func (tm *TopologyManager) AnswerActiveSiteFrom(report *sidecar.SidecarReport, r
 		// A primary re-assert lifts site right now: named from before the
 		// lift, so its sidecar's pending safety net does not fence it.
 		answerActive, activePod = site, pod
+	}
+	if answerActive != "" && slices.ContainsFunc(tm.possibleWriterAttemptsLocked(), func(a EmergencyAttempt) bool {
+		return a.Candidate.Site == answerActive
+	}) {
+		// The candidate of an emergency promotion attempt whose outcome is
+		// unproven is no authority until the resolution records it
+		// (emergency_attempt.go): no answer names it or its pod, so its
+		// sidecars renew no lease on a writability nobody recorded.
+		answerActive, activePod = "", ""
 	}
 	known := report != nil && tm.getSite(report.Site) != nil
 	var knownPeers map[string]bool
@@ -2132,6 +2152,12 @@ func (tm *TopologyManager) fenceGateFor(candidate string, last *fenceProof, self
 	}
 	return func(selfPod string) fenceProof {
 		p := tm.fenceGateVerdict()
+		if until := tm.attemptClearsLiveUntil(candidate); p.proven && tm.clock.Now().Before(until) {
+			// An unresolved attempt's clears may still apply to its
+			// candidate, a member here: its fence proves nothing until
+			// their deadline (emergency_attempt.go).
+			p = fenceProof{retryAt: until, reason: "an unresolved emergency promotion attempt's clears may still apply to its candidate"}
+		}
 		if p.proven {
 			if wait, retryAt, reason := tm.candidatePodsWait(candidate, selfPod, selfWritable); wait {
 				p = fenceProof{retryAt: retryAt, reason: reason}
@@ -2820,7 +2846,10 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 	// super_read_only=1 too: read_only=1 alone is a partially cleared
 	// candidate (a lost emergency promotion whose marker is gone) as much
 	// as mysqld's boot state. The lift waits a poll, and the peer is fenced
-	// here, in the safe direction (bounded by lock_wait_timeout): the
+	// here, in the safe direction, by the operator's one fence write
+	// (raiseSuperReadOnlyOn: bounded by lock_wait_timeout, and not sent to
+	// a peer that runs a master key rotation, which would queue it behind
+	// the rotation; the lift then waits for the rotation's end): the
 	// follower fence audit does not run while no site is writable, which
 	// is when the re-assert runs.
 	if id.sroKnown && !id.probe.SuperReadOnly {

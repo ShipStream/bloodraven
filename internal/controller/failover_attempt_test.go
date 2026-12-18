@@ -139,7 +139,7 @@ func fatHooks(log *fatLog, intent func() *attemptWrite, prepare func(attemptPrep
 			log.add("leadership")
 			return valid, time.Unix(1, 0)
 		},
-		clearsSent: func() { log.add("clearsSent") },
+		clearsSent: func(time.Time) { log.add("clearsSent") },
 	}
 }
 

@@ -218,7 +218,12 @@ type trialRunner struct {
 	// an inherent cooldown reset (every durable path was down) from a
 	// regression (a durable path was up and the operator did not use it).
 	lastPromotionAt time.Time
-	lostStatePolls  []int
+	// lastPromotionTarget is the target of the promotion at
+	// lastPromotionAt. Unlike currentTarget a restart does not clear it:
+	// the promotion a restart is judged against is the last one observed,
+	// whatever the new process knows (seed 37761).
+	lastPromotionTarget string
+	lostStatePolls      []int
 
 	// rehydrated is the anti-flap record the current operator process
 	// started from — what buildManager merged out of the two durable paths.
@@ -393,6 +398,7 @@ func (r *trialRunner) setup(capture bool) {
 	r.tainter = newSimTainter(r.cluster)
 	r.clk = clock.NewFakeClock(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
 	r.cluster.SetClockAdvancer(r.clk.Advance)
+	r.cluster.SetClockReader(r.clk.Now)
 	r.cluster.onGrant = r.noteGrant
 	r.hub = platform.NewHub(r.logger)
 
@@ -780,6 +786,7 @@ func (r *trialRunner) run() {
 		}
 		r.driveRecloneWait(p)
 		r.driveGhosts(p)
+		r.landLateAttemptWrites(p)     // OpDelayAttemptStore
 		r.cluster.releaseHeldClears(p) // wrap-up P2: OpHoldClear
 
 		// A process killed mid-Execute is replaced at the start of the poll
@@ -987,7 +994,7 @@ func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
 	// wrap-up P2: a promotion whose prepared attempt marker is durable is
 	// not lost: the new process's first poll resolves and records it, and
 	// its cooldown counts from the attempt meanwhile.
-	if r.attempts != nil && r.attempts.preparedFor(r.currentTarget, 0) {
+	if r.attempts != nil && r.lastPromotionTarget != "" && r.attempts.preparedFor(r.lastPromotionTarget, 0) {
 		return
 	}
 	r.lostStatePolls = append(r.lostStatePolls, poll)
@@ -1013,7 +1020,7 @@ func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
 func (r *trialRunner) applyOp(op Op, poll int) {
 	switch op.Kind {
 	// wrap-up P2
-	case OpDenyAttemptStore, OpLoseClearAnswer, OpHoldClear, OpWipeAttemptStore:
+	case OpDenyAttemptStore, OpLoseClearAnswer, OpHoldClear, OpWipeAttemptStore, OpDelayAttemptStore:
 		r.applyAttemptOp(op, poll)
 	// end wrap-up P2
 	case OpCrash:

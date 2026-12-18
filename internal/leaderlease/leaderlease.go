@@ -416,7 +416,8 @@ func (l *Lock) Update(ctx context.Context, ler resourcelock.LeaderElectionRecord
 // HeldSince returns the start of this process's last holder write (an
 // acquire or a renewal that named this process and succeeded), zero when
 // it has made none. A release does not move it. The emergency promotion's
-// leadership check (controller.LeadershipValid) rests on it: client-go
+// leadership check (the topology manager's leadershipValid, wired by
+// TopologyManagerRunner.SetLeadershipCheck) rests on it: client-go
 // stops a leader whose renewals fail RenewDeadline after its last one, so
 // while now is well inside heldSince+RenewDeadline no other process can
 // have been elected, and after it this process may be a zombie leader.

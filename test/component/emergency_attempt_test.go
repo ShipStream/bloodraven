@@ -13,6 +13,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/state"
 )
 
 // The emergency promotion attempt marker across operator processes
@@ -41,13 +42,11 @@ func (s *attemptMemStore) WriteAttempt(_ context.Context, kind controller.Attemp
 	if err := s.deny[kind]; err != nil {
 		return err
 	}
-	for i := range s.markers[kind] {
-		if s.markers[kind][i].ID == a.ID {
-			s.markers[kind][i] = a
-			return nil
-		}
+	next, err := controller.ApplyAttemptWrite(s.markers[kind], a)
+	if err != nil {
+		return err
 	}
-	s.markers[kind] = append(s.markers[kind], a)
+	s.markers[kind] = next
 	return nil
 }
 
@@ -57,16 +56,10 @@ func (s *attemptMemStore) ReadAttempts(_ context.Context, kind controller.Attemp
 	return append([]controller.EmergencyAttempt(nil), s.markers[kind]...), nil
 }
 
-func (s *attemptMemStore) DeleteAttempt(_ context.Context, kind controller.AttemptStoreKind, id string) error {
+func (s *attemptMemStore) DeleteAttempt(_ context.Context, kind controller.AttemptStoreKind, a controller.EmergencyAttempt) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var keep []controller.EmergencyAttempt
-	for _, a := range s.markers[kind] {
-		if a.ID != id {
-			keep = append(keep, a)
-		}
-	}
-	s.markers[kind] = keep
+	s.markers[kind], _ = controller.ApplyAttemptDelete(s.markers[kind], a)
 	return nil
 }
 
@@ -94,10 +87,31 @@ type attemptMySQL struct {
 	listed    map[uint64]bool
 	killed    map[uint64]chan struct{}
 	holdClear bool
-	held      chan uint64 // the id of a session whose clear is held
-	release   chan struct{}
-	loseAns   bool
-	applied   map[uint64]bool // sessions whose clear applied
+	// holdRO holds the next read_only clear instead (the super_read_only
+	// clear before it applies).
+	holdRO  bool
+	held    chan uint64 // the id of a session whose clear is held
+	release chan struct{}
+	loseAns bool
+	applied map[uint64]bool // sessions whose clear applied
+	// now is the server's clock (nil: the wall clock): a guarded clear
+	// (mysql.GuardedClearer) run at or past its deadline changes nothing,
+	// and expired counts those.
+	now     func() time.Time
+	expired int
+}
+
+func (m *attemptMySQL) serverMicros() int64 {
+	if m.now != nil {
+		return m.now().UnixMicro()
+	}
+	return time.Now().UnixMicro()
+}
+
+func (m *attemptMySQL) expiredClears() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.expired
 }
 
 func newAttemptMySQL(m *mockMySQL, uuid string) *attemptMySQL {
@@ -138,7 +152,8 @@ func (s *attemptSession) ReadSessionIdentity(context.Context) (mysql.SessionIden
 	s.parent.mockMySQL.mu.Lock()
 	host := s.parent.mockMySQL.hostname
 	s.parent.mockMySQL.mu.Unlock()
-	return mysql.SessionIdentity{ServerUUID: s.parent.uuid, Hostname: host, BootTime: s.parent.boot, ConnectionID: s.id}, nil
+	return mysql.SessionIdentity{ServerUUID: s.parent.uuid, Hostname: host, BootTime: s.parent.boot, ConnectionID: s.id,
+		ServerTimeMicros: s.parent.serverMicros()}, nil
 }
 
 func (s *attemptSession) ConnectionListed(_ context.Context, id uint64) (bool, error) {
@@ -157,26 +172,41 @@ func (s *attemptSession) KillConnection(_ context.Context, id uint64) error {
 	return nil
 }
 
-func (s *attemptSession) SetSuperReadOnly(ctx context.Context, on bool) error {
-	if !on {
-		p := s.parent
-		p.mu.Lock()
-		hold := p.holdClear
-		p.holdClear = false
-		killed := p.killed[s.id]
-		p.mu.Unlock()
-		if hold {
-			p.held <- s.id
-			select {
-			case <-killed:
-				// ERROR 2013: the statement never ran.
-				return errors.New("Lost connection to MySQL server during query")
-			case <-p.release:
-			}
+// hold blocks a clear the server holds (holdClear for super_read_only,
+// holdRO for read_only) until the session is killed (an error: the
+// statement never ran) or released.
+func (s *attemptSession) hold(ro bool) error {
+	p := s.parent
+	p.mu.Lock()
+	hold := p.holdClear
+	if ro {
+		hold = p.holdRO
+	}
+	if hold {
+		if ro {
+			p.holdRO = false
+		} else {
+			p.holdClear = false
 		}
 	}
-	err := s.mockSession.SetSuperReadOnly(ctx, on)
-	if err == nil && !on {
+	killed := p.killed[s.id]
+	p.mu.Unlock()
+	if !hold {
+		return nil
+	}
+	p.held <- s.id
+	select {
+	case <-killed:
+		// ERROR 2013: the statement never ran.
+		return errors.New("Lost connection to MySQL server during query")
+	case <-p.release:
+		return nil
+	}
+}
+
+func (s *attemptSession) applySuperReadOnlyClear(ctx context.Context) error {
+	err := s.mockSession.SetSuperReadOnly(ctx, false)
+	if err == nil {
 		s.parent.mu.Lock()
 		s.parent.applied[s.id] = true
 		s.parent.mu.Unlock()
@@ -184,10 +214,11 @@ func (s *attemptSession) SetSuperReadOnly(ctx context.Context, on bool) error {
 	return err
 }
 
-func (s *attemptSession) SetReadOnly(ctx context.Context, on bool) error {
-	err := s.mockSession.SetReadOnly(ctx, on)
-	if err == nil && !on {
+func (s *attemptSession) applyReadOnlyClear(ctx context.Context) error {
+	err := s.mockSession.SetReadOnly(ctx, false)
+	if err == nil {
 		s.parent.mu.Lock()
+		s.parent.applied[s.id] = true
 		lose := s.parent.loseAns
 		s.parent.loseAns = false
 		s.parent.mu.Unlock()
@@ -198,6 +229,51 @@ func (s *attemptSession) SetReadOnly(ctx context.Context, on bool) error {
 	return err
 }
 
+func (s *attemptSession) SetSuperReadOnly(ctx context.Context, on bool) error {
+	if on {
+		return s.mockSession.SetSuperReadOnly(ctx, on)
+	}
+	if err := s.hold(false); err != nil {
+		return err
+	}
+	return s.applySuperReadOnlyClear(ctx)
+}
+
+func (s *attemptSession) SetReadOnly(ctx context.Context, on bool) error {
+	if on {
+		return s.mockSession.SetReadOnly(ctx, on)
+	}
+	if err := s.hold(true); err != nil {
+		return err
+	}
+	return s.applyReadOnlyClear(ctx)
+}
+
+var _ mysql.GuardedClearer = (*attemptSession)(nil)
+
+// guarded runs a clear the server may hold, then decides it on its own
+// clock when it runs: at or past the deadline it changes nothing.
+func (s *attemptSession) guarded(ro bool, deadline int64, apply func() error) error {
+	if err := s.hold(ro); err != nil {
+		return err
+	}
+	if s.parent.serverMicros() >= deadline {
+		s.parent.mu.Lock()
+		s.parent.expired++
+		s.parent.mu.Unlock()
+		return nil
+	}
+	return apply()
+}
+
+func (s *attemptSession) ClearSuperReadOnlyBefore(ctx context.Context, deadline int64) error {
+	return s.guarded(false, deadline, func() error { return s.applySuperReadOnlyClear(ctx) })
+}
+
+func (s *attemptSession) ClearReadOnlyBefore(ctx context.Context, deadline int64) error {
+	return s.guarded(true, deadline, func() error { return s.applyReadOnlyClear(ctx) })
+}
+
 func (s *attemptSession) Close() error {
 	s.parent.mu.Lock()
 	delete(s.parent.listed, s.id)
@@ -205,19 +281,36 @@ func (s *attemptSession) Close() error {
 	return s.mockSession.Close()
 }
 
+// attemptLogLevel is the processes' log level (lower it to debug a test).
+var attemptLogLevel = slog.LevelWarn
+
 // attemptProcess is one operator process of a test: a manager wired to
 // the shared store and failover record.
 func attemptProcess(t *testing.T, name string, clk *clock.FakeClock, store *attemptMemStore, rec controller.FailoverStateRecorder,
 	sites ...mysql.Checker) *controller.TopologyManager {
 	t.Helper()
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	return attemptProcessCooldown(t, name, clk, store, rec, 5*time.Minute, sites...)
+}
+
+// attemptProcessCooldown is attemptProcess with the anti-flap cooldown.
+func attemptProcessCooldown(t *testing.T, name string, clk *clock.FakeClock, store *attemptMemStore, rec controller.FailoverStateRecorder,
+	cooldown time.Duration, sites ...mysql.Checker) *controller.TopologyManager {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: attemptLogLevel}))
+	siteCfg := defaultTwoSiteConfig()
+	if len(sites) == 3 {
+		siteCfg = append(siteCfg, controller.SiteTopologyConfig{
+			Name: "dc3", Zone: "lion-dc3", LoadBalancerIP: "3.3.3.3", Role: state.SiteRolePrimaryCandidate,
+			TaintSelector: taintSelector("dc3"), Host: "mysql-lion-dc3.default.svc.cluster.local",
+		})
+	}
 	cfg := controller.TopologyConfig{
 		Name:              "lion",
-		Sites:             defaultTwoSiteConfig(),
+		Sites:             siteCfg,
 		PollInterval:      int64(50 * time.Millisecond),
 		FailureThreshold:  3,
 		RecoveryThreshold: 2,
-		FailoverCooldown:  int64(5 * time.Minute),
+		FailoverCooldown:  int64(cooldown),
 	}
 	tm := controller.NewTopologyManagerWithClock(cfg, sites, controller.NewFailoverController(logger),
 		nil, nil, controller.BootstrapConfig{}, newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk)
@@ -324,6 +417,7 @@ func TestCrossLeaderDelayedClearAfterSuccessorResolution(t *testing.T) {
 	rec := &attemptRecords{}
 	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
 	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	dc1.now, dc2.now = clk.Now, clk.Now
 	ctx := context.Background()
 
 	a := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
@@ -365,10 +459,40 @@ func TestCrossLeaderDelayedClearAfterSuccessorResolution(t *testing.T) {
 	}
 
 	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
-	b.Poll(ctx)
-	stopA.Wait() // A's held statement was ended by B's KILL
+	polled := make(chan struct{})
+	go func() {
+		b.Poll(ctx)
+		close(polled)
+	}()
+	select {
+	case <-polled:
+	case <-time.After(10 * time.Second):
+		// The resolution waits on the (stopped) fake clock for a session
+		// that stays listed: B did not end it.
+		t.Fatal("B's first poll did not return: A's session was not ended")
+	}
+	dc2.mu.Lock()
+	stillListed := dc2.listed[heldID]
+	dc2.mu.Unlock()
+	if stillListed {
+		t.Fatal("B's resolution left A's session listed")
+	}
+	// Whatever B did, the server now runs a statement it still holds: on
+	// the same clock reading, inside the clears' window, so only B's KILL
+	// keeps it from applying.
+	close(dc2.release)
+	stopped := make(chan struct{})
+	go func() {
+		stopA.Wait()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("A's poll did not return after its held statement was released")
+	}
 	if dc2.appliedBy(heldID) {
-		t.Fatal("A's delayed clear applied after B's resolution")
+		t.Fatal("A's delayed clear applied after B's resolution: B did not end its session")
 	}
 	for _, m := range store.all() {
 		if m.ID == markers[0].ID {
@@ -506,5 +630,184 @@ func TestEmergencyAttempt_StoresDownHoldThePromotion(t *testing.T) {
 	}
 	if got := rec.last(); got.LastFailoverTarget != "dc2" {
 		t.Fatalf("record %+v, want dc2", got)
+	}
+}
+
+// pollUntilHeld polls p in a goroutine (its promotion blocks in a held
+// clear) until a server of servers reports the held clear. It returns the
+// server, the held session and a stop function that ends the polling and
+// waits for the goroutine, bounded.
+func pollUntilHeld(t *testing.T, p *controller.TopologyManager, servers ...*attemptMySQL) (*attemptMySQL, uint64, func()) {
+	t.Helper()
+	ctx := context.Background()
+	var mu sync.Mutex
+	done := false
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		for i := 0; i < 20; i++ {
+			mu.Lock()
+			d := done
+			mu.Unlock()
+			if d {
+				return
+			}
+			p.Poll(ctx)
+		}
+	}()
+	cases := make(chan struct {
+		m  *attemptMySQL
+		id uint64
+	}, len(servers))
+	for _, m := range servers {
+		go func() {
+			select {
+			case id := <-m.held:
+				cases <- struct {
+					m  *attemptMySQL
+					id uint64
+				}{m, id}
+			case <-finished:
+			}
+		}()
+	}
+	var got struct {
+		m  *attemptMySQL
+		id uint64
+	}
+	select {
+	case got = <-cases:
+	case <-time.After(10 * time.Second):
+		t.Fatal("setup: no clear was held")
+	}
+	mu.Lock()
+	done = true // the process is gone: it polls no more
+	mu.Unlock()
+	return got.m, got.id, func() {
+		select {
+		case <-finished:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the dead process's poll did not return after its held statement was released")
+		}
+	}
+}
+
+// [F4] Leader A's promotion of one replica (X) has its read_only clear held
+// on the way. A dies and X becomes unreachable, so its successor B can end
+// nothing on X. With the old primary dc1 still down, B fails over to the
+// other replica (Y): it waits until A's clears' window has closed, and
+// A's statement, once X runs it, leaves read_only as it is. One writer.
+func TestEmergencyAttempt_ThreeSiteDelayedClearOutlivesNoSecondPromotion(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	dc3 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc3-a"},
+		"33333333-3333-3333-3333-333333333333")
+	for _, m := range []*attemptMySQL{dc1, dc2, dc3} {
+		m.now = clk.Now
+	}
+	ctx := context.Background()
+	a := attemptProcessCooldown(t, "leader-a", clk, store, rec, 0, dc1, dc2, dc3)
+	a.Poll(ctx)
+	a.Poll(ctx)
+	for _, m := range []*attemptMySQL{dc2, dc3} {
+		m.mu.Lock()
+		m.holdRO = true
+		m.mu.Unlock()
+	}
+	dc1.setError(errDown)
+	x, heldID, waitA := pollUntilHeld(t, a, dc2, dc3)
+	y := dc3
+	if x == dc3 {
+		y = dc2
+	}
+	for _, m := range []*attemptMySQL{dc2, dc3} {
+		m.mu.Lock()
+		m.holdRO = false
+		m.mu.Unlock()
+	}
+	if x.isSuperReadOnly() || !x.isReadOnly() {
+		t.Fatal("setup: the candidate is not at read_only=1, super_read_only=0 with its read_only clear held")
+	}
+	x.setError(errDown)
+
+	b := attemptProcessCooldown(t, "leader-b", clk, store, rec, 0, dc1, dc2, dc3)
+	restoredAt := clk.Now()
+	var promotedAt time.Time
+	for i := 0; i < 60 && promotedAt.IsZero(); i++ {
+		b.Poll(ctx)
+		if !y.isReadOnly() {
+			promotedAt = clk.Now()
+		}
+		clk.Advance(250 * time.Millisecond)
+	}
+	if promotedAt.IsZero() {
+		t.Fatal("B never failed over to the other replica")
+	}
+	if window := restoredAt.Add(2 * time.Second); promotedAt.Before(window) {
+		t.Fatalf("the other replica was promoted at %s, inside A's clears' window (until %s)", promotedAt, window)
+	}
+	// X comes back and runs A's statement.
+	x.setError(nil)
+	close(x.release)
+	waitA()
+	if !x.isReadOnly() {
+		t.Fatalf("A's read_only clear (session %d) applied after the other replica's promotion: two writers", heldID)
+	}
+	if x.expiredClears() != 1 {
+		t.Fatalf("expired guarded clears %d, want A's one", x.expiredClears())
+	}
+	if y.isReadOnly() {
+		t.Fatal("the promoted replica lost its writes")
+	}
+}
+
+// The re-assert's fence of a peer that reads read_only=1,
+// super_read_only=0 is the operator's bounded fence (mysql.RunFence): a
+// peer that runs a master key rotation is not written to (the SET would
+// queue behind the rotation and stall its applier), and the lift waits
+// for the rotation's end, when the peer is fenced and dc1 lifted.
+func TestReassertDefersAPeerThatRotates(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	dc1m := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10"}
+	dc2m := &mockMySQL{readOnly: true, superReadOnly: false, gtidExecuted: "uuid1:1-10", rotations: []uint64{7001}}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	cfg := controller.TopologyConfig{
+		Name:              "lion",
+		Sites:             defaultTwoSiteConfig(),
+		PollInterval:      int64(50 * time.Millisecond),
+		FailureThreshold:  3,
+		RecoveryThreshold: 2,
+	}
+	tm := controller.NewTopologyManagerWithClock(cfg, []mysql.Checker{dc1m, dc2m}, controller.NewFailoverController(logger),
+		nil, nil, controller.BootstrapConfig{}, newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk)
+	tm.SetLastFailover(clk.Now().Add(-time.Hour))
+	tm.SetLastFailoverTarget("dc1")
+	ctx := context.Background()
+	for i := 0; i < 6; i++ {
+		tm.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	dc2m.mu.Lock()
+	behind := dc2m.fenceBehindRotation
+	dc2m.mu.Unlock()
+	if behind != 0 {
+		t.Fatalf("%d fence writes were sent to the read-only peer while it rotated", behind)
+	}
+	if !dc1m.isReadOnly() {
+		t.Fatal("dc1 was lifted beside a peer at super_read_only=0")
+	}
+	dc2m.mu.Lock()
+	dc2m.rotations = nil
+	dc2m.mu.Unlock()
+	for i := 0; i < 6 && dc1m.isReadOnly(); i++ {
+		tm.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	if !dc2m.isSuperReadOnly() || dc1m.isReadOnly() {
+		t.Fatalf("after the rotation: peer super_read_only=%v, dc1 read_only=%v; want the peer fenced and dc1 lifted",
+			dc2m.isSuperReadOnly(), dc1m.isReadOnly())
 	}
 }

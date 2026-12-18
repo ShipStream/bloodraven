@@ -54,7 +54,7 @@ func (s *eatStore) WriteAttempt(_ context.Context, kind AttemptStoreKind, a Emer
 	if err := s.deny[kind]; err != nil {
 		return err
 	}
-	next, err := upsertAttempt(s.markers[kind], a)
+	next, err := ApplyAttemptWrite(s.markers[kind], a)
 	if err != nil {
 		return err
 	}
@@ -71,13 +71,13 @@ func (s *eatStore) ReadAttempts(_ context.Context, kind AttemptStoreKind) ([]Eme
 	return append([]EmergencyAttempt(nil), s.markers[kind]...), nil
 }
 
-func (s *eatStore) DeleteAttempt(_ context.Context, kind AttemptStoreKind, id string) error {
+func (s *eatStore) DeleteAttempt(_ context.Context, kind AttemptStoreKind, a EmergencyAttempt) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.delErr[kind]; err != nil {
 		return err
 	}
-	s.markers[kind], _ = withoutAttempt(s.markers[kind], id)
+	s.markers[kind], _ = ApplyAttemptDelete(s.markers[kind], a)
 	return nil
 }
 

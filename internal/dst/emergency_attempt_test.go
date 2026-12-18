@@ -17,7 +17,8 @@ import (
 )
 
 // scheduleGoldenBeforeAttemptFaults is scheduleGolden without the attempt
-// marker faults (denyAttemptStore, loseClearAnswer, holdClear; wrap-up P2)
+// marker faults (denyAttemptStore, loseClearAnswer, holdClear,
+// delayAttemptStore; wrap-up P2)
 // with every other stream of the wrap-up PR included.
 const scheduleGoldenBeforeAttemptFaults = "38926dbd8978f7d657008ba00d5107da8608a283a5519681c5a3ceaf03a6d719"
 
@@ -26,7 +27,7 @@ const scheduleGoldenBeforeAttemptFaults = "38926dbd8978f7d657008ba00d5107da8608a
 func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 	h := sha256.New()
 	counts := map[OpKind]int{}
-	deaths, both := 0, 0
+	deaths, both, reordered := 0, 0, 0
 	for seed := uint64(1); seed <= 2000; seed++ {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
@@ -56,6 +57,13 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 				if op.At < tr.WarmupPolls || op.At >= early || op.K < 0 || op.K > 1 || op.N < 0 || op.N > 4 || op.Site != "" {
 					t.Fatalf("seed %d: held clear outside its shape: %s", seed, op)
 				}
+			case OpDelayAttemptStore:
+				if op.At < tr.WarmupPolls || op.At >= early || op.K < 0 || op.K > 2 || op.N < 1 || op.N > 6 || op.Site != "" {
+					t.Fatalf("seed %d: delayed store outside its shape: %s", seed, op)
+				}
+				if op.Fenced {
+					reordered++
+				}
 			}
 		}
 		tr.Ops = kept
@@ -66,9 +74,10 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 	}
 	if counts[OpDenyAttemptStore] < 560 || counts[OpDenyAttemptStore] > 760 || both < counts[OpDenyAttemptStore]/5 ||
 		counts[OpLoseClearAnswer] < 560 || counts[OpLoseClearAnswer] > 760 || deaths < counts[OpLoseClearAnswer]/4 ||
-		counts[OpHoldClear] < 400 || counts[OpHoldClear] > 600 {
-		t.Fatalf("attempt faults over 2000 seeds: %v (%d denials of both stores, %d lost answers with a death); want about one trial in three, three and four",
-			counts, both, deaths)
+		counts[OpHoldClear] < 400 || counts[OpHoldClear] > 600 ||
+		counts[OpDelayAttemptStore] < 400 || counts[OpDelayAttemptStore] > 600 || reordered < counts[OpDelayAttemptStore]/3 {
+		t.Fatalf("attempt faults over 2000 seeds: %v (%d denials of both stores, %d lost answers with a death, %d reordered delays); want about one trial in three, three, four and four",
+			counts, both, deaths, reordered)
 	}
 }
 
@@ -83,6 +92,7 @@ func TestAttemptFaults_SweepReachesTheResolution(t *testing.T) {
 		string(EvClearAnswerLost),
 		string(EvClearHeld),
 		string(EvKillConnection) + ":killed",
+		string(EvAttemptStoreLateLanded),
 	} {
 		if counts[key] == 0 {
 			t.Errorf("no trial of the sweep produced %s", key)
@@ -223,6 +233,35 @@ func TestAttemptFault_HeldClearIsKilledBeforeItApplies(t *testing.T) {
 	}
 }
 
+// The server holds the read_only clear past the clears' deadline, and the
+// operator cannot reach beta to end the session: the statement runs after
+// the deadline and leaves read_only as it is (mysql.GuardedClearer). The
+// resolution then finds beta read-only at the watermark, and the retry
+// promotes it on a session of its own.
+func TestAttemptFault_HeldClearPastItsDeadlineChangesNothing(t *testing.T) {
+	tr := attemptHandTrial(Op{At: 8, Kind: OpHoldClear, K: 1, N: 4},
+		Op{At: 31, Kind: OpPartOpSite, Site: "beta"}, Op{At: 40, Kind: OpHealOpSite, Site: "beta"})
+	slices.SortStableFunc(tr.Ops, func(a, b Op) int { return a.At - b.At })
+	r, logs := runAttemptHandTrial(t, tr)
+	held := attemptEvents(r, EvClearHeld)
+	if len(held) != 1 || held[0].Poll != 30 {
+		t.Fatalf("held clears %v, want one at p030 (the promotion's poll; the partition must follow it)", held)
+	}
+	rel := attemptEvents(r, EvHeldClearReleased)
+	if len(rel) != 1 || rel[0].Outcome != "pastDeadline" {
+		t.Fatalf("the held clear's release %v, want one past its deadline", rel)
+	}
+	for _, e := range r.Events {
+		if e.Kind == EvSetRO && e.Detail == "on=false" && e.Site == "beta" && e.Poll <= rel[0].Poll {
+			t.Fatalf("beta was granted writes at p%03d, before the retry", e.Poll)
+		}
+	}
+	wantAttemptLog(t, logs, `candidate=beta outcome=notLanded`)
+	if r.FinalStatus.ActiveSite != "beta" {
+		t.Errorf("active site %q, want beta after the retry", r.FinalStatus.ActiveSite)
+	}
+}
+
 // Both stores reject writes for twenty polls from the crash: the emergency
 // failover waits (no clear is sent without a durable prepared marker), and
 // promotes on the first poll after the stores accept writes again.
@@ -252,6 +291,38 @@ func TestAttemptFault_OneStoreDeniedDoesNotHoldThePromotion(t *testing.T) {
 		if r.FinalStatus.ActiveSite != "beta" {
 			t.Errorf("k=%d: active site %q, want beta", k, r.FinalStatus.ActiveSite)
 		}
+	}
+}
+
+// The annotation store answers no write or delete for forty polls from
+// p009 and applies each one a poll late, newest first: the promotion's
+// intent and prepared writes land after the commit's delete of the
+// prepared marker. The prepared marker the ConfigMap fallback made durable
+// carries the promotion; the late prepared write that lands after the
+// delete is removed by the delete the operator retries, since it never saw
+// one succeed; and the late intent write never moves a marker back.
+func TestAttemptFault_DelayedStoreChangesLandOutOfOrder(t *testing.T) {
+	tr := attemptHandTrial(Op{At: 9, Kind: OpDelayAttemptStore, K: 0, N: 40, Fenced: true}, Op{At: 70, Kind: OpRestartOperator})
+	slices.SortStableFunc(tr.Ops, func(a, b Op) int { return a.At - b.At })
+	r, _ := runAttemptHandTrial(t, tr)
+	writeAfterDelete := false
+	deleted := map[string]bool{}
+	for _, e := range attemptEvents(r, EvAttemptStoreLateLanded) {
+		id := e.Detail[strings.LastIndex(e.Detail, " ")+1:]
+		if strings.Contains(e.Detail, "delete=true") {
+			deleted[id] = true
+		} else if deleted[id] && strings.HasSuffix(id, ":prepared") {
+			writeAfterDelete = true
+		}
+	}
+	if !writeAfterDelete {
+		t.Fatalf("no late prepared write landed after its delete: %v", attemptEvents(r, EvAttemptStoreLateLanded))
+	}
+	if len(r.PromotionPolls) != 1 || r.FinalStatus.ActiveSite != "beta" {
+		t.Errorf("promotions at %v, active site %q; want one promotion of beta", r.PromotionPolls, r.FinalStatus.ActiveSite)
+	}
+	if rec := r.FinalFailoverRecord; rec == nil || rec.LastFailoverTarget != "beta" {
+		t.Errorf("the durable failover record is %+v, want beta", rec)
 	}
 }
 
@@ -356,7 +427,7 @@ func TestSimAttemptStore_StoresFailIndependently(t *testing.T) {
 	if err := s.WriteAttempt(ctx, controller.AttemptStoreConfigMap, preparedAttemptMarker("a5", "beta", 5, r.pollStartAt)); err == nil {
 		t.Fatal("a fifth unresolved prepared marker was accepted")
 	}
-	if err := s.DeleteAttempt(ctx, controller.AttemptStoreConfigMap, "a1"); err != nil {
+	if err := s.DeleteAttempt(ctx, controller.AttemptStoreConfigMap, a); err != nil {
 		t.Fatal(err)
 	}
 	if s.preparedFor("beta", 7) {
@@ -365,6 +436,48 @@ func TestSimAttemptStore_StoresFailIndependently(t *testing.T) {
 	r.cluster.KillOperator("test")
 	if _, err := s.ReadAttempts(ctx, controller.AttemptStoreConfigMap); err == nil {
 		t.Fatal("a dead process read the store")
+	}
+}
+
+// A delayed store's changes fail to the caller and land at the next poll
+// through the production list rules: a late intent write after the
+// prepared one changes nothing, a late delete of an older state leaves the
+// newer marker, and reordered changes land newest first.
+func TestSimAttemptStore_DelayedChangesLandLater(t *testing.T) {
+	for _, reorder := range []bool{false, true} {
+		r := attemptCheckRunner()
+		s := r.attemptStore()
+		ctx := context.Background()
+		prepared := preparedAttemptMarker("a1", "beta", 7, r.pollStartAt)
+		intent := prepared
+		intent.Phase = controller.AttemptPhaseIntent
+		r.applyAttemptOp(Op{Kind: OpDelayAttemptStore, K: 0, N: 1, Fenced: reorder}, r.cluster.Poll())
+		if err := s.WriteAttempt(ctx, controller.AttemptStoreAnnotation, intent); err == nil {
+			t.Fatal("a delayed store answered a write")
+		}
+		if err := s.WriteAttempt(ctx, controller.AttemptStoreConfigMap, prepared); err != nil {
+			t.Fatalf("the ConfigMap store is not delayed: %v", err)
+		}
+		if err := s.DeleteAttempt(ctx, controller.AttemptStoreAnnotation, intent); err == nil {
+			t.Fatal("a delayed store answered a delete")
+		}
+		if got, _ := s.ReadAttempts(ctx, controller.AttemptStoreAnnotation); len(got) != 0 {
+			t.Fatalf("a delayed change landed at once: %+v", got)
+		}
+		// The prepared write of the same attempt reaches the annotation
+		// store before the late ones land.
+		s.delayedUntil[controller.AttemptStoreAnnotation] = 0
+		if err := s.WriteAttempt(ctx, controller.AttemptStoreAnnotation, prepared); err != nil {
+			t.Fatal(err)
+		}
+		r.landLateAttemptWrites(r.cluster.Poll() + 1)
+		got, _ := s.ReadAttempts(ctx, controller.AttemptStoreAnnotation)
+		if len(got) != 1 || got[0].Phase != controller.AttemptPhasePrepared {
+			t.Fatalf("reorder=%v: the late intent write or the delete of the intent state moved the prepared marker: %+v", reorder, got)
+		}
+		if s.lateLanded != 2 || len(s.late) != 0 {
+			t.Fatalf("reorder=%v: %d late changes landed, %d left; want 2 and 0", reorder, s.lateLanded, len(s.late))
+		}
 	}
 }
 

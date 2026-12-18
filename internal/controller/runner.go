@@ -1922,9 +1922,12 @@ func (r *TopologyManagerRunner) restoreFailoverStateFrom(ctx context.Context, tm
 	// The emergency promotion attempt markers (emergency_attempt.go): wired
 	// before anything can promote, and every marker a predecessor left read
 	// uncached, so the first poll resolves it and, until then, its
-	// candidate is a possible writer. A store that cannot be read fails the
-	// start, which is retried: not knowing a marker could let the
-	// re-assert lift the old primary beside a candidate that took writes.
+	// candidate is a possible writer. A store that cannot be read leaves
+	// the markers unknown: the manager runs (it answers its sidecars) but
+	// holds every decision an unresolved attempt holds, automatic
+	// failover included, and every poll reads the stores again (not
+	// knowing a marker could let the re-assert lift the old primary beside
+	// a candidate that took writes).
 	if r.client != nil {
 		tm.SetAttemptStore(NewAPIAttemptStore(r.client, reader, nn, fg.UID), attemptLeaderIdentity())
 		tm.SetAttemptEvents(r.recorder, fg)
@@ -1932,11 +1935,10 @@ func (r *TopologyManagerRunner) restoreFailoverStateFrom(ctx context.Context, tm
 			tm.SetLeadershipHeldSince(r.leadershipHeldSince)
 		}
 		readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
-		err := tm.RestoreAttempts(readCtx)
+		// An error is recorded on the manager (attemptsUnknown), logged
+		// and raised as an Event there.
+		_ = tm.RestoreAttempts(readCtx)
 		cancel()
-		if err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -3286,6 +3288,10 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 	if unchanged {
 		freshFG = compared
 		r.logger.Debug("status unchanged, skipping update", "fg", nn)
+		if origin != nil && origin.tm != nil {
+			// The stored status holds the record: durable.
+			origin.tm.noteDurableFailoverRecord(ctx, statusFailoverRecord(&freshFG.Status).Sequence)
+		}
 		r.emitKeyringPromotionEvents(&freshFG, snap)
 		r.announceTopologyEvents(origin, &freshFG, existingStatus, snap)
 		if r.deploymentLeases != nil {
@@ -3307,6 +3313,10 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 	// removed from status since this manager persisted them; the write
 	// leaves them out, and the manager forgets them once it lands.
 	var forgottenFenceFailures, cappedFenceFailures []FenceFailureEntry
+	// statusRecordStored: the write stored freshFG's failover record (the
+	// status copy is durable): the manager's committed emergency attempts
+	// it covers lose their markers (noteDurableFailoverRecord).
+	statusRecordStored := false
 	if err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
 		var fresh v1beta1.MysqlFailoverGroup
 		if err := r.client.Get(ctx, nn, &fresh); err != nil {
@@ -3487,6 +3497,7 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 			origin.tm.noteFenceGateStatus(fresh.Status.FenceGate, cappedFenceFailures...)
 		}
 		freshFG = fresh
+		statusRecordStored = true
 		return nil
 	}); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -3500,6 +3511,9 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 		return err
 	}
 
+	if statusRecordStored && origin != nil && origin.tm != nil {
+		origin.tm.noteDurableFailoverRecord(ctx, statusFailoverRecord(&freshFG.Status).Sequence)
+	}
 	// Emit Kubernetes Events only after the status update succeeds,
 	// so events are not emitted for transitions that failed to persist.
 	if superseded {

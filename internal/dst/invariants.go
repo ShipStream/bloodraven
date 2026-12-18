@@ -820,7 +820,7 @@ func (r *trialRunner) notePromotionPoll(p int) {
 func (r *trialRunner) armPromotion(target string, at time.Time) {
 	r.promotionArms++
 	r.currentTarget = target
-	r.lastPromotionAt = at
+	r.lastPromotionAt, r.lastPromotionTarget = at, target
 	r.statusDroppedPromotion = false
 	r.replacedBeforeRecord = false
 	r.promotionRestarts = len(r.restartPolls)

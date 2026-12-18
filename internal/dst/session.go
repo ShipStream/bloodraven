@@ -106,7 +106,7 @@ func (s *simSession) SetSuperReadOnly(ctx context.Context, on bool) error {
 		return err
 	}
 	if !on && s.promotionClear(ctx) { // wrap-up P2
-		return s.clearOnPromotion(ctx, EvSetSuperRO, func() error { return s.m.SetSuperReadOnly(ctx, false) })
+		return s.clearOnPromotion(ctx, EvSetSuperRO, 0, func() error { return s.m.SetSuperReadOnly(ctx, false) })
 	}
 	return s.note(s.m.SetSuperReadOnly(ctx, on))
 }
@@ -116,7 +116,7 @@ func (s *simSession) SetReadOnly(ctx context.Context, on bool) error {
 		return err
 	}
 	if !on && s.promotionClear(ctx) { // wrap-up P2
-		return s.clearOnPromotion(ctx, EvSetRO, func() error { return s.m.SetReadOnly(ctx, false) })
+		return s.clearOnPromotion(ctx, EvSetRO, 0, func() error { return s.m.SetReadOnly(ctx, false) })
 	}
 	return s.note(s.m.SetReadOnly(ctx, on))
 }

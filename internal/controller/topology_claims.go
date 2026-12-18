@@ -156,7 +156,8 @@ func (tm *TopologyManager) beginAutoPromotionOf(target string) (began, rotationB
 func (tm *TopologyManager) orderedUpdateClaimRefusedLocked(epoch uint64, active string) bool {
 	return tm.retired || tm.awaitingPrimaryObservation || tm.authorityEpoch != epoch || tm.activeSiteLocked() != active ||
 		tm.deploymentChanging > 0 || tm.promotionUnobservedLocked() || tm.topologyFrozen ||
-		tm.plannedClaimHeldLocked() || !bootstrapIdlePhase(tm.bootstrapPhase) || tm.predecessorUpdateInFlight
+		tm.plannedClaimHeldLocked() || !bootstrapIdlePhase(tm.bootstrapPhase) || tm.predecessorUpdateInFlight ||
+		tm.attemptHoldLocked() != ""
 }
 
 // claimOrderedUpdate claims the MySQL mutation window for an ordered update
@@ -200,7 +201,10 @@ func (tm *TopologyManager) bootstrapClaimRefusedLocked() string {
 	case tm.deploymentChanging > 0:
 		return "a promotion is in flight"
 	}
-	return ""
+	// A clone could replace the data of a site an unresolved emergency
+	// promotion may have made writable, or of the site its resolution
+	// reads (emergency_attempt.go).
+	return tm.attemptHoldLocked()
 }
 
 // plannedClaimBlockerLocked says why the held planned-failover claim

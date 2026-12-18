@@ -156,9 +156,11 @@ const maxStoredAttempts = 4
 // prepared markers already.
 var errAttemptStoreFull = errors.New("the attempt store holds the maximum number of unresolved markers")
 
-// encodeEmergencyAttempts is the stored form of a store's markers: a JSON
-// array of versioned markers.
-func encodeEmergencyAttempts(as []EmergencyAttempt) (string, error) {
+// EncodeEmergencyAttempts is the stored form of a store's markers: a JSON
+// array of versioned markers. Exported for the deterministic simulator's
+// store model, which keeps its markers through the same functions as the
+// production stores.
+func EncodeEmergencyAttempts(as []EmergencyAttempt) (string, error) {
 	out := make([]EmergencyAttempt, len(as))
 	for i, a := range as {
 		if a.ID == "" || a.Candidate.Site == "" {
@@ -174,11 +176,11 @@ func encodeEmergencyAttempts(as []EmergencyAttempt) (string, error) {
 	return string(b), nil
 }
 
-// decodeEmergencyAttempts parses a store's markers ("" holds none). A
+// DecodeEmergencyAttempts parses a store's markers ("" holds none). A
 // marker of another schema version, or without an id, candidate or known
 // phase, makes the whole value an error: it proves nothing, and a writer
 // must not drop it by rewriting the list.
-func decodeEmergencyAttempts(raw string) ([]EmergencyAttempt, error) {
+func DecodeEmergencyAttempts(raw string) ([]EmergencyAttempt, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
@@ -202,10 +204,42 @@ func decodeEmergencyAttempts(raw string) ([]EmergencyAttempt, error) {
 	return as, nil
 }
 
-// upsertAttempt returns as with a in place of the marker of its id, or
-// added; intent markers of other ids are dropped, oldest first, to stay
-// within maxStoredAttempts.
-func upsertAttempt(as []EmergencyAttempt, a EmergencyAttempt) ([]EmergencyAttempt, error) {
+// attemptPhaseRank orders the phases: intent before prepared.
+func attemptPhaseRank(p AttemptPhase) int {
+	if p == AttemptPhasePrepared {
+		return 1
+	}
+	return 0
+}
+
+// attemptStateNewer reports whether a is a later state of the same attempt
+// than b: a later phase, or the same phase written later. One attempt id
+// is one promotion session (newEmergencyAttempt never reuses an id once
+// its phase-2 write started), so its stored state only moves forward:
+// intent, then prepared.
+func attemptStateNewer(a, b EmergencyAttempt) bool {
+	if ra, rb := attemptPhaseRank(a.Phase), attemptPhaseRank(b.Phase); ra != rb {
+		return ra > rb
+	}
+	return a.AttemptAt.After(b.AttemptAt)
+}
+
+// ApplyAttemptWrite returns as after a write of a: a in place of the
+// marker of its id, or added. The stored state of an attempt only moves
+// forward (attemptStateNewer): a write that lands after a later state of
+// its id (a phase-1 write that stalled and lands, or is retried on a
+// conflict, after the phase-2 write) leaves the list as it is. Intent
+// markers of other ids are dropped, oldest first, to stay within
+// maxStoredAttempts; a prepared marker is never dropped (errAttemptStoreFull).
+// It is the one list rule of every store: the production stores apply it
+// in their read-modify-write (on every conflict retry, to what they read
+// again), and the simulator's model applies it too.
+func ApplyAttemptWrite(as []EmergencyAttempt, a EmergencyAttempt) ([]EmergencyAttempt, error) {
+	for _, o := range as {
+		if o.ID == a.ID && attemptStateNewer(o, a) {
+			return as, nil
+		}
+	}
 	out := make([]EmergencyAttempt, 0, len(as)+1)
 	for _, o := range as {
 		if o.ID != a.ID {
@@ -228,7 +262,27 @@ func upsertAttempt(as []EmergencyAttempt, a EmergencyAttempt) ([]EmergencyAttemp
 	return out, nil
 }
 
-// withoutAttempt returns as without the marker id, and whether it held it.
+// ApplyAttemptDelete returns as without the marker of a's id, and whether
+// it removed one. The delete is conditioned on the state it was issued
+// for: a stored marker of the id in a later state than a (a write of the
+// attempt that landed after the decision to delete it) is kept, since it
+// may be the only record of clears sent after that decision.
+func ApplyAttemptDelete(as []EmergencyAttempt, a EmergencyAttempt) ([]EmergencyAttempt, bool) {
+	out := make([]EmergencyAttempt, 0, len(as))
+	found := false
+	for _, o := range as {
+		if o.ID == a.ID && !attemptStateNewer(o, a) {
+			found = true
+			continue
+		}
+		out = append(out, o)
+	}
+	return out, found
+}
+
+// withoutAttempt returns as without the marker id whatever its state, and
+// whether it held it: the record write of a committed attempt (whose
+// marker is then stale in any state).
 func withoutAttempt(as []EmergencyAttempt, id string) ([]EmergencyAttempt, bool) {
 	out := make([]EmergencyAttempt, 0, len(as))
 	found := false
@@ -255,16 +309,17 @@ func emergencyAttemptID(leader, candidate string, at time.Time, seq uint64) stri
 // deterministic simulator by a model whose two stores fail independently.
 type AttemptStore interface {
 	// WriteAttempt makes a durable in the store kind, in place of the
-	// marker with its id or beside the others (upsertAttempt), as a
+	// marker with its id or beside the others (ApplyAttemptWrite), as a
 	// create or an update conditioned on what it read. It returns nil
 	// only once the store acknowledged the write.
 	WriteAttempt(ctx context.Context, kind AttemptStoreKind, a EmergencyAttempt) error
 	// ReadAttempts returns the markers the store kind holds.
 	ReadAttempts(ctx context.Context, kind AttemptStoreKind) ([]EmergencyAttempt, error)
-	// DeleteAttempt removes the marker with id from the store kind,
+	// DeleteAttempt removes the marker of a's id from the store kind
+	// unless the store holds a later state of it (ApplyAttemptDelete),
 	// conditioned on what it read; the others stay. A store without it
 	// is left alone and nil is returned.
-	DeleteAttempt(ctx context.Context, kind AttemptStoreKind, id string) error
+	DeleteAttempt(ctx context.Context, kind AttemptStoreKind, a EmergencyAttempt) error
 }
 
 // attemptWatermarkStore is the optional part of an AttemptStore that keeps
@@ -337,12 +392,12 @@ func (s *apiAttemptStore) readGroup(ctx context.Context) (*v1beta1.MysqlFailover
 }
 
 func (s *apiAttemptStore) WriteAttempt(ctx context.Context, kind AttemptStoreKind, a EmergencyAttempt) error {
-	return s.mutate(ctx, kind, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) { return upsertAttempt(as, a) })
+	return s.mutate(ctx, kind, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) { return ApplyAttemptWrite(as, a) })
 }
 
-func (s *apiAttemptStore) DeleteAttempt(ctx context.Context, kind AttemptStoreKind, id string) error {
+func (s *apiAttemptStore) DeleteAttempt(ctx context.Context, kind AttemptStoreKind, a EmergencyAttempt) error {
 	return s.mutate(ctx, kind, func(as []EmergencyAttempt) ([]EmergencyAttempt, error) {
-		out, found := withoutAttempt(as, id)
+		out, found := ApplyAttemptDelete(as, a)
 		if !found {
 			return as, nil
 		}
@@ -357,13 +412,13 @@ func (s *apiAttemptStore) ReadAttempts(ctx context.Context, kind AttemptStoreKin
 		if err != nil {
 			return nil, err
 		}
-		return decodeEmergencyAttempts(fg.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation])
+		return DecodeEmergencyAttempts(fg.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation])
 	case AttemptStoreConfigMap:
 		cm, err := s.readConfigMap(ctx)
 		if err != nil || cm == nil {
 			return nil, err
 		}
-		return decodeEmergencyAttempts(cm.Data[emergencyAttemptDataKey])
+		return DecodeEmergencyAttempts(cm.Data[emergencyAttemptDataKey])
 	}
 	return nil, fmt.Errorf("unknown attempt store %q", kind)
 }
@@ -375,7 +430,7 @@ func (s *apiAttemptStore) ReadAttempts(ctx context.Context, kind AttemptStoreKin
 // fails, so the other store is tried.
 func (s *apiAttemptStore) mutate(ctx context.Context, kind AttemptStoreKind, fn func([]EmergencyAttempt) ([]EmergencyAttempt, error)) error {
 	next := func(cur string) (string, bool, error) {
-		as, err := decodeEmergencyAttempts(cur)
+		as, err := DecodeEmergencyAttempts(cur)
 		if err != nil {
 			return "", false, err
 		}
@@ -386,7 +441,7 @@ func (s *apiAttemptStore) mutate(ctx context.Context, kind AttemptStoreKind, fn 
 		if len(out) == 0 {
 			return "", cur != "", nil
 		}
-		raw, err := encodeEmergencyAttempts(out)
+		raw, err := EncodeEmergencyAttempts(out)
 		if err != nil {
 			return "", false, err
 		}

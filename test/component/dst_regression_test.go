@@ -1302,6 +1302,23 @@ func (s *unranClearSession) SetReadOnly(ctx context.Context, on bool) error {
 	return s.attemptSession.SetReadOnly(ctx, on)
 }
 
+// ClearReadOnlyBefore is the guarded read_only clear the promotion sends
+// (mysql.GuardedClearer); armed, it never runs either.
+func (s *unranClearSession) ClearReadOnlyBefore(ctx context.Context, deadline int64) error {
+	p := s.parent.attemptMySQL
+	p.mu.Lock()
+	refuse := s.parent.armed && !s.parent.refused
+	if refuse {
+		s.parent.refused = true
+	}
+	p.mu.Unlock()
+	if refuse {
+		s.closed = true
+		return errors.New("read tcp: i/o timeout")
+	}
+	return s.attemptSession.ClearReadOnlyBefore(ctx, deadline)
+}
+
 // DST finding (wrap-up P2, holdClear; GenerateTrial seed 9936,
 // WedgedNoPrimary(noHistory)): an emergency promotion whose read_only clear
 // never ran (held, its read timed out) failed unconfirmed and ambiguous,
@@ -1407,4 +1424,53 @@ func attemptProcessFrom(t *testing.T, name string, clk *clock.FakeClock, store *
 		t.Fatalf("%s: restore the attempt markers: %v", name, err)
 	}
 	return tm
+}
+
+// DST finding (wrap-up fix round, baseline campaign at fd509996, seed 58020,
+// TwoWritersAtGrant(legacyPossible)): the server held an emergency
+// promotion's SET GLOBAL read_only=OFF (a statement delayed on its way)
+// while the operator, which could no longer reach the candidate to end the
+// session, kept the old primary writable; the statement ran five polls
+// later and granted writes beside it. The clears are guarded by the
+// candidate's clock (mysql.GuardedClearer): run after the attempt's
+// deadline, the statement leaves read_only as it is.
+func TestDSTRegression_HeldClearPastItsDeadlineGrantsNothing(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	dc1.now, dc2.now = clk.Now, clk.Now
+	ctx := context.Background()
+	a := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
+	a.Poll(ctx)
+	a.Poll(ctx)
+	dc2.mu.Lock()
+	dc2.holdRO = true
+	dc2.mu.Unlock()
+	dc1.setError(errDown)
+	_, heldID, waitA := pollUntilHeld(t, a, dc2)
+	// The operator loses the candidate; the old primary, never fenced,
+	// answers again, writable.
+	dc2.setError(errDown)
+	dc1.setError(nil)
+
+	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
+	for i := 0; i < 6; i++ {
+		b.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	// The candidate's server runs the held statement now.
+	dc2.setError(nil)
+	close(dc2.release)
+	waitA()
+	if !dc2.isReadOnly() {
+		t.Fatalf("the held read_only clear (session %d) granted writes after its deadline, beside the old primary", heldID)
+	}
+	if dc2.expiredClears() != 1 {
+		t.Fatalf("expired guarded clears %d, want the held one", dc2.expiredClears())
+	}
+	if dc1.isReadOnly() {
+		t.Fatal("the old primary lost its writes")
+	}
 }
