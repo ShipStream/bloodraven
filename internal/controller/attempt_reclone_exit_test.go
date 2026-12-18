@@ -42,13 +42,41 @@ func rxFixture(t *testing.T) (*eatFixture, *[]string) {
 	return f, &clones
 }
 
-// opus-verify F1 / integration F12: an administrator's reclone of a
-// diverged attempt's candidate runs past the attempt's hold, from the
-// recorded failover target although no site is writable, and the clone's
-// new server_uuid supersedes the attempt.
+// opus-verify F1 / integration F12, fix round 3 codex F4: an
+// administrator's reclone of a diverged attempt's candidate runs past the
+// attempt's hold, from the recorded failover target although no site is
+// writable, through the production bootstrap (BootstrapReplica's donor
+// check takes the read-only donor for this clone only), and the clone's
+// new server_uuid supersedes the attempt. A poll during the clone's
+// restart, which cannot reach the candidate, keeps the attempt
+// supersedable (fix round 3, opus F3): no old primary is demoted for it.
 func TestAttemptRecloneExit_AdminRecloneSupersedesDivergedAttempt(t *testing.T) {
-	f, clones := rxFixture(t)
+	f, _ := rxFixture(t)
+	f.tm.SetRecloneRunnerForSim(nil) // the production clone
 	ctx := context.Background()
+	f.tm.resolveEmergencyAttempts(ctx)
+	restartPolled := false
+	f.dc2.mu.Lock()
+	f.dc2.onClone = func() {
+		// The clone restarts the recipient: a poll's resolution cannot
+		// reach it meanwhile.
+		f.dc2.mu.Lock()
+		f.dc2.pinErr = errors.New("connection refused")
+		f.dc2.mu.Unlock()
+		f.tm.resolveEmergencyAttempts(ctx)
+		if got := f.tm.liveWriterAttempts(); len(got) != 0 {
+			t.Errorf("during the clone's restart the attempt is a live writer again: %v", got)
+		}
+		restartPolled = true
+		// The launcher removes auto.cnf on the restart that installs a
+		// clone: the recipient runs under a new server_uuid.
+		f.dc2.mu.Lock()
+		f.dc2.pinErr = nil
+		f.dc2.identity.ServerUUID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+		f.dc2.gtidExecuted = eatWatermark
+		f.dc2.mu.Unlock()
+	}
+	f.dc2.mu.Unlock()
 	if !f.tm.SetRecloneSiteFor("dc2", "") {
 		t.Fatal("the request was not queued")
 	}
@@ -56,16 +84,51 @@ func TestAttemptRecloneExit_AdminRecloneSupersedesDivergedAttempt(t *testing.T) 
 		t.Fatal("the administrator's reclone of the candidate is not admitted past the hold")
 	}
 	if !f.tm.checkReclone(ctx) {
-		t.Fatal("the reclone did not run")
+		t.Fatal("the reclone did not start")
 	}
-	if len(*clones) != 1 || (*clones)[0] != "dc1->dc2" {
-		t.Fatalf("clones %v, want [dc1->dc2]", *clones)
+	f.tm.detachedWork.Wait()
+	f.dc2.mu.Lock()
+	clones, host := f.dc2.cloneCalls, f.dc2.clonePrimaryHost
+	f.dc2.mu.Unlock()
+	if clones != 1 || host != "mysql-dc1" {
+		t.Fatalf("CLONE INSTANCE ran %d times from %q, want once from the read-only dc1 (bootstrap error: %v)", clones, host, f.tm.bootstrapErr)
+	}
+	if ro, _ := f.dc1.CheckReadOnly(ctx); !ro {
+		t.Fatal("the donor was made writable")
+	}
+	if !restartPolled {
+		t.Fatal("the clone's restart was not polled")
 	}
 	if got := f.resolve(t); got != AttemptSuperseded {
 		t.Fatalf("outcome after the clone %q, want %q", got, AttemptSuperseded)
 	}
 	if hold := f.tm.attemptHold(); hold != "" {
 		t.Fatalf("the group is still held after the attempt was superseded: %s", hold)
+	}
+}
+
+// Every other clone still refuses a read-only donor: BootstrapReplica
+// without the exit's authorization, or with an authorization that no
+// longer holds.
+func TestBootstrapReplica_ReadOnlyDonorOnlyWhenAuthorized(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		auth func() bool
+	}{
+		{"no authorization", nil},
+		{"the exit closed", func() bool { return false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			donor := &mockMySQL{readOnly: true, superReadOnly: true}
+			replica := &mockMySQL{readOnly: true, superReadOnly: true}
+			err := NewBootstrapController(testLogger()).BootstrapReplica(context.Background(), BootstrapOpts{
+				Primary: donor, Replica: replica, PrimaryHost: "mysql-dc1", ReplicaSite: "dc2", ReplUser: "repl",
+				ReadOnlyDonorAuthorized: tc.auth,
+			})
+			if err == nil || replica.cloneCalls != 0 {
+				t.Fatalf("err %v, clones %d: a read-only donor was cloned from", err, replica.cloneCalls)
+			}
+		})
 	}
 }
 

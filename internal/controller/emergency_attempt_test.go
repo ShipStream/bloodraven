@@ -114,6 +114,19 @@ type eatMySQL struct {
 	stuck     bool // a killed connection stays listed
 	killed    []uint64
 	afterKill func()
+	// onClone runs after CLONE INSTANCE was issued into this server.
+	onClone func()
+}
+
+func (m *eatMySQL) CloneInstance(ctx context.Context, user, host, password string, useSSL bool, timeoutSec int) error {
+	err := m.mockMySQL.CloneInstance(ctx, user, host, password, useSSL, timeoutSec)
+	m.mu.Lock()
+	hook := m.onClone
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return err
 }
 
 func (m *eatMySQL) PinSession(context.Context) (mysql.Session, error) {

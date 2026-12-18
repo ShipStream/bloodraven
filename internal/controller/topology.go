@@ -7180,7 +7180,15 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 		withdrawn := err == nil && source == "reclone" && recloneOwner == recloneOwnerOwnLoss &&
 			!tm.verifyOwnLossReclone(ctx, donorSite, recipientSite)
 		if err == nil && !withdrawn {
-			err = tm.runBootstrap(ctx, donorSite.mysql, recipientSite.mysql, donorSite.host, recipient, allowSkipClone)
+			// The reclone that supersedes an unresolvable emergency
+			// promotion attempt takes its donor read-only while no site is
+			// writable, and only while that exit still holds; every other
+			// clone needs a writable donor.
+			var readOnlyDonor func() bool
+			if exitSite != "" {
+				readOnlyDonor = func() bool { return tm.recloneExitStill(recipient) }
+			}
+			err = tm.runBootstrapWith(ctx, donorSite.mysql, recipientSite.mysql, donorSite.host, recipient, allowSkipClone, readOnlyDonor)
 		}
 		if gate := tm.getKeyringGate(); gate == nil {
 			// No hold to release.
@@ -7254,6 +7262,15 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 // runBootstrap performs the clone, waits for the MySQL restart, and
 // sets up replication of recipient from donor.
 func (tm *TopologyManager) runBootstrap(ctx context.Context, primary, replica mysql.Checker, primaryHost, replicaSite string, allowSkipClone bool) error {
+	return tm.runBootstrapWith(ctx, primary, replica, primaryHost, replicaSite, allowSkipClone, nil)
+}
+
+// runBootstrapWith is runBootstrap with readOnlyDonor, the authorization
+// of a read-only donor that BootstrapReplica asks for
+// (BootstrapOpts.ReadOnlyDonorAuthorized; nil: the donor must be
+// writable).
+func (tm *TopologyManager) runBootstrapWith(ctx context.Context, primary, replica mysql.Checker, primaryHost, replicaSite string, allowSkipClone bool,
+	readOnlyDonor func() bool) error {
 	// A clone an earlier attempt issued into this recipient and never saw
 	// the end of (the manager stopped, or its wait ran out) gets its
 	// server_uuid check now, before this attempt skips the clone or
@@ -7330,6 +7347,8 @@ func (tm *TopologyManager) runBootstrap(ctx context.Context, primary, replica my
 		ReplPassword: tm.bootstrapCfg.ReplPassword,
 		UseSSL:       tm.bootstrapCfg.UseSSL,
 		CloneTimeout: tm.cloneTimeout(),
+
+		ReadOnlyDonorAuthorized: readOnlyDonor,
 	})
 	if err != nil && !isCloneConnectionDrop(err) {
 		return fmt.Errorf("clone: %w", err)
