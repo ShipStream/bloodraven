@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"slices"
 	"strings"
@@ -39,9 +40,17 @@ const (
 	ReviewTimeout = time.Second
 	// positiveTTL caps a positive cache entry, below the token's exp.
 	positiveTTL = time.Hour
-	// maxPositive bounds the positive cache; a full cache refuses new
-	// entries and never evicts a valid one.
+	// maxPositive bounds the bound cache: identities bound to a pod of a
+	// group the operator runs, in the namespace queried. A full cache
+	// refuses new entries and never evicts a valid one; no token of a pod
+	// outside the managed groups ever takes a slot (opus-integ F1).
 	maxPositive = 4096
+	// maxUnbound bounds the unbound cache: identities a TokenReview
+	// established that are not bound to a group pod yet (the pod is not
+	// listed yet, or the token is of a pod of no managed group). A full
+	// cache evicts its oldest entry, so tokens from outside the managed
+	// groups churn among themselves and never hold the bound cache.
+	maxUnbound = 512
 	// negativeTTL and maxNegative bound the negative cache of definitive
 	// review failures.
 	negativeTTL = 10 * time.Second
@@ -60,8 +69,11 @@ const (
 	reservedRate, reservedBurst = 20, 40
 	sharedRate, sharedBurst     = 30, 60
 	// maxPodLanes bounds the per-pod allowances; a full allowance is the
-	// same as none, so those are dropped first.
-	maxPodLanes = 4096
+	// same as none, so those are dropped first. Past it, a pod shares one
+	// of overflowLanes persistent allowances, chosen by its UID, so its
+	// misses stay rate-limited (verify F10).
+	maxPodLanes   = 4096
+	overflowLanes = 64
 	// rejectLogInterval rate-limits the "aux report rejected" WARN per
 	// claimed pod and reason; maxRejectLog bounds its memory.
 	rejectLogInterval = 10 * time.Minute
@@ -84,6 +96,11 @@ const (
 // it.
 type Request struct {
 	Namespace, Group string
+	// GroupUID is the UID of the group incarnation the answering manager
+	// runs ("" when unknown: a test). A cache entry validated for one
+	// incarnation proves nothing for a group recreated under the same name
+	// (verify F9).
+	GroupUID types.UID
 	// Report is the sidecar's report (nil: a request without one).
 	Report *sidecar.SidecarReport
 	// Authorization is the request's Authorization header.
@@ -111,6 +128,8 @@ type Result struct {
 	// its IPs, "" when none (the pod the report names when several have
 	// it). A capability signal and a lane priority, never authentication.
 	RemotePod string
+	// RemotePodUID is RemotePod's UID ("" when RemotePod is "").
+	RemotePodUID types.UID
 	// Listed are the group's MySQL pods the informer lists, its site pods
 	// only (no backup, verification or restore Job pod), terminal ones
 	// included (nil when the listing failed).
@@ -124,17 +143,27 @@ type identity struct {
 	serviceAccount string
 	podName        string
 	podUID         string
-	// group and site are the failover group and site the binding was
-	// validated for (bindingValidated).
-	group   string
-	site    string
-	expires time.Time
+	// group, groupUID and site are the failover group, its incarnation
+	// and the site the binding was validated for (bindingValidated).
+	group    string
+	groupUID types.UID
+	site     string
+	expires  time.Time
 	// bindingValidated: the binding was checked against the informer's
 	// listing of the pod, as a pod of group at site. Only such an entry is
 	// accepted once the pod is no longer listed (a force-deleted pod's
-	// last reports, M5), and only for that group and site: another group
-	// of the namespace with a site of the same name never lists the pod.
+	// last reports, M5), and only for that group incarnation and site:
+	// another group of the namespace with a site of the same name never
+	// lists the pod, and a group recreated under the same name is another
+	// incarnation.
 	bindingValidated bool
+}
+
+// unboundEntry is an identity a review established that is not bound to
+// a group pod yet, with when it was cached (the oldest is evicted first).
+type unboundEntry struct {
+	id    identity
+	added uint64
 }
 
 // negative is a definitive review failure, cached briefly.
@@ -161,16 +190,22 @@ type Verifier struct {
 	now     func() time.Time
 	timeout time.Duration
 
-	mu       sync.Mutex
-	positive map[[32]byte]identity
-	negative map[[32]byte]negative
-	logged   map[string]time.Time
+	mu sync.Mutex
+	// positive holds bound identities only (bindingValidated), unbound the
+	// reviewed ones not bound yet; unboundSeq orders unbound's entries.
+	positive   map[[32]byte]identity
+	unbound    map[[32]byte]unboundEntry
+	unboundSeq uint64
+	negative   map[[32]byte]negative
+	logged     map[string]time.Time
 
 	flights  singleflight.Group
 	reserved *tokenBucket
 	shared   *tokenBucket
-	// podLanes are the per-pod allowances, by pod UID (under mu).
+	// podLanes are the per-pod allowances, by pod UID (under mu), and
+	// overflow the shared allowances of pods past maxPodLanes.
 	podLanes map[types.UID]*tokenBucket
+	overflow [overflowLanes]*tokenBucket
 }
 
 // Config configures a Verifier.
@@ -195,6 +230,7 @@ func NewVerifier(cfg Config) *Verifier {
 		now:      cfg.Now,
 		timeout:  cfg.Timeout,
 		positive: make(map[[32]byte]identity),
+		unbound:  make(map[[32]byte]unboundEntry),
 		negative: make(map[[32]byte]negative),
 		logged:   make(map[string]time.Time),
 		reserved: newTokenBucket(reservedRate, reservedBurst),
@@ -209,6 +245,9 @@ func NewVerifier(cfg Config) *Verifier {
 	}
 	if v.timeout <= 0 {
 		v.timeout = ReviewTimeout
+	}
+	for i := range v.overflow {
+		v.overflow[i] = newTokenBucket(podLaneRate, podLaneBurst)
 	}
 	return v
 }
@@ -240,7 +279,7 @@ func (v *Verifier) Verify(ctx context.Context, req Request) Result {
 				continue
 			}
 			if res.RemotePod == "" || (req.Report != nil && pods[i].Name == req.Report.Pod) {
-				res.RemotePod = pods[i].Name
+				res.RemotePod, res.RemotePodUID = pods[i].Name, pods[i].UID
 			}
 		}
 	}
@@ -271,15 +310,17 @@ func (v *Verifier) authenticate(ctx context.Context, req Request, pods []corev1.
 	}
 	key := sha256.Sum256([]byte(token))
 
-	id, hit := v.cached(key, now)
+	id, hit, inBound := v.cached(key, now)
 	if hit {
 		if p := findPod(pods, id.podName); p != nil && string(p.UID) != id.podUID {
 			// The informer lists another pod of that name: the token's pod
 			// is gone, and so is the entry.
 			v.mu.Lock()
 			delete(v.positive, key)
+			delete(v.unbound, key)
+			v.syncCacheGaugesLocked()
 			v.mu.Unlock()
-			hit = false
+			hit, inBound = false, false
 		}
 	}
 	if !hit {
@@ -295,20 +336,30 @@ func (v *Verifier) authenticate(ctx context.Context, req Request, pods []corev1.
 		}
 		id = out.id
 	}
-	accepted, reason := v.bind(ctx, req, key, id, pods, listed)
+	accepted, reason := v.bind(ctx, req, key, id, inBound, pods, listed)
 	return accepted, reason, ""
 }
 
-// cached returns the positive cache entry for key, if it is live.
-func (v *Verifier) cached(key [32]byte, now time.Time) (identity, bool) {
+// cached returns the cached identity for key, if it is live, and whether
+// it is in the bound cache.
+func (v *Verifier) cached(key [32]byte, now time.Time) (id identity, hit, inBound bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	id, ok := v.positive[key]
-	if ok && !now.Before(id.expires) {
+	if id, ok := v.positive[key]; ok {
+		if now.Before(id.expires) {
+			return id, true, true
+		}
 		delete(v.positive, key)
-		return identity{}, false
+		v.syncCacheGaugesLocked()
 	}
-	return id, ok
+	if e, ok := v.unbound[key]; ok {
+		if now.Before(e.id.expires) {
+			return e.id, true, false
+		}
+		delete(v.unbound, key)
+		v.syncCacheGaugesLocked()
+	}
+	return identity{}, false, false
 }
 
 func (v *Verifier) negativeHit(key [32]byte, now time.Time) (string, bool) {
@@ -317,6 +368,7 @@ func (v *Verifier) negativeHit(key [32]byte, now time.Time) (string, bool) {
 	n, ok := v.negative[key]
 	if ok && !now.Before(n.expires) {
 		delete(v.negative, key)
+		v.syncCacheGaugesLocked()
 		return "", false
 	}
 	return n.reason, ok
@@ -371,9 +423,13 @@ func (v *Verifier) podLane(uid types.UID) *tokenBucket {
 			}
 		}
 		if len(v.podLanes) >= maxPodLanes {
-			// Every allowance is in use: this miss shares a fresh one that
-			// is not kept.
-			return newTokenBucket(podLaneRate, podLaneBurst)
+			// Every allowance is in use: the pod shares a persistent
+			// overflow allowance, chosen by its UID, with the other pods
+			// past the bound that hash to it. Each miss spends from it, so
+			// the per-pod rate still holds for the share.
+			h := fnv.New32a()
+			_, _ = h.Write([]byte(uid))
+			return v.overflow[h.Sum32()%overflowLanes]
 		}
 	}
 	b := newTokenBucket(podLaneRate, podLaneBurst)
@@ -494,26 +550,22 @@ func IdentityFromReview(review *authv1.TokenReview, token string) (pod, reason s
 	return out.id.podName, out.reason
 }
 
-// store caches a review's outcome: a positive one up to its expiry, a
-// definitive failure for negativeTTL. A full cache refuses new entries; a
-// valid entry is never evicted to make room.
+// store caches a review's outcome: a positive one in the unbound cache
+// (bind moves it to the bound cache once it is bound to a group pod), a
+// definitive failure for negativeTTL. The unbound cache evicts its oldest
+// entry when full; the negative cache refuses new entries.
 func (v *Verifier) store(key [32]byte, out reviewOutcome) {
 	now := v.now()
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	defer v.syncCacheGaugesLocked()
 	switch {
 	case out.reason == "":
-		if _, ok := v.positive[key]; !ok && len(v.positive) >= maxPositive {
-			for k, e := range v.positive {
-				if !now.Before(e.expires) {
-					delete(v.positive, k)
-				}
-			}
-			if len(v.positive) >= maxPositive {
-				return
-			}
+		if _, ok := v.positive[key]; ok {
+			// Bound already (a review that raced a bind of the same token).
+			return
 		}
-		v.positive[key] = out.id
+		v.putUnboundLocked(key, out.id, now)
 	case out.definitive:
 		if _, ok := v.negative[key]; !ok && len(v.negative) >= maxNegative {
 			for k, e := range v.negative {
@@ -529,11 +581,70 @@ func (v *Verifier) store(key [32]byte, out reviewOutcome) {
 	}
 }
 
+// putUnboundLocked caches id as not bound yet, evicting the expired
+// entries and then the oldest one when the cache is full. Callers hold
+// v.mu.
+func (v *Verifier) putUnboundLocked(key [32]byte, id identity, now time.Time) {
+	if _, ok := v.unbound[key]; !ok && len(v.unbound) >= maxUnbound {
+		var oldest [32]byte
+		first := true
+		var at uint64
+		for k, e := range v.unbound {
+			if !now.Before(e.id.expires) {
+				delete(v.unbound, k)
+				continue
+			}
+			if first || e.added < at {
+				oldest, at, first = k, e.added, false
+			}
+		}
+		if len(v.unbound) >= maxUnbound {
+			delete(v.unbound, oldest)
+		}
+	}
+	v.unboundSeq++
+	v.unbound[key] = unboundEntry{id: id, added: v.unboundSeq}
+}
+
+// putBound caches id, bound to a pod of a group the operator runs, in the
+// bound cache and drops it from the unbound one. A full bound cache first
+// drops its expired entries, and then refuses (the identity stays in the
+// unbound cache): a valid bound entry is never evicted, and every entry of
+// the bound cache is bound, so nothing from outside the managed groups
+// competes for a slot.
+func (v *Verifier) putBound(key [32]byte, id identity) {
+	now := v.now()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	defer v.syncCacheGaugesLocked()
+	if _, ok := v.positive[key]; !ok && len(v.positive) >= maxPositive {
+		for k, e := range v.positive {
+			if !now.Before(e.expires) {
+				delete(v.positive, k)
+			}
+		}
+		if len(v.positive) >= maxPositive {
+			v.putUnboundLocked(key, id, now)
+			return
+		}
+	}
+	v.positive[key] = id
+	delete(v.unbound, key)
+}
+
+// syncCacheGaugesLocked exports the caches' sizes
+// (metrics.AuxTokenCacheEntries). Callers hold v.mu.
+func (v *Verifier) syncCacheGaugesLocked() {
+	metrics.AuxTokenCacheEntries.WithLabelValues("bound").Set(float64(len(v.positive)))
+	metrics.AuxTokenCacheEntries.WithLabelValues("unbound").Set(float64(len(v.unbound)))
+	metrics.AuxTokenCacheEntries.WithLabelValues("negative").Set(float64(len(v.negative)))
+}
+
 // bind checks that the identity is the pod and site the report names
 // (M6). A binding failure is not negatively cached: the identity is, so it
 // costs no API call, and a query-dependent failure must not deny the
-// token's own sidecar.
-func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id identity, pods []corev1.Pod, listed bool) (bool, string) {
+// token's own sidecar. inBound: id came from the bound cache.
+func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id identity, inBound bool, pods []corev1.Pod, listed bool) (bool, string) {
 	r := req.Report
 	if id.namespace != req.Namespace || r.Pod == "" || r.Pod != id.podName {
 		return false, sidecar.RejectPodMismatch
@@ -541,11 +652,14 @@ func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id ident
 	pod := findPod(pods, id.podName)
 	if pod == nil || !listed {
 		// Not listed for the group: a deleted pod (accepted only on an
-		// entry validated while it was listed, for this group and site), a
-		// pod of something else, or one the informer has not seen yet.
-		if id.bindingValidated && id.group != req.Group {
-			// Validated as a pod of another group of the namespace: a
-			// token of that group's pod proves nothing in this one.
+		// entry validated while it was listed, for this group incarnation
+		// and site), a pod of something else, or one the informer has not
+		// seen yet.
+		if id.bindingValidated && (id.group != req.Group || id.groupUID != req.GroupUID) {
+			// Validated as a pod of another group of the namespace, or of
+			// an earlier incarnation of this one (deleted and recreated
+			// under the same name): a token of that pod proves nothing
+			// here.
 			return false, sidecar.RejectPodMismatch
 		}
 		if id.bindingValidated && id.site == r.Site {
@@ -583,13 +697,9 @@ func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id ident
 	if !SidecarMountsAuxToken(&pod.Spec) {
 		return false, sidecar.RejectPodMismatch
 	}
-	if !id.bindingValidated || id.group != req.Group || id.site != r.Site {
-		id.bindingValidated, id.group, id.site = true, req.Group, r.Site
-		v.mu.Lock()
-		if _, ok := v.positive[key]; ok {
-			v.positive[key] = id
-		}
-		v.mu.Unlock()
+	if !inBound || !id.bindingValidated || id.group != req.Group || id.groupUID != req.GroupUID || id.site != r.Site {
+		id.bindingValidated, id.group, id.groupUID, id.site = true, req.Group, req.GroupUID, r.Site
+		v.putBound(key, id)
 	}
 	return true, ""
 }

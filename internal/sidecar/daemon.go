@@ -228,6 +228,9 @@ func handOffSafetyNet(srv *Server, fm *FencingMonitor, settled bool) {
 		switch {
 		case deferred:
 			fm.ArmSafetyNetDeferred(out)
+		case srv.SafetyNetReadOnly():
+			// Read read_only=ON, fence not raised: pending, no kill.
+			fm.ArmSafetyNetReadOnly()
 		case srv.SafetyNetConnRefused():
 			fm.ArmSafetyNetBooting()
 		default:

@@ -41,6 +41,15 @@ var AuxAuthReady = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Help: "1 while the operator can authenticate sidecar reports (capability probe passes), 0 while it cannot. Exported by the leader only, after its first probe round.",
 }, nil)
 
+// AuxAuthCanarySlow is 1 while the capability probe's latest canary
+// TokenReview answered successfully but slower than a sidecar report's
+// review may take (1s), 0 otherwise. One slow round only sets it; two in a
+// row also set AuxAuthReady to 0. Leader only, like AuxAuthReady.
+var AuxAuthCanarySlow = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "bloodraven_aux_auth_canary_slow",
+	Help: "1 while the operator's latest canary TokenReview answered successfully but slower than the 1s a sidecar report's review may take. Exported by the leader only, after its first probe round.",
+}, nil)
+
 // AuxAuthProbeDurationSeconds is the duration of each capability probe
 // round.
 var AuxAuthProbeDurationSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -48,6 +57,18 @@ var AuxAuthProbeDurationSeconds = prometheus.NewHistogram(prometheus.HistogramOp
 	Help:    "Duration of each aux authentication capability probe round.",
 	Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
 })
+
+// AuxTokenCacheEntries is how many entries each of the verifier's token
+// caches holds: "bound" (identities bound to a pod of a managed group, at
+// most 4096; a full one caches no further token, so its pods' requests
+// each cost a TokenReview and a TokenReview fault hits them at once),
+// "unbound" (reviewed identities not bound to a group pod yet, at most 512,
+// the oldest evicted first) and "negative" (definitive review failures, at
+// most 1024, for 10s each).
+var AuxTokenCacheEntries = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "bloodraven_aux_token_cache_entries",
+	Help: "Entries in the operator's aux token caches: bound (at most 4096), unbound (at most 512) and negative (at most 1024).",
+}, []string{"cache"})
 
 // FenceGateUnauthenticatedPods is, per group, how many listed pods carry
 // the aux token projection and sent no accepted report for longer than
@@ -70,8 +91,8 @@ var AuxPodIPSignalAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 // registerAuxAuthMetrics registers the aux authentication metrics
 // (Register).
 func registerAuxAuthMetrics(reg prometheus.Registerer) {
-	reg.MustRegister(AuxAuthTotal, AuxTokenReviewDurationSeconds, AuxAuthReady, AuxAuthProbeDurationSeconds,
-		FenceGateUnauthenticatedPods, AuxPodIPSignalAvailable)
+	reg.MustRegister(AuxAuthTotal, AuxTokenReviewDurationSeconds, AuxAuthReady, AuxAuthCanarySlow, AuxAuthProbeDurationSeconds,
+		AuxTokenCacheEntries, FenceGateUnauthenticatedPods, AuxPodIPSignalAvailable)
 }
 
 // DeleteAuxAuthGroupMetrics deletes a deleted group's aux authentication

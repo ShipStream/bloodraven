@@ -28,6 +28,12 @@ type netMysql struct {
 	kills         int
 	// rotations are the master key rotations the fence's probe lists.
 	rotations []uint64
+	// rotationsErr fails the fence probe's rotation listing after the
+	// flags were read (FenceState.RotationsErr).
+	rotationsErr error
+	// sroErr fails every read of super_read_only alone (IsSuperReadOnly),
+	// while read_only still answers.
+	sroErr error
 }
 
 var errMysqlDown = errors.New("context deadline exceeded (mysqld not answering)")
@@ -49,6 +55,9 @@ func (m *netMysql) IsReadOnly(context.Context) (bool, error) {
 func (m *netMysql) IsSuperReadOnly(context.Context) (bool, error) {
 	if m.down {
 		return false, m.downError()
+	}
+	if m.sroErr != nil {
+		return false, m.sroErr
 	}
 	return m.superReadOnly, nil
 }

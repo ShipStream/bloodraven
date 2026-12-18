@@ -281,10 +281,9 @@ type siteData struct {
 	keyRotating     bool
 	rotationsStored int
 	// wrap-up P3: a rotation OpSidecarRotation holds until this poll
-	// (sidecar_rotation.go), and whether its K=1 partition is still in
-	// place.
+	// (sidecar_rotation.go). Its K=1 partition is the site's
+	// opLinkRotation cause (Cluster.opLinkCauses).
 	rotationHeldUntil int
-	rotationCutOff    bool
 }
 
 // Cluster is the shared virtual MySQL cluster plus fault state. The operator
@@ -298,7 +297,12 @@ type Cluster struct {
 	byLBIP map[string]string // lb ip -> site name
 
 	// Fault state.
+	//
+	// opLinkDown is whether a site is cut off from the operator: the
+	// union of opLinkCauses, the independent faults that cut it (each heal
+	// releases only its own cause).
 	opLinkDown    map[string]bool
+	opLinkCauses  map[string]opLinkCause
 	dirLinkDown   map[string]bool // key: dirKey(from, to) — from cannot reach to
 	ambiguousMuts map[string]int  // site -> next N mutations apply-but-error
 	failMuts      map[string]int  // site -> next N mutations error-without-apply
@@ -409,6 +413,7 @@ func NewCluster(specs []SiteSpec, baselineTxns int64) *Cluster {
 		byHost:        make(map[string]*siteData),
 		byLBIP:        make(map[string]string),
 		opLinkDown:    make(map[string]bool),
+		opLinkCauses:  make(map[string]opLinkCause),
 		dirLinkDown:   make(map[string]bool),
 		ambiguousMuts: make(map[string]int),
 		failMuts:      make(map[string]int),
@@ -756,9 +761,62 @@ func (c *Cluster) Recover(site string, fenced, bootWritable bool) {
 	}
 }
 
+// opLinkCause is one independent fault that cuts a site off from the
+// operator. A site's link is down while any cause holds, and each fault's
+// heal releases only its own cause: a rotation's partition that ends does
+// not heal an ordinary partition that still stands, nor the reverse.
+type opLinkCause uint8
+
+const (
+	// opLinkPartition: OpPartOpSite (healed by OpHealOpSite), and the
+	// tests' SetOperatorLink.
+	opLinkPartition opLinkCause = 1 << iota
+	// opLinkSilentWitness: OpSilentWitness (OpSilentWitnessHeal).
+	opLinkSilentWitness
+	// opLinkRotation: a K=1 OpSidecarRotation (OpSidecarRotationHeal).
+	opLinkRotation
+)
+
+// SetOperatorLink cuts or heals a site's ordinary partition from the
+// operator (opLinkPartition). Another cause that holds keeps the link down.
 func (c *Cluster) SetOperatorLink(site string, down bool) {
+	c.SetOperatorLinkCause(site, opLinkPartition, down)
+}
+
+// SetOperatorLinkCause sets or releases one cause of site's cut from the
+// operator. The link is down while any cause holds; the partition and heal
+// events record the link's own transitions.
+func (c *Cluster) SetOperatorLinkCause(site string, cause opLinkCause, down bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if down {
+		c.opLinkCauses[site] |= cause
+	} else {
+		c.opLinkCauses[site] &^= cause
+	}
+	c.setOperatorLinkLocked(site)
+}
+
+// HealOperatorLink releases every cause of site's cut from the operator
+// (the trial's final heal).
+func (c *Cluster) HealOperatorLink(site string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.opLinkCauses[site] = 0
+	c.setOperatorLinkLocked(site)
+}
+
+// OperatorLinkCauseHeld reports whether cause holds for site.
+func (c *Cluster) OperatorLinkCauseHeld(site string, cause opLinkCause) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.opLinkCauses[site]&cause != 0
+}
+
+// setOperatorLinkLocked derives site's link from its causes. The caller
+// holds c.mu.
+func (c *Cluster) setOperatorLinkLocked(site string) {
+	down := c.opLinkCauses[site] != 0
 	if c.opLinkDown[site] == down {
 		return
 	}

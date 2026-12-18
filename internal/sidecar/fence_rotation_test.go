@@ -339,6 +339,11 @@ func TestRunSafetyNetWithholdsGraceOnlyForAnUnfencedWritableServer(t *testing.T)
 			if got, _ := srv.SafetyNetDeferred(); got != tc.wantDeferred {
 				t.Errorf("SafetyNetDeferred = %v, want %v", got, tc.wantDeferred)
 			}
+			// A read-only server whose fence did not land and was not
+			// deferred is handed off without a kill (F8).
+			if got, want := srv.SafetyNetReadOnly(), tc.mock.readOnly && !tc.wantDeferred; got != want {
+				t.Errorf("SafetyNetReadOnly = %v, want %v", got, want)
+			}
 			if tc.wantDeferred && tc.mock.setReadOnlyCalled {
 				t.Error("the startup fence was sent to a read-only server behind a rotation")
 			}

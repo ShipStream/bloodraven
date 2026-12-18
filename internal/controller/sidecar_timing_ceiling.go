@@ -565,11 +565,14 @@ func legacyCadence(obs ceilingObservation) bool {
 //     of within the window (over SQL or a peer's relay) but that never
 //     sent an accepted protocol 3 report of its own (Sol-8: not even one
 //     that has aged out of the window since) and was not marked
-//     unverifiedModern within the window (D1-B: an unaccepted protocol 3
-//     report from its own IP), for longer than grace since both the pod
-//     started and the gate began listening. A pod the gate never heard is
-//     no evidence: silence (a pod on a lost node, an evicted pod) says
-//     nothing about the sidecar it runs.
+//     unverifiedModern (D1-B: an unaccepted protocol 3 report from its own
+//     IP) within the window, or for its own incarnation (UID) at any time
+//     the gate still remembers (integ F5: a modern pod that went silent
+//     while the gate still hears it over SQL is no legacy evidence), for
+//     longer than grace since both the pod started and the gate began
+//     listening. A pod the gate never heard is no evidence: silence (a pod
+//     on a lost node, an evicted pod) says nothing about the sidecar it
+//     runs.
 func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) bool {
 	for i := range obs.pods {
 		p := &obs.pods[i]
@@ -592,12 +595,13 @@ func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) 
 			continue
 		}
 		gp, heard := obs.gate.Pods[p.Name]
-		if !heard || gp.Authenticated || gp.UnverifiedModern {
+		if !heard || gp.Authenticated || gp.UnverifiedModern || (gp.ModernUID != "" && gp.ModernUID == p.UID) {
 			// Not heard (silence says nothing), a pod that sent an
 			// accepted protocol 3 report, now or before its own reports
 			// aged out of the window (Sol-8), or one whose unaccepted
-			// protocol 3 report came from its own IP (D1-B): no legacy
-			// sidecar.
+			// protocol 3 report came from its own IP (D1-B), within the
+			// window or, for this very pod incarnation, before it (integ
+			// F5): no legacy sidecar.
 			continue
 		}
 		started := p.CreationTimestamp.Time

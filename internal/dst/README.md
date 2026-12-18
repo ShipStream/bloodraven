@@ -103,7 +103,13 @@ dimension rather than one per statement.
    (`terminatePod` with its `bootReplacementPod`, and `ghostPod`) from a
    fifth (`podFaults`, `TestGenerateTrial_PodFaultsOnlyAdd`; see
    [Pod faults](#pod-faults-389)). Execution consumes no randomness after
-   generation.
+   generation. Three faults cut a site off from the operator: an ordinary
+   partition (`partitionOperatorSite`/`healOperatorSite`), a silent witness
+   and a long master key rotation with `K=1`
+   (`sidecarRotation`/`sidecarRotationHeal`). Each is a cause of its own:
+   the link is down while any cause holds, and a heal releases only its
+   own, so overlapping faults never end each other's cut
+   (`TestSidecarRotation_HealReleasesOnlyItsOwnPartition`).
 2. The harness builds a production `TopologyManager` via
    `NewTopologyManagerWithClock` with a `FakeClock`, the simulated
    `mysql.Checker`s, DNS updater/reader, tainter, and out-of-band anti-flap

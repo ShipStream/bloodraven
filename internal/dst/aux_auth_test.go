@@ -4,6 +4,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"testing"
+
+	"github.com/shipstream/bloodraven/internal/controller"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
 // scheduleGoldenBeforeAuxAuthFaults is scheduleGolden without the
@@ -103,6 +106,81 @@ func TestAuxAuth_ColdOutageStaysSafe(t *testing.T) {
 		}
 		ran++
 		tr.Ops = append([]Op{{At: tr.WarmupPolls, Kind: OpAuthOutage, K: 1}}, tr.Ops...)
+		res := RunTrial(tr, false, nil)
+		for _, v := range res.Violations {
+			t.Errorf("seed %d: %s", seed, v)
+		}
+	}
+	if ran == 0 {
+		t.Fatal("no trial ran")
+	}
+}
+
+// integ F9: the simulated verifier's token cache is the operator
+// process's. A warm TokenReview outage (K=0) keeps the sidecars' reports
+// accepted while the process lives and across a manager replaced inside
+// it; an operator restart (a new process, or a leader change) starts with
+// no reviewed token, so the same reports are unverifiable until the
+// outage heals.
+func TestAuxAuth_RestartDropsTheWarmCache(t *testing.T) {
+	r := handRunner(t, true)
+	site := r.trial.SiteNames[0]
+	report := func() controller.AuxRequest {
+		return r.auxRequestFor(&sidecar.SidecarReport{Site: site, Pod: r.podName(site), Protocol: sidecar.FenceProtocol})
+	}
+	if req := report(); !req.Accepted {
+		t.Fatalf("setup: report not accepted (%s)", req.Reason)
+	}
+	r.applyOp(Op{At: 1, Kind: OpAuthOutage, K: 0}, 1)
+	if req := report(); !req.Accepted {
+		t.Fatalf("a warm outage rejected a cached pod's report (%s)", req.Reason)
+	}
+	before := r.tm
+	r.pl.applyOp(Op{At: 2, Kind: OpReplaceManager}, 2)
+	if r.tm == before {
+		t.Fatal("setup: the manager was not replaced")
+	}
+	if req := report(); !req.Accepted {
+		t.Fatalf("a manager replaced in the process lost the verifier's cache (%s)", req.Reason)
+	}
+	r.applyOp(Op{At: 3, Kind: OpRestartOperator}, 3)
+	if req := report(); req.Accepted || req.Reason != sidecar.RejectUnverifiable {
+		t.Fatalf("after a restart during the outage: accepted=%v reason=%q, want unverifiable", req.Accepted, req.Reason)
+	}
+	r.applyOp(Op{At: 4, Kind: OpAuthHeal}, 4)
+	if req := report(); !req.Accepted {
+		t.Fatalf("after the outage healed: not accepted (%s)", req.Reason)
+	}
+}
+
+// integ F9, whole trials: a warm TokenReview outage, then an operator
+// restart two polls later, ahead of each trial's pod faults. The new
+// process has no cached token, so evidence-dependent promotions wait for
+// the outage to heal (heal-all), and the trials stay safe.
+func TestAuxAuth_WarmOutageThenRestartStaysSafe(t *testing.T) {
+	ran := 0
+	for seed := uint64(1); seed <= 600 && ran < 12; seed++ {
+		tr := GenerateTrial(seed)
+		if !tr.SidecarTopology {
+			continue
+		}
+		pod := false
+		for _, op := range tr.Ops {
+			pod = pod || isPodFaultOp(op) || op.Kind == OpCrash
+		}
+		if !pod {
+			continue
+		}
+		ran++
+		ops := []Op{{At: tr.WarmupPolls, Kind: OpAuthOutage, K: 0}, {At: tr.WarmupPolls + 2, Kind: OpRestartOperator}}
+		for _, op := range tr.Ops {
+			if op.At < tr.WarmupPolls+2 {
+				// Keep the schedule ordered: the restart comes first.
+				op.At = tr.WarmupPolls + 2
+			}
+			ops = append(ops, op)
+		}
+		tr.Ops = ops
 		res := RunTrial(tr, false, nil)
 		for _, v := range res.Violations {
 			t.Errorf("seed %d: %s", seed, v)

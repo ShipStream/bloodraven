@@ -97,12 +97,13 @@ func scenario74UpgradePacedRollout() runner.Scenario {
 		Hypothesis: "Upgrading the operator from v1.7.0 changes the pod template of every failover group. The groups are rolled one at a time: no two groups hold an unfinished admission in any sample, " +
 			"a group keeps its pods until every group admitted before it has a completedTime, the admission order matches admittedTime, and at the end every site Deployment carries the new rendered-by value and a new spec hash, on new pods, with every group Ready. " +
 			"A tenant writes continuously through the primary Service while the promotable standby is deliberately lagged with two-stage SOURCE_DELAY (45s then 10s): the ordered update refuses pre-fence without fencing when lag exceeds the catch-up budget, later waits after fencing until the lagging candidate catches up to the frozen source GTID set, and every acknowledged ID survives on the final writer and replicas with identical GTID sets and zero errant GTIDs. " +
-			"The upgraded operator rewrites the owner references v1.7.0 wrote through shipstream.io/v1alpha1 on every object it owns, the ones it only creates included (#300).",
+			"The upgraded operator rewrites the owner references v1.7.0 wrote through shipstream.io/v1alpha1 on every object it owns, the ones it only creates included (#300). " +
+			"Every group then settles on authenticated sidecar reports: its timing record settles with legacyPossible false, its fence gate's pod proof is armed, no pod is unauthenticated, and the authentication probe passes.",
 		Risk:    "medium",
 		DocLink: "playground/chaos-scenarios.md#74-upgrade-paced-rollout",
 		Quarantine: "requires a cluster installed at the previous release with a spare node (./playground/upgrade-e2e.sh install); " +
 			"the e2e `upgrade` job runs it by name",
-		Timeout:        45 * time.Minute,
+		Timeout:        52 * time.Minute,
 		CleanupTimeout: 8 * time.Minute,
 		Precheck: func(ctx context.Context, env *runner.Env) error {
 			if err := s74Precheck(ctx, env); err != nil {
@@ -115,6 +116,7 @@ func scenario74UpgradePacedRollout() runner.Scenario {
 			s74Step(runner.PhaseInject, "upgrade the operator to the build under test (CRDs first, then the chart)", s74Upgrade),
 			s74Step(runner.PhaseObserve, "every group completes its paced roll", s74ObserveAllComplete),
 			s74Step(runner.PhaseVerify, "verify acknowledged writes, paced admissions, new pods and healthy groups", s74VerifyFinal),
+			s74Step(runner.PhaseVerify, "every group settles on authenticated sidecar reports: legacyPossible false, the fence gate armed", s74VerifyAuthenticatedSettle),
 			s74Step(runner.PhaseVerify, "no object in the namespace names its owner through shipstream.io/v1alpha1", s74VerifyOwnerRefs),
 		},
 		Cleanup: s74Cleanup,

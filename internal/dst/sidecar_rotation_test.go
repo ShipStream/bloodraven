@@ -189,3 +189,75 @@ func TestSidecarRotationFaults_SweepReachesDeferralAndRestart(t *testing.T) {
 		t.Fatalf("over %d trials with a long rotation: %d required fences deferred, %d timed out, %d restarts; want at least 5 of each", trials, deferred, timedOut, restarted)
 	}
 }
+
+// A K=1 rotation's partition and an ordinary partition (or a silent
+// witness) of the same site are independent causes of its cut from the
+// operator: each heal releases only its own, and the site stays cut off
+// while the other stands, in either order.
+func TestSidecarRotation_HealReleasesOnlyItsOwnPartition(t *testing.T) {
+	type step struct {
+		op       Op
+		wantDown bool
+	}
+	rotation := Op{Kind: OpSidecarRotation, Site: "beta", N: 20, K: 1}
+	rotationHeal := Op{Kind: OpSidecarRotationHeal, Site: "beta"}
+	part := Op{Kind: OpPartOpSite, Site: "beta"}
+	partHeal := Op{Kind: OpHealOpSite, Site: "beta"}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"partition, then rotation; the rotation heals first", []step{{part, true}, {rotation, true}, {rotationHeal, true}, {partHeal, false}}},
+		{"partition, then rotation; the partition heals first", []step{{part, true}, {rotation, true}, {partHeal, true}, {rotationHeal, false}}},
+		{"rotation, then partition; the rotation heals first", []step{{rotation, true}, {part, true}, {rotationHeal, true}, {partHeal, false}}},
+		{"rotation, then partition; the partition heals first", []step{{rotation, true}, {part, true}, {partHeal, true}, {rotationHeal, false}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := twoSiteCluster()
+			r := &trialRunner{cluster: c}
+			for i, s := range tc.steps {
+				r.applyOp(s.op, i+1)
+				if got := truthNamed(c.Truth(), "beta").OpLinkDown; got != s.wantDown {
+					t.Fatalf("after %s (step %d): operator link down=%v, want %v", s.op.Kind, i+1, got, s.wantDown)
+				}
+			}
+		})
+	}
+	t.Run("silent witness and rotation", func(t *testing.T) {
+		for _, witnessHealsFirst := range []bool{true, false} {
+			c := twoSiteCluster()
+			r := &trialRunner{cluster: c}
+			r.applyOp(rotation, 1)
+			c.SetOperatorLinkCause("beta", opLinkSilentWitness, true)
+			first, second := func() { r.applyOp(rotationHeal, 2) }, func() { r.applyOp(Op{Kind: OpSilentWitnessHeal, Site: "beta"}, 3) }
+			if witnessHealsFirst {
+				first, second = second, first
+			}
+			first()
+			if !truthNamed(c.Truth(), "beta").OpLinkDown {
+				t.Fatalf("witnessHealsFirst=%v: one heal ended the other cause's cut", witnessHealsFirst)
+			}
+			second()
+			if truthNamed(c.Truth(), "beta").OpLinkDown {
+				t.Fatalf("witnessHealsFirst=%v: the link stayed down with no cause left", witnessHealsFirst)
+			}
+		}
+	})
+	t.Run("the final heal releases every cause", func(t *testing.T) {
+		c := twoSiteCluster()
+		r := &trialRunner{cluster: c}
+		r.applyOp(part, 1)
+		r.applyOp(rotation, 2)
+		c.SetOperatorLinkCause("beta", opLinkSilentWitness, true)
+		c.HealOperatorLink("beta")
+		if truthNamed(c.Truth(), "beta").OpLinkDown {
+			t.Fatal("the link stayed down after the final heal")
+		}
+		r.applyOp(rotationHeal, 3)
+		r.applyOp(part, 4)
+		r.applyOp(partHeal, 5)
+		if truthNamed(c.Truth(), "beta").OpLinkDown {
+			t.Fatal("a released cause came back")
+		}
+	})
+}

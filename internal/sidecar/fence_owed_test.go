@@ -349,3 +349,174 @@ func TestDoFenceThatSentNothingIsNotUnconfirmed(t *testing.T) {
 		t.Errorf("logged the failed fence %d times, want once", got)
 	}
 }
+
+// errSROTimeout is a read of super_read_only that does not answer while
+// read_only still does.
+var errSROTimeout = errors.New("SELECT @@global.super_read_only: i/o timeout")
+
+// errListRotations is a rotation listing that fails after the flags were
+// read.
+var errListRotations = errors.New("list running master key rotations: Error 3699: Timeout exceeded in regular expression match")
+
+// provenStandbyRig is a fence rig for a standby of iad (the operator names
+// pdx active) whose fence the monitor has proven: super_read_only=ON read
+// on its last tick.
+func provenStandbyRig(t *testing.T) *fenceRig {
+	t.Helper()
+	rig := newFenceRig(t)
+	rig.setOperator(activeIs("pdx"))
+	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
+	rig.db.readOnly, rig.db.superReadOnly = true, true
+	rig.tick()
+	if r := rig.fm.Report().Fence; r.State != FenceStateFenced || r.AgeMs != 0 {
+		t.Fatalf("report %+v on a super-fenced standby, want a fresh %q", r, FenceStateFenced)
+	}
+	return rig
+}
+
+// A fenced proof is only as fresh as the last read of super_read_only that
+// confirmed it. The operator lowers the fence for a follower's rotation
+// (read_only stays ON), and the monitor's super_read_only read then fails:
+// the read_only=ON answers of its ticks prove nothing about the fence, so
+// the report keeps the old proof's age and never dates it after a
+// demotion published since.
+func TestAReadOnlyReadDoesNotRefreshAFencedProof(t *testing.T) {
+	rig := provenStandbyRig(t)
+	rig.db.superReadOnly, rig.db.sroErr = false, errSROTimeout
+	for i := 1; i <= 3; i++ {
+		rig.tick()
+		r := rig.fm.Report().Fence
+		if r.State == FenceStateFenced && r.AgeMs < int64(i)*5000 {
+			t.Fatalf("tick %d: report %+v: a read of read_only alone refreshed the fenced proof (want an age of at least %ds)", i, r, i*5)
+		}
+	}
+}
+
+// Every read that finds super_read_only OFF withdraws an established fenced
+// proof, also when what follows it fails: the deferred safety net that
+// reads the fence down after mysqld restarted, then cannot list the
+// rotations (its precautionary fence sends nothing), and a required fence
+// whose write fails on a server it read with the fence down.
+func TestAFenceReadDownWithdrawsTheProofWhenTheFenceThenFails(t *testing.T) {
+	t.Run("safety net, rotations unknown", func(t *testing.T) {
+		m := &netMysql{readOnly: true, superReadOnly: true}
+		fm, clk := newSafetyNetMonitor(m, site("pdx"))
+		fm.Check(context.Background())
+		if got := fm.Report().Fence.State; got != FenceStateFenced {
+			t.Fatalf("report: fence state %q on a super-fenced standby, want %q", got, FenceStateFenced)
+		}
+		// mysqld restarts: down long enough to re-arm the safety net, back
+		// read_only=ON with the fence down, and its rotations unlistable.
+		m.down = true
+		for range 7 {
+			clk.Advance(5 * time.Second)
+			fm.Check(context.Background())
+		}
+		m.down, m.superReadOnly, m.rotationsErr = false, false, errListRotations
+		clk.Advance(5 * time.Second)
+		fm.Check(context.Background())
+		if m.sets != 0 {
+			t.Fatalf("sets=%d: the precautionary fence wrote to a read-only server whose rotations it could not list", m.sets)
+		}
+		if !fm.SafetyNetPending() {
+			t.Fatal("the safety net settled although its fence was not raised")
+		}
+		if got := fm.Report().Fence.State; got == FenceStateFenced {
+			t.Fatalf("report: fence state %q after the safety net read super_read_only OFF", got)
+		}
+	})
+	t.Run("required fence, write fails", func(t *testing.T) {
+		rig := provenStandbyRig(t)
+		rig.db.superReadOnly, rig.db.rotationsErr = false, errListRotations
+		rig.db.setErr = errors.New("Error 1227: Access denied; you need the SUPER privilege")
+		out := rig.fm.doFence(context.Background(), fenceReasonMismatch)
+		if out.Fenced() || !out.Probed || out.SuperReadOnly {
+			t.Fatalf("outcome %+v, want a failed fence that read super_read_only OFF", out)
+		}
+		if got := rig.fm.Report().Fence.State; got != FenceStateReadOnly {
+			t.Fatalf("report: fence state %q after the fence read super_read_only OFF on a read-only server, want %q", got, FenceStateReadOnly)
+		}
+	})
+}
+
+// A replica's sidecar restarts during a long master key rotation whose
+// sessions it cannot list: the startup fence reads read_only=ON and
+// super_read_only OFF and, unable to exclude a rotation, sends nothing. The
+// operator's startup answer names the other site active. The safety net
+// stays pending with no kill armed, so no watchdog check before or after
+// the monitor's first tick writes to, or kills, the read-only replica; the
+// monitor raises the fence once the rotation can be listed and has ended.
+// The independent kill triggers still stand: the server turning writable,
+// or a demotion of this site.
+func TestStartupReadOnlyFenceWithRotationsUnknownArmsNoKill(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// answer is the operator's, at startup and after.
+		answer *ActiveSiteAnswer
+		// writableAt turns the server writable at that second (0: never).
+		writableAt int
+		wantKill   bool
+	}{
+		{"another site active", activeIs("pdx"), 0, false},
+		{"another site active, then the server turns writable", activeIs("pdx"), 8, true},
+		{"this site demoted", &ActiveSiteAnswer{ActiveSite: "pdx", Demotes: demotionSet("iad", ""), Protocol: FenceProtocol, Accepted: true}, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// read_only=ON, the fence down for the rotation, and a write
+			// that would wait behind the rotation and give up.
+			db := &netMysql{readOnly: true, rotationsErr: errListRotations, setErr: errLockWait}
+			killer := &recordingKiller{n: 1}
+			fm, clk := newStartupMonitor(db, time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC), tc.answer)
+			fm.WithKiller(killer)
+			srv := NewServer(serverNetMysql{db}, ":0", testLogger())
+			srv.SetTopology(fm.topology)
+			srv.SetFencing(fm)
+			cfg := startupConfig(newStartupOperator(t, *tc.answer), testPod)
+
+			settled := srv.RunSafetyNet(context.Background(), cfg)
+			if settled || db.sets != 0 {
+				t.Fatalf("settled=%v sets=%d: the startup fence wrote to a read-only server whose rotations it could not list", settled, db.sets)
+			}
+			handOffSafetyNet(srv, fm, settled)
+			if !fm.SafetyNetPending() {
+				t.Fatal("the safety net was not handed to the monitor")
+			}
+
+			// The watchdog runs every second; the monitor's first tick comes
+			// at the check interval (5s).
+			for sec := 1; sec <= 25; sec++ {
+				if sec == tc.writableAt {
+					db.readOnly = false
+				}
+				clk.Advance(time.Second)
+				fm.WatchdogCheck(context.Background())
+				if sec%5 == 0 {
+					fm.Check(context.Background())
+				}
+				if killer.calls > 0 {
+					break
+				}
+			}
+			if !tc.wantKill {
+				if killer.calls != 0 || db.sets != 0 {
+					t.Fatalf("kills=%d sets=%d: the read-only replica was written to behind the rotation or killed", killer.calls, db.sets)
+				}
+				// The rotation ends and can be listed: the monitor's next
+				// tick raises the fence and settles the net.
+				db.rotationsErr, db.setErr = nil, nil
+				clk.Advance(5 * time.Second)
+				fm.Check(context.Background())
+				if !db.superReadOnly || fm.SafetyNetPending() {
+					t.Fatalf("superReadOnly=%v pending=%v after the rotation ended", db.superReadOnly, fm.SafetyNetPending())
+				}
+				if killer.calls != 0 {
+					t.Fatalf("killed %d times", killer.calls)
+				}
+				return
+			}
+			if killer.calls != 1 {
+				t.Fatalf("kills=%d: an independent kill trigger no longer kills when the fence cannot land", killer.calls)
+			}
+		})
+	}
+}
