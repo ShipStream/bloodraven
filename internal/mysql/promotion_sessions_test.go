@@ -41,6 +41,9 @@ type psServer struct {
 	// stuck sessions stay listed after their KILL (a thread waiting on
 	// LOCK_global_system_variables past the caller's bound).
 	stuck map[uint64]bool
+	// onListed, when set, answers the listing of the KILLed sessions in
+	// their place (the caller's bound ending during it).
+	onListed func() error
 }
 
 func (s *psServer) handle(_ int, q string, _ []any) pidResult {
@@ -77,6 +80,9 @@ func (s *psServer) handle(_ int, q string, _ []any) pidResult {
 		}
 		return pidResult{}
 	case strings.HasPrefix(q, psListedPrefix):
+		if s.onListed != nil {
+			return pidResult{err: s.onListed()}
+		}
 		var listed []uint64
 		for _, id := range slices.Concat(s.tagged, s.clearing, s.others) {
 			if strings.Contains(q, fmt.Sprintf("(%d,", id)) || strings.Contains(q, fmt.Sprintf(",%d,", id)) ||
@@ -208,6 +214,26 @@ func TestEndPromotionSessions(t *testing.T) {
 		_, err := mysql.EndPromotionSessions(cctx, psOpen(t, s))
 		if !errors.Is(err, mysql.ErrPromotionSessionsListed) {
 			t.Fatalf("err = %v; want ErrPromotionSessionsListed", err)
+		}
+	})
+	t.Run("the bound ending during a listing is the same error", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		s := &psServer{clearing: []uint64{40}, stuck: map[uint64]bool{40: true}, onListed: func() error {
+			cancel()
+			return context.Canceled
+		}}
+		_, err := mysql.EndPromotionSessions(cctx, psOpen(t, s))
+		if !errors.Is(err, mysql.ErrPromotionSessionsListed) || !strings.Contains(err.Error(), "[40]") {
+			t.Fatalf("err = %v; want ErrPromotionSessionsListed naming session 40", err)
+		}
+	})
+	t.Run("a failed listing inside the bound is returned as it is", func(t *testing.T) {
+		boom := errors.New("connection reset")
+		s := &psServer{clearing: []uint64{40}, onListed: func() error { return boom }}
+		_, err := mysql.EndPromotionSessions(ctx, psOpen(t, s))
+		if err == nil || errors.Is(err, mysql.ErrPromotionSessionsListed) || !strings.Contains(err.Error(), "connection reset") {
+			t.Fatalf("err = %v; want the listing's own error", err)
 		}
 	})
 }

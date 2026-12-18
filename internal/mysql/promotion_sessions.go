@@ -187,11 +187,18 @@ func EndPromotionSessions(ctx context.Context, db *sql.DB) (PromotionSessionsEnd
 	}
 	ticker := time.NewTicker(promotionSessionPoll)
 	defer ticker.Stop()
+	listed := ids
 	for {
-		listed, err := listedSessions(ctx, db, ids)
+		now, err := listedSessions(ctx, db, ids)
 		if err != nil {
+			if ctx.Err() != nil {
+				// The bound ended during a listing: the sessions last
+				// seen are not known gone.
+				return out, fmt.Errorf("%w: %v (%v)", ErrPromotionSessionsListed, listed, err)
+			}
 			return out, err
 		}
+		listed = now
 		if len(listed) == 0 {
 			return out, nil
 		}
