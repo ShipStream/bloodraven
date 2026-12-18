@@ -9,9 +9,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/shipstream/bloodraven/internal/auxreason"
-	"github.com/shipstream/bloodraven/internal/metrics"
 )
 
 // operatorClient is the only HTTP client that talks to the operator's
@@ -181,7 +178,6 @@ func (c *operatorClient) noteAnswer(a ActiveSiteAnswer, operator string) {
 		if reason == "" {
 			reason = RejectInvalid
 		}
-		metrics.SidecarOperatorReportRejectedTotal.WithLabelValues(string(auxreason.Label(reason))).Inc()
 	}
 	now := c.now()
 	r := c.rec
