@@ -1213,6 +1213,10 @@ type TopologyManager struct {
 	// keyring hold release) and the background load of the server_uuid
 	// history. joinWork waits for it.
 	detachedWork sync.WaitGroup
+	// cloneRecipient serializes a bootstrap's work on its recipient with
+	// the resolution of an emergency promotion attempt naming that site
+	// (clone_recipient_guard.go). Its own mutex; never taken under mu.
+	cloneRecipient cloneRecipientGuard
 
 	// predecessorUpdateInFlight is set on a manager that replaced one
 	// whose ordered-update goroutine was still running: that goroutine
@@ -7207,7 +7211,13 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 			if exitSite != "" {
 				readOnlyDonor = func() bool { return tm.recloneExitStill(recipient) }
 			}
+			// From here the clone lowers the recipient's super_read_only:
+			// no attempt naming the recipient is resolved (and fenced)
+			// until the bootstrap is over, and one being resolved now is
+			// finished first.
+			release := tm.ownCloneRecipient(recipient)
 			err = tm.runBootstrapWith(ctx, donorSite.mysql, recipientSite.mysql, donorSite.host, recipient, allowSkipClone, readOnlyDonor)
+			release()
 		}
 		if gate := tm.getKeyringGate(); gate == nil {
 			// No hold to release.

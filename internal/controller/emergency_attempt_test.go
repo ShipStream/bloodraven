@@ -116,9 +116,31 @@ type eatMySQL struct {
 	afterKill func()
 	// onClone runs after CLONE INSTANCE was issued into this server.
 	onClone func()
+	// onDonorList runs after clone_valid_donor_list was set, which
+	// BootstrapReplica does after it lowered super_read_only and before
+	// CLONE INSTANCE.
+	onDonorList func()
 }
 
+func (m *eatMySQL) SetCloneDonorList(ctx context.Context, donor string) error {
+	err := m.mockMySQL.SetCloneDonorList(ctx, donor)
+	m.mu.Lock()
+	hook := m.onDonorList
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return err
+}
+
+// CloneInstance refuses, as MySQL does, while super_read_only is ON.
 func (m *eatMySQL) CloneInstance(ctx context.Context, user, host, password string, useSSL bool, timeoutSec int) error {
+	m.mockMySQL.mu.Lock()
+	sro := m.mockMySQL.superReadOnly
+	m.mockMySQL.mu.Unlock()
+	if sro {
+		return errors.New("Error 1290 (HY000): The MySQL server is running with the --super-read-only option so it cannot execute this statement")
+	}
 	err := m.mockMySQL.CloneInstance(ctx, user, host, password, useSSL, timeoutSec)
 	m.mu.Lock()
 	hook := m.onClone

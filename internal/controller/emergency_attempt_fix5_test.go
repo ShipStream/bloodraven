@@ -448,3 +448,99 @@ func TestEmergencyAttemptFix5_RecordCovers(t *testing.T) {
 		})
 	}
 }
+
+// Review 4, codex F6: a poll's resolution that runs while the
+// administrator's reclone of a diverged attempt's candidate has lowered
+// its super_read_only, before CLONE INSTANCE, raises nothing on the
+// recipient: the clone's window from lowering super_read_only to its
+// end is serialized with the resolution of attempts naming the
+// recipient, and an attempt so skipped keeps its supersedable state.
+func TestEmergencyAttemptFix5_ResolutionLeavesTheRecloneRecipientAlone(t *testing.T) {
+	f, _ := rxFixture(t)
+	f.tm.SetRecloneRunnerForSim(nil) // the production clone
+	ctx := context.Background()
+	polled := false
+	f.dc2.mu.Lock()
+	f.dc2.onDonorList = func() {
+		if sro, _ := f.dc2.CheckSuperReadOnly(ctx); sro {
+			t.Error("BootstrapReplica set the donor list with super_read_only ON")
+		}
+		f.tm.resolveEmergencyAttempts(ctx)
+		polled = true
+		if sro, _ := f.dc2.CheckSuperReadOnly(ctx); sro {
+			t.Error("the poll's resolution raised super_read_only on the clone recipient before CLONE INSTANCE")
+		}
+		if got := f.tm.liveWriterAttempts(); len(got) != 0 {
+			t.Errorf("during the clone the attempt is a live writer again: %v", got)
+		}
+		if !f.tm.recloneExitStill("dc2") {
+			t.Error("during the clone the attempt no longer admits its reclone")
+		}
+	}
+	f.dc2.onClone = func() {
+		f.dc2.mu.Lock()
+		f.dc2.identity.ServerUUID = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+		f.dc2.gtidExecuted = eatWatermark
+		f.dc2.mu.Unlock()
+	}
+	f.dc2.mu.Unlock()
+	if !f.tm.SetRecloneSiteFor("dc2", "") {
+		t.Fatal("the request was not queued")
+	}
+	if !f.tm.checkReclone(ctx) {
+		t.Fatal("the reclone did not start")
+	}
+	f.tm.detachedWork.Wait()
+	if !polled {
+		t.Fatal("no poll ran inside the clone's window")
+	}
+	f.dc2.mu.Lock()
+	clones := f.dc2.cloneCalls
+	f.dc2.mu.Unlock()
+	if clones != 1 || f.tm.bootstrapErr != nil {
+		t.Fatalf("CLONE INSTANCE ran %d times (bootstrap error: %v), want once and no error", clones, f.tm.bootstrapErr)
+	}
+	if got := f.resolve(t); got != AttemptSuperseded {
+		t.Fatalf("outcome after the clone %q, want %q", got, AttemptSuperseded)
+	}
+}
+
+// The other order of F6: a bootstrap's claim of its recipient waits for a
+// resolution in flight (which may be raising the candidate's
+// super_read_only), and a resolution of an attempt naming an owned
+// recipient takes nothing.
+func TestCloneRecipientGuard_ClaimWaitsForAResolutionInFlight(t *testing.T) {
+	tm := &TopologyManager{}
+	release, ok := tm.resolutionHoldsCandidate("dc2")
+	if !ok {
+		t.Fatal("an unowned candidate was refused")
+	}
+	claimed := make(chan func())
+	go func() { claimed <- tm.ownCloneRecipient("dc2") }()
+	select {
+	case <-claimed:
+		t.Fatal("the bootstrap claimed its recipient while a resolution of it was in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	var done func()
+	select {
+	case done = <-claimed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the claim did not proceed after the resolution ended")
+	}
+	if _, ok := tm.resolutionHoldsCandidate("dc2"); ok {
+		t.Fatal("a resolution of the owned recipient went on")
+	}
+	other, ok := tm.resolutionHoldsCandidate("dc1")
+	if !ok {
+		t.Fatal("a resolution of another site was refused")
+	}
+	other()
+	done()
+	again, ok := tm.resolutionHoldsCandidate("dc2")
+	if !ok {
+		t.Fatal("the recipient stays owned after the bootstrap ended")
+	}
+	again()
+}

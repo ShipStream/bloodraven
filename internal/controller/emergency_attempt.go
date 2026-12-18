@@ -2018,6 +2018,19 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	if a.Phase == AttemptPhaseIntent {
 		return tm.endAttempt(ctx, t, a, AttemptNotSent, "the marker is of phase intent: no clear was sent")
 	}
+	// A bootstrap that owns the candidate (the administrator's reclone
+	// that supersedes this attempt) may have lowered its super_read_only
+	// for CLONE INSTANCE: nothing of it is read or raised until the
+	// bootstrap ends, and the attempt keeps its state meanwhile. A
+	// resolution that goes on holds the guard, so no bootstrap of the
+	// candidate starts under it (clone_recipient_guard.go).
+	release, ok := tm.resolutionHoldsCandidate(a.Candidate.Site)
+	if !ok {
+		tm.logger.Debug("emergency promotion attempt: not resolved while a bootstrap clones its candidate",
+			"attempt", a.ID, "candidate", a.Candidate.Site)
+		return attemptUnresolved
+	}
+	defer release()
 	site := tm.getSite(a.Candidate.Site)
 	if site == nil {
 		return tm.unresolvedUnknown(t, a, "the candidate is not a site of the group any more")
