@@ -325,15 +325,18 @@ type PromotionUnconfirmedError struct {
 	// Ambiguous: a clear itself returned an error (with an attempt
 	// marker). It may have applied; the attempt's resolution decides.
 	Ambiguous bool
-	// ClearsAcknowledged: the server acknowledged both clears on the
-	// promotion's pinned connection, to the server the promotion
-	// identified and gated, and only the confirmation read failed (the
-	// connection broke, or the read timed out). The promotion took effect
-	// there: the caller records it as a failover, so a restart, the
-	// re-assert and the split-brain rule never take the old primary for
-	// the last failover target while the candidate serves (DST finding,
-	// fix round 1: AntiFlapStateLost and WedgedNoPrimary under
-	// breakPinnedSession).
+	// ClearsAcknowledged: the server acknowledged both plain (unguarded)
+	// clears on the promotion's pinned connection, to the server the
+	// promotion identified and gated, and only the confirmation read
+	// failed (the connection broke, or the read timed out). The promotion
+	// took effect there: the caller records it as a failover, so a
+	// restart, the re-assert and the split-brain rule never take the old
+	// primary for the last failover target while the candidate serves (DST
+	// finding, fix round 1: AntiFlapStateLost and WedgedNoPrimary under
+	// breakPinnedSession). Guarded clears (an emergency promotion with an
+	// attempt marker) are never acknowledged this way: an expired guard
+	// answers OK too, so their unconfirmed promotion is Ambiguous and the
+	// attempt's resolution records it once it finds the candidate writable.
 	ClearsAcknowledged bool
 }
 
@@ -546,33 +549,56 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	}
 	// The leadership check [D2-a4]: an in-memory read, like the gate
 	// above. Nothing that does I/O runs between the two and the clears.
+	var leadership leadershipProof
 	if o.attempt != nil && o.attempt.leadershipValid != nil {
-		if ok, heldSince := o.attempt.leadershipValid(); !ok {
-			return "", &LeadershipUnprovenError{HeldSince: heldSince}
+		if leadership = o.attempt.leadershipValid(); !leadership.ok {
+			return "", &LeadershipUnprovenError{HeldSince: leadership.heldSince}
 		}
 	}
 	// The clears of an attempt are bounded by one absolute deadline, the
-	// end of the window the leadership check proved (attemptClearBudget
-	// from now), carried to the candidate's clock: its time at the
-	// snapshot plus what elapsed here since the snapshot's answer arrived.
-	// The server computes each clear's value when it starts to run it, so
-	// a clear that reaches it past the deadline (a held socket, a
-	// partition, a queue) leaves the flag as it is (mysql.GuardedClearer).
-	// Past the deadline no statement of this attempt can make the
-	// candidate writable, whatever becomes of the session: another site's
-	// promotion waits for it (attemptClearsLiveUntil), and a successor
-	// that restored the marker knows it ended before its own start.
+	// end of the window the leadership check proved: attemptClearBudget
+	// after the very clock sample the check compared with the renew
+	// deadline (leadershipProof.deadline), never a window derived from a
+	// later reading, so a process paused after the check cannot stretch it
+	// (fix round 2, verify F3). It is carried to the candidate's clock: its
+	// time at the snapshot plus what elapsed here between the snapshot's
+	// answer and the deadline. The snapshot's server time is the start of
+	// its statement and readAt the arrival of its answer, so the server's
+	// deadline falls at or before the operator's. The server computes each
+	// clear's value when it starts to run it, so a clear that reaches it
+	// past the deadline (a held socket, a partition, a queue) leaves the
+	// flag as it is (mysql.GuardedClearer). Past the deadline no statement
+	// of this attempt that had not started can make the candidate
+	// writable; one the server evaluated in time and stalled before it
+	// changed the flag is ended by the candidate's sidecar before it
+	// reports a fence (internal/sidecar/promotion_sessions.go). Another
+	// site's promotion waits for both (attemptClearsLiveUntil, and the
+	// fence gate's promotion-session proof for the candidate), and a
+	// successor that restored the marker knows the deadline ended before
+	// its own start.
 	var clears promotionClears = plainClears{sess}
 	var deadline time.Time
+	guarded := false
 	if o.attempt != nil {
-		checked := f.clk().Now()
-		deadline = checked.Add(attemptClearBudget)
+		now := f.clk().Now()
+		deadline = leadership.deadline
+		if deadline.IsZero() {
+			// Hooks without a leadership check (tests): the window starts
+			// now.
+			deadline = now.Add(attemptClearBudget)
+		}
+		if !now.Before(deadline) {
+			// The proven window ended before the first clear: nothing is
+			// sent, and the next attempt checks the leadership again.
+			return "", &LeadershipUnprovenError{HeldSince: leadership.heldSince}
+		}
 		if g, ok := sess.(mysql.GuardedClearer); ok {
 			if prep.serverTimeMicros <= 0 || prep.readAt.IsZero() {
 				return "", fmt.Errorf("the promotion of %q cannot bound its clears: the candidate's clock was not read", candidateSite)
 			}
-			serverDeadline := prep.serverTimeMicros + checked.Sub(prep.readAt).Microseconds() + attemptClearBudget.Microseconds()
+			serverDeadline := prep.serverTimeMicros + deadline.Sub(prep.readAt).Microseconds()
 			clears = guardedClears{g: g, deadline: serverDeadline}
+			guarded = true
 		}
 	}
 	// From the first clear on, writes may have been granted: a refusal no
@@ -584,7 +610,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	clearCtx := ctx
 	if o.attempt != nil {
 		var cancel context.CancelFunc
-		clearCtx, cancel = context.WithTimeout(ctx, attemptClearBudget)
+		clearCtx, cancel = context.WithTimeout(ctx, deadline.Sub(f.clk().Now()))
 		defer cancel()
 	}
 	// Clear super_read_only (may have been set by sidecar fencing or previous state).
@@ -609,7 +635,14 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	start := f.clk().Now()
 	id, err := probeSessionIdentity(ctx, sess)
 	if err != nil {
-		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("confirm writable on %q: %w", candidateSite, err), ClearsAcknowledged: true}
+		// A plain clear that was acknowledged applied. A guarded one may
+		// have been acknowledged without changing the flag: past its
+		// deadline the server sets the flag to itself and answers OK, and
+		// the server's deadline falls before the operator's. Without the
+		// confirmation nothing proves the guard passed, so the attempt's
+		// resolution decides (fix round 2, verify F4).
+		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("confirm writable on %q: %w", candidateSite, err),
+			ClearsAcknowledged: !guarded, Ambiguous: guarded}
 	}
 	if !id.probe.Writable() {
 		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("site %q still read_only after promotion", candidateSite)}

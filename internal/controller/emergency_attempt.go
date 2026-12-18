@@ -42,8 +42,10 @@ type attemptHooks struct {
 	// prepare starts the phase-2 write with what promote read of the
 	// candidate after RESET REPLICA ALL.
 	prepare func(p attemptPrepared) *attemptWrite
-	// leadershipValid is the leadership check [D2-a4], in memory.
-	leadershipValid func() (bool, time.Time)
+	// leadershipValid is the leadership check [D2-a4], in memory. The
+	// proof carries the absolute deadline of the clears, from the clock
+	// sample the check itself was made with.
+	leadershipValid func() leadershipProof
 	// clearsSent runs, in memory, immediately before the first clear,
 	// with the time on the manager's clock after which no clear of the
 	// attempt can apply any more (the guarded clears' deadline).
@@ -337,19 +339,36 @@ func (tm *TopologyManager) SetLeadershipHeldSince(heldSince func() time.Time) {
 	tm.attempt.heldSince = heldSince
 }
 
+// leadershipProof is what the leadership check proved: ok, the holder
+// write it rests on (heldSince, zero without leader election), and the
+// absolute deadline on the manager's clock by which every clear of the
+// attempt must have run: attemptClearBudget after the one clock sample the
+// check compared with the renew deadline. A promotion that resumes after
+// that deadline (a paused process, a slow scheduler) sends no clear: it
+// never derives a fresh window from a later clock reading (fix round 2,
+// verify F3 / integration F1).
+type leadershipProof struct {
+	ok        bool
+	heldSince time.Time
+	deadline  time.Time
+}
+
 // leadershipValid is the leadership check [D2-a4]: the clears end before
 // client-go's renew deadline of this process's last holder write, so no
 // other process can have been elected by then. Without leader election
-// it always holds.
-func (tm *TopologyManager) leadershipValid() (bool, time.Time) {
+// it always holds. The deadline it returns is the clears' deadline, from
+// the same clock sample.
+func (tm *TopologyManager) leadershipValid() leadershipProof {
+	now := tm.clock.Now()
+	deadline := now.Add(attemptClearBudget)
 	if tm.attempt.heldSince == nil {
-		return true, time.Time{}
+		return leadershipProof{ok: true, deadline: deadline}
 	}
 	held := tm.attempt.heldSince()
 	if held.IsZero() {
-		return false, held
+		return leadershipProof{heldSince: held, deadline: deadline}
 	}
-	return tm.clock.Now().Add(attemptClearBudget).Before(held.Add(leaderlease.RenewDeadline)), held
+	return leadershipProof{ok: deadline.Before(held.Add(leaderlease.RenewDeadline)), heldSince: held, deadline: deadline}
 }
 
 // attemptWritesSynchronous is the optional part of an AttemptStore whose
@@ -456,6 +475,19 @@ func (tm *TopologyManager) attemptsUnknown() bool {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	return tm.attempt.restoreErr != nil
+}
+
+// crossSiteHeldByUnreadMarkers is the one admission check of every
+// cross-site decision that picks an authority (the transition-driven
+// decision and the poll-driven split-brain retry): markers that could not
+// be read may name any site, so no promotion, split-brain fence or
+// bootstrap is decided until a poll reads them. It logs the deferral.
+func (tm *TopologyManager) crossSiteHeldByUnreadMarkers() bool {
+	if !tm.attemptsUnknown() {
+		return false
+	}
+	tm.logger.Warn("cross-site action deferred: the emergency promotion attempt markers could not be read")
+	return true
 }
 
 // attemptHold returns why an emergency promotion attempt holds the
@@ -1339,10 +1371,25 @@ func (tm *TopologyManager) resolveEmergencyAttempts(ctx context.Context) bool {
 	}
 	changed := false
 	ts := tm.trackedAttempts()
+	// newer is the newest attempt seen so far whose candidate may still be
+	// writable after its resolution: no older attempt is recorded as
+	// landed behind it. Recording the older one would number a failover
+	// past the newer attempt's prior record, and the newer one would then
+	// be judged stale and forgotten while its candidate may serve writes
+	// (fix round 2, verify F2 / integration F2). The older attempts are
+	// still resolved otherwise (not landed, superseded, stale), and wait
+	// for the newer one to resolve, or for a later record that supersedes
+	// both, to be recorded.
+	newer := ""
 	for i := len(ts) - 1; i >= 0; i-- {
-		if tm.resolveEmergencyAttempt(ctx, ts[i]) == AttemptLanded {
+		out := tm.resolveEmergencyAttemptBehind(ctx, ts[i], newer)
+		if out == AttemptLanded {
 			changed = true
 			break
+		}
+		if newer == "" && out == attemptUnresolved && ts[i].possibleWriter() {
+			a, _, _, _ := ts[i].snapshot()
+			newer = a.ID
 		}
 	}
 	tm.publishUnresolvedDemotions()
@@ -1352,6 +1399,14 @@ func (tm *TopologyManager) resolveEmergencyAttempts(ctx context.Context) bool {
 
 // resolveEmergencyAttempt runs the §2.4 algorithm for t.
 func (tm *TopologyManager) resolveEmergencyAttempt(ctx context.Context, t *trackedAttempt) AttemptOutcome {
+	return tm.resolveEmergencyAttemptBehind(ctx, t, "")
+}
+
+// resolveEmergencyAttemptBehind is resolveEmergencyAttempt for an attempt
+// older than the unresolved attempt newer ("" none): t is resolved as
+// usual, except that it is not recorded as landed while newer is
+// unresolved; it stays unresolved instead.
+func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t *trackedAttempt, newer string) AttemptOutcome {
 	a, local, sent, committed := t.snapshot()
 	t.mu.Lock()
 	ended, deleting, keepUntil := t.ended, t.deleting, t.deleteAfterSeq
@@ -1471,7 +1526,7 @@ func (tm *TopologyManager) resolveEmergencyAttempt(ctx context.Context, t *track
 		return tm.unresolved(t, a, fmt.Sprintf("the candidate's flags could not be read: %v", err))
 	}
 	if !id.probe.ReadOnly {
-		return tm.landed(ctx, t, a, "the candidate is writable")
+		return tm.landedBehind(ctx, t, a, newer, "the candidate is writable")
 	}
 	if listed {
 		return tm.unresolved(t, a, fmt.Sprintf("the attempt's session %d is still listed after KILL", a.Candidate.ConnID))
@@ -1483,7 +1538,7 @@ func (tm *TopologyManager) resolveEmergencyAttempt(ctx context.Context, t *track
 	if !known {
 		// Read-only, watermark unknown: recorded as landed with an empty
 		// watermark, as the promotion itself does when its GTID read fails.
-		return tm.landed(ctx, t, a, "the candidate is read-only and the attempt's watermark is unknown")
+		return tm.landedBehind(ctx, t, a, newer, "the candidate is read-only and the attempt's watermark is unknown")
 	}
 	raw, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (string, error) { return sess.GetGtidExecuted(c) })
 	if err != nil {
@@ -1508,7 +1563,7 @@ func (tm *TopologyManager) resolveEmergencyAttempt(ctx context.Context, t *track
 		}
 		return tm.notLanded(ctx, t, a)
 	case have.Contains(want):
-		return tm.landed(ctx, t, a, "the candidate holds transactions past the watermark: it took writes and was fenced again")
+		return tm.landedBehind(ctx, t, a, newer, "the candidate holds transactions past the watermark: it took writes and was fenced again")
 	default:
 		tm.diverged(a, raw, watermark)
 		return tm.unresolved(t, a, "the candidate's GTID set neither equals nor contains the attempt's watermark")
@@ -1675,6 +1730,15 @@ func (tm *TopologyManager) notLanded(ctx context.Context, t *trackedAttempt, a E
 	tm.endAttempt(ctx, t, a, AttemptNotLanded, "the candidate is read-only and holds exactly the attempt's watermark")
 	tm.armCrossSiteRetryFor(CrossSiteRetryFailoverFailed)
 	return AttemptNotLanded
+}
+
+// landedBehind is landed, unless an unresolved newer attempt (newer, ""
+// none) holds the record: then t stays unresolved.
+func (tm *TopologyManager) landedBehind(ctx context.Context, t *trackedAttempt, a EmergencyAttempt, newer, why string) AttemptOutcome {
+	if newer != "" {
+		return tm.unresolved(t, a, fmt.Sprintf("%s, but the newer emergency promotion attempt %s is unresolved: this one is recorded only once that one resolves", why, newer))
+	}
+	return tm.landed(ctx, t, a, why)
 }
 
 // landed commits the attempt (§2.4 step 6). A watermark it cannot read

@@ -4008,8 +4008,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 	// Markers that could not be read may name any site: no cross-site
 	// decision (a promotion, a split-brain fence, a bootstrap) is made
 	// until a poll reads them (emergency_attempt.go).
-	if tm.attemptsUnknown() {
-		tm.logger.Warn("cross-site action deferred: the emergency promotion attempt markers could not be read")
+	if tm.crossSiteHeldByUnreadMarkers() {
 		tm.armCrossSiteRetryForAfter(CrossSiteRetryAttemptStore, tm.clock.Now().Add(failoverRetryBackoff))
 		return
 	}
@@ -4704,6 +4703,13 @@ func (tm *TopologyManager) fenceReturningOldPrimary(ctx context.Context, action 
 		return false
 	}
 	if tm.isTopologyFrozen() || tm.plannedClaimHeld() || tm.bootstrapBlocksCrossSite() || tm.isUpdating() {
+		return false
+	}
+	// Markers that could not be read may name any writable site as the
+	// newest authority: the retry keeps nobody and fences nobody until a
+	// poll reads them, as the transition-driven decision does (fix round 2,
+	// verify F6).
+	if tm.crossSiteHeldByUnreadMarkers() {
 		return false
 	}
 

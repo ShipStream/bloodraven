@@ -561,8 +561,8 @@ func TestEmergencyAttemptRestore(t *testing.T) {
 // deadline of the last holder write.
 func TestEmergencyAttemptLeadershipValid(t *testing.T) {
 	f := newEatFixture(t)
-	if ok, _ := f.tm.leadershipValid(); !ok {
-		t.Fatal("without leader election the check must pass")
+	if p := f.tm.leadershipValid(); !p.ok || !p.deadline.Equal(f.clk.Now().Add(attemptClearBudget)) {
+		t.Fatalf("without leader election the check must pass with a deadline attemptClearBudget from now: %+v", p)
 	}
 	now := f.clk.Now()
 	for _, tc := range []struct {
@@ -577,8 +577,8 @@ func TestEmergencyAttemptLeadershipValid(t *testing.T) {
 	} {
 		held := tc.held
 		f.tm.SetLeadershipHeldSince(func() time.Time { return held })
-		if ok, got := f.tm.leadershipValid(); ok != tc.want || !got.Equal(held) {
-			t.Errorf("held since %s: valid %v (%s), want %v", held, ok, got, tc.want)
+		if p := f.tm.leadershipValid(); p.ok != tc.want || !p.heldSince.Equal(held) || !p.deadline.Equal(now.Add(attemptClearBudget)) {
+			t.Errorf("held since %s: valid %v (%s, deadline %s), want %v", held, p.ok, p.heldSince, p.deadline, tc.want)
 		}
 	}
 }
