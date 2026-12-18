@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -302,9 +304,14 @@ func TestWithheldStartupGraceFencesAWritableServerAtOnce(t *testing.T) {
 	}
 }
 
-// The startup safety net withholds the grace only for a writable server
-// whose fence it could not confirm.
+// The startup safety net withholds the grace whenever its fence did not
+// land on a server it cannot show read-only: one read writable, or one it
+// could not read for any reason but a refused connection (a booting
+// mysqld boots read_only=ON). A failed rotation listing does not hide
+// the flags that were read.
 func TestRunSafetyNetWithholdsGraceOnlyForAnUnfencedWritableServer(t *testing.T) {
+	refused := fmt.Errorf("dial tcp 127.0.0.1:3306: %w", syscall.ECONNREFUSED)
+	listing := errors.New("list running master key rotations: Error 3699: Timeout exceeded in regular expression match")
 	cases := []struct {
 		name         string
 		mock         *rotatingQuerier
@@ -314,8 +321,11 @@ func TestRunSafetyNetWithholdsGraceOnlyForAnUnfencedWritableServer(t *testing.T)
 		{"writable, fence landed", &rotatingQuerier{mockMysqlQuerier: &mockMysqlQuerier{}}, false, false},
 		{"writable, fence failed", &rotatingQuerier{mockMysqlQuerier: &mockMysqlQuerier{setReadOnlyErr: errMysqlDown}}, true, false},
 		{"writable, rotating, fence timed out", &rotatingQuerier{mockMysqlQuerier: &mockMysqlQuerier{setReadOnlyErr: errLockWait}, rotations: []uint64{42}}, true, false},
+		{"writable, rotations unknown, fence failed", &rotatingQuerier{mockMysqlQuerier: &mockMysqlQuerier{setReadOnlyErr: errLockWait}, listErr: listing}, true, false},
 		{"read-only, rotating", &rotatingQuerier{mockMysqlQuerier: &mockMysqlQuerier{readOnly: true}, rotations: []uint64{42}}, false, true},
-		{"mysqld down", &rotatingQuerier{mockMysqlQuerier: &mockMysqlQuerier{readOnlyErr: errMysqlDown, setReadOnlyErr: errMysqlDown}}, false, false},
+		{"read-only, rotations unknown", &rotatingQuerier{mockMysqlQuerier: &mockMysqlQuerier{readOnly: true}, listErr: listing}, false, false},
+		{"mysqld hung", &rotatingQuerier{mockMysqlQuerier: &mockMysqlQuerier{readOnlyErr: errMysqlDown, setReadOnlyErr: errMysqlDown}}, true, false},
+		{"mysqld booting", &rotatingQuerier{mockMysqlQuerier: &mockMysqlQuerier{readOnlyErr: refused, setReadOnlyErr: refused}}, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -332,8 +342,21 @@ func TestRunSafetyNetWithholdsGraceOnlyForAnUnfencedWritableServer(t *testing.T)
 			if tc.wantDeferred && tc.mock.setReadOnlyCalled {
 				t.Error("the startup fence was sent to a read-only server behind a rotation")
 			}
+			if tc.mock.listErr != nil && tc.mock.readOnly && tc.mock.setReadOnlyCalled {
+				t.Error("the startup fence was sent to a read-only server whose rotations it could not list")
+			}
+			if tc.mock.listErr != nil && !tc.mock.readOnly && !tc.mock.setReadOnlyCalled {
+				t.Error("no startup fence was sent to a writable server whose rotations could not be listed")
+			}
 		})
 	}
+	t.Run("identity not configured", func(t *testing.T) {
+		srv := NewServer(&mockMysqlQuerier{}, ":0", testLogger())
+		srv.RunSafetyNet(context.Background(), &Config{})
+		if srv.StartupGraceWithheld() {
+			t.Error("the grace was withheld although the safety net did not run")
+		}
+	})
 }
 
 // /status reports a rotation in flight: one the keyring agent runs, or one
@@ -445,6 +468,8 @@ func TestKeyringAgent_BootstrapWaitsWhileAFenceIsOwed(t *testing.T) {
 type rotatingQuerier struct {
 	*mockMysqlQuerier
 	rotations []uint64
+	// listErr fails the rotation listing after the flags were read.
+	listErr error
 }
 
 func (m *rotatingQuerier) FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error) {
@@ -453,6 +478,9 @@ func (m *rotatingQuerier) FenceSuperReadOnly(ctx context.Context, mode internalm
 		ro, err := m.IsReadOnly(ctx)
 		if err != nil {
 			return internalmysql.FenceState{}, err
+		}
+		if m.listErr != nil {
+			return internalmysql.FenceState{ReadOnly: ro, SuperReadOnly: m.superReadOnly, RotationsErr: m.listErr}, nil
 		}
 		return internalmysql.FenceState{ReadOnly: ro, SuperReadOnly: m.superReadOnly, Rotations: m.rotations}, nil
 	}

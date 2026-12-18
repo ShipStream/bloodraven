@@ -179,27 +179,7 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 	// Run the startup safety net (it also seeds the topology cache). It
 	// is bounded, so a hung mysqld cannot hold startup here. If it could
 	// not settle, the monitor finishes it once MySQL answers.
-	if !srv.RunSafetyNet(ctx, cfg) {
-		deferred, out := srv.SafetyNetDeferred()
-		switch {
-		case deferred:
-			fm.ArmSafetyNetDeferred(out)
-		case srv.SafetyNetConnRefused():
-			fm.ArmSafetyNetBooting()
-		default:
-			fm.ArmSafetyNet()
-		}
-	}
-	if srv.StartupGraceWithheld() {
-		// The server read writable and its startup fence did not land:
-		// the lease grace would keep it unfenced past the lease the
-		// operator counts, so the fence rules apply from the start.
-		fm.WithholdStartupGrace()
-	}
-
-	// The lease runs from here for the monitor and its watchdog alike;
-	// the watchdog must not start against an unseeded lease.
-	fm.SeedStartupGrace(time.Now())
+	handOffSafetyNet(srv, fm, srv.RunSafetyNet(ctx, cfg))
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
@@ -236,6 +216,32 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 
 	wg.Wait()
 	return nil
+}
+
+// handOffSafetyNet hands the startup safety net's outcome to the fencing
+// monitor and seeds its lease, before the monitor and its watchdog start
+// (the watchdog must not start against an unseeded lease). settled is
+// RunSafetyNet's result.
+func handOffSafetyNet(srv *Server, fm *FencingMonitor, settled bool) {
+	if !settled {
+		deferred, out := srv.SafetyNetDeferred()
+		switch {
+		case deferred:
+			fm.ArmSafetyNetDeferred(out)
+		case srv.SafetyNetConnRefused():
+			fm.ArmSafetyNetBooting()
+		default:
+			fm.ArmSafetyNet()
+		}
+	}
+	if srv.StartupGraceWithheld() {
+		// The startup fence did not land on a server that may be
+		// writable: the lease grace would keep it unfenced past the lease
+		// the operator counts, so the lease runs from the startup answer
+		// (FencingMonitor.NoteStartupAnswer), or is due at once.
+		fm.WithholdStartupGrace()
+	}
+	fm.SeedStartupGrace(fm.clock.Now())
 }
 
 // retentionClientFromEnv returns the operator-driven retention wiring,

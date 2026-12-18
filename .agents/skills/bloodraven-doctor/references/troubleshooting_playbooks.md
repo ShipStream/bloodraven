@@ -2432,13 +2432,13 @@ While an attempt is unresolved its candidate is a possible writer: the re-assert
 
 ### Symptoms
 - Sidecar WARN `SELF-FENCING: deferred behind a master key rotation on a read-only server` (fields `reason`, `sessions`), or INFO `safety net: master key rotation running; super_read_only deferred` (field `sessions`), once per rotation.
-- The site's sidecar `/status` reports `rotation_in_flight: true`; its fence state reported to the operator is `readOnly`, not `fenced`.
+- The site's sidecar `/status` reports `rotation_in_flight: true` (only while the fence deferred behind the rotation is still owed: it turns false once the fence lands, the operator restores or confirms the site, or the fence is no longer required); its fence state reported to the operator is `readOnly`, not `fenced`.
 - Or, on a site that was writable: ERROR `SELF-FENCING: watchdog super_read_only write failed; killing mysqld` with `error` naming `1205` (`Lock wait timeout exceeded`), then `SELF-FENCED: killed mysqld; it restarts read-only`. The startup line `safety net: could not set initial super_read_only; the fencing monitor will retry` may carry `outcome=timedOutBehindRotation`.
 - Sidecar INFO `keyring: master key rotation held while a fence is owed` (fields `rotation`, `reason`).
 
 ### Cause
 `ALTER INSTANCE ROTATE INNODB MASTER KEY` re-wraps every encrypted tablespace key and cannot be killed. A `SET GLOBAL super_read_only=ON` sent while it runs waits for the global read lock, and every statement that needs the lock (the replica's applier included) queues behind the waiting `SET` until the rotation ends. The sidecar therefore reads the flags and the running rotations before it writes (its account holds `PROCESS`, as the operator's account does):
-- a `read_only=ON` server that rotates gets no write: it takes no application writes, so nothing is at risk, and the fence is written once the rotation ends (the safety net stays armed; the fence rules try again each second);
+- a `read_only=ON` server that rotates gets no write: it takes no application writes, so nothing is at risk, and the fence is written once the rotation ends (the safety net stays armed; the watchdog tries the fence rules' fence again each second while their reason stands, demotion or not). If the rotation listing itself fails (a statement timeout on a busy server), a `read_only=OFF` server still gets the write; a `read_only=ON` one gets it only from the watchdog, never from the safety net;
 - a `read_only=OFF` server always gets the write, with a 2s `lock_wait_timeout`. Behind a rotation it gives up with 1205, and the watchdog kills `mysqld`, which restarts `read_only=ON`: a rotation never keeps a writable server unfenced past the fence budget. This is data-safe (InnoDB recovers; the rotation's stored key stays in the keyring), but the site restarts.
 
 The sidecar also holds its own rotations (the InnoDB master key bootstrap, the legacy requested rotation) while it owes a fence (`reason`: `selfFenced`, `safetyNetPending`, `demoted`, or a fence rule), so it never starts one that a fence it owes would then wait behind.

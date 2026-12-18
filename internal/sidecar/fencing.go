@@ -132,6 +132,11 @@ type FencingMonitor struct {
 	killArmed        bool
 	fenceState       FenceState
 	fenceStateAt     time.Time
+	// writableSeenAt is the start of the latest probe recorded that read
+	// MySQL writable. A read-only observation from a probe that started
+	// before it (the watchdog's deferral, answered after a newer evaluate
+	// read) is older than that read and is not recorded over it.
+	writableSeenAt time.Time
 	// proofGen is the demotion generation (demoteGen) that was current
 	// when the operation that last confirmed a proving fenceState began: a
 	// fence write or a super_read_only read, a kill, or a /proc scan that
@@ -338,7 +343,8 @@ type FencingMonitor struct {
 	// rotations this sidecar's keyring agent runs (BeginRotation), and
 	// ownRotationSince is when the first of them started. deferredSessions
 	// are the rotation sessions the latest fence attempt deferred or timed
-	// out behind; nil once an attempt found none. netDeferLogged and
+	// out behind; nil once an attempt found none, and once no fence is
+	// owed behind them any more (settleDeferralsLocked). netDeferLogged and
 	// fenceDeferLogged (with fenceDeferReason) are the sessions the safety
 	// net and the fence rules last logged a deferral for, so each logs
 	// once per rotation.
@@ -348,6 +354,16 @@ type FencingMonitor struct {
 	netDeferLogged   []uint64
 	fenceDeferLogged []uint64
 	fenceDeferReason string
+	// fenceOwed: a required fence (the watchdog's, or a fence rule's on
+	// the monitor's tick) was deferred, or timed out, behind a rotation
+	// and has not landed since. It arms the watchdog's write (not its
+	// kill) every second while a fence reason stands, so the fence is
+	// raised once the rotation ends whether the server stays read-only or
+	// turns writable. Cleared by a proof, a kill, a rearm, or the fence
+	// reason's end. owedFailLogged limits the line of a retried write that
+	// failed on a read-only server to one per episode.
+	fenceOwed      bool
+	owedFailLogged bool
 
 	// graceWithheld (guarded by mu): the startup safety net read the
 	// server writable and could not confirm its fence, so SeedStartupGrace
@@ -708,6 +724,7 @@ func (f *FencingMonitor) SafetyNetPending() bool {
 func (f *FencingMonitor) setSafetyNetPending(v bool) {
 	f.mu.Lock()
 	f.safetyNetPending = v
+	f.settleDeferralsLocked()
 	f.mu.Unlock()
 }
 
@@ -757,17 +774,18 @@ func (f *FencingMonitor) Stalled() bool {
 // restarted sidecar cannot have been served one later than its start.
 //
 // After WithholdStartupGrace it seeds only the operator's reachability:
-// the lease is due at once, and the first operator answer naming this
-// site active renews it.
+// the lease runs from the startup answer if that renewed it
+// (NoteStartupAnswer), and is due at once otherwise; the next operator
+// answer naming this site active renews it.
 //
 // SeedStartupGrace must not be called concurrently with Run or Check.
 func (f *FencingMonitor) SeedStartupGrace(now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.graceWithheld {
-		// A writable server whose startup fence did not land: the lease
-		// runs from the last operator answer this process gets, not from
-		// its start, so the fence rules apply at once.
+		// A server not known read-only whose startup fence did not land:
+		// the lease runs from the last operator answer this process got
+		// (the startup one, NoteStartupAnswer), not from its start.
 		f.seedReachableLocked(now)
 		return
 	}
@@ -779,15 +797,38 @@ func (f *FencingMonitor) SeedStartupGrace(now time.Time) {
 }
 
 // WithholdStartupGrace makes SeedStartupGrace grant no lease grace. The
-// daemon calls it when the startup safety net read the server writable
-// (read_only=OFF) and could not confirm its fence: the grace is safe only
-// for a fenced server, since a restarted sidecar's start is later than the
-// last answer the operator served the site, so the grace would keep an
-// unfenced writable server past the lease the operator counts. Call
+// daemon calls it when the startup safety net could not confirm its fence
+// and could not exclude that the server is writable
+// (Server.StartupGraceWithheld): the grace is safe only for a server that
+// is fenced or read-only, since a restarted sidecar's start is later than
+// the last answer the operator served the site, so the grace would keep
+// an unfenced writable server past the lease the operator counts. Call
 // before Run, from the goroutine that starts it.
 func (f *FencingMonitor) WithholdStartupGrace() {
 	f.mu.Lock()
 	f.graceWithheld = true
+	f.mu.Unlock()
+}
+
+// NoteStartupAnswer applies the startup safety net's operator answer to
+// the operator lease, by the rule the monitor's own answers follow
+// (answerRenewsLease): an answer that names this site with this pod or no
+// pod, does not demote it, and (naming no pod) accepted its report renews
+// the lease from sent, the moment the startup request was sent. The
+// operator counts this pod's lease from that answer, which it served no
+// earlier. It grants nothing beyond what the answer renews, so it matters
+// when the startup grace is withheld: a confirmed primary whose startup
+// fence did not land keeps its lease from the operator's word, and is not
+// fenced (or killed) by the lease rule before the monitor's first answer.
+// Call before Run, from the goroutine that starts it.
+func (f *FencingMonitor) NoteStartupAnswer(a ActiveSiteAnswer, sent time.Time) {
+	if !f.operatorLease() || !f.answerRenewsLease(a) {
+		return
+	}
+	f.mu.Lock()
+	if sent.After(f.lastBloodravenOK) {
+		f.lastBloodravenOK = sent
+	}
 	f.mu.Unlock()
 }
 
@@ -1046,10 +1087,14 @@ func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent t
 // pod, or cannot let this pod write without the operator.
 //
 //   - SeedStartupGrace (startup grace): the startup safety net has already
-//     set super_read_only, and clears it only on the operator's direct word
-//     for this pod (RunSafetyNet, resolveSafetyNet), so the grace keeps no
-//     unconfirmed pod writable; it only spares a confirmed one a lease
-//     expiry before its first answer.
+//     set super_read_only, or read the server read-only, and clears it only
+//     on the operator's direct word for this pod (RunSafetyNet,
+//     resolveSafetyNet), so the grace keeps no unconfirmed pod writable; it
+//     only spares a confirmed one a lease expiry before its first answer. A
+//     server the safety net could not fence and may be writable gets no
+//     grace (WithholdStartupGrace).
+//   - NoteStartupAnswer: the startup request's own answer, by
+//     answerRenewsLease, dated from the request's send.
 //   - checkActiveSite (direct renewal) and takePeerView (relay renewal):
 //     renewsLease, so only a pod the view addresses and only a site that
 //     is not a member of the demotion set. The operator watch renews by the
@@ -1378,10 +1423,24 @@ func (f *FencingMonitor) observeMySQL(readOnly bool) {
 // prove is dated when the probe answered, and a failed fence keeps its own
 // time: a probe that began before the failure must not backdate it, or the
 // operator would read the failure as older than it is.
+//
+// A read-only observation from a probe that started before the latest
+// writable one recorded (writableSeenAt) is not recorded: the newer read
+// stands, and the watchdog stays armed by it.
 func (f *FencingMonitor) observeMySQLAt(readOnly bool, at time.Time) {
-	answered := f.clock.Now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.observeMySQLLocked(readOnly, false, at)
+}
+
+// observeMySQLLocked is observeMySQLAt under mu. sroOff: the same read
+// found super_read_only OFF, so an established fenced state is not kept:
+// it no longer holds. It reports whether the observation was recorded.
+func (f *FencingMonitor) observeMySQLLocked(readOnly, sroOff bool, at time.Time) bool {
+	if readOnly && at.Before(f.writableSeenAt) {
+		return false
+	}
+	answered := f.clock.Now()
 	f.lastSeenWritable = !readOnly
 	f.killArmed = !readOnly
 	f.probeFailed, f.probeTimedOut = false, false
@@ -1389,13 +1448,17 @@ func (f *FencingMonitor) observeMySQLAt(readOnly bool, at time.Time) {
 	f.killedProcs, f.killTracked, f.restartedAfterKill = nil, false, false
 	if readOnly {
 		// Preserve an already-proven FenceStateFenced rather than
-		// downgrading it to FenceStateReadOnly before confirmFenceForReport.
-		if f.fenceState == FenceStateFenced {
+		// downgrading it to FenceStateReadOnly before confirmFenceForReport,
+		// unless this read found the fence down.
+		if f.fenceState == FenceStateFenced && !sroOff {
 			f.fenceStateAt = at
 		} else {
 			f.fenceState, f.fenceStateAt = FenceStateReadOnly, answered
 		}
-		return
+		return true
+	}
+	if at.After(f.writableSeenAt) {
+		f.writableSeenAt = at
 	}
 	// Do not clear FenceStateFailed back to FenceStateWritable while a
 	// fence is still failing; noteFenceState or a cleared fence supersedes
@@ -1403,6 +1466,7 @@ func (f *FencingMonitor) observeMySQLAt(readOnly bool, at time.Time) {
 	if f.fenceState != FenceStateFailed {
 		f.fenceState, f.fenceStateAt = FenceStateWritable, answered
 	}
+	return true
 }
 
 // proofStamp is what a proving operation reads before it starts: the
@@ -1444,6 +1508,9 @@ func (f *FencingMonitor) noteFenceState(s FenceState, st proofStamp) {
 		f.proofGen = st.gen
 		stale = st.gen != f.demoteGen
 		f.liftSeenAt = time.Time{}
+		// The fence is in place: nothing is owed behind a rotation.
+		f.fenceOwed = false
+		f.settleDeferralsLocked()
 	}
 	f.mu.Unlock()
 	if s.Proves() {
@@ -1502,6 +1569,7 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 		return
 	}
 	f.noteMySQLReachable()
+	f.withdrawOwedFenceIfNotRequired()
 	var freshFrom uint64
 	if !readOnly && (f.sawReadOnly || f.fenced.Load()) {
 		// Before the writable answer arms the watchdog (observeMySQLAt).
@@ -1650,7 +1718,18 @@ func (f *FencingMonitor) confirmFenceForReport(ctx context.Context) {
 	}
 	st := f.proofStart()
 	superReadOnly, err := f.probeSuperReadOnly(ctx)
-	if err != nil || !superReadOnly {
+	if err != nil {
+		return
+	}
+	if !superReadOnly {
+		// The fence is down (an actor with SUPER lowered it, the
+		// operator for a follower's master key rotation): a fenced state
+		// established before no longer holds, and is not reported.
+		f.mu.Lock()
+		if f.fenceState == FenceStateFenced {
+			f.fenceState, f.fenceStateAt = FenceStateReadOnly, f.clock.Now()
+		}
+		f.mu.Unlock()
 		return
 	}
 	f.noteFenceState(FenceStateFenced, st)
@@ -1682,6 +1761,9 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 		f.wdBusySince = time.Time{}
 		f.mu.Lock()
 		f.liftSeenAt = time.Time{}
+		// No fence is required: one deferred behind a rotation is owed
+		// no more.
+		f.withdrawOwedFenceLocked()
 		f.mu.Unlock()
 		return
 	}
@@ -1712,7 +1794,11 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 	// An explicit demotion naming this site must override an older
 	// read-only sample when mysqld may have been promoted and hung before
 	// the next local probe, unless this monitor already proved a fence/kill.
-	armed := f.lastSeenWritable || f.killArmed || (demoted && !f.fenceState.Proves())
+	// A required fence deferred behind a rotation (fenceOwed) is retried
+	// every second too, on a server read read-only: it is written once the
+	// rotation ends, and at once if the server turns writable. It arms the
+	// write only; the kill needs one of the others (killArmedLocked).
+	armed := f.killArmedLocked(reason) || f.fenceOwed
 	if f.restartSuppressedLocked() {
 		// A mysqld the container started after this publication's kill:
 		// it booted read_only=ON and does not answer yet. Neither write to
@@ -1745,6 +1831,11 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 			if due.IsZero() || now.Before(due) {
 				return
 			}
+		}
+		if !f.killable(reason) {
+			// Only an owed fence on a read-only server: the monitor's
+			// write decides it, and the next second retries.
+			return
 		}
 		if now.Sub(f.wdBusySince) >= watchdogFenceTimeout || (!due.IsZero() && !now.Before(due)) {
 			f.logger.Error("SELF-FENCING: fence write did not finish in time; killing mysqld",
@@ -1789,13 +1880,19 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 		}
 		return
 	}
-	f.noteRotationOutcome(out)
+	f.noteRotationOutcome(out, true)
 	if out.Fenced() {
 		f.clearRefusedSpare()
 		f.fenced.Store(true)
 		f.noteFenceState(FenceStateFenced, st)
 		f.logger.Error("SELF-FENCED: super_read_only=ON has been set, only Bloodraven can restore")
 		return
+	}
+	if out.Probed && !out.ReadOnly {
+		// The attempt read the server writable: that arms the kill, as
+		// the monitor's own read would (an owed fence on a server that
+		// turned writable).
+		f.observeMySQLAt(false, st.at)
 	}
 	if currentReason := f.fenceReason(f.clock.Now()); currentReason == "" {
 		return
@@ -1806,9 +1903,35 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 		// initialization; the next tick writes the fence once it answers.
 		return
 	}
+	if !f.killable(reason) {
+		// An owed fence whose write failed on a server not known writable
+		// (read read-only, or not read): nothing arms a kill. The next
+		// second retries it.
+		if f.noteOwedFenceFailed() {
+			f.logger.Error("SELF-FENCING FAILED: could not set super_read_only",
+				"site", f.mySite, "reason", reason, "error", err)
+		}
+		return
+	}
 	f.logger.Error("SELF-FENCING: watchdog super_read_only write failed; killing mysqld",
 		"site", f.mySite, "reason", reason, "error", err)
 	f.kill(reason)
+}
+
+// killArmedLocked reports whether a failed required fence may end in a
+// kill: mysqld was last read writable, a kill is armed (the startup fence
+// did not land), or a demotion of this site stands that no proof answers.
+// The caller holds mu.
+func (f *FencingMonitor) killArmedLocked(reason string) bool {
+	return f.lastSeenWritable || f.killArmed || (f.demotedLocked(reason) && !f.fenceState.Proves())
+}
+
+// killable is killArmedLocked, unless the running mysqld is one the
+// container started after this publication's kill.
+func (f *FencingMonitor) killable(reason string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.killArmedLocked(reason) && !f.restartSuppressedLocked()
 }
 
 // kill ends mysqld after a required fence did not land. A killed mysqld
@@ -1819,11 +1942,7 @@ func (f *FencingMonitor) WatchdogCheck(ctx context.Context) {
 func (f *FencingMonitor) kill(reason string) {
 	f.killMu.Lock()
 	defer f.killMu.Unlock()
-	f.mu.Lock()
-	armed := (f.lastSeenWritable || f.killArmed || (f.demotedLocked(reason) && !f.fenceState.Proves())) &&
-		!f.restartSuppressedLocked()
-	f.mu.Unlock()
-	if !armed {
+	if !f.killable(reason) {
 		return
 	}
 	if f.killer == nil {
@@ -1846,6 +1965,7 @@ func (f *FencingMonitor) kill(reason string) {
 	}
 	f.fenced.Store(true)
 	f.mu.Lock()
+	f.withdrawOwedFenceLocked()
 	f.fenceState = state
 	f.fenceStateAt = st.at
 	f.proofGen = st.gen
@@ -1888,6 +2008,9 @@ func (f *FencingMonitor) rearm(freshFrom uint64) {
 	for addr := range f.lastPeerOK {
 		f.lastPeerOK[addr] = now
 	}
+	// A fence owed from before the lift is owed no more: any fence now
+	// follows from a view newer than it.
+	f.withdrawOwedFenceLocked()
 	f.mu.Unlock()
 	if f.topologyEnabled() {
 		f.resetView(now, freshFrom)
@@ -2297,7 +2420,7 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 		}
 		return true
 	}
-	f.noteRotationOutcome(out)
+	f.noteRotationOutcome(out, false)
 	f.writeMu.Unlock()
 	if !out.Fenced() {
 		// As in doFence, a write that was sent and not confirmed has an
@@ -2354,7 +2477,7 @@ func (f *FencingMonitor) doFence(ctx context.Context, reason string) internalmys
 		}
 		return out
 	}
-	f.noteRotationOutcome(out)
+	f.noteRotationOutcome(out, true)
 	if !out.Fenced() {
 		// A write that reports an error may still have landed. Cancelling
 		// the context tears down the client connection; it does not roll
@@ -2370,7 +2493,14 @@ func (f *FencingMonitor) doFence(ctx context.Context, reason string) internalmys
 		// immediately re-fenced against stale lease timestamps.
 		landed, probeErr := f.fenceLanded(ctx)
 		if probeErr != nil {
-			f.fencePending = out.Sent
+			if !out.Sent {
+				// Nothing was written (no connection, or the lock wait
+				// could not be set): no outcome to resolve, and nothing
+				// to remember for a later tick.
+				f.logger.Error("SELF-FENCING FAILED: could not set super_read_only", "error", err, "probeError", probeErr)
+				return out
+			}
+			f.fencePending = true
 			f.logger.Error("SELF-FENCING: super_read_only write outcome is unconfirmed; will probe again", "error", err, "probeError", probeErr)
 			return out
 		}
@@ -2518,7 +2648,9 @@ func (f *FencingMonitor) EndRotation() {
 
 // RotationInFlight reports whether a master key rotation is known to run
 // on this server: one this sidecar runs, or one the latest fence attempt
-// deferred or timed out behind. Safe to call from any goroutine.
+// deferred or timed out behind while that fence is still owed (the safety
+// net pending, or a required fence retried by the watchdog: both list the
+// rotations again on each attempt). Safe to call from any goroutine.
 func (f *FencingMonitor) RotationInFlight() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -2530,12 +2662,23 @@ func (f *FencingMonitor) RotationInFlight() bool {
 // keeps the sessions; a failed probe proves nothing and changes nothing;
 // any other outcome ends the record, and the next deferral is logged
 // again.
-func (f *FencingMonitor) noteRotationOutcome(out internalmysql.FenceOutcome) {
+//
+// A required fence (doFence's, the watchdog's) that timed out behind a
+// rotation stays owed (fenceOwed), as a deferred one does
+// (noteFenceDeferred).
+func (f *FencingMonitor) noteRotationOutcome(out internalmysql.FenceOutcome, required bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.noteRotationOutcomeLocked(out, required)
+}
+
+func (f *FencingMonitor) noteRotationOutcomeLocked(out internalmysql.FenceOutcome, required bool) {
 	switch out.Kind {
 	case internalmysql.FenceDeferredRotation, internalmysql.FenceTimedOutBehindRotation:
 		f.deferredSessions = slices.Clone(out.RotationSessions)
+		if required {
+			f.fenceOwed = true
+		}
 	case internalmysql.FenceProbeFailed:
 	default:
 		f.deferredSessions = nil
@@ -2544,16 +2687,68 @@ func (f *FencingMonitor) noteRotationOutcome(out internalmysql.FenceOutcome) {
 	}
 }
 
-// noteFenceDeferred records a fence deferred behind a rotation on a
-// server that reads read_only=ON (at is when the attempt started): the
-// state reported is readOnly, never fenced. It reports whether the
-// deferral is new for the safety net (net) or for the fence rules under
-// reason, so the caller logs it once per rotation.
-func (f *FencingMonitor) noteFenceDeferred(out internalmysql.FenceOutcome, at time.Time, net bool, reason string) (first bool) {
-	f.noteRotationOutcome(out)
-	f.observeMySQLAt(true, at)
+// settleDeferralsLocked forgets the rotations a fence deferred behind once
+// no fence is owed behind them: the safety net is not pending and no
+// required fence is owed. Nothing lists the rotations again then, so
+// /status would otherwise report one in flight long after it ended. The
+// caller holds mu.
+func (f *FencingMonitor) settleDeferralsLocked() {
+	if f.safetyNetPending || f.fenceOwed {
+		return
+	}
+	f.deferredSessions = nil
+	f.netDeferLogged = nil
+	f.fenceDeferLogged, f.fenceDeferReason = nil, ""
+}
+
+// withdrawOwedFenceLocked ends an owed required fence (no fence reason
+// stands any more, a kill ended mysqld, or a lift rearmed the monitor).
+// The caller holds mu.
+func (f *FencingMonitor) withdrawOwedFenceLocked() {
+	f.fenceOwed, f.owedFailLogged = false, false
+	f.settleDeferralsLocked()
+}
+
+// withdrawOwedFenceIfNotRequired ends an owed fence once no fence reason
+// stands. The watchdog does so every second; the monitor's tick does too,
+// for a monitor that runs without one (no topology).
+func (f *FencingMonitor) withdrawOwedFenceIfNotRequired() {
+	f.mu.Lock()
+	owed := f.fenceOwed
+	f.mu.Unlock()
+	if !owed || f.fenceReason(f.clock.Now()) != "" {
+		return
+	}
+	f.mu.Lock()
+	f.withdrawOwedFenceLocked()
+	f.mu.Unlock()
+}
+
+// noteOwedFenceFailed records that the watchdog's retry of an owed fence
+// failed on a server not known writable, and reports whether it is the
+// first failure of this episode, so it is logged once.
+func (f *FencingMonitor) noteOwedFenceFailed() (first bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	first = !f.owedFailLogged
+	f.owedFailLogged = true
+	return first
+}
+
+// noteFenceDeferred records a fence deferred behind a rotation on a
+// server that reads read_only=ON (at is when the attempt started). The
+// attempt read super_read_only OFF, so the state reported is readOnly: a
+// fenced state established before is not kept, since it no longer holds.
+// A read that started before a newer one found MySQL writable is not
+// recorded over it (observeMySQLLocked). A required fence's deferral
+// (!net) stays owed: the watchdog retries it (fenceOwed). It reports
+// whether the deferral is new for the safety net (net) or for the fence
+// rules under reason, so the caller logs it once per rotation.
+func (f *FencingMonitor) noteFenceDeferred(out internalmysql.FenceOutcome, at time.Time, net bool, reason string) (first bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.noteRotationOutcomeLocked(out, !net)
+	f.observeMySQLLocked(true, true, at)
 	if net {
 		first = !sameSessions(f.netDeferLogged, out.RotationSessions)
 		f.netDeferLogged = slices.Clone(out.RotationSessions)
