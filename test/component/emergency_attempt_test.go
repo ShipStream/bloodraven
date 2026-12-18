@@ -13,6 +13,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -116,6 +117,48 @@ type attemptMySQL struct {
 	// read of it (mysql.PromotionTagVerifier).
 	untagged mysql.PromotionUndiscoverableReason
 	tagErr   error
+	// rebooted: restart ran (its sidecar killed mysqld); a statement the
+	// server held then ends unapplied.
+	rebooted bool
+	// roApplied holds the sessions whose read_only clear applied.
+	roApplied map[uint64]bool
+}
+
+// readOnlyClearedBy reports whether session id's read_only clear applied.
+func (m *attemptMySQL) readOnlyClearedBy(id uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.roApplied[id]
+}
+
+// restart models a mysqld restart, as the sidecar's kill of mysqld makes
+// one: every session ends, a statement the server held (evaluated or not)
+// is dropped unapplied, and the server boots read-only under the same
+// server_uuid.
+func (m *attemptMySQL) restart() {
+	m.mu.Lock()
+	m.boot += 3600
+	m.rebooted = true
+	for id := range m.listed {
+		delete(m.listed, id)
+	}
+	for _, ch := range m.killed {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	m.installing = map[uint64]bool{}
+	select {
+	case <-m.release:
+	default:
+		close(m.release)
+	}
+	m.mu.Unlock()
+	m.mockMySQL.mu.Lock()
+	m.mockMySQL.readOnly, m.mockMySQL.superReadOnly = true, true
+	m.mockMySQL.mu.Unlock()
 }
 
 func (m *attemptMySQL) serverMicros() int64 {
@@ -169,7 +212,10 @@ func (s *attemptSession) ReadSessionIdentity(context.Context) (mysql.SessionIden
 	s.parent.mockMySQL.mu.Lock()
 	host := s.parent.mockMySQL.hostname
 	s.parent.mockMySQL.mu.Unlock()
-	return mysql.SessionIdentity{ServerUUID: s.parent.uuid, Hostname: host, BootTime: s.parent.boot, ConnectionID: s.id,
+	s.parent.mu.Lock()
+	boot := s.parent.boot
+	s.parent.mu.Unlock()
+	return mysql.SessionIdentity{ServerUUID: s.parent.uuid, Hostname: host, BootTime: boot, ConnectionID: s.id,
 		ServerTimeMicros: s.parent.serverMicros()}, nil
 }
 
@@ -242,6 +288,10 @@ func (s *attemptSession) applyReadOnlyClear(ctx context.Context) error {
 	if err == nil {
 		s.parent.mu.Lock()
 		s.parent.applied[s.id] = true
+		if s.parent.roApplied == nil {
+			s.parent.roApplied = map[uint64]bool{}
+		}
+		s.parent.roApplied[s.id] = true
 		lose := s.parent.loseAns
 		s.parent.loseAns = false
 		s.parent.mu.Unlock()
@@ -347,6 +397,13 @@ func (s *attemptSession) evaluated(ro bool, deadline int64, apply func() error) 
 	p.mu.Unlock()
 	p.held <- s.id
 	<-p.release
+	p.mu.Lock()
+	rebooted := p.rebooted
+	p.mu.Unlock()
+	if rebooted {
+		// The server restarted under the stalled statement.
+		return true, errors.New("Lost connection to MySQL server during query")
+	}
 	var err error
 	if install {
 		err = apply()
@@ -700,6 +757,100 @@ func TestCrossLeaderEvaluatedClearOutlivesTheKill(t *testing.T) {
 	}
 	if left := store.all(); len(left) != 0 {
 		t.Fatalf("markers %+v left after the record", left)
+	}
+}
+
+// [fix round 4] As TestCrossLeaderEvaluatedClearOutlivesTheKill, but the
+// lock the evaluated statement waits for never frees. Once A's session
+// has stayed listed after B's KILL past the sidecars' fence budget, B
+// demotes dc2 (every /active-site answer lists it in demotes), so dc2's
+// sidecar ends the promotion sessions or kills mysqld. The restart drops
+// the statement; B's next resolution reads a new boot, finds dc2 read-only
+// at the watermark, ends the demotion and the attempt, and promotes dc2 on
+// a session of its own.
+func TestCrossLeaderStuckEvaluatedClearDemotesTheCandidate(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	dc1.now, dc2.now = clk.Now, clk.Now
+	ctx := context.Background()
+
+	a := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
+	a.Poll(ctx)
+	a.Poll(ctx)
+	dc2.mu.Lock()
+	dc2.holdRO, dc2.evaluate = true, true
+	dc2.mu.Unlock()
+	dc1.setError(errDown)
+	_, heldID, waitA := pollUntilHeld(t, a, dc2)
+	t.Cleanup(func() {
+		dc2.mu.Lock()
+		select {
+		case <-dc2.release:
+		default:
+			close(dc2.release)
+		}
+		dc2.mu.Unlock()
+		waitA()
+	})
+	markers := store.all()
+	if len(markers) != 1 || markers[0].Candidate.ConnID != heldID {
+		t.Fatalf("markers %+v, want a prepared marker naming session %d", markers, heldID)
+	}
+
+	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
+	b.SetKillWaitSleepForSim(func(_ context.Context, d time.Duration) error {
+		clk.Advance(d)
+		return nil
+	})
+	demotesDC2 := func() bool {
+		ans, _ := b.AnswerActiveSite(nil)
+		_, member := ans.DemotionOf("dc2")
+		return member
+	}
+	// The first resolution KILLs the session and finds it still listed:
+	// within the bound nothing more happens.
+	b.Poll(ctx)
+	if demotesDC2() {
+		t.Fatal("B demoted dc2 on the first resolution that found its session listed, before the bound")
+	}
+	bound := sidecar.NewFenceTiming(0, 0, 1).FenceBudget()
+	for i := 0; i < 5 && !demotesDC2(); i++ {
+		clk.Advance(time.Second)
+		b.Poll(ctx)
+	}
+	if !demotesDC2() {
+		t.Fatalf("B did not demote dc2 although A's session stayed listed after KILL past %s", bound)
+	}
+	if !dc2.isReadOnly() || rec.last().LastFailoverTarget != "" {
+		t.Fatalf("the demotion changed more than the answers: dc2 read_only=%v, record %+v", dc2.isReadOnly(), rec.last())
+	}
+	if left := store.all(); len(left) != 1 || left[0].ID != markers[0].ID {
+		t.Fatalf("B removed or replaced the unresolved attempt's marker: %+v", left)
+	}
+
+	// dc2's sidecar cannot end the session either and kills mysqld: the
+	// restart drops the statement unapplied.
+	dc2.restart()
+	for i := 0; i < 10 && dc2.isReadOnly(); i++ {
+		clk.Advance(time.Second)
+		b.Poll(ctx)
+	}
+	if dc2.readOnlyClearedBy(heldID) {
+		t.Fatal("A's evaluated read_only clear applied after the restart")
+	}
+	if demotesDC2() {
+		t.Fatal("dc2 is still demoted after its attempt resolved")
+	}
+	if dc2.isReadOnly() || rec.last().LastFailoverTarget != "dc2" {
+		t.Fatalf("B did not promote dc2 after the restart resolved the attempt (record %+v)", rec.last())
+	}
+	for _, m := range store.all() {
+		if m.ID == markers[0].ID {
+			t.Fatalf("B kept the marker of an attempt it proved did not land: %+v", m)
+		}
 	}
 }
 

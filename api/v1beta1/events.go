@@ -372,7 +372,9 @@ const (
 	// after a KILL, or a partial clear could not be fenced again. Until it
 	// resolves the candidate is treated as a possible writer: the re-assert
 	// of any other site is refused, and a failover to another site must
-	// fence it first. Rate-limited.
+	// fence it first. Rate-limited. Also given, once, when the session has
+	// stayed listed after the KILL past the sidecars' fence budget and the
+	// candidate is demoted so its sidecar ends it or restarts mysqld.
 	EventFailoverAttemptUnresolved = "FailoverAttemptUnresolved"
 	// An emergency promotion attempt was resolved; the message gives the
 	// outcome: `landed` (recorded as a failover), `notLanded` (the

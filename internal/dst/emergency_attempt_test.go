@@ -272,9 +272,11 @@ func TestAttemptFault_HeldClearPastItsDeadlineChangesNothing(t *testing.T) {
 // F1): the resolution's KILL does not stop it, the session stays listed,
 // and the attempt stays unresolved until the statement installs its value,
 // past the clears' deadline. The resolution then finds beta writable and
-// records the failover; nothing else is granted writes meanwhile.
+// records the failover; nothing else is granted writes meanwhile. The
+// stall (one poll, and the kill's wait) ends within the bound after which
+// the candidate would be demoted (TestAttemptFault_StuckEvaluatedClear...).
 func TestAttemptFault_EvaluatedHeldClearInstallsDespiteTheKill(t *testing.T) {
-	r, logs := runAttemptHandTrial(t, attemptHandTrial(Op{At: 8, Kind: OpHoldClear, K: 1, N: 4, Fenced: true}))
+	r, logs := runAttemptHandTrial(t, attemptHandTrial(Op{At: 8, Kind: OpHoldClear, K: 1, N: 1, Fenced: true}))
 	held := attemptEvents(r, EvClearHeld)
 	if len(held) != 1 || !strings.Contains(held[0].Detail, "evaluated") {
 		t.Fatalf("held clears %v, want one evaluated", held)
@@ -296,6 +298,56 @@ func TestAttemptFault_EvaluatedHeldClearInstallsDespiteTheKill(t *testing.T) {
 		t.Fatalf("the held clear's release %v, want one that installed", rel)
 	}
 	wantAttemptLog(t, logs, `msg="emergency promotion attempt: ending the attempt's session"`, `candidate=beta outcome=landed`)
+	if r.FinalStatus.ActiveSite != "beta" {
+		t.Errorf("active site %q, want beta", r.FinalStatus.ActiveSite)
+	}
+	if strings.Contains(logs, attemptStuckDemotionMsg) {
+		t.Errorf("the candidate was demoted although its stall ended within the bound")
+	}
+}
+
+// attemptStuckDemotionMsg is the operator's line when it demotes an
+// attempt's candidate whose session outlived the resolution's KILL.
+const attemptStuckDemotionMsg = `msg="emergency promotion attempt: demoting the candidate; its session outlived KILL"`
+
+// Fix round 4: the server evaluated the held read_only clear and then
+// stalls for seventy polls (a global lock that does not free), with beta
+// in contact with the operator and alpha throughout. The resolution's
+// KILL leaves the session listed, so the attempt stays unresolved; before
+// fix round 4 nothing ended the stall, and the group had no primary until
+// the clear installed at p101. Now, once the session has stayed listed
+// past the sidecars' fence budget, the operator demotes beta; its sidecar
+// cannot end the session and kills mysqld, the restart drops the clear,
+// and the next resolution reads a new boot, finds beta read-only at the
+// watermark, and the retry promotes it, long before the stall would end.
+func TestAttemptFault_StuckEvaluatedClearDemotesTheCandidate(t *testing.T) {
+	tr := attemptHandTrial(Op{At: 8, Kind: OpHoldClear, K: 1, N: 70, Fenced: true})
+	tr.Polls = 200
+	r, logs := runAttemptHandTrial(t, tr)
+	held := attemptEvents(r, EvClearHeld)
+	if len(held) != 1 || !strings.Contains(held[0].Detail, "evaluated") {
+		t.Fatalf("held clears %v, want one evaluated", held)
+	}
+	releaseAt := held[0].Poll + 1 + 70
+	wantAttemptLog(t, logs, attemptStuckDemotionMsg, `candidate=beta outcome=notLanded`)
+	killedAt, betaAt := -1, -1
+	for _, e := range r.Events {
+		switch {
+		case e.Kind == EvSidecarKillMySQLD && e.Site == "beta" && killedAt < 0:
+			killedAt = e.Poll
+		case e.Kind == EvSetRO && e.Detail == "on=false" && e.Site == "beta" && e.Poll > held[0].Poll && betaAt < 0:
+			betaAt = e.Poll
+		}
+	}
+	t.Logf("clear held at p%03d, beta's mysqld killed at p%03d, beta promoted at p%03d, the stall would end at p%03d", held[0].Poll, killedAt, betaAt, releaseAt)
+	if killedAt < 0 || betaAt < 0 || killedAt >= betaAt || betaAt >= releaseAt {
+		t.Errorf("beta's mysqld killed at p%03d, beta granted writes at p%03d; want the kill first and the grant before the stall's end (p%03d)", killedAt, betaAt, releaseAt)
+	}
+	for _, e := range attemptEvents(r, EvHeldClearReleased) {
+		if e.Outcome == "" {
+			t.Errorf("the evaluated clear installed at p%03d", e.Poll)
+		}
+	}
 	if r.FinalStatus.ActiveSite != "beta" {
 		t.Errorf("active site %q, want beta", r.FinalStatus.ActiveSite)
 	}

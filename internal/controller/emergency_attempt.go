@@ -272,6 +272,13 @@ type trackedAttempt struct {
 	// (fix round 3, codex F8): the newer attempt cannot resolve by itself,
 	// and this one is recorded only once it has.
 	landedProven bool
+	// sessionListedSince is when a resolution first found the attempt's
+	// session still listed after its KILL, with no resolution since that
+	// read the candidate and found it gone; sessionStuckDemoted: it has
+	// been so past attemptSessionStuckBound and the candidate is demoted
+	// (attempt_session_stuck.go).
+	sessionListedSince  time.Time
+	sessionStuckDemoted bool
 }
 
 // snapshot returns the marker and its flags.
@@ -1836,6 +1843,7 @@ func (tm *TopologyManager) resolveEmergencyAttempts(ctx context.Context) bool {
 		}
 	}
 	tm.publishUnresolvedDemotions()
+	tm.settleAttemptHolds()
 	tm.setAttemptUnresolvedGauge()
 	return changed
 }
@@ -1959,6 +1967,12 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	listed := false
 	if a.Candidate.ConnID != 0 && !differentBoot && a.Candidate.ConnID != cur.ConnectionID {
 		listed, err = tm.killAttemptSession(ctx, sess, a.Candidate.ConnID)
+		if listed {
+			// Still listed after the KILL (or the KILL failed): past
+			// the bound the candidate is demoted, so its sidecar ends
+			// the session or restarts mysqld (attempt_session_stuck.go).
+			tm.noteAttemptSessionListed(t, a)
+		}
 		if err != nil {
 			why := fmt.Sprintf("the attempt's session %d could not be ended: %v", a.Candidate.ConnID, err)
 			if listed {
@@ -1968,6 +1982,9 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 			}
 			return tm.unresolvedUnknown(t, a, why)
 		}
+	}
+	if !listed {
+		tm.noteAttemptSessionGone(t)
 	}
 	// Step 5: the flags and the set, on this session.
 	id, err := probeSessionIdentity(ctx, sess)

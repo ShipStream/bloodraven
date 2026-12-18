@@ -81,6 +81,12 @@ import (
 //     end it (another site observed active, the next re-assert's
 //     withdrawal, a recorded promotion of the target, the emergency
 //     candidate's withdrawal);
+//   - an unresolved emergency attempt's hold of its candidate
+//     (holdOwnerAttempt), taken when the attempt's session stayed listed
+//     after the resolution's KILL past attemptSessionStuckBound, ends when
+//     a resolution reads the candidate with the session gone, or the
+//     attempt resolves or is forgotten (settleAttemptHolds), besides the
+//     rules above;
 //   - when a planned run's claim is released (not converted to an
 //     automation hold: the hold keeps the source fenced until a human
 //     acknowledges it) and the run's promotion was not recorded.
@@ -136,6 +142,11 @@ const (
 	// holdOwnerReassert holds a primary re-assert's target whose lift was
 	// deferred after it had cleared super_read_only (deferReassertLift).
 	holdOwnerReassert = "reassert"
+	// holdOwnerAttempt plus an attempt's id holds the candidate of an
+	// unresolved emergency promotion attempt whose session a KILL left
+	// listed past attemptSessionStuckBound (attempt_session_stuck.go):
+	// no operation ends it; settleAttemptHolds does.
+	holdOwnerAttempt = "attempt:"
 )
 
 // fenceHolder is the manager that holds this manager's fence gate now: tm,
