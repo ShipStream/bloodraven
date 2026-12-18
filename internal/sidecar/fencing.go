@@ -115,8 +115,15 @@ type FencingMonitor struct {
 	// it while nothing else runs.
 	mu               sync.Mutex
 	lastBloodravenOK time.Time
-	lastPeerOK       map[string]time.Time
-	peers            map[string]*peerState
+	// leaseAnchor is the latest moment of an operator answer that rearm
+	// may run the lease from (noteLeaseAnchorLocked): every renewal by
+	// the operator's word (a direct answer, a relay, the startup answer,
+	// the watch) and every accepted direct answer that neither demotes
+	// this site nor names another pod of it (answerAnchorsLease). Never a
+	// grant of the monitor's own (the startup grace, rearm itself).
+	leaseAnchor time.Time
+	lastPeerOK  map[string]time.Time
+	peers       map[string]*peerState
 	// operatorReachable is whether the latest /active-site request was
 	// answered (true before the first); reachableSince is the start of the
 	// current run of answered requests: the first answered one after a
@@ -868,6 +875,7 @@ func (f *FencingMonitor) NoteStartupAnswer(a ActiveSiteAnswer, sent time.Time) {
 	if sent.After(f.lastBloodravenOK) {
 		f.lastBloodravenOK = sent
 	}
+	f.noteLeaseAnchorLocked(sent)
 	f.mu.Unlock()
 }
 func (f *FencingMonitor) seedReachableLocked(since time.Time) {
@@ -1103,6 +1111,7 @@ func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent t
 		if observed.After(f.lastBloodravenOK) {
 			f.lastBloodravenOK = observed
 		}
+		f.noteLeaseAnchorLocked(observed)
 		f.mu.Unlock()
 	}
 	if f.operatorAnswered {
@@ -1138,9 +1147,11 @@ func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent t
 //     is not a member of the demotion set. The operator watch renews by the
 //     same direct rule only from an answer that withdraws this site's
 //     membership (applyOperatorAnswer), as the tick would from it.
-//   - rearm: only after MySQL turned writable, which takes a SUPER write
-//     (the operator's lift, or a human's): it is the evidence the lease
-//     stands for, and the view it drops predates it.
+//   - rearm: only after MySQL turned writable, and only to leaseAnchor,
+//     the latest answer that renewed the lease or anchors it
+//     (answerAnchorsLease): the lift itself grants nothing (fix round 5,
+//     codex F1), since a late guarded clear or a human's write is no
+//     operator answer. Lease-only mode (rule 4) rearms from now.
 //   - checkBloodraven (/healthz): lease-only mode (rule 4) only, without
 //     topology, where no answer names a site or a pod.
 func (f *FencingMonitor) renewsLease(activeSite, activePod string, demotes []Demotion, direct bool) bool {
@@ -1179,6 +1190,40 @@ func (f *FencingMonitor) answerRenewsLease(a ActiveSiteAnswer) bool {
 		return true
 	}
 	return a.ActiveSite == f.mySite && f.pod != "" && a.ActivePod == f.pod
+}
+
+// answerAnchorsLease reports whether a direct operator answer is one rearm
+// may run the lease from (leaseAnchor): one that renews it, or an accepted
+// one that does not demote this site and names another site active. Such
+// an answer renews nothing, but it was served before any demotion of this
+// site that it does not list: every answer the operator serves while this
+// site is a member of the demotion set lists it, and the fence gate bounds
+// a member's lease from the moment it became one (the demotion's time plus
+// the request timeout and the lease). So a lift that follows it (the
+// target of a planned failover or a handoff is lifted while the answers
+// still name the source) keeps a lease the gate has counted. An answer
+// that names another pod of this site anchors nothing: the operator
+// counts this pod's lease from its own renewals then (the re-assert's and
+// the promotion's pod checks).
+func (f *FencingMonitor) answerAnchorsLease(a ActiveSiteAnswer) bool {
+	if f.answerRenewsLease(a) {
+		return true
+	}
+	if !a.ReportAccepted() {
+		return false
+	}
+	if _, member := a.DemotionOf(f.mySite); member {
+		return false
+	}
+	return a.ActiveSite != "" && a.ActiveSite != f.mySite
+}
+
+// noteLeaseAnchorLocked moves leaseAnchor to t when t is later. The caller
+// holds mu.
+func (f *FencingMonitor) noteLeaseAnchorLocked(t time.Time) {
+	if t.After(f.leaseAnchor) {
+		f.leaseAnchor = t
+	}
 }
 
 // Report is what this sidecar tells the operator with each /active-site
@@ -1332,9 +1377,13 @@ func (f *FencingMonitor) checkActiveSite(ctx context.Context) {
 	f.operatorDemotes = answer.Demotes
 	f.operatorAccepted = answer.ReportAccepted()
 	f.operatorAnswerSeq, f.operatorAnswerAt = sent.seq, now
-	if f.answerRenewsLease(answer) {
+	renews, anchors := f.answerRenewsLease(answer), f.answerAnchorsLease(answer)
+	if renews || anchors {
 		f.mu.Lock()
-		f.lastBloodravenOK = now
+		if renews {
+			f.lastBloodravenOK = now
+		}
+		f.noteLeaseAnchorLocked(now)
 		f.mu.Unlock()
 	}
 }
@@ -1714,14 +1763,15 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 		// Writability after a self-fence means an actor with SUPER
 		// privileges restored it — by contract ("only Bloodraven can
 		// restore") that is the operator promoting or re-asserting this
-		// site. Treat the restore as fresh evidence of controller
-		// intervention and grant a full lease window before the lease
-		// rules can fire again, exactly like process startup. Without this
-		// reset the monitor re-evaluates against pre-outage timestamps and
-		// instantly re-fences a freshly promoted primary whose operator
-		// is driving MySQL but not yet reachable through its auxiliary
-		// Service (endpoint readiness lags an operator restart), wedging
-		// the group in a no-writable-site state.
+		// site, or a guarded clear of an emergency promotion that installed
+		// late. Every view from before the restore is stale: rearm drops
+		// it and runs the lease from the operator's latest word for this
+		// pod (leaseAnchor), not from the restore, which no operator
+		// answer granted. An operator's lift was preceded by answers that
+		// renewed the lease (a re-assert names its target from before the
+		// lift; peers relay that), so it is not re-fenced on pre-outage
+		// timestamps; a restore nobody announced is fenced once that word
+		// is a lease old.
 		f.logger.Info("fencing: MySQL is writable after prior self-fence; rearming monitor")
 		f.fenced.Store(false)
 		f.rearm(freshFrom)
@@ -1734,7 +1784,8 @@ func (f *FencingMonitor) evaluate(ctx context.Context) {
 		// a failover), rule #1 would fence the new primary on that view,
 		// and with the old primary down nothing promotes it again. A live
 		// operator's next answer is newer than the reset, so a mistaken
-		// manual unfence is still fenced on the next tick.
+		// manual unfence is still fenced on the next tick. The lease runs
+		// from the operator's latest word, not from the promotion (rearm).
 		f.logger.Info("fencing: MySQL turned writable; discarding active-site view from before the promotion")
 		f.rearm(freshFrom)
 	}
@@ -2165,18 +2216,39 @@ func (f *FencingMonitor) killLocked(reason string) {
 		"site", f.mySite, "reason", reason, "processes", n)
 }
 
-// rearm grants a full lease window and drops the cached active-site view,
-// as at process startup. Called when an actor with SUPER made MySQL
-// writable: that is fresh evidence of operator intervention, and every
-// view held from before it is stale. Peer views older than the reset are
-// not adopted afterwards (TopologyCache.Adopt needs a newer observation).
-// A view the operator gave after MySQL was read writable (freshFrom, from
-// recheckOperatorAfterLift; 0 for none) is not stale and is kept
-// (resetView).
+// rearm drops the cached active-site view, as at process startup, and runs
+// the lease again. Called when an actor with SUPER made MySQL writable:
+// every view held from before that is stale. Peer views older than the
+// reset are not adopted afterwards (TopologyCache.Adopt needs a newer
+// observation). A view the operator gave after MySQL was read writable
+// (freshFrom, from recheckOperatorAfterLift; 0 for none) is not stale and
+// is kept (resetView).
+//
+// With the operator lease the lease runs from leaseAnchor, the latest
+// operator answer that renewed it or was served before any demotion of
+// this site (answerAnchorsLease), never from the lift itself (fix round 5,
+// codex F1). The writable read is no operator grant: a guarded clear of an
+// emergency promotion that the server evaluated before its deadline can
+// install its value long after, while this sidecar is cut off from the
+// operator, which has demoted the site and promotes another one once the
+// lease it counts from that demotion has run out. A lease from the lift
+// would outlast that bound by as long as the clear stalled. An operator's
+// lift keeps its lease: the answers before it renewed it (an emergency
+// candidate, a re-assert's target, a withdrawn demotion) or anchor it (a
+// planned target, while the answers still name the source), and the next
+// answer renews it. This also takes back the startup grace, which is the
+// monitor's own: a server that turned writable after it holds no more
+// lease than the operator's word gives it. Lease-only mode (rule 4, no
+// topology) keeps the full window from now: no operator answer names a
+// site or a pod there.
 func (f *FencingMonitor) rearm(freshFrom uint64) {
 	now := f.clock.Now()
 	f.mu.Lock()
-	f.lastBloodravenOK = now
+	if f.operatorLease() {
+		f.lastBloodravenOK = f.leaseAnchor
+	} else {
+		f.lastBloodravenOK = now
+	}
 	for addr := range f.lastPeerOK {
 		f.lastPeerOK[addr] = now
 	}

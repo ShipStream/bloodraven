@@ -208,6 +208,7 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 		if now.After(f.lastBloodravenOK) {
 			f.lastBloodravenOK = now
 		}
+		f.noteLeaseAnchorLocked(now)
 		f.mu.Unlock()
 	}
 	return true

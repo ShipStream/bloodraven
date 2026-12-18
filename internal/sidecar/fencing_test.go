@@ -96,6 +96,14 @@ func setPeerLastOK(fm *FencingMonitor, t time.Time) {
 	}
 }
 
+// renewByOperator stands for an operator answer at t that renewed the
+// lease: it sets lastBloodravenOK and the anchor rearm runs the lease from
+// (leaseAnchor).
+func renewByOperator(fm *FencingMonitor, t time.Time) {
+	fm.lastBloodravenOK = t
+	fm.leaseAnchor = t
+}
+
 func TestEvaluateDoesNothingWhenBothReachable(t *testing.T) {
 	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	clk := clock.NewFakeClock(start)
@@ -291,7 +299,7 @@ func TestEvaluateRearmClearsStaleTopologyCache(t *testing.T) {
 	cache.Set("pdx", clk.Now().Add(-10*time.Second))
 	fm := newTopologyFencingMonitor(f, clk, cache, nil)
 	fm.fenced.Store(true)
-	fm.lastBloodravenOK = clk.Now()
+	renewByOperator(fm, clk.Now())
 	setPeerLastOK(fm, clk.Now())
 
 	fm.evaluate(context.Background())
@@ -978,7 +986,7 @@ func TestFencingResolvesAnAmbiguousFenceWrite(t *testing.T) {
 		fm.WithTopology("iad", "ns", "fg", &TopologyCache{})
 		fm.topology.Set("pdx", clk.Now())
 		setPeerLastOK(fm, clk.Now())
-		fm.lastBloodravenOK = clk.Now()
+		renewByOperator(fm, clk.Now())
 		return fm, clk
 	}
 
@@ -997,19 +1005,21 @@ func TestFencingResolvesAnAmbiguousFenceWrite(t *testing.T) {
 	})
 
 	// The rearm branch is the whole reason the flag has to be right: a
-	// monitor that missed its own fence never refreshes the lease window
-	// the operator's restore is supposed to grant.
+	// monitor that missed its own fence never rearms on the operator's
+	// restore, and re-fences on the view from before it.
 	t.Run("rearms after the operator restores writability", func(t *testing.T) {
 		a := &ambiguousFencer{mockFencer: newMockFencer(false), applyWrite: true}
 		fm, clk := newMonitor(a)
 		fm.evaluate(context.Background())
 
-		// The operator promotes this site: writable again, and the stale
-		// active-site view that tripped rule #1 is cleared with it.
+		// The operator promotes this site: its answers before the lift
+		// renew the lease (a re-assert names its target from before it),
+		// and the stale active-site view that tripped rule #1 is cleared.
 		a.readOnly = false
 		a.superReadOnly = false
 		stale := fm.lastBloodravenOK
 		clk.Advance(time.Minute)
+		renewByOperator(fm, clk.Now())
 		fm.topology.Set("", clk.Now())
 
 		fm.evaluate(context.Background())
@@ -1018,7 +1028,7 @@ func TestFencingResolvesAnAmbiguousFenceWrite(t *testing.T) {
 			t.Error("monitor did not rearm after the restore")
 		}
 		if !fm.lastBloodravenOK.After(stale) {
-			t.Error("rearm did not refresh the lease window; rule #2 would re-fence against pre-outage timestamps")
+			t.Error("rearm dropped the lease the operator's answers renewed; rule #2 would re-fence against pre-outage timestamps")
 		}
 	})
 
@@ -1123,7 +1133,7 @@ func TestEvaluate_PromotionDiscardsPrePromotionView(t *testing.T) {
 	cache := &TopologyCache{}
 	cache.Set("pdx", clk.Now())
 	fm := newTopologyFencingMonitor(f, clk, cache, nil)
-	fm.lastBloodravenOK = clk.Now()
+	renewByOperator(fm, clk.Now())
 	setPeerLastOK(fm, clk.Now())
 
 	fm.evaluate(context.Background())
@@ -1151,7 +1161,7 @@ func TestEvaluate_PromotionStillFencesOnNewerMismatch(t *testing.T) {
 	cache := &TopologyCache{}
 	cache.Set("pdx", clk.Now())
 	fm := newTopologyFencingMonitor(f, clk, cache, nil)
-	fm.lastBloodravenOK = clk.Now()
+	renewByOperator(fm, clk.Now())
 	setPeerLastOK(fm, clk.Now())
 
 	fm.evaluate(context.Background())
