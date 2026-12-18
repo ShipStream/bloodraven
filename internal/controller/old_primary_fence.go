@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
@@ -836,6 +838,11 @@ type AuxRequest struct {
 	// a pod's own IP feeds the legacy cadence, and an unaccepted protocol 3
 	// report from the pod it names marks it unverifiedModern (D1-B).
 	RemotePod string
+	// RemotePodUID is RemotePod's UID ("" when unknown). An unaccepted
+	// protocol 3 report from its pod's own IP establishes, for that pod
+	// incarnation, that it runs a current sidecar (unverifiedModern), and
+	// the establishment outlives the window (integ F5).
+	RemotePodUID types.UID
 	// Listed are the group's pods the Kubernetes API lists, by name, with
 	// their site (nil when the caller has no listing: an in-process
 	// answer).

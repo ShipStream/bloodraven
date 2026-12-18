@@ -37,7 +37,8 @@ func newActiveSiteHandler(runner *controller.TopologyManagerRunner, verifier rep
 			return
 		}
 		nn := types.NamespacedName{Namespace: ns, Name: group}
-		if !runner.AnswersActiveSite(nn) {
+		uid, answers := runner.ActiveSiteIncarnation(nn)
+		if !answers {
 			writeNoActiveSiteManager(rw, runner, nn)
 			return
 		}
@@ -51,9 +52,9 @@ func newActiveSiteHandler(runner *controller.TopologyManagerRunner, verifier rep
 		}
 		req := controller.AuxRequest{Remote: remote, Arrival: arrival}
 		if verifier != nil {
-			res := verifier.Verify(r.Context(), auxauth.Request{Namespace: ns, Group: group, Report: report,
+			res := verifier.Verify(r.Context(), auxauth.Request{Namespace: ns, Group: group, GroupUID: uid, Report: report,
 				Authorization: r.Header.Get("Authorization"), Remote: remote, Arrival: arrival})
-			req.Accepted, req.Reason, req.RemotePod = res.Accepted, res.Reason, res.RemotePod
+			req.Accepted, req.Reason, req.RemotePod, req.RemotePodUID = res.Accepted, res.Reason, res.RemotePod, res.RemotePodUID
 			if res.Listed != nil {
 				req.Listed = make([]controller.ListedPod, len(res.Listed))
 				for i, p := range res.Listed {
@@ -65,10 +66,12 @@ func newActiveSiteHandler(runner *controller.TopologyManagerRunner, verifier rep
 		} else {
 			req.Reason = sidecar.RejectUnverifiable
 		}
-		answer, found := runner.SidecarActiveSiteFrom(nn, report, req)
+		answer, found := runner.SidecarActiveSiteFor(nn, uid, report, req)
 		if !found {
 			// The manager stopped (replaced or retired) while the request
-			// was authenticated: nothing answers for the group now, and a
+			// was authenticated, or the group was recreated under its name
+			// (another incarnation, which the request was not
+			// authenticated for): nothing answers for the group now, and a
 			// stale manager's view must not reach a sidecar.
 			writeNoActiveSiteManager(rw, runner, nn)
 			return

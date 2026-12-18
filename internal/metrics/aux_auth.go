@@ -49,6 +49,18 @@ var AuxAuthProbeDurationSeconds = prometheus.NewHistogram(prometheus.HistogramOp
 	Buckets: []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
 })
 
+// AuxTokenCacheEntries is how many entries each of the verifier's token
+// caches holds: "bound" (identities bound to a pod of a managed group, at
+// most 4096; a full one caches no further token, so its pods' requests
+// each cost a TokenReview and a TokenReview fault hits them at once),
+// "unbound" (reviewed identities not bound to a group pod yet, at most 512,
+// the oldest evicted first) and "negative" (definitive review failures, at
+// most 1024, for 10s each).
+var AuxTokenCacheEntries = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "bloodraven_aux_token_cache_entries",
+	Help: "Entries in the operator's aux token caches: bound (at most 4096), unbound (at most 512) and negative (at most 1024).",
+}, []string{"cache"})
+
 // FenceGateUnauthenticatedPods is, per group, how many listed pods carry
 // the aux token projection and sent no accepted report for longer than
 // the grace: their sidecars' evidence does not count.
@@ -71,7 +83,7 @@ var AuxPodIPSignalAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 // (Register).
 func registerAuxAuthMetrics(reg prometheus.Registerer) {
 	reg.MustRegister(AuxAuthTotal, AuxTokenReviewDurationSeconds, AuxAuthReady, AuxAuthProbeDurationSeconds,
-		FenceGateUnauthenticatedPods, AuxPodIPSignalAvailable)
+		AuxTokenCacheEntries, FenceGateUnauthenticatedPods, AuxPodIPSignalAvailable)
 }
 
 // DeleteAuxAuthGroupMetrics deletes a deleted group's aux authentication
