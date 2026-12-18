@@ -1077,6 +1077,13 @@ type TopologyManager struct {
 	// rolls it on this record instead (cloneUnsealIntentLiveLocked,
 	// UpdateTarget.CloneRecipient). Protected by mu.
 	cloneUnseal *cloneUnsealIntent
+	// recloneExitRoll is the clone recipient whose keyring roll for the
+	// administrator's reclone that supersedes an emergency promotion
+	// attempt is running (attempt_reclone_exit_roll.go), or "";
+	// recloneExitRollRetryAt holds off the next one after a roll that did
+	// not complete. Protected by mu.
+	recloneExitRoll        string
+	recloneExitRollRetryAt time.Time
 
 	// pollSeq counts polls; a clone deferral is recorded with the poll
 	// that made it. Protected by mu.
@@ -5627,7 +5634,7 @@ func (tm *TopologyManager) cloningReaderSite() string {
 // between fencing and promoting.
 func (tm *TopologyManager) isUpdating() bool {
 	tm.mu.RLock()
-	running := tm.deploymentUpdateRunning || tm.predecessorUpdateInFlight
+	running := tm.deploymentUpdateRunning || tm.predecessorUpdateInFlight || tm.recloneExitRoll != ""
 	tm.mu.RUnlock()
 	return running || tm.updater != nil && tm.updater.IsUpdating()
 }
@@ -7148,6 +7155,11 @@ func (tm *TopologyManager) startBootstrapFor(ctx context.Context, donor, recipie
 			tm.noteCloneUnsealWait(gateCtx, gate, nn, donor, recipient, source)
 			tm.logger.Info("bootstrap deferred: waiting for the recipient keyring to be unsealed",
 				"recipient", recipient, "source", source)
+			if exitSite != "" {
+				// The ordered update cannot roll this recipient: it needs an
+				// active site, and the attempt's hold refuses its claim.
+				tm.startRecloneExitRoll(ctx, donorSite, recipientSite, request)
+			}
 			return false
 		}
 	}

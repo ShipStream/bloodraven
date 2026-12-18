@@ -166,6 +166,20 @@ func (m *eatMySQL) ReadSessionIdentity(context.Context) (mysql.SessionIdentity, 
 	return m.identity, nil
 }
 
+// ReadGTIDSnapshot answers @@server_uuid from the session identity, as a
+// real server does on one session.
+func (m *eatMySQL) ReadGTIDSnapshot(ctx context.Context) (mysql.GTIDSnapshot, error) {
+	m.mockMySQL.mu.Lock()
+	gtid, err := m.mockMySQL.gtidExecuted, m.mockMySQL.err
+	m.mockMySQL.mu.Unlock()
+	if err != nil {
+		return mysql.GTIDSnapshot{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return mysql.GTIDSnapshot{ServerUUID: m.identity.ServerUUID, GtidExecuted: gtid, ConnectionID: m.identity.ConnectionID, BootTime: m.identity.BootTime}, nil
+}
+
 func (m *eatMySQL) ConnectionListed(_ context.Context, id uint64) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
