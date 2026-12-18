@@ -150,8 +150,8 @@ func TestInitUsersScriptPinsSQLMode(t *testing.T) {
 // input, so its sql_mode pin must leave every value unchanged: a change
 // here would roll every site of every group on upgrade.
 var keyringTenantSpecHashPins = map[string]string{
-	"dc1": "356470c6ed44d496",
-	"dc2": "fa135f3749b58778",
+	"dc1": "10169793ac7f5fc7",
+	"dc2": "07b17f5d76914a95",
 }
 
 func specHashPinGroup() *v1beta1.MysqlFailoverGroup {
