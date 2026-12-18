@@ -236,3 +236,83 @@ func TestAttemptHold_StandsWhileAnotherSiteIsActive(t *testing.T) {
 		t.Fatal("dc2 is still held after a resolution read its session gone")
 	}
 }
+
+// Fix round 6, codex F2: the resolution finds the attempt's session
+// listed, KILLs it, and the listing after the KILL fails (a partition
+// cuts the resolution's session). That failure is no evidence the session
+// ended: the session still counts as listed, for the fence gate's refusal
+// of every time bound and for the stuck-session demotion past the bound.
+// Later resolutions whose listings fail, or that cannot reach the
+// candidate, keep it; only one that proves the session ended (here, a new
+// boot) forgets it.
+func TestEmergencyAttemptResolve_ListingErrorAfterKillKeepsTheSessionListed(t *testing.T) {
+	f := newEatFixture(t)
+	f.dc2.listed[eatConnID], f.dc2.stuck = true, true
+	f.dc2.listErrAfterKill = errors.New("read: connection reset by peer")
+	f.restore(t, f.prepared())
+	f.tm.killWaitSleep = func(_ context.Context, d time.Duration) error {
+		f.clk.Advance(d)
+		return nil
+	}
+	ctx := context.Background()
+	listed := func() bool { return f.tm.attemptSessionsListed()["dc2"] }
+
+	f.tm.resolveEmergencyAttempts(ctx)
+	if len(f.dc2.killedIDs()) != 1 {
+		t.Fatalf("setup: killed %v, want the attempt's session once", f.dc2.killedIDs())
+	}
+	if !f.tm.unresolvedAttemptCandidate("dc2") {
+		t.Fatal("the attempt is not unresolved")
+	}
+	if !listed() {
+		t.Fatal("a listing that failed after the KILL discarded the listing that found the session alive")
+	}
+
+	// Every later listing fails too (the first one of the resolution
+	// included), and then the candidate is unreachable: the evidence stays,
+	// and past the bound the candidate is demoted.
+	f.clk.Advance(attemptSessionStuckBound(f.tm.cfg.SidecarFence))
+	f.tm.resolveEmergencyAttempts(ctx)
+	if !listed() {
+		t.Fatal("a resolution whose listing failed forgot the listed session")
+	}
+	f.dc2.mu.Lock()
+	f.dc2.listErrAfterKill = nil
+	f.dc2.pinErr = errors.New("connection refused")
+	f.dc2.mu.Unlock()
+	f.tm.resolveEmergencyAttempts(ctx)
+	if !listed() {
+		t.Fatal("a resolution that could not reach the candidate forgot the listed session")
+	}
+	f.dc2.mu.Lock()
+	f.dc2.pinErr = f.dc2.listErrAfterKill
+	f.dc2.listErrAfterKill = errors.New("read: connection reset by peer")
+	f.dc2.mu.Unlock()
+	f.tm.resolveEmergencyAttempts(ctx)
+	if !demotesSite(f.tm, "dc2") {
+		t.Fatal("dc2 is not demoted although its session counted as listed past the bound")
+	}
+
+	// The fence gate proves dc2 by no time bound meanwhile.
+	f.tm.fence.mu.Lock()
+	f.tm.fence.attemptCandidates, f.tm.fence.attemptSessionListed = f.tm.unresolvedAttemptCandidates(), f.tm.attemptSessionsListed()
+	_, timeBound := f.tm.attemptSessionsEndedByLocked("dc2", f.tm.cfg.SidecarFence)
+	f.tm.fence.mu.Unlock()
+	if timeBound {
+		t.Fatal("the fence gate admits a time bound for dc2 while its session counts as listed")
+	}
+
+	// A new boot proves the session ended.
+	f.dc2.mu.Lock()
+	f.dc2.listErrAfterKill = nil
+	f.dc2.identity.BootTime = eatBoot + 3600
+	f.dc2.mu.Unlock()
+	f.clk.Advance(time.Second)
+	f.tm.resolveEmergencyAttempts(ctx)
+	if listed() {
+		t.Fatal("the listed session outlived a resolution that read a new boot")
+	}
+	if demotesSite(f.tm, "dc2") || f.tm.heldSite("dc2") {
+		t.Fatal("dc2 is still demoted after a resolution read a new boot")
+	}
+}

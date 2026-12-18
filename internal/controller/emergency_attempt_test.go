@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -107,13 +108,16 @@ func (s *eatStore) count() int {
 // keeps connections.
 type eatMySQL struct {
 	*mockMySQL
-	mu        sync.Mutex
-	identity  mysql.SessionIdentity
-	pinErr    error
-	listed    map[uint64]bool
-	stuck     bool // a killed connection stays listed
-	killed    []uint64
-	afterKill func()
+	mu       sync.Mutex
+	identity mysql.SessionIdentity
+	pinErr   error
+	listed   map[uint64]bool
+	stuck    bool // a killed connection stays listed
+	// listErrAfterKill, when set, fails every listing of a connection
+	// after its KILL (a partition that cuts the resolution's session).
+	listErrAfterKill error
+	killed           []uint64
+	afterKill        func()
 	// onClone runs after CLONE INSTANCE was issued into this server.
 	onClone func()
 	// onDonorList runs after clone_valid_donor_list was set, which
@@ -183,6 +187,9 @@ func (m *eatMySQL) ReadGTIDSnapshot(ctx context.Context) (mysql.GTIDSnapshot, er
 func (m *eatMySQL) ConnectionListed(_ context.Context, id uint64) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.listErrAfterKill != nil && slices.Contains(m.killed, id) {
+		return false, m.listErrAfterKill
+	}
 	return m.listed[id], nil
 }
 

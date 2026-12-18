@@ -123,9 +123,30 @@ func (tm *TopologyManager) noteAttemptSessionListed(t *trackedAttempt, a Emergen
 	}
 }
 
-// noteAttemptSessionGone records a resolution that read the candidate and
-// found a's session not listed (ended, or a new boot): the demotion, if
-// any, is no longer needed (settleAttemptHolds ends it).
+// renewStuckSessionEvidence applies noteAttemptSessionListed's bound to
+// an unresolved attempt whose session a resolution found listed after its
+// KILL and none since proved ended, after a resolution that learned
+// nothing new of it (the candidate unreachable, a listing that failed):
+// the evidence stands, so it ages into the demotion as if read again (fix
+// round 6, codex F2). Calling it after a resolution that noted the
+// session listed changes nothing.
+func (tm *TopologyManager) renewStuckSessionEvidence(t *trackedAttempt) {
+	if !t.possibleWriter() {
+		return
+	}
+	t.mu.Lock()
+	a, listed := t.a, !t.sessionListedSince.IsZero()
+	t.mu.Unlock()
+	if listed {
+		tm.noteAttemptSessionListed(t, a)
+	}
+}
+
+// noteAttemptSessionGone records a resolution that proved a's session
+// ended (a listing that succeeded without it, or a new boot): the
+// demotion, if any, is no longer needed (settleAttemptHolds ends it). A
+// resolution that could not reach the candidate or whose listing failed
+// proves nothing and keeps the listed state (fix round 6, codex F2).
 func (tm *TopologyManager) noteAttemptSessionGone(t *trackedAttempt) {
 	t.mu.Lock()
 	t.sessionListedSince = time.Time{}
@@ -182,10 +203,12 @@ func (tm *TopologyManager) settleAttemptHolds() {
 	}
 }
 
-// attemptSessionsListed returns, by candidate site, whether the latest
-// resolution that read the candidate of an attempt whose outcome is
-// unproven found the attempt's session still listed after its KILL, on
-// the boot the attempt ran on (sessionListedSince), nil when none did.
+// attemptSessionsListed returns, by candidate site, whether a resolution
+// of an attempt whose outcome is unproven found the attempt's session
+// still listed after its KILL (or listed, with a listing after the KILL
+// failing), on the boot the attempt ran on, and no resolution since proved
+// it ended (sessionListedSince), nil when none did. A resolution that
+// cannot reach the candidate, or whose listing fails, keeps it.
 // The fence gate proves such a candidate only by a pod proof
 // (attemptSessionsEndedByLocked): the operator's own evidence says a
 // clear the server evaluated in time may still install, whatever time

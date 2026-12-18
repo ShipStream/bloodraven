@@ -1922,6 +1922,9 @@ func (tm *TopologyManager) resolveEmergencyAttempts(ctx context.Context) bool {
 	newer := ""
 	for i := len(ts) - 1; i >= 0; i-- {
 		out := tm.resolveEmergencyAttemptBehind(ctx, ts[i], newer)
+		if out == attemptUnresolved {
+			tm.renewStuckSessionEvidence(ts[i])
+		}
 		tm.persistAttemptFlag(ctx, ts[i])
 		if out == AttemptLanded {
 			changed = true
@@ -2073,13 +2076,21 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	}
 	// Step 4: the attempt's session, on the same incarnation, is ended.
 	differentBoot := a.Candidate.BootTime != 0 && cur.BootTime != 0 && !mysql.SameBoot(a.Candidate.BootTime, cur.BootTime)
-	listed := false
+	// gone: this resolution proves the session ended (a new boot, no
+	// session recorded, this session's id on the same incarnation, or a
+	// listing that succeeded without it). Only that forgets a listing
+	// found earlier (noteAttemptSessionGone; fix round 6, codex F2): a
+	// listing that failed, or a session that cannot list, proves nothing.
+	listed, gone := false, true
 	if a.Candidate.ConnID != 0 && !differentBoot && a.Candidate.ConnID != cur.ConnectionID {
-		listed, err = tm.killAttemptSession(ctx, sess, a.Candidate.ConnID)
+		var st attemptSessionListing
+		st, err = tm.killAttemptSession(ctx, sess, a.Candidate.ConnID)
+		listed, gone = st == attemptSessionListedState, st == attemptSessionGoneState
 		if listed {
-			// Still listed after the KILL (or the KILL failed): past
-			// the bound the candidate is demoted, so its sidecar ends
-			// the session or restarts mysqld (attempt_session_stuck.go).
+			// Still listed after the KILL (or the KILL, or a listing
+			// after it, failed): past the bound the candidate is
+			// demoted, so its sidecar ends the session or restarts
+			// mysqld (attempt_session_stuck.go).
 			tm.noteAttemptSessionListed(t, a)
 		}
 		if err != nil {
@@ -2092,7 +2103,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 			return tm.unresolvedUnknown(t, a, why)
 		}
 	}
-	if !listed {
+	if gone {
 		tm.noteAttemptSessionGone(t)
 	}
 	// Step 5: the flags and the set, on this session.
@@ -2252,39 +2263,65 @@ func (tm *TopologyManager) recordLacksAttemptWatermark(ctx context.Context, t *t
 	return attemptKept, true
 }
 
+// attemptSessionListing is what one resolution learned of the attempt's
+// session from the candidate's process list.
+type attemptSessionListing int
+
+const (
+	// attemptSessionUnknownState: nothing was learned (the session cannot
+	// list or kill, or the first listing failed). Any earlier evidence
+	// stands.
+	attemptSessionUnknownState attemptSessionListing = iota
+	// attemptSessionGoneState: a listing succeeded without the session.
+	attemptSessionGoneState
+	// attemptSessionListedState: a listing found the session, and no later
+	// listing of this resolution succeeded without it: still listed after
+	// the KILL's wait, the KILL failed, or a listing after it failed (fix
+	// round 6, codex F2: a failed listing is no evidence that it ended).
+	attemptSessionListedState
+)
+
 // killAttemptSession ends the attempt's session connID and waits up to
-// killWaitBound for it to leave the process list; it reports whether it is
-// still listed. A session that cannot list or kill reports nothing listed.
-func (tm *TopologyManager) killAttemptSession(ctx context.Context, sess mysql.Session, connID uint64) (bool, error) {
+// killWaitBound for it to leave the process list; it reports what the
+// listings showed. A session that cannot list or kill learns nothing.
+func (tm *TopologyManager) killAttemptSession(ctx context.Context, sess mysql.Session, connID uint64) (attemptSessionListing, error) {
 	lister, canList := sess.(mysql.ConnectionLister)
 	killer, canKill := sess.(mysql.ConnectionKiller)
 	if !canList || !canKill {
-		return false, nil
+		return attemptSessionUnknownState, nil
 	}
 	listed, err := withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (bool, error) { return lister.ConnectionListed(c, connID) })
 	if errors.Is(err, mysql.ErrSessionUnsupported) {
-		return false, nil
+		return attemptSessionUnknownState, nil
 	}
-	if err != nil || !listed {
-		return false, err
+	if err != nil {
+		return attemptSessionUnknownState, err
+	}
+	if !listed {
+		return attemptSessionGoneState, nil
 	}
 	tm.logger.Warn("emergency promotion attempt: ending the attempt's session",
 		"connectionID", connID)
 	if err := withMySQLSafetyTimeout(ctx, func(c context.Context) error { return killer.KillConnection(c, connID) }); err != nil {
-		return true, err
+		return attemptSessionListedState, err
 	}
 	deadline := tm.clock.Now().Add(killWaitBound)
 	for {
 		listed, err = withMySQLSafetyTimeoutValue(ctx, func(c context.Context) (bool, error) { return lister.ConnectionListed(c, connID) })
-		if err != nil || !listed {
-			return listed, err
+		if err != nil {
+			// The session was listed in this resolution, and nothing
+			// since says it ended.
+			return attemptSessionListedState, err
+		}
+		if !listed {
+			return attemptSessionGoneState, nil
 		}
 		if !tm.clock.Now().Before(deadline) {
-			return true, nil
+			return attemptSessionListedState, nil
 		}
 		if tm.killWaitSleep != nil {
 			if err := tm.killWaitSleep(ctx, 100*time.Millisecond); err != nil {
-				return true, err
+				return attemptSessionListedState, err
 			}
 			continue
 		}
@@ -2293,7 +2330,7 @@ func (tm *TopologyManager) killAttemptSession(ctx context.Context, sess mysql.Se
 		case <-t.C():
 		case <-ctx.Done():
 			t.Stop()
-			return true, ctx.Err()
+			return attemptSessionListedState, ctx.Err()
 		}
 	}
 }
