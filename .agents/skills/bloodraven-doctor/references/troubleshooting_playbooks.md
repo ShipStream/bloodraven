@@ -2391,6 +2391,8 @@ Common causes of a wait: no healthy primary; the operator's topology manager not
 - Warning `FailoverAttemptDiverged` / ERROR `emergency promotion attempt unresolved` with `gtidExecuted` and `watermark`.
 - Warning `FailoverAttemptStoreUnavailable`, ERROR `emergency promotion held: attempt marker not durable` (`attempt`, `phase`, `annotationError`, `configMapError`): the group lost its primary and the operator does not fail over. Or the leader's probe: ERROR `emergency promotion attempt store unavailable` (`namespace`, `annotation`, `configMap`), `bloodraven_failover_attempt_store_ready{store=…}` 0.
 - ERROR `emergency promotion held: leadership not provably valid` (`heldSince`): the operator could not prove it still leads when it was about to clear; a new leader decides.
+- WARN `emergency promotion attempt markers unreadable; topology decisions held until they are read` (`error`), `bloodraven_failover_attempt_unresolved` 1 with no attempt named: a new leader or a restarted operator could not read the markers (neither store answered). Until a later poll reads them (`emergency promotion attempt markers read`) every marker is unknown: no recovery, DNS steering, bootstrap, re-assert lift or cross-site action runs (`cross-site action deferred: the emergency promotion attempt markers could not be read`).
+- INFO `emergency failover deferred: an unresolved emergency promotion attempt's clears may still apply` (`candidate`, `until`): a failover to another site waits at most about 3s for an earlier attempt's clears to expire (normal, see Cause).
 
 ### Cause
 
@@ -2402,7 +2404,9 @@ No emergency promotion clears a candidate's `super_read_only`/`read_only` until 
 - the promotion's connection is still listed on the same boot: it is ended with `KILL` first;
 - unreachable, unidentifiable, or a connection that outlives the `KILL`: unresolved; a read-only set that neither equals nor contains the watermark: diverged.
 
-While an attempt is unresolved its candidate is a possible writer: the re-assert lifts no other site, old-primary recovery, DNS steering, bootstrap and auto-clone wait, the split-brain rule keeps the candidate, the anti-flap cooldown counts from the attempt, and a failover to another site must fence and prove the candidate fenced first.
+While an attempt is unresolved its candidate is a possible writer: the re-assert lifts no other site, old-primary recovery, DNS steering, bootstrap, auto-clone, reclones, follower mutations and planned failovers or maintenance handoffs (`PromotionInFlight`) wait, the candidate stays in the fence gate's demotions and is not named `activePod`, the split-brain rule keeps the candidate, the anti-flap cooldown counts from the attempt, and a failover to another site must fence and prove the candidate fenced first.
+
+The clears themselves are guarded: each is sent as `SET GLOBAL … = IF(<server time> < <deadline>, 0, @@global.…)`, with a deadline about 2s after the operator proved its leadership. A clear the server holds back (a lock, a stall) and applies later changes nothing once the deadline passed. A failover to another site, and the fence gate, wait until the deadline plus 1s has passed on the operator's clock (`emergency failover deferred: an unresolved emergency promotion attempt's clears may still apply`). This assumes the candidate's clock does not step back by more than that 1s slack.
 
 ### Diagnose (read-only)
 
@@ -2420,6 +2424,7 @@ While an attempt is unresolved its candidate is a possible writer: the re-assert
 - **Session outlives the KILL**: wait; a statement that stays listed is still running on the server. If it never ends, restarting the candidate's `mysqld` ends it (the next boot resolves the attempt).
 - **Diverged**: decide with a human which set is authoritative, as for any divergence. The attempt does not resolve by itself.
 - **Stores unavailable**: restore the operator's ClusterRole from the chart (it grants `patch` on `mysqlfailovergroups` and the ConfigMap verbs), or remove what blocks the writes. The held failover runs on the next poll; a marker that landed late is reused.
+- **Markers unreadable**: restore the operator's `get` on `mysqlfailovergroups` and ConfigMaps (the same RBAC as the stores); the next poll reads them and the hold ends.
 - **Leadership not provably valid**: check the operator's leader Lease renewals (API server latency, the operator's CPU throttling). The next leader decides; nothing was cleared.
 
 ### What NOT to do
