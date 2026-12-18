@@ -2470,3 +2470,43 @@ The sidecar also holds its own rotations (the InnoDB master key bootstrap, the l
 - Never run `SET GLOBAL super_read_only=ON` by hand on a server that runs a rotation: it stalls the applier (and every writer) until the rotation ends.
 - Never run `ALTER INSTANCE ROTATE INNODB MASTER KEY` by hand on a primary or a demoted site; never lower `read_only` on a rotating replica.
 - Do not `KILL` the rotating session: it stays listed until the rotation completes.
+
+## 66. Emergency promotion held: the promotion session is not discoverable
+
+### Symptoms
+
+- Warning `FailoverPromotionSessionUndiscoverable` on the group, operator WARN `emergency promotion held: promotion session not discoverable` (`attempt`, `candidate`, `reason`, `programName`, `error`), repeated every poll: the primary is lost and the operator does not promote `candidate`. The candidate is untouched: still read-only and still replicating.
+- Ahead of any failover: `bloodraven_promotion_session_discoverable{namespace,group,site}` 0, WARN `promotion session not discoverable` (`site`, `reason`, `performanceSchema`, `connectAttrsSize`, `connectAttrsNeeded`, `connectAttrsLost`) and Warning `PromotionSessionUndiscoverable` when the answer changed; triage.sh section 2b prints `Emergency promotion held on site(s): …`.
+
+### Cause
+
+An emergency promotion clears the candidate's `super_read_only` and `read_only` on a session of its own tagged `program_name=bloodraven-operator-promotion`. A guarded clear the server evaluated before its deadline can install after it, so the candidate's sidecar ends every such session before it reports a fence (`promoEnded=1`). It finds a session that is running a clear by its statement text, but a session between two statements only by its tag. A server that keeps no connection attributes for the session lists it untagged, so the operator refuses to promote on it: right after it pins and identifies the session, before the intent marker's wait and `STOP REPLICA`, it reads the session's own `program_name` from `performance_schema.session_connect_attrs`.
+
+`reason`:
+
+- `performanceSchemaOff`: `performance_schema=OFF` (its tables answer empty, not an error);
+- `connectAttrsSizeTooSmall`: `performance_schema_session_connect_attrs_size` is 0, or smaller than the promotion's attributes (`connectAttrsNeeded`; the server truncates a session's attributes from the end, and the tag is last); `connectAttrsLost` above 0 is the server's count of truncated sessions;
+- `tagMissing`: no tag for a reason the settings do not tell;
+- `tagMismatch`: the session carries another tag (`programName`; the operator's own `bloodraven-operator` means a session pinned from its pool, an operator build without the promotion connector);
+- `performanceSchemaUnreadable`: the operator's account cannot read `performance_schema.session_connect_attrs` (no table, no privilege);
+- `readFailed`: the read itself failed (a broken connection; `error`). Transient: the next poll retries.
+
+Planned failovers and maintenance handoffs do not use the promotion's tag and are not affected.
+
+### Diagnose (read-only)
+
+1. Which override: `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.mysqlConf}{"\n"}{range .spec.sites[*]}{.name}{" "}{.mysqlConf}{"\n"}{end}'` and look for `performance_schema` / `performance-schema` or `performance_schema_session_connect_attrs_size` (either spelling, `loose-` prefixed too).
+2. What the server runs with, on the site's pod: `kubectl exec -n <ns> <pod> -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -e "SELECT @@performance_schema, @@performance_schema_session_connect_attrs_size"'` (the single quotes keep the password inside the container). `0` for the first, or `0` (or a value under `connectAttrsNeeded` from the operator's WARN) for the second, is the cause.
+3. `reason=performanceSchemaUnreadable`: check the operator account's grants on `performance_schema` (`SHOW GRANTS FOR 'operator'@'%'` on the primary).
+
+### Fix (each change needs approval)
+
+- Remove the override from `spec.mysqlConf` or the site's `mysqlConf`. Both settings are read at `mysqld` start: the change rolls the affected sites through the ordered update (with `Recreate`, both sites restart at once). The gauge returns to 1 within a minute of the site answering, and a held failover promotes on the next poll after the candidate's restart.
+- If the primary is down now and the candidate is the only site left, the rollout restarts the candidate read-only; it promotes once it answers with the tag. Plan the change for the shortest outage: the group has no writer until then.
+- `performanceSchemaUnreadable`: restore the operator account's `SELECT` on `performance_schema` (it is created with `ALL PRIVILEGES`; something revoked it).
+
+### What NOT to do
+
+- Do not make the candidate writable by hand (`SET GLOBAL read_only=OFF`) to get around the hold: the fence gate granted nothing, and the old primary may still be writable.
+- Do not restart the operator to clear the hold: the next process checks the same session the same way.
+- Do not set `performance_schema=OFF` (or shrink the attributes buffer) to save memory on a `primary-candidate` site: it disables automatic emergency failover to that site.

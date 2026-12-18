@@ -766,10 +766,12 @@ func DeleteReplicationGauges(namespace, group, site string) {
 }
 
 // DeleteSiteGauges removes every site-scoped gauge series for a site
-// (state, lag, replication threads). Used when a site or group goes away.
+// (state, lag, replication threads, promotion session discoverability).
+// Used when a site or group goes away, and when its topology manager stops.
 func DeleteSiteGauges(namespace, group, site string) {
 	DeleteSiteState(namespace, group, site)
 	DeleteReplicationGauges(namespace, group, site)
+	PromotionSessionDiscoverable.DeletePartialMatch(SiteIdentity(namespace, group, site))
 }
 
 // DeleteFenceGateGauges drops the fence gate gauges of group fg

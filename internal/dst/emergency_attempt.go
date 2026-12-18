@@ -1013,6 +1013,7 @@ var (
 	_ mysql.ConnectionKiller        = (*simSession)(nil)
 	_ mysql.GuardedClearer          = (*simSession)(nil)
 	_ mysql.FenceSession            = (*simSession)(nil)
+	_ mysql.PromotionTagVerifier    = (*simSession)(nil)
 )
 
 // EvGuardedClearExpired is a guarded clear the server ran at or past its
@@ -1151,6 +1152,29 @@ func (s *simSession) ReadSessionIdentity(context.Context) (mysql.SessionIdentity
 		ServerUUID: m.s.serverUUID, Hostname: podHostname(m.s),
 		BootTime: simBootTime(m.pinInc), ConnectionID: s.connID, ServerTimeMicros: m.c.serverMicrosLocked(),
 	}, nil
+}
+
+// VerifyPromotionTag reads whether the pinned server lists the session by
+// the promotion's program_name. The model's servers keep every session's
+// tag (the simulated sidecars find the promotion sessions by it,
+// simFencer.EndPromotionSessions), so a reachable server answers
+// discoverable. The read takes no OpBreakPinnedSession break: a break
+// lands on the promotion's statements that change the candidate, as the
+// schedules were built for (a break here would only hold the attempt).
+func (s *simSession) VerifyPromotionTag(context.Context) (mysql.PromotionDiscoverability, error) {
+	if s.closed {
+		return mysql.PromotionDiscoverability{}, errSessionClosed
+	}
+	if s.broken {
+		return mysql.PromotionDiscoverability{}, errSessionLost
+	}
+	m := s.m
+	m.c.mu.Lock()
+	defer m.c.mu.Unlock()
+	if err := m.reachableLocked(); err != nil {
+		return mysql.PromotionDiscoverability{}, s.note(err)
+	}
+	return mysql.PromotionDiscoverability{Discoverable: true, ProgramName: mysql.ProgramNamePromotion}, nil
 }
 
 // ConnectionListed reports whether session id is in the pinned server's

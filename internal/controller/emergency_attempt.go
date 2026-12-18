@@ -362,14 +362,19 @@ type attemptState struct {
 	restoreErr error
 	// Rate limits of the Warning Events.
 	lastUnresolvedEvent, lastStoreEvent time.Time
+	// lastUndiscoverableEvent rate-limits the
+	// FailoverPromotionSessionUndiscoverable Events
+	// (refusePromotionSessionUndiscoverable).
+	lastUndiscoverableEvent time.Time
 }
 
 // attemptReuseWindow is how long a marker this process wrote and sent no
 // clear for is kept for the next attempt of the same decision.
 const attemptReuseWindow = 30 * time.Second
 
-// attemptEventInterval rate-limits FailoverAttemptUnresolved and the
-// write-failure FailoverAttemptStoreUnavailable Events.
+// attemptEventInterval rate-limits FailoverAttemptUnresolved, the
+// write-failure FailoverAttemptStoreUnavailable and the
+// FailoverPromotionSessionUndiscoverable Events.
 const attemptEventInterval = 5 * time.Minute
 
 // SetAttemptStore wires the attempt marker store. Call once at startup,

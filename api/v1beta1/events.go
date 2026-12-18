@@ -398,6 +398,22 @@ const (
 	// operator did not make (by hand or by another tool). Nothing is
 	// recorded for it.
 	EventFailoverAdoptedUnrecorded = "FailoverAdoptedUnrecorded"
+	// An emergency promotion was held before anything changed the
+	// candidate: the candidate's server does not list the promotion's
+	// session as `program_name=bloodraven-operator-promotion`
+	// (`performance_schema` off, `performance_schema_session_connect_attrs_size`
+	// 0 or too small), so its sidecar could not end that session before it
+	// reports a fence; or the check could not read it (the message says
+	// which). The promotion is retried every poll and never forced. Remove
+	// any `spec.mysqlConf` override of those two settings. Rate-limited.
+	EventFailoverPromotionSessionUndiscoverable = "FailoverPromotionSessionUndiscoverable"
+	// The poll found that an emergency promotion on this primary-candidate
+	// site would be held (`FailoverPromotionSessionUndiscoverable`): the
+	// server keeps no connection attributes, or too few bytes of them, for
+	// the promotion's session. Raised when the answer changes, before a
+	// failover needs the site. Remove any `spec.mysqlConf` override of
+	// `performance_schema` or `performance_schema_session_connect_attrs_size`.
+	EventPromotionSessionUndiscoverable = "PromotionSessionUndiscoverable"
 )
 
 // Events: Planned failover. On: MysqlFailoverGroup.

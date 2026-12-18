@@ -111,6 +111,11 @@ type attemptMySQL struct {
 	// such sessions until they end, true once one was killed.
 	evaluate   bool
 	installing map[uint64]bool
+	// untagged makes the server list the promotion's sessions without
+	// their program_name (performance_schema off), and tagErr fails the
+	// read of it (mysql.PromotionTagVerifier).
+	untagged mysql.PromotionUndiscoverableReason
+	tagErr   error
 }
 
 func (m *attemptMySQL) serverMicros() int64 {
@@ -267,7 +272,33 @@ func (s *attemptSession) SetReadOnly(ctx context.Context, on bool) error {
 	return s.applyReadOnlyClear(ctx)
 }
 
-var _ mysql.GuardedClearer = (*attemptSession)(nil)
+var (
+	_ mysql.GuardedClearer       = (*attemptSession)(nil)
+	_ mysql.PromotionTagVerifier = (*attemptSession)(nil)
+)
+
+// VerifyPromotionTag answers whether the server lists the session by the
+// promotion's program_name: it does unless untagged (or tagErr) is set.
+func (s *attemptSession) VerifyPromotionTag(context.Context) (mysql.PromotionDiscoverability, error) {
+	if s.closed {
+		return mysql.PromotionDiscoverability{}, errMockSessionClosed
+	}
+	s.parent.mu.Lock()
+	defer s.parent.mu.Unlock()
+	switch {
+	case s.parent.tagErr != nil:
+		return mysql.PromotionDiscoverability{}, s.parent.tagErr
+	case s.parent.untagged != "":
+		return mysql.PromotionDiscoverability{Reason: s.parent.untagged}, nil
+	}
+	return mysql.PromotionDiscoverability{Discoverable: true, ProgramName: mysql.ProgramNamePromotion}, nil
+}
+
+func (m *attemptMySQL) setUntagged(r mysql.PromotionUndiscoverableReason, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.untagged, m.tagErr = r, err
+}
 
 // guarded runs a clear the server may hold, then decides it on its own
 // clock when it runs: at or past the deadline it changes nothing.
@@ -786,6 +817,85 @@ func TestEmergencyAttempt_StoresDownHoldThePromotion(t *testing.T) {
 	}
 	if dc2.isReadOnly() {
 		t.Fatal("the promotion did not run once the ConfigMap store accepted the marker")
+	}
+	if got := rec.last(); got.LastFailoverTarget != "dc2" {
+		t.Fatalf("record %+v, want dc2", got)
+	}
+}
+
+// [fix round 4] A candidate whose server would list the promotion's
+// session without its program_name (performance_schema off) is never
+// promoted: the sidecar's end of the promotion sessions could miss that
+// session, so the operator holds the promotion before it changes anything,
+// with the candidate still replicating and no marker left behind, and
+// retries it every poll. A read of the tag that fails holds it the same
+// way. Once the server keeps the tag, the next poll promotes.
+func TestEmergencyAttempt_UndiscoverableSessionHoldsThePromotion(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	dc2.setUntagged(mysql.PromotionUndiscoverablePerformanceSchemaOff, nil)
+	ctx := context.Background()
+	tm := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
+	var mu sync.Mutex
+	var reasons []controller.CrossSiteRetryReason
+	tm.SetCrossSiteRetryObserverForSim(func(r controller.CrossSiteRetryReason) {
+		mu.Lock()
+		reasons = append(reasons, r)
+		mu.Unlock()
+	})
+	held := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, r := range reasons {
+			if r == controller.CrossSiteRetryPromotionSession {
+				n++
+			}
+		}
+		return n
+	}
+	untouched := func(when string) {
+		t.Helper()
+		if !dc2.isReadOnly() || dc2.mockMySQL.stoppedReplica {
+			t.Fatalf("%s: the candidate was touched (read_only=%v, replica stopped=%v)", when, dc2.isReadOnly(), dc2.mockMySQL.stoppedReplica)
+		}
+		if got := store.all(); len(got) != 0 {
+			t.Fatalf("%s: markers left behind: %+v", when, got)
+		}
+		if got := rec.last(); got.LastFailoverTarget != "" {
+			t.Fatalf("%s: a failover was recorded: %+v", when, got)
+		}
+	}
+	tm.Poll(ctx)
+	tm.Poll(ctx)
+	dc1.setError(errDown)
+	for i := 0; i < 8; i++ {
+		tm.Poll(ctx)
+	}
+	untouched("performance_schema off")
+	n := held()
+	if n < 2 {
+		t.Fatalf("the hold armed the promotion-session retry %d times, want every poll after the detection", n)
+	}
+	// A read of the tag that fails holds it too.
+	dc2.setUntagged("", errors.New("invalid connection"))
+	for i := 0; i < 3; i++ {
+		tm.Poll(ctx)
+	}
+	untouched("tag read failing")
+	if held() <= n {
+		t.Fatal("a failed read of the tag did not hold the promotion")
+	}
+	// The server keeps the tag again: the next poll promotes.
+	dc2.setUntagged("", nil)
+	for i := 0; i < 3 && dc2.isReadOnly(); i++ {
+		tm.Poll(ctx)
+	}
+	if dc2.isReadOnly() {
+		t.Fatal("the promotion did not run once the server kept the promotion's tag")
 	}
 	if got := rec.last(); got.LastFailoverTarget != "dc2" {
 		t.Fatalf("record %+v, want dc2", got)
