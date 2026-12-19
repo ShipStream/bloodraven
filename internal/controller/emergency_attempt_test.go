@@ -21,9 +21,8 @@ import (
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
-// The resolution of emergency promotion attempts,
-// branch by branch, and what an unresolved attempt changes about the
-// manager's other decisions.
+// The resolution of emergency promotion attempts, branch by branch, and
+// what an unresolved attempt changes about the manager's other decisions.
 
 const (
 	eatUUID      = "8a94f357-aab4-11df-86ab-c80aa9429563"
@@ -665,8 +664,8 @@ func TestEmergencyAttemptLeadershipValid(t *testing.T) {
 	}
 }
 
-// A single writable site the operator neither recorded nor
-// attempted is signalled, and nothing is recorded.
+// A single writable site the operator neither recorded nor attempted is
+// signalled, and nothing is recorded.
 func TestEmergencyAttemptUnrecordedAdoption(t *testing.T) {
 	f := newEatFixture(t)
 	f.tm.mu.Lock()

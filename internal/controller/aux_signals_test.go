@@ -19,8 +19,8 @@ import (
 )
 
 // The reconciler's authentication signals (the unauthenticated-pods gauge
-// and Warning, the pod-IP signal), the SNAT fallback to the labelled
-// legacy path, scenario 32's in-memory evidence, and the settle that needs
+// and Warning, the pod-IP signal), the SNAT fallback to the labelled legacy
+// path, scenario 32's in-memory evidence, and the settle that needs
 // accepted reports.
 
 // recordedEvents drains a fixture's recorder.
@@ -93,8 +93,8 @@ func TestAuxSignals_UnauthenticatedPod(t *testing.T) {
 	}
 }
 
-// When nearly every accepted report arrives from an address that is
-// not its pod's IP, the pod-IP signal is unavailable: the gauge reads 0 and
+// When nearly every accepted report arrives from an address that is not its
+// pod's IP, the pod-IP signal is unavailable: the gauge reads 0 and
 // SidecarPodIPSignalUnavailable is raised. A pod with no accepted report
 // whose rejected reports come through the same address is then legacy
 // evidence, and the gate takes the labelled legacy path.
@@ -182,10 +182,10 @@ func TestSidecarTimingCeiling_UnacceptedReportsDoNotSettle(t *testing.T) {
 	}
 }
 
-// Clause (a) of legacyEvidence counts every listed pod that is
-// not terminal and lacks the aux token projection, terminating ones
-// included: a pod with a deletion timestamp may still run its containers,
-// or run them on a node the API cannot reach. A terminal pod runs nothing.
+// Clause (a) of legacyEvidence counts every listed pod that is not terminal
+// and lacks the aux token projection, terminating ones included: a pod with
+// a deletion timestamp may still run its containers, or run them on a node
+// the API cannot reach. A terminal pod runs nothing.
 func TestLegacyEvidence_TerminatingPodWithoutTheProjection(t *testing.T) {
 	fg := newTestFG()
 	now := time.Now()
@@ -251,11 +251,11 @@ func TestSidecarTimingCeiling_StatusDeniedTerminatingLegacyPod(t *testing.T) {
 	}
 }
 
-// A settled, quiet group is reconciled only when something it
-// watches changes, and nothing does when a sidecar's token stops being
-// accepted. The leader's sweeper evaluates the group between reconciles:
-// the gauge and the per-pod Warning follow without any reconcile after
-// the fault, and a timing record that needs a write enqueues the group.
+// A settled, quiet group is reconciled only when something it watches
+// changes, and nothing does when a sidecar's token stops being accepted.
+// The leader's sweeper evaluates the group between reconciles: the gauge
+// and the per-pod Warning follow without any reconcile after the fault, and
+// a timing record that needs a write enqueues the group.
 func TestAuxSignalSweeper_QuietGroupGetsItsSignals(t *testing.T) {
 	f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
 	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")

@@ -1,8 +1,8 @@
-// Package auxauth authenticates sidecar reports on the operator's
-// auxiliary /active-site endpoint: a projected
-// ServiceAccount token of audience sidecar.AuxAudience, reviewed with a
-// TokenReview and bound to the pod and site the report names. Only an
-// accepted report is fence evidence; every caller still gets its answer.
+// Package auxauth authenticates sidecar reports on the operator's auxiliary
+// /active-site endpoint: a projected ServiceAccount token of audience
+// sidecar.AuxAudience, reviewed with a TokenReview and bound to the pod and
+// site the report names. Only an accepted report is fence evidence; every
+// caller still gets its answer.
 package auxauth
 
 import (
@@ -55,16 +55,16 @@ const (
 	// review failures.
 	negativeTTL = 10 * time.Second
 	maxNegative = 1024
-	// The TokenReview lanes of a cache miss: a per-pod allowance
-	// for a miss whose token's (unverified) claims name a listed,
-	// non-terminal pod of the queried group by name and UID, the reserved
-	// lane for a miss from a listed pod IP of the group, and the shared
-	// lane for every other miss. A pod's own sidecar needs one review per
-	// token (the kubelet rotates it about every 48 minutes) and one after
-	// an operator restart, so the per-pod allowance is generous for it,
-	// and no flood that does not know a pod's UID can spend it: the
-	// sidecars of a group behind SNAT or a mesh, whose requests never come
-	// from their pods' IPs, still get their reviews during a flood.
+	// The TokenReview lanes of a cache miss: a per-pod allowance for a miss
+	// whose token's (unverified) claims name a listed, non-terminal pod of
+	// the queried group by name and UID, the reserved lane for a miss from
+	// a listed pod IP of the group, and the shared lane for every other
+	// miss. A pod's own sidecar needs one review per token (the kubelet
+	// rotates it about every 48 minutes) and one after an operator restart,
+	// so the per-pod allowance is generous for it, and no flood that does
+	// not know a pod's UID can spend it: the sidecars of a group behind
+	// SNAT or a mesh, whose requests never come from their pods' IPs, still
+	// get their reviews during a flood.
 	podLaneRate, podLaneBurst   = 0.5, 4
 	reservedRate, reservedBurst = 20, 40
 	sharedRate, sharedBurst     = 30, 60
@@ -153,11 +153,10 @@ type identity struct {
 	expires  time.Time
 	// bindingValidated: the binding was checked against the informer's
 	// listing of the pod, as a pod of group at site. Only such an entry is
-	// accepted once the pod is no longer listed (a force-deleted pod's
-	// last reports), and only for that group incarnation and site:
-	// another group of the namespace with a site of the same name never
-	// lists the pod, and a group recreated under the same name is another
-	// incarnation.
+	// accepted once the pod is no longer listed (a force-deleted pod's last
+	// reports), and only for that group incarnation and site: another group
+	// of the namespace with a site of the same name never lists the pod,
+	// and a group recreated under the same name is another incarnation.
 	bindingValidated bool
 }
 
@@ -642,11 +641,10 @@ func (v *Verifier) syncCacheGaugesLocked() {
 	metrics.AuxTokenCacheEntries.WithLabelValues("negative").Set(float64(len(v.negative)))
 }
 
-// bind checks that the identity is the pod and site the report names
-// by the informer's listing. A binding failure is not negatively cached:
-// the identity is, so it costs no API call, and a query-dependent failure
-// must not deny the token's own sidecar. inBound: id came from the bound
-// cache.
+// bind checks that the identity is the pod and site the report names by the
+// informer's listing. A binding failure is not negatively cached: the
+// identity is, so it costs no API call, and a query-dependent failure must
+// not deny the token's own sidecar. inBound: id came from the bound cache.
 func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id identity, inBound bool, pods []corev1.Pod, listed bool) (bool, string) {
 	r := req.Report
 	if id.namespace != req.Namespace || r.Pod == "" || r.Pod != id.podName {

@@ -14,11 +14,10 @@ import (
 	"github.com/shipstream/bloodraven/api/v1beta1"
 )
 
-// A write the API server accepts is a durable marker only
-// when the object it admitted holds the marker as written. A mutating
-// admission policy that strips or rewrites it makes the write fail, so the
-// other store is tried and the clears are not sent on a marker no store
-// holds.
+// A write the API server accepts is a durable marker only when the object
+// it admitted holds the marker as written. A mutating admission policy that
+// strips or rewrites it makes the write fail, so the other store is tried
+// and the clears are not sent on a marker no store holds.
 func TestAttemptStoreRefusesAnAdmittedObjectWithoutTheMarker(t *testing.T) {
 	const uid = types.UID("test-uid-123")
 	a := astAttempt("a1", AttemptPhasePrepared, 3, 9)

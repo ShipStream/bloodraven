@@ -1177,11 +1177,11 @@ func (f *FencingMonitor) relayRenewsLease(view TopologySnapshot) bool {
 }
 
 // answerRenewsLease reports whether a direct operator answer renews this
-// sidecar's lease: renewsLease, and, for an answer to a report the
-// operator did not accept, only when it names this site and this pod.
-// The operator counts every answer that names a pod as that pod's
-// renewal, whoever asked; an answer that names no pod it counts for the
-// asking pod only when it recorded the request.
+// sidecar's lease: renewsLease, and, for an answer to a report the operator
+// did not accept, only when it names this site and this pod. The operator
+// counts every answer that names a pod as that pod's renewal, whoever
+// asked; an answer that names no pod it counts for the asking pod only when
+// it recorded the request.
 func (f *FencingMonitor) answerRenewsLease(a ActiveSiteAnswer) bool {
 	if !f.renewsLease(a.ActiveSite, a.ActivePod, a.Demotes, true) {
 		return false
@@ -2225,22 +2225,21 @@ func (f *FencingMonitor) killLocked(reason string) {
 // is kept (resetView).
 //
 // With the operator lease the lease runs from leaseAnchor, the latest
-// operator answer that renewed it or was served before any demotion of
-// this site (answerAnchorsLease), never from the lift itself. The
-// writable read is no operator grant: a guarded clear of an
-// emergency promotion that the server evaluated before its deadline can
-// install its value long after, while this sidecar is cut off from the
-// operator, which has demoted the site and promotes another one once the
-// lease it counts from that demotion has run out. A lease from the lift
-// would outlast that bound by as long as the clear stalled. An operator's
-// lift keeps its lease: the answers before it renewed it (an emergency
-// candidate, a re-assert's target, a withdrawn demotion) or anchor it (a
-// planned target, while the answers still name the source), and the next
-// answer renews it. This also takes back the startup grace, which is the
-// monitor's own: a server that turned writable after it holds no more
-// lease than the operator's word gives it. Lease-only mode (rule 4, no
-// topology) keeps the full window from now: no operator answer names a
-// site or a pod there.
+// operator answer that renewed it or was served before any demotion of this
+// site (answerAnchorsLease), never from the lift itself. The writable read
+// is no operator grant: a guarded clear of an emergency promotion that the
+// server evaluated before its deadline can install its value long after,
+// while this sidecar is cut off from the operator, which has demoted the
+// site and promotes another one once the lease it counts from that demotion
+// has run out. A lease from the lift would outlast that bound by as long as
+// the clear stalled. An operator's lift keeps its lease: the answers before
+// it renewed it (an emergency candidate, a re-assert's target, a withdrawn
+// demotion) or anchor it (a planned target, while the answers still name
+// the source), and the next answer renews it. This also takes back the
+// startup grace, which is the monitor's own: a server that turned writable
+// after it holds no more lease than the operator's word gives it.
+// Lease-only mode (rule 4, no topology) keeps the full window from now: no
+// operator answer names a site or a pod there.
 func (f *FencingMonitor) rearm(freshFrom uint64) {
 	now := f.clock.Now()
 	f.mu.Lock()
@@ -2556,10 +2555,10 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 	_, demoted := demotionOf(f.operatorDemotes, f.mySite)
 	confirmsSite := f.operatorAnswered && f.operatorActiveSite == f.mySite && !demoted
 	if confirmsSite && !f.operatorAccepted {
-		// The operator did not record the report this answer replies to,
-		// so it does not account for a clear the answer would start: an
-		// unaccepted answer never clears a fence. A
-		// lone primary left fenced is lifted by the operator's re-assert.
+		// The operator did not record the report this answer replies to, so
+		// it does not account for a clear the answer would start: an
+		// unaccepted answer never clears a fence. A lone primary left
+		// fenced is lifted by the operator's re-assert.
 		reason := ""
 		if st := f.OperatorReport(); st != nil {
 			reason = st.RejectReason

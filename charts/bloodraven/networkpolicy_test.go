@@ -109,10 +109,10 @@ func reachableFromMySQLPods(policies []networkingv1.NetworkPolicy, port int32) b
 	return false
 }
 
-// The four combinations of the auxiliary and deployment API policies.
-// While the auxiliary policy is on, no rule opens 8082 to every source;
-// metrics and probes are always reachable; the TLS port's rules are those
-// of the deployment API policy when it is on, and open otherwise.
+// The four combinations of the auxiliary and deployment API policies. While
+// the auxiliary policy is on, no rule opens 8082 to every source; metrics
+// and probes are always reachable; the TLS port's rules are those of the
+// deployment API policy when it is on, and open otherwise.
 func TestNetworkPolicyMatrix(t *testing.T) {
 	requireHelm(t)
 	const tls = 8443
@@ -202,8 +202,8 @@ func TestNetworkPolicyMatrix(t *testing.T) {
 	})
 }
 
-// The operator container mounts its own projected aux-audience
-// token and passes it to the capability probe.
+// The operator container mounts its own projected aux-audience token and
+// passes it to the capability probe.
 func TestOperatorDeploymentProbeToken(t *testing.T) {
 	requireHelm(t)
 	deployment, _, _, _ := renderedObjects(t, "")
@@ -233,8 +233,8 @@ func TestOperatorDeploymentProbeToken(t *testing.T) {
 	}
 }
 
-// TokenReview creation is granted whatever the values: the
-// deployment API's and every sidecar report's authentication need it.
+// TokenReview creation is granted whatever the values: the deployment API's
+// and every sidecar report's authentication need it.
 func TestClusterRoleGrantsTokenReviews(t *testing.T) {
 	requireHelm(t)
 	for _, values := range []string{"", "auxiliary:\n  deployAPI:\n    enabled: false\n  networkPolicy:\n    enabled: true\n"} {

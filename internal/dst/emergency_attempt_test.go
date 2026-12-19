@@ -55,9 +55,9 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 				}
 			case OpHoldClear:
 				short := op.N >= 0 && op.N <= 4 && op.Down == 0 && op.Cut == holdCutSite
-				// A long hold's cut is drawn
-				// apart from its stall (Down <= N), and is the whole site,
-				// the sidecar's path to the operator, or the sidecar.
+				// A long hold's cut is drawn apart from its stall (Down <=
+				// N), and is the whole site, the sidecar's path to the
+				// operator, or the sidecar.
 				long := op.Fenced && op.N >= 30 && op.N <= 79 && op.Down >= 1 && op.Down <= op.N && op.Cut < holdCuts
 				if op.At < tr.WarmupPolls || op.At >= early || op.K < 0 || op.K > 1 || !(short || long) || op.Site != "" {
 					t.Fatalf("seed %d: held clear outside its shape: %s", seed, op)
@@ -278,12 +278,12 @@ func TestAttemptFault_HeldClearPastItsDeadlineChangesNothing(t *testing.T) {
 }
 
 // The server evaluated the held read_only clear before it stalled: the
-// resolution's KILL does not stop it, the session stays listed,
-// and the attempt stays unresolved until the statement installs its value,
-// past the clears' deadline. The resolution then finds beta writable and
-// records the failover; nothing else is granted writes meanwhile. The
-// stall (one poll, and the kill's wait) ends within the bound after which
-// the candidate would be demoted (TestAttemptFault_StuckEvaluatedClear...).
+// resolution's KILL does not stop it, the session stays listed, and the
+// attempt stays unresolved until the statement installs its value, past the
+// clears' deadline. The resolution then finds beta writable and records the
+// failover; nothing else is granted writes meanwhile. The stall (one poll,
+// and the kill's wait) ends within the bound after which the candidate
+// would be demoted (TestAttemptFault_StuckEvaluatedClear...).
 func TestAttemptFault_EvaluatedHeldClearInstallsDespiteTheKill(t *testing.T) {
 	r, logs := runAttemptHandTrial(t, attemptHandTrial(Op{At: 8, Kind: OpHoldClear, K: 1, N: 1, Fenced: true}))
 	held := attemptEvents(r, EvClearHeld)
@@ -319,16 +319,16 @@ func TestAttemptFault_EvaluatedHeldClearInstallsDespiteTheKill(t *testing.T) {
 // attempt's candidate whose session outlived the resolution's KILL.
 const attemptStuckDemotionMsg = `msg="emergency promotion attempt: demoting the candidate; its session outlived KILL"`
 
-// The server evaluated the held read_only clear and then
-// stalls for seventy polls (a global lock that does not free), with beta
-// in contact with the operator and alpha throughout. The resolution's
-// KILL leaves the session listed, so the attempt stays unresolved; without
-// the demotion below nothing ended the stall, and the group had no primary
-// until the clear installed at p101. Now, once the session has stayed listed
-// past the sidecars' fence budget, the operator demotes beta; its sidecar
-// cannot end the session and kills mysqld, the restart drops the clear,
-// and the next resolution reads a new boot, finds beta read-only at the
-// watermark, and the retry promotes it, long before the stall would end.
+// The server evaluated the held read_only clear and then stalls for seventy
+// polls (a global lock that does not free), with beta in contact with the
+// operator and alpha throughout. The resolution's KILL leaves the session
+// listed, so the attempt stays unresolved; without the demotion below
+// nothing ended the stall, and the group had no primary until the clear
+// installed at p101. Now, once the session has stayed listed past the
+// sidecars' fence budget, the operator demotes beta; its sidecar cannot end
+// the session and kills mysqld, the restart drops the clear, and the next
+// resolution reads a new boot, finds beta read-only at the watermark, and
+// the retry promotes it, long before the stall would end.
 func TestAttemptFault_StuckEvaluatedClearDemotesTheCandidate(t *testing.T) {
 	tr := attemptHandTrial(Op{At: 8, Kind: OpHoldClear, K: 1, N: 70, Fenced: true})
 	tr.Polls = 200
@@ -604,8 +604,8 @@ func TestClearWithoutDurableMarker_Checker(t *testing.T) {
 }
 
 // Only evidence of the episode itself names it: a record of an earlier
-// promotion to the same site, or a prepared
-// marker of another session to it, does not keep PromotionUnrecorded quiet.
+// promotion to the same site, or a prepared marker of another session to
+// it, does not keep PromotionUnrecorded quiet.
 func TestPromotionUnrecorded_OnlyTheEpisodesOwnEvidenceNamesIt(t *testing.T) {
 	r := attemptCheckRunner()
 	r.noteAttemptLanded("alpha", 9, false)
@@ -820,10 +820,10 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 			t.Fatalf("violations %v, want one TwoWritersAtGrant at p040", r.violations)
 		}
 	})
-	// The exemptions other than the label are
-	// read as of the grant. An external write on alpha after the grant
-	// (with alpha's demotion published before it) excuses nothing: the
-	// poll-40 violation must stand.
+	// The exemptions other than the label are read as of the grant. An
+	// external write on alpha after the grant (with alpha's demotion
+	// published before it) excuses nothing: the poll-40 violation must
+	// stand.
 	t.Run("an external write after the grant excuses nothing", func(t *testing.T) {
 		r := &trialRunner{}
 		s := r.attemptStore()
@@ -869,23 +869,22 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 }
 
 // unextended is tr at the length GenerateTrial gives it before a clear held
-// past every lease bound extends it: the length follows the
-// attempt faults, so the tests that pin the rest of the schedule compare
-// it unextended.
+// past every lease bound extends it: the length follows the attempt faults,
+// so the tests that pin the rest of the schedule compare it unextended.
 func unextended(tr Trial) Trial {
 	tr.Polls = tr.HealAt + settlePolls(tr.CooldownSec)
 	return tr
 }
 
-// An exemption of TwoWritersAtGrant is ordered
-// by event sequence against the grant, on the model's own records. alpha's
-// demotion is published (the operator's demotingMsg line) and beta is
-// granted writes while alpha is still writable from the operator's own
-// grant. An external read_only=0 on alpha later in the grant's own poll
-// (rogueAtYield) excused it when the exemption read the poll's events
-// after the fact; it must not, whether alpha was writable already (the
-// write begins no writable period) or was fenced and lifted again after
-// the grant. A lift between the demotion and the grant still excuses it.
+// An exemption of TwoWritersAtGrant is ordered by event sequence against
+// the grant, on the model's own records. alpha's demotion is published (the
+// operator's demotingMsg line) and beta is granted writes while alpha is
+// still writable from the operator's own grant. An external read_only=0 on
+// alpha later in the grant's own poll (rogueAtYield) excused it when the
+// exemption read the poll's events after the fact; it must not, whether
+// alpha was writable already (the write begins no writable period) or was
+// fenced and lifted again after the grant. A lift between the demotion and
+// the grant still excuses it.
 func TestCheckGrant_SamePollExternalWriteAfterTheGrant(t *testing.T) {
 	ctx := context.Background()
 	demote := func(r *trialRunner, p int) {
@@ -938,12 +937,12 @@ func TestCheckGrant_SamePollExternalWriteAfterTheGrant(t *testing.T) {
 	}
 }
 
-// A held clear's cut holds link causes of its
-// own. An ordinary partition that heals while the isolation stands does
-// not reconnect the site, and the isolation's end does not heal an
-// ordinary partition that still stands, on the operator link, on both
-// directions of a pair link and on a one-way cut; the sidecar cuts stand
-// apart from a ghost's sidecar cut; heal-all ends them all.
+// A held clear's cut holds link causes of its own. An ordinary partition
+// that heals while the isolation stands does not reconnect the site, and
+// the isolation's end does not heal an ordinary partition that still
+// stands, on the operator link, on both directions of a pair link and on a
+// one-way cut; the sidecar cuts stand apart from a ghost's sidecar cut;
+// heal-all ends them all.
 func TestIsolation_HoldsLinkCausesOfItsOwn(t *testing.T) {
 	setup := func(t *testing.T, cut HoldCut) *trialRunner {
 		r := handRunner(t, false)

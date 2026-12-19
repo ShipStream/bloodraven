@@ -10,10 +10,10 @@ import (
 
 // TestAttemptDivergedInTruth pins the harness's own check behind the
 // NonConvergence exemption of a candidate the operator holds for a reclone:
-// the operator's verdict excuses the site only when the
-// model agrees that a restart on older data, after the attempt's marker was
-// sent, left the candidate without the attempt's watermark. A resolution
-// that wrongly called an intact candidate diverged is judged.
+// the operator's verdict excuses the site only when the model agrees that a
+// restart on older data, after the attempt's marker was sent, left the
+// candidate without the attempt's watermark. A resolution that wrongly
+// called an intact candidate diverged is judged.
 func TestAttemptDivergedInTruth(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)

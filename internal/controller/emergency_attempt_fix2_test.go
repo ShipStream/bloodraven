@@ -216,10 +216,10 @@ func TestGuardProvenPassed(t *testing.T) {
 	}
 }
 
-// With the markers unreadable, the poll-driven
-// split-brain retry fences nobody on consecutive unchanged polls, whatever
-// the failover record names; once the store reads again, the resolution
-// records the marker's candidate as the authority.
+// With the markers unreadable, the poll-driven split-brain retry fences
+// nobody on consecutive unchanged polls, whatever the failover record
+// names; once the store reads again, the resolution records the marker's
+// candidate as the authority.
 func TestEmergencyAttemptFix2_SplitBrainRetryHeldByUnreadMarkers(t *testing.T) {
 	f := newEatFixture(t)
 	ctx := context.Background()
@@ -270,10 +270,9 @@ func TestEmergencyAttemptFix2_SplitBrainRetryHeldByUnreadMarkers(t *testing.T) {
 	}
 }
 
-// An older attempt that landed is not recorded
-// while a newer attempt made against the same record is unresolved, in
-// this process and in the next one; once the newer one is proven not
-// landed, the older one is recorded.
+// An older attempt that landed is not recorded while a newer attempt made
+// against the same record is unresolved, in this process and in the next
+// one; once the newer one is proven not landed, the older one is recorded.
 func TestEmergencyAttemptFix2_OlderLandedWaitsForNewerUnresolved(t *testing.T) {
 	f := newEatFixture(t)
 	ctx := context.Background()
@@ -346,11 +345,11 @@ func TestEmergencyAttemptFix2_OlderLandedWaitsForNewerUnresolved(t *testing.T) {
 	}
 }
 
-// An attempt proven not landed is retired in a store
-// before it releases anything; a marker whose removal failed is then never
-// resolved again from GTIDs, so replication into the candidate after the
-// release cannot turn it into a promotion in the next process. With no
-// store accepting the retired marker, nothing is released.
+// An attempt proven not landed is retired in a store before it releases
+// anything; a marker whose removal failed is then never resolved again from
+// GTIDs, so replication into the candidate after the release cannot turn it
+// into a promotion in the next process. With no store accepting the retired
+// marker, nothing is released.
 func TestEmergencyAttemptFix2_RetiredBeforeRelease(t *testing.T) {
 	ctx := context.Background()
 	f := newEatFixture(t)

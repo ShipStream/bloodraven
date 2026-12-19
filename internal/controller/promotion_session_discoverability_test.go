@@ -219,11 +219,11 @@ func TestPromotionSessionProbeGauge(t *testing.T) {
 	}
 }
 
-// A definite refusal makes the picker pass the site
-// over for an eligible candidate whose set contains its own, never for a
-// candidate that lacks one of its transactions, a divergent one (the
-// refused candidate being clean) or another refused one; a failed read of
-// the tag changes no selection; a probe that answers discoverable ends it.
+// A definite refusal makes the picker pass the site over for an eligible
+// candidate whose set contains its own, never for a candidate that lacks
+// one of its transactions, a divergent one (the refused candidate being
+// clean) or another refused one; a failed read of the tag changes no
+// selection; a probe that answers discoverable ends it.
 func TestPickFreshestCandidate_PassesOverAnUndiscoverableRefusal(t *testing.T) {
 	const set = pickerUUID + ":1-100"
 	for _, tc := range []struct {

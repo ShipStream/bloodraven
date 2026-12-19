@@ -13,16 +13,16 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// During a cold TokenReview outage the primary's sidecar sends
-// unaccepted protocol 3 reports from its own IP (unverifiedModern), then
-// its node is lost while the API still lists the pod Running. The
-// operator heard the pod over SQL after its last report, so the pod is
-// still heard in the window when that report ages out of it. Its modern
-// capability was established for this pod incarnation: silence must not
-// turn it into evidence of a legacy sidecar, which would put a modern
-// group on the unproven legacy path in the very fault unverifiedModern
-// exists to tell apart from a legacy sidecar. A pod
-// of another incarnation under the name gets nothing from it.
+// During a cold TokenReview outage the primary's sidecar sends unaccepted
+// protocol 3 reports from its own IP (unverifiedModern), then its node is
+// lost while the API still lists the pod Running. The operator heard the
+// pod over SQL after its last report, so the pod is still heard in the
+// window when that report ages out of it. Its modern capability was
+// established for this pod incarnation: silence must not turn it into
+// evidence of a legacy sidecar, which would put a modern group on the
+// unproven legacy path in the very fault unverifiedModern exists to tell
+// apart from a legacy sidecar. A pod of another incarnation under the name
+// gets nothing from it.
 func TestSidecarTimingCeiling_SilentModernPodStaysModern(t *testing.T) {
 	for _, tc := range []struct {
 		name string

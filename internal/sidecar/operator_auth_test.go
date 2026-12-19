@@ -70,8 +70,8 @@ func (r *authRig) last(t *testing.T, path string) string {
 	return h[len(h)-1]
 }
 
-// The aux token goes to the operator only, read from the file
-// on every request; a missing or oversized file sends none.
+// The aux token goes to the operator only, read from the file on every
+// request; a missing or oversized file sends none.
 func TestOperatorClient_TokenOnlyToTheOperator(t *testing.T) {
 	r := newAuthRig(t)
 	if err := os.WriteFile(r.tokenFile, []byte("token-one\n"), 0o600); err != nil {
@@ -154,9 +154,9 @@ func TestOperatorClient_NoRedirects(t *testing.T) {
 	}
 }
 
-// An unaccepted answer renews the lease only when it names this site
-// and this pod; an older operator's answer (protocol 2, no acceptance
-// field) keeps the old rules.
+// An unaccepted answer renews the lease only when it names this site and
+// this pod; an older operator's answer (protocol 2, no acceptance field)
+// keeps the old rules.
 func TestLease_UnacceptedAnswerRenewsOnlyWhenItNamesThisPod(t *testing.T) {
 	unaccepted := func(site, pod string) *ActiveSiteAnswer {
 		return &ActiveSiteAnswer{ActiveSite: site, ActivePod: pod, Protocol: FenceProtocol, RejectReason: RejectUnverifiable}
@@ -219,8 +219,8 @@ func TestLease_UnaccountedRelayRenewsOnlyTheNamedPod(t *testing.T) {
 	}
 }
 
-// Neither safety net clears a fence on an unaccepted answer, even one
-// that names this site and this pod.
+// Neither safety net clears a fence on an unaccepted answer, even one that
+// names this site and this pod.
 func TestSafetyNet_DoesNotClearOnAnUnacceptedAnswer(t *testing.T) {
 	answer := ActiveSiteAnswer{ActiveSite: "iad", ActivePod: testPod, Protocol: FenceProtocol, RejectReason: RejectNoToken}
 	t.Run("startup", func(t *testing.T) {

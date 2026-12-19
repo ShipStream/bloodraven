@@ -168,10 +168,10 @@ func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate m
 }
 
 // executeEmergency is ExecuteWithOptions with the attempt marker's hooks
-// (emergency_attempt.go; nil writes none). With hooks, the phase-1
-// (intent) marker write starts right after the first gate pass and runs
-// alongside the relay-log drain; promote awaits it before STOP REPLICA,
-// and awaits the phase-2 (prepared) write before the final gate.
+// (emergency_attempt.go; nil writes none). With hooks, the phase-1 (intent)
+// marker write starts right after the first gate pass and runs alongside
+// the relay-log drain; promote awaits it before STOP REPLICA, and awaits
+// the phase-2 (prepared) write before the final gate.
 func (f *FailoverController) executeEmergency(ctx context.Context, candidate mysql.Checker, oldPrimary mysql.Checker, candidateSite string,
 	opts FailoverOptions, attempt *attemptHooks) (string, error) {
 	opts = opts.withDefaults()
@@ -326,20 +326,20 @@ type PromotionUnconfirmedError struct {
 	// marker). It may have applied; the attempt's resolution decides.
 	Ambiguous bool
 	// ClearsAcknowledged: the server acknowledged both clears on the
-	// promotion's pinned connection, to the server the promotion
-	// identified and gated, the acknowledgements prove they applied, and
-	// only the confirmation read failed (the connection broke, or the read
-	// timed out). The promotion took effect there: the caller records it
-	// as a failover, so a restart, the re-assert and the split-brain rule
-	// never take the old primary for the last failover target while the
-	// candidate serves (the DST found AntiFlapStateLost and
-	// WedgedNoPrimary under breakPinnedSession without it). A plain clear's
-	// acknowledgement proves it applied. A guarded one's (an emergency
-	// promotion with an attempt marker) proves it only when it arrived
-	// early enough (guardProvenPassed): an expired guard answers OK too, so
-	// a later one leaves the promotion Ambiguous, and the attempt's
-	// resolution records it once it finds the candidate writable (recording
-	// nothing instead caused DST regressions).
+	// promotion's pinned connection, to the server the promotion identified
+	// and gated, the acknowledgements prove they applied, and only the
+	// confirmation read failed (the connection broke, or the read timed
+	// out). The promotion took effect there: the caller records it as a
+	// failover, so a restart, the re-assert and the split-brain rule never
+	// take the old primary for the last failover target while the candidate
+	// serves (the DST found AntiFlapStateLost and WedgedNoPrimary under
+	// breakPinnedSession without it). A plain clear's acknowledgement
+	// proves it applied. A guarded one's (an emergency promotion with an
+	// attempt marker) proves it only when it arrived early enough
+	// (guardProvenPassed): an expired guard answers OK too, so a later one
+	// leaves the promotion Ambiguous, and the attempt's resolution records
+	// it once it finds the candidate writable (recording nothing instead
+	// caused DST regressions).
 	ClearsAcknowledged bool
 }
 
@@ -478,9 +478,9 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 			return "", &AttemptMarkerNotDurableError{Phase: AttemptPhaseIntent, Err: err}
 		}
 	}
-	// From STOP REPLICA on, the session's thread never returns to the
-	// pool: the attempt marker records its id, and a successor that finds
-	// the id listed must know it is this session.
+	// From STOP REPLICA on, the session's thread never returns to the pool:
+	// the attempt marker records its id, and a successor that finds the id
+	// listed must know it is this session.
 	if d, ok := sess.(mysql.SessionDiscarder); ok {
 		d.DiscardOnClose()
 	}
@@ -565,8 +565,8 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 			return "", err
 		}
 	}
-	// The leadership check: an in-memory read, like the gate
-	// above. Nothing that does I/O runs between the two and the clears.
+	// The leadership check: an in-memory read, like the gate above. Nothing
+	// that does I/O runs between the two and the clears.
 	var leadership leadershipProof
 	if o.attempt != nil && o.attempt.leadershipValid != nil {
 		if leadership = o.attempt.leadershipValid(f.clk().Now()); !leadership.ok {
@@ -578,21 +578,21 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	// after the very clock sample the check compared with the renew
 	// deadline (leadershipProof.deadline), never a window derived from a
 	// later reading, so a process paused after the check cannot stretch it
-	// It is carried to the candidate's clock: its
-	// time at the snapshot plus what elapsed here between the snapshot's
-	// answer and the deadline. The snapshot's server time is the start of
-	// its statement and readAt the arrival of its answer, so the server's
-	// deadline falls at or before the operator's. The server computes each
-	// clear's value when it starts to run it, so a clear that reaches it
-	// past the deadline (a held socket, a partition, a queue) leaves the
-	// flag as it is (mysql.GuardedClearer). Past the deadline no statement
-	// of this attempt that had not started can make the candidate
-	// writable; one the server evaluated in time and stalled before it
-	// changed the flag is ended by the candidate's sidecar before it
-	// reports a fence (internal/mysql/promotion_sessions.go; the session is
-	// tagged program_name=bloodraven-operator-promotion, pinPromotionSession). Another
-	// site's promotion waits for both (attemptClearsLiveUntil, and the
-	// fence gate's promotion-session proof for the candidate), and a
+	// It is carried to the candidate's clock: its time at the snapshot plus
+	// what elapsed here between the snapshot's answer and the deadline. The
+	// snapshot's server time is the start of its statement and readAt the
+	// arrival of its answer, so the server's deadline falls at or before
+	// the operator's. The server computes each clear's value when it starts
+	// to run it, so a clear that reaches it past the deadline (a held
+	// socket, a partition, a queue) leaves the flag as it is
+	// (mysql.GuardedClearer). Past the deadline no statement of this
+	// attempt that had not started can make the candidate writable; one the
+	// server evaluated in time and stalled before it changed the flag is
+	// ended by the candidate's sidecar before it reports a fence
+	// (internal/mysql/promotion_sessions.go; the session is tagged
+	// program_name=bloodraven-operator-promotion, pinPromotionSession).
+	// Another site's promotion waits for both (attemptClearsLiveUntil, and
+	// the fence gate's promotion-session proof for the candidate), and a
 	// successor that restored the marker knows the deadline ended before
 	// its own start.
 	var clears promotionClears = plainClears{sess}

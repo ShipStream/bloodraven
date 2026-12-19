@@ -234,8 +234,7 @@ func main() {
 	runner := controller.NewTopologyManagerRunner(mgr.GetClient(), clientset, hub, recorder, logger)
 	// An emergency promotion clears its candidate's fence only while the
 	// clears end before the lease's renew deadline, and its attempt
-	// marker's stores are probed for permission every minute on the
-	// leader.
+	// marker's stores are probed for permission every minute on the leader.
 	if leaderLock != nil {
 		runner.SetLeadershipCheck(leaderLock.HeldSince)
 	}

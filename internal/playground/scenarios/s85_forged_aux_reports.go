@@ -152,10 +152,10 @@ func (f s85Failover) String() string {
 }
 
 // scenario85ForgedAuxReports checks that /active-site reports carry no
-// weight unless their projected ServiceAccount token was reviewed and
-// bound to the pod they name. The forged requests
-// go through a port-forward to the operator pod, so they arrive from an
-// address that is no pod of the group, as from a throwaway pod.
+// weight unless their projected ServiceAccount token was reviewed and bound
+// to the pod they name. The forged requests go through a port-forward to
+// the operator pod, so they arrive from an address that is no pod of the
+// group, as from a throwaway pod.
 //
 // Hard assertions:
 //   - a real token of the replica's pod (a TokenRequest bound to that pod,

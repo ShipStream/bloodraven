@@ -96,9 +96,8 @@ func TestAuxGate_UnacceptedReportRecordsNothing(t *testing.T) {
 	}
 }
 
-// Evidence is stamped with the request's arrival, so a slow
-// TokenReview never makes it look fresher; an arrival in the future is
-// now.
+// Evidence is stamped with the request's arrival, so a slow TokenReview
+// never makes it look fresher; an arrival in the future is now.
 func TestAuxGate_ArrivalStampsEvidence(t *testing.T) {
 	tm, _, _, clk := newGateTopologyManager(t)
 	pollN(tm, 2)
@@ -113,9 +112,9 @@ func TestAuxGate_ArrivalStampsEvidence(t *testing.T) {
 	}
 }
 
-// An unaccepted protocol 3 report marks its pod unverifiedModern
-// only when it came from an IP of the pod it names; from any other address
-// it is recorded nowhere. Its rejection is kept for the signals.
+// An unaccepted protocol 3 report marks its pod unverifiedModern only when
+// it came from an IP of the pod it names; from any other address it is
+// recorded nowhere. Its rejection is kept for the signals.
 func TestAuxGate_UnverifiedModernOnlyFromTheClaimedPodsIP(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -184,9 +183,9 @@ func TestAuxGate_LegacyCadence(t *testing.T) {
 	}
 }
 
-// When nearly every accepted request comes from an address that is
-// not an IP of its token's pod (SNAT, a mesh), the pod-IP signal is
-// unavailable; in-process answers, which have no address, do not count.
+// When nearly every accepted request comes from an address that is not an
+// IP of its token's pod (SNAT, a mesh), the pod-IP signal is unavailable;
+// in-process answers, which have no address, do not count.
 func TestAuxGate_RemoteMatchWindow(t *testing.T) {
 	tm, _, _, clk := newGateTopologyManager(t)
 	pollN(tm, 2)
@@ -221,9 +220,9 @@ func TestAuxGate_RemoteMatchWindow(t *testing.T) {
 	if tm.FenceGateView().PodIPSignalAvailable {
 		t.Fatal("available with 31 of 33 requests mismatched")
 	}
-	// An authentication fault stops accepted requests; the
-	// samples age out but the network path has not changed, so the
-	// established posture stands.
+	// An authentication fault stops accepted requests; the samples age out
+	// but the network path has not changed, so the established posture
+	// stands.
 	clk.Advance(remoteMatchBuckets*remoteMatchBucket + time.Minute)
 	if tm.FenceGateView().PodIPSignalAvailable {
 		t.Fatal("available again once the samples aged out, with no accepted request since")
@@ -241,8 +240,8 @@ func TestAuxGate_RemoteMatchWindow(t *testing.T) {
 	}
 }
 
-// The reconciler's legacy evidence holds the gate on the legacy path
-// in memory until the group settles, although no status write lands; the
+// The reconciler's legacy evidence holds the gate on the legacy path in
+// memory until the group settles, although no status write lands; the
 // legacy path still takes a full pod proof early, labelled.
 func TestAuxGate_LegacyEvidenceLatchesUntilSettled(t *testing.T) {
 	tm, _, _, _ := newGateTopologyManager(t)

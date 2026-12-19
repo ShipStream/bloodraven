@@ -285,12 +285,11 @@ func (a ActiveSiteAnswer) ReportAccepted() bool {
 	return a.Accepted || a.Protocol < FenceProtocolPodEvidence
 }
 
-// Authentication of sidecar reports on /active-site.
-// Each sidecar container mounts a projected ServiceAccount token of
-// audience AuxAudience and sends it as a bearer token on every request to
-// the operator, never to a peer. The operator reviews it (TokenReview),
-// binds it to the pod the report names, and records only an accepted
-// report as fence evidence.
+// Authentication of sidecar reports on /active-site. Each sidecar container
+// mounts a projected ServiceAccount token of audience AuxAudience and sends
+// it as a bearer token on every request to the operator, never to a peer.
+// The operator reviews it (TokenReview), binds it to the pod the report
+// names, and records only an accepted report as fence evidence.
 const (
 	// AuxAudience is the audience of the projected token.
 	AuxAudience = "bloodraven-aux"

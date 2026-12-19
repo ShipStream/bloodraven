@@ -24,14 +24,13 @@ const (
 	s74AuxAuthReadyMetric        = "bloodraven_aux_auth_ready"
 )
 
-// s74VerifyAuthenticatedSettle checks that rolling every pod is not
-// enough, the new sidecars must also authenticate. It waits until every
-// upgraded group's timing record has settled with legacyPossible false,
-// its fence gate's pod proof is armed with no legacy sidecar possible, no
-// pod of it is unauthenticated, and the operator's authentication probe
-// passes. An upgrade whose sidecars never authenticate would leave
-// legacyPossible set and every emergency failover on the unproven legacy
-// path, and fails here.
+// s74VerifyAuthenticatedSettle checks that rolling every pod is not enough,
+// the new sidecars must also authenticate. It waits until every upgraded
+// group's timing record has settled with legacyPossible false, its fence
+// gate's pod proof is armed with no legacy sidecar possible, no pod of it
+// is unauthenticated, and the operator's authentication probe passes. An
+// upgrade whose sidecars never authenticate would leave legacyPossible set
+// and every emergency failover on the unproven legacy path, and fails here.
 func s74VerifyAuthenticatedSettle(ctx context.Context, env *runner.Env, run *s74Run) error {
 	if env.Metrics == nil {
 		return fmt.Errorf("authenticated settle: no operator metrics scraper")

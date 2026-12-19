@@ -45,11 +45,10 @@ const (
 	probeCallTimeout = 5 * time.Second
 	// slowRoundsToFail is how many consecutive rounds must find the canary
 	// slow before the probe reports authentication unavailable: one
-	// TokenReview over the deadline (an etcd compaction, a busy
-	// API server) is a blip that fails no sidecar's cached token, and must
-	// not raise an ERROR and a Warning on every group. A round that fails
-	// outright (permission, a review error or rejection) still reports at
-	// once.
+	// TokenReview over the deadline (an etcd compaction, a busy API server)
+	// is a blip that fails no sidecar's cached token, and must not raise an
+	// ERROR and a Warning on every group. A round that fails outright
+	// (permission, a review error or rejection) still reports at once.
 	slowRoundsToFail = 2
 	// probeEventInterval rate-limits the Warning Event per group while
 	// the failure lasts.

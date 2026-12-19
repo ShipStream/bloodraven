@@ -8,10 +8,9 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// Authenticated sidecar reports. The operator's
-// handler authenticates each /active-site report (internal/auxauth) and
-// passes the gate an AuxRequest; the simulation stands in for the
-// verifier:
+// Authenticated sidecar reports. The operator's handler authenticates each
+// /active-site report (internal/auxauth) and passes the gate an AuxRequest;
+// the simulation stands in for the verifier:
 //
 //   - A simulated sidecar's report is accepted: its pod's token is valid
 //     and bound to it. The verifier caches the reviewed identity

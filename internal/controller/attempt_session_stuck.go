@@ -18,23 +18,22 @@ import (
 // before its deadline and then stalled on (a global lock, a long metadata
 // lock wait) keeps the session listed after the KILL: MySQL installs every
 // value it evaluated before it ends the thread. The attempt then stays
-// unresolved, and its candidate a possible writer, for as long as the
-// stall lasts. Nothing else ends it: the candidate's sidecar is in
-// contact with the operator and not demoted, so it starts no fence
-// episode. In a group of two sites no failover elsewhere can be made (the
-// old primary is down, the candidate the only other site), so the group
-// has no primary until the server finishes the stall on its own, which a
-// wedged server may never do. With three sites or more a failover to
-// another site can be decided once the cooldown passes: it demotes the
-// candidate first (old_primary_set.go), and its fence gate proves the
-// candidate fenced only by a pod proof while this state stands (the
-// sessions ended by its sidecar under that demotion, or mysqld stopped;
-// attemptSessionsEndedByLocked): every time bound (the
-// lease, no pod heard, the legacy deadline) assumes a sidecar that ends
-// the session, and the operator has just read the session alive. A
-// candidate whose sidecar does not run (crash looping, cut off) therefore
-// holds that failover until the sidecar runs again, the stall ends, or a
-// restart of mysqld ends the session.
+// unresolved, and its candidate a possible writer, for as long as the stall
+// lasts. Nothing else ends it: the candidate's sidecar is in contact with
+// the operator and not demoted, so it starts no fence episode. In a group
+// of two sites no failover elsewhere can be made (the old primary is down,
+// the candidate the only other site), so the group has no primary until the
+// server finishes the stall on its own, which a wedged server may never do.
+// With three sites or more a failover to another site can be decided once
+// the cooldown passes: it demotes the candidate first (old_primary_set.go),
+// and its fence gate proves the candidate fenced only by a pod proof while
+// this state stands (the sessions ended by its sidecar under that demotion,
+// or mysqld stopped; attemptSessionsEndedByLocked): every time bound (the
+// lease, no pod heard, the legacy deadline) assumes a sidecar that ends the
+// session, and the operator has just read the session alive. A candidate
+// whose sidecar does not run (crash looping, cut off) therefore holds that
+// failover until the sidecar runs again, the stall ends, or a restart of
+// mysqld ends the session.
 //
 // So once the session has stayed listed after a KILL for longer than a
 // sidecar would wait for it before killing mysqld (attemptSessionStuckBound),
@@ -52,15 +51,15 @@ import (
 // remains a possible writer until the resolution proves an outcome. The
 // demotion only adds the sidecar's episode. It ends (settleAttemptHolds)
 // once a resolution reads the candidate with the session gone (a new boot,
-// or the stall ended), or the attempt is no longer tracked or has ended;
-// a resolution that cannot read the candidate (its restart) keeps it. A
+// or the stall ended), or the attempt is no longer tracked or has ended; a
+// resolution that cannot read the candidate (its restart) keeps it. A
 // failover that promotes the candidate later withdraws it as any hold, and
 // one elsewhere takes its token. Another site the polls observe as the
 // unique writable primary does not end it (holdsLocked): the observation
-// says nothing of the session, and the
-// candidate's sidecar may already stand in a mismatch episode from before
-// the session opened, which ends nothing again; only a demotion it has not
-// learned yet starts the episode that does.
+// says nothing of the session, and the candidate's sidecar may already
+// stand in a mismatch episode from before the session opened, which ends
+// nothing again; only a demotion it has not learned yet starts the episode
+// that does.
 //
 // Cost: a mysqld restart of a candidate whose server is wedged on a lock,
 // the case where waiting may never end. A session that clears its stall
@@ -123,13 +122,12 @@ func (tm *TopologyManager) noteAttemptSessionListed(t *trackedAttempt, a Emergen
 	}
 }
 
-// renewStuckSessionEvidence applies noteAttemptSessionListed's bound to
-// an unresolved attempt whose session a resolution found listed after its
-// KILL and none since proved ended, after a resolution that learned
-// nothing new of it (the candidate unreachable, a listing that failed):
-// the evidence stands, so it ages into the demotion as if read again.
-// Calling it after a resolution that noted the
-// session listed changes nothing.
+// renewStuckSessionEvidence applies noteAttemptSessionListed's bound to an
+// unresolved attempt whose session a resolution found listed after its KILL
+// and none since proved ended, after a resolution that learned nothing new
+// of it (the candidate unreachable, a listing that failed): the evidence
+// stands, so it ages into the demotion as if read again. Calling it after a
+// resolution that noted the session listed changes nothing.
 func (tm *TopologyManager) renewStuckSessionEvidence(t *trackedAttempt) {
 	if !t.possibleWriter() {
 		return
@@ -142,11 +140,11 @@ func (tm *TopologyManager) renewStuckSessionEvidence(t *trackedAttempt) {
 	}
 }
 
-// noteAttemptSessionGone records a resolution that proved a's session
-// ended (a listing that succeeded without it, or a new boot): the
-// demotion, if any, is no longer needed (settleAttemptHolds ends it). A
-// resolution that could not reach the candidate or whose listing failed
-// proves nothing and keeps the listed state.
+// noteAttemptSessionGone records a resolution that proved a's session ended
+// (a listing that succeeded without it, or a new boot): the demotion, if
+// any, is no longer needed (settleAttemptHolds ends it). A resolution that
+// could not reach the candidate or whose listing failed proves nothing and
+// keeps the listed state.
 func (tm *TopologyManager) noteAttemptSessionGone(t *trackedAttempt) {
 	t.mu.Lock()
 	t.sessionListedSince = time.Time{}
@@ -203,18 +201,18 @@ func (tm *TopologyManager) settleAttemptHolds() {
 	}
 }
 
-// attemptSessionsListed returns, by candidate site, whether a resolution
-// of an attempt whose outcome is unproven found the attempt's session
-// still listed after its KILL (or listed, with a listing after the KILL
-// failing), on the boot the attempt ran on, and no resolution since proved
-// it ended (sessionListedSince), nil when none did. A resolution that
-// cannot reach the candidate, or whose listing fails, keeps it.
-// The fence gate proves such a candidate only by a pod proof
-// (attemptSessionsEndedByLocked): the operator's own evidence says a
-// clear the server evaluated in time may still install, whatever time
-// has passed, and whether or not the candidate's sidecar runs to end it.
-// The state is this process's: a new leader
-// learns it from its own first resolution that reaches the candidate.
+// attemptSessionsListed returns, by candidate site, whether a resolution of
+// an attempt whose outcome is unproven found the attempt's session still
+// listed after its KILL (or listed, with a listing after the KILL failing),
+// on the boot the attempt ran on, and no resolution since proved it ended
+// (sessionListedSince), nil when none did. A resolution that cannot reach
+// the candidate, or whose listing fails, keeps it. The fence gate proves
+// such a candidate only by a pod proof (attemptSessionsEndedByLocked): the
+// operator's own evidence says a clear the server evaluated in time may
+// still install, whatever time has passed, and whether or not the
+// candidate's sidecar runs to end it. The state is this process's: a new
+// leader learns it from its own first resolution that reaches the
+// candidate.
 func (tm *TopologyManager) attemptSessionsListed() map[string]bool {
 	var out map[string]bool
 	for _, t := range tm.trackedAttempts() {

@@ -12,9 +12,8 @@ import (
 )
 
 // operatorClient is the only HTTP client that talks to the operator's
-// /active-site endpoint. It is separate from the
-// client the monitor uses for its peers so the sidecar's aux token goes to
-// the operator only:
+// /active-site endpoint. It is separate from the client the monitor uses
+// for its peers so the sidecar's aux token goes to the operator only:
 //
 //   - it attaches the projected ServiceAccount token (AuxTokenFileEnv) as a
 //     bearer token on each request, read from the file every time, so a

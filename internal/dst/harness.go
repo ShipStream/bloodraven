@@ -47,8 +47,7 @@ type TrialResult struct {
 	// FenceWakes counts the fence-gate wakes that ran a decision
 	// (TopologyManager.ServeFenceWakeForSim).
 	FenceWakes int
-	// ForgedReports counts the attacker's forged reports
-	// (OpForgeReports).
+	// ForgedReports counts the attacker's forged reports (OpForgeReports).
 	ForgedReports int
 	Events        []Event // populated only in capture mode
 	// Grants are the write grants that landed, with the truth at each
@@ -274,8 +273,8 @@ type trialRunner struct {
 	// watch is the trial's progress for its stall guard (stall_guard.go).
 	watch *trialWatch
 
-	// aux is the operator's verifier of sidecar reports, its outage
-	// and the forging attacker (aux_auth.go).
+	// aux is the operator's verifier of sidecar reports, its outage and the
+	// forging attacker (aux_auth.go).
 	aux auxState
 	// attempts is the emergency promotion attempt markers' two stores and
 	// their invariants' state (emergency_attempt.go).
@@ -1023,11 +1022,11 @@ func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
 	if r.lastPromotionAt.IsZero() || !r.rehydrated.LastFailover.Before(r.lastPromotionAt.Truncate(time.Second)) {
 		return
 	}
-	// A promotion whose prepared attempt marker is durable is
-	// not lost: the new process's first poll resolves and records it, and
-	// its cooldown counts from the attempt meanwhile. Only a marker of
-	// that promotion (or a later one) to that site counts: an earlier
-	// attempt's marker records an older failover.
+	// A promotion whose prepared attempt marker is durable is not lost: the
+	// new process's first poll resolves and records it, and its cooldown
+	// counts from the attempt meanwhile. Only a marker of that promotion
+	// (or a later one) to that site counts: an earlier attempt's marker
+	// records an older failover.
 	if r.attempts != nil && r.lastPromotionTarget != "" && r.attempts.preparedSince(r.lastPromotionTarget, r.lastPromotionAt) {
 		return
 	}

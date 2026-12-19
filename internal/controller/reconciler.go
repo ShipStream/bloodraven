@@ -72,18 +72,18 @@ const (
 	// runs as mysqld's user in every group, so the sidecar can kill a hung
 	// mysqld it must fence (issue #318).
 	//
-	// v10: the sidecar container mounts a projected ServiceAccount token
-	// of audience bloodraven-aux (auxTokenVolume), which authenticates its
-	// /active-site reports to the operator. A pod without it cannot send
-	// an accepted report and counts as a possible legacy sidecar
-	// (legacyEvidence clause a), so every group rolls once, pinned
-	// sidecar images included. The same render labels every pod with its
-	// group's metadata.uid (v1beta1.FailoverGroupUIDLabel): the report
-	// verifier binds a token only to a pod of the incarnation it answers
-	// for, so a pod of a group deleted and recreated under the same name
-	// never proves for the new one while it terminates. Both
-	// arrive in one render, so a pod that mounts the token carries the
-	// label, and the release rolls each group once for both.
+	// v10: the sidecar container mounts a projected ServiceAccount token of
+	// audience bloodraven-aux (auxTokenVolume), which authenticates its
+	// /active-site reports to the operator. A pod without it cannot send an
+	// accepted report and counts as a possible legacy sidecar
+	// (legacyEvidence clause a), so every group rolls once, pinned sidecar
+	// images included. The same render labels every pod with its group's
+	// metadata.uid (v1beta1.FailoverGroupUIDLabel): the report verifier
+	// binds a token only to a pod of the incarnation it answers for, so a
+	// pod of a group deleted and recreated under the same name never proves
+	// for the new one while it terminates. Both arrive in one render, so a
+	// pod that mounts the token carries the label, and the release rolls
+	// each group once for both.
 	deploymentPodRenderVersion = "deployment-pod-render-v10-sidecar-aux-token-group-uid"
 
 	// sidecarLivenessPath is the sidecar's liveness probe target. It must

@@ -100,9 +100,9 @@ func verifyPromotionSessionDiscoverable(ctx context.Context, sess mysql.Session,
 // forced. The Warning Event is rate-limited. A definite refusal (the
 // server's answer, not a failed read) is remembered on the site, so the
 // retry selects another candidate that holds every transaction the refused
-// one holds, when there is one: otherwise every
-// poll would select the same candidate and be refused again, and the group
-// would stay without a writer beside an equally current replica.
+// one holds, when there is one: otherwise every poll would select the same
+// candidate and be refused again, and the group would stay without a writer
+// beside an equally current replica.
 func (tm *TopologyManager) refusePromotionSessionUndiscoverable(run *emergencyAttemptRun, e *PromotionSessionUndiscoverableError) {
 	errText := ""
 	if e.Err != nil {

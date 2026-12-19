@@ -27,12 +27,12 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// Authenticated /active-site reports: the
-// fence gate counts only reports whose projected ServiceAccount token the
-// operator reviewed and bound to the pod the report names. These tests put
-// the real auxauth.Verifier, with a fake TokenReview API and a fake pod
-// informer, in front of the real TopologyManager, the way the operator's
-// /active-site handler (cmd/bloodraven/active_site.go) does.
+// Authenticated /active-site reports: the fence gate counts only reports
+// whose projected ServiceAccount token the operator reviewed and bound to
+// the pod the report names. These tests put the real auxauth.Verifier, with
+// a fake TokenReview API and a fake pod informer, in front of the real
+// TopologyManager, the way the operator's /active-site handler
+// (cmd/bloodraven/active_site.go) does.
 
 const (
 	authNS = "shop"
@@ -494,16 +494,16 @@ func TestFenceGateAuth_OutageWithAWarmCacheKeepsTheFastPath(t *testing.T) {
 	})
 }
 
-// A group-wide TokenReview fault with cold caches: the gate
-// has no accepted report, so every emergency failover waits, with a reason
-// naming the missing accepted report, and never takes the legacy path (the
-// rejected reports come from their pods' own IPs: unverifiedModern). Once
-// reviews succeed again the next report proves and the failover promotes
-// within a poll.
+// A group-wide TokenReview fault with cold caches: the gate has no accepted
+// report, so every emergency failover waits, with a reason naming the
+// missing accepted report, and never takes the legacy path (the rejected
+// reports come from their pods' own IPs: unverifiedModern). Once reviews
+// succeed again the next report proves and the failover promotes within a
+// poll.
 //
 // The operator's own SQL fence never skips the gate, and the lease bound
-// needs an accepted witness report, so the hung-primary shape (scenario
-// 57) waits as well.
+// needs an accepted witness report, so the hung-primary shape (scenario 57)
+// waits as well.
 func TestFenceGateAuth_ColdOutageWaitsForAuthentication(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -583,8 +583,8 @@ func TestFenceGateAuth_ColdOutageWaitsForAuthentication(t *testing.T) {
 	}
 }
 
-// A group whose accepted reports arrive from addresses that are not
-// their pods' IPs (SNAT, a mesh, a proxy) loses the pod-IP signal, and its
+// A group whose accepted reports arrive from addresses that are not their
+// pods' IPs (SNAT, a mesh, a proxy) loses the pod-IP signal, and its
 // rejected reports during an outage are not unverifiedModern: the
 // reconciler's legacy evidence (c) applies to them, the labelled legacy
 // path (internal/controller TestAuxSignals_PodIPSignalUnavailable).
@@ -610,15 +610,14 @@ func TestFenceGateAuth_NonPodAddressLosesThePodIPSignal(t *testing.T) {
 	}
 }
 
-// A group behind SNAT, after an operator restart (a cold
-// gate and cold caches), under a sustained flood of made-up tokens from the
-// same address. The sidecars' requests never come from their pods' IPs, so
-// they share the shared review lane with the flood; their tokens' claims
-// name their listed pods by UID, which gives each pod its own allowance.
-// Every pod's report is accepted, so the gate knows every pod runs a
-// current sidecar, and clause (c) of the legacy evidence (a pod heard with
-// no accepted report) cannot fire: the flood alone cannot put the group on
-// the legacy path.
+// A group behind SNAT, after an operator restart (a cold gate and cold
+// caches), under a sustained flood of made-up tokens from the same address.
+// The sidecars' requests never come from their pods' IPs, so they share the
+// shared review lane with the flood; their tokens' claims name their listed
+// pods by UID, which gives each pod its own allowance. Every pod's report
+// is accepted, so the gate knows every pod runs a current sidecar, and
+// clause (c) of the legacy evidence (a pod heard with no accepted report)
+// cannot fire: the flood alone cannot put the group on the legacy path.
 func TestFenceGateAuth_FloodBehindSNATCannotMakeTheGroupLegacy(t *testing.T) {
 	r := newAuthRig(t, false)
 	const nat = "100.64.0.1"

@@ -54,10 +54,10 @@ func newPromoRig(t *testing.T, pm *promoMysql) *fenceRig {
 	return rig
 }
 
-// A demoted, fenced site whose server still runs a promotion
-// session that evaluated its clear in time proves its fence only after the
-// session ended and the fence was written after it, so the operator never
-// reads a fence a late clear could undo.
+// A demoted, fenced site whose server still runs a promotion session that
+// evaluated its clear in time proves its fence only after the session ended
+// and the fence was written after it, so the operator never reads a fence a
+// late clear could undo.
 func TestPromotionSessions_DemotedFenceProvenOnlyAfterTheSessionsEnded(t *testing.T) {
 	pm := &promoMysql{sessions: 1, installs: true}
 	rig := newPromoRig(t, pm)
@@ -179,16 +179,16 @@ func (r *fenceRig) watchdogFor(d time.Duration) {
 	}
 }
 
-// An emergency promotion of a replica cleared
-// super_read_only, and its read_only clear was evaluated before its
-// deadline and stalled. The replica is then cut off from the operator and
-// its peers, so its sidecar never learns a demotion, and it reads its
-// server read-only, so it writes no fence. The operator promotes another
-// site on the lease bound, which assumes only that this sidecar runs.
-// When nothing ended the stalled session, its clear made the replica
-// writable beside the new primary. Now the sidecar ends the
-// promotion sessions when its contact with the operator runs out, within
-// the fence budget of the lease, and the clear never installs.
+// An emergency promotion of a replica cleared super_read_only, and its
+// read_only clear was evaluated before its deadline and stalled. The
+// replica is then cut off from the operator and its peers, so its sidecar
+// never learns a demotion, and it reads its server read-only, so it writes
+// no fence. The operator promotes another site on the lease bound, which
+// assumes only that this sidecar runs. When nothing ended the stalled
+// session, its clear made the replica writable beside the new primary. Now
+// the sidecar ends the promotion sessions when its contact with the
+// operator runs out, within the fence budget of the lease, and the clear
+// never installs.
 func TestPromotionSessions_PartitionedReadOnlyReplicaEndsThem(t *testing.T) {
 	pm := &promoMysql{}
 	rig := newPromoRig(t, pm)

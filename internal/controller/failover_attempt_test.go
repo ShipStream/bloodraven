@@ -12,10 +12,10 @@ import (
 	"github.com/shipstream/bloodraven/internal/testutil"
 )
 
-// The emergency promotion's attempt marker hooks, at
-// the level of the promotion itself: what is awaited where, what a refusal
-// leaves behind, and that nothing runs between the final gate, the
-// leadership check and the clears.
+// The emergency promotion's attempt marker hooks, at the level of the
+// promotion itself: what is awaited where, what a refusal leaves behind,
+// and that nothing runs between the final gate, the leadership check and
+// the clears.
 
 // fatLog is an ordered record of what a promotion did.
 type fatLog struct {

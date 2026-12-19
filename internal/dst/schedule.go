@@ -569,12 +569,12 @@ func GenerateTrial(seed uint64) Trial {
 	// The sidecar's fence behind a long master key rotation.
 	ops = append(ops, sidecarRotationFaults(seed, names, warmup, faultWindow, healAt, sidecarLease)...)
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].At < ops[j].At })
-	// A clear held past every lease bound (attemptFaults)
-	// outlives heal-all by design: it is sent by heal-all at the latest and
-	// released N polls after it. The trial runs the settle after that
-	// release too, so the end state is judged with every fault healed
-	// (without it, seeds 25305, 28863, 87856 and 183041 ended with the
-	// clear still held, or released in the last poll).
+	// A clear held past every lease bound (attemptFaults) outlives heal-all
+	// by design: it is sent by heal-all at the latest and released N polls
+	// after it. The trial runs the settle after that release too, so the
+	// end state is judged with every fault healed (without it, seeds 25305,
+	// 28863, 87856 and 183041 ended with the clear still held, or released
+	// in the last poll).
 	for _, op := range ops {
 		if op.Kind == OpHoldClear && op.Down > 0 {
 			polls = max(polls, healAt+op.N+settle)

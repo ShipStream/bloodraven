@@ -222,11 +222,11 @@ func TestSidecarTimingCeiling_SilentPodDoesNotSetLegacy(t *testing.T) {
 	}
 }
 
-// Positive evidence (legacyEvidence): (c) a running pod whose sidecar
-// runs, that the gate heard over SQL but that never sent an accepted
-// protocol 3 report itself; (b) requests without a report at a sidecar's
-// cadence from a listed pod's own IP; (a) a pod whose sidecar lacks the
-// aux token projection, at once.
+// Positive evidence (legacyEvidence): (c) a running pod whose sidecar runs,
+// that the gate heard over SQL but that never sent an accepted protocol 3
+// report itself; (b) requests without a report at a sidecar's cadence from
+// a listed pod's own IP; (a) a pod whose sidecar lacks the aux token
+// projection, at once.
 func TestSidecarTimingCeiling_HeardPodWithoutReportSetsLegacy(t *testing.T) {
 	t.Run("SQL-heard pod", func(t *testing.T) {
 		f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
@@ -287,9 +287,9 @@ func TestSidecarTimingCeiling_HeardPodWithoutReportSetsLegacy(t *testing.T) {
 	})
 }
 
-// An unaccepted protocol 3 report from the IP of the pod it names
-// says the pod runs a current sidecar (unverifiedModern): it is no legacy
-// evidence, although the report proves nothing.
+// An unaccepted protocol 3 report from the IP of the pod it names says the
+// pod runs a current sidecar (unverifiedModern): it is no legacy evidence,
+// although the report proves nothing.
 func TestSidecarTimingCeiling_UnverifiedModernIsNoLegacyEvidence(t *testing.T) {
 	f := newSettleFixture(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"))
 	f.pod("dc1", "mysql-lion-dc1-a", f.hash("dc1"), 20*time.Second, "")
@@ -316,9 +316,9 @@ func TestSidecarTimingCeiling_UnverifiedModernIsNoLegacyEvidence(t *testing.T) {
 	}
 }
 
-// An /active-site request by hand (a runbook's curl) carries no weight:
-// one request, requests at a sidecar's cadence from a client that is not a
-// pod of the group, or two within a check interval set neither the durable
+// An /active-site request by hand (a runbook's curl) carries no weight: one
+// request, requests at a sidecar's cadence from a client that is not a pod
+// of the group, or two within a check interval set neither the durable
 // legacyPossible nor the gate's in-memory legacy path.
 func TestSidecarTimingCeiling_StrayReportlessRequestDoesNotSetLegacy(t *testing.T) {
 	setup := func(t *testing.T) *settleFixture {

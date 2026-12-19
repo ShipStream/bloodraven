@@ -237,8 +237,8 @@ func TestSidecarProbeArchiverDivergence(t *testing.T) {
 }
 
 // sidecar-probe.sh status summarizes /status's operatorReport: accepted,
-// not accepted with the reason and the playbook, and
-// absent as "not reported", never accepted.
+// not accepted with the reason and the playbook, and absent as "not
+// reported", never accepted.
 func TestSidecarProbeStatusOperatorReport(t *testing.T) {
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq not on PATH")

@@ -65,12 +65,12 @@ func eatAnnotationBytes(ann map[string]string) int {
 	return n
 }
 
-// The group's annotations with the prepared marker
-// are exactly at the API server's limit. The prepared marker fits; the
-// promotion's answer is lost, and a resolution proves the candidate
-// read-only at exactly the watermark. Its retirement must fit where the
-// prepared marker did: a retired copy that grew (the outcome added) would
-// be refused on every poll, and the group held until a person removed it.
+// The group's annotations with the prepared marker are exactly at the API
+// server's limit. The prepared marker fits; the promotion's answer is lost,
+// and a resolution proves the candidate read-only at exactly the watermark.
+// Its retirement must fit where the prepared marker did: a retired copy
+// that grew (the outcome added) would be refused on every poll, and the
+// group held until a person removed it.
 func TestEmergencyAttemptFix6_RetirementFitsWhereThePreparedMarkerFit(t *testing.T) {
 	ctx := context.Background()
 	f := newEatFixture(t)

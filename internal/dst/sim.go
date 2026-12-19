@@ -282,8 +282,8 @@ type siteData struct {
 	keyRotating     bool
 	rotationsStored int
 	// rotationHeldUntil: a rotation OpSidecarRotation holds until this poll
-	// (sidecar_rotation.go). Its K=1 partition is the site's
-	// opLinkRotation cause (Cluster.opLinkCauses).
+	// (sidecar_rotation.go). Its K=1 partition is the site's opLinkRotation
+	// cause (Cluster.opLinkCauses).
 	rotationHeldUntil int
 }
 

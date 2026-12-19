@@ -18,9 +18,9 @@ import (
 )
 
 // The emergency promotion attempt marker across operator processes: a
-// promotion whose answer is lost is recorded, or
-// proven not to have landed, by the next leader, and a statement the dead
-// leader's session still holds can never land after the successor decided.
+// promotion whose answer is lost is recorded, or proven not to have landed,
+// by the next leader, and a statement the dead leader's session still holds
+// can never land after the successor decided.
 
 // attemptMemStore is an in-memory controller.AttemptStore whose writes
 // complete inline, shared by the processes of a test like the API server.
@@ -105,11 +105,11 @@ type attemptMySQL struct {
 	// and expired counts those.
 	now     func() time.Time
 	expired int
-	// evaluate makes the next held clear one the server evaluated before
-	// it stalled (on LOCK_global_system_variables): its guard is
-	// decided when it is sent, a KILL leaves it listed and it installs its
-	// value on release, past the deadline too. installing holds the ids of
-	// such sessions until they end, true once one was killed.
+	// evaluate makes the next held clear one the server evaluated before it
+	// stalled (on LOCK_global_system_variables): its guard is decided when
+	// it is sent, a KILL leaves it listed and it installs its value on
+	// release, past the deadline too. installing holds the ids of such
+	// sessions until they end, true once one was killed.
 	evaluate   bool
 	installing map[uint64]bool
 	// untagged makes the server list the promotion's sessions without
@@ -562,12 +562,12 @@ func TestEmergencyAttempt_SuccessorRecordsALostPromotion(t *testing.T) {
 	}
 }
 
-// Leader A sends SET GLOBAL super_read_only=OFF on its pinned
-// session and the statement is held on its way (a delayed socket). A dies.
-// Successor B restores the prepared marker, finds the session still listed
-// on the same boot, ends it with KILL, and only then reads the candidate:
-// read-only at the watermark, the attempt did not land. The held
-// statement can never apply after that decision.
+// Leader A sends SET GLOBAL super_read_only=OFF on its pinned session and
+// the statement is held on its way (a delayed socket). A dies. Successor B
+// restores the prepared marker, finds the session still listed on the same
+// boot, ends it with KILL, and only then reads the candidate: read-only at
+// the watermark, the attempt did not land. The held statement can never
+// apply after that decision.
 func TestCrossLeaderDelayedClearAfterSuccessorResolution(t *testing.T) {
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	store := newAttemptMemStore()
@@ -670,13 +670,13 @@ func TestCrossLeaderDelayedClearAfterSuccessorResolution(t *testing.T) {
 	}
 }
 
-// As TestCrossLeaderDelayedClearAfterSuccessorResolution, but
-// the server evaluated A's guarded clear inside its window before the
-// statement stalled (it waits for LOCK_global_system_variables): B's KILL
-// does not stop it, and the session stays listed. B must not decide the
-// attempt did not land: it keeps it unresolved (no promotion of its own,
-// no marker removed) until the statement installs its value, past the
-// deadline, and then records the failover the attempt made.
+// As TestCrossLeaderDelayedClearAfterSuccessorResolution, but the server
+// evaluated A's guarded clear inside its window before the statement
+// stalled (it waits for LOCK_global_system_variables): B's KILL does not
+// stop it, and the session stays listed. B must not decide the attempt did
+// not land: it keeps it unresolved (no promotion of its own, no marker
+// removed) until the statement installs its value, past the deadline, and
+// then records the failover the attempt made.
 func TestCrossLeaderEvaluatedClearOutlivesTheKill(t *testing.T) {
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	store := newAttemptMemStore()
@@ -760,14 +760,14 @@ func TestCrossLeaderEvaluatedClearOutlivesTheKill(t *testing.T) {
 	}
 }
 
-// As TestCrossLeaderEvaluatedClearOutlivesTheKill, but the
-// lock the evaluated statement waits for never frees. Once A's session
-// has stayed listed after B's KILL past the sidecars' fence budget, B
-// demotes dc2 (every /active-site answer lists it in demotes), so dc2's
-// sidecar ends the promotion sessions or kills mysqld. The restart drops
-// the statement; B's next resolution reads a new boot, finds dc2 read-only
-// at the watermark, ends the demotion and the attempt, and promotes dc2 on
-// a session of its own.
+// As TestCrossLeaderEvaluatedClearOutlivesTheKill, but the lock the
+// evaluated statement waits for never frees. Once A's session has stayed
+// listed after B's KILL past the sidecars' fence budget, B demotes dc2
+// (every /active-site answer lists it in demotes), so dc2's sidecar ends
+// the promotion sessions or kills mysqld. The restart drops the statement;
+// B's next resolution reads a new boot, finds dc2 read-only at the
+// watermark, ends the demotion and the attempt, and promotes dc2 on a
+// session of its own.
 func TestCrossLeaderStuckEvaluatedClearDemotesTheCandidate(t *testing.T) {
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	store := newAttemptMemStore()
@@ -854,10 +854,10 @@ func TestCrossLeaderStuckEvaluatedClearDemotesTheCandidate(t *testing.T) {
 	}
 }
 
-// A lost clear left dc2 at read_only=1, super_read_only=0, and
-// its marker is gone (discarded by hand). The re-assert of the recorded
-// target dc1 does not lift it while dc2 reads super_read_only=0: dc2 is
-// fenced first, and dc1 is lifted only past a peer proven read-only.
+// A lost clear left dc2 at read_only=1, super_read_only=0, and its marker
+// is gone (discarded by hand). The re-assert of the recorded target dc1
+// does not lift it while dc2 reads super_read_only=0: dc2 is fenced first,
+// and dc1 is lifted only past a peer proven read-only.
 func TestReassertRefusesPartiallyClearedPeer(t *testing.T) {
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	// Unidentified servers: the re-assert's pod gate (another pod of dc1
@@ -974,13 +974,13 @@ func TestEmergencyAttempt_StoresDownHoldThePromotion(t *testing.T) {
 	}
 }
 
-// A candidate whose server would list the promotion's
-// session without its program_name (performance_schema off) is never
-// promoted: the sidecar's end of the promotion sessions could miss that
-// session, so the operator holds the promotion before it changes anything,
-// with the candidate still replicating and no marker left behind, and
-// retries it every poll. A read of the tag that fails holds it the same
-// way. Once the server keeps the tag, the next poll promotes.
+// A candidate whose server would list the promotion's session without its
+// program_name (performance_schema off) is never promoted: the sidecar's
+// end of the promotion sessions could miss that session, so the operator
+// holds the promotion before it changes anything, with the candidate still
+// replicating and no marker left behind, and retries it every poll. A read
+// of the tag that fails holds it the same way. Once the server keeps the
+// tag, the next poll promotes.
 func TestEmergencyAttempt_UndiscoverableSessionHoldsThePromotion(t *testing.T) {
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	store := newAttemptMemStore()
@@ -1053,15 +1053,15 @@ func TestEmergencyAttempt_UndiscoverableSessionHoldsThePromotion(t *testing.T) {
 	}
 }
 
-// Three sites: dc1 fails for good, and dc2 and
-// dc3 hold the same transactions. dc2 ranks first, but its server would
-// not list the promotion's session by its tag (a spec.mysqlConf override
-// of performance_schema). Its promotion is refused, definitely, and the
-// next selection passes it over for dc3, which holds everything dc2 holds:
-// dc3 is promoted and dc2 is never touched. A dc3 that lacks a transaction
-// dc2 holds is never chosen instead (the group stays without a writer
-// rather than lose it), and neither is one while dc2's refusal is only a
-// failed read of its tag.
+// Three sites: dc1 fails for good, and dc2 and dc3 hold the same
+// transactions. dc2 ranks first, but its server would not list the
+// promotion's session by its tag (a spec.mysqlConf override of
+// performance_schema). Its promotion is refused, definitely, and the next
+// selection passes it over for dc3, which holds everything dc2 holds: dc3
+// is promoted and dc2 is never touched. A dc3 that lacks a transaction dc2
+// holds is never chosen instead (the group stays without a writer rather
+// than lose it), and neither is one while dc2's refusal is only a failed
+// read of its tag.
 func TestEmergencyAttempt_UndiscoverableCandidateYieldsToAnEquallyCurrentOne(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -1176,11 +1176,11 @@ func pollUntilHeld(t *testing.T, p *controller.TopologyManager, servers ...*atte
 	}
 }
 
-// Leader A's promotion of one replica (X) has its read_only clear held
-// on the way. A dies and X becomes unreachable, so its successor B can end
+// Leader A's promotion of one replica (X) has its read_only clear held on
+// the way. A dies and X becomes unreachable, so its successor B can end
 // nothing on X. With the old primary dc1 still down, B fails over to the
-// other replica (Y): it waits until A's clears' window has closed, and
-// A's statement, once X runs it, leaves read_only as it is. One writer.
+// other replica (Y): it waits until A's clears' window has closed, and A's
+// statement, once X runs it, leaves read_only as it is. One writer.
 func TestEmergencyAttempt_ThreeSiteDelayedClearOutlivesNoSecondPromotion(t *testing.T) {
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	store := newAttemptMemStore()

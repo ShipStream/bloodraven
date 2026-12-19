@@ -1322,8 +1322,8 @@ func (s *unranClearSession) ClearReadOnlyBefore(ctx context.Context, deadline in
 // DST finding (holdClear; GenerateTrial seed 9936,
 // WedgedNoPrimary(noHistory)): an emergency promotion whose read_only clear
 // never ran (held, its read timed out) failed unconfirmed and ambiguous,
-// and the operator named the candidate the deployment's active site all
-// the same. The next status write published it as status.activeSite. The
+// and the operator named the candidate the deployment's active site all the
+// same. The next status write published it as status.activeSite. The
 // process died before its next poll's resolution. Its successor restored
 // lastActiveSite from that status, resolved the attempt as not landed (the
 // candidate was read-only at its watermark), and then re-asserted the

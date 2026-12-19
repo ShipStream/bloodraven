@@ -20,14 +20,14 @@ import (
 	"github.com/shipstream/bloodraven/internal/metrics"
 )
 
-// The store-permission probe: an emergency promotion is held until
-// its attempt marker is durable in the group's annotation or its
-// ConfigMap, so a revoked permission on both would hold every emergency
-// failover. The probe asks the API server, every attemptStoreProbeInterval
-// and on the leader only, whether this operator may write each store in
-// every namespace that holds a group, and says so before a failover needs
-// it: bloodraven_failover_attempt_store_ready, an ERROR log and a Warning
-// Event on each group (FailoverAttemptStoreUnavailable, at most hourly).
+// The store-permission probe: an emergency promotion is held until its
+// attempt marker is durable in the group's annotation or its ConfigMap, so
+// a revoked permission on both would hold every emergency failover. The
+// probe asks the API server, every attemptStoreProbeInterval and on the
+// leader only, whether this operator may write each store in every
+// namespace that holds a group, and says so before a failover needs it:
+// bloodraven_failover_attempt_store_ready, an ERROR log and a Warning Event
+// on each group (FailoverAttemptStoreUnavailable, at most hourly).
 
 // attemptStoreProbeInterval is how often the probe runs.
 const attemptStoreProbeInterval = 60 * time.Second
@@ -48,11 +48,10 @@ type attemptStoreVerb struct {
 	group, resource, verb string
 }
 
-// attemptStoreVerbs is what each store's writes need: the annotation
-// store reads the group uncached and patches it; the ConfigMap store
-// reads the group uncached too (its incarnation check, before every read
-// and write), then reads, creates, updates and deletes the
-// group's attempt ConfigMap.
+// attemptStoreVerbs is what each store's writes need: the annotation store
+// reads the group uncached and patches it; the ConfigMap store reads the
+// group uncached too (its incarnation check, before every read and write),
+// then reads, creates, updates and deletes the group's attempt ConfigMap.
 var attemptStoreVerbs = map[AttemptStoreKind][]attemptStoreVerb{
 	AttemptStoreAnnotation: {
 		{v1beta1.GroupVersion.Group, "mysqlfailovergroups", "get"},

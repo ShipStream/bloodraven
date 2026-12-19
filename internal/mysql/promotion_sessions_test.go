@@ -165,12 +165,12 @@ func TestGuardedClearPrefixMatchesTheStatement(t *testing.T) {
 // TestEndPromotionSessions pins whom EndPromotionSessions ends: every
 // session tagged with the promotion's program_name and every session
 // running a guarded clear, whatever its attributes, and nobody else, even
-// when performance_schema cannot be read. A lookup by tag alone fails
-// both ways: a server that keeps no attributes
-// (performance_schema_session_connect_attrs_size=0) answers the tagged
-// list with no row, so a stalled clear was left running and the sidecar
-// reported promoEnded; and an unreadable performance_schema ended every
-// session, the operator's planned-failover session included.
+// when performance_schema cannot be read. A lookup by tag alone fails both
+// ways: a server that keeps no attributes
+// (performance_schema_session_connect_attrs_size=0) answers the tagged list
+// with no row, so a stalled clear was left running and the sidecar reported
+// promoEnded; and an unreadable performance_schema ended every session, the
+// operator's planned-failover session included.
 func TestEndPromotionSessions(t *testing.T) {
 	ctx := context.Background()
 	t.Run("tagged and clearing sessions are ended, others are not", func(t *testing.T) {

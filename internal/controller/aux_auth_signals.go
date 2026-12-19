@@ -15,8 +15,8 @@ import (
 	"github.com/shipstream/bloodraven/internal/metrics"
 )
 
-// The reconciler's signals of sidecar report authentication, decided on
-// the same pass that builds the timing ceiling's observation:
+// The reconciler's signals of sidecar report authentication, decided on the
+// same pass that builds the timing ceiling's observation:
 //
 //   - bloodraven_fence_gate_unauthenticated_pods and the per-pod Warning
 //     SidecarReportsUnauthenticated: listed pods whose sidecar mounts the
@@ -195,9 +195,9 @@ const auxSignalSweepInterval = 30 * time.Second
 // evaluates them too, but a settled, quiet group is reconciled only when
 // something it watches changes, and nothing it watches changes when a
 // sidecar's token stops being accepted or its requests start arriving
-// through SNAT. When the timing record needs a change, the
-// sweeper enqueues the group so the reconcile writes it. It runs only on
-// the leader (NeedLeaderElection) and returns when its context ends.
+// through SNAT. When the timing record needs a change, the sweeper enqueues
+// the group so the reconcile writes it. It runs only on the leader
+// (NeedLeaderElection) and returns when its context ends.
 type auxSignalSweeper struct {
 	r        *MysqlFailoverGroupReconciler
 	enqueue  chan<- event.GenericEvent

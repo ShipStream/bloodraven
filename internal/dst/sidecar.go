@@ -177,18 +177,18 @@ func (r *trialRunner) notePodActivity(site string, poll int) {
 	}
 }
 
-// noteUnaddressedAnswer judges an answer the running manager just gave
-// that named site active without naming its pod. When the gate counted it
-// (an accepted answer moves its unaddressed mark), a relay of it may renew
-// any pod of the site, one the operator never heard too, so GhostFree, and
-// the re-assert of a pod that is not the last primary's, counts its bound
-// from it (seed 323078: a promotion recorded by its attempt's resolution,
-// whose pod no confirmation read named, was named active without a pod
-// until its pending window ran out, and the trial ended inside the bound):
-// it is pod activity of this poll. Such an answer is the operator's only
-// while a promotion it recorded names its target and no poll has read the
-// target's pod yet, at most pendingPromotionTTL after the record; any
-// other is UnaddressedAnswer (TestJudgeUnaddressedAnswer), and excuses no wedge: a
+// noteUnaddressedAnswer judges an answer the running manager just gave that
+// named site active without naming its pod. When the gate counted it (an
+// accepted answer moves its unaddressed mark), a relay of it may renew any
+// pod of the site, one the operator never heard too, so GhostFree, and the
+// re-assert of a pod that is not the last primary's, counts its bound from
+// it (seed 323078: a promotion recorded by its attempt's resolution, whose
+// pod no confirmation read named, was named active without a pod until its
+// pending window ran out, and the trial ended inside the bound): it is pod
+// activity of this poll. Such an answer is the operator's only while a
+// promotion it recorded names its target and no poll has read the target's
+// pod yet, at most pendingPromotionTTL after the record; any other is
+// UnaddressedAnswer (TestJudgeUnaddressedAnswer), and excuses no wedge: a
 // regression that kept naming a site without its pod would otherwise push
 // the re-assert's pod window past the end of every trial.
 func (r *trialRunner) noteUnaddressedAnswer(site string) {

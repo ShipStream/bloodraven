@@ -115,12 +115,11 @@ func TestAuxAuth_ColdOutageStaysSafe(t *testing.T) {
 	}
 }
 
-// The simulated verifier's token cache is the operator
-// process's. A warm TokenReview outage (K=0) keeps the sidecars' reports
-// accepted while the process lives and across a manager replaced inside
-// it; an operator restart (a new process, or a leader change) starts with
-// no reviewed token, so the same reports are unverifiable until the
-// outage heals.
+// The simulated verifier's token cache is the operator process's. A warm
+// TokenReview outage (K=0) keeps the sidecars' reports accepted while the
+// process lives and across a manager replaced inside it; an operator
+// restart (a new process, or a leader change) starts with no reviewed
+// token, so the same reports are unverifiable until the outage heals.
 func TestAuxAuth_RestartDropsTheWarmCache(t *testing.T) {
 	r := handRunner(t, true)
 	site := r.trial.SiteNames[0]
@@ -152,10 +151,10 @@ func TestAuxAuth_RestartDropsTheWarmCache(t *testing.T) {
 	}
 }
 
-// Whole trials: a warm TokenReview outage, then an operator
-// restart two polls later, ahead of each trial's pod faults. The new
-// process has no cached token, so evidence-dependent promotions wait for
-// the outage to heal (heal-all), and the trials stay safe.
+// Whole trials: a warm TokenReview outage, then an operator restart two
+// polls later, ahead of each trial's pod faults. The new process has no
+// cached token, so evidence-dependent promotions wait for the outage to
+// heal (heal-all), and the trials stay safe.
 func TestAuxAuth_WarmOutageThenRestartStaysSafe(t *testing.T) {
 	ran := 0
 	for seed := uint64(1); seed <= 600 && ran < 12; seed++ {

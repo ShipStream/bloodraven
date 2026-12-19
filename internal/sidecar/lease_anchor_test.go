@@ -13,19 +13,19 @@ func noActiveAnswer() *ActiveSiteAnswer {
 	return &ActiveSiteAnswer{Protocol: FenceProtocol, Accepted: true}
 }
 
-// The candidate of an emergency promotion attempt
-// hears answers that name no active site, which renew its lease. Its
-// super_read_only clear installed and its read_only clear was evaluated in
-// time and stalls; right after, the site is cut off from the operator and
-// its peers, so its sidecar never learns the demotion the operator
-// publishes when it fails over elsewhere. The clear installs shortly before
-// the lease of the last answer runs out, before the sidecar has a fence
-// reason, so no episode ends the session. Before the fix the writable read
-// rearmed a full lease from the install: the server stayed writable a lease
-// past the operator's bound (its demotion plus the lease), while the
-// operator promoted another site on that bound. The writable read is no
-// operator grant: the sidecar fences it once the lease of its last answer
-// runs out, within a tick and its fence budget.
+// The candidate of an emergency promotion attempt hears answers that name
+// no active site, which renew its lease. Its super_read_only clear
+// installed and its read_only clear was evaluated in time and stalls; right
+// after, the site is cut off from the operator and its peers, so its
+// sidecar never learns the demotion the operator publishes when it fails
+// over elsewhere. The clear installs shortly before the lease of the last
+// answer runs out, before the sidecar has a fence reason, so no episode
+// ends the session. Before the fix the writable read rearmed a full lease
+// from the install: the server stayed writable a lease past the operator's
+// bound (its demotion plus the lease), while the operator promoted another
+// site on that bound. The writable read is no operator grant: the sidecar
+// fences it once the lease of its last answer runs out, within a tick and
+// its fence budget.
 func TestPromotionSessions_LateInstallRenewsNoLease(t *testing.T) {
 	pm := &promoMysql{}
 	rig := newPromoRig(t, pm)

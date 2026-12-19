@@ -2906,12 +2906,12 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	}
 	tm.mu.Unlock()
 
-	// Emergency promotion attempts whose outcome this process does not
-	// know (emergency_attempt.go) are resolved before anything else
-	// decides about the group: a landed one is recorded (which moves the
-	// authority, so this poll stops at the authority check below and the
-	// decisions run again on the recorded failover), a provably failed one
-	// removed, and an unproven one keeps its candidate a possible writer.
+	// Emergency promotion attempts whose outcome this process does not know
+	// (emergency_attempt.go) are resolved before anything else decides
+	// about the group: a landed one is recorded (which moves the authority,
+	// so this poll stops at the authority check below and the decisions run
+	// again on the recorded failover), a provably failed one removed, and
+	// an unproven one keeps its candidate a possible writer.
 	if tm.resolveEmergencyAttempts(ctx) {
 		tm.armCrossSiteRetryFor(CrossSiteRetryPromotionUnobserved)
 	}

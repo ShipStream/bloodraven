@@ -73,9 +73,9 @@ func eatNoRecord(t *testing.T, tm *TopologyManager, when string) {
 	}
 }
 
-// The retired phase goes to every store that holds
-// the prepared marker before anything is released; a store that does not
-// take it keeps the attempt retirePending, and the group held.
+// The retired phase goes to every store that holds the prepared marker
+// before anything is released; a store that does not take it keeps the
+// attempt retirePending, and the group held.
 func TestEmergencyAttemptFix3_RetiredGoesToEveryStoreBeforeRelease(t *testing.T) {
 	ctx := context.Background()
 	f := newEatFixture(t)
@@ -297,8 +297,8 @@ func eatStripRecord(strip *bool) interceptor.Funcs {
 		}}
 }
 
-// A record write whose admitted object lacks
-// the record is no durable record.
+// A record write whose admitted object lacks the record is no durable
+// record.
 func TestRecordFailoverStateRefusesAnAdmittedObjectWithoutTheRecord(t *testing.T) {
 	fg := newTestFG()
 	base := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(fg).Build()
@@ -316,11 +316,11 @@ func TestRecordFailoverStateRefusesAnAdmittedObjectWithoutTheRecord(t *testing.T
 	}
 }
 
-// The record of a landed attempt whose marker
-// only the annotation holds. Admission strips the record from the patch:
-// the record is not durable, so the marker stays (it is the attempt's only
-// durable trace) and the record stays dirty. Once the record is admitted
-// as written, the marker is removed.
+// The record of a landed attempt whose marker only the annotation holds.
+// Admission strips the record from the patch: the record is not durable, so
+// the marker stays (it is the attempt's only durable trace) and the record
+// stays dirty. Once the record is admitted as written, the marker is
+// removed.
 func TestEmergencyAttemptFix3_MarkerStaysUntilTheAdmittedRecordHoldsIt(t *testing.T) {
 	ctx := context.Background()
 	fg := newTestFG()
@@ -369,11 +369,11 @@ func TestEmergencyAttemptFix3_MarkerStaysUntilTheAdmittedRecordHoldsIt(t *testin
 	}
 }
 
-// The recorded failover target is the attempt's own
-// candidate. It restarted on data older than the attempt's watermark (the
-// attempt is supersedable: diverged), and its peer holds less. The
-// re-assert compares it with the recorded watermark and the peer, both of
-// which it passes, but it is the unresolved candidate: it is not lifted.
+// The recorded failover target is the attempt's own candidate. It restarted
+// on data older than the attempt's watermark (the attempt is supersedable:
+// diverged), and its peer holds less. The re-assert compares it with the
+// recorded watermark and the peer, both of which it passes, but it is the
+// unresolved candidate: it is not lifted.
 func TestEmergencyAttemptFix3_ReassertNeverLiftsTheAttemptsOwnCandidate(t *testing.T) {
 	ctx := context.Background()
 	f := newEatFixture(t)
@@ -444,11 +444,10 @@ func eatStoredFlags(t *testing.T, s *eatStore, id string) map[AttemptStoreKind]b
 	return out
 }
 
-// A supersedable attempt stays supersedable through polls that
-// cannot reach its candidate (it publishes no demotion and keeps no lift
-// from the recorded target), loses it only on evidence against it, and
-// a restarted operator restores it from the marker before it publishes
-// any demotion.
+// A supersedable attempt stays supersedable through polls that cannot reach
+// its candidate (it publishes no demotion and keeps no lift from the
+// recorded target), loses it only on evidence against it, and a restarted
+// operator restores it from the marker before it publishes any demotion.
 func TestEmergencyAttemptFix3_SupersedableSurvivesUnreachablePollsAndRestarts(t *testing.T) {
 	ctx := context.Background()
 	f, _ := rxFixture(t)
@@ -535,17 +534,17 @@ func TestEmergencyAttemptFix3_RestoredFlagNeedsEveryCopy(t *testing.T) {
 	}
 }
 
-// An older attempt that landed
-// (dc2 took writes past its watermark) waits behind a newer attempt whose
-// candidate diverged (dc1), and the diverged attempt waits for an
-// administrator's reclone, which another unresolved attempt used to refuse:
-// the two held each other for good. The reclone of the diverged candidate
-// is admitted once the resolution proved the older attempt landed with its
-// candidate fenced (super_read_only raised on a partial clear), and its
-// donor is that candidate, read-only. The older marker stays until its
-// record is made, after the newer attempt is superseded; an unreachable
-// landed candidate, or a reclone of the landed candidate itself, stays
-// held. A restarted operator derives the same from its first resolution.
+// An older attempt that landed (dc2 took writes past its watermark) waits
+// behind a newer attempt whose candidate diverged (dc1), and the diverged
+// attempt waits for an administrator's reclone, which another unresolved
+// attempt used to refuse: the two held each other for good. The reclone of
+// the diverged candidate is admitted once the resolution proved the older
+// attempt landed with its candidate fenced (super_read_only raised on a
+// partial clear), and its donor is that candidate, read-only. The older
+// marker stays until its record is made, after the newer attempt is
+// superseded; an unreachable landed candidate, or a reclone of the landed
+// candidate itself, stays held. A restarted operator derives the same from
+// its first resolution.
 func TestEmergencyAttemptFix3_DivergedNewerAndLandedOlderHaveAnExit(t *testing.T) {
 	f := newEatFixture(t)
 	ctx := context.Background()
@@ -656,8 +655,8 @@ func TestEmergencyAttemptFix3_DivergedNewerAndLandedOlderHaveAnExit(t *testing.T
 	}
 }
 
-// Both sites fenced before the reclone exit: a diverged candidate that reads
-// read-only without super_read_only (a partial clear) is fenced again
+// Both sites fenced before the reclone exit: a diverged candidate that
+// reads read-only without super_read_only (a partial clear) is fenced again
 // before the attempt counts as supersedable.
 func TestEmergencyAttemptFix3_DivergedCandidateIsFencedAgain(t *testing.T) {
 	f := newEatFixture(t)

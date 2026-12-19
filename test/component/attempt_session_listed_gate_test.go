@@ -76,19 +76,19 @@ func replicaSidecarAsks(tm *controller.TopologyManager, site, pod string) sideca
 	})
 }
 
-// Three sites. Leader A's emergency promotion of a
-// replica (X) has its read_only clear evaluated by the server in time, and
-// the statement stalls on a lock that does not free. A dies; X's mysqld
-// stays reachable, but X's sidecar does not run (crash looping), so
-// nothing on X ends the session. Leader B restores the marker, KILLs the
-// session and finds it still listed, and demotes X past the bound; no
-// sidecar acts on the demotion. Once the cooldown passes B decides a
-// failover to the other replica (Y), which demotes X too. Every time bound
-// the fence gate has for X (its lease with Y's sidecar as witness) assumes
-// a sidecar that ends the session; B has just read it alive, so the gate
-// proves X only by a pod proof, and Y is granted nothing while the session
-// is listed. Before the fix Y was granted writes on X's lease bound, and
-// the stalled clear, once it installed, made X a second writer.
+// Three sites. Leader A's emergency promotion of a replica (X) has its
+// read_only clear evaluated by the server in time, and the statement stalls
+// on a lock that does not free. A dies; X's mysqld stays reachable, but X's
+// sidecar does not run (crash looping), so nothing on X ends the session.
+// Leader B restores the marker, KILLs the session and finds it still
+// listed, and demotes X past the bound; no sidecar acts on the demotion.
+// Once the cooldown passes B decides a failover to the other replica (Y),
+// which demotes X too. Every time bound the fence gate has for X (its lease
+// with Y's sidecar as witness) assumes a sidecar that ends the session; B
+// has just read it alive, so the gate proves X only by a pod proof, and Y
+// is granted nothing while the session is listed. Before the fix Y was
+// granted writes on X's lease bound, and the stalled clear, once it
+// installed, made X a second writer.
 func TestEmergencyAttempt_ListedSessionHoldsTheFailoverElsewhere(t *testing.T) {
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	store := newAttemptMemStore()
@@ -325,19 +325,19 @@ func (o *operatorTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
 }
 
-// The candidate's sidecar already stands in a
-// mismatch episode from before the promotion session opened: it fenced on
-// an operator answer naming dc1 active and ended the promotion sessions
-// then (there were none), so the same reason ends nothing again. Leader
-// A's emergency promotion of dc2 has its read_only clear evaluated and
-// stalled; A dies. Leader B restores the marker, finds the session listed
-// after its KILL past the bound, and demotes dc2, while dc1, writable
-// again, is the site B's polls observe as the only writable one. Before
-// the fix the publisher ended dc2's attempt hold on every answer because
-// another site was active, so the sidecar never learned a demotion and
-// the stalled session lived on. Now the real answer demotes dc2, its
-// sidecar ends the promotion sessions under that demotion, finds the
-// session stuck, and kills mysqld; the restart drops the statement.
+// The candidate's sidecar already stands in a mismatch episode from before
+// the promotion session opened: it fenced on an operator answer naming dc1
+// active and ended the promotion sessions then (there were none), so the
+// same reason ends nothing again. Leader A's emergency promotion of dc2 has
+// its read_only clear evaluated and stalled; A dies. Leader B restores the
+// marker, finds the session listed after its KILL past the bound, and
+// demotes dc2, while dc1, writable again, is the site B's polls observe as
+// the only writable one. Before the fix the publisher ended dc2's attempt
+// hold on every answer because another site was active, so the sidecar
+// never learned a demotion and the stalled session lived on. Now the real
+// answer demotes dc2, its sidecar ends the promotion sessions under that
+// demotion, finds the session stuck, and kills mysqld; the restart drops
+// the statement.
 func TestEmergencyAttempt_AttemptHoldReachesASidecarInAMismatchEpisode(t *testing.T) {
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	store := newAttemptMemStore()
@@ -436,19 +436,18 @@ func (m *attemptMySQL) restarted() bool {
 	return m.rebooted
 }
 
-// Three sites, a 120s sidecar lease and a 30s
-// failover cooldown. Leader A promotes dc2 (X), whose read_only clear the
-// server evaluates in time and stalls on; X's sidecar has just heard an
-// accepted answer naming no active site, and has no fence reason. A dies
-// and X is cut off from every operator at that moment. Leader B, a new
-// process, restores the marker, cannot reach X, and fails over to dc3
-// (Y), demoting X; its gate proves X by X's lease, counted from the
-// demotion, with Y's sidecar as witness. At 100s the stalled clear
-// installs, before X's lease has run out. Before the fix X's sidecar,
-// seeing its server turn writable, rearmed and ran a new lease from that
-// read, so X stayed writable well past the moment B granted Y writes.
-// Now the rearm runs the lease from the last operator answer, so X's
-// sidecar fences at that answer's lease, before the gate's bound.
+// Three sites, a 120s sidecar lease and a 30s failover cooldown. Leader A
+// promotes dc2 (X), whose read_only clear the server evaluates in time and
+// stalls on; X's sidecar has just heard an accepted answer naming no active
+// site, and has no fence reason. A dies and X is cut off from every
+// operator at that moment. Leader B, a new process, restores the marker,
+// cannot reach X, and fails over to dc3 (Y), demoting X; its gate proves X
+// by X's lease, counted from the demotion, with Y's sidecar as witness. At
+// 100s the stalled clear installs, before X's lease has run out. Before the
+// fix X's sidecar, seeing its server turn writable, rearmed and ran a new
+// lease from that read, so X stayed writable well past the moment B granted
+// Y writes. Now the rearm runs the lease from the last operator answer, so
+// X's sidecar fences at that answer's lease, before the gate's bound.
 func TestEmergencyAttempt_LateInstallOutlivesNoLease(t *testing.T) {
 	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	store := newAttemptMemStore()

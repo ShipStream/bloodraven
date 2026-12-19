@@ -206,12 +206,12 @@ func TestEmergencyFailover_SplitBrainWinnerWaitsForAnotherWritablePodWithTruncat
 	}
 }
 
-// A hostname of exactly 63 characters is the whole name of a
-// pod whose generated name is that long (the API server truncates the
-// base of a generated name to 58 characters), so it names that pod once
-// the API lists it for the site, unless another known pod of the site has
-// a longer name the kubelet truncates to the same hostname. Without a pod
-// of that very name it names none.
+// A hostname of exactly 63 characters is the whole name of a pod whose
+// generated name is that long (the API server truncates the base of a
+// generated name to 58 characters), so it names that pod once the API lists
+// it for the site, unless another known pod of the site has a longer name
+// the kubelet truncates to the same hostname. Without a pod of that very
+// name it names none.
 func TestSQLPod_SixtyThreeCharacterHostnameNamesTheListedPod(t *testing.T) {
 	name := strings.Repeat("m", 58) + "x2p4q"
 	tm, _, _, _ := newGateTopologyManager(t)

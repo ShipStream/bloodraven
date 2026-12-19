@@ -362,8 +362,8 @@ type legacyGrantNotes struct {
 	mu             sync.Mutex
 	notes          []legacyGrantNote
 	wantInitiating bool
-	// The attempt resolutions (INFO), kept once the trial has
-	// an unread grant (armUnreadAttempts, emergency_attempt.go).
+	// The attempt resolutions (INFO), kept once the trial has an unread
+	// grant (armUnreadAttempts, emergency_attempt.go).
 	wantResolutions atomic.Bool
 	resolutions     []attemptResolution
 	// seqNow stamps a demotingMsg line with the cluster's event sequence
@@ -502,9 +502,9 @@ func (r *trialRunner) labelLegacyGrants(p int, grants []GrantRecord) []GrantReco
 			expanded = append(expanded, n)
 			continue
 		}
-		// A live process that never read its clear's answer
-		// logs its line only when a later resolution commits
-		// (answerUnread, emergency_attempt.go).
+		// A live process that never read its clear's answer logs its line
+		// only when a later resolution commits (answerUnread,
+		// emergency_attempt.go).
 		unread := r.answerUnread(n.candidate, p)
 		if !r.cfg.LegacyPossible || logged[n.candidate] || !(r.cluster.OperatorDead() || unread) {
 			continue
@@ -608,16 +608,16 @@ func (r *trialRunner) lastDemotionBefore(site string, seq int) (demotion, bool) 
 // operator's latest answer, never from the lift. But the human can lift
 // again after every fence, so neither the gate nor the sidecar bounds the
 // writes, and the gate's tolerance for a pod still writable within its
-// fence budget and slack can meet them. Application users hold no SUPER;
-// a human with SUPER is the boundary of that assumption, and it is not
+// fence budget and slack can meet them. Application users hold no SUPER; a
+// human with SUPER is the boundary of that assumption, and it is not
 // judged. An external write before the demotion is still judged: the site
 // is a suspect then, and its writable observation reopens its proof.
 //
 // Everything it reads is ordered by event sequence against the grant: an
 // external write later in the grant's own poll, or one on a site that was
-// writable already (which begins no writable period, so g.External does
-// not hold it), excuses nothing, and neither does a demotion published
-// after the grant.
+// writable already (which begins no writable period, so g.External does not
+// hold it), excuses nothing, and neither does a demotion published after
+// the grant.
 func (r *trialRunner) overriddenDemotion(g GrantRecord, w string) bool {
 	start, ok := g.External[w]
 	if !ok || start.Kind != EvRogueWritable || start.Seq >= g.Seq {

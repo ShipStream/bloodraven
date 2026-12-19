@@ -8,13 +8,13 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// A member of the demotion that is the candidate of an
-// unresolved emergency promotion attempt is proven fenced only by evidence
-// that no session of the attempt runs any more: its sidecar ended the
-// promotion sessions before the proof it echoes the token with, or mysqld
-// is gone. A plain token proof (a sidecar from before the report), a fence
-// confirmed after the demotion without a token, and a relay prove nothing
-// for it; for any other member they still do.
+// A member of the demotion that is the candidate of an unresolved emergency
+// promotion attempt is proven fenced only by evidence that no session of
+// the attempt runs any more: its sidecar ended the promotion sessions
+// before the proof it echoes the token with, or mysqld is gone. A plain
+// token proof (a sidecar from before the report), a fence confirmed after
+// the demotion without a token, and a relay prove nothing for it; for any
+// other member they still do.
 func TestFenceGate_AttemptCandidateNeedsThePromotionSessionsEnded(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -58,14 +58,14 @@ func TestFenceGate_AttemptCandidateNeedsThePromotionSessionsEnded(t *testing.T) 
 	}
 }
 
-// A member that is the candidate of an unresolved
-// attempt and is proven by a time bound (here its lease, with the peer's
-// sidecar as witness) waits until its running sidecar must have ended the
-// attempt's sessions after their clears could last be evaluated: the
-// attempt's clearsDeadAt plus sidecar.FenceTiming.PromotionSessionEndBound
-// and the gate's slack. A clear the server evaluated in time and that
-// stalled is gone by then, or was installed and fenced. Any other member
-// is proven at its lease bound as before.
+// A member that is the candidate of an unresolved attempt and is proven by
+// a time bound (here its lease, with the peer's sidecar as witness) waits
+// until its running sidecar must have ended the attempt's sessions after
+// their clears could last be evaluated: the attempt's clearsDeadAt plus
+// sidecar.FenceTiming.PromotionSessionEndBound and the gate's slack. A
+// clear the server evaluated in time and that stalled is gone by then, or
+// was installed and fenced. Any other member is proven at its lease bound
+// as before.
 func TestFenceGate_AttemptCandidateLeaseBoundWaitsForTheSessionsEnd(t *testing.T) {
 	for _, candidate := range []bool{false, true} {
 		t.Run(map[bool]string{false: "not a candidate", true: "candidate"}[candidate], func(t *testing.T) {
@@ -110,15 +110,14 @@ func TestFenceGate_AttemptCandidateLeaseBoundWaitsForTheSessionsEnd(t *testing.T
 	}
 }
 
-// While the operator's own resolution found the
-// attempt's session still listed after its KILL on the attempt's boot, no
-// time bound proves the candidate fenced: not its lease with a witness,
-// not "no pod heard", not the legacy deadline. Every one of them assumes
-// a sidecar that ends the session, and the operator has just read the
-// session alive (its sidecar may be crash looping or cut off). Only a pod
-// proof does: a token proof with the promotion sessions ended, or mysqld
-// stopped. A resolution that reads the session gone restores the time
-// bounds.
+// While the operator's own resolution found the attempt's session still
+// listed after its KILL on the attempt's boot, no time bound proves the
+// candidate fenced: not its lease with a witness, not "no pod heard", not
+// the legacy deadline. Every one of them assumes a sidecar that ends the
+// session, and the operator has just read the session alive (its sidecar
+// may be crash looping or cut off). Only a pod proof does: a token proof
+// with the promotion sessions ended, or mysqld stopped. A resolution that
+// reads the session gone restores the time bounds.
 func TestFenceGate_AttemptCandidateWithAListedSessionNeedsAPodProof(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -205,13 +204,12 @@ func TestFenceGate_AttemptCandidateWithAListedSessionNeedsAPodProof(t *testing.T
 	}
 }
 
-// A proof latched before a resolution found the
-// attempt's session still listed after its KILL is dropped then unless it
-// proved the sessions ended. A time bound (the lease with a witness, no pod
-// heard) latched while the session was not known listed proves nothing
-// once the operator reads it alive: the next verdict decides again and
-// waits for a pod proof. A pod proof with the promotion sessions ended
-// stays latched.
+// A proof latched before a resolution found the attempt's session still
+// listed after its KILL is dropped then unless it proved the sessions
+// ended. A time bound (the lease with a witness, no pod heard) latched
+// while the session was not known listed proves nothing once the operator
+// reads it alive: the next verdict decides again and waits for a pod proof.
+// A pod proof with the promotion sessions ended stays latched.
 func TestFenceGate_AttemptCandidateLatchedTimeBoundDroppedWhenTheSessionIsListed(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -286,11 +284,11 @@ func TestFenceGate_AttemptCandidateLatchedTimeBoundDroppedWhenTheSessionIsListed
 	}
 }
 
-// Provenance: a pod proof latched while the site was
-// no attempt's candidate (a token proof without the promotion sessions
-// ended) is no evidence that an attempt's session ended either. Once the
-// site is the candidate of an unresolved attempt whose session the
-// resolution found listed after its KILL, that proof is dropped too.
+// Provenance: a pod proof latched while the site was no attempt's candidate
+// (a token proof without the promotion sessions ended) is no evidence that
+// an attempt's session ended either. Once the site is the candidate of an
+// unresolved attempt whose session the resolution found listed after its
+// KILL, that proof is dropped too.
 func TestFenceGate_LatchedPodProofWithoutTheSessionsEndedDroppedWhenAnAttemptSessionIsListed(t *testing.T) {
 	tm, _, _, clk := newGateTopologyManager(t)
 	pollN(tm, 2)

@@ -6,11 +6,10 @@ import (
 )
 
 // TestJudgeUnaddressedAnswer pins the bound on answers that name a site
-// without its pod: only the pending window of a
-// promotion of that site, pendingPromotionTTL from its record, makes one
-// the operator's, and only then is it pod activity that holds the
-// re-assert's pod window open. Any other is UnaddressedAnswer, and pushes
-// no window past the trial's end.
+// without its pod: only the pending window of a promotion of that site,
+// pendingPromotionTTL from its record, makes one the operator's, and only
+// then is it pod activity that holds the re-assert's pod window open. Any
+// other is UnaddressedAnswer, and pushes no window past the trial's end.
 func TestJudgeUnaddressedAnswer(t *testing.T) {
 	rec := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	const ttl = 30 * time.Second

@@ -35,10 +35,10 @@ func renderedPodSpec(t *testing.T, mutate func(*corev1.PodSpec)) *corev1.PodSpec
 	return spec
 }
 
-// The projected aux token (audience bloodraven-aux, 3600s) is
-// mounted read-only into the sidecar container only, with the env var
-// that names it. The mysql container, extra containers and init
-// containers get no mount.
+// The projected aux token (audience bloodraven-aux, 3600s) is mounted
+// read-only into the sidecar container only, with the env var that names
+// it. The mysql container, extra containers and init containers get no
+// mount.
 func TestRender_AuxTokenOnTheSidecarOnly(t *testing.T) {
 	spec := renderedPodSpec(t, nil)
 	var vol *corev1.Volume
@@ -170,12 +170,12 @@ func TestAuxauthNamesMatchTheRender(t *testing.T) {
 	}
 }
 
-// Every site pod carries its group's metadata.uid in
-// FailoverGroupUIDLabel, which the report verifier requires to match the
-// incarnation it answers for; spec.podLabels cannot set it, and it is not
-// a selector key (the selector is immutable). The spec hash covers it, so
-// a recreated group that finds the old incarnation's Deployment rewrites
-// the label (OrderedUpdate writes a template only when the hash moves).
+// Every site pod carries its group's metadata.uid in FailoverGroupUIDLabel,
+// which the report verifier requires to match the incarnation it answers
+// for; spec.podLabels cannot set it, and it is not a selector key (the
+// selector is immutable). The spec hash covers it, so a recreated group
+// that finds the old incarnation's Deployment rewrites the label
+// (OrderedUpdate writes a template only when the hash moves).
 func TestRender_PodsCarryTheGroupIncarnation(t *testing.T) {
 	fg := newTestFG()
 	fg.UID = "mfg-render-1"

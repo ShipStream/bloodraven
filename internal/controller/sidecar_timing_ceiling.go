@@ -596,11 +596,11 @@ func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) 
 		}
 		gp, heard := obs.gate.Pods[p.Name]
 		if !heard || gp.Authenticated || gp.UnverifiedModern || (gp.ModernUID != "" && gp.ModernUID == p.UID) {
-			// Not heard (silence says nothing), a pod that sent an
-			// accepted protocol 3 report, now or before its own reports
-			// aged out of the window, or one whose unaccepted protocol 3
-			// report came from its own IP, within the window or, for this
-			// very pod incarnation, before it: no legacy sidecar.
+			// Not heard (silence says nothing), a pod that sent an accepted
+			// protocol 3 report, now or before its own reports aged out of
+			// the window, or one whose unaccepted protocol 3 report came
+			// from its own IP, within the window or, for this very pod
+			// incarnation, before it: no legacy sidecar.
 			continue
 		}
 		started := p.CreationTimestamp.Time

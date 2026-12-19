@@ -24,21 +24,20 @@ import (
 // stall past every lease bound with its site cut off whole (holdClear's
 // isolate, drawn last in the attempt marker stream); before that, when a
 // held clear could be already evaluated (holdClear's evaluated flag, drawn
-// last in the attempt marker stream); before that, when the delayed
-// attempt store was added (delayAttemptStore, drawn last in the attempt
-// marker stream); before that, when the attempt marker faults
-// (denyAttemptStore, loseClearAnswer, holdClear), the long master key
-// rotations (sidecarRotation, sidecarRotationHeal) and the authentication
-// faults (authOutage, authHeal, forgeReports) were added; before that,
-// when the pinned-session break (breakPinnedSession, #394 V2) was added;
-// before that, when the ghost pod's RelayRenewed variant (issue #394 item
-// 6) drew its asymmetric phase (k) last in the ghost's own draws, and the
-// follower key ops (rotateKeyring, unfenceFollower, issue #393) were
-// added; and before that, when the pod faults (terminatePod, ghostPod,
-// issue #389) were added. Like the own-loss evidence faults, the binary
-// log rotation faults and the data-directory regress before them, they
-// come from a stream of their own and only add ops, which the OnlyAdd
-// tests pin.
+// last in the attempt marker stream); before that, when the delayed attempt
+// store was added (delayAttemptStore, drawn last in the attempt marker
+// stream); before that, when the attempt marker faults (denyAttemptStore,
+// loseClearAnswer, holdClear), the long master key rotations
+// (sidecarRotation, sidecarRotationHeal) and the authentication faults
+// (authOutage, authHeal, forgeReports) were added; before that, when the
+// pinned-session break (breakPinnedSession, #394 V2) was added; before
+// that, when the ghost pod's RelayRenewed variant (issue #394 item 6) drew
+// its asymmetric phase (k) last in the ghost's own draws, and the follower
+// key ops (rotateKeyring, unfenceFollower, issue #393) were added; and
+// before that, when the pod faults (terminatePod, ghostPod, issue #389)
+// were added. Like the own-loss evidence faults, the binary log rotation
+// faults and the data-directory regress before them, they come from a
+// stream of their own and only add ops, which the OnlyAdd tests pin.
 const scheduleGolden = "a3ec148d25cc669118a955f7ae1edf5bc6e7c08758c49fc9442c1c792f1ef420"
 
 // scheduleGoldenBeforeFlushFaults is the same hash at the commit before the
@@ -60,8 +59,8 @@ func TestGenerateTrial_FlushFaultsOnlyAdd(t *testing.T) {
 		for _, op := range tr.Ops {
 			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
 				// Authentication faults: a stream of its own, drawn later
-				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
-				// Attempt marker faults: a later stream of their own
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
+				// faults: a later stream of their own
 				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
 				continue
 			}

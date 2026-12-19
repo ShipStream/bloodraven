@@ -24,8 +24,8 @@ func TestGenerateTrial_FollowerKeyFaultsOnlyAdd(t *testing.T) {
 		for _, op := range tr.Ops {
 			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
 				// Authentication faults: a stream of its own, drawn later
-				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
-				// Attempt marker faults: a later stream of their own
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
+				// faults: a later stream of their own
 				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
 				continue
 			}

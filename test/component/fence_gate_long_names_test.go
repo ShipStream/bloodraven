@@ -7,15 +7,15 @@ import (
 	"time"
 )
 
-// A group whose names are long enough that its
-// pods' generated names reach 63 characters, the kubelet's hostname limit.
-// The API server truncates a generated name's base to 58 characters, so
-// such a pod's hostname is still its whole name: the operator names the
-// primary's pod in its answers (activePod), and an unaccepted answer that
-// names this pod renews its lease. A group-wide TokenReview fault with cold
-// caches therefore fences no healthy primary; before, the answers named no
-// pod for such a group, an unaccepted answer renewed nothing, and the
-// primary self-fenced at its lease.
+// A group whose names are long enough that its pods' generated names reach
+// 63 characters, the kubelet's hostname limit. The API server truncates a
+// generated name's base to 58 characters, so such a pod's hostname is still
+// its whole name: the operator names the primary's pod in its answers
+// (activePod), and an unaccepted answer that names this pod renews its
+// lease. A group-wide TokenReview fault with cold caches therefore fences
+// no healthy primary; before, the answers named no pod for such a group, an
+// unaccepted answer renewed nothing, and the primary self-fenced at its
+// lease.
 func TestFenceGateSidecars_LongNamedPrimaryKeepsItsLeaseThroughAnAuthFault(t *testing.T) {
 	pod := func(site string) string {
 		name := ("mysql-warehouse-management-production-tenants-" + site + "-7c9d8f6b5d-")[:58] + "x2p4q"

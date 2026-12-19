@@ -345,15 +345,15 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 	}
 
 	// (v) A guarded clear's deadline bounds the moment the server evaluates
-	// its value, not the moment it installs it: SET GLOBAL
-	// evaluates every assignment of the statement, then installs them. Here
-	// the clear is evaluated inside its window and the statement then
-	// stalls in a later assignment's user lock wait, past the deadline.
-	// Released, it installs the 0 it evaluated (the control); ended by
-	// mysql.EndPromotionSessions while it waits, which finds it by the
-	// promotion's program_name and returns only once it left the process
-	// list, it never does. And PinPromotionSession's session carries that
-	// program_name, so the sidecar can find the operator's promotion.
+	// its value, not the moment it installs it: SET GLOBAL evaluates every
+	// assignment of the statement, then installs them. Here the clear is
+	// evaluated inside its window and the statement then stalls in a later
+	// assignment's user lock wait, past the deadline. Released, it installs
+	// the 0 it evaluated (the control); ended by mysql.EndPromotionSessions
+	// while it waits, which finds it by the promotion's program_name and
+	// returns only once it left the process list, it never does. And
+	// PinPromotionSession's session carries that program_name, so the
+	// sidecar can find the operator's promotion.
 	t.Run("evaluated clear and the promotion sessions", func(t *testing.T) {
 		pinner, ok := checker.(mysql.PromotionSessionPinner)
 		if !ok {
@@ -374,8 +374,8 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 		if _, ok := ps.(mysql.GuardedClearer); !ok {
 			t.Fatal("the promotion session does not implement GuardedClearer")
 		}
-		// The operator's own check (VerifyPromotionTag) reads it discoverable, on
-		// this server that keeps the attributes.
+		// The operator's own check (VerifyPromotionTag) reads it
+		// discoverable, on this server that keeps the attributes.
 		promoNativeCheckDiscoverability(t, dsn, true, "")
 		// An idle promotion session is ended too, and only it: the
 		// checker's own sessions (program_name bloodraven-operator) stay.
@@ -505,14 +505,13 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 
 	// (vi) A server that keeps no connection attributes: a group may set
 	// performance_schema_session_connect_attrs_size=0, which leaves every
-	// session without its program_name, or run with performance_schema
-	// off. EndPromotionSessions still finds the stalled clear, by its
-	// statement text in information_schema.PROCESSLIST, and keeps it from
-	// installing; and it ends no other session (a lookup by program_name
-	// alone answered "no promotion session" on the first server, and the
-	// sidecar reported promoEnded over a pending clear; on the second it
-	// ended every session, the operator's planned-failover session
-	// included).
+	// session without its program_name, or run with performance_schema off.
+	// EndPromotionSessions still finds the stalled clear, by its statement
+	// text in information_schema.PROCESSLIST, and keeps it from installing;
+	// and it ends no other session (a lookup by program_name alone answered
+	// "no promotion session" on the first server, and the sidecar reported
+	// promoEnded over a pending clear; on the second it ended every
+	// session, the operator's planned-failover session included).
 	for _, c := range []struct {
 		name  string
 		args  []string
@@ -528,10 +527,10 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 
 	// (vii) A server that keeps the operator's pool attributes but not the
 	// promotion's, which differ only by the longer program_name: the server
-	// truncates a session's attributes from the end, so the
-	// promotion session lists no tag while the pool's does. Both the
-	// promotion's own check and the poll's probe, which measures the
-	// promotion's attributes from the pool's, read it undiscoverable.
+	// truncates a session's attributes from the end, so the promotion
+	// session lists no tag while the pool's does. Both the promotion's own
+	// check and the poll's probe, which measures the promotion's attributes
+	// from the pool's, read it undiscoverable.
 	t.Run("promotion attributes larger than the server keeps", func(t *testing.T) {
 		// checker2: the default server's port may have moved at its restart.
 		probe, err := checker2.(mysql.PromotionDiscoverabilityProber).ProbePromotionDiscoverability(ctx)
@@ -624,9 +623,9 @@ func promoNativeNoAttributes(t *testing.T, docker, image string, args []string, 
 		t.Fatalf("performance_schema=%d, performance_schema_session_connect_attrs_size=%d: not the case's server", pfs, size)
 	}
 
-	// The operator's own check (VerifyPromotionTag): on this server its promotion
-	// session reads undiscoverable, before it would change anything, and
-	// the poll's probe says so ahead of time.
+	// The operator's own check (VerifyPromotionTag): on this server its
+	// promotion session reads undiscoverable, before it would change
+	// anything, and the poll's probe says so ahead of time.
 	wantReason := mysql.PromotionUndiscoverableConnectAttrsSize
 	if noPFS {
 		wantReason = mysql.PromotionUndiscoverablePerformanceSchemaOff

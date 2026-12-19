@@ -103,9 +103,8 @@ func (r *trialRunner) splitBrainResolvable(truth []SiteTruth) bool {
 
 // checkPoll runs the per-poll invariants.
 func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Event) {
-	// The emergency promotion attempt invariants
-	// (emergency_attempt.go; ClearWithoutDurableMarker is checked as each
-	// clear is sent).
+	// The emergency promotion attempt invariants (emergency_attempt.go;
+	// ClearWithoutDurableMarker is checked as each clear is sent).
 	r.checkAttemptInvariants(p)
 	for _, e := range events {
 		// Fault-injection events are INPUT shape, not observed behavior:
@@ -505,7 +504,8 @@ func (r *trialRunner) checkConvergedPeers(p SiteTruth, byName map[string]SiteTru
 			// it for an administrator's reclone and reports that hold. The
 			// operator's verdict alone excuses nothing: a resolution that
 			// called an intact candidate diverged would hold it forever
-			// (TestAttemptDivergedInTruth), so the harness's own truth must agree.
+			// (TestAttemptDivergedInTruth), so the harness's own truth must
+			// agree.
 			continue
 		}
 		if g, ok := r.lastGrantPoll[p.Name]; ok && endPoll-g < convergeSettlePolls {

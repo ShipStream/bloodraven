@@ -27,10 +27,11 @@ func TestGenerateTrial_SessionFaultsOnlyAdd(t *testing.T) {
 		for _, op := range tr.Ops {
 			if isSidecarRotationOp(op) || isAuxAuthOp(op) || isAttemptFaultOp(op) {
 				// Drawn from a stream of their own, after the session
-				// faults existed (TestGenerateTrial_SidecarRotationFaultsOnlyAdd).
+				// faults existed
+				// (TestGenerateTrial_SidecarRotationFaultsOnlyAdd).
 				// Authentication faults: a stream of its own, drawn later
-				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
-				// Attempt marker faults: a later stream of their own
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
+				// faults: a later stream of their own
 				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
 				continue
 			}

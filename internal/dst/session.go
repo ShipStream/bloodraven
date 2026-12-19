@@ -31,9 +31,9 @@ type simSession struct {
 	closed bool
 	broken bool
 
-	// For the attempt marker (emergency_attempt.go): connID is the session's
-	// CONNECTION_ID(), and resetSent records that it sent RESET REPLICA
-	// ALL, which tells an emergency promotion's clears from the
+	// For the attempt marker (emergency_attempt.go): connID is the
+	// session's CONNECTION_ID(), and resetSent records that it sent RESET
+	// REPLICA ALL, which tells an emergency promotion's clears from the
 	// re-assert's.
 	connID    uint64
 	resetSent bool

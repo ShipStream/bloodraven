@@ -5,18 +5,17 @@ import (
 	"testing"
 )
 
-// An emergency promotion of beta has its read_only
-// clear evaluated by the server, which then stalls for seventy polls, far
-// past every lease bound. Right after the promotion beta is cut off whole:
-// from the operator and from alpha. Its sidecar runs, learns no demotion
-// and reads its server read-only, so it used to end no promotion
-// session; alpha returned, the operator proved beta fenced by
-// its lease with alpha's sidecar as witness and promoted alpha, and beta's
-// clear then installed beside it. Now beta's sidecar ends the promotion
-// sessions when it loses the operator (the evaluated session outlives the
-// end, so it kills mysqld, and the restart drops the clear), and the gate
-// proves the attempt's candidate by its lease only once its sidecar must
-// have done so.
+// An emergency promotion of beta has its read_only clear evaluated by the
+// server, which then stalls for seventy polls, far past every lease bound.
+// Right after the promotion beta is cut off whole: from the operator and
+// from alpha. Its sidecar runs, learns no demotion and reads its server
+// read-only, so it used to end no promotion session; alpha returned, the
+// operator proved beta fenced by its lease with alpha's sidecar as witness
+// and promoted alpha, and beta's clear then installed beside it. Now beta's
+// sidecar ends the promotion sessions when it loses the operator (the
+// evaluated session outlives the end, so it kills mysqld, and the restart
+// drops the clear), and the gate proves the attempt's candidate by its
+// lease only once its sidecar must have done so.
 func TestAttemptFault_EvaluatedClearOutlivesTheLeaseOfAPartitionedCandidate(t *testing.T) {
 	tr := attemptHandTrial(
 		Op{At: 8, Kind: OpHoldClear, Site: "beta", K: 1, N: 70, Fenced: true},

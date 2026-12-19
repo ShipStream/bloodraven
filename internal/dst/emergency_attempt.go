@@ -69,29 +69,28 @@ const (
 	// identity), and its replacement starts N-1 polls later. Armed until it
 	// fires or heal-all.
 	OpLoseClearAnswer OpKind = "loseClearAnswer"
-	// OpHoldClear arms the next emergency promotion clear on Site (any
-	// site when Site is ""; K=0 the super_read_only clear, K=1 the
-	// read_only clear) to be held by the server unexecuted: the operator's
-	// read times out and its session breaks, while the server keeps the
-	// session and its statement (a delayed socket, or a statement waiting
-	// on a lock). The statement applies at the start of the N+1th poll
-	// after it was sent (releaseHeldClears), before that poll's data-plane
-	// tick, unless its session was killed or the server restarted first.
-	// With Fenced set the server evaluated the statement's value before it
-	// stalled (the clear waits for LOCK_global_system_variables): a
-	// guarded clear's deadline no longer stops it, a KILL does not
-	// either (MySQL installs a value it evaluated, then ends the session),
-	// and only the server's restart does. A sidecar that ends the
-	// promotion sessions (sidecar.PromotionSessionEnder) sees it install
-	// at once when N is 0, and still listed past its bound otherwise.
-	// With Down > 0 the site the clear was held on loses what Cut names
-	// from the next poll for Down polls (or until heal-all): with
-	// holdCutSite it is cut off whole (from the operator and from every
-	// peer), so its sidecar runs, learns no demotion and reads its server
-	// read-only (the shape of
-	// TestAttemptFault_EvaluatedClearOutlivesTheLeaseOfAPartitionedCandidate); with
-	// holdCutSidecarOperator only its sidecar's path to the operator is
-	// cut; with holdCutSidecarStopped its sidecar container is down. In
+	// OpHoldClear arms the next emergency promotion clear on Site (any site
+	// when Site is ""; K=0 the super_read_only clear, K=1 the read_only
+	// clear) to be held by the server unexecuted: the operator's read times
+	// out and its session breaks, while the server keeps the session and
+	// its statement (a delayed socket, or a statement waiting on a lock).
+	// The statement applies at the start of the N+1th poll after it was
+	// sent (releaseHeldClears), before that poll's data-plane tick, unless
+	// its session was killed or the server restarted first. With Fenced set
+	// the server evaluated the statement's value before it stalled (the
+	// clear waits for LOCK_global_system_variables): a guarded clear's
+	// deadline no longer stops it, a KILL does not either (MySQL installs a
+	// value it evaluated, then ends the session), and only the server's
+	// restart does. A sidecar that ends the promotion sessions
+	// (sidecar.PromotionSessionEnder) sees it install at once when N is 0,
+	// and still listed past its bound otherwise. With Down > 0 the site the
+	// clear was held on loses what Cut names from the next poll for Down
+	// polls (or until heal-all): with holdCutSite it is cut off whole (from
+	// the operator and from every peer), so its sidecar runs, learns no
+	// demotion and reads its server read-only (the shape of
+	// TestAttemptFault_EvaluatedClearOutlivesTheLeaseOfAPartitionedCandidate);
+	// with holdCutSidecarOperator only its sidecar's path to the operator
+	// is cut; with holdCutSidecarStopped its sidecar container is down. In
 	// the last two the operator reaches the candidate's MySQL while the
 	// clear is pending and no sidecar ends the session. Armed until it
 	// fires or heal-all.
@@ -172,33 +171,31 @@ func attemptFaults(seed uint64, warmup, faultWindow int) []Op {
 	if rng.IntN(100) < 25 {
 		ops = append(ops, Op{At: warmup + rng.IntN(early), Kind: OpDelayAttemptStore, K: rng.IntN(3), N: 1 + rng.IntN(6), Fenced: rng.IntN(2) == 1})
 	}
-	// Drawn after everything above: in half the
-	// trials with a held clear, the server evaluated it before it stalled.
+	// Drawn after everything above: in half the trials with a held clear,
+	// the server evaluated it before it stalled.
 	for i := range ops {
 		if ops[i].Kind == OpHoldClear {
 			ops[i].Fenced = rng.IntN(2) == 1
 		}
 	}
-	// Drawn after everything above: in one in
-	// three trials with an evaluated held clear, the clear stalls for 30
-	// to 79 polls, past every lease bound, and its site is cut off for
-	// as long, so another site's promotion rests on the lease bound while
-	// the clear is pending.
+	// Drawn after everything above: in one in three trials with an
+	// evaluated held clear, the clear stalls for 30 to 79 polls, past every
+	// lease bound, and its site is cut off for as long, so another site's
+	// promotion rests on the lease bound while the clear is pending.
 	for i := range ops {
 		if ops[i].Kind == OpHoldClear && ops[i].Fenced && rng.IntN(3) == 0 {
 			ops[i].N = 30 + rng.IntN(50)
 			ops[i].Down = ops[i].N
 		}
 	}
-	// Drawn after everything above: what such a long hold cuts, and for
-	// how long. One in three
-	// cuts the site off whole, one in three only its sidecar's path to
-	// the operator, and one in three stops its sidecar container; in the
-	// last two the operator reads the candidate's MySQL, and the
-	// resolution finds the session still listed after its KILL, while no
-	// sidecar ends it. In half of each the cut ends before the clear is
-	// released (Down < N), so the candidate (or its sidecar) is back
-	// while the clear is still pending.
+	// Drawn after everything above: what such a long hold cuts, and for how
+	// long. One in three cuts the site off whole, one in three only its
+	// sidecar's path to the operator, and one in three stops its sidecar
+	// container; in the last two the operator reads the candidate's MySQL,
+	// and the resolution finds the session still listed after its KILL,
+	// while no sidecar ends it. In half of each the cut ends before the
+	// clear is released (Down < N), so the candidate (or its sidecar) is
+	// back while the clear is still pending.
 	for i := range ops {
 		if ops[i].Kind == OpHoldClear && ops[i].Down > 0 {
 			ops[i].Cut = HoldCut(rng.IntN(int(holdCuts)))
@@ -599,9 +596,9 @@ func (s *simAttemptStore) preparedFor(site string, connID uint64) bool {
 	return false
 }
 
-// preparedForSession reports whether a store holds a prepared marker of
-// the promotion that ran on session connID to site: the session, not only
-// the site, names the episode.
+// preparedForSession reports whether a store holds a prepared marker of the
+// promotion that ran on session connID to site: the session, not only the
+// site, names the episode.
 func (s *simAttemptStore) preparedForSession(site string, connID uint64) bool {
 	if connID == 0 {
 		return false
@@ -616,10 +613,10 @@ func (s *simAttemptStore) preparedForSession(site string, connID uint64) bool {
 	return false
 }
 
-// preparedSince reports whether a store holds a prepared marker naming
-// site whose attempt time is not before at (whole seconds, as the durable
-// record keeps it): the marker of that promotion or a later one, whose
-// resolution records a failover at least as recent.
+// preparedSince reports whether a store holds a prepared marker naming site
+// whose attempt time is not before at (whole seconds, as the durable record
+// keeps it): the marker of that promotion or a later one, whose resolution
+// records a failover at least as recent.
 func (s *simAttemptStore) preparedSince(site string, at time.Time) bool {
 	floor := at.UTC().Truncate(time.Second)
 	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
@@ -924,9 +921,9 @@ func (r *trialRunner) isolateSite(site string, op Op) {
 // (dirLinkIsolation), and releases only those when it ends: an ordinary
 // partition that heals while the isolation stands does not reconnect the
 // site, and the isolation's end does not heal an ordinary partition that
-// still stands. The sidecar cuts are read
-// from the applied isolations (isolatedBy) by the sidecar's transport and
-// tick, apart from the ghost's sidecar cut (sidecarOpCut).
+// still stands. The sidecar cuts are read from the applied isolations
+// (isolatedBy) by the sidecar's transport and tick, apart from the ghost's
+// sidecar cut (sidecarOpCut).
 func (r *trialRunner) driveIsolations(p int) {
 	touched := map[string]bool{}
 	kept := r.isolations[:0]
@@ -1480,9 +1477,9 @@ func (r *trialRunner) checkAttemptInvariants(p int) {
 			delete(s.episodes, site)
 			continue
 		}
-		// Only a record of this episode names it: one at or after the
-		// poll its clear was sent in. An older record of the same site is
-		// an earlier promotion's.
+		// Only a record of this episode names it: one at or after the poll
+		// its clear was sent in. An older record of the same site is an
+		// earlier promotion's.
 		named := false
 		for _, rec := range records {
 			if rec.LastFailoverTarget != site {

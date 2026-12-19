@@ -159,13 +159,13 @@ func rxCloned(m *eatMySQL) (int, string) {
 	return m.cloneCalls, m.clonePrimaryHost
 }
 
-// Under OrderedUpdate with encryption at rest, the
-// administrator's reclone that supersedes a diverged attempt needs its
-// recipient's pod rolled onto the writable keyring, which only an update
-// applies, and the ordered update cannot (no site is writable, and the
-// attempt's hold refuses its claim). The reclone exit rolls the recipient
-// itself, alone, fenced, and the clone then runs from the read-only
-// recorded failover target and supersedes the attempt.
+// Under OrderedUpdate with encryption at rest, the administrator's reclone
+// that supersedes a diverged attempt needs its recipient's pod rolled onto
+// the writable keyring, which only an update applies, and the ordered
+// update cannot (no site is writable, and the attempt's hold refuses its
+// claim). The reclone exit rolls the recipient itself, alone, fenced, and
+// the clone then runs from the read-only recorded failover target and
+// supersedes the attempt.
 func TestRecloneExitRoll_ReadOnlyDonorSealedRecipient(t *testing.T) {
 	f, _ := rxFixture(t)
 	f.tm.SetRecloneRunnerForSim(nil) // the production clone

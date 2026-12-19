@@ -55,9 +55,9 @@ func (tm *TopologyManager) recloneDonor(ctx context.Context, recipient string, e
 // data is what the group keeps, so the clone copies it. When that site is
 // the candidate itself (the attempt promoted the recorded target again),
 // the re-assert lifts the candidate once it is recloned, so the donor is
-// the peer whose data the lift would accept (recloneExitPeerDonor). When
-// an older attempt to another candidate was proven landed and waits only
-// for the recipient's attempt (landedProven), that candidate is the donor
+// the peer whose data the lift would accept (recloneExitPeerDonor). When an
+// older attempt to another candidate was proven landed and waits only for
+// the recipient's attempt (landedProven), that candidate is the donor
 // instead: once the recipient's attempt is superseded, the older one is
 // recorded and its candidate is the authority.
 func (tm *TopologyManager) recloneExitDonor(ctx context.Context, recipient string) (*siteTracker, error) {
@@ -112,16 +112,15 @@ func (tm *TopologyManager) recloneExitAnswering(ctx context.Context, name, role 
 
 // recloneExitPeerDonor returns the donor of the reclone of recipient, the
 // candidate of the attempt and the recorded authority at once (the
-// re-assert never lifts an unresolved attempt's own candidate, so without
-// a reclone the group has no writer): the other
-// promotable site whose GTID set contains every other promotable site's
-// and the recorded promotion watermark, read now. After the clone the
-// candidate holds that set under a new server_uuid, the attempt ends as
-// superseded, and the re-assert lifts the candidate, which then holds
-// everything its peers hold. A site that cannot be read, or no site that
-// holds everything the others do, leaves the exit without a donor: which
-// data the group keeps is then a person's decision. Ties (equal sets) go
-// to the first site in spec order.
+// re-assert never lifts an unresolved attempt's own candidate, so without a
+// reclone the group has no writer): the other promotable site whose GTID
+// set contains every other promotable site's and the recorded promotion
+// watermark, read now. After the clone the candidate holds that set under a
+// new server_uuid, the attempt ends as superseded, and the re-assert lifts
+// the candidate, which then holds everything its peers hold. A site that
+// cannot be read, or no site that holds everything the others do, leaves
+// the exit without a donor: which data the group keeps is then a person's
+// decision. Ties (equal sets) go to the first site in spec order.
 func (tm *TopologyManager) recloneExitPeerDonor(ctx context.Context, recipient string) (*siteTracker, error) {
 	type peer struct {
 		site *siteTracker

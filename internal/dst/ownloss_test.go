@@ -27,8 +27,8 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 		for _, op := range tr.Ops {
 			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
 				// Authentication faults: a stream of its own, drawn later
-				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
-				// Attempt marker faults: a later stream of their own
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
+				// faults: a later stream of their own
 				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
 				continue
 			}
@@ -331,18 +331,18 @@ func TestModel_RegressSite(t *testing.T) {
 	}
 }
 
-// Over twice the quick range the regress fault reaches the operator's
-// whole answer: sites reported as lacking their own transactions, reclones
-// the operator requested and the model applied, and no trial in which such
-// a site was made writable beside a readable holder (TestDST_Quick fails
-// on that too; here it is counted). The trials whose sidecars hold no
-// operator lease run the fence gate's legacy path (D5), which promotes
-// only at the old primary's lease deadline: a regressed primary is back
-// before it, so those trials rarely fail over and reclone, and the range
-// is over twice the quick one to keep the count of reclones. A clear held
-// past every lease bound (attemptFaults) keeps its group
-// without a primary, and so without a reclone, for most of its trial: the
-// range grew from 800 to 1,000 seeds when it took seed 484's reclone.
+// Over twice the quick range the regress fault reaches the operator's whole
+// answer: sites reported as lacking their own transactions, reclones the
+// operator requested and the model applied, and no trial in which such a
+// site was made writable beside a readable holder (TestDST_Quick fails on
+// that too; here it is counted). The trials whose sidecars hold no operator
+// lease run the fence gate's legacy path (D5), which promotes only at the
+// old primary's lease deadline: a regressed primary is back before it, so
+// those trials rarely fail over and reclone, and the range is over twice
+// the quick one to keep the count of reclones. A clear held past every
+// lease bound (attemptFaults) keeps its group without a primary, and so
+// without a reclone, for most of its trial: the range grew from 800 to
+// 1,000 seeds when it took seed 484's reclone.
 func TestSweep_RegressedSitesAreRecloned(t *testing.T) {
 	applied, reclones, reported := 0, 0, 0
 	for seed := uint64(1); seed <= 1000; seed++ {

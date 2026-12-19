@@ -280,10 +280,10 @@ func astRestoreReady(ns string) float64 {
 	return testutil.ToFloat64(metrics.FailoverAttemptRestoreReady.WithLabelValues(ns))
 }
 
-// Each read denial on its own. Without get on the group
-// neither store can be written (the ConfigMap store reads the group
-// first) nor restored; without get on ConfigMaps the annotation store is
-// still written, but a restarted operator cannot restore and holds.
+// Each read denial on its own. Without get on the group neither store can
+// be written (the ConfigMap store reads the group first) nor restored;
+// without get on ConfigMaps the annotation store is still written, but a
+// restarted operator cannot restore and holds.
 func TestAttemptProbeReadDenials(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string

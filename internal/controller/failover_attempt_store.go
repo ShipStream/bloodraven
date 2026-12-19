@@ -19,13 +19,12 @@ import (
 	"github.com/shipstream/bloodraven/api/v1beta1"
 )
 
-// The emergency promotion's attempt marker:
-// the clears are sent only after a marker in phase `prepared` is durable in
-// at least one of two stores, so a promotion whose answer and confirmation
-// were both lost is found by the next poll, by a restarted operator or by
-// another leader, and resolved (emergency_attempt.go) before anything else
-// decides about the group. A marker in phase `intent` proves that no clear
-// was sent.
+// The emergency promotion's attempt marker: the clears are sent only after
+// a marker in phase `prepared` is durable in at least one of two stores, so
+// a promotion whose answer and confirmation were both lost is found by the
+// next poll, by a restarted operator or by another leader, and resolved
+// (emergency_attempt.go) before anything else decides about the group. A
+// marker in phase `intent` proves that no clear was sent.
 //
 // The two stores are the group's own annotation (EmergencyPromotionAttemptAnnotation)
 // and a ConfigMap the group controls: a different resource, RBAC rule and
@@ -43,12 +42,12 @@ const (
 	// AttemptPhasePrepared: the marker holds the candidate's session and
 	// watermark; the clears may have been sent.
 	AttemptPhasePrepared AttemptPhase = "prepared"
-	// AttemptPhaseRetired: a resolution proved the prepared attempt did
-	// not land (Outcome notLanded) or sent no clear (notSent), and wrote
-	// that down before it released anything the attempt held. A later
-	// process ends it as such and only removes the marker: it never
-	// resolves it again from the candidate's GTID set, which replication
-	// may have moved past the watermark since.
+	// AttemptPhaseRetired: a resolution proved the prepared attempt did not
+	// land (Outcome notLanded) or sent no clear (notSent), and wrote that
+	// down before it released anything the attempt held. A later process
+	// ends it as such and only removes the marker: it never resolves it
+	// again from the candidate's GTID set, which replication may have moved
+	// past the watermark since.
 	AttemptPhaseRetired AttemptPhase = "retired"
 )
 
@@ -130,8 +129,8 @@ type EmergencyAttempt struct {
 	// outcome open (emergency_attempt.go, trackedAttempt.supersedable). A
 	// restarted operator or a new leader restores it, so it does not
 	// publish the demotion of the old primary the re-assert lifted beside
-	// such a candidate before its first resolution.
-	// It is cleared when a resolution finds evidence against it.
+	// such a candidate before its first resolution. It is cleared when a
+	// resolution finds evidence against it.
 	Supersedable bool `json:"supersedable,omitempty"`
 }
 
@@ -166,9 +165,8 @@ type AttemptCandidate struct {
 // It is encoded in fewer bytes than the prepared marker it replaces
 // (TestRetiredMarkerNeverOutgrowsThePreparedOne): every field it keeps is
 // the prepared marker's, as encoded there; its phase is one byte shorter;
-// and the
-// `,"watermarkKnown":true|false` the prepared marker always carries (22
-// or 23 bytes) is left out (retiredAttemptJSON), which leaves room for
+// and the `,"watermarkKnown":true|false` the prepared marker always carries
+// (22 or 23 bytes) is left out (retiredAttemptJSON), which leaves room for
 // `,"outcome":"<outcome>"` with any outcome of up to 10 bytes (every
 // AttemptOutcome is). So a store that took the prepared marker takes its
 // retirement, whatever else it holds: a retirement refused for its size
@@ -317,24 +315,23 @@ func attemptStateNewer(a, b EmergencyAttempt) bool {
 // capacity eviction (ApplyAttemptWrite). nil: no other store holds any.
 type AttemptsBeside func() ([]EmergencyAttempt, error)
 
-// ApplyAttemptWrite returns as after a write of a: a in place of the
-// marker of its id, or added. The stored state of an attempt only moves
-// forward (attemptStateNewer): a write that lands after a later state of
-// its id (a phase-1 write that stalled and lands, or is retried on a
-// conflict, after the phase-2 write) leaves the list as it is. Intent and
-// retired markers of other ids (neither names a possible writer) are
-// dropped, oldest first, to stay within maxStoredAttempts; a prepared
-// marker is never dropped (errAttemptStoreFull), and neither is a retired
-// one while the other store (beside) may still hold a lower state of its
-// id: that retired copy is then the only record that the prepared one
-// there did not land, and a later process that found the prepared copy
-// alone would resolve it again from a GTID set replication may have moved
-// past the watermark. beside is read once,
-// and only when a retired marker is the one to drop; a read that fails
-// protects every retired marker.
-// It is the one list rule of every store: the production stores apply it
-// in their read-modify-write (on every conflict retry, to what they read
-// again), and the simulator's model applies it too.
+// ApplyAttemptWrite returns as after a write of a: a in place of the marker
+// of its id, or added. The stored state of an attempt only moves forward
+// (attemptStateNewer): a write that lands after a later state of its id (a
+// phase-1 write that stalled and lands, or is retried on a conflict, after
+// the phase-2 write) leaves the list as it is. Intent and retired markers
+// of other ids (neither names a possible writer) are dropped, oldest first,
+// to stay within maxStoredAttempts; a prepared marker is never dropped
+// (errAttemptStoreFull), and neither is a retired one while the other store
+// (beside) may still hold a lower state of its id: that retired copy is
+// then the only record that the prepared one there did not land, and a
+// later process that found the prepared copy alone would resolve it again
+// from a GTID set replication may have moved past the watermark. beside is
+// read once, and only when a retired marker is the one to drop; a read that
+// fails protects every retired marker. It is the one list rule of every
+// store: the production stores apply it in their read-modify-write (on
+// every conflict retry, to what they read again), and the simulator's model
+// applies it too.
 func ApplyAttemptWrite(as []EmergencyAttempt, a EmergencyAttempt, beside AttemptsBeside) ([]EmergencyAttempt, error) {
 	for _, o := range as {
 		if o.ID == a.ID && attemptStateNewer(o, a) {
@@ -649,8 +646,8 @@ func (s *apiAttemptStore) patchAnnotation(ctx context.Context, next func(cur str
 		if err != nil {
 			return err
 		}
-		// The client decodes the object the API server admitted into fg:
-		// a success is a durable marker only when that object holds it as
+		// The client decodes the object the API server admitted into fg: a
+		// success is a durable marker only when that object holds it as
 		// written.
 		return admittedAs("the annotation of "+s.nn.String(), fg.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation], val)
 	}
@@ -709,18 +706,18 @@ func (s *apiAttemptStore) readConfigMap(ctx context.Context) (*corev1.ConfigMap,
 // left, an update that empties it followed by a delete conditioned on its
 // UID and the emptied resourceVersion.
 //
-// The data goes before the object. A DELETE of a
-// ConfigMap that has a finalizer (one a policy or another tool adds) only
-// marks it for deletion, and it keeps its data until the finalizer is
-// removed: a marker left in it would be read by a later process as a
-// durable one, a prepared marker whose retired copy was removed meanwhile
-// included. So markers are removed by an update conditioned on what was
-// read, and the delete only ever removes an empty object. A ConfigMap that
-// is being deleted (deletionTimestamp set) takes removals (removal: an
-// update that removes markers, never a delete) and refuses every write
-// that adds or advances a marker (errAttemptStoreTerminating): such a
-// write would be acknowledged on an object about to go, and the other
-// store is tried instead. An empty ConfigMap a removal finds is deleted.
+// The data goes before the object. A DELETE of a ConfigMap that has a
+// finalizer (one a policy or another tool adds) only marks it for deletion,
+// and it keeps its data until the finalizer is removed: a marker left in it
+// would be read by a later process as a durable one, a prepared marker
+// whose retired copy was removed meanwhile included. So markers are removed
+// by an update conditioned on what was read, and the delete only ever
+// removes an empty object. A ConfigMap that is being deleted
+// (deletionTimestamp set) takes removals (removal: an update that removes
+// markers, never a delete) and refuses every write that adds or advances a
+// marker (errAttemptStoreTerminating): such a write would be acknowledged
+// on an object about to go, and the other store is tried instead. An empty
+// ConfigMap a removal finds is deleted.
 func (s *apiAttemptStore) mutateConfigMap(ctx context.Context, removal bool, next func(cur string) (string, bool, error)) error {
 	if s.uid == "" {
 		return fmt.Errorf("emergency attempt ConfigMap of %s: the group has no UID to own it", s.nn)

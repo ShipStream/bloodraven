@@ -16,13 +16,13 @@ func demotesSite(tm *TopologyManager, site string) bool {
 	return member
 }
 
-// The attempt's session stays listed after the resolution's
-// KILL (a clear the server evaluated, stalled on a lock). Within the
-// sidecars' fence budget nothing more happens; past it the candidate is
-// demoted (held under the attempt's owner, listed in every answer's
-// demotes, one WARN line and one Event), while the attempt stays
-// unresolved. A restart (its sidecar killed mysqld) gives a new boot: the
-// next resolution resolves the attempt and the demotion ends.
+// The attempt's session stays listed after the resolution's KILL (a clear
+// the server evaluated, stalled on a lock). Within the sidecars' fence
+// budget nothing more happens; past it the candidate is demoted (held under
+// the attempt's owner, listed in every answer's demotes, one WARN line and
+// one Event), while the attempt stays unresolved. A restart (its sidecar
+// killed mysqld) gives a new boot: the next resolution resolves the attempt
+// and the demotion ends.
 func TestEmergencyAttemptResolve_StuckSessionDemotesTheCandidate(t *testing.T) {
 	f := newEatFixture(t)
 	f.dc2.listed[eatConnID], f.dc2.stuck = true, true
@@ -167,13 +167,13 @@ func demotionToken(tm *TopologyManager, site string) string {
 	return tok
 }
 
-// The attempt's hold of its candidate stands while
-// another site is the unique writable one. The polls observe dc1 writable
-// and active; before the fix the publisher ended dc2's attempt hold on
-// every answer and poll (holdsLocked), and each poll took it again under a
-// new token, so a candidate sidecar that already stood in a mismatch
-// episode never saw a demotion it could act on. The hold now keeps one
-// token across polls and answers until settleAttemptHolds ends it.
+// The attempt's hold of its candidate stands while another site is the
+// unique writable one. The polls observe dc1 writable and active; before
+// the fix the publisher ended dc2's attempt hold on every answer and poll
+// (holdsLocked), and each poll took it again under a new token, so a
+// candidate sidecar that already stood in a mismatch episode never saw a
+// demotion it could act on. The hold now keeps one token across polls and
+// answers until settleAttemptHolds ends it.
 func TestAttemptHold_StandsWhileAnotherSiteIsActive(t *testing.T) {
 	f := newEatFixture(t)
 	f.dc2.listed[eatConnID], f.dc2.stuck = true, true
@@ -237,14 +237,13 @@ func TestAttemptHold_StandsWhileAnotherSiteIsActive(t *testing.T) {
 	}
 }
 
-// The resolution finds the attempt's session
-// listed, KILLs it, and the listing after the KILL fails (a partition
-// cuts the resolution's session). That failure is no evidence the session
-// ended: the session still counts as listed, for the fence gate's refusal
-// of every time bound and for the stuck-session demotion past the bound.
-// Later resolutions whose listings fail, or that cannot reach the
-// candidate, keep it; only one that proves the session ended (here, a new
-// boot) forgets it.
+// The resolution finds the attempt's session listed, KILLs it, and the
+// listing after the KILL fails (a partition cuts the resolution's session).
+// That failure is no evidence the session ended: the session still counts
+// as listed, for the fence gate's refusal of every time bound and for the
+// stuck-session demotion past the bound. Later resolutions whose listings
+// fail, or that cannot reach the candidate, keep it; only one that proves
+// the session ended (here, a new boot) forgets it.
 func TestEmergencyAttemptResolve_ListingErrorAfterKillKeepsTheSessionListed(t *testing.T) {
 	f := newEatFixture(t)
 	f.dc2.listed[eatConnID], f.dc2.stuck = true, true

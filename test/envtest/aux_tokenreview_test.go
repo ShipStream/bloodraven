@@ -21,14 +21,13 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// The projected token the sidecar sends is
-// what the real API server issues and reviews. A TokenRequest bound to a
-// pod with the bloodraven-aux audience reviews with the pod's extras; a
-// token of another audience is rejected; once the pod is deleted a fresh
-// review rejects the token while the verifier's cached, bound entry still
-// accepts the pod's termination report.
-// auxGroupUID is the incarnation of group lion the verifier answers for,
-// which the pod carries in v1beta1.FailoverGroupUIDLabel.
+// The projected token the sidecar sends is what the real API server issues
+// and reviews. A TokenRequest bound to a pod with the bloodraven-aux
+// audience reviews with the pod's extras; a token of another audience is
+// rejected; once the pod is deleted a fresh review rejects the token while
+// the verifier's cached, bound entry still accepts the pod's termination
+// report. auxGroupUID is the incarnation of group lion the verifier answers
+// for, which the pod carries in v1beta1.FailoverGroupUIDLabel.
 const auxGroupUID = "00000000-0000-4000-8000-0000000a0001"
 
 func TestAuxTokenReview(t *testing.T) {
@@ -126,10 +125,9 @@ func TestAuxTokenReview(t *testing.T) {
 		}
 	})
 
-	// The group recreated under its name while the pod is
-	// still listed (it carries the old incarnation's UID label): neither
-	// the verifier that bound the token nor a cold one accepts it for the
-	// new incarnation.
+	// The group recreated under its name while the pod is still listed (it
+	// carries the old incarnation's UID label): neither the verifier that
+	// bound the token nor a cold one accepts it for the new incarnation.
 	recreated := func(v *auxauth.Verifier) auxauth.Result {
 		return v.Verify(ctx, auxauth.Request{Namespace: ns, Group: "lion", GroupUID: "00000000-0000-4000-8000-0000000a0002",
 			Authorization: "Bearer " + token, Arrival: time.Now(),
