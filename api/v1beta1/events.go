@@ -406,8 +406,11 @@ const (
 	// (`performance_schema` off, `performance_schema_session_connect_attrs_size`
 	// 0 or too small), so its sidecar could not end that session before it
 	// reports a fence; or the check could not read it (the message says
-	// which). The promotion is retried every poll and never forced. Remove
-	// any `spec.mysqlConf` override of those two settings. Rate-limited.
+	// which). The promotion is retried every poll and never forced; after
+	// the server's answer (not a failed read) the retry selects another
+	// candidate that holds every transaction this one holds, when there is
+	// one. Remove any `spec.mysqlConf` override of those two settings.
+	// Rate-limited.
 	EventFailoverPromotionSessionUndiscoverable = "FailoverPromotionSessionUndiscoverable"
 	// The poll found that an emergency promotion on this primary-candidate
 	// site would be held (`FailoverPromotionSessionUndiscoverable`): the
