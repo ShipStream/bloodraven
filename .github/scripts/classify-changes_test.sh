@@ -84,6 +84,14 @@ check credentials-sqlmode-native 'internal/controller/credentials_sqlmode_native
 check follower-master-key-test 'internal/controller/follower_master_key_test.go' true false false true false
 check innodb-master-key-fixture 'internal/mysql/testdata/innodb-master-key/own-key.keyring' true false false true false true
 check controller-reconciler 'internal/controller/reconciler.go' true false false false false true
+# The planned pre-flush and the mysql container's preStop, which the native
+# restart cost test pins; the opt-in benchmark is not run in CI.
+check restart-cost-preflush 'internal/controller/updater_preflush.go' true false false true false
+check restart-cost-preflush-config 'internal/controller/updater_preflush_config_test.go' true false false true false
+check restart-cost-prestop 'internal/controller/mysql_prestop.go' true false false true false
+check restart-cost-native-test 'internal/controller/restart_cost_native_test.go' true false false true false
+check restart-cost-benchmark 'internal/controller/restart_cost_bench_native_test.go' true false false false false
+check mysql-preflush 'internal/mysql/preflush.go'     true  false false true  false true
 # Go tests read the E2E workflows (shard matrix, job timeouts, scenario
 # lists, where arm64 runs), so editing one runs the Go jobs; other
 # workflows do not.

@@ -258,6 +258,10 @@ jobs:
         env:
           BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
         run: go test ./internal/controller -run 'TestMySQLLauncherNative' -v -timeout 20m
+      - name: Run native restart cost test
+        env:
+          BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
+        run: go test ./internal/controller -run 'TestRestartCostNative' -v -timeout 15m
       - name: Run native own-loss lag proof test
         env:
           BLOODRAVEN_MYSQL_NATIVE_TEST: "1"
