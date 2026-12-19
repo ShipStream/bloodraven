@@ -112,6 +112,11 @@ type EmergencyAttempt struct {
 	// and before the clears (phase prepared), when WatermarkKnown. A set
 	// above 64 KiB is stored in the failover watermark ConfigMap and named
 	// by WatermarkRef instead.
+	//
+	// WatermarkKnown is encoded in every intent and prepared marker, true
+	// or false (no omitempty), and never in a retired one: the bytes it
+	// takes are what make a retired marker smaller than the prepared one
+	// it replaces (retiredAttemptJSON). Keep it so.
 	Watermark      string `json:"watermark,omitempty"`
 	WatermarkRef   string `json:"watermarkRef,omitempty"`
 	WatermarkKnown bool   `json:"watermarkKnown"`
@@ -149,6 +154,55 @@ type AttemptCandidate struct {
 	ConnID      uint64 `json:"connID,omitempty"`
 }
 
+// retired returns the attempt's retired marker with outcome: a tombstone
+// that keeps what the list rules and the removals use (its id, the
+// candidate's site and the group's incarnation; PriorSequence, AttemptAt
+// and the phase, which order states and markers in ApplyAttemptWrite,
+// ApplyAttemptDelete and newerAttempt; and the prior event and the leader
+// for a person reading it), and drops the rest: the watermark and its
+// reference, the candidate's server, boot and session, the members and
+// their legacy paths, and the flags. Nothing reads them once an attempt is
+// retired: a later process ends it as such and only removes the marker.
+//
+// It is encoded in fewer bytes than the prepared marker it replaces
+// (fix round 6, codex F3): every field it keeps is the prepared marker's,
+// as encoded there; its phase is one byte shorter; and the
+// `,"watermarkKnown":true|false` the prepared marker always carries (22
+// or 23 bytes) is left out (retiredAttemptJSON), which leaves room for
+// `,"outcome":"<outcome>"` with any outcome of up to 10 bytes (every
+// AttemptOutcome is). So a store that took the prepared marker takes its
+// retirement, whatever else it holds: a retirement refused for its size
+// would hold the group until a person removed the marker.
+func (a EmergencyAttempt) retired(outcome AttemptOutcome) EmergencyAttempt {
+	return EmergencyAttempt{
+		V: a.V, ID: a.ID, Phase: AttemptPhaseRetired, GroupUID: a.GroupUID,
+		PriorSequence: a.PriorSequence, PriorEvent: a.PriorEvent,
+		Candidate: AttemptCandidate{Site: a.Candidate.Site}, AttemptAt: a.AttemptAt,
+		LeaderIdentity: a.LeaderIdentity, Outcome: outcome,
+	}
+}
+
+// retiredAttemptJSON is the stored form of a retired marker
+// (EmergencyAttempt.retired): the marker's fields without watermarkKnown.
+// DecodeEmergencyAttempts reads it into an EmergencyAttempt.
+type retiredAttemptJSON struct {
+	V              int                    `json:"v"`
+	ID             string                 `json:"id"`
+	Phase          AttemptPhase           `json:"phase"`
+	GroupUID       string                 `json:"groupUID"`
+	PriorSequence  int64                  `json:"priorSequence"`
+	PriorEvent     AttemptPriorEvent      `json:"priorEvent"`
+	Candidate      retiredAttemptSiteJSON `json:"candidate"`
+	AttemptAt      time.Time              `json:"attemptAt"`
+	LeaderIdentity string                 `json:"leaderIdentity,omitempty"`
+	Outcome        AttemptOutcome         `json:"outcome,omitempty"`
+}
+
+// retiredAttemptSiteJSON is a retired marker's candidate: its site.
+type retiredAttemptSiteJSON struct {
+	Site string `json:"site"`
+}
+
 // event is the failover record the attempt becomes when it landed.
 func (a EmergencyAttempt) event() FailoverRecord {
 	return FailoverRecord{LastFailover: a.AttemptAt.UTC().Truncate(time.Second), LastFailoverTarget: a.Candidate.Site}
@@ -179,13 +233,26 @@ var errAttemptStoreFull = errors.New("the attempt store holds the maximum number
 // array of versioned markers. Exported for the deterministic simulator's
 // store model, which keeps its markers through the same functions as the
 // production stores.
+//
+// A retired marker is stored as its tombstone (EmergencyAttempt.retired),
+// whatever else the value passed holds, so it never outgrows the prepared
+// marker it replaces.
 func EncodeEmergencyAttempts(as []EmergencyAttempt) (string, error) {
-	out := make([]EmergencyAttempt, len(as))
+	out := make([]any, len(as))
 	for i, a := range as {
 		if a.ID == "" || a.Candidate.Site == "" {
 			return "", errors.New("emergency attempt marker without an id or candidate")
 		}
 		a.V = emergencyAttemptVersion
+		if a.Phase == AttemptPhaseRetired {
+			r := a.retired(a.Outcome)
+			out[i] = retiredAttemptJSON{
+				V: r.V, ID: r.ID, Phase: r.Phase, GroupUID: r.GroupUID, PriorSequence: r.PriorSequence, PriorEvent: r.PriorEvent,
+				Candidate: retiredAttemptSiteJSON{Site: r.Candidate.Site}, AttemptAt: r.AttemptAt,
+				LeaderIdentity: r.LeaderIdentity, Outcome: r.Outcome,
+			}
+			continue
+		}
 		out[i] = a
 	}
 	b, err := json.Marshal(out)

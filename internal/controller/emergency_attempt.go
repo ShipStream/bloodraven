@@ -1363,7 +1363,7 @@ func (tm *TopologyManager) settleAttemptAfterRefusal(ctx context.Context, run *e
 }
 
 // retireAttempt makes the end of a prepared attempt durable before it is
-// ended in memory: a copy of its marker in phase retired, with outcome,
+// ended in memory: its marker's tombstone in phase retired, with outcome,
 // written to every store that holds the marker or may
 // (startRetireWrite) and awaited for attemptWriteBound. An attempt whose phase-2 write never started needs
 // none (its intent marker proves no clear), and neither does any other
@@ -1381,7 +1381,10 @@ func (tm *TopologyManager) retireAttempt(ctx context.Context, t *trackedAttempt,
 	if !need || tm.attempt.store == nil {
 		return nil
 	}
-	a.Phase, a.Outcome = AttemptPhaseRetired, outcome
+	// The tombstone, smaller than the prepared marker in every store that
+	// took that one (EmergencyAttempt.retired, fix round 6, codex F3). It
+	// replaces t.a once durable, as a restored retired marker would.
+	a = a.retired(outcome)
 	if err := tm.startRetireWrite(ctx, t, a).await(ctx, tm.clock, attemptWriteBound); err != nil {
 		t.mu.Lock()
 		t.retirePending = outcome

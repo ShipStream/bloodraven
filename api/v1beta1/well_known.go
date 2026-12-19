@@ -266,7 +266,9 @@ const (
 	// ResourceLabel=`emergency-attempt` and FailoverGroupUIDLabel, under
 	// data key `attempt.json`. Phase `intent` proves no clear was sent;
 	// phase `prepared` means the clears may have been sent. Phase
-	// `retired` records that a `prepared` attempt did not land.
+	// `retired` records that a `prepared` attempt did not land, as a
+	// tombstone smaller than the `prepared` marker (no watermark, session
+	// or members), so it fits wherever that one did.
 	// `supersedable` marks a `prepared` attempt that only its candidate's
 	// data leaves open (an administrator's reclone of the candidate ends
 	// it). The ConfigMap is emptied by an update before it is deleted,
