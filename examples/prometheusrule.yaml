@@ -336,3 +336,52 @@ spec:
               them with status.plannedFailover.fence.gtidSet before any further failover,
               and read the run's phase, outcome and any hold.
             runbook_url: https://bloodraven.dev/docs/operations/planned-failover#metrics
+        - alert: BloodravenMySQLShutdownNotClean
+          # The operator observed a managed pod's mysql container end with
+          # SIGKILL or an out-of-memory kill: mysqld did not finish its
+          # shutdown. The operator creates these series at zero for every
+          # site when its topology manager starts; the second leg catches an
+          # event counted before the first scrape of a new operator pod.
+          expr: |
+            sum by (namespace, group, site) (increase(bloodraven_mysql_shutdowns_total{outcome=~"grace_expired|killed|oom_killed"}[1h])) > 0
+            or
+            sum by (namespace, group, site) (
+              bloodraven_mysql_shutdowns_total{outcome=~"grace_expired|killed|oom_killed"}
+              unless bloodraven_mysql_shutdowns_total{outcome=~"grace_expired|killed|oom_killed"} offset 1h
+            ) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: mysqld of {{ $labels.namespace }}/{{ $labels.group }} site {{ $labels.site }} did not shut down cleanly
+            description: >-
+              A mysql container of site {{ $labels.site }} was killed before its shutdown
+              finished, so its next start ran InnoDB crash recovery and loaded no buffer pool
+              dump. Read the outcome label of bloodraven_mysql_shutdowns_total: grace_expired
+              means the shutdown flush outlasted terminationGracePeriodSeconds (raise it, or
+              the flush capacity); killed on a deleted primary is the sidecar's fencing kill
+              (expected, it costs a crash recovery); oom_killed means memory.
+            runbook_url: https://bloodraven.dev/docs/operations/runbooks#mysql-shutdown-not-clean
+        - alert: BloodravenOrderedUpdatePreflushTimedOut
+          # A planned pre-flush ran out of its 120 s budget before an
+          # ordered update replaced a site's pod, so the pod's shutdown
+          # flushed the rest while the site was down. Created at zero per
+          # site like the shutdown counters.
+          expr: |
+            sum by (namespace, group, site) (increase(bloodraven_ordered_update_preflushes_total{outcome="timeout"}[6h])) > 0
+            or
+            sum by (namespace, group, site) (
+              bloodraven_ordered_update_preflushes_total{outcome="timeout"}
+              unless bloodraven_ordered_update_preflushes_total{outcome="timeout"} offset 6h
+            ) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: The planned pre-flush of {{ $labels.namespace }}/{{ $labels.group }} site {{ $labels.site }} timed out
+            description: >-
+              An ordered update's planned pre-flush of site {{ $labels.site }} hit its 120
+              second budget, so the pod's shutdown flushed the rest of the buffer pool while
+              the site was down. Compare the flush rate
+              (rate(bloodraven_mysql_buffer_pool_pages_flushed_total[5m])) with
+              innodb_io_capacity_max, and tune innodb_io_capacity and innodb_io_capacity_max
+              in spec.mysqlConf to what the storage sustains.
+            runbook_url: https://bloodraven.dev/docs/operations/runbooks#ordered-update-pre-flush-timed-out

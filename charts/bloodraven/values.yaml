@@ -179,6 +179,24 @@ metrics:
     # -- Additional labels for the ServiceMonitor (e.g. release: prometheus)
     labels: {}
 
+  # Scrape each managed MySQL pod's sidecar, which serves buffer pool,
+  # flush and InnoDB flush-setting series (bloodraven_mysql_*) plus its
+  # keyring and request counters on its own port, sidecar-metrics (9180).
+  # Prometheus must be allowed to select pods in the MySQL namespaces, and
+  # a default-deny NetworkPolicy there must allow TCP 9180 from it (see
+  # examples/networkpolicy.yaml).
+  sidecarPodMonitor:
+    # -- Create a PodMonitor that scrapes every managed MySQL pod's sidecar on port sidecar-metrics (9180)
+    enabled: false
+    # -- Namespaces to select MySQL pods in; empty selects any namespace
+    namespaces: []
+    # -- Scrape interval
+    interval: 30s
+    # -- Scrape timeout
+    scrapeTimeout: 10s
+    # -- Additional labels for the PodMonitor (e.g. release: prometheus)
+    labels: {}
+
 # Grafana dashboards.
 #
 # When enabled, the chart renders one ConfigMap per JSON file in

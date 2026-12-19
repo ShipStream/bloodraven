@@ -32,8 +32,16 @@ case "$expr" in
   '{.status.plannedFailover.runID}') st pfrun ;;
   '{.status.plannedFailover.result.outcome}') st outcome ;;
   '{.status.plannedFailover.admission.waitReason}') st wait ;;
+  '{.status.updatePhase}') st updatephase ;;
+  *'bloodraven\.shipstream\.io/site}'*) st rcpods ;;
+  *'restarts={.restartCount}'*) st rclast ;;
+  '{.spec.containers[*].name}') [[ -f "$STATE/rcpods" ]] && echo "mysql sidecar" ;;
   *'containerStatuses[?(@.name=="mysql")]'*) st mysqlexits ;;
 esac
+if [[ "${1:-}" == exec && -f "$STATE/rcpods" ]]; then
+  [[ -f "$STATE/rcsqlfail" ]] && exit 1
+  st rcsql
+fi
 exit 0
 `
 
@@ -41,6 +49,11 @@ type triageCase struct {
 	marker, cond, holdRun, phase, pfRun, outcome, wait string
 	// mysqlExits is what the pods' mysql container exit query prints.
 	mysqlExits string
+	// The restart-cost block: rcPods lists "<pod> <site>" lines, rcLast is
+	// the mysql container's restarts and last termination, rcSQL the
+	// flush-settings query's answer (rcSQLFail fails it), updatePhase the
+	// group's status.updatePhase.
+	rcPods, rcLast, rcSQL, rcSQLFail, updatePhase string
 }
 
 func runTriage(t *testing.T, c triageCase, withJQ bool) string {
@@ -57,7 +70,8 @@ func runTriage(t *testing.T, c triageCase, withJQ bool) string {
 		t.Fatal(err)
 	}
 	for name, v := range map[string]string{"marker": c.marker, "cond": c.cond, "holdrun": c.holdRun,
-		"phase": c.phase, "pfrun": c.pfRun, "outcome": c.outcome, "wait": c.wait, "mysqlexits": c.mysqlExits} {
+		"phase": c.phase, "pfrun": c.pfRun, "outcome": c.outcome, "wait": c.wait, "mysqlexits": c.mysqlExits,
+		"rcpods": c.rcPods, "rclast": c.rcLast, "rcsql": c.rcSQL, "rcsqlfail": c.rcSQLFail, "updatephase": c.updatePhase} {
 		if v == "" {
 			continue
 		}
@@ -563,5 +577,73 @@ func TestTriageReportsNoTenants(t *testing.T) {
 	}
 	if !strings.Contains(out, "--- 10. Tenant Databases ---\nNo MysqlDatabase on this group.") {
 		t.Errorf("tenant section without tenants:\n%s", out)
+	}
+}
+
+// TestTriageReportsRestartCost pins the restart-cost block: a site whose
+// innodb_max_dirty_pages_pct is 0 while no ordered update runs is flagged
+// (an interrupted pre-flush), the same during an update is not, a last
+// exit of 137 is flagged, and a site whose settings cannot be read says so.
+func TestTriageReportsRestartCost(t *testing.T) {
+	const pods = "mysql-lion-dc1-abc dc1\n"
+	const settled = "restarts=0 lastExit= reason= finishedAt="
+	for _, tc := range []struct {
+		name          string
+		c             triageCase
+		want, notWant []string
+	}{
+		{
+			name: "pct 0 and no update",
+			c:    triageCase{rcPods: pods, rcLast: settled, rcSQL: "0.000000\t0.000000\t2000\t2000\t81234\t524288\n"},
+			want: []string{
+				"mysql-lion-dc1-abc (site dc1): restarts=0",
+				"innodb_max_dirty_pages_pct=0.000000 lwm=0.000000 innodb_io_capacity=2000 innodb_io_capacity_max=2000 dirty pages=81234 of 524288",
+				"🟠 innodb_max_dirty_pages_pct is 0 and no ordered update runs",
+			},
+			notWant: []string{"lastExit=137", "could not be read"},
+		},
+		{
+			name:    "pct 0 during an ordered update",
+			c:       triageCase{rcPods: pods, rcLast: settled, rcSQL: "0\t0\t2000\t2000\t10\t524288\n", updatePhase: "UpdatingFollowers"},
+			want:    []string{"is 0 during an ordered update (UpdatingFollowers)"},
+			notWant: []string{"🟠 innodb_max_dirty_pages_pct is 0"},
+		},
+		{
+			name:    "pct 90",
+			c:       triageCase{rcPods: pods, rcLast: settled, rcSQL: "90.000000\t10.000000\t200\t2000\t1200\t524288\n"},
+			want:    []string{"innodb_max_dirty_pages_pct=90.000000 lwm=10.000000 innodb_io_capacity=200"},
+			notWant: []string{"innodb_max_dirty_pages_pct is 0", "🟠"},
+		},
+		{
+			name: "last exit 137",
+			c: triageCase{rcPods: pods, rcLast: "restarts=1 lastExit=137 reason=Error finishedAt=2026-12-01T12:00:00Z",
+				rcSQL: "90\t10\t200\t2000\t1200\t524288\n"},
+			want: []string{"restarts=1 lastExit=137 reason=Error", "🟠 mysql last exited 137 (SIGKILL)"},
+		},
+		{
+			name:    "exec failure",
+			c:       triageCase{rcPods: pods, rcLast: settled, rcSQLFail: "1"},
+			want:    []string{"mysql-lion-dc1-abc (site dc1): restarts=0", "InnoDB flush settings: could not be read"},
+			notWant: []string{"innodb_max_dirty_pages_pct="},
+		},
+		{
+			name:    "no pods",
+			c:       triageCase{},
+			notWant: []string{"Restart cost"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := runTriage(t, tc.c, false)
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("triage output lacks %q:\n%s", w, out)
+				}
+			}
+			for _, w := range tc.notWant {
+				if strings.Contains(out, w) {
+					t.Errorf("triage output contains %q:\n%s", w, out)
+				}
+			}
+		})
 	}
 }

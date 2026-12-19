@@ -2511,3 +2511,59 @@ Planned failovers and maintenance handoffs do not use the promotion's tag and ar
 - Do not make the candidate writable by hand (`SET GLOBAL read_only=OFF`) to get around the hold: the fence gate granted nothing, and the old primary may still be writable.
 - Do not restart the operator to clear the hold: the next process checks the same session the same way.
 - Do not set `performance_schema=OFF` (or shrink the attributes buffer) to save memory on a `primary-candidate` site: it disables automatic emergency failover to that site.
+
+## Measuring restart cost
+
+### Symptoms
+
+- `BloodravenMySQLShutdownNotClean`, or operator WARN `mysql container did not shut down cleanly` (`trigger`, `outcome`, `exitCode`, `reason`, `duration`): a mysql container was killed before its shutdown finished.
+- `BloodravenOrderedUpdatePreflushTimedOut`, or operator INFO `ordered update: pre-flush ended` with `outcome=timeout`: a planned pre-flush ran out of its 120 s budget.
+- An ordered update, a node drain or a pod delete takes minutes per site; a restarted site takes long to become `Ready`, or is slow for a while after.
+- `triage.sh` prints `🟠 innodb_max_dirty_pages_pct is 0 and no ordered update runs`, or `🟠 mysql last exited 137 (SIGKILL)`.
+- The question itself: "how long would a restart of this site take?", "why did the update take so long?", "what should terminationGracePeriodSeconds be?".
+
+### Cause
+
+A clean mysqld shutdown (`innodb_fast_shutdown=1`, the default) writes every modified buffer pool page to disk before it exits, as fast as the storage allows, and then dumps the buffer pool's page list so the next start warms up quickly. The time that takes is the dirty bytes divided by the flush rate. If the pod's `terminationGracePeriodSeconds` ends first, kubelet kills mysqld: the next start runs InnoDB crash recovery and loads no dump. Committed transactions are recovered either way; the cost is time.
+
+What bounds it:
+
+- **Planned restarts (ordered updates).** Before an ordered update replaces a site's pod (a direct follower, and the old active after the handoff), it pre-flushes the site on one pinned session while the site is fenced and still serves reads: it lowers `innodb_max_dirty_pages_pct_lwm` and `innodb_max_dirty_pages_pct` to 0 and raises `innodb_io_capacity` to the live `innodb_io_capacity_max`, polls the dirty bytes every second, and stops when they are under 64 MiB or the rest would flush in 10 s (`clean`), stop falling (`plateau`, a replicating follower's equilibrium), the 120 s budget ends (`timeout`) or the update ends (`aborted`, for example the primary was lost; the pod is then not replaced). It then restores the three settings to what `spec.mysqlConf` configures (MySQL's defaults 90, 10 and 200 when it sets none) before it writes the Deployment. A site under 64 MiB is not changed. The handoff's write pause is unchanged; the old active stays out of service up to 120 s longer.
+- **Unplanned restarts** (a pod deleted by hand, an eviction, a node drain, a container restart) get no pre-flush: only the grace period bounds the shutdown. The mysql container's preStop only fences (`super_read_only=ON`, time-bounded); it does not flush or wait.
+- **A deleted writable primary** is killed by its own sidecar about 5 seconds after its probe fails (its listener closes when the shutdown starts). That kill is what makes the failover take about 6 seconds, and it always ends in crash recovery: `outcome=killed`, `trigger=pod_deleted`. It is expected.
+- **Node shutdown and preemption** are bounded by the kubelet's `shutdownGracePeriod` or the provider's notice, not by the pod's grace period.
+
+Groups created before the default became 600 store `terminationGracePeriodSeconds: 60` and keep it until the field is set.
+
+### Diagnose (read-only)
+
+1. The operator's view (leader only; a new leader starts from what it observes):
+   - `sum by (namespace, group, site, trigger, outcome) (increase(bloodraven_mysql_shutdowns_total[1d]))`: how shutdowns ended. `unknown` is a pod that went away while mysqld was running (force delete, lost node).
+   - `histogram_quantile(0.9, sum by (le, namespace, group, site) (rate(bloodraven_mysql_shutdown_duration_seconds_bucket[7d])))`: delete request to mysql exit, preStop included, against `terminationGracePeriodSeconds`.
+   - `bloodraven_mysql_start_to_ready_seconds`: mysql start to the pod's next `Ready`. Healthy is tens of seconds; minutes after a killed shutdown is crash recovery.
+   - `bloodraven_ordered_update_preflushes_total` by `outcome`, and the log line `ordered update: pre-flush ended` (`dirtyBytesStart`, `dirtyBytesEnd`, `pagesPerSecond`, `reason`).
+2. The sidecar's view (port `sidecar-metrics`, 9180; needs the chart's `metrics.sidecarPodMonitor` or another scrape):
+   - `bloodraven_mysql_buffer_pool_dirty_bytes` and `_dirty_pages` against `bloodraven_mysql_buffer_pool_pages`: what a shutdown would flush now.
+   - `rate(bloodraven_mysql_buffer_pool_pages_flushed_total[5m])` (pages of 16 KiB) against `bloodraven_mysql_innodb_io_capacity_max`.
+   - `bloodraven_mysql_innodb_max_dirty_pages_pct`, `_lwm`, `bloodraven_mysql_innodb_io_capacity`: the live settings.
+   - No series from a site: the sidecar image is pinned to an older release, the PodMonitor is not selected, or a NetworkPolicy blocks 9180.
+3. Without metrics, `triage.sh` prints per pod the mysql container's `restartCount` and `lastState.terminated` (`reason`, `exitCode`, `finishedAt`), the live settings, and dirty pages against the pool. The same by hand: `kubectl exec -n <ns> <pod> -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -e "SELECT @@innodb_max_dirty_pages_pct, @@innodb_io_capacity, @@innodb_io_capacity_max, @@innodb_buffer_pool_size; SHOW GLOBAL STATUS LIKE \"Innodb_buffer_pool_%dirty\""'` (the single quotes keep the password inside the container).
+4. The group's grace period: `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.terminationGracePeriodSeconds}'`.
+
+What healthy looks like: pre-flushes end `clean` (or `plateau` on a busy follower), shutdown durations well under the grace period, no `grace_expired`, start-to-ready in the tens of seconds, and `innodb_max_dirty_pages_pct` at its configured value outside updates.
+
+### Fix (each change needs approval)
+
+- **Size the grace period.** `terminationGracePeriodSeconds ≥ worst dirty bytes ÷ measured shutdown flush rate + 60 s`, where the worst dirty bytes are `innodb_buffer_pool_size × innodb_max_dirty_pages_pct / 100` and the shutdown flush rate is the dirty bytes at a shutdown divided by its duration (or, as a floor, `innodb_io_capacity_max × 16 KiB/s`). It is a maximum, not a delay: mysqld exits as soon as the flush ends; the cost of a large value is that a hung mysqld is killed later. Setting the field rolls every site of the group; set it together with other changes that roll.
+- **Tune the flush capacity.** Raise `innodb_io_capacity` and `innodb_io_capacity_max` through `spec.mysqlConf` to what the storage sustains. The defaults (200 and 2000 pages/s) are deliberately unchanged: the right value depends on the storage. A pre-flush that ends `timeout` with `pagesPerSecond` near `innodb_io_capacity_max` is limited by the setting. The change rolls every site.
+- **Lower the steady-state dirty volume.** A lower `innodb_max_dirty_pages_pct` in `spec.mysqlConf` keeps fewer dirty pages at all times. It costs more write I/O in normal operation, and it is the only lever for node shutdowns and preemptions, which no pre-flush precedes.
+- **`innodb_max_dirty_pages_pct` left at 0.** An operator that stopped in the middle of a pre-flush, or a restore that failed (WARN `ordered update: could not restore a site's dirty page settings after its pre-flush`), leaves it at 0 until the site's next restart. The site flushes harder than it needs to and is otherwise correct. Wait for the next restart, or `SET GLOBAL` the configured values on that site (never `SET PERSIST`).
+- **`killed` on a primary.** To restart a primary without its crash recovery, move the primary first with a planned failover, or let an ordered update replace it (it hands off, then pre-flushes the old active).
+- **`oom_killed`.** Raise the mysql container's memory limit or lower `innodb_buffer_pool_size`.
+
+### What NOT to do
+
+- Never set `innodb_fast_shutdown=2`: it skips the flush, so every start runs crash recovery, which is what this playbook avoids.
+- Never delete a MySQL pod with `--grace-period=0` (or `--force`) to make a restart faster: it forces crash recovery, and for a primary it skips the fence.
+- Never raise the sidecar's `terminationLingerCap` or `terminatingKillAfter`, or edit the mysql container's preStop: the kill of a deleted primary is what keeps its failover fast.
+- Never `SET GLOBAL` any of these settings without approval, and never `SET PERSIST` them: a persisted value outlives `spec.mysqlConf`.

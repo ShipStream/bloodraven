@@ -75,3 +75,16 @@ spec:
       ports:
         - protocol: TCP
           port: 3306
+    # Prometheus scrapes the sidecar's metrics (the chart's
+    # metrics.sidecarPodMonitor) on its own port, sidecar-metrics (9180).
+    # The port exists so Prometheus can be let in without also reaching the
+    # sidecar's API on 8080 (/status, /keyring/status, /peer/*): allow only
+    # 9180 from the monitoring namespace. Adjust the namespace (and add a
+    # podSelector for the Prometheus pods) to match your deployment.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9180

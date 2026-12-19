@@ -522,6 +522,50 @@ if [[ -n "$FG_GRANT_SITE" ]]; then
         fi
     fi
 fi
+# Restart cost (playbook "Measuring restart cost"): per MySQL pod, the mysql
+# container's restarts and last termination, the live InnoDB flush settings
+# and the dirty pages a shutdown would flush. Read-only.
+RC_PODS=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/name=mysql,app.kubernetes.io/instance=$MFG_NAME" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.labels.bloodraven\.shipstream\.io/site}{"\n"}{end}' 2>/dev/null || true)
+if [[ -n "${RC_PODS//[[:space:]]/}" ]]; then
+    RC_UPDATE_PHASE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.updatePhase}' 2>/dev/null || true)
+    RC_SQL="SELECT @@innodb_max_dirty_pages_pct, @@innodb_max_dirty_pages_pct_lwm, @@innodb_io_capacity, @@innodb_io_capacity_max, (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_buffer_pool_pages_dirty'), (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_buffer_pool_pages_total')"
+    echo "Restart cost (mysql restarts, last exit, InnoDB flush settings; playbook \"Measuring restart cost\"):"
+    while read -r RC_POD RC_SITE <&3; do
+        [[ -z "$RC_POD" ]] && continue
+        RC_LAST=$(kubectl get pod "$RC_POD" -n "$NAMESPACE" \
+            -o jsonpath='{range .status.containerStatuses[?(@.name=="mysql")]}restarts={.restartCount} lastExit={.lastState.terminated.exitCode} reason={.lastState.terminated.reason} finishedAt={.lastState.terminated.finishedAt}{end}' 2>/dev/null || true)
+        echo "  $RC_POD (site ${RC_SITE:-?}): ${RC_LAST:-mysql container status not reported}"
+        if [[ "$RC_LAST" == *"lastExit=137 "* ]]; then
+            echo "    🟠 mysql last exited 137 (SIGKILL): its shutdown did not finish, so it started with crash recovery and a cold buffer pool."
+            echo "       OOMKilled is memory; otherwise the grace period expired, the sidecar fenced a deleted primary, or it was killed by hand."
+        fi
+        RC_CONTAINER=""
+        for c in $(kubectl get pod "$RC_POD" -n "$NAMESPACE" -o jsonpath='{.spec.containers[*].name}' 2>/dev/null || true); do
+            if [[ "$c" == "mysql" ]]; then RC_CONTAINER="$c"; break; fi
+            if [[ -z "$RC_CONTAINER" && "$c" == *mysql* ]]; then RC_CONTAINER="$c"; fi
+        done
+        RC_VALUES=""
+        if [[ -n "$RC_CONTAINER" ]]; then
+            RC_VALUES=$(kubectl exec -n "$NAMESPACE" "$RC_POD" -c "$RC_CONTAINER" -- \
+                sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-}" exec mysql -uroot -N -B -e "$1"' sh "$RC_SQL" 2>/dev/null || true)
+        fi
+        read -r RC_PCT RC_LWM RC_IOC RC_IOCMAX RC_DIRTY RC_TOTAL <<<"$RC_VALUES" || true
+        if [[ -z "${RC_PCT:-}" || -z "${RC_TOTAL:-}" ]]; then
+            echo "    InnoDB flush settings: could not be read"
+            continue
+        fi
+        echo "    innodb_max_dirty_pages_pct=$RC_PCT lwm=$RC_LWM innodb_io_capacity=$RC_IOC innodb_io_capacity_max=$RC_IOCMAX dirty pages=$RC_DIRTY of $RC_TOTAL"
+        if awk -v v="$RC_PCT" 'BEGIN { exit !(v + 0 == 0) }'; then
+            if [[ -z "$RC_UPDATE_PHASE" ]]; then
+                echo "    🟠 innodb_max_dirty_pages_pct is 0 and no ordered update runs: left by an interrupted pre-flush or set by hand."
+                echo "       Restore it through spec.mysqlConf (or SET GLOBAL to the configured value, with approval), or wait for the next restart."
+            else
+                echo "    innodb_max_dirty_pages_pct is 0 during an ordered update ($RC_UPDATE_PHASE): a planned pre-flush lowers it for at most 120s."
+            fi
+        fi
+    done 3<<<"$RC_PODS"
+fi
 echo ""
 
 echo "--- 3. Dragonfly Cache Subsystem ---"
