@@ -255,14 +255,16 @@ Safety guards can take precedence in Degraded. Check per-site state, recent Even
   ```
 
 ### 6. DNS & Application Traffic
-- **Symptom**: App writes hitting wrong site, DNS records not updating after failover, or a hostname rename that never reached DNS.
+- **Symptom**: App writes hitting wrong site, DNS records not updating after failover, slow cutover (30–120s+ after promotion), or a hostname rename that never reached DNS.
 - **Probe**:
   ```bash
   kubectl get mysqlfailovergroup <group> -n <namespace> -o jsonpath='{.spec.dns}{"\n"}'
   kubectl get dnsendpoint -n <namespace> -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.endpoints[0].dnsName}{" -> "}{.spec.endpoints[0].targets[0]}{" ttl="}{.spec.endpoints[0].recordTTL}{"\n"}{end}'
+  kubectl get deploy -n external-dns external-dns -o jsonpath='{.spec.template.spec.containers[0].args}{"\n"}'
   kubectl logs -n external-dns deploy/external-dns --tail=100
   ```
 - **Hostname mismatch**: if `DNSEndpoint.spec.endpoints[0].dnsName` != `spec.dns.hostname`, the operator is not applying the live spec (RBAC/apply failure, or an unpatched operator that cached the name at start). Check operator logs for `DNS reconcile failed` / `DNS reconciled to active site` (`hostname` field). Restarting the operator is only a workaround on versions before the live-spec fix.
+- **Slow cutover after promotion**: check whether `external-dns` runs with `--events`. Without `--events`, it waits up to `--interval` (default `1m`) before calling the provider API; with `--events` (default `--min-event-sync-interval=5s`), publish lag drops to ~5–6s. On Cloudflare below Enterprise, DNS-only records have a 60s minimum TTL and warm recursive resolvers (plus warm Cloudflare edge nodes behind a proxied tenant CNAME) wait out that remaining TTL even across 503/521 errors. If a proxied (orange-cloud) web endpoint takes ~90–120s to switch (or stays on HTTP 521 for >60s), check whether the moving A record itself was marked `proxied: true`: Cloudflare forces Auto TTL (`300s`) on proxied A records, which caches longer on warm edge servers than a proxied CNAME pointing at Bloodraven's 60s DNS-only `spec.dns.hostname`.
 
 ---
 

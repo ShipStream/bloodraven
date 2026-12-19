@@ -63,6 +63,7 @@ spec:
             - --provider=webhook
             - --webhook-provider-url=http://localhost:8888
             - --log-level=info
+            - --events
             - --interval=10s
             - --namespace=bloodraven-playground
           resources:
