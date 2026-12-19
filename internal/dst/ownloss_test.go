@@ -336,8 +336,8 @@ func TestModel_RegressSite(t *testing.T) {
 // operator requested and the model applied, and no trial in which such a
 // site was made writable beside a readable holder (TestDST_Quick fails on
 // that too; here it is counted). The trials whose sidecars hold no operator
-// lease run the fence gate's legacy path (D5), which promotes only at the
-// old primary's lease deadline: a regressed primary is back before it, so
+// lease run the fence gate's legacy path, which promotes only at the old
+// primary's lease deadline: a regressed primary is back before it, so
 // those trials rarely fail over and reclone, and the range is over twice
 // the quick one to keep the count of reclones. A clear held past every
 // lease bound (attemptFaults) keeps its group without a primary, and so
