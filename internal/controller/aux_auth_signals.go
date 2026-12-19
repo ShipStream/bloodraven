@@ -15,9 +15,8 @@ import (
 	"github.com/shipstream/bloodraven/internal/metrics"
 )
 
-// The reconciler's signals of sidecar report authentication
-// (plans/final.md §1.4 and §1.7), decided on the same pass that builds the
-// timing ceiling's observation:
+// The reconciler's signals of sidecar report authentication, decided on
+// the same pass that builds the timing ceiling's observation:
 //
 //   - bloodraven_fence_gate_unauthenticated_pods and the per-pod Warning
 //     SidecarReportsUnauthenticated: listed pods whose sidecar mounts the
@@ -25,7 +24,7 @@ import (
 //     grace;
 //   - bloodraven_aux_pod_ip_signal_available and the Warning
 //     SidecarPodIPSignalUnavailable: the group's accepted requests come
-//     from other addresses than their pods' IPs (D1-a3).
+//     from other addresses than their pods' IPs.
 
 // auxEventInterval is how often a standing authentication Warning is
 // repeated, per group (and per pod for SidecarReportsUnauthenticated).
@@ -196,7 +195,7 @@ const auxSignalSweepInterval = 30 * time.Second
 // evaluates them too, but a settled, quiet group is reconciled only when
 // something it watches changes, and nothing it watches changes when a
 // sidecar's token stops being accepted or its requests start arriving
-// through SNAT (gpt-auth F3). When the timing record needs a change, the
+// through SNAT. When the timing record needs a change, the
 // sweeper enqueues the group so the reconcile writes it. It runs only on
 // the leader (NeedLeaderElection) and returns when its context ends.
 type auxSignalSweeper struct {

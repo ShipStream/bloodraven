@@ -15,10 +15,9 @@ import (
 	"github.com/shipstream/bloodraven/internal/testutil"
 )
 
-// Fix round 2 of the emergency promotion attempt marker: the clears'
-// deadline comes from the leadership check's own clock sample (verify F3,
-// integration F1), and a guarded clear's acknowledgement is no proof that
-// it changed the flag (verify F4, integration F4).
+// Regression tests of the emergency promotion attempt marker: the clears'
+// deadline comes from the leadership check's own clock sample, and a
+// guarded clear's acknowledgement is no proof that it changed the flag.
 
 // fat2Server is the candidate's clock as the guarded fat session reads it.
 const fat2Server = int64(1_900_000_000_000_000)
@@ -217,7 +216,7 @@ func TestGuardProvenPassed(t *testing.T) {
 	}
 }
 
-// verify F6 / integration F6: with the markers unreadable, the poll-driven
+// With the markers unreadable, the poll-driven
 // split-brain retry fences nobody on consecutive unchanged polls, whatever
 // the failover record names; once the store reads again, the resolution
 // records the marker's candidate as the authority.
@@ -271,7 +270,7 @@ func TestEmergencyAttemptFix2_SplitBrainRetryHeldByUnreadMarkers(t *testing.T) {
 	}
 }
 
-// verify F2 / integration F2: an older attempt that landed is not recorded
+// An older attempt that landed is not recorded
 // while a newer attempt made against the same record is unresolved, in
 // this process and in the next one; once the newer one is proven not
 // landed, the older one is recorded.
@@ -347,7 +346,7 @@ func TestEmergencyAttemptFix2_OlderLandedWaitsForNewerUnresolved(t *testing.T) {
 	}
 }
 
-// integration F3: an attempt proven not landed is retired in a store
+// An attempt proven not landed is retired in a store
 // before it releases anything; a marker whose removal failed is then never
 // resolved again from GTIDs, so replication into the candidate after the
 // release cannot turn it into a promotion in the next process. With no

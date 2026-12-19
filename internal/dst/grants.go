@@ -362,7 +362,7 @@ type legacyGrantNotes struct {
 	mu             sync.Mutex
 	notes          []legacyGrantNote
 	wantInitiating bool
-	// wrap-up P2: the attempt resolutions (INFO), kept once the trial has
+	// The attempt resolutions (INFO), kept once the trial has
 	// an unread grant (armUnreadAttempts, emergency_attempt.go).
 	wantResolutions atomic.Bool
 	resolutions     []attemptResolution
@@ -393,7 +393,7 @@ func (h *legacyGrantTap) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 func (h *legacyGrantTap) Handle(ctx context.Context, rec slog.Record) error {
-	if rec.Message == attemptResolvedMsg && h.notes.wantResolutions.Load() { // wrap-up P2
+	if rec.Message == attemptResolvedMsg && h.notes.wantResolutions.Load() { // attempt resolutions
 		var res attemptResolution
 		rec.Attrs(func(a slog.Attr) bool {
 			switch a.Key {
@@ -502,7 +502,7 @@ func (r *trialRunner) labelLegacyGrants(p int, grants []GrantRecord) []GrantReco
 			expanded = append(expanded, n)
 			continue
 		}
-		// wrap-up P2: a live process that never read its clear's answer
+		// A live process that never read its clear's answer
 		// logs its line only when a later resolution commits
 		// (answerUnread, emergency_attempt.go).
 		unread := r.answerUnread(n.candidate, p)
@@ -603,21 +603,21 @@ func (r *trialRunner) lastDemotionBefore(site string, seq int) (demotion, bool) 
 // operator: the sidecar takes a SUPER write that made its MySQL writable
 // for a lift, drops its view and any fence it owed (FencingMonitor.rearm,
 // by design) and asks the operator again before it fences
-// (recheckOperatorAfterLift). The re-arm renews no lease since fix round
-// 5 (codex F1): the lease runs from the operator's latest answer, never
-// from the lift. But the human can lift again after every fence, so
-// neither the gate nor the sidecar bounds the writes, and the gate's
-// tolerance for a pod still writable within its fence budget and slack
-// can meet them. Application users hold no SUPER (residual R1); this is
-// the boundary of that residual, and it is not judged. An external write before the
-// demotion is still judged: the site is a suspect then, and its writable
-// observation reopens its proof.
+// (recheckOperatorAfterLift). The re-arm renews no lease
+// (TestRearm_RunsTheLeaseFromTheOperatorsWord): the lease runs from the
+// operator's latest answer, never from the lift. But the human can lift
+// again after every fence, so neither the gate nor the sidecar bounds the
+// writes, and the gate's tolerance for a pod still writable within its
+// fence budget and slack can meet them. Application users hold no SUPER;
+// a human with SUPER is the boundary of that assumption, and it is not
+// judged. An external write before the demotion is still judged: the site
+// is a suspect then, and its writable observation reopens its proof.
 //
-// Everything it reads is ordered by event sequence against the grant
-// (review 4, codex verify F9): an external write later in the grant's own
-// poll, or one on a site that was writable already (which begins no
-// writable period, so g.External does not hold it), excuses nothing, and
-// neither does a demotion published after the grant.
+// Everything it reads is ordered by event sequence against the grant: an
+// external write later in the grant's own poll, or one on a site that was
+// writable already (which begins no writable period, so g.External does
+// not hold it), excuses nothing, and neither does a demotion published
+// after the grant.
 func (r *trialRunner) overriddenDemotion(g GrantRecord, w string) bool {
 	start, ok := g.External[w]
 	if !ok || start.Kind != EvRogueWritable || start.Seq >= g.Seq {

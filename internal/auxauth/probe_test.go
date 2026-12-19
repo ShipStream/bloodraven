@@ -70,7 +70,7 @@ func healthyCanary() authv1.TokenReviewStatus {
 			Extra: map[string]authv1.ExtraValue{extraPodName: {"bloodraven-7f9"}, extraPodUID: {"op-uid"}}}}
 }
 
-// [D1-a1] Each failure sets bloodraven_aux_auth_ready to 0 and logs the
+// Each failure sets bloodraven_aux_auth_ready to 0 and logs the
 // check and reason; the next passing round sets it to 1 and logs the
 // recovery.
 func TestProbe_FailuresAndRecovery(t *testing.T) {
@@ -198,7 +198,7 @@ func TestProbe_BusyLaneIsInconclusive(t *testing.T) {
 	}
 }
 
-// gpt-auth F1, opus-verify F2: a TokenReview API that answers
+// A TokenReview API that answers
 // successfully, but after the deadline a sidecar report's review has, would
 // fail every fresh review of a sidecar's token. One such canary is a blip
 // (a busy API server): it sets the slow gauge and logs a WARN, and nothing

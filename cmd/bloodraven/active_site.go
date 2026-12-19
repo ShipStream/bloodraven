@@ -19,12 +19,12 @@ type reportVerifier interface {
 	Verify(ctx context.Context, req auxauth.Request) auxauth.Result
 }
 
-// newActiveSiteHandler serves /active-site (plans/final.md §1.4), in this
-// order: the arrival time; the query (400); the manager (503 or 404, with
-// no TokenReview, M14); the report; its authentication, bounded and
-// outside every manager lock; the answer. Every caller gets the same
-// answer, with whether its report was accepted; only an accepted report
-// is fence evidence.
+// newActiveSiteHandler serves /active-site, in this order: the arrival
+// time; the query (400); the manager (503 or 404, with no TokenReview, so
+// requests no manager answers cost no API call); the report; its
+// authentication, bounded and outside every manager lock; the answer.
+// Every caller gets the same answer, with whether its report was
+// accepted; only an accepted report is fence evidence.
 func newActiveSiteHandler(runner *controller.TopologyManagerRunner, verifier reportVerifier) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		arrival := time.Now()

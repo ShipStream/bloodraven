@@ -12,7 +12,7 @@ import (
 )
 
 // operatorClient is the only HTTP client that talks to the operator's
-// /active-site endpoint (plans/final.md §1.6). It is separate from the
+// /active-site endpoint. It is separate from the
 // client the monitor uses for its peers so the sidecar's aux token goes to
 // the operator only:
 //

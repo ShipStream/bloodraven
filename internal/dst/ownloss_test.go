@@ -26,9 +26,9 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 		var regressAt, bootAt = -1, -1
 		for _, op := range tr.Ops {
 			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
-				// wrap-up P1: a stream of its own, drawn later
+				// Authentication faults: a stream of its own, drawn later
 				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
-				// wrap-up P2: a later stream of their own
+				// Attempt marker faults: a later stream of their own
 				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
 				continue
 			}
@@ -340,7 +340,7 @@ func TestModel_RegressSite(t *testing.T) {
 // only at the old primary's lease deadline: a regressed primary is back
 // before it, so those trials rarely fail over and reclone, and the range
 // is over twice the quick one to keep the count of reclones. A clear held
-// past every lease bound (attemptFaults, fix round 3) keeps its group
+// past every lease bound (attemptFaults) keeps its group
 // without a primary, and so without a reclone, for most of its trial: the
 // range grew from 800 to 1,000 seeds when it took seed 484's reclone.
 func TestSweep_RegressedSitesAreRecloned(t *testing.T) {

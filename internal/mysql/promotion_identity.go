@@ -274,8 +274,7 @@ func (s checkerSession) ConnectionListed(ctx context.Context, id uint64) (bool, 
 // that must fence ends it before it reads its flags (EndPromotionSessions,
 // promotion_sessions.go). The deadline remains the bound for the operator's
 // own waits (emergency_attempt.go: attemptClearsLiveUntil), and the
-// resolution's KILL ends the session where it reaches the candidate
-// (plans/final.md §2.4).
+// resolution's KILL ends the session where it reaches the candidate.
 type GuardedClearer interface {
 	ClearSuperReadOnlyBefore(ctx context.Context, serverDeadlineMicros int64) error
 	ClearReadOnlyBefore(ctx context.Context, serverDeadlineMicros int64) error

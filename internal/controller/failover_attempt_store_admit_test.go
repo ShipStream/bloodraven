@@ -14,7 +14,7 @@ import (
 	"github.com/shipstream/bloodraven/api/v1beta1"
 )
 
-// integration F7: a write the API server accepts is a durable marker only
+// A write the API server accepts is a durable marker only
 // when the object it admitted holds the marker as written. A mutating
 // admission policy that strips or rewrites it makes the write fail, so the
 // other store is tried and the clears are not sent on a marker no store

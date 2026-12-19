@@ -7,10 +7,9 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// The gate's side of authenticated /active-site reports (plans/final.md
-// §1.4–§1.6): only an accepted report is evidence; of an unaccepted
-// request the gate keeps capability signals a request cannot fake from
-// outside the group.
+// The gate's side of authenticated /active-site reports: only an accepted
+// report is evidence; of an unaccepted request the gate keeps capability
+// signals a request cannot fake from outside the group.
 
 func auxReport(site, pod string, protocol int, state sidecar.FenceState) *sidecar.SidecarReport {
 	return &sidecar.SidecarReport{Site: site, Pod: pod, Protocol: protocol, ReachableForMs: time.Hour.Milliseconds(),
@@ -97,7 +96,7 @@ func TestAuxGate_UnacceptedReportRecordsNothing(t *testing.T) {
 	}
 }
 
-// M5: evidence is stamped with the request's arrival, so a slow
+// Evidence is stamped with the request's arrival, so a slow
 // TokenReview never makes it look fresher; an arrival in the future is
 // now.
 func TestAuxGate_ArrivalStampsEvidence(t *testing.T) {
@@ -114,7 +113,7 @@ func TestAuxGate_ArrivalStampsEvidence(t *testing.T) {
 	}
 }
 
-// D1-B: an unaccepted protocol 3 report marks its pod unverifiedModern
+// An unaccepted protocol 3 report marks its pod unverifiedModern
 // only when it came from an IP of the pod it names; from any other address
 // it is recorded nowhere. Its rejection is kept for the signals.
 func TestAuxGate_UnverifiedModernOnlyFromTheClaimedPodsIP(t *testing.T) {
@@ -185,7 +184,7 @@ func TestAuxGate_LegacyCadence(t *testing.T) {
 	}
 }
 
-// D1-a3: when nearly every accepted request comes from an address that is
+// When nearly every accepted request comes from an address that is
 // not an IP of its token's pod (SNAT, a mesh), the pod-IP signal is
 // unavailable; in-process answers, which have no address, do not count.
 func TestAuxGate_RemoteMatchWindow(t *testing.T) {
@@ -222,7 +221,7 @@ func TestAuxGate_RemoteMatchWindow(t *testing.T) {
 	if tm.FenceGateView().PodIPSignalAvailable {
 		t.Fatal("available with 31 of 33 requests mismatched")
 	}
-	// gpt-auth F6: an authentication fault stops accepted requests; the
+	// An authentication fault stops accepted requests; the
 	// samples age out but the network path has not changed, so the
 	// established posture stands.
 	clk.Advance(remoteMatchBuckets*remoteMatchBucket + time.Minute)
@@ -242,7 +241,7 @@ func TestAuxGate_RemoteMatchWindow(t *testing.T) {
 	}
 }
 
-// M9: the reconciler's legacy evidence holds the gate on the legacy path
+// The reconciler's legacy evidence holds the gate on the legacy path
 // in memory until the group settles, although no status write lands; the
 // legacy path still takes a full pod proof early, labelled.
 func TestAuxGate_LegacyEvidenceLatchesUntilSettled(t *testing.T) {

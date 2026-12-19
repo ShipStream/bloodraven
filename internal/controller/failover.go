@@ -171,7 +171,7 @@ func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate m
 // (emergency_attempt.go; nil writes none). With hooks, the phase-1
 // (intent) marker write starts right after the first gate pass and runs
 // alongside the relay-log drain; promote awaits it before STOP REPLICA,
-// and awaits the phase-2 (prepared) write before the final gate (§2.3).
+// and awaits the phase-2 (prepared) write before the final gate.
 func (f *FailoverController) executeEmergency(ctx context.Context, candidate mysql.Checker, oldPrimary mysql.Checker, candidateSite string,
 	opts FailoverOptions, attempt *attemptHooks) (string, error) {
 	opts = opts.withDefaults()
@@ -332,14 +332,14 @@ type PromotionUnconfirmedError struct {
 	// timed out). The promotion took effect there: the caller records it
 	// as a failover, so a restart, the re-assert and the split-brain rule
 	// never take the old primary for the last failover target while the
-	// candidate serves (DST finding, fix round 1: AntiFlapStateLost and
-	// WedgedNoPrimary under breakPinnedSession). A plain clear's
+	// candidate serves (the DST found AntiFlapStateLost and
+	// WedgedNoPrimary under breakPinnedSession without it). A plain clear's
 	// acknowledgement proves it applied. A guarded one's (an emergency
 	// promotion with an attempt marker) proves it only when it arrived
 	// early enough (guardProvenPassed): an expired guard answers OK too, so
 	// a later one leaves the promotion Ambiguous, and the attempt's
-	// resolution records it once it finds the candidate writable (fix
-	// round 2: verify F4, and the DST regressions recording nothing caused).
+	// resolution records it once it finds the candidate writable (recording
+	// nothing instead caused DST regressions).
 	ClearsAcknowledged bool
 }
 
@@ -472,7 +472,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 		}
 	}()
 	// Phase 1: nothing is sent to the candidate unless an intent marker is
-	// durable (D2 = B). The candidate keeps its channel.
+	// durable. The candidate keeps its channel.
 	if o.attempt != nil {
 		if err := o.intent.await(ctx, f.clk(), attemptWriteBound); err != nil {
 			return "", &AttemptMarkerNotDurableError{Phase: AttemptPhaseIntent, Err: err}
@@ -480,7 +480,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	}
 	// From STOP REPLICA on, the session's thread never returns to the
 	// pool: the attempt marker records its id, and a successor that finds
-	// the id listed must know it is this session (M19).
+	// the id listed must know it is this session.
 	if d, ok := sess.(mysql.SessionDiscarder); ok {
 		d.DiscardOnClose()
 	}
@@ -565,7 +565,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 			return "", err
 		}
 	}
-	// The leadership check [D2-a4]: an in-memory read, like the gate
+	// The leadership check: an in-memory read, like the gate
 	// above. Nothing that does I/O runs between the two and the clears.
 	var leadership leadershipProof
 	if o.attempt != nil && o.attempt.leadershipValid != nil {
@@ -578,7 +578,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	// after the very clock sample the check compared with the renew
 	// deadline (leadershipProof.deadline), never a window derived from a
 	// later reading, so a process paused after the check cannot stretch it
-	// (fix round 2, verify F3). It is carried to the candidate's clock: its
+	// It is carried to the candidate's clock: its
 	// time at the snapshot plus what elapsed here between the snapshot's
 	// answer and the deadline. The snapshot's server time is the start of
 	// its statement and readAt the arrival of its answer, so the server's
@@ -657,7 +657,7 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	// acknowledgement proves the guard passed only when it arrived early
 	// enough (guardProvenPassed): the read_only clear, which clears
 	// super_read_only with it, was then evaluated before the server's
-	// deadline (fix round 2, verify F4).
+	// deadline.
 	acknowledged := !guarded || guardProvenPassed(prep, deadline, start)
 	id, err := probeSessionIdentity(ctx, sess)
 	if err != nil {

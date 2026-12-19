@@ -374,7 +374,7 @@ func TestVerify_Singleflight(t *testing.T) {
 	}
 }
 
-// [D1-a2] A flood of bogus tokens from outside the group exhausts the
+// A flood of bogus tokens from outside the group exhausts the
 // shared lane only: a miss from a listed pod IP of the group still gets
 // its review.
 func TestVerify_FloodNeverStarvesTheReservedLane(t *testing.T) {
@@ -399,7 +399,7 @@ func TestVerify_FloodNeverStarvesTheReservedLane(t *testing.T) {
 	wantResult(t, r.verify(report("dc2", "mysql-lion-dc2-a"), r.tokens["mysql-lion-dc2-a"], "10.0.9.9"), true, "")
 }
 
-// M6: every binding rule.
+// Every binding rule.
 func TestVerify_Binding(t *testing.T) {
 	type tc struct {
 		name   string
@@ -507,7 +507,7 @@ func TestVerify_UIDChangeEvicts(t *testing.T) {
 	}
 }
 
-// M5: a force-deleted pod's reports still count from a validated entry,
+// A force-deleted pod's reports still count from a validated entry,
 // writable ones included; a token never bound while its pod was listed is
 // not accepted once the pod is gone.
 func TestVerify_DeletedPodAcceptedFromAValidatedEntry(t *testing.T) {
@@ -603,7 +603,7 @@ func TestVerify_StatusErrorIsNotCached(t *testing.T) {
 	}
 }
 
-// opus-auth F2: a cache entry validated for one group's pod accepts that
+// A cache entry validated for one group's pod accepts that
 // token in no other group of the namespace, a group with a site of the
 // same name included, also once the pod is no longer listed.
 func TestVerify_ValidatedEntryIsBoundToItsGroup(t *testing.T) {
@@ -622,7 +622,7 @@ func TestVerify_ValidatedEntryIsBoundToItsGroup(t *testing.T) {
 	wantResult(t, verifyAs(testGroup), false, sidecar.RejectPodMismatch)
 
 	// The pod is deleted: its validated entry still proves for its own
-	// group (M5), never for the other one.
+	// group, never for the other one.
 	if err := r.pods.Delete(context.Background(), other); err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +630,7 @@ func TestVerify_ValidatedEntryIsBoundToItsGroup(t *testing.T) {
 	wantResult(t, verifyAs(testGroup), false, sidecar.RejectPodMismatch)
 }
 
-// opus-auth F4: the listing holds the group's MySQL site pods only, and
+// The listing holds the group's MySQL site pods only, and
 // the remote pod is never a terminal pod or a Job pod that kept its IP; of
 // several pods with the address, the one the report names wins.
 func TestVerify_RemotePodIsALiveSitePod(t *testing.T) {
@@ -666,7 +666,7 @@ func TestVerify_RemotePodIsALiveSitePod(t *testing.T) {
 	}
 }
 
-// opus-auth F3: the sidecars of a group behind SNAT never send from their
+// The sidecars of a group behind SNAT never send from their
 // pods' IPs, so their misses share the shared lane with any flood. Their
 // tokens' claims name their listed pods by UID, which gives each pod its
 // own allowance: a flood of bogus tokens from the same address, naming
@@ -701,7 +701,7 @@ func TestVerify_PodLaneSurvivesAFloodBehindSNAT(t *testing.T) {
 	}
 }
 
-// opus-auth F5: after an operator restart every pod of every group misses
+// After an operator restart every pod of every group misses
 // the cache at once; each pod's own allowance reviews it, so warm-up does
 // not grow with the size of the fleet.
 func TestVerify_WarmUpDoesNotQueueBehindOtherPods(t *testing.T) {
@@ -716,7 +716,7 @@ func TestVerify_WarmUpDoesNotQueueBehindOtherPods(t *testing.T) {
 	}
 }
 
-// opus-auth F6: reports naming pods the group does not list share one log
+// Reports naming pods the group does not list share one log
 // limiter key per group and reason, so made-up names cannot crowd a
 // listed pod's rejection out of the log.
 func TestVerify_RejectionLogKeysMadeUpNamesPerGroup(t *testing.T) {
@@ -751,7 +751,7 @@ func listPods(t *testing.T, r *rig) []corev1.Pod {
 	return pods
 }
 
-// opus-integ F1: valid pod-bound aux tokens of pods outside every managed
+// Valid pod-bound aux tokens of pods outside every managed
 // group (another namespace's workload minting its own) never take a slot
 // of the bound cache. After 4096 of them, a group pod's new token is still
 // cached, and accepted through a TokenReview outage.
@@ -818,9 +818,9 @@ func TestVerify_UnboundCacheEvictsTheOldest(t *testing.T) {
 	}
 }
 
-// verify F9: a cache entry validated for one incarnation of a group proves
+// A cache entry validated for one incarnation of a group proves
 // nothing for a group recreated under the same name and site names: a
-// force-deleted pod's token is accepted for its own incarnation (M5) only.
+// force-deleted pod's token is accepted for its own incarnation only.
 func TestVerify_ValidatedEntryIsBoundToItsIncarnation(t *testing.T) {
 	r := newRig(t)
 	tok := r.tokens["mysql-lion-dc1-a"]
@@ -842,7 +842,7 @@ func TestVerify_ValidatedEntryIsBoundToItsIncarnation(t *testing.T) {
 	wantResult(t, verifyFor("mfg-2"), false, sidecar.RejectPodMismatch)
 }
 
-// review3 F7: a group deleted and recreated under the same name while an
+// A group deleted and recreated under the same name while an
 // old pod is still listed (it terminates, or the informer lags). The old
 // pod carries the group's and site's labels and an owner of the site's
 // ReplicaSet name, so only its incarnation label tells it apart. Its
@@ -902,7 +902,7 @@ func TestVerify_RecreatedGroupRejectsTheStillListedOldPod(t *testing.T) {
 	}
 }
 
-// review3 F7: an identity validated for one incarnation never binds to
+// An identity validated for one incarnation never binds to
 // another, also when its listed pod's labels name the other one (a label
 // rewritten in place): the cached binding is refused before the pod is
 // looked at.
@@ -926,7 +926,7 @@ func TestVerify_ValidatedIdentityNeverMovesIncarnation(t *testing.T) {
 	wantResult(t, verifyFor("mfg-2"), false, sidecar.RejectPodMismatch)
 }
 
-// review3 F7: the incarnation label is required. A pod without it (a
+// The incarnation label is required. A pod without it (a
 // template from before the label, which also has no token mount in any
 // release) or with another value is not a pod of the incarnation, and a
 // request answered for no known incarnation binds nothing.
@@ -957,7 +957,7 @@ func TestVerify_PodMustCarryTheIncarnationLabel(t *testing.T) {
 	}
 }
 
-// verify F10: past maxPodLanes retained allowances, a pod's misses spend a
+// Past maxPodLanes retained allowances, a pod's misses spend a
 // persistent overflow allowance, so repeated misses stay rate-limited.
 func TestVerify_PodLaneOverflowStaysRateLimited(t *testing.T) {
 	v := NewVerifier(Config{Now: func() time.Time { return testNow }})

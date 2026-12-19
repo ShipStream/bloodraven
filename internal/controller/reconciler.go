@@ -81,7 +81,7 @@ const (
 	// group's metadata.uid (v1beta1.FailoverGroupUIDLabel): the report
 	// verifier binds a token only to a pod of the incarnation it answers
 	// for, so a pod of a group deleted and recreated under the same name
-	// never proves for the new one while it terminates (review3 F7). Both
+	// never proves for the new one while it terminates. Both
 	// arrive in one render, so a pod that mounts the token carries the
 	// label, and the release rolls each group once for both.
 	deploymentPodRenderVersion = "deployment-pod-render-v10-sidecar-aux-token-group-uid"
@@ -1899,7 +1899,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		sidecarEnv = append(sidecarEnv, mysqlTLSSidecarEnv(fg, site)...)
 		sidecarVolumeMounts = append(sidecarVolumeMounts, pitrFrags.SidecarVolumeMounts...)
 		// The aux token authenticates the sidecar's /active-site reports
-		// (plans/final.md §1.3). It is mounted into the sidecar container
+		// (sidecar.AuxAudience). It is mounted into the sidecar container
 		// only: extra containers get no mount, and automount of the
 		// ServiceAccount token keeps its own rule (mysqlPodAutomountToken).
 		sidecarVolumeMounts = append(sidecarVolumeMounts, corev1.VolumeMount{

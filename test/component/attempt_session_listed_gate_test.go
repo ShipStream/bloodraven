@@ -76,7 +76,7 @@ func replicaSidecarAsks(tm *controller.TopologyManager, site, pod string) sideca
 	})
 }
 
-// [fix round 5, opus F1] Three sites. Leader A's emergency promotion of a
+// Three sites. Leader A's emergency promotion of a
 // replica (X) has its read_only clear evaluated by the server in time, and
 // the statement stalls on a lock that does not free. A dies; X's mysqld
 // stays reachable, but X's sidecar does not run (crash looping), so
@@ -325,7 +325,7 @@ func (o *operatorTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
 }
 
-// [fix round 5, codex F7] The candidate's sidecar already stands in a
+// The candidate's sidecar already stands in a
 // mismatch episode from before the promotion session opened: it fenced on
 // an operator answer naming dc1 active and ended the promotion sessions
 // then (there were none), so the same reason ends nothing again. Leader
@@ -436,7 +436,7 @@ func (m *attemptMySQL) restarted() bool {
 	return m.rebooted
 }
 
-// [fix round 5, codex F1] Three sites, a 120s sidecar lease and a 30s
+// Three sites, a 120s sidecar lease and a 30s
 // failover cooldown. Leader A promotes dc2 (X), whose read_only clear the
 // server evaluates in time and stalls on; X's sidecar has just heard an
 // accepted answer naming no active site, and has no fence reason. A dies

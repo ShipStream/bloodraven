@@ -281,7 +281,7 @@ type siteData struct {
 	innodbKeys      int
 	keyRotating     bool
 	rotationsStored int
-	// wrap-up P3: a rotation OpSidecarRotation holds until this poll
+	// rotationHeldUntil: a rotation OpSidecarRotation holds until this poll
 	// (sidecar_rotation.go). Its K=1 partition is the site's
 	// opLinkRotation cause (Cluster.opLinkCauses).
 	rotationHeldUntil int
@@ -399,7 +399,7 @@ type Cluster struct {
 	// attempts that did not land are visible too.
 	onEvent func(e Event)
 
-	// wrap-up P2: the emergency promotion attempt faults and session ids
+	// attempt is the emergency promotion attempt faults and session ids
 	// (emergency_attempt.go).
 	attempt attemptSim
 }
@@ -851,7 +851,7 @@ func (c *Cluster) setOperatorLinkLocked(site string) {
 // link, as opLinkCause is for the operator link: the link is down while any
 // cause holds, and each fault's end releases only its own cause, so an
 // ordinary partition's heal does not end a held clear's isolation, nor the
-// reverse (review 4, codex verify F9).
+// reverse.
 type dirLinkCause uint8
 
 const (

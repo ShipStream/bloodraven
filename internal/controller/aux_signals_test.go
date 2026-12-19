@@ -18,10 +18,10 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// plans/final.md item 1, §1.6 and §1.9: the reconciler's authentication
-// signals (the unauthenticated-pods gauge and Warning, the pod-IP signal),
-// the SNAT fallback to the labelled legacy path, scenario 32's in-memory
-// evidence, and the settle that needs accepted reports.
+// The reconciler's authentication signals (the unauthenticated-pods gauge
+// and Warning, the pod-IP signal), the SNAT fallback to the labelled
+// legacy path, scenario 32's in-memory evidence, and the settle that needs
+// accepted reports.
 
 // recordedEvents drains a fixture's recorder.
 func (f *settleFixture) recordedEvents() []string {
@@ -93,7 +93,7 @@ func TestAuxSignals_UnauthenticatedPod(t *testing.T) {
 	}
 }
 
-// D1-a3: when nearly every accepted report arrives from an address that is
+// When nearly every accepted report arrives from an address that is
 // not its pod's IP, the pod-IP signal is unavailable: the gauge reads 0 and
 // SidecarPodIPSignalUnavailable is raised. A pod with no accepted report
 // whose rejected reports come through the same address is then legacy
@@ -182,7 +182,7 @@ func TestSidecarTimingCeiling_UnacceptedReportsDoNotSettle(t *testing.T) {
 	}
 }
 
-// gpt-auth F8: clause (a) of legacyEvidence counts every listed pod that is
+// Clause (a) of legacyEvidence counts every listed pod that is
 // not terminal and lacks the aux token projection, terminating ones
 // included: a pod with a deletion timestamp may still run its containers,
 // or run them on a node the API cannot reach. A terminal pod runs nothing.
@@ -225,7 +225,7 @@ func TestLegacyEvidence_TerminatingPodWithoutTheProjection(t *testing.T) {
 	}
 }
 
-// gpt-auth F8 with status writes denied (scenario 32's condition): a
+// Clause (a) with status writes denied (scenario 32's condition): a
 // terminating pod without the projection still reaches the gate in memory.
 func TestSidecarTimingCeiling_StatusDeniedTerminatingLegacyPod(t *testing.T) {
 	f := newSettleFixtureStatus(t, 20*time.Second, ceilingRecord(20*time.Second, 5*time.Second, 1, false, "dc1", "dc2"), true)
@@ -251,7 +251,7 @@ func TestSidecarTimingCeiling_StatusDeniedTerminatingLegacyPod(t *testing.T) {
 	}
 }
 
-// gpt-auth F3: a settled, quiet group is reconciled only when something it
+// A settled, quiet group is reconciled only when something it
 // watches changes, and nothing does when a sidecar's token stops being
 // accepted. The leader's sweeper evaluates the group between reconciles:
 // the gauge and the per-pod Warning follow without any reconcile after

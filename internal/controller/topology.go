@@ -2907,7 +2907,7 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	tm.mu.Unlock()
 
 	// Emergency promotion attempts whose outcome this process does not
-	// know (emergency_attempt.go, §2.4) are resolved before anything else
+	// know (emergency_attempt.go) are resolved before anything else
 	// decides about the group: a landed one is recorded (which moves the
 	// authority, so this poll stops at the authority check below and the
 	// decisions run again on the recorded failover), a provably failed one
@@ -4576,7 +4576,7 @@ func (tm *TopologyManager) applyCrossSiteAction(ctx context.Context, action stat
 			// The clears may have landed (one errored, or the candidate
 			// answered read-only or from another pod): the marker stays,
 			// its candidate is a possible writer, and the next poll
-			// resolves it before any other decision (§2.4).
+			// resolves it before any other decision.
 			tm.noteAttemptUnconfirmed(attemptRun, unconfirmed.Error())
 			// Nothing was recorded, and the demotion stays published. With
 			// the old primary still unreachable and the candidate read-only
@@ -4749,8 +4749,7 @@ func (tm *TopologyManager) fenceReturningOldPrimary(ctx context.Context, action 
 	}
 	// Markers that could not be read may name any writable site as the
 	// newest authority: the retry keeps nobody and fences nobody until a
-	// poll reads them, as the transition-driven decision does (fix round 2,
-	// verify F6).
+	// poll reads them, as the transition-driven decision does.
 	if tm.crossSiteHeldByUnreadMarkers() {
 		return false
 	}
@@ -5129,7 +5128,7 @@ func (tm *TopologyManager) pickFreshestCandidate(ctx context.Context, candidates
 	// not divergent unless it is divergent itself. That candidate then goes
 	// through every check this one would have. Without such a candidate the
 	// refused one stays selectable and its refusal stands: availability is
-	// never bought with transactions only it holds (fix round 6, codex F4).
+	// never bought with transactions only it holds.
 	tm.mu.RLock()
 	refused := make([]mysql.PromotionUndiscoverableReason, len(infos))
 	for i := range infos {
@@ -5692,7 +5691,7 @@ const (
 	CrossSiteRetryPrimaryObservation  CrossSiteRetryReason = "primaryObservation"
 	CrossSiteRetryClaimReleased       CrossSiteRetryReason = "claimReleased"
 	// CrossSiteRetryAttemptStore: an emergency promotion was held because
-	// its attempt marker was not durable [D2-a2]; retried the next poll.
+	// its attempt marker was not durable; retried the next poll.
 	CrossSiteRetryAttemptStore CrossSiteRetryReason = "attemptStore"
 	// CrossSiteRetryPromotionSession: an emergency promotion was held
 	// because the candidate's server does not list its session by the

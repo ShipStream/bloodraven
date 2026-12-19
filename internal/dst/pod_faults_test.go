@@ -21,9 +21,9 @@ func TestGenerateTrial_PodFaultsOnlyAdd(t *testing.T) {
 		termAt := -1
 		for _, op := range tr.Ops {
 			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
-				// wrap-up P1: a stream of its own, drawn later
+				// Authentication faults: a stream of its own, drawn later
 				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
-				// wrap-up P2: a later stream of their own
+				// Attempt marker faults: a later stream of their own
 				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
 				continue
 			}

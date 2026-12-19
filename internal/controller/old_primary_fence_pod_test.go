@@ -173,7 +173,7 @@ func TestFenceGate_PodProof(t *testing.T) {
 			reason: "its sidecar on " + oldPod + " reports it fenced",
 		},
 		{
-			// M10: a relay is not authenticated by its origin. Of a pod
+			// A relay is not authenticated by its origin. Of a pod
 			// the API lists for the site, it proves.
 			name:   "a peer relays a listed pod fenced after the demotion",
 			steps:  []step{advance(5 * time.Second), listedRelay(oldPod, sidecar.FenceStateFenced, ListedPod{Name: oldPod, Site: "dc1"}, ListedPod{Name: "mysql-dc2-0", Site: "dc2"})},

@@ -120,7 +120,7 @@ func TestInvariant_NeverAutoUnfenceSelfFencedPrimary(t *testing.T) {
 			site1.readOnly, site1.superReadOnly = false, false
 			site1.mu.Unlock()
 		}},
-		// [D2-a3] read_only=1 alone is a partially cleared candidate as
+		// read_only=1 alone is a partially cleared candidate as
 		// much as a booting replica: not proven read-only.
 		{name: "a peer at read_only=1, super_read_only=0", setup: func(_ *TopologyManager, _, site1 *mockMySQL, _ *clock.FakeClock) {
 			site1.mu.Lock()

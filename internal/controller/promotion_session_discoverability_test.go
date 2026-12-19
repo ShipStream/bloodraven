@@ -219,7 +219,7 @@ func TestPromotionSessionProbeGauge(t *testing.T) {
 	}
 }
 
-// fix round 6, codex F4: a definite refusal makes the picker pass the site
+// A definite refusal makes the picker pass the site
 // over for an eligible candidate whose set contains its own, never for a
 // candidate that lacks one of its transactions, a divergent one (the
 // refused candidate being clean) or another refused one; a failed read of

@@ -368,8 +368,7 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 		// the record is durable only when that object holds it as written.
 		// A mutating admission policy that strips or rewrites it makes the
 		// write fail, so the caller keeps the record dirty and every
-		// emergency attempt marker it would cover (fix round 3,
-		// integration F7).
+		// emergency attempt marker it would cover.
 		if got := ownedFailoverAnnotations(cur.GetAnnotations()); !maps.Equal(got, encoded) {
 			return fmt.Errorf("%w: %s holds %v, not the %v written", errFailoverRecordNotAdmitted, s.nn, got, encoded)
 		}

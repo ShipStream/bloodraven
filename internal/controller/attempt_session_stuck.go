@@ -10,7 +10,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// An attempt's session that outlives the resolution's KILL (fix round 4).
+// An attempt's session that outlives the resolution's KILL.
 //
 // The resolution of an unresolved emergency promotion attempt KILLs the
 // attempt's promotion session and waits killWaitBound for it to leave the
@@ -29,7 +29,7 @@ import (
 // candidate first (old_primary_set.go), and its fence gate proves the
 // candidate fenced only by a pod proof while this state stands (the
 // sessions ended by its sidecar under that demotion, or mysqld stopped;
-// attemptSessionsEndedByLocked, fix round 5): every time bound (the
+// attemptSessionsEndedByLocked): every time bound (the
 // lease, no pod heard, the legacy deadline) assumes a sidecar that ends
 // the session, and the operator has just read the session alive. A
 // candidate whose sidecar does not run (crash looping, cut off) therefore
@@ -56,8 +56,8 @@ import (
 // a resolution that cannot read the candidate (its restart) keeps it. A
 // failover that promotes the candidate later withdraws it as any hold, and
 // one elsewhere takes its token. Another site the polls observe as the
-// unique writable primary does not end it (holdsLocked, fix round 5,
-// codex F7): the observation says nothing of the session, and the
+// unique writable primary does not end it (holdsLocked): the observation
+// says nothing of the session, and the
 // candidate's sidecar may already stand in a mismatch episode from before
 // the session opened, which ends nothing again; only a demotion it has not
 // learned yet starts the episode that does.
@@ -127,8 +127,8 @@ func (tm *TopologyManager) noteAttemptSessionListed(t *trackedAttempt, a Emergen
 // an unresolved attempt whose session a resolution found listed after its
 // KILL and none since proved ended, after a resolution that learned
 // nothing new of it (the candidate unreachable, a listing that failed):
-// the evidence stands, so it ages into the demotion as if read again (fix
-// round 6, codex F2). Calling it after a resolution that noted the
+// the evidence stands, so it ages into the demotion as if read again.
+// Calling it after a resolution that noted the
 // session listed changes nothing.
 func (tm *TopologyManager) renewStuckSessionEvidence(t *trackedAttempt) {
 	if !t.possibleWriter() {
@@ -146,7 +146,7 @@ func (tm *TopologyManager) renewStuckSessionEvidence(t *trackedAttempt) {
 // ended (a listing that succeeded without it, or a new boot): the
 // demotion, if any, is no longer needed (settleAttemptHolds ends it). A
 // resolution that could not reach the candidate or whose listing failed
-// proves nothing and keeps the listed state (fix round 6, codex F2).
+// proves nothing and keeps the listed state.
 func (tm *TopologyManager) noteAttemptSessionGone(t *trackedAttempt) {
 	t.mu.Lock()
 	t.sessionListedSince = time.Time{}
@@ -212,8 +212,8 @@ func (tm *TopologyManager) settleAttemptHolds() {
 // The fence gate proves such a candidate only by a pod proof
 // (attemptSessionsEndedByLocked): the operator's own evidence says a
 // clear the server evaluated in time may still install, whatever time
-// has passed, and whether or not the candidate's sidecar runs to end it
-// (fix round 5, opus F1). The state is this process's: a new leader
+// has passed, and whether or not the candidate's sidecar runs to end it.
+// The state is this process's: a new leader
 // learns it from its own first resolution that reaches the candidate.
 func (tm *TopologyManager) attemptSessionsListed() map[string]bool {
 	var out map[string]bool

@@ -48,7 +48,7 @@ type TrialResult struct {
 	// (TopologyManager.ServeFenceWakeForSim).
 	FenceWakes int
 	// ForgedReports counts the attacker's forged reports
-	// (OpForgeReports; wrap-up P1).
+	// (OpForgeReports).
 	ForgedReports int
 	Events        []Event // populated only in capture mode
 	// Grants are the write grants that landed, with the truth at each
@@ -274,11 +274,11 @@ type trialRunner struct {
 	// watch is the trial's progress for its stall guard (stall_guard.go).
 	watch *trialWatch
 
-	// wrap-up P1: the operator's verifier of sidecar reports, its outage
+	// aux is the operator's verifier of sidecar reports, its outage
 	// and the forging attacker (aux_auth.go).
 	aux auxState
 	// attempts is the emergency promotion attempt markers' two stores and
-	// their invariants' state (wrap-up P2, emergency_attempt.go).
+	// their invariants' state (emergency_attempt.go).
 	attempts *simAttemptStore
 }
 
@@ -605,7 +605,7 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 		// restoreFailoverState and restorePlannedFailoverState) from an
 		// uncached read of the simulated object.
 		r.rehydrated = r.pl.restoreManager(tm, &simFailoverStore{r: r}, view)
-		r.wireAttemptStore(tm) // wrap-up P2
+		r.wireAttemptStore(tm) // the attempt marker stores survive the restart
 		r.restoreSites(tm)
 		r.wireStatus(tm)
 		return tm
@@ -619,7 +619,7 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 	// convergence and recovery state come from CR status too (restoreSites).
 	stored := r.restoreView()
 	tm.RestoreFailoverStateForSim(stored, &simFailoverStore{r: r})
-	r.wireAttemptStore(tm) // wrap-up P2
+	r.wireAttemptStore(tm) // the attempt marker stores survive the restart
 	rehydrated, _, _ := controller.EffectiveFailoverRecord(stored, r.clk.Now())
 	r.rehydrated = rehydrated
 
@@ -811,8 +811,8 @@ func (r *trialRunner) run() {
 		r.driveRecloneWait(p)
 		r.driveGhosts(p)
 		r.landLateAttemptWrites(p)     // OpDelayAttemptStore
-		r.cluster.releaseHeldClears(p) // wrap-up P2: OpHoldClear
-		r.driveIsolations(p)           // fix round 3: OpHoldClear with Down
+		r.cluster.releaseHeldClears(p) // OpHoldClear
+		r.driveIsolations(p)           // OpHoldClear with Down
 
 		// A process killed mid-Execute is replaced at the start of the poll
 		// its down window expires in — before that poll's sidecar ticks, so
@@ -1023,12 +1023,11 @@ func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
 	if r.lastPromotionAt.IsZero() || !r.rehydrated.LastFailover.Before(r.lastPromotionAt.Truncate(time.Second)) {
 		return
 	}
-	// wrap-up P2: a promotion whose prepared attempt marker is durable is
+	// A promotion whose prepared attempt marker is durable is
 	// not lost: the new process's first poll resolves and records it, and
 	// its cooldown counts from the attempt meanwhile. Only a marker of
 	// that promotion (or a later one) to that site counts: an earlier
-	// attempt's marker records an older failover (fix round 2,
-	// integration F10).
+	// attempt's marker records an older failover.
 	if r.attempts != nil && r.lastPromotionTarget != "" && r.attempts.preparedSince(r.lastPromotionTarget, r.lastPromotionAt) {
 		return
 	}
@@ -1054,10 +1053,9 @@ func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
 // applyOp applies one schedule op to the model (or restarts the operator).
 func (r *trialRunner) applyOp(op Op, poll int) {
 	switch op.Kind {
-	// wrap-up P2
+	// The attempt marker faults.
 	case OpDenyAttemptStore, OpLoseClearAnswer, OpHoldClear, OpWipeAttemptStore, OpDelayAttemptStore:
 		r.applyAttemptOp(op, poll)
-	// end wrap-up P2
 	case OpCrash:
 		r.cluster.Crash(op.Site)
 	case OpTerminatePod:
@@ -1066,7 +1064,7 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.startGhost(op, poll)
 	case OpRotateKeyring, OpUnfenceFollower:
 		r.applyFollowerKeyOp(op)
-	case OpSidecarRotation, OpSidecarRotationHeal: // wrap-up P3
+	case OpSidecarRotation, OpSidecarRotationHeal: // sidecar fence behind a rotation
 		r.applySidecarRotationOp(op)
 	case OpRecover:
 		r.cluster.Recover(op.Site, op.Fenced, op.BootWritable)
@@ -1167,7 +1165,7 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.cluster.SetDNSDenied(true)
 	case OpDNSHeal:
 		r.cluster.SetDNSDenied(false)
-	// wrap-up P1
+	// The authentication faults.
 	case OpAuthOutage, OpAuthHeal, OpForgeReports:
 		r.applyAuxAuthOp(op, poll)
 	default:
@@ -1202,7 +1200,7 @@ func (r *trialRunner) healAll() {
 	r.cluster.SetStatusDenied(false)
 	r.cluster.SetStateDenied(false)
 	r.cluster.ClearInjectedCallFaults()
-	r.healAuxAuth() // wrap-up P1
+	r.healAuxAuth() // the authentication faults
 	if r.pl != nil {
 		r.pl.healAll()
 	}
@@ -1260,7 +1258,7 @@ func (r *trialRunner) finish() TrialResult {
 	if r.sidecars != nil {
 		res.SelfFenced = r.selfFencedSites()
 		res.FenceWakes = r.fenceWakes
-		res.ForgedReports = r.aux.forged // wrap-up P1
+		res.ForgedReports = r.aux.forged
 		res.StaleAnswerPolls, res.StaleAnswersOverLift = r.lift.servedAt, r.lift.overLift
 		res.ActiveSiteRequests = r.lift.requests
 	}

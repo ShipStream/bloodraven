@@ -34,7 +34,7 @@ func TestProfilesSelectRegisteredScenarios(t *testing.T) {
 	// rollout halt (73, #244) to 29, and the claim on a read-only site's
 	// node (83, #294), which is also in smoke, to 30, and the re-assert
 	// of a self-fenced lone primary after an operator outage (84, #391) to
-	// 32, and the forged /active-site reports (85, wrap-up P1) to 33.
+	// 32, and the forged /active-site reports (85) to 33.
 	release := runner.SelectForProfile(all, runner.ProfileRelease)
 	if len(release) != 33 {
 		t.Fatalf("release profile selected %d scenarios, want 33", len(release))

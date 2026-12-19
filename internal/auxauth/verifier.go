@@ -1,5 +1,5 @@
 // Package auxauth authenticates sidecar reports on the operator's
-// auxiliary /active-site endpoint (plans/final.md §1.4): a projected
+// auxiliary /active-site endpoint: a projected
 // ServiceAccount token of audience sidecar.AuxAudience, reviewed with a
 // TokenReview and bound to the pod and site the report names. Only an
 // accepted report is fence evidence; every caller still gets its answer.
@@ -32,7 +32,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// Bounds of the verifier (plans/final.md §1.4).
+// Bounds of the verifier.
 const (
 	// ReviewTimeout bounds one request's authentication: half the
 	// sidecar's 2s request timeout. A request that exceeds it is answered
@@ -43,7 +43,7 @@ const (
 	// maxPositive bounds the bound cache: identities bound to a pod of a
 	// group the operator runs, in the namespace queried. A full cache
 	// refuses new entries and never evicts a valid one; no token of a pod
-	// outside the managed groups ever takes a slot (opus-integ F1).
+	// outside the managed groups ever takes a slot.
 	maxPositive = 4096
 	// maxUnbound bounds the unbound cache: identities a TokenReview
 	// established that are not bound to a group pod yet (the pod is not
@@ -55,7 +55,7 @@ const (
 	// review failures.
 	negativeTTL = 10 * time.Second
 	maxNegative = 1024
-	// The TokenReview lanes of a cache miss [D1-a2]: a per-pod allowance
+	// The TokenReview lanes of a cache miss: a per-pod allowance
 	// for a miss whose token's (unverified) claims name a listed,
 	// non-terminal pod of the queried group by name and UID, the reserved
 	// lane for a miss from a listed pod IP of the group, and the shared
@@ -71,7 +71,7 @@ const (
 	// maxPodLanes bounds the per-pod allowances; a full allowance is the
 	// same as none, so those are dropped first. Past it, a pod shares one
 	// of overflowLanes persistent allowances, chosen by its UID, so its
-	// misses stay rate-limited (verify F10).
+	// misses stay rate-limited.
 	maxPodLanes   = 4096
 	overflowLanes = 64
 	// rejectLogInterval rate-limits the "aux report rejected" WARN per
@@ -100,7 +100,8 @@ type Request struct {
 	// runs. A report binds only to a pod labelled with it
 	// (v1beta1.FailoverGroupUIDLabel), and a cache entry validated for one
 	// incarnation proves nothing for a group recreated under the same name
-	// (verify F9). Empty, nothing binds: the report is unverifiable.
+	// (a still-terminating pod of the old group never proves for the new
+	// one). Empty, nothing binds: the report is unverifiable.
 	GroupUID types.UID
 	// Report is the sidecar's report (nil: a request without one).
 	Report *sidecar.SidecarReport
@@ -153,7 +154,7 @@ type identity struct {
 	// bindingValidated: the binding was checked against the informer's
 	// listing of the pod, as a pod of group at site. Only such an entry is
 	// accepted once the pod is no longer listed (a force-deleted pod's
-	// last reports, M5), and only for that group incarnation and site:
+	// last reports), and only for that group incarnation and site:
 	// another group of the namespace with a site of the same name never
 	// lists the pod, and a group recreated under the same name is another
 	// incarnation.
@@ -642,9 +643,10 @@ func (v *Verifier) syncCacheGaugesLocked() {
 }
 
 // bind checks that the identity is the pod and site the report names
-// (M6). A binding failure is not negatively cached: the identity is, so it
-// costs no API call, and a query-dependent failure must not deny the
-// token's own sidecar. inBound: id came from the bound cache.
+// by the informer's listing. A binding failure is not negatively cached:
+// the identity is, so it costs no API call, and a query-dependent failure
+// must not deny the token's own sidecar. inBound: id came from the bound
+// cache.
 func (v *Verifier) bind(ctx context.Context, req Request, key [32]byte, id identity, inBound bool, pods []corev1.Pod, listed bool) (bool, string) {
 	r := req.Report
 	if id.namespace != req.Namespace || r.Pod == "" || r.Pod != id.podName {

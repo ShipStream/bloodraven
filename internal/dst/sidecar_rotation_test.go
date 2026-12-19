@@ -11,8 +11,8 @@ import (
 
 // scheduleGoldenBeforeSidecarRotationFaults is scheduleGolden without the
 // long master key rotations (sidecarRotation, sidecarRotationHeal): every
-// other stream of the wrap-up PR included, so removing this one stream must
-// give it back.
+// other fault stream included, so removing this one stream must give it
+// back.
 const scheduleGoldenBeforeSidecarRotationFaults = "050d647ccfd89af1dd9c8ea424ab1f516f557ffa25a89cb34ac9290529c4b6b2"
 
 // The long rotations come from a PRNG stream of their own: with them taken

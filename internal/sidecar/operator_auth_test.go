@@ -70,7 +70,7 @@ func (r *authRig) last(t *testing.T, path string) string {
 	return h[len(h)-1]
 }
 
-// §1.6 (M11): the aux token goes to the operator only, read from the file
+// The aux token goes to the operator only, read from the file
 // on every request; a missing or oversized file sends none.
 func TestOperatorClient_TokenOnlyToTheOperator(t *testing.T) {
 	r := newAuthRig(t)
@@ -154,7 +154,7 @@ func TestOperatorClient_NoRedirects(t *testing.T) {
 	}
 }
 
-// M1: an unaccepted answer renews the lease only when it names this site
+// An unaccepted answer renews the lease only when it names this site
 // and this pod; an older operator's answer (protocol 2, no acceptance
 // field) keeps the old rules.
 func TestLease_UnacceptedAnswerRenewsOnlyWhenItNamesThisPod(t *testing.T) {
@@ -219,7 +219,7 @@ func TestLease_UnaccountedRelayRenewsOnlyTheNamedPod(t *testing.T) {
 	}
 }
 
-// M1: neither safety net clears a fence on an unaccepted answer, even one
+// Neither safety net clears a fence on an unaccepted answer, even one
 // that names this site and this pod.
 func TestSafetyNet_DoesNotClearOnAnUnacceptedAnswer(t *testing.T) {
 	answer := ActiveSiteAnswer{ActiveSite: "iad", ActivePod: testPod, Protocol: FenceProtocol, RejectReason: RejectNoToken}

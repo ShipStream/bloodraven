@@ -206,7 +206,7 @@ func TestEmergencyFailover_SplitBrainWinnerWaitsForAnotherWritablePodWithTruncat
 	}
 }
 
-// gpt-auth F2: a hostname of exactly 63 characters is the whole name of a
+// A hostname of exactly 63 characters is the whole name of a
 // pod whose generated name is that long (the API server truncates the
 // base of a generated name to 58 characters), so it names that pod once
 // the API lists it for the site, unless another known pod of the site has

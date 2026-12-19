@@ -16,7 +16,7 @@ func demotesSite(tm *TopologyManager, site string) bool {
 	return member
 }
 
-// Fix round 4: the attempt's session stays listed after the resolution's
+// The attempt's session stays listed after the resolution's
 // KILL (a clear the server evaluated, stalled on a lock). Within the
 // sidecars' fence budget nothing more happens; past it the candidate is
 // demoted (held under the attempt's owner, listed in every answer's
@@ -167,7 +167,7 @@ func demotionToken(tm *TopologyManager, site string) string {
 	return tok
 }
 
-// Fix round 5, codex F7: the attempt's hold of its candidate stands while
+// The attempt's hold of its candidate stands while
 // another site is the unique writable one. The polls observe dc1 writable
 // and active; before the fix the publisher ended dc2's attempt hold on
 // every answer and poll (holdsLocked), and each poll took it again under a
@@ -237,7 +237,7 @@ func TestAttemptHold_StandsWhileAnotherSiteIsActive(t *testing.T) {
 	}
 }
 
-// Fix round 6, codex F2: the resolution finds the attempt's session
+// The resolution finds the attempt's session
 // listed, KILLs it, and the listing after the KILL fails (a partition
 // cuts the resolution's session). That failure is no evidence the session
 // ended: the session still counts as listed, for the fence gate's refusal

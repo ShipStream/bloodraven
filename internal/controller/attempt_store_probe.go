@@ -20,7 +20,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/metrics"
 )
 
-// The store-permission probe [D2-a3]: an emergency promotion is held until
+// The store-permission probe: an emergency promotion is held until
 // its attempt marker is durable in the group's annotation or its
 // ConfigMap, so a revoked permission on both would hold every emergency
 // failover. The probe asks the API server, every attemptStoreProbeInterval
@@ -51,7 +51,7 @@ type attemptStoreVerb struct {
 // attemptStoreVerbs is what each store's writes need: the annotation
 // store reads the group uncached and patches it; the ConfigMap store
 // reads the group uncached too (its incarnation check, before every read
-// and write: integration F8), then reads, creates, updates and deletes the
+// and write), then reads, creates, updates and deletes the
 // group's attempt ConfigMap.
 var attemptStoreVerbs = map[AttemptStoreKind][]attemptStoreVerb{
 	AttemptStoreAnnotation: {

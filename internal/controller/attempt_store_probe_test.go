@@ -280,7 +280,7 @@ func astRestoreReady(ns string) float64 {
 	return testutil.ToFloat64(metrics.FailoverAttemptRestoreReady.WithLabelValues(ns))
 }
 
-// integration F8: each read denial on its own. Without get on the group
+// Each read denial on its own. Without get on the group
 // neither store can be written (the ConfigMap store reads the group
 // first) nor restored; without get on ConfigMaps the annotation store is
 // still written, but a restarted operator cannot restore and holds.

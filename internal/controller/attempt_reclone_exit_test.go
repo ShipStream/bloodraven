@@ -42,14 +42,13 @@ func rxFixture(t *testing.T) (*eatFixture, *[]string) {
 	return f, &clones
 }
 
-// opus-verify F1 / integration F12, fix round 3 codex F4: an
-// administrator's reclone of a diverged attempt's candidate runs past the
+// An administrator's reclone of a diverged attempt's candidate runs past the
 // attempt's hold, from the recorded failover target although no site is
 // writable, through the production bootstrap (BootstrapReplica's donor
 // check takes the read-only donor for this clone only), and the clone's
 // new server_uuid supersedes the attempt. A poll during the clone's
 // restart, which cannot reach the candidate, keeps the attempt
-// supersedable (fix round 3, opus F3): no old primary is demoted for it.
+// supersedable: no old primary is demoted for it.
 func TestAttemptRecloneExit_AdminRecloneSupersedesDivergedAttempt(t *testing.T) {
 	f, _ := rxFixture(t)
 	f.tm.SetRecloneRunnerForSim(nil) // the production clone
@@ -197,8 +196,8 @@ func TestAttemptRecloneExit_AnotherUnresolvedAttemptKeepsTheHold(t *testing.T) {
 
 // DST seed 408074: a supersedable attempt does not keep the re-assert from
 // lifting another site (the re-assert reads its candidate like any peer).
-// A poll that cannot reach the candidate keeps it so (fix round 3, opus
-// F3); evidence against it, the attempt's session listed past its KILL,
+// A poll that cannot reach the candidate keeps it so; evidence against
+// it, the attempt's session listed past its KILL,
 // makes it block the lift again.
 func TestAttemptRecloneExit_SupersedableAttemptDoesNotBlockTheLift(t *testing.T) {
 	f, _ := rxFixture(t)

@@ -59,7 +59,7 @@ func (tm *TopologyManager) recloneDonor(ctx context.Context, recipient string, e
 // an older attempt to another candidate was proven landed and waits only
 // for the recipient's attempt (landedProven), that candidate is the donor
 // instead: once the recipient's attempt is superseded, the older one is
-// recorded and its candidate is the authority (fix round 3, codex F8).
+// recorded and its candidate is the authority.
 func (tm *TopologyManager) recloneExitDonor(ctx context.Context, recipient string) (*siteTracker, error) {
 	tm.mu.RLock()
 	landed := tm.recloneExitLandedDonorLocked(recipient)
@@ -111,9 +111,9 @@ func (tm *TopologyManager) recloneExitAnswering(ctx context.Context, name, role 
 }
 
 // recloneExitPeerDonor returns the donor of the reclone of recipient, the
-// candidate of the attempt and the recorded authority at once (fix round
-// 3, opus F1: the re-assert never lifts an unresolved attempt's own
-// candidate, so without a reclone the group has no writer): the other
+// candidate of the attempt and the recorded authority at once (the
+// re-assert never lifts an unresolved attempt's own candidate, so without
+// a reclone the group has no writer): the other
 // promotable site whose GTID set contains every other promotable site's
 // and the recorded promotion watermark, read now. After the clone the
 // candidate holds that set under a new server_uuid, the attempt ends as

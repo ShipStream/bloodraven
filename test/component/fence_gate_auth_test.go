@@ -27,7 +27,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// Authenticated /active-site reports (plans/final.md item 1, §1.9): the
+// Authenticated /active-site reports: the
 // fence gate counts only reports whose projected ServiceAccount token the
 // operator reviewed and bound to the pod the report names. These tests put
 // the real auxauth.Verifier, with a fake TokenReview API and a fake pod
@@ -494,16 +494,16 @@ func TestFenceGateAuth_OutageWithAWarmCacheKeepsTheFastPath(t *testing.T) {
 	})
 }
 
-// D1-B, a group-wide TokenReview fault with cold caches [D1-a4]: the gate
+// A group-wide TokenReview fault with cold caches: the gate
 // has no accepted report, so every emergency failover waits, with a reason
 // naming the missing accepted report, and never takes the legacy path (the
 // rejected reports come from their pods' own IPs: unverifiedModern). Once
 // reviews succeed again the next report proves and the failover promotes
 // within a poll.
 //
-// The operator's own SQL fence never skips the gate (D13), and the lease
-// bound needs an accepted witness report, so the hung-primary shape (s57)
-// waits as well: the PLAN's "the s57 shape still promotes" predates D13.
+// The operator's own SQL fence never skips the gate, and the lease bound
+// needs an accepted witness report, so the hung-primary shape (scenario
+// 57) waits as well.
 func TestFenceGateAuth_ColdOutageWaitsForAuthentication(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -583,7 +583,7 @@ func TestFenceGateAuth_ColdOutageWaitsForAuthentication(t *testing.T) {
 	}
 }
 
-// D1-a3: a group whose accepted reports arrive from addresses that are not
+// A group whose accepted reports arrive from addresses that are not
 // their pods' IPs (SNAT, a mesh, a proxy) loses the pod-IP signal, and its
 // rejected reports during an outage are not unverifiedModern: the
 // reconciler's legacy evidence (c) applies to them, the labelled legacy
@@ -610,7 +610,7 @@ func TestFenceGateAuth_NonPodAddressLosesThePodIPSignal(t *testing.T) {
 	}
 }
 
-// opus-auth F3: a group behind SNAT, after an operator restart (a cold
+// A group behind SNAT, after an operator restart (a cold
 // gate and cold caches), under a sustained flood of made-up tokens from the
 // same address. The sidecars' requests never come from their pods' IPs, so
 // they share the shared review lane with the flood; their tokens' claims

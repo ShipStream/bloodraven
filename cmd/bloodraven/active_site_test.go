@@ -74,7 +74,7 @@ func reportOf(site, pod string) *sidecar.SidecarReport {
 		Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}}
 }
 
-// M14: a request that no running manager answers (503 on a replica that
+// A request that no running manager answers (503 on a replica that
 // runs no group, 404 for a group it does not run) costs no TokenReview.
 func TestActiveSite_NoReviewWithoutAManager(t *testing.T) {
 	for _, tc := range []struct {
@@ -155,7 +155,7 @@ func TestActiveSite_AnswerCarriesTheVerdict(t *testing.T) {
 	}
 }
 
-// M5: the gate stamps an accepted report with the request's arrival, not
+// The gate stamps an accepted report with the request's arrival, not
 // the time the verification returned.
 func TestActiveSite_ArrivalReachesTheGate(t *testing.T) {
 	runner, tm := activeSiteRunner(t, "orders")
@@ -183,7 +183,7 @@ func TestActiveSite_NoVerifierAcceptsNothing(t *testing.T) {
 	}
 }
 
-// verify F9: the verifier authenticates a request against the group
+// The verifier authenticates a request against the group
 // incarnation the answering manager runs, and a request authenticated for
 // one incarnation is not answered by the manager of a group recreated
 // under the same name meanwhile: its report never reaches the new gate.

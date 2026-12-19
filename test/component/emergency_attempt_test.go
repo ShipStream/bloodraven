@@ -17,8 +17,8 @@ import (
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
-// The emergency promotion attempt marker across operator processes
-// (plans/final.md §2.5): a promotion whose answer is lost is recorded, or
+// The emergency promotion attempt marker across operator processes: a
+// promotion whose answer is lost is recorded, or
 // proven not to have landed, by the next leader, and a statement the dead
 // leader's session still holds can never land after the successor decided.
 
@@ -106,7 +106,7 @@ type attemptMySQL struct {
 	now     func() time.Time
 	expired int
 	// evaluate makes the next held clear one the server evaluated before
-	// it stalled (on LOCK_global_system_variables, verify F1): its guard is
+	// it stalled (on LOCK_global_system_variables): its guard is
 	// decided when it is sent, a KILL leaves it listed and it installs its
 	// value on release, past the deadline too. installing holds the ids of
 	// such sessions until they end, true once one was killed.
@@ -562,7 +562,7 @@ func TestEmergencyAttempt_SuccessorRecordsALostPromotion(t *testing.T) {
 	}
 }
 
-// [D2-a5] Leader A sends SET GLOBAL super_read_only=OFF on its pinned
+// Leader A sends SET GLOBAL super_read_only=OFF on its pinned
 // session and the statement is held on its way (a delayed socket). A dies.
 // Successor B restores the prepared marker, finds the session still listed
 // on the same boot, ends it with KILL, and only then reads the candidate:
@@ -670,7 +670,7 @@ func TestCrossLeaderDelayedClearAfterSuccessorResolution(t *testing.T) {
 	}
 }
 
-// [verify F1] As TestCrossLeaderDelayedClearAfterSuccessorResolution, but
+// As TestCrossLeaderDelayedClearAfterSuccessorResolution, but
 // the server evaluated A's guarded clear inside its window before the
 // statement stalled (it waits for LOCK_global_system_variables): B's KILL
 // does not stop it, and the session stays listed. B must not decide the
@@ -760,7 +760,7 @@ func TestCrossLeaderEvaluatedClearOutlivesTheKill(t *testing.T) {
 	}
 }
 
-// [fix round 4] As TestCrossLeaderEvaluatedClearOutlivesTheKill, but the
+// As TestCrossLeaderEvaluatedClearOutlivesTheKill, but the
 // lock the evaluated statement waits for never frees. Once A's session
 // has stayed listed after B's KILL past the sidecars' fence budget, B
 // demotes dc2 (every /active-site answer lists it in demotes), so dc2's
@@ -854,7 +854,7 @@ func TestCrossLeaderStuckEvaluatedClearDemotesTheCandidate(t *testing.T) {
 	}
 }
 
-// [D2-a3] A lost clear left dc2 at read_only=1, super_read_only=0, and
+// A lost clear left dc2 at read_only=1, super_read_only=0, and
 // its marker is gone (discarded by hand). The re-assert of the recorded
 // target dc1 does not lift it while dc2 reads super_read_only=0: dc2 is
 // fenced first, and dc1 is lifted only past a peer proven read-only.
@@ -974,7 +974,7 @@ func TestEmergencyAttempt_StoresDownHoldThePromotion(t *testing.T) {
 	}
 }
 
-// [fix round 4] A candidate whose server would list the promotion's
+// A candidate whose server would list the promotion's
 // session without its program_name (performance_schema off) is never
 // promoted: the sidecar's end of the promotion sessions could miss that
 // session, so the operator holds the promotion before it changes anything,
@@ -1053,7 +1053,7 @@ func TestEmergencyAttempt_UndiscoverableSessionHoldsThePromotion(t *testing.T) {
 	}
 }
 
-// [fix round 6, codex F4] Three sites: dc1 fails for good, and dc2 and
+// Three sites: dc1 fails for good, and dc2 and
 // dc3 hold the same transactions. dc2 ranks first, but its server would
 // not list the promotion's session by its tag (a spec.mysqlConf override
 // of performance_schema). Its promotion is refused, definitely, and the
@@ -1176,7 +1176,7 @@ func pollUntilHeld(t *testing.T, p *controller.TopologyManager, servers ...*atte
 	}
 }
 
-// [F4] Leader A's promotion of one replica (X) has its read_only clear held
+// Leader A's promotion of one replica (X) has its read_only clear held
 // on the way. A dies and X becomes unreachable, so its successor B can end
 // nothing on X. With the old primary dc1 still down, B fails over to the
 // other replica (Y): it waits until A's clears' window has closed, and

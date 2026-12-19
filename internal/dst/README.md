@@ -1047,7 +1047,7 @@ Per poll:
   begun the writer's writable period before the grant, and the last
   demotion published before the grant must precede the lift, so a write
   later in the grant's own poll, or one on a site that was writable
-  already, excuses nothing (review 4, codex verify F8). A human lift of a
+  already, excuses nothing. A human lift of a
   demoted old primary overrides the operator, its sidecar takes the
   `SUPER` write for a lift and re-arms its lease (by design), and nothing
   bounds it; the gate's tolerance for a pod still writable inside its
@@ -1354,7 +1354,7 @@ ops, and `scheduleGolden` moved with it):
   (which an evaluated clear outlives), and a new container starts when the
   cut ends. In half of each the cut is shorter than the stall, so the
   candidate or its sidecar is back while the clear is still pending
-  (review 4, opus verify F2). The last two are the shape of a long stall
+  The last two are the shape of a long stall
   on a candidate the operator reads whose sidecar cannot act. Such a trial
   runs its settle after the latest release (heal-all plus N), so its end
   state is judged with the clear released.
@@ -1405,7 +1405,7 @@ harness treats it as follows:
   `settleLateLegacyNotes` takes it for any candidate an emergency
   promotion sent clears to earlier. It labels the earlier grant when one
   of the attempt's clears made one. A candidate that became writable
-  otherwise (it restarted writable: spec step 5 records it as landed) has
+  otherwise (it restarted writable: the resolution records it as landed) has
   no grant to label.
 
 The hand trials in `emergency_attempt_test.go` pin each path: a lost

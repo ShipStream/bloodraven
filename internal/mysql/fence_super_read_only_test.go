@@ -30,7 +30,7 @@ func runFenceOn(t *testing.T, s *mkServer, mode FenceMode) (FenceOutcome, error)
 	return FenceSuperReadOnly(context.Background(), conn, mode)
 }
 
-// The steps of §3.1 over each mode, both flags, a running rotation and
+// FenceSuperReadOnly's steps over each mode, both flags, a running rotation and
 // a failed probe.
 func TestFenceSuperReadOnly(t *testing.T) {
 	writes := []string{fenceLockWait, fenceSet}
@@ -51,13 +51,13 @@ func TestFenceSuperReadOnly(t *testing.T) {
 		{name: "fenced replica rotating", mode: FenceRequired, ro: true, sro: true, rotating: []uint64{7}, want: FenceAlreadyFenced, wantSRO: true},
 		{name: "replica fence down, precautionary", mode: FencePrecautionary, ro: true, want: FenceRaised, wantWrites: writes, wantSRO: true},
 		{name: "replica fence down, required", mode: FenceRequired, ro: true, want: FenceRaised, wantWrites: writes, wantSRO: true},
-		// M27: a read-only server is never written to, nor killed for it,
+		// A read-only server is never written to, nor killed for it,
 		// while a rotation runs, in either mode.
 		{name: "replica rotating, precautionary", mode: FencePrecautionary, ro: true, rotating: []uint64{7, 9}, want: FenceDeferredRotation},
 		{name: "replica rotating, required", mode: FenceRequired, ro: true, rotating: []uint64{7}, want: FenceDeferredRotation},
 		{name: "writable, precautionary", mode: FencePrecautionary, want: FenceRaised, wantWrites: writes, wantSRO: true},
 		{name: "writable, required", mode: FenceRequired, want: FenceRaised, wantWrites: writes, wantSRO: true},
-		// M25: a writable server is always written to, rotation or not.
+		// A writable server is always written to, rotation or not.
 		{name: "writable rotating, precautionary", mode: FencePrecautionary, rotating: []uint64{7}, want: FenceRaised, wantWrites: writes, wantSRO: true},
 		{name: "writable rotating, required", mode: FenceRequired, rotating: []uint64{7}, want: FenceRaised, wantWrites: writes, wantSRO: true},
 		// A failed probe: a safety net sends nothing, a required fence

@@ -8,7 +8,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// Authenticated sidecar reports (plans/final.md §1). The operator's
+// Authenticated sidecar reports. The operator's
 // handler authenticates each /active-site report (internal/auxauth) and
 // passes the gate an AuxRequest; the simulation stands in for the
 // verifier:
@@ -24,7 +24,7 @@ import (
 //     heal-all. The cache stays as it is (K=0, warm), or is lost (K=1,
 //     cold: an operator restart, or the tokens rotated). A report whose
 //     pod is not cached is not accepted; it comes from its own pod's IP, so
-//     the gate marks the pod unverifiedModern (D1-B). Evidence-dependent
+//     the gate marks the pod unverifiedModern. Evidence-dependent
 //     promotions wait; the operator's own SQL fence still promotes.
 //   - OpForgeReports: for N polls an attacker on the pod network (out of
 //     every group pod) sends forged reports before each simulated

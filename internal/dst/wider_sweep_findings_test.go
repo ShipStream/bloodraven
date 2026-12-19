@@ -182,8 +182,7 @@ func TestCheckGrant_UnseenExternalWriter(t *testing.T) {
 			[]demotion{{poll: 6, seq: 12}}, 1},
 		{"external, demoted at its poll", grant(GrantRecord{Others: []SiteTruth{writable}, External: external}),
 			[]demotion{{poll: 5, seq: 11}}, 1},
-		// Review 4, codex verify F9: a demotion published after the grant
-		// is no part of it.
+		// A demotion published after the grant is no part of it.
 		{"external, demoted only after the grant", grant(GrantRecord{Others: []SiteTruth{writable}, External: external}),
 			[]demotion{{poll: 9, seq: 21}}, 0},
 		{"external, demoted before it", grant(GrantRecord{Others: []SiteTruth{writable}, External: external}),

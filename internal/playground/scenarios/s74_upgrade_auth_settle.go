@@ -24,7 +24,7 @@ const (
 	s74AuxAuthReadyMetric        = "bloodraven_aux_auth_ready"
 )
 
-// s74VerifyAuthenticatedSettle is integ F14: rolling every pod is not
+// s74VerifyAuthenticatedSettle checks that rolling every pod is not
 // enough, the new sidecars must also authenticate. It waits until every
 // upgraded group's timing record has settled with legacyPossible false,
 // its fence gate's pod proof is armed with no legacy sidecar possible, no

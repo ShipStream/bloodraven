@@ -23,7 +23,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
-// Emergency promotion attempts (plans/final.md §2.3, §2.4; D2 = B).
+// Emergency promotion attempts.
 //
 // Before an emergency promotion sends its clears it makes an attempt marker
 // durable (failover_attempt_store.go): phase intent before STOP REPLICA,
@@ -37,12 +37,12 @@ import (
 // attemptHooks connect promote to the attempt marker.
 type attemptHooks struct {
 	// intent starts the phase-1 write; nil when a durable marker of the
-	// same decision is reused [D2-a2].
+	// same decision is reused.
 	intent func() *attemptWrite
 	// prepare starts the phase-2 write with what promote read of the
 	// candidate after RESET REPLICA ALL.
 	prepare func(p attemptPrepared) *attemptWrite
-	// leadershipValid is the leadership check [D2-a4], in memory, made
+	// leadershipValid is the leadership check, in memory, made
 	// with now, the one clock sample promote takes for it on its own
 	// clock. The proof carries the absolute deadline of the clears, from
 	// that sample.
@@ -190,7 +190,7 @@ type trackedAttempt struct {
 	committedSeq int64
 	// recordWatermark is set on an attempt the failover record already
 	// holds, but without the attempt's watermark (an admission that
-	// stripped it from the record's annotation, fix round 5, codex F4):
+	// stripped it from the record's annotation):
 	// the watermark the record must hold before the marker, its only
 	// durable copy, is removed (recordCoversLocked).
 	recordWatermark string
@@ -238,7 +238,7 @@ type trackedAttempt struct {
 	// neither acknowledged it nor refused it outright
 	// (attemptWriteRefused), with the highest phase such a write carried:
 	// the write may have landed, or land later, so the retired marker goes
-	// there too when that phase is prepared (fix round 3, integration F3).
+	// there too when that phase is prepared.
 	mayHold map[AttemptStoreKind]AttemptPhase
 	// retireW is the retired marker's write; a resolution that retires the
 	// attempt again while it runs waits for it instead of sending another.
@@ -276,8 +276,8 @@ type trackedAttempt struct {
 	// ON) but did not record it, behind a newer unresolved attempt
 	// (landedBehind). Its candidate is then the one donor of the
 	// administrator's reclone exit of that newer attempt's candidate
-	// (fix round 3, codex F8): the newer attempt cannot resolve by itself,
-	// and this one is recorded only once it has.
+	// (attemptRecloneExitLocked): the newer attempt cannot resolve by
+	// itself, and this one is recorded only once it has.
 	landedProven bool
 	// sessionListedSince is when a resolution first found the attempt's
 	// session still listed after its KILL, with no resolution since that
@@ -337,7 +337,7 @@ func (t *trackedAttempt) end(outcome AttemptOutcome, keepUntilSeq int64) bool {
 }
 
 // reusableFor reports whether a promotion of candidate against the record
-// (priorSeq, prior) may reuse t's durable phase-1 marker [D2-a2]: t is this
+// (priorSeq, prior) may reuse t's durable phase-1 marker: t is this
 // process's, sent no clear, is neither committed nor ended nor being
 // removed, and its phase-2 write never started (one id, one session).
 func (t *trackedAttempt) reusableFor(candidate string, priorSeq int64, prior AttemptPriorEvent) bool {
@@ -423,15 +423,14 @@ func (tm *TopologyManager) SetLeadershipHeldSince(heldSince func() time.Time) {
 // attempt must have run: attemptClearBudget after the one clock sample the
 // check compared with the renew deadline. A promotion that resumes after
 // that deadline (a paused process, a slow scheduler) sends no clear: it
-// never derives a fresh window from a later clock reading (fix round 2,
-// verify F3 / integration F1).
+// never derives a fresh window from a later clock reading.
 type leadershipProof struct {
 	ok        bool
 	heldSince time.Time
 	deadline  time.Time
 }
 
-// leadershipValid is the leadership check [D2-a4]: the clears end before
+// leadershipValid is the leadership check: the clears end before
 // client-go's renew deadline of this process's last holder write, so no
 // other process can have been elected by then. Without leader election
 // it always holds. The deadline it returns is the clears' deadline, from
@@ -627,7 +626,7 @@ func (tm *TopologyManager) attemptHoldLocked() string {
 // candidate when there is one (recloneExitDonor). The landed attempts
 // cannot be recorded while the newer one is unresolved, and the newer one
 // cannot resolve by itself, so without this the two hold each other for
-// good (fix round 3, codex F8). Every other remedy stays held, and so does
+// good. Every other remedy stays held, and so does
 // an automatic or restore-queue reclone. Callers hold tm.mu.
 func (tm *TopologyManager) attemptRecloneExitLocked(site string) bool {
 	if site == "" || tm.attempt.restoreErr != nil {
@@ -686,7 +685,7 @@ func (tm *TopologyManager) recloneExitLandedDonorLocked(site string) string {
 // the markers could not be read): target itself when it is the candidate
 // of any such attempt, else another candidate whose attempt is not
 // supersedable. The re-assert never lifts an attempt's own candidate while
-// the attempt is unresolved, supersedable or not (fix round 3, opus F1):
+// the attempt is unresolved, supersedable or not:
 // the re-assert compares the candidate with the recorded watermark and its
 // peers, not with the attempt's watermark, so a candidate that restarted
 // on data older than the attempt's would be lifted although it lost
@@ -924,7 +923,7 @@ func (tm *TopologyManager) noteAttemptWriteUnknown(t *trackedAttempt, kind Attem
 // retireKindsLocked returns the stores t's retired marker must reach:
 // those that acknowledged its prepared (or retired) marker, and those a
 // prepared write of it may have reached (mayHold). A store that holds at
-// most t's intent marker needs none (fix round 5, codex F3). An intent
+// most t's intent marker needs none. An intent
 // marker proves that no clear was sent, so beside a retired copy
 // elsewhere it gives a later process nothing to take for a promotion, and
 // the removal (deleteAttemptMarker, conditioned on the state it removes)
@@ -950,12 +949,12 @@ func (t *trackedAttempt) retireKindsLocked() []AttemptStoreKind {
 // intent and prepared write of t has returned. It completes when each of
 // them acknowledged it, and fails otherwise: a store that may still hold
 // the prepared marker beside a retired copy elsewhere would leave a later
-// process the prepared one alone once the retired copy is removed (fix
-// round 3, integration F3). A store that holds nothing of t, or only its
-// intent marker, is not written. A store that refuses the write because
-// it is being deleted (errAttemptStoreTerminating) has t's marker removed
-// from it instead, and then holds nothing of t (fix round 5, codex F5). A
-// retire write still running is returned instead of a new one.
+// process the prepared one alone once the retired copy is removed. A
+// store that holds nothing of t, or only its intent marker, is not
+// written. A store that refuses the write because it is being deleted
+// (errAttemptStoreTerminating) has t's marker removed from it instead, and
+// then holds nothing of t. A retire write still running is returned
+// instead of a new one.
 func (tm *TopologyManager) startRetireWrite(ctx context.Context, t *trackedAttempt, a EmergencyAttempt) *attemptWrite {
 	t.mu.Lock()
 	if w := t.retireW; w != nil {
@@ -1099,8 +1098,7 @@ func attemptWriteErrors(errs map[AttemptStoreKind]error) error {
 // removalOrder returns the stores in the order t's marker is removed
 // from them, with the rank of the state each holds (-1: none known):
 // lower states first, so a retired copy is removed last and a removal
-// that fails part way never leaves a prepared copy without it (fix round
-// 3, integration F3).
+// that fails part way never leaves a prepared copy without it.
 func (t *trackedAttempt) removalOrder() ([]AttemptStoreKind, []int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1192,7 +1190,7 @@ type emergencyAttemptRun struct {
 // newEmergencyAttempt builds the attempt hooks of an emergency promotion of
 // candidate past members, or returns nil without an attempt store. A
 // marker this process wrote for the same candidate against the same
-// record, and sent no clear for, is reused (D2-a2): its phase-1 write, or
+// record, and sent no clear for, is reused: its phase-1 write, or
 // a late landing of it, counts.
 func (tm *TopologyManager) newEmergencyAttempt(ctx context.Context, candidate, decisionPod string, members []string,
 	grant *fenceProof, candidateWritable *bool) (*attemptHooks, *emergencyAttemptRun) {
@@ -1255,7 +1253,7 @@ func (tm *TopologyManager) newEmergencyAttempt(ctx context.Context, candidate, d
 			a.Watermark, a.WatermarkRef, a.WatermarkKnown = p.watermark, "", p.watermarkKnown
 			if p.watermarkKnown && len(p.watermark) > maxPromotionGtidAnnotationBytes {
 				// The set goes to the watermark store with the marker's
-				// fields, and only then leaves the marker (F6).
+				// fields, and only then leaves the marker.
 				ws, ok := tm.attempt.store.(attemptWatermarkStore)
 				ref, err := "", errors.New("the attempt store cannot hold a watermark above 64 KiB")
 				if ok {
@@ -1272,7 +1270,7 @@ func (tm *TopologyManager) newEmergencyAttempt(ctx context.Context, candidate, d
 				if err != nil {
 					// Unknown, as when the GTID read failed: a resolution
 					// that finds the candidate read-only records it with an
-					// empty watermark (§2.4 step 5).
+					// empty watermark (resolveEmergencyAttempt).
 					tm.logger.Warn("emergency promotion attempt: watermark not stored; the attempt records it as unknown",
 						"attempt", a.ID, "candidate", candidate, "bytes", len(p.watermark), "error", err)
 					a.WatermarkKnown = false
@@ -1382,7 +1380,7 @@ func (tm *TopologyManager) retireAttempt(ctx context.Context, t *trackedAttempt,
 		return nil
 	}
 	// The tombstone, smaller than the prepared marker in every store that
-	// took that one (EmergencyAttempt.retired, fix round 6, codex F3). It
+	// took that one (EmergencyAttempt.retired). It
 	// replaces t.a once durable, as a restored retired marker would.
 	a = a.retired(outcome)
 	if err := tm.startRetireWrite(ctx, t, a).await(ctx, tm.clock, attemptWriteBound); err != nil {
@@ -1464,7 +1462,7 @@ func orNone(s string) string {
 
 // commitEmergencyPromotion is the one commit of an emergency promotion that
 // landed: confirmed, acknowledged without a confirmation, or found landed
-// by a resolution (§2.4 step 6). With an attempt the event time is its
+// by a resolution (landed). With an attempt the event time is its
 // attemptAt, so a commit repeated after a crash is the same event, and the
 // failover is counted once per attempt id; the pending promotion and the
 // holds start now (installAt), so a resolution long after the attempt
@@ -1595,8 +1593,7 @@ func (tm *TopologyManager) keepForRecordLocked(seq int64) int64 {
 // one) has its markers removed and is forgotten
 // (noteDurableFailoverRecord). The markers are removed only after that,
 // never in the record's own patch: a patch whose record admission strips
-// would otherwise remove the only durable copy of the attempt with it
-// (fix round 3, integration F7).
+// would otherwise remove the only durable copy of the attempt with it.
 func (tm *TopologyManager) writeFailoverRecord(ctx context.Context, rec FailoverRecord) error {
 	err := tm.failoverState.RecordFailoverState(ctx, rec)
 	if err != nil && !errors.Is(err, errFailoverWatermarkTooLarge) {
@@ -1845,7 +1842,7 @@ func (tm *TopologyManager) publishUnresolvedDemotions() {
 
 // inheritAttempts hands prev's markers to this manager (inheritFenceGate):
 // the same tracked objects, so a write of prev that completes later updates
-// them here (M20).
+// them here.
 func (tm *TopologyManager) inheritAttempts(prev *TopologyManager) {
 	prev.mu.Lock()
 	moved := prev.attempt.tracked
@@ -1888,10 +1885,10 @@ const (
 )
 
 // killWaitBound bounds the wait for a killed session to leave the process
-// list (§2.4 step 4).
+// list after the resolution's KILL.
 const killWaitBound = 5 * time.Second
 
-// resolveEmergencyAttempts resolves every marker the manager knows (§2.4),
+// resolveEmergencyAttempts resolves every marker the manager knows,
 // newest first. It runs on every poll right after the sites are
 // classified, before recovery, split-brain handling, the re-assert and any
 // failover decision, and reports whether a resolution changed the group's
@@ -1917,11 +1914,10 @@ func (tm *TopologyManager) resolveEmergencyAttempts(ctx context.Context) bool {
 	// writable after its resolution: no older attempt is recorded as
 	// landed behind it. Recording the older one would number a failover
 	// past the newer attempt's prior record, and the newer one would then
-	// be judged stale and forgotten while its candidate may serve writes
-	// (fix round 2, verify F2 / integration F2). The older attempts are
-	// still resolved otherwise (not landed, superseded, stale), and wait
-	// for the newer one to resolve, or for a later record that supersedes
-	// both, to be recorded.
+	// be judged stale and forgotten while its candidate may serve writes.
+	// The older attempts are still resolved otherwise (not landed,
+	// superseded, stale), and wait for the newer one to resolve, or for a
+	// later record that supersedes both, to be recorded.
 	newer := ""
 	for i := len(ts) - 1; i >= 0; i-- {
 		out := tm.resolveEmergencyAttemptBehind(ctx, ts[i], newer)
@@ -1944,7 +1940,7 @@ func (tm *TopologyManager) resolveEmergencyAttempts(ctx context.Context) bool {
 	return changed
 }
 
-// resolveEmergencyAttempt runs the §2.4 algorithm for t.
+// resolveEmergencyAttempt resolves t, with no newer attempt it waits for.
 func (tm *TopologyManager) resolveEmergencyAttempt(ctx context.Context, t *trackedAttempt) AttemptOutcome {
 	return tm.resolveEmergencyAttemptBehind(ctx, t, "")
 }
@@ -2082,7 +2078,7 @@ func (tm *TopologyManager) resolveEmergencyAttemptBehind(ctx context.Context, t 
 	// gone: this resolution proves the session ended (a new boot, no
 	// session recorded, this session's id on the same incarnation, or a
 	// listing that succeeded without it). Only that forgets a listing
-	// found earlier (noteAttemptSessionGone; fix round 6, codex F2): a
+	// found earlier (noteAttemptSessionGone): a
 	// listing that failed, or a session that cannot list, proves nothing.
 	listed, gone := false, true
 	if a.Candidate.ConnID != 0 && !differentBoot && a.Candidate.ConnID != cur.ConnectionID {
@@ -2201,7 +2197,7 @@ func (tm *TopologyManager) attemptWatermark(ctx context.Context, a EmergencyAtte
 
 // recordLacksAttemptWatermark handles a prepared attempt the failover
 // record already holds (the record in memory, rec, is its event) whose
-// watermark no durable copy of the record holds (fix round 5, codex F4).
+// watermark no durable copy of the record holds.
 // An admission that stripped only the watermark from the record's
 // annotations makes that write fail (errFailoverRecordNotAdmitted), but
 // the time, target and number it kept are read back by a restarted
@@ -2279,8 +2275,8 @@ const (
 	attemptSessionGoneState
 	// attemptSessionListedState: a listing found the session, and no later
 	// listing of this resolution succeeded without it: still listed after
-	// the KILL's wait, the KILL failed, or a listing after it failed (fix
-	// round 6, codex F2: a failed listing is no evidence that it ended).
+	// the KILL's wait, the KILL failed, or a listing after it failed (a
+	// failed listing is no evidence that it ended).
 	attemptSessionListedState
 )
 
@@ -2419,7 +2415,7 @@ func (tm *TopologyManager) endAttemptKeeping(ctx context.Context, t *trackedAtte
 	keepUntilSeq int64) AttemptOutcome {
 	if err := tm.retireAttempt(ctx, t, outcome); err != nil {
 		// The outcome is proven but not durable: nothing the attempt holds
-		// is released until a store records it (integration F3).
+		// is released until a store records it.
 		return tm.unresolved(t, a, fmt.Sprintf("%s (%s), but no store recorded the retired marker: %v", outcome, why, err))
 	}
 	if t.end(outcome, keepUntilSeq) {
@@ -2445,7 +2441,7 @@ func (tm *TopologyManager) notLanded(ctx context.Context, t *trackedAttempt, a E
 // none) holds the record: then t stays unresolved, and is landedProven
 // once fence (nil for a writable candidate) confirms the read-only
 // candidate's super_read_only ON: the newer attempt's candidate may then
-// be recloned from it (attemptRecloneExitLocked, fix round 3, codex F8).
+// be recloned from it (attemptRecloneExitLocked).
 func (tm *TopologyManager) landedBehind(ctx context.Context, t *trackedAttempt, a EmergencyAttempt, newer, why string, fence func() error) AttemptOutcome {
 	if newer == "" {
 		return tm.landed(ctx, t, a, why)
@@ -2463,7 +2459,7 @@ func (tm *TopologyManager) landedBehind(ctx context.Context, t *trackedAttempt, 
 	return out
 }
 
-// landed commits the attempt (§2.4 step 6). A watermark it cannot read
+// landed commits the attempt. A watermark it cannot read
 // keeps the attempt unresolved; a later failover this process holds makes
 // it stale (commitEmergencyPromotion).
 func (tm *TopologyManager) landed(ctx context.Context, t *trackedAttempt, a EmergencyAttempt, why string) AttemptOutcome {
@@ -2516,7 +2512,7 @@ func (tm *TopologyManager) unresolved(t *trackedAttempt, a EmergencyAttempt, rea
 
 // unresolvedUnknown is unresolved for a resolution that learnt nothing
 // about the candidate: the supersedable condition an earlier resolution
-// proved stands (fix round 3, opus F3). It was proven on the candidate's
+// proved stands. It was proven on the candidate's
 // own server: the attempt's session ended and the server read-only under
 // the attempt's server_uuid. Nothing but an operator decision makes that
 // server writable again (a restart boots read-only, and its sidecar's
@@ -2602,7 +2598,7 @@ func (tm *TopologyManager) diverged(t *trackedAttempt, a EmergencyAttempt, have,
 
 // noteUnrecordedAdoption signals a poll that adopted active, a single
 // writable site that is neither the recorded failover target nor the
-// candidate of an attempt (M23). Nothing is recorded for it. Callers hold
+// candidate of an attempt. Nothing is recorded for it. Callers hold
 // no lock.
 func (tm *TopologyManager) noteUnrecordedAdoption(active, recordedTarget string) {
 	tm.logger.Error("writable site adopted without a recorded promotion", "site", active, "recordedTarget", recordedTarget)
@@ -2643,7 +2639,7 @@ func (r *emergencyAttemptRun) sentClears() bool {
 }
 
 // adoptionUnrecordedLocked reports whether adopting active as the group's
-// writable site is one the operator neither recorded nor attempted (M23):
+// writable site is one the operator neither recorded nor attempted:
 // a failover is recorded, active is not its target, no attempt names
 // active, and no planned failover or ordered update that records its own
 // target is running. Callers hold tm.mu.

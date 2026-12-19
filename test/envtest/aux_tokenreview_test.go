@@ -21,7 +21,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// plans/final.md item 1, §1.9: the projected token the sidecar sends is
+// The projected token the sidecar sends is
 // what the real API server issues and reviews. A TokenRequest bound to a
 // pod with the bloodraven-aux audience reviews with the pod's extras; a
 // token of another audience is rejected; once the pod is deleted a fresh
@@ -126,7 +126,7 @@ func TestAuxTokenReview(t *testing.T) {
 		}
 	})
 
-	// review3 F7: the group recreated under its name while the pod is
+	// The group recreated under its name while the pod is
 	// still listed (it carries the old incarnation's UID label): neither
 	// the verifier that bound the token nor a cold one accepts it for the
 	// new incarnation.

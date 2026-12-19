@@ -16,7 +16,8 @@ import (
 	"github.com/shipstream/bloodraven/api/v1beta1"
 )
 
-// Fix round 6 of the emergency promotion attempt marker.
+// Regression tests of the emergency promotion attempt marker: the retired
+// marker fits wherever the prepared one did.
 
 // eatPaddingAnnotation is another tool's annotation on the group, sized to
 // put the group's annotations at their limit.
@@ -64,7 +65,7 @@ func eatAnnotationBytes(ann map[string]string) int {
 	return n
 }
 
-// codex F3 (review 5): the group's annotations with the prepared marker
+// The group's annotations with the prepared marker
 // are exactly at the API server's limit. The prepared marker fits; the
 // promotion's answer is lost, and a resolution proves the candidate
 // read-only at exactly the watermark. Its retirement must fit where the

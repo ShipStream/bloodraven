@@ -11,8 +11,7 @@ import (
 
 // scheduleGoldenBeforeAuxAuthFaults is scheduleGolden without the
 // authentication faults (authOutage, authHeal, forgeReports): every other
-// stream of the wrap-up PR included, so removing this one stream must give
-// it back.
+// fault stream included, so removing this one stream must give it back.
 const scheduleGoldenBeforeAuxAuthFaults = "f2de95fe777958974fff135f4b115ed88dfff629fdfea94e6dffeaf3791127c0"
 
 // The authentication faults come from a PRNG stream of their own: with
@@ -116,7 +115,7 @@ func TestAuxAuth_ColdOutageStaysSafe(t *testing.T) {
 	}
 }
 
-// integ F9: the simulated verifier's token cache is the operator
+// The simulated verifier's token cache is the operator
 // process's. A warm TokenReview outage (K=0) keeps the sidecars' reports
 // accepted while the process lives and across a manager replaced inside
 // it; an operator restart (a new process, or a leader change) starts with
@@ -153,7 +152,7 @@ func TestAuxAuth_RestartDropsTheWarmCache(t *testing.T) {
 	}
 }
 
-// integ F9, whole trials: a warm TokenReview outage, then an operator
+// Whole trials: a warm TokenReview outage, then an operator
 // restart two polls later, ahead of each trial's pod faults. The new
 // process has no cached token, so evidence-dependent promotions wait for
 // the outage to heal (heal-all), and the trials stay safe.

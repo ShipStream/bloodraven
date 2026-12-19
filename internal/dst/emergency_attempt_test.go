@@ -18,8 +18,7 @@ import (
 
 // scheduleGoldenBeforeAttemptFaults is scheduleGolden without the attempt
 // marker faults (denyAttemptStore, loseClearAnswer, holdClear,
-// delayAttemptStore; wrap-up P2)
-// with every other stream of the wrap-up PR included.
+// delayAttemptStore) with every other fault stream included.
 const scheduleGoldenBeforeAttemptFaults = "38926dbd8978f7d657008ba00d5107da8608a283a5519681c5a3ceaf03a6d719"
 
 // The attempt marker faults come from a PRNG stream of their own: with them
@@ -56,7 +55,7 @@ func TestGenerateTrial_AttemptFaultsOnlyAdd(t *testing.T) {
 				}
 			case OpHoldClear:
 				short := op.N >= 0 && op.N <= 4 && op.Down == 0 && op.Cut == holdCutSite
-				// Review 4, opus verify F2: a long hold's cut is drawn
+				// A long hold's cut is drawn
 				// apart from its stall (Down <= N), and is the whole site,
 				// the sidecar's path to the operator, or the sidecar.
 				long := op.Fenced && op.N >= 30 && op.N <= 79 && op.Down >= 1 && op.Down <= op.N && op.Cut < holdCuts
@@ -278,8 +277,8 @@ func TestAttemptFault_HeldClearPastItsDeadlineChangesNothing(t *testing.T) {
 	}
 }
 
-// The server evaluated the held read_only clear before it stalled (verify
-// F1): the resolution's KILL does not stop it, the session stays listed,
+// The server evaluated the held read_only clear before it stalled: the
+// resolution's KILL does not stop it, the session stays listed,
 // and the attempt stays unresolved until the statement installs its value,
 // past the clears' deadline. The resolution then finds beta writable and
 // records the failover; nothing else is granted writes meanwhile. The
@@ -320,12 +319,12 @@ func TestAttemptFault_EvaluatedHeldClearInstallsDespiteTheKill(t *testing.T) {
 // attempt's candidate whose session outlived the resolution's KILL.
 const attemptStuckDemotionMsg = `msg="emergency promotion attempt: demoting the candidate; its session outlived KILL"`
 
-// Fix round 4: the server evaluated the held read_only clear and then
+// The server evaluated the held read_only clear and then
 // stalls for seventy polls (a global lock that does not free), with beta
 // in contact with the operator and alpha throughout. The resolution's
-// KILL leaves the session listed, so the attempt stays unresolved; before
-// fix round 4 nothing ended the stall, and the group had no primary until
-// the clear installed at p101. Now, once the session has stayed listed
+// KILL leaves the session listed, so the attempt stays unresolved; without
+// the demotion below nothing ended the stall, and the group had no primary
+// until the clear installed at p101. Now, once the session has stayed listed
 // past the sidecars' fence budget, the operator demotes beta; its sidecar
 // cannot end the session and kills mysqld, the restart drops the clear,
 // and the next resolution reads a new boot, finds beta read-only at the
@@ -604,8 +603,8 @@ func TestClearWithoutDurableMarker_Checker(t *testing.T) {
 	}
 }
 
-// Only evidence of the episode itself names it (fix round 2, integration
-// F10): a record of an earlier promotion to the same site, or a prepared
+// Only evidence of the episode itself names it: a record of an earlier
+// promotion to the same site, or a prepared
 // marker of another session to it, does not keep PromotionUnrecorded quiet.
 func TestPromotionUnrecorded_OnlyTheEpisodesOwnEvidenceNamesIt(t *testing.T) {
 	r := attemptCheckRunner()
@@ -821,7 +820,7 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 			t.Fatalf("violations %v, want one TwoWritersAtGrant at p040", r.violations)
 		}
 	})
-	// Review 3, codex verify F9: the exemptions other than the label are
+	// The exemptions other than the label are
 	// read as of the grant. An external write on alpha after the grant
 	// (with alpha's demotion published before it) excuses nothing: the
 	// poll-40 violation must stand.
@@ -870,7 +869,7 @@ func TestCheckGrants_LateGrantIsJudgedWithItsLateLabel(t *testing.T) {
 }
 
 // unextended is tr at the length GenerateTrial gives it before a clear held
-// past every lease bound extends it (fix round 3): the length follows the
+// past every lease bound extends it: the length follows the
 // attempt faults, so the tests that pin the rest of the schedule compare
 // it unextended.
 func unextended(tr Trial) Trial {
@@ -878,7 +877,7 @@ func unextended(tr Trial) Trial {
 	return tr
 }
 
-// Review 4, codex verify F8: an exemption of TwoWritersAtGrant is ordered
+// An exemption of TwoWritersAtGrant is ordered
 // by event sequence against the grant, on the model's own records. alpha's
 // demotion is published (the operator's demotingMsg line) and beta is
 // granted writes while alpha is still writable from the operator's own
@@ -939,7 +938,7 @@ func TestCheckGrant_SamePollExternalWriteAfterTheGrant(t *testing.T) {
 	}
 }
 
-// Review 4, codex verify F9: a held clear's cut holds link causes of its
+// A held clear's cut holds link causes of its
 // own. An ordinary partition that heals while the isolation stands does
 // not reconnect the site, and the isolation's end does not heal an
 // ordinary partition that still stands, on the operator link, on both

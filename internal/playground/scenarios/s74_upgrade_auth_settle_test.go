@@ -10,7 +10,7 @@ import (
 	pgmetrics "github.com/shipstream/bloodraven/internal/playground/metrics"
 )
 
-// integ F14: scenario 74 passes only once every upgraded group has
+// Scenario 74 passes only once every upgraded group has
 // settled on authenticated sidecar reports.
 func TestS74AuthSettled(t *testing.T) {
 	settledRec := &v1beta1.SidecarFenceTimingRecord{SettledSpecHash: "h1"}

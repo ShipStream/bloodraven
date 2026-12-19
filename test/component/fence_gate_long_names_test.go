@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// gpt-auth F2 / opus-auth F1: a group whose names are long enough that its
+// A group whose names are long enough that its
 // pods' generated names reach 63 characters, the kubelet's hostname limit.
 // The API server truncates a generated name's base to 58 characters, so
 // such a pod's hostname is still its whole name: the operator names the

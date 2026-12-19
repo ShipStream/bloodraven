@@ -13,7 +13,7 @@ func noActiveAnswer() *ActiveSiteAnswer {
 	return &ActiveSiteAnswer{Protocol: FenceProtocol, Accepted: true}
 }
 
-// Fix round 5, codex F1: the candidate of an emergency promotion attempt
+// The candidate of an emergency promotion attempt
 // hears answers that name no active site, which renew its lease. Its
 // super_read_only clear installed and its read_only clear was evaluated in
 // time and stalls; right after, the site is cut off from the operator and

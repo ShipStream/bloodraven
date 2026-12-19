@@ -236,8 +236,8 @@ func TestSidecarProbeArchiverDivergence(t *testing.T) {
 	}
 }
 
-// sidecar-probe.sh status summarizes /status's operatorReport (plans/final.md
-// item 1): accepted, not accepted with the reason and the playbook, and
+// sidecar-probe.sh status summarizes /status's operatorReport: accepted,
+// not accepted with the reason and the playbook, and
 // absent as "not reported", never accepted.
 func TestSidecarProbeStatusOperatorReport(t *testing.T) {
 	if _, err := exec.LookPath("jq"); err != nil {
@@ -283,8 +283,7 @@ func TestSidecarProbeStatusOperatorReport(t *testing.T) {
 }
 
 // sidecar-probe.sh names each pod's site, so playbook 64 can read the
-// emergency promotion attempt's candidate from its ping output
-// (integration F12).
+// emergency promotion attempt's candidate from its ping output.
 func TestSidecarProbeNamesEachPodsSite(t *testing.T) {
 	e := newRuleEnv(t)
 	e.rule(t, "get pods -n orders -l app.kubernetes.io/instance=lion -o jsonpath=*", "mysql-lion-dc1-0@dc1 mysql-lion-dc2-0@dc2 ", false)

@@ -2,7 +2,7 @@ package bloodraven_test
 
 import "testing"
 
-// The emergency promotion attempt marker (plans/final.md §2.2) is written
+// The emergency promotion attempt marker (emergency_attempt.go) is written
 // to the group's annotation, or to a ConfigMap of the group when the
 // annotation write fails, before the promotion clears the candidate's
 // fence. Without these grants every emergency promotion is held

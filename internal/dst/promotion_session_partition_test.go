@@ -5,12 +5,12 @@ import (
 	"testing"
 )
 
-// Fix round 3, verify F1: an emergency promotion of beta has its read_only
+// An emergency promotion of beta has its read_only
 // clear evaluated by the server, which then stalls for seventy polls, far
 // past every lease bound. Right after the promotion beta is cut off whole:
 // from the operator and from alpha. Its sidecar runs, learns no demotion
-// and reads its server read-only, so before fix round 3 it ended no
-// promotion session; alpha returned, the operator proved beta fenced by
+// and reads its server read-only, so it used to end no promotion
+// session; alpha returned, the operator proved beta fenced by
 // its lease with alpha's sidecar as witness and promoted alpha, and beta's
 // clear then installed beside it. Now beta's sidecar ends the promotion
 // sessions when it loses the operator (the evaluated session outlives the

@@ -268,7 +268,7 @@ func TestPrimaryReassert_ProceedsDuringReaderClone(t *testing.T) {
 	dc1.setReadOnly(true)
 	dc2.setReadOnly(true)
 	dc2.mu.Lock()
-	dc2.superReadOnly = true // a fenced replica [D2-a3]
+	dc2.superReadOnly = true // a fenced replica
 	dc2.mu.Unlock()
 	dc1.setGtidExecuted("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10")
 	dc2.setGtidExecuted("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-8")

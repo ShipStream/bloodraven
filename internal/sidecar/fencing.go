@@ -1149,9 +1149,9 @@ func (f *FencingMonitor) takePeerView(addr string, view TopologySnapshot, sent t
 //     membership (applyOperatorAnswer), as the tick would from it.
 //   - rearm: only after MySQL turned writable, and only to leaseAnchor,
 //     the latest answer that renewed the lease or anchors it
-//     (answerAnchorsLease): the lift itself grants nothing (fix round 5,
-//     codex F1), since a late guarded clear or a human's write is no
-//     operator answer. Lease-only mode (rule 4) rearms from now.
+//     (answerAnchorsLease): the lift itself grants nothing, since a late
+//     guarded clear or a human's write is no operator answer. Lease-only
+//     mode (rule 4) rearms from now.
 //   - checkBloodraven (/healthz): lease-only mode (rule 4) only, without
 //     topology, where no answer names a site or a pod.
 func (f *FencingMonitor) renewsLease(activeSite, activePod string, demotes []Demotion, direct bool) bool {
@@ -1178,10 +1178,10 @@ func (f *FencingMonitor) relayRenewsLease(view TopologySnapshot) bool {
 
 // answerRenewsLease reports whether a direct operator answer renews this
 // sidecar's lease: renewsLease, and, for an answer to a report the
-// operator did not accept, only when it names this site and this pod
-// (plans/final.md §1.6). The operator counts every answer that names a pod
-// as that pod's renewal, whoever asked; an answer that names no pod it
-// counts for the asking pod only when it recorded the request.
+// operator did not accept, only when it names this site and this pod.
+// The operator counts every answer that names a pod as that pod's
+// renewal, whoever asked; an answer that names no pod it counts for the
+// asking pod only when it recorded the request.
 func (f *FencingMonitor) answerRenewsLease(a ActiveSiteAnswer) bool {
 	if !f.renewsLease(a.ActiveSite, a.ActivePod, a.Demotes, true) {
 		return false
@@ -2226,8 +2226,8 @@ func (f *FencingMonitor) killLocked(reason string) {
 //
 // With the operator lease the lease runs from leaseAnchor, the latest
 // operator answer that renewed it or was served before any demotion of
-// this site (answerAnchorsLease), never from the lift itself (fix round 5,
-// codex F1). The writable read is no operator grant: a guarded clear of an
+// this site (answerAnchorsLease), never from the lift itself. The
+// writable read is no operator grant: a guarded clear of an
 // emergency promotion that the server evaluated before its deadline can
 // install its value long after, while this sidecar is cut off from the
 // operator, which has demoted the site and promotes another one once the
@@ -2558,7 +2558,7 @@ func (f *FencingMonitor) resolveSafetyNet(ctx context.Context, readOnly bool) bo
 	if confirmsSite && !f.operatorAccepted {
 		// The operator did not record the report this answer replies to,
 		// so it does not account for a clear the answer would start: an
-		// unaccepted answer never clears a fence (plans/final.md §1.6). A
+		// unaccepted answer never clears a fence. A
 		// lone primary left fenced is lifted by the operator's re-assert.
 		reason := ""
 		if st := f.OperatorReport(); st != nil {

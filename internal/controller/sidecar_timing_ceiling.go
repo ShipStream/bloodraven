@@ -551,26 +551,26 @@ func legacyCadence(obs ceilingObservation) bool {
 }
 
 // legacyEvidence reports positive evidence that a pod of the group runs a
-// sidecar without the operator lease (V4, M2, M13), by any of:
+// sidecar without the operator lease, by any of:
 //
 //   - (a) a listed pod that is not terminal whose sidecar container lacks
 //     the aux token projection (a template from before authenticated
 //     reports), at once: it may run a legacy sidecar, and cannot send an
 //     accepted report. A terminating pod counts until it is terminal or
 //     gone: its containers may still run, or its node may be unreachable
-//     with them running (gpt-auth F8);
+//     with them running;
 //   - (b) requests with no report at all at a sidecar's cadence from a
 //     listed pod's own IP (legacyCadence);
 //   - (c) a running pod whose sidecar container runs, that the gate heard
 //     of within the window (over SQL or a peer's relay) but that never
-//     sent an accepted protocol 3 report of its own (Sol-8: not even one
-//     that has aged out of the window since) and was not marked
-//     unverifiedModern (D1-B: an unaccepted protocol 3 report from its own
-//     IP) within the window, or for its own incarnation (UID) at any time
-//     the gate still remembers (integ F5: a modern pod that went silent
-//     while the gate still hears it over SQL is no legacy evidence), for
-//     longer than grace since both the pod started and the gate began
-//     listening. A pod the gate never heard is no evidence: silence (a pod
+//     sent an accepted protocol 3 report of its own (not even one that
+//     has aged out of the window since) and was not marked
+//     unverifiedModern (an unaccepted protocol 3 report from its own IP)
+//     within the window, or for its own incarnation (UID) at any time the
+//     gate still remembers (a modern pod that went silent while the gate
+//     still hears it over SQL is no legacy evidence), for longer than
+//     grace since both the pod started and the gate began listening. A
+//     pod the gate never heard is no evidence: silence (a pod
 //     on a lost node, an evicted pod) says nothing about the sidecar it
 //     runs.
 func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) bool {
@@ -598,10 +598,9 @@ func legacyEvidence(obs ceilingObservation, grace time.Duration, now time.Time) 
 		if !heard || gp.Authenticated || gp.UnverifiedModern || (gp.ModernUID != "" && gp.ModernUID == p.UID) {
 			// Not heard (silence says nothing), a pod that sent an
 			// accepted protocol 3 report, now or before its own reports
-			// aged out of the window (Sol-8), or one whose unaccepted
-			// protocol 3 report came from its own IP (D1-B), within the
-			// window or, for this very pod incarnation, before it (integ
-			// F5): no legacy sidecar.
+			// aged out of the window, or one whose unaccepted protocol 3
+			// report came from its own IP, within the window or, for this
+			// very pod incarnation, before it: no legacy sidecar.
 			continue
 		}
 		started := p.CreationTimestamp.Time
@@ -720,7 +719,7 @@ func (r *MysqlFailoverGroupReconciler) gateSignals(ctx context.Context, fg *v1be
 		requeue = ceilingSettleRequeue
 	}
 	// The gate uses the evidence at once, in memory, whether or not the
-	// record can be written (status writes denied, M9).
+	// record can be written (status writes denied).
 	grace := ceilingLegacyGrace(fg, fg.Status.FenceGate.SidecarTiming, cached)
 	if running && r.Runner != nil {
 		r.Runner.NoteLegacyEvidence(types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name},

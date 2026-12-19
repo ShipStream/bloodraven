@@ -7,7 +7,7 @@ import (
 )
 
 // Authentication of sidecar reports on the operator's /active-site
-// endpoint (plans/final.md §1). Labels are bounded: never a pod, a token or
+// endpoint. Labels are bounded: never a pod, a token or
 // a remote address.
 
 // AuxAuthTotal counts /active-site requests by authentication result:

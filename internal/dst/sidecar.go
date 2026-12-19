@@ -188,7 +188,7 @@ func (r *trialRunner) notePodActivity(site string, poll int) {
 // it is pod activity of this poll. Such an answer is the operator's only
 // while a promotion it recorded names its target and no poll has read the
 // target's pod yet, at most pendingPromotionTTL after the record; any
-// other is UnaddressedAnswer (review 3, opus F5), and excuses no wedge: a
+// other is UnaddressedAnswer (TestJudgeUnaddressedAnswer), and excuses no wedge: a
 // regression that kept naming a site without its pod would otherwise push
 // the re-assert's pod window past the end of every trial.
 func (r *trialRunner) noteUnaddressedAnswer(site string) {

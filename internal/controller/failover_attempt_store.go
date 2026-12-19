@@ -19,7 +19,7 @@ import (
 	"github.com/shipstream/bloodraven/api/v1beta1"
 )
 
-// The emergency promotion's attempt marker (plans/final.md §2.1, D2 = B):
+// The emergency promotion's attempt marker:
 // the clears are sent only after a marker in phase `prepared` is durable in
 // at least one of two stores, so a promotion whose answer and confirmation
 // were both lost is found by the next poll, by a restarted operator or by
@@ -48,8 +48,7 @@ const (
 	// that down before it released anything the attempt held. A later
 	// process ends it as such and only removes the marker: it never
 	// resolves it again from the candidate's GTID set, which replication
-	// may have moved past the watermark since (fix round 2, integration
-	// F3).
+	// may have moved past the watermark since.
 	AttemptPhaseRetired AttemptPhase = "retired"
 )
 
@@ -131,7 +130,7 @@ type EmergencyAttempt struct {
 	// outcome open (emergency_attempt.go, trackedAttempt.supersedable). A
 	// restarted operator or a new leader restores it, so it does not
 	// publish the demotion of the old primary the re-assert lifted beside
-	// such a candidate before its first resolution (fix round 3, opus F3).
+	// such a candidate before its first resolution.
 	// It is cleared when a resolution finds evidence against it.
 	Supersedable bool `json:"supersedable,omitempty"`
 }
@@ -165,8 +164,9 @@ type AttemptCandidate struct {
 // retired: a later process ends it as such and only removes the marker.
 //
 // It is encoded in fewer bytes than the prepared marker it replaces
-// (fix round 6, codex F3): every field it keeps is the prepared marker's,
-// as encoded there; its phase is one byte shorter; and the
+// (TestRetiredMarkerNeverOutgrowsThePreparedOne): every field it keeps is
+// the prepared marker's, as encoded there; its phase is one byte shorter;
+// and the
 // `,"watermarkKnown":true|false` the prepared marker always carries (22
 // or 23 bytes) is left out (retiredAttemptJSON), which leaves room for
 // `,"outcome":"<outcome>"` with any outcome of up to 10 bytes (every
@@ -329,7 +329,7 @@ type AttemptsBeside func() ([]EmergencyAttempt, error)
 // id: that retired copy is then the only record that the prepared one
 // there did not land, and a later process that found the prepared copy
 // alone would resolve it again from a GTID set replication may have moved
-// past the watermark (fix round 3, integration F3). beside is read once,
+// past the watermark. beside is read once,
 // and only when a retired marker is the one to drop; a read that fails
 // protects every retired marker.
 // It is the one list rule of every store: the production stores apply it
@@ -487,7 +487,7 @@ var errAttemptStoreConflict = errors.New("a ConfigMap with the emergency attempt
 // errAttemptStoreTerminating says the attempt ConfigMap is being deleted
 // (it has a deletionTimestamp and waits for its finalizers): a marker
 // written there would go with it, so no write that adds or advances a
-// marker is sent to it (fix round 5, codex F5). Removals still are.
+// marker is sent to it. Removals still are.
 var errAttemptStoreTerminating = errors.New("the emergency attempt ConfigMap is being deleted")
 
 // failoverAttemptObjectName is the name of the attempt ConfigMap of the
@@ -651,7 +651,7 @@ func (s *apiAttemptStore) patchAnnotation(ctx context.Context, next func(cur str
 		}
 		// The client decodes the object the API server admitted into fg:
 		// a success is a durable marker only when that object holds it as
-		// written (integration F7).
+		// written.
 		return admittedAs("the annotation of "+s.nn.String(), fg.GetAnnotations()[v1beta1.EmergencyPromotionAttemptAnnotation], val)
 	}
 	return fmt.Errorf("emergency attempt annotation kept conflicting: %w", lastErr)
@@ -709,7 +709,7 @@ func (s *apiAttemptStore) readConfigMap(ctx context.Context) (*corev1.ConfigMap,
 // left, an update that empties it followed by a delete conditioned on its
 // UID and the emptied resourceVersion.
 //
-// The data goes before the object (fix round 5, codex F5). A DELETE of a
+// The data goes before the object. A DELETE of a
 // ConfigMap that has a finalizer (one a policy or another tool adds) only
 // marks it for deletion, and it keeps its data until the finalizer is
 // removed: a marker left in it would be read by a later process as a

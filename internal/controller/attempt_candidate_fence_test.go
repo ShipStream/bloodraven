@@ -8,7 +8,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
-// verify F1: a member of the demotion that is the candidate of an
+// A member of the demotion that is the candidate of an
 // unresolved emergency promotion attempt is proven fenced only by evidence
 // that no session of the attempt runs any more: its sidecar ended the
 // promotion sessions before the proof it echoes the token with, or mysqld
@@ -58,7 +58,7 @@ func TestFenceGate_AttemptCandidateNeedsThePromotionSessionsEnded(t *testing.T) 
 	}
 }
 
-// Fix round 3, verify F1: a member that is the candidate of an unresolved
+// A member that is the candidate of an unresolved
 // attempt and is proven by a time bound (here its lease, with the peer's
 // sidecar as witness) waits until its running sidecar must have ended the
 // attempt's sessions after their clears could last be evaluated: the
@@ -110,7 +110,7 @@ func TestFenceGate_AttemptCandidateLeaseBoundWaitsForTheSessionsEnd(t *testing.T
 	}
 }
 
-// Fix round 5, opus F1: while the operator's own resolution found the
+// While the operator's own resolution found the
 // attempt's session still listed after its KILL on the attempt's boot, no
 // time bound proves the candidate fenced: not its lease with a witness,
 // not "no pod heard", not the legacy deadline. Every one of them assumes
@@ -205,7 +205,7 @@ func TestFenceGate_AttemptCandidateWithAListedSessionNeedsAPodProof(t *testing.T
 	}
 }
 
-// Fix round 6, codex F1: a proof latched before a resolution found the
+// A proof latched before a resolution found the
 // attempt's session still listed after its KILL is dropped then unless it
 // proved the sessions ended. A time bound (the lease with a witness, no pod
 // heard) latched while the session was not known listed proves nothing
@@ -286,7 +286,7 @@ func TestFenceGate_AttemptCandidateLatchedTimeBoundDroppedWhenTheSessionIsListed
 	}
 }
 
-// Fix round 6, codex F1, provenance: a pod proof latched while the site was
+// Provenance: a pod proof latched while the site was
 // no attempt's candidate (a token proof without the promotion sessions
 // ended) is no evidence that an attempt's session ended either. Once the
 // site is the candidate of an unresolved attempt whose session the

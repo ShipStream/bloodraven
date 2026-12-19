@@ -21,7 +21,9 @@ import (
 	"github.com/shipstream/bloodraven/internal/platform"
 )
 
-// Fix round 5 of the emergency promotion attempt marker.
+// Regression tests of the emergency promotion attempt marker: the retired
+// marker's stores, a terminating ConfigMap, a watermark admission
+// stripped, and the reclone recipient's guard.
 
 // eatAnnotationTooLarge is the API server's refusal of a group whose
 // annotations exceed their size limit.
@@ -30,7 +32,7 @@ func eatAnnotationTooLarge() error {
 		field.ErrorList{field.TooLong(field.NewPath("metadata", "annotations"), "", 262144)})
 }
 
-// codex F3 (review 4): the annotation takes the small intent marker and
+// The annotation takes the small intent marker and
 // refuses the prepared one (a 60 KiB watermark past the annotations' size
 // limit); the ConfigMap takes the prepared one. A clear whose answer was
 // lost is then proven not landed. The retired marker must reach the
@@ -142,7 +144,7 @@ func eatSuccessorOn(t *testing.T, f *eatFixture, store AttemptStore, identity st
 	return tm
 }
 
-// codex F5 (review 4): a crash left a retired annotation beside a
+// A crash left a retired annotation beside a
 // prepared ConfigMap that has a finalizer. The restarted operator removes
 // the ConfigMap's copy first and the retired one last; the ConfigMap is
 // only marked for deletion. Replication then moves the candidate past the
@@ -302,7 +304,7 @@ func eatStripWatermark(strip *bool) interceptor.Funcs {
 		}}
 }
 
-// codex F4 (review 4): the record of a landed attempt is written with
+// The record of a landed attempt is written with
 // its watermark stripped by admission (time, target and number stored),
 // status writes fail, and the operator restarts before the retry. The
 // restart takes the record from the annotation and the watermark from the
@@ -449,7 +451,7 @@ func TestEmergencyAttemptFix5_RecordCovers(t *testing.T) {
 	}
 }
 
-// Review 4, codex F6: a poll's resolution that runs while the
+// A poll's resolution that runs while the
 // administrator's reclone of a diverged attempt's candidate has lowered
 // its super_read_only, before CLONE INSTANCE, raises nothing on the
 // recipient: the clone's window from lowering super_read_only to its
@@ -505,7 +507,7 @@ func TestEmergencyAttemptFix5_ResolutionLeavesTheRecloneRecipientAlone(t *testin
 	}
 }
 
-// The other order of F6: a bootstrap's claim of its recipient waits for a
+// The other order: a bootstrap's claim of its recipient waits for a
 // resolution in flight (which may be raising the candidate's
 // super_read_only), and a resolution of an attempt naming an owned
 // recipient takes nothing.

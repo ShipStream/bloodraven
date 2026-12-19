@@ -233,9 +233,9 @@ func main() {
 	recorder := mgr.GetEventRecorderFor("bloodraven")
 	runner := controller.NewTopologyManagerRunner(mgr.GetClient(), clientset, hub, recorder, logger)
 	// An emergency promotion clears its candidate's fence only while the
-	// clears end before the lease's renew deadline [D2-a4], and its attempt
+	// clears end before the lease's renew deadline, and its attempt
 	// marker's stores are probed for permission every minute on the
-	// leader [D2-a3].
+	// leader.
 	if leaderLock != nil {
 		runner.SetLeadershipCheck(leaderLock.HeldSince)
 	}

@@ -17,10 +17,10 @@ import (
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
-// The fix round of the attempt marker (wrap-up item 2): one test per
-// review finding, named after it.
+// Regression tests of the emergency promotion attempt marker, one per
+// behaviour.
 
-// F2: an attempt whose phase-2 write started is bound to its session and
+// An attempt whose phase-2 write started is bound to its session and
 // is never reused by the next promotion, nor is one that ended or is
 // being removed.
 func TestEmergencyAttemptFix_NoReuseAfterPrepareOrEnd(t *testing.T) {
@@ -61,7 +61,7 @@ func TestEmergencyAttemptFix_NoReuseAfterPrepareOrEnd(t *testing.T) {
 	}
 }
 
-// F6: a watermark above the marker's limit goes to the watermark store
+// A watermark above the marker's limit goes to the watermark store
 // with the attempt's fields, and the marker keeps a reference that reads
 // it back; the watermark is not stored empty.
 func TestEmergencyAttemptFix_OversizedWatermarkByReference(t *testing.T) {
@@ -100,7 +100,7 @@ func TestEmergencyAttemptFix_OversizedWatermarkByReference(t *testing.T) {
 	}
 }
 
-// F7: an attempt proven not landed stops holding anything at once, even
+// An attempt proven not landed stops holding anything at once, even
 // when neither store accepts the removal of its marker.
 func TestEmergencyAttemptFix_NotLandedEndsBeforeTheRemoval(t *testing.T) {
 	f := newEatFixture(t)
@@ -131,7 +131,7 @@ func TestEmergencyAttemptFix_NotLandedEndsBeforeTheRemoval(t *testing.T) {
 	}
 }
 
-// F9, F10: an unresolved attempt holds the planned failover's claim, the
+// An unresolved attempt holds the planned failover's claim, the
 // ordered update's claim, bootstrap and every follower mutation.
 func TestEmergencyAttemptFix_UnresolvedHoldsAdmissions(t *testing.T) {
 	f := newEatFixture(t)
@@ -158,7 +158,7 @@ func TestEmergencyAttemptFix_UnresolvedHoldsAdmissions(t *testing.T) {
 	}
 }
 
-// opus F5: a store that cannot be read does not fail the start: every
+// A store that cannot be read does not fail the start: every
 // marker is unknown, which holds what an unresolved attempt holds and
 // blocks the re-assert, and the next poll's resolution reads them again.
 func TestEmergencyAttemptFix_UnreadableMarkersHoldUntilRead(t *testing.T) {
@@ -191,7 +191,7 @@ func TestEmergencyAttemptFix_UnreadableMarkersHoldUntilRead(t *testing.T) {
 	}
 }
 
-// opus F8: a candidate this poll's probe could not reach is not dialled
+// A candidate this poll's probe could not reach is not dialled
 // by the resolution.
 func TestEmergencyAttemptFix_UnreachableCandidateIsNotDialled(t *testing.T) {
 	f := newEatFixture(t)
@@ -212,7 +212,7 @@ func TestEmergencyAttemptFix_UnreachableCandidateIsNotDialled(t *testing.T) {
 	}
 }
 
-// F5, opus F4: with the failover record dirty (a copy needs repair), a
+// With the failover record dirty (a copy needs repair), a
 // marker older than the record this process holds is stale: it is not
 // probed, records nothing and moves no authority.
 func TestEmergencyAttemptFix_DirtyRecordStillJudgesStale(t *testing.T) {
@@ -237,7 +237,7 @@ func TestEmergencyAttemptFix_DirtyRecordStillJudgesStale(t *testing.T) {
 	}
 }
 
-// opus F3: the newest attempt is resolved first, and the resolution
+// The newest attempt is resolved first, and the resolution
 // stops after a landed one: an older attempt is not recorded over it.
 func TestEmergencyAttemptFix_NewestFirstStopsAfterLanded(t *testing.T) {
 	f := newEatFixture(t)
@@ -261,7 +261,7 @@ func TestEmergencyAttemptFix_NewestFirstStopsAfterLanded(t *testing.T) {
 	}
 }
 
-// F14: a resolution that records an attempt long after it was made keeps
+// A resolution that records an attempt long after it was made keeps
 // the record's time at the attempt, but the pending promotion (and the
 // holds it starts) from now, so the answers name the target for the whole
 // window.
@@ -285,7 +285,7 @@ func TestEmergencyAttemptFix_LateResolutionPendsFromNow(t *testing.T) {
 	}
 }
 
-// F13: committed attempts' markers go once a durable record covers them,
+// Committed attempts' markers go once a durable record covers them,
 // whichever path made it durable, so they never fill a store's slots.
 func TestEmergencyAttemptFix_CommittedMarkersLeaveWithTheDurableRecord(t *testing.T) {
 	f := newEatFixture(t)
@@ -310,7 +310,7 @@ func TestEmergencyAttemptFix_CommittedMarkersLeaveWithTheDurableRecord(t *testin
 	}
 }
 
-// F12: the attempt store's goroutines are joined by the manager's
+// The attempt store's goroutines are joined by the manager's
 // joinWork, so a leader that stops does not leave one that writes later.
 func TestEmergencyAttemptFix_StoreWorkIsJoined(t *testing.T) {
 	f := newEatFixture(t)
@@ -357,7 +357,7 @@ func (s *blockingAttemptStore) DeleteAttempt(ctx context.Context, kind AttemptSt
 	return s.eatStore.DeleteAttempt(ctx, kind, a)
 }
 
-// F8: while an attempt is unresolved its members' demotion stays
+// While an attempt is unresolved its members' demotion stays
 // published, even with a member the only writable site, and the
 // active-site answer names neither its candidate nor the candidate's pod.
 func TestEmergencyAttemptFix_UnresolvedKeepsTheDemotionAndNamesNoActivePod(t *testing.T) {
@@ -406,7 +406,7 @@ func (g *guardedSpy) ClearReadOnlyBefore(_ context.Context, d int64) error {
 	return nil
 }
 
-// F11: both clears carry one deadline, the candidate's clock at the
+// Both clears carry one deadline, the candidate's clock at the
 // snapshot plus the time since its answer plus attemptClearBudget.
 func TestEmergencyAttemptFix_GuardedClearsDeadline(t *testing.T) {
 	g := &guardedSpy{}

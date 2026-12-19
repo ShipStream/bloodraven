@@ -103,11 +103,10 @@ func (r *trialRunner) splitBrainResolvable(truth []SiteTruth) bool {
 
 // checkPoll runs the per-poll invariants.
 func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Event) {
-	// wrap-up P2: the emergency promotion attempt invariants
+	// The emergency promotion attempt invariants
 	// (emergency_attempt.go; ClearWithoutDurableMarker is checked as each
 	// clear is sent).
 	r.checkAttemptInvariants(p)
-	// end wrap-up P2
 	for _, e := range events {
 		// Fault-injection events are INPUT shape, not observed behavior:
 		// folding them into the signature multiplies the signature space by
@@ -173,14 +172,14 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 			r.promotionRuns = append(r.promotionRuns, pr.runID)
 		}
 		physical = tmEvents(events)
-		// wrap-up P2: an unread clear is armed by armUnreadAttempts.
+		// An unread clear is armed by armUnreadAttempts.
 		if target, _ := promotionTarget(physical, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) {
 			r.notePromotionPoll(p)
 			r.promotionActors = append(r.promotionActors, ActorTM)
 			r.promotionRuns = append(r.promotionRuns, "")
 			r.armPromotion(target, r.pollStartAt)
 		}
-	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) { // wrap-up P2
+	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) { // an unread clear: armUnreadAttempts
 		r.notePromotionPoll(p)
 		// The operator stamped the promotion during this poll, so at or
 		// after the poll's start (a slow binary log rotation may have
@@ -190,7 +189,7 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 		r.armPromotion(target, r.pollStartAt)
 	}
 
-	r.armUnreadAttempts() // wrap-up P2
+	r.armUnreadAttempts() // the promotions whose clear's answer went unread
 
 	// Promotion detection for physical writable/fencing invariants includes
 	// a grant that applied immediately before the operator died.
@@ -506,7 +505,7 @@ func (r *trialRunner) checkConvergedPeers(p SiteTruth, byName map[string]SiteTru
 			// it for an administrator's reclone and reports that hold. The
 			// operator's verdict alone excuses nothing: a resolution that
 			// called an intact candidate diverged would hold it forever
-			// (review 3, opus F5), so the harness's own truth must agree.
+			// (TestAttemptDivergedInTruth), so the harness's own truth must agree.
 			continue
 		}
 		if g, ok := r.lastGrantPoll[p.Name]; ok && endPoll-g < convergeSettlePolls {

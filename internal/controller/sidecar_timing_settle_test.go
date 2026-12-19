@@ -222,7 +222,7 @@ func TestSidecarTimingCeiling_SilentPodDoesNotSetLegacy(t *testing.T) {
 	}
 }
 
-// V4, positive evidence (legacyEvidence): (c) a running pod whose sidecar
+// Positive evidence (legacyEvidence): (c) a running pod whose sidecar
 // runs, that the gate heard over SQL but that never sent an accepted
 // protocol 3 report itself; (b) requests without a report at a sidecar's
 // cadence from a listed pod's own IP; (a) a pod whose sidecar lacks the
@@ -287,7 +287,7 @@ func TestSidecarTimingCeiling_HeardPodWithoutReportSetsLegacy(t *testing.T) {
 	})
 }
 
-// D1-B: an unaccepted protocol 3 report from the IP of the pod it names
+// An unaccepted protocol 3 report from the IP of the pod it names
 // says the pod runs a current sidecar (unverifiedModern): it is no legacy
 // evidence, although the report proves nothing.
 func TestSidecarTimingCeiling_UnverifiedModernIsNoLegacyEvidence(t *testing.T) {
@@ -316,7 +316,7 @@ func TestSidecarTimingCeiling_UnverifiedModernIsNoLegacyEvidence(t *testing.T) {
 	}
 }
 
-// N3: an /active-site request by hand (a runbook's curl) carries no weight:
+// An /active-site request by hand (a runbook's curl) carries no weight:
 // one request, requests at a sidecar's cadence from a client that is not a
 // pod of the group, or two within a check interval set neither the durable
 // legacyPossible nor the gate's in-memory legacy path.

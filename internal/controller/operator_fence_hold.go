@@ -324,7 +324,7 @@ func (tm *TopologyManager) endHoldLocked(site, why string) {
 // ends no hold before a poll has read the sites since. An attempt's hold
 // (holdOwnerAttempt) is not ended here: it stands for a session the
 // resolution read alive, which another site's writes say nothing of, and
-// settleAttemptHolds alone ends it (fix round 5, codex F7). Callers hold
+// settleAttemptHolds alone ends it. Callers hold
 // tm.fence.mu.
 func (tm *TopologyManager) holdsLocked(active string) []string {
 	if len(tm.fence.holds) == 0 {

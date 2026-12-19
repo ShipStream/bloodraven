@@ -19,7 +19,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
-// Emergency promotion attempt markers (wrap-up P2; plans/final.md §2).
+// Emergency promotion attempt markers.
 //
 // Before an emergency promotion clears its candidate's super_read_only and
 // read_only, the operator makes an attempt marker of phase prepared durable
@@ -52,7 +52,7 @@ import (
 // and the ordered update's handoff reset and clear too, but as the pf and
 // upd actors, and write no attempt marker (they have their own claims).
 
-// wrap-up P2: the attempt marker fault ops.
+// The attempt marker fault ops.
 const (
 	// OpDenyAttemptStore denies writes (and deletes) to attempt stores for
 	// N polls: K=0 the annotation store, 1 the ConfigMap store, 2 both.
@@ -78,8 +78,8 @@ const (
 	// after it was sent (releaseHeldClears), before that poll's data-plane
 	// tick, unless its session was killed or the server restarted first.
 	// With Fenced set the server evaluated the statement's value before it
-	// stalled (the clear waits for LOCK_global_system_variables, verify
-	// F1): a guarded clear's deadline no longer stops it, a KILL does not
+	// stalled (the clear waits for LOCK_global_system_variables): a
+	// guarded clear's deadline no longer stops it, a KILL does not
 	// either (MySQL installs a value it evaluated, then ends the session),
 	// and only the server's restart does. A sidecar that ends the
 	// promotion sessions (sidecar.PromotionSessionEnder) sees it install
@@ -88,12 +88,13 @@ const (
 	// from the next poll for Down polls (or until heal-all): with
 	// holdCutSite it is cut off whole (from the operator and from every
 	// peer), so its sidecar runs, learns no demotion and reads its server
-	// read-only, the shape of fix round 3's verify F1; with
+	// read-only (the shape of
+	// TestAttemptFault_EvaluatedClearOutlivesTheLeaseOfAPartitionedCandidate); with
 	// holdCutSidecarOperator only its sidecar's path to the operator is
 	// cut; with holdCutSidecarStopped its sidecar container is down. In
 	// the last two the operator reaches the candidate's MySQL while the
-	// clear is pending and no sidecar ends the session (review 4, opus
-	// verify F1 and F2). Armed until it fires or heal-all.
+	// clear is pending and no sidecar ends the session. Armed until it
+	// fires or heal-all.
 	OpHoldClear OpKind = "holdClear"
 	// OpWipeAttemptStore removes every marker from both stores at once: a
 	// human deleting the annotation and the ConfigMap, or a restore of the
@@ -111,7 +112,7 @@ const (
 	OpDelayAttemptStore OpKind = "delayAttemptStore"
 )
 
-// wrap-up P2: the attempt marker events.
+// The attempt marker events.
 const (
 	EvAttemptStoreDenied EventKind = "fault.attemptStoreDenied"
 	EvClearAnswerLost    EventKind = "fault.clearAnswerLost"
@@ -171,14 +172,14 @@ func attemptFaults(seed uint64, warmup, faultWindow int) []Op {
 	if rng.IntN(100) < 25 {
 		ops = append(ops, Op{At: warmup + rng.IntN(early), Kind: OpDelayAttemptStore, K: rng.IntN(3), N: 1 + rng.IntN(6), Fenced: rng.IntN(2) == 1})
 	}
-	// Drawn after everything above (fix round 2, verify F1): in half the
+	// Drawn after everything above: in half the
 	// trials with a held clear, the server evaluated it before it stalled.
 	for i := range ops {
 		if ops[i].Kind == OpHoldClear {
 			ops[i].Fenced = rng.IntN(2) == 1
 		}
 	}
-	// Drawn after everything above (fix round 3, verify F1): in one in
+	// Drawn after everything above: in one in
 	// three trials with an evaluated held clear, the clear stalls for 30
 	// to 79 polls, past every lease bound, and its site is cut off for
 	// as long, so another site's promotion rests on the lease bound while
@@ -189,8 +190,8 @@ func attemptFaults(seed uint64, warmup, faultWindow int) []Op {
 			ops[i].Down = ops[i].N
 		}
 	}
-	// Drawn after everything above (fix round 5, review 4 opus verify
-	// F2): what such a long hold cuts, and for how long. One in three
+	// Drawn after everything above: what such a long hold cuts, and for
+	// how long. One in three
 	// cuts the site off whole, one in three only its sidecar's path to
 	// the operator, and one in three stops its sidecar container; in the
 	// last two the operator reads the candidate's MySQL, and the
@@ -600,7 +601,7 @@ func (s *simAttemptStore) preparedFor(site string, connID uint64) bool {
 
 // preparedForSession reports whether a store holds a prepared marker of
 // the promotion that ran on session connID to site: the session, not only
-// the site, names the episode (fix round 2, integration F10).
+// the site, names the episode.
 func (s *simAttemptStore) preparedForSession(site string, connID uint64) bool {
 	if connID == 0 {
 		return false
@@ -618,8 +619,7 @@ func (s *simAttemptStore) preparedForSession(site string, connID uint64) bool {
 // preparedSince reports whether a store holds a prepared marker naming
 // site whose attempt time is not before at (whole seconds, as the durable
 // record keeps it): the marker of that promotion or a later one, whose
-// resolution records a failover at least as recent (fix round 2,
-// integration F10).
+// resolution records a failover at least as recent.
 func (s *simAttemptStore) preparedSince(site string, at time.Time) bool {
 	floor := at.UTC().Truncate(time.Second)
 	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
@@ -924,7 +924,7 @@ func (r *trialRunner) isolateSite(site string, op Op) {
 // (dirLinkIsolation), and releases only those when it ends: an ordinary
 // partition that heals while the isolation stands does not reconnect the
 // site, and the isolation's end does not heal an ordinary partition that
-// still stands (review 4, codex verify F9). The sidecar cuts are read
+// still stands. The sidecar cuts are read
 // from the applied isolations (isolatedBy) by the sidecar's transport and
 // tick, apart from the ghost's sidecar cut (sidecarOpCut).
 func (r *trialRunner) driveIsolations(p int) {
@@ -1367,7 +1367,7 @@ type attemptEpisode struct {
 // noteAttemptClearSent is called before an emergency promotion's clear is
 // sent: ClearWithoutDurableMarker, zero tolerance. The clears may be sent
 // only while a store holds a prepared marker naming the candidate and the
-// promotion's session (D2 = B).
+// promotion's session.
 func (r *trialRunner) noteAttemptClearSent(site string, connID uint64, kind EventKind) {
 	s := r.attemptStore()
 	if _, ok := s.sentAt[connID]; !ok {
@@ -1482,7 +1482,7 @@ func (r *trialRunner) checkAttemptInvariants(p int) {
 		}
 		// Only a record of this episode names it: one at or after the
 		// poll its clear was sent in. An older record of the same site is
-		// an earlier promotion's (fix round 2, integration F10).
+		// an earlier promotion's.
 		named := false
 		for _, rec := range records {
 			if rec.LastFailoverTarget != site {
@@ -1745,8 +1745,8 @@ func (r *trialRunner) settleLateLegacyNotes(p int) {
 		}
 		// The resolution found the candidate landed. When no clear of the
 		// attempt made it writable (the candidate restarted writable, or
-		// took writes and was fenced again: spec step 5), there is no
-		// grant to label.
+		// took writes and was fenced again: the resolution records it as
+		// landed), there is no grant to label.
 		lg := s.landed[n.candidate]
 		if lg == nil || lg.poll < cp || lg.seq < 0 {
 			continue

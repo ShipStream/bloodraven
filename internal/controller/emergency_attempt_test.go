@@ -21,7 +21,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
-// The resolution of emergency promotion attempts (plans/final.md §2.4),
+// The resolution of emergency promotion attempts,
 // branch by branch, and what an unresolved attempt changes about the
 // manager's other decisions.
 
@@ -319,7 +319,7 @@ func TestEmergencyAttemptResolve_StaleWhenTheRecordHoldsIt(t *testing.T) {
 	f.tm.promotionGtidExecuted = eatWatermark
 	f.tm.mu.Unlock()
 	// Restored from a durable copy that holds the attempt's watermark too
-	// (one without it keeps the marker: fix round 5, codex F4).
+	// (one without it keeps the marker).
 	f.tm.noteRestoredFailoverRecord(FailoverRecord{LastFailover: a.AttemptAt, LastFailoverTarget: "dc2", PromotionGtidExecuted: eatWatermark, Sequence: 1})
 	f.restore(t, a)
 	if got := f.resolve(t); got != AttemptStale {
@@ -665,7 +665,7 @@ func TestEmergencyAttemptLeadershipValid(t *testing.T) {
 	}
 }
 
-// M23: a single writable site the operator neither recorded nor
+// A single writable site the operator neither recorded nor
 // attempted is signalled, and nothing is recorded.
 func TestEmergencyAttemptUnrecordedAdoption(t *testing.T) {
 	f := newEatFixture(t)

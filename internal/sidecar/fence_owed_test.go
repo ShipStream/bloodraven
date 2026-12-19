@@ -12,8 +12,7 @@ import (
 )
 
 // What a fence deferred behind a master key rotation leaves owed, and what
-// the startup safety net's operator answer renews: the review findings on
-// the sidecar's fence behind a rotation (wrap-up item 3).
+// the startup safety net's operator answer renews.
 
 // serverNetMysql is netMysql as the sidecar server's MySQL.
 type serverNetMysql struct{ *netMysql }

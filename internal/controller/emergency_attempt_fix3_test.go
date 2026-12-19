@@ -17,7 +17,9 @@ import (
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
-// Fix round 3 of the emergency promotion attempt marker.
+// Regression tests of the emergency promotion attempt marker: the retired
+// marker's stores, the failover record's admission, the re-assert and a
+// supersedable attempt, and the reclone exit of a diverged attempt.
 
 // eatPastWatermark is dc2's set once recovery replicated into it past the
 // attempt's watermark.
@@ -71,7 +73,7 @@ func eatNoRecord(t *testing.T, tm *TopologyManager, when string) {
 	}
 }
 
-// codex F3 / opus F2: the retired phase goes to every store that holds
+// The retired phase goes to every store that holds
 // the prepared marker before anything is released; a store that does not
 // take it keeps the attempt retirePending, and the group held.
 func TestEmergencyAttemptFix3_RetiredGoesToEveryStoreBeforeRelease(t *testing.T) {
@@ -295,7 +297,7 @@ func eatStripRecord(strip *bool) interceptor.Funcs {
 		}}
 }
 
-// codex F6 (integration F7): a record write whose admitted object lacks
+// A record write whose admitted object lacks
 // the record is no durable record.
 func TestRecordFailoverStateRefusesAnAdmittedObjectWithoutTheRecord(t *testing.T) {
 	fg := newTestFG()
@@ -314,7 +316,7 @@ func TestRecordFailoverStateRefusesAnAdmittedObjectWithoutTheRecord(t *testing.T
 	}
 }
 
-// codex F6 (integration F7): the record of a landed attempt whose marker
+// The record of a landed attempt whose marker
 // only the annotation holds. Admission strips the record from the patch:
 // the record is not durable, so the marker stays (it is the attempt's only
 // durable trace) and the record stays dirty. Once the record is admitted
@@ -367,7 +369,7 @@ func TestEmergencyAttemptFix3_MarkerStaysUntilTheAdmittedRecordHoldsIt(t *testin
 	}
 }
 
-// opus F1 (verify): the recorded failover target is the attempt's own
+// The recorded failover target is the attempt's own
 // candidate. It restarted on data older than the attempt's watermark (the
 // attempt is supersedable: diverged), and its peer holds less. The
 // re-assert compares it with the recorded watermark and the peer, both of
@@ -442,7 +444,7 @@ func eatStoredFlags(t *testing.T, s *eatStore, id string) map[AttemptStoreKind]b
 	return out
 }
 
-// opus F3: a supersedable attempt stays supersedable through polls that
+// A supersedable attempt stays supersedable through polls that
 // cannot reach its candidate (it publishes no demotion and keeps no lift
 // from the recorded target), loses it only on evidence against it, and
 // a restarted operator restores it from the marker before it publishes
@@ -533,7 +535,7 @@ func TestEmergencyAttemptFix3_RestoredFlagNeedsEveryCopy(t *testing.T) {
 	}
 }
 
-// fix round 3, codex F8 / opus-verify F1: an older attempt that landed
+// An older attempt that landed
 // (dc2 took writes past its watermark) waits behind a newer attempt whose
 // candidate diverged (dc1), and the diverged attempt waits for an
 // administrator's reclone, which another unresolved attempt used to refuse:
@@ -654,7 +656,7 @@ func TestEmergencyAttemptFix3_DivergedNewerAndLandedOlderHaveAnExit(t *testing.T
 	}
 }
 
-// codex F8's "both sites fenced": a diverged candidate that reads
+// Both sites fenced before the reclone exit: a diverged candidate that reads
 // read-only without super_read_only (a partial clear) is fenced again
 // before the attempt counts as supersedable.
 func TestEmergencyAttemptFix3_DivergedCandidateIsFencedAgain(t *testing.T) {

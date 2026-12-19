@@ -29,7 +29,7 @@ import (
 //     operator's fence gate accepts a fence of an unresolved attempt's
 //     candidate only with it;
 //   - every fence episode ends them once, whether or not a fence write
-//     follows (fix round 3, verify F1): a read-only server whose sidecar
+//     follows: a read-only server whose sidecar
 //     must fence takes no write, but a clear its server evaluated can
 //     still make it writable after the operator promoted another site on
 //     the lease bound, which assumes only that this sidecar runs. An

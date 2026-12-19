@@ -1319,7 +1319,7 @@ func (s *unranClearSession) ClearReadOnlyBefore(ctx context.Context, deadline in
 	return s.attemptSession.ClearReadOnlyBefore(ctx, deadline)
 }
 
-// DST finding (wrap-up P2, holdClear; GenerateTrial seed 9936,
+// DST finding (holdClear; GenerateTrial seed 9936,
 // WedgedNoPrimary(noHistory)): an emergency promotion whose read_only clear
 // never ran (held, its read timed out) failed unconfirmed and ambiguous,
 // and the operator named the candidate the deployment's active site all
@@ -1426,7 +1426,7 @@ func attemptProcessFrom(t *testing.T, name string, clk *clock.FakeClock, store *
 	return tm
 }
 
-// DST finding (wrap-up fix round, baseline campaign at fd509996, seed 58020,
+// DST finding (baseline campaign at fd509996, seed 58020,
 // TwoWritersAtGrant(legacyPossible)): the server held an emergency
 // promotion's SET GLOBAL read_only=OFF (a statement delayed on its way)
 // while the operator, which could no longer reach the candidate to end the

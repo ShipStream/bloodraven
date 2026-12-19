@@ -31,7 +31,7 @@ type simSession struct {
 	closed bool
 	broken bool
 
-	// wrap-up P2 (emergency_attempt.go): connID is the session's
+	// For the attempt marker (emergency_attempt.go): connID is the session's
 	// CONNECTION_ID(), and resetSent records that it sent RESET REPLICA
 	// ALL, which tells an emergency promotion's clears from the
 	// re-assert's.
@@ -89,7 +89,7 @@ func (s *simSession) ResetReplicaAll(ctx context.Context) error {
 	if err := s.open(); err != nil {
 		return err
 	}
-	s.resetSent = true // wrap-up P2
+	s.resetSent = true // tells a promotion's clears from the re-assert's
 	return s.note(s.m.ResetReplicaAll(ctx))
 }
 
@@ -105,7 +105,7 @@ func (s *simSession) SetSuperReadOnly(ctx context.Context, on bool) error {
 	if err := s.open(); err != nil {
 		return err
 	}
-	if !on && s.promotionClear(ctx) { // wrap-up P2
+	if !on && s.promotionClear(ctx) { // an emergency promotion's clear
 		return s.clearOnPromotion(ctx, EvSetSuperRO, 0, func() error { return s.m.SetSuperReadOnly(ctx, false) })
 	}
 	return s.note(s.m.SetSuperReadOnly(ctx, on))
@@ -115,7 +115,7 @@ func (s *simSession) SetReadOnly(ctx context.Context, on bool) error {
 	if err := s.open(); err != nil {
 		return err
 	}
-	if !on && s.promotionClear(ctx) { // wrap-up P2
+	if !on && s.promotionClear(ctx) { // an emergency promotion's clear
 		return s.clearOnPromotion(ctx, EvSetRO, 0, func() error { return s.m.SetReadOnly(ctx, false) })
 	}
 	return s.note(s.m.SetReadOnly(ctx, on))

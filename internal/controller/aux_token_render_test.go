@@ -35,7 +35,7 @@ func renderedPodSpec(t *testing.T, mutate func(*corev1.PodSpec)) *corev1.PodSpec
 	return spec
 }
 
-// §1.3: the projected aux token (audience bloodraven-aux, 3600s) is
+// The projected aux token (audience bloodraven-aux, 3600s) is
 // mounted read-only into the sidecar container only, with the env var
 // that names it. The mysql container, extra containers and init
 // containers get no mount.
@@ -140,7 +140,7 @@ func TestSidecarHasAuxToken(t *testing.T) {
 	}
 }
 
-// M4: v10 rolls groups that pin spec.sidecar.image too. The values are
+// v10 rolls groups that pin spec.sidecar.image too. The values are
 // ComputeSpecHash of specHashGoldenFG under deployment-pod-render-v9 (the
 // release before): a group that pinned the sidecar image would otherwise
 // keep its pods, and with them sidecars that never send a token.
@@ -170,7 +170,7 @@ func TestAuxauthNamesMatchTheRender(t *testing.T) {
 	}
 }
 
-// review3 F7: every site pod carries its group's metadata.uid in
+// Every site pod carries its group's metadata.uid in
 // FailoverGroupUIDLabel, which the report verifier requires to match the
 // incarnation it answers for; spec.podLabels cannot set it, and it is not
 // a selector key (the selector is immutable). The spec hash covers it, so

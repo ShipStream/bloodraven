@@ -2366,8 +2366,7 @@ func setWedgedTopology(tm *TopologyManager, target string) {
 
 // fenceReassertPeers gives every read-only mock but target's
 // super_read_only=1, as a replica the operator or its sidecar fenced
-// reads: the re-assert proves a peer read-only only with both flags
-// [D2-a3].
+// reads: the re-assert proves a peer read-only only with both flags.
 func fenceReassertPeers(tm *TopologyManager, target string) {
 	for i := range tm.sites {
 		if tm.sites[i].name == target {

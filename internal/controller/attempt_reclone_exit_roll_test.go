@@ -159,7 +159,7 @@ func rxCloned(m *eatMySQL) (int, string) {
 	return m.cloneCalls, m.clonePrimaryHost
 }
 
-// Review 4, codex F2: under OrderedUpdate with encryption at rest, the
+// Under OrderedUpdate with encryption at rest, the
 // administrator's reclone that supersedes a diverged attempt needs its
 // recipient's pod rolled onto the writable keyring, which only an update
 // applies, and the ordered update cannot (no site is writable, and the

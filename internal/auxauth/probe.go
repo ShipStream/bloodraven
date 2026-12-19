@@ -34,7 +34,7 @@ const (
 	checkSlow       = "slow"
 )
 
-// Probe defaults [D1-a1].
+// Probe defaults.
 const (
 	// ProbeInterval is the time between rounds, jittered by ±10%.
 	ProbeInterval = time.Minute
@@ -44,8 +44,8 @@ const (
 	// apart from a review that does not answer at all.
 	probeCallTimeout = 5 * time.Second
 	// slowRoundsToFail is how many consecutive rounds must find the canary
-	// slow before the probe reports authentication unavailable (opus-verify
-	// F2): one TokenReview over the deadline (an etcd compaction, a busy
+	// slow before the probe reports authentication unavailable: one
+	// TokenReview over the deadline (an etcd compaction, a busy
 	// API server) is a blip that fails no sidecar's cached token, and must
 	// not raise an ERROR and a Warning on every group. A round that fails
 	// outright (permission, a review error or rejection) still reports at

@@ -109,7 +109,7 @@ func reachableFromMySQLPods(policies []networkingv1.NetworkPolicy, port int32) b
 	return false
 }
 
-// M8: the four combinations of the auxiliary and deployment API policies.
+// The four combinations of the auxiliary and deployment API policies.
 // While the auxiliary policy is on, no rule opens 8082 to every source;
 // metrics and probes are always reachable; the TLS port's rules are those
 // of the deployment API policy when it is on, and open otherwise.
@@ -202,7 +202,7 @@ func TestNetworkPolicyMatrix(t *testing.T) {
 	})
 }
 
-// D1-a1: the operator container mounts its own projected aux-audience
+// The operator container mounts its own projected aux-audience
 // token and passes it to the capability probe.
 func TestOperatorDeploymentProbeToken(t *testing.T) {
 	requireHelm(t)
@@ -233,7 +233,7 @@ func TestOperatorDeploymentProbeToken(t *testing.T) {
 	}
 }
 
-// M3/M5: TokenReview creation is granted whatever the values: the
+// TokenReview creation is granted whatever the values: the
 // deployment API's and every sidecar report's authentication need it.
 func TestClusterRoleGrantsTokenReviews(t *testing.T) {
 	requireHelm(t)

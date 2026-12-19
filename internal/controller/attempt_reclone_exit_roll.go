@@ -12,7 +12,7 @@ import (
 )
 
 // The keyring roll of the administrator's reclone that supersedes an
-// emergency promotion attempt (review 4, codex F2).
+// emergency promotion attempt.
 //
 // With encryption at rest a clone recipient must run the writable keyring
 // before CLONE INSTANCE (RequestKeyringUnseal): its pod rolls onto it.

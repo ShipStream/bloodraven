@@ -556,26 +556,25 @@ func GenerateTrial(seed uint64) Trial {
 		}
 	}
 
-	// wrap-up P2
+	// The attempt marker faults.
 	ops = append(ops, attemptFaults(seed, warmup, faultWindow)...)
-	// end wrap-up P2
 	ops = append(ops, flushFaults(seed, names, warmup, faultWindow)...)
 	ops = append(ops, ownLossFaults(seed, names, warmup, faultWindow, healAt)...)
 	ops = append(ops, ownLossEvidenceFaults(seed, names, warmup, faultWindow, healAt)...)
 	ops = append(ops, podFaults(seed, names, warmup, faultWindow, healAt)...)
 	ops = append(ops, followerKeyFaults(seed, names, warmup, faultWindow)...)
 	ops = append(ops, sessionFaults(seed, names, warmup, faultWindow)...)
-	// wrap-up P1
+	// The authentication faults.
 	ops = append(ops, auxAuthFaults(seed, names, warmup, faultWindow, healAt)...)
-	// wrap-up P3
+	// The sidecar's fence behind a long master key rotation.
 	ops = append(ops, sidecarRotationFaults(seed, names, warmup, faultWindow, healAt, sidecarLease)...)
 	sort.SliceStable(ops, func(i, j int) bool { return ops[i].At < ops[j].At })
-	// A clear held past every lease bound (attemptFaults, fix round 3)
+	// A clear held past every lease bound (attemptFaults)
 	// outlives heal-all by design: it is sent by heal-all at the latest and
 	// released N polls after it. The trial runs the settle after that
 	// release too, so the end state is judged with every fault healed
-	// (fix round 3 campaign: seeds 25305, 28863, 87856 and 183041 ended
-	// with the clear still held, or released in the last poll).
+	// (without it, seeds 25305, 28863, 87856 and 183041 ended with the
+	// clear still held, or released in the last poll).
 	for _, op := range ops {
 		if op.Kind == OpHoldClear && op.Down > 0 {
 			polls = max(polls, healAt+op.N+settle)

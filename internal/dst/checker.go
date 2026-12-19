@@ -595,7 +595,7 @@ func (m *simChecker) PinSession(ctx context.Context) (mysql.Session, error) {
 		m.c.eventBy(m.s.name, EvPinSession, fmt.Sprintf("incarnation=%d", m.s.incarnation), "", a)
 	}
 	return &simSession{m: &simChecker{c: m.c, s: m.s, pinned: true, pinInc: m.s.incarnation},
-		connID: m.c.nextConnIDLocked()}, nil // wrap-up P2: connID
+		connID: m.c.nextConnIDLocked()}, nil // the attempt marker records it
 }
 
 // ReadGTIDSnapshot reads @@server_uuid and gtid_executed in one statement,

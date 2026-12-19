@@ -6,7 +6,7 @@ import (
 )
 
 // TestJudgeUnaddressedAnswer pins the bound on answers that name a site
-// without its pod (review 3, opus F5): only the pending window of a
+// without its pod: only the pending window of a
 // promotion of that site, pendingPromotionTTL from its record, makes one
 // the operator's, and only then is it pod activity that holds the
 // re-assert's pod window open. Any other is UnaddressedAnswer, and pushes

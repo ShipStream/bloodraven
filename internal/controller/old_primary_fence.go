@@ -389,7 +389,7 @@ type fenceGate struct {
 	// legacyHeard is, per site, the latest time an accepted report of
 	// that site that names no pod was heard, or a pod beyond
 	// maxPodsPerSite. identityUnavailable is, per site, the latest SQL read
-	// whose hostname cannot name a pod (truncated, residual R8). Either in
+	// whose hostname cannot name a pod (truncated to 63 characters). Either in
 	// the window turns a member's pod proof off; the re-assert and the
 	// legacy early exit weigh them separately (reassertPodCheckLocked,
 	// memberVerdictLocked).
@@ -406,11 +406,11 @@ type fenceGate struct {
 	// reuses one), the latest time the pod's own accepted report said fence
 	// protocol 3 or later. It outlives the window: a pod whose own reports
 	// aged out while it is still heard over SQL or a relay is no evidence
-	// of a legacy sidecar (Sol-8).
+	// of a legacy sidecar.
 	modern map[string]time.Time
 	// unverifiedModern is, per pod, the latest unaccepted protocol 3
-	// report that named the pod and came from one of its own IP addresses
-	// (D1-B): a capability signal only (the pod runs a current sidecar
+	// report that named the pod and came from one of its own IP addresses:
+	// a capability signal only (the pod runs a current sidecar
 	// whose report could not be authenticated), never a proof, a witness
 	// or a legacy clear. Such a pod is no legacy sidecar, so during an
 	// authentication fault the gate waits for accepted evidence instead of
@@ -421,7 +421,7 @@ type fenceGate struct {
 	// when. Unlike unverifiedModern it outlives the window, as modern
 	// does: a pod that went silent (its node lost) while the operator
 	// still hears it over SQL is not taken for a legacy sidecar once its
-	// own reports age out (integ F5). Only a report whose pod UID the
+	// own reports age out. Only a report whose pod UID the
 	// handler knew establishes one, and only for that UID.
 	modernIncarnation map[string]podIncarnation
 	// rejected is, per pod, the latest reason a report that named the pod
@@ -431,20 +431,21 @@ type fenceGate struct {
 	// listed is, per pod, the site the Kubernetes API listed it under and
 	// when, from the operator's informer (AuxRequest.Listed): a relayed
 	// proof counts only for a pod listed for its site within the window
-	// (M10). listingSeen: a request carried a listing; before one, relays
+	// (a relay is not authenticated by its origin). listingSeen: a request
+	// carried a listing; before one, relays
 	// count as they always did (an in-process answer has none).
 	listed      map[string]listedPod
 	listingSeen bool
 	// remoteMatch counts the accepted requests of the last
 	// remoteMatchWindow whose client address was or was not an IP of the
-	// token's pod (D1-a3): when nearly all were not (SNAT, a mesh, a
+	// token's pod: when nearly all were not (SNAT, a mesh, a
 	// proxy), the pod-IP capability signal is unavailable for the group.
 	remoteMatch remoteMatchWindow
 	// legacyInMemory is the reconciler's latest legacy evidence
 	// (NoteLegacyEvidence), latched until the group settles: the gate
 	// counts it with the durable status.fenceGate.sidecarTiming.
 	// legacyPossible, so evidence the reconciler could not persist (status
-	// writes denied) still reaches the gate (M9).
+	// writes denied) still reaches the gate.
 	legacyInMemory bool
 	// unaddressedAt is, per site, the latest answer served that named the
 	// site active without naming its pod (ActivePod ""): a relay of it may
@@ -519,7 +520,7 @@ type fenceProof struct {
 	// sidecar ended the promotion sessions, or mysqld stopped; or every
 	// pod reported mysqld stopped). Only such a proof stays latched while
 	// the operator's resolution finds an attempt's session listed on the
-	// site after its KILL (memberVerdictLocked, fix round 6, codex F1);
+	// site after its KILL (memberVerdictLocked);
 	// a proof by a time bound, or a pod proof without that evidence, is
 	// dropped then and the member decided again.
 	sessionsEnded bool
@@ -865,7 +866,7 @@ type AuxRequest struct {
 	Remote string
 	// Arrival is when the request arrived (zero: now). Observations are
 	// stamped from it, so a slow TokenReview never makes evidence look
-	// fresher than it is (M5).
+	// fresher than it is.
 	Arrival time.Time
 	// Accepted: the report was authenticated and bound to the pod it
 	// names. Only an accepted report is recorded as evidence.
@@ -876,12 +877,12 @@ type AuxRequest struct {
 	// Remote among its IPs ("" when none, or unknown). It is a capability
 	// signal only, never authentication: a request without a report from
 	// a pod's own IP feeds the legacy cadence, and an unaccepted protocol 3
-	// report from the pod it names marks it unverifiedModern (D1-B).
+	// report from the pod it names marks it unverifiedModern.
 	RemotePod string
 	// RemotePodUID is RemotePod's UID ("" when unknown). An unaccepted
 	// protocol 3 report from its pod's own IP establishes, for that pod
 	// incarnation, that it runs a current sidecar (unverifiedModern), and
-	// the establishment outlives the window (integ F5).
+	// the establishment outlives the window.
 	RemotePodUID types.UID
 	// Listed are the group's pods the Kubernetes API lists, by name, with
 	// their site (nil when the caller has no listing: an in-process
@@ -1192,7 +1193,7 @@ func (tm *TopologyManager) recordSidecarReportLocked(now time.Time, r *sidecar.S
 		if r.Protocol >= sidecar.FenceProtocolPodEvidence && p.Pod != "" {
 			peer = tm.podLocked(p.Site, p.Pod, now)
 			if peer != nil && obs.state.Proves() && !tm.relayedPodListedLocked(p.Site, p.Pod, now) {
-				// A relay is not authenticated by its origin (M10): a
+				// A relay is not authenticated by its origin: a
 				// proving state counts only for a pod the API lists for
 				// that site, or listed within the window. Of a name it
 				// does not, the relay only adds a pod that must prove.
@@ -1347,8 +1348,8 @@ func podHostname(name string) string {
 // and as the site's writable pod (the answers' activePod), "" when it names
 // none. A hostname shorter than maxPodHostnameLen is the pod's full name.
 // One of exactly maxPodHostnameLen characters is the full name of a pod
-// whose name is that long, or the truncation of a longer name (residual
-// R8): it names the pod of that very name when the gate tracks one for
+// whose name is that long, or the truncation of a longer name: it names
+// the pod of that very name when the gate tracks one for
 // site or the Kubernetes API listed one for it within the window, and no
 // other pod of the site the gate knows has a name the kubelet truncates
 // to it. The API server truncates a generated name's base to 58
@@ -1356,7 +1357,8 @@ func podHostname(name string) string {
 // most 63 characters and its hostname is its whole name: a group whose
 // names are long keeps pod evidence, and its answers name the active pod,
 // so an authentication fault fences no healthy primary for want of one
-// (gpt-auth F2). Callers hold tm.fence.mu.
+// (TestSQLPod_SixtyThreeCharacterHostnameNamesTheListedPod). Callers hold
+// tm.fence.mu.
 func (tm *TopologyManager) sqlPodLocked(site, host string) string {
 	if host == "" || len(host) > maxPodHostnameLen {
 		return ""
@@ -1400,9 +1402,9 @@ func (tm *TopologyManager) namedPod(site, host string) string {
 // namedPodLocked is the pod of site a SQL read's @@hostname names, for
 // naming an emergency promotion's own pod (candidatePodCheckLocked), never
 // as fence evidence (observeSQLLocked names a pod only through
-// sqlPodLocked, which keeps a truncated read off the pod evidence,
-// residual R8) and never as the site's writable pod: that one is
-// persisted as status.fenceGate.lastPrimary, and the re-assert's R8 path
+// sqlPodLocked, which keeps a truncated read off the pod evidence) and
+// never as the site's writable pod: that one is persisted as
+// status.fenceGate.lastPrimary, and the re-assert's truncated-hostname path
 // for a site whose pod the operator never knew needs it empty. It is host
 // itself when that is a full pod name; when the kubelet truncated it to 63
 // characters, the one pod of the site the gate tracks (named by its own
@@ -1643,8 +1645,8 @@ func (tm *TopologyManager) attemptCandidateClearsDead() map[string]time.Time {
 // gone or was installed and fenced
 // (sidecar.FenceTiming.PromotionSessionEndBound). A clear that installs
 // while the sidecar's lease still runs renews no lease (the sidecar's
-// rearm runs it from the operator's latest answer, never from the lift;
-// fix round 5, codex F1), so the lease rule's bound, counted from the
+// rearm runs it from the operator's latest answer, never from the lift),
+// so the lease rule's bound, counted from the
 // demotion, still holds for it. A proof by a time bound (the lease, no pod
 // heard, the legacy deadline) of such a member waits for it; the lease
 // rule's own bound counts from the demotion, which a same-process attempt
@@ -1652,7 +1654,7 @@ func (tm *TopologyManager) attemptCandidateClearsDead() map[string]time.Time {
 //
 // ok is false while the operator's own resolution found the attempt's
 // session still listed after its KILL on the attempt's boot
-// (attemptSessionListed; fix round 5, opus F1): that is evidence against
+// (attemptSessionListed): that is evidence against
 // the bound's premise (a sidecar that ends the session), so no time bound
 // proves the member then, only a pod proof (attemptCandidatePodProofLocked:
 // the sessions ended under the demotion, or mysqld gone), or a resolution
@@ -1930,7 +1932,7 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 	// after its KILL stands then only if it proved the sessions ended
 	// (sessionsEnded): a time bound assumed a sidecar that ends the
 	// session, and the operator has since read it alive, so a clear the
-	// server evaluated in time may still install (fix round 6, codex F1).
+	// server evaluated in time may still install.
 	if m.proof != nil && tm.fence.attemptCandidates[site] && tm.fence.attemptSessionListed[site] && !m.proof.sessionsEnded {
 		tm.logger.Warn("emergency failover: the attempt candidate's session is listed after KILL; its latched fence proof is dropped",
 			"oldPrimary", site, "proof", m.proof.reason)
@@ -1962,7 +1964,7 @@ func (tm *TopologyManager) memberVerdictLocked(m *demotionMember, now time.Time)
 	}
 
 	// 2. The pod proof over every pod heard in the window. Only
-	// site-scoped evidence of an untellable pod turns it off (V24): a
+	// site-scoped evidence of an untellable pod turns it off: a
 	// request without a report names no site, and anyone can send one.
 	names := tm.heardPodsLocked(site, from)
 	podLegacy := tm.siteUntellableLocked(site, from)
@@ -2589,11 +2591,11 @@ type FenceGatePod struct {
 	Protocol int
 	Timing   sidecar.FenceTiming
 	// Authenticated: the pod's own accepted report said fence protocol 3
-	// or later at some point, within the window or before it (Sol-8): its
+	// or later at some point, within the window or before it: its
 	// sidecar is no legacy one. In-memory only (no CRD field).
 	Authenticated bool
 	// UnverifiedModern: within the window, an unaccepted protocol 3 report
-	// named the pod from one of its own IPs (D1-B): its sidecar is a
+	// named the pod from one of its own IPs: its sidecar is a
 	// current one whose report could not be authenticated, so it is no
 	// legacy sidecar either. A capability signal only.
 	UnverifiedModern bool
@@ -2601,8 +2603,7 @@ type FenceGatePod struct {
 	// report from the pod's own IP established as running a current
 	// sidecar, within the window or before it, up to a day ("" when none
 	// did). The reconciler counts it for the listed pod of that UID only:
-	// the establishment outlives the pod's silence (integ F5), never the
-	// pod.
+	// the establishment outlives the pod's silence, never the pod.
 	ModernUID types.UID
 }
 
@@ -2629,7 +2630,7 @@ type FenceGateView struct {
 	LegacyCadencePods []string
 	// PodIPSignalAvailable is false while nearly every accepted request of
 	// the last remoteMatchWindow came from another address than an IP of
-	// the token's pod (SNAT, a mesh, a proxy, D1-a3): unverifiedModern
+	// the token's pod (SNAT, a mesh, a proxy): unverifiedModern
 	// cannot mark a pod then.
 	PodIPSignalAvailable bool
 	// AcceptedAgo is, per pod, how long ago its latest accepted protocol 3
@@ -3146,7 +3147,7 @@ func (tm *TopologyManager) readReassertPeer(ctx context.Context, s *siteTracker)
 	if !id.probe.ReadOnly {
 		return false, "", nil, nil
 	}
-	// [D2-a3] For the re-assert a peer is proven read-only only with
+	// For the re-assert a peer is proven read-only only with
 	// super_read_only=1 too: read_only=1 alone is a partially cleared
 	// candidate (a lost emergency promotion whose marker is gone) as much
 	// as mysqld's boot state. The lift waits a poll, and the peer is fenced
@@ -3269,7 +3270,7 @@ func (tm *TopologyManager) legacyCadenceLocked(from time.Time, interval time.Dur
 
 // noteUnacceptedLocked keeps the capability signals of an unaccepted
 // report: when it came from an IP of the pod it names, that the pod runs a
-// sidecar of protocol 3 or later (unverifiedModern, D1-B) and why its
+// sidecar of protocol 3 or later (unverifiedModern) and why its
 // report was not accepted. A report from any other address is recorded
 // nowhere: a forged report naming a v1.10.0 pod must not hide a legacy
 // sidecar. Callers hold tm.fence.mu.
@@ -3398,7 +3399,7 @@ func notePodTimeLocked(m map[string]time.Time, pod string, now time.Time) map[st
 	return m
 }
 
-// remoteMatchWindow and its threshold (D1-a3): when at least
+// remoteMatchWindow and its threshold: when at least
 // remoteMismatchShare of at least remoteMatchMinSamples accepted requests
 // of the last five minutes came from an address that is not an IP of the
 // token's pod, the pod-IP capability signal is unavailable for the group.
@@ -3420,7 +3421,7 @@ type remoteMatchWindow struct {
 	// requests or more had remoteMismatchShare of them unmatched. It
 	// stands while later windows hold fewer samples (an authentication
 	// fault stops accepted requests; the network path has not changed),
-	// and only a window with enough samples clears it (gpt-auth F6).
+	// and only a window with enough samples clears it.
 	unavailable bool
 }
 
@@ -3484,7 +3485,7 @@ type LegacyEvidence struct {
 
 // NoteLegacyEvidence latches the reconciler's legacy evidence in memory
 // until the group settles: the gate needs it even while the record in
-// status cannot be written (M9).
+// status cannot be written.
 func (tm *TopologyManager) NoteLegacyEvidence(ev LegacyEvidence) {
 	h := tm.fenceHolder()
 	h.fence.mu.Lock()

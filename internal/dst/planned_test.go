@@ -14,32 +14,31 @@ import (
 // 1..2000. The actors draw from a stream of their own (§15.1, D18); this
 // pins that adding them, or any later actor-stream change, leaves every
 // existing seed's fault schedule byte-identical. A deliberate change to the
-// fault generator updates it knowingly. It last changed when the wrap-up
-// PR's fifth fix round drew what a long held clear cuts apart from its
-// stall (holdClear's isolate shorter than n in half of them, and cut=
-// sidecarOperator or sidecarStopped in two in three, drawn last in the
-// attempt marker stream); before that, when a trial with
-// such a long held clear was made to run its settle after the clear's
-// latest release (Polls; the OnlyAdd tests compare the schedule at its
-// unextended length); before that, when the wrap-up
-// PR's third fix round let an evaluated held clear stall past every lease
-// bound with its site cut off whole (holdClear's isolate, drawn last in
-// the attempt marker stream); before that, when the second fix round let a
-// held clear be already evaluated (holdClear's evaluated flag, drawn last
-// in the attempt marker stream); before that,
-// when the first fix round added the delayed attempt store
-// (delayAttemptStore, drawn last in the attempt marker stream); before
-// that, when it added the
-// attempt marker faults (denyAttemptStore, loseClearAnswer, holdClear), the long master key rotations (sidecarRotation,
-// sidecarRotationHeal) and the authentication faults (authOutage, authHeal,
-// forgeReports); before that, when the pinned-session break
-// (breakPinnedSession, #394 V2) was added; before that, when the ghost pod's RelayRenewed variant (issue #394 item 6) drew
-// its asymmetric phase (k) last in the ghost's own draws, and the follower
-// key ops (rotateKeyring, unfenceFollower, issue #393) were added; and
-// before that, when the pod faults (terminatePod, ghostPod, issue #389)
-// were added. Like the own-loss evidence faults, the binary log rotation
-// faults and the data-directory regress before them, they come from a
-// stream of their own and only add ops, which the OnlyAdd tests pin.
+// fault generator updates it knowingly. It last changed when a long held
+// clear's cut was drawn apart from its stall (holdClear's isolate shorter
+// than n in half of them, and cut=sidecarOperator or sidecarStopped in two
+// in three, drawn last in the attempt marker stream); before that, when a
+// trial with such a long held clear was made to run its settle after the
+// clear's latest release (Polls; the OnlyAdd tests compare the schedule at
+// its unextended length); before that, when an evaluated held clear could
+// stall past every lease bound with its site cut off whole (holdClear's
+// isolate, drawn last in the attempt marker stream); before that, when a
+// held clear could be already evaluated (holdClear's evaluated flag, drawn
+// last in the attempt marker stream); before that, when the delayed
+// attempt store was added (delayAttemptStore, drawn last in the attempt
+// marker stream); before that, when the attempt marker faults
+// (denyAttemptStore, loseClearAnswer, holdClear), the long master key
+// rotations (sidecarRotation, sidecarRotationHeal) and the authentication
+// faults (authOutage, authHeal, forgeReports) were added; before that,
+// when the pinned-session break (breakPinnedSession, #394 V2) was added;
+// before that, when the ghost pod's RelayRenewed variant (issue #394 item
+// 6) drew its asymmetric phase (k) last in the ghost's own draws, and the
+// follower key ops (rotateKeyring, unfenceFollower, issue #393) were
+// added; and before that, when the pod faults (terminatePod, ghostPod,
+// issue #389) were added. Like the own-loss evidence faults, the binary
+// log rotation faults and the data-directory regress before them, they
+// come from a stream of their own and only add ops, which the OnlyAdd
+// tests pin.
 const scheduleGolden = "a3ec148d25cc669118a955f7ae1edf5bc6e7c08758c49fc9442c1c792f1ef420"
 
 // scheduleGoldenBeforeFlushFaults is the same hash at the commit before the
@@ -60,9 +59,9 @@ func TestGenerateTrial_FlushFaultsOnlyAdd(t *testing.T) {
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
 			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
-				// wrap-up P1: a stream of its own, drawn later
+				// Authentication faults: a stream of its own, drawn later
 				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd).
-				// wrap-up P2: a later stream of their own
+				// Attempt marker faults: a later stream of their own
 				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
 				continue
 			}

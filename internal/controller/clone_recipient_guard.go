@@ -4,7 +4,7 @@ import "sync"
 
 // cloneRecipientGuard serializes a bootstrap's work on its recipient with
 // the resolution of an emergency promotion attempt whose candidate is that
-// site (review 4, codex F6). BootstrapReplica lowers the recipient's
+// site. BootstrapReplica lowers the recipient's
 // super_read_only before CLONE INSTANCE, which MySQL refuses under it; a
 // resolution that read the recipient read-only with super_read_only OFF in
 // that window would raise it again (the fence of a supersedable attempt's

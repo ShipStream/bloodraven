@@ -12,7 +12,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/testutil"
 )
 
-// The emergency promotion's attempt marker hooks (plans/final.md §2.3), at
+// The emergency promotion's attempt marker hooks, at
 // the level of the promotion itself: what is awaited where, what a refusal
 // leaves behind, and that nothing runs between the final gate, the
 // leadership check and the clears.

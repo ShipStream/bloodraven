@@ -1946,7 +1946,7 @@ func (r *TopologyManagerRunner) restoreFailoverStateFrom(ctx context.Context, tm
 // SetLeadershipCheck wires the leader lease's last holder write
 // (leaderlease.Lock.HeldSince) into every manager started after it: an
 // emergency promotion sends its clears only while they end before the
-// lease's renew deadline [D2-a4]. Call once at startup, before the
+// lease's renew deadline. Call once at startup, before the
 // manager starts groups.
 func (r *TopologyManagerRunner) SetLeadershipCheck(heldSince func() time.Time) {
 	r.leadershipHeldSince = heldSince
@@ -2235,7 +2235,7 @@ func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, r
 // manager that runs another incarnation now (the group was deleted and
 // recreated under the same name while the request was authenticated)
 // answers nothing, so a report validated for the old incarnation never
-// reaches the new one's gate (verify F9).
+// reaches the new one's gate.
 func (r *TopologyManagerRunner) SidecarActiveSiteFor(nn types.NamespacedName, uid types.UID, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
 	return r.sidecarActiveSite(nn, &uid, report, req)
 }
@@ -2261,8 +2261,8 @@ func (r *TopologyManagerRunner) sidecarActiveSite(nn types.NamespacedName, uid *
 
 // NoteLegacyEvidence hands the reconciler's legacy evidence for group nn to
 // its running manager (TopologyManager.NoteLegacyEvidence): the gate uses
-// it at once, whether or not the reconciler could record it in status
-// (M9). No-op when no manager runs the group.
+// it at once, whether or not the reconciler could record it in status.
+// No-op when no manager runs the group.
 func (r *TopologyManagerRunner) NoteLegacyEvidence(nn types.NamespacedName, ev LegacyEvidence) {
 	r.mu.RLock()
 	mt, ok := r.managers[nn]
@@ -2275,7 +2275,7 @@ func (r *TopologyManagerRunner) NoteLegacyEvidence(nn types.NamespacedName, ev L
 // AnswersActiveSite reports whether a running manager would answer an
 // /active-site request for group nn now. The handler asks before it
 // authenticates the request, so a non-leader, or a group no manager runs,
-// is answered 503 or 404 without a TokenReview (M14). The answer itself
+// is answered 503 or 404 without a TokenReview. The answer itself
 // checks again: a manager stopped in between answers nothing.
 func (r *TopologyManagerRunner) AnswersActiveSite(nn types.NamespacedName) bool {
 	_, ok := r.ActiveSiteIncarnation(nn)

@@ -46,7 +46,7 @@ import (
 //     released, so the KILL is what prevents it;
 //   - a guarded clear evaluated inside its window installs its value past
 //     the deadline when the statement stalls after the evaluation (SET
-//     GLOBAL evaluates every assignment, then installs them; verify F1),
+//     GLOBAL evaluates every assignment, then installs them),
 //     and EndPromotionSessions, which finds the promotion's sessions by
 //     program_name (PinPromotionSession tags them) and returns once they
 //     left the process list, keeps it from ever installing.
@@ -345,7 +345,7 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 	}
 
 	// (v) A guarded clear's deadline bounds the moment the server evaluates
-	// its value, not the moment it installs it (verify F1): SET GLOBAL
+	// its value, not the moment it installs it: SET GLOBAL
 	// evaluates every assignment of the statement, then installs them. Here
 	// the clear is evaluated inside its window and the statement then
 	// stalls in a later assignment's user lock wait, past the deadline.
@@ -374,7 +374,7 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 		if _, ok := ps.(mysql.GuardedClearer); !ok {
 			t.Fatal("the promotion session does not implement GuardedClearer")
 		}
-		// The operator's own check (fix round 4) reads it discoverable, on
+		// The operator's own check (VerifyPromotionTag) reads it discoverable, on
 		// this server that keeps the attributes.
 		promoNativeCheckDiscoverability(t, dsn, true, "")
 		// An idle promotion session is ended too, and only it: the
@@ -503,16 +503,16 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 		t.Fatalf("boot time after the restart %d; the server reports %d", after.BootTime, b)
 	}
 
-	// (vi) A server that keeps no connection attributes (codex verify F2,
-	// opus verify F4, fix round 3): a group may set
+	// (vi) A server that keeps no connection attributes: a group may set
 	// performance_schema_session_connect_attrs_size=0, which leaves every
 	// session without its program_name, or run with performance_schema
 	// off. EndPromotionSessions still finds the stalled clear, by its
 	// statement text in information_schema.PROCESSLIST, and keeps it from
-	// installing; and it ends no other session (before fix round 3 the
-	// first server answered "no promotion session" and the sidecar
-	// reported promoEnded over a pending clear, and the second ended every
-	// session, the operator's planned-failover session included).
+	// installing; and it ends no other session (a lookup by program_name
+	// alone answered "no promotion session" on the first server, and the
+	// sidecar reported promoEnded over a pending clear; on the second it
+	// ended every session, the operator's planned-failover session
+	// included).
 	for _, c := range []struct {
 		name  string
 		args  []string
@@ -527,8 +527,8 @@ func TestPromotionSessionIdentityNative(t *testing.T) {
 	}
 
 	// (vii) A server that keeps the operator's pool attributes but not the
-	// promotion's, which differ only by the longer program_name (fix round
-	// 4): the server truncates a session's attributes from the end, so the
+	// promotion's, which differ only by the longer program_name: the server
+	// truncates a session's attributes from the end, so the
 	// promotion session lists no tag while the pool's does. Both the
 	// promotion's own check and the poll's probe, which measures the
 	// promotion's attributes from the pool's, read it undiscoverable.
@@ -624,7 +624,7 @@ func promoNativeNoAttributes(t *testing.T, docker, image string, args []string, 
 		t.Fatalf("performance_schema=%d, performance_schema_session_connect_attrs_size=%d: not the case's server", pfs, size)
 	}
 
-	// The operator's own check (fix round 4): on this server its promotion
+	// The operator's own check (VerifyPromotionTag): on this server its promotion
 	// session reads undiscoverable, before it would change anything, and
 	// the poll's probe says so ahead of time.
 	wantReason := mysql.PromotionUndiscoverableConnectAttrsSize
