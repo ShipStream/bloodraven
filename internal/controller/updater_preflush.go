@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/clock"
@@ -46,16 +47,25 @@ const (
 	// defaultPreflushCleanProjection ends the pre-flush once the dirty
 	// bytes left would flush within it at the measured rate.
 	defaultPreflushCleanProjection = 10 * time.Second
-	// defaultPreflushPlateauWindow ends the pre-flush once the dirty bytes
-	// fell by less than preflushPlateauDrop over it: a replicating
-	// follower settles at an equilibrium that depends on its write rate.
+	// defaultPreflushPlateauWindow ends the pre-flush once, over it, the
+	// dirty bytes fell by less than preflushPlateauDrop while the page
+	// cleaners flushed at least preflushRedirtyFactor times what they fell
+	// by (preflushPlateaued): a replicating follower settles at an
+	// equilibrium that depends on its write rate.
 	defaultPreflushPlateauWindow = 20 * time.Second
 	// preflushRateWindow is the shortest span the flush rate is measured
 	// over.
 	preflushRateWindow = 5 * time.Second
 	// preflushPlateauDrop is the fraction the dirty bytes must fall by
-	// over the plateau window to keep going.
+	// over the plateau window to keep going without regard to the flush
+	// counter.
 	preflushPlateauDrop = 0.05
+	// preflushRedirtyFactor is how many times the drop in dirty pages the
+	// pages flushed over the plateau window must be for a small drop to be
+	// a plateau: pages written again as fast as they are flushed. A server
+	// that drains slowly flushes about as many pages as its dirty count
+	// falls by, and is not a plateau, however large its pool.
+	preflushRedirtyFactor = 2.0
 	// preflushRestoreTimeout bounds the restore of the configured
 	// settings. It runs on a context detached from the update's, so a
 	// cancelled update or a lost primary still restores.
@@ -149,6 +159,26 @@ func pagesPerSecond(from, to preflushSample) (float64, bool) {
 	return float64(to.pagesFlushed-from.pagesFlushed) / elapsed.Seconds(), true
 }
 
+// preflushPlateaued reports whether the dirty pages settled between from
+// and to: they fell by less than preflushPlateauDrop while the pages
+// flushed were at least preflushRedirtyFactor times the pages they fell
+// by. That is a follower whose replication writes pages again as fast as
+// the cleaners flush them, or a server that neither shrinks nor flushes.
+// A drain at whatever rate the storage allows flushes about what it
+// removes, so it is not a plateau: it runs on until the clean projection
+// or the budget ends it. A flush counter that went back (mysqld restarted)
+// says nothing, and is not a plateau either.
+func preflushPlateaued(from, to preflushSample, pageSize float64) bool {
+	if float64(to.dirtyBytes) <= float64(from.dirtyBytes)*(1-preflushPlateauDrop) {
+		return false
+	}
+	if to.pagesFlushed < from.pagesFlushed {
+		return false
+	}
+	dropPages := max(float64(from.dirtyBytes)-float64(to.dirtyBytes), 0) / pageSize
+	return float64(to.pagesFlushed-from.pagesFlushed) >= preflushRedirtyFactor*dropPages
+}
+
 // preflushSite pre-flushes target's MySQL before the ordered update replaces
 // its pod, and always restores the settings its my.cnf configures (the
 // server's compiled-in defaults for those it does not set) before it
@@ -160,11 +190,14 @@ func pagesPerSecond(from, to preflushSample) (float64, bool) {
 // from ctx (context.WithoutCancel) with its own bound: the driver closes a
 // connection whose query's context is cancelled, and the restore must run
 // on the same connection, which never reconnects and so can only reach the
-// mysqld it lowered. ctx is checked between the steps and in the wait
+// mysqld it lowered. ctx is checked after every step and in the wait
 // between status reads. Once ctx ends (the primary was lost, the update
-// was cancelled) this returns within the read in flight, at most
+// was cancelled) this returns within the statement in flight, at most
 // mysqlSafetyProbeTimeout, plus the restore, at most
-// preflushRestoreTimeout: about 10 seconds.
+// preflushRestoreTimeout: about 10 seconds. A read that timed out has had
+// its connection closed by the driver; the restore then runs on a new
+// session of the same server (restoreOnNewSession), which can add up to
+// three more bounded statements.
 func (u *UpdateController) preflushSite(ctx context.Context, target UpdateTarget) PreflushResult {
 	res := PreflushResult{Site: target.Name}
 	if target.PreflushRestore == nil {
@@ -214,28 +247,40 @@ func (u *UpdateController) runPreflush(ctx context.Context, target UpdateTarget,
 		return skip("no MySQL checker")
 	}
 
-	// Detached from ctx: see preflushSite.
+	// Detached from ctx: see preflushSite. ctx is checked after each
+	// step, before its error: an update that ended meanwhile is aborted,
+	// not skipped, and starts no further statement.
 	sqlCtx := context.WithoutCancel(ctx)
 	sess, err := withMySQLSafetyTimeoutValue(sqlCtx, target.Checker.PinSession)
+	if err == nil {
+		defer sess.Close()
+	}
+	if ctx.Err() != nil {
+		return abort()
+	}
 	if err != nil {
 		return skip("site does not answer: " + err.Error())
 	}
-	defer sess.Close()
 	f, ok := sess.(mysql.DirtyPageFlusher)
 	if !ok {
 		return skip("unsupported")
 	}
 	st, err := withMySQLSafetyTimeoutValue(sqlCtx, f.ReadDirtyPageState)
+	if ctx.Err() != nil {
+		return abort()
+	}
 	if err != nil {
 		return skip("site does not answer: " + err.Error())
 	}
 	first, err := withMySQLSafetyTimeoutValue(sqlCtx, f.ReadBufferPoolFlushStatus)
-	if err != nil {
-		return skip("site does not answer: " + err.Error())
+	if err == nil {
+		res.DirtyBytesStart, res.DirtyBytesEnd = first.DirtyBytes, first.DirtyBytes
 	}
-	res.DirtyBytesStart, res.DirtyBytesEnd = first.DirtyBytes, first.DirtyBytes
 	if ctx.Err() != nil {
 		return abort()
+	}
+	if err != nil {
+		return skip("site does not answer: " + err.Error())
 	}
 	// Only a provably fenced server, which takes no writes of its own, is
 	// pre-flushed.
@@ -261,11 +306,17 @@ func (u *UpdateController) runPreflush(ctx context.Context, target UpdateTarget,
 	// the site's my.cnf does not set) are restored, whatever happens, on
 	// the same session, before the caller writes the Deployment: that
 	// write can still be refused (pacing, the keyring guard, an invalid
-	// render), and the site must not be left flushing flat out.
+	// render), and the site must not be left flushing flat out. A
+	// session the driver closed (a read that hit its bound) restores on a
+	// new session of the same server instead.
 	defer func() {
 		rctx, cancel := context.WithTimeout(sqlCtx, preflushRestoreTimeout)
-		defer cancel()
-		if err := f.RestoreDirtyPageSettings(rctx, want); err != nil {
+		err := f.RestoreDirtyPageSettings(rctx, want)
+		cancel()
+		if err != nil && mysql.IsBrokenConnection(err) {
+			err = u.restoreOnNewSession(sqlCtx, target, st.ServerUUID, want, err)
+		}
+		if err != nil {
 			res.RestoreErr = err
 			u.logger.Warn("ordered update: could not restore a site's dirty page settings after its pre-flush",
 				"site", target.Name, "error", err)
@@ -319,8 +370,7 @@ func (u *UpdateController) runPreflush(ctx context.Context, target UpdateTarget,
 				}
 			}
 		}
-		if from, ok := samples.atOrBefore(now.Add(-plateau)); ok &&
-			float64(cur.DirtyBytes) > float64(from.dirtyBytes)*(1-preflushPlateauDrop) {
+		if from, ok := samples.atOrBefore(now.Add(-plateau)); ok && preflushPlateaued(from, sample, pageSize) {
 			res.Outcome = PreflushPlateau
 			return res
 		}
@@ -329,6 +379,44 @@ func (u *UpdateController) runPreflush(ctx context.Context, target UpdateTarget,
 			return res
 		}
 	}
+}
+
+// restoreOnNewSession restores want on a new session of target's MySQL
+// after the pinned session broke (broken is its error), so a pre-flush
+// whose connection the driver closed does not leave the site flushing flat
+// out. It restores only on the server the pre-flush changed: one that
+// still reports uuid as its server_uuid. Every statement is bounded and
+// detached (ctx is the pre-flush's detached context). The error, if any,
+// includes broken.
+func (u *UpdateController) restoreOnNewSession(ctx context.Context, target UpdateTarget, uuid string,
+	want mysql.DirtyPageRestore, broken error) error {
+	fail := func(err error) error {
+		return errors.Join(broken, fmt.Errorf("restore on a new session: %w", err))
+	}
+	sess, err := withMySQLSafetyTimeoutValue(ctx, target.Checker.PinSession)
+	if err != nil {
+		return fail(err)
+	}
+	defer sess.Close()
+	f, ok := sess.(mysql.DirtyPageFlusher)
+	if !ok {
+		return fail(errors.New("the session cannot restore dirty page settings"))
+	}
+	st, err := withMySQLSafetyTimeoutValue(ctx, f.ReadDirtyPageState)
+	if err != nil {
+		return fail(err)
+	}
+	if st.ServerUUID != uuid {
+		return fail(fmt.Errorf("it reached server_uuid %q, not %q, the server the pre-flush changed; not restoring there", st.ServerUUID, uuid))
+	}
+	rctx, cancel := context.WithTimeout(ctx, preflushRestoreTimeout)
+	defer cancel()
+	if err := f.RestoreDirtyPageSettings(rctx, want); err != nil {
+		return fail(err)
+	}
+	u.logger.Info("ordered update: restored a site's dirty page settings on a new session; its pinned session broke",
+		"site", target.Name, "error", broken)
+	return nil
 }
 
 // waitClock waits d on clk, or until ctx ends (its error).
@@ -343,6 +431,20 @@ func waitClock(ctx context.Context, clk clock.Clock, d time.Duration) error {
 	}
 }
 
+// preflushRecheckError is a precondition of a site's roll that no longer
+// held once its pre-flush ended (recheck in
+// applyWatchingPrimaryPreflushed): no Deployment was written. Err is the
+// refusal, as the check before the pre-flush would have returned it.
+type preflushRecheckError struct {
+	Err error
+}
+
+func (e *preflushRecheckError) Error() string {
+	return "after its pre-flush: " + e.Err.Error()
+}
+
+func (e *preflushRecheckError) Unwrap() error { return e.Err }
+
 // applyWatchingPrimaryPreflushed is applyWatchingPrimary for a site the
 // update pre-flushes first: under the same watch, so one loss window spans
 // the pre-flush, the rollout and the wait. The pre-flush's outcome is only
@@ -351,12 +453,39 @@ func waitClock(ctx context.Context, clk clock.Clock, d time.Duration) error {
 // noticed within the loss window and the pre-flush returns about 10
 // seconds after that at most (see preflushSite), so emergency failover is
 // held off that much longer than without one.
+//
+// The pre-flush can take minutes, so what the update checked before it
+// may no longer hold. Before the Deployment write:
+//   - the primary must be confirmed writable by the watch's last probe
+//     (primaryWatch.awaitWritable). While a failed or read-only answer is
+//     the latest, the write waits for a probe that finds it writable, and
+//     the loss window, which this does not restart, ends the update if
+//     none does in time;
+//   - recheck, when set, runs again what the update checked before the
+//     pre-flush (the pods of the sites on the new template, and for a
+//     follower that it is a fenced direct replica). Its refusal is
+//     returned as a *preflushRecheckError and nothing is written.
 func (u *UpdateController) applyWatchingPrimaryPreflushed(ctx context.Context, target UpdateTarget, watch *primaryWatch,
-	applyUpdate func(context.Context, string) error) error {
+	recheck func(context.Context) error, applyUpdate func(context.Context, string) error) error {
 	err := u.whileWatching(ctx, watch, func(c context.Context) error {
 		u.preflushSite(c, target)
 		if err := c.Err(); err != nil {
 			return err
+		}
+		if err := watch.awaitWritable(c); err != nil {
+			return err
+		}
+		if recheck != nil {
+			if err := recheck(c); err != nil {
+				if cerr := c.Err(); cerr != nil {
+					return cerr
+				}
+				return &preflushRecheckError{Err: err}
+			}
+			// The recheck's probes take time too.
+			if err := watch.awaitWritable(c); err != nil {
+				return err
+			}
 		}
 		return applyUpdate(c, target.Name)
 	})

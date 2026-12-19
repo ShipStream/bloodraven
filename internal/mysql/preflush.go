@@ -2,10 +2,14 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
 // DirtyPageSettings are the live values of the three dynamic variables a
@@ -81,7 +85,8 @@ type DirtyPageFlusher interface {
 	// innodb_max_dirty_pages_pct_lwm, then innodb_io_capacity to r (a nil
 	// field to DEFAULT), each attempted even if an earlier one failed
 	// (errors.Join), then reads the three back and returns an error naming
-	// any configured one that differs.
+	// any configured one that differs from what the server makes of it
+	// (see dirtyPageSettingsMismatch).
 	RestoreDirtyPageSettings(ctx context.Context, r DirtyPageRestore) error
 }
 
@@ -92,7 +97,7 @@ const (
 		"@@global.innodb_max_dirty_pages_pct, @@global.innodb_max_dirty_pages_pct_lwm, " +
 		"@@global.innodb_io_capacity, @@global.innodb_io_capacity_max"
 	dirtyPageSettingsQuery = "SELECT @@global.innodb_max_dirty_pages_pct, @@global.innodb_max_dirty_pages_pct_lwm, " +
-		"@@global.innodb_io_capacity"
+		"@@global.innodb_io_capacity, @@global.innodb_io_capacity_max"
 	bufferPoolFlushStatusQuery = "SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME IN (" +
 		"'Innodb_buffer_pool_pages_dirty','Innodb_buffer_pool_bytes_dirty'," +
 		"'Innodb_buffer_pool_pages_flushed','Innodb_buffer_pool_pages_total')"
@@ -199,32 +204,53 @@ func (s *connSession) RestoreDirtyPageSettings(ctx context.Context, want DirtyPa
 		}
 	}
 	var got DirtyPageSettings
+	var ioCapacityMax uint64
 	if err := s.conn.QueryRowContext(ctx, dirtyPageSettingsQuery).Scan(
-		&got.MaxDirtyPagesPct, &got.MaxDirtyPagesPctLwm, &got.IOCapacity); err != nil {
+		&got.MaxDirtyPagesPct, &got.MaxDirtyPagesPctLwm, &got.IOCapacity, &ioCapacityMax); err != nil {
 		errs = append(errs, fmt.Errorf("read back dirty page settings: %w", err))
 		return errors.Join(errs...)
 	}
-	if err := dirtyPageSettingsMismatch(got, want); err != nil {
+	if err := dirtyPageSettingsMismatch(got, ioCapacityMax, want); err != nil {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
 
 // dirtyPageSettingsMismatch names every configured setting that reads back
-// different from what was restored.
-func dirtyPageSettingsMismatch(got DirtyPageSettings, want DirtyPageRestore) error {
+// different from what the server makes of the restored value. MySQL clamps
+// two of them, with a warning and no error: innodb_io_capacity to the live
+// innodb_io_capacity_max, and innodb_max_dirty_pages_pct_lwm to the live
+// innodb_max_dirty_pages_pct. A roll that raises them together with their
+// caps in spec.mysqlConf restores onto a server still running the old caps,
+// and the clamped value is what that server is configured to run with, so
+// it is not a mismatch.
+func dirtyPageSettingsMismatch(got DirtyPageSettings, ioCapacityMax uint64, want DirtyPageRestore) error {
 	var diffs []string
 	if want.MaxDirtyPagesPct != nil && got.MaxDirtyPagesPct != *want.MaxDirtyPagesPct {
 		diffs = append(diffs, fmt.Sprintf("innodb_max_dirty_pages_pct=%s (want %s)", formatPct(got.MaxDirtyPagesPct), formatPct(*want.MaxDirtyPagesPct)))
 	}
-	if want.MaxDirtyPagesPctLwm != nil && got.MaxDirtyPagesPctLwm != *want.MaxDirtyPagesPctLwm {
-		diffs = append(diffs, fmt.Sprintf("innodb_max_dirty_pages_pct_lwm=%s (want %s)", formatPct(got.MaxDirtyPagesPctLwm), formatPct(*want.MaxDirtyPagesPctLwm)))
+	if want.MaxDirtyPagesPctLwm != nil {
+		if expect := min(*want.MaxDirtyPagesPctLwm, got.MaxDirtyPagesPct); got.MaxDirtyPagesPctLwm != expect {
+			diffs = append(diffs, fmt.Sprintf("innodb_max_dirty_pages_pct_lwm=%s (want %s)", formatPct(got.MaxDirtyPagesPctLwm), formatPct(expect)))
+		}
 	}
-	if want.IOCapacity != nil && got.IOCapacity != *want.IOCapacity {
-		diffs = append(diffs, fmt.Sprintf("innodb_io_capacity=%d (want %d)", got.IOCapacity, *want.IOCapacity))
+	if want.IOCapacity != nil {
+		if expect := min(*want.IOCapacity, ioCapacityMax); got.IOCapacity != expect {
+			diffs = append(diffs, fmt.Sprintf("innodb_io_capacity=%d (want %d)", got.IOCapacity, expect))
+		}
 	}
 	if len(diffs) == 0 {
 		return nil
 	}
 	return fmt.Errorf("dirty page settings read back as %s", strings.Join(diffs, ", "))
+}
+
+// IsBrokenConnection reports whether err says the connection a statement
+// ran on is closed or unusable, rather than that the server refused the
+// statement. go-sql-driver closes a connection whose query's context ended
+// mid-read, and every later statement on that pinned connection then fails
+// this way without reaching the server.
+func IsBrokenConnection(err error) bool {
+	return errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) ||
+		errors.Is(err, mysqldriver.ErrInvalidConn)
 }

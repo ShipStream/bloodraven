@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -773,6 +774,77 @@ func TestReconcile_SidecarMetricsPort(t *testing.T) {
 	}
 	if env != ":9180" {
 		t.Fatalf("METRICS_ADDR = %q, want :9180", env)
+	}
+}
+
+// V4: an extra container (or init container, a native sidecar keeps
+// running) that declares TCP 9180 shares the pod's network with the
+// sidecar: the sidecar renders without its metrics listener and the group
+// gets a Warning event. Any other declaration leaves the render as it is.
+func TestReconcile_SidecarMetricsPortTakenByAnExtraContainer(t *testing.T) {
+	exporter := func(port int32, proto corev1.Protocol) corev1.Container {
+		return corev1.Container{Name: "exporter", Image: "exporter:1", Ports: []corev1.ContainerPort{{Name: "metrics", ContainerPort: port, Protocol: proto}}}
+	}
+	for _, tc := range []struct {
+		name          string
+		extra, init   []corev1.Container
+		wantDisabled  bool
+		wantContainer string
+	}{
+		{name: "extra container on 9180", extra: []corev1.Container{exporter(9180, corev1.ProtocolTCP)}, wantDisabled: true, wantContainer: "exporter"},
+		{name: "extra container on 9180, protocol unset", extra: []corev1.Container{exporter(9180, "")}, wantDisabled: true, wantContainer: "exporter"},
+		{name: "native sidecar init container on 9180", init: []corev1.Container{exporter(9180, corev1.ProtocolTCP)}, wantDisabled: true, wantContainer: "exporter"},
+		{name: "extra container on 9180 UDP", extra: []corev1.Container{exporter(9180, corev1.ProtocolUDP)}},
+		{name: "extra container on another port", extra: []corev1.Container{exporter(9104, corev1.ProtocolTCP)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fg := newTestFG()
+			fg.Spec.ExtraContainers, fg.Spec.ExtraInitContainers = tc.extra, tc.init
+			r, c := newReconciler(fg)
+			nn := types.NamespacedName{Name: fg.Name, Namespace: fg.Namespace}
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn}); err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+			var deploy appsv1.Deployment
+			if err := c.Get(context.Background(), types.NamespacedName{Name: "mysql-lion-dc1", Namespace: "shared-lion"}, &deploy); err != nil {
+				t.Fatalf("deployment not found: %v", err)
+			}
+			var side *corev1.Container
+			for i := range deploy.Spec.Template.Spec.Containers {
+				if deploy.Spec.Template.Spec.Containers[i].Name == sidecarContainerName {
+					side = &deploy.Spec.Template.Spec.Containers[i]
+				}
+			}
+			if side == nil {
+				t.Fatal("no sidecar container")
+			}
+			hasPort := slices.ContainsFunc(side.Ports, func(p corev1.ContainerPort) bool { return p.Name == "sidecar-metrics" })
+			hasEnv := slices.ContainsFunc(side.Env, func(e corev1.EnvVar) bool { return e.Name == "METRICS_ADDR" })
+			if hasPort == tc.wantDisabled || hasEnv == tc.wantDisabled {
+				t.Fatalf("sidecar-metrics port %t, METRICS_ADDR %t; want both %t", hasPort, hasEnv, !tc.wantDisabled)
+			}
+			if !slices.ContainsFunc(side.Ports, func(p corev1.ContainerPort) bool { return p.Name == "sidecar" && p.ContainerPort == sidecarPort }) {
+				t.Fatalf("sidecar ports = %+v, want the sidecar port kept", side.Ports)
+			}
+			var warned []string
+			for {
+				select {
+				case e := <-r.Recorder.(*record.FakeRecorder).Events:
+					if strings.HasPrefix(e, "Warning "+v1beta1.EventSidecarMetricsDisabled+" ") {
+						warned = append(warned, e)
+					}
+					continue
+				default:
+				}
+				break
+			}
+			if tc.wantDisabled != (len(warned) == 1) {
+				t.Fatalf("SidecarMetricsDisabled events = %q, want one: %t", warned, tc.wantDisabled)
+			}
+			if tc.wantDisabled && !strings.Contains(warned[0], "container "+tc.wantContainer+" declares TCP port 9180") {
+				t.Fatalf("event %q does not name the container", warned[0])
+			}
+		})
 	}
 }
 

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
 // pfServer is the state the pre-flush statements read and change, served
@@ -136,13 +138,17 @@ func (c *pfConn) ExecContext(ctx context.Context, stmt string, _ []driver.NamedV
 		if err != nil {
 			return nil, err
 		}
-		s.lwm = v
+		// MySQL clamps it to the live innodb_max_dirty_pages_pct, with a
+		// warning.
+		s.lwm = min(v, s.pct)
 	case "innodb_io_capacity":
 		v, err := strconv.ParseUint(value, 10, 64)
 		if err != nil {
 			return nil, err
 		}
-		s.ioCap = v
+		// MySQL clamps it to the live innodb_io_capacity_max, with a
+		// warning.
+		s.ioCap = min(v, s.ioCapMax)
 	default:
 		return nil, fmt.Errorf("unexpected variable %q", name)
 	}
@@ -170,7 +176,7 @@ func (c *pfConn) QueryContext(ctx context.Context, q string, _ []driver.NamedVal
 		if s.readBackOverride != nil {
 			got = *s.readBackOverride
 		}
-		return &pfRows{cols: 3, rows: [][]driver.Value{{got.MaxDirtyPagesPct, got.MaxDirtyPagesPctLwm, int64(got.IOCapacity)}}}, nil
+		return &pfRows{cols: 4, rows: [][]driver.Value{{got.MaxDirtyPagesPct, got.MaxDirtyPagesPctLwm, int64(got.IOCapacity), int64(s.ioCapMax)}}}, nil
 	case bufferPoolFlushStatusQuery:
 		rows := &pfRows{cols: 2}
 		for _, name := range []string{"Innodb_buffer_pool_pages_dirty", "Innodb_buffer_pool_bytes_dirty",
@@ -332,7 +338,9 @@ func TestRestoreDirtyPageSettings(t *testing.T) {
 		if !strings.Contains(err.Error(), "innodb_max_dirty_pages_pct=0 (want 75.5)") {
 			t.Fatalf("err = %v, want the read-back mismatch named", err)
 		}
-		if s.lwm != 5 || s.ioCap != 300 {
+		// The later statements ran: the low-water mark is clamped to the
+		// percentage the failed statement left at 0, as MySQL does.
+		if s.lwm != 0 || s.ioCap != 300 {
 			t.Fatalf("lwm=%v io=%d, want the later statements applied", s.lwm, s.ioCap)
 		}
 	})
@@ -376,6 +384,30 @@ func TestRestoreDirtyPageSettings(t *testing.T) {
 			t.Fatalf("err = %v, want no mismatch for DEFAULT variables", err)
 		}
 	})
+	// A roll that raises a setting together with its cap restores onto a
+	// server still running the old cap: MySQL clamps the value, and the
+	// clamped value is what that server is configured to run with.
+	t.Run("a value the server clamps to its live cap is restored", func(t *testing.T) {
+		s := newPFServer()
+		s.pct, s.lwm, s.ioCap, s.ioCapMax = 0, 0, 4000, 4000
+		raisedPct, raisedLwm, raisedIO := 50.0, 60.0, uint64(6000)
+		raised := DirtyPageRestore{MaxDirtyPagesPct: &raisedPct, MaxDirtyPagesPctLwm: &raisedLwm, IOCapacity: &raisedIO}
+		if err := s.session(t).RestoreDirtyPageSettings(context.Background(), raised); err != nil {
+			t.Fatalf("err = %v, want the clamped values accepted", err)
+		}
+		if s.lwm != 50 || s.ioCap != 4000 {
+			t.Fatalf("lwm=%v io=%d, want the server's clamps (50, 4000)", s.lwm, s.ioCap)
+		}
+	})
+	t.Run("a value under the cap that reads back different is still an error", func(t *testing.T) {
+		s := newPFServer()
+		s.ioCapMax = 4000
+		s.readBackOverride = &DirtyPageSettings{MaxDirtyPagesPct: 75.5, MaxDirtyPagesPctLwm: 5, IOCapacity: 200}
+		err := s.session(t).RestoreDirtyPageSettings(context.Background(), want)
+		if err == nil || !strings.Contains(err.Error(), "innodb_io_capacity=200 (want 300)") {
+			t.Fatalf("err = %v, want the io_capacity mismatch named", err)
+		}
+	})
 	t.Run("a failed read-back is an error", func(t *testing.T) {
 		s := newPFServer()
 		s.fail = func(stmt string) error {
@@ -389,4 +421,24 @@ func TestRestoreDirtyPageSettings(t *testing.T) {
 			t.Fatalf("err = %v, want the read-back failure", err)
 		}
 	})
+}
+
+func TestIsBrokenConnection(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{driver.ErrBadConn, true},
+		{fmt.Errorf("SET GLOBAL innodb_io_capacity = 300: %w", driver.ErrBadConn), true},
+		{sql.ErrConnDone, true},
+		{fmt.Errorf("read back: %w", mysqldriver.ErrInvalidConn), true},
+		{errors.Join(errors.New("pct refused"), fmt.Errorf("x: %w", driver.ErrBadConn)), true},
+		{errors.New("dirty page settings read back as innodb_io_capacity=200 (want 300)"), false},
+		{&mysqldriver.MySQLError{Number: 1227, Message: "Access denied"}, false},
+		{nil, false},
+	} {
+		if got := IsBrokenConnection(tc.err); got != tc.want {
+			t.Errorf("IsBrokenConnection(%v) = %t, want %t", tc.err, got, tc.want)
+		}
+	}
 }

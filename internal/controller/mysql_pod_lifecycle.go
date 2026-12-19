@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -37,34 +38,58 @@ const (
 	maxStartToReady = 24 * time.Hour
 	// exitCodeSIGKILL is a container's exit code after SIGKILL (128 + 9).
 	exitCodeSIGKILL = 137
+	// maxSeenShutdowns bounds the container instances remembered per pod.
+	// A pod's status only ever shows its two newest (the current state and
+	// the last termination), so older keys are never looked up again.
+	maxSeenShutdowns = 4
 )
 
 // MySQLPodLifecycleObserver counts mysql container shutdowns and observes
 // start-to-ready times from Pod updates (metrics.ObserveMySQLShutdown,
 // metrics.ObserveMySQLStartToReady). Only the elected leader counts, so the
-// series of a group come from one replica. A new leader starts with no
-// history: it counts the transitions it observes.
+// series of a group come from one replica. Every replica keeps the
+// baseline, from the informer's adds and the updates it sees before it is
+// elected, without counting: a new leader counts only the transitions it
+// observes while elected, never a container that had ended or a pod that
+// was Ready before (the former leader counted those).
 type MySQLPodLifecycleObserver struct {
 	elected <-chan struct{}
 	logger  *slog.Logger
-	// groups, when set, is read to skip the pods of a group that is gone
-	// or being deleted: its series were deleted with its topology manager
-	// (metrics.DeleteSiteGauges), and counting its pods' shutdowns would
-	// create them again for good.
+	// groups, when set, is read to skip the pods whose series no topology
+	// manager owns: a group that is gone or being deleted, a site no
+	// longer in spec.sites, a pod of another incarnation of the group.
+	// Their series were deleted with the manager (metrics.DeleteSiteGauges),
+	// and counting the pods' shutdowns would create them again for good.
 	groups client.Reader
 
 	mu   sync.Mutex
 	seen map[types.UID]*podSeen
 }
 
-// podSeen is what the observer already counted for one pod.
+// podSeen is what the observer already counted, or found already over,
+// for one pod.
 type podSeen struct {
-	// shutdowns holds the keys (container IDs) of the mysql containers
-	// whose shutdown was counted.
-	shutdowns map[string]struct{}
+	// shutdowns holds the keys (container IDs) of the newest mysql
+	// containers whose shutdown was counted or had happened before the
+	// observer counted, at most maxSeenShutdowns.
+	shutdowns []string
 	// readyContainer is the mysql container whose start-to-ready time was
-	// observed.
+	// observed, or that was Ready before the observer counted.
 	readyContainer string
+}
+
+func (s *podSeen) shutdownSeen(key string) bool { return slices.Contains(s.shutdowns, key) }
+
+// rememberShutdown records key, dropping the oldest beyond
+// maxSeenShutdowns.
+func (s *podSeen) rememberShutdown(key string) {
+	if s.shutdownSeen(key) {
+		return
+	}
+	s.shutdowns = append(s.shutdowns, key)
+	if n := len(s.shutdowns) - maxSeenShutdowns; n > 0 {
+		s.shutdowns = slices.Delete(s.shutdowns, 0, n)
+	}
 }
 
 // NewMySQLPodLifecycleObserver returns an observer that counts nothing
@@ -83,6 +108,7 @@ func RegisterMySQLPodLifecycleObserver(ctx context.Context, c ctrlcache.Cache, o
 	}
 	o.groups = c
 	if _, err := informer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		AddFunc:    o.OnAdd,
 		UpdateFunc: o.OnUpdate,
 		DeleteFunc: o.OnDelete,
 	}); err != nil {
@@ -135,9 +161,12 @@ func terminatedKey(t *corev1.ContainerStateTerminated, restartCount int32) strin
 	return "restart:" + strconv.Itoa(int(restartCount)) + ":" + t.FinishedAt.UTC().Format(time.RFC3339Nano)
 }
 
-// groupGone reports whether the pod's group is gone or being deleted.
-// A read that fails for another reason counts the pod.
-func (o *MySQLPodLifecycleObserver) groupGone(namespace, group string) bool {
+// podRetired reports whether no topology manager owns the pod's series:
+// its group is gone or being deleted, its site is no longer in the
+// group's spec.sites, or it carries the group UID label of another
+// incarnation of the group (a group deleted and created again under its
+// name). A read that fails for another reason counts the pod.
+func (o *MySQLPodLifecycleObserver) podRetired(pod *corev1.Pod, namespace, group, site string) bool {
 	if o.groups == nil {
 		return false
 	}
@@ -148,17 +177,60 @@ func (o *MySQLPodLifecycleObserver) groupGone(namespace, group string) bool {
 	if apierrors.IsNotFound(err) {
 		return true
 	}
-	return err == nil && fg.DeletionTimestamp != nil
+	if err != nil {
+		return false
+	}
+	if fg.DeletionTimestamp != nil {
+		return true
+	}
+	if uid := pod.Labels[v1beta1.FailoverGroupUIDLabel]; uid != "" && uid != string(fg.UID) {
+		return true
+	}
+	return !slices.ContainsFunc(fg.Spec.Sites, func(s v1beta1.SiteSpec) bool { return s.Name == site })
 }
 
 // entry returns the pod's record, creating it. o.mu must be held.
 func (o *MySQLPodLifecycleObserver) entry(uid types.UID) *podSeen {
 	s := o.seen[uid]
 	if s == nil {
-		s = &podSeen{shutdowns: map[string]struct{}{}}
+		s = &podSeen{}
 		o.seen[uid] = s
 	}
 	return s
+}
+
+// OnAdd records the baseline of a pod the informer adds (at its start, or
+// a new pod) and counts nothing.
+func (o *MySQLPodLifecycleObserver) OnAdd(obj any) {
+	if pod, ok := obj.(*corev1.Pod); ok {
+		o.rememberBaseline(pod)
+	}
+}
+
+// rememberBaseline records what pod's status shows as already over,
+// without counting it: the mysql containers that ended, and the mysql
+// container of a pod that is Ready.
+func (o *MySQLPodLifecycleObserver) rememberBaseline(pod *corev1.Pod) {
+	if _, _, _, ok := mysqlPodIdentity(pod); !ok {
+		return
+	}
+	cs := mysqlContainerStatusOf(pod)
+	if cs == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	seen := o.entry(pod.UID)
+	if t := cs.LastTerminationState.Terminated; t != nil && cs.RestartCount > 0 {
+		seen.rememberShutdown(terminatedKey(t, cs.RestartCount-1))
+	}
+	if t := cs.State.Terminated; t != nil {
+		seen.rememberShutdown(terminatedKey(t, cs.RestartCount))
+	}
+	if ready := podConditionOf(pod, corev1.PodReady); ready != nil && ready.Status == corev1.ConditionTrue &&
+		cs.State.Running != nil && cs.ContainerID != "" {
+		seen.readyContainer = cs.ContainerID
+	}
 }
 
 // shutdownEvent is one mysql container shutdown to count.
@@ -177,7 +249,11 @@ func (o *MySQLPodLifecycleObserver) OnUpdate(oldObj, newObj any) {
 		return
 	}
 	namespace, group, site, ok := mysqlPodIdentity(newPod)
-	if !ok || !o.isElected() {
+	if !ok {
+		return
+	}
+	if !o.isElected() {
+		o.rememberBaseline(newPod)
 		return
 	}
 	newCS := mysqlContainerStatusOf(newPod)
@@ -213,7 +289,7 @@ func (o *MySQLPodLifecycleObserver) OnUpdate(oldObj, newObj any) {
 	if len(events) == 0 && !becameReady {
 		return
 	}
-	if o.groupGone(namespace, group) {
+	if o.podRetired(newPod, namespace, group, site) {
 		return
 	}
 
@@ -221,10 +297,10 @@ func (o *MySQLPodLifecycleObserver) OnUpdate(oldObj, newObj any) {
 	seen := o.entry(newPod.UID)
 	var count []shutdownEvent
 	for _, ev := range events {
-		if _, done := seen.shutdowns[ev.key]; done {
+		if seen.shutdownSeen(ev.key) {
 			continue
 		}
-		seen.shutdowns[ev.key] = struct{}{}
+		seen.rememberShutdown(ev.key)
 		count = append(count, ev)
 	}
 	var startToReady time.Duration
@@ -286,17 +362,15 @@ func (o *MySQLPodLifecycleObserver) OnDelete(obj any) {
 	switch {
 	case cs.State.Terminated != nil:
 		key := terminatedKey(cs.State.Terminated, cs.RestartCount)
-		if seen != nil {
-			if _, done := seen.shutdowns[key]; done {
-				return
-			}
+		if seen != nil && seen.shutdownSeen(key) {
+			return
 		}
-		if o.groupGone(namespace, group) {
+		if o.podRetired(pod, namespace, group, site) {
 			return
 		}
 		o.recordShutdown(pod, namespace, group, site, metrics.ShutdownTriggerPodDeleted, cs.State.Terminated)
 	case cs.State.Running != nil:
-		if o.groupGone(namespace, group) {
+		if o.podRetired(pod, namespace, group, site) {
 			return
 		}
 		metrics.ObserveMySQLShutdown(namespace, group, site, metrics.ShutdownTriggerPodDeleted, metrics.ShutdownOutcomeUnknown, 0, false)
@@ -309,8 +383,12 @@ func (o *MySQLPodLifecycleObserver) OnDelete(obj any) {
 }
 
 // shutdownOutcome classifies how a mysql container ended. A SIGKILL is
-// grace_expired only on a pod delete and at the pod's deadline: the exit
-// code alone does not say who killed it.
+// grace_expired only on a pod delete with a grace period and at the pod's
+// deadline: the exit code alone does not say who killed it. The kubelet's
+// final delete of a pod whose containers have stopped has grace 0 and moves
+// the deadline to that request, so the object the informer's delete
+// carries (DeletionGracePeriodSeconds 0) no longer shows the grace the
+// container had; a SIGKILL seen only there is killed.
 func shutdownOutcome(pod *corev1.Pod, trigger string, t *corev1.ContainerStateTerminated) string {
 	switch {
 	case t.Reason == "OOMKilled":
@@ -318,7 +396,8 @@ func shutdownOutcome(pod *corev1.Pod, trigger string, t *corev1.ContainerStateTe
 	case t.ExitCode == 0:
 		return metrics.ShutdownOutcomeClean
 	case t.ExitCode == exitCodeSIGKILL || t.Signal == 9:
-		if trigger == metrics.ShutdownTriggerPodDeleted && pod.DeletionTimestamp != nil && !t.FinishedAt.IsZero() &&
+		if trigger == metrics.ShutdownTriggerPodDeleted && pod.DeletionTimestamp != nil &&
+			pod.DeletionGracePeriodSeconds != nil && *pod.DeletionGracePeriodSeconds > 0 && !t.FinishedAt.IsZero() &&
 			!t.FinishedAt.Time.Before(pod.DeletionTimestamp.Add(-shutdownDeadlineSkew)) {
 			return metrics.ShutdownOutcomeGraceExpired
 		}

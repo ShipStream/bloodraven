@@ -117,6 +117,8 @@ const (
 	// sidecarMetricsPort is the sidecar's own /metrics listener
 	// (METRICS_ADDR), apart from sidecarPort so a NetworkPolicy can let
 	// Prometheus in without opening /status, /keyring/status and /peer/*.
+	// A group whose extra containers declare it renders without the
+	// listener (sidecarMetricsPortOwner).
 	sidecarMetricsPort = 9180
 
 	// DefaultMaxConcurrentReconciles is the default worker concurrency for
@@ -477,6 +479,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	r.warnOnSidecarVersionSkew(ctx, &fg)
+	r.warnOnSidecarMetricsPortTaken(ctx, &fg)
 	r.warnOnImagePullSecrets(ctx, &fg)
 
 	// The runner's drift check only reads the digest key, so it must exist
@@ -1956,21 +1959,29 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 				sidecarSecurityContext.RunAsGroup = &gid
 			}
 		}
-		sidecarContainer := corev1.Container{
-			Name:  sidecarContainerName,
-			Image: sidecarImage,
-			Ports: []corev1.ContainerPort{
-				{
-					Name:          "sidecar",
-					ContainerPort: sidecarPort,
-					Protocol:      corev1.ProtocolTCP,
-				},
-				{
-					Name:          "sidecar-metrics",
-					ContainerPort: sidecarMetricsPort,
-					Protocol:      corev1.ProtocolTCP,
-				},
+		sidecarPorts := []corev1.ContainerPort{
+			{
+				Name:          "sidecar",
+				ContainerPort: sidecarPort,
+				Protocol:      corev1.ProtocolTCP,
 			},
+			{
+				Name:          "sidecar-metrics",
+				ContainerPort: sidecarMetricsPort,
+				Protocol:      corev1.ProtocolTCP,
+			},
+		}
+		if sidecarMetricsPortOwner(fg) != "" {
+			// An extra container declares the port: the containers share
+			// the pod's network, so the sidecar opens no metrics listener
+			// and declares no port (warnOnSidecarMetricsPortTaken).
+			sidecarPorts = sidecarPorts[:1]
+			sidecarEnv = slices.DeleteFunc(sidecarEnv, func(e corev1.EnvVar) bool { return e.Name == "METRICS_ADDR" })
+		}
+		sidecarContainer := corev1.Container{
+			Name:         sidecarContainerName,
+			Image:        sidecarImage,
+			Ports:        sidecarPorts,
 			Env:          sidecarEnv,
 			VolumeMounts: sidecarVolumeMounts,
 			Resources:    fg.Spec.Sidecar.Resources,
@@ -2341,6 +2352,44 @@ func auxTokenVolume() corev1.Volume {
 			},
 		},
 	}
+}
+
+// sidecarMetricsPortOwner returns the name of the first container of
+// spec.extraContainers or spec.extraInitContainers (a native sidecar keeps
+// running) that declares TCP port sidecarMetricsPort, or "". The pod's
+// containers share one network namespace, so the sidecar must then not
+// listen there: the user's container would fail to bind if the sidecar
+// started first.
+func sidecarMetricsPortOwner(fg *v1beta1.MysqlFailoverGroup) string {
+	for _, list := range [][]corev1.Container{fg.Spec.ExtraContainers, fg.Spec.ExtraInitContainers} {
+		for _, c := range list {
+			for _, p := range c.Ports {
+				if p.ContainerPort == sidecarMetricsPort && (p.Protocol == "" || p.Protocol == corev1.ProtocolTCP) {
+					return c.Name
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// warnOnSidecarMetricsPortTaken emits a SidecarMetricsDisabled Warning
+// event, once per reconcile, while an extra container declares the
+// sidecar's metrics port and the group's sidecars render without their
+// metrics listener.
+func (r *MysqlFailoverGroupReconciler) warnOnSidecarMetricsPortTaken(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) {
+	owner := sidecarMetricsPortOwner(fg)
+	if owner == "" {
+		return
+	}
+	log.FromContext(ctx).Info("sidecar metrics listener disabled: an extra container declares its port",
+		"container", owner, "port", sidecarMetricsPort)
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventSidecarMetricsDisabled,
+		"container %s declares TCP port %d, the sidecar's metrics port: the sidecars of this group do not serve their metrics. "+
+			"Move that container's listener to another port to serve them.", owner, sidecarMetricsPort)
 }
 
 // mysqlPodAutomountToken keeps the namespace's default ServiceAccount

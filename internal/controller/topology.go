@@ -1562,6 +1562,12 @@ type TopologyManager struct {
 	// down. Poll skips site-gauge emission so a late cycle after a
 	// timed-out join cannot resurrect deleted series.
 	metricsStopped atomic.Bool
+	// restartCostMu orders a planned pre-flush's observation
+	// (preflushObserved), which an update worker that outlives Run may
+	// make, with the deletion of the group's series
+	// (clearManagedSiteGauges): an observation either lands before the
+	// series are deleted or is dropped.
+	restartCostMu sync.Mutex
 }
 
 // SiteStatusEntry is a single site's status in the StatusResponse. Its
@@ -6310,9 +6316,17 @@ func (tm *TopologyManager) preflushRestore(site string) func(context.Context) (m
 }
 
 // preflushObserved records a planned pre-flush's outcome in the group's
-// metrics.
+// metrics, unless the manager's site metrics are halted: the runner is
+// stopping it and deletes its series (clearManagedSiteGauges), and a
+// late observation from an update worker would create them again for
+// good.
 func (tm *TopologyManager) preflushObserved() func(PreflushResult) {
 	return func(res PreflushResult) {
+		tm.restartCostMu.Lock()
+		defer tm.restartCostMu.Unlock()
+		if tm.siteMetricsHalted() {
+			return
+		}
 		metrics.ObserveOrderedUpdatePreflush(tm.cfg.Namespace, tm.cfg.Name, res.Site, res.Outcome, res.Duration)
 	}
 }

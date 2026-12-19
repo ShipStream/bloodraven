@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"slices"
@@ -10,7 +11,11 @@ import (
 	"testing"
 	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
+	"github.com/shipstream/bloodraven/internal/metrics"
 	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/testutil"
 )
@@ -64,6 +69,8 @@ type preflushFakeSession struct {
 	mu       sync.Mutex
 	state    mysql.DirtyPageState
 	stateErr error
+	// stateHook runs before the state read.
+	stateHook func()
 	// statuses are the status reads in order (the first is the read
 	// before the flush starts); the last one repeats.
 	statuses []mysql.BufferPoolFlushStatus
@@ -78,6 +85,12 @@ type preflushFakeSession struct {
 }
 
 func (s *preflushFakeSession) ReadDirtyPageState(context.Context) (mysql.DirtyPageState, error) {
+	s.mu.Lock()
+	hook := s.stateHook
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	s.rec.add("%s:state", s.name)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,6 +146,29 @@ type preflushFakeChecker struct {
 	pinErr    error
 	noFlusher bool
 	pins      int
+	// pinHook runs after pin n (from 0) is taken.
+	pinHook func(n int)
+	// later are the sessions of the pins after the first, in order; sess
+	// once they run out.
+	later []*preflushFakeSession
+	// replica, when set, is what ShowReplicaStatus returns.
+	replica *mysql.ReplicaStatus
+}
+
+func (c *preflushFakeChecker) ShowReplicaStatus(ctx context.Context) (*mysql.ReplicaStatus, error) {
+	c.mu.Lock()
+	rs := c.replica
+	c.mu.Unlock()
+	if rs != nil {
+		return rs, nil
+	}
+	return c.FakeMySQL.ShowReplicaStatus(ctx)
+}
+
+func (c *preflushFakeChecker) setReplica(rs *mysql.ReplicaStatus) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.replica = rs
 }
 
 func newPreflushChecker(name string, rec *preflushRecorder, fake *testutil.FakeMySQL, statuses ...mysql.BufferPoolFlushStatus) *preflushFakeChecker {
@@ -151,15 +187,24 @@ func newPreflushChecker(name string, rec *preflushRecorder, fake *testutil.FakeM
 
 func (c *preflushFakeChecker) PinSession(context.Context) (mysql.Session, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	n := c.pins
 	c.pins++
-	if c.pinErr != nil {
-		return nil, c.pinErr
+	hook := c.pinHook
+	sess, pinErr, noFlusher := c.sess, c.pinErr, c.noFlusher
+	if n > 0 && len(c.later) > 0 {
+		sess, c.later = c.later[0], c.later[1:]
 	}
-	if c.noFlusher {
+	c.mu.Unlock()
+	if hook != nil {
+		hook(n)
+	}
+	if pinErr != nil {
+		return nil, pinErr
+	}
+	if noFlusher {
 		return mysql.CheckerSession(c), nil
 	}
-	return c.sess, nil
+	return sess, nil
 }
 
 func (c *preflushFakeChecker) pinCount() int {
@@ -301,6 +346,35 @@ func TestPreflushSite_StopRules(t *testing.T) {
 		}
 		return out
 	}
+	// drain is dirtyMiB falling mibPerSecond while the cleaners flush
+	// exactly that (16 KiB pages): an idle, fenced server draining at
+	// whatever rate its storage allows, n reads long.
+	drain := func(dirtyMiB, mibPerSecond uint64, n int) []mysql.BufferPoolFlushStatus {
+		out := make([]mysql.BufferPoolFlushStatus, n)
+		for i := range out {
+			out[i] = preflushDirty(dirtyMiB-uint64(i)*mibPerSecond, uint64(i)*mibPerSecond*64)
+		}
+		return out
+	}
+	// redirtied is dirtyMiB falling 1 MiB a second while the cleaners
+	// flush 1000 pages (about 16 MiB) a second: a replicating follower
+	// writes pages again about as fast as they are flushed.
+	redirtied := func(dirtyMiB uint64, n int) []mysql.BufferPoolFlushStatus {
+		out := make([]mysql.BufferPoolFlushStatus, n)
+		for i := range out {
+			out[i] = preflushDirty(dirtyMiB-uint64(i), uint64(i)*1000)
+		}
+		return out
+	}
+	// flatFlushing is dirtyMiB that does not move while the cleaners flush
+	// 2000 pages a second.
+	flatFlushing := func(dirtyMiB uint64, n int) []mysql.BufferPoolFlushStatus {
+		out := make([]mysql.BufferPoolFlushStatus, n)
+		for i := range out {
+			out[i] = preflushDirty(dirtyMiB, uint64(i)*2000)
+		}
+		return out
+	}
 	var projected []mysql.BufferPoolFlushStatus
 	for i := range 20 {
 		// 1 GiB dirty, about 1 MiB less each second while 10000 pages
@@ -317,9 +391,16 @@ func TestPreflushSite_StopRules(t *testing.T) {
 		{name: "under the floor", statuses: []mysql.BufferPoolFlushStatus{preflushDirty(200, 0), preflushDirty(150, 3200), preflushDirty(60, 9000)},
 			want: PreflushClean, took: 2 * time.Second},
 		{name: "projected clean", statuses: projected, want: PreflushClean, took: 5 * time.Second},
-		{name: "plateau", statuses: []mysql.BufferPoolFlushStatus{preflushDirty(200, 0)}, want: PreflushPlateau, took: 20 * time.Second},
-		{name: "small decline is a plateau", statuses: []mysql.BufferPoolFlushStatus{preflushDirty(200, 0), preflushDirty(199, 0), preflushDirty(198, 0), preflushDirty(197, 0), preflushDirty(196, 0)},
-			want: PreflushPlateau, took: 20 * time.Second},
+		{name: "no progress at all is a plateau", statuses: []mysql.BufferPoolFlushStatus{preflushDirty(200, 0)}, want: PreflushPlateau, took: 20 * time.Second},
+		{name: "flat dirty while the cleaners flush is a plateau", statuses: flatFlushing(2048, 40), want: PreflushPlateau, took: 20 * time.Second},
+		{name: "a small decline while pages are written again is a plateau", statuses: redirtied(2048, 40), want: PreflushPlateau, took: 20 * time.Second},
+		// 100 GiB draining at 125 MiB/s (about 8000 pages/s, the measured
+		// NVMe shutdown rate) falls 2.4% in 20 s: a drain, not a
+		// plateau, so it runs to the budget and ends timeout.
+		{name: "a large pool draining at device speed runs to the budget", statuses: drain(100<<10, 125, 130), want: PreflushTimeout, took: 120 * time.Second},
+		// The benchmark's false plateau: 8 GiB at 18 MiB/s on contended
+		// storage falls 4.4% in 20 s.
+		{name: "a slow idle drain runs to the budget", statuses: drain(8<<10, 18, 130), want: PreflushTimeout, took: 120 * time.Second},
 		{name: "timeout", budget: 10 * time.Second, statuses: []mysql.BufferPoolFlushStatus{preflushDirty(200, 0)}, want: PreflushTimeout, took: 10 * time.Second},
 		{name: "steady decline runs to the budget", statuses: declining(200), want: PreflushTimeout, took: 120 * time.Second},
 	} {
@@ -460,7 +541,7 @@ func TestApplyWatchingPrimaryPreflushed_TimeoutStillApplies(t *testing.T) {
 	target, observed := preflushTarget("dc2", chk, rec)
 	u := newPreflushController(newPreflushAutoClock())
 	u.preflushBudget = 10 * time.Second
-	err := u.applyWatchingPrimaryPreflushed(context.Background(), target, nil, func(_ context.Context, site string) error {
+	err := u.applyWatchingPrimaryPreflushed(context.Background(), target, nil, nil, func(_ context.Context, site string) error {
 		rec.add("apply:%s", site)
 		return nil
 	})
@@ -508,7 +589,7 @@ func TestApplyWatchingPrimaryPreflushed_CancelDuringAReadStillRestores(t *testin
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- u.applyWatchingPrimaryPreflushed(ctx, target, nil, func(_ context.Context, site string) error {
+		done <- u.applyWatchingPrimaryPreflushed(ctx, target, nil, nil, func(_ context.Context, site string) error {
 			rec.add("apply:%s", site)
 			return nil
 		})
@@ -727,5 +808,391 @@ func TestExecuteTargets_UnwiredPreflushChangesNothing(t *testing.T) {
 	}
 	if got := rec.list(); !slices.Equal(got, []string{"apply:dc2"}) || chk.pinCount() != 0 || len(*observed) != 0 {
 		t.Fatalf("events=%v pins=%d observed=%+v, want only the apply", got, chk.pinCount(), *observed)
+	}
+}
+
+// V5: the update ending during a setup step aborts the pre-flush at that
+// step: no further statement starts, and the result is aborted even when
+// the step failed too.
+func TestPreflushSite_CancelDuringSetupAborts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		arm    func(c *preflushFakeChecker, cancel context.CancelFunc)
+		absent string
+	}{
+		{name: "during the pin", absent: "dc2:state", arm: func(c *preflushFakeChecker, cancel context.CancelFunc) {
+			c.pinHook = func(int) { cancel() }
+		}},
+		{name: "during the state read", absent: "dc2:status", arm: func(c *preflushFakeChecker, cancel context.CancelFunc) {
+			c.sess.stateHook = cancel
+		}},
+		{name: "during a first status read that fails", absent: "dc2:start", arm: func(c *preflushFakeChecker, cancel context.CancelFunc) {
+			c.sess.statusHook = func(_ context.Context, n int) error {
+				if n == 0 {
+					cancel()
+					return errors.New("invalid connection")
+				}
+				return nil
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &preflushRecorder{}
+			chk := newPreflushChecker("dc2", rec, preflushReplica(), preflushDirty(500, 0))
+			target, observed := preflushTarget("dc2", chk, rec)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tc.arm(chk, cancel)
+			res := newPreflushController(newPreflushAutoClock()).preflushSite(ctx, target)
+			if res.Outcome != PreflushAborted {
+				t.Fatalf("result = %+v, want aborted", res)
+			}
+			if rec.has(tc.absent) || rec.has("dc2:start") || rec.has("dc2:restore") {
+				t.Fatalf("events = %v, want nothing from %q on", rec.list(), tc.absent)
+			}
+			if chk.pinCount() != 1 || chk.sess.closes != 1 {
+				t.Fatalf("pins=%d closes=%d, want the one session closed", chk.pinCount(), chk.sess.closes)
+			}
+			if len(*observed) != 1 || (*observed)[0].Outcome != PreflushAborted {
+				t.Fatalf("observed = %+v", *observed)
+			}
+		})
+	}
+}
+
+// V6: a restore that fails because the driver closed the pinned connection
+// (a status read hit its bound) runs again on a new session, only on the
+// server the pre-flush changed.
+func TestPreflushSite_RestoresOnANewSessionWhenThePinnedOneBroke(t *testing.T) {
+	broken := fmt.Errorf("SET GLOBAL innodb_max_dirty_pages_pct = 75: %w", driver.ErrBadConn)
+	setup := func(uuid string, restoreErr error) (*preflushRecorder, *preflushFakeChecker, *preflushFakeSession, UpdateTarget) {
+		rec := &preflushRecorder{}
+		chk := newPreflushChecker("dc2", rec, preflushReplica(), preflushDirty(500, 0), preflushDirty(10, 12000))
+		chk.sess.restoreErr = restoreErr
+		second := &preflushFakeSession{Session: mysql.CheckerSession(chk), name: "dc2-new", rec: rec,
+			state: chk.sess.state, statuses: []mysql.BufferPoolFlushStatus{preflushDirty(10, 0)}}
+		second.state.ServerUUID = uuid
+		chk.later = []*preflushFakeSession{second}
+		target, _ := preflushTarget("dc2", chk, rec)
+		return rec, chk, second, target
+	}
+	t.Run("same server", func(t *testing.T) {
+		rec, chk, second, target := setup("dc2-uuid", broken)
+		res := newPreflushController(newPreflushAutoClock()).preflushSite(context.Background(), target)
+		if res.Outcome != PreflushClean || res.RestoreErr != nil {
+			t.Fatalf("result = %+v, want clean and restored", res)
+		}
+		if chk.pinCount() != 2 || len(second.restores) != 1 || second.restores[0].String() != preflushConfigured.String() || second.closes != 1 {
+			t.Fatalf("pins=%d second restores=%v closes=%d, want the configured settings restored on a second session",
+				chk.pinCount(), second.restores, second.closes)
+		}
+		if rec.index("dc2-new:state", 0) > rec.index("dc2-new:"+preflushRestoreEvent, 0) {
+			t.Fatalf("events = %v, want the identity read before the restore", rec.list())
+		}
+	})
+	t.Run("another server", func(t *testing.T) {
+		_, chk, second, target := setup("other-uuid", broken)
+		res := newPreflushController(newPreflushAutoClock()).preflushSite(context.Background(), target)
+		if res.RestoreErr == nil || !strings.Contains(res.RestoreErr.Error(), "not restoring there") ||
+			!errors.Is(res.RestoreErr, driver.ErrBadConn) {
+			t.Fatalf("restoreErr = %v, want the refusal joined to the broken connection", res.RestoreErr)
+		}
+		if chk.pinCount() != 2 || len(second.restores) != 0 {
+			t.Fatalf("pins=%d second restores=%v, want nothing restored on another server", chk.pinCount(), second.restores)
+		}
+	})
+	t.Run("a refusal on a working connection is not retried", func(t *testing.T) {
+		_, chk, second, target := setup("dc2-uuid", errors.New("dirty page settings read back as innodb_io_capacity=200 (want 300)"))
+		res := newPreflushController(newPreflushAutoClock()).preflushSite(context.Background(), target)
+		if res.RestoreErr == nil || chk.pinCount() != 1 || len(second.restores) != 0 {
+			t.Fatalf("restoreErr=%v pins=%d second restores=%v, want the error and no second session", res.RestoreErr, chk.pinCount(), second.restores)
+		}
+	})
+}
+
+// V8: a configured value MySQL would not take as it is skips the
+// pre-flush before anything is changed.
+func TestPreflushSite_InvalidConfiguredSettingsChangeNothing(t *testing.T) {
+	for _, value := range []v1beta1.MysqlConfValue{"NaN", "+Inf", "-1", "100"} {
+		t.Run(string(value), func(t *testing.T) {
+			rec := &preflushRecorder{}
+			chk := newPreflushChecker("dc2", rec, preflushReplica(), preflushDirty(500, 0))
+			target, _ := preflushTarget("dc2", chk, rec)
+			fg := preflushConfigGroup(map[string]v1beta1.MysqlConfValue{"innodb_max_dirty_pages_pct": value}, nil)
+			target.PreflushRestore = func(context.Context) (mysql.DirtyPageRestore, error) {
+				return configuredDirtyPageSettings(fg, "dc2")
+			}
+			res := newPreflushController(newPreflushAutoClock()).preflushSite(context.Background(), target)
+			if res.Outcome != PreflushSkipped || !strings.Contains(res.Reason, "configured settings") {
+				t.Fatalf("result = %+v, want skipped for the configured settings", res)
+			}
+			if chk.pinCount() != 0 || rec.has("dc2:start") || rec.has("dc2:restore") {
+				t.Fatalf("pins=%d events=%v, want nothing done", chk.pinCount(), rec.list())
+			}
+		})
+	}
+}
+
+// preflushFlakyPrimary is a primary whose probes fail while failing is set.
+type preflushFlakyPrimary struct {
+	*testutil.FakeMySQL
+	mu      sync.Mutex
+	failing bool
+	once    sync.Once
+	// failed is closed at the first failed probe.
+	failed chan struct{}
+}
+
+func newPreflushFlakyPrimary() *preflushFlakyPrimary {
+	return &preflushFlakyPrimary{FakeMySQL: &testutil.FakeMySQL{}, failed: make(chan struct{})}
+}
+
+func (p *preflushFlakyPrimary) setFailing(v bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.failing = v
+}
+
+func (p *preflushFlakyPrimary) isFailing() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.failing
+}
+
+func (p *preflushFlakyPrimary) CheckReadOnly(context.Context) (bool, error) {
+	if p.isFailing() {
+		p.once.Do(func() { close(p.failed) })
+		return false, errors.New("connection refused")
+	}
+	return false, nil
+}
+
+// V2: the pre-flush ends after the watch saw the primary fail once, before
+// the loss window closed. The Deployment is not written while that failure
+// is the latest answer: it is written once a probe finds the primary
+// writable again, and never if the window closes first.
+func TestApplyWatchingPrimaryPreflushed_WaitsForASuspectPrimary(t *testing.T) {
+	run := func(t *testing.T, window time.Duration, recoverAfter time.Duration) (error, []bool) {
+		t.Helper()
+		primary := newPreflushFlakyPrimary()
+		u := NewUpdateController(NewFailoverController(testutil.TestLogger()), testutil.TestLogger())
+		u.tickInterval = time.Millisecond
+		u.primaryLossWindow = window
+		u.preflushPollInterval = time.Millisecond
+		watch := u.newPrimaryWatch(primary)
+		watchSawAFailure := func() bool {
+			watch.mu.Lock()
+			defer watch.mu.Unlock()
+			return watch.last == "connection refused"
+		}
+		rec := &preflushRecorder{}
+		chk := newPreflushChecker("dc2", rec, preflushReplica(), preflushDirty(500, 0), preflushDirty(10, 12000))
+		chk.sess.statusHook = func(_ context.Context, n int) error {
+			if n == 1 {
+				// The primary fails; the pre-flush ends right after the
+				// watch recorded its first failed probe.
+				primary.setFailing(true)
+				deadline := time.Now().Add(10 * time.Second)
+				for !watchSawAFailure() {
+					if time.Now().After(deadline) {
+						return errors.New("the watch never saw the primary fail")
+					}
+					time.Sleep(100 * time.Microsecond)
+				}
+			}
+			return nil
+		}
+		target, _ := preflushTarget("dc2", chk, rec)
+		if recoverAfter > 0 {
+			go func() {
+				<-primary.failed
+				time.Sleep(recoverAfter)
+				primary.setFailing(false)
+			}()
+		}
+		var mu sync.Mutex
+		var appliedWhileFailing []bool
+		err := u.applyWatchingPrimaryPreflushed(context.Background(), target, watch, nil, func(context.Context, string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			appliedWhileFailing = append(appliedWhileFailing, primary.isFailing())
+			return nil
+		})
+		mu.Lock()
+		defer mu.Unlock()
+		return err, slices.Clone(appliedWhileFailing)
+	}
+	t.Run("the primary recovers", func(t *testing.T) {
+		err, applied := run(t, 10*time.Second, 50*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(applied, []bool{false}) {
+			t.Fatalf("applied (failing at the time) = %v, want one write after the primary recovered", applied)
+		}
+	})
+	t.Run("the primary is lost", func(t *testing.T) {
+		err, applied := run(t, 200*time.Millisecond, 0)
+		if !errors.Is(err, errActivePrimaryLost) {
+			t.Fatalf("err = %v, want errActivePrimaryLost", err)
+		}
+		if len(applied) != 0 {
+			t.Fatalf("a Deployment was written under a suspect primary that was then lost: %v", applied)
+		}
+	})
+}
+
+// V3: what the update checked before a follower's pre-flush is checked
+// again after it, before the Deployment write.
+func TestExecuteTargets_RechecksAfterTheFollowerPreflush(t *testing.T) {
+	notReady := func(ready *bool, mu *sync.Mutex) func(context.Context) (PodReadiness, error) {
+		return func(context.Context) (PodReadiness, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if *ready {
+				return PodReadiness{Ready: true, Pod: "dc3-pod"}, nil
+			}
+			return PodReadiness{Pod: "dc3-pod", Reason: "sidecar not ready: crash looping"}, nil
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// during runs during dc2's pre-flush.
+		during      func(chk *preflushFakeChecker, setReady func(bool))
+		wantStall   bool
+		wantRetains bool
+	}{
+		{name: "a site on the template stops being Ready", wantStall: true,
+			during: func(_ *preflushFakeChecker, setReady func(bool)) { setReady(false) }},
+		{name: "the follower becomes writable", wantRetains: true,
+			during: func(chk *preflushFakeChecker, _ func(bool)) { chk.SetState(false) }},
+		{name: "the follower stops replicating from the primary", wantRetains: true,
+			during: func(chk *preflushFakeChecker, _ func(bool)) {
+				chk.setReplica(&mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "elsewhere"})
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &preflushRecorder{}
+			chk := newPreflushChecker("dc2", rec, preflushReplica(), preflushDirty(500, 0), preflushDirty(10, 12000))
+			var mu sync.Mutex
+			ready := true
+			setReady := func(v bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				ready = v
+			}
+			chk.sess.statusHook = func(_ context.Context, n int) error {
+				if n == 1 {
+					tc.during(chk, setReady)
+				}
+				return nil
+			}
+			target, _ := preflushTarget("dc2", chk, rec)
+			rolled := UpdateTarget{Name: "dc3", Checker: preflushReplica(), ExpectedSource: "primary-internal", PodReady: notReady(&ready, &mu)}
+			u := NewUpdateController(NewFailoverController(testutil.TestLogger()), testutil.TestLogger())
+			u.tickInterval = time.Millisecond
+			u.preflushPollInterval = time.Millisecond
+			// A regression rolls the site and then waits for it: fail fast.
+			u.rolledSiteTimeout = 200 * time.Millisecond
+			processed, err := u.ExecuteTargets(context.Background(), UpdateTarget{Name: "primary", Checker: &testutil.FakeMySQL{ReadOnlyVal: false}},
+				[]UpdateTarget{rolled, target}, func(_ context.Context, site string) error {
+					rec.add("apply:%s", site)
+					return nil
+				}, nil)
+			if rec.has("apply:") {
+				t.Fatalf("dc2 was rolled after its pre-flush although a check no longer held: %v", rec.list())
+			}
+			if len(processed) != 0 {
+				t.Fatalf("processed = %v", processed)
+			}
+			if rec.index("dc2:"+preflushRestoreEvent, 0) < 0 {
+				t.Fatalf("events = %v, want the restore", rec.list())
+			}
+			var stall *PodNotReadyError
+			switch {
+			case tc.wantStall:
+				if !errors.As(err, &stall) || stall.Site != "dc3" {
+					t.Fatalf("err = %v, want a stall on dc3's pod", err)
+				}
+			case tc.wantRetains:
+				if err != nil {
+					t.Fatalf("err = %v, want dc2's drift retained without an error", err)
+				}
+			}
+		})
+	}
+}
+
+// V3: after the old active's pre-flush, the pods of the sites on the
+// template are checked again before its Deployment is written.
+func TestExecuteTargets_RechecksPodsAfterTheOldActivePreflush(t *testing.T) {
+	rec := &preflushRecorder{}
+	oldFake := &testutil.FakeMySQL{ReadOnlyVal: false}
+	old := newPreflushChecker("old-primary", rec, oldFake, preflushDirty(200, 0), preflushDirty(10, 12000))
+	activeTarget, _ := preflushTarget("old-primary", old, rec)
+	activeTarget.Host, activeTarget.Promotable, activeTarget.ExpectedSource = "old-primary-internal", true, ""
+	var mu sync.Mutex
+	ready := true
+	old.sess.statusHook = func(_ context.Context, n int) error {
+		if n == 1 {
+			mu.Lock()
+			ready = false
+			mu.Unlock()
+		}
+		return nil
+	}
+	standby := &preflushStandby{FakeMySQL: &testutil.FakeMySQL{ReadOnlyVal: true, ReplicaStatusVal: &mysql.ReplicaStatus{
+		IORunning: true, SQLRunning: true, SourceHost: "old-primary-internal",
+	}}, rec: rec}
+	u := NewUpdateController(NewFailoverController(testutil.TestLogger()), testutil.TestLogger())
+	u.tickInterval = time.Millisecond
+	u.preflushPollInterval = time.Millisecond
+	// A regression rolls the site and then waits for it: fail fast.
+	u.rolledSiteTimeout = 200 * time.Millisecond
+	_, err := u.ExecuteTargets(context.Background(), activeTarget, []UpdateTarget{
+		{Name: "standby", Host: "new-primary-internal", Checker: standby, Promotable: true, ExpectedSource: "old-primary-internal",
+			PodReady: func(context.Context) (PodReadiness, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return PodReadiness{Ready: ready, Pod: "standby-pod", Reason: "liveness failing"}, nil
+			}},
+	}, func(_ context.Context, name string) error {
+		rec.add("apply:%s", name)
+		return nil
+	}, func(site, _ string) { rec.add("promoted:%s", site) })
+	var stall *PodNotReadyError
+	if !errors.As(err, &stall) || stall.Site != "standby" {
+		t.Fatalf("err = %v, want a stall on standby's pod", err)
+	}
+	if rec.index("promoted:standby", 0) < 0 || rec.has("apply:old-primary") {
+		t.Fatalf("events = %v, want the handoff and no write of the old active", rec.list())
+	}
+	if rec.index("old-primary:"+preflushRestoreEvent, 0) < 0 {
+		t.Fatalf("events = %v, want the old active restored", rec.list())
+	}
+}
+
+// V9: a pre-flush observed after the runner stopped the manager and
+// deleted its series (an update worker outlives Run) does not create them
+// again.
+func TestPreflushObservedAfterTheManagerStoppedIsDropped(t *testing.T) {
+	tm := &TopologyManager{sites: []siteTracker{{name: "dc2"}}}
+	tm.cfg.Namespace, tm.cfg.Name = "preflush-halted", "orders"
+	t.Cleanup(func() { metrics.DeleteRestartCostSite(tm.cfg.Namespace, tm.cfg.Name, "dc2") })
+	observe := tm.preflushObserved()
+	counter := func() float64 {
+		return promtestutil.ToFloat64(metrics.OrderedUpdatePreflushesTotal.WithLabelValues(tm.cfg.Namespace, tm.cfg.Name, "dc2", PreflushTimeout))
+	}
+	observe(PreflushResult{Site: "dc2", Outcome: PreflushTimeout, Duration: time.Minute})
+	if v := counter(); v != 1 {
+		t.Fatalf("timeout = %v, want 1 while the manager runs", v)
+	}
+	clearManagedSiteGauges(tm)
+	observe(PreflushResult{Site: "dc2", Outcome: PreflushTimeout, Duration: time.Minute})
+	if metrics.OrderedUpdatePreflushesTotal.DeleteLabelValues(tm.cfg.Namespace, tm.cfg.Name, "dc2", PreflushTimeout) {
+		t.Fatal("a pre-flush observed after the manager stopped created its series again")
+	}
+	if metrics.OrderedUpdatePreflushDurationSeconds.DeleteLabelValues(tm.cfg.Namespace, tm.cfg.Name) {
+		t.Fatal("a pre-flush observed after the manager stopped created its duration series again")
 	}
 }

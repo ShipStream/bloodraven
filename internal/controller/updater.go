@@ -575,11 +575,32 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		// or it is not replicating, and its MySQL may not answer.
 		apply := func() error { return u.applyWatchingPrimary(ctx, follower.Name, watch, applyUpdate) }
 		if direct == nil {
-			apply = func() error { return u.applyWatchingPrimaryPreflushed(ctx, follower, watch, applyUpdate) }
+			// The pre-flush can take minutes: the checks above run again
+			// after it, before the Deployment write.
+			recheck := func(c context.Context) error {
+				if err := u.requireDirectReplica(c, follower); err != nil {
+					return err
+				}
+				return u.requirePodsReady(c, onTemplate, "updating follower "+follower.Name)
+			}
+			apply = func() error { return u.applyWatchingPrimaryPreflushed(ctx, follower, watch, recheck, applyUpdate) }
 		}
 		if err := apply(); err != nil {
 			if errors.Is(err, errActivePrimaryLost) {
 				return processed, fmt.Errorf("update follower %s: %w", follower.Name, err)
+			}
+			var recheck *preflushRecheckError
+			if errors.As(err, &recheck) {
+				// As the checks before the pre-flush would have: a pod on
+				// the template that is not Ready stops the update, and a
+				// follower that is no longer a fenced direct replica
+				// keeps its drift.
+				var notReady *PodNotReadyError
+				if errors.As(recheck.Err, &notReady) {
+					return processed, recheck.Err
+				}
+				u.logger.Warn("ordered update: retaining unsafe follower drift", "site", follower.Name, "error", recheck.Err)
+				continue
 			}
 			return processed, fmt.Errorf("update follower %s: %w", follower.Name, u.rolloutError(ctx, follower, err))
 		}
@@ -748,9 +769,18 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 	// confirmation that the new primary is writable, so the write pause is
 	// unchanged, under the new primary's watch. It is fenced and out of
 	// service meanwhile, up to the pre-flush budget longer.
-	if err := u.applyWatchingPrimaryPreflushed(ctx, active, newPrimary, applyUpdate); err != nil {
+	// The pods of the sites on the template are checked again after the
+	// pre-flush, as before the handoff.
+	oldActiveRecheck := func(c context.Context) error {
+		return u.requirePodsReady(c, onTemplate, "updating old active "+active.Name)
+	}
+	if err := u.applyWatchingPrimaryPreflushed(ctx, active, newPrimary, oldActiveRecheck, applyUpdate); err != nil {
 		if errors.Is(err, errActivePrimaryLost) {
 			return processed, fmt.Errorf("update old active %s: %w", active.Name, err)
+		}
+		var recheck *preflushRecheckError
+		if errors.As(err, &recheck) {
+			return processed, recheck.Err
 		}
 		return processed, fmt.Errorf("update old active %s: %w", active.Name, u.rolloutError(ctx, active, err))
 	}
@@ -1191,6 +1221,12 @@ type primaryWatch struct {
 	mu         sync.Mutex
 	writableAt time.Time
 	last       string
+	// suspect is set while the latest answered probe found the primary not
+	// writable (a failure or read_only=ON), and cleared by one that found
+	// it writable; confirmed is closed (and replaced) at each such
+	// confirmation (awaitWritable).
+	suspect   bool
+	confirmed chan struct{}
 }
 
 // watchClockProvider is an optional interface implemented by test/DST clocks
@@ -1214,7 +1250,8 @@ func (u *UpdateController) newPrimaryWatch(primary mysql.Checker) *primaryWatch 
 	if p, ok := clk.(watchClockProvider); ok {
 		clk = p.WatchClock()
 	}
-	return &primaryWatch{primary: primary, window: window, clock: clk, writableAt: clk.Now(), last: "not probed yet"}
+	return &primaryWatch{primary: primary, window: window, clock: clk, writableAt: clk.Now(), last: "not probed yet",
+		confirmed: make(chan struct{})}
 }
 
 // remaining is the time left before the primary counts as lost.
@@ -1267,16 +1304,43 @@ func (w *primaryWatch) check(ctx context.Context) error {
 		// Confirmed when the answer arrives: a slow probe does not use up
 		// the window it confirms.
 		w.writableAt, w.last = w.clock.Now(), "writable"
+		w.suspect = false
+		close(w.confirmed)
+		w.confirmed = make(chan struct{})
 	case a.err == nil:
-		w.last = "read_only=ON"
+		w.last, w.suspect = "read_only=ON", true
 	default:
-		w.last = a.err.Error()
+		w.last, w.suspect = a.err.Error(), true
 	}
 	w.mu.Unlock()
 	if w.remaining() <= 0 {
 		return w.lostErr()
 	}
 	return nil
+}
+
+// awaitWritable returns nil at once unless the latest probe found the
+// primary not writable; it then waits for a probe that finds it writable,
+// and returns ctx's error if ctx ends first (whileWatching cancels it when
+// the loss window closes). It does not move the loss window. A nil watch
+// (nothing watched) returns nil.
+func (w *primaryWatch) awaitWritable(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	for {
+		w.mu.Lock()
+		suspect, confirmed := w.suspect, w.confirmed
+		w.mu.Unlock()
+		if !suspect {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-confirmed:
+		}
+	}
 }
 
 // newTimerUntil creates a timer for next, or for when the window closes when

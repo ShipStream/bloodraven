@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -15,6 +16,12 @@ const (
 	optMaxDirtyPagesPct    = "innodb-max-dirty-pages-pct"
 	optMaxDirtyPagesPctLwm = "innodb-max-dirty-pages-pct-lwm"
 	optIOCapacity          = "innodb-io-capacity"
+
+	// maxDirtyPagesPctValue is the largest innodb_max_dirty_pages_pct and
+	// innodb_max_dirty_pages_pct_lwm MySQL accepts; both start at 0.
+	maxDirtyPagesPctValue = 99.999
+	// minIOCapacityValue is the smallest innodb_io_capacity MySQL accepts.
+	minIOCapacityValue = 100
 )
 
 // configuredDirtyPageSettings returns the dirty-page settings site's my.cnf
@@ -35,8 +42,10 @@ const (
 // count; generateMyCnf sorts its lines and MySQL honours the last
 // occurrence, so the key that sorts later (loose-) wins when both are set.
 // maximum- caps a value and does not set one, so it is ignored. A value
-// that does not parse is an error, and the pre-flush is then skipped,
-// because the operator never sets a value it cannot restore.
+// that does not parse, or that MySQL would not take as it is (a percentage
+// that is not finite or outside 0 to 99.999, an innodb_io_capacity under
+// 100), is an error, and the pre-flush is then skipped before it changes
+// anything, because the operator never sets a value it cannot restore.
 func configuredDirtyPageSettings(fg *v1beta1.MysqlFailoverGroup, site string) (mysql.DirtyPageRestore, error) {
 	settings := normalizedMySQLSettings(fg.Spec.MysqlConf)
 	found := false
@@ -72,12 +81,21 @@ func configuredDirtyPageSettings(fg *v1beta1.MysqlFailoverGroup, site string) (m
 			if err != nil {
 				return mysql.DirtyPageRestore{}, fmt.Errorf("spec.mysqlConf %s=%q is not a number", key, raw)
 			}
+			// ParseFloat takes NaN and Inf, which would render as SQL
+			// that is not a numeric literal.
+			if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > maxDirtyPagesPctValue {
+				return mysql.DirtyPageRestore{}, fmt.Errorf("spec.mysqlConf %s=%q is not a percentage from 0 to %s", key, raw,
+					strconv.FormatFloat(maxDirtyPagesPctValue, 'f', -1, 64))
+			}
 			*f.float = &n
 			continue
 		}
 		n, err := strconv.ParseUint(v, 10, 64)
 		if err != nil {
 			return mysql.DirtyPageRestore{}, fmt.Errorf("spec.mysqlConf %s=%q is not a whole number", key, raw)
+		}
+		if n < minIOCapacityValue {
+			return mysql.DirtyPageRestore{}, fmt.Errorf("spec.mysqlConf %s=%q is under MySQL's minimum of %d", key, raw, minIOCapacityValue)
 		}
 		*f.uint = &n
 	}

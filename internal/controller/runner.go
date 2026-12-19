@@ -2727,6 +2727,12 @@ func clearManagedSiteGauges(tm *TopologyManager) {
 	if tm == nil {
 		return
 	}
+	// Halted under restartCostMu, so a pre-flush observation from an
+	// update worker that outlived Run either lands before the deletion
+	// below or is dropped (preflushObserved).
+	tm.restartCostMu.Lock()
+	defer tm.restartCostMu.Unlock()
+	tm.HaltSiteMetrics()
 	for i := range tm.sites {
 		metrics.DeleteSiteGauges(tm.cfg.Namespace, tm.cfg.Name, tm.sites[i].name)
 	}

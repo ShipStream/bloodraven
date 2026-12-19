@@ -49,6 +49,9 @@ func TestConfiguredDirtyPageSettings(t *testing.T) {
 			group: conf{"loose-innodb-io-capacity": "800"},
 			dc2:   conf{"innodb_io_capacity": "300"},
 			want:  "DEFAULT/DEFAULT/800"},
+		{name: "the bounds MySQL takes", site: "dc1",
+			group: conf{"innodb_max_dirty_pages_pct": "99.999", "innodb_max_dirty_pages_pct_lwm": "0", "innodb_io_capacity": "100"},
+			want:  "99.999/0/100"},
 		{name: "maximum- sets nothing", site: "dc1",
 			group: conf{"maximum-innodb-max-dirty-pages-pct": "50", "maximum_innodb_io_capacity": "100"},
 			want:  "DEFAULT/DEFAULT/DEFAULT"},
@@ -72,6 +75,18 @@ func TestConfiguredDirtyPageSettings(t *testing.T) {
 		{"lwm empty", map[string]v1beta1.MysqlConfValue{"innodb_max_dirty_pages_pct_lwm": ""}},
 		{"io capacity with a suffix", map[string]v1beta1.MysqlConfValue{"innodb_io_capacity": "2K"}},
 		{"io capacity negative", map[string]v1beta1.MysqlConfValue{"innodb_io_capacity": "-1"}},
+		// ParseFloat accepts these spellings; they would render as SQL
+		// that is not a numeric literal.
+		{"pct NaN", map[string]v1beta1.MysqlConfValue{"innodb_max_dirty_pages_pct": "NaN"}},
+		{"pct Inf", map[string]v1beta1.MysqlConfValue{"innodb_max_dirty_pages_pct": "Inf"}},
+		{"lwm -Infinity", map[string]v1beta1.MysqlConfValue{"innodb_max_dirty_pages_pct_lwm": "-Infinity"}},
+		{"lwm +inf", map[string]v1beta1.MysqlConfValue{"loose-innodb_max_dirty_pages_pct_lwm": "+inf"}},
+		// Outside the range MySQL takes.
+		{"pct negative", map[string]v1beta1.MysqlConfValue{"innodb_max_dirty_pages_pct": "-1"}},
+		{"pct 100", map[string]v1beta1.MysqlConfValue{"innodb_max_dirty_pages_pct": "100"}},
+		{"lwm above 99.999", map[string]v1beta1.MysqlConfValue{"innodb_max_dirty_pages_pct_lwm": "99.9995"}},
+		{"io capacity under 100", map[string]v1beta1.MysqlConfValue{"innodb_io_capacity": "99"}},
+		{"io capacity 0", map[string]v1beta1.MysqlConfValue{"innodb_io_capacity": "0"}},
 	} {
 		t.Run("unparsable: "+tc.name, func(t *testing.T) {
 			if got, err := configuredDirtyPageSettings(preflushConfigGroup(tc.group, nil), "dc1"); err == nil {

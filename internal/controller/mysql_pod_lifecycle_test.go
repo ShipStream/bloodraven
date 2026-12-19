@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -456,24 +457,36 @@ func TestPodLifecycleForgetsDeletedPods(t *testing.T) {
 	}
 }
 
-// The pods of a group that is gone or being deleted are not counted: the
-// group's series went with its topology manager, and would come back for
-// good.
+// The pods whose series no topology manager owns are not counted: their
+// series went with the manager, and would come back for good. That is a
+// group that is gone or being deleted, a site removed from spec.sites,
+// and a pod of an earlier incarnation of the group.
 func TestPodLifecycleSkipsPodsOfAGoneGroup(t *testing.T) {
+	group := func(ns string, sites ...string) *v1beta1.MysqlFailoverGroup {
+		fg := &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: ns, UID: "uid-current"}}
+		for _, s := range sites {
+			fg.Spec.Sites = append(fg.Spec.Sites, v1beta1.SiteSpec{Name: s})
+		}
+		return fg
+	}
 	for _, tc := range []struct {
-		name  string
-		group func(ns string) *v1beta1.MysqlFailoverGroup
-		want  float64
+		name     string
+		group    func(ns string) *v1beta1.MysqlFailoverGroup
+		podGroup string // the pod's FailoverGroupUIDLabel, if any
+		want     float64
 	}{
-		{"group exists", func(ns string) *v1beta1.MysqlFailoverGroup {
-			return &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: ns}}
-		}, 1},
-		{"group being deleted", func(ns string) *v1beta1.MysqlFailoverGroup {
-			return &v1beta1.MysqlFailoverGroup{ObjectMeta: metav1.ObjectMeta{
-				Name: "orders", Namespace: ns, DeletionTimestamp: ptr.To(metav1.NewTime(ploT0)), Finalizers: []string{"keep"},
-			}}
-		}, 0},
-		{"group gone", func(string) *v1beta1.MysqlFailoverGroup { return nil }, 0},
+		{name: "group exists", want: 1, group: func(ns string) *v1beta1.MysqlFailoverGroup { return group(ns, "iad", "pdx") }},
+		{name: "the pod's group UID matches", podGroup: "uid-current", want: 1,
+			group: func(ns string) *v1beta1.MysqlFailoverGroup { return group(ns, "iad", "pdx") }},
+		{name: "group being deleted", want: 0, group: func(ns string) *v1beta1.MysqlFailoverGroup {
+			fg := group(ns, "iad", "pdx")
+			fg.DeletionTimestamp, fg.Finalizers = ptr.To(metav1.NewTime(ploT0)), []string{"keep"}
+			return fg
+		}},
+		{name: "group gone", want: 0, group: func(string) *v1beta1.MysqlFailoverGroup { return nil }},
+		{name: "site removed from the spec", want: 0, group: func(ns string) *v1beta1.MysqlFailoverGroup { return group(ns, "pdx") }},
+		{name: "pod of an earlier incarnation", podGroup: "uid-earlier", want: 0,
+			group: func(ns string) *v1beta1.MysqlFailoverGroup { return group(ns, "iad", "pdx") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, _, ns := ploObserver(t)
@@ -483,10 +496,160 @@ func TestPodLifecycleSkipsPodsOfAGoneGroup(t *testing.T) {
 			}
 			o.groups = b.Build()
 			running := ploPod(ns)
+			if tc.podGroup != "" {
+				running.Labels[v1beta1.FailoverGroupUIDLabel] = tc.podGroup
+			}
 			o.OnUpdate(running, ploTerminated(ploDeleting(running, 60), 137, "Error", ploT0.Add(60*time.Second)))
 			if v := ploShutdowns(ns, metrics.ShutdownTriggerPodDeleted, metrics.ShutdownOutcomeGraceExpired); v != tc.want {
 				t.Fatalf("grace_expired = %v, want %v", v, tc.want)
 			}
+			// The final delete of a running pod (outcome unknown) follows
+			// the same rule.
+			other := ploPod(ns)
+			other.UID = "other-" + other.UID
+			other.Labels = running.Labels
+			o.OnDelete(other)
+			if v := ploShutdowns(ns, metrics.ShutdownTriggerPodDeleted, metrics.ShutdownOutcomeUnknown); v != tc.want {
+				t.Fatalf("unknown = %v, want %v", v, tc.want)
+			}
 		})
+	}
+}
+
+// V11: the kubelet's final delete has grace 0 and moves the deadline to
+// that request. A SIGKILL first seen on that object is killed, not
+// grace_expired: the grace the container had is no longer shown.
+func TestPodLifecycleSIGKILLSeenOnlyOnTheFinalDeleteIsKilled(t *testing.T) {
+	o, _, ns := ploObserver(t)
+	final := ploDeleting(ploPod(ns), 0)
+	o.OnDelete(ploTerminated(final, 137, "Error", ploT0.Add(-time.Second)))
+	if v := ploShutdowns(ns, metrics.ShutdownTriggerPodDeleted, metrics.ShutdownOutcomeKilled); v != 1 {
+		t.Fatalf("killed = %v, want 1", v)
+	}
+	if v := ploShutdowns(ns, metrics.ShutdownTriggerPodDeleted, metrics.ShutdownOutcomeGraceExpired); v != 0 {
+		t.Fatalf("grace_expired = %v, want 0", v)
+	}
+}
+
+// V10: a replica that becomes leader counts only what it observes while
+// elected. A pod Ready before its election that flaps (a sidecar restart)
+// is not a start-to-ready observation from an hours-old StartedAt, and a
+// container that had ended before is not counted again at the pod's
+// delete.
+func TestPodLifecycleNewLeaderCountsOnlyWhatItObserves(t *testing.T) {
+	setReady := func(p *corev1.Pod, status corev1.ConditionStatus, at time.Time) *corev1.Pod {
+		q := p.DeepCopy()
+		q.Status.Conditions[0] = corev1.PodCondition{Type: corev1.PodReady, Status: status, LastTransitionTime: metav1.NewTime(at)}
+		return q
+	}
+	newObserver := func(t *testing.T) (*MySQLPodLifecycleObserver, chan struct{}, string) {
+		t.Helper()
+		_, _, ns := ploObserver(t)
+		elected := make(chan struct{})
+		return NewMySQLPodLifecycleObserver(elected, slog.New(slog.NewJSONHandler(&ploLogs{}, nil))), elected, ns
+	}
+	t.Run("a Ready pod that flaps after the election", func(t *testing.T) {
+		o, elected, ns := newObserver(t)
+		ready := ploPod(ns) // Ready an hour ago, mysql started two hours ago
+		o.OnAdd(ready)
+		close(elected)
+		flapped := setReady(ready, corev1.ConditionFalse, ploT0)
+		o.OnUpdate(ready, flapped)
+		o.OnUpdate(flapped, setReady(flapped, corev1.ConditionTrue, ploT0.Add(time.Minute)))
+		if n, _ := ploHistogram(t, metrics.MySQLStartToReadySeconds, ns); n != 0 {
+			t.Fatalf("start to ready observed %d times for a pod Ready before the election", n)
+		}
+	})
+	t.Run("a pod that became Ready before the election", func(t *testing.T) {
+		o, elected, ns := newObserver(t)
+		notReady := setReady(ploPod(ns), corev1.ConditionFalse, ploT0.Add(-2*time.Hour))
+		o.OnAdd(notReady)
+		ready := setReady(notReady, corev1.ConditionTrue, ploT0.Add(-time.Hour))
+		o.OnUpdate(notReady, ready) // before the election
+		close(elected)
+		flapped := setReady(ready, corev1.ConditionFalse, ploT0)
+		o.OnUpdate(ready, flapped)
+		o.OnUpdate(flapped, setReady(flapped, corev1.ConditionTrue, ploT0.Add(time.Minute)))
+		if n, _ := ploHistogram(t, metrics.MySQLStartToReadySeconds, ns); n != 0 {
+			t.Fatalf("start to ready observed %d times", n)
+		}
+	})
+	t.Run("a container that ended before the election", func(t *testing.T) {
+		o, elected, ns := newObserver(t)
+		done := ploTerminated(ploDeleting(ploPod(ns), 60), 137, "Error", ploT0.Add(60*time.Second))
+		o.OnAdd(done)
+		close(elected)
+		o.OnDelete(done)
+		for _, outcome := range []string{metrics.ShutdownOutcomeGraceExpired, metrics.ShutdownOutcomeKilled, metrics.ShutdownOutcomeUnknown} {
+			if v := ploShutdowns(ns, metrics.ShutdownTriggerPodDeleted, outcome); v != 0 {
+				t.Fatalf("%s = %v, want a shutdown from before the election not counted", outcome, v)
+			}
+		}
+	})
+	t.Run("a container restart before the election", func(t *testing.T) {
+		o, elected, ns := newObserver(t)
+		running := ploPod(ns)
+		o.OnAdd(running)
+		ended := ploTerminated(running, 1, "Error", ploT0)
+		o.OnUpdate(running, ended) // before the election
+		close(elected)
+		restarted := ended.DeepCopy()
+		cs := mysqlContainerStatusOf(restarted)
+		cs.LastTerminationState = corev1.ContainerState{Terminated: ended.Status.ContainerStatuses[0].State.Terminated.DeepCopy()}
+		cs.RestartCount = 1
+		cs.ContainerID = "containerd://m2"
+		cs.State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(ploT0.Add(time.Second))}}
+		o.OnUpdate(ended, restarted)
+		if v := ploShutdowns(ns, metrics.ShutdownTriggerContainerRestart, metrics.ShutdownOutcomeError); v != 0 {
+			t.Fatalf("error container_restart = %v, want the restart before the election not counted", v)
+		}
+	})
+	t.Run("a transition after the election still counts", func(t *testing.T) {
+		o, elected, ns := newObserver(t)
+		notReady := setReady(ploPod(ns), corev1.ConditionFalse, ploT0)
+		mysqlContainerStatusOf(notReady).State.Running.StartedAt = metav1.NewTime(ploT0)
+		o.OnAdd(notReady)
+		close(elected)
+		o.OnUpdate(notReady, setReady(notReady, corev1.ConditionTrue, ploT0.Add(40*time.Second)))
+		if n, sum := ploHistogram(t, metrics.MySQLStartToReadySeconds, ns); n != 1 || sum != 40 {
+			t.Fatalf("start to ready count %d sum %v, want 1 and 40", n, sum)
+		}
+		running := ploPod(ns)
+		o.OnUpdate(running, ploTerminated(ploDeleting(running, 60), 0, "Completed", ploT0.Add(5*time.Second)))
+		if v := ploShutdowns(ns, metrics.ShutdownTriggerPodDeleted, metrics.ShutdownOutcomeClean); v != 1 {
+			t.Fatalf("clean = %v, want 1", v)
+		}
+	})
+}
+
+// V10: the per-pod history is bounded, however often a container
+// restarts in place.
+func TestPodLifecycleHistoryIsBounded(t *testing.T) {
+	o, _, ns := ploObserver(t)
+	prev := ploPod(ns)
+	for i := 1; i <= 50; i++ {
+		next := prev.DeepCopy()
+		cs := mysqlContainerStatusOf(next)
+		cs.LastTerminationState = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+			ExitCode: 1, Reason: "Error", ContainerID: cs.ContainerID, FinishedAt: metav1.NewTime(ploT0.Add(time.Duration(i) * time.Minute)),
+		}}
+		cs.RestartCount = int32(i)
+		cs.ContainerID = "containerd://m" + strconv.Itoa(i+1)
+		o.OnUpdate(prev, next)
+		prev = next
+	}
+	if v := ploShutdowns(ns, metrics.ShutdownTriggerContainerRestart, metrics.ShutdownOutcomeError); v != 50 {
+		t.Fatalf("error container_restart = %v, want 50", v)
+	}
+	o.mu.Lock()
+	n := len(o.seen[prev.UID].shutdowns)
+	o.mu.Unlock()
+	if n > maxSeenShutdowns {
+		t.Fatalf("remembered %d shutdowns, want at most %d", n, maxSeenShutdowns)
+	}
+	// A resync of the newest state counts nothing more.
+	o.OnUpdate(prev, prev.DeepCopy())
+	if v := ploShutdowns(ns, metrics.ShutdownTriggerContainerRestart, metrics.ShutdownOutcomeError); v != 50 {
+		t.Fatalf("error container_restart after a resync = %v, want 50", v)
 	}
 }
