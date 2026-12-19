@@ -107,9 +107,11 @@ const (
 	plannedWriteConflictRetries = 3
 
 	// Requeue intervals.
-	plannedRequeueNext    = 200 * time.Millisecond // a durable transition; the next step is due now
-	plannedRequeuePoll    = 1 * time.Second        // waiting, polling, conflict
-	plannedRequeueBackoff = 2 * time.Second        // manager absent, unknown write, transient facade error
+	plannedRequeueNext     = 50 * time.Millisecond  // a durable transition; the next step is due now
+	plannedRequeueFastPoll = 100 * time.Millisecond // active write-pause polling (drain, lag catch-up)
+	plannedFastPollWindow  = 2 * time.Second        // switch from fast poll to 1s poll after this elapsed time
+	plannedRequeuePoll     = 1 * time.Second        // waiting, polling, conflict
+	plannedRequeueBackoff  = 2 * time.Second        // manager absent, unknown write, transient facade error
 )
 
 // Engine yield points (§15.1). Production leaves SimHooks.Yield nil.
@@ -2226,7 +2228,10 @@ func (e *PlannedFailoverEngine) drainingStep(ctx context.Context, fg *v1beta1.My
 	elapsed := e.clk.Now().Sub(start)
 	budget := elapsed >= plannedSettings(pf).DrainTimeout.Duration
 	if !(err == nil && remaining == 0) && !budget {
-		return plannedRequeuePoll, nil
+		if err != nil {
+			return plannedRequeuePoll, nil
+		}
+		return plannedActiveWaitRequeue(elapsed), nil
 	}
 	now := metav1.NewTime(e.clk.Now())
 	msg := fmt.Sprintf("source %q drained cleanly in %s", pf.SourceSite, truncateDur(elapsed))
@@ -2345,7 +2350,21 @@ func (e *PlannedFailoverEngine) lagStep(ctx context.Context, fg *v1beta1.MysqlFa
 		observe(d == plannedRequeueNext && err == nil)
 		return d, err
 	}
-	return plannedRequeuePoll, nil
+	if !probe.SourceReachable || !probe.TargetReachable {
+		return plannedRequeuePoll, nil
+	}
+	return plannedActiveWaitRequeue(elapsed), nil
+}
+
+// plannedActiveWaitRequeue polls faster during the first plannedFastPollWindow
+// of an active write-pause wait (Draining and WaitingForLag) so short drains
+// and millisecond replication catch-ups finish in ~100ms instead of sleeping a
+// full second, then falls back to plannedRequeuePoll for longer waits.
+func plannedActiveWaitRequeue(elapsed time.Duration) time.Duration {
+	if elapsed < plannedFastPollWindow {
+		return plannedRequeueFastPoll
+	}
+	return plannedRequeuePoll
 }
 
 // lossCheck probes the target against the fenced set and applies what the

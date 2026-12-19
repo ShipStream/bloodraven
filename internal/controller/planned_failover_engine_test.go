@@ -212,7 +212,7 @@ func TestPlannedFailoverEngine_Table(t *testing.T) {
 				}}},
 		{name: "draining/idle", phase: v1beta1.PlannedFailoverPhaseDraining, steps: 1,
 			want: pfExpect{phase: v1beta1.PlannedFailoverPhaseWaitingForLag, held: "run-1"}},
-		{name: "draining/busy until the drain timeout", phase: v1beta1.PlannedFailoverPhaseDraining, until: v1beta1.PlannedFailoverPhaseWaitingForLag, steps: 8,
+		{name: "draining/busy until the drain timeout", phase: v1beta1.PlannedFailoverPhaseDraining, until: v1beta1.PlannedFailoverPhaseWaitingForLag, steps: 30,
 			setup: func(h *pfEngineHarness) { h.topo.kill = func(PlannedRunRef) (int32, error) { return 3, nil } },
 			want: pfExpect{phase: v1beta1.PlannedFailoverPhaseWaitingForLag, held: "run-1",
 				check: func(t *testing.T, h *pfEngineHarness) {
