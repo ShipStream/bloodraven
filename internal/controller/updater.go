@@ -1227,6 +1227,9 @@ type primaryWatch struct {
 	// confirmation (awaitWritable).
 	suspect   bool
 	confirmed chan struct{}
+	// confirmedProbeStart is when the latest probe that found the primary
+	// writable was sent (confirmWritable).
+	confirmedProbeStart time.Time
 }
 
 // watchClockProvider is an optional interface implemented by test/DST clocks
@@ -1272,6 +1275,7 @@ func (w *primaryWatch) lostErr() error {
 // ends first. The probe is abandoned when the window closes, even if the
 // driver has not returned yet.
 func (w *primaryWatch) check(ctx context.Context) error {
+	start := w.clock.Now()
 	left := w.remaining()
 	if left <= 0 {
 		return w.lostErr()
@@ -1305,6 +1309,9 @@ func (w *primaryWatch) check(ctx context.Context) error {
 		// the window it confirms.
 		w.writableAt, w.last = w.clock.Now(), "writable"
 		w.suspect = false
+		if start.After(w.confirmedProbeStart) {
+			w.confirmedProbeStart = start
+		}
 		close(w.confirmed)
 		w.confirmed = make(chan struct{})
 	case a.err == nil:
@@ -1333,6 +1340,38 @@ func (w *primaryWatch) awaitWritable(ctx context.Context) error {
 		suspect, confirmed := w.suspect, w.confirmed
 		w.mu.Unlock()
 		if !suspect {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-confirmed:
+		}
+	}
+}
+
+// confirmWritable returns once a probe sent at or after the call found the
+// primary writable: the one it sends at once or, when that one fails or
+// finds it read-only, a later one of the watch's. It returns ctx's error
+// if ctx ends first (whileWatching cancels it when the loss window
+// closes), and errActivePrimaryLost when the window has already closed.
+// It does not move the loss window. A nil watch returns nil.
+func (w *primaryWatch) confirmWritable(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	since := w.clock.Now()
+	if err := w.check(ctx); err != nil {
+		return err
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		w.mu.Lock()
+		done, confirmed := !w.confirmedProbeStart.Before(since), w.confirmed
+		w.mu.Unlock()
+		if done {
 			return nil
 		}
 		select {

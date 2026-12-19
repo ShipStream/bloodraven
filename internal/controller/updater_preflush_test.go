@@ -387,6 +387,19 @@ func TestPreflushSite_StopRules(t *testing.T) {
 		}
 		return out
 	}
+	// stallThenDrain is dirtyMiB that neither falls nor flushes for
+	// stall seconds, then falls 156 MiB a second while 10000 pages a
+	// second are flushed.
+	stallThenDrain := func(dirtyMiB uint64, stall int) []mysql.BufferPoolFlushStatus {
+		var out []mysql.BufferPoolFlushStatus
+		for range stall {
+			out = append(out, preflushDirty(dirtyMiB, 0))
+		}
+		for i := 1; uint64(i)*156 < dirtyMiB; i++ {
+			out = append(out, preflushDirty(dirtyMiB-uint64(i)*156, uint64(i)*10000))
+		}
+		return append(out, preflushDirty(10, 200000))
+	}
 	var projected []mysql.BufferPoolFlushStatus
 	for i := range 20 {
 		// 1 GiB dirty, about 1 MiB less each second while 10000 pages
@@ -403,7 +416,12 @@ func TestPreflushSite_StopRules(t *testing.T) {
 		{name: "under the floor", statuses: []mysql.BufferPoolFlushStatus{preflushDirty(200, 0), preflushDirty(150, 3200), preflushDirty(60, 9000)},
 			want: PreflushClean, took: 2 * time.Second},
 		{name: "projected clean", statuses: projected, want: PreflushClean, took: 5 * time.Second},
-		{name: "no progress at all is a plateau", statuses: []mysql.BufferPoolFlushStatus{preflushDirty(200, 0)}, want: PreflushPlateau, took: 20 * time.Second},
+		// Stalled storage: nothing flushed, nothing fell. Not a plateau
+		// (no page was written again); it waits out the budget.
+		{name: "a stalled flush runs to the budget", statuses: []mysql.BufferPoolFlushStatus{preflushDirty(200, 0)}, want: PreflushTimeout, took: 120 * time.Second},
+		// Storage stalls for 30 s, then drains at 156 MiB/s: the drain
+		// after the stall ends it clean, not a plateau at 20 s.
+		{name: "a stall that resumes drains clean", statuses: stallThenDrain(2048, 30), want: PreflushClean, took: 34 * time.Second},
 		{name: "flat dirty while the cleaners flush is a plateau", statuses: flatFlushing(2048, 40), want: PreflushPlateau, took: 20 * time.Second},
 		{name: "a small decline while pages are written again is a plateau", statuses: redirtied(2048, 40), want: PreflushPlateau, took: 20 * time.Second},
 		// 100 GiB draining at 125 MiB/s (about 8000 pages/s, the measured
@@ -1220,4 +1238,81 @@ func TestPreflushObservedAfterTheManagerStoppedIsDropped(t *testing.T) {
 	if metrics.OrderedUpdatePreflushDurationSeconds.DeleteLabelValues(tm.cfg.Namespace, tm.cfg.Name) {
 		t.Fatal("a pre-flush observed after the manager stopped created its duration series again")
 	}
+}
+
+// preflushProbedPrimary is a primary that answers every probe with
+// readOnly and records each probe in rec.
+type preflushProbedPrimary struct {
+	*testutil.FakeMySQL
+	rec      *preflushRecorder
+	readOnly bool
+}
+
+func (p *preflushProbedPrimary) CheckReadOnly(context.Context) (bool, error) {
+	p.rec.add("primary:probe")
+	return p.readOnly, nil
+}
+
+// R1: the Deployment write rests on a probe sent after the pre-flush, not
+// on the watch's state: here the watch's own cadence never probes (an
+// hour), so only the update's probe can confirm the primary.
+func TestApplyWatchingPrimaryPreflushed_ConfirmsThePrimaryAfterThePreflush(t *testing.T) {
+	run := func(t *testing.T, readOnly bool, window time.Duration) (error, *preflushRecorder) {
+		t.Helper()
+		rec := &preflushRecorder{}
+		primary := &preflushProbedPrimary{FakeMySQL: &testutil.FakeMySQL{}, rec: rec, readOnly: readOnly}
+		u := NewUpdateController(NewFailoverController(testutil.TestLogger()), testutil.TestLogger())
+		u.tickInterval = time.Hour
+		u.primaryLossWindow = window
+		u.preflushPollInterval = time.Millisecond
+		watch := u.newPrimaryWatch(primary)
+		// A pool under the floor: the pre-flush ends clean at once.
+		chk := newPreflushChecker("dc2", rec, preflushReplica(), preflushDirty(10, 0))
+		target, _ := preflushTarget("dc2", chk, rec)
+		err := u.applyWatchingPrimaryPreflushed(context.Background(), target, watch, nil, func(context.Context, string) error {
+			rec.add("apply")
+			return nil
+		})
+		return err, rec
+	}
+	t.Run("a writable primary is probed after the pre-flush, then written", func(t *testing.T) {
+		err, rec := run(t, false, 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The pre-flush's last statement is its status read (a pool under
+		// the floor is not changed, so there is nothing to restore).
+		read := rec.index("dc2:status", 0)
+		probe := rec.index("primary:probe", max(read, 0))
+		apply := rec.index("apply", 0)
+		if read < 0 || probe < 0 || apply < probe {
+			t.Fatalf("events = %v, want a probe of the primary after the pre-flush and before the write", rec.list())
+		}
+	})
+	t.Run("a primary read-only since the update began is never written under", func(t *testing.T) {
+		err, rec := run(t, true, 200*time.Millisecond)
+		if !errors.Is(err, errActivePrimaryLost) {
+			t.Fatalf("err = %v, want errActivePrimaryLost", err)
+		}
+		if rec.has("apply") {
+			t.Fatalf("events = %v, want no write while the primary answered read_only=ON", rec.list())
+		}
+	})
+	t.Run("not wired: no extra probe", func(t *testing.T) {
+		rec := &preflushRecorder{}
+		primary := &preflushProbedPrimary{FakeMySQL: &testutil.FakeMySQL{}, rec: rec}
+		u := NewUpdateController(NewFailoverController(testutil.TestLogger()), testutil.TestLogger())
+		u.tickInterval = time.Hour
+		watch := u.newPrimaryWatch(primary)
+		target := UpdateTarget{Name: "dc2", Drifted: true}
+		if err := u.applyWatchingPrimaryPreflushed(context.Background(), target, watch, nil, func(context.Context, string) error {
+			rec.add("apply")
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if rec.has("primary:probe") || !rec.has("apply") {
+			t.Fatalf("events = %v, want the write without a probe when no pre-flush is wired", rec.list())
+		}
+	})
 }

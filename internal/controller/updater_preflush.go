@@ -161,18 +161,20 @@ func pagesPerSecond(from, to preflushSample) (float64, bool) {
 
 // preflushPlateaued reports whether the dirty pages settled between from
 // and to: they fell by less than preflushPlateauDrop while the pages
-// flushed were at least preflushRedirtyFactor times the pages they fell
-// by. That is a follower whose replication writes pages again as fast as
-// the cleaners flush them, or a server that neither shrinks nor flushes.
-// A drain at whatever rate the storage allows flushes about what it
-// removes, so it is not a plateau: it runs on until the clean projection
-// or the budget ends it. A flush counter that went back (mysqld restarted)
-// says nothing, and is not a plateau either.
+// flushed, at least one, were at least preflushRedirtyFactor times the
+// pages they fell by. That is a follower whose replication writes pages
+// again as fast as the cleaners flush them. A drain at whatever rate the
+// storage allows flushes about what it removes, so it is not a plateau: it
+// runs on until the clean projection or the budget ends it. Nor is a
+// server whose cleaners flushed nothing (storage stalled): the pages it
+// holds are still to be written, so it waits for the storage until the
+// budget ends it as timeout. A flush counter that went back (mysqld
+// restarted) says nothing, and is not a plateau either.
 func preflushPlateaued(from, to preflushSample, pageSize float64) bool {
 	if float64(to.dirtyBytes) <= float64(from.dirtyBytes)*(1-preflushPlateauDrop) {
 		return false
 	}
-	if to.pagesFlushed < from.pagesFlushed {
+	if to.pagesFlushed <= from.pagesFlushed {
 		return false
 	}
 	dropPages := max(float64(from.dirtyBytes)-float64(to.dirtyBytes), 0) / pageSize
@@ -466,7 +468,13 @@ func (e *preflushRecheckError) Unwrap() error { return e.Err }
 //   - recheck, when set, runs again what the update checked before the
 //     pre-flush (the pods of the sites on the new template, and for a
 //     follower that it is a fenced direct replica). Its refusal is
-//     returned as a *preflushRecheckError and nothing is written.
+//     returned as a *preflushRecheckError and nothing is written;
+//   - last, when the pre-flush is wired (target.PreflushRestore), a probe
+//     sent after all of that must find the primary writable
+//     (primaryWatch.confirmWritable): the update sends one at once and,
+//     if it does not, waits for one of the watch's that does, within the
+//     same loss window. So the write never rests on a confirmation older
+//     than the pre-flush, however quickly it ended.
 func (u *UpdateController) applyWatchingPrimaryPreflushed(ctx context.Context, target UpdateTarget, watch *primaryWatch,
 	recheck func(context.Context) error, applyUpdate func(context.Context, string) error) error {
 	err := u.whileWatching(ctx, watch, func(c context.Context) error {
@@ -486,6 +494,11 @@ func (u *UpdateController) applyWatchingPrimaryPreflushed(ctx context.Context, t
 			}
 			// The recheck's probes take time too.
 			if err := watch.awaitWritable(c); err != nil {
+				return err
+			}
+		}
+		if target.PreflushRestore != nil {
+			if err := watch.confirmWritable(c); err != nil {
 				return err
 			}
 		}
