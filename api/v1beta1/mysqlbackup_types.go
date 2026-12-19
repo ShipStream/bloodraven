@@ -319,16 +319,19 @@ type BackupArtifactStorage struct {
 
 	// Location is the artifact location the producing Job wrote, e.g.
 	// "s3://bucket/prefix/ns_namespace/backup-name/",
-	// "gs://bucket/prefix/ns_namespace/backup-name/" or
+	// "gs://bucket/prefix/ns_namespace/backup-name/",
+	// "azblob://account/container/prefix/ns_namespace/backup-name/" or
 	// "/backups/subpath/ns_namespace/backup-name" ("prefix/backup-name" for a
-	// backup created before the namespace directory).
+	// backup created before the namespace directory). An Azure Blob location
+	// names the storage account.
 	// +optional
 	Location string `json:"location,omitempty"`
-	// Bucket is the S3 or GCS bucket the artifact was written to.
+	// Bucket is the S3 or GCS bucket, or the Azure Blob container, the
+	// artifact was written to.
 	// +optional
 	Bucket string `json:"bucket,omitempty"`
-	// EndpointURL is the S3 or GCS endpoint override in effect for the
-	// producing Job, empty for the provider's default endpoint.
+	// EndpointURL is the S3, GCS or Azure Blob endpoint override in effect
+	// for the producing Job, empty for the provider's default endpoint.
 	// +optional
 	EndpointURL string `json:"endpointURL,omitempty"`
 	// Region is the S3 region in effect for the producing Job.

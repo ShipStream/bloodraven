@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
-	"github.com/shipstream/bloodraven/internal/backupmeta"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -28,7 +27,7 @@ func validateVerificationBackupRef(ref *v1beta1.VerificationBackupRef) error {
 	if ref == nil || ref.Name == "" || ref.UID == "" || ref.ArtifactStorage == nil || ref.ArtifactStorage.Location == "" {
 		return fmt.Errorf("verification source requires a pinned name, UID and artifact location")
 	}
-	if t := ref.ArtifactStorage.Type; t != v1beta1.BackupStorageS3 && t != v1beta1.BackupStoragePVC && t != v1beta1.BackupStorageGCS {
+	if t := ref.ArtifactStorage.Type; t != v1beta1.BackupStorageS3 && t != v1beta1.BackupStoragePVC && !nativeObjectStore(t) {
 		return fmt.Errorf("verification source has unknown storage type %q", t)
 	}
 	return nil
@@ -107,9 +106,13 @@ func verificationJobReadsBackup(job *batchv1.Job, ref *v1beta1.VerificationBacku
 			prefix := strings.TrimSuffix(strings.TrimPrefix(storage.Location, backupPVCMountPath+"/"), "/")
 			return env["BLOODRAVEN_SOURCE_PREFIX"] == prefix
 		case v1beta1.BackupStorageGCS:
-			bucket, key, ok := backupmeta.SplitGCSLocation(storage.Location)
-			return ok && bucket == storage.Bucket && env["BLOODRAVEN_SOURCE_PREFIX"] == strings.Trim(key, "/") &&
+			_, key, err := objectArtifactLocation(storage)
+			return err == nil && env["BLOODRAVEN_SOURCE_PREFIX"] == strings.Trim(key, "/") &&
 				env["BLOODRAVEN_GCS_BUCKET"] == storage.Bucket && env["BLOODRAVEN_GCS_ENDPOINT_URL"] == storage.EndpointURL
+		case v1beta1.BackupStorageAzureBlob:
+			account, key, err := objectArtifactLocation(storage)
+			return err == nil && env["BLOODRAVEN_SOURCE_PREFIX"] == strings.Trim(key, "/") && env["BLOODRAVEN_AZURE_ACCOUNT"] == account &&
+				env["BLOODRAVEN_AZURE_CONTAINER"] == storage.Bucket && env["BLOODRAVEN_AZURE_ENDPOINT_URL"] == storage.EndpointURL
 		}
 	}
 	for _, container := range job.Spec.Template.Spec.Containers {

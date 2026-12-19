@@ -104,6 +104,8 @@ check objectstore-client 'internal/sidecar/gcs_client.go' true false false true 
 check objectstore-store 'internal/sidecar/binlog_gcs_store.go' true false false true false false false true
 check objectstore-conformance 'internal/sidecar/objectstore_conformance_test.go' true false false true false false false true
 check objectstore-upload 'cmd/bloodraven/encrypt_upload.go' true false false true false false false true
-check objectstore-controller 'internal/controller/gcs_storage.go' true false false false false false false false
+check objectstore-azure 'internal/sidecar/binlog_azure_store.go' true false false true false false false true
+check objectstore-cmd-test 'cmd/bloodraven/objectstore_native_test.go' true false false true false false false true
+check objectstore-controller 'internal/controller/objectstore_access.go' true false false false false false false false
 
 printf 'Passed %s classifier cases.\n' "$cases"

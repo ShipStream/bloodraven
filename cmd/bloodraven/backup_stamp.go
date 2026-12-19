@@ -65,13 +65,13 @@ import (
 // Env:
 //
 //	BLOODRAVEN_BACKUP_STAMP            the stamp template pinned in the Job (JSON, no clock, no createdAt)
-//	BLOODRAVEN_STORAGE_TYPE            S3, PVC or GCS (the final destination)
-//	BLOODRAVEN_OUTPUT_URL              the dump location (S3 or GCS key prefix, or the absolute PVC path)
+//	BLOODRAVEN_STORAGE_TYPE            S3, PVC, GCS or AzureBlob (the final destination)
+//	BLOODRAVEN_OUTPUT_URL              the dump location (S3, GCS or Azure Blob key prefix, or the absolute PVC path)
 //	BLOODRAVEN_BACKUP_PASSPHRASE_FILE  set when the dump is encrypted
 //	BLOODRAVEN_MYSQL_HOST, BLOODRAVEN_MYSQL_CREDS_DIR, BLOODRAVEN_TLS, BLOODRAVEN_TLS_CA_FILE
 //	                                   the dumped server (start only)
 //	BLOODRAVEN_STAMP_TOOL_DIR          where to install this binary (start only, plaintext Jobs)
-//	plus the S3/PVC/GCS storage env storageConfigFromEnv reads.
+//	plus the S3/PVC/GCS/Azure Blob storage env storageConfigFromEnv reads.
 const (
 	backupStampTemplateEnv = "BLOODRAVEN_BACKUP_STAMP"
 	backupStampToolDirEnv  = "BLOODRAVEN_STAMP_TOOL_DIR"

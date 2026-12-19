@@ -55,16 +55,16 @@ func resolveActivePITRProfile(fg *v1beta1.MysqlFailoverGroup) (*v1beta1.BackupPr
 	}
 	name := fg.Spec.Backup.PITR.ProfileName
 	if name == "" {
-		return nil, pitrarchive.Destination{}, "spec.backup.pitr.profileName is empty; set it to an existing S3, PVC or GCS profile"
+		return nil, pitrarchive.Destination{}, "spec.backup.pitr.profileName is empty; set it to an existing S3, PVC, GCS or Azure Blob profile"
 	}
 	profile := findProfile(fg, name)
 	if profile == nil {
-		return nil, pitrarchive.Destination{}, fmt.Sprintf("spec.backup.pitr.profileName %q names no entry in spec.backup.profiles; set it to an existing S3, PVC or GCS profile", name)
+		return nil, pitrarchive.Destination{}, fmt.Sprintf("spec.backup.pitr.profileName %q names no entry in spec.backup.profiles; set it to an existing S3, PVC, GCS or Azure Blob profile", name)
 	}
 	switch profile.Storage.Type {
-	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC, v1beta1.BackupStorageGCS:
+	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC, v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
 	default:
-		return nil, pitrarchive.Destination{}, fmt.Sprintf("profile %q (spec.backup.pitr.profileName) has storage type %q; PITR archives only to S3, PVC or GCS storage", name, profile.Storage.Type)
+		return nil, pitrarchive.Destination{}, fmt.Sprintf("profile %q (spec.backup.pitr.profileName) has storage type %q; PITR archives only to S3, PVC, GCS or Azure Blob storage", name, profile.Storage.Type)
 	}
 	dest, err := pitrprofile.DestinationFor(fg, profile)
 	if err != nil {
@@ -100,13 +100,14 @@ func pitrProfileRender(fg *v1beta1.MysqlFailoverGroup, profile *v1beta1.BackupPr
 		if pvc := profile.Storage.PVC; pvc != nil {
 			in.SubPath = pvc.SubPath
 		}
-	case pitrarchive.DestinationGCS:
+	case pitrarchive.DestinationGCS, pitrarchive.DestinationAzureBlob:
+		// The Azure storage account is part of the destination.
 		in.Bucket = dest.Bucket
-		if g := profile.Storage.GCS; g != nil {
-			in.EndpointURL = g.EndpointURL
-			in.CredentialsSecret = g.CredentialsSecretName
-			if g.CredentialsSecretName == "" {
-				in.ServiceAccountName = g.ServiceAccountName
+		if a, _, err := objectAccessForProfile(profile); err == nil {
+			in.EndpointURL = a.EndpointURL
+			in.CredentialsSecret = a.CredentialsSecret
+			if a.workloadIdentity() {
+				in.ServiceAccountName = a.ServiceAccountName
 			}
 		}
 	}

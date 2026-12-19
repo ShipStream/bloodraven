@@ -13,7 +13,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
-	"github.com/shipstream/bloodraven/internal/backupmeta"
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
 	"github.com/shipstream/bloodraven/internal/pitrplan"
 )
@@ -252,21 +251,22 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 	// read-only so mysqlsh util.loadDump() can read the on-disk dump.
 	awsCredsSecret := ""
 	var (
-		gcsSource *gcsAccess
-		identity  podIdentity
+		objectSource *objectAccess
+		objectPrefix string
+		identity     podIdentity
 	)
 	switch storage.Type {
-	case v1beta1.BackupStorageGCS:
-		// mysqlsh cannot read GCS: the dump is downloaded to staging by
-		// the decrypt-download step below, in plaintext mode unless the
-		// backup is encrypted.
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		// mysqlsh cannot read these stores: the dump is downloaded to
+		// staging by the decrypt-download step below, in plaintext mode
+		// unless the backup is encrypted.
 		profile := in.Profile
-		access, err := gcsAccessForArtifact(storage, &profile)
+		access, key, err := objectAccessForArtifact(storage, &profile)
 		if err != nil {
 			return nil, fmt.Errorf("verification job: backup %q: %w", backup.Name, err)
 		}
-		gcsSource = &access
-		if err := identity.need(gcsSource, fmt.Sprintf("the dump of backup %q", backup.Name)); err != nil {
+		objectSource, objectPrefix = &access, key
+		if err := identity.need(objectSource, fmt.Sprintf("the dump of backup %q", backup.Name)); err != nil {
 			return nil, fmt.Errorf("verification job: %w", err)
 		}
 	case v1beta1.BackupStorageS3:
@@ -334,7 +334,7 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 	if pitrFrags.InitContainer != nil {
 		initContainers = append(initContainers, *pitrFrags.InitContainer)
 	}
-	if err := identity.need(pitrFrags.GCSIdentity, "the PITR archive"); err != nil {
+	if err := identity.need(pitrFrags.ObjectIdentity, "the PITR archive"); err != nil {
 		return nil, fmt.Errorf("verification job: %w", err)
 	}
 
@@ -348,9 +348,9 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 	// Never fall back to the profile's live encryption.passphraseSecretKeyRef:
 	// it may hold other bytes since the backup ran, and an encrypted
 	// backup that recorded no key is refused (PITRBackupDumpKeyMissing).
-	if dumpKey != nil || gcsSource != nil {
+	if dumpKey != nil || objectSource != nil {
 		if operatorImageFromEnv == "" {
-			return nil, fmt.Errorf("verification job: operator image is not configured (SetOperatorImageDefaults); required for encrypted or GCS verification")
+			return nil, fmt.Errorf("verification job: operator image is not configured (SetOperatorImageDefaults); required for encrypted, GCS or Azure Blob verification")
 		}
 
 		const decryptDir = "/restore-decrypted"
@@ -392,15 +392,11 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 		decMounts = append(decMounts, corev1.VolumeMount{Name: "tmp", MountPath: tmpMountPath})
 
 		switch storage.Type {
-		case v1beta1.BackupStorageGCS:
-			_, key, ok := backupmeta.SplitGCSLocation(storage.Location)
-			if !ok {
-				return nil, fmt.Errorf("verification job: backup %q records GCS location %q, not gs://<bucket>/<key>/", backup.Name, storage.Location)
-			}
-			decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_SOURCE_PREFIX", Value: literalArtifactEnvValue(strings.Trim(key, "/"))})
-			decEnv = append(decEnv, gcsSource.jobEnv()...)
-			volumes = append(volumes, gcsSource.jobVolumes()...)
-			decMounts = append(decMounts, gcsSource.jobMounts()...)
+		case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+			decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_SOURCE_PREFIX", Value: literalArtifactEnvValue(objectPrefix)})
+			decEnv = append(decEnv, objectSource.jobEnv()...)
+			volumes = append(volumes, objectSource.jobVolumes()...)
+			decMounts = append(decMounts, objectSource.jobMounts()...)
 			for i, e := range env {
 				if e.Name == "BLOODRAVEN_INPUT_URL" {
 					env[i].Value = decryptDir
@@ -584,7 +580,7 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 			},
 		},
 	}
-	identity.apply(&job.Spec.Template.Spec)
+	identity.apply(&job.Spec.Template)
 	setTerminationMessageLimit(&job.Spec.Template.Spec)
 	return job, nil
 }

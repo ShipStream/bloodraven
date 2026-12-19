@@ -46,6 +46,16 @@ func DestinationFor(fg *v1beta1.MysqlFailoverGroup, p *v1beta1.BackupProfile) (p
 			return pitrarchive.Destination{}, fmt.Errorf("profile %q: %w", p.Name, err)
 		}
 		return d, nil
+	case v1beta1.BackupStorageAzureBlob:
+		az := p.Storage.AzureBlob
+		if az == nil {
+			return pitrarchive.Destination{}, fmt.Errorf("%w: profile %q type=AzureBlob but storage.azureBlob is nil", pitrarchive.ErrInvalidDestination, p.Name)
+		}
+		d, err := pitrarchive.NewAzureBlobDestination(az.StorageAccount, az.Container, az.Prefix, az.EndpointURL)
+		if err != nil {
+			return pitrarchive.Destination{}, fmt.Errorf("profile %q: %w", p.Name, err)
+		}
+		return d, nil
 	case v1beta1.BackupStoragePVC:
 		pvc := p.Storage.PVC
 		if pvc == nil {

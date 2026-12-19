@@ -26,10 +26,10 @@
 # the default MySQL image, and the monitor account's provisioning.
 # telemetry gates the usage report server's Rust checks (telemetry-server/).
 # objectstore gates test-objectstore-native (the emulator tests of the
-# native object store backends: TestGCSStoreNative, TestGCSArchiveNative and
-# TestGCSBackupStepsNative against fake-gcs-server): the store and its
-# client, the ArchiveStore contract they implement, and the Job steps that
-# drive them (encrypt-upload's plaintext mode, artifact cleanup).
+# native object store backends, TestGCS*Native against fake-gcs-server and
+# TestAzureBlob*Native against Azurite): the stores and the GCS client, the
+# ArchiveStore contract they implement, and the Job steps that drive them
+# (encrypt-upload's plaintext mode, artifact cleanup).
 set -euo pipefail
 
 go=false site=false course=false pitr=false dragonfly=false workload=false telemetry=false objectstore=false any=false
@@ -45,7 +45,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     internal/dragonfly/*|internal/controller/dragonfly_*.go|internal/controller/planned_failover_df*.go|api/v1beta1/dragonfly_types.go|playground/manifests/failovergroup.yaml|go.mod|go.sum) dragonfly=true ;;
   esac
   case "$f" in
-    internal/sidecar/*store*.go|internal/sidecar/gcs_*.go|internal/sidecar/binlog_storage*.go|internal/sidecar/encrypted_store*.go|internal/sidecar/archive_descriptor*.go|cmd/bloodraven/encrypt_upload*.go|cmd/bloodraven/artifact_cleanup*.go|cmd/bloodraven/gcs_*.go|internal/backupmeta/*|go.mod|go.sum) objectstore=true ;;
+    internal/sidecar/*store*.go|internal/sidecar/gcs_*.go|internal/sidecar/binlog_storage*.go|internal/sidecar/encrypted_store*.go|internal/sidecar/archive_descriptor*.go|cmd/bloodraven/encrypt_upload*.go|cmd/bloodraven/artifact_cleanup*.go|cmd/bloodraven/objectstore_*.go|internal/backupmeta/*|go.mod|go.sum) objectstore=true ;;
   esac
   case "$f" in
     charts/bloodraven/dashboards/mysql-workload.json|examples/mysqld-exporter*.yaml|internal/controller/mysql_workload_native_test.go|internal/controller/own_transactions_lost_native_test.go|internal/controller/reconciler.go|internal/controller/credentials.go|internal/controller/init_users.go|internal/mysql/*|go.mod|go.sum) workload=true ;;

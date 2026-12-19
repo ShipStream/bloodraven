@@ -312,7 +312,7 @@ func validateInPlaceRestoreSpec(spec *v1beta1.RestoreInPlaceSpec) error {
 	if spec.LoadOptions != nil && len(spec.LoadOptions.IncludeSchemas) == 1 && spec.LoadOptions.IncludeSchemas[0] == "" {
 		return fmt.Errorf("restoreInPlace.loadOptions.includeSchemas names an empty schema")
 	}
-	// Source must be set to exactly one of the four alternatives. The
+	// Source must be set to exactly one of the five alternatives. The
 	// CEL rule on RestoreSource already enforces this but we
 	// re-check so we emit a clean preflight error instead of crashing
 	// inside buildRestoreJob.
@@ -330,8 +330,11 @@ func validateInPlaceRestoreSpec(spec *v1beta1.RestoreInPlaceSpec) error {
 	if src.GCS != nil {
 		setCount++
 	}
+	if src.AzureBlob != nil {
+		setCount++
+	}
 	if setCount != 1 {
-		return fmt.Errorf("restoreInPlace.source must set exactly one of backupRef, s3, pvc, gcs (got %d)", setCount)
+		return fmt.Errorf("restoreInPlace.source must set exactly one of backupRef, s3, pvc, gcs, azureBlob (got %d)", setCount)
 	}
 	return nil
 }
