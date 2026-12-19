@@ -31,6 +31,13 @@ type Config struct {
 	// ListenAddr is the HTTP listen address (default ":8080").
 	ListenAddr string
 
+	// MetricsAddr is the listen address of the sidecar's /metrics server
+	// (METRICS_ADDR; the operator's pod template sets ":9180", the
+	// container port sidecar-metrics). Empty opens no listener, so a
+	// newer sidecar under a pod template that declares no such port opens
+	// nothing undeclared.
+	MetricsAddr string
+
 	// PeerAddresses lists every peer sidecar address this sidecar
 	// should monitor for liveness (one per non-self site). Empty in a
 	// one-site configuration — the self-fencing monitor then relies
@@ -428,6 +435,7 @@ func ConfigFromEnv() (*Config, error) {
 		MysqlDSN:          dsn,
 		PodName:           podName,
 		ListenAddr:        listenAddr,
+		MetricsAddr:       strings.TrimSpace(os.Getenv("METRICS_ADDR")),
 		PeerAddresses:     peerAddresses,
 		BloodravenAddress: bloodravenAddress,
 		LeaseTimeout:      leaseTimeout,

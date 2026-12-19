@@ -293,6 +293,13 @@ func main() {
 		os.Exit(1)
 	}
 	ctrlmetrics.Registry.MustRegister(controller.NewKeptBackupsCollector(mgr.GetCache(), mgr.Elected()))
+	// mysql container shutdowns and start-to-ready times, from the pod
+	// status the cache already holds. Metrics only: a failure is logged and
+	// the operator starts without them.
+	if err := controller.RegisterMySQLPodLifecycleObserver(signalCtx, mgr.GetCache(),
+		controller.NewMySQLPodLifecycleObserver(mgr.Elected(), logger)); err != nil {
+		logger.Error("unable to observe mysql pod lifecycles; restart cost metrics are not recorded", "error", err)
+	}
 
 	// Register the MysqlBackupVerification reconciler alongside the
 	// backup reconciler. Verification runs are short-lived Jobs owned

@@ -32,6 +32,12 @@ type daemonOptions struct {
 	// terminate begins the sidecar's termination when it is closed (the
 	// first SIGTERM); nil never does.
 	terminate <-chan struct{}
+	// metricsListener, when set, is the listener the /metrics server uses
+	// instead of binding cfg.MetricsAddr.
+	metricsListener net.Listener
+	// metricsDB, when set, is what the MySQL status sampler queries
+	// instead of a pool opened from cfg.MysqlDSN.
+	metricsDB statusSampleDB
 }
 
 // RunDaemon wires and runs the sidecar's services until ctx is cancelled,
@@ -214,8 +220,50 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 		}()
 	}
 
+	if cfg.MetricsAddr != "" {
+		startSidecarMetrics(ctx, &wg, cfg, logger, opts)
+	}
+
 	wg.Wait()
 	return nil
+}
+
+// startSidecarMetrics starts the /metrics server on cfg.MetricsAddr and the
+// MySQL status sampler that feeds it, both until ctx ends. Neither can
+// stop the sidecar: a sampler pool that cannot be opened leaves the
+// registry without MySQL series, and a listener that cannot bind is only
+// logged (runSidecarMetrics).
+func startSidecarMetrics(ctx context.Context, wg *sync.WaitGroup, cfg *Config, logger *slog.Logger, opts daemonOptions) {
+	db := opts.metricsDB
+	if db == nil {
+		opened, err := openMySQLStatusDB(cfg.MysqlDSN)
+		if err != nil {
+			logger.Error("sidecar metrics: mysql status sampler not started", "addr", cfg.MetricsAddr, "error", err)
+		} else {
+			db = opened
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-ctx.Done()
+				_ = opened.Close()
+			}()
+		}
+	}
+	var sampler *mysqlStatusSampler
+	if db != nil {
+		sampler = newMySQLStatusSampler(db, cfg.FailoverGroup, cfg.MySite, logger)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sampler.Run(ctx)
+		}()
+	}
+	reg := newSidecarRegistry(sampler)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runSidecarMetrics(ctx, cfg.MetricsAddr, opts.metricsListener, reg, logger)
+	}()
 }
 
 // handOffSafetyNet hands the startup safety net's outcome to the fencing

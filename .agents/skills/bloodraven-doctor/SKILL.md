@@ -91,6 +91,7 @@ Check the core conditions and status fields:
   - `RecoveryInProgress == False`? (It is expected to stay set while a planned failover holds its claim (`Fencing` through `Promoting`, or `RollingBack`), while an automation hold stands, or while an ordered update is in flight: recovery stands down until it ends. A planned failover that is only `Admitting` or `Deferred` defers nothing, and a Dragonfly snapshot upgrade does not defer recovery at all, so a site stuck through either is a real stall.)
   - `RecoveryBlocked == False`?
 - Pod status: `kubectl get pods -n <namespace> -l app.kubernetes.io/instance=<group-name>`
+- Restart cost: when a site restarts slowly, its mysql container last exited 137, or `innodb_max_dirty_pages_pct` reads 0 outside an ordered update, read `triage.sh`'s restart-cost block and go to [section 12](#12-restart-cost-slow-shutdowns-killed-shutdowns-slow-starts).
 - Recent events: `kubectl get events -n <namespace> --sort-by=.lastTimestamp`
 
 ---
@@ -99,7 +100,7 @@ Check the core conditions and status fields:
 
 Consult [references/troubleshooting_playbooks.md](./references/troubleshooting_playbooks.md) for step-by-step diagnostic trees.
 
-Sections 4, 5 and 10 keep their symptoms, probes, hard stops and actions here. Their signal-by-signal interpretation is in [references/dragonfly_signals.md](./references/dragonfly_signals.md) and [references/backup_pitr_signals.md](./references/backup_pitr_signals.md), one bullet per signal, each naming the reason tokens, Events and log lines that identify it, what is normal, and its playbook. Read the matching bullet before you interpret a signal from those areas or propose any change to them. When you hold an exact reason token, Event name, log message or metric name, search `references/` for it: that finds the bullet, the alert-matrix row and the playbook that explain it.
+Sections 4, 5 and 10 keep their symptoms, probes, hard stops and actions here. Their signal-by-signal interpretation is in [references/dragonfly_signals.md](./references/dragonfly_signals.md) and [references/backup_pitr_signals.md](./references/backup_pitr_signals.md), one bullet per signal, each naming the reason tokens, Events and log lines that identify it, what is normal, and its playbook. Read the matching bullet before you interpret a signal from those areas or propose any change to them. Section 12 does the same with the playbook [Measuring restart cost](./references/troubleshooting_playbooks.md#measuring-restart-cost), which holds its signal-by-signal reading. When you hold an exact reason token, Event name, log message or metric name, search `references/` for it: that finds the bullet, the alert-matrix row and the playbook that explain it.
 
 ### 1. Topology & Split-Brain Triage
 
@@ -376,6 +377,24 @@ A stopping operator pod releases its leader Lease once its leader-only work has 
 - **Symptom**: `bloodraven_update_available{latest_version="…"} 1`, or the operator log `newer bloodraven release available`. Neither affects failover.
 - **Probe**: the operator's startup line `anonymous usage reporting enabled` / `disabled` (with `reason`) says whether the daily report is on; `usage report failed` (INFO once per process) means a report attempt did not complete (egress, proxy, NetworkPolicy, or a lost answer; the service may still have received it). The install ID is the ConfigMap `bloodraven-telemetry` in the operator's namespace.
 - **Action**: read the release notes before upgrading (upgrade policy applies; never jump CRDs). To turn the report off: chart value `telemetry.enabled=false` (or `DO_NOT_TRACK=1`); deleting the ConfigMap resets the install ID. A failed report needs no fix. What is sent and kept: https://bloodraven.dev/docs/configuration/usage-reporting.
+
+### 12. Restart cost: slow shutdowns, killed shutdowns, slow starts
+
+- **Symptom**: `BloodravenMySQLShutdownNotClean` or `BloodravenOrderedUpdatePreflushTimedOut`; an ordered update, drain or pod delete that takes minutes per site; a restarted site slow to become `Ready` or slow after it; `triage.sh` flags `innodb_max_dirty_pages_pct is 0` or `mysql last exited 137`; or the question "what should `terminationGracePeriodSeconds` be?".
+- **Probe**: `triage.sh` section 2 prints a restart-cost block per MySQL pod. The operator's series are on its `/metrics`; the sidecar's on each MySQL pod's port `sidecar-metrics` (9180) when scraped (chart `metrics.sidecarPodMonitor`); an older pinned sidecar image serves nothing there, and neither does a group whose `extraContainers`/`extraInitContainers` declare TCP 9180 (`SidecarMetricsDisabled` Warning Event, INFO `sidecar metrics listener disabled: an extra container declares its port`).
+- **Signals**: [Measuring restart cost](./references/troubleshooting_playbooks.md#measuring-restart-cost) interprets each of these:
+  - **Dirty bytes vs pool** (`bloodraven_mysql_buffer_pool_dirty_bytes`, `bloodraven_mysql_buffer_pool_dirty_pages`, `bloodraven_mysql_buffer_pool_pages`): what a shutdown would flush now.
+  - **Flush rate vs I/O capacity** (`rate(bloodraven_mysql_buffer_pool_pages_flushed_total[5m])`, `bloodraven_mysql_innodb_io_capacity_max`, `bloodraven_mysql_innodb_io_capacity`).
+  - **Pre-flush outcomes** (`bloodraven_ordered_update_preflushes_total`, log `ordered update: pre-flush ended` with `outcome` `clean`, `plateau`, `timeout`, `aborted`, `error`, `skipped`; `ordered update: pre-flushing a site before its pod is replaced`; INFO `ordered update: restored a site's dirty page settings on a new session; its pinned session broke`). `plateau` means pages are written again as fast as they are flushed (a replicating follower); a slow steady drain, or storage that flushed nothing, ends `timeout`.
+  - **Shutdown outcomes and duration** (`bloodraven_mysql_shutdowns_total{trigger,outcome}` with `grace_expired`, `killed`, `oom_killed`, `unknown`; `bloodraven_mysql_shutdown_duration_seconds`; WARN `mysql container did not shut down cleanly`; pod `lastState.terminated`). `killed` on a deleted writable primary is its sidecar's fencing kill: expected.
+  - **Time-to-ready** (`bloodraven_mysql_start_to_ready_seconds`): minutes after a killed shutdown is crash recovery.
+  - **`innodb_max_dirty_pages_pct=0` left on a site no update is touching** (`status.updatePhase` empty; WARN `ordered update: could not restore a site's dirty page settings after its pre-flush`): an operator that stopped mid-pre-flush, a failed restore, or a hand edit.
+- **Hard stops**:
+  - Never set `innodb_fast_shutdown=2`: every start would run crash recovery.
+  - Never delete a MySQL pod with `--grace-period=0` (or `--force`) to "speed up" a restart: it forces crash recovery, and for a primary it skips the fence.
+  - Never raise the sidecar's `terminationLingerCap` or `terminatingKillAfter`, or edit the mysql container's preStop: the kill of a deleted primary is what keeps its failover fast.
+  - Every `SET GLOBAL` (restoring `innodb_max_dirty_pages_pct`, `innodb_io_capacity`) needs the user's approval; never `SET PERSIST`.
+- **Action**: size `terminationGracePeriodSeconds` from worst dirty bytes ÷ measured shutdown flush rate + 60 s, tune `innodb_io_capacity`/`innodb_io_capacity_max` in `spec.mysqlConf` to the storage, or lower the steady-state `innodb_max_dirty_pages_pct` (the only lever for node shutdown and preemption); each change rolls every site and needs approval. See [Measuring restart cost](./references/troubleshooting_playbooks.md#measuring-restart-cost).
 
 ## Phase 4: Standard Diagnostic Report Format
 

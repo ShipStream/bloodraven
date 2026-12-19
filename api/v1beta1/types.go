@@ -191,10 +191,13 @@ type MysqlFailoverGroupSpec struct {
 	// +optional
 	UpdateStrategy UpdateStrategy `json:"updateStrategy,omitempty"`
 
-	// TerminationGracePeriodSeconds is the grace period for MySQL container shutdown. Default: 60
+	// TerminationGracePeriodSeconds is the grace period for MySQL container shutdown.
+	// Default: 600 (groups created while the default was 60 store 60 and keep it
+	// until the field is set). It is a maximum, not a delay: mysqld exits as soon as its
+	// shutdown flush ends; the cost is that a hung mysqld is killed later.
 	// A change rolls every site: an ordered update under OrderedUpdate, every
 	// site at once under Recreate.
-	// +kubebuilder:default=60
+	// +kubebuilder:default=600
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`

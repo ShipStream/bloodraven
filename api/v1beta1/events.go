@@ -329,6 +329,15 @@ const (
 	// `k`, `m` or `g` suffix (likewise refused at admission): my.cnf gets
 	// the `100M` default instead.
 	EventMysqlConfIgnored = "MysqlConfIgnored"
+	// A container of `spec.extraContainers` or `spec.extraInitContainers`
+	// declares TCP port 9180, the sidecar's metrics port. The containers of
+	// a pod share its network, so the operator renders the group's sidecars
+	// without their metrics listener (no `METRICS_ADDR`, no
+	// `sidecar-metrics` port) rather than have the two contend for it; the
+	// sidecar's metrics are not served. The message names the container.
+	// Move that container's listener to another port to get them back. A
+	// listener on 9180 that no container declares cannot be detected.
+	EventSidecarMetricsDisabled = "SidecarMetricsDisabled"
 )
 
 // Events: Refused workloads and metadata. On: MysqlFailoverGroup, MysqlBackupVerification.
