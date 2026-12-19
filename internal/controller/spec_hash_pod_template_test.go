@@ -28,7 +28,9 @@ func specHashGoldenFG(encrypted bool) *v1beta1.MysqlFailoverGroup {
 
 // specHashAPIDefaults fills in what the API server stores for a group that
 // leaves the pod template inputs of #315 alone: the CRD defaults and empty
-// collections.
+// collections. Its grace period is 60, the CRD default of the releases
+// before render version v11, which every existing group stores; a group
+// created since stores 600 (see the "new API default 600" case).
 func specHashAPIDefaults(fg *v1beta1.MysqlFailoverGroup) {
 	grace := int64(60)
 	on := true
@@ -54,11 +56,13 @@ func specHashAPIDefaults(fg *v1beta1.MysqlFailoverGroup) {
 // move with any change that rolls every group (a render version, the
 // launcher, the mysqld flags); updating them is the decision to roll the
 // fleet. The current values are those of
-// deployment-pod-render-v10-sidecar-aux-token-group-uid (each sidecar gets
-// a projected ServiceAccount token for its reports to the operator, and
-// each pod its group's UID label, which the hash covers as groupUID),
-// which rolls every group, those that pin spec.sidecar.image included
-// (TestSpecHash_PinnedSidecarImageRollsForTheAuxToken).
+// deployment-pod-render-v11-restart-cost (a bounded preStop fence, the
+// mysql startup probe, the sidecar's metrics port and METRICS_ADDR, and a
+// nil grace period rendered as 600), which ships with v10 (each sidecar
+// gets a projected ServiceAccount token for its reports to the operator,
+// and each pod its group's UID label, which the hash covers as groupUID)
+// and, like it, rolls every group, those that pin spec.sidecar.image
+// included (TestSpecHash_PinnedSidecarImageRollsForTheAuxToken).
 func TestComputeSpecHash_UnsetPodTemplateInputsKeepTheHash(t *testing.T) {
 	t.Setenv("BLOODRAVEN_DEFAULT_ESCROW_URL", "")
 	cases := []struct {
@@ -67,15 +71,15 @@ func TestComputeSpecHash_UnsetPodTemplateInputsKeepTheHash(t *testing.T) {
 		mutate    func(*v1beta1.MysqlFailoverGroup)
 		want      string
 	}{
-		{name: "unset", want: "2458cc7a73e74062"},
-		{name: "API defaults", mutate: specHashAPIDefaults, want: "2458cc7a73e74062"},
-		{name: "only keys the operator sets itself", want: "2458cc7a73e74062", mutate: func(fg *v1beta1.MysqlFailoverGroup) {
+		{name: "unset", want: "dc619b662d446fc5"},
+		{name: "API defaults", mutate: specHashAPIDefaults, want: "dc619b662d446fc5"},
+		{name: "only keys the operator sets itself", want: "dc619b662d446fc5", mutate: func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.PodLabels = map[string]string{labelAppName: "other", v1beta1.RoleLabel: "primary", v1beta1.HealthyLabel: "true",
 				v1beta1.FailoverGroupUIDLabel: "forged"}
 			fg.Spec.PodAnnotations = map[string]string{v1beta1.StorageRestartAnnotation: "dc1/1", v1beta1.SpecHashAnnotation: "x"}
 		}},
-		{name: "encrypted, unset", encrypted: true, want: "4102b1ffccb6390a"},
-		{name: "encrypted, API defaults", encrypted: true, mutate: specHashAPIDefaults, want: "4102b1ffccb6390a"},
+		{name: "encrypted, unset", encrypted: true, want: "e60901aab58cf117"},
+		{name: "encrypted, API defaults", encrypted: true, mutate: specHashAPIDefaults, want: "e60901aab58cf117"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,6 +92,27 @@ func TestComputeSpecHash_UnsetPodTemplateInputsKeepTheHash(t *testing.T) {
 			}
 		})
 	}
+
+	// The CRD default is 600 now, but the hash leaves out the frozen 60
+	// (hashNeutralTerminationGracePeriodSeconds): a group created since
+	// stores 600 and hashes the line, and every existing group, which
+	// stores 60, keeps its hash. Moving the neutral value to 600 would
+	// instead move the hash of every existing group.
+	t.Run("new API default 600", func(t *testing.T) {
+		old, created := specHashGoldenFG(false), specHashGoldenFG(false)
+		specHashAPIDefaults(old)
+		specHashAPIDefaults(created)
+		grace := int64(600)
+		created.Spec.TerminationGracePeriodSeconds = &grace
+		oldHash := ComputeSpecHash(old, old.Spec.Sites[0], "", testPITRRender(old))
+		newHash := ComputeSpecHash(created, created.Spec.Sites[0], "", testPITRRender(created))
+		if oldHash != "dc619b662d446fc5" {
+			t.Fatalf("a group that stores 60 hashes %s, want the unset hash", oldHash)
+		}
+		if newHash == oldHash {
+			t.Fatal("a group that stores 600 hashes like one that stores 60")
+		}
+	})
 }
 
 // #315: each pod template input the hash gained moves the hash when it

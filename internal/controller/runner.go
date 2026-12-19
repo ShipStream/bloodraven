@@ -1671,11 +1671,35 @@ func (r *TopologyManagerRunner) startManager(ctx context.Context, fg *v1beta1.My
 		tm.PodReady = func(probeCtx context.Context, siteName string) (PodReadiness, error) {
 			return r.deployReconciler.SitePodReadiness(probeCtx, nn, siteName)
 		}
+		// The restore target of a planned pre-flush comes from a fresh,
+		// uncached read of this incarnation of the group, as the
+		// Deployment write that follows renders from one.
+		tm.PreflushRestore = func(readCtx context.Context, siteName string) (internalmysql.DirtyPageRestore, error) {
+			reader := r.apiReader
+			if reader == nil {
+				reader = r.client
+			}
+			var fresh v1beta1.MysqlFailoverGroup
+			if err := reader.Get(readCtx, nn, &fresh); err != nil {
+				return internalmysql.DirtyPageRestore{}, err
+			}
+			if fresh.UID != groupUID {
+				return internalmysql.DirtyPageRestore{}, errors.New("failover group was replaced")
+			}
+			return configuredDirtyPageSettings(&fresh, siteName)
+		}
 		if guard, ok := r.deployReconciler.(KeyringRollGuard); ok {
 			tm.KeyringRollRefusal = func(checkCtx context.Context, siteName string) error {
 				return guard.SiteKeyringRollRefusal(checkCtx, nn, siteName)
 			}
 		}
+	}
+
+	// The alerted restart-cost series start at zero, so an alert's first
+	// event is an increase. clearManagedSiteGauges deletes them with the
+	// site's other series when this manager stops.
+	for _, site := range fg.Spec.Sites {
+		metrics.InitRestartCostSeries(fg.Namespace, fg.Name, site.Name)
 	}
 
 	var dfMgr *DragonflyManager

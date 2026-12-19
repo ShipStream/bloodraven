@@ -1044,6 +1044,15 @@ type TopologyManager struct {
 	// nil.
 	PodReady func(ctx context.Context, siteName string) (PodReadiness, error)
 
+	// PreflushRestore is a callback provided by the runner, wired together
+	// with ApplyUpdate, that returns the dirty-page settings a site's
+	// my.cnf configures from a fresh read of the group
+	// (configuredDirtyPageSettings). The ordered update pre-flushes a
+	// direct-replica follower and the old active before it replaces their
+	// pods, and restores these settings first (UpdateTarget.PreflushRestore).
+	// Nil skips planned pre-flushes; only tests leave it nil.
+	PreflushRestore func(ctx context.Context, siteName string) (mysql.DirtyPageRestore, error)
+
 	// KeyringRollRefusal is a callback provided by the runner, wired
 	// together with ApplyUpdate, that reports why a site's pod must not be
 	// replaced now: its memory-backed keyring holds keys the pod its
@@ -5858,6 +5867,8 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 		ReplUser:        tm.bootstrapCfg.ReplUser, ReplPassword: tm.bootstrapCfg.ReplPassword, UseSSL: tm.bootstrapCfg.UseSSL,
 		PodReady:           tm.podReadyProbe(activeName),
 		KeyringRollBlocked: tm.keyringRollProbe(activeName),
+		PreflushRestore:    tm.preflushRestore(activeName),
+		PreflushObserved:   tm.preflushObserved(),
 	}
 	followers := make([]UpdateTarget, 0, len(tm.sites)-1)
 	for i := range tm.sites {
@@ -5877,6 +5888,8 @@ func (tm *TopologyManager) startUpdate(ctx context.Context) bool {
 			PodReady:           tm.podReadyProbe(site.name),
 			HandoffBlocked:     tm.liveHandoffRefusal(site.name),
 			KeyringRollBlocked: tm.keyringRollProbe(site.name),
+			PreflushRestore:    tm.preflushRestore(site.name),
+			PreflushObserved:   tm.preflushObserved(),
 			CloneRecipient:     site.name == cloneRecipient,
 			Reseal:             reseal[site.name],
 			CloneRecipientValid: func() func(context.Context) (CloneUnsealRollState, error) {
@@ -6284,6 +6297,24 @@ func (tm *TopologyManager) podReadyProbe(site string) func(context.Context) (Pod
 		return nil
 	}
 	return func(ctx context.Context) (PodReadiness, error) { return probe(ctx, site) }
+}
+
+// preflushRestore returns site's PreflushRestore for an UpdateTarget, or
+// nil (no planned pre-flush) when the runner wired none.
+func (tm *TopologyManager) preflushRestore(site string) func(context.Context) (mysql.DirtyPageRestore, error) {
+	restore := tm.PreflushRestore
+	if restore == nil {
+		return nil
+	}
+	return func(ctx context.Context) (mysql.DirtyPageRestore, error) { return restore(ctx, site) }
+}
+
+// preflushObserved records a planned pre-flush's outcome in the group's
+// metrics.
+func (tm *TopologyManager) preflushObserved() func(PreflushResult) {
+	return func(res PreflushResult) {
+		metrics.ObserveOrderedUpdatePreflush(tm.cfg.Namespace, tm.cfg.Name, res.Site, res.Outcome, res.Duration)
+	}
 }
 
 // recordUpdateStall records that the ordered update stopped on a pod that

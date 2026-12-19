@@ -53,6 +53,14 @@ type UpdateController struct {
 	// tests; production uses 5 minutes.
 	rolledSiteTimeout time.Duration
 
+	// The planned pre-flush's bounds (updater_preflush.go). Zero values
+	// use the defaults; tests shorten them.
+	preflushBudget          time.Duration
+	preflushPollInterval    time.Duration
+	preflushCleanBytes      uint64
+	preflushCleanProjection time.Duration
+	preflushPlateauWindow   time.Duration
+
 	// handoff bounds the maintenance handoff of the active site. Zero
 	// values use the ExecuteHandoff defaults; tests shorten them.
 	handoff HandoffOptions
@@ -224,6 +232,17 @@ type UpdateTarget struct {
 	// which pods of the site run a mysqld. Nil refuses every roll that
 	// rests on CloneRecipient.
 	CloneRecipientValid func(context.Context) (CloneUnsealRollState, error)
+	// PreflushRestore, when set, returns the dirty-page settings the
+	// site's my.cnf configures (configuredDirtyPageSettings; nil fields
+	// are restored to the server's defaults). The ordered
+	// update pre-flushes a site before it replaces its pod only when this
+	// is set (a direct-replica follower, and the old active after the
+	// handoff); nil (tests, simulations, RollCloneRecipient) skips the
+	// pre-flush. See preflushSite.
+	PreflushRestore func(context.Context) (mysql.DirtyPageRestore, error)
+	// PreflushObserved, when set, receives every pre-flush result
+	// (metrics).
+	PreflushObserved func(PreflushResult)
 }
 
 // keyringRollProbeTimeout bounds one KeyringRollBlocked check: uncached
@@ -345,6 +364,12 @@ func NewUpdateControllerWithClock(failover *FailoverController, logger *slog.Log
 		failFastDuration:  30 * time.Second,
 		primaryLossWindow: defaultActivePrimaryLossWindow,
 		rolledSiteTimeout: 5 * time.Minute,
+
+		preflushBudget:          defaultPreflushBudget,
+		preflushPollInterval:    defaultPreflushPollInterval,
+		preflushCleanBytes:      defaultPreflushCleanBytes,
+		preflushCleanProjection: defaultPreflushCleanProjection,
+		preflushPlateauWindow:   defaultPreflushPlateauWindow,
 	}
 }
 
@@ -545,7 +570,14 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 		// wait that follows, so its loss window does not restart between
 		// them.
 		watch := u.newPrimaryWatch(active.Checker)
-		if err := u.applyWatchingPrimary(ctx, follower.Name, watch, applyUpdate); err != nil {
+		// A direct replica is pre-flushed first, under the same watch. A
+		// clone recipient or a resealed site is not: its data is replaced
+		// or it is not replicating, and its MySQL may not answer.
+		apply := func() error { return u.applyWatchingPrimary(ctx, follower.Name, watch, applyUpdate) }
+		if direct == nil {
+			apply = func() error { return u.applyWatchingPrimaryPreflushed(ctx, follower, watch, applyUpdate) }
+		}
+		if err := apply(); err != nil {
 			if errors.Is(err, errActivePrimaryLost) {
 				return processed, fmt.Errorf("update follower %s: %w", follower.Name, err)
 			}
@@ -712,7 +744,11 @@ func (u *UpdateController) ExecuteTargets(ctx context.Context, active UpdateTarg
 	}
 	u.setPhase(v1beta1.UpdatePhaseUpdateOldPrimary)
 	newPrimary := u.newPrimaryWatch(handoff.Checker)
-	if err := u.applyWatchingPrimary(ctx, active.Name, newPrimary, applyUpdate); err != nil {
+	// The old active is pre-flushed only now: after the handoff and the
+	// confirmation that the new primary is writable, so the write pause is
+	// unchanged, under the new primary's watch. It is fenced and out of
+	// service meanwhile, up to the pre-flush budget longer.
+	if err := u.applyWatchingPrimaryPreflushed(ctx, active, newPrimary, applyUpdate); err != nil {
 		if errors.Is(err, errActivePrimaryLost) {
 			return processed, fmt.Errorf("update old active %s: %w", active.Name, err)
 		}
