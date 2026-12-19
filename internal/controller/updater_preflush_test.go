@@ -82,9 +82,20 @@ type preflushFakeSession struct {
 	restoreErr  error
 	restores    []mysql.DirtyPageRestore
 	closes      int
+	// deadlines are the deadlines of the contexts the state reads and the
+	// restores ran with, in order (the zero time for none).
+	deadlines []time.Time
 }
 
-func (s *preflushFakeSession) ReadDirtyPageState(context.Context) (mysql.DirtyPageState, error) {
+func (s *preflushFakeSession) noteDeadline(ctx context.Context) {
+	d, _ := ctx.Deadline()
+	s.mu.Lock()
+	s.deadlines = append(s.deadlines, d)
+	s.mu.Unlock()
+}
+
+func (s *preflushFakeSession) ReadDirtyPageState(ctx context.Context) (mysql.DirtyPageState, error) {
+	s.noteDeadline(ctx)
 	s.mu.Lock()
 	hook := s.stateHook
 	s.mu.Unlock()
@@ -122,7 +133,8 @@ func (s *preflushFakeSession) StartDirtyPageFlush(_ context.Context, ioCapacity 
 	return s.startErr
 }
 
-func (s *preflushFakeSession) RestoreDirtyPageSettings(_ context.Context, want mysql.DirtyPageRestore) error {
+func (s *preflushFakeSession) RestoreDirtyPageSettings(ctx context.Context, want mysql.DirtyPageRestore) error {
+	s.noteDeadline(ctx)
 	s.rec.add("%s:restore(%s)", s.name, want)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -888,6 +900,19 @@ func TestPreflushSite_RestoresOnANewSessionWhenThePinnedOneBroke(t *testing.T) {
 		}
 		if rec.index("dc2-new:state", 0) > rec.index("dc2-new:"+preflushRestoreEvent, 0) {
 			t.Fatalf("events = %v, want the identity read before the restore", rec.list())
+		}
+	})
+	t.Run("the new session's statements share one bound", func(t *testing.T) {
+		_, _, second, target := setup("dc2-uuid", broken)
+		start := time.Now()
+		newPreflushController(newPreflushAutoClock()).preflushSite(context.Background(), target)
+		second.mu.Lock()
+		deadlines := append([]time.Time(nil), second.deadlines...)
+		second.mu.Unlock()
+		if len(deadlines) != 2 || deadlines[0].IsZero() || !deadlines[0].Equal(deadlines[1]) ||
+			deadlines[1].After(start.Add(preflushRestoreTimeout+time.Second)) {
+			t.Fatalf("deadlines of the identity read and the restore = %v, want one shared deadline within %s, so the fallback adds at most that to an abort",
+				deadlines, preflushRestoreTimeout)
 		}
 	})
 	t.Run("another server", func(t *testing.T) {

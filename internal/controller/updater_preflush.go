@@ -196,8 +196,8 @@ func preflushPlateaued(from, to preflushSample, pageSize float64) bool {
 // mysqlSafetyProbeTimeout, plus the restore, at most
 // preflushRestoreTimeout: about 10 seconds. A read that timed out has had
 // its connection closed by the driver; the restore then runs on a new
-// session of the same server (restoreOnNewSession), which can add up to
-// three more bounded statements.
+// session of the same server (restoreOnNewSession), which adds at most
+// preflushRestoreTimeout more: its three statements share that one bound.
 func (u *UpdateController) preflushSite(ctx context.Context, target UpdateTarget) PreflushResult {
 	res := PreflushResult{Site: target.Name}
 	if target.PreflushRestore == nil {
@@ -385,14 +385,18 @@ func (u *UpdateController) runPreflush(ctx context.Context, target UpdateTarget,
 // after the pinned session broke (broken is its error), so a pre-flush
 // whose connection the driver closed does not leave the site flushing flat
 // out. It restores only on the server the pre-flush changed: one that
-// still reports uuid as its server_uuid. Every statement is bounded and
-// detached (ctx is the pre-flush's detached context). The error, if any,
-// includes broken.
+// still reports uuid as its server_uuid. The pin, the identity read and
+// the restore share one bound, preflushRestoreTimeout, so the fallback
+// holds an aborting update (and so an emergency failover) back by at most
+// that much; each statement keeps its own shorter bound as well. ctx is
+// the pre-flush's detached context. The error, if any, includes broken.
 func (u *UpdateController) restoreOnNewSession(ctx context.Context, target UpdateTarget, uuid string,
 	want mysql.DirtyPageRestore, broken error) error {
 	fail := func(err error) error {
 		return errors.Join(broken, fmt.Errorf("restore on a new session: %w", err))
 	}
+	ctx, cancel := context.WithTimeout(ctx, preflushRestoreTimeout)
+	defer cancel()
 	sess, err := withMySQLSafetyTimeoutValue(ctx, target.Checker.PinSession)
 	if err != nil {
 		return fail(err)
@@ -409,9 +413,7 @@ func (u *UpdateController) restoreOnNewSession(ctx context.Context, target Updat
 	if st.ServerUUID != uuid {
 		return fail(fmt.Errorf("it reached server_uuid %q, not %q, the server the pre-flush changed; not restoring there", st.ServerUUID, uuid))
 	}
-	rctx, cancel := context.WithTimeout(ctx, preflushRestoreTimeout)
-	defer cancel()
-	if err := f.RestoreDirtyPageSettings(rctx, want); err != nil {
+	if err := f.RestoreDirtyPageSettings(ctx, want); err != nil {
 		return fail(err)
 	}
 	u.logger.Info("ordered update: restored a site's dirty page settings on a new session; its pinned session broke",
