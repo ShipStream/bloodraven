@@ -26,8 +26,9 @@ func assertReadOnly(t *testing.T, e ruleEnv) {
 }
 
 // fenceGateMetrics is an operator /metrics body: this group's fence gate
-// series, another group's, and unrelated series.
-func fenceGateMetrics(armed, legacy string) string {
+// series and promotion session gauges (dc2's is discoverable), another
+// group's, and unrelated series.
+func fenceGateMetrics(armed, legacy, discoverable string) string {
 	return `# HELP bloodraven_fence_gate_pod_proof_armed 1 while ...
 # TYPE bloodraven_fence_gate_pod_proof_armed gauge
 bloodraven_fence_gate_pod_proof_armed{fg="orders/lion"} ` + armed + `
@@ -35,6 +36,9 @@ bloodraven_fence_gate_pod_proof_armed{fg="orders/other"} 1
 bloodraven_fence_gate_legacy_primary{fg="orders/lion"} ` + legacy + `
 bloodraven_fence_gate_legacy_promotions_total{fg="orders/lion",path="deadline"} 1
 bloodraven_failovers_total{target_site="dc2"} 3
+bloodraven_promotion_session_discoverable{group="lion",namespace="orders",site="dc1"} 1
+bloodraven_promotion_session_discoverable{group="lion",namespace="orders",site="dc2"} ` + discoverable + `
+bloodraven_promotion_session_discoverable{group="other",namespace="orders",site="dc9"} 0
 `
 }
 
@@ -70,7 +74,7 @@ func TestTriageFenceGate(t *testing.T) {
 			name:     "legacy window with a failure and an application SUPER account",
 			timing:   "20s|5s|1|dc1 dc2|true||2026-12-14T09:00:00Z",
 			failures: "dc1 pod=mysql-lion-dc1-old reportedAt=2026-12-14T10:01:00Z\n",
-			metrics:  fenceGateMetrics("0", "1"),
+			metrics:  fenceGateMetrics("0", "1", "1"),
 			grants:   "app@% SUPER\n",
 			want: []string{
 				"--- 2b. Emergency Failover Fence Gate ---",
@@ -91,17 +95,23 @@ func TestTriageFenceGate(t *testing.T) {
 				"bloodraven_failovers_total",
 				// The legacy gauge explains the unarmed pod proof.
 				"Pod proof not armed",
+				// Every site of this group keeps the promotion's tag; the
+				// other group's does not.
+				"Emergency promotion held",
+				"dc9",
 			},
 		},
 		{
 			name:    "settled record, cold gate, clean grants",
 			timing:  "20s|5s|1|dc1 dc2||0123456789abcdef|2026-12-14T09:00:00Z",
-			metrics: fenceGateMetrics("0", "0"),
+			metrics: fenceGateMetrics("0", "0", "0"),
 			grants:  "",
 			want: []string{
 				"legacyPossible=false settled=yes",
 				"Pod proof not armed: the operator started or changed leader within about a minute",
 				"Accounts holding SUPER or CONNECTION_ADMIN: none besides root and MySQL's system accounts",
+				`  bloodraven_promotion_session_discoverable{group="lion",namespace="orders",site="dc2"} 0`,
+				"Emergency promotion held on site(s): dc2. The server keeps no connection attributes",
 			},
 			notWant: []string{"Unresolved fence failures", "A pod may still run a sidecar without the operator lease"},
 		},
@@ -154,7 +164,7 @@ func TestSupportBundleFenceGate(t *testing.T) {
 	e.rule(t, "get mysqlfailovergroups.shipstream.io lion -n orders -o jsonpath={.status.fenceGate}",
 		`{"lastPrimary":{"site":"dc1","pod":"mysql-lion-dc1-7d9f-abcde","observedAt":"2026-12-14T10:00:00Z"},"sidecarTiming":{"leaseTimeout":"20s","legacyPossible":true}}`, false)
 	e.rule(t, "get pods -A -l app.kubernetes.io/name=bloodraven -o jsonpath=*", "bloodraven/bloodraven-6c5d-xyz12 ", false)
-	e.rule(t, "get --raw /api/v1/namespaces/bloodraven/pods/bloodraven-6c5d-xyz12:8080/proxy/metrics", fenceGateMetrics("1", "1"), false)
+	e.rule(t, "get --raw /api/v1/namespaces/bloodraven/pods/bloodraven-6c5d-xyz12:8080/proxy/metrics", fenceGateMetrics("1", "1", "0"), false)
 	e.rule(t, "exec *", "", true)
 	e.rule(t, "get --raw *", "", true)
 	out := filepath.Join(e.dir, "bundle.tar.gz")
@@ -167,12 +177,13 @@ func TestSupportBundleFenceGate(t *testing.T) {
 		`"pod":"mysql-lion-dc1-7d9f-abcde"`,
 		`bloodraven/bloodraven-6c5d-xyz12 bloodraven_fence_gate_pod_proof_armed{fg="orders/lion"} 1`,
 		`bloodraven/bloodraven-6c5d-xyz12 bloodraven_fence_gate_legacy_primary{fg="orders/lion"} 1`,
+		`bloodraven/bloodraven-6c5d-xyz12 bloodraven_promotion_session_discoverable{group="lion",namespace="orders",site="dc2"} 0`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("fence-gate.txt lacks %q:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, `fg="orders/other"`) {
+	if strings.Contains(got, `fg="orders/other"`) || strings.Contains(got, `group="other"`) {
 		t.Errorf("fence-gate.txt holds another group's series:\n%s", got)
 	}
 	assertReadOnly(t, e)

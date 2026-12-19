@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/clock"
+	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 )
 
 // mockFencer implements the Fencer interface for testing.
@@ -22,7 +23,9 @@ type mockFencer struct {
 	readOnly      bool
 	readOnlyErr   error
 	superReadOnly bool
-	setReadOnlyCh chan struct{} // closed on SetSuperReadOnly call
+	setReadOnlyCh chan struct{} // signalled on each fence write sent
+	// rotations are the master key rotations the fence's probe lists.
+	rotations []uint64
 }
 
 func newMockFencer(readOnly bool) *mockFencer {
@@ -45,7 +48,17 @@ func (m *mockFencer) IsSuperReadOnly(_ context.Context) (bool, error) {
 	return m.superReadOnly, nil
 }
 
-func (m *mockFencer) SetSuperReadOnly(_ context.Context) error {
+func (m *mockFencer) FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error) {
+	return fenceVia(ctx, mode, func(ctx context.Context) (internalmysql.FenceState, error) {
+		if m.readOnlyErr != nil {
+			return internalmysql.FenceState{}, m.readOnlyErr
+		}
+		return internalmysql.FenceState{ReadOnly: m.readOnly, SuperReadOnly: m.superReadOnly, Rotations: m.rotations}, nil
+	}, m.rawSet, m.IsSuperReadOnly)
+}
+
+// rawSet is the fake's SET GLOBAL super_read_only = ON.
+func (m *mockFencer) rawSet(_ context.Context) error {
 	m.superReadOnly = true
 	m.readOnly = true
 	select {
@@ -81,6 +94,14 @@ func setPeerLastOK(fm *FencingMonitor, t time.Time) {
 	for _, addr := range fm.peerAddrs {
 		fm.lastPeerOK[addr] = t
 	}
+}
+
+// renewByOperator stands for an operator answer at t that renewed the
+// lease: it sets lastBloodravenOK and the anchor rearm runs the lease from
+// (leaseAnchor).
+func renewByOperator(fm *FencingMonitor, t time.Time) {
+	fm.lastBloodravenOK = t
+	fm.leaseAnchor = t
 }
 
 func TestEvaluateDoesNothingWhenBothReachable(t *testing.T) {
@@ -278,7 +299,7 @@ func TestEvaluateRearmClearsStaleTopologyCache(t *testing.T) {
 	cache.Set("pdx", clk.Now().Add(-10*time.Second))
 	fm := newTopologyFencingMonitor(f, clk, cache, nil)
 	fm.fenced.Store(true)
-	fm.lastBloodravenOK = clk.Now()
+	renewByOperator(fm, clk.Now())
 	setPeerLastOK(fm, clk.Now())
 
 	fm.evaluate(context.Background())
@@ -915,9 +936,9 @@ type deadlineRecordingFencer struct {
 	setHadDeadline bool
 }
 
-func (d *deadlineRecordingFencer) SetSuperReadOnly(ctx context.Context) error {
+func (d *deadlineRecordingFencer) FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error) {
 	_, d.setHadDeadline = ctx.Deadline()
-	return d.mockFencer.SetSuperReadOnly(ctx)
+	return d.mockFencer.FenceSuperReadOnly(ctx, mode)
 }
 
 func (d *deadlineRecordingFencer) KillConnections(ctx context.Context) (int, error) {
@@ -935,7 +956,11 @@ type ambiguousFencer struct {
 	killed     bool
 }
 
-func (a *ambiguousFencer) SetSuperReadOnly(_ context.Context) error {
+func (a *ambiguousFencer) FenceSuperReadOnly(ctx context.Context, mode internalmysql.FenceMode) (internalmysql.FenceOutcome, error) {
+	return fenceVia(ctx, mode, flagsReader(a.IsReadOnly, a.IsSuperReadOnly), a.rawSet, a.IsSuperReadOnly)
+}
+
+func (a *ambiguousFencer) rawSet(_ context.Context) error {
 	if a.applyWrite {
 		a.superReadOnly = true
 		a.readOnly = true
@@ -961,7 +986,7 @@ func TestFencingResolvesAnAmbiguousFenceWrite(t *testing.T) {
 		fm.WithTopology("iad", "ns", "fg", &TopologyCache{})
 		fm.topology.Set("pdx", clk.Now())
 		setPeerLastOK(fm, clk.Now())
-		fm.lastBloodravenOK = clk.Now()
+		renewByOperator(fm, clk.Now())
 		return fm, clk
 	}
 
@@ -980,19 +1005,21 @@ func TestFencingResolvesAnAmbiguousFenceWrite(t *testing.T) {
 	})
 
 	// The rearm branch is the whole reason the flag has to be right: a
-	// monitor that missed its own fence never refreshes the lease window
-	// the operator's restore is supposed to grant.
+	// monitor that missed its own fence never rearms on the operator's
+	// restore, and re-fences on the view from before it.
 	t.Run("rearms after the operator restores writability", func(t *testing.T) {
 		a := &ambiguousFencer{mockFencer: newMockFencer(false), applyWrite: true}
 		fm, clk := newMonitor(a)
 		fm.evaluate(context.Background())
 
-		// The operator promotes this site: writable again, and the stale
-		// active-site view that tripped rule #1 is cleared with it.
+		// The operator promotes this site: its answers before the lift
+		// renew the lease (a re-assert names its target from before it),
+		// and the stale active-site view that tripped rule #1 is cleared.
 		a.readOnly = false
 		a.superReadOnly = false
 		stale := fm.lastBloodravenOK
 		clk.Advance(time.Minute)
+		renewByOperator(fm, clk.Now())
 		fm.topology.Set("", clk.Now())
 
 		fm.evaluate(context.Background())
@@ -1001,7 +1028,7 @@ func TestFencingResolvesAnAmbiguousFenceWrite(t *testing.T) {
 			t.Error("monitor did not rearm after the restore")
 		}
 		if !fm.lastBloodravenOK.After(stale) {
-			t.Error("rearm did not refresh the lease window; rule #2 would re-fence against pre-outage timestamps")
+			t.Error("rearm dropped the lease the operator's answers renewed; rule #2 would re-fence against pre-outage timestamps")
 		}
 	})
 
@@ -1026,7 +1053,7 @@ func TestFencingResolvesAnAmbiguousFenceWrite(t *testing.T) {
 		fm, _ := newMonitor(a)
 		a.readOnlyErr = fmt.Errorf("connection refused")
 
-		fm.doFence(context.Background())
+		fm.doFence(context.Background(), fenceReasonMismatch)
 
 		if fm.IsFenced() {
 			t.Error("IsFenced() is true although the confirming read failed; the outcome is unknown")
@@ -1106,7 +1133,7 @@ func TestEvaluate_PromotionDiscardsPrePromotionView(t *testing.T) {
 	cache := &TopologyCache{}
 	cache.Set("pdx", clk.Now())
 	fm := newTopologyFencingMonitor(f, clk, cache, nil)
-	fm.lastBloodravenOK = clk.Now()
+	renewByOperator(fm, clk.Now())
 	setPeerLastOK(fm, clk.Now())
 
 	fm.evaluate(context.Background())
@@ -1134,7 +1161,7 @@ func TestEvaluate_PromotionStillFencesOnNewerMismatch(t *testing.T) {
 	cache := &TopologyCache{}
 	cache.Set("pdx", clk.Now())
 	fm := newTopologyFencingMonitor(f, clk, cache, nil)
-	fm.lastBloodravenOK = clk.Now()
+	renewByOperator(fm, clk.Now())
 	setPeerLastOK(fm, clk.Now())
 
 	fm.evaluate(context.Background())

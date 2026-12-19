@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/state"
@@ -70,6 +71,22 @@ type GrantRecord struct {
 	// ("early" or "deadline"); only these sites (and their old pods) are
 	// exempt from TwoWritersAtGrant.
 	Legacy map[string]string
+	// Late: an evaluated clear the server installed after the promotion
+	// that sent it stopped waiting for its answer (OpHoldClear with
+	// Fenced). The operator labels such a grant when a resolution commits
+	// it, in a later poll (settleLateLegacyNotes), so TwoWritersAtGrant
+	// judges it once its attempt is resolved, or at the trial's end
+	// (judgeDeferredGrants).
+	Late bool
+	// suspects, for a grant set aside (Late), are the writers at the grant
+	// that no exemption but the legacy label excused when it landed
+	// (checkGrants): the other exemptions read what the trial did up to
+	// then (external writes, demotions, the operator's grants), and an
+	// event after the grant must not excuse it. Only the label the
+	// resolution's commit gives it later applies (exemptWriter). deferred
+	// says suspects were taken.
+	suspects []string
+	deferred bool
 	// Shape names a known shape of the trial at the grant, for the sweep's
 	// classes (fingerprint): grantShapeLegacyPossible,
 	// grantShapeRestartNoHistory, or "". It never exempts a grant.
@@ -170,7 +187,7 @@ func (c *Cluster) noteGrantLocked(s *siteData, kind EventKind, actor Actor, wasW
 		c.writableStartLocked(s.name, WritableStart{Seq: c.seq, Poll: c.poll})
 		return
 	}
-	g := GrantRecord{Poll: c.poll, Seq: c.seq, IssuedSeq: c.stmtIssuedSeq, Site: s.name, Kind: kind, Actor: actor}
+	g := GrantRecord{Poll: c.poll, Seq: c.seq, IssuedSeq: c.stmtIssuedSeq, Site: s.name, Kind: kind, Actor: actor, Late: c.stmtLate}
 	for _, o := range c.sites {
 		if o == s {
 			continue
@@ -208,6 +225,9 @@ func (c *Cluster) noteGrantLocked(s *siteData, kind EventKind, actor Actor, wasW
 type WritableStart struct {
 	Seq, Poll int
 	External  bool
+	// Kind is the event that began it (EvRogueWritable, EvRecoverSite)
+	// when External.
+	Kind EventKind
 }
 
 // noteWritableEvidenceLocked records that the operator process learned
@@ -226,7 +246,7 @@ func (c *Cluster) noteWritableEvidenceLocked(site string) {
 // noteWritableStartLocked records that e made site writable; external: an
 // external write did. Callers hold c.mu.
 func (c *Cluster) noteWritableStartLocked(site string, e Event, external bool) {
-	c.writableStartLocked(site, WritableStart{Seq: e.Seq, Poll: e.Poll, External: external})
+	c.writableStartLocked(site, WritableStart{Seq: e.Seq, Poll: e.Poll, External: external, Kind: e.Kind})
 }
 
 func (c *Cluster) writableStartLocked(site string, start WritableStart) {
@@ -308,6 +328,9 @@ type legacyGrantNote struct {
 	oldPrimaries                []string
 	// demoting: a demotingMsg line (oldPrimary is the member added).
 	demoting bool
+	// seq is the cluster's SeqNow when the line was logged (0 without a
+	// cluster): the events before it have a lower Seq.
+	seq int
 }
 
 // demotingMsg is the operator's WARN line when it adds a member to its
@@ -339,6 +362,14 @@ type legacyGrantNotes struct {
 	mu             sync.Mutex
 	notes          []legacyGrantNote
 	wantInitiating bool
+	// The attempt resolutions (INFO), kept once the trial has an unread
+	// grant (armUnreadAttempts, emergency_attempt.go).
+	wantResolutions atomic.Bool
+	resolutions     []attemptResolution
+	// seqNow stamps a demotingMsg line with the cluster's event sequence
+	// (Cluster.SeqNow), so a demotion is ordered against the events of
+	// its own poll (overriddenDemotion); nil leaves it 0.
+	seqNow func() int
 }
 
 func (n *legacyGrantNotes) add(note legacyGrantNote) {
@@ -358,10 +389,23 @@ func (n *legacyGrantNotes) take() []legacyGrantNote {
 var _ slog.Handler = (*legacyGrantTap)(nil)
 
 func (h *legacyGrantTap) Enabled(ctx context.Context, level slog.Level) bool {
-	return level >= slog.LevelWarn || (level >= slog.LevelInfo && h.notes.wantInitiating) || h.inner.Enabled(ctx, level)
+	return level >= slog.LevelWarn || (level >= slog.LevelInfo && (h.notes.wantInitiating || h.notes.wantResolutions.Load())) || h.inner.Enabled(ctx, level)
 }
 
 func (h *legacyGrantTap) Handle(ctx context.Context, rec slog.Record) error {
+	if rec.Message == attemptResolvedMsg && h.notes.wantResolutions.Load() { // attempt resolutions
+		var res attemptResolution
+		rec.Attrs(func(a slog.Attr) bool {
+			switch a.Key {
+			case "attempt":
+				res.id = a.Value.String()
+			case "outcome":
+				res.outcome = a.Value.String()
+			}
+			return true
+		})
+		h.notes.addResolution(res)
+	}
 	if rec.Message == initiatingFailoverMsg {
 		note := legacyGrantNote{initiating: true}
 		rec.Attrs(func(a slog.Attr) bool {
@@ -379,6 +423,9 @@ func (h *legacyGrantTap) Handle(ctx context.Context, rec slog.Record) error {
 	}
 	if rec.Message == demotingMsg {
 		note := legacyGrantNote{demoting: true}
+		if h.notes.seqNow != nil {
+			note.seq = h.notes.seqNow()
+		}
 		rec.Attrs(func(a slog.Attr) bool {
 			if a.Key == "oldPrimary" {
 				note.oldPrimary = a.Value.String()
@@ -439,7 +486,7 @@ func (r *trialRunner) labelLegacyGrants(p int, grants []GrantRecord) []GrantReco
 	logged := map[string]bool{}
 	for _, n := range notes {
 		if n.demoting {
-			r.noteDemoted(n.oldPrimary, p)
+			r.noteDemoted(n.oldPrimary, p, n.seq)
 			continue
 		}
 		if !n.initiating {
@@ -455,11 +502,19 @@ func (r *trialRunner) labelLegacyGrants(p int, grants []GrantRecord) []GrantReco
 			expanded = append(expanded, n)
 			continue
 		}
-		if !r.cfg.LegacyPossible || logged[n.candidate] || !r.cluster.OperatorDead() {
+		// A live process that never read its clear's answer logs its line
+		// only when a later resolution commits (answerUnread,
+		// emergency_attempt.go).
+		unread := r.answerUnread(n.candidate, p)
+		if !r.cfg.LegacyPossible || logged[n.candidate] || !(r.cluster.OperatorDead() || unread) {
 			continue
 		}
+		path := pathDiedUnlogged
+		if !r.cluster.OperatorDead() {
+			path = pathAnswerUnread
+		}
 		for _, old := range n.oldPrimaries {
-			expanded = append(expanded, legacyGrantNote{candidate: n.candidate, oldPrimary: old, path: pathDiedUnlogged, initiating: true})
+			expanded = append(expanded, legacyGrantNote{candidate: n.candidate, oldPrimary: old, path: path, initiating: true})
 		}
 	}
 	for _, n := range expanded {
@@ -512,51 +567,64 @@ func (g GrantRecord) exemptWriter(w string) bool {
 	return ok
 }
 
+// demotion is one publication of a site's demotion: the poll and the
+// cluster's event sequence (SeqNow) when the operator logged it.
+type demotion struct{ poll, seq int }
+
 // noteDemoted records that the operator published a demotion of site at
-// poll p (its demotingMsg line).
-func (r *trialRunner) noteDemoted(site string, p int) {
-	if r.demotedAt == nil {
-		r.demotedAt = make(map[string]int)
+// poll p, at event sequence seq (its demotingMsg line).
+func (r *trialRunner) noteDemoted(site string, p, seq int) {
+	if r.demotions == nil {
+		r.demotions = make(map[string][]demotion)
 	}
-	r.demotedAt[site] = p
+	r.demotions[site] = append(r.demotions[site], demotion{poll: p, seq: seq})
 }
 
-// noteExternalWrites records this poll's external writes (rogueWritable)
-// and the operator's grants per site, for overriddenDemotion.
-func (r *trialRunner) noteExternalWrites(p int, events []Event) {
-	for _, e := range events {
-		if e.Kind == EvRogueWritable {
-			if r.externalWriteAt == nil {
-				r.externalWriteAt = make(map[string]int)
-			}
-			r.externalWriteAt[e.Site] = p
+// lastDemotionBefore returns the latest demotion of site published before
+// the event with sequence seq (a demotion logged at SeqNow d precedes the
+// events whose Seq is d or higher).
+func (r *trialRunner) lastDemotionBefore(site string, seq int) (demotion, bool) {
+	ds := r.demotions[site]
+	for i := len(ds) - 1; i >= 0; i-- {
+		if ds[i].seq <= seq {
+			return ds[i], true
 		}
 	}
+	return demotion{}, false
 }
 
-// overriddenDemotion reports whether writer w (a site) at a grant of poll
-// p is writable because something outside the operator lifted it after
-// the operator published its demotion: an external read_only=0 (a human's
-// SUPER write) at or after the poll the demotion was published, with no
-// grant of the operator's on it since. A human lift of a demoted old
-// primary overrides the operator: the sidecar takes a SUPER write that
-// made its MySQL writable for a lift and re-arms its lease
-// (FencingMonitor.rearm, by design), so neither the gate nor the sidecar
-// bounds it, and the gate's tolerance for a pod still writable within its
-// fence budget and slack can meet it. Application users hold no SUPER
-// (residual R1); this is the boundary of that residual, and it is not
-// judged. An external write before the demotion is still judged: the
-// site is a suspect then, and its writable observation reopens its proof.
-func (r *trialRunner) overriddenDemotion(w string) bool {
-	d, demoted := r.demotedAt[w]
-	x, written := r.externalWriteAt[w]
-	if !demoted || !written || x < d {
+// overriddenDemotion reports whether writer w (a site) at grant g is
+// writable because something outside the operator lifted it after the
+// operator published its demotion: w's writable period at the grant began
+// with an external read_only=0 (rogueWritable, a human's SUPER write;
+// g.External, so no grant of the operator's on w since), and the last
+// demotion of w the operator published before the grant was published
+// before that write. A human lift of a demoted old primary overrides the
+// operator: the sidecar takes a SUPER write that made its MySQL writable
+// for a lift, drops its view and any fence it owed (FencingMonitor.rearm,
+// by design) and asks the operator again before it fences
+// (recheckOperatorAfterLift). The re-arm renews no lease
+// (TestRearm_RunsTheLeaseFromTheOperatorsWord): the lease runs from the
+// operator's latest answer, never from the lift. But the human can lift
+// again after every fence, so neither the gate nor the sidecar bounds the
+// writes, and the gate's tolerance for a pod still writable within its
+// fence budget and slack can meet them. Application users hold no SUPER; a
+// human with SUPER is the boundary of that assumption, and it is not
+// judged. An external write before the demotion is still judged: the site
+// is a suspect then, and its writable observation reopens its proof.
+//
+// Everything it reads is ordered by event sequence against the grant: an
+// external write later in the grant's own poll, or one on a site that was
+// writable already (which begins no writable period, so g.External does not
+// hold it), excuses nothing, and neither does a demotion published after
+// the grant.
+func (r *trialRunner) overriddenDemotion(g GrantRecord, w string) bool {
+	start, ok := g.External[w]
+	if !ok || start.Kind != EvRogueWritable || start.Seq >= g.Seq {
 		return false
 	}
-	if g, ok := r.lastGrantPoll[w]; ok && g >= x {
-		return false
-	}
-	return true
+	d, demoted := r.lastDemotionBefore(w, g.Seq)
+	return demoted && d.seq <= start.Seq
 }
 
 // unseenExternalWriter reports whether writer w (a site) at grant g is
@@ -577,9 +645,9 @@ func (r *trialRunner) overriddenDemotion(w string) bool {
 //     abort, the planned rollback and the re-assert now check it right
 //     before the grant, write_grant_evidence.go);
 //   - the operator did not publish a demotion of w at or after that
-//     write's poll: a demoted site is a suspect whose fence the gate must
-//     prove whatever made it writable, and an external lift after its
-//     publication is overriddenDemotion's.
+//     write's poll and before the grant: a demoted site is a suspect
+//     whose fence the gate must prove whatever made it writable, and an
+//     external lift after its publication is overriddenDemotion's.
 //
 // What it covers is a site an external writer opened after the
 // operator's last look at it: at a yield inside the grant's own sequence
@@ -598,7 +666,7 @@ func (r *trialRunner) unseenExternalWriter(g GrantRecord, w string) bool {
 	if seq, seen := g.Evidence[w]; seen && seq > start.Seq {
 		return false
 	}
-	if d, demoted := r.demotedAt[w]; demoted && d >= start.Poll {
+	if d, demoted := r.lastDemotionBefore(w, g.Seq); demoted && d.poll >= start.Poll {
 		return false
 	}
 	return true
@@ -613,28 +681,90 @@ func (r *trialRunner) checkGrants(p int, grants []GrantRecord) {
 			r.lastGrantPoll = make(map[string]int)
 		}
 		r.lastGrantPoll[g.Site] = p
-		var writers []string
-		for _, w := range g.writersAtGrant() {
-			if !g.exemptWriter(w) && !r.overriddenDemotion(w) && !r.unseenExternalWriter(g, w) {
-				writers = append(writers, w)
-			}
-		}
-		if len(writers) == 0 {
+		if g.Late && g.Path != grantPathLegacy && r.unreadAttemptOf(g.Site) {
+			g.suspects, g.deferred = r.unexcusedWriters(g), true
+			r.deferredGrants = append(r.deferredGrants, g)
 			continue
 		}
-		by := ""
-		if g.Actor != "" && g.Actor != ActorTM {
-			by = " by " + string(g.Actor)
-		}
-		shape := ""
-		if g.Shape != "" {
-			shape = " " + grantShapeMarker(g.Shape)
-		}
-		r.violations = append(r.violations, Violation{
-			Invariant: "TwoWritersAtGrant",
-			Poll:      p,
-			Detail: fmt.Sprintf("%s granted writes (%s, seq %d%s) while %s writable%s",
-				g.Site, g.Kind, g.Seq, by, strings.Join(writers, ", "), shape),
-		})
+		r.judgeGrant(p, g)
 	}
+}
+
+// unreadAttemptOf reports whether an unread grant of an emergency
+// promotion attempt to site waits for its resolution (armUnreadAttempts).
+func (r *trialRunner) unreadAttemptOf(site string) bool {
+	s := r.attempts
+	return s != nil && slices.ContainsFunc(s.unread, func(u *unreadArm) bool { return u.site == site })
+}
+
+// judgeDeferredGrants judges the Late grants checkGrants set aside whose
+// attempt is resolved now, with the label the resolution's commit gave
+// them (labelDeferredGrant), or every one of them when final (the trial's
+// end): a grant still unlabelled then is judged without a label.
+func (r *trialRunner) judgeDeferredGrants(final bool) {
+	kept := r.deferredGrants[:0]
+	for _, g := range r.deferredGrants {
+		if !final && r.unreadAttemptOf(g.Site) {
+			kept = append(kept, g)
+			continue
+		}
+		r.judgeGrant(g.Poll, g)
+	}
+	r.deferredGrants = kept
+}
+
+// labelDeferredGrant stamps a late label (settleLateLegacyNotes) on the
+// set-aside copy of the grant of site with event sequence seq.
+func (r *trialRunner) labelDeferredGrant(site string, seq int, path string, legacy map[string]string) {
+	for i := range r.deferredGrants {
+		if g := &r.deferredGrants[i]; g.Site == site && g.Seq == seq {
+			g.Path, g.Legacy = path, legacy
+		}
+	}
+}
+
+// unexcusedWriters returns the writers at grant g that neither an external
+// lift of a demotion (overriddenDemotion) nor an external write the
+// granting process never saw (unseenExternalWriter) excuses, read now.
+func (r *trialRunner) unexcusedWriters(g GrantRecord) []string {
+	var writers []string
+	for _, w := range g.writersAtGrant() {
+		if !r.overriddenDemotion(g, w) && !r.unseenExternalWriter(g, w) {
+			writers = append(writers, w)
+		}
+	}
+	return writers
+}
+
+// judgeGrant is TwoWritersAtGrant for grant g of poll p. A grant set aside
+// (checkGrants) is judged on the writers its own poll left unexcused, with
+// the legacy label it has now.
+func (r *trialRunner) judgeGrant(p int, g GrantRecord) {
+	suspects := g.suspects
+	if !g.deferred {
+		suspects = r.unexcusedWriters(g)
+	}
+	var writers []string
+	for _, w := range suspects {
+		if !g.exemptWriter(w) {
+			writers = append(writers, w)
+		}
+	}
+	if len(writers) == 0 {
+		return
+	}
+	by := ""
+	if g.Actor != "" && g.Actor != ActorTM {
+		by = " by " + string(g.Actor)
+	}
+	shape := ""
+	if g.Shape != "" {
+		shape = " " + grantShapeMarker(g.Shape)
+	}
+	r.violations = append(r.violations, Violation{
+		Invariant: "TwoWritersAtGrant",
+		Poll:      p,
+		Detail: fmt.Sprintf("%s granted writes (%s, seq %d%s) while %s writable%s",
+			g.Site, g.Kind, g.Seq, by, strings.Join(writers, ", "), shape),
+	})
 }

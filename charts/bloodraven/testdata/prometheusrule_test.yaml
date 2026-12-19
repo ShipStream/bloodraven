@@ -9,6 +9,59 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
+  # The capability probe failing pages after 5 minutes; a standby replica
+  # exports no series and never fires.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_aux_auth_ready{pod="op-a"}'
+        values: '1x2 0x10 1x5'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BloodravenAuxAuthenticationUnavailable
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: BloodravenAuxAuthenticationUnavailable
+        exp_alerts:
+          - exp_labels: {severity: critical, pod: op-a}
+            exp_annotations:
+              summary: Bloodraven cannot authenticate sidecar reports
+              description: "The operator's capability probe has failed for 5 minutes: it cannot review the sidecars' projected aux tokens. Reports from tokens it has not cached do not count as fence evidence, so once the caches go cold an emergency failover that needs sidecar evidence waits until this resolves. Check the operator's create permission on tokenreviews, the API server and the operator log line \"aux authentication unavailable\" (check, reason)."
+              runbook_url: https://bloodraven.dev/docs/configuration/security-model#authenticated-sidecar-reports
+      - eval_time: 15m
+        alertname: BloodravenAuxAuthenticationUnavailable
+        exp_alerts: []
+
+  # An undiscoverable promotion session pages per site after 5 minutes,
+  # keeps firing across a leader change (the new leader exports the series
+  # at its first probe), and resolves once the site keeps the tag; a
+  # discoverable site never fires.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_promotion_session_discoverable{namespace="shop",group="orders",site="dc2",pod="op-a"}'
+        values: '1x2 0x8 stale'
+      - series: 'bloodraven_promotion_session_discoverable{namespace="shop",group="orders",site="dc2",pod="op-b"}'
+        values: '_x12 0x5 1x10'
+      - series: 'bloodraven_promotion_session_discoverable{namespace="shop",group="orders",site="dc1",pod="op-a"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: BloodravenPromotionSessionUndiscoverable
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: BloodravenPromotionSessionUndiscoverable
+        exp_alerts: &undiscoverable
+          - exp_labels: {severity: critical, namespace: shop, group: orders, site: dc2}
+            exp_annotations:
+              summary: Emergency failover to shop/orders site dc2 would be held
+              description: "The MySQL server of site dc2 keeps no connection attributes for the operator's emergency promotion session, so an emergency failover to it is held (FailoverPromotionSessionUndiscoverable) and never forced. Remove the spec.mysqlConf (or the site's mysqlConf) override of performance_schema or performance_schema_session_connect_attrs_size; the sites restart. Planned failovers are not affected."
+              runbook_url: https://bloodraven.dev/docs/operations/failover#emergency-promotion-needs-connection-attributes
+      - eval_time: 15m
+        alertname: BloodravenPromotionSessionUndiscoverable
+        exp_alerts: *undiscoverable
+      - eval_time: 25m
+        alertname: BloodravenPromotionSessionUndiscoverable
+        exp_alerts: []
+
   # A source left fenced pages per group after a minute, and keeps firing
   # across a leader change; it resolves once the source takes writes.
   - interval: 1m

@@ -20,12 +20,16 @@ import (
 //
 // A failure means the change rolls every site of every group on upgrade.
 // Update the pinned values only when that is the decision (see AGENTS.md
-// on rolling the fleet), and say so in the release notes.
+// on rolling the fleet), and say so in the release notes. The current
+// values are those of deployment-pod-render-v10-sidecar-aux-token-group-uid (each
+// sidecar gets a projected ServiceAccount token for its reports to the
+// operator, and each pod its group's UID label, which the hash covers as
+// groupUID), a decision to roll every group.
 func TestSpecHashUnchangedByKeyringTenantHardening(t *testing.T) {
 	pinned := map[string]string{
-		"sealed":    "d772e2e646e8c99f",
-		"rotating":  "70c02fe4260c33c1",
-		"plaintext": "e7b149d49c20c9dc",
+		"sealed":    "90ef51f63f87af92",
+		"rotating":  "0943da3cfb8b26d0",
+		"plaintext": "64e18aae42813ba6",
 	}
 	for name, fg := range specHashPinGroups() {
 		got := ComputeSpecHash(fg, fg.Spec.Sites[1], "", testPITRRender(fg))

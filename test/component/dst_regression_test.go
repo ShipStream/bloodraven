@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1261,5 +1262,262 @@ func TestDSTPF_RollbackThatCannotReachTheSourceDoesNotCallItFenced(t *testing.T)
 	}
 	if h.holdCondition() {
 		t.Fatal("an automation hold was set")
+	}
+}
+
+// unranClearMySQL is an attempt server whose next SET read_only=OFF never
+// runs: the statement is held on its way and the operator's read times out
+// (DST holdClear). super_read_only=OFF runs: the server is left at
+// read_only=1, super_read_only=0.
+type unranClearMySQL struct {
+	*attemptMySQL
+	armed, refused bool
+}
+
+func (m *unranClearMySQL) PinSession(ctx context.Context) (mysql.Session, error) {
+	s, err := m.attemptMySQL.PinSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &unranClearSession{attemptSession: s.(*attemptSession), parent: m}, nil
+}
+
+type unranClearSession struct {
+	*attemptSession
+	parent *unranClearMySQL
+}
+
+func (s *unranClearSession) SetReadOnly(ctx context.Context, on bool) error {
+	p := s.parent.attemptMySQL
+	p.mu.Lock()
+	refuse := !on && s.parent.armed && !s.parent.refused
+	if refuse {
+		s.parent.refused = true
+	}
+	p.mu.Unlock()
+	if refuse {
+		s.closed = true
+		return errors.New("read tcp: i/o timeout")
+	}
+	return s.attemptSession.SetReadOnly(ctx, on)
+}
+
+// ClearReadOnlyBefore is the guarded read_only clear the promotion sends
+// (mysql.GuardedClearer); armed, it never runs either.
+func (s *unranClearSession) ClearReadOnlyBefore(ctx context.Context, deadline int64) error {
+	p := s.parent.attemptMySQL
+	p.mu.Lock()
+	refuse := s.parent.armed && !s.parent.refused
+	if refuse {
+		s.parent.refused = true
+	}
+	p.mu.Unlock()
+	if refuse {
+		s.closed = true
+		return errors.New("read tcp: i/o timeout")
+	}
+	return s.attemptSession.ClearReadOnlyBefore(ctx, deadline)
+}
+
+// DST finding (holdClear; GenerateTrial seed 9936,
+// WedgedNoPrimary(noHistory)): an emergency promotion whose read_only clear
+// never ran (held, its read timed out) failed unconfirmed and ambiguous,
+// and the operator named the candidate the deployment's active site all the
+// same. The next status write published it as status.activeSite. The
+// process died before its next poll's resolution. Its successor restored
+// lastActiveSite from that status, resolved the attempt as not landed (the
+// candidate was read-only at its watermark), and then re-asserted the
+// candidate, its lastActiveSite authority, ahead of the last primary. The
+// candidate lacked the last primary's transactions, so every re-assert was
+// refused: no primary, while the complete last primary sat read-only.
+//
+// An unconfirmed promotion names the candidate active only when both
+// clears were acknowledged; an ambiguous one waits for the resolution's
+// commit.
+func TestDSTRegression_AmbiguousUnconfirmedPromotionDoesNotNameTheCandidate(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-20", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := &unranClearMySQL{attemptMySQL: newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)}
+	ctx := context.Background()
+	fg := durableTestGroup(nil)
+	var mu sync.Mutex
+
+	a := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
+	publishStatus(a, fg, &mu)
+	a.Poll(ctx)
+	a.Poll(ctx)
+	dc2.mu.Lock()
+	dc2.armed = true
+	dc2.mu.Unlock()
+	// dc1 is cut off from the operator: the promotion goes ahead without
+	// its tail, as an emergency failover past an unreachable primary does.
+	dc1.setError(errDown)
+	for i := 0; i < 600; i++ {
+		a.Poll(ctx)
+		dc2.mu.Lock()
+		refused := dc2.refused
+		dc2.mu.Unlock()
+		if refused {
+			break
+		}
+		clk.Advance(time.Second)
+	}
+	dc2.mu.Lock()
+	refused := dc2.refused
+	dc2.mu.Unlock()
+	if !refused {
+		t.Fatal("setup: no promotion of dc2 reached its read_only clear")
+	}
+	if !dc2.isReadOnly() {
+		t.Fatal("setup: dc2 is writable; the clear was not held")
+	}
+	mu.Lock()
+	published := fg.Status.ActiveSite
+	mu.Unlock()
+	if published == "dc2" {
+		t.Errorf("status.activeSite names dc2 after a promotion whose read_only clear never ran")
+	}
+
+	// A dies before its next poll. dc1 returns, fenced by its sidecar; B
+	// starts from the status A published and the attempt stores.
+	dc1.respawn(true)
+	clk.Advance(time.Second)
+	mu.Lock()
+	restored := fg.DeepCopy()
+	mu.Unlock()
+	b := attemptProcessFrom(t, "leader-b", clk, store, rec, restored, dc1, dc2)
+	for i := 0; i < 120 && dc1.isReadOnly(); i++ {
+		b.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	if dc1.isReadOnly() {
+		t.Fatalf("no primary: B never re-asserted dc1, the last primary, which holds every transaction (dc2 read-only=%t, status.activeSite restored %q)",
+			dc2.isReadOnly(), restored.Status.ActiveSite)
+	}
+	if !dc2.isReadOnly() {
+		t.Fatal("dc2 is writable beside the re-asserted dc1")
+	}
+}
+
+// attemptProcessFrom is attemptProcess for a process that restores its
+// failover state from fg's status first, as the runner does before it
+// restores the attempt markers.
+func attemptProcessFrom(t *testing.T, name string, clk *clock.FakeClock, store *attemptMemStore, rec controller.FailoverStateRecorder,
+	fg *v1beta1.MysqlFailoverGroup, sites ...mysql.Checker) *controller.TopologyManager {
+	t.Helper()
+	logger := newQuietLogger()
+	cfg := controller.TopologyConfig{
+		Name:              "lion",
+		Sites:             defaultTwoSiteConfig(),
+		PollInterval:      int64(50 * time.Millisecond),
+		FailureThreshold:  3,
+		RecoveryThreshold: 2,
+		FailoverCooldown:  int64(5 * time.Minute),
+	}
+	tm := controller.NewTopologyManagerWithClock(cfg, sites, controller.NewFailoverController(logger),
+		nil, nil, controller.BootstrapConfig{}, newMockTainter(), platform.NewHub(logger), &mockDNS{}, logger, clk)
+	tm.RestoreFailoverStateForSim(fg, rec)
+	tm.SetAttemptStore(store, name)
+	if err := tm.RestoreAttempts(context.Background()); err != nil {
+		t.Fatalf("%s: restore the attempt markers: %v", name, err)
+	}
+	return tm
+}
+
+// DST finding (baseline campaign at fd509996, seed 58020,
+// TwoWritersAtGrant(legacyPossible)): the server held an emergency
+// promotion's SET GLOBAL read_only=OFF (a statement delayed on its way)
+// while the operator, which could no longer reach the candidate to end the
+// session, kept the old primary writable; the statement ran five polls
+// later and granted writes beside it. The clears are guarded by the
+// candidate's clock (mysql.GuardedClearer): run after the attempt's
+// deadline, the statement leaves read_only as it is.
+func TestDSTRegression_HeldClearPastItsDeadlineGrantsNothing(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	dc1 := newAttemptMySQL(&mockMySQL{readOnly: false, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc1-a"}, attemptUUIDdc1)
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	dc1.now, dc2.now = clk.Now, clk.Now
+	ctx := context.Background()
+	a := attemptProcess(t, "leader-a", clk, store, rec, dc1, dc2)
+	a.Poll(ctx)
+	a.Poll(ctx)
+	dc2.mu.Lock()
+	dc2.holdRO = true
+	dc2.mu.Unlock()
+	dc1.setError(errDown)
+	_, heldID, waitA := pollUntilHeld(t, a, dc2)
+	// The operator loses the candidate; the old primary, never fenced,
+	// answers again, writable.
+	dc2.setError(errDown)
+	dc1.setError(nil)
+
+	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
+	for i := 0; i < 6; i++ {
+		b.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	// The candidate's server runs the held statement now.
+	dc2.setError(nil)
+	close(dc2.release)
+	waitA()
+	if !dc2.isReadOnly() {
+		t.Fatalf("the held read_only clear (session %d) granted writes after its deadline, beside the old primary", heldID)
+	}
+	if dc2.expiredClears() != 1 {
+		t.Fatalf("expired guarded clears %d, want the held one", dc2.expiredClears())
+	}
+	if dc1.isReadOnly() {
+		t.Fatal("the old primary lost its writes")
+	}
+}
+
+// DST seed 408074: an emergency promotion of dc2 left a prepared marker,
+// dc2 then restarted on an older data directory (its set lost part of the
+// watermark), and the recorded target dc1 came back fenced. The attempt is
+// never resolved automatically (only an administrator's reclone of dc2
+// supersedes it), but the attempt's session died with dc2's restart and
+// dc2 reads read-only holding nothing dc1 lacks: it cannot be the writer
+// the hold protects, so the re-assert lifts dc1 instead of leaving the
+// group without a primary until someone reclones dc2. dc2 itself stays
+// held, and the marker stays.
+func TestDSTRegression_DivergedAttemptLetsTheRecordedTargetBeReasserted(t *testing.T) {
+	clk := clock.NewFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	store := newAttemptMemStore()
+	rec := &attemptRecords{}
+	// Unidentified dc1: the re-assert's pod gate is not what this test is
+	// about.
+	dc1 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-10"}
+	dc2 := newAttemptMySQL(&mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "uuid1:1-8", hostname: "mysql-dc2-a"}, attemptUUIDdc2)
+	marker := controller.EmergencyAttempt{V: 1, ID: "attempt-408074", Phase: controller.AttemptPhasePrepared,
+		Candidate: controller.AttemptCandidate{Site: "dc2", Hostname: "mysql-dc2-a", ServerUUID: attemptUUIDdc2,
+			BootTime: dc2.boot - 600, ConnID: 7},
+		AttemptAt: clk.Now().Add(-time.Hour), Members: []string{"dc1"},
+		Watermark: "uuid1:1-10", WatermarkKnown: true, LeaderIdentity: "leader-a"}
+	ctx := context.Background()
+	if err := store.WriteAttempt(ctx, controller.AttemptStoreAnnotation, marker); err != nil {
+		t.Fatal(err)
+	}
+	b := attemptProcess(t, "leader-b", clk, store, rec, dc1, dc2)
+	b.SetLastFailover(clk.Now().Add(-2 * time.Hour))
+	b.SetLastFailoverTarget("dc1")
+	for i := 0; i < 90 && dc1.isReadOnly(); i++ {
+		b.Poll(ctx)
+		clk.Advance(time.Second)
+	}
+	if dc1.isReadOnly() {
+		t.Fatal("the recorded target stayed read-only behind an attempt whose candidate cannot write")
+	}
+	if !dc2.isReadOnly() {
+		t.Fatal("the attempt's candidate became writable")
+	}
+	if left := store.all(); len(left) != 1 || left[0].ID != marker.ID {
+		t.Fatalf("markers %+v, want the diverged attempt's marker kept for the administrator's reclone", left)
+	}
+	if got := rec.last(); got.LastFailoverTarget == "dc2" {
+		t.Fatalf("the diverged attempt was recorded as a failover: %+v", got)
 	}
 }

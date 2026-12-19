@@ -20,6 +20,13 @@ func TestGenerateTrial_PodFaultsOnlyAdd(t *testing.T) {
 		kept := tr.Ops[:0:0]
 		termAt := -1
 		for _, op := range tr.Ops {
+			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
+				// Authentication faults: a stream of its own, drawn later
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
+				// faults: a later stream of their own
+				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
+				continue
+			}
 			switch op.Kind {
 			case OpTerminatePod:
 				terminated++
@@ -47,15 +54,16 @@ func TestGenerateTrial_PodFaultsOnlyAdd(t *testing.T) {
 					relayRenewed++
 				}
 				continue
-			case OpBreakPinnedSession:
+			case OpBreakPinnedSession, OpSidecarRotation, OpSidecarRotationHeal:
 				// Drawn from a stream of their own, after the pod faults
-				// existed (TestGenerateTrial_SessionFaultsOnlyAdd).
+				// existed (TestGenerateTrial_SessionFaultsOnlyAdd,
+				// TestGenerateTrial_SidecarRotationFaultsOnlyAdd).
 				continue
 			}
 			kept = append(kept, op)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforePodFaults {
 		t.Fatalf("the pod faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforePodFaults)

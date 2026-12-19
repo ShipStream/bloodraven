@@ -177,6 +177,9 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 		Demotes:    f.keepLaterMembersLocked(cur, answer.Demotes, seq),
 		Protocol:   answer.Protocol,
 		ObservedAt: now,
+		// The operator accounts for a relayed renewal by an answer that
+		// names no pod only when it accepted the request (relayRenewsLease).
+		Unaccounted: !answer.ReportAccepted(),
 	}
 	// withdrawsOwn: the answer drops this site's tokened membership. Past
 	// dropsCachedMemberLocked, its request was sent after the monitor
@@ -198,13 +201,14 @@ func (f *FencingMonitor) applyOperatorAnswer(seq uint64, answer ActiveSiteAnswer
 		f.viewApplied = seq
 	}
 	f.syncDemotionLocked()
-	if watchOnly && withdrawsOwn && f.renewsLease(answer.ActiveSite, answer.ActivePod, answer.Demotes, true) {
+	if watchOnly && withdrawsOwn && f.answerRenewsLease(answer) {
 		// The tick renews the lease from the same answer; a former member
 		// renewed nothing while it was one (OperatorWatchCheck).
 		f.mu.Lock()
 		if now.After(f.lastBloodravenOK) {
 			f.lastBloodravenOK = now
 		}
+		f.noteLeaseAnchorLocked(now)
 		f.mu.Unlock()
 	}
 	return true

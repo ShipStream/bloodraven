@@ -143,6 +143,33 @@ const (
 	// the exposure beforehand. See [Fencing an old primary the operator
 	// cannot reach](/docs/operations/failover#fencing-an-old-primary-the-operator-cannot-reach).
 	EventFailoverLegacyOldPrimaryUnproven = "FailoverLegacyOldPrimaryUnproven"
+	// A pod's sidecar has carried the aux token projection for longer than
+	// the grace without one /active-site report the operator accepted
+	// (Warning, per pod, at most once an hour while it lasts). The message
+	// names the pod, the latest reason its reports were refused (as its
+	// /status operatorReport.rejectReason shows) and since when. Its
+	// evidence does not count: an emergency failover past its site waits
+	// for other evidence or takes the labelled legacy path. See
+	// [Authenticated sidecar reports](/docs/configuration/security-model#authenticated-sidecar-reports).
+	EventSidecarReportsUnauthenticated = "SidecarReportsUnauthenticated"
+	// Nearly every accepted /active-site request of the group comes from
+	// an address that is not its pod's own IP (SNAT, a service mesh, a
+	// proxy in spec.sidecar.operatorEndpoint), so the operator cannot tell
+	// a current sidecar's unauthenticated report from a forged one
+	// (Warning, at most once an hour while it lasts). During a group-wide
+	// authentication fault the group's unverified pods then count as
+	// legacy: emergency failovers take the labelled ~30s path instead of
+	// waiting. There is no setting to change; this is a known, weaker
+	// posture.
+	EventSidecarPodIPSignalUnavailable = "SidecarPodIPSignalUnavailable"
+	// The operator cannot authenticate sidecar reports (its capability
+	// probe failed: no permission to create TokenReviews, or a review of
+	// its own aux token did not authenticate it, with the audience and pod
+	// identity). Warning, on every managed group, at most once an hour per
+	// group while it lasts. Cached tokens keep failovers working for up to
+	// an hour; past that, an emergency failover that needs sidecar evidence
+	// waits until authentication works.
+	EventAuxAuthenticationUnavailable = "AuxAuthenticationUnavailable"
 	// A sidecar template update is held: before it writes a Deployment
 	// whose sidecar lease, check interval or peer list changes, the
 	// operator records the longest fence timing a sidecar may still run
@@ -332,6 +359,66 @@ const (
 	// a MysqlBackupVerification (the verification Job's source record) the
 	// run fails with `Verified=False/MetadataVersionUnsupported`.
 	EventMetadataVersionUnsupported = ReasonMetadataVersionUnsupported
+)
+
+// Events: Emergency promotion attempts. On: MysqlFailoverGroup.
+//
+// Before an emergency promotion clears the candidate's read-only flags it
+// writes an attempt marker (the `emergency-promotion-attempt` annotation,
+// or a ConfigMap when the annotation is refused). See [Failover](/docs/operations/failover).
+const (
+	// An emergency promotion attempt's outcome cannot be proven yet: the
+	// candidate is unreachable, a session of the attempt is still listed
+	// after a KILL, or a partial clear could not be fenced again. Until it
+	// resolves the candidate is treated as a possible writer: the re-assert
+	// of any other site is refused, and a failover to another site must
+	// fence it first. Rate-limited. Also given, once, when the session has
+	// stayed listed after the KILL past the sidecars' fence budget and the
+	// candidate is demoted so its sidecar ends it or restarts mysqld.
+	EventFailoverAttemptUnresolved = "FailoverAttemptUnresolved"
+	// An emergency promotion attempt was resolved; the message gives the
+	// outcome: `landed` (recorded as a failover), `notLanded` (the
+	// candidate is read-only with the recorded GTID set; the decision is
+	// retried), `notSent`, `superseded` (a clone replaced the candidate's
+	// data) or `stale`.
+	EventFailoverAttemptResolved = "FailoverAttemptResolved"
+	// The attempt marker could not be made durable in either store (the
+	// group's annotation or the attempt ConfigMap), or RBAC denies both
+	// writes in the namespace. Automatic emergency failover waits, with
+	// the candidate untouched or read-only with its replication reset,
+	// until a write succeeds. Restore the operator's `patch` on
+	// mysqlfailovergroups or its ConfigMap permissions. At most once per
+	// hour per group from the permission probe.
+	EventFailoverAttemptStoreUnavailable = "FailoverAttemptStoreUnavailable"
+	// The candidate of an unresolved attempt is read-only and holds a GTID
+	// set that neither equals nor contains the watermark the attempt
+	// recorded. The operator never resolves it automatically: compare the
+	// sets and decide which site holds the data.
+	EventFailoverAttemptDiverged = "FailoverAttemptDiverged"
+	// A poll adopted a single writable site that is neither the recorded
+	// failover target nor the candidate of an attempt: a promotion the
+	// operator did not make (by hand or by another tool). Nothing is
+	// recorded for it.
+	EventFailoverAdoptedUnrecorded = "FailoverAdoptedUnrecorded"
+	// An emergency promotion was held before anything changed the
+	// candidate: the candidate's server does not list the promotion's
+	// session as `program_name=bloodraven-operator-promotion`
+	// (`performance_schema` off, `performance_schema_session_connect_attrs_size`
+	// 0 or too small), so its sidecar could not end that session before it
+	// reports a fence; or the check could not read it (the message says
+	// which). The promotion is retried every poll and never forced; after
+	// the server's answer (not a failed read) the retry selects another
+	// candidate that holds every transaction this one holds, when there is
+	// one. Remove any `spec.mysqlConf` override of those two settings.
+	// Rate-limited.
+	EventFailoverPromotionSessionUndiscoverable = "FailoverPromotionSessionUndiscoverable"
+	// The poll found that an emergency promotion on this primary-candidate
+	// site would be held (`FailoverPromotionSessionUndiscoverable`): the
+	// server keeps no connection attributes, or too few bytes of them, for
+	// the promotion's session. Raised when the answer changes, before a
+	// failover needs the site. Remove any `spec.mysqlConf` override of
+	// `performance_schema` or `performance_schema_session_connect_attrs_size`.
+	EventPromotionSessionUndiscoverable = "PromotionSessionUndiscoverable"
 )
 
 // Events: Planned failover. On: MysqlFailoverGroup.

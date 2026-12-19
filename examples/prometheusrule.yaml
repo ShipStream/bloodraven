@@ -15,6 +15,50 @@ spec:
           annotations:
             summary: Bloodraven operator metrics target is down
             runbook_url: https://bloodraven.dev/docs/operations/runbooks#operator-unavailable
+        - alert: BloodravenAuxAuthenticationUnavailable
+          # The leader's capability probe cannot review sidecar aux tokens
+          # (its tokenreviews grant, the API server, or its probe token).
+          # Warm caches keep failovers working for up to an hour; after
+          # that, emergency failovers that need sidecar evidence wait.
+          expr: bloodraven_aux_auth_ready == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Bloodraven cannot authenticate sidecar reports
+            description: >-
+              The operator's capability probe has failed for 5 minutes: it cannot
+              review the sidecars' projected aux tokens. Reports from tokens it has not
+              cached do not count as fence evidence, so once the caches go cold an
+              emergency failover that needs sidecar evidence waits until this resolves.
+              Check the operator's create permission on tokenreviews, the API server and
+              the operator log line "aux authentication unavailable" (check, reason).
+            runbook_url: https://bloodraven.dev/docs/configuration/security-model#authenticated-sidecar-reports
+        - alert: BloodravenPromotionSessionUndiscoverable
+          # An emergency promotion on the site would be held: its MySQL keeps
+          # no connection attributes for the operator's promotion session
+          # (performance_schema off, or too small a
+          # performance_schema_session_connect_attrs_size), so its sidecar
+          # could not end that session before it reports a fence. The leader
+          # reads it at most once a minute per primary-candidate site and
+          # drops the series when it stops leading the group, hence the
+          # aggregation over the scrape target's labels and keep_firing_for
+          # across a leader change.
+          expr: max by (namespace, group, site) (bloodraven_promotion_session_discoverable) == 0
+          for: 5m
+          keep_firing_for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Emergency failover to {{ $labels.namespace }}/{{ $labels.group }} site {{ $labels.site }} would be held
+            description: >-
+              The MySQL server of site {{ $labels.site }} keeps no connection attributes for the
+              operator's emergency promotion session, so an emergency failover to it is held
+              (FailoverPromotionSessionUndiscoverable) and never forced. Remove the spec.mysqlConf
+              (or the site's mysqlConf) override of performance_schema or
+              performance_schema_session_connect_attrs_size; the sites restart. Planned
+              failovers are not affected.
+            runbook_url: https://bloodraven.dev/docs/operations/failover#emergency-promotion-needs-connection-attributes
         - alert: BloodravenBackupVerificationStale
           expr: time() - bloodraven_backup_verified_timestamp_seconds > 172800
           for: 15m

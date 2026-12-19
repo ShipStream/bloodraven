@@ -164,6 +164,16 @@ func (f *FailoverController) Execute(ctx context.Context, candidate mysql.Checke
 // Application connections on a member are killed only once it is fenced,
 // on the fence's own connection: an unfenced primary would take them back.
 func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate mysql.Checker, oldPrimary mysql.Checker, candidateSite string, opts FailoverOptions) (string, error) {
+	return f.executeEmergency(ctx, candidate, oldPrimary, candidateSite, opts, nil)
+}
+
+// executeEmergency is ExecuteWithOptions with the attempt marker's hooks
+// (emergency_attempt.go; nil writes none). With hooks, the phase-1 (intent)
+// marker write starts right after the first gate pass and runs alongside
+// the relay-log drain; promote awaits it before STOP REPLICA, and awaits
+// the phase-2 (prepared) write before the final gate.
+func (f *FailoverController) executeEmergency(ctx context.Context, candidate mysql.Checker, oldPrimary mysql.Checker, candidateSite string,
+	opts FailoverOptions, attempt *attemptHooks) (string, error) {
 	opts = opts.withDefaults()
 	members := opts.members(oldPrimary)
 	if opts.PublishDemotion != nil && len(members) > 0 {
@@ -246,6 +256,12 @@ func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate m
 	if err := gate(opts.CandidatePod); err != nil {
 		return "", err
 	}
+	// Phase 1 of the attempt marker, alongside the drain (nil: a durable
+	// marker of this decision is reused, or there are no hooks).
+	var intent *attemptWrite
+	if attempt != nil && attempt.intent != nil {
+		intent = attempt.intent()
+	}
 
 	// On candidate: WaitForRelayLogDrain (30s timeout).
 	if err := candidate.WaitForRelayLogDrain(ctx, 30*time.Second); err != nil {
@@ -265,6 +281,8 @@ func (f *FailoverController) ExecuteWithOptions(ctx context.Context, candidate m
 		required:     required,
 		gate:         gate,
 		candidatePod: opts.CandidatePod,
+		attempt:      attempt,
+		intent:       intent,
 	})
 }
 
@@ -283,6 +301,10 @@ type promoteOptions struct {
 	// candidatePod is the candidate's pod as the decision knew it, used by
 	// the gate when the promotion cannot identify the candidate itself.
 	candidatePod string
+	// attempt is the attempt marker's hooks (nil: no marker), and intent
+	// its phase-1 write in flight (nil: reused or none).
+	attempt *attemptHooks
+	intent  *attemptWrite
 }
 
 // firstOldPrimary names the first member, for errors.
@@ -300,15 +322,24 @@ func firstOldPrimary(members []OldPrimary) string {
 type PromotionUnconfirmedError struct {
 	Site string
 	Err  error
+	// Ambiguous: a clear itself returned an error (with an attempt
+	// marker). It may have applied; the attempt's resolution decides.
+	Ambiguous bool
 	// ClearsAcknowledged: the server acknowledged both clears on the
-	// promotion's pinned connection, to the server the promotion
-	// identified and gated, and only the confirmation read failed (the
-	// connection broke, or the read timed out). The promotion took effect
-	// there: the caller records it as a failover, so a restart, the
-	// re-assert and the split-brain rule never take the old primary for
-	// the last failover target while the candidate serves (DST finding,
-	// fix round 1: AntiFlapStateLost and WedgedNoPrimary under
-	// breakPinnedSession).
+	// promotion's pinned connection, to the server the promotion identified
+	// and gated, the acknowledgements prove they applied, and only the
+	// confirmation read failed (the connection broke, or the read timed
+	// out). The promotion took effect there: the caller records it as a
+	// failover, so a restart, the re-assert and the split-brain rule never
+	// take the old primary for the last failover target while the candidate
+	// serves (the DST found AntiFlapStateLost and WedgedNoPrimary under
+	// breakPinnedSession without it). A plain clear's acknowledgement
+	// proves it applied. A guarded one's (an emergency promotion with an
+	// attempt marker) proves it only when it arrived early enough
+	// (guardProvenPassed): an expired guard answers OK too, so a later one
+	// leaves the promotion Ambiguous, and the attempt's resolution records
+	// it once it finds the candidate writable (recording nothing instead
+	// caused DST regressions).
 	ClearsAcknowledged bool
 }
 
@@ -339,7 +370,10 @@ const (
 // path, all on one pinned connection to the candidate (plans/final.md
 // §4.3f, V13, V14):
 //
-//  1. identify the candidate (its flags and pod, h_c);
+//  1. identify the candidate (its flags and pod, h_c), and require the
+//     server to list the session as program_name=
+//     bloodraven-operator-promotion, so the candidate's sidecar can end it
+//     (verifyPromotionSessionDiscoverable; a refusal changes nothing);
 //  2. STOP REPLICA;
 //  3. read its GTID_EXECUTED and require it to contain every fenced set
 //     the catch-up reached (o.required): the catch-up read the candidate
@@ -396,7 +430,7 @@ const (
 //     fences the other sites and runs this promotion on the preferred site,
 //     which is one of the writable ones.
 func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checker, candidateSite string, o promoteOptions) (_ string, retErr error) {
-	sess, err := candidate.PinSession(ctx)
+	sess, err := pinPromotionSession(ctx, candidate)
 	if err != nil {
 		return "", err
 	}
@@ -417,6 +451,16 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	}); err != nil {
 		return "", fmt.Errorf("identify the candidate %q on the promotion's connection: %w", candidateSite, err)
 	}
+	// Nothing changes the candidate unless its sidecar can find this
+	// session by its tag (promotion_session_discoverability.go): a server
+	// that keeps no connection attributes for it would let a sidecar's end
+	// of the promotion sessions miss it, and a guarded clear sent later
+	// could install after that sidecar reported its fence. The refusal
+	// comes before the intent marker's wait and STOP REPLICA, so the
+	// candidate keeps replicating, and the next poll tries again.
+	if err := verifyPromotionSessionDiscoverable(ctx, sess, candidateSite); err != nil {
+		return "", err
+	}
 	if o.before != nil {
 		o.before(hc.probe, hc.identified)
 	}
@@ -427,6 +471,19 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 			f.restoreRefusedPromotionReplication(ctx, sess, candidateSite, stage)
 		}
 	}()
+	// Phase 1: nothing is sent to the candidate unless an intent marker is
+	// durable. The candidate keeps its channel.
+	if o.attempt != nil {
+		if err := o.intent.await(ctx, f.clk(), attemptWriteBound); err != nil {
+			return "", &AttemptMarkerNotDurableError{Phase: AttemptPhaseIntent, Err: err}
+		}
+	}
+	// From STOP REPLICA on, the session's thread never returns to the pool:
+	// the attempt marker records its id, and a successor that finds the id
+	// listed must know it is this session.
+	if d, ok := sess.(mysql.SessionDiscarder); ok {
+		d.DiscardOnClose()
+	}
 	stage = promoteStageReplicaStopped
 	if err := sess.StopReplica(ctx); err != nil {
 		return "", err
@@ -445,21 +502,59 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 	if err := sess.ResetReplicaAll(ctx); err != nil {
 		return "", err
 	}
-	// Record GTID before promotion (high-water mark of replicated data).
+	// Record GTID before promotion (high-water mark of replicated data),
+	// with the session's id and the server's boot time for the attempt
+	// marker.
 	var promotionGtid string
-	snap, err := sess.ReadGTIDSnapshot(ctx)
-	if errors.Is(err, mysql.ErrSessionUnsupported) {
-		snap.GtidExecuted, err = sess.GetGtidExecuted(ctx)
-	}
+	snapSent := f.clk().Now()
+	snap, extended, err := readPromotionSnapshot(ctx, sess)
+	prep := attemptPrepared{hostname: hc.probe.Hostname, sentAt: snapSent, readAt: f.clk().Now()}
 	if err != nil {
 		f.logger.Warn("failed to record promotion GTID", "error", err)
 	} else {
 		promotionGtid = snap.GtidExecuted
 		hc.serverUUID = snap.ServerUUID
+		prep.serverUUID, prep.bootTime, prep.connID = snap.ServerUUID, snap.BootTime, snap.ConnectionID
+		prep.serverTimeMicros = snap.ServerTimeMicros
+		prep.watermark, prep.watermarkKnown = snap.GtidExecuted, true
+		if snap.Hostname != "" && prep.hostname == "" {
+			prep.hostname = snap.Hostname
+		}
+	}
+	if o.attempt != nil && !extended {
+		// The marker needs the session a successor may have to end. A
+		// session that cannot say is a fake's (no id to record); one that
+		// fails to is refused: a marker without the id could not end a
+		// statement of this session that is still on its way.
+		idSent := f.clk().Now()
+		id, ierr := readSessionIdentity(ctx, sess)
+		if ierr != nil && !errors.Is(ierr, mysql.ErrSessionUnsupported) {
+			return "", fmt.Errorf("identify the promotion's session on %q: %w", candidateSite, ierr)
+		}
+		if ierr == nil {
+			if prep.serverUUID == "" {
+				prep.serverUUID = id.ServerUUID
+			}
+			prep.bootTime, prep.connID = id.BootTime, id.ConnectionID
+			prep.serverTimeMicros, prep.sentAt, prep.readAt = id.ServerTimeMicros, idSent, f.clk().Now()
+			if id.Hostname != "" && prep.hostname == "" {
+				prep.hostname = id.Hostname
+			}
+		}
+	}
+	// Phase 2 alongside the rotation.
+	var prepared *attemptWrite
+	if o.attempt != nil && o.attempt.prepare != nil {
+		prepared = o.attempt.prepare(prep)
 	}
 	f.rotateBinlog(ctx, candidate, candidateSite, promotionRotation)
 	if f.simYield != nil {
 		f.simYield(YieldPromotionMidForSim + ":" + candidateSite)
+	}
+	if o.attempt != nil {
+		if err := prepared.await(ctx, f.clk(), attemptWriteBound); err != nil {
+			return "", &AttemptMarkerNotDurableError{Phase: AttemptPhasePrepared, Err: err}
+		}
 	}
 	if o.gate != nil {
 		selfPod := o.candidatePod
@@ -470,20 +565,107 @@ func (f *FailoverController) promote(ctx context.Context, candidate mysql.Checke
 			return "", err
 		}
 	}
+	// The leadership check: an in-memory read, like the gate above. Nothing
+	// that does I/O runs between the two and the clears.
+	var leadership leadershipProof
+	if o.attempt != nil && o.attempt.leadershipValid != nil {
+		if leadership = o.attempt.leadershipValid(f.clk().Now()); !leadership.ok {
+			return "", &LeadershipUnprovenError{HeldSince: leadership.heldSince}
+		}
+	}
+	// The clears of an attempt are bounded by one absolute deadline, the
+	// end of the window the leadership check proved: attemptClearBudget
+	// after the very clock sample the check compared with the renew
+	// deadline (leadershipProof.deadline), never a window derived from a
+	// later reading, so a process paused after the check cannot stretch it
+	// It is carried to the candidate's clock: its time at the snapshot plus
+	// what elapsed here between the snapshot's answer and the deadline. The
+	// snapshot's server time is the start of its statement and readAt the
+	// arrival of its answer, so the server's deadline falls at or before
+	// the operator's. The server computes each clear's value when it starts
+	// to run it, so a clear that reaches it past the deadline (a held
+	// socket, a partition, a queue) leaves the flag as it is
+	// (mysql.GuardedClearer). Past the deadline no statement of this
+	// attempt that had not started can make the candidate writable; one the
+	// server evaluated in time and stalled before it changed the flag is
+	// ended by the candidate's sidecar before it reports a fence
+	// (internal/mysql/promotion_sessions.go; the session is tagged
+	// program_name=bloodraven-operator-promotion, pinPromotionSession).
+	// Another site's promotion waits for both (attemptClearsLiveUntil, and
+	// the fence gate's promotion-session proof for the candidate), and a
+	// successor that restored the marker knows the deadline ended before
+	// its own start.
+	var clears promotionClears = plainClears{sess}
+	var deadline time.Time
+	guarded := false
+	if o.attempt != nil {
+		now := f.clk().Now()
+		deadline = leadership.deadline
+		if deadline.IsZero() {
+			// Hooks without a leadership check (tests): the window starts
+			// now.
+			deadline = now.Add(attemptClearBudget)
+		}
+		if !now.Before(deadline) {
+			// The proven window ended before the first clear: nothing is
+			// sent, and the next attempt checks the leadership again.
+			return "", &LeadershipUnprovenError{HeldSince: leadership.heldSince}
+		}
+		if g, ok := sess.(mysql.GuardedClearer); ok {
+			if prep.serverTimeMicros <= 0 || prep.readAt.IsZero() {
+				return "", fmt.Errorf("the promotion of %q cannot bound its clears: the candidate's clock was not read", candidateSite)
+			}
+			serverDeadline := prep.serverTimeMicros + deadline.Sub(prep.readAt).Microseconds()
+			clears = guardedClears{g: g, deadline: serverDeadline}
+			guarded = true
+		}
+	}
 	// From the first clear on, writes may have been granted: a refusal no
 	// longer gives the candidate its channel back.
 	stage = promoteStageWriteAttempted
+	if o.attempt != nil && o.attempt.clearsSent != nil {
+		o.attempt.clearsSent(deadline)
+	}
+	clearCtx := ctx
+	if o.attempt != nil {
+		var cancel context.CancelFunc
+		clearCtx, cancel = context.WithTimeout(ctx, deadline.Sub(f.clk().Now()))
+		defer cancel()
+	}
 	// Clear super_read_only (may have been set by sidecar fencing or previous state).
-	if err := sess.SetSuperReadOnly(ctx, false); err != nil {
+	if err := clears.superReadOnly(clearCtx); err != nil {
+		if o.attempt != nil {
+			return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("clear super_read_only on %q: %w", candidateSite, err), Ambiguous: true}
+		}
 		return "", err
 	}
-	if err := sess.SetReadOnly(ctx, false); err != nil {
+	if o.attempt != nil && !f.clk().Now().Before(deadline) {
+		// The proven window ended with the first clear: the second is not
+		// sent (it could not apply), and the first may have.
+		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite,
+			Err: fmt.Errorf("the clears' window ended after the super_read_only clear on %q; read_only was not cleared", candidateSite), Ambiguous: true}
+	}
+	if err := clears.readOnly(clearCtx); err != nil {
+		if o.attempt != nil {
+			return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("clear read_only on %q: %w", candidateSite, err), Ambiguous: true}
+		}
 		return "", err
 	}
 	start := f.clk().Now()
+	// A guarded clear may be acknowledged without changing the flag: past
+	// its deadline the server sets the flag to itself and answers OK. Its
+	// acknowledgement proves the guard passed only when it arrived early
+	// enough (guardProvenPassed): the read_only clear, which clears
+	// super_read_only with it, was then evaluated before the server's
+	// deadline.
+	acknowledged := !guarded || guardProvenPassed(prep, deadline, start)
 	id, err := probeSessionIdentity(ctx, sess)
 	if err != nil {
-		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("confirm writable on %q: %w", candidateSite, err), ClearsAcknowledged: true}
+		// Acknowledged clears that provably applied took effect on the
+		// server the promotion identified and gated: the caller records
+		// them. Otherwise the attempt's resolution decides.
+		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("confirm writable on %q: %w", candidateSite, err),
+			ClearsAcknowledged: acknowledged, Ambiguous: !acknowledged}
 	}
 	if !id.probe.Writable() {
 		return promotionGtid, &PromotionUnconfirmedError{Site: candidateSite, Err: fmt.Errorf("site %q still read_only after promotion", candidateSite)}
@@ -754,4 +936,75 @@ func requireCandidateGTIDs(ctx context.Context, candidate gtidExecutedReader, ca
 		return "", newDivergentCandidateError(candidateSite, extra)
 	}
 	return raw, nil
+}
+
+// promotionClears sends a promotion's two clears.
+type promotionClears interface {
+	superReadOnly(ctx context.Context) error
+	readOnly(ctx context.Context) error
+}
+
+// plainClears are SET GLOBAL super_read_only/read_only = OFF: a promotion
+// without an attempt (planned failover, handoff, re-assert paths do not
+// come here), or an attempt on a session that cannot guard its clears (a
+// test double).
+type plainClears struct{ s mysql.Session }
+
+func (c plainClears) superReadOnly(ctx context.Context) error {
+	return c.s.SetSuperReadOnly(ctx, false)
+}
+func (c plainClears) readOnly(ctx context.Context) error { return c.s.SetReadOnly(ctx, false) }
+
+// guardedClears are the clears bounded by the candidate's clock
+// (mysql.GuardedClearer): past deadline they change nothing.
+type guardedClears struct {
+	g        mysql.GuardedClearer
+	deadline int64
+}
+
+func (c guardedClears) superReadOnly(ctx context.Context) error {
+	return c.g.ClearSuperReadOnlyBefore(ctx, c.deadline)
+}
+func (c guardedClears) readOnly(ctx context.Context) error {
+	return c.g.ClearReadOnlyBefore(ctx, c.deadline)
+}
+
+// guardProvenPassed reports whether a guarded clear whose answer arrived at
+// ackAt (the manager's clock) was evaluated before its server deadline.
+// The server's deadline is prep.serverTimeMicros + (deadline - readAt),
+// and prep.serverTimeMicros is the server's clock when it ran the
+// snapshot, at some instant s0 between sentAt and readAt. The clear was
+// evaluated at some e before ackAt, when the server's clock read
+// prep.serverTimeMicros + (e - s0) at most (clocks that run at the same
+// rate over these seconds, the assumption the clears' slack rests on).
+// That is before the server's deadline whenever
+// e < deadline - (readAt - s0), which ackAt < deadline - (readAt - sentAt)
+// guarantees. A forward step of the candidate's clock inside the window
+// breaks it; the failover is then recorded while the candidate stayed
+// read-only, which the re-assert of the recorded target lifts (no second
+// writer can follow from it).
+func guardProvenPassed(prep attemptPrepared, deadline, ackAt time.Time) bool {
+	if prep.sentAt.IsZero() || prep.readAt.IsZero() || prep.readAt.Before(prep.sentAt) {
+		return false
+	}
+	return ackAt.Before(deadline.Add(-prep.readAt.Sub(prep.sentAt)))
+}
+
+// pinPromotionSession pins the emergency promotion's session on a
+// connection of its own tagged program_name=bloodraven-operator-promotion
+// (mysql.PromotionSessionPinner), so the sidecar of a site that must fence
+// can end it before it reports its fence: a guarded clear the server
+// evaluated before its deadline can still install its value after it, and
+// only the session's end rules that out (internal/mysql/promotion_sessions.go).
+// A checker without it (a test fake, the simulation) pins from its pool;
+// a production session pinned from the pool carries the operator's own tag,
+// which promote refuses (verifyPromotionSessionDiscoverable).
+func pinPromotionSession(ctx context.Context, candidate mysql.Checker) (mysql.Session, error) {
+	if p, ok := candidate.(mysql.PromotionSessionPinner); ok {
+		sess, err := p.PinPromotionSession(ctx)
+		if !errors.Is(err, mysql.ErrSessionUnsupported) {
+			return sess, err
+		}
+	}
+	return candidate.PinSession(ctx)
 }

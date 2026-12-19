@@ -25,6 +25,16 @@ func TestGenerateTrial_SessionFaultsOnlyAdd(t *testing.T) {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
+			if isSidecarRotationOp(op) || isAuxAuthOp(op) || isAttemptFaultOp(op) {
+				// Drawn from a stream of their own, after the session
+				// faults existed
+				// (TestGenerateTrial_SidecarRotationFaultsOnlyAdd).
+				// Authentication faults: a stream of its own, drawn later
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
+				// faults: a later stream of their own
+				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
+				continue
+			}
 			if op.Kind == OpBreakPinnedSession {
 				breaks++
 				if op.Site == tr.SiteNames[0] {
@@ -38,7 +48,7 @@ func TestGenerateTrial_SessionFaultsOnlyAdd(t *testing.T) {
 			kept = append(kept, op)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeSessionFaults {
 		t.Fatalf("the session faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeSessionFaults)

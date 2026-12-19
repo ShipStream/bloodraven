@@ -42,6 +42,14 @@ type TopologySnapshot struct {
 	// from; 0 when it predates protocol 2, or was relayed by a peer that
 	// does. Only a protocol 2 view says anything by not demoting a site.
 	Protocol int `json:"protocol,omitempty"`
+	// Unaccounted: the view came from an operator answer to a report the
+	// operator did not accept (ActiveSiteAnswer.ReportAccepted false). The
+	// operator counts an answer that names no pod (ActivePod "") as a
+	// renewal of every pod of the site a relay may reach only when it
+	// accepted the request, so such a view renews no lease through a relay
+	// unless it names the receiving pod. Peers keep the flag when they
+	// adopt and relay the view.
+	Unaccounted bool `json:"unaccounted,omitempty"`
 	// AgeMs is set on the wire only: how long before the response the view
 	// was observed, on the sender's clock. Receivers prefer it to
 	// ObservedAt, which another node's clock skews.

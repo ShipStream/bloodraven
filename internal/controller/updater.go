@@ -912,6 +912,69 @@ func heldError(keyring *KeyringRollHeldError, clone *CloneRecipientHeldError) er
 	return clone.orNil()
 }
 
+// RollCloneRecipient rolls the Deployment of target, a clone recipient
+// (UpdateTarget.CloneRecipient), on its own: no other site is rolled or
+// handed off, and replication is not started on it. It is the keyring roll
+// of the administrator's reclone that supersedes an emergency promotion
+// attempt (attempt_reclone_exit_roll.go), which the ordered update cannot
+// make: it needs an active site, and the attempt's hold refuses its claim.
+// It runs as ExecuteTargets does for such a follower, under the same
+// exclusion (u.updating): the keyring roll check, then
+// cloneRecipientWriteGate (the recipient fenced on one pinned session,
+// target.CloneRecipientValid asked, the fence confirmed again), then the
+// write and the wait for the rolled pod and a read-only MySQL. primary,
+// when not nil, is the writable donor: the roll ends, as an ordered
+// update's does, once it has not been confirmed writable for the primary
+// loss window. A held roll returns KeyringRollHeldError or
+// CloneRecipientHeldError.
+func (u *UpdateController) RollCloneRecipient(ctx context.Context, target UpdateTarget, primary mysql.Checker,
+	applyUpdate func(context.Context, string) error) error {
+	u.mu.Lock()
+	if u.updating {
+		u.mu.Unlock()
+		return fmt.Errorf("update already in progress")
+	}
+	u.updating = true
+	u.mu.Unlock()
+	defer func() {
+		u.mu.Lock()
+		u.updating = false
+		u.phase = UpdatePhaseNone
+		u.mu.Unlock()
+	}()
+	if err := u.keyringRollBlocked(ctx, target); err != nil {
+		held := &KeyringRollHeldError{}
+		held.add(target.Name, err)
+		return held
+	}
+	// The recipient answered SQL in this poll (the exit needs it to): it
+	// is never rolled unfenced.
+	fence, err := u.cloneRecipientWriteGate(ctx, target, true)
+	if errors.Is(err, errCloneRecipientUnreachable) {
+		held := &CloneRecipientHeldError{}
+		held.add(target.Name, err)
+		return held
+	}
+	if err != nil {
+		return err
+	}
+	u.setPhase(v1beta1.UpdatePhaseUpdateReplica)
+	u.logger.Info("reclone of the emergency promotion attempt's candidate: fenced; rolling its pod",
+		"site", target.Name, "fence", fence)
+	watch := u.newPrimaryWatch(primary)
+	if err := u.applyWatchingPrimary(ctx, target.Name, watch, applyUpdate); err != nil {
+		if errors.Is(err, errActivePrimaryLost) {
+			return fmt.Errorf("update clone recipient %s: %w", target.Name, err)
+		}
+		return fmt.Errorf("update clone recipient %s: %w", target.Name, u.rolloutError(ctx, target, err))
+	}
+	u.setPhase(v1beta1.UpdatePhaseWaitReplica)
+	if err := u.waitForRolledCloneRecipient(ctx, target, watch, u.rolledSiteTimeout); err != nil {
+		return fmt.Errorf("wait for clone recipient %s: %w", target.Name, err)
+	}
+	return nil
+}
+
 // cloneRecipientWriteGate decides, right before the ordered update writes
 // its Deployment, whether a clone recipient that is not a direct replica
 // (UpdateTarget.CloneRecipient) may be rolled, and returns how it was

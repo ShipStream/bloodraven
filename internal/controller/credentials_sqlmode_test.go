@@ -144,13 +144,14 @@ func TestInitUsersScriptPinsSQLMode(t *testing.T) {
 }
 
 // keyringTenantSpecHashPins are ComputeSpecHash values of specHashPinGroup's
-// sites, computed at 7092af85 (before #398). The first-boot script lives in
-// the init-users ConfigMap, which is not a hash input, so its sql_mode pin
-// must leave every value unchanged: a change here would roll every site of
-// every group on upgrade.
+// sites, computed at 7092af85 (before #398) and moved on purpose by
+// deployment-pod-render-v10-sidecar-aux-token-group-uid, which rolls every group. The
+// first-boot script lives in the init-users ConfigMap, which is not a hash
+// input, so its sql_mode pin must leave every value unchanged: a change
+// here would roll every site of every group on upgrade.
 var keyringTenantSpecHashPins = map[string]string{
-	"dc1": "84207ce051014085",
-	"dc2": "edf1605688bfcb1c",
+	"dc1": "10169793ac7f5fc7",
+	"dc2": "07b17f5d76914a95",
 }
 
 func specHashPinGroup() *v1beta1.MysqlFailoverGroup {

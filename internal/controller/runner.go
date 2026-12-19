@@ -249,6 +249,11 @@ type TopologyManagerRunner struct {
 	// Degraded.
 	refusalMu sync.Mutex
 	refusals  map[types.NamespacedName]map[string]groupRefusal
+
+	// leadershipHeldSince is the leader lease's last holder write
+	// (SetLeadershipCheck), handed to every manager for the emergency
+	// promotion's leadership check; nil without leader election.
+	leadershipHeldSince func() time.Time
 }
 
 // NewTopologyManagerRunner creates a new runner.
@@ -1914,7 +1919,37 @@ func (r *TopologyManagerRunner) restoreFailoverStateFrom(ctx context.Context, tm
 			"The promotion watermark of the last failover (to %s) cannot be read: %s. No site is promoted automatically until it can be, "+
 				"or until a planned failover records a new one", tm.promotionWatermarkEvent.LastFailoverTarget, why)
 	}
+	// The emergency promotion attempt markers (emergency_attempt.go): wired
+	// before anything can promote, and every marker a predecessor left read
+	// uncached, so the first poll resolves it and, until then, its
+	// candidate is a possible writer. A store that cannot be read leaves
+	// the markers unknown: the manager runs (it answers its sidecars) but
+	// holds every decision an unresolved attempt holds, automatic
+	// failover included, and every poll reads the stores again (not
+	// knowing a marker could let the re-assert lift the old primary beside
+	// a candidate that took writes).
+	if r.client != nil {
+		tm.SetAttemptStore(NewAPIAttemptStore(r.client, reader, nn, fg.UID), attemptLeaderIdentity())
+		tm.SetAttemptEvents(r.recorder, fg)
+		if r.leadershipHeldSince != nil {
+			tm.SetLeadershipHeldSince(r.leadershipHeldSince)
+		}
+		readCtx, cancel := context.WithTimeout(ctx, failoverStateWriteTimeout)
+		// An error is recorded on the manager (attemptsUnknown), logged
+		// and raised as an Event there.
+		_ = tm.RestoreAttempts(readCtx)
+		cancel()
+	}
 	return nil
+}
+
+// SetLeadershipCheck wires the leader lease's last holder write
+// (leaderlease.Lock.HeldSince) into every manager started after it: an
+// emergency promotion sends its clears only while they end before the
+// lease's renew deadline. Call once at startup, before the manager starts
+// groups.
+func (r *TopologyManagerRunner) SetLeadershipCheck(heldSince func() time.Time) {
+	r.leadershipHeldSince = heldSince
 }
 
 // resolvePromotionWatermark reads the group uncached and returns the
@@ -2049,6 +2084,11 @@ func (tm *TopologyManager) restoreFailoverRecordFrom(fg *v1beta1.MysqlFailoverGr
 	// restore ignores included: the next promotion must number above every
 	// number that is still stored.
 	tm.SetLastFailoverSequence(failoverRecord.Sequence, FailoverSequenceFloor(fg))
+	// What the durable copies hold, the watermark included: an emergency
+	// promotion attempt's marker is removed only once they hold its
+	// watermark (recordLacksAttemptWatermark). A watermark the status copy
+	// of an older event stands in for below is not the event's.
+	tm.noteRestoredFailoverRecord(failoverRecord)
 	if !failoverRecord.LastFailover.IsZero() {
 		tm.SetLastFailover(failoverRecord.LastFailover)
 		if fromAnnotations {
@@ -2173,17 +2213,40 @@ func (r *TopologyManagerRunner) Status(nn types.NamespacedName) (StatusResponse,
 
 // SidecarActiveSite answers a sidecar's /active-site request for the group
 // nn and records the report it carries (nil from a sidecar that predates
-// protocol 2). It returns false when no manager runs the group.
+// protocol 2), as an accepted in-process report. It returns false when no
+// manager runs the group.
 func (r *TopologyManagerRunner) SidecarActiveSite(nn types.NamespacedName, report *sidecar.SidecarReport) (sidecar.ActiveSiteAnswer, bool) {
-	return r.SidecarActiveSiteFrom(nn, report, "")
+	req := AuxRequest{Accepted: report != nil}
+	if report == nil {
+		req.Reason = sidecar.RejectNoReport
+	}
+	return r.SidecarActiveSiteFrom(nn, report, req)
 }
 
-// SidecarActiveSiteFrom is SidecarActiveSite for a request from remote, the
-// client's IP address ("" when unknown).
-func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, report *sidecar.SidecarReport, remote string) (sidecar.ActiveSiteAnswer, bool) {
+// SidecarActiveSiteFrom is SidecarActiveSite for a request as the operator's
+// handler received and authenticated it (AuxRequest), whatever group
+// incarnation the manager runs.
+func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
+	return r.sidecarActiveSite(nn, nil, report, req)
+}
+
+// SidecarActiveSiteFor is SidecarActiveSiteFrom for a request authenticated
+// against group incarnation uid (ActiveSiteIncarnation): a manager that
+// runs another incarnation now (the group was deleted and recreated under
+// the same name while the request was authenticated) answers nothing, so a
+// report validated for the old incarnation never reaches the new one's
+// gate.
+func (r *TopologyManagerRunner) SidecarActiveSiteFor(nn types.NamespacedName, uid types.UID, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
+	return r.sidecarActiveSite(nn, &uid, report, req)
+}
+
+func (r *TopologyManagerRunner) sidecarActiveSite(nn types.NamespacedName, uid *types.UID, report *sidecar.SidecarReport, req AuxRequest) (sidecar.ActiveSiteAnswer, bool) {
 	r.mu.RLock()
 	mt, ok := r.managers[nn]
 	r.mu.RUnlock()
+	if ok && uid != nil && mt.uid != *uid {
+		return sidecar.ActiveSiteAnswer{}, false
+	}
 	if r.beforeActiveSiteAnswer != nil {
 		r.beforeActiveSiteAnswer()
 	}
@@ -2193,7 +2256,44 @@ func (r *TopologyManagerRunner) SidecarActiveSiteFrom(nn types.NamespacedName, r
 	if !ok || mt.tm.Stopped() {
 		return sidecar.ActiveSiteAnswer{}, false
 	}
-	return mt.tm.AnswerActiveSiteFrom(report, remote)
+	return mt.tm.AnswerActiveSiteFrom(report, req)
+}
+
+// NoteLegacyEvidence hands the reconciler's legacy evidence for group nn to
+// its running manager (TopologyManager.NoteLegacyEvidence): the gate uses
+// it at once, whether or not the reconciler could record it in status.
+// No-op when no manager runs the group.
+func (r *TopologyManagerRunner) NoteLegacyEvidence(nn types.NamespacedName, ev LegacyEvidence) {
+	r.mu.RLock()
+	mt, ok := r.managers[nn]
+	r.mu.RUnlock()
+	if ok {
+		mt.tm.NoteLegacyEvidence(ev)
+	}
+}
+
+// AnswersActiveSite reports whether a running manager would answer an
+// /active-site request for group nn now. The handler asks before it
+// authenticates the request, so a non-leader, or a group no manager runs,
+// is answered 503 or 404 without a TokenReview. The answer itself checks
+// again: a manager stopped in between answers nothing.
+func (r *TopologyManagerRunner) AnswersActiveSite(nn types.NamespacedName) bool {
+	_, ok := r.ActiveSiteIncarnation(nn)
+	return ok
+}
+
+// ActiveSiteIncarnation is AnswersActiveSite with the UID of the group
+// incarnation the answering manager runs ("" for a manager a test
+// injected). The handler authenticates the request against it and answers
+// through SidecarActiveSiteFor with it.
+func (r *TopologyManagerRunner) ActiveSiteIncarnation(nn types.NamespacedName) (types.UID, bool) {
+	r.mu.RLock()
+	mt, ok := r.managers[nn]
+	r.mu.RUnlock()
+	if !ok || mt.tm.Stopped() {
+		return "", false
+	}
+	return mt.uid, true
 }
 
 // ManagesGroup reports whether a manager is registered for group nn (a
@@ -2538,10 +2638,16 @@ func (r *TopologyManagerRunner) retiringUpdateInFlightLocked(nn types.Namespaced
 // The manager is wired to the group's planned-failover claim slot, as
 // registerManager wires every production manager.
 func (r *TopologyManagerRunner) SetManagerForTest(nn types.NamespacedName, tm *TopologyManager) {
+	r.SetManagerIncarnationForTest(nn, tm, "")
+}
+
+// SetManagerIncarnationForTest is SetManagerForTest for a manager of group
+// incarnation uid. Not for production use.
+func (r *TopologyManagerRunner) SetManagerIncarnationForTest(nn types.NamespacedName, tm *TopologyManager, uid types.UID) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	WireRegisteredManager(tm, ManagerWiring{Slot: r.slotLocked(nn)})
-	r.managers[nn] = &managedTopology{tm: tm}
+	r.managers[nn] = &managedTopology{tm: tm, uid: uid}
 }
 
 // RemoveRecloneAnnotationForTest removes the group's reclone annotation
@@ -2688,6 +2794,7 @@ func (r *TopologyManagerRunner) clearDeletedGroupFollowerKeyMetrics(nn types.Nam
 			}
 		}
 		metrics.DeleteFollowerKeyGroupMetrics(nn.Namespace, nn.Name)
+		metrics.DeleteFailoverAttemptGroupMetrics(nn.Namespace, nn.Name)
 	}()
 	return done
 }
@@ -3222,6 +3329,10 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 	if unchanged {
 		freshFG = compared
 		r.logger.Debug("status unchanged, skipping update", "fg", nn)
+		if origin != nil && origin.tm != nil {
+			// The stored status holds the record: durable.
+			origin.tm.noteDurableFailoverRecord(ctx, statusFailoverRecord(&freshFG.Status))
+		}
 		r.emitKeyringPromotionEvents(&freshFG, snap)
 		r.announceTopologyEvents(origin, &freshFG, existingStatus, snap)
 		if r.deploymentLeases != nil {
@@ -3243,6 +3354,10 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 	// removed from status since this manager persisted them; the write
 	// leaves them out, and the manager forgets them once it lands.
 	var forgottenFenceFailures, cappedFenceFailures []FenceFailureEntry
+	// statusRecordStored: the write stored freshFG's failover record (the
+	// status copy is durable): the manager's committed emergency attempts
+	// it covers lose their markers (noteDurableFailoverRecord).
+	statusRecordStored := false
 	if err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
 		var fresh v1beta1.MysqlFailoverGroup
 		if err := r.client.Get(ctx, nn, &fresh); err != nil {
@@ -3423,6 +3538,7 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 			origin.tm.noteFenceGateStatus(fresh.Status.FenceGate, cappedFenceFailures...)
 		}
 		freshFG = fresh
+		statusRecordStored = true
 		return nil
 	}); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -3436,6 +3552,9 @@ func (r *TopologyManagerRunner) writeCRStatus(ctx context.Context, nn types.Name
 		return err
 	}
 
+	if statusRecordStored && origin != nil && origin.tm != nil {
+		origin.tm.noteDurableFailoverRecord(ctx, statusFailoverRecord(&freshFG.Status))
+	}
 	// Emit Kubernetes Events only after the status update succeeds,
 	// so events are not emitted for transitions that failed to persist.
 	if superseded {

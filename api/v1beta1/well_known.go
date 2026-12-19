@@ -253,6 +253,43 @@ const (
 	// Stability: Operator-owned read-only.
 	FailoverSequenceAnnotation = "bloodraven.shipstream.io/failover-sequence"
 
+	// EmergencyPromotionAttemptAnnotation holds the attempt markers of
+	// emergency promotions: each written before its promotion clears the
+	// candidate's read_only and super_read_only, so a promotion whose
+	// answer and confirmation were both lost is recorded (or proven not
+	// to have landed) by the next poll, also after an operator restart or
+	// a change of leader. It is a list, at most 4 markers, so a failover
+	// to a third site does not overwrite an earlier attempt that is still
+	// unresolved. When the annotation cannot be written the same marker
+	// goes to a ConfigMap controlled by the group, named
+	// `<group>-emergency-attempt-<24 hex digits>` and labelled
+	// ResourceLabel=`emergency-attempt` and FailoverGroupUIDLabel, under
+	// data key `attempt.json`. Phase `intent` proves no clear was sent;
+	// phase `prepared` means the clears may have been sent. Phase
+	// `retired` records that a `prepared` attempt did not land, as a
+	// tombstone smaller than the `prepared` marker (no watermark, session
+	// or members), so it fits wherever that one did.
+	// `supersedable` marks a `prepared` attempt that only its candidate's
+	// data leaves open (an administrator's reclone of the candidate ends
+	// it). The ConfigMap is emptied by an update before it is deleted,
+	// and a ConfigMap that is being deleted (one a finalizer keeps) takes
+	// no new marker. The operator removes the marker once a durable copy
+	// of the failover record holds the attempt (a record write counts
+	// only when the object the API server admitted holds it as written),
+	// or once it has proven, and written down, that the attempt did not
+	// land. While a
+	// `prepared` marker is unresolved its candidate is treated as a
+	// possible writer. Never edit or delete it by hand: that can let the
+	// operator lift the old primary beside a candidate that took writes.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: JSON array of versioned markers (`[{"v":1,"id":…,
+	// "phase":"intent"|"prepared"|"retired","groupUID":…,"candidate":{…},
+	// "attemptAt":…,"supersedable":true,…}]`).
+	// Stability: Internal (may change).
+	EmergencyPromotionAttemptAnnotation = "bloodraven.shipstream.io/emergency-promotion-attempt"
+
 	// AwaitingPrimaryObservationAnnotation is the UID-scoped promotion hold after status loss.
 	//
 	// On: MysqlFailoverGroup.
@@ -703,12 +740,12 @@ const (
 	// ResourceLabel classifies an operator-created Job, CronJob, Secret or
 	// ConfigMap.
 	//
-	// On: operator-created Jobs, CronJobs, Secrets and the failover
-	// watermark ConfigMap.
+	// On: operator-created Jobs, CronJobs, Secrets, the failover
+	// watermark ConfigMap and the emergency promotion attempt ConfigMap.
 	// Writer: operator.
 	// Value: `backup`, `backup-cleanup`, `backup-schedule`, `restore`,
 	// `backup-verification`, `backup-verification-schedule`,
-	// `pitr-archive-check` or `failover-watermark`.
+	// `pitr-archive-check`, `failover-watermark` or `emergency-attempt`.
 	// Stability: Operator-owned read-only.
 	ResourceLabel = "bloodraven.shipstream.io/resource"
 
@@ -904,9 +941,15 @@ const (
 
 	// FailoverGroupUIDLabel is the group's metadata.uid. Snapshots have no
 	// owner reference, so it scopes every listing to one group
-	// incarnation. Same key as BackupJobFailoverGroupUIDAnnotation.
+	// incarnation. Same key as BackupJobFailoverGroupUIDAnnotation. On a
+	// MySQL site pod it names the incarnation the pod was rendered for:
+	// the operator accepts a sidecar's authenticated /active-site report
+	// only from a pod labelled with the UID of the group it answers for,
+	// so a pod of a group deleted and recreated under the same name never
+	// proves for the new one. It is not part of the Deployment selector.
 	//
-	// On: archive key and dump key snapshot Secrets.
+	// On: archive key and dump key snapshot Secrets; MySQL site pods (the
+	// pod template; spec.podLabels cannot set it).
 	// Writer: operator; doctor support-bundle.sh selects on it.
 	// Value: the group's metadata.uid.
 	// Stability: Internal (may change).

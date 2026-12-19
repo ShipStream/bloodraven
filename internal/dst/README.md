@@ -103,7 +103,18 @@ dimension rather than one per statement.
    (`terminatePod` with its `bootReplacementPod`, and `ghostPod`) from a
    fifth (`podFaults`, `TestGenerateTrial_PodFaultsOnlyAdd`; see
    [Pod faults](#pod-faults-389)). Execution consumes no randomness after
-   generation.
+   generation. Four faults cut a site off from the operator: an ordinary
+   partition (`partitionOperatorSite`/`healOperatorSite`), a silent witness,
+   a long master key rotation with `K=1`
+   (`sidecarRotation`/`sidecarRotationHeal`) and a held clear's whole-site
+   cut (`holdClear` with `isolate`). Each is a cause of its own:
+   the link is down while any cause holds, and a heal releases only its
+   own, so overlapping faults never end each other's cut
+   (`TestSidecarRotation_HealReleasesOnlyItsOwnPartition`). The directed
+   site-to-site links work the same way: the ordinary pair and one-way
+   partitions are one cause, the held clear's cut another, and the
+   sidecar's own cut from the operator (a ghost's, a held clear's) is kept
+   per fault too (`TestIsolation_HoldsLinkCausesOfItsOwn`).
 2. The harness builds a production `TopologyManager` via
    `NewTopologyManagerWithClock` with a `FakeClock`, the simulated
    `mysql.Checker`s, DNS updater/reader, tainter, and out-of-band anti-flap
@@ -1031,7 +1042,12 @@ Per poll:
   PromoteWhileObservedWritable and DualWritableUnresolved judge. Nor is a
   site that an external `read_only=0` (`rogueWritable`, a human's `SUPER`
   write) lifted after the operator published its demotion, with no grant
-  of the operator's on it since (`overriddenDemotion`): a human lift of a
+  of the operator's on it since (`overriddenDemotion`). Both are read from
+  the grant's own record and ordered by event sequence: the lift must have
+  begun the writer's writable period before the grant, and the last
+  demotion published before the grant must precede the lift, so a write
+  later in the grant's own poll, or one on a site that was writable
+  already, excuses nothing. A human lift of a
   demoted old primary overrides the operator, its sidecar takes the
   `SUPER` write for a lift and re-arms its lease (by design), and nothing
   bounds it; the gate's tolerance for a pod still writable inside its
@@ -1110,8 +1126,19 @@ At end of trial (post-heal, post-settle):
   fence), and a restarted operator until its gate's coverage bounds the
   unheard pods: a trial that ends within that window plus a lease bound of
   the last such pod's activity (`podActivity`: a replacement, a ghost's
-  relays, a terminating pod's reports) or of the last restart is not
-  judged (`reassertPodWindowOver`). **StatusClaimMismatch** and
+  relays, a terminating pod's reports, an accepted answer that named the
+  site without its pod) or of the last restart is not judged
+  (`reassertPodWindowOver`). Such an answer counts only while a promotion
+  the operator recorded names the site and no poll has read its pod, at
+  most `pendingPromotionTTL` after the record; any other is
+  **UnaddressedAnswer** (zero tolerance) and excuses nothing. A candidate
+  the operator holds for an administrator's reclone
+  (`AttemptAwaitsRecloneForSim`) is excused from **NonConvergence** only
+  when the harness's truth agrees (`attemptDivergedInTruth`): a prepared
+  marker names it under its current `server_uuid` with a known
+  watermark, an `OpRegressSite` rolled its data back after that marker
+  was sent, and its executed set does not contain the watermark.
+  **StatusClaimMismatch** and
   **DNSStale** give a primary granted in the trial's last
   `claimSettlePolls` (3) polls the next poll's status write and DNS flip.
   **NonConvergence** gives the peers of a
@@ -1285,6 +1312,106 @@ The sim's operator endpoint answers through `AnswerActiveSite`: a manager
 that was stopped, retired or replaced answers `503` and records nothing,
 as the runner's handler does (V11), and a lingering pod's termination
 report or a ghost's report sent to it counts for nothing.
+
+## Emergency promotion attempt marker
+
+`emergency_attempt.go` gives every manager the harness builds a
+`simAttemptStore` (`SetAttemptStore` with a holder of
+`sim-operator/<start>`, then `RestoreAttempts`). The store lives on the
+trial runner, so markers survive a restart or a leader change. It keeps
+the annotation and ConfigMap copies apart, so either can be denied alone.
+It fails every call while the operator is dead and writes inline
+(`SynchronousAttemptWrites`). Each pinned session has a connection ID.
+The candidate's boot time follows its incarnation, so the resolution's
+identify, list and kill steps run against the model.
+
+Three faults come from a stream of their own (`attemptFaults`;
+`TestGenerateTrial_AttemptFaultsOnlyAdd` pins that the stream only adds
+ops, and `scheduleGolden` moved with it):
+
+- **`denyAttemptStore K N`** rejects writes to the annotation (K=0), the
+  ConfigMap (1) or both (2) for N polls, never past `HealAt`. Reads still
+  work.
+- **`loseClearAnswer site K N`** arms the next emergency promotion's
+  clears. K=0 applies `super_read_only=0` and loses its answer. K=1
+  applies `read_only=0` and loses its answer. K=2 lets both land and
+  breaks the confirmation read. With K<2 and N>0 the operator process dies
+  right after the lost answer, and a new process starts N-1 polls later.
+- **`holdClear site K N`** holds the clear on the server: the operator
+  gets a broken connection, and the statement applies at the start of
+  poll f+1+N unless the connection was killed or the server restarted
+  first. Until then `ConnectionListed` lists it, and `KillConnection`
+  drops it. An evaluated hold (`evaluated=true`) is a clear the server
+  computed before its deadline: it still installs when released, and only
+  ending its session first (or a restart) stops it. One evaluated hold in
+  three stalls for 30 to 79 polls, past every lease bound, and its site
+  loses something for `isolate` polls from the next one, until heal-all at
+  the latest (`fault.siteIsolated`, `fault.siteIsolationEnded`): in a third
+  of them the site is cut off whole, from the operator and every peer; in
+  a third (`cut=sidecarOperator`) only its sidecar's path to the operator
+  is cut; in a third (`cut=sidecarStopped`) its sidecar container is down
+  while mysqld runs on, answers the operator and its resolution's `KILL`
+  (which an evaluated clear outlives), and a new container starts when the
+  cut ends. In half of each the cut is shorter than the stall, so the
+  candidate or its sidecar is back while the clear is still pending
+  The last two are the shape of a long stall
+  on a candidate the operator reads whose sidecar cannot act. Such a trial
+  runs its settle after the latest release (heal-all plus N), so its end
+  state is judged with the clear released.
+
+Three invariants, checked every poll:
+
+- **`ClearWithoutDurableMarker`** (zero tolerance) fails when an emergency
+  promotion's clear reaches the server while the store holds no prepared
+  marker that names its candidate and connection.
+- **`PromotionUnrecorded`** fails when a promotion clear made a site the
+  only writable one, and for more than 3 polls neither a failover record
+  (in memory, status or out-of-band) names it nor a prepared marker
+  covers it.
+- **`PromotionRecordedTwice`** fails when more than one distinct record
+  event for the same landed grant names the site.
+
+A fourth fault, **`wipeAttemptStore`** (hand trials only), removes every
+marker from both stores. It models a human deleting the annotation and the
+ConfigMap, or a restore from before the attempt.
+
+The prepared marker is a third durable carrier of an emergency
+promotion's cooldown, alongside status and the out-of-band record. The
+next process resolves it as landed and records the promotion as of the
+attempt. `checkRehydratedAntiFlap` therefore does not raise
+`AntiFlapStateLost` while a durable prepared marker covers the current
+target. `TestAttemptMarker_CarriesTheCooldownWhenBothRecordPathsAreDenied`
+pins this behaviour, and `TestAntiFlapLostWhenEveryDurablePathIsDenied`
+now wipes the marker so that it still reaches the inherent residue.
+
+A grant whose clear's answer the operator never read (a lost answer, a
+death after the clear, a held clear's release) is an "unread" grant
+(`answerUnread`). The resolution decides its fate in a later poll, so the
+harness treats it as follows:
+
+- It counts for the anti-flap bookkeeping (`CooldownViolated`,
+  `AntiFlapStateLost`) from the poll it lands in, as of its attempt,
+  because production stamps the cooldown from an unresolved attempt's
+  `attemptAt` (`armUnreadAttempts`). When the resolution logs `notLanded`,
+  `notSent`, `superseded` or `stale` for the attempt (the trial's log tap
+  keeps those lines once a trial has an unread grant), the grant is
+  disarmed: the target it replaced is restored, and its poll leaves the
+  promotions unless a later promotion came while it was unresolved, which
+  is then judged against it. A landed attempt stays counted once.
+- While a legacy sidecar is possible, `labelLegacyGrants` labels it from
+  the poll's `initiating failover` line, as it labels the grant of a
+  process that died (`pathAnswerUnread`).
+- The resolution's legacy line comes in a later poll.
+  `settleLateLegacyNotes` takes it for any candidate an emergency
+  promotion sent clears to earlier. It labels the earlier grant when one
+  of the attempt's clears made one. A candidate that became writable
+  otherwise (it restarted writable: the resolution records it as landed) has
+  no grant to label.
+
+The hand trials in `emergency_attempt_test.go` pin each path: a lost
+answer, a death after the clear, a partial clear (not landed, retried), a
+held clear killed before it applies, both stores denied (the promotion is
+held), and one store denied (the promotion goes ahead).
 
 ## Model fidelity notes
 

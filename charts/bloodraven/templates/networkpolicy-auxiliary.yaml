@@ -1,0 +1,47 @@
+{{- if dig "networkPolicy" "enabled" false .Values.auxiliary }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "bloodraven.fullname" . }}-auxiliary
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bloodraven.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "bloodraven.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    # Metrics and kubelet probes stay reachable. These are pod ports,
+    # independent of Service port overrides.
+    - ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 8081
+    # The auxiliary endpoint (8082) from the managed MySQL pods of every
+    # namespace: their sidecars' /active-site reports and /pitr-cutoff.
+    # Dashboards, doctors and other status consumers need an
+    # additionalIngress rule.
+    - from:
+        # Both selectors must match the same source, not two alternative peers.
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mysql
+              app.kubernetes.io/managed-by: bloodraven
+      ports:
+        - protocol: TCP
+          port: 8082
+    {{- if and .Values.auxiliary.escrowTLS.enabled (not .Values.auxiliary.deployAPI.networkPolicy.enabled) }}
+    # The escrow TLS listener stays open as without this policy; the
+    # deployment API's policy governs it when that policy is enabled.
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.auxiliary.escrowTLS.port }}
+    {{- end }}
+    {{- with (dig "networkPolicy" "additionalIngress" list .Values.auxiliary) }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

@@ -162,29 +162,41 @@ func TestCheckWedge_PlannedBindingToAReplacedServer(t *testing.T) {
 // that made it writable, or an old pod still count.
 func TestCheckGrant_UnseenExternalWriter(t *testing.T) {
 	writable := SiteTruth{Name: "beta"}
-	external := map[string]WritableStart{"beta": {Seq: 10, Poll: 5, External: true}}
+	external := map[string]WritableStart{"beta": {Seq: 10, Poll: 5, External: true, Kind: EvRecoverSite}}
+	grant := func(g GrantRecord) GrantRecord {
+		g.Poll, g.Seq, g.Site = 9, 20, "alpha"
+		return g
+	}
 	cases := []struct {
 		name      string
 		grant     GrantRecord
-		demotedAt map[string]int
+		demotions []demotion
 		want      int
 	}{
-		{"external, never heard: exempt", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, External: external}, nil, 0},
-		{"external, heard only before it", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, External: external,
-			Evidence: map[string]int{"beta": 10}}, nil, 0},
-		{"external, heard after it", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, External: external,
-			Evidence: map[string]int{"beta": 11}}, nil, 1},
-		{"external, demoted since", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, External: external},
-			map[string]int{"beta": 6}, 1},
-		{"external, demoted at its poll", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, External: external},
-			map[string]int{"beta": 5}, 1},
-		{"not an external write", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}}, nil, 1},
-		{"an old pod", GrantRecord{Site: "alpha", Others: []SiteTruth{{Name: "beta", Crashed: true}}, Ghosts: []string{"beta"},
-			External: external}, nil, 1},
+		{"external, never heard: exempt", grant(GrantRecord{Others: []SiteTruth{writable}, External: external}), nil, 0},
+		{"external, heard only before it", grant(GrantRecord{Others: []SiteTruth{writable}, External: external,
+			Evidence: map[string]int{"beta": 10}}), nil, 0},
+		{"external, heard after it", grant(GrantRecord{Others: []SiteTruth{writable}, External: external,
+			Evidence: map[string]int{"beta": 11}}), nil, 1},
+		{"external, demoted since", grant(GrantRecord{Others: []SiteTruth{writable}, External: external}),
+			[]demotion{{poll: 6, seq: 12}}, 1},
+		{"external, demoted at its poll", grant(GrantRecord{Others: []SiteTruth{writable}, External: external}),
+			[]demotion{{poll: 5, seq: 11}}, 1},
+		// A demotion published after the grant is no part of it.
+		{"external, demoted only after the grant", grant(GrantRecord{Others: []SiteTruth{writable}, External: external}),
+			[]demotion{{poll: 9, seq: 21}}, 0},
+		{"external, demoted before it", grant(GrantRecord{Others: []SiteTruth{writable}, External: external}),
+			[]demotion{{poll: 4, seq: 8}}, 0},
+		{"not an external write", grant(GrantRecord{Others: []SiteTruth{writable}}), nil, 1},
+		{"an old pod", grant(GrantRecord{Others: []SiteTruth{{Name: "beta", Crashed: true}}, Ghosts: []string{"beta"},
+			External: external}), nil, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &trialRunner{demotedAt: tc.demotedAt}
+			r := &trialRunner{}
+			for _, d := range tc.demotions {
+				r.noteDemoted("beta", d.poll, d.seq)
+			}
 			r.checkGrants(9, []GrantRecord{tc.grant})
 			if got := violationsNamed(r.violations, "TwoWritersAtGrant"); len(got) != tc.want {
 				t.Fatalf("TwoWritersAtGrant %d, want %d: %v", len(got), tc.want, r.violations)

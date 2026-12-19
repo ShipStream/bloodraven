@@ -1119,7 +1119,7 @@ func (pl *plannedHarness) tickOneSidecar(ctx context.Context) {
 		i := pl.sidecarNext % n
 		pl.sidecarNext++
 		name := r.trial.SiteNames[i]
-		if r.cluster.PodDown(name) {
+		if r.cluster.PodDown(name) || r.sidecarStopped(name) {
 			r.sidecars[i] = nil
 			continue
 		}

@@ -100,6 +100,60 @@ type KeyringAgent struct {
 	// now is the clock of the bootstrap backoff and of the evidence's
 	// age; nil is time.Now.
 	now func() time.Time
+
+	// fence is the fencing monitor's view (WithFenceState): the agent's own
+	// rotations wait while it holds them, and report themselves to it.
+	// heldLogged is the hold last logged, so each is logged once. Tick
+	// goroutine only.
+	fence      FenceStateView
+	heldLogged string
+}
+
+// FenceStateView is what the keyring agent needs from the fencing
+// monitor (FencingMonitor implements it). A master key rotation must not
+// start while the sidecar owes a fence: on a writable server the fence
+// write would time out behind the rotation and end in a kill of mysqld,
+// and on a read-only one it would wait for the rotation's end.
+type FenceStateView interface {
+	// RotationHold is why a rotation must not start now ("" when it may):
+	// a fence reason, a demotion of this site, an armed safety net, or a
+	// self-fence.
+	RotationHold() string
+	// BeginRotation and EndRotation bracket a rotation this agent runs.
+	BeginRotation()
+	EndRotation()
+}
+
+// errRotationHeld reports a rotation the agent did not start because the
+// fencing monitor holds it (FenceStateView.RotationHold).
+var errRotationHeld = errors.New("master key rotation held while a fence is owed")
+
+// rotationHold returns errRotationHeld, with the hold, when the monitor
+// holds rotations, and logs each hold once. what names the rotation.
+func (a *KeyringAgent) rotationHold(what string) error {
+	if a.fence == nil {
+		return nil
+	}
+	hold := a.fence.RotationHold()
+	if hold == "" {
+		a.heldLogged = ""
+		return nil
+	}
+	if a.heldLogged != hold {
+		a.heldLogged = hold
+		a.logger.Info("keyring: master key rotation held while a fence is owed",
+			"site", a.site, "rotation", what, "reason", hold)
+	}
+	return fmt.Errorf("%w (%s)", errRotationHeld, hold)
+}
+
+// rotate runs the agent's master key rotation, bracketed for the monitor.
+func (a *KeyringAgent) rotate(ctx context.Context) error {
+	if a.fence != nil {
+		a.fence.BeginRotation()
+		defer a.fence.EndRotation()
+	}
+	return a.mysql.RotateInnoDBMasterKey(ctx)
 }
 
 // masterKeyEvidence is one sample of what the InnoDB master key verdict
@@ -340,6 +394,14 @@ func NewKeyringAgent(cfg *KeyringConfig, sidecarCfg *Config, mysql keyringQuerie
 	}, nil
 }
 
+// WithFenceState attaches the fencing monitor's view. Call once after
+// construction and before Run. Returns the receiver. Without it rotations
+// are never held (tests that need no monitor).
+func (a *KeyringAgent) WithFenceState(v FenceStateView) *KeyringAgent {
+	a.fence = v
+	return a
+}
+
 // WithTopology attaches the shared operator-authoritative active-site
 // cache. Call once after construction and before Run. Returns the
 // receiver so it can be chained. A nil cache leaves replicated keyring
@@ -568,9 +630,9 @@ func (a *KeyringAgent) Run(ctx context.Context) {
 func (a *KeyringAgent) tick(ctx context.Context) {
 	// Rotation first: it is the thing that changes the file, and doing
 	// it before the read means the same tick escrows the result.
-	if a.cfg.Rotate && a.cfg.EscrowArmed && !a.rotated {
+	if a.cfg.Rotate && a.cfg.EscrowArmed && !a.rotated && a.rotationHold("requested") == nil {
 		rotCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := a.mysql.RotateInnoDBMasterKey(rotCtx)
+		err := a.rotate(rotCtx)
 		cancel()
 		if err != nil {
 			// Tracked separately from LastError so a subsequent
@@ -778,6 +840,10 @@ func (a *KeyringAgent) bootstrapInnoDBMasterKey(ctx context.Context) error {
 	if a.bootstrapErr != nil && a.clock().Sub(a.bootstrapAttemptAt) < masterKeyBootstrapRetryInterval {
 		return a.bootstrapErr
 	}
+	// Not an attempt: nothing is recorded, and the next tick asks again.
+	if err := a.rotationHold("bootstrap"); err != nil {
+		return fmt.Errorf("bootstrap innodb master key: %w", err)
+	}
 	a.bootstrapAttemptAt = a.clock()
 	a.mu.Lock()
 	if a.evidence != nil {
@@ -785,7 +851,7 @@ func (a *KeyringAgent) bootstrapInnoDBMasterKey(ctx context.Context) error {
 	}
 	a.mu.Unlock()
 	writeCtx, writeCancel := context.WithTimeout(ctx, 30*time.Second)
-	err := a.mysql.RotateInnoDBMasterKey(writeCtx)
+	err := a.rotate(writeCtx)
 	writeCancel()
 	if err != nil {
 		a.bootstrapErr = fmt.Errorf("bootstrap innodb master key: %w", err)

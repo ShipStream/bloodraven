@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
@@ -130,8 +131,10 @@ func (r *trialRunner) tickSidecars(ctx context.Context) {
 	for offset := 0; offset < n; offset++ {
 		i := (start + offset) % n
 		name := r.trial.SiteNames[i]
-		if r.cluster.PodDown(name) {
-			// Mark it for reconstruction on return.
+		if r.cluster.PodDown(name) || r.sidecarStopped(name) {
+			// Mark it for reconstruction on return: a pod that is down,
+			// or a sidecar container that stopped while mysqld runs on
+			// (holdCutSidecarStopped) and starts again as a new one.
 			r.sidecars[i] = nil
 			continue
 		}
@@ -172,6 +175,52 @@ func (r *trialRunner) notePodActivity(site string, poll int) {
 	if poll > r.podActivity[site] {
 		r.podActivity[site] = poll
 	}
+}
+
+// noteUnaddressedAnswer judges an answer the running manager just gave that
+// named site active without naming its pod. When the gate counted it (an
+// accepted answer moves its unaddressed mark), a relay of it may renew any
+// pod of the site, one the operator never heard too, so GhostFree, and the
+// re-assert of a pod that is not the last primary's, counts its bound from
+// it (seed 323078: a promotion recorded by its attempt's resolution, whose
+// pod no confirmation read named, was named active without a pod until its
+// pending window ran out, and the trial ended inside the bound): it is pod
+// activity of this poll. Such an answer is the operator's only while a
+// promotion it recorded names its target and no poll has read the target's
+// pod yet, at most pendingPromotionTTL after the record; any other is
+// UnaddressedAnswer (TestJudgeUnaddressedAnswer), and excuses no wedge: a
+// regression that kept naming a site without its pod would otherwise push
+// the re-assert's pod window past the end of every trial.
+func (r *trialRunner) noteUnaddressedAnswer(site string) {
+	now := r.clk.Now()
+	if !r.tm.UnaddressedAtForSim(site).Equal(now) {
+		return // not accepted: a relay of it renews no pod
+	}
+	pending, at, ttl := r.tm.PendingPromotionForSim()
+	r.judgeUnaddressedAnswer(site, now, pending, at, ttl)
+}
+
+// judgeUnaddressedAnswer is noteUnaddressedAnswer's verdict on an accepted
+// answer given at now, with the manager's pending promotion then.
+func (r *trialRunner) judgeUnaddressedAnswer(site string, now time.Time, pending string, at time.Time, ttl time.Duration) {
+	if pending == site && !at.IsZero() && !now.After(at.Add(ttl)) {
+		r.notePodActivity(site, r.cluster.Poll())
+		return
+	}
+	if r.unaddressedFlagged[site] {
+		return
+	}
+	if r.unaddressedFlagged == nil {
+		r.unaddressedFlagged = make(map[string]bool)
+	}
+	r.unaddressedFlagged[site] = true
+	detail := fmt.Sprintf("an accepted answer named %s active without its pod at %s", site, now.Format(time.RFC3339))
+	if pending == "" || at.IsZero() {
+		detail += " with no promotion pending"
+	} else {
+		detail += fmt.Sprintf(" while the pending promotion names %s from %s (ttl %s)", pending, at.Format(time.RFC3339), ttl)
+	}
+	r.violations = append(r.violations, Violation{Invariant: "UnaddressedAnswer", Poll: r.cluster.Poll(), Detail: detail})
 }
 
 // serveFenceWake runs the operator's fence-gate wake, as Run's select would
@@ -228,28 +277,18 @@ func (f *simFencer) IsSuperReadOnly(_ context.Context) (bool, error) {
 	return s.superReadOnly, nil
 }
 
-func (f *simFencer) SetSuperReadOnly(_ context.Context) error {
-	f.c.mu.Lock()
-	defer f.c.mu.Unlock()
-	s := f.c.byName[f.site]
-	if s.crashed {
-		f.c.eventBy(f.site, EvSidecarFence, "", "unreachable", ActorSidecar)
-		return errSidecarSiteDown
+// FenceSuperReadOnly is the sidecar's fence: production's decision
+// (mysql.RunFence) over the model's server (simFenceSession,
+// sidecar_rotation.go), so a trial exercises the same deferral behind a
+// master key rotation that a pod does.
+func (f *simFencer) FenceSuperReadOnly(ctx context.Context, mode mysql.FenceMode) (mysql.FenceOutcome, error) {
+	out, err := mysql.RunFence(ctx, simFenceSession{f}, mode)
+	if out.Kind == mysql.FenceDeferredRotation {
+		f.c.mu.Lock()
+		f.c.eventBy(f.site, EvSidecarFenceDeferred, mode.String(), "deferred", ActorSidecar)
+		f.c.mu.Unlock()
 	}
-	if f.c.failMuts[f.site] > 0 {
-		f.c.failMuts[f.site]--
-		f.c.eventBy(f.site, EvSidecarFence, "", "failed", ActorSidecar)
-		return errNotApplied
-	}
-	s.superReadOnly = true
-	s.readOnly = true // super_read_only=ON implies read_only=ON
-	if f.c.ambiguousMuts[f.site] > 0 {
-		f.c.ambiguousMuts[f.site]--
-		f.c.eventBy(f.site, EvSidecarFence, "", "ambiguous", ActorSidecar)
-		return errAmbiguous
-	}
-	f.c.eventBy(f.site, EvSidecarFence, "", "", ActorSidecar)
-	return nil
+	return out, err
 }
 
 var _ sidecar.SuperReadOnlyClearer = (*simFencer)(nil)
@@ -276,6 +315,46 @@ func (f *simFencer) ClearSuperReadOnly(_ context.Context) error {
 	defer f.c.mu.Unlock()
 	f.c.eventBy(f.site, EvSidecarClear, "", "notModelled", ActorSidecar)
 	return errSafetyNetClearNotModelled
+}
+
+var _ sidecar.PromotionSessionEnder = (*simFencer)(nil)
+
+// EndPromotionSessions ends the operator's promotion sessions of the site:
+// the model's only lasting one is a clear the server holds (OpHoldClear).
+// One held before the server evaluated it is dropped. One the server
+// evaluated installs its value before it ends: at once when its release is
+// due by the next poll, and otherwise it is still listed past the bound
+// (mysql.ErrPromotionSessionsListed), and the sidecar kills mysqld.
+func (f *simFencer) EndPromotionSessions(_ context.Context) (mysql.PromotionSessionsEnded, error) {
+	c := f.c
+	c.mu.Lock()
+	s := c.byName[f.site]
+	if s.crashed {
+		c.mu.Unlock()
+		return mysql.PromotionSessionsEnded{}, errSidecarSiteDown
+	}
+	h := c.attempt.held[f.site]
+	if h == nil || h.incarnation != s.incarnation {
+		c.mu.Unlock()
+		return mysql.PromotionSessionsEnded{}, nil
+	}
+	ended := mysql.PromotionSessionsEnded{IDs: []uint64{h.connID}}
+	if !h.evaluated {
+		delete(c.attempt.held, f.site)
+		c.eventBy(f.site, EvKillConnection, fmt.Sprintf("id=%d", h.connID), "killed", ActorSidecar)
+		c.mu.Unlock()
+		return ended, nil
+	}
+	h.killed = true
+	if h.releaseAt > c.poll+1 {
+		c.eventBy(f.site, EvKillConnection, fmt.Sprintf("id=%d", h.connID), "stillListed", ActorSidecar)
+		c.mu.Unlock()
+		return ended, fmt.Errorf("%w: [%d]", mysql.ErrPromotionSessionsListed, h.connID)
+	}
+	c.eventBy(f.site, EvKillConnection, fmt.Sprintf("id=%d", h.connID), "installed", ActorSidecar)
+	c.mu.Unlock()
+	c.releaseHeldClear(f.site)
+	return ended, nil
 }
 
 func (f *simFencer) KillConnections(_ context.Context) (int, error) {
@@ -473,9 +552,11 @@ func (t *simTransport) modelError(err error) error {
 // partition cuts both. A dead operator process answers nothing — which is
 // the whole point of running these actors alongside mid-Execute crashes.
 func (t *simTransport) operatorReachable() bool {
-	if t.r.sidecarOpCut[t.from] {
+	if t.r.sidecarOpCut[t.from] || t.r.isolatedBy(t.from, holdCutSidecarOperator) {
 		// Only the sidecar's path to the operator is cut (a RelayRenewed
-		// ghost's asymmetric phase, pod_faults.go).
+		// ghost's asymmetric phase, pod_faults.go, or a held clear's
+		// sidecar cut, emergency_attempt.go): two causes of their own,
+		// so the end of one does not end the other.
 		return false
 	}
 	c := t.r.cluster
@@ -486,8 +567,12 @@ func (t *simTransport) operatorReachable() bool {
 }
 
 // peerReachable: sidecar-to-sidecar traffic follows the same directed
-// site-to-site link replication does (from → peer).
+// site-to-site link replication does (from → peer). A peer whose sidecar
+// container is stopped (holdCutSidecarStopped) answers nothing.
 func (t *simTransport) peerReachable(peer string) bool {
+	if t.r.sidecarStopped(peer) {
+		return false
+	}
 	c := t.r.cluster
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -519,6 +604,9 @@ func (t *simTransport) serveOperator(w *simResponse, u *url.URL) error {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return json.NewEncoder(w).Encode(map[string]string{"error": "no active topology managers"})
 		}
+		// OpForgeReports: the attacker's forged reports land before this
+		// sidecar's request (aux_auth.go).
+		t.r.forgeReports(t.r.cluster.Poll())
 		t.r.countRequest(t.from)
 		if a, ok := t.r.takeStaleAnswer(t.from); ok {
 			// OpStaleAnswerAtLift: the answer to a request the operator
@@ -533,8 +621,10 @@ func (t *simTransport) serveOperator(w *simResponse, u *url.URL) error {
 			report = &rep
 			t.r.noteSidecarReport(t.from, report)
 		}
-		answer, ok := t.r.tm.AnswerActiveSite(report)
-		if ok && report != nil {
+		// The operator's handler authenticates the report first
+		// (aux_auth.go): only an accepted one is recorded.
+		answer, ok := t.r.answerAux(report)
+		if ok && report != nil && answer.Accepted {
 			// The operator recorded the report: what it says about
 			// writable sites, its own and its peers', is the
 			// operator's evidence now (TwoWritersAtGrant).

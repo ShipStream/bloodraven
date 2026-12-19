@@ -31,7 +31,7 @@ func (h hangingMysql) IsReadOnly(ctx context.Context) (bool, error) {
 func (h hangingMysql) IsSuperReadOnly(ctx context.Context) (bool, error) {
 	return false, h.block(ctx)
 }
-func (h hangingMysql) SetSuperReadOnly(ctx context.Context) error   { return h.block(ctx) }
+func (h hangingMysql) rawSet(ctx context.Context) error             { return h.block(ctx) }
 func (h hangingMysql) ClearSuperReadOnly(ctx context.Context) error { return h.block(ctx) }
 func (h hangingMysql) KillConnections(ctx context.Context) (int, error) {
 	return 0, h.block(ctx)

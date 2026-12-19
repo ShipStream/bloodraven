@@ -2,6 +2,7 @@ package controller
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/sidecar"
@@ -43,7 +44,10 @@ import (
 //
 //   - when a poll observes another site active (settleHolds; the answers
 //     settle it too, holdsLocked): the answers name that site, and the held
-//     site's sidecars fence on the mismatch anyway. A recorded promotion
+//     site's sidecars fence on the mismatch anyway. Not an attempt's hold
+//     (holdOwnerAttempt): its sidecar may stand in a mismatch episode from
+//     before the promotion session opened, which ends nothing again, so
+//     only the demotion makes it end the session. A recorded promotion
 //     alone does not end the hold of the source it fenced: until a poll has
 //     read the sites again the trackers still show the source writable,
 //     and the hold is what keeps a restarted sidecar of the source from
@@ -81,6 +85,12 @@ import (
 //     end it (another site observed active, the next re-assert's
 //     withdrawal, a recorded promotion of the target, the emergency
 //     candidate's withdrawal);
+//   - an unresolved emergency attempt's hold of its candidate
+//     (holdOwnerAttempt), taken when the attempt's session stayed listed
+//     after the resolution's KILL past attemptSessionStuckBound, ends when
+//     a resolution reads the candidate with the session gone, or the
+//     attempt resolves or is forgotten (settleAttemptHolds), besides the
+//     rules above;
 //   - when a planned run's claim is released (not converted to an
 //     automation hold: the hold keeps the source fenced until a human
 //     acknowledges it) and the run's promotion was not recorded.
@@ -136,6 +146,11 @@ const (
 	// holdOwnerReassert holds a primary re-assert's target whose lift was
 	// deferred after it had cleared super_read_only (deferReassertLift).
 	holdOwnerReassert = "reassert"
+	// holdOwnerAttempt plus an attempt's id holds the candidate of an
+	// unresolved emergency promotion attempt whose session a KILL left
+	// listed past attemptSessionStuckBound (attempt_session_stuck.go):
+	// no operation ends it; settleAttemptHolds does.
+	holdOwnerAttempt = "attempt:"
 )
 
 // fenceHolder is the manager that holds this manager's fence gate now: tm,
@@ -304,17 +319,19 @@ func (tm *TopologyManager) endHoldLocked(site, why string) {
 
 // holdsLocked returns the standing holds in site order, after ending those
 // whose site another site has replaced as the active one. active is the
-// site the polls observe as the unique writable primary
-// (activeSiteLocked), not one a pending promotion only names: that one
-// ends no hold before a poll has read the sites since. Callers hold
-// tm.fence.mu.
+// site the polls observe as the unique writable primary (activeSiteLocked),
+// not one a pending promotion only names: that one ends no hold before a
+// poll has read the sites since. An attempt's hold (holdOwnerAttempt) is
+// not ended here: it stands for a session the resolution read alive, which
+// another site's writes say nothing of, and settleAttemptHolds alone ends
+// it. Callers hold tm.fence.mu.
 func (tm *TopologyManager) holdsLocked(active string) []string {
 	if len(tm.fence.holds) == 0 {
 		return nil
 	}
 	sites := make([]string, 0, len(tm.fence.holds))
-	for site := range tm.fence.holds {
-		if active != "" && active != site {
+	for site, cur := range tm.fence.holds {
+		if active != "" && active != site && !strings.HasPrefix(cur.owner, holdOwnerAttempt) {
 			tm.endHoldLocked(site, "another site is the active site")
 			continue
 		}

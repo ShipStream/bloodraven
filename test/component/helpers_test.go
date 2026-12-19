@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
+
 	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/mysql"
@@ -39,6 +41,12 @@ import (
 type mockMySQL struct {
 	mu       sync.Mutex
 	readOnly bool
+	// rotations are the sessions of a master key rotation the server runs
+	// (mysql.FenceState.Rotations); fenceBehindRotation counts the fence
+	// writes a pinned session sent to it while it read read-only and
+	// rotated, which mysql.RunFence exists to withhold.
+	rotations           []uint64
+	fenceBehindRotation int
 	// hostname is the pod the server runs in (@@hostname), which the
 	// operator's identity probe reads; replacePod gives the new server
 	// another. "" when the mock cannot identify its server: the operator
@@ -891,6 +899,49 @@ func (s *mockSession) KillAppSessions(context.Context) (int, error) {
 	return s.m.killAppConnections(pin)
 }
 
+var _ mysql.FenceSession = (*mockSession)(nil)
+
+// ReadFenceState reads the pinned server's flags and its rotation.
+func (s *mockSession) ReadFenceState(context.Context) (st mysql.FenceState, err error) {
+	pin, err := s.pin()
+	if err != nil {
+		return mysql.FenceState{}, err
+	}
+	err = s.m.stmt("ReadFenceState", pin, func() error {
+		st = mysql.FenceState{ServerUUID: s.m.serverUUID, ReadOnly: s.m.readOnly, SuperReadOnly: s.m.superReadOnly,
+			Rotations: append([]uint64(nil), s.m.rotations...)}
+		return s.m.err
+	})
+	return st, err
+}
+
+// RaiseSuperReadOnly is the bounded fence write: behind a running
+// rotation it gives up with 1205, as lock_wait_timeout makes MySQL do.
+func (s *mockSession) RaiseSuperReadOnly(ctx context.Context) error {
+	pin, err := s.pin()
+	if err != nil {
+		return err
+	}
+	s.m.mu.Lock()
+	rotating, ro := len(s.m.rotations) > 0, s.m.readOnly
+	if rotating && ro {
+		s.m.fenceBehindRotation++
+	}
+	s.m.mu.Unlock()
+	if rotating {
+		return &mysqldriver.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded; try restarting transaction"}
+	}
+	return s.m.setSuperReadOnly(pin, true)
+}
+
+// ReadSuperReadOnly reads @@global.super_read_only.
+func (s *mockSession) ReadSuperReadOnly(ctx context.Context) (bool, error) {
+	return s.CheckSuperReadOnly(ctx)
+}
+
+// Discard: the mock keeps no session variables.
+func (s *mockSession) Discard() {}
+
 // Close releases the connection; later calls fail.
 func (s *mockSession) Close() error {
 	s.closed = true
@@ -1137,7 +1188,11 @@ func (m *mockSidecarMySQL) IsSuperReadOnly(_ context.Context) (bool, error) {
 	return m.superReadOnly, nil
 }
 
-func (m *mockSidecarMySQL) SetSuperReadOnly(_ context.Context) error {
+func (m *mockSidecarMySQL) FenceSuperReadOnly(ctx context.Context, mode mysql.FenceMode) (mysql.FenceOutcome, error) {
+	return mysql.RunFence(ctx, sidecarFenceSession{readOnly: m.IsReadOnly, superReadOnly: m.IsSuperReadOnly, raise: m.raiseSuperReadOnly}, mode)
+}
+
+func (m *mockSidecarMySQL) raiseSuperReadOnly(_ context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.superReadOnly = true

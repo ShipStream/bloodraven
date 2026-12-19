@@ -47,7 +47,9 @@ type TrialResult struct {
 	// FenceWakes counts the fence-gate wakes that ran a decision
 	// (TopologyManager.ServeFenceWakeForSim).
 	FenceWakes int
-	Events     []Event // populated only in capture mode
+	// ForgedReports counts the attacker's forged reports (OpForgeReports).
+	ForgedReports int
+	Events        []Event // populated only in capture mode
 	// Grants are the write grants that landed, with the truth at each
 	// (grants.go); populated only in capture mode.
 	Grants []GrantRecord
@@ -156,19 +158,27 @@ type trialRunner struct {
 	// legacyNotes are the operator's legacy promotion lines (grants.go),
 	// which label the poll's grants (labelLegacyGrants).
 	legacyNotes *legacyGrantNotes
-	// demotedAt and externalWriteAt are, per site, the poll the operator
-	// last published its demotion and the poll of its last external write
-	// (overriddenDemotion).
-	demotedAt       map[string]int
-	externalWriteAt map[string]int
+	// demotions are, per site, the demotions the operator published, in
+	// order (noteDemoted; overriddenDemotion, unseenExternalWriter).
+	demotions map[string][]demotion
 	// lastGrantPoll is, per site, the poll of its last write grant
 	// (checkGrants); NonConvergence gives the peers of a primary granted
 	// late convergeSettlePolls to converge.
 	lastGrantPoll map[string]int
+	// deferredGrants are the Late grants whose attempt waits for its
+	// resolution (checkGrants, judgeDeferredGrants).
+	deferredGrants []GrantRecord
 	// podActivity is, per site, the last poll at which the operator may
 	// have heard of a pod other than the site's current one
 	// (notePodActivity).
 	podActivity map[string]int
+	// unaddressedFlagged are the sites an UnaddressedAnswer was reported
+	// for (noteUnaddressedAnswer), once each.
+	unaddressedFlagged map[string]bool
+	// regressPolls is, per site, the last poll an OpRegressSite rolled its
+	// data directory back in (attemptDivergedInTruth): the event log is
+	// kept only in capture mode.
+	regressPolls map[string]int
 	// sidecarOpCut are the sites whose sidecar cannot reach the operator
 	// while the operator still reaches their MySQL (a RelayRenewed ghost's
 	// asymmetric phase, pod_faults.go).
@@ -215,7 +225,16 @@ type trialRunner struct {
 	// an inherent cooldown reset (every durable path was down) from a
 	// regression (a durable path was up and the operator did not use it).
 	lastPromotionAt time.Time
-	lostStatePolls  []int
+	// lastPromotionTarget is the target of the promotion at
+	// lastPromotionAt. Unlike currentTarget a restart does not clear it:
+	// the promotion a restart is judged against is the last one observed,
+	// whatever the new process knows (seed 37761).
+	lastPromotionTarget string
+	lostStatePolls      []int
+	// attemptHooksWired: the cluster reports the emergency promotion
+	// session's clears (wireAttemptStore), so checkPoll counts a
+	// promotion only when one landed (promotionSessionLanded).
+	attemptHooksWired bool
 
 	// rehydrated is the anti-flap record the current operator process
 	// started from — what buildManager merged out of the two durable paths.
@@ -233,6 +252,9 @@ type trialRunner struct {
 	recloneWait      *simRecloneWait
 	recloneTold      *controller.TopologyManager
 	pendingCrashDown int
+	// isolations are the cuts OpHoldClear with Down scheduled
+	// (driveIsolations).
+	isolations []siteIsolation
 
 	// fk drives the trial's follower key ops (follower_keys.go).
 	fk followerKeyDriver
@@ -250,6 +272,13 @@ type trialRunner struct {
 
 	// watch is the trial's progress for its stall guard (stall_guard.go).
 	watch *trialWatch
+
+	// aux is the operator's verifier of sidecar reports, its outage and the
+	// forging attacker (aux_auth.go).
+	aux auxState
+	// attempts is the emergency promotion attempt markers' two stores and
+	// their invariants' state (emergency_attempt.go).
+	attempts *simAttemptStore
 }
 
 // simFailoverStore is the out-of-band anti-flap store: a
@@ -378,11 +407,15 @@ func (r *trialRunner) setup(capture bool) {
 	}
 
 	r.cluster = NewCluster(specs, 100)
+	if r.legacyNotes != nil {
+		r.legacyNotes.seqNow = r.cluster.SeqNow
+	}
 	r.cluster.SetCapture(capture)
 	r.dns = newSimDNS(r.cluster)
 	r.tainter = newSimTainter(r.cluster)
 	r.clk = clock.NewFakeClock(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
 	r.cluster.SetClockAdvancer(r.clk.Advance)
+	r.cluster.SetClockReader(r.clk.Now)
 	r.cluster.onGrant = r.noteGrant
 	r.hub = platform.NewHub(r.logger)
 
@@ -523,6 +556,12 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 		tm.SetSimYieldForSim(r.onLiftYield)
 	}
 	tm.SetSleepForTest(func(time.Duration) {})
+	// A killed attempt session the model keeps listed (a held clear the
+	// server evaluated) uses up the operator's wait in fake time.
+	tm.SetKillWaitSleepForSim(func(_ context.Context, d time.Duration) error {
+		r.clk.Advance(d)
+		return nil
+	})
 	// PITR archiving is "enabled" only while a reclone wait is scripted
 	// (OpRecloneWait); otherwise the source answers disabled and a reclone
 	// would skip the wait, as on a group without PITR. Production runs
@@ -565,6 +604,7 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 		// restoreFailoverState and restorePlannedFailoverState) from an
 		// uncached read of the simulated object.
 		r.rehydrated = r.pl.restoreManager(tm, &simFailoverStore{r: r}, view)
+		r.wireAttemptStore(tm) // the attempt marker stores survive the restart
 		r.restoreSites(tm)
 		r.wireStatus(tm)
 		return tm
@@ -578,6 +618,7 @@ func (r *trialRunner) newManager(view *v1beta1.MysqlFailoverGroup) *controller.T
 	// convergence and recovery state come from CR status too (restoreSites).
 	stored := r.restoreView()
 	tm.RestoreFailoverStateForSim(stored, &simFailoverStore{r: r})
+	r.wireAttemptStore(tm) // the attempt marker stores survive the restart
 	rehydrated, _, _ := controller.EffectiveFailoverRecord(stored, r.clk.Now())
 	r.rehydrated = rehydrated
 
@@ -768,6 +809,9 @@ func (r *trialRunner) run() {
 		}
 		r.driveRecloneWait(p)
 		r.driveGhosts(p)
+		r.landLateAttemptWrites(p)     // OpDelayAttemptStore
+		r.cluster.releaseHeldClears(p) // OpHoldClear
+		r.driveIsolations(p)           // OpHoldClear with Down
 
 		// A process killed mid-Execute is replaced at the start of the poll
 		// its down window expires in — before that poll's sidecar ticks, so
@@ -811,14 +855,18 @@ func (r *trialRunner) run() {
 		events := r.cluster.PollEvents()
 		r.checkPoll(p, st, events)
 		r.checkGhosts(p, events)
-		r.noteExternalWrites(p, events)
-		r.checkGrants(p, r.labelLegacyGrants(p, r.cluster.PollGrants()))
+		grants := r.labelLegacyGrants(p, r.cluster.PollGrants())
+		r.judgeDeferredGrants(false)
+		r.checkGrants(p, grants)
 		r.clk.Advance(simPollInterval)
 
 		if p == r.trial.WarmupPolls-1 {
 			r.checkBaseline(p, st)
 		}
 	}
+
+	// A Late grant whose attempt never resolved is judged with what it has.
+	r.judgeDeferredGrants(true)
 
 	// A trial that ends with the operator still dead would judge its end
 	// state against a cluster nobody is driving. The heal window is
@@ -928,8 +976,11 @@ func (r *trialRunner) restartOperator(poll int) {
 		r.pl.restartProcess()
 	}
 	// The old process has stopped, its cleanup included: the new one
-	// starts knowing nothing it learned.
+	// starts knowing nothing it learned, its verifier's token caches
+	// included (a new process, or a new leader, builds a new verifier). A
+	// manager replaced inside the process (OpReplaceManager) keeps them.
 	r.cluster.ForgetOperatorEvidence()
+	r.aux.forgetProcess()
 	if !r.buildManager() {
 		// The start failed; the restart's rehydration is judged when a
 		// later start succeeds (plannedHarness.retryStart).
@@ -971,6 +1022,14 @@ func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
 	if r.lastPromotionAt.IsZero() || !r.rehydrated.LastFailover.Before(r.lastPromotionAt.Truncate(time.Second)) {
 		return
 	}
+	// A promotion whose prepared attempt marker is durable is not lost: the
+	// new process's first poll resolves and records it, and its cooldown
+	// counts from the attempt meanwhile. Only a marker of that promotion
+	// (or a later one) to that site counts: an earlier attempt's marker
+	// records an older failover.
+	if r.attempts != nil && r.lastPromotionTarget != "" && r.attempts.preparedSince(r.lastPromotionTarget, r.lastPromotionAt) {
+		return
+	}
 	r.lostStatePolls = append(r.lostStatePolls, poll)
 	if r.stateDeniedSincePromotion && !r.statusDroppedPromotion {
 		return
@@ -993,6 +1052,9 @@ func (r *trialRunner) checkRehydratedAntiFlap(poll int) {
 // applyOp applies one schedule op to the model (or restarts the operator).
 func (r *trialRunner) applyOp(op Op, poll int) {
 	switch op.Kind {
+	// The attempt marker faults.
+	case OpDenyAttemptStore, OpLoseClearAnswer, OpHoldClear, OpWipeAttemptStore, OpDelayAttemptStore:
+		r.applyAttemptOp(op, poll)
 	case OpCrash:
 		r.cluster.Crash(op.Site)
 	case OpTerminatePod:
@@ -1001,6 +1063,8 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.startGhost(op, poll)
 	case OpRotateKeyring, OpUnfenceFollower:
 		r.applyFollowerKeyOp(op)
+	case OpSidecarRotation, OpSidecarRotationHeal: // sidecar fence behind a rotation
+		r.applySidecarRotationOp(op)
 	case OpRecover:
 		r.cluster.Recover(op.Site, op.Fenced, op.BootWritable)
 	case OpBootReplacement:
@@ -1043,7 +1107,12 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.recloneWait = &simRecloneWait{site: op.Site, until: poll + op.N, sidecar: op.K}
 		r.recloneTold = nil
 	case OpRegressSite:
-		r.cluster.RegressSite(op.Site, op.K)
+		if r.cluster.RegressSite(op.Site, op.K) {
+			if r.regressPolls == nil {
+				r.regressPolls = make(map[string]int)
+			}
+			r.regressPolls[op.Site] = poll
+		}
 	case OpRegressBoot:
 		r.cluster.Recover(op.Site, op.Fenced, false)
 	case OpFailedClone:
@@ -1055,14 +1124,14 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		// The site stops answering the operator, and the operator process
 		// restarts (K=0) or replaces the group's manager (K=1) in the same
 		// poll: the new manager starts from status, without the site.
-		r.cluster.SetOperatorLink(op.Site, true)
+		r.cluster.SetOperatorLinkCause(op.Site, opLinkSilentWitness, true)
 		if op.K == 1 && r.pl != nil {
 			r.pl.applyOp(Op{At: op.At, Kind: OpReplaceManager, N: op.N % 4}, poll)
 		} else {
 			r.restartOperator(poll)
 		}
 	case OpSilentWitnessHeal:
-		r.cluster.SetOperatorLink(op.Site, false)
+		r.cluster.SetOperatorLinkCause(op.Site, opLinkSilentWitness, false)
 	case OpFailFlush:
 		r.cluster.AddFlushFailures(op.Site, op.N)
 	case OpSlowFlush:
@@ -1095,6 +1164,9 @@ func (r *trialRunner) applyOp(op Op, poll int) {
 		r.cluster.SetDNSDenied(true)
 	case OpDNSHeal:
 		r.cluster.SetDNSDenied(false)
+	// The authentication faults.
+	case OpAuthOutage, OpAuthHeal, OpForgeReports:
+		r.applyAuxAuthOp(op, poll)
 	default:
 		panic(fmt.Sprintf("dst: applyOp unhandled kind %q", op.Kind))
 	}
@@ -1112,20 +1184,22 @@ func (r *trialRunner) healAll() {
 	}
 	for _, s := range r.trial.SiteNames {
 		r.cluster.Recover(s, boot[s].Fenced, boot[s].BootWritable)
-		r.cluster.SetOperatorLink(s, false)
+		r.cluster.HealOperatorLink(s)
 		r.cluster.SetApplyStalled(s, false)
 		r.cluster.SetFetchStalled(s, false)
 		r.cluster.SetDrainStalled(s, false)
 		for _, o := range r.trial.SiteNames {
 			if s < o {
-				r.cluster.SetPairLink(s, o, false)
+				r.cluster.HealPairLink(s, o)
 			}
 		}
 	}
+	r.healIsolations() // the held clears' cuts (OpHoldClear with Down)
 	r.cluster.SetDNSDenied(false)
 	r.cluster.SetStatusDenied(false)
 	r.cluster.SetStateDenied(false)
 	r.cluster.ClearInjectedCallFaults()
+	r.healAuxAuth() // the authentication faults
 	if r.pl != nil {
 		r.pl.healAll()
 	}
@@ -1183,6 +1257,7 @@ func (r *trialRunner) finish() TrialResult {
 	if r.sidecars != nil {
 		res.SelfFenced = r.selfFencedSites()
 		res.FenceWakes = r.fenceWakes
+		res.ForgedReports = r.aux.forged
 		res.StaleAnswerPolls, res.StaleAnswersOverLift = r.lift.servedAt, r.lift.overLift
 		res.ActiveSiteRequests = r.lift.requests
 	}

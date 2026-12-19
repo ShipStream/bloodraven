@@ -37,9 +37,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
@@ -69,7 +71,20 @@ const (
 	// v9: the pod's containers share one process namespace and the sidecar
 	// runs as mysqld's user in every group, so the sidecar can kill a hung
 	// mysqld it must fence (issue #318).
-	deploymentPodRenderVersion = "deployment-pod-render-v9-sidecar-kills-mysqld"
+	//
+	// v10: the sidecar container mounts a projected ServiceAccount token of
+	// audience bloodraven-aux (auxTokenVolume), which authenticates its
+	// /active-site reports to the operator. A pod without it cannot send an
+	// accepted report and counts as a possible legacy sidecar
+	// (legacyEvidence clause a), so every group rolls once, pinned sidecar
+	// images included. The same render labels every pod with its group's
+	// metadata.uid (v1beta1.FailoverGroupUIDLabel): the report verifier
+	// binds a token only to a pod of the incarnation it answers for, so a
+	// pod of a group deleted and recreated under the same name never proves
+	// for the new one while it terminates. Both arrive in one render, so a
+	// pod that mounts the token carries the label, and the release rolls
+	// each group once for both.
+	deploymentPodRenderVersion = "deployment-pod-render-v10-sidecar-aux-token-group-uid"
 
 	// sidecarLivenessPath is the sidecar's liveness probe target. It must
 	// not depend on MySQL: the sidecar fences MySQL when MySQL misbehaves,
@@ -273,6 +288,11 @@ type MysqlFailoverGroupReconciler struct {
 	// Event was last emitted with, per group schedule.
 	scheduleRefusedMu sync.Mutex
 	scheduleRefused   map[string]string
+
+	// auxEvents rate-limits the standing authentication Warnings of every
+	// group (aux_auth_signals.go); built on first use.
+	auxEvents     *auxEventLimiter
+	auxEventsOnce sync.Once
 }
 
 type dragonflyRolloutKey struct {
@@ -319,6 +339,8 @@ type dragonflyRolloutState struct {
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=shipstream.io,resources=mysqlbackups,verbs=get;list;watch;create;update;patch;delete
+// TokenReviews authenticate the deployment API's clients and the sidecars'
+// /active-site reports (projected tokens of audience bloodraven-aux).
 // +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
 // The class of a site's data claim is read (uncached, by name) to check
 // allowVolumeExpansion before the claim's request is raised (#302).
@@ -865,7 +887,15 @@ func (r *MysqlFailoverGroupReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		maxConcurrent = DefaultMaxConcurrentReconciles
 	}
 	InitPlannedFailoverMetrics()
+	// The aux signal sweeper evaluates the fence gate's signals of quiet
+	// groups between reconciles, and enqueues a group whose timing record
+	// needs a write.
+	sweeps := make(chan event.GenericEvent, 64)
+	if err := mgr.Add(&auxSignalSweeper{r: r, enqueue: sweeps}); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
+		WatchesRawSource(source.Channel(sweeps, &handler.EnqueueRequestForObject{})).
 		For(&v1beta1.MysqlFailoverGroup{}).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Owns(&appsv1.Deployment{}).
@@ -1682,6 +1712,12 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// otherwise every status change triggers a Deployment rollout.
 		podLabels[v1beta1.RoleLabel] = "replica"
 		podLabels[v1beta1.HealthyLabel] = v1beta1.LabelValueFalse
+		// The incarnation the pod belongs to: the report verifier binds a
+		// sidecar's token only to a pod labelled with the UID of the group
+		// it answers for (auxauth.Verifier.bind). Not a selector key: the
+		// selector is immutable, so a new key there would refuse every
+		// existing Deployment (workload_selector.go).
+		podLabels[v1beta1.FailoverGroupUIDLabel] = string(fg.UID)
 
 		configMapName := desiredSiteConfigMapName(fg, site, pitr.inputs)
 
@@ -1862,6 +1898,14 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// while the group still reports only Degraded.
 		sidecarEnv = append(sidecarEnv, mysqlTLSSidecarEnv(fg, site)...)
 		sidecarVolumeMounts = append(sidecarVolumeMounts, pitrFrags.SidecarVolumeMounts...)
+		// The aux token authenticates the sidecar's /active-site reports
+		// (sidecar.AuxAudience). It is mounted into the sidecar container
+		// only: extra containers get no mount, and automount of the
+		// ServiceAccount token keeps its own rule (mysqlPodAutomountToken).
+		sidecarVolumeMounts = append(sidecarVolumeMounts, corev1.VolumeMount{
+			Name: sidecar.AuxTokenVolumeName, MountPath: sidecar.AuxTokenMountPath, ReadOnly: true,
+		})
+		sidecarEnv = append(sidecarEnv, corev1.EnvVar{Name: sidecar.AuxTokenFileEnv, Value: sidecar.DefaultAuxTokenFile})
 		sidecarSecurityContext := fg.Spec.ContainerSecurityContext.DeepCopy()
 		// The sidecar runs as mysqld's user: kill(2) of mysqld, which the
 		// fencing monitor needs when a fence does not land on a hung
@@ -1976,6 +2020,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 					},
 				},
 			},
+			auxTokenVolume(),
 		}
 
 		if fg.Spec.TLS != nil {
@@ -2244,11 +2289,35 @@ func mysqlPodImagePullSecrets(fg *v1beta1.MysqlFailoverGroup) []corev1.LocalObje
 	return out
 }
 
+// auxTokenVolume is the projected ServiceAccount token the sidecar
+// authenticates its /active-site reports with: audience bloodraven-aux,
+// one hour (the kubelet refreshes it at 80%). Its mode is left to the
+// kubelet: 0644, or 0600 owned by the pod's user when every container
+// runs as one, which the sidecar (mysqld's user) can read either way.
+func auxTokenVolume() corev1.Volume {
+	expiration := int64(sidecar.AuxTokenExpirationSeconds)
+	return corev1.Volume{
+		Name: sidecar.AuxTokenVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				Sources: []corev1.VolumeProjection{{
+					ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+						Audience:          sidecar.AuxAudience,
+						ExpirationSeconds: &expiration,
+						Path:              "token",
+					},
+				}},
+			},
+		},
+	}
+}
+
 // mysqlPodAutomountToken keeps the namespace's default ServiceAccount
 // token out of MySQL pods: neither mysqld nor the sidecar talks to the
-// Kubernetes API. User-supplied extra containers may (a log shipper
-// enriching with pod metadata), so pods that carry any keep the
-// Kubernetes default.
+// Kubernetes API (the sidecar's aux token, auxTokenVolume, is a projected
+// token of another audience that only the operator accepts). User-supplied
+// extra containers may (a log shipper enriching with pod metadata), so pods
+// that carry any keep the Kubernetes default.
 func mysqlPodAutomountToken(fg *v1beta1.MysqlFailoverGroup) *bool {
 	if len(fg.Spec.ExtraContainers) > 0 || len(fg.Spec.ExtraInitContainers) > 0 {
 		return nil
@@ -2777,6 +2846,11 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 func ComputeSpecHash(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec, secretDigest string, pitr pitrRenderInputs) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "deploymentPodRenderVersion=%s\n", deploymentPodRenderVersion)
+	// The pod template's FailoverGroupUIDLabel. A group recreated under
+	// its name may find (and adopt) the old incarnation's Deployment
+	// before the garbage collector removes it; only a moved hash makes the
+	// ordered updater write the new label, so its pods can authenticate.
+	fmt.Fprintf(h, "groupUID=%s\n", fg.UID)
 	fmt.Fprintf(h, "image=%s\n", fg.Spec.Image)
 	// The server ID is rendered into --server-id and server-id.cnf. It
 	// cannot change in place, but a site removed and re-added under its
@@ -2934,7 +3008,7 @@ func userPodLabels(fg *v1beta1.MysqlFailoverGroup, siteName string) map[string]s
 	operator := commonLabels(fg.Name, siteName)
 	out := make(map[string]string, len(fg.Spec.PodLabels))
 	for k, v := range fg.Spec.PodLabels {
-		if _, ok := operator[k]; ok || k == v1beta1.RoleLabel || k == v1beta1.HealthyLabel {
+		if _, ok := operator[k]; ok || k == v1beta1.RoleLabel || k == v1beta1.HealthyLabel || k == v1beta1.FailoverGroupUIDLabel {
 			continue
 		}
 		out[k] = v

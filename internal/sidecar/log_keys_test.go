@@ -104,6 +104,7 @@ func TestSidecarLogs_NoDuplicatePodKey(t *testing.T) {
 	deferred.tick()
 	deferred.fm.WithSafetyNet(deferred.db).ArmSafetyNet()
 	deferred.fm.operatorAnswered, deferred.fm.operatorActiveSite, deferred.fm.operatorActivePod = true, "iad", testPod
+	deferred.fm.operatorAccepted = true
 	deferred.fm.operatorDemotes = nil
 	deferred.fm.topology.SetView(TopologySnapshot{ActiveSite: "iad", ActivePod: otherIadPod, Protocol: FenceProtocol, ObservedAt: deferred.clk.Now()})
 	deferred.fm.resolveSafetyNet(context.Background(), true)
