@@ -102,7 +102,7 @@ You bump `spec.image` at 09:00 on a Tuesday. Which of these should you expect, a
 
 **Explanation:**
 
-Every clause of option 1 is a consequence someone meets at 02:00 having not been told. The `Failover` phase is a real promotion through the ordinary sequence, and it is not cooldown-gated — but it *records* a failover, so it consumes your anti-flap budget for a genuine failure that follows. Option 2 describes `Recreate`, which is exactly the window `OrderedUpdate` exists to avoid. Option 3 is the exclusion people assume exists. Option 4 is the fail-back misconception from Unit 3: promotion is current-state-driven, and nothing remembers which site 'should' be primary. (objectives 7, 8)
+Every clause of option 1 is a consequence someone meets at 02:00 having not been told. The `Failover` phase is a real promotion, a verified handoff to the standby, and it is not cooldown-gated — but it *records* a failover, so it consumes your anti-flap budget for a genuine failure that follows. Option 2 describes `Recreate`, which is exactly the window `OrderedUpdate` exists to avoid. Option 3 is the exclusion people assume exists. Option 4 is the fail-back misconception from Unit 3: promotion is current-state-driven, and nothing remembers which site 'should' be primary. (objectives 7, 8)
 
 ## Question 7
 
@@ -122,7 +122,7 @@ It is a fail-fast abort, not a timeout — the outer deadline is five minutes an
 
 Which upgrade order is correct, and why?
 
-- CRDs by `kubectl apply --server-side` first, then `helm upgrade` the operator, whose sidecar image then rolls every group without a `spec.sidecar.image` pin, one group at a time — because Helm never upgrades CRDs from `crds/`, and a new operator against an old schema has its new fields silently pruned
+- CRDs by `kubectl apply --server-side` first, then `helm upgrade` the operator, whose sidecar image then rolls every group without a `spec.sidecar.image` pin, one group at a time — because Helm never upgrades CRDs from `crds/`, and a new operator against an old schema refuses to start (from v1.8.0 on) or, with the check off, has its new fields silently pruned
 - `helm upgrade` first, then CRDs — the chart's post-upgrade hook applies them once the new operator is running
 - `helm upgrade` alone; the chart's `crds/` directory is applied on every upgrade, which is why it exists as a separate directory
 - Pin `spec.sidecar.image` to the new release first so the sidecars are ready for the new operator, then CRDs, then the chart
@@ -131,7 +131,7 @@ Which upgrade order is correct, and why?
 
 **Explanation:**
 
-Helm installs CRDs from `crds/` on first install and never upgrades them — on upgrade or on rollback. Skip the explicit apply and you get the silent-pruning failure from Unit 5 by a different route: the object is admitted, the unknown field is dropped, and nothing errors at apply, in an event, or in the log. Option 3 is the belief that causes it. Option 2 invents a hook. Option 4 gets the sidecar in the wrong place: a sidecar move triggers an ordered update, so it belongs last, after the control plane is on the new release, which is what leaving `spec.sidecar.image` unset gives you. (objective 9)
+Helm installs CRDs from `crds/` on first install and never upgrades them — on upgrade or on rollback. Skip the explicit apply and, from v1.8.0 on, the new operator refuses to start (`CRD check: the operator must not start`). With the check turned off (`crdCheck: warn`), or before v1.8.0, you get the silent-pruning failure from Unit 5 by a different route: the object is admitted, the unknown field is dropped, and nothing errors at apply, in an event, or in the log. Option 3 is the belief that causes it. Option 2 invents a hook. Option 4 gets the sidecar in the wrong place: a sidecar move triggers an ordered update, so it belongs last, after the control plane is on the new release, which is what leaving `spec.sidecar.image` unset gives you. (objective 9)
 
 ## Question 9
 
@@ -139,7 +139,7 @@ Helm installs CRDs from `crds/` on first install and never upgrades them — on 
 
 A rule you inherited alerts on the `Degraded` condition with `reason=Failover`. It has never fired. What is the correct fix?
 
-- Delete it and alert on `bloodraven_failovers_total` instead — there is no `Failover` reason; the failover row of the matrix emits `SiteUnhealthy`, and the five reasons that reach status are `Healthy`, `SiteUnhealthy`, `SplitBrain`, `NoPrimary`, `TotalLoss`
+- Delete it and alert on `bloodraven_failovers_total` instead — there is no `Failover` reason on `Degraded`; the failover row of the matrix emits `SiteUnhealthy` (the five steady-state topology reasons are `Healthy`, `SiteUnhealthy`, `SplitBrain`, `NoPrimary`, `TotalLoss`, plus `Initializing` and the `Degraded` overlays)
 - Change it to `reason=SiteUnhealthy`, which is the same condition under a different name and will now fire correctly
 - Add a `for: 0s` so it catches the transient window in which `Failover` is set before the promotion completes
 - Nothing is wrong with it; it has not fired because no failover has occurred since it was written
@@ -158,11 +158,11 @@ Six units ago you could not read a status dump. Name the three things you would 
 
 **Sample answer:**
 
-One: the reference card, because the first thirty seconds of an incident should be spent reading rather than recalling — it holds the shipped defaults beside the playground overrides, the five condition reasons, the ten promotion steps with which four are fatal, the four Service kinds and their selectors, and the metric label sets that are not uniform. Two: the version appendix, because everything with a date on it — issue states, upstream pins, licence status, 'the published page says X' — is exactly what a course cannot keep true, and it carries the command that re-checks each one, so a stale memory costs a lookup rather than a wrong answer in a meeting. Three: the alert-to-runbook-to-first-command map from Unit 6, because an alert without a next step is a page with nowhere to go, and it is where the one alert nobody ships — application write failures after a successful failover — is owned by a named human. If I could add a fourth it would be the honest statement about the group itself: it promotes unattended in about 12 seconds, switches over on purpose at RPO 0 by construction, reports its exact lost-transaction count, and will not save them from a DNS record nobody flipped.
+One: the reference card, because the first thirty seconds of an incident should be spent reading rather than recalling — it holds the shipped defaults beside the playground overrides, the topology condition reasons and `Degraded` overlays, which promotion steps proceed, wait or refuse, the four Service kinds and their selectors, and the metric label sets that are not uniform. Two: the version appendix, because everything with a date on it — issue states, upstream pins, licence status, 'the published page says X' — is exactly what a course cannot keep true, and it carries the command that re-checks each one, so a stale memory costs a lookup rather than a wrong answer in a meeting. Three: the alert-to-runbook-to-first-command map from Unit 6, because an alert without a next step is a page with nowhere to go, and it is where the one alert nobody ships — application write failures after a successful failover — is owned by a named human. If I could add a fourth it would be the honest statement about the group itself: it promotes unattended in about 12 seconds, switches over on purpose at RPO 0 by construction, reports its exact lost-transaction count, and will not save them from a DNS record nobody flipped.
 
 **A full-credit answer shows:**
 
-A strong answer names the reference card (and at least two of: defaults-versus-overrides, the five reasons, fatality per step, Service selectors, label sets), the version appendix (and *why* — dated facts rot, and it carries re-check commands), and the alert-to-runbook map (and that the application-side write alert is unowned by default). Credit any third choice that is defensible and explained. Do not credit a list of three artefacts with no statement of what each is for.
+A strong answer names the reference card (and at least two of: defaults-versus-overrides, the topology and `Degraded` condition reasons, fatality per step, Service selectors, label sets), the version appendix (and *why* — dated facts rot, and it carries re-check commands), and the alert-to-runbook map (and that the application-side write alert is unowned by default). Credit any third choice that is defensible and explained. Do not credit a list of three artefacts with no statement of what each is for.
 
 **Explanation:**
 

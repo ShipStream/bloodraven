@@ -9,6 +9,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/mysql"
 )
 
 // reconcileInitUsersConfigMap creates or updates the ConfigMap containing the
@@ -82,13 +83,23 @@ run_mysql() {
 // generateInitUsersScript installs the clone plugin and creates the operator
 // user, the dedicated replication user when the operator Secret names one,
 // and the configured role users, from the credential Secrets mounted under
-// /etc/mysql/creds. Every statement is idempotent.
+// /etc/mysql/creds. Every statement is idempotent. Every heredoc that renders a
+// password starts with mysql.SetSessionSQLModeStatement, so the server's
+// global sql_mode cannot make it store the escaped form (#398).
+//
+// The script is not a spec hash input (ComputeSpecHash hashes the site
+// ConfigMap, not this one): changing it rolls no pod, and only servers that
+// initialise a data directory after the change run it.
 func generateInitUsersScript(fg *v1beta1.MysqlFailoverGroup) string {
 	script := `#!/bin/bash
 set -euo pipefail
 
 read_cred() { cat "/etc/mysql/creds/$1/$2" 2>/dev/null || echo ""; }
 
+# escape_sql doubles backslashes and single quotes for a quoted literal. A
+# doubled backslash means one only while NO_BACKSLASH_ESCAPES is off, so
+# every heredoc that renders one starts by removing that flag from its
+# session's sql_mode.
 escape_sql() {
     local val="$1"
     val="${val//\\/\\\\}"
@@ -116,6 +127,7 @@ create_user_with_grants() {
     grants="${2//__USER__/$user}"
     echo "bloodraven-init: creating $1 user '${user}'"
     run_mysql <<EOSQL
+` + mysql.SetSessionSQLModeStatement + `;
 CREATE USER IF NOT EXISTS '${user}'@'%' IDENTIFIED BY '${pass}';
 ALTER USER '${user}'@'%' IDENTIFIED BY '${pass}';
 ${grants}
@@ -150,6 +162,7 @@ create_replication_user() {
     repl_pass=$(escape_sql "$repl_pass")
     echo "bloodraven-init: creating replication user '${repl_user}'"
     run_mysql <<EOSQL
+` + mysql.SetSessionSQLModeStatement + `;
 CREATE USER IF NOT EXISTS '${repl_user}'@'%' IDENTIFIED BY '${repl_pass}';
 ALTER USER '${repl_user}'@'%' IDENTIFIED BY '${repl_pass}';
 GRANT ` + replicationGrants + ` ON *.* TO '${repl_user}'@'%';

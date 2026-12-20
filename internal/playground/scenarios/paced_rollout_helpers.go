@@ -188,12 +188,15 @@ func PacedRolloutAuxGroups(namespace, zone string) ([]*v1beta1.MysqlFailoverGrou
 }
 
 // pacedCreateAuxGroups creates the auxiliary groups in zone.
-func pacedCreateAuxGroups(ctx context.Context, env *runner.Env, zone string) error {
+func pacedCreateAuxGroups(ctx context.Context, env *runner.Env, zone string, leaseOverride time.Duration) error {
 	groups, err := PacedRolloutAuxGroups(env.Namespace, zone)
 	if err != nil {
 		return err
 	}
 	for _, fg := range groups {
+		if leaseOverride > 0 {
+			fg.Spec.Sidecar.LeaseTimeout = &metav1.Duration{Duration: leaseOverride}
+		}
 		if err := env.Kube.Controller.Create(ctx, fg); err != nil {
 			return fmt.Errorf("create auxiliary group %s: %w", fg.Name, err)
 		}
@@ -730,10 +733,11 @@ type pacedWorkload struct {
 // the group, so a record that does not admit the group proves that no
 // paced roll had touched the pods listed.
 type pacedGroupSample struct {
-	Group      string
-	ActiveSite string
-	Ready      bool
-	Rollout    *v1beta1.RolloutStatus
+	StatusObservedAt time.Time
+	Group            string
+	ActiveSite       string
+	Ready            bool
+	Rollout          *v1beta1.RolloutStatus
 	// Pods and Workloads are by site name.
 	Pods      map[string][]pacedPod
 	Workloads map[string]pacedWorkload
@@ -795,6 +799,7 @@ func pacedReadGroup(ctx context.Context, k *pgkube.Client, namespace, group stri
 	if err != nil {
 		return out, err
 	}
+	out.StatusObservedAt = time.Now()
 	out.ActiveSite = fg.Status.ActiveSite
 	out.Ready = pgkube.ReadyCondition(fg) == "True"
 	out.Rollout = fg.Status.Rollout.DeepCopy()

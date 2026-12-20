@@ -57,6 +57,8 @@ type FakeReplicaState struct {
 	SuperReadOnly    bool
 	// ServerUUID is reported as @@server_uuid.
 	ServerUUID string
+	// Hostname is reported as @@hostname (the pod's name).
+	Hostname string
 	// SourceUUID is reported as Source_UUID: the server_uuid of the source
 	// the receiver last connected to.
 	SourceUUID string
@@ -87,6 +89,11 @@ type FakeReplicaState struct {
 	// has executed the source's binary log.
 	ExecSourceLogFile string
 	ExecSourceLogPos  uint64
+	// PerformanceSchemaOff models a server started with
+	// performance_schema=OFF: it keeps no connection attributes, so its
+	// performance_schema.session_connect_attrs answers empty and no
+	// session is found by its program_name.
+	PerformanceSchemaOff bool
 }
 
 // NewFakeReplica returns a fake replica in the given state.
@@ -113,10 +120,26 @@ func (f *FakeReplica) OnFlush(fn func(ctx context.Context) error) {
 	f.onFlush = fn
 }
 
-// Checker returns a real mysql.Checker connected to this fake.
+// Checker returns a real mysql.Checker connected to this fake. Its pool's
+// sessions carry the operator's program_name, and its emergency promotion
+// sessions (PinPromotionSession) the promotion's, as the production
+// checker's do.
 func (f *FakeReplica) Checker() mysql.Checker {
-	return mysql.NewCheckerFromPools(sql.OpenDB(f), sql.OpenDB(f), f)
+	return mysql.NewCheckerWithPromotion(sql.OpenDB(f), sql.OpenDB(f), f, fakeReplicaConnector{f: f, program: mysql.ProgramNamePromotion})
 }
+
+// fakeReplicaConnector dials connections to f that carry program as
+// their program_name connection attribute.
+type fakeReplicaConnector struct {
+	f       *FakeReplica
+	program string
+}
+
+func (c fakeReplicaConnector) Connect(context.Context) (driver.Conn, error) {
+	return &fakeReplicaConn{f: c.f, program: c.program}, nil
+}
+
+func (c fakeReplicaConnector) Driver() driver.Driver { return fakeReplicaDriver{} }
 
 // Mutate applies fn to the replica state under its lock, for a test that
 // changes the server between statements.
@@ -147,9 +170,10 @@ func (f *FakeReplica) Statements() []string {
 	return append([]string(nil), f.statements...)
 }
 
-// Connect implements driver.Connector.
+// Connect implements driver.Connector. Its connections carry the
+// operator's program_name, as the production checker's pool does.
 func (f *FakeReplica) Connect(context.Context) (driver.Conn, error) {
-	return &fakeReplicaConn{f: f}, nil
+	return &fakeReplicaConn{f: f, program: mysql.ProgramNameOperator}, nil
 }
 
 // Driver implements driver.Connector.
@@ -161,7 +185,12 @@ func (fakeReplicaDriver) Open(string) (driver.Conn, error) {
 	return nil, errors.New("fake replica: open through sql.OpenDB(*FakeReplica)")
 }
 
-type fakeReplicaConn struct{ f *FakeReplica }
+// fakeReplicaConn is one session of f; program is the program_name
+// connection attribute it was dialled with.
+type fakeReplicaConn struct {
+	f       *FakeReplica
+	program string
+}
 
 func (c *fakeReplicaConn) Prepare(query string) (driver.Stmt, error) {
 	return nil, fmt.Errorf("fake replica: prepared statements not modelled: %q", query)
@@ -199,6 +228,9 @@ func (c *fakeReplicaConn) ExecContext(ctx context.Context, query string, args []
 	s := &f.state
 
 	switch {
+	case query == mysql.SetSessionSQLModeStatement:
+		// The session-scoped sql_mode pin before a statement that renders
+		// a literal (CHANGE REPLICATION SOURCE); it changes no server state.
 	case query == "START REPLICA SQL_THREAD":
 		if !s.Configured {
 			return nil, errors.New("Error 3080: replica is not configured")
@@ -239,6 +271,10 @@ func (c *fakeReplicaConn) ExecContext(ctx context.Context, query string, args []
 			ExecutedGtidSet: s.ExecutedGtidSet, ReadOnly: s.ReadOnly,
 			SuperReadOnly: s.SuperReadOnly, Discarded: s.Discarded,
 			ServerUUID: s.ServerUUID, BinlogPreviousGtids: s.BinlogPreviousGtids,
+			// The server is the same: its @@hostname (the pod) and its
+			// settings stay.
+			Hostname:             s.Hostname,
+			PerformanceSchemaOff: s.PerformanceSchemaOff,
 		}
 	case strings.HasPrefix(query, "SET GLOBAL super_read_only = "):
 		on := strings.TrimPrefix(query, "SET GLOBAL super_read_only = ") == "ON"
@@ -315,6 +351,39 @@ func (c *fakeReplicaConn) QueryContext(_ context.Context, query string, args []d
 			v = 1
 		}
 		return &fakeRows{cols: []string{"@@super_read_only"}, rows: [][]driver.Value{{v}}}, nil
+	case "SELECT @@global.read_only, @@global.super_read_only, @@hostname":
+		ro, sro := int64(0), int64(0)
+		if s.ReadOnly {
+			ro = 1
+		}
+		if s.SuperReadOnly {
+			sro = 1
+		}
+		return &fakeRows{cols: []string{"@@global.read_only", "@@global.super_read_only", "@@hostname"}, rows: [][]driver.Value{{ro, sro, s.Hostname}}}, nil
+	case "SELECT ATTR_VALUE FROM performance_schema.session_connect_attrs WHERE PROCESSLIST_ID = CONNECTION_ID() AND ATTR_NAME = 'program_name'":
+		// The session's own tag (mysql.PromotionTagVerifier).
+		r := &fakeRows{cols: []string{"ATTR_VALUE"}}
+		if !s.PerformanceSchemaOff && c.program != "" {
+			r.rows = [][]driver.Value{{c.program}}
+		}
+		return r, nil
+	case "SELECT ATTR_NAME, ATTR_VALUE FROM performance_schema.session_connect_attrs WHERE PROCESSLIST_ID = CONNECTION_ID()":
+		r := &fakeRows{cols: []string{"ATTR_NAME", "ATTR_VALUE"}}
+		if !s.PerformanceSchemaOff {
+			r.rows = [][]driver.Value{{"_client_name", "Go-MySQL-Driver"}, {"_os", "linux"}}
+			if c.program != "" {
+				r.rows = append(r.rows, []driver.Value{"program_name", c.program})
+			}
+		}
+		return r, nil
+	case "SELECT @@global.performance_schema, @@global.performance_schema_session_connect_attrs_size":
+		pfs := int64(1)
+		if s.PerformanceSchemaOff {
+			pfs = 0
+		}
+		return &fakeRows{cols: []string{"@@global.performance_schema", "@@global.performance_schema_session_connect_attrs_size"}, rows: [][]driver.Value{{pfs, int64(512)}}}, nil
+	case "SHOW GLOBAL STATUS LIKE 'Performance_schema_session_connect_attrs_lost'":
+		return &fakeRows{cols: []string{"Variable_name", "Value"}, rows: [][]driver.Value{{"Performance_schema_session_connect_attrs_lost", "0"}}}, nil
 	}
 	return nil, fmt.Errorf("fake replica: query not modelled: %q", query)
 }

@@ -196,10 +196,10 @@ func TestOrderedUpdate_CloneRecipientIsNotRolledOntoAPreCloneKeyring(t *testing.
 	fg.Status.ActiveSite = "primary"
 	nn := client.ObjectKeyFromObject(fg)
 
-	primaryKeys := []byte(`{"version":"1.0","elements":[{"id":"primary-master"}]}`)
-	bootKeys := []byte(`{"version":"1.0","elements":[{"id":"follower-master"}]}`)
-	initKeys := []byte(`{"version":"1.0","elements":[{"id":"follower-master"},{"id":"follower-binlog-1"}]}`)
-	cloneKeys := []byte(`{"version":"1.0","elements":[{"id":"follower-master"},{"id":"follower-binlog-1"},{"id":"follower-binlog-2"}]}`)
+	primaryKeys := []byte(`{"version":"1.0","elements":[{"data_id":"INNODBKey-primary-1"}]}`)
+	bootKeys := []byte(`{"version":"1.0","elements":[{"data_id":"INNODBKey-follower-1"}]}`)
+	initKeys := []byte(`{"version":"1.0","elements":[{"data_id":"INNODBKey-follower-1"},{"id":"follower-binlog-1"}]}`)
+	cloneKeys := []byte(`{"version":"1.0","elements":[{"data_id":"INNODBKey-follower-1"},{"id":"follower-binlog-1"},{"id":"follower-binlog-2"}]}`)
 
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{
 		{Name: "primary", Phase: v1beta1.KeyringPhaseSealed, KeyringSecret: "mysql-lion-primary-keyring-v1",
@@ -547,7 +547,7 @@ func TestReconcile_RecreateHoldsAnUnsealedSiteUntilItsKeyringIsRecorded(t *testi
 
 	// dc1's mysqld creates its keys; nothing is escrowed yet. An unrelated
 	// spec change would roll both pods.
-	keys := []byte(`{"version":"1.0","elements":[{"id":"dc1-master"}]}`)
+	keys := []byte(`{"version":"1.0","elements":[{"data_id":"INNODBKey-dc1-1"}]}`)
 	sim.setLive("dc1", keys, true)
 	sim.setLive("dc2", []byte(emptyKeyringDocument+"\n"), false)
 	fresh := freshGroup(t, c, fg)
@@ -597,7 +597,8 @@ func TestReconcile_RecreateHoldsAnUnsealedSiteUntilItsKeyringIsRecorded(t *testi
 func TestReconcileEncryption_EscrowedSiteWhoseKeyringChangedReEscrows(t *testing.T) {
 	ctx := context.Background()
 	fg := encTestFG()
-	before, after := []byte("escrowed"), []byte("escrowed plus a binlog key")
+	before := defaultCoverageKeyring("dc2")
+	after := []byte(`{"version":"1.0","elements":[{"data_id":"INNODBKey-dc2-1"},{"data_id":"MySQLReplicationKey_dc2_1"},{"data_id":"MySQLReplicationKey_dc2_2"}]}`)
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{Sites: []v1beta1.SiteEncryptionStatus{
 		{Name: "dc2", Phase: v1beta1.KeyringPhaseEscrowed, UnsealReason: v1beta1.UnsealReasonBootstrap,
 			KeyringSecret: "mysql-lion-dc2-keyring-v1", KeyringVersion: 1, KeyringDigest: keyringDigest(before)},

@@ -48,6 +48,8 @@ func (tm *TopologyManager) recordCatchUpRefusal(e *CandidateNotCaughtUpError) {
 		Waited:              e.Waited,
 		Reason:              e.Reason,
 		OldPrimaryOutcome:   e.OldPrimary,
+		Keeps:               e.Keeps,
+		KeepsReleased:       e.KeepsReleased,
 		RetryAt:             retryAt,
 	}
 	tm.mu.Unlock()
@@ -58,7 +60,7 @@ func (tm *TopologyManager) recordCatchUpRefusal(e *CandidateNotCaughtUpError) {
 		"missingTransactions", e.MissingTransactions, "missingGtid", e.MissingGtid,
 		"waitedMs", e.Waited.Milliseconds(), "oldPrimaryFence", e.OldPrimary,
 		"refusals", n, "retryAt", retryAt, "error", e.Err)
-	tm.armCrossSiteRetry()
+	tm.armCrossSiteRetryFor(CrossSiteRetryCatchUp)
 }
 
 // resetCatchUpRefusals ends the refusal backoff after a promotion. The
@@ -113,6 +115,6 @@ func (tm *TopologyManager) deferAfterCatchUpRefusal(ctx context.Context, candida
 	}
 	log("failover deferred: backing off after a catch-up refusal; the old primary still answers",
 		"candidate", candidate, "oldPrimary", oldPrimary, "retryAt", retryAt)
-	tm.armCrossSiteRetry()
+	tm.armCrossSiteRetryFor(CrossSiteRetryCatchUp)
 	return true
 }

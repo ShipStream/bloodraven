@@ -102,7 +102,7 @@ valid setting and therefore always reads as “violates the minimum”</li>
 <span class="line"><span>brprep: ledger-db/ledger</span></span>
 <span class="line"><span>plan: mysql:9.7 -> mysql:9.8</span></span>
 <span class="line"><span>1. upgrade standby pdx first (a replica may run a newer MySQL than its source; a source may not run a newer MySQL than its replica)</span></span>
-<span class="line"><span>2. promote pdx through the ordinary ten-step sequence</span></span>
+<span class="line"><span>2. promote pdx through the ordered-update handoff</span></span>
 <span class="line"><span>3. upgrade the former active iad, now a standby</span></span>
 <span class="line"><span>active site after this rollout: pdx</span></span>
 <span class="line"><span>expect: bloodraven_failovers_total increments</span></span>
@@ -307,7 +307,7 @@ check_silent() {
 #     plan: mysql:9.7 -&gt; mysql:9.8
 #     1. upgrade standby &lt;site&gt; first (a replica may run a newer MySQL than
 #        its source; a source may not run a newer MySQL than its replica)
-#     2. promote &lt;site&gt; through the ordinary nine-step sequence
+#     2. promote &lt;site&gt; through the ordered-update handoff
 #     3. upgrade the former active &lt;site&gt;, now a standby
 #     active site after this rollout: &lt;site&gt;
 #     expect: bloodraven_failovers_total increments

@@ -56,14 +56,18 @@ func scenario58HungReader() runner.Scenario {
 			s58BackoffSoak, s58FailoverBudget),
 		Risk:    "medium",
 		DocLink: "playground/chaos-scenarios.md#58-hung-reader",
-		Timeout: 5 * time.Minute,
+		// The precheck may wait fenceGateArmedWait for a cold fence gate
+		// to arm.
+		Timeout: 5*time.Minute + fenceGateArmedWait,
 		Precheck: func(ctx context.Context, env *runner.Env) error {
 			topo, err := resolveReaderTopology(ctx, env)
 			if err != nil {
 				return err
 			}
 			st.topo = topo
-			return nil
+			// s58FailoverBudget is the warm one: the fence gate must be
+			// able to prove the lost primary's fence from its pods.
+			return AwaitFenceGatePodProofArmed(ctx, env, fenceGateArmedWait)
 		},
 		Steps: []runner.Step{
 			{

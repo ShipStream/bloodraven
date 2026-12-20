@@ -156,6 +156,13 @@ func TestE4_NamedSpecListsAreMaps(t *testing.T) {
 		}
 		return out
 	}
+	pullSecrets := func(n int) []corev1.LocalObjectReference {
+		out := make([]corev1.LocalObjectReference, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, corev1.LocalObjectReference{Name: fmt.Sprintf("r%d", i)})
+		}
+		return out
+	}
 	schedule := func(name string) v1beta1.BackupSchedule {
 		return v1beta1.BackupSchedule{Name: name, ProfileName: "nightly-s3", Schedule: "0 3 * * *"}
 	}
@@ -183,6 +190,17 @@ func TestE4_NamedSpecListsAreMaps(t *testing.T) {
 		{"imagePullSecrets duplicate", func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.Backup.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "r"}, {Name: "r"}}
 		}, []string{"imagePullSecrets", "Duplicate value"}},
+		{"spec.imagePullSecrets duplicate", func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "r"}, {Name: "r"}}
+		}, []string{"spec.imagePullSecrets", "Duplicate value"}},
+		{"spec.imagePullSecrets empty entry", func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{}}
+		}, []string{"spec.imagePullSecrets", "must not be empty"}},
+		{"spec.imagePullSecrets blank name", func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "r"}, {Name: ""}}
+		}, []string{"spec.imagePullSecrets", "must not be empty"}},
+		{"spec.imagePullSecrets 16", func(fg *v1beta1.MysqlFailoverGroup) { fg.Spec.ImagePullSecrets = pullSecrets(16) }, nil},
+		{"spec.imagePullSecrets 17", func(fg *v1beta1.MysqlFailoverGroup) { fg.Spec.ImagePullSecrets = pullSecrets(17) }, []string{"imagePullSecrets", "16"}},
 		{"schedules duplicate", func(fg *v1beta1.MysqlFailoverGroup) {
 			fg.Spec.Backup.Schedules = []v1beta1.BackupSchedule{schedule("daily"), schedule("daily")}
 		}, []string{"schedules", "Duplicate value"}},

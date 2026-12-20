@@ -68,6 +68,7 @@ func TestEnvtest_StatusWrite_OlderCRD(t *testing.T) {
 	for _, site := range []v1beta1.SiteStatus{
 		{Name: "dc2", State: v1beta1.SiteStateReadOnly, RecoveryState: v1beta1.RecoveryStateRecloneRequired},
 		{Name: "dc2", State: v1beta1.SiteStateReadOnly, SourceConvergenceReason: v1beta1.SourceReasonOwnTransactionsLost},
+		{Name: "dc2", State: v1beta1.SiteStateReadOnly, SourceConvergenceReason: v1beta1.SourceReasonActiveProbeFailed},
 	} {
 		var cur v1beta1.MysqlFailoverGroup
 		if err := c.Get(ctx, nn, &cur); err != nil {
@@ -187,6 +188,19 @@ func TestEnvtest_StatusWrite_OlderCRD(t *testing.T) {
 	}
 	if n := events(v1beta1.EventOwnTransactionsLostResolved); n != 1 {
 		t.Fatalf("%d OwnTransactionsLostResolved Events, want 1", n)
+	}
+
+	// A failed read of the active site's GTID set is stored as the
+	// ProbeFailed this CRD knows.
+	activeProbe := snapshot("")
+	activeProbe.Sites[1].ReplicationHealthy = false
+	activeProbe.Sites[1].SourceConvergenceState = v1beta1.SourceConvergencePending
+	activeProbe.Sites[1].SourceConvergenceReason = v1beta1.SourceReasonActiveProbeFailed
+	if err := runner.WriteStatusForTest(ctx, nn, activeProbe); err != nil {
+		t.Fatal(err)
+	}
+	if s := read().Status.Sites[1]; s.SourceConvergenceReason != v1beta1.SourceReasonProbeFailed {
+		t.Fatalf("dc2 sourceConvergenceReason = %q, want ProbeFailed for the previous CRD", s.SourceConvergenceReason)
 	}
 }
 
@@ -329,5 +343,48 @@ func TestEnvtest_StatusWrite_CurrentCRDKeepsRecloneRequired(t *testing.T) {
 	after := apimeta.FindStatusCondition(again.Status.Conditions, v1beta1.ConditionDegraded)
 	if before == nil || after == nil || !before.LastTransitionTime.Equal(&after.LastTransitionTime) {
 		t.Fatalf("Degraded = %+v, then %+v: lastTransitionTime moved without a transition", before, after)
+	}
+}
+
+func TestEnvtest_TopologySnapshotPreservesRestoreDamage(t *testing.T) {
+	ns := "envtest-restore-damage"
+	ensureNamespace(t, ns)
+	fg := newTestFG(ns)
+	if err := k8sClient.Create(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	nn := client.ObjectKeyFromObject(fg)
+	runner := controller.NewTopologyManagerRunner(k8sClient, nil, nil, nil, slog.New(slog.DiscardHandler))
+	snap := controller.TopologySnapshot{ActiveSite: "dc1", DegradedReason: v1beta1.ReasonHealthy,
+		Sites: []controller.SiteSnapshot{
+			{Name: "dc1", Role: state.SiteRolePrimaryCandidate, State: state.StateWritable},
+			{Name: "dc2", Role: state.SiteRolePrimaryCandidate, State: state.StateReadOnly},
+		}}
+
+	fg.Status.RestoreDamage = &v1beta1.RestoreDamageStatus{
+		OriginRunID: "original-run", RunID: "repair-run", Site: "dc1", Since: metav1.Now(),
+	}
+	apimeta.SetStatusCondition(&fg.Status.Conditions, metav1.Condition{
+		Type: v1beta1.ConditionRestoreInPlaceDamagedPrimaryFenced, Status: metav1.ConditionTrue,
+		Reason: v1beta1.ReasonRestoreFailedAfterJob, Message: "Possible partial restore",
+	})
+	if err := k8sClient.Status().Update(ctx, fg); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.WriteStatusForTest(ctx, nn, snap); err != nil {
+		t.Fatal(err)
+	}
+	var got v1beta1.MysqlFailoverGroup
+	if err := k8sClient.Get(ctx, nn, &got); err != nil {
+		t.Fatal(err)
+	}
+	if d := got.Status.RestoreDamage; d == nil || d.OriginRunID != "original-run" || d.RunID != "repair-run" {
+		t.Fatalf("topology status write changed restoreDamage: %+v", d)
+	}
+	if c := apimeta.FindStatusCondition(got.Status.Conditions, v1beta1.ConditionRestoreInPlaceDamagedPrimaryFenced); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("topology status write removed the damage condition: %+v", c)
+	}
+	if c := apimeta.FindStatusCondition(got.Status.Conditions, v1beta1.ConditionReady); c == nil || c.Status != metav1.ConditionFalse || c.Reason != v1beta1.ReasonRestoreDamagedPrimary {
+		t.Fatalf("Ready does not reflect restore damage: %+v", c)
 	}
 }

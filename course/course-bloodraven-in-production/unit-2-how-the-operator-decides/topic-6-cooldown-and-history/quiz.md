@@ -21,7 +21,7 @@ The reversal: the cooldown gates promotion and nothing else, so split-brain fenc
 
 During a rolling image change on `playground`, `bloodraven_failovers_total` increments for `pdx`. The last emergency failover was ninety seconds earlier, `spec.failoverCooldown` is `5m`, and no `failover blocked by anti-flap cooldown` line appears anywhere in the operator log. What happened?
 
-- The ordered-update handoff promoted `pdx`; that path calls `recordFailover` and increments the counter but is never cooldown-gated, so the guard was never reached
+- The ordered-update handoff promoted `pdx`; that path calls `recordPromotion` (the handoff's `recordFailover`) and increments the counter but is never cooldown-gated, so the guard was never reached
 - The operator restarted during the update and rehydrated an empty `lastFailover`, so the cooldown evaluated as expired
 - The counter increments on promotion attempts rather than completed promotions, and attempts are not gated
 - `spec.updateStrategy.type: Recreate` was set, which disables anti-flap for the duration of the rollout

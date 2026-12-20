@@ -368,9 +368,12 @@ func (s *rolloutSim) checkStep(p int) {
 // answers read-only without a fence, and neither the group's status nor
 // its failover record names a site the operator could make writable again.
 // A Recreate roll restarts the primary, which boots read_only=ON, and the
-// status then names no active site until the operator has re-asserted it;
-// an operator that restarts in between has no authority left on record.
-// The failover trials excuse the same state (checkWedge: no history).
+// status then names no active site until the operator has re-asserted it.
+// An operator that restarts in between still has the last primary status
+// recorded (status.fenceGate.lastPrimary, which NoPrimary never clears) and
+// re-asserts it (#391; TestRollout_OperatorRestartDuringRecreateRollReassertsThePrimary):
+// only a group whose status never recorded one is left for a human, as in
+// the failover trials (checkWedge).
 func (s *rolloutSim) needsHuman(g *rolloutGroupSim, fg *v1beta1.MysqlFailoverGroup) bool {
 	for _, t := range g.cluster.Truth() {
 		if t.Crashed || !t.ReadOnly || t.SuperReadOnly {
@@ -378,7 +381,8 @@ func (s *rolloutSim) needsHuman(g *rolloutGroupSim, fg *v1beta1.MysqlFailoverGro
 		}
 	}
 	rec, _, err := controller.EffectiveFailoverRecord(fg, s.clk.Now())
-	return err == nil && rec.LastFailoverTarget == "" && fg.Status.ActiveSite == ""
+	lastPrimary := fg.Status.FenceGate != nil && fg.Status.FenceGate.LastPrimary != nil
+	return err == nil && rec.LastFailoverTarget == "" && fg.Status.ActiveSite == "" && !lastPrimary
 }
 
 // checkEnd judges the end state (invariants 4 and 5): the faults healed

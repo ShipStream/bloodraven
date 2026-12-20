@@ -262,7 +262,7 @@ func TestEmergencyDragonflyCallback_ReturnsWhileDragonflyCommandStalled(t *testi
 	conns.queue(emergencyTargetAddr, stalled)
 	conns.queue(emergencySourceAddr, &fakeDragonflyConn{}, &fakeDragonflyConn{})
 	mgr.SetConnector(conns.connect)
-	callback := emergencyDragonflyCallback(mgr)
+	callback := emergencyDragonflyCallback(mgr, nil)
 
 	// A planned failover (say) holds the gate.
 	release, ok := mgr.gate.tryAcquire()
@@ -641,7 +641,7 @@ func TestDragonflyManager_RequestSkipsTargetPromotedAfterIt(t *testing.T) {
 	rec := mgr.recorder.(*record.FakeRecorder)
 
 	mgr.Enqueue("dc2", "dc1")
-	if err := stampDragonflyPromotionStatus(context.Background(), mgr.client, mgr.client, mgr.fgKey, "dc2", metav1.Now(), true); err != nil {
+	if _, err := stampDragonflyPromotionStatus(context.Background(), mgr.client, mgr.client, mgr.fgKey, "dc2", metav1.Now(), true); err != nil {
 		t.Fatalf("stamp: %v", err)
 	}
 	mgr.runPending(context.Background())
@@ -737,7 +737,7 @@ func TestDragonflyManager_TickPromotionAndQueuedRequestDoNotDuplicate(t *testing
 	t.Cleanup(func() { mgr.Stop(10 * time.Second) })
 	<-entered // Tick has decided to promote dc2.
 	returnsWithin(t, "emergency callback during Tick", func() {
-		emergencyDragonflyCallback(mgr)(context.Background(), "dc2", "dc1")
+		emergencyDragonflyCallback(mgr, nil)(context.Background(), "dc2", "dc1")
 	})
 	close(resume)
 	waitUntil(t, "Tick's promotion to be recorded", dragonflyPromotedTo(mgr.client, mgr.fgKey, "dc2"))
@@ -815,7 +815,7 @@ func TestDragonflyManager_TickRepairAndPromotionAreOrdered(t *testing.T) {
 		t.Fatal(err)
 	}
 	returnsWithin(t, "emergency callback during replica repair", func() {
-		emergencyDragonflyCallback(mgr)(context.Background(), "dc2", "dc1")
+		emergencyDragonflyCallback(mgr, nil)(context.Background(), "dc2", "dc1")
 	})
 	unblock()
 	waitUntil(t, "the promotion to be recorded", dragonflyPromotedTo(mgr.client, mgr.fgKey, "dc2"))
@@ -874,7 +874,7 @@ func TestDragonflyManager_TickPublicationCannotOverwritePromotion(t *testing.T) 
 		t.Fatal(err)
 	}
 	returnsWithin(t, "emergency callback during Tick publication", func() {
-		emergencyDragonflyCallback(mgr)(context.Background(), "dc2", "dc1")
+		emergencyDragonflyCallback(mgr, nil)(context.Background(), "dc2", "dc1")
 	})
 	unblock()
 	waitUntil(t, "the promotion to be recorded", dragonflyPromotedTo(c, key, "dc2"))
@@ -1238,7 +1238,7 @@ func TestSyncDragonflyPodLabels_ReadsStatusAfterTakingGate(t *testing.T) {
 		makeDragonflyPod(fg.Name, "dc2", "master", true),
 	).Build()
 	stale := getFGByKey(t, c, key) // the reconcile's copy
-	if err := stampDragonflyPromotionStatus(context.Background(), c, c, key, "dc2", metav1.Now(), true); err != nil {
+	if _, err := stampDragonflyPromotionStatus(context.Background(), c, c, key, "dc2", metav1.Now(), true); err != nil {
 		t.Fatal(err)
 	}
 	r := &MysqlFailoverGroupReconciler{Client: c, Runner: &TopologyManagerRunner{}}
@@ -1275,7 +1275,7 @@ func TestDragonflyManager_RequestTakesOverFromAThirdSitePromotedSinceIt(t *testi
 	mgr.SetConnector(conns.connect)
 
 	mgr.Enqueue("dc2", "dc1")
-	if err := stampDragonflyPromotionStatus(context.Background(), mgr.client, mgr.client, mgr.fgKey, "dc3", metav1.Now(), true); err != nil {
+	if _, err := stampDragonflyPromotionStatus(context.Background(), mgr.client, mgr.client, mgr.fgKey, "dc3", metav1.Now(), true); err != nil {
 		t.Fatalf("stamp: %v", err)
 	}
 	fg = get()
@@ -1331,7 +1331,7 @@ func TestDragonflyManager_RequestTakesOverFromAThirdSitePromotedBeforeIt(t *test
 	mgr.SetConnector(conns.connect)
 
 	promoted := metav1.NewTime(time.Now().Add(-10 * time.Minute))
-	if err := stampDragonflyPromotionStatus(context.Background(), mgr.client, mgr.client, mgr.fgKey, "dc3", promoted, true); err != nil {
+	if _, err := stampDragonflyPromotionStatus(context.Background(), mgr.client, mgr.client, mgr.fgKey, "dc3", promoted, true); err != nil {
 		t.Fatalf("stamp: %v", err)
 	}
 	mgr.Enqueue("dc2", "dc1")
@@ -1369,7 +1369,7 @@ func TestDragonflyManager_RequestKeepsItsSourceWhenTheStatusSiteIsAReplica(t *te
 	mgr.SetConnector(conns.connect)
 
 	promoted := metav1.NewTime(time.Now().Add(-10 * time.Minute))
-	if err := stampDragonflyPromotionStatus(context.Background(), mgr.client, mgr.client, mgr.fgKey, "dc3", promoted, true); err != nil {
+	if _, err := stampDragonflyPromotionStatus(context.Background(), mgr.client, mgr.client, mgr.fgKey, "dc3", promoted, true); err != nil {
 		t.Fatalf("stamp: %v", err)
 	}
 	mgr.Enqueue("dc2", "dc1")

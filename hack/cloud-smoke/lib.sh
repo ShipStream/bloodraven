@@ -191,8 +191,11 @@ owned() {
 # released chart, so it answers before anything is installed.
 backend_supported() {
   is_dry_run && return 1
-  helm show crds "$SMOKE_HELM_OCI" --version "$BLOODRAVEN_VERSION" 2>/dev/null |
-    grep -qE "^[[:space:]]*- $1[[:space:]]*\$"
+  # Read whole, not piped: grep -q exits at the first match, and under
+  # pipefail helm's SIGPIPE would then turn a match into a failure.
+  local crds
+  crds="$(helm show crds "$SMOKE_HELM_OCI" --version "$BLOODRAVEN_VERSION" 2>/dev/null)" || return 1
+  grep -qE "^[[:space:]]*- $1[[:space:]]*\$" <<<"$crds"
 }
 
 # kube_context prints the current context of $KUBECONFIG.

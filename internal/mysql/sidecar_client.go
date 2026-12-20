@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/shipstream/bloodraven/internal/pitrarchive"
@@ -154,12 +155,32 @@ type KeyringStatus struct {
 	LastEscrowAt    *time.Time `json:"lastEscrowAt,omitempty"`
 	LastError       string     `json:"lastError,omitempty"`
 
+	// RotateRequested, RotateDone and RotateError report a sidecar's own
+	// rotation of its InnoDB master key.
+	//
+	// Deprecated: the operator rotates a replica itself (issue #393) and
+	// reads none of them; the sidecar keeps reporting them for an older
+	// operator during a rollback, until the next minor release.
 	RotateRequested bool   `json:"rotateRequested"`
 	RotateDone      bool   `json:"rotateDone"`
 	RotateError     string `json:"rotateError,omitempty"`
 
 	Component *KeyringComponentStatus `json:"component,omitempty"`
 	Coverage  *KeyringCoverage        `json:"coverage,omitempty"`
+
+	// ServerUUID is the server's @@server_uuid as the sidecar's last poll
+	// read it; empty when that read failed, and from a sidecar that
+	// predates it.
+	ServerUUID string `json:"serverUUID,omitempty"`
+	// InnoDBMasterKey reports whether the server has an InnoDB master key
+	// it can keep using once the keyring is sealed
+	// (InnoDBMasterKeyUsable), computed from the same keyring bytes as
+	// Digest. Nil when unknown, or from a sidecar that predates it.
+	InnoDBMasterKey *bool `json:"innodbMasterKey,omitempty"`
+	// InnoDBMasterKeyReported is true from every sidecar that reports
+	// InnoDBMasterKey: with it, a nil verdict means "unknown right now";
+	// without it, the sidecar predates the verdict.
+	InnoDBMasterKeyReported bool `json:"innodbMasterKeyReported"`
 }
 
 // SidecarClient is an HTTP client for communicating with a sidecar.
@@ -262,4 +283,34 @@ func (c *SidecarClient) GetKeyringStatus(ctx context.Context) (*KeyringStatus, e
 		return nil, fmt.Errorf("decode keyring status: %w", err)
 	}
 	return &status, nil
+}
+
+// BinlogSealEvidenceTimeout bounds verification of the local and remote streams.
+const BinlogSealEvidenceTimeout = 2 * time.Minute
+
+// GetBinlogSealEvidence reads active-file identity or verifies a sealed file.
+func (c *SidecarClient) GetBinlogSealEvidence(ctx context.Context, file, token string) (*BinlogSealEvidence, error) {
+	target := c.baseURL + "/archiver/seal-evidence"
+	hc := *c.httpClient
+	if file != "" {
+		target += "?" + url.Values{"file": {file}, "token": {token}}.Encode()
+		hc.Timeout = BinlogSealEvidenceTimeout + 2*time.Second
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("seal evidence returned status %d", resp.StatusCode)
+	}
+	var result BinlogSealEvidence
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&result); err != nil {
+		return nil, err
+	}
+	return &result, nil
 }

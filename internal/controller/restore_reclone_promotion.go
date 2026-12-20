@@ -198,6 +198,16 @@ func (tm *TopologyManager) annotationReclonePending() (string, bool) {
 	return site, !running
 }
 
+// recloneQueued reports whether an annotation's reclone of site is already
+// queued here or has finished on this manager: SetRecloneSiteFor would not
+// queue it again.
+func (tm *TopologyManager) recloneQueued(site string) bool {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.recloneCompletedSite == site ||
+		(tm.reclonePendingSite == site && tm.reclonePendingOwner != recloneOwnerOwnLoss)
+}
+
 // withdrawAnnotationReclone cancels the pending annotation reclone of site
 // (annotationReclonePending) and reports whether it did.
 func (tm *TopologyManager) withdrawAnnotationReclone(site string) bool {

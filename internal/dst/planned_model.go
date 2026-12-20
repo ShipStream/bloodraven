@@ -105,9 +105,10 @@ func (c *Cluster) ReplacePod(site string, back int) {
 	wasWritable := !s.crashed && !s.readOnly && !s.superReadOnly
 	s.crashed = false
 	s.incarnation++
+	pod := c.nextPodLocked(s)
 	s.readOnly = true
 	s.superReadOnly = false
-	detail := fmt.Sprintf("incarnation=%d", s.incarnation)
+	detail := fmt.Sprintf("incarnation=%d pod=%s", s.incarnation, pod)
 	switch {
 	case back <= 0:
 	case wasWritable:

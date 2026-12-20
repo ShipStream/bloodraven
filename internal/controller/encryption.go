@@ -229,12 +229,17 @@ func encryptionMySQLSettings(fg *v1beta1.MysqlFailoverGroup) map[string]string {
 //
 // escrowSecret may be empty, which is only valid when sealed=false —
 // there is nothing to seal against yet.
+//
+// The last argument, whether the site is unsealed for a rotation, no
+// longer changes the rendering: the sidecar is not asked to rotate any
+// more. The spec hash still carries that bit (encryption.rotate in
+// ComputeSpecHash), unchanged, so no site rolls for this release.
 func buildEncryptionFragments(
 	fg *v1beta1.MysqlFailoverGroup,
 	site v1beta1.SiteSpec,
 	sealed bool,
 	escrowSecret string,
-	rotate bool,
+	_ bool,
 ) encryptionFragments {
 	out := encryptionFragments{}
 	if !fg.Spec.EncryptionEnabled() {
@@ -273,11 +278,12 @@ func buildEncryptionFragments(
 		corev1.EnvVar{Name: "BLOODRAVEN_KEYRING_FILE", Value: dataFilePath},
 	)
 	if cov := fg.Spec.EffectiveEncryptionCoverage(); cov.SystemTablespace != nil && *cov.SystemTablespace {
-		// Safe in both renderings: encrypting the `mysql` tablespace
-		// reuses the existing master key rather than creating one, so it
-		// does not need a writable keyring.
+		// Both renderings: encrypting the `mysql` tablespace reuses a
+		// usable InnoDB master key, so it works against a sealed keyring
+		// once the site has one; without one it needs a writable keyring
+		// to create it, and the sidecar skips it on a sealed one (#175).
 		out.SidecarEnv = append(out.SidecarEnv, corev1.EnvVar{
-			Name: "BLOODRAVEN_KEYRING_ENCRYPT_SYSTEM_TABLESPACE", Value: "1",
+			Name: encryptSystemTablespaceEnv, Value: "1",
 		})
 	}
 
@@ -340,11 +346,10 @@ func buildEncryptionFragments(
 			Value: path.Join(keyringTokenMountPath, v1beta1.KeyringTokenKey),
 		},
 	)
-	if rotate {
-		out.SidecarEnv = append(out.SidecarEnv, corev1.EnvVar{
-			Name: "BLOODRAVEN_KEYRING_ROTATE", Value: "1",
-		})
-	}
+	// No BLOODRAVEN_KEYRING_ROTATE: the operator rotates a replica's
+	// InnoDB master key itself (follower_key_rotation.go, issue #393). The
+	// sidecar's rotation ran under super_read_only=ON, which MySQL refuses,
+	// whenever its safety net fenced the replica first.
 
 	// Seed volume: the escrow version this site is being unsealed FROM.
 	// Absent on a fresh bootstrap, where the keyring starts empty and
@@ -373,7 +378,7 @@ func buildEncryptionFragments(
 	}
 
 	out.InitContainers = append(out.InitContainers, corev1.Container{
-		Name:    "keyring-init",
+		Name:    keyringInitContainerName,
 		Image:   effectiveMySQLImage(fg),
 		Command: []string{"sh", "-c"},
 		Args: []string{

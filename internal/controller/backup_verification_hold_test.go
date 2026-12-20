@@ -532,3 +532,32 @@ func TestArtifactReaders_UnpinnedIgnoresUnpickableBackups(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveBackup_PointInTimePrefersRetainedBackups: the binlog cutoff
+// ignores kept backups, so a point-in-time verification without a
+// backupRef picks the newest backup under the profile's retention, and a
+// kept one only when nothing else is left; a dump-only verification still
+// picks the newest of all.
+func TestResolveBackup_PointInTimePrefersRetainedBackups(t *testing.T) {
+	fg := verifyFG()
+	retained := successfulBackup("retained", fg.Name, "nightly-s3")
+	kept := successfulBackup("kept", fg.Name, "nightly-s3")
+	kept.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+	kept.Status.CompletionTime = &metav1.Time{Time: retained.Status.CompletionTime.Add(time.Hour)}
+
+	pitr := verifyCR("pitr", fg.Name, "nightly-s3")
+	pitr.Spec.PointInTime = &v1beta1.PointInTimeVerificationSpec{}
+	dump := verifyCR("dump", fg.Name, "nightly-s3")
+
+	r, _ := newVerificationReconciler(t, fg, retained, kept)
+	if got, err := r.resolveBackup(context.Background(), pitr); err != nil || got.Name != "retained" {
+		t.Fatalf("point-in-time resolved to %v, %v; want retained", got, err)
+	}
+	if got, err := r.resolveBackup(context.Background(), dump); err != nil || got.Name != "kept" {
+		t.Fatalf("dump-only resolved to %v, %v; want the newest, kept", got, err)
+	}
+	onlyKept, _ := newVerificationReconciler(t, fg, kept)
+	if got, err := onlyKept.resolveBackup(context.Background(), pitr); err != nil || got.Name != "kept" {
+		t.Fatalf("point-in-time with only a kept backup resolved to %v, %v; want kept", got, err)
+	}
+}

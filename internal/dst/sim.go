@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -227,6 +228,9 @@ type siteData struct {
 	// a pod replacement brings up a regressed (restored) data directory,
 	// which MySQL boots with a fresh auto.cnf.
 	serverUUID string
+	// pod numbers the site's pods (session_identity.go): a pod
+	// replacement starts the next one, a crash and its recovery keep it.
+	pod int
 	// incarnation counts server processes: a crash or a pod replacement
 	// starts a new one. A pinned session captures it at pin time and fails
 	// every later call once it moves (the connection broke), however the
@@ -243,6 +247,11 @@ type siteData struct {
 	crashed       bool
 	readOnly      bool
 	superReadOnly bool
+	// killed: the site's sidecar killed its mysqld (crashed is set too),
+	// and the container starts it again at restartAt (Tick); the pod, and
+	// its sidecar, run meanwhile.
+	killed    bool
+	restartAt int
 
 	// Replication channel state. ioWant/sqlWant are the thread run flags
 	// (START/STOP REPLICA); the *effective* running state additionally
@@ -265,6 +274,17 @@ type siteData struct {
 	binlogPrev gtidVec
 
 	hasData bool
+
+	// The InnoDB master keys of the server's identity (follower_keys.go):
+	// how many, whether a rotation runs on the server now, and how many
+	// the operator's rotations stored.
+	innodbKeys      int
+	keyRotating     bool
+	rotationsStored int
+	// rotationHeldUntil: a rotation OpSidecarRotation holds until this poll
+	// (sidecar_rotation.go). Its K=1 partition is the site's opLinkRotation
+	// cause (Cluster.opLinkCauses).
+	rotationHeldUntil int
 }
 
 // Cluster is the shared virtual MySQL cluster plus fault state. The operator
@@ -278,10 +298,18 @@ type Cluster struct {
 	byLBIP map[string]string // lb ip -> site name
 
 	// Fault state.
-	opLinkDown    map[string]bool
-	dirLinkDown   map[string]bool // key: dirKey(from, to) — from cannot reach to
-	ambiguousMuts map[string]int  // site -> next N mutations apply-but-error
-	failMuts      map[string]int  // site -> next N mutations error-without-apply
+	//
+	// opLinkDown is whether a site is cut off from the operator: the
+	// union of opLinkCauses, the independent faults that cut it (each heal
+	// releases only its own cause).
+	opLinkDown   map[string]bool
+	opLinkCauses map[string]opLinkCause
+	// dirLinkDown is whether from cannot reach to (key: dirKey(from, to)):
+	// the union of dirLinkCauses, as opLinkDown is of opLinkCauses.
+	dirLinkDown   map[string]bool
+	dirLinkCauses map[string]dirLinkCause
+	ambiguousMuts map[string]int // site -> next N mutations apply-but-error
+	failMuts      map[string]int // site -> next N mutations error-without-apply
 	// FLUSH BINARY LOGS faults, counted apart from failMuts/ambiguousMuts so
 	// a flush never uses up a fault meant for a promotion statement.
 	// flushFail: the next N flushes fail without rotating. flushSlow: the
@@ -291,6 +319,9 @@ type Cluster struct {
 	flushSlow   map[string]int
 	flushLate   map[string]bool
 	lateFlushes map[string]int
+	// pinBreak: the Nth statement on a pinned session to the site breaks
+	// that connection (OpBreakPinnedSession, session_faults.go).
+	pinBreak map[string]int
 	// advanceClock moves the trial's fake clock; a slow flush uses it to
 	// take simulated time (nil: no clock wired, a slow flush only blocks).
 	advanceClock func(time.Duration)
@@ -316,7 +347,33 @@ type Cluster struct {
 	events     []Event
 	pollEvents []Event
 	seq        int
+	// nextSeq mirrors seq for readers that cannot take c.mu (SeqNow).
+	nextSeq atomic.Int64
+	// pollGrants are the write grants that landed since BeginPoll
+	// (grants.go); onGrant lets the trial runner stamp each one, with
+	// c.mu held.
+	pollGrants []GrantRecord
+	grants     []GrantRecord // every grant, in capture mode only
+	onGrant    func(g *GrantRecord)
 	poll       int
+	// stmtIssuedSeq and stmtIssuedEvidence are c.seq and writableEvidence
+	// when the statement being applied was issued (before a slow
+	// statement's yield): what the operator could know when it sent it
+	// (grants.go, GrantRecord.IssuedSeq and Evidence).
+	stmtIssuedSeq      int
+	stmtIssuedEvidence map[string]int
+	// stmtLate marks the grant being applied as GrantRecord.Late.
+	stmtLate bool
+	// writableEvidence is, per site, c.seq when the operator process last
+	// learned that the site answers writable (grants.go,
+	// noteWritableEvidenceLocked): what it learned follows every event
+	// numbered below it. The harness forgets it when the process is
+	// replaced (ForgetOperatorEvidence).
+	writableEvidence map[string]int
+	// writableStart is, per site, the event that began its current
+	// writable period (grants.go, noteWritableStartLocked); absent for the
+	// trial's first primary.
+	writableStart map[string]WritableStart
 
 	// Mid-Execute operator death. crashCountdown counts operator mutations
 	// down to the fatal one; -1 means unarmed. operatorDead gates every
@@ -341,6 +398,10 @@ type Cluster struct {
 	// onEvent observes every event as it is recorded, with c.mu held, so
 	// attempts that did not land are visible too.
 	onEvent func(e Event)
+
+	// attempt is the emergency promotion attempt faults and session ids
+	// (emergency_attempt.go).
+	attempt attemptSim
 }
 
 // SiteSpec configures one simulated site.
@@ -360,7 +421,9 @@ func NewCluster(specs []SiteSpec, baselineTxns int64) *Cluster {
 		byHost:        make(map[string]*siteData),
 		byLBIP:        make(map[string]string),
 		opLinkDown:    make(map[string]bool),
+		opLinkCauses:  make(map[string]opLinkCause),
 		dirLinkDown:   make(map[string]bool),
+		dirLinkCauses: make(map[string]dirLinkCause),
 		ambiguousMuts: make(map[string]int),
 		failMuts:      make(map[string]int),
 		flushFail:     make(map[string]int),
@@ -386,6 +449,8 @@ func NewCluster(specs []SiteSpec, baselineTxns int64) *Cluster {
 			hasData:  baselineTxns > 0,
 
 			serverUUID: sp.UUID,
+			// An encrypted group: every server has its InnoDB master key.
+			innodbKeys: 1,
 		}
 		if i == 0 {
 			s.readOnly = false
@@ -434,6 +499,7 @@ func (c *Cluster) BeginPoll(p int) {
 	defer c.mu.Unlock()
 	c.poll = p
 	c.pollEvents = c.pollEvents[:0]
+	c.pollGrants = c.pollGrants[:0]
 }
 
 // PollEvents returns a copy of the events recorded since BeginPoll.
@@ -476,6 +542,7 @@ func (c *Cluster) eventBy(site string, kind EventKind, detail, outcome string, a
 		e.Incarnation = s.incarnation
 	}
 	c.seq++
+	c.nextSeq.Store(int64(c.seq))
 	c.pollEvents = append(c.pollEvents, e)
 	if c.capture {
 		c.events = append(c.events, e)
@@ -485,6 +552,12 @@ func (c *Cluster) eventBy(site string, kind EventKind, detail, outcome string, a
 	}
 	return e
 }
+
+// SeqNow is the sequence number the next event will get: an event with a
+// lower Seq happened before the call, one with this Seq or higher after
+// it. It takes no lock, so the operator's log handler can stamp a line
+// with it whatever the caller holds.
+func (c *Cluster) SeqNow() int { return int(c.nextSeq.Load()) }
 
 // violate must be called with c.mu held.
 func (c *Cluster) violate(invariant, detail string) {
@@ -596,6 +669,16 @@ func (c *Cluster) writableSitesLocked() []string {
 	return out
 }
 
+// PodDown reports whether the named site's pod is down: its MySQL is down
+// for any reason other than its sidecar's kill of mysqld, which leaves the
+// pod and the sidecar running.
+func (c *Cluster) PodDown(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.byName[name]
+	return s.crashed && !s.killed
+}
+
 // SiteCrashed reports whether the named site's process is down.
 func (c *Cluster) SiteCrashed(name string) bool {
 	c.mu.Lock()
@@ -642,9 +725,14 @@ func (c *Cluster) Crash(site string) {
 	defer c.mu.Unlock()
 	s := c.byName[site]
 	if s.crashed {
+		// A pod whose mysqld its sidecar killed goes down with it: it does
+		// not restart on its own any more.
+		s.killed = false
 		return
 	}
 	s.crashed = true
+	// A crash ends a rotation the server was running.
+	s.keyRotating = false
 	// The process is gone: every connection to it is broken, so a session
 	// pinned before the crash can never reach the server that boots next.
 	s.incarnation++
@@ -665,6 +753,7 @@ func (c *Cluster) Recover(site string, fenced, bootWritable bool) {
 		return
 	}
 	s.crashed = false
+	s.killed = false
 	switch {
 	case fenced:
 		s.readOnly = true
@@ -682,12 +771,71 @@ func (c *Cluster) Recover(site string, fenced, bootWritable bool) {
 		s.ioErr = ""
 		s.sqlErr = ""
 	}
-	c.event(site, EvRecoverSite, fmt.Sprintf("fenced=%v bootWritable=%v", fenced, bootWritable), "")
+	e := c.event(site, EvRecoverSite, fmt.Sprintf("fenced=%v bootWritable=%v", fenced, bootWritable), "")
+	if bootWritable && !fenced {
+		c.noteWritableStartLocked(site, e, true)
+	}
 }
 
+// opLinkCause is one independent fault that cuts a site off from the
+// operator. A site's link is down while any cause holds, and each fault's
+// heal releases only its own cause: a rotation's partition that ends does
+// not heal an ordinary partition that still stands, nor the reverse.
+type opLinkCause uint8
+
+const (
+	// opLinkPartition: OpPartOpSite (healed by OpHealOpSite), and the
+	// tests' SetOperatorLink.
+	opLinkPartition opLinkCause = 1 << iota
+	// opLinkSilentWitness: OpSilentWitness (OpSilentWitnessHeal).
+	opLinkSilentWitness
+	// opLinkRotation: a K=1 OpSidecarRotation (OpSidecarRotationHeal).
+	opLinkRotation
+	// opLinkIsolation: a held clear's whole-site cut (OpHoldClear with
+	// Down, driveIsolations), released when the isolation ends.
+	opLinkIsolation
+)
+
+// SetOperatorLink cuts or heals a site's ordinary partition from the
+// operator (opLinkPartition). Another cause that holds keeps the link down.
 func (c *Cluster) SetOperatorLink(site string, down bool) {
+	c.SetOperatorLinkCause(site, opLinkPartition, down)
+}
+
+// SetOperatorLinkCause sets or releases one cause of site's cut from the
+// operator. The link is down while any cause holds; the partition and heal
+// events record the link's own transitions.
+func (c *Cluster) SetOperatorLinkCause(site string, cause opLinkCause, down bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if down {
+		c.opLinkCauses[site] |= cause
+	} else {
+		c.opLinkCauses[site] &^= cause
+	}
+	c.setOperatorLinkLocked(site)
+}
+
+// HealOperatorLink releases every cause of site's cut from the operator
+// (the trial's final heal).
+func (c *Cluster) HealOperatorLink(site string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.opLinkCauses[site] = 0
+	c.setOperatorLinkLocked(site)
+}
+
+// OperatorLinkCauseHeld reports whether cause holds for site.
+func (c *Cluster) OperatorLinkCauseHeld(site string, cause opLinkCause) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.opLinkCauses[site]&cause != 0
+}
+
+// setOperatorLinkLocked derives site's link from its causes. The caller
+// holds c.mu.
+func (c *Cluster) setOperatorLinkLocked(site string) {
+	down := c.opLinkCauses[site] != 0
 	if c.opLinkDown[site] == down {
 		return
 	}
@@ -699,9 +847,27 @@ func (c *Cluster) SetOperatorLink(site string, down bool) {
 	}
 }
 
+// dirLinkCause is one independent fault that cuts a directed site-to-site
+// link, as opLinkCause is for the operator link: the link is down while any
+// cause holds, and each fault's end releases only its own cause, so an
+// ordinary partition's heal does not end a held clear's isolation, nor the
+// reverse.
+type dirLinkCause uint8
+
+const (
+	// dirLinkPartition: OpPartPair/OpHealPair and OpPartOneWay/
+	// OpHealOneWay (one cause: a pair heal also heals a one-way cut of the
+	// pair, as it always did), and the tests' SetDirLink and SetPairLink.
+	dirLinkPartition dirLinkCause = 1 << iota
+	// dirLinkIsolation: a held clear's whole-site cut (OpHoldClear with
+	// Down, driveIsolations).
+	dirLinkIsolation
+)
+
 // SetDirLink cuts or heals the directed link from → to. "down" means
 // requests initiated at from cannot reach to (replica IO, sidecar peer
-// HTTP). The reverse direction is unchanged.
+// HTTP). The reverse direction is unchanged. Another cause that holds
+// keeps the link down.
 func (c *Cluster) SetDirLink(from, to string, down bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -712,10 +878,41 @@ func (c *Cluster) SetDirLink(from, to string, down bool) {
 // event, two map keys. Implemented as sugar over the directional primitive
 // so there is one mechanism rather than two.
 func (c *Cluster) SetPairLink(a, b string, down bool) {
+	c.SetPairLinkCause(a, b, dirLinkPartition, down)
+}
+
+// SetPairLinkCause sets or releases one cause of both directed cuts
+// between a and b. The pair events record the links' own transitions.
+func (c *Cluster) SetPairLinkCause(a, b string, cause dirLinkCause, down bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	changed := c.setDirLinkStateLocked(a, b, down)
-	changed = c.setDirLinkStateLocked(b, a, down) || changed
+	changed := c.setDirLinkCauseLocked(a, b, cause, down)
+	changed = c.setDirLinkCauseLocked(b, a, cause, down) || changed
+	c.pairEventLocked(a, b, changed, down)
+}
+
+// HealPairLink releases every cause of both directed cuts between a and b
+// (the trial's final heal).
+func (c *Cluster) HealPairLink(a, b string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dirLinkCauses[dirKey(a, b)] = 0
+	c.dirLinkCauses[dirKey(b, a)] = 0
+	changed := c.deriveDirLinkLocked(a, b)
+	changed = c.deriveDirLinkLocked(b, a) || changed
+	c.pairEventLocked(a, b, changed, false)
+}
+
+// DirLinkCauseHeld reports whether cause holds for the link from → to.
+func (c *Cluster) DirLinkCauseHeld(from, to string, cause dirLinkCause) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dirLinkCauses[dirKey(from, to)]&cause != 0
+}
+
+// pairEventLocked records a pair transition when either link changed.
+// Caller holds c.mu.
+func (c *Cluster) pairEventLocked(a, b string, changed, down bool) {
 	if !changed {
 		return
 	}
@@ -726,10 +923,10 @@ func (c *Cluster) SetPairLink(a, b string, down bool) {
 	}
 }
 
-// setDirLinkLocked updates one directed link and emits the one-way event.
-// Caller holds c.mu.
+// setDirLinkLocked updates one directed link's partition cause and emits
+// the one-way event. Caller holds c.mu.
 func (c *Cluster) setDirLinkLocked(from, to string, down bool) {
-	if !c.setDirLinkStateLocked(from, to, down) {
+	if !c.setDirLinkCauseLocked(from, to, dirLinkPartition, down) {
 		return
 	}
 	if down {
@@ -739,9 +936,23 @@ func (c *Cluster) setDirLinkLocked(from, to string, down bool) {
 	}
 }
 
-// setDirLinkStateLocked writes the map only. Caller holds c.mu.
-func (c *Cluster) setDirLinkStateLocked(from, to string, down bool) bool {
+// setDirLinkCauseLocked sets or releases cause on from → to and reports
+// whether the link itself changed. Caller holds c.mu.
+func (c *Cluster) setDirLinkCauseLocked(from, to string, cause dirLinkCause, down bool) bool {
 	k := dirKey(from, to)
+	if down {
+		c.dirLinkCauses[k] |= cause
+	} else {
+		c.dirLinkCauses[k] &^= cause
+	}
+	return c.deriveDirLinkLocked(from, to)
+}
+
+// deriveDirLinkLocked derives from → to from its causes and reports
+// whether it changed. Caller holds c.mu.
+func (c *Cluster) deriveDirLinkLocked(from, to string) bool {
+	k := dirKey(from, to)
+	down := c.dirLinkCauses[k] != 0
 	if c.dirLinkDown[k] == down {
 		return false
 	}
@@ -869,9 +1080,13 @@ func (c *Cluster) RogueWritable(site string) {
 	if s.crashed {
 		return
 	}
+	was := c.truthLocked(s).Writable()
 	s.readOnly = false
 	s.superReadOnly = false
-	c.event(site, EvRogueWritable, "", "")
+	e := c.event(site, EvRogueWritable, "", "")
+	if !was {
+		c.noteWritableStartLocked(site, e, true)
+	}
 }
 
 func (c *Cluster) SetDNSDenied(on bool) {
@@ -953,6 +1168,7 @@ func (c *Cluster) ClearInjectedCallFaults() {
 	clear(c.flushFail)
 	clear(c.flushSlow)
 	clear(c.flushLate)
+	clear(c.pinBreak)
 }
 
 // NoteOperatorRestart records the restart in the event stream.
@@ -960,6 +1176,15 @@ func (c *Cluster) NoteOperatorRestart() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.event("", EvOperatorRestart, "", "")
+}
+
+// ForgetOperatorEvidence drops what the operator process learned about the
+// sites (writableEvidence): the harness calls it once the old process has
+// stopped, its cleanup included, and before the new one starts.
+func (c *Cluster) ForgetOperatorEvidence() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.writableEvidence)
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,6 +1282,23 @@ func (c *Cluster) killOperatorLocked(site string, kind EventKind, applied bool) 
 func (c *Cluster) Tick() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	// A master key rotation whose client gave up has finished by now.
+	c.endRotationsLocked()
+
+	// A mysqld its sidecar killed is started again by its container,
+	// read_only=ON with super_read_only OFF (Recover's default boot).
+	for _, s := range c.sites {
+		if s.killed && c.poll >= s.restartAt {
+			s.crashed, s.killed = false, false
+			s.readOnly, s.superReadOnly = true, false
+			if s.replConfigured {
+				s.ioWant, s.sqlWant = true, true
+				s.ioErr, s.sqlErr = "", ""
+			}
+			c.event(s.name, EvRecoverSite, "after a sidecar kill", "")
+		}
+	}
 
 	// Rotations the operator abandoned at its bound complete now, on
 	// whatever the site has become since (possibly a writable primary).

@@ -202,8 +202,9 @@ func TestRestoreReclone_ArmedWhenRestoreIsAccepted(t *testing.T) {
 			if tc.schema != "" {
 				fg.Spec.RestoreInPlace.LoadOptions = &v1beta1.LoadOptions{IncludeSchemas: []string{tc.schema}}
 			}
+			scope, _ := inPlaceRestoreScope(fg.Spec.RestoreInPlace)
 			fg.Status.RestoreInPlace = &v1beta1.RestoreInPlaceStatus{
-				Phase: v1beta1.RestoreInPlacePreflight, Scope: &v1beta1.RestoreScope{Type: v1beta1.RestoreScopeFull}, StartTime: ptrTime(time.Now()),
+				Phase: v1beta1.RestoreInPlacePreflight, Scope: scope, StartTime: ptrTime(time.Now()),
 			}
 			r, c := newReconciler(fg, succeededSeedBackup(), operatorCredsSecret())
 			withFenceRunner(r, c, fg)
@@ -968,8 +969,14 @@ func TestRunner_PendingRecloneRefusalNamesWorkingRemedy(t *testing.T) {
 	runner := &TopologyManagerRunner{recorder: rec, managers: map[types.NamespacedName]*managedTopology{nn: {}}}
 	runner.emitKeyringPromotionEvents(fg, TopologySnapshot{RestoreReclonePromotionRefused: []string{"pdx"}})
 	events := strings.Join(drainEvents(rec), "\n")
-	if strings.Contains(events, "kubectl bloodraven promote") || !strings.Contains(events, "--subresource=status") {
-		t.Fatalf("event %q must name bringing the primary back or removing status.restoreReclones", events)
+	if strings.Contains(events, "kubectl bloodraven promote") ||
+		strings.Contains(events, "--subresource=status") ||
+		strings.Contains(events, "--subresource status") {
+		t.Fatalf("event %q must not embed a status-patch or promote command", events)
+	}
+	if !strings.Contains(events, "bring the primary back") ||
+		!strings.Contains(events, "#break-glass-releasing-the-reclone-queue") {
+		t.Fatalf("event %q must name bringing the primary back and the break-glass runbook anchor", events)
 	}
 }
 

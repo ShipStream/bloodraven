@@ -31,8 +31,8 @@
       "orderIndex": 5
     },
     {
-      "front": "The seven `kubectl bloodraven` subcommands",
-      "back": "status, promote, reclone, backup, verify-backup, version, help.",
+      "front": "The nine `kubectl bloodraven` subcommands",
+      "back": "status, promote, reclone, ack-planned-failover-hold, backup, verify-backup, migrate-storage, version, help.",
       "orderIndex": 6
     },
     {
@@ -47,7 +47,7 @@
     },
     {
       "front": "`spec.replication.maxLagSeconds` (default 300)",
-      "back": "It drives only the ReplicationLagging Degraded condition; a replica beyond the threshold is still promoted.",
+      "back": "It reports lag (a site's Lagging replication state and the ReplicationLagging Degraded condition) and, while readOnlyMaxLagSeconds is unset, it is also the reader endpoint's cutoff. It never gates promotion: a replica beyond the threshold is still promoted.",
       "orderIndex": 9
     },
     {
@@ -106,14 +106,14 @@
         "`verify-backup`"
       ],
       "correctOptionIndex": 2,
-      "explanation": "The surface is exactly seven: status, promote, reclone, backup, verify-backup, version, help. There is no `restore`, and the reason is structural rather than an oversight — restore is not a CR at all, it is two fields on the failover group's spec, and the plugin's design rule is that it only writes resources the operator already reads and never talks to MySQL directly. `promote` and `reclone` exist because both are annotation-driven on the group, so the plugin can write them and inherit every gate. `verify-backup` exists because a verification really is its own CR that the operator reconciles into a throwaway instance. A runbook step that says `kubectl bloodraven restore` will fail at 3am with `unknown command`. (objective 15)"
+      "explanation": "The surface is exactly nine: status, promote, reclone, ack-planned-failover-hold, backup, verify-backup, migrate-storage, version, help. There is no `restore`, and the reason is structural rather than an oversight — restore is not a CR at all, it is two fields on the failover group's spec, and the plugin's design rule is that it only writes resources the operator already reads and never talks to MySQL directly. `promote` and `reclone` exist because both are annotation-driven on the group, so the plugin can write them and inherit every gate. `verify-backup` exists because a verification really is its own CR that the operator reconciles into a throwaway instance. A runbook step that says `kubectl bloodraven restore` will fail at 3am with `unknown command`. (objective 15)"
     },
     {
       "question": "You are signing off `playground` for production tonight. Four findings are open: (a) nobody can say what `sync_binlog` is on the running instances; (b) `spec.replication.maxLagSeconds` is set and nobody has said what it gates; (c) the nightly S3 backup has never been verified; (d) the runbook quotes a 30-second anti-flap cooldown, taken from a playground run. Which do you block the launch on, and what do you attach to the ones you accept?",
       "type": "SHORT_ANSWER",
       "orderIndex": 4,
-      "sampleAnswer": "Block on (a) and (c). `sync_binlog=1` is only an overridable default — it is written into the base my.cnf before `spec.mysqlConf` is applied, so any override in the group's config wins silently. Until somebody reads the value off a running instance, the durability claim in the runbook is unverified, and it is the claim every RPO statement rests on. (c) is the same failure in a different place: an unverified backup is an assumption, and GitLab's 2017 outage is what an assumption looks like when it is finally tested. Accept (b) and (d) with a named owner. For (b) the owner must know that `maxLagSeconds` drives only the `ReplicationLagging` condition and is not a promotion gate — a replica beyond 300 seconds is still promoted, because no writable site is almost always worse. For (d) the owner re-measures every runbook timing against the shipped defaults, since the playground overrides `failoverCooldown` to 30s (against 5m), `maxLagSeconds` to 30 (against 300) and `dns.ttlSeconds` to 10 (against 60), so no playground timing transfers unchanged.",
-      "graderNotes": "A strong answer blocks on (a) and (c) and accepts (b) and (d) with a named owner, and gives the mechanism in each case: sync_binlog is an overridable default written before spec.mysqlConf so an override wins silently; an unverified backup is an assumption; maxLagSeconds drives only the ReplicationLagging condition and is explicitly not a promotion gate; the playground overrides failoverCooldown, maxLagSeconds and dns.ttlSeconds so its timings do not transfer. A different split is acceptable if the reasoning names the mechanism — for example blocking on (d) because a runbook with wrong timings misleads during an incident. An answer that merely labels the items without a mechanism, or that treats maxLagSeconds as a promotion gate, is weak.",
+      "sampleAnswer": "Block on (a) and (c). `sync_binlog=1` is only an overridable default — it is written into the base my.cnf before `spec.mysqlConf` is applied, so any override in the group's config wins silently. Until somebody reads the value off a running instance, the durability claim in the runbook is unverified, and it is the claim every RPO statement rests on. (c) is the same failure in a different place: an unverified backup is an assumption, and GitLab's 2017 outage is what an assumption looks like when it is finally tested. Accept (b) and (d) with a named owner. For (b) the owner must know that `maxLagSeconds` reports lag (a site's `Lagging` state and the `ReplicationLagging` condition) and is not a promotion gate — a replica beyond 300 seconds is still promoted, because no writable site is almost always worse. For (d) the owner re-measures every runbook timing against the shipped defaults, since the playground overrides `failoverCooldown` to 30s (against 5m), `maxLagSeconds` to 30 (against 300) and `dns.ttlSeconds` to 10 (against 60), so no playground timing transfers unchanged.",
+      "graderNotes": "A strong answer blocks on (a) and (c) and accepts (b) and (d) with a named owner, and gives the mechanism in each case: sync_binlog is an overridable default written before spec.mysqlConf so an override wins silently; an unverified backup is an assumption; maxLagSeconds reports lag (the Lagging site state and the ReplicationLagging condition) and is explicitly not a promotion gate; the playground overrides failoverCooldown, maxLagSeconds and dns.ttlSeconds so its timings do not transfer. A different split is acceptable if the reasoning names the mechanism — for example blocking on (d) because a runbook with wrong timings misleads during an incident. An answer that merely labels the items without a mechanism, or that treats maxLagSeconds as a promotion gate, is weak.",
       "explanation": "The gate is about verdicts, not notes. The two blockers are the ones where an unexamined assumption sits underneath a durability claim: an unread `sync_binlog` and an untested backup. The two acceptable items are dangerous only through ignorance — a lagging replica really is promoted, and playground timings really are not the shipped defaults — so they are survivable when a named human holds them and fatal when nobody does. (objective 15)"
     }
   ]

@@ -350,7 +350,7 @@ func s63VerifyReplacementDefers() runner.Step {
 			}
 			tailCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			defer cancel()
-			tail := pglogs.New(pglogs.Source{Namespace: env.Namespace, Pod: pod, Container: "operator"}, 16384)
+			tail := pglogs.New(pglogs.Source{Namespace: env.OperatorNS(), Pod: pod, Container: "operator"}, 16384)
 			tail.Start(tailCtx, env.Kube)
 			m, err := env.Wait.UntilLog(tailCtx, tail, time.Time{}, "replacement operator defers cross-site action",
 				pglogs.Substring(plannedDeferredCrossSiteLog))

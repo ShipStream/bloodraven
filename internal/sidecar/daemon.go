@@ -25,19 +25,52 @@ type daemonOptions struct {
 	newStore       ArchiveStoreFactory
 	storeRetryWait func(ctx context.Context, d time.Duration) bool
 	runArchiver    func(ctx context.Context, a *BinlogArchiver)
+	// killer ends mysqld when a required fence does not land. RunDaemon
+	// sets the /proc killer; tests leave it nil, so nothing on the host
+	// running them is ever signalled.
+	killer MySQLDKiller
+	// terminate begins the sidecar's termination when it is closed (the
+	// first SIGTERM); nil never does.
+	terminate <-chan struct{}
+	// metricsListener, when set, is the listener the /metrics server uses
+	// instead of binding cfg.MetricsAddr.
+	metricsListener net.Listener
+	// metricsDB, when set, is what the MySQL status sampler queries
+	// instead of a pool opened from cfg.MysqlDSN.
+	metricsDB statusSampleDB
 }
 
-// RunDaemon wires and runs the sidecar's services until ctx is cancelled
-// or the HTTP server fails. It returns an error, already logged, only for
-// operator-rendered configuration it cannot act on, before any service
-// starts.
+// RunDaemon wires and runs the sidecar's services until ctx is cancelled,
+// the HTTP server fails, or a termination begun by closing terminate (the
+// first SIGTERM, see HandleShutdownSignals) ends. It returns an error,
+// already logged, only for operator-rendered configuration it cannot act
+// on, before any service starts.
 //
 // The HTTP server starts first and nothing optional can stop the rest
 // from starting: readiness, the startup safety net and the fencing
 // monitor run whether or not the PITR archive store can be built (see
 // ArchiverSupervisor).
-func RunDaemon(ctx context.Context, cfg *Config, mysql *LiveMysql, logger *slog.Logger) error {
-	return runDaemon(ctx, cfg, mysql, logger, daemonOptions{})
+//
+// A termination does not stop anything at once: the fencing monitor, its
+// watchdog and operator watch, and the HTTP server keep running until the
+// monitor has reported that this pod's mysqld stopped, or its cap
+// (FencingMonitor.BeginTermination). Cancelling ctx (a second signal) stops
+// everything at once.
+func RunDaemon(ctx context.Context, terminate <-chan struct{}, cfg *Config, mysql *LiveMysql, logger *slog.Logger) error {
+	return runDaemon(ctx, cfg, mysql, logger, daemonOptions{killer: &ProcKiller{}, terminate: terminate})
+}
+
+// unknownPodName is ConfigFromEnv's PodName when MY_POD_NAME is not set.
+const unknownPodName = "unknown"
+
+// reportedPod is the pod name the sidecar reports to the operator: none
+// when MY_POD_NAME is not set, since a placeholder shared by every pod
+// would bind fence evidence to all of them.
+func reportedPod(cfg *Config) string {
+	if cfg.PodName == unknownPodName {
+		return ""
+	}
+	return cfg.PodName
 }
 
 func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog.Logger, opts daemonOptions) error {
@@ -113,8 +146,18 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 		cfg.LeaseTimeout,
 		logger,
 	).WithTopology(cfg.MySite, cfg.PodNamespace, cfg.FailoverGroup, topology).
-		WithSafetyNet(mysql)
+		WithSafetyNet(mysql).
+		WithPod(reportedPod(cfg))
+	if opts.killer != nil {
+		fm.WithKiller(opts.killer)
+	}
 	srv.SetFencing(fm)
+	if keyringAgent != nil {
+		// The sidecar's own master key rotations (the bootstrap, the
+		// legacy rotate request) wait while a fence is owed, and report
+		// themselves to the monitor.
+		keyringAgent.WithFenceState(fm)
+	}
 
 	// Run the HTTP server, fencing monitor, and the optional archiver
 	// and keyring agent concurrently. The HTTP server failing cancels
@@ -142,14 +185,23 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 	// Run the startup safety net (it also seeds the topology cache). It
 	// is bounded, so a hung mysqld cannot hold startup here. If it could
 	// not settle, the monitor finishes it once MySQL answers.
-	if !srv.RunSafetyNet(ctx, cfg) {
-		fm.ArmSafetyNet()
-	}
-
-	wg.Add(1)
+	handOffSafetyNet(srv, fm, srv.RunSafetyNet(ctx, cfg))
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		fm.Run(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		fm.RunWatchdog(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		fm.RunOperatorWatch(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		awaitTermination(ctx, opts.terminate, fm, cancel, logger)
 	}()
 
 	if archiver != nil {
@@ -168,8 +220,79 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 		}()
 	}
 
+	if cfg.MetricsAddr != "" {
+		startSidecarMetrics(ctx, &wg, cfg, logger, opts)
+	}
+
 	wg.Wait()
 	return nil
+}
+
+// startSidecarMetrics starts the /metrics server on cfg.MetricsAddr and the
+// MySQL status sampler that feeds it, both until ctx ends. Neither can
+// stop the sidecar: a sampler pool that cannot be opened leaves the
+// registry without MySQL series, and a listener that cannot bind is only
+// logged (runSidecarMetrics).
+func startSidecarMetrics(ctx context.Context, wg *sync.WaitGroup, cfg *Config, logger *slog.Logger, opts daemonOptions) {
+	db := opts.metricsDB
+	if db == nil {
+		opened, err := openMySQLStatusDB(cfg.MysqlDSN)
+		if err != nil {
+			logger.Error("sidecar metrics: mysql status sampler not started", "addr", cfg.MetricsAddr, "error", err)
+		} else {
+			db = opened
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-ctx.Done()
+				_ = opened.Close()
+			}()
+		}
+	}
+	var sampler *mysqlStatusSampler
+	if db != nil {
+		sampler = newMySQLStatusSampler(db, cfg.FailoverGroup, cfg.MySite, logger)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sampler.Run(ctx)
+		}()
+	}
+	reg := newSidecarRegistry(sampler)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runSidecarMetrics(ctx, cfg.MetricsAddr, opts.metricsListener, reg, logger)
+	}()
+}
+
+// handOffSafetyNet hands the startup safety net's outcome to the fencing
+// monitor and seeds its lease, before the monitor and its watchdog start
+// (the watchdog must not start against an unseeded lease). settled is
+// RunSafetyNet's result.
+func handOffSafetyNet(srv *Server, fm *FencingMonitor, settled bool) {
+	if !settled {
+		deferred, out := srv.SafetyNetDeferred()
+		switch {
+		case deferred:
+			fm.ArmSafetyNetDeferred(out)
+		case srv.SafetyNetReadOnly():
+			// Read read_only=ON, fence not raised: pending, no kill.
+			fm.ArmSafetyNetReadOnly()
+		case srv.SafetyNetConnRefused():
+			fm.ArmSafetyNetBooting()
+		default:
+			fm.ArmSafetyNet()
+		}
+	}
+	if srv.StartupGraceWithheld() {
+		// The startup fence did not land on a server that may be
+		// writable: the lease grace would keep it unfenced past the lease
+		// the operator counts, so the lease runs from the startup answer
+		// (FencingMonitor.NoteStartupAnswer), or is due at once.
+		fm.WithholdStartupGrace()
+	}
+	fm.SeedStartupGrace(fm.clock.Now())
 }
 
 // retentionClientFromEnv returns the operator-driven retention wiring,

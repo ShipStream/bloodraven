@@ -30,7 +30,7 @@ With spec.replication.maxLagSeconds set to 300, a replica reporting 400 seconds 
 
 **Explanation:**
 
-The reversal: Bloodraven promotes it anyway. maxLagSeconds drives exactly one thing — the ReplicationLagging reason on the Degraded condition — and nothing in candidate selection consults it, because no writable site at all is almost always worse than a stale one. The practical consequence is the point: if you believe maxLagSeconds bounds your RPO, your RPO is whatever the lag happened to be when the primary died. A true GTID-superset test is what actually bounds loss, and that gate belongs to the planned path. (objective 4)
+The reversal: Bloodraven promotes it anyway. maxLagSeconds reports lag — a site's Lagging replication state and the ReplicationLagging reason on the Degraded condition — and nothing in candidate selection consults it, because no writable site at all is almost always worse than a stale one. The practical consequence is the point: if you believe maxLagSeconds bounds your RPO, your RPO is whatever the lag happened to be when the primary died. A true GTID-superset test is what actually bounds loss: the planned path always runs one, and the emergency path runs one only when the old primary answered the fence (the catch-up gate). (objective 4)
 
 ## Question 3
 

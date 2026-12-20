@@ -28,6 +28,9 @@ Flags:
   --profile string       backup profile name (required)
   --backup string        pin to a specific MysqlBackup (default: latest Succeeded)
   --triggered-by string  free-form value of the CR's triggered-by annotation (default: "manual")
+  --no-point-in-time     verify the dump only, without the profile's
+                         verification.pointInTime replay (for example a kept
+                         backup whose binary logs the archive no longer holds)
   --wait                 block until the verification reaches Succeeded or Failed
   --timeout DURATION     timeout for --wait (default: 30m)
   --kubeconfig string    path to kubeconfig
@@ -44,6 +47,7 @@ func runVerifyBackup(args []string, stdout, stderr *os.File) error {
 		backupName  string
 		triggeredBy string
 		wait        bool
+		noPITR      bool
 		timeout     time.Duration
 	)
 	registerCommonFlags(fs, &cf)
@@ -51,6 +55,7 @@ func runVerifyBackup(args []string, stdout, stderr *os.File) error {
 	fs.StringVar(&backupName, "backup", "", "pin to a specific MysqlBackup (default: latest Succeeded)")
 	fs.StringVar(&triggeredBy, "triggered-by", "manual", "free-form value of the CR's triggered-by annotation")
 	fs.BoolVar(&wait, "wait", false, "block until the verification reaches Succeeded or Failed")
+	fs.BoolVar(&noPITR, "no-point-in-time", false, "verify the dump only, without the profile's point-in-time replay")
 	fs.DurationVar(&timeout, "timeout", 30*time.Minute, "timeout for --wait")
 	fs.Usage = func() { fmt.Fprint(stderr, verifyUsage) }
 	positional, err := parseFlagsAndArgs(fs, args)
@@ -110,12 +115,18 @@ func runVerifyBackup(args []string, stdout, stderr *os.File) error {
 	}
 
 	cr := buildVerificationCR(&fg, ns, group, profile, backupName, triggeredBy)
+	if noPITR {
+		cr.Spec.PointInTime = nil
+	}
 	if err := cl.Create(ctx, cr); err != nil {
 		return fmt.Errorf("create MysqlBackupVerification: %w", err)
 	}
 	fmt.Fprintf(stdout, "Created MysqlBackupVerification %s/%s (profile=%s, triggeredBy=%s)\n", cr.Namespace, cr.Name, profile, triggeredBy)
 	if backupName != "" {
 		fmt.Fprintf(stdout, "  Pinned to backup: %s\n", backupName)
+	}
+	if noPITR {
+		fmt.Fprintln(stdout, "  Point-in-time replay: off (dump only)")
 	}
 	if !wait {
 		fmt.Fprintln(stdout, "Watch with: kubectl get mysqlbackupverification", cr.Name, "-n", ns, "-w")

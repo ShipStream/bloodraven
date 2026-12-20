@@ -2,6 +2,9 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -522,5 +525,48 @@ func TestPodNotReadyReasonIsBounded(t *testing.T) {
 	}
 	if !strings.HasSuffix(strings.TrimSuffix(got, "…"), "é") {
 		t.Fatalf("podNotReadyReason() cut a multi-byte rune: %q", got)
+	}
+}
+
+// A pod of the sealed rendering whose mysql container refused to initialize
+// its empty data directory is not Ready, and says why it is not: the site
+// lost its data volume (#334). Any other end, or a pod of the same site
+// that did not refuse, reads as an ordinary not-Ready pod.
+func TestDeploymentPodReadinessNeverInitialized(t *testing.T) {
+	sealed := func(p *corev1.Pod) {
+		p.Spec.Volumes = []corev1.Volume{{Name: keyringVolumeName, VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{SecretName: "escrow-v1"}}}}
+		p.Spec.Containers = []corev1.Container{{Name: "mysql", VolumeMounts: []corev1.VolumeMount{
+			{Name: keyringVolumeName, MountPath: "/run/mysql-keyring", ReadOnly: true}}}}
+	}
+	refused := crashLoopBackOff("mysql", mysqlSealedUninitializedExitCode)
+	refused.LastTerminationState.Terminated.Message = refusedTermination().Message
+	if got := probeReadiness(t, rolledOut(), readinessPod("dc2-a", "new", sealed, notReady(refused, containerReady("sidecar")))); got.Ready || !got.NeverInitialized {
+		t.Fatalf("refused sealed pod: %+v, want not Ready and NeverInitialized", got)
+	}
+	other := crashLoopBackOff("mysql", 1)
+	if got := probeReadiness(t, rolledOut(), readinessPod("dc2-a", "new", sealed, notReady(other, containerReady("sidecar")))); got.Ready || got.NeverInitialized {
+		t.Fatalf("crash-looping sealed pod: %+v, want not Ready and not NeverInitialized", got)
+	}
+	if got := probeReadiness(t, rolledOut(), readinessPod("dc2-a", "new", notReady(refused, containerReady("sidecar")))); got.Ready || got.NeverInitialized {
+		t.Fatalf("refusal on a pod without the sealed keyring: %+v, want not NeverInitialized", got)
+	}
+}
+
+// A site on the template that lost its data volume while sealed does not
+// keep another site from rolling; any other not-Ready pod does.
+func TestRequirePodsReadySkipsNeverInitializedSites(t *testing.T) {
+	u := NewUpdateController(nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	site := func(name string, pr PodReadiness) UpdateTarget {
+		return UpdateTarget{Name: name, PodReady: func(context.Context) (PodReadiness, error) { return pr, nil }}
+	}
+	lost := site("dc3", PodReadiness{Pod: "dc3-a", Reason: "mysql not ready", NeverInitialized: true})
+	if err := u.requirePodsReady(context.Background(), []UpdateTarget{site("dc1", PodReadiness{Ready: true}), lost}, "rolling dc2"); err != nil {
+		t.Fatalf("requirePodsReady = %v, want a site that lost its volume while sealed skipped", err)
+	}
+	var stall *PodNotReadyError
+	err := u.requirePodsReady(context.Background(), []UpdateTarget{lost, site("dc4", PodReadiness{Pod: "dc4-a", Reason: "mysql not ready"})}, "rolling dc2")
+	if !errors.As(err, &stall) || stall.Site != "dc4" {
+		t.Fatalf("requirePodsReady = %v, want dc4's pod to stop the update", err)
 	}
 }

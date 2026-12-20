@@ -265,13 +265,21 @@ func parseEncryptedBinlogHeader(header []byte) (encryptedBinlogHeader, error) {
 // read on every call: mysqld adds keys to an unsealed keyring, and a sealed
 // one is a Secret projection that the kubelet replaces.
 func readKeyringKey(path, id string) ([]byte, error) {
+	return readKeyringKeyRetrying(path, id, func() { time.Sleep(keyringRetryDelay) })
+}
+
+// readKeyringKeyRetrying reads the key once and, when that fails, calls
+// wait and reads once more. readKeyringKey waits keyringRetryDelay; a test
+// passes a wait that completes the file, so the retry is exercised without
+// racing the clock.
+func readKeyringKeyRetrying(path, id string, wait func()) ([]byte, error) {
 	key, err := readKeyringKeyOnce(path, id)
 	if err != nil {
 		// mysqld rewrites the keyring file in place when it stores a key
 		// (measured: a read during the write sees a torn file about once
 		// in 200 under continuous rotation). One more look after a moment
 		// tells that from a keyring that does not hold the key.
-		time.Sleep(keyringRetryDelay)
+		wait()
 		key, err = readKeyringKeyOnce(path, id)
 	}
 	return key, err

@@ -7,7 +7,7 @@ import (
 )
 
 // Scenario 62 (#212) is destructive (it fails a full-instance restore after
-// its DROP) and slow, so it runs in the full profile only, from a reset.
+// its DROP), so it starts from a reset in the release and full profiles.
 func TestScenario62RegisteredAndProfiled(t *testing.T) {
 	s, ok := runner.DefaultRegistry.Get(s62ID)
 	if !ok {
@@ -20,9 +20,10 @@ func TestScenario62RegisteredAndProfiled(t *testing.T) {
 	if !inventoryContains(runner.SelectForProfile(all, runner.ProfileFull), s62ID) {
 		t.Errorf("scenario %s must appear in the full profile", s62ID)
 	}
-	for _, p := range []runner.Profile{runner.ProfileSmoke, runner.ProfileRelease} {
-		if inventoryContains(runner.SelectForProfile(all, p), s62ID) {
-			t.Errorf("scenario %s must not be in the %s profile", s62ID, p)
-		}
+	if !inventoryContains(runner.SelectForProfile(all, runner.ProfileRelease), s62ID) {
+		t.Errorf("scenario %s must appear in the release profile", s62ID)
+	}
+	if inventoryContains(runner.SelectForProfile(all, runner.ProfileSmoke), s62ID) {
+		t.Errorf("scenario %s must not be in the smoke profile", s62ID)
 	}
 }

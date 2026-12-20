@@ -1789,7 +1789,7 @@ func s69WaitRecoveryLog(ctx context.Context, env *runner.Env, want map[string]st
 		}
 		if err == nil {
 			var raw []byte
-			if raw, err = env.Kube.PodLogTailLines(waitCtx, env.Namespace, pod.Name, "operator", 20000); err == nil {
+			if raw, err = env.Kube.PodLogTailLines(waitCtx, env.OperatorNS(), pod.Name, "operator", 20000); err == nil {
 				missing := []string{}
 				for id := range want {
 					pred := pglogs.Structured("pitr archive binding changed", map[string]string{"bindingID": id, "cause": "recovery", "state": "Bound"})

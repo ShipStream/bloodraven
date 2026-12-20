@@ -43,7 +43,7 @@ to a public issue.
 
 ## Development workflow
 
-Read [CLAUDE.md](./CLAUDE.md) for the repository layout, build commands, coding
+Read [AGENTS.md](./AGENTS.md) (`CLAUDE.md` is a symlink to it) for the repository layout, build commands, coding
 conventions, and testing guidance. The short version:
 
 ```bash

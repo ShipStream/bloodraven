@@ -7,7 +7,7 @@ Restoring `playground` proved you can get the data back. Your security review as
 `spec.encryptionAtRest.enabled` is a boolean. What it starts is not. Each site in `playground` — `iad`, `pdx` and the `reader` — walks its own keyring through a phase machine, and the CRD enum names **five** values (objective 7):
 
 ```go
-// +kubebuilder:validation:Enum="";Pending;Unsealed;Escrowed;Sealed;Failed
+// +kubebuilder:validation:Enum=Pending;Unsealed;Escrowed;Sealed;Failed
 type SiteKeyringPhase string
 ```
 
@@ -55,7 +55,7 @@ type SiteKeyringPhase string
 Rotation is what makes the phase unreadable on its own. Rotation re-enters `Unsealed` **from** `Sealed`:
 
 ```go
-if site.Phase == v1alpha1.KeyringPhaseSealed && rotateTarget == site.Name {
+if site.Phase == v1beta1.KeyringPhaseSealed && rotateTarget == site.Name {
 ```
 
 One string, two meanings: a site that has never been protected, and a protected site opened deliberately to mint a new master key. Read `phase` beside `unsealReason` and the rotation target — never alone.
@@ -87,7 +87,7 @@ That is not defensive coding. Oracle's clone documentation states plainly that "
 
 Now the constraint objective 9 turns on: **the operator refuses to rotate the active primary.** The comment says why.
 
-> The operator refuses to rotate the active primary. Rotation necessarily runs with a writable keyring, and the only window in which a keyring can be lost is that one.
+> Rotation is the one operation that writes a new master key while real data already depends on it, so it is the one operation with a window where losing the pod before escrow completes would strand data. On a replica that window is harmless — the site is re-cloneable from the primary. On the primary it is not.
 
 Lose a replica's keyring in that window and you re-clone the site from a healthy peer. Lose the primary's and you have lost data. So the site you cannot rotate is not a fixed name — it is whichever site is currently active. On `playground` right now that is `iad`.
 

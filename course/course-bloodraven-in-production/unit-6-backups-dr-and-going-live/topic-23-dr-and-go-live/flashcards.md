@@ -39,9 +39,9 @@
 
 ---
 
-**Front:** The seven `kubectl bloodraven` subcommands
+**Front:** The nine `kubectl bloodraven` subcommands
 
-**Back:** status, promote, reclone, backup, verify-backup, version, help.
+**Back:** status, promote, reclone, ack-planned-failover-hold, backup, verify-backup, migrate-storage, version, help.
 
 ---
 
@@ -59,7 +59,7 @@
 
 **Front:** `spec.replication.maxLagSeconds` (default 300)
 
-**Back:** It drives only the ReplicationLagging Degraded condition; a replica beyond the threshold is still promoted.
+**Back:** It reports lag (a site's Lagging replication state and the ReplicationLagging Degraded condition) and, while readOnlyMaxLagSeconds is unset, it is also the reader endpoint's cutoff. It never gates promotion: a replica beyond the threshold is still promoted.
 
 ---
 

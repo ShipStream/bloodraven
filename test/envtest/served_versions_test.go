@@ -21,6 +21,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/controller"
 	"github.com/shipstream/bloodraven/internal/crdcompat"
 )
 
@@ -103,6 +104,11 @@ func TestServedVersions_SpecAndStatusThroughBoth(t *testing.T) {
 			written.Status.Rollout = &v1beta1.RolloutStatus{Renderer: "0123456789abcdef", Phase: v1beta1.RolloutPhaseAdmitted, Reason: "Admitted", AdmittedTime: &now}
 			written.Status.Conditions = []metav1.Condition{{Type: v1beta1.ConditionReady, Status: metav1.ConditionTrue, Reason: v1beta1.ReasonHealthy,
 				Message: "ok", LastTransitionTime: now, ObservedGeneration: written.Generation}}
+			written.Status.BootstrapFailure = &v1beta1.BootstrapFailureStatus{Site: "dc2", Source: "reclone", Message: "clone plugin error",
+				FailedAt: &now, ServerUUID: "3e11fa47-71ca-11e1-9e33-c80aa9429562"}
+			controller.StampTopologyProblemsForTest(&written,
+				v1beta1.TopologyProblem{Condition: v1beta1.ConditionBootstrapping, Reason: v1beta1.ReasonBootstrapFailed, Site: "dc2"},
+				v1beta1.TopologyProblem{Condition: v1beta1.ConditionDegraded, Reason: v1beta1.ReasonBootstrapFailed, Site: "dc2"})
 			if err := w.Status().Update(ctx, &written); err != nil {
 				t.Fatalf("status write through %s: %v", writer.Version, err)
 			}
@@ -122,6 +128,9 @@ func TestServedVersions_SpecAndStatusThroughBoth(t *testing.T) {
 			}
 			if !equality.Semantic.DeepEqual(written.Status, read.Status) {
 				t.Fatalf("the status written through %s differs through %s:\n%+v\n%+v", writer.Version, reader.Version, written.Status, read.Status)
+			}
+			if read.Status.BootstrapFailure == nil || read.Status.TopologyProblems == nil || len(read.Status.TopologyProblems.Items) != 2 {
+				t.Fatalf("bootstrapFailure or topologyProblems was pruned through %s: %+v", reader.Version, read.Status)
 			}
 			if read.Status.ActiveSite != "dc1" || len(read.Status.Sites) != 2 || read.Status.Rollout == nil || len(read.Status.Conditions) != 1 {
 				t.Fatalf("the status read through %s lost something: %+v", reader.Version, read.Status)

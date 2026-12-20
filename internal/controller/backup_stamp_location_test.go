@@ -70,8 +70,8 @@ func TestBackupStampKeyAgreesForSlashedS3Prefix(t *testing.T) {
 					t.Fatal("no backup-stamp init container")
 				}
 				writerURL, _ := stampTestEnv(stamp, "BLOODRAVEN_OUTPUT_URL")
-				if writerURL != "prod/snap" {
-					t.Fatalf("stamp writer BLOODRAVEN_OUTPUT_URL = %q, want prod/snap", writerURL)
+				if writerURL != "prod/ns_ns/snap" {
+					t.Fatalf("stamp writer BLOODRAVEN_OUTPUT_URL = %q, want prod/ns_ns/snap", writerURL)
 				}
 				main := backupJobMainContainer(job)
 				if got, _ := stampTestEnv(main, "BLOODRAVEN_OUTPUT_URL"); got != writerURL {

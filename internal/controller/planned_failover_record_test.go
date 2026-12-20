@@ -61,15 +61,8 @@ func TestFailoverStateRecorder_ConditionedNoOverwrite(t *testing.T) {
 	if got := read(); got.LastFailoverTarget != "gamma" {
 		t.Fatalf("same-second record with a new target not written: %+v", got)
 	}
-	// An oversized watermark is left out of the annotation.
-	huge := FailoverRecord{LastFailover: t1.Add(time.Minute), LastFailoverTarget: "beta",
-		PromotionGtidExecuted: string(make([]byte, maxPromotionGtidAnnotationBytes+1))}
-	if err := rec.RecordFailoverState(context.Background(), huge); err != nil {
-		t.Fatal(err)
-	}
-	if got := read(); got.PromotionGtidExecuted != "" || !got.LastFailover.Equal(huge.LastFailover) {
-		t.Fatalf("oversized watermark record = %+v; want the record without the watermark", got)
-	}
+	// A watermark too large for the annotation is stored in a ConfigMap and
+	// named by reference: TestFailoverStateRecorder_LargeWatermark.
 	// An intentional clear deletes all three annotations.
 	if err := ClearFailoverState(context.Background(), c, nn); err != nil {
 		t.Fatal(err)

@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	mysqldriver "github.com/go-sql-driver/mysql"
 
 	"github.com/shipstream/bloodraven/internal/clock"
 	"github.com/shipstream/bloodraven/internal/controller"
@@ -38,6 +41,17 @@ import (
 type mockMySQL struct {
 	mu       sync.Mutex
 	readOnly bool
+	// rotations are the sessions of a master key rotation the server runs
+	// (mysql.FenceState.Rotations); fenceBehindRotation counts the fence
+	// writes a pinned session sent to it while it read read-only and
+	// rotated, which mysql.RunFence exists to withhold.
+	rotations           []uint64
+	fenceBehindRotation int
+	// hostname is the pod the server runs in (@@hostname), which the
+	// operator's identity probe reads; replacePod gives the new server
+	// another. "" when the mock cannot identify its server: the operator
+	// then keeps its plain read_only probe.
+	hostname string
 	err      error
 	promoted bool
 
@@ -261,6 +275,40 @@ func (m *mockMySQL) HasUserSchemas(_ context.Context) (bool, error) {
 
 func (m *mockMySQL) CheckReadOnly(_ context.Context) (bool, error) { return m.checkReadOnly(nil) }
 
+// ProbeIdentity is the operator's identity probe: read_only,
+// super_read_only and the pod in one statement. A pooled probe counts as
+// a CheckReadOnly (failNextCalls, blockOn and the counters keep their
+// meaning); a pinned one is its own statement, "ProbeIdentity". A mock
+// without a hostname cannot identify its server.
+func (m *mockMySQL) ProbeIdentity(_ context.Context) (mysql.IdentityProbe, error) {
+	return m.probeIdentity(nil)
+}
+
+func (m *mockMySQL) probeIdentity(pin *int) (p mysql.IdentityProbe, err error) {
+	m.mu.Lock()
+	host := m.hostname
+	m.mu.Unlock()
+	if host == "" {
+		return p, mysql.ErrSessionUnsupported
+	}
+	name := "CheckReadOnly"
+	if pin != nil {
+		name = "ProbeIdentity"
+	}
+	err = m.stmt(name, pin, func() error {
+		p = mysql.IdentityProbe{ReadOnly: m.readOnly || m.superReadOnly, SuperReadOnly: m.superReadOnly, Hostname: m.hostname}
+		return m.err
+	})
+	return p, err
+}
+
+// podName is the server's current pod.
+func (m *mockMySQL) podName() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hostname
+}
+
 func (m *mockMySQL) checkReadOnly(pin *int) (ro bool, err error) {
 	err = m.stmt("CheckReadOnly", pin, func() error {
 		ro = m.readOnly
@@ -305,7 +353,11 @@ func (m *mockMySQL) setSuperReadOnly(pin *int, on bool) error {
 }
 
 func (m *mockMySQL) KillAppConnections(_ context.Context) (killed int, err error) {
-	err = m.stmt("KillAppConnections", nil, func() error {
+	return m.killAppConnections(nil)
+}
+
+func (m *mockMySQL) killAppConnections(pin *int) (killed int, err error) {
+	err = m.stmt("KillAppConnections", pin, func() error {
 		if m.err != nil {
 			return m.err
 		}
@@ -626,6 +678,9 @@ type podReplacement struct {
 	gtidExecuted *string
 	// noChannel boots with no replication channel configured.
 	noChannel bool
+	// hostname is the new pod's name; "" derives one from the current
+	// (a replacement is always another pod).
+	hostname string
 }
 
 // replacePod replaces the server behind the address: a new incarnation
@@ -638,6 +693,12 @@ func (m *mockMySQL) replacePod(p podReplacement) {
 	m.err = nil
 	m.readOnly = true
 	m.superReadOnly = false
+	switch {
+	case p.hostname != "":
+		m.hostname = p.hostname
+	case m.hostname != "":
+		m.hostname = fmt.Sprintf("%s-r%d", strings.SplitN(m.hostname, "-r", 2)[0], m.incarnation)
+	}
 	if p.serverUUID != "" {
 		m.serverUUID = p.serverUUID
 	}
@@ -821,6 +882,65 @@ func (s *mockSession) ChangeReplicationSource(_ context.Context, opts mysql.Repl
 	}
 	return s.m.changeSource(pin, opts)
 }
+
+func (s *mockSession) ProbeIdentity(context.Context) (mysql.IdentityProbe, error) {
+	pin, err := s.pin()
+	if err != nil {
+		return mysql.IdentityProbe{}, err
+	}
+	return s.m.probeIdentity(pin)
+}
+
+func (s *mockSession) KillAppSessions(context.Context) (int, error) {
+	pin, err := s.pin()
+	if err != nil {
+		return 0, err
+	}
+	return s.m.killAppConnections(pin)
+}
+
+var _ mysql.FenceSession = (*mockSession)(nil)
+
+// ReadFenceState reads the pinned server's flags and its rotation.
+func (s *mockSession) ReadFenceState(context.Context) (st mysql.FenceState, err error) {
+	pin, err := s.pin()
+	if err != nil {
+		return mysql.FenceState{}, err
+	}
+	err = s.m.stmt("ReadFenceState", pin, func() error {
+		st = mysql.FenceState{ServerUUID: s.m.serverUUID, ReadOnly: s.m.readOnly, SuperReadOnly: s.m.superReadOnly,
+			Rotations: append([]uint64(nil), s.m.rotations...)}
+		return s.m.err
+	})
+	return st, err
+}
+
+// RaiseSuperReadOnly is the bounded fence write: behind a running
+// rotation it gives up with 1205, as lock_wait_timeout makes MySQL do.
+func (s *mockSession) RaiseSuperReadOnly(ctx context.Context) error {
+	pin, err := s.pin()
+	if err != nil {
+		return err
+	}
+	s.m.mu.Lock()
+	rotating, ro := len(s.m.rotations) > 0, s.m.readOnly
+	if rotating && ro {
+		s.m.fenceBehindRotation++
+	}
+	s.m.mu.Unlock()
+	if rotating {
+		return &mysqldriver.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded; try restarting transaction"}
+	}
+	return s.m.setSuperReadOnly(pin, true)
+}
+
+// ReadSuperReadOnly reads @@global.super_read_only.
+func (s *mockSession) ReadSuperReadOnly(ctx context.Context) (bool, error) {
+	return s.CheckSuperReadOnly(ctx)
+}
+
+// Discard: the mock keeps no session variables.
+func (s *mockSession) Discard() {}
 
 // Close releases the connection; later calls fail.
 func (s *mockSession) Close() error {
@@ -1068,7 +1188,11 @@ func (m *mockSidecarMySQL) IsSuperReadOnly(_ context.Context) (bool, error) {
 	return m.superReadOnly, nil
 }
 
-func (m *mockSidecarMySQL) SetSuperReadOnly(_ context.Context) error {
+func (m *mockSidecarMySQL) FenceSuperReadOnly(ctx context.Context, mode mysql.FenceMode) (mysql.FenceOutcome, error) {
+	return mysql.RunFence(ctx, sidecarFenceSession{readOnly: m.IsReadOnly, superReadOnly: m.IsSuperReadOnly, raise: m.raiseSuperReadOnly}, mode)
+}
+
+func (m *mockSidecarMySQL) raiseSuperReadOnly(_ context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.superReadOnly = true

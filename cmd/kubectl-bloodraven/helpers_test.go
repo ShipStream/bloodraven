@@ -238,7 +238,7 @@ func TestPrintGroupStatus(t *testing.T) {
 		},
 	}
 	var buf bytes.Buffer
-	if err := printGroupStatus(&buf, fg, "table"); err != nil {
+	if err := printGroupStatus(&buf, fg, "table", ""); err != nil {
 		t.Fatalf("printGroupStatus: %v", err)
 	}
 	out := buf.String()
@@ -273,7 +273,7 @@ func TestPrintGroupStatus_ShowsOrderedUpdateStall(t *testing.T) {
 		}}},
 	}
 	var buf bytes.Buffer
-	if err := printGroupStatus(&buf, fg, "table"); err != nil {
+	if err := printGroupStatus(&buf, fg, "table", ""); err != nil {
 		t.Fatalf("printGroupStatus: %v", err)
 	}
 	if !strings.Contains(buf.String(), "  Update stalled: "+msg+"\n") {
@@ -282,7 +282,7 @@ func TestPrintGroupStatus_ShowsOrderedUpdateStall(t *testing.T) {
 
 	fg.Status.Conditions[0].Reason, fg.Status.Conditions[0].Message = "NotUpdating", "No update in progress"
 	buf.Reset()
-	if err := printGroupStatus(&buf, fg, "table"); err != nil {
+	if err := printGroupStatus(&buf, fg, "table", ""); err != nil {
 		t.Fatalf("printGroupStatus: %v", err)
 	}
 	if strings.Contains(buf.String(), "Update stalled") {
@@ -301,7 +301,7 @@ func TestPrintGroupStatus_ShowsRollout(t *testing.T) {
 	render := func() string {
 		t.Helper()
 		var buf bytes.Buffer
-		if err := printGroupStatus(&buf, fg, "table"); err != nil {
+		if err := printGroupStatus(&buf, fg, "table", ""); err != nil {
 			t.Fatalf("printGroupStatus: %v", err)
 		}
 		return buf.String()
@@ -356,7 +356,7 @@ func TestPrintGroupStatus_EmptyActiveRendersDash(t *testing.T) {
 		Spec:       v1beta1.MysqlFailoverGroupSpec{Sites: []v1beta1.SiteSpec{{Name: "iad", ServerID: 101}}},
 	}
 	var buf bytes.Buffer
-	if err := printGroupStatus(&buf, fg, "table"); err != nil {
+	if err := printGroupStatus(&buf, fg, "table", ""); err != nil {
 		t.Fatalf("printGroupStatus: %v", err)
 	}
 	out := buf.String()
@@ -440,7 +440,7 @@ func TestPrintGroupStatus_ShowsSiteReports(t *testing.T) {
 		},
 	}
 	var buf bytes.Buffer
-	if err := printGroupStatus(&buf, fg, "table"); err != nil {
+	if err := printGroupStatus(&buf, fg, "table", ""); err != nil {
 		t.Fatalf("printGroupStatus: %v", err)
 	}
 	out := buf.String()
@@ -465,7 +465,7 @@ func TestPrintGroupStatus_ShowsSiteReports(t *testing.T) {
 	} {
 		fg.Status.Sites[1].LostComparedTo = holder
 		buf.Reset()
-		if err := printGroupStatus(&buf, fg, "table"); err != nil {
+		if err := printGroupStatus(&buf, fg, "table", ""); err != nil {
 			t.Fatalf("printGroupStatus: %v", err)
 		}
 		if !strings.Contains(buf.String(), want) {
@@ -476,7 +476,7 @@ func TestPrintGroupStatus_ShowsSiteReports(t *testing.T) {
 	// A group without a report prints no section.
 	fg.Status.Sites = fg.Status.Sites[:1]
 	buf.Reset()
-	if err := printGroupStatus(&buf, fg, "table"); err != nil {
+	if err := printGroupStatus(&buf, fg, "table", ""); err != nil {
 		t.Fatalf("printGroupStatus: %v", err)
 	}
 	if strings.Contains(buf.String(), "Site reports") {

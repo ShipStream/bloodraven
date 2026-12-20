@@ -7,10 +7,11 @@
 # thirty seconds, before reading anything. `kubectl bloodraven status
 # playground` is the sensible default; name the ones where it differs.
 #
-# The plugin has exactly seven subcommands: status, promote, reclone,
-# backup, verify-backup, version, help. It only writes resources the
-# operator already reads and never talks to MySQL, so nothing here can
-# be a back door.
+# The plugin has exactly nine subcommands: status, promote, reclone,
+# ack-planned-failover-hold, backup, verify-backup, migrate-storage,
+# version, help. Apart from migrate-storage, an upgrade step, it only
+# writes resources the operator already reads, and it never talks to
+# MySQL, so nothing here can be a back door.
 #
 # TODO D ----------------------------------------------------------------
 # Three alerts have no usable entry: BloodravenDivergentTransactions has

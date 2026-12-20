@@ -31,6 +31,12 @@ type PodReadiness struct {
 	// "sidecar not ready: crash looping, last exit code 1 (Error)" or
 	// "pod Ready for less than 30s".
 	Reason string
+	// NeverInitialized is set with a not-Ready verdict when every pod of
+	// the current template is a sealed pod that refused to initialize its
+	// empty data directory (podRefusedSealedFirstBoot): a site that lost
+	// its data volume while sealed and waits to be cloned into. Its pod is
+	// not Ready because the site has no data, not because of its template.
+	NeverInitialized bool
 }
 
 // podStableFor is how long a pod must have been Ready, without a break and
@@ -134,7 +140,11 @@ func deploymentPodReadiness(ctx context.Context, reader client.Reader, nn types.
 	verdict := PodReadiness{Ready: true}
 	for _, pod := range current {
 		if !podReady(pod) {
-			return PodReadiness{Pod: pod.Name, Reason: podNotReadyReason(pod)}, nil
+			never := true
+			for _, p := range current {
+				never = never && podRefusedSealedFirstBoot(p)
+			}
+			return PodReadiness{Pod: pod.Name, Reason: podNotReadyReason(pod), NeverInitialized: never}, nil
 		}
 		if now.Sub(podReadySince(pod)) < podStableFor {
 			return PodReadiness{Pod: pod.Name, Reason: podUnsettledReason(pod, now)}, nil

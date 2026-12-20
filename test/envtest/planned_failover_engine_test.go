@@ -116,8 +116,8 @@ func (f *pfEnvTopology) Promote(context.Context, controller.PlannedRunRef, *v1be
 	}
 	return controller.PromoteOutcome{Kind: controller.PromoteConfirmed, TargetReachable: true, MayHaveWritten: true}, nil
 }
-func (f *pfEnvTopology) RecordPlannedPromotion(context.Context, controller.PlannedRunRef, time.Time, string) error {
-	return nil
+func (f *pfEnvTopology) RecordPlannedPromotion(context.Context, controller.PlannedRunRef, time.Time, string) (int64, error) {
+	return 0, nil
 }
 func (f *pfEnvTopology) ApplyDNS(context.Context, controller.PlannedRunRef) (v1beta1.PlannedFailoverDNSState, error) {
 	return v1beta1.PlannedFailoverDNSApplied, nil

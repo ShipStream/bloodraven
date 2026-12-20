@@ -7,7 +7,7 @@ when the primary moves that store must move with it or every logged-in user is b
 <h2 id="the-boundary-and-everything-that-follows-from-it">The boundary, and everything that follows from it</h2>
 <p>Dragonfly here is <strong>cache and session state, never durable application data</strong>. If losing it costs you
 a transaction, it was in the wrong place. The CRD says so itself: Dragonfly is “treated as non-durable
-cache/session state: emergency failover never blocks on it” (<code>api/v1alpha1/dragonfly_types.go</code>).</p>
+cache/session state: emergency failover never blocks on it” (<code>api/v1beta1/dragonfly_types.go</code>).</p>
 <p>Hold that sentence; the rest of this topic is derived from it. It is why the emergency budget is small,
 why one promotion path may lose sessions outright, and why nothing Dragonfly does may ever affect MySQL
 durability. For <code>playground</code>: the counter app’s session store is nice to keep across a promotion, never the

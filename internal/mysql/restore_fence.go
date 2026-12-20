@@ -26,6 +26,9 @@ type RestoreFencer interface {
 	// SetOfflineMode sets @@GLOBAL.offline_mode (runtime only, never
 	// persisted) and reads it back.
 	SetOfflineMode(ctx context.Context, on bool) error
+	GetEventScheduler(context.Context) (string, error)
+	SetEventScheduler(context.Context, string) error
+	DrainEventWorkers(context.Context) (int, error)
 	// EvictSessions kills every client session except this checker's
 	// own account, the users in keepUsers, replication dump threads and
 	// server threads, then reports how many of the sessions that existed
@@ -84,7 +87,26 @@ func (m *checker) MissingRestoreFencePrivileges(ctx context.Context) ([]string, 
 	if err != nil {
 		return nil, err
 	}
-	return missingRestoreFencePrivileges(grants), nil
+	missing := missingRestoreFencePrivileges(grants)
+	if len(missing) != 0 {
+		return missing, nil
+	}
+	var performanceSchema bool
+	if err := m.db.QueryRowContext(ctx, "SELECT @@GLOBAL.performance_schema").Scan(&performanceSchema); err != nil {
+		return nil, err
+	}
+	if !performanceSchema {
+		return []string{"performance_schema=ON (required to verify stopped event workers)"}, nil
+	}
+	var workers int
+	if err := m.db.QueryRowContext(ctx, restoreEventWorkerCountSQL).Scan(&workers); err != nil {
+		var serverErr *mysql.MySQLError
+		if errors.As(err, &serverErr) && (serverErr.Number == 1142 || serverErr.Number == 1143) {
+			return []string{"SELECT on performance_schema.threads"}, nil
+		}
+		return nil, err
+	}
+	return nil, nil
 }
 
 func (m *checker) MissingReplicaIOStopPrivileges(ctx context.Context) ([]string, error) {
@@ -281,4 +303,57 @@ func (m *checker) EvictSessions(ctx context.Context, keepUsers []string) (int, [
 		}
 	}
 	return remaining, protected, nil
+}
+
+func (m *checker) GetEventScheduler(ctx context.Context) (string, error) {
+	var value string
+	err := m.db.QueryRowContext(ctx, "SELECT @@GLOBAL.event_scheduler").Scan(&value)
+	return value, err
+}
+
+func (m *checker) SetEventScheduler(ctx context.Context, value string) error {
+	switch value {
+	case "DISABLED":
+		// Startup configuration is immutable at runtime.
+		return nil
+	case "ON", "OFF":
+	default:
+		return fmt.Errorf("unexpected event_scheduler value %q", value)
+	}
+	_, err := m.db.ExecContext(ctx, "SET GLOBAL event_scheduler = "+value)
+	return err
+}
+
+const restoreEventWorkerCountSQL = "SELECT COUNT(*) FROM performance_schema.threads WHERE NAME = 'thread/sql/event_worker'"
+
+func (m *checker) DrainEventWorkers(ctx context.Context) (int, error) {
+	rows, err := m.db.QueryContext(ctx, "SELECT PROCESSLIST_ID FROM performance_schema.threads WHERE NAME = 'thread/sql/event_worker' AND PROCESSLIST_ID IS NOT NULL")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var workers []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return 0, err
+		}
+		workers = append(workers, id)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	for _, id := range workers {
+		if _, err := m.db.ExecContext(ctx, fmt.Sprintf("KILL CONNECTION %d", id)); err != nil {
+			var serverErr *mysql.MySQLError
+			if !errors.As(err, &serverErr) || (serverErr.Number != errUnknownThread && serverErr.Number != errKillDenied) {
+				return 0, err
+			}
+		}
+	}
+	// KILL is asynchronous. The next observation must see zero workers.
+	return len(workers), nil
 }

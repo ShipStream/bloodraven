@@ -69,7 +69,7 @@ func TestBackupMetadata_LiteralDestinationRoundTrip(t *testing.T) {
 					if err := c.Get(ctx, client.ObjectKey{Namespace: mb.Namespace, Name: backupJobName(mb.Name)}, &producer); err != nil {
 						t.Fatal(err)
 					}
-					key := prefix.literal + "/metadata"
+					key := prefix.literal + "/ns_ns/metadata"
 					wantLocation := key
 					if storage == v1beta1.BackupStoragePVC {
 						wantLocation = "/backups/" + key

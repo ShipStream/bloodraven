@@ -157,6 +157,8 @@ match the **whole** string, in the stream named.
 
 The em dash in the `rule-1` string is U+2014, not a hyphen.
 
+One operator fence is out of scope: `split-brain: fencing a writable site that lacks transactions it issued itself` (Unit 5 topic 2's own-loss fence). None of the bundles contains it, so it has no cause id here; in a real bundle, attribute it to the own-loss report on that site.
+
 ### Not a fence decision
 
 Every one of these contains `fenc` and none of them is an event you count. They are in the fixtures
@@ -169,7 +171,7 @@ on purpose.
 | `SELF-FENCING: killed app connections` | Eviction after a fence that already succeeded. |
 | `SELF-FENCING: failed to kill connections after fencing` | The fence holds; eviction was incomplete. |
 | `SELF-FENCING: super_read_only write failed but the fence is in place; skipping connection eviction` | The write errored but a follow-up read shows it landed. |
-| `failed to fence old primary (may be unreachable)` | Step 1 of the failover sequence missing an unreachable host. It only warns. |
+| `failed to fence old primary (may be unreachable)` | Step 1 of the failover sequence missing an unreachable host. It warns; the failover goes on unless the old primary still answers writable, which refuses it. |
 | `failed to fence returning old primary` | The operator's fence write was rejected. |
 | `fencing: adopted active-site view from peer` | A peer relayed a fresher topology view. This is what *drives* rule #1, not rule #1. |
 | `fencing: MySQL is writable after prior self-fence; rearming monitor` | The opposite of a fence. |

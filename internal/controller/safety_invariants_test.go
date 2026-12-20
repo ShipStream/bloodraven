@@ -12,6 +12,7 @@ import (
 	"github.com/shipstream/bloodraven/internal/clock"
 	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/platform"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 	"github.com/shipstream/bloodraven/internal/state"
 )
 
@@ -93,35 +94,73 @@ func TestInvariant_DNSFlipsAtFailoverTrigger(t *testing.T) {
 	}
 }
 
-// INVARIANT 3: Never auto-unfence a self-fenced primary.
-//
-// Once the fencing monitor sets fenced=true, it must remain true. Only
-// Bloodraven (via manual intervention) can restore it.
+// INVARIANT 3: a self-fenced primary is lifted only as the group's only
+// possible writer (plans/final.md §4.5, #391). The topology manager
+// re-asserts a fenced last primary when no site is writable, but never
+// while a peer is unreachable, writable or holds transactions the target
+// lacks; while another pod of the site has not proven its fence; or when
+// the pod it would lift is neither the last primary's pod nor covered by
+// the unheard-pod bound.
 func TestInvariant_NeverAutoUnfenceSelfFencedPrimary(t *testing.T) {
-	site0 := &mockMySQL{readOnly: false}
-	site1 := &mockMySQL{readOnly: true}
-	tm, _, _, _ := newSafetyTestTM(site0, site1)
-
-	// Establish normal state
-	pollN(tm, 2)
-
-	// Simulate site0 being fenced by the sidecar (super_read_only=ON)
-	site0.mu.Lock()
-	site0.readOnly = true
-	site0.superReadOnly = true
-	site0.mu.Unlock()
-
-	// Poll many times — the topology manager should never promote site0 back
-	// just because it's now read-only. It would need to become writable again
-	// first, which requires manual intervention.
-	pollN(tm, 10)
-
-	// site0 should still be read-only (the topology manager doesn't unfence)
-	site0.mu.Lock()
-	ro := site0.readOnly
-	site0.mu.Unlock()
-	if !ro {
-		t.Error("SAFETY VIOLATION: topology manager auto-unfenced site0")
+	const gtid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10"
+	cases := []struct {
+		name  string
+		setup func(tm *TopologyManager, site0, site1 *mockMySQL, clk *clock.FakeClock)
+		lift  bool
+	}{
+		{name: "the same pod, every peer read-only and behind: lifted", lift: true},
+		{name: "a peer unreachable", setup: func(tm *TopologyManager, _, site1 *mockMySQL, _ *clock.FakeClock) {
+			site1.setError(errors.New("connection refused"))
+			tm.mu.Lock()
+			tm.sites[1].state = state.StateUnreachable
+			tm.mu.Unlock()
+		}},
+		{name: "a peer writable", setup: func(_ *TopologyManager, _, site1 *mockMySQL, _ *clock.FakeClock) {
+			site1.mu.Lock()
+			site1.readOnly, site1.superReadOnly = false, false
+			site1.mu.Unlock()
+		}},
+		// read_only=1 alone is a partially cleared candidate as much as a
+		// booting replica: not proven read-only.
+		{name: "a peer at read_only=1, super_read_only=0", setup: func(_ *TopologyManager, _, site1 *mockMySQL, _ *clock.FakeClock) {
+			site1.mu.Lock()
+			site1.superReadOnly = false
+			site1.mu.Unlock()
+		}},
+		{name: "a peer ahead", setup: func(_ *TopologyManager, _, site1 *mockMySQL, _ *clock.FakeClock) {
+			site1.setGtidExecuted("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-11")
+		}},
+		{name: "another pod of the site unproven", setup: func(tm *TopologyManager, _, _ *mockMySQL, _ *clock.FakeClock) {
+			tm.SidecarActiveSite(&sidecar.SidecarReport{Site: "dc1", Pod: "mysql-dc1-ghost", Protocol: sidecar.FenceProtocol,
+				ReachableForMs: time.Hour.Milliseconds(), Fence: sidecar.FenceReport{State: sidecar.FenceStateReadOnly}})
+		}},
+		{name: "another pod, the unheard pods not bounded yet", setup: func(tm *TopologyManager, site0, _ *mockMySQL, _ *clock.FakeClock) {
+			site0.mu.Lock()
+			site0.hostname = "mysql-dc1-replacement"
+			site0.mu.Unlock()
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			site0 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: gtid, hostname: "mysql-dc1-a"}
+			site1 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-8", hostname: "mysql-dc2-a"}
+			tm, _, _, clk := newSafetyTestTM(site0, site1)
+			tm.cfg.SidecarFence = gateTiming
+			// The operator restarted: its gate is cold, so the unheard pods
+			// of a site are not bounded for a while.
+			tm.restoreFenceGateStatus(&v1beta1.FenceGateStatus{LastPrimary: &v1beta1.LastPrimaryPod{Site: "dc1", Pod: "mysql-dc1-a"}})
+			setWedgedTopology(tm, "")
+			if tc.setup != nil {
+				tc.setup(tm, site0, site1, clk)
+			}
+			lifted := tm.checkPrimaryReassert(context.Background())
+			site0.mu.Lock()
+			ro := site0.readOnly
+			site0.mu.Unlock()
+			if lifted != tc.lift || ro == tc.lift {
+				t.Fatalf("re-assert = %v, dc1 read-only = %v; want lifted = %v", lifted, ro, tc.lift)
+			}
+		})
 	}
 }
 
@@ -588,7 +627,7 @@ func TestInvariant_FailoverSequence(t *testing.T) {
 	// Old primary must be fenced and have connections killed, and its
 	// fenced GTID set read so the candidate can be checked against it.
 	opCalls := oldPrimary.getCalls()
-	opExpected := []string{"CheckReadOnly", "SetSuperReadOnly(ON)", "KillAppConnections", "GetGtidExecuted"}
+	opExpected := []string{"CheckReadOnly", "SetSuperReadOnly(ON)", "CheckReadOnly", "KillAppConnections", "GetGtidExecuted"}
 	if len(opCalls) != len(opExpected) {
 		t.Fatalf("SAFETY VIOLATION: old primary calls: %v, want %v", opCalls, opExpected)
 	}
@@ -600,7 +639,7 @@ func TestInvariant_FailoverSequence(t *testing.T) {
 
 	// Candidate must follow exact sequence
 	candCalls := candidate.getCalls()
-	expected := []string{"GetGtidExecuted", "WaitForRelayLogDrain", "StopReplica", "ResetReplicaAll", "GetGtidExecuted", "FlushBinaryLogs", "SetSuperReadOnly(OFF)", "SetReadOnly(OFF)"}
+	expected := []string{"GetGtidExecuted", "WaitForRelayLogDrain", "StopReplica", "ResetReplicaAll", "GetGtidExecuted", "FlushBinaryLogs", "SetSuperReadOnly(OFF)", "SetReadOnly(OFF)", "CheckReadOnly"}
 	if len(candCalls) != len(expected) {
 		t.Fatalf("SAFETY VIOLATION: wrong number of candidate calls: %v, want %v", candCalls, expected)
 	}

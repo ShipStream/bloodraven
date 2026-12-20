@@ -137,6 +137,7 @@ type EncryptionCoverageSpec struct {
 	// this false leaves table and column names in plaintext on disk.
 	// Default true. The statement reuses the existing master key, so it
 	// is safe to run against a sealed (read-only) keyring.
+	// A change rolls every site, as the sidecar reads it at start.
 	// +kubebuilder:default=true
 	// +optional
 	SystemTablespace *bool `json:"systemTablespace,omitempty"`
@@ -335,6 +336,43 @@ type SiteEncryptionStatus struct {
 	// live MySQL instance.
 	// +optional
 	Coverage *SiteEncryptionCoverage `json:"coverage,omitempty"`
+
+	// RotationBaseline is what an admin keyring rotation of this site
+	// started from. Set when the rotation is admitted, kept through
+	// Escrowed and any return to Unsealed, cleared when the site is
+	// Sealed again. The rotation is proven by an InnoDB master key of the
+	// site's own server that is not in it.
+	// +optional
+	RotationBaseline *KeyringRotationBaseline `json:"rotationBaseline,omitempty"`
+}
+
+// KeyringRotationBaseline is what an admin rotation of a site started
+// from: the InnoDB master key data_ids of the escrow the site was sealed
+// against when the rotation was admitted.
+type KeyringRotationBaseline struct {
+	// EscrowSecret is the escrow Secret the keys were read from.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	EscrowSecret string `json:"escrowSecret"`
+
+	// InnoDBKeys are the InnoDB master key data_ids
+	// (INNODBKey-<server_uuid>-<id>) that escrow held: all of them, or,
+	// when ServerUUID is set, only that server identity's.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=4096
+	// +kubebuilder:validation:items:MaxLength=128
+	InnoDBKeys []string `json:"innodbKeys,omitempty"`
+
+	// ServerUUID, when set, is the server identity whose keys InnoDBKeys
+	// holds: the escrow held more InnoDB master keys than InnoDBKeys can
+	// list, so only that identity's were recorded. The rotation is then
+	// proven by a key of that identity (or of the server's identity now,
+	// when the sidecar reports it) outside InnoDBKeys.
+	// +optional
+	// +kubebuilder:validation:MaxLength=36
+	ServerUUID string `json:"serverUUID,omitempty"`
 }
 
 // SiteEncryptionCoverage is what the operator actually observed on the

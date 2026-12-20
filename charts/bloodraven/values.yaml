@@ -38,7 +38,8 @@ rollout:
   # group is tried instead.
   startGrace: 5m
 
-# -- Image pull secrets for private registries
+# -- Image pull secrets for the operator pods. MySQL pods use their group's
+# spec.imagePullSecrets, and backup Jobs its spec.backup.imagePullSecrets.
 imagePullSecrets: []
 
 serviceAccount:
@@ -130,6 +131,27 @@ extraVolumes: []
 # check that is wrong about a cluster, not a way to skip a CRD upgrade.
 crdCheck: enforce
 
+mysqlDatabase:
+  # -- Number of MysqlDatabase (tenant) CRs the operator reconciles in
+  # parallel, 1-64. After a failover every tenant of the group is checked on
+  # the new primary. More workers shorten a sweep that has to repair many
+  # tenants, but each one holds an admin connection to the primary and the
+  # repairs contend on MySQL's ACL lock, so past a few workers a repair-heavy
+  # sweep gets little faster while the primary does more work at once. Read-only
+  # verification hashes passwords on at most one core whatever this is set to.
+  maxConcurrentReconciles: 4
+  # -- Bytes the tenant verification snapshots may hold at once
+  # (--tenant-snapshot-memory-budget), as a quoted Kubernetes quantity of
+  # whole bytes such as "96Mi", "1.5Gi" or "134217728" (1.1Mi fails the
+  # render, and so does an unquoted number, which Helm reads as a float64
+  # that may be rounded). Empty (the default) is a quarter of the operator
+  # container's memory limit (resources.limits.memory), at least 16Mi, or
+  # 64Mi when no limit is set: 64Mi at the default 256Mi limit. A group whose snapshot
+  # alone exceeds it has its tenants re-applied after a failover instead of
+  # verified; groups whose snapshots do not fit together wait for each
+  # other. Raise it with the memory limit, not instead of it.
+  snapshotMemoryBudget: ""
+
 # Leader election ensures safe single-writer semantics.
 leaderElection:
   # -- Enable leader election (strongly recommended). With it the Deployment
@@ -155,6 +177,24 @@ metrics:
     # -- Scrape timeout
     scrapeTimeout: 10s
     # -- Additional labels for the ServiceMonitor (e.g. release: prometheus)
+    labels: {}
+
+  # Scrape each managed MySQL pod's sidecar, which serves buffer pool,
+  # flush and InnoDB flush-setting series (bloodraven_mysql_*) plus its
+  # keyring and request counters on its own port, sidecar-metrics (9180).
+  # Prometheus must be allowed to select pods in the MySQL namespaces, and
+  # a default-deny NetworkPolicy there must allow TCP 9180 from it (see
+  # examples/networkpolicy.yaml).
+  sidecarPodMonitor:
+    # -- Create a PodMonitor that scrapes every managed MySQL pod's sidecar on port sidecar-metrics (9180)
+    enabled: false
+    # -- Namespaces to select MySQL pods in; empty selects any namespace
+    namespaces: []
+    # -- Scrape interval
+    interval: 30s
+    # -- Scrape timeout
+    scrapeTimeout: 10s
+    # -- Additional labels for the PodMonitor (e.g. release: prometheus)
     labels: {}
 
 # Grafana dashboards.
@@ -214,16 +254,31 @@ auxiliary:
     # Its certificate SAN must cover the auxiliary Service FQDN and its issuer
     # must be trusted by every encrypted group's spec.tls Secret ca.crt.
     existingSecret: ""
+  networkPolicy:
+    # -- Restrict ingress to the auxiliary endpoint (pod port 8082) to the
+    # managed MySQL pods of every namespace (their sidecars' /active-site
+    # reports and /pitr-cutoff) plus additionalIngress. Metrics (8080) and
+    # probes (8081) stay open, and so does the escrow TLS port unless
+    # deployAPI.networkPolicy governs it. Needs a CNI that enforces
+    # NetworkPolicy.
+    enabled: false
+    # -- Additional ingress rules for the auxiliary policy: dashboards,
+    # bloodraven-doctor, and other consumers of /status and /ws/status.
+    # Rules are additive; an unrestricted rule undoes the policy.
+    additionalIngress: []
   service:
     # -- Create a Service for the auxiliary HTTP/WebSocket endpoint.
-    # This endpoint exposes /status, /active-site, /pitr-cutoff, and
-    # /ws/status. It currently has NO authentication or authorization
-    # (see AUDIT H2); anything on the pod network can read failover-group
-    # state for arbitrary namespaces and open unbounded WebSockets.
+    # This endpoint exposes /active-site, /status, /pitr-cutoff, and
+    # /ws/status. Sidecar reports to /active-site are authenticated with
+    # each pod's projected ServiceAccount token (audience bloodraven-aux),
+    # so a report from anything else carries no weight in a failover; every
+    # caller still gets the answer. /status, /ws/status and /pitr-cutoff
+    # are unauthenticated reads: anything on the pod network can read
+    # failover-group state for arbitrary namespaces (see AUDIT H2).
     # The sidecar self-fencing monitor and PITR retention sweeper need this
     # endpoint unless every MysqlFailoverGroup sets spec.sidecar.operatorEndpoint
-    # to a reachable alternative. Pair with a NetworkPolicy that limits ingress
-    # to sidecars, dashboards, and observability namespaces that require it.
+    # to a reachable alternative. auxiliary.networkPolicy limits ingress to
+    # the managed MySQL pods and the consumers you list.
     enabled: true
     # -- Stable auxiliary Service name. The operator passes this Service FQDN
     # to sidecars as BLOODRAVEN_ADDRESS by default; changing it requires a

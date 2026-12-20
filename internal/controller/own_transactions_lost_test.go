@@ -54,6 +54,12 @@ type lossServer struct {
 	cloneGate chan struct{}
 }
 
+// PinSession routes pinned sessions (the primary re-assert's) through the
+// server's own reads.
+func (s *lossServer) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}
+
 func (s *lossServer) ReadGTIDSnapshot(context.Context) (mysql.GTIDSnapshot, error) {
 	s.lmu.Lock()
 	uuid, err := s.uuid, s.snapErr

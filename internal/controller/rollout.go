@@ -55,8 +55,8 @@ var (
 // it on purpose: a release that changes what a group renders without
 // touching a render version is still another renderer, so the change is
 // paced. Two builds under one image reference (the playground's
-// bloodraven:playground) differ only by the render versions and the
-// launcher.
+// bloodraven:playground) differ only by the render versions, the set of
+// inputs the spec hash covers (specHashInputsRevision) and the launcher.
 func rendererIdentity() string {
 	// Operator-wide defaults that reach every group's pod template: a chart
 	// change to one of them is a release-driven change like a new image.
@@ -82,10 +82,17 @@ func rendererIdentity() string {
 	fmt.Fprintf(h, "configMapRenderVersion=%s\n", configMapRenderVersion)
 	fmt.Fprintf(h, "pitrPodRenderVersion=%s\n", pitrPodRenderVersion)
 	fmt.Fprintf(h, "encryptionPodRenderVersion=%s\n", encryptionPodRenderVersion)
-	probe := &v1beta1.MysqlFailoverGroup{}
+	fmt.Fprintf(h, "specHashInputs=%s\n", specHashInputsRevision)
+	// The launcher of an encrypted group has steps of its own (the keyring
+	// files, the sealed first-boot guard), so a change to them moves the
+	// identity as well.
+	encrypted := &v1beta1.MysqlFailoverGroup{Spec: v1beta1.MysqlFailoverGroupSpec{
+		EncryptionAtRest: &v1beta1.EncryptionAtRestSpec{Enabled: true}}}
 	for _, tls := range []bool{false, true} {
-		command, args := mysqlLauncher(probe, mysqlServerArgs(0, tls))
+		command, args := mysqlLauncher(&v1beta1.MysqlFailoverGroup{}, mysqlServerArgs(0, tls))
 		fmt.Fprintf(h, "launcher[tls=%t]=%q %q\n", tls, command, args)
+		command, args = mysqlLauncher(encrypted, mysqlServerArgs(0, tls))
+		fmt.Fprintf(h, "launcher[encrypted,tls=%t]=%q %q\n", tls, command, args)
 	}
 	rendererIdentityKey = key
 	rendererIdentityValue = hex.EncodeToString(h.Sum(nil))[:16]
@@ -225,7 +232,8 @@ func (r *MysqlFailoverGroupReconciler) gateDeploymentRollout(ctx context.Context
 		return false, nil
 	}
 	pending := live.Annotations[v1beta1.SpecHashAnnotation] != specHash ||
-		live.Annotations[v1beta1.PITRRenderAnnotation] != pitrCanonical
+		live.Annotations[v1beta1.PITRRenderAnnotation] != pitrCanonical ||
+		legacyPodTemplateDrift(fg, site, &live) != ""
 	templateOnly := false
 	if !pending && fg.Spec.UpdateStrategy.EffectiveType() == v1beta1.UpdateStrategyRecreate {
 		templateOnly = r.deploymentTemplateWouldChange(ctx, &live, deploy, mutate)
@@ -268,9 +276,17 @@ func (r *MysqlFailoverGroupReconciler) deploymentTemplateWouldChange(ctx context
 	if err := mutate(); err != nil {
 		return true
 	}
-	candidate := deploy.DeepCopy()
+	return r.templateWriteChanges(ctx, live, deploy)
+}
+
+// templateWriteChanges reports whether writing next over live would change
+// its pod template, by a server-side dry run of the write (so API
+// defaulting does not read as a difference). A dry run that fails reads
+// as a change.
+func (r *MysqlFailoverGroupReconciler) templateWriteChanges(ctx context.Context, live, next *appsv1.Deployment) bool {
+	candidate := next.DeepCopy()
 	if err := r.Update(ctx, candidate, client.DryRunAll); err != nil {
-		log.FromContext(ctx).V(1).Info("paced rollout: dry run of a deployment write failed; treating the template as changed",
+		log.FromContext(ctx).V(1).Info("dry run of a deployment write failed; treating the template as changed",
 			"deployment", live.Name, "error", err)
 		return true
 	}
@@ -341,7 +357,8 @@ func (r *MysqlFailoverGroupReconciler) rolloutPendingSites(ctx context.Context, 
 		if err != nil {
 			return nil, err
 		}
-		if live.Annotations[v1beta1.SpecHashAnnotation] != hash || live.Annotations[v1beta1.PITRRenderAnnotation] != pitrCanonical {
+		if live.Annotations[v1beta1.SpecHashAnnotation] != hash || live.Annotations[v1beta1.PITRRenderAnnotation] != pitrCanonical ||
+			legacyPodTemplateDrift(fg, site, &live) != "" {
 			pending[site.Name] = true
 			continue
 		}
@@ -413,7 +430,8 @@ func (r *MysqlFailoverGroupReconciler) RolloutGroupState(ctx context.Context, re
 			continue
 		}
 		if deploy.Annotations[v1beta1.SpecHashAnnotation] != ComputeSpecHash(fg, site, secretDigest, pitr) ||
-			deploy.Annotations[v1beta1.PITRRenderAnnotation] != pitr.Canonical() {
+			deploy.Annotations[v1beta1.PITRRenderAnnotation] != pitr.Canonical() ||
+			legacyPodTemplateDrift(fg, site, &deploy) != "" {
 			st.Pending = append(st.Pending, rolloutMySQLWorkload(site.Name))
 			continue
 		}

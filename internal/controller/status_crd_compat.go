@@ -59,6 +59,8 @@ const crdDegradedRetryInterval = 10 * time.Minute
 //     resumes that rejoin.
 //   - sites[].sourceConvergenceReason OwnTransactionsLost becomes
 //     GTIDDiverged: the reason that goes with the same Blocked state.
+//   - sites[].sourceConvergenceReason ActiveProbeFailed becomes
+//     ProbeFailed: the same Pending state, a probe that failed.
 //   - sites[].lostGtid, lostTransactionCount and lostComparedTo are left
 //     out: a CRD without those values has no such fields and prunes them.
 //     An operator that restarts on such a status restores the report
@@ -77,6 +79,10 @@ func degradeStatusForOlderCRD(st *v1beta1.MysqlFailoverGroupStatus) bool {
 		}
 		if st.Sites[i].SourceConvergenceReason == v1beta1.SourceReasonOwnTransactionsLost {
 			st.Sites[i].SourceConvergenceReason = v1beta1.SourceReasonGTIDDiverged
+			changed = true
+		}
+		if st.Sites[i].SourceConvergenceReason == v1beta1.SourceReasonActiveProbeFailed {
+			st.Sites[i].SourceConvergenceReason = v1beta1.SourceReasonProbeFailed
 			changed = true
 		}
 	}

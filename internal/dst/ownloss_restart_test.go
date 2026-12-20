@@ -32,6 +32,11 @@ func TestTrial_RestoredOwnLossReportDoesNotWedgeACompletePrimary(t *testing.T) {
 		HealAt:            40,
 		Polls:             40 + 10 + 140,
 		SidecarLeasePolls: 15,
+		// Sidecars with the operator lease: the re-assert lifts the
+		// replaced pod once no unheard pod of alpha can hold a lease
+		// (GhostFree). With lease-only sidecars (a legacy sidecar
+		// possible) only the last primary's own pod is lifted (D5).
+		SidecarTopology: true,
 		Ops: []Op{
 			{At: 20, Kind: OpRegressSite, Site: "alpha", K: 3},
 			{At: 22, Kind: OpRegressBoot, Site: "alpha"},

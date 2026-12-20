@@ -322,3 +322,29 @@ func TestSourceConvergence_KeepsRecordsWithoutUniqueActive(t *testing.T) {
 		t.Fatalf("records = %s, %s; want kept", tm.sites[0].sourceConvergenceState, tm.sites[1].sourceConvergenceState)
 	}
 }
+
+// #364 review: a failed or unparsable read of the active site's GTID set
+// is recorded on the follower as ActiveProbeFailed, not as the follower's
+// own ProbeFailed, which the deployment API waiver may waive.
+func TestSourceConvergence_ActiveProbeFailureIsNotTheFollowers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(primary, follower *mockMySQL)
+		want      v1beta1.SourceConvergenceReason
+	}{
+		{"active read fails", func(p, _ *mockMySQL) { p.gtidExecutedErr = errors.New("timeout") }, sourceReasonActiveProbeFailed},
+		{"active set unparsable", func(p, _ *mockMySQL) { p.gtidExecuted = "not a gtid set" }, sourceReasonActiveProbeFailed},
+		{"follower read fails", func(_, f *mockMySQL) { f.gtidExecutedErr = errors.New("timeout") }, sourceReasonProbeFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &mockMySQL{gtidExecuted: convergenceTestGTID}
+			follower := &mockMySQL{readOnly: true, gtidExecuted: convergenceTestGTID, replicaStatusVal: &mysql.ReplicaStatus{IORunning: true, SQLRunning: true, SourceHost: "wrong"}}
+			tc.configure(primary, follower)
+			tm := newConvergenceManager(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRoleReadOnly}, primary, follower)
+			tm.checkSourceConvergence(context.Background(), []*mysql.ReplicaStatus{nil, follower.replicaStatusVal})
+			if tm.sites[1].sourceConvergenceState != sourceConvergencePending || tm.sites[1].sourceConvergenceReason != tc.want {
+				t.Fatalf("follower = %s/%s, want Pending/%s", tm.sites[1].sourceConvergenceState, tm.sites[1].sourceConvergenceReason, tc.want)
+			}
+		})
+	}
+}

@@ -24,12 +24,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 # --- Grounded constants -----------------------------------------------------
-# Site roles: api/v1alpha1/types.go — enum PrimaryCandidate;DisasterRecovery;ReadOnly.
+# Site roles: api/v1beta1/types.go — enum PrimaryCandidate;DisasterRecovery;ReadOnly.
 ROLE_PRIMARY_CANDIDATE = "PrimaryCandidate"
 ROLE_DISASTER_RECOVERY = "DisasterRecovery"
 ROLE_READ_ONLY = "ReadOnly"
 
-# The four per-site states as status.sites[].state reports them: api/v1alpha1/types.go.
+# The four per-site states as status.sites[].state reports them: api/v1beta1/types.go.
 STATE_UNKNOWN = "Unknown"
 STATE_WRITABLE = "Writable"
 STATE_READ_ONLY = "ReadOnly"
@@ -323,6 +323,8 @@ def decide(group: dict, now: datetime) -> dict:
         "sites": [{"name": o.name, "role": o.role, "state": o.state} for o in observations],
     }
     report.update(action)
+    # bloodraven:allow-legacy-tokens:start
+    # brdecide's flat CLI report schema (distinct from CR status.lastFailover.target).
     report.update(
         {
             "lastFailover": format_rfc3339(last_failover),
@@ -331,6 +333,7 @@ def decide(group: dict, now: datetime) -> dict:
             "cooldown": cooldown,
         }
     )
+    # bloodraven:allow-legacy-tokens:end
     report.update(gate)
     return report
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -86,17 +87,29 @@ type checker struct {
 	// network partition can never park an operator query forever — see
 	// statusNetTimeout for why that matters.
 	db *sql.DB
-	// cloneDB is a dedicated pool WITHOUT an I/O deadline, used only by
-	// CloneInstance. CLONE INSTANCE is a single statement that legitimately
-	// blocks for minutes while the donor dataset is copied, so it cannot share
-	// db's short read deadline. It is pinned to a single connection so the
-	// per-session net_read_timeout/net_write_timeout set just before the clone
-	// apply to the connection that actually runs it.
+	// cloneDB is a dedicated pool WITHOUT an I/O deadline, used by
+	// CloneInstance and the follower key rotation. CLONE INSTANCE is a single
+	// statement that legitimately blocks for minutes while the donor dataset
+	// is copied, so it cannot share db's short read deadline. It holds one
+	// connection; CloneInstance takes it as a *sql.Conn for its session
+	// settings and the clone, so they run on one session (a pooled Exec could
+	// run the clone on a silent replacement), and discards it afterwards.
 	cloneDB *sql.DB
 	// oneShot dials a connection that is used for one statement and then
 	// closed (FlushBinaryLogs). It carries the primary pool's hard I/O
 	// deadlines, and shares nothing with db or cloneDB.
 	oneShot driver.Connector
+	// sampleDB is the single-connection pool of ReadIdentitySample, opened
+	// on oneShot at the first sample. It shares no connection with db, so
+	// a sample read that stalls can never hold a connection a probe, a
+	// pinned session or a mutation needs.
+	sampleOnce sync.Once
+	sampleDB   *sql.DB
+	// promotion dials the emergency promotion's own connections
+	// (PinPromotionSession): the primary pool's DSN with
+	// program_name=bloodraven-operator-promotion. nil for a checker over
+	// pools the caller opened.
+	promotion driver.Connector
 }
 
 // statusNetTimeout is the hard driver-level dial/read/write deadline applied to
@@ -150,7 +163,13 @@ func NewChecker(dsn string) (Checker, error) {
 		cloneDB.Close()
 		return nil, err
 	}
-	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot}, nil
+	promotion, err := promotionConnector(dsn)
+	if err != nil {
+		db.Close()
+		cloneDB.Close()
+		return nil, err
+	}
+	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot, promotion: promotion}, nil
 }
 
 // NewCheckerFromPools returns a Checker over pools the caller opened, such as
@@ -161,6 +180,16 @@ func NewChecker(dsn string) (Checker, error) {
 // oneShot dials the connections FlushBinaryLogs uses, one per call.
 func NewCheckerFromPools(db, cloneDB *sql.DB, oneShot driver.Connector) Checker {
 	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot}
+}
+
+// NewCheckerWithPromotion is NewCheckerFromPools with the connector of the
+// emergency promotion's own connections (PinPromotionSession), which a
+// production checker tags program_name=ProgramNamePromotion. Without one
+// the checker pins its promotions from the pool, whose sessions carry the
+// operator's tag, and an emergency promotion on them is refused
+// (PromotionTagVerifier).
+func NewCheckerWithPromotion(db, cloneDB *sql.DB, oneShot, promotion driver.Connector) Checker {
+	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot, promotion: promotion}
 }
 
 // oneShotConnector returns the connector for single-statement connections.
@@ -354,12 +383,16 @@ func BinlogFileSeq(name string) (base string, seq uint64, ok bool) {
 }
 
 // primaryDSN derives the primary pool's DSN from the operational DSN by
-// stamping a hard dial/read/write deadline (statusNetTimeout) onto it.
+// stamping a hard dial/read/write deadline (statusNetTimeout) onto it. It
+// also tags every connection with program_name=bloodraven-operator, which
+// the cohort drain (DrainAppSessions) leaves alone. The one-shot connector
+// (FlushBinaryLogs, the identity sample) is built from this DSN too.
 func primaryDSN(dsn string) (string, error) {
 	cfg, err := ParseDSN(dsn)
 	if err != nil {
 		return "", fmt.Errorf("parse dsn: %w", err)
 	}
+	cfg.ConnectionAttributes = WithProgramName(cfg.ConnectionAttributes, ProgramNameOperator)
 	cfg.Timeout = statusNetTimeout
 	cfg.ReadTimeout = statusNetTimeout
 	cfg.WriteTimeout = statusNetTimeout
@@ -384,10 +417,10 @@ func openPrimaryDB(dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
-// openCloneDB opens the clone pool and pins it to a single connection.
-// CloneInstance sets session-scoped net_read_timeout/net_write_timeout
-// immediately before issuing CLONE INSTANCE; MaxOpenConns=1 guarantees those
-// settings and the clone run on the same connection.
+// openCloneDB opens the clone pool, limited to a single connection.
+// CloneInstance holds that connection (a *sql.Conn) for its session-scoped
+// sql_mode, net_read_timeout and net_write_timeout and the CLONE INSTANCE
+// after them, so they run on one session, and discards it afterwards.
 //
 // The clone pool must NOT carry socket read/write deadlines: CLONE INSTANCE is a
 // single statement that legitimately blocks for minutes, so any ReadTimeout /
@@ -401,6 +434,7 @@ func cloneDSN(dsn string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("parse clone dsn: %w", err)
 	}
+	cfg.ConnectionAttributes = WithProgramName(cfg.ConnectionAttributes, ProgramNameOperator)
 	cfg.ReadTimeout = 0
 	cfg.WriteTimeout = 0
 	if cfg.Timeout == 0 {
@@ -441,11 +475,52 @@ func (m *checker) ReadGTIDSnapshot(ctx context.Context) (GTIDSnapshot, error) {
 	return readGTIDSnapshot(ctx, m.db)
 }
 
+// ReadIdentitySample is ReadGTIDSnapshot for the topology poll's
+// observational sample (status.sites[].serverUUID and gtidExecuted, the
+// deployment API's activeSiteObservation). It is a method of its own so
+// that no decision path takes this read for one of its own: fakes that
+// count or stall the decision reads are not affected by the sample, and
+// a fake opts in to being sampled by implementing it.
+//
+// It runs on a pool of its own (sampleDB: one connection, kept while it is
+// used, with the primary pool's I/O deadlines), not on db. db has two
+// connections, and a sample read in flight alongside a pinned session
+// would leave the poll's probe waiting for a connection. The cost is one
+// more connection to each site while it is sampled.
+func (m *checker) ReadIdentitySample(ctx context.Context) (GTIDSnapshot, error) {
+	if m.oneShot == nil {
+		return GTIDSnapshot{}, fmt.Errorf("identity sample: no one-shot connector configured")
+	}
+	m.sampleOnce.Do(func() {
+		db := sql.OpenDB(m.oneShot)
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		db.SetConnMaxIdleTime(30 * time.Second)
+		db.SetConnMaxLifetime(connMaxLifetime)
+		m.sampleDB = db
+	})
+	if m.sampleDB == nil {
+		return GTIDSnapshot{}, fmt.Errorf("identity sample: checker closed")
+	}
+	return readGTIDSnapshot(ctx, m.sampleDB)
+}
+
 // GTIDSnapshot is one server's identity and executed GTID set, read
 // together.
+//
+// ConnectionID, BootTime and Hostname are filled only by
+// PromotionSnapshotReader.ReadPromotionSnapshot (promotion_identity.go):
+// the session the statement ran on (CONNECTION_ID()), the server's start
+// in Unix seconds (UNIX_TIMESTAMP() - Uptime, 0 when performance_schema
+// cannot be read), @@hostname and the server's clock at the statement
+// (ServerTimeMicros, Unix microseconds). Every other read leaves them zero.
 type GTIDSnapshot struct {
-	ServerUUID   string
-	GtidExecuted string
+	ServerUUID       string
+	GtidExecuted     string
+	ConnectionID     uint64
+	BootTime         int64
+	Hostname         string
+	ServerTimeMicros int64
 }
 
 func (m *checker) Promote(ctx context.Context) error {
@@ -466,6 +541,14 @@ func (m *checker) Close() error {
 	err := m.db.Close()
 	if cerr := m.cloneDB.Close(); cerr != nil && err == nil {
 		err = cerr
+	}
+	// After Close no sample opens the pool: Close takes the Once if no
+	// sample has.
+	m.sampleOnce.Do(func() {})
+	if m.sampleDB != nil {
+		if cerr := m.sampleDB.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
 	}
 	return err
 }

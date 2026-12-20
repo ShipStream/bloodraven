@@ -51,6 +51,25 @@ const failoverObserveBudget = 90 * time.Second
 // (RFC 3339 with nanoseconds, the runner's clock).
 const faultInjectedAtKey = "faultInjectedAt"
 
+// failoverBudgetKey stashes, as a Go duration, a failover budget other
+// than failoverObserveBudget, counted from faultInjectedAtKey. Scenario 80
+// sets it when its drain also evicted the operator, whose replacement the
+// failover waits for.
+const failoverBudgetKey = "failoverBudget"
+
+// failoverBudget is the stashed failover budget, or failoverObserveBudget.
+func failoverBudget(env *runner.Env) (time.Duration, error) {
+	v := ctxFetch(env, failoverBudgetKey)
+	if v == "" {
+		return failoverObserveBudget, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("stash %s=%q: %w", failoverBudgetKey, v, err)
+	}
+	return d, nil
+}
+
 // s01State is the write load and probe of one run.
 type s01State struct {
 	load  *ackedWriter
@@ -95,8 +114,9 @@ func scenario01CleanPrimaryKill() runner.Scenario {
 		// One minute more than before the load and the measurement were
 		// added: they take a few seconds before the fault and wait at most
 		// s01LogWait twice after it, and the existing waits keep their
-		// budgets.
-		Timeout: 4 * time.Minute,
+		// budgets. The precheck may wait fenceGateArmedWait for a cold
+		// fence gate to arm.
+		Timeout: 4*time.Minute + fenceGateArmedWait,
 		// The repair wait, plus two minutes for the revert, the schema
 		// drop and the executor's reconverge wait.
 		CleanupTimeout: s01RepairTimeout + 2*time.Minute,
@@ -104,7 +124,9 @@ func scenario01CleanPrimaryKill() runner.Scenario {
 			// A retried run (--auto-reset) starts without the last one's
 			// load and probe.
 			*st = s01State{}
-			return AssertHealthyBaseline(ctx, env)
+			// The failover budget is the warm one: the fence gate must
+			// be able to prove the lost primary's fence from its pods.
+			return AssertWarmFenceGate(ctx, env)
 		},
 		Steps: []runner.Step{
 			s01StartLoad(st),
@@ -125,50 +147,64 @@ func s01StartLoad(st *s01State) runner.Step {
 		Phase: runner.PhaseInject,
 		Name:  "start a write load on the primary and a write probe on the failover target",
 		Do: func(ctx context.Context, env *runner.Env) error {
-			mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
-			if err != nil {
-				return err
-			}
-			active := mfg.Status.ActiveSite
-			peer, err := PeerOf(mfg, active)
-			if err != nil {
-				return err
-			}
-			// Opened before the fault so the rotation line is buffered.
-			if _, err := env.Logs("operator"); err != nil {
-				return err
-			}
-			primary, err := pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, active, env.Creds)
-			if err != nil {
-				return fmt.Errorf("open %s: %w", active, err)
-			}
-			_, err = primary.Exec(ctx, writeProbeTableDDL(s01DB, s01ProbeTable))
-			_ = primary.Close()
-			if err != nil {
-				return fmt.Errorf("create the write-probe table on %s: %w", active, err)
-			}
-			if st.load, err = startAckedWriter(ctx, env, active, s01DB, s01LoadTable, s01LoadInterval); err != nil {
-				return err
-			}
-			// The probe's table, and the load, have reached the target.
-			if err := waitForReplicaGTID(ctx, env, active, peer); err != nil {
-				return err
-			}
-			if st.probe, err = startWriteProbe(ctx, env, peer, s01DB, s01ProbeTable, s01ProbeInterval); err != nil {
-				return err
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(s01LoadWarmup):
-			}
-			if len(st.load.ackedIDs()) == 0 {
-				return fmt.Errorf("the load acknowledged nothing in %s: %s", s01LoadWarmup, st.load.summary())
-			}
-			env.Capture.Note("before the fault: " + st.load.summary() + "; " + st.probe.summary())
-			return nil
+			var err error
+			st.load, st.probe, err = startFailoverLoad(ctx, env, s01DB)
+			return err
 		},
 	}
+}
+
+// startFailoverLoad starts s01's write load (one single-row transaction
+// every s01LoadInterval) on the primary and its write probe on the
+// failover target, in schema db, and lets the load run s01LoadWarmup. The
+// probe measures the RTO: the fault to the first write the new primary
+// acknowledges. A load or probe it started is returned with an error too,
+// so the caller's cleanup stops it.
+func startFailoverLoad(ctx context.Context, env *runner.Env, db string) (*ackedWriter, *writeProbe, error) {
+	mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+	if err != nil {
+		return nil, nil, err
+	}
+	active := mfg.Status.ActiveSite
+	peer, err := PeerOf(mfg, active)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Opened before the fault so the rotation line is buffered.
+	if _, err := env.Logs("operator"); err != nil {
+		return nil, nil, err
+	}
+	primary, err := pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, active, env.Creds)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %s: %w", active, err)
+	}
+	_, err = primary.Exec(ctx, writeProbeTableDDL(db, s01ProbeTable))
+	_ = primary.Close()
+	if err != nil {
+		return nil, nil, fmt.Errorf("create the write-probe table on %s: %w", active, err)
+	}
+	load, err := startAckedWriter(ctx, env, active, db, s01LoadTable, s01LoadInterval)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The probe's table, and the load, have reached the target.
+	if err := waitForReplicaGTID(ctx, env, active, peer); err != nil {
+		return load, nil, err
+	}
+	probe, err := startWriteProbe(ctx, env, peer, db, s01ProbeTable, s01ProbeInterval)
+	if err != nil {
+		return load, nil, err
+	}
+	select {
+	case <-ctx.Done():
+		return load, probe, ctx.Err()
+	case <-time.After(s01LoadWarmup):
+	}
+	if len(load.ackedIDs()) == 0 {
+		return load, probe, fmt.Errorf("the load acknowledged nothing in %s: %s", s01LoadWarmup, load.summary())
+	}
+	env.Capture.Note("before the fault: " + load.summary() + "; " + probe.summary())
+	return load, probe, nil
 }
 
 func injectScaleZero() runner.Step {
@@ -213,7 +249,21 @@ func observeFailover() runner.Step {
 		Name:  "wait for activeSite to flip",
 		Do: func(ctx context.Context, env *runner.Env) error {
 			original := ctxFetch(env, "originalPrimary")
-			waitCtx, cancel := context.WithTimeout(ctx, failoverObserveBudget)
+			deadline := time.Now().Add(failoverObserveBudget)
+			if ctxFetch(env, failoverBudgetKey) != "" {
+				// A budget counted from the fault, which already
+				// covers the time the inject step took.
+				budget, err := failoverBudget(env)
+				if err != nil {
+					return err
+				}
+				faultAt, err := time.Parse(time.RFC3339Nano, ctxFetch(env, faultInjectedAtKey))
+				if err != nil {
+					return fmt.Errorf("the fault's instant was not recorded: %w", err)
+				}
+				deadline = faultAt.Add(budget)
+			}
+			waitCtx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
 			_, err := env.Wait.UntilCR(waitCtx, env.Namespace,
 				fmt.Sprintf("activeSite changes from %s and is observed writable", original),
@@ -340,7 +390,11 @@ func s01MeasureFailover(st *s01State) runner.Step {
 					"site", newPrimary, "acknowledged", rotation.acknowledged(), "timedOut", rotation.TimedOut,
 					"durationMs", rotation.Duration.Milliseconds(), "boundMs", m.RotationBound.Milliseconds())
 			}
-			if err := m.check(failoverObserveBudget); err != nil {
+			budget, err := failoverBudget(env)
+			if err != nil {
+				return err
+			}
+			if err := m.check(budget); err != nil {
 				return err
 			}
 			s01CheckPromotionBinlogFile(ctx, env, newPrimary, rotation)

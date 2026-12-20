@@ -181,7 +181,7 @@ func TestFailoverExecute_FullSequence(t *testing.T) {
 	// its connections killed and its fenced GTID set read for the
 	// catch-up gate.
 	opCalls := oldPrimary.getCalls()
-	opExpected := []string{"CheckReadOnly", "SetSuperReadOnly(ON)", "KillAppConnections", "GetGtidExecuted"}
+	opExpected := []string{"CheckReadOnly", "SetSuperReadOnly(ON)", "CheckReadOnly", "KillAppConnections", "GetGtidExecuted"}
 	if len(opCalls) != len(opExpected) {
 		t.Fatalf("old primary calls: got %v, want %v", opCalls, opExpected)
 	}
@@ -193,7 +193,7 @@ func TestFailoverExecute_FullSequence(t *testing.T) {
 
 	// Verify candidate sequence: catch-up check -> drain -> stop -> reset -> getGtid -> rotate the binary log -> clear super_read_only -> set read_only=0.
 	candCalls := candidate.getCalls()
-	expected := []string{"GetGtidExecuted", "WaitForRelayLogDrain", "StopReplica", "ResetReplicaAll", "GetGtidExecuted", "FlushBinaryLogs", "SetSuperReadOnly(OFF)", "SetReadOnly(OFF)"}
+	expected := []string{"GetGtidExecuted", "WaitForRelayLogDrain", "StopReplica", "ResetReplicaAll", "GetGtidExecuted", "FlushBinaryLogs", "SetSuperReadOnly(OFF)", "SetReadOnly(OFF)", "CheckReadOnly"}
 	if len(candCalls) != len(expected) {
 		t.Fatalf("candidate calls: got %v, want %v", candCalls, expected)
 	}
@@ -223,7 +223,7 @@ func TestFailoverExecute_OldPrimaryNil(t *testing.T) {
 
 	// Should still complete promotion without fencing.
 	candCalls := candidate.getCalls()
-	expected := []string{"WaitForRelayLogDrain", "StopReplica", "ResetReplicaAll", "GetGtidExecuted", "FlushBinaryLogs", "SetSuperReadOnly(OFF)", "SetReadOnly(OFF)"}
+	expected := []string{"WaitForRelayLogDrain", "StopReplica", "ResetReplicaAll", "GetGtidExecuted", "FlushBinaryLogs", "SetSuperReadOnly(OFF)", "SetReadOnly(OFF)", "CheckReadOnly"}
 	if len(candCalls) != len(expected) {
 		t.Fatalf("candidate calls: got %v, want %v", candCalls, expected)
 	}
@@ -250,11 +250,13 @@ func TestFailoverExecute_DrainTimeout(t *testing.T) {
 
 	// Verify promotion still happened.
 	candCalls := candidate.getCalls()
-	if len(candCalls) != 8 {
-		t.Fatalf("expected 8 calls, got %v", candCalls)
+	// The promotion ends with its confirmation read on the same pinned
+	// connection.
+	if len(candCalls) != 9 {
+		t.Fatalf("expected 9 calls, got %v", candCalls)
 	}
-	if candCalls[7] != "SetReadOnly(OFF)" {
-		t.Errorf("last call should be SetReadOnly(OFF), got %q", candCalls[7])
+	if candCalls[7] != "SetReadOnly(OFF)" || candCalls[8] != "CheckReadOnly" {
+		t.Errorf("last calls should be SetReadOnly(OFF), CheckReadOnly, got %q", candCalls[7:])
 	}
 }
 
@@ -271,11 +273,11 @@ func TestFailoverExecute_FenceError(t *testing.T) {
 	}
 
 	candCalls := candidate.getCalls()
-	if len(candCalls) != 7 {
-		t.Fatalf("expected 7 calls, got %v", candCalls)
+	if len(candCalls) != 8 {
+		t.Fatalf("expected 8 calls, got %v", candCalls)
 	}
-	// Nothing but the probe and the fence: an unfenced old primary keeps
-	// its connections (it would only take them back).
+	// Nothing but the probe and the fence, sent best effort: an unfenced
+	// old primary keeps its connections (it would only take them back).
 	if got, want := oldPrimary.getCalls(), []string{"CheckReadOnly", "SetSuperReadOnly(ON)"}; !slices.Equal(got, want) {
 		t.Fatalf("old primary calls: got %v, want %v", got, want)
 	}

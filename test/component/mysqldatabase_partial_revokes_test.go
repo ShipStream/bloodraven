@@ -48,14 +48,14 @@ func TestMysqlDatabasePartialRevokesOffPreservesState(t *testing.T) {
 				h.server.seedGrantRow(`acme\_wms`, mdbOwnerUser, "%", "ALL PRIVILEGES")
 			}
 			if tc.queryFailure {
-				h.server.queryFault = func(query string, _ []driver.NamedValue) error {
+				h.server.QueryFault = func(query string, _ []driver.NamedValue) error {
 					if query == "SELECT @@GLOBAL.partial_revokes" {
 						return errors.New("setting query unavailable")
 					}
 					return nil
 				}
 			} else {
-				h.server.statementFault = func(stmt string) (bool, error) {
+				h.server.StatementFault = func(stmt string) (bool, error) {
 					attempted = append(attempted, stmt)
 					if strings.HasPrefix(stmt, "SET GLOBAL partial_revokes") {
 						return false, errors.New("SYSTEM_VARIABLES_ADMIN required")
@@ -98,7 +98,7 @@ func TestMysqlDatabasePartialRevokesOffPreservesState(t *testing.T) {
 			h.server.clearFaults()
 			h.reconcile()
 			h.requireReady()
-			if !h.server.partialRevokes {
+			if !h.server.PartialRevokes {
 				t.Fatal("Ready without partial_revokes ON")
 			}
 			if _, ok := h.server.grantRow(mdbDatabase, mdbOwnerUser, "%"); !ok {
@@ -124,7 +124,7 @@ func TestMysqlDatabasePartialRevokesConnectionFailureIsPrimaryUnavailable(t *tes
 			t.Run(fault.name+"/"+step, func(t *testing.T) {
 				h := newMdbHarness(t, mdbCR(), mdbGroup("dc1"), mdbOperatorSecret(), mdbOwnerSecret())
 				if step == "read" {
-					h.server.queryFault = func(query string, _ []driver.NamedValue) error {
+					h.server.QueryFault = func(query string, _ []driver.NamedValue) error {
 						if query == "SELECT @@GLOBAL.partial_revokes" {
 							return fault.err
 						}
@@ -164,10 +164,10 @@ func TestMysqlDatabaseDeleteDoesNotRequirePartialRevokes(t *testing.T) {
 	h.server.addUser("shared", "shared-pw")
 	h.reconcile()
 	h.requireReady()
-	h.server.partialRevokes = false
+	h.server.PartialRevokes = false
 	h.server.seedGrantRow(`acme\_wms`, "shared", "%", "SELECT")
 	h.server.failStatements("SET GLOBAL partial_revokes", errors.New("setting cannot be changed"), false)
-	h.server.queryFault = func(query string, _ []driver.NamedValue) error {
+	h.server.QueryFault = func(query string, _ []driver.NamedValue) error {
 		if query == "SELECT @@GLOBAL.partial_revokes" {
 			return errors.New("setting cannot be read")
 		}
@@ -230,7 +230,7 @@ func TestMysqlDatabaseReappliesFrozenRenderV3(t *testing.T) {
 			if err := h.client.Status().Update(context.Background(), mdb); err != nil {
 				t.Fatal(err)
 			}
-			h.server.partialRevokes = mode
+			h.server.PartialRevokes = mode
 			h.server.addDatabase(mdbDatabase, "utf8mb4", "utf8mb4_unicode_ci")
 			for user, password := range map[string]string{mdbOwnerUser: mdbOwnerPass, mdbSupportUser: mdbSupportPass, "shared": "shared-pw"} {
 				h.server.addUser(user, password)
@@ -253,9 +253,9 @@ func TestMysqlDatabaseReappliesFrozenRenderV3(t *testing.T) {
 					t.Fatalf("%s retains escaped grant: %v", user, privs)
 				}
 			}
-			start, dials := h.server.statementCount(), len(h.server.dialedAddrs)
+			start, dials := h.server.statementCount(), len(h.server.DialedAddrs)
 			h.reconcile()
-			if h.server.statementCount() != start || len(h.server.dialedAddrs) != dials {
+			if h.server.statementCount() != start || len(h.server.DialedAddrs) != dials {
 				t.Fatal("unchanged Ready object touched MySQL after migration")
 			}
 		})

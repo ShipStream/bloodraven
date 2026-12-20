@@ -487,10 +487,22 @@ func TestReconcileDeployment_NilSecurityContext_PreservesLegacyShape(t *testing.
 				site.Name, d.Spec.Template.Spec.SecurityContext)
 		}
 		for _, ct := range d.Spec.Template.Spec.Containers {
+			if ct.Name == "sidecar" {
+				// The sidecar runs as mysqld's user in every group, so it
+				// can kill a hung mysqld it must fence (issue #318).
+				want := &corev1.SecurityContext{RunAsUser: ptrTo(mysqlDataUID), RunAsGroup: ptrTo(mysqlDataGID)}
+				if !equality.Semantic.DeepEqual(ct.SecurityContext, want) {
+					t.Errorf("%s/sidecar: container SC = %+v, want only mysqld's uid and gid", site.Name, ct.SecurityContext)
+				}
+				continue
+			}
 			if ct.SecurityContext != nil {
 				t.Errorf("%s/%s: container SC should be nil when spec.containerSecurityContext is unset, got %+v",
 					site.Name, ct.Name, ct.SecurityContext)
 			}
+		}
+		if sp := d.Spec.Template.Spec.ShareProcessNamespace; sp == nil || !*sp {
+			t.Errorf("%s: the pod does not share its process namespace; the sidecar cannot kill a hung mysqld", site.Name)
 		}
 	}
 }
@@ -598,8 +610,15 @@ func TestReconcileDeployment_AppliesPodAndContainerSecurityContextVerbatim(t *te
 			t.Errorf("%s: container SC is nil but should be set", name)
 			continue
 		}
-		if !equality.Semantic.DeepEqual(sc, wantContainer) {
-			t.Errorf("%s: container SC must match verbatim (no operator merge)\nwant: %+v\n got: %+v", name, wantContainer, sc)
+		want := wantContainer
+		if name == "sidecar" {
+			// Only the uid and gid the user left unset are filled in, with
+			// mysqld's (issue #318).
+			want = wantContainer.DeepCopy()
+			want.RunAsUser, want.RunAsGroup = ptrTo(mysqlDataUID), ptrTo(mysqlDataGID)
+		}
+		if !equality.Semantic.DeepEqual(sc, want) {
+			t.Errorf("%s: container SC must match verbatim (no operator merge)\nwant: %+v\n got: %+v", name, want, sc)
 		}
 	}
 }

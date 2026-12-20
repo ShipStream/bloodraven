@@ -15,6 +15,50 @@ spec:
           annotations:
             summary: Bloodraven operator metrics target is down
             runbook_url: https://bloodraven.dev/docs/operations/runbooks#operator-unavailable
+        - alert: BloodravenAuxAuthenticationUnavailable
+          # The leader's capability probe cannot review sidecar aux tokens
+          # (its tokenreviews grant, the API server, or its probe token).
+          # Warm caches keep failovers working for up to an hour; after
+          # that, emergency failovers that need sidecar evidence wait.
+          expr: bloodraven_aux_auth_ready == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Bloodraven cannot authenticate sidecar reports
+            description: >-
+              The operator's capability probe has failed for 5 minutes: it cannot
+              review the sidecars' projected aux tokens. Reports from tokens it has not
+              cached do not count as fence evidence, so once the caches go cold an
+              emergency failover that needs sidecar evidence waits until this resolves.
+              Check the operator's create permission on tokenreviews, the API server and
+              the operator log line "aux authentication unavailable" (check, reason).
+            runbook_url: https://bloodraven.dev/docs/configuration/security-model#authenticated-sidecar-reports
+        - alert: BloodravenPromotionSessionUndiscoverable
+          # An emergency promotion on the site would be held: its MySQL keeps
+          # no connection attributes for the operator's promotion session
+          # (performance_schema off, or too small a
+          # performance_schema_session_connect_attrs_size), so its sidecar
+          # could not end that session before it reports a fence. The leader
+          # reads it at most once a minute per primary-candidate site and
+          # drops the series when it stops leading the group, hence the
+          # aggregation over the scrape target's labels and keep_firing_for
+          # across a leader change.
+          expr: max by (namespace, group, site) (bloodraven_promotion_session_discoverable) == 0
+          for: 5m
+          keep_firing_for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Emergency failover to {{ $labels.namespace }}/{{ $labels.group }} site {{ $labels.site }} would be held
+            description: >-
+              The MySQL server of site {{ $labels.site }} keeps no connection attributes for the
+              operator's emergency promotion session, so an emergency failover to it is held
+              (FailoverPromotionSessionUndiscoverable) and never forced. Remove the spec.mysqlConf
+              (or the site's mysqlConf) override of performance_schema or
+              performance_schema_session_connect_attrs_size; the sites restart. Planned
+              failovers are not affected.
+            runbook_url: https://bloodraven.dev/docs/operations/failover#emergency-promotion-needs-connection-attributes
         - alert: BloodravenBackupVerificationStale
           expr: time() - bloodraven_backup_verified_timestamp_seconds > 172800
           for: 15m
@@ -85,6 +129,23 @@ spec:
               MySQL only encrypts data written after default_table_encryption takes effect;
               pre-existing tables need ALTER TABLE ... ENCRYPTION='Y'.
             runbook_url: https://bloodraven.dev/docs/configuration/encryption-at-rest#coverage
+        - alert: BloodravenKeyringMissingInnoDBMasterKey
+          # A sealed site without a usable InnoDB master key: its first
+          # encrypted DDL fails (ERROR 3185 on a primary, a stopped applier
+          # with error 1533 on a replica). Only possible with
+          # coverage.redoLog and coverage.undoLog both off, on a site
+          # sealed before the operator checked for the key.
+          expr: max by (namespace, group, site) (bloodraven_keyring_innodb_master_key_missing) == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Bloodraven site {{ $labels.site }} is sealed without an InnoDB master key
+            description: >-
+              Site {{ $labels.site }} of {{ $labels.namespace }}/{{ $labels.group }} cannot store an
+              InnoDB master key in its sealed keyring, so the first encrypted DDL there fails. Rotate
+              its keyring (replicas first, then a planned failover and the former primary).
+            runbook_url: https://bloodraven.dev/docs/configuration/encryption-at-rest#sealed-site-without-an-innodb-master-key
         # --- paced rollouts ----------------------------------------------
         # Paced rollout of a pod change that an operator release causes
         # (chart value rollout.pacing). The rules are inert while nothing
@@ -147,3 +208,180 @@ spec:
               is rolled to the release's pod template. Apply the CRDs of the running
               operator release.
             runbook_url: https://bloodraven.dev/docs/operations/runbooks#rollout-record-not-stored
+        # --- planned failover ------------------------------------------
+        # The operator creates every counter series these rules read at
+        # zero (the outcome x reason pairs and settlement results when it
+        # starts, a group's watermark series when it first reconciles the
+        # group), so an event is an increase. The "unless ... offset 15m"
+        # arm catches an event counted before the first scrape of a new
+        # operator pod: that series is new and already above zero. The
+        # gauges and the counters are written by the operator pod that
+        # holds the leader lease, hence the aggregation over the scrape
+        # target's labels; keep_firing_for bridges a scrape gap or a leader
+        # change for the state alerts.
+        - alert: BloodravenAutomaticFailoverHeld
+          # A planned failover may have written to its target and ended
+          # ManualRecoveryRequired. Emergency failover, split-brain
+          # resolution, the re-assert, ordered updates, rotations,
+          # recovery and DNS reconciliation stay held for the group until
+          # a human resolves the sites and acknowledges the hold. It never
+          # ends by itself; for: 1m only rides out a scrape gap, and
+          # keep_firing_for bridges a scrape gap or a leader change (the
+          # new leader exports the hold on its first reconcile of the
+          # group).
+          expr: max by (namespace, group) (bloodraven_automatic_failover_held) == 1
+          for: 1m
+          keep_firing_for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Automatic failover is held for {{ $labels.namespace }}/{{ $labels.group }}
+            description: >-
+              Automatic failover and the other cross-site actions of
+              {{ $labels.namespace }}/{{ $labels.group }} are held; writes continue on the
+              writable site. If status.plannedFailoverHold names a run, a planned failover
+              ended ManualRecoveryRequired: resolve the sites by hand, then run
+              kubectl bloodraven ack-planned-failover-hold. If only the AutomaticFailoverHeld
+              condition is True, no acknowledgement can clear it; follow the runbook.
+            runbook_url: https://bloodraven.dev/docs/operations/runbooks#planned-failover-automation-hold
+        - alert: BloodravenPlannedFailoverLeftSourceFenced
+          # The group's latest planned failover wrote nothing to its target
+          # and left the source fenced, and the source has not taken writes
+          # since (no failover was recorded either): the group may take no
+          # writes until the source is unfenced. The operator re-asserts an
+          # attributable fence on its own; some causes are manual. The
+          # series ends when the source is writable again or a failover is
+          # recorded.
+          expr: max by (namespace, group) (bloodraven_planned_failover_source_left_fenced) == 1
+          for: 1m
+          keep_firing_for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: A planned failover left the source of {{ $labels.namespace }}/{{ $labels.group }} fenced
+            description: >-
+              The latest planned failover of {{ $labels.namespace }}/{{ $labels.group }} ended
+              SourceLeftFenced: nothing was written to the target, and its source
+              (status.plannedFailover.sourceSite) has not taken writes since. Check
+              bloodraven_site_state for a writable site and read status.plannedFailover.result
+              and message.
+            runbook_url: https://bloodraven.dev/docs/operations/runbooks#planned-failover-left-the-source-fenced
+        - alert: BloodravenPlannedFailoverPromotedUnconfirmed
+          # super_read_only=OFF may have been sent to the target and the
+          # promotion could not be confirmed. No cooldown is recorded.
+          expr: |
+            sum by (reason) (increase(bloodraven_planned_failover_outcomes_total{outcome="promoted-unconfirmed"}[15m])) > 0
+            or
+            sum by (reason) (
+              bloodraven_planned_failover_outcomes_total{outcome="promoted-unconfirmed"}
+              unless bloodraven_planned_failover_outcomes_total{outcome="promoted-unconfirmed"} offset 15m
+            ) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: A planned failover could not confirm its promotion ({{ $labels.reason }})
+            description: >-
+              The target may be writable. The operator may name it as the last failover
+              target, without a cooldown, but not when a failover was recorded during the
+              run or the topology manager was absent. Check which sites are writable, the
+              failover record (status.lastFailover) and DNS before acting.
+            runbook_url: https://bloodraven.dev/docs/operations/planned-failover#promoted-but-unconfirmed
+        - alert: BloodravenPlannedFailoverStatusUnsettled
+          # An ambiguous planned-failover status write (a run's, or the
+          # hold acknowledgement's) could not be settled: the API server
+          # did not answer the settlement's reads or its metadata fence.
+          # A run keeps its claim and retries, and ends with a terminal
+          # marker after the status stall deadline; an acknowledgement is
+          # retried.
+          expr: |
+            sum(increase(bloodraven_planned_failover_status_settlements_total{outcome="unknown"}[15m])) > 0
+            or
+            sum(
+              bloodraven_planned_failover_status_settlements_total{outcome="unknown"}
+              unless bloodraven_planned_failover_status_settlements_total{outcome="unknown"} offset 15m
+            ) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Planned-failover status writes cannot be settled
+            description: >-
+              The operator could not decide whether a planned-failover status write
+              committed (a timeout or 5xx), and its settlement could not read the group or
+              patch its metadata fence. Check API server health, admission webhooks and the
+              operator's RBAC on mysqlfailovergroups (get, patch), and the operator log for
+              "status write ambiguous; settling" and "could not clear the hold condition;
+              retrying".
+            runbook_url: https://bloodraven.dev/docs/operations/planned-failover#status-stalls-and-the-terminal-marker
+        - alert: BloodravenPlannedFailoverWatermarkMismatch
+          # A run found its own promotion recorded with a promotion
+          # watermark other than its fenced GTID set. Unexpected: another
+          # writer recorded over the run's failover record. The run
+          # refuses the record; where it found it decides what follows
+          # (a hold, a rollback, PromotedUnconfirmed without naming the
+          # target, or status writes that keep retrying).
+          expr: |
+            sum by (namespace, group) (increase(bloodraven_planned_failover_watermark_mismatch_total[15m])) > 0
+            or
+            sum by (namespace, group) (
+              bloodraven_planned_failover_watermark_mismatch_total
+              unless bloodraven_planned_failover_watermark_mismatch_total offset 15m
+            ) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Planned failover of {{ $labels.namespace }}/{{ $labels.group }} found its failover record with another watermark
+            description: >-
+              status.lastFailover.promotionGtidExecuted (or the out-of-band record) names
+              the run's promotion with a GTID set other than the run's fenced set. Compare
+              them with status.plannedFailover.fence.gtidSet before any further failover,
+              and read the run's phase, outcome and any hold.
+            runbook_url: https://bloodraven.dev/docs/operations/planned-failover#metrics
+        - alert: BloodravenMySQLShutdownNotClean
+          # The operator observed a managed pod's mysql container end with
+          # SIGKILL or an out-of-memory kill: mysqld did not finish its
+          # shutdown. The operator creates these series at zero for every
+          # site when its topology manager starts; the second leg catches an
+          # event counted before the first scrape of a new operator pod.
+          expr: |
+            sum by (namespace, group, site) (increase(bloodraven_mysql_shutdowns_total{outcome=~"grace_expired|killed|oom_killed"}[1h])) > 0
+            or
+            sum by (namespace, group, site) (
+              bloodraven_mysql_shutdowns_total{outcome=~"grace_expired|killed|oom_killed"}
+              unless bloodraven_mysql_shutdowns_total{outcome=~"grace_expired|killed|oom_killed"} offset 1h
+            ) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: mysqld of {{ $labels.namespace }}/{{ $labels.group }} site {{ $labels.site }} did not shut down cleanly
+            description: >-
+              A mysql container of site {{ $labels.site }} was killed before its shutdown
+              finished, so its next start ran InnoDB crash recovery and loaded no buffer pool
+              dump. Read the outcome label of bloodraven_mysql_shutdowns_total: grace_expired
+              means the shutdown flush outlasted terminationGracePeriodSeconds (raise it, or
+              the flush capacity); killed on a deleted primary is the sidecar's fencing kill
+              (expected, it costs a crash recovery); oom_killed means memory.
+            runbook_url: https://bloodraven.dev/docs/operations/runbooks#mysql-shutdown-not-clean
+        - alert: BloodravenOrderedUpdatePreflushTimedOut
+          # A planned pre-flush ran out of its 120 s budget before an
+          # ordered update replaced a site's pod, so the pod's shutdown
+          # flushed the rest while the site was down. Created at zero per
+          # site like the shutdown counters.
+          expr: |
+            sum by (namespace, group, site) (increase(bloodraven_ordered_update_preflushes_total{outcome="timeout"}[6h])) > 0
+            or
+            sum by (namespace, group, site) (
+              bloodraven_ordered_update_preflushes_total{outcome="timeout"}
+              unless bloodraven_ordered_update_preflushes_total{outcome="timeout"} offset 6h
+            ) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: The planned pre-flush of {{ $labels.namespace }}/{{ $labels.group }} site {{ $labels.site }} timed out
+            description: >-
+              An ordered update's planned pre-flush of site {{ $labels.site }} hit its 120
+              second budget, so the pod's shutdown flushed the rest of the buffer pool while
+              the site was down. Compare the flush rate
+              (rate(bloodraven_mysql_buffer_pool_pages_flushed_total[5m])) with
+              innodb_io_capacity_max, and tune innodb_io_capacity and innodb_io_capacity_max
+              in spec.mysqlConf to what the storage sustains.
+            runbook_url: https://bloodraven.dev/docs/operations/runbooks#ordered-update-pre-flush-timed-out

@@ -53,6 +53,25 @@ func liveKeyring(digest string, readOnly bool) *internalmysql.KeyringStatus {
 	}
 }
 
+// defaultCoverageKeyring is a component_keyring_file document as a site
+// under the default coverage holds it from its first start: redo and undo
+// log encryption make InnoDB create INNODBKey-<server_uuid>-1, and binary
+// log encryption adds the replication key. tag stands in for the
+// server_uuid and makes documents distinct.
+func defaultCoverageKeyring(tag string) []byte {
+	return []byte(`{"version":"1.0","elements":[` +
+		`{"user":"","data_id":"INNODBKey-` + tag + `-1","data_type":"AES","data":"00"},` +
+		`{"user":"","data_id":"MySQLReplicationKey_` + tag + `_1","data_type":"AES","data":"00"}]}`)
+}
+
+// binlogOnlyKeyring is the document of a site whose coverage has redoLog
+// and undoLog off: binary log encryption stores its replication key, and
+// nothing creates an InnoDB master key (issue #175).
+func binlogOnlyKeyring(tag string) []byte {
+	return []byte(`{"version":"1.0","elements":[` +
+		`{"user":"","data_id":"MySQLReplicationKey_` + tag + `_1","data_type":"AES","data":"00"}]}`)
+}
+
 // encReconciler builds a reconciler with a scripted keyring fetcher.
 func encReconciler(t *testing.T, fetch keyringStatusFetcher, objs ...client.Object) (*MysqlFailoverGroupReconciler, client.Client) {
 	t.Helper()
@@ -191,7 +210,7 @@ func TestReconcileEncryption_RefusesToSealOnDigestMismatch(t *testing.T) {
 
 func TestReconcileEncryption_AdvancesToEscrowedOnDigestMatch(t *testing.T) {
 	fg := encTestFG()
-	raw := []byte("real-keyring")
+	raw := defaultCoverageKeyring("real")
 	r, c := encReconciler(t, scriptedKeyring(map[string]*internalmysql.KeyringStatus{
 		"dc1": liveKeyring(keyringDigest(raw), false),
 		"dc2": liveKeyring(keyringDigest(raw), false),
@@ -258,7 +277,7 @@ func unsealedDeployment(fg *v1beta1.MysqlFailoverGroup, site string) *appsv1.Dep
 
 func TestReconcileEncryption_SealsOnceDeploymentRolled(t *testing.T) {
 	fg := encTestFG()
-	raw := []byte("k")
+	raw := testEscrowDoc
 	digest := keyringDigest(raw)
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{
 		Sites: []v1beta1.SiteEncryptionStatus{
@@ -305,16 +324,23 @@ func TestReconcileEncryption_SealsOnceDeploymentRolled(t *testing.T) {
 
 func TestReconcileEncryption_WaitsForDeploymentRoll(t *testing.T) {
 	fg := encTestFG()
-	digest := keyringDigest([]byte("k"))
+	// The escrow is read before the seal roll (the seal gate, issue
+	// #175), so it is a real keyring document with an InnoDB master key.
+	raw := defaultCoverageKeyring("dc1")
+	digest := keyringDigest(raw)
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{
 		Sites: []v1beta1.SiteEncryptionStatus{{
 			Name: "dc1", Phase: v1beta1.KeyringPhaseEscrowed,
 			KeyringSecret: "mysql-lion-dc1-keyring-v1", KeyringDigest: digest,
 		}},
 	}
-	r, _ := encReconciler(t, scriptedKeyring(map[string]*internalmysql.KeyringStatus{
+	r, c := encReconciler(t, scriptedKeyring(map[string]*internalmysql.KeyringStatus{
 		"dc1": liveKeyring(digest, false),
 	}), fg, unsealedDeployment(fg, "dc1"))
+	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
+	if _, err := store.put(context.Background(), fg, "dc1", raw); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := r.reconcileEncryptionAtRest(context.Background(), fg); err != nil {
 		t.Fatalf("reconcile: %v", err)
@@ -330,7 +356,7 @@ func TestReconcileEncryption_WaitsForDeploymentRoll(t *testing.T) {
 // operator must not call that sealed.
 func TestReconcileEncryption_RefusesSealWhenMySQLKeyringWritable(t *testing.T) {
 	fg := encTestFG()
-	digest := keyringDigest([]byte("k"))
+	digest := keyringDigest(testEscrowDoc)
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{
 		Sites: []v1beta1.SiteEncryptionStatus{{
 			Name: "dc1", Phase: v1beta1.KeyringPhaseEscrowed,
@@ -359,7 +385,7 @@ func TestReconcileEncryption_FailsWhenEscrowSecretDisappears(t *testing.T) {
 		Sites: []v1beta1.SiteEncryptionStatus{{
 			Name: "dc1", Phase: v1beta1.KeyringPhaseSealed,
 			KeyringSecret: "mysql-lion-dc1-keyring-v1",
-			KeyringDigest: keyringDigest([]byte("k")),
+			KeyringDigest: keyringDigest(testEscrowDoc),
 		}},
 	}
 	r, _ := encReconciler(t, scriptedKeyring(nil), fg)
@@ -404,7 +430,7 @@ func TestReconcileEncryption_SealedSurvivesUnreachableSidecar(t *testing.T) {
 	// A brief sidecar outage must not knock a healthy site out of Sealed
 	// — that would trigger a spurious unseal and pod roll.
 	fg := encTestFG()
-	raw := []byte("k")
+	raw := testEscrowDoc
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{
 		Sites: []v1beta1.SiteEncryptionStatus{{
 			Name: "dc1", Phase: v1beta1.KeyringPhaseSealed,
@@ -430,7 +456,7 @@ func TestReconcileEncryption_SealedSurvivesUnreachableSidecar(t *testing.T) {
 func sealedGroupWithActive(active string) *v1beta1.MysqlFailoverGroup {
 	fg := encTestFG()
 	fg.Status.ActiveSite = active
-	digest := keyringDigest([]byte("k"))
+	digest := keyringDigest(testEscrowDoc)
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{
 		Sites: []v1beta1.SiteEncryptionStatus{
 			{Name: "dc1", Phase: v1beta1.KeyringPhaseSealed,
@@ -453,7 +479,7 @@ func TestReconcileEncryption_RefusesRotationOnActivePrimary(t *testing.T) {
 	r, c := encReconciler(t, scriptedKeyring(nil), fg)
 	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
 	for _, s := range []string{"dc1", "dc2"} {
-		if _, err := store.put(context.Background(), fg, s, []byte("k")); err != nil {
+		if _, err := store.put(context.Background(), fg, s, testEscrowDoc); err != nil {
 			t.Fatalf("seed: %v", err)
 		}
 	}
@@ -476,7 +502,7 @@ func TestReconcileEncryption_RotatesReplica(t *testing.T) {
 	r, c := encReconciler(t, scriptedKeyring(nil), fg)
 	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
 	for _, s := range []string{"dc1", "dc2"} {
-		if _, err := store.put(context.Background(), fg, s, []byte("k")); err != nil {
+		if _, err := store.put(context.Background(), fg, s, testEscrowDoc); err != nil {
 			t.Fatalf("seed: %v", err)
 		}
 	}
@@ -508,7 +534,7 @@ func TestReconcileEncryption_RotatesReplica(t *testing.T) {
 		t.Fatalf("create unsealed deployment: %v", err)
 	}
 	r.keyringStatus = scriptedKeyring(map[string]*internalmysql.KeyringStatus{
-		"dc2": liveKeyring(keyringDigest([]byte("k")), false),
+		"dc2": liveKeyring(keyringDigest(testEscrowDoc), false),
 	})
 	if _, err := r.reconcileEncryptionAtRest(context.Background(), fg); err != nil {
 		t.Fatalf("follow-up reconcile: %v", err)
@@ -537,7 +563,7 @@ func TestReconcileEncryption_RefusesRotationDuringOrderedUpdate(t *testing.T) {
 	r, c := encReconciler(t, scriptedKeyring(nil), fg)
 	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
 	for _, s := range []string{"dc1", "dc2"} {
-		if _, err := store.put(context.Background(), fg, s, []byte("k")); err != nil {
+		if _, err := store.put(context.Background(), fg, s, testEscrowDoc); err != nil {
 			t.Fatalf("seed: %v", err)
 		}
 	}
@@ -563,7 +589,7 @@ func seedEscrow(t *testing.T, c client.Client, fg *v1beta1.MysqlFailoverGroup) {
 	t.Helper()
 	store := &keyringEscrowStore{client: c, scheme: c.Scheme()}
 	for _, s := range []string{"dc1", "dc2"} {
-		if _, err := store.put(context.Background(), fg, s, []byte("k")); err != nil {
+		if _, err := store.put(context.Background(), fg, s, testEscrowDoc); err != nil {
 			t.Fatalf("seed: %v", err)
 		}
 	}
@@ -889,7 +915,7 @@ func TestRequestKeyringUnseal(t *testing.T) {
 
 func TestReconcileEncryption_CloneHoldDoesNotAdvanceToEscrowed(t *testing.T) {
 	fg := encTestFG()
-	raw := []byte("real-keyring")
+	raw := defaultCoverageKeyring("real")
 	digest := keyringDigest(raw)
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{
 		Sites: []v1beta1.SiteEncryptionStatus{
@@ -954,7 +980,7 @@ func TestNotifyCloneComplete_ReleasesHoldThenReseals(t *testing.T) {
 	ctx := context.Background()
 	nn := types.NamespacedName{Namespace: "shared-lion", Name: "lion"}
 	fg := encTestFG()
-	raw := []byte("real-keyring")
+	raw := defaultCoverageKeyring("real")
 	digest := keyringDigest(raw)
 	fg.Status.EncryptionAtRest = &v1beta1.EncryptionAtRestStatus{
 		Sites: []v1beta1.SiteEncryptionStatus{
@@ -1214,7 +1240,7 @@ func TestEscrowDeadline_WarnsOnceWhenTheSiteFails(t *testing.T) {
 		Name: "dc1", Phase: v1beta1.KeyringPhaseUnsealed, UnsealTime: &old,
 		Message: "waiting for the sidecar to escrow the keyring",
 	}
-	r.escrowDeadline(fg, s)
+	r.escrowDeadline(fg, s, s.Message)
 	if s.Phase != v1beta1.KeyringPhaseFailed {
 		t.Fatalf("phase = %q, want Failed", s.Phase)
 	}
@@ -1224,7 +1250,7 @@ func TestEscrowDeadline_WarnsOnceWhenTheSiteFails(t *testing.T) {
 		t.Fatalf("events = %q, want one Warning %s naming dc1", events, v1beta1.EventKeyringEscrowTimedOut)
 	}
 	// Already Failed: no second Warning.
-	r.escrowDeadline(fg, s)
+	r.escrowDeadline(fg, s, s.Message)
 	if events := drainEvents(rec); len(events) != 0 {
 		t.Fatalf("events after the site is already Failed = %q, want none", events)
 	}
@@ -1895,7 +1921,7 @@ func TestReconcileEncryption_SuccessPathSettlementFailureRequeues(t *testing.T) 
 		},
 	})
 	// A hold whose stamp never landed (its write was lost).
-	if ok, why := r.Runner.ReserveKeyringRotation(nn, "dc2"); !ok {
+	if ok, why := r.Runner.ReserveKeyringRotation(nn, "", "dc2"); !ok {
 		t.Fatalf("setup: %s", why)
 	}
 	pass := func() time.Duration {

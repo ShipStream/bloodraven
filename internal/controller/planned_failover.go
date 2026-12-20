@@ -256,13 +256,13 @@ func validatePlannedFailoverRequest(fg *v1beta1.MysqlFailoverGroup, req PlannedF
 		return PlannedFailoverReject, v1beta1.PlannedFailoverReasonInvalidFailoverState, fmt.Errorf(
 			"planned-failover: durable anti-flap state is invalid: %w", err)
 	}
-	if !failoverRecord.LastFailover.IsZero() {
-		elapsed := now.Sub(failoverRecord.LastFailover)
+	if start := failoverCooldownStart(fg, now); !start.IsZero() {
+		elapsed := now.Sub(start)
 		if elapsed < cooldown {
-			retryAfter := failoverRecord.LastFailover.Add(cooldown)
+			retryAfter := start.Add(cooldown)
 			return PlannedFailoverReject, v1beta1.PlannedFailoverReasonCooldownActive, fmt.Errorf(
 				"planned-failover: anti-flap cooldown active (last failover at %s, cooldown %s, retry after %s)",
-				failoverRecord.LastFailover.UTC().Format(time.RFC3339),
+				start.UTC().Format(time.RFC3339),
 				cooldown, retryAfter.UTC().Format(time.RFC3339))
 		}
 	}
@@ -321,11 +321,11 @@ func effectiveOnCooldown(fg *v1beta1.MysqlFailoverGroup) v1beta1.PlannedFailover
 // check will accept a new planned failover. Returns the zero time when
 // no prior failover has been recorded.
 func cooldownRetryAfter(fg *v1beta1.MysqlFailoverGroup, now time.Time) time.Time {
-	rec, _, _ := EffectiveFailoverRecord(fg, now)
-	if rec.LastFailover.IsZero() {
+	start := failoverCooldownStart(fg, now)
+	if start.IsZero() {
 		return time.Time{}
 	}
-	return rec.LastFailover.Add(failoverCooldownFromSpec(fg))
+	return start.Add(failoverCooldownFromSpec(fg))
 }
 
 // plannedFailoverSettingsFor snapshots the run's settings at acceptance:

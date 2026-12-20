@@ -210,3 +210,23 @@ func TestBackupRetry_NameUsesPredecessorUID(t *testing.T) {
 		t.Fatalf("invalid, unstable or overlapping retry name %q", name)
 	}
 }
+
+// TestBackupRetry_InheritsKeep: a Keep set on a failed scheduled attempt
+// carries over to its retry, the recovery point it was meant for.
+func TestBackupRetry_InheritsKeep(t *testing.T) {
+	fg := fgWithRetrySpec(3, 1)
+	failed := failedRetryRun("kept-attempt", "kept-uid", 1, time.Now().Add(-time.Hour))
+	failed.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep
+	br, c := newBackupReconciler(t, fg, failed)
+	r := &MysqlFailoverGroupReconciler{Client: c, Scheme: br.Scheme, Recorder: record.NewFakeRecorder(10)}
+	if _, _, _, err := r.maybeScheduleRetry(context.Background(), fg, fg.Spec.Backup.Schedules[0], failed); err != nil {
+		t.Fatal(err)
+	}
+	var retry v1beta1.MysqlBackup
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: failed.Namespace, Name: retryBackupName(failed, 2)}, &retry); err != nil {
+		t.Fatal(err)
+	}
+	if !retry.KeptByPolicy() {
+		t.Errorf("retry retentionPolicy = %q, want Keep", retry.Spec.RetentionPolicy)
+	}
+}

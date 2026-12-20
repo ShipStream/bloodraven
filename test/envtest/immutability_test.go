@@ -434,6 +434,7 @@ func TestE6_AllowedUpdates(t *testing.T) {
 				Source: v1beta1.RestoreSource{BackupRef: &v1beta1.LocalMysqlBackupRef{Name: "b"}}}
 		})},
 		{"backup deletionPolicy", e6Backup(nil), e6OnBackup(func(b *v1beta1.MysqlBackup) { b.Spec.DeletionPolicy = v1beta1.DeletionPolicyRetain })},
+		{"backup retentionPolicy", e6Backup(nil), e6OnBackup(func(b *v1beta1.MysqlBackup) { b.Spec.RetentionPolicy = v1beta1.BackupRetentionPolicyKeep })},
 		{"verification keepOnFailure and TTL", e6Verification(nil), e6OnVerification(func(v *v1beta1.MysqlBackupVerification) {
 			v.Spec.KeepOnFailure = new(false)
 			v.Spec.TTLSecondsAfterFinished = new(int32(0))

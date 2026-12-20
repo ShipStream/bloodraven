@@ -38,8 +38,8 @@ const (
 
 // Keys: Action annotations.
 //
-// A user (or kubectl bloodraven) sets these on the MysqlFailoverGroup to
-// request a one-shot action. They share one value grammar,
+// A user (or kubectl bloodraven) sets these on the MysqlFailoverGroup (one
+// of them also on a MysqlStandbyCluster) to request a one-shot action. They share one value grammar,
 // `<subject>(:<key>=<value>)*`: the subject is a site name or an operation
 // id, a pair splits at its first `=`, and a value matches
 // `^[A-Za-z0-9._/+-]+$`, so it never contains `:` or `=`. An instant inside
@@ -69,6 +69,14 @@ const (
 	// `pdx:maxLagWait=30s`; maxLagWait is 1s to 1h.
 	// Stability: Public.
 	PlannedFailoverAnnotation = "bloodraven.shipstream.io/planned-failover"
+
+	// BinlogSealAnnotation requests a single PITR binlog seal on the primary.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: user (kubectl bloodraven seal-binlog).
+	// Value: canonical UUIDv7, ordered after the latest accepted request.
+	// Stability: Public.
+	BinlogSealAnnotation = "bloodraven.shipstream.io/seal-binlog"
 
 	// AcknowledgePlannedFailoverHoldAnnotation acknowledges an automation
 	// hold. An operator-minted run id cannot match another group, so the
@@ -143,11 +151,17 @@ const (
 
 	// ReleasePITRArchiveBindingAnnotation releases one PITR archive
 	// binding and deletes its key snapshots. The binding id is derived from
-	// the destination, so it recurs in a re-created group of the same
+	// the destination, so it recurs in a re-created object of the same
 	// name: the uid pair keeps a stale request from releasing the new
-	// group's binding.
+	// object's binding. A group refuses the release while anything uses
+	// the binding, and deletes its snapshots. A MysqlStandbyCluster
+	// mounts its snapshots nowhere, so it releases any binding, also the
+	// one of its current destination (its next scan binds the
+	// source.decryption passphrase again), and it keeps the snapshots,
+	// labelled with PITRBindingReleasedLabel: they may be the DR
+	// cluster's only copy of a key. Delete those yourself.
 	//
-	// On: MysqlFailoverGroup.
+	// On: MysqlFailoverGroup, MysqlStandbyCluster.
 	// Writer: user; the operator removes it.
 	// Value: `<binding id>:confirm=<metadata.name>:uid=<metadata.uid>`.
 	// Stability: Public.
@@ -172,7 +186,8 @@ const (
 	// PromotionGtidExecutedAnnotation is the out-of-band copy of the
 	// promotion watermark (status.lastFailover.promotionGtidExecuted),
 	// written with LastFailoverAnnotation and LastFailoverTargetAnnotation.
-	// Omitted above 64 KiB. Ignored unless
+	// A watermark above 64 KiB is stored in a ConfigMap instead and named
+	// by PromotionGtidExecutedRefAnnotation. Ignored unless
 	// PromotionGtidExecutedForAnnotation names the event the other two keys
 	// record.
 	//
@@ -193,6 +208,103 @@ const (
 	// example `2026-11-04T10:00:00Z iad`.
 	// Stability: Operator-owned read-only.
 	PromotionGtidExecutedForAnnotation = "bloodraven.shipstream.io/promotion-gtid-executed-for"
+
+	// PromotionGtidExecutedRefAnnotation names the ConfigMap that holds a
+	// promotion watermark too large for PromotionGtidExecutedAnnotation
+	// (above 64 KiB), with the SHA-256 and length of the GTID set and the
+	// failover event it belongs to. The ConfigMap is immutable, controlled
+	// by the group (its controller owner reference carries the group's
+	// UID) and named `<group>-failover-watermark-<24 hex digits>`, the
+	// digits being the start of the SHA-256 of `<group UID>/<SHA-256 of
+	// the set>`; find it by the labels ResourceLabel=`failover-watermark`
+	// and FailoverGroupUIDLabel and its `sha256` data key. It holds the
+	// set gzip-compressed under binaryData `promotion-gtid-executed.gz`.
+	// Written and deleted in the same patch as LastFailoverAnnotation and
+	// LastFailoverTargetAnnotation, after the ConfigMap exists. A
+	// reference whose event is not the one those two keys record is no
+	// watermark. While the ConfigMap a valid reference names cannot be
+	// read, or is not immutable or not controlled by the group, the
+	// operator promotes no site automatically
+	// (PromotionWatermarkUnavailable); that includes a set the ConfigMap
+	// cannot hold, whose reference is written without one. The operator
+	// never deletes a watermark ConfigMap: one that no reference names any
+	// more stays until Kubernetes garbage-collects it with the group.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: `sha256:<hex> <bytes> <last-failover> <last-failover-target>`
+	// (one space each), for example
+	// `sha256:9f2c…e1 181240 2026-11-04T10:00:00Z iad`.
+	// Stability: Operator-owned read-only.
+	PromotionGtidExecutedRefAnnotation = "bloodraven.shipstream.io/promotion-gtid-executed-ref"
+
+	// FailoverSequenceAnnotation is the out-of-band copy of the failover
+	// record's sequence (status.lastFailover.sequence), bound to its
+	// event and written and deleted in the same patch as
+	// LastFailoverAnnotation and LastFailoverTargetAnnotation. A sequence
+	// whose binding does not name the event the other two keys record (a
+	// writer that knows only those keys advanced them) leaves that record
+	// unsequenced, but still counts toward the next promotion's number.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: `<sequence> <last-failover> <last-failover-target>` (one
+	// space each), for example `7 2026-11-04T10:00:00Z iad`.
+	// Stability: Operator-owned read-only.
+	FailoverSequenceAnnotation = "bloodraven.shipstream.io/failover-sequence"
+
+	// EmergencyPromotionAttemptAnnotation holds the attempt markers of
+	// emergency promotions: each written before its promotion clears the
+	// candidate's read_only and super_read_only, so a promotion whose
+	// answer and confirmation were both lost is recorded (or proven not
+	// to have landed) by the next poll, also after an operator restart or
+	// a change of leader. It is a list, at most 4 markers, so a failover
+	// to a third site does not overwrite an earlier attempt that is still
+	// unresolved. When the annotation cannot be written the same marker
+	// goes to a ConfigMap controlled by the group, named
+	// `<group>-emergency-attempt-<24 hex digits>` and labelled
+	// ResourceLabel=`emergency-attempt` and FailoverGroupUIDLabel, under
+	// data key `attempt.json`. Phase `intent` proves no clear was sent;
+	// phase `prepared` means the clears may have been sent. Phase
+	// `retired` records that a `prepared` attempt did not land, as a
+	// tombstone smaller than the `prepared` marker (no watermark, session
+	// or members), so it fits wherever that one did.
+	// `supersedable` marks a `prepared` attempt that only its candidate's
+	// data leaves open (an administrator's reclone of the candidate ends
+	// it). The ConfigMap is emptied by an update before it is deleted,
+	// and a ConfigMap that is being deleted (one a finalizer keeps) takes
+	// no new marker. The operator removes the marker once a durable copy
+	// of the failover record holds the attempt (a record write counts
+	// only when the object the API server admitted holds it as written),
+	// or once it has proven, and written down, that the attempt did not
+	// land. While a
+	// `prepared` marker is unresolved its candidate is treated as a
+	// possible writer. Never edit or delete it by hand: that can let the
+	// operator lift the old primary beside a candidate that took writes.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: JSON array of versioned markers (`[{"v":1,"id":…,
+	// "phase":"intent"|"prepared"|"retired","groupUID":…,"candidate":{…},
+	// "attemptAt":…,"supersedable":true,…}]`).
+	// Stability: Internal (may change).
+	EmergencyPromotionAttemptAnnotation = "bloodraven.shipstream.io/emergency-promotion-attempt"
+
+	// AwaitingPrimaryObservationAnnotation is the UID-scoped promotion hold after status loss.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: Versioned JSON with the group UID and arming time.
+	// Stability: Internal (may change).
+	AwaitingPrimaryObservationAnnotation = "bloodraven.shipstream.io/awaiting-primary-observation"
+
+	// AcknowledgePrimaryObservationAnnotation releases an observation hold after an administrator verifies authority.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: administrator.
+	// Value: The group UID, a colon and the exact awaiting-primary-observation annotation value.
+	// Stability: Public.
+	AcknowledgePrimaryObservationAnnotation = "bloodraven.shipstream.io/acknowledge-primary-observation"
 
 	// CloneServerUUIDAnnotation records, before CLONE INSTANCE is issued
 	// into a site, the server_uuid the site had, so the check that every
@@ -228,7 +340,9 @@ const (
 	// The pre-clone server_uuid and the clone are written by the same
 	// write as the clone identity record, before the clone is issued.
 	// Removing the annotation narrows both checks to the site's current
-	// server_uuid until the operator has seen the others again.
+	// server_uuid until the operator has seen the others again. Do not
+	// parse it for a site's current server_uuid: read
+	// `status.sites[].serverUUID`.
 	//
 	// On: MysqlFailoverGroup.
 	// Writer: operator.
@@ -289,7 +403,10 @@ const (
 	//
 	// On: MysqlFailoverGroup.
 	// Writer: operator.
-	// Value: `<runID>:since=<YYYYMMDDThhmmssZ>`, the confirmation time.
+	// Value: `<runID>:since=<YYYYMMDDThhmmssZ>[:sequence=<n>]`, the
+	// confirmation time and the number the run's failover record was
+	// given (status.lastFailover.sequence), which a restart orders the
+	// run's record by.
 	// Stability: Internal (may change).
 	PlannedFailoverConfirmedAnnotation = "bloodraven.shipstream.io/planned-failover-confirmed"
 
@@ -314,6 +431,23 @@ const (
 	// Value: the confirm token.
 	// Stability: Internal (may change).
 	RestoreInPlaceConfirmAnnotation = "bloodraven.shipstream.io/restore-confirm"
+
+	// RestoreAcceptDamagedAnnotation requests release of a damaged-primary
+	// fence after the administrator accepts the dataset for this origin run.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: administrator.
+	// Value: status.restoreDamage.originRunID.
+	// Stability: Public.
+	RestoreAcceptDamagedAnnotation = "bloodraven.shipstream.io/restore-accept-damaged"
+
+	// RestoreDamageAnnotation preserves the damage and database fence if status is lost.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: Versioned JSON with the group UID, damage record and original fence values.
+	// Stability: Internal (may change).
+	RestoreDamageAnnotation = "bloodraven.shipstream.io/restore-damage"
 
 	// RestoreBackupUIDAnnotation records the MysqlBackup a restore Job was
 	// built from (source.backupRef). The Job is created only when that is
@@ -536,6 +670,20 @@ const (
 	// Stability: Internal (may change).
 	CredentialHashAnnotation = "bloodraven.shipstream.io/credential-hash"
 
+	// CredentialEncodingCheckedAnnotation records the credential hash and
+	// the active site for which the one-time credential encoding check
+	// last finished: every operator-managed account whose Secret password
+	// contains a backslash was read back from `mysql.user` on that site's
+	// primary and, where an older operator had stored it with its
+	// backslashes doubled (under `NO_BACKSLASH_ESCAPES`), repaired. The check
+	// runs again when either part changes.
+	//
+	// On: MysqlFailoverGroup.
+	// Writer: operator.
+	// Value: `<credential hash>@<active site>`.
+	// Stability: Internal (may change).
+	CredentialEncodingCheckedAnnotation = "bloodraven.shipstream.io/credential-encoding-checked"
+
 	// SystemSchemaRestrictionAnnotation records the credential hash for
 	// which the application user's system-schema restriction last
 	// succeeded.
@@ -589,13 +737,15 @@ const (
 	// Stability: Public.
 	BackupScheduleLabel = "bloodraven.shipstream.io/backup-schedule"
 
-	// ResourceLabel classifies an operator-created Job, CronJob or Secret.
+	// ResourceLabel classifies an operator-created Job, CronJob, Secret or
+	// ConfigMap.
 	//
-	// On: operator-created Jobs, CronJobs and Secrets.
+	// On: operator-created Jobs, CronJobs, Secrets, the failover
+	// watermark ConfigMap and the emergency promotion attempt ConfigMap.
 	// Writer: operator.
 	// Value: `backup`, `backup-cleanup`, `backup-schedule`, `restore`,
-	// `backup-verification`, `backup-verification-schedule` or
-	// `pitr-archive-check`.
+	// `backup-verification`, `backup-verification-schedule`,
+	// `pitr-archive-check`, `failover-watermark` or `emergency-attempt`.
 	// Stability: Operator-owned read-only.
 	ResourceLabel = "bloodraven.shipstream.io/resource"
 
@@ -791,13 +941,42 @@ const (
 
 	// FailoverGroupUIDLabel is the group's metadata.uid. Snapshots have no
 	// owner reference, so it scopes every listing to one group
-	// incarnation. Same key as BackupJobFailoverGroupUIDAnnotation.
+	// incarnation. Same key as BackupJobFailoverGroupUIDAnnotation. On a
+	// MySQL site pod it names the incarnation the pod was rendered for:
+	// the operator accepts a sidecar's authenticated /active-site report
+	// only from a pod labelled with the UID of the group it answers for,
+	// so a pod of a group deleted and recreated under the same name never
+	// proves for the new one. It is not part of the Deployment selector.
 	//
-	// On: archive key and dump key snapshot Secrets.
+	// On: archive key and dump key snapshot Secrets; MySQL site pods (the
+	// pod template; spec.podLabels cannot set it).
 	// Writer: operator; doctor support-bundle.sh selects on it.
 	// Value: the group's metadata.uid.
 	// Stability: Internal (may change).
 	FailoverGroupUIDLabel = "bloodraven.shipstream.io/failover-group-uid"
+
+	// StandbyClusterUIDLabel is the MysqlStandbyCluster's metadata.uid.
+	// A standby's archive key snapshots have no owner reference, so it
+	// scopes every listing to one standby incarnation.
+	//
+	// On: archive key snapshot Secrets of a MysqlStandbyCluster.
+	// Writer: operator.
+	// Value: the standby's metadata.uid.
+	// Stability: Internal (may change).
+	StandbyClusterUIDLabel = "bloodraven.shipstream.io/standby-cluster-uid"
+
+	// PITRBindingReleasedLabel marks a MysqlStandbyCluster's key snapshot
+	// whose binding was released. It is kept, never used for recovery,
+	// and adopted again only by a scan that binds the same archive
+	// incarnation with the same key. Select on it to delete released
+	// copies once the key is kept elsewhere; deleting one is irreversible
+	// once the source cluster is gone.
+	//
+	// On: archive key snapshot Secrets of a MysqlStandbyCluster.
+	// Writer: operator.
+	// Value: `true`.
+	// Stability: Operator-owned read-only.
+	PITRBindingReleasedLabel = "bloodraven.shipstream.io/pitr-binding-released"
 
 	// MysqlBackupUIDLabel is the MysqlBackup's uid.
 	//

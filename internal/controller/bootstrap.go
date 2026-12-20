@@ -19,10 +19,11 @@ func NewBootstrapController(logger *slog.Logger) *BootstrapController {
 }
 
 // BootstrapReplica performs a full clone and replication setup for a new replica.
-// It assumes the primary is healthy and writable.
+// It assumes the primary is healthy and writable, except for the one clone
+// that may take a read-only donor (BootstrapOpts.ReadOnlyDonorAuthorized).
 //
 // Steps:
-//  1. Verify primary is writable
+//  1. Verify primary is writable (or the read-only donor authorized)
 //  2. Set clone_valid_donor_list on replica to primary host
 //  3. Execute CLONE INSTANCE FROM primary
 //  4. After clone (MySQL auto-restarts, caller must reconnect), set up replication:
@@ -36,8 +37,12 @@ func (b *BootstrapController) BootstrapReplica(ctx context.Context, opts Bootstr
 	if err != nil {
 		return fmt.Errorf("check primary read_only: %w", err)
 	}
-	if readOnly {
+	if readOnly && (opts.ReadOnlyDonorAuthorized == nil || !opts.ReadOnlyDonorAuthorized()) {
 		return fmt.Errorf("primary is read-only, cannot bootstrap from it")
+	}
+	if readOnly {
+		b.logger.Info("cloning from a read-only donor: the reclone that supersedes an emergency promotion attempt",
+			"donor", opts.PrimaryHost, "replica", opts.ReplicaSite)
 	}
 
 	// Step 2: Ensure the clone plugin is loaded on both sides. MySQL executes
@@ -148,6 +153,14 @@ type BootstrapOpts struct {
 	ReplPassword string // replication password
 	UseSSL       bool
 	CloneTimeout time.Duration // timeout for clone operation (default 30m)
+	// ReadOnlyDonorAuthorized, when set, is asked when the donor reads
+	// read-only: the clone proceeds only when it answers true. It is set
+	// for exactly one clone, the administrator's reclone of an
+	// unresolvable emergency promotion attempt's candidate while no site
+	// is writable (attempt_reclone_exit.go), and answers whether that
+	// exit still holds. nil (every other clone): the donor must be
+	// writable.
+	ReadOnlyDonorAuthorized func() bool
 }
 
 // ReplicationSetupOpts holds configuration for setting up replication.

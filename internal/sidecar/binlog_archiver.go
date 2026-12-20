@@ -105,6 +105,9 @@ type BinlogArchiver struct {
 	// is no state directory); a failed write is retried every scan.
 	pendingMarkerSaved bool
 	unsafeLogged       bool
+	// sessionInit rate-limits the log of an archive session that cannot
+	// reach the store (archive_session_log.go).
+	sessionInit sessionInitLog
 
 	// mu guards lastError, lastScanAt, filesArchiv, lastRetentionRun,
 	// uploadFailures, lastUploadAt, backlogFiles, tailStatus,
@@ -226,13 +229,7 @@ func (a *BinlogArchiver) ensureSession(ctx context.Context, writable bool) error
 	} else {
 		err = a.session.Open(ctx)
 	}
-	if errors.Is(err, ErrDescriptorAbsent) {
-		return nil
-	}
-	if err != nil && a.session.transientFailure() {
-		return fmt.Errorf("archive store init: %w", err)
-	}
-	return err
+	return a.storeInitErr(err)
 }
 
 // openSession opens an unverified session without establishing the
@@ -443,9 +440,13 @@ func (a *BinlogArchiver) runPollOnly(ctx context.Context) {
 // observability state (lastError/lastScanAt). The archival work itself
 // is serialized by the single goroutine that owns this archiver.
 func (a *BinlogArchiver) scanAndArchive(ctx context.Context) {
-	a.setScan(time.Now())
+	scanStart := time.Now()
+	a.setScan(scanStart)
 	// Registered first so it runs last, after maintainArchive.
 	defer a.finishScan()
+	// Logs the session's state once every open of the scan, the
+	// maintenance pass's included, has run (archive_session_log.go).
+	defer a.logSessionInit(ctx, scanStart)
 	a.historyScanBusy = false
 	defer a.maintainArchive(ctx)
 	// The tail block is published when the scan ends, before its
@@ -962,12 +963,8 @@ func (a *BinlogArchiver) Snapshot(ctx context.Context) Status {
 	if a.session != nil {
 		st := a.session.Status()
 		archive = &st
-		// An identity that cannot create the descriptor is unusable like
-		// one rejected at construction (StoreReady=false, F194).
-		if st.State != pitrarchive.StateVerified && (a.session.transientFailure() || errors.Is(a.session.Err(), errArchiveIdentityConfig)) {
-			storeReady = new(bool)
-		}
-	} else {
+	}
+	if a.storeNotReady() {
 		storeReady = new(bool)
 	}
 	a.mu.Lock()

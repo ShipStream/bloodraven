@@ -31,10 +31,25 @@ func NewFakeEndpoint(r *FakeReplica) *FakeEndpoint {
 	return &FakeEndpoint{current: r}
 }
 
-// Checker returns a real mysql.Checker connected to this endpoint.
+// Checker returns a real mysql.Checker connected to this endpoint, whose
+// emergency promotion sessions carry the promotion's program_name
+// (FakeReplica.Checker).
 func (e *FakeEndpoint) Checker() mysql.Checker {
-	return mysql.NewCheckerFromPools(sql.OpenDB(e), sql.OpenDB(e), e)
+	return mysql.NewCheckerWithPromotion(sql.OpenDB(e), sql.OpenDB(e), e, endpointConnector{e: e, program: mysql.ProgramNamePromotion})
 }
+
+// endpointConnector dials e with program as the connections'
+// program_name.
+type endpointConnector struct {
+	e       *FakeEndpoint
+	program string
+}
+
+func (c endpointConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	return c.e.connect(ctx, c.program)
+}
+
+func (c endpointConnector) Driver() driver.Driver { return fakeEndpointDriver{} }
 
 // Switch routes new connections to r and breaks every open one.
 func (e *FakeEndpoint) Switch(r *FakeReplica) {
@@ -60,12 +75,16 @@ func (e *FakeEndpoint) OnStatement(fn func(query string)) {
 	e.hook = fn
 }
 
-// Connect implements driver.Connector.
+// Connect implements driver.Connector, with the operator's program_name.
 func (e *FakeEndpoint) Connect(ctx context.Context) (driver.Conn, error) {
+	return e.connect(ctx, mysql.ProgramNameOperator)
+}
+
+func (e *FakeEndpoint) connect(ctx context.Context, program string) (driver.Conn, error) {
 	e.mu.Lock()
 	r, gen := e.current, e.gen
 	e.mu.Unlock()
-	c, err := r.Connect(ctx)
+	c, err := fakeReplicaConnector{f: r, program: program}.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}

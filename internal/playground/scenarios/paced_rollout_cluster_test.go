@@ -84,11 +84,20 @@ func TestS73RestoreClusterUndoesARun(t *testing.T) {
 	if err := pacedPinSidecar(ctx, env, image); err != nil {
 		t.Fatalf("second pin: %v", err)
 	}
-	if err := pacedCreateAuxGroups(ctx, env, "zone-iad"); err != nil {
+	if err := pacedCreateAuxGroups(ctx, env, "zone-iad", s73AuxLease); err != nil {
 		t.Fatalf("create auxiliary groups: %v", err)
 	}
 	if names, err := pacedListAuxGroups(ctx, env); err != nil || strings.Join(names, ",") != "paced-a,paced-b" {
 		t.Fatalf("auxiliary groups = %v, %v", names, err)
+	}
+	for _, name := range pacedAuxGroupNames {
+		aux, err := env.Kube.GetMFGNamed(ctx, env.Namespace, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lease := aux.Spec.Sidecar.LeaseTimeout; lease == nil || lease.Duration != time.Minute {
+			t.Fatalf("%s lease = %v, want 1m during the forced restart", name, lease)
+		}
 	}
 	for _, release := range []map[string]string{
 		{pacedEnvSidecarImage: "bloodraven-sidecar:playground-s73-missing", pacedEnvSoak: s73Soak, pacedEnvStallAfter: s73BadStallAfter},

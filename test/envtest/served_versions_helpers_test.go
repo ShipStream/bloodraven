@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -277,8 +278,12 @@ func (e *upgradeEnv) migrate(cfg *rest.Config, dryRun bool) (string, error) {
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	md, err := metadata.NewForConfig(cfg)
+	if err != nil {
+		e.t.Fatal(err)
+	}
 	var out bytes.Buffer
-	err = storagemigration.Run(ctx, storagemigration.Options{Client: c, Dynamic: dyn, DryRun: dryRun, Out: &out})
+	err = storagemigration.Run(ctx, storagemigration.Options{Client: c, Dynamic: dyn, Metadata: md, DryRun: dryRun, Out: &out})
 	e.t.Logf("migrate-storage (dry run %v):\n%s", dryRun, out.String())
 	return out.String(), err
 }

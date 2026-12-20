@@ -16,7 +16,9 @@ server-side apply.
 After an upgrade from a release before v1.8.0, run once, when every group's
 status.rollout.phase is Complete:
   kubectl bloodraven migrate-storage
-It moves the stored objects to shipstream.io/v1beta1. See
+It moves the stored objects to shipstream.io/v1beta1. The operator itself
+rewrites the owner references that name shipstream.io/v1alpha1 on the objects
+it created before v1.8.0. See
 https://bloodraven.dev/docs/operations/upgrade-policy#upgrading-from-v170-to-v180
 {{- end }}
 

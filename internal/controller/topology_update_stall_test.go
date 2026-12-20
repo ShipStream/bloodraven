@@ -8,9 +8,12 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -99,7 +102,9 @@ func (h *stallHarness) drift() []string {
 	return append([]string(nil), h.tm.specDriftSites...)
 }
 
-// waitIdle waits for the update goroutine and any stall recheck to finish.
+// waitIdle waits for the update goroutine and any stall recheck to finish,
+// the recheck through its status emission: it clears updateStallChecking
+// before it emits, and lastStall reads the emitted snapshots.
 func (h *stallHarness) waitIdle(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -108,6 +113,7 @@ func (h *stallHarness) waitIdle(t *testing.T) {
 		busy := h.tm.deploymentUpdatePending || h.tm.deploymentUpdateRunning || h.tm.updateStallChecking
 		h.tm.mu.RUnlock()
 		if !busy && !h.tm.updater.IsUpdating() {
+			h.tm.stallRechecks.Wait()
 			return
 		}
 		if time.Now().After(deadline) {
@@ -460,5 +466,50 @@ func TestRecheckUpdateStallKeepsNewerStall(t *testing.T) {
 	h.tm.mu.RUnlock()
 	if !strings.Contains(stall, "(new)") {
 		t.Fatalf("updateStall = %q, want the newer stall kept", stall)
+	}
+}
+
+// A spec value the group's schema accepts but a Deployment does not (here
+// a label value with a space) is refused by the API server. The ordered
+// update must not retry that at poll frequency, taking the lease and the
+// follower-mutation claim each time; it waits deploymentRefusedRetry.
+func TestCheckUpdate_RefusedDeploymentBacksOff(t *testing.T) {
+	h := newStallHarness(t, []state.SiteRole{state.SiteRolePrimaryCandidate, state.SiteRolePrimaryCandidate})
+	h.tm.ApplyUpdate = func(_ context.Context, site string) error {
+		h.mu.Lock()
+		h.applied = append(h.applied, site)
+		h.mu.Unlock()
+		return apierrors.NewInvalid(schema.GroupKind{Group: "apps", Kind: "Deployment"}, "mysql-fg-"+site,
+			field.ErrorList{field.Invalid(field.NewPath("spec", "template", "metadata", "labels"), "a b", "not a valid label value")})
+	}
+	h.tm.SetSpecDriftSites([]string{"follower-a"})
+
+	if !h.tm.checkUpdate(context.Background()) {
+		t.Fatal("checkUpdate did not start the update")
+	}
+	h.waitIdle(t)
+	if got := h.appliedSites(); got != "follower-a" {
+		t.Fatalf("applied = %q, want one attempt on follower-a", got)
+	}
+	if got := strings.Join(h.drift(), ","); got != "follower-a" {
+		t.Fatalf("drift = %q, want follower-a still queued", got)
+	}
+	h.observed()
+	epoch := h.tm.authorityEpoch
+	if h.tm.checkUpdate(context.Background()) {
+		t.Fatal("checkUpdate retried a refused Deployment inside the back-off")
+	}
+	h.waitIdle(t)
+	if got := h.appliedSites(); got != "follower-a" || h.tm.authorityEpoch != epoch {
+		t.Fatalf("inside the back-off: applied = %q, authority epoch %d->%d", got, epoch, h.tm.authorityEpoch)
+	}
+
+	h.clk.Advance(deploymentRefusedRetry)
+	if !h.tm.checkUpdate(context.Background()) {
+		t.Fatal("checkUpdate did not retry after the back-off")
+	}
+	h.waitIdle(t)
+	if got := h.appliedSites(); got != "follower-a,follower-a" {
+		t.Fatalf("applied = %q after the back-off, want a second attempt", got)
 	}
 }

@@ -296,8 +296,19 @@ func (m *checker) HasUserSchemas(ctx context.Context) (bool, error) {
 // replica whenever UseSSL is set.
 const ReplicationSourceCAFile = "/etc/mysql/tls/ca.crt"
 
+// ChangeReplicationSource renders SOURCE_PASSWORD as a literal, so it runs
+// on a connection of its own pinned to SessionSQLModeExpr, which is then
+// discarded: the probe pool's connections keep the server's own sql_mode.
 func (m *checker) ChangeReplicationSource(ctx context.Context, opts ReplicationSourceOpts) error {
-	return changeReplicationSource(ctx, m.db, opts)
+	conn, err := m.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("change replication source: %w", err)
+	}
+	defer discardConn(conn)
+	if err := pinSessionSQLMode(ctx, conn); err != nil {
+		return fmt.Errorf("change replication source: %w", err)
+	}
+	return changeReplicationSource(ctx, conn, opts)
 }
 
 func changeReplicationSourceSQL(opts ReplicationSourceOpts) string {

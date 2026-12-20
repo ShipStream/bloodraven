@@ -442,8 +442,15 @@ type binlogHeaderReader interface {
 	// BinlogFiles lists the server's binary log files, oldest first.
 	BinlogFiles(ctx context.Context) ([]string, error)
 	// PreviousGtids is the file's Previous_gtids header: the server's
-	// gtid_executed when it opened the file.
+	// gtid_executed when it opened the file, less the transactions that
+	// never went through its binary logs (see GtidPurged).
 	PreviousGtids(ctx context.Context, file string) (string, error)
+	// GtidPurged is the server's @@GLOBAL.gtid_purged. It holds the
+	// transactions a server has without them being in its binary logs:
+	// those a clone brought or SET gtid_purged declared, and those of
+	// purged files. MySQL leaves the first kind out of every
+	// Previous_gtids header (internal/pitrarchive/status.go).
+	GtidPurged(ctx context.Context) (string, error)
 }
 
 // checkPromotionBinlogFile checks, on a real server, what the promotion's
@@ -459,7 +466,15 @@ type binlogHeaderReader interface {
 // file starts at recorded, because the next one already starts past it).
 // Everything else is NotChecked: an empty or unparsable record, a failed
 // read, sets that do not nest, or an index whose oldest file already
-// starts past recorded (the file was purged). Only a Mismatch is a
+// starts past recorded (the file was purged).
+//
+// Both sides are compared less the server's gtid_purged. A site that was
+// a clone recipient holds the donor's transactions only in
+// mysql.gtid_executed, and its Previous_gtids headers leave them out, so
+// the rotation's file starts at recorded less those transactions. This
+// cannot hide a real mismatch: a transaction committed after a file still
+// on the server was opened is logged in that file or a later one, so it
+// is never in gtid_purged. Only a Mismatch is a
 // finding, and only for a rotation the operator logged as acknowledged:
 // an abandoned rotation may land at any later point.
 func checkPromotionBinlogFile(ctx context.Context, r binlogHeaderReader, recorded string) promotionFileCheck {
@@ -480,6 +495,20 @@ func checkPromotionBinlogFile(ctx context.Context, r binlogHeaderReader, recorde
 	if len(files) == 0 {
 		return notChecked("the server lists no binary log")
 	}
+	rawPurged, err := r.GtidPurged(ctx)
+	if err != nil {
+		return notChecked("read gtid_purged: %v", err)
+	}
+	purged, err := brmysql.ParseGTIDSet(strings.ReplaceAll(rawPurged, "\n", ""))
+	if err != nil {
+		return notChecked("gtid_purged does not parse: %v", err)
+	}
+	notLogged := want.Subtract(want.Subtract(purged))
+	want = want.Subtract(purged)
+	verifiedNote := ""
+	if n := notLogged.TransactionCount(); n > 0 {
+		verifiedNote = fmt.Sprintf(" (less %d transaction(s) the server never logged, in gtid_purged: %s)", n, notLogged.String())
+	}
 	newer := ""
 	for i := len(files) - 1; i >= 0; i-- {
 		file := files[i]
@@ -491,10 +520,11 @@ func checkPromotionBinlogFile(ctx context.Context, r binlogHeaderReader, recorde
 		if err != nil {
 			return notChecked("the Previous_gtids of %s do not parse: %v", file, err)
 		}
+		prev = prev.Subtract(purged)
 		switch {
 		case prev.Contains(want) && want.Contains(prev):
 			return promotionFileCheck{Verdict: promotionFileVerified, File: file,
-				Detail: fmt.Sprintf("%s starts at the recorded promotion GTID set", file)}
+				Detail: fmt.Sprintf("%s starts at the recorded promotion GTID set%s", file, verifiedNote)}
 		case prev.Contains(want):
 			// Opened after the promotion; the file sought is older.
 			newer = file
@@ -553,6 +583,14 @@ func (h sqlBinlogHeaders) BinlogFiles(ctx context.Context) ([]string, error) {
 		files = append(files, vals[nameCol].String)
 	}
 	return files, rows.Err()
+}
+
+func (h sqlBinlogHeaders) GtidPurged(ctx context.Context) (string, error) {
+	var g string
+	if err := h.db.QueryRowContext(ctx, "SELECT @@GLOBAL.gtid_purged").Scan(&g); err != nil {
+		return "", fmt.Errorf("SELECT @@GLOBAL.gtid_purged: %w", err)
+	}
+	return g, nil
 }
 
 // PreviousGtids reads the file's second event, which is its Previous_gtids

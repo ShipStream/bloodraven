@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/playground/runner"
 )
 
@@ -47,15 +48,20 @@ func scenario80NodeDrainPrimary() runner.Scenario {
 		Hypothesis: "Draining (cordon + Eviction API) the only node of the primary's zone while it takes writes leaves " +
 			"the primary's pod Pending; the operator fails over to the peer, bloodraven_failovers_total increments, " +
 			"'failover complete' is logged and the new primary acknowledges its first write within " +
-			failoverObserveBudget.String() + " of the drain. After uncordon the old primary rejoins as a replica.",
+			failoverObserveBudget.String() + " of the drain; when the drain also evicted the operator, within that budget (or the fence gate's " +
+			"cold-start bound, where the release has the gate) of its replacement becoming Available. After uncordon the old primary rejoins as a replica.",
 		Risk:    "medium",
 		DocLink: "playground/chaos-scenarios.md#80-node-drain-of-the-primary",
-		// The drain bound, plus scenario 01's budget.
-		Timeout:        s80DrainTimeout + 4*time.Minute,
+		// The drain bound, plus scenario 01's budget, plus the wait for an
+		// evicted operator and its cold-start bound, plus the precheck's
+		// wait for a cold fence gate to arm.
+		Timeout:        s80DrainTimeout + 4*time.Minute + s80OperatorAvailableTimeout + 2*time.Minute + fenceGateArmedWait,
 		CleanupTimeout: s01RepairTimeout + 2*time.Minute,
 		Precheck: func(ctx context.Context, env *runner.Env) error {
 			*st = s01State{}
-			if err := AssertHealthyBaseline(ctx, env); err != nil {
+			// Scenario 01's warm budget: the fence gate, where the release
+			// has one, must be able to prove the lost primary's fence.
+			if err := AssertWarmFenceGate(ctx, env); err != nil {
 				return err
 			}
 			_, err := s80PrimaryNode(ctx, env)
@@ -165,11 +171,44 @@ func s80InjectDrain() runner.Step {
 				return err
 			}
 			if s80EvictedOperator(res.Evicted, env.OperatorNS()) {
-				env.Capture.Measure("the drain also evicted the operator pod; the failover waited for its replacement")
+				if err := s80OperatorEvictedBudget(ctx, env, mfg); err != nil {
+					return err
+				}
 			}
 			return s80AssertPrimaryPending(ctx, env, active)
 		},
 	}
+}
+
+// s80OperatorAvailableTimeout bounds the wait for the evicted operator's
+// replacement: scheduling on another node and an image pull there.
+const s80OperatorAvailableTimeout = 3 * time.Minute
+
+// s80OperatorEvictedBudget waits for the evicted operator's replacement
+// and stashes the failover budget counted from the drain: the time the
+// operator was gone, then the failover a cold operator makes. A release
+// with the fence gate (status.fenceGate, read before the drain) is cold
+// for coldFailoverBound after it becomes Available; one without the gate
+// fails over at detection time, within scenario 01's budget.
+func s80OperatorEvictedBudget(ctx context.Context, env *runner.Env, mfg *v1beta1.MysqlFailoverGroup) error {
+	faultAt, err := time.Parse(time.RFC3339Nano, ctxFetch(env, faultInjectedAtKey))
+	if err != nil {
+		return fmt.Errorf("the fault's instant was not recorded: %w", err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, s80OperatorAvailableTimeout)
+	defer cancel()
+	if err := env.Chaos.WaitForOperatorAvailable(waitCtx); err != nil {
+		return fmt.Errorf("the drain evicted the operator: %w", err)
+	}
+	gone := time.Since(faultAt)
+	after, kind := failoverObserveBudget, "warm"
+	if mfg.Status.FenceGate != nil {
+		after, kind = coldFailoverBound(fenceGateTiming(mfg)), "fence gate cold-start"
+	}
+	budget := gone + after
+	env.Capture.Measure(fmt.Sprintf("the drain also evicted the operator pod; its replacement was Available %s after the drain started, "+
+		"so the failover budget is %s (that plus the %s bound %s)", gone.Round(100*time.Millisecond), budget.Round(100*time.Millisecond), kind, after))
+	return ctxStash(ctx, env, failoverBudgetKey, budget.String())
 }
 
 // s80EvictedOperator reports whether an operator pod was among the evicted.

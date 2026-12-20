@@ -347,6 +347,17 @@ type DragonflyStatus struct {
 	// +optional
 	LastPromotionTarget string `json:"lastPromotionTarget,omitempty"`
 
+	// LastPromotionSequence is the number of the promotion attempt
+	// lastPromotionTime and lastPromotionTarget describe. Every attempt
+	// the operator records takes the stored number plus one, in a write
+	// conditioned on the stored one, so the records are ordered without
+	// comparing the clocks of the operator processes that wrote them.
+	// Absent on a record an operator release from before the field wrote.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=9007199254740991
+	LastPromotionSequence int64 `json:"lastPromotionSequence,omitempty"`
+
 	// Sites is the per-site Dragonfly observation, keyed by name like
 	// status.sites for MySQL.
 	// +optional
@@ -408,6 +419,25 @@ const (
 	DragonflyUpgradePhaseFailed                  DragonflyUpgradePhase = "Failed"
 )
 
+// DragonflyPromotionRef identifies one Dragonfly promotion record: the
+// values status.dragonfly.lastPromotionSequence, lastPromotionTime and
+// lastPromotionTarget had when it was read. All absent: no promotion had
+// been recorded.
+type DragonflyPromotionRef struct {
+	// Sequence is status.dragonfly.lastPromotionSequence; absent for a
+	// record an operator release from before that field wrote.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=9007199254740991
+	Sequence int64 `json:"sequence,omitempty"`
+	// Time is status.dragonfly.lastPromotionTime.
+	// +optional
+	Time *metav1.Time `json:"time,omitempty"`
+	// Target is status.dragonfly.lastPromotionTarget.
+	// +optional
+	Target string `json:"target,omitempty"`
+}
+
 // DragonflyUpgradeStatus is the run record of one snapshot-restore
 // Dragonfly upgrade.
 type DragonflyUpgradeStatus struct {
@@ -445,6 +475,41 @@ type DragonflyUpgradeStatus struct {
 	// StartTime is when the run started.
 	// +optional
 	StartTime *metav1.Time `json:"startTime,omitempty"`
+
+	// FailoverSequence is the highest failover record sequence either
+	// durable copy held when the run started (0: none). A failover
+	// record with a higher sequence that names another site than
+	// activeSite supersedes the run. Absent on a run an operator release
+	// from before the field started; that run compares the record's time
+	// with startTime instead.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=9007199254740991
+	FailoverSequence *int64 `json:"failoverSequence,omitempty"`
+
+	// FailoverBaseline identifies the failover record (the newer of
+	// status.lastFailover and the out-of-band annotations) when the run
+	// started; without a time and a target, there was none. A record with
+	// the sequence failoverSequence is the one the run started with only
+	// when it is this record: two operator processes that each missed the
+	// other's record can give two failovers the same sequence, and a
+	// record with that sequence, another time or target and another site
+	// than activeSite is then neither before nor after the run by its
+	// number. The run changes nothing in Dragonfly while that lasts
+	// (until the topology manager names the active site or renumbers its
+	// record). Absent on a run an operator release from before the field
+	// started; that run compares such a record's time with startTime.
+	// +optional
+	FailoverBaseline *FailoverRecordRef `json:"failoverBaseline,omitempty"`
+
+	// PromotionBaseline is the Dragonfly promotion record
+	// (status.dragonfly.lastPromotion*) when the run started. Another
+	// record there, for a successful promotion to another site than
+	// activeSite, supersedes the run. Absent on a run an operator release
+	// from before the field started; that run compares lastPromotionTime
+	// with startTime instead.
+	// +optional
+	PromotionBaseline *DragonflyPromotionRef `json:"promotionBaseline,omitempty"`
 
 	// SnapshotTime is when SAVE completed successfully.
 	// +optional

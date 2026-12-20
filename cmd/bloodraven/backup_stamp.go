@@ -45,13 +45,20 @@ import (
 //     Jobs, through the installed binary) or encrypt-upload (encrypted Jobs,
 //     after the upload) adds serverClock.end, read on the dumped server once
 //     the dump finished. Every other field must stay byte-identical.
+//     With --inventory (plaintext Jobs that report a schema inventory,
+//     issue #373) the dump's @.json and @.done.json are read beside this
+//     step and the inventory sentinel is printed last. That read is never
+//     waited for on a remote store and cannot change the step's outcome.
 //
 // The stamp is BRV1-encrypted with the dump's passphrase when the dump is
-// encrypted. Its key is derived from the dump location (the profile prefix
-// plus the backup name), so it is unique to one backup name under one
-// prefix, not to one MysqlBackup: an earlier incarnation of the same name,
-// or a same-name backup in another namespace sharing the prefix, maps to the
-// same key. The start step therefore creates a stamp only on an empty dump
+// encrypted. Its key is derived from the dump location (the profile prefix,
+// the namespace directory and the backup name, backupmeta.DumpLocation), so
+// it is unique to one namespace and name under one prefix, not to one
+// MysqlBackup: an earlier incarnation of the same name maps to the same key,
+// and so does a same-name backup that shares the location some other way (a
+// legacy "<prefix>/<name>" location, which has no namespace directory, or
+// another cluster writing the same bucket and prefix). The start step
+// therefore creates a stamp only on an empty dump
 // location (an unstamped object there is someone else's), refuses a stamp
 // another backup owns, and replaces one exception, the unfinished stamp of
 // an earlier incarnation of this namespace and name, only once nothing
@@ -84,11 +91,17 @@ func runBackupStamp(args []string) {
 	fs := flag.NewFlagSet("backup-stamp", flag.ContinueOnError)
 	endFlag := fs.String("end", "", "add serverClock.end (µs RFC3339 UTC) to an existing stamp")
 	checkFlag := fs.Bool("check", false, "require the dump location to still hold this backup's unfinished stamp, and write nothing")
+	inventoryFlag := fs.Bool("inventory", false, "with --end: also print the dump's schema inventory sentinel as the last line, read beside the end step and never waited for")
+	dumpBeganFlag := fs.String("dump-began", "", "with --inventory: when this attempt started its dump (µs RFC3339 UTC, the pod's clock)")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
 	if *checkFlag && *endFlag != "" {
 		fmt.Fprintln(os.Stderr, "backup-stamp: --check and --end are exclusive")
+		os.Exit(2)
+	}
+	if *inventoryFlag && *endFlag == "" {
+		fmt.Fprintln(os.Stderr, "backup-stamp: --inventory needs --end")
 		os.Exit(2)
 	}
 
@@ -115,6 +128,11 @@ func runBackupStamp(args []string) {
 	if err != nil {
 		fail("resolve backup stamp storage", err)
 	}
+	if cfg.PVC != nil && !*checkFlag && *endFlag == "" {
+		if err := ensureNamespaceDir(cfg.PVC.MountPath, key); err != nil {
+			fail("create the namespace directory", err)
+		}
+	}
 	// The raw store lists the dump location (object names are plaintext
 	// even in an encrypted layout); the stamp itself goes through the
 	// dump key.
@@ -130,9 +148,11 @@ func runBackupStamp(args []string) {
 
 	if *checkFlag {
 		// A plaintext dump.py runs this before mysqlsh writes the dump
-		// (review F016): on a store without atomic create, a same-name
-		// backup of another namespace sharing the prefix may have replaced
-		// the stamp since the init container wrote it.
+		// (review F016): on a store without atomic create, another writer of
+		// the same exact location (a same-name backup of another cluster
+		// sharing the prefix, or of another namespace at a legacy
+		// "<prefix>/<name>" location) may have replaced the stamp since the
+		// init container wrote it.
 		if err := checkBackupStampOwner(ctx, store, key, template); err != nil {
 			fail("check backup stamp", err)
 		}
@@ -144,11 +164,24 @@ func runBackupStamp(args []string) {
 		if err != nil {
 			fail("parse serverClock.end", err)
 		}
-		stamp, err := finishBackupStamp(ctx, store, key, template, end)
+		// The schema inventory (issue #373) is read beside the end step,
+		// which is required anyway, and reported only once that step
+		// succeeded. Nothing about it can fail or delay the backup.
+		var request *dumpInventoryRequest
+		if *inventoryFlag {
+			request = &dumpInventoryRequest{location: os.Getenv("BLOODRAVEN_OUTPUT_URL"), began: *dumpBeganFlag, local: cfg.PVC != nil}
+		}
+		stamp, inv, err := finishBackupStampWithInventory(ctx, store, key, template, end, request)
 		if err != nil {
 			fail("finish backup stamp", err)
 		}
 		logger.Info("backup stamp finished", "serverClockStart", stamp.ServerClock.Start.String(), "serverClockEnd", stamp.ServerClock.End.String())
+		if inv != nil {
+			logger.Info("dump schema inventory", "state", string(inv.State), "count", inv.Count, "listed", len(inv.Schemas), "reason", inv.Reason)
+			// The last line: dump.py prints it right after its
+			// completion sentinel.
+			fmt.Println(backupmeta.FormatDumpSchemas(*inv))
+		}
 		return
 	}
 
@@ -175,6 +208,54 @@ func runBackupStamp(args []string) {
 	}
 	logger.Info("backup stamp written", "reused", reused, "serverID", stamp.ServerID,
 		"pitrArchiveID", stamp.PITRArchiveID, "serverClockStart", stamp.ServerClock.Start.String())
+}
+
+// dumpInventoryRequest asks the end step for the schema inventory of a
+// plaintext Job's dump.
+type dumpInventoryRequest struct {
+	// location is the dump location as the completion sentinel reports it.
+	location string
+	// began is --dump-began: when this attempt started its dump.
+	began string
+	// local is set for a dump on a mounted volume.
+	local bool
+}
+
+// finishBackupStampWithInventory runs the end step and, when asked, reads
+// the dump's schema inventory beside it. The inventory is nil without a
+// request and whenever the end step failed; otherwise it is the inventory
+// or the reason it is Unknown. The inventory read cannot change the end
+// step's outcome or how long it takes on a remote store: it is abandoned
+// if it has not finished when the stamp is finished. A dump on a mounted
+// volume (local) is given a short bounded wait before the end step.
+func finishBackupStampWithInventory(ctx context.Context, store sidecar.ArchiveStore, key string, template backupmeta.Stamp, end backupmeta.MicroTime, request *dumpInventoryRequest) (backupmeta.Stamp, *backupmeta.DumpSchemas, error) {
+	var pending *pendingDumpInventory
+	if request != nil {
+		pending = startPlaintextDumpInventory(ctx, store, key, *request)
+	}
+	stamp, err := finishBackupStamp(ctx, store, key, template, end)
+	if pending == nil || err != nil {
+		if pending != nil {
+			pending.cancel()
+		}
+		return stamp, nil, err
+	}
+	inv := pending.harvest()
+	return stamp, &inv, nil
+}
+
+func startPlaintextDumpInventory(ctx context.Context, store sidecar.ArchiveStore, key string, request dumpInventoryRequest) *pendingDumpInventory {
+	at, err := backupmeta.ParseMicroTime(request.began)
+	if err != nil {
+		p := &pendingDumpInventory{location: request.location, result: make(chan backupmeta.DumpSchemas, 1), cancel: func() {}}
+		p.result <- backupmeta.UnknownDumpSchemas(request.location, fmt.Sprintf("--dump-began: %v; the dump's metadata cannot be tied to this attempt", err))
+		return p
+	}
+	p := startDumpInventory(ctx, store, strings.TrimSuffix(key, backupmeta.StampSuffix), request.location, at.Time)
+	if request.local {
+		p.settle(localInventoryWait)
+	}
+	return p
 }
 
 // checkDumpServerID refuses a dump source whose server_id is not the one
@@ -221,10 +302,11 @@ func backupStampStoreFromEnv(ctx context.Context) (sidecar.ArchiveStore, string,
 
 // checkBackupStampOwnerFromEnv re-reads the stamp before the encrypted
 // upload writes anything under the dump location (review F016): the
-// location must still hold this backup's unfinished stamp. A same-name
-// backup in another namespace sharing the prefix could otherwise have
-// replaced it on a store without atomic create, and this Job's upload would
-// overwrite that backup's objects.
+// location must still hold this backup's unfinished stamp. Another writer
+// of the same exact location (a same-name backup of another cluster sharing
+// the prefix, or of another namespace at a legacy "<prefix>/<name>"
+// location) could otherwise have replaced it on a store without atomic
+// create, and this Job's upload would overwrite that backup's objects.
 func checkBackupStampOwnerFromEnv(ctx context.Context) error {
 	store, key, template, err := backupStampStoreFromEnv(ctx)
 	if err != nil {
@@ -318,6 +400,48 @@ func backupStampStoreConfig(storageType, outputURL string) (*sidecar.PITRConfig,
 		}
 	}
 	return cfg, key, nil
+}
+
+// namespaceDirMode is the mode of a namespace directory on a PVC: every
+// backup of the namespace, from any group sharing the claim, writes its dump
+// and stamp inside it, and those Jobs may run as other UIDs (a group's
+// runAsUser override). Group-writable with the setgid bit, so entries keep
+// the directory's group (the volume's fsGroup) and every writer in that
+// group can create its own, as each could in the subPath directory before
+// the namespace directory existed.
+const namespaceDirMode = 0o775 | fs.ModeSetgid
+
+// ensureNamespaceDir creates the namespace directory (backupmeta.NamespaceDir)
+// of the PVC dump whose stamp is at key, under mount, with namespaceDirMode,
+// before anything is written in it. The mode is set with chmod, past the
+// umask. A directory that already exists is left as it is: its creator set
+// it up, and it may not be this Job's to change. A legacy location has no
+// namespace directory and needs nothing.
+func ensureNamespaceDir(mount, key string) error {
+	dir := path.Dir(key)
+	if !strings.HasPrefix(path.Base(dir), backupmeta.NamespaceDirPrefix) {
+		return nil
+	}
+	root, err := os.OpenRoot(mount)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", mount, err)
+	}
+	defer func() { _ = root.Close() }()
+	if parent := path.Dir(dir); parent != "." {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
+			return fmt.Errorf("create %s: %w", parent, err)
+		}
+	}
+	switch err := root.Mkdir(dir, namespaceDirMode.Perm()); {
+	case errors.Is(err, fs.ErrExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	if err := root.Chmod(dir, namespaceDirMode); err != nil {
+		return fmt.Errorf("chmod %s: %w", dir, err)
+	}
+	return nil
 }
 
 // stampIdentity is the stamp with its clock and creation time removed: what
@@ -573,9 +697,9 @@ func writeBackupStamp(ctx context.Context, store sidecar.ArchiveStore, objects o
 	case errors.Is(err, sidecar.ErrConditionalWriteUnsupported):
 		// No atomic create: Put plus the read-back. The location was empty
 		// and held no stamp just above, so this cannot replace a stamp
-		// that was there; a same-name backup of another namespace racing
-		// this one is caught by the identity checks before the upload and
-		// at the end step (D-8).
+		// that was there; another writer of the same location racing this
+		// one is caught by the identity checks before the upload and at the
+		// end step (D-8).
 		if err := settleBackupStamp(ctx, store, key, nil, desired, func() error {
 			return store.Put(ctx, key, bytes.NewReader(data), int64(len(data)))
 		}); err != nil {

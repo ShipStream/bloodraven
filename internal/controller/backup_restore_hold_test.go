@@ -3,7 +3,10 @@ package controller
 import (
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1115,8 +1118,11 @@ func TestRestoreHold_InPlace(t *testing.T) {
 }
 
 // A backup that cannot be held ends the run in Preflight: nothing is
-// fenced, no Job is created, and the confirm counts as used, so a backup
-// that turns up later under that name does not start the restore.
+// fenced, no Job is created, and the confirm counts as used (#284), so a
+// backup that turns up, finishes or is replaced later under that name does
+// not start the restore, however often the manifest is applied again. One
+// bump of confirm retries, and that run pins the backup the name resolves
+// to then.
 func TestRestoreHold_InPlace_RefusedInPreflight(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1129,7 +1135,7 @@ func TestRestoreHold_InPlace_RefusedInPreflight(t *testing.T) {
 			b := restoreHoldSeed()
 			b.Status.Phase = v1beta1.BackupPhaseRunning
 			return b
-		}(), message: "the backup is not Succeeded"},
+		}(), message: "the backup is not Succeeded (phase Running)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1150,21 +1156,129 @@ func TestRestoreHold_InPlace_RefusedInPreflight(t *testing.T) {
 			if st.ConfirmTokenUsed != fg.Spec.RestoreInPlace.Confirm {
 				t.Fatalf("confirmTokenUsed = %q, want the run's confirm consumed", st.ConfirmTokenUsed)
 			}
+			if !strings.Contains(st.Message, "bump spec.restoreInPlace.confirm to retry") {
+				t.Fatalf("message %q does not say how to retry", st.Message)
+			}
 			if !drainForEvent(r, v1beta1.EventRestoreInPlaceBuildFailed) {
 				t.Fatal("no RestoreInPlaceBuildFailed Event")
 			}
-			// Terminal on the same confirm: nothing starts again.
-			if _, err := r.reconcileInPlaceRestore(ctx, fetchGroup(t, c, "lion")); err != nil {
-				t.Fatal(err)
+			refused := st.DeepCopy()
+
+			// The name now resolves to a usable backup. Re-applying the
+			// same manifest changes nothing in the group, so these passes
+			// are what a GitOps re-apply leads to as well.
+			usable := makeSeedUsable(t, c)
+			for range 3 {
+				if _, err := r.reconcileInPlaceRestore(ctx, fetchGroup(t, c, "lion")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if _, ok := restoreJobExists(t, c, jobName); ok {
 				t.Fatal("restore Job created")
 			}
-			if got := fetchGroup(t, c, "lion").Status.RestoreInPlace.Phase; got != v1beta1.RestoreInPlaceFailed {
-				t.Fatalf("phase = %s after another pass, want Failed", got)
+			if got := fetchGroup(t, c, "lion").Status.RestoreInPlace; !reflect.DeepEqual(got, refused) {
+				t.Fatalf("status.restoreInPlace = %+v after the backup became usable, want the refusal kept: %+v", got, refused)
+			}
+			if drainForEvent(r, v1beta1.EventRestoreInPlaceStarted) {
+				t.Fatal("a run started under the used confirm")
+			}
+			if keys := restoreHoldAnnotations(fetchBackup(t, c, "seed")); len(keys) != 0 {
+				t.Fatalf("the refused run held the backup: %v", keys)
+			}
+
+			// One bump retries, from the backup the name resolves to now.
+			fg = fetchGroup(t, c, "lion")
+			fg.Spec.RestoreInPlace.Confirm = "2026-04-18T14:00:00Z"
+			if err := c.Update(ctx, fg); err != nil {
+				t.Fatal(err)
+			}
+			fg = driveInPlace(t, r, c, func(s *v1beta1.RestoreInPlaceStatus) bool { return s.JobName != "" })
+			if ref := fg.Status.RestoreInPlace.BackupRef; ref == nil || ref.UID != string(usable.UID) {
+				t.Fatalf("retry pinned %+v, want the usable backup %s", ref, usable.UID)
+			}
+			if got := fg.Status.RestoreInPlace.RunConfirm; got != "2026-04-18T14:00:00Z" {
+				t.Fatalf("retry runs under %q, want the bumped confirm", got)
 			}
 		})
 	}
+}
+
+// A refusal whose terminal status cannot be stored is not reported: no
+// Event says the confirm is used while the status still shows the run in
+// Preflight, nothing is created, and the reconcile fails so it is retried.
+// The retry stores the refusal and only then reports it (#284).
+func TestRestoreHold_InPlace_RefusalNotStoredIsRetried(t *testing.T) {
+	ctx := context.Background()
+	fg := fgInPlaceRestore("orders")
+	scope, _ := inPlaceRestoreScope(fg.Spec.RestoreInPlace)
+	fg.Status.RestoreInPlace = &v1beta1.RestoreInPlaceStatus{
+		Phase: v1beta1.RestoreInPlacePreflight, Scope: scope, RunConfirm: fg.Spec.RestoreInPlace.Confirm, RunID: "run-1", StartTime: ptrTime(time.Now()),
+	}
+	var failStatus atomic.Bool
+	failStatus.Store(true)
+	c := fake.NewClientBuilder().WithScheme(testScheme()).WithStatusSubresource(&v1beta1.MysqlFailoverGroup{}).
+		WithObjects(withTestPassphraseSecrets([]client.Object{newTestSecret(), fg, operatorCredsSecret()})...).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if _, ok := obj.(*v1beta1.MysqlFailoverGroup); ok && failStatus.Load() {
+					return apierrors.NewInternalError(errors.New("status write lost"))
+				}
+				return cl.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &MysqlFailoverGroupReconciler{Client: c, Scheme: testScheme(), Recorder: record.NewFakeRecorder(20)}
+
+	if _, err := r.reconcileInPlaceRestore(ctx, fetchGroup(t, c, "lion")); err == nil {
+		t.Fatal("want an error while the refusal cannot be stored")
+	}
+	if drainForEvent(r, v1beta1.EventRestoreInPlaceBuildFailed) {
+		t.Fatal("RestoreInPlaceBuildFailed emitted for a refusal that was not stored")
+	}
+	if st := fetchGroup(t, c, "lion").Status.RestoreInPlace; st.Phase != v1beta1.RestoreInPlacePreflight || st.ConfirmTokenUsed != "" {
+		t.Fatalf("status.restoreInPlace = %+v, want the run still in Preflight", st)
+	}
+
+	failStatus.Store(false)
+	if _, err := r.reconcileInPlaceRestore(ctx, fetchGroup(t, c, "lion")); err != nil {
+		t.Fatal(err)
+	}
+	if st := fetchGroup(t, c, "lion").Status.RestoreInPlace; st.Phase != v1beta1.RestoreInPlaceFailed || st.ConfirmTokenUsed != fg.Spec.RestoreInPlace.Confirm {
+		t.Fatalf("status.restoreInPlace = %+v, want the refusal stored with the confirm used", st)
+	}
+	if !drainForEvent(r, v1beta1.EventRestoreInPlaceBuildFailed) {
+		t.Fatal("no RestoreInPlaceBuildFailed Event once the refusal was stored")
+	}
+}
+
+// makeSeedUsable leaves a Succeeded backup named "seed" that is not being
+// deleted: the existing one finished, or a new one in place of one that is
+// gone or being deleted.
+func makeSeedUsable(t *testing.T, c client.Client) *v1beta1.MysqlBackup {
+	t.Helper()
+	ctx := context.Background()
+	var b v1beta1.MysqlBackup
+	err := c.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "seed"}, &b)
+	switch {
+	case err == nil && b.DeletionTimestamp.IsZero():
+		b.Status.Phase = v1beta1.BackupPhaseSucceeded
+		if err := c.Update(ctx, &b); err != nil {
+			t.Fatal(err)
+		}
+		return &b
+	case err == nil:
+		b.Finalizers = nil
+		if err := c.Update(ctx, &b); err != nil {
+			t.Fatal(err)
+		}
+	case !apierrors.IsNotFound(err):
+		t.Fatal(err)
+	}
+	fresh := restoreHoldSeed()
+	fresh.UID = "uid-seed-later"
+	if err := c.Create(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	return fresh
 }
 
 // The backup pinned in Preflight is deleted (by hand, the hold removed) and
@@ -1264,5 +1378,62 @@ func TestRestoreHold_InPlace_SourceEditedBeforeJob(t *testing.T) {
 	}
 	if keys := restoreHoldAnnotations(fetchBackup(t, c, "other")); len(keys) != 1 || keys[0] != restoreHoldKey(ref.HoldID) {
 		t.Fatalf("edited source holds = %v", keys)
+	}
+}
+
+// A change to a backup wakes the group it belongs to and every group whose
+// unfinished bootstrap restore reads it by name, so a restore refused
+// because the backup was missing or not Succeeded starts once it is usable
+// instead of at that group's next resync (#284).
+func TestMapBackupToGroup_WakesBootstrapRestoresReadingIt(t *testing.T) {
+	group := func(name, backup string, restored bool) *v1beta1.MysqlFailoverGroup {
+		fg := fgInitFromMysqlBackup()
+		fg.Name = name
+		fg.Spec.InitFromBackup.Source.BackupRef.Name = backup
+		if restored {
+			fg.Status.Restore = &v1beta1.RestoreStatus{Phase: v1beta1.BackupPhaseSucceeded}
+		}
+		return fg
+	}
+	other := fgWithBackup()
+	other.Namespace = "elsewhere"
+	other.Name = "tiger"
+	r, _ := newReconciler(
+		group("lion", "seed", false), // the backup's own group
+		group("tiger", "seed", false),
+		group("bear", "seed", true),
+		group("wolf", "other", false),
+		other,
+	)
+	var got []string
+	for _, req := range r.mapBackupToGroup(context.Background(), succeededSeedBackup()) {
+		got = append(got, req.Namespace+"/"+req.Name)
+	}
+	slices.Sort(got)
+	if want := []string{"ns/lion", "ns/tiger"}; !slices.Equal(got, want) {
+		t.Fatalf("enqueued %v, want %v", got, want)
+	}
+}
+
+// The Job builder names the phase of a backup that is not Succeeded, as
+// the hold does: one still running is worth waiting for (#284).
+func TestBuildRestoreJob_NamesTheBackupPhase(t *testing.T) {
+	for _, tc := range []struct {
+		phase v1beta1.BackupPhase
+		want  string
+	}{
+		{phase: v1beta1.BackupPhaseRunning, want: "is not Succeeded (phase Running)"},
+		{phase: "", want: "is not Succeeded (it has no phase yet)"},
+	} {
+		t.Run(string(tc.phase), func(t *testing.T) {
+			fg := fgInPlaceRestore("orders")
+			seed := succeededSeedBackup()
+			seed.Status.Phase = tc.phase
+			r, _ := newReconciler(fg, seed, operatorCredsSecret())
+			_, err := r.buildInPlaceRestoreJob(context.Background(), fg, fg.Spec.Sites[0].Name, restoreCredsSecretName(fg.Name), false, "orders")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("build error = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

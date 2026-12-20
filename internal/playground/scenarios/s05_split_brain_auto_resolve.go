@@ -127,16 +127,45 @@ func clearFailoverHistoryStatus(ctx context.Context, env *runner.Env) error {
 	if err != nil {
 		return err
 	}
-	if err := brcontroller.ClearFailoverState(ctx, env.Kube.Controller, types.NamespacedName{Namespace: env.Namespace, Name: env.FG}); err != nil {
+	nn := types.NamespacedName{Namespace: env.Namespace, Name: env.FG}
+	if err := brcontroller.ClearFailoverState(ctx, env.Kube.Controller, nn); err != nil {
 		return fmt.Errorf("clear out-of-band failover history: %w", err)
 	}
+	// A finished planned switchover (an earlier scenario's) is history too:
+	// the restarted operator re-applies its durable Succeeded record as the
+	// failover record (applyPlannedPromotionLocked), and the split brain is
+	// then resolved as "the returning old primary is fenced" in favour of
+	// that run's target, not by the policy this scenario tests. Clear it as
+	// the playground reset does; a run that has not finished means the
+	// baseline is not quiet, so refuse rather than tear it down.
+	if pf := mfg.Status.PlannedFailover; pf != nil &&
+		pf.Phase != v1beta1.PlannedFailoverPhaseSucceeded && pf.Phase != v1beta1.PlannedFailoverPhaseFailed {
+		return fmt.Errorf("a planned failover is still in phase %s; the scenario needs a group with no running switchover", pf.Phase)
+	}
+	if err := brcontroller.ClearPlannedFailoverAnnotations(ctx, env.Kube.Controller, nn); err != nil {
+		return fmt.Errorf("clear planned-failover annotations: %w", err)
+	}
 	// The failover record is one status field, status.lastFailover
-	// {time, target, promotionGtidExecuted}.
-	if mfg.Status.LastFailover == nil {
+	// {time, target, promotionGtidExecuted}. The fence gate's
+	// status.fenceGate.lastPrimary names the last unique writable pod, which
+	// the restarted operator also takes as the group's history (it resolves
+	// a split brain as "the returning old primary is fenced" from it), so it
+	// goes too: the scenario exercises the policy path, which needs a group
+	// with no history at all.
+	var ops []pgkube.JSONPatchOp
+	if mfg.Status.LastFailover != nil {
+		ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/lastFailover"})
+	}
+	if mfg.Status.PlannedFailover != nil {
+		ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/plannedFailover"})
+	}
+	if fg := mfg.Status.FenceGate; fg != nil && fg.LastPrimary != nil {
+		ops = append(ops, pgkube.JSONPatchOp{Op: "remove", Path: "/status/fenceGate/lastPrimary"})
+	}
+	if len(ops) == 0 {
 		return nil
 	}
-	return env.Kube.PatchMFGStatusNamed(ctx, env.Namespace, env.FG,
-		[]pgkube.JSONPatchOp{{Op: "remove", Path: "/status/lastFailover"}})
+	return env.Kube.PatchMFGStatusNamed(ctx, env.Namespace, env.FG, ops)
 }
 
 func injectForceBothWritable() runner.Step {
@@ -233,7 +262,7 @@ func verifyAutoResolveMetric() runner.Step {
 			if err != nil {
 				return err
 			}
-			waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			waitCtx, cancel := context.WithTimeout(ctx, splitBrainResolveBound(mfg))
 			defer cancel()
 			return env.Wait.UntilMetric(waitCtx, env.Metrics,
 				fmt.Sprintf("bloodraven_split_brain_auto_resolve_total{prefer_site=%q} increments from %g", prefer, before),
@@ -257,7 +286,11 @@ func verifyAutoResolveLog() runner.Step {
 			if err != nil {
 				return err
 			}
-			waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+			if err != nil {
+				return err
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, splitBrainResolveBound(mfg))
 			defer cancel()
 			_, err = env.Wait.UntilLog(waitCtx, tail, env.StartTime,
 				`"split-brain auto-resolve" log msg`,
@@ -279,4 +312,16 @@ func writableSitesExcept(mfg *v1beta1.MysqlFailoverGroup, prefer string) []strin
 		}
 	}
 	return out
+}
+
+// splitBrainResolveBound is how long the verify steps wait for the
+// resolution to be recorded. The scenario restarts the operator just
+// before it creates the split brain, so the operator is cold: the loser is
+// fenced at once (one writer remains), but recording the policy's winner
+// goes through the emergency fence gate, which proves nothing about pods
+// of the loser's site it never heard until a witness sidecar vouches for
+// them (plans/final.md §7, the cold window). That is the documented cold
+// bound, not a widened budget; with a warm operator it takes one poll.
+func splitBrainResolveBound(mfg *v1beta1.MysqlFailoverGroup) time.Duration {
+	return coldFailoverBound(fenceGateTiming(mfg))
 }

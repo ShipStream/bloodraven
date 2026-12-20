@@ -628,7 +628,7 @@ func TestEmitFailoverEvents_FailoverExecuted(t *testing.T) {
 		LastFailoverTarget: "dc2",
 	}
 
-	runner.emitFailoverEvents(fg, existing, snap)
+	runner.emitFailoverEvents(fg, existing, snap, nil)
 	events := drainRunnerEvents(rec)
 
 	if len(events) != 1 {
@@ -654,7 +654,7 @@ func TestEmitFailoverEvents_NoEventOnSameTarget(t *testing.T) {
 		LastFailoverTarget: "dc2",
 	}
 
-	runner.emitFailoverEvents(fg, existing, snap)
+	runner.emitFailoverEvents(fg, existing, snap, nil)
 	events := drainRunnerEvents(rec)
 
 	if len(events) != 0 {
@@ -683,7 +683,7 @@ func TestEmitFailoverEvents_DataLossDetected(t *testing.T) {
 		DivergentTxnCount: 5,
 	}
 
-	runner.emitFailoverEvents(fg, existing, snap)
+	runner.emitFailoverEvents(fg, existing, snap, nil)
 	events := drainRunnerEvents(rec)
 
 	if len(events) != 1 {
@@ -718,7 +718,7 @@ func TestEmitFailoverEvents_NoDataLossEventWhenAlreadyBlocked(t *testing.T) {
 		DivergentTxnCount: 5,
 	}
 
-	runner.emitFailoverEvents(fg, existing, snap)
+	runner.emitFailoverEvents(fg, existing, snap, nil)
 	events := drainRunnerEvents(rec)
 
 	if len(events) != 0 {
@@ -763,7 +763,7 @@ func TestEmitFailoverEvents_DataLossEventWhenDivergenceGrows(t *testing.T) {
 				DivergentTxnCount: 999,
 			}
 
-			runner.emitFailoverEvents(newTestFG(), existing, snap)
+			runner.emitFailoverEvents(newTestFG(), existing, snap, nil)
 			events := drainRunnerEvents(rec)
 
 			if len(tt.want) == 0 {
@@ -802,7 +802,7 @@ func TestEmitFailoverEvents_OldPrimaryRecovered(t *testing.T) {
 		},
 	}
 
-	runner.emitFailoverEvents(fg, existing, snap)
+	runner.emitFailoverEvents(fg, existing, snap, nil)
 	events := drainRunnerEvents(rec)
 
 	if len(events) != 1 {
@@ -1038,7 +1038,7 @@ func TestEmitFailoverEvents_NilRecorder(t *testing.T) {
 	snap := TopologySnapshot{LastFailoverTarget: "dc2"}
 
 	// Must not panic.
-	runner.emitFailoverEvents(fg, existing, snap)
+	runner.emitFailoverEvents(fg, existing, snap, nil)
 }
 
 func TestUpdateCRStatus_EmitsFailoverEvent(t *testing.T) {

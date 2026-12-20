@@ -56,6 +56,10 @@ func TestCommandsAcceptTrailingFlags(t *testing.T) {
 		{"reclone", "orders", "iad", "-n", "orders", "--cold", "--kubeconfig", kc},
 		{"backup", "orders", "--profile", "nightly", "-n", "orders", "--kubeconfig", kc},
 		{"verify-backup", "orders", "--profile", "nightly", "-n", "orders", "--kubeconfig", kc},
+		{"verify-backup", "orders", "--profile", "nightly", "--backup", "b", "--no-point-in-time", "--kubeconfig", kc},
+		{"backup", "orders", "--profile", "nightly", "--keep", "--kubeconfig", kc},
+		{"keep-backup", "orders-nightly-abcde", "-n", "orders", "--kubeconfig", kc},
+		{"keep-backup", "orders-nightly-abcde", "--release", "--yes", "--kubeconfig", kc},
 		{"status", "orders", "-n", "orders", "--kubeconfig", kc},
 		{"migrate-storage", "--kubeconfig", kc},
 		{"migrate-storage", "--dry-run", "--kubeconfig", kc},
@@ -79,5 +83,21 @@ func TestMigrateStorageTakesNoArguments(t *testing.T) {
 	err = run([]string{"migrate-storage", "orders", "--kubeconfig", filepath.Join(t.TempDir(), "missing-kubeconfig")}, devnull, devnull)
 	if err == nil || !strings.Contains(err.Error(), "takes no arguments") {
 		t.Fatalf("run = %v, want the argument refused", err)
+	}
+}
+
+// -n cannot narrow migrate-storage, which writes in every namespace: it is
+// refused before anything is read rather than ignored.
+func TestMigrateStorageRefusesANamespace(t *testing.T) {
+	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devnull.Close()
+	for _, flag := range []string{"-n", "--namespace"} {
+		err = run([]string{"migrate-storage", flag, "orders", "--kubeconfig", filepath.Join(t.TempDir(), "missing-kubeconfig")}, devnull, devnull)
+		if err == nil || !strings.Contains(err.Error(), "cannot be narrowed") {
+			t.Fatalf("run with %s = %v, want the namespace refused", flag, err)
+		}
 	}
 }

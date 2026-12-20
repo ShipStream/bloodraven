@@ -50,10 +50,10 @@ call site, and none of them consults `tm.failoverCooldown`.
 | DNS reconcile | The `DNSEndpoint` is re-applied every poll regardless |
 
 Then the sharp edge. The **ordered-update handoff promotion is not cooldown-gated at all** — grep
-`updater.go` for `cooldown` and you get nothing. Yet its completion callback calls `recordFailover`
-and increments `bloodraven_failovers_total`. So during a rolling spec change your failover counter
-can move, your dashboards can page, and the cooldown was never consulted, never logged, never
-relevant. If you alert on that counter, alert on the ordered-update log lines too.
+`updater.go` for `cooldown` and you get nothing. Yet its completion callback calls `recordPromotion`,
+the handoff's form of `recordFailover`, and increments `bloodraven_failovers_total`. So during a
+rolling spec change your failover counter can move, your dashboards can page, and the cooldown was
+never consulted, never logged, never relevant. If you alert on that counter, alert on the ordered-update log lines too.
 
 ## The history, written twice
 
@@ -125,12 +125,13 @@ GTID-complete, restoring its writability cannot lose a transaction or create a s
 
 A group that has never failed over has no `lastFailover.target`, so the operator falls back to
 `lastActiveSite`: the last site it saw as the group's unique writable primary, restored from
-`status.activeSite` after an operator restart. How far it trusts that site depends on how it got
-there. A site the operator made primary itself — a fresh-deploy seed — is re-asserted from any
-fence, exactly like a failover target. A site it only *observed* as primary is lifted only from the
-`read_only=ON` every `mysqld` boots with (`super_read_only` still OFF), which is what a primary
-whose MySQL container restarted looks like. It is never lifted from a fence: without history of its
-own, a self-fenced primary still waits for a human.
+`status.activeSite` after an operator restart. `NoPrimary` blanks `status.activeSite`, so the
+operator also keeps `status.fenceGate.lastPrimary`, the last *pod* it saw as the unique writable
+primary, which nothing but a new primary replaces. Either one is re-asserted from any fence, the
+`read_only=ON` every restarted `mysqld` boots with included, exactly like a failover target. That
+is what heals a primary whose own sidecar fenced it during an operator outage that no peer could
+report (its only peer's sidecar was down): the operator re-asserts it when it returns, instead of
+waiting for a human.
 
 Every one of these must hold:
 
@@ -143,6 +144,10 @@ Every one of these must hold:
 - The target is `ReadOnly` **and** promotable (`role: PrimaryCandidate`).
 - The target's `GTID_EXECUTED` contains the recorded promotion GTID set **and** every peer's
   `GTID_EXECUTED`.
+- The pod about to be made writable is the site's only possible writer: every other pod of the
+  site the operator heard from recently has proven its fence, and it is the recorded last primary's
+  pod (`podCheck=samePod`) or no pod the operator never heard can still hold a lease
+  (`podCheck=ghostFree`).
 
 Fail the GTID parse and the operator does not fall through — it **refuses**:
 
@@ -160,7 +165,8 @@ On success, verbatim, at `WARN`:
 re-asserting fenced promoted primary: no site is writable and the last failover target is GTID-complete; restoring writability
 ```
 
-with fields `site` and `authority` (`lastFailoverTarget` or `lastActiveSite`), followed by
+with fields `site`, `authority` (`lastFailoverTarget`, `lastActiveSite` or `lastPrimary`), `pod` and
+`podCheck`, followed by
 `bloodraven_primary_reassert_total{site}`. A steadily climbing counter
 means something keeps fencing your primary — look at sidecar connectivity, not at the operator.
 

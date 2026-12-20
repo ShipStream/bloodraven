@@ -5,8 +5,9 @@
 //
 // The plugin only writes the resources the operator already reads
 // (annotations on MysqlFailoverGroup, MysqlBackup, and
-// MysqlBackupVerification CRs). It never talks to MySQL directly,
-// which keeps the day-2 surface area honest and lets RBAC for the
+// MysqlBackupVerification CRs, MysqlBackup and MysqlBackupVerification
+// CRs it creates, and a MysqlBackup's spec.retentionPolicy). It never
+// talks to MySQL directly, which keeps the day-2 surface area honest and lets RBAC for the
 // plugin be exactly what an admin already has on the failover-group
 // API.
 //
@@ -35,7 +36,9 @@ Commands:
   reclone        Trigger a re-clone of a divergent site via annotation
   ack-planned-failover-hold
                  Acknowledge a planned-failover automation hold via annotation
+  seal-binlog    Request a PITR binlog seal or read its JSON receipt
   backup         Create an on-demand MysqlBackup CR for a profile
+  keep-backup    Exempt a MysqlBackup from its profile's retention (--release undoes it)
   verify-backup  Create an on-demand MysqlBackupVerification CR
   migrate-storage
                  Rewrite every object at the CRDs' storage version after an upgrade
@@ -88,8 +91,12 @@ func run(args []string, stdout, stderr *os.File) error {
 		return runReclone(args[1:], stdout, stderr)
 	case "ack-planned-failover-hold":
 		return runAckPlannedFailoverHold(args[1:], stdout, stderr)
+	case "seal-binlog":
+		return runSealBinlog(args[1:], stdout, stderr)
 	case "backup":
 		return runBackup(args[1:], stdout, stderr)
+	case "keep-backup":
+		return runKeepBackup(args[1:], stdout, stderr)
 	case "verify-backup":
 		return runVerifyBackup(args[1:], stdout, stderr)
 	case "migrate-storage":

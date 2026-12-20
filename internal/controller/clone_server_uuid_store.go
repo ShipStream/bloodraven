@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -38,12 +39,27 @@ func (r *TopologyManagerRunner) cloneIdentityStore(nn types.NamespacedName) Clon
 // parseCloneIdentities decodes CloneServerUUIDAnnotation. A value that
 // does not decode (edited by hand) is reported and read as empty: the
 // records it held are lost, and the next clone writes a valid one.
-func (s *groupCloneIdentityStore) parseCloneIdentities(raw string) map[string]CloneIdentity {
-	out := map[string]CloneIdentity{}
+// decodeCloneIdentities decodes CloneServerUUIDAnnotation: "" is no
+// records; anything but a JSON object of records (null, an array, a
+// string, malformed JSON) is an error, so a reader that must fail closed
+// can tell a malformed annotation from an empty one.
+func decodeCloneIdentities(raw string) (map[string]CloneIdentity, error) {
 	if raw == "" {
-		return out
+		return map[string]CloneIdentity{}, nil
 	}
+	var out map[string]CloneIdentity
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, errors.New("not a JSON object")
+	}
+	return out, nil
+}
+
+func (s *groupCloneIdentityStore) parseCloneIdentities(raw string) map[string]CloneIdentity {
+	out, err := decodeCloneIdentities(raw)
+	if err != nil {
 		if s.logger != nil {
 			s.logger.Warn("ignoring an undecodable clone server_uuid record", "fg", s.nn,
 				"annotation", v1beta1.CloneServerUUIDAnnotation, "error", err)

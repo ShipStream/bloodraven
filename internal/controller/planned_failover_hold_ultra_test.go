@@ -71,7 +71,7 @@ func TestUltraK001_ConditionOnlyHoldInstalledAndReleasedWithTheCondition(t *test
 		t.Fatal("the run-less hold outlived its condition: automation stays held with nothing to acknowledge")
 	}
 	notes := f.reg.slot.ReleaseNotes()
-	if len(notes) == 0 || notes[len(notes)-1] != (ClaimReleaseNote{RunID: "", Why: ReleaseOrphanHold}) {
+	if len(notes) == 0 || notes[len(notes)-1] != (ClaimReleaseNote{RunID: "", Why: ReleaseOrphanHold, Caller: ClaimReleaseCallerEngine}) {
 		t.Fatalf("release notes = %+v, want the last one {\"\", orphanHold}", notes)
 	}
 }

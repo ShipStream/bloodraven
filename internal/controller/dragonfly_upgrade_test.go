@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -122,6 +123,13 @@ func bothSites(image string) map[string]string { return map[string]string{"dc1":
 func TestDragonflySnapshotUpgrade_SpecDriftStartsRun(t *testing.T) {
 	ctx := context.Background()
 	fg := fgWithDragonflySnapshotUpgrade()
+	// The status copy of the failover record is #3; the annotation copy
+	// holds #5 for an event it no longer names. The run records the
+	// higher: every later failover is numbered above it.
+	at := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	fg.Status.SetLastFailover(&at, "dc1", "")
+	fg.Status.SetLastFailoverSequence(3)
+	fg.Annotations = map[string]string{v1beta1.FailoverSequenceAnnotation: "5 2020-01-01T00:00:00Z dc2"}
 	r, c := newReconciler(fg)
 	// The active site runs another image than the replica: the source is
 	// the active site's live image, never spec.
@@ -150,6 +158,9 @@ func TestDragonflySnapshotUpgrade_SpecDriftStartsRun(t *testing.T) {
 	}
 	if up.SnapshotDir != "s3://tenant-dragonfly/orders/prod" || up.ActiveSite != "dc1" {
 		t.Fatalf("snapshotDir=%q activeSite=%q", up.SnapshotDir, up.ActiveSite)
+	}
+	if up.FailoverSequence == nil || *up.FailoverSequence != 5 {
+		t.Fatalf("failoverSequence = %v, want 5", up.FailoverSequence)
 	}
 }
 

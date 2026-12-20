@@ -98,7 +98,7 @@ losing the ability to write while a cross-site link misbehaves is the worse outc
 Nothing has changed since you stood `playground` up. This is the shape, excerpted:
 
 ```yaml
-apiVersion: shipstream.io/v1alpha1
+apiVersion: shipstream.io/v1beta1
 kind: MysqlFailoverGroup
 metadata:
   name: playground
@@ -134,7 +134,8 @@ snapshotted, and the target promoted only once its own executed set covers that 
 And when transactions really are lost you get a number, not a shrug: the operator computes
 the set difference, publishes the count, and records the set in `status.sites[].divergentGtid`.
 
-All of it is exercised by 51 registered chaos scenarios against real clusters.
+All of it is exercised by close to eighty registered chaos scenarios against real clusters, and
+the count only grows.
 
 ## Where this leaves you
 
