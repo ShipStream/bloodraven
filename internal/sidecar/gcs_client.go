@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"hash/crc32"
+	"html"
 	"io"
 	"math/rand/v2"
 	"mime/multipart"
@@ -235,8 +236,11 @@ func readGCSError(resp *http.Response) *gcsAPIError {
 	if json.Unmarshal(body, &parsed) == nil && parsed.Error.Message != "" {
 		msg = parsed.Error.Message
 	}
+	// GCS HTML-escapes its messages ("Permission &#39;storage.objects.get&#39;
+	// denied"); logs and conditions show them as text.
+	msg = html.UnescapeString(msg)
 	if len(msg) > 512 {
-		msg = msg[:512]
+		msg = strings.ToValidUTF8(msg[:512], "")
 	}
 	return &gcsAPIError{status: resp.StatusCode, message: msg}
 }
