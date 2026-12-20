@@ -199,7 +199,7 @@ Sections 4, 5 and 10 keep their symptoms, probes, hard stops and actions here. T
   kubectl get mysqlfailovergroup <group-name> -n <namespace> \
     -o jsonpath='{.status.conditions[?(@.type=="S3CredentialsReady")]}'
   ```
-  `S3CredentialsReady=False` means an S3 `credentialsSecretName` lacks `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY`; Jobs fail instead of using ambient credentials. Fix the Secret before re-running anything. The `spec.initFromBackup.source.s3` Secret is checked only until `status.restore.phase` is `Succeeded`. `GCSCredentialsReady=False` is the same for a GCS profile's or `gcs` source's `credentialsSecretName` without a non-empty `credentials.json`.
+  `S3CredentialsReady=False` means an S3 `credentialsSecretName` lacks `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY`; Jobs fail instead of using ambient credentials. Fix the Secret before re-running anything. The `spec.initFromBackup.source.s3` Secret is checked only until `status.restore.phase` is `Succeeded`. `GCSCredentialsReady=False` is the same for a GCS profile's or `gcs` source's `credentialsSecretName` whose `credentials.json` is missing, empty or not a service account key.
 - **Action**: Trigger on-demand backup or verification:
   ```bash
   kubectl bloodraven backup <group-name> -n <namespace>

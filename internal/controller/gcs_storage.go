@@ -14,6 +14,7 @@ import (
 	k8sretry "k8s.io/client-go/util/retry"
 
 	"github.com/shipstream/bloodraven/api/v1beta1"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
 // Google Cloud Storage access for the operator's Jobs and the PITR
@@ -224,8 +225,9 @@ func gcsCredentialRefs(fg *v1beta1.MysqlFailoverGroup) []s3CredentialRef {
 	return refs
 }
 
-// gcsCredentialProblems checks each referenced Secret for a non-empty
-// credentials.json and returns one message per Secret a Job would reject.
+// gcsCredentialProblems checks each referenced Secret's credentials.json
+// with the check every Job step and archiver applies (a service account
+// key) and returns one message per Secret they would reject.
 func (r *MysqlFailoverGroupReconciler) gcsCredentialProblems(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) ([]string, error) {
 	var problems []string
 	for _, ref := range gcsCredentialRefs(fg) {
@@ -238,8 +240,13 @@ func (r *MysqlFailoverGroupReconciler) gcsCredentialProblems(ctx context.Context
 		if err != nil {
 			return nil, fmt.Errorf("get GCS credentials secret %s: %w", ref.secret, err)
 		}
-		if strings.TrimSpace(string(s.Data[gcsCredentialsSecretKey])) == "" {
+		key := s.Data[gcsCredentialsSecretKey]
+		if strings.TrimSpace(string(key)) == "" {
 			problems = append(problems, fmt.Sprintf("%s: Secret %q has no non-empty %s", ref.field, ref.secret, gcsCredentialsSecretKey))
+			continue
+		}
+		if err := sidecar.CheckGCSServiceAccountKey(key); err != nil {
+			problems = append(problems, fmt.Sprintf("%s: Secret %q: %s is not a service account key: %v", ref.field, ref.secret, gcsCredentialsSecretKey, err))
 		}
 	}
 	sort.Strings(problems)
@@ -260,7 +267,7 @@ func (r *MysqlFailoverGroupReconciler) reconcileGCSCredentialsCondition(ctx cont
 			Type:               v1beta1.ConditionGCSCredentialsReady,
 			Status:             metav1.ConditionTrue,
 			Reason:             v1beta1.ReasonCredentialsComplete,
-			Message:            "every GCS credentialsSecretName has " + gcsCredentialsSecretKey,
+			Message:            "every GCS credentialsSecretName has a service account key in " + gcsCredentialsSecretKey,
 			ObservedGeneration: fg.Generation,
 			LastTransitionTime: metav1.Now(),
 		}

@@ -1165,7 +1165,9 @@ const (
 	// bootstrap restore succeeds; after that it can be deleted.
 	EventS3CredentialsIncomplete = "S3CredentialsIncomplete"
 	// A `credentialsSecretName` a GCS backup profile names is missing, or
-	// lacks a non-empty `credentials.json`; the message names each Secret.
+	// its `credentials.json` is empty or not a service account key (a
+	// user's credentials or an external account configuration are refused);
+	// the message names each Secret.
 	// `GCSCredentialsReady` is `False`, and that profile's backup, restore,
 	// verification and cleanup Jobs fail (and its PITR archiver, when it
 	// holds the archive, stops archiving) because a Secret is never
