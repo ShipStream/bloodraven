@@ -570,7 +570,7 @@ func TestObjectStoreCredentialsConditions(t *testing.T) {
 		}
 		return s
 	}
-	r, c := newReconciler(fg, secret("gcs-key", map[string]string{"credentials.json": "{}"}),
+	r, c := newReconciler(fg, secret("gcs-key", map[string]string{"credentials.json": string(testServiceAccountKey(t))}),
 		secret("az-both", map[string]string{"AZURE_STORAGE_KEY": "k", "AZURE_STORAGE_SAS_TOKEN": "s"}),
 		secret("az-ok", map[string]string{"AZURE_STORAGE_SAS_TOKEN": "s"}))
 	if err := r.reconcileObjectStoreCredentialsConditions(ctx, fg); err != nil {
@@ -594,5 +594,131 @@ func TestObjectStoreCredentialsConditions(t *testing.T) {
 	}
 	if az == nil || az.Status != metav1.ConditionFalse || !strings.Contains(az.Message, "az-both") || strings.Contains(az.Message, "az-ok") {
 		t.Errorf("AzureBlobCredentialsReady = %+v, want False naming only az-both", az)
+	}
+}
+
+// archiveIdentityCases pairs the identity of a GCS dump's profile with
+// that of an archive (GCS or Azure Blob) a point-in-time replay reads: the
+// pod must run as the one workload identity ServiceAccount either needs,
+// and a pod both need under different ServiceAccounts is refused (one pod
+// runs as one ServiceAccount). A key on either side needs no ServiceAccount.
+var archiveIdentityCases = []struct {
+	name                   string
+	dumpSA, dumpKey        string
+	archiveSA, archiveKey  string
+	wantSA, wantErrContain string
+}{
+	{name: "key dump, workload identity archive", dumpKey: "gcs-key", archiveSA: "mysql-archiver", wantSA: "mysql-archiver"},
+	{name: "workload identity dump, key archive", dumpSA: "mysql-backup", archiveKey: "archive-key", wantSA: "mysql-backup"},
+	{name: "same ServiceAccount", dumpSA: "mysql-backup", archiveSA: "mysql-backup", wantSA: "mysql-backup"},
+	{name: "different ServiceAccounts", dumpSA: "mysql-backup", archiveSA: "mysql-archiver", wantErrContain: "one pod runs as one ServiceAccount"},
+	{name: "named dump ServiceAccount, default archive ServiceAccount", dumpSA: "mysql-backup", wantErrContain: "the namespace's default"},
+}
+
+// archiveStores are the native stores an archive profile can use, with
+// pitr-download's credentials env.
+var archiveStores = []struct {
+	name     string
+	profile  func(name, serviceAccount, secret string) v1beta1.BackupProfile
+	credsEnv string
+	azure    bool
+}{
+	{"GCS", gcsProfile, "BLOODRAVEN_PITR_GCS_CREDS_DIR", false},
+	{"AzureBlob", azureProfile, "BLOODRAVEN_PITR_AZURE_CREDS_DIR", true},
+}
+
+// addArchiveProfile adds a "source-archive" profile of the store under its
+// own prefix and binds every archive, as a verified read binding leaves it.
+func addArchiveProfile(fg *v1beta1.MysqlFailoverGroup, profile func(string, string, string) v1beta1.BackupProfile, serviceAccount, secret string) string {
+	p := profile("source-archive", serviceAccount, secret)
+	if p.Storage.GCS != nil {
+		p.Storage.GCS.Prefix = "/source-group/"
+	} else {
+		p.Storage.AzureBlob.Prefix = "source-group"
+	}
+	fg.Spec.Backup.Profiles = append(fg.Spec.Backup.Profiles, p)
+	fg.Status.PITRArchiveBindings = nil
+	bindAllTestPITRArchives(fg)
+	return p.Name
+}
+
+func requireArchiveIdentity(t *testing.T, tmpl corev1.PodTemplateSpec, wantSA, archiveKey, credsEnv string, azureWorkloadIdentity bool) {
+	t.Helper()
+	if tmpl.Spec.ServiceAccountName != wantSA {
+		t.Errorf("pod runs as %q, want %q", tmpl.Spec.ServiceAccountName, wantSA)
+	}
+	if got := tmpl.Labels[azureWorkloadIdentityLabel] == "true"; got != azureWorkloadIdentity {
+		t.Errorf("Azure workload identity label = %v, want %v", got, azureWorkloadIdentity)
+	}
+	dl := containerNamed(tmpl.Spec, restorePITRInitContainerName)
+	if dl == nil {
+		t.Fatal("no pitr-download init container")
+	}
+	_, keyed := envMap(dl.Env)[credsEnv]
+	if keyed != (archiveKey != "") {
+		t.Errorf("pitr-download reads the archive with a key = %v, want %v", keyed, archiveKey != "")
+	}
+}
+
+// The archive's identity reaches the restore pod: a point-in-time restore
+// of a GCS dump from a GCS or Azure Blob archive runs as the
+// ServiceAccount the archive needs, and refuses two different ones.
+func TestRestoreJob_PITRArchiveIdentity(t *testing.T) {
+	SetOperatorImageDefaults("bloodraven:test", "bloodraven")
+	defer SetOperatorImageDefaults("", "")
+	for _, store := range archiveStores {
+		for _, tc := range archiveIdentityCases {
+			t.Run(store.name+"/"+tc.name, func(t *testing.T) {
+				fg := fgInitFromMysqlBackup()
+				fg.Spec.Backup.Profiles = append(fg.Spec.Backup.Profiles, gcsProfile("nightly-gcs", tc.dumpSA, tc.dumpKey))
+				fg.Spec.InitFromBackup.PointInTime = &v1beta1.PointInTimeSpec{
+					StopTime: stopAt("2026-04-15T09:30:00Z"), ArchiveProfileName: addArchiveProfile(fg, store.profile, tc.archiveSA, tc.archiveKey),
+				}
+				r, _ := newReconciler(fg, recordedGCSSeed("nightly-gcs"))
+				job, err := r.buildRestoreJob(context.Background(), fg, fg.Spec.Sites[0].Name, "creds")
+				if tc.wantErrContain != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantErrContain) {
+						t.Fatalf("err = %v, want a refusal containing %q", err, tc.wantErrContain)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireArchiveIdentity(t, job.Spec.Template, tc.wantSA, tc.archiveKey, store.credsEnv, store.azure && tc.archiveKey == "")
+			})
+		}
+	}
+}
+
+// The same through the verification builder, which shares the PITR
+// fragments.
+func TestVerificationJob_PITRArchiveIdentity(t *testing.T) {
+	SetOperatorImageDefaults("bloodraven:test", "bloodraven")
+	defer SetOperatorImageDefaults("", "")
+	for _, store := range archiveStores {
+		for _, tc := range archiveIdentityCases {
+			t.Run(store.name+"/"+tc.name, func(t *testing.T) {
+				p := gcsProfile("nightly-gcs", tc.dumpSA, tc.dumpKey)
+				fg := verifyFG()
+				fg.Spec.Backup.Profiles = append(fg.Spec.Backup.Profiles, p)
+				v := verifyCR("verify", fg.Name, "nightly-gcs")
+				v.Spec.PointInTime = &v1beta1.PointInTimeVerificationSpec{
+					Mode: v1beta1.PointInTimeModeLatest, ArchiveProfileName: addArchiveProfile(fg, store.profile, tc.archiveSA, tc.archiveKey),
+				}
+				job, err := buildVerificationJob(verificationJobInputs{FailoverGroup: fg, Profile: p, Backup: recordedGCSSeed("nightly-gcs"),
+					Verification: v, CredsSecretName: "creds", ScriptsConfigMapName: "scripts"})
+				if tc.wantErrContain != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantErrContain) {
+						t.Fatalf("err = %v, want a refusal containing %q", err, tc.wantErrContain)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireArchiveIdentity(t, job.Spec.Template, tc.wantSA, tc.archiveKey, store.credsEnv, store.azure && tc.archiveKey == "")
+			})
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"hash/crc32"
+	"html"
 	"io"
 	"math/rand/v2"
 	"mime/multipart"
@@ -95,6 +96,27 @@ func gcsServiceRoot(endpoint string) (string, error) {
 	return u.Scheme + "://" + u.Host + strings.TrimSuffix(u.Path, "/"), nil
 }
 
+// gcsServiceAccountCredentials parses a credentials Secret's key. Only a
+// service account key is accepted: a credentials file of another type (an
+// external account configuration) can make the client run a command or
+// fetch a URL the file names, and a user's credentials (authorized_user)
+// are not the identity a profile names.
+func gcsServiceAccountCredentials(ctx context.Context, key []byte) (*google.Credentials, error) {
+	if len(bytes.TrimSpace(key)) == 0 {
+		return nil, errors.New("empty")
+	}
+	return google.CredentialsFromJSONWithTypeAndParams(ctx, key, google.ServiceAccount, google.CredentialsParams{Scopes: []string{gcsScope}})
+}
+
+// CheckGCSServiceAccountKey reports why a GCS credentials Secret's
+// credentials.json would be refused by every Job step and archiver that
+// reads it (nil when it is a service account key they accept). It makes no
+// request.
+func CheckGCSServiceAccountKey(key []byte) error {
+	_, err := gcsServiceAccountCredentials(context.Background(), key)
+	return err
+}
+
 func newGCSClient(ctx context.Context, cfg *PITRGCSConfig) (*gcsClient, error) {
 	if cfg.Bucket == "" {
 		return nil, fmt.Errorf("gcs archive store: empty bucket")
@@ -123,13 +145,7 @@ func newGCSClient(ctx context.Context, cfg *PITRGCSConfig) (*gcsClient, error) {
 		if err != nil {
 			return nil, fmt.Errorf("gcs credentials: read %s: %w", file, err)
 		}
-		if len(bytes.TrimSpace(key)) == 0 {
-			return nil, fmt.Errorf("gcs credentials: %s is empty", file)
-		}
-		// Only a service account key is accepted: a credentials file of
-		// another type (an external account configuration) can make the
-		// client run a command or fetch a URL the file names.
-		creds, err := google.CredentialsFromJSONWithTypeAndParams(ctx, key, google.ServiceAccount, google.CredentialsParams{Scopes: []string{gcsScope}})
+		creds, err := gcsServiceAccountCredentials(ctx, key)
 		if err != nil {
 			return nil, fmt.Errorf("gcs credentials: %s: %w", file, err)
 		}
@@ -220,8 +236,11 @@ func readGCSError(resp *http.Response) *gcsAPIError {
 	if json.Unmarshal(body, &parsed) == nil && parsed.Error.Message != "" {
 		msg = parsed.Error.Message
 	}
+	// GCS HTML-escapes its messages ("Permission &#39;storage.objects.get&#39;
+	// denied"); logs and conditions show them as text.
+	msg = html.UnescapeString(msg)
 	if len(msg) > 512 {
-		msg = msg[:512]
+		msg = strings.ToValidUTF8(msg[:512], "")
 	}
 	return &gcsAPIError{status: resp.StatusCode, message: msg}
 }

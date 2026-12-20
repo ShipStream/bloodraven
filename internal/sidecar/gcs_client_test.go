@@ -20,6 +20,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // scriptedGCS is an in-memory GCS JSON API with fault injection, for the
@@ -529,5 +530,25 @@ func TestGCSEscape(t *testing.T) {
 		if got := gcsEscape(in); got != want {
 			t.Errorf("gcsEscape(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// GCS HTML-escapes its error messages; the error reads as text, and a
+// long message is cut without splitting a UTF-8 character.
+func TestReadGCSErrorUnescapesTheMessage(t *testing.T) {
+	answer := func(body string) *http.Response {
+		return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(body))}
+	}
+	err := readGCSError(answer(`{"error":{"code":403,"message":"br@p.iam.gserviceaccount.com does not have storage.objects.get access to the Google Cloud Storage object. Permission &#39;storage.objects.get&#39; denied on resource (or it may not exist)."}}`))
+	if want := "HTTP 403: br@p.iam.gserviceaccount.com does not have storage.objects.get access to the Google Cloud Storage object. Permission 'storage.objects.get' denied on resource (or it may not exist)."; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	err = readGCSError(answer(`<Error><Message>Access &amp; denied</Message></Error>`))
+	if !strings.Contains(err.Error(), "Access & denied") {
+		t.Errorf("a non-JSON body = %q, want it unescaped", err.Error())
+	}
+	long := strings.Repeat("a", 511) + "é" + strings.Repeat("b", 100)
+	if msg := readGCSError(answer(long)).message; !utf8.ValidString(msg) || len(msg) > 512 || !strings.HasPrefix(msg, strings.Repeat("a", 511)) {
+		t.Errorf("truncated message %q (%d bytes) is not the valid UTF-8 prefix", msg, len(msg))
 	}
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/backupmeta"
+	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
 // Native object store access (Google Cloud Storage and Azure Blob Storage)
@@ -407,6 +408,12 @@ func objectCredentialProblem(typ v1beta1.BackupStorageType, s *corev1.Secret) st
 		if !nonEmpty(gcsCredentialsSecretKey) {
 			return "has no non-empty " + gcsCredentialsSecretKey
 		}
+		// The check every Job step and the archiver apply: a service
+		// account key, not a user's credentials or an external account
+		// configuration.
+		if err := sidecar.CheckGCSServiceAccountKey(s.Data[gcsCredentialsSecretKey]); err != nil {
+			return "has a " + gcsCredentialsSecretKey + " that is not a service account key: " + err.Error()
+		}
 	case v1beta1.BackupStorageAzureBlob:
 		key, sas := nonEmpty(azureStorageKeySecretKey), nonEmpty(azureSASTokenSecretKey)
 		switch {
@@ -425,7 +432,7 @@ var objectCredentialConditions = map[v1beta1.BackupStorageType]struct {
 	condition, event, ready string
 }{
 	v1beta1.BackupStorageGCS: {v1beta1.ConditionGCSCredentialsReady, v1beta1.EventGCSCredentialsIncomplete,
-		"every GCS credentialsSecretName has " + gcsCredentialsSecretKey},
+		"every GCS credentialsSecretName has a service account key in " + gcsCredentialsSecretKey},
 	v1beta1.BackupStorageAzureBlob: {v1beta1.ConditionAzureBlobCredentialsReady, v1beta1.EventAzureBlobCredentialsIncomplete,
 		"every Azure Blob credentialsSecretName has exactly one of " + azureStorageKeySecretKey + " and " + azureSASTokenSecretKey},
 }

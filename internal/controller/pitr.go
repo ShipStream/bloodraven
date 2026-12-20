@@ -836,10 +836,11 @@ func buildRestorePITRFragmentsFor(fg *v1beta1.MysqlFailoverGroup, req *pitrRepla
 	}, requestEnv...)
 
 	return restorePITRFragments{
-		MainEnv:       mainEnv,
-		MainMounts:    []corev1.VolumeMount{mainMount},
-		InitContainer: &init,
-		PodVolumes:    volumes,
-		KeySecretName: keySecret,
+		MainEnv:        mainEnv,
+		MainMounts:     []corev1.VolumeMount{mainMount},
+		InitContainer:  &init,
+		PodVolumes:     volumes,
+		KeySecretName:  keySecret,
+		ObjectIdentity: out.ObjectIdentity,
 	}, nil
 }

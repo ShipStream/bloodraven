@@ -116,11 +116,13 @@ const (
 	// restore succeeds: nothing reads it after that.
 	ConditionS3CredentialsReady = "S3CredentialsReady"
 	// ConditionGCSCredentialsReady reports whether every GCS
-	// credentialsSecretName the group references holds a non-empty
-	// credentials.json. A Job or archiver with such a Secret never falls
-	// back to Workload Identity, so a missing key would otherwise surface
-	// only when the next Job fails. Present only while a GCS profile names
-	// a credentials Secret.
+	// credentialsSecretName the group references holds, in
+	// credentials.json, a service account key the Jobs and the archiver
+	// accept (not a user's credentials or an external account
+	// configuration). A Job or archiver with such a Secret never falls back
+	// to Workload Identity, so a missing or wrong key would otherwise
+	// surface only when the next Job fails. Re-evaluated when such a Secret
+	// changes. Present only while a GCS profile names a credentials Secret.
 	ConditionGCSCredentialsReady = "GCSCredentialsReady"
 	// ConditionAzureBlobCredentialsReady is ConditionGCSCredentialsReady
 	// for Azure Blob: every credentialsSecretName holds exactly one of a

@@ -847,8 +847,10 @@ func (r *MysqlFailoverGroupReconciler) SetupWithManager(mgr ctrl.Manager) error 
 }
 
 // secretToFailoverGroup maps a Secret change to the MysqlFailoverGroups that reference it
-// (via spec.credentials.*, spec.tls.secretName or a backup passphrase), triggering
-// reconciliation on credential or cert rotation.
+// (via spec.credentials.*, spec.tls.secretName, a backup passphrase, or an S3, GCS or
+// Azure Blob credentialsSecretName), triggering reconciliation on credential or cert
+// rotation and refreshing S3CredentialsReady, GCSCredentialsReady and
+// AzureBlobCredentialsReady when such a Secret is created, fixed or deleted.
 func (r *MysqlFailoverGroupReconciler) secretToFailoverGroup(ctx context.Context, obj client.Object) []ctrl.Request {
 	var fgList v1beta1.MysqlFailoverGroupList
 	if err := r.List(ctx, &fgList, client.InNamespace(obj.GetNamespace())); err != nil {
@@ -857,23 +859,38 @@ func (r *MysqlFailoverGroupReconciler) secretToFailoverGroup(ctx context.Context
 	}
 	secretName := obj.GetName()
 	var requests []ctrl.Request
-	for _, fg := range fgList.Items {
-		if fg.Spec.TLS != nil && fg.Spec.TLS.SecretName == secretName {
+	for i := range fgList.Items {
+		fg := &fgList.Items[i]
+		if groupReferencesSecret(fg, secretName) {
 			requests = append(requests, ctrl.Request{
 				NamespacedName: types.NamespacedName{Name: fg.Name, Namespace: fg.Namespace},
 			})
-			continue
-		}
-		for _, ref := range fg.Spec.AllReferencedSecretNames() {
-			if ref == secretName {
-				requests = append(requests, ctrl.Request{
-					NamespacedName: types.NamespacedName{Name: fg.Name, Namespace: fg.Namespace},
-				})
-				break
-			}
 		}
 	}
 	return requests
+}
+
+// groupReferencesSecret reports whether fg reads the Secret name: the
+// credential and passphrase Secrets, the TLS Secret, and the storage
+// credentials Secrets its S3CredentialsReady, GCSCredentialsReady and
+// AzureBlobCredentialsReady checks read (the same reference lists, so the
+// watch cannot drift from the checks).
+func groupReferencesSecret(fg *v1beta1.MysqlFailoverGroup, name string) bool {
+	if fg.Spec.TLS != nil && fg.Spec.TLS.SecretName == name {
+		return true
+	}
+	if slices.Contains(fg.Spec.AllReferencedSecretNames(), name) {
+		return true
+	}
+	refs := s3CredentialRefs(fg)
+	refs = append(refs, objectCredentialRefs(fg, v1beta1.BackupStorageGCS)...)
+	refs = append(refs, objectCredentialRefs(fg, v1beta1.BackupStorageAzureBlob)...)
+	for _, ref := range refs {
+		if ref.secret == name {
+			return true
+		}
+	}
+	return false
 }
 
 // mapBackupToGroup enqueues the MysqlFailoverGroup referenced by a
