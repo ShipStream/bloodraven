@@ -383,3 +383,106 @@ func TestRestoreJob_GCSDirectSource(t *testing.T) {
 		t.Error("a direct GCS source at the bucket root was accepted")
 	}
 }
+
+// gcsArchiveIdentityCases pairs the identity of a GCS dump's profile with
+// that of a GCS archive a point-in-time replay reads: the pod must run as
+// the one Workload Identity ServiceAccount either needs, and a pod both
+// need under different ServiceAccounts is refused (one pod runs as one
+// ServiceAccount). A key on either side needs no ServiceAccount.
+var gcsArchiveIdentityCases = []struct {
+	name                   string
+	dumpSA, dumpKey        string
+	archiveSA, archiveKey  string
+	wantSA, wantErrContain string
+}{
+	{name: "key dump, Workload Identity archive", dumpKey: "gcs-key", archiveSA: "mysql-archiver", wantSA: "mysql-archiver"},
+	{name: "Workload Identity dump, key archive", dumpSA: "mysql-backup", archiveKey: "gcs-key", wantSA: "mysql-backup"},
+	{name: "same ServiceAccount", dumpSA: "mysql-backup", archiveSA: "mysql-backup", wantSA: "mysql-backup"},
+	{name: "different ServiceAccounts", dumpSA: "mysql-backup", archiveSA: "mysql-archiver", wantErrContain: "one pod runs as one ServiceAccount"},
+	{name: "named dump ServiceAccount, default archive ServiceAccount", dumpSA: "mysql-backup", wantErrContain: "the namespace's default"},
+}
+
+// addGCSArchiveProfile adds a GCS "source-archive" profile under its own
+// prefix and binds every archive, as a verified read binding leaves it.
+func addGCSArchiveProfile(fg *v1beta1.MysqlFailoverGroup, serviceAccount, secret string) string {
+	p := gcsProfile("source-archive", serviceAccount, secret)
+	p.Storage.GCS.Prefix = "/source-group/"
+	fg.Spec.Backup.Profiles = append(fg.Spec.Backup.Profiles, p)
+	fg.Status.PITRArchiveBindings = nil
+	bindAllTestPITRArchives(fg)
+	return p.Name
+}
+
+func requireGCSArchiveIdentity(t *testing.T, spec corev1.PodSpec, wantSA, archiveKey string) {
+	t.Helper()
+	if spec.ServiceAccountName != wantSA {
+		t.Errorf("pod runs as %q, want %q", spec.ServiceAccountName, wantSA)
+	}
+	dl := containerNamed(spec, restorePITRInitContainerName)
+	if dl == nil {
+		t.Fatal("no pitr-download init container")
+	}
+	_, keyed := envMap(dl.Env)["BLOODRAVEN_PITR_GCS_CREDS_DIR"]
+	if keyed != (archiveKey != "") {
+		t.Errorf("pitr-download reads the archive with a key = %v, want %v", keyed, archiveKey != "")
+	}
+}
+
+// The archive's GCS identity reaches the restore pod: a point-in-time
+// restore of a GCS dump from a GCS archive runs as the ServiceAccount the
+// archive needs, and refuses two different ones.
+func TestRestoreJob_GCSPITRArchiveIdentity(t *testing.T) {
+	SetOperatorImageDefaults("bloodraven:test", "bloodraven")
+	defer SetOperatorImageDefaults("", "")
+	for _, tc := range gcsArchiveIdentityCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fg := fgInitFromMysqlBackup()
+			fg.Spec.Backup.Profiles = append(fg.Spec.Backup.Profiles, gcsProfile("nightly-gcs", tc.dumpSA, tc.dumpKey))
+			fg.Spec.InitFromBackup.PointInTime = &v1beta1.PointInTimeSpec{
+				StopTime: stopAt("2026-04-15T09:30:00Z"), ArchiveProfileName: addGCSArchiveProfile(fg, tc.archiveSA, tc.archiveKey),
+			}
+			r, _ := newReconciler(fg, recordedGCSSeed("nightly-gcs"))
+			job, err := r.buildRestoreJob(context.Background(), fg, fg.Spec.Sites[0].Name, "creds")
+			if tc.wantErrContain != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrContain) {
+					t.Fatalf("err = %v, want a refusal containing %q", err, tc.wantErrContain)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireGCSArchiveIdentity(t, job.Spec.Template.Spec, tc.wantSA, tc.archiveKey)
+		})
+	}
+}
+
+// The same through the verification builder, which shares the PITR
+// fragments.
+func TestVerificationJob_GCSPITRArchiveIdentity(t *testing.T) {
+	SetOperatorImageDefaults("bloodraven:test", "bloodraven")
+	defer SetOperatorImageDefaults("", "")
+	for _, tc := range gcsArchiveIdentityCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := gcsProfile("nightly-gcs", tc.dumpSA, tc.dumpKey)
+			fg := verifyFG()
+			fg.Spec.Backup.Profiles = append(fg.Spec.Backup.Profiles, p)
+			v := verifyCR("verify", fg.Name, "nightly-gcs")
+			v.Spec.PointInTime = &v1beta1.PointInTimeVerificationSpec{
+				Mode: v1beta1.PointInTimeModeLatest, ArchiveProfileName: addGCSArchiveProfile(fg, tc.archiveSA, tc.archiveKey),
+			}
+			job, err := buildVerificationJob(verificationJobInputs{FailoverGroup: fg, Profile: p, Backup: recordedGCSSeed("nightly-gcs"),
+				Verification: v, CredsSecretName: "creds", ScriptsConfigMapName: "scripts"})
+			if tc.wantErrContain != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrContain) {
+					t.Fatalf("err = %v, want a refusal containing %q", err, tc.wantErrContain)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireGCSArchiveIdentity(t, job.Spec.Template.Spec, tc.wantSA, tc.archiveKey)
+		})
+	}
+}

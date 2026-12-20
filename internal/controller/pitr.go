@@ -854,5 +854,6 @@ func buildRestorePITRFragmentsFor(fg *v1beta1.MysqlFailoverGroup, req *pitrRepla
 		InitContainer: &init,
 		PodVolumes:    volumes,
 		KeySecretName: keySecret,
+		GCSIdentity:   out.GCSIdentity,
 	}, nil
 }
