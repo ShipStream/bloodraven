@@ -84,6 +84,12 @@
       "Resource": "*"
     },
     {
+      "Sid": "ServiceLinkedRoleLookup",
+      "Effect": "Allow",
+      "Action": "iam:GetRole",
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/aws-service-role/*"
+    },
+    {
       "Sid": "BackupCredentials",
       "Effect": "Allow",
       "Action": "sts:AssumeRole",

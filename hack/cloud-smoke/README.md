@@ -128,7 +128,11 @@ Once per account:
    on), apply `iam/aws/backup-bucket-lifecycle.json`
    (`aws s3api put-bucket-lifecycle-configuration`), create role
    `bloodraven-cloud-smoke-backup` with trust `iam/aws/backup-role-trust.json`
-   and permissions `iam/aws/backup-policy.json` (replace `BUCKET`).
+   and permissions `iam/aws/backup-policy.json` (replace `BUCKET`). Create
+   it after the roles of step 2: IAM refuses a trust policy that names a role
+   that does not exist (`Invalid principal`), and a newly created role can
+   take a few seconds to be accepted. Without ROSA, drop the
+   `bloodraven-cloud-smoke-rosa` principal from the trust.
 4. ROSA only: enable ROSA in the AWS console, link the Red Hat account,
    then with the ROSA CLI logged in: `rosa create account-roles --hosted-cp
    --mode auto --yes` and `rosa create oidc-config --mode auto --managed
