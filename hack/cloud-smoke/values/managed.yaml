@@ -1,0 +1,23 @@
+# Helm values the smoke test installs the released chart with. Everything
+# else is the chart's default, as a production install starts from.
+
+# Managed Kubernetes (EKS, GKE, AKS, OpenShift with hosted control planes)
+# has no control-plane nodes the cluster can schedule on, so the chart's
+# default nodeSelector (node-role.kubernetes.io/control-plane) would leave
+# the operator Pending. null removes the default; an empty map would not,
+# because Helm merges maps.
+nodeSelector: null
+# On three nodes the operator always shares one with a site. Without this,
+# every switchover or failover evicts it from the old primary's node
+# (the group's db-readonly NoExecute taint) mid-change, and the restarted
+# operator's counters start from zero, which fails the metric checks.
+# The key is <namespace>.db-readonly.bloodraven.shipstream.io/<group> of
+# the group install.sh creates (lib.sh: SMOKE_NAMESPACE, SMOKE_GROUP).
+tolerations:
+  - key: bloodraven-smoke.db-readonly.bloodraven.shipstream.io/smoke
+    operator: Exists
+    effect: NoExecute
+
+# A CI run is not an install: keep it out of the usage report.
+telemetry:
+  enabled: false

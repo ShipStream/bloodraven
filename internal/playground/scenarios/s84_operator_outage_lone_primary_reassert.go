@@ -422,7 +422,7 @@ func s84Outage(ctx context.Context, env *runner.Env) error {
 // s84OperatorBack scales the operator back to 1 and waits until it is
 // Available and its metrics are reachable; it returns when it was.
 func s84OperatorBack(ctx context.Context, env *runner.Env) (time.Time, error) {
-	if err := env.Kube.ScaleDeployment(ctx, env.Namespace, pacedOperatorDeployment, 1); err != nil {
+	if err := env.Kube.ScaleDeployment(ctx, env.OperatorNS(), pacedOperatorDeployment, 1); err != nil {
 		return time.Time{}, fmt.Errorf("scale the operator back to 1: %w", err)
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
@@ -546,7 +546,7 @@ func s84ObserveRestartAfterNoPrimary(ctx context.Context, env *runner.Env, run *
 	if err := s84Outage(ctx, env); err != nil {
 		return err
 	}
-	if err := env.Kube.ScaleDeployment(ctx, env.Namespace, pacedOperatorDeployment, 1); err != nil {
+	if err := env.Kube.ScaleDeployment(ctx, env.OperatorNS(), pacedOperatorDeployment, 1); err != nil {
 		return fmt.Errorf("scale the operator back to 1: %w", err)
 	}
 	kill, err := s84KillAtNoPrimary(ctx, env)
@@ -757,12 +757,12 @@ func s84Cleanup(ctx context.Context, env *runner.Env) error {
 // s84EnsureOperator scales the operator back to 1 if a run left it at 0,
 // and waits until it is Available.
 func s84EnsureOperator(ctx context.Context, env *runner.Env) error {
-	dep, err := env.Kube.GetDeployment(ctx, env.Namespace, pacedOperatorDeployment)
+	dep, err := env.Kube.GetDeployment(ctx, env.OperatorNS(), pacedOperatorDeployment)
 	if err != nil {
 		return fmt.Errorf("read the operator Deployment: %w", err)
 	}
 	if dep.Spec.Replicas != nil && *dep.Spec.Replicas == 0 {
-		if err := env.Kube.ScaleDeployment(ctx, env.Namespace, pacedOperatorDeployment, 1); err != nil {
+		if err := env.Kube.ScaleDeployment(ctx, env.OperatorNS(), pacedOperatorDeployment, 1); err != nil {
 			return fmt.Errorf("scale the operator back to 1: %w", err)
 		}
 	}

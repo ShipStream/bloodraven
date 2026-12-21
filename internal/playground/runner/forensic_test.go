@@ -1,6 +1,11 @@
 package runner
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+)
 
 // TestSanitizeLogFilename guards the contract that forensic tailer logs are
 // written with names accepted by actions/upload-artifact. Tailer component
@@ -36,5 +41,17 @@ func TestSanitizeLogFilename(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestJobPodContainersRunOrder(t *testing.T) {
+	spec := corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: "backup-stamp"}, {Name: "mysqlsh-dump"}},
+		Containers:     []corev1.Container{{Name: "backup-upload"}},
+	}
+	got := jobPodContainers(spec)
+	want := []string{"backup-stamp", "mysqlsh-dump", "backup-upload"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("jobPodContainers = %v, want %v", got, want)
 	}
 }

@@ -157,7 +157,7 @@ func s79Recover(ctx context.Context, env *runner.Env) error {
 	if fg.Status.ActiveSite != primary {
 		return fmt.Errorf("active site changed to %s before loss of replica %s", fg.Status.ActiveSite, replica)
 	}
-	operator, err := env.Kube.FindPodWithLabel(ctx, env.Namespace, pgmetrics.OperatorPodSelector)
+	operator, err := env.Kube.FindPodWithLabel(ctx, env.OperatorNS(), pgmetrics.OperatorPodSelector)
 	if err != nil {
 		return err
 	}
@@ -188,7 +188,7 @@ func s79Recover(ctx context.Context, env *runner.Env) error {
 	if err := s79VerifyClone(ctx, env, group, primary, replica); err != nil {
 		return err
 	}
-	after, err := env.Kube.FindPodWithLabel(ctx, env.Namespace, pgmetrics.OperatorPodSelector)
+	after, err := env.Kube.FindPodWithLabel(ctx, env.OperatorNS(), pgmetrics.OperatorPodSelector)
 	if err != nil {
 		return err
 	}

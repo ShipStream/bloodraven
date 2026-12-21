@@ -51,6 +51,25 @@ const failoverObserveBudget = 90 * time.Second
 // (RFC 3339 with nanoseconds, the runner's clock).
 const faultInjectedAtKey = "faultInjectedAt"
 
+// failoverBudgetKey stashes, as a Go duration, a failover budget other
+// than failoverObserveBudget, counted from faultInjectedAtKey. Scenario 80
+// sets it when its drain also evicted the operator, whose replacement the
+// failover waits for.
+const failoverBudgetKey = "failoverBudget"
+
+// failoverBudget is the stashed failover budget, or failoverObserveBudget.
+func failoverBudget(env *runner.Env) (time.Duration, error) {
+	v := ctxFetch(env, failoverBudgetKey)
+	if v == "" {
+		return failoverObserveBudget, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("stash %s=%q: %w", failoverBudgetKey, v, err)
+	}
+	return d, nil
+}
+
 // s01State is the write load and probe of one run.
 type s01State struct {
 	load  *ackedWriter
@@ -230,7 +249,21 @@ func observeFailover() runner.Step {
 		Name:  "wait for activeSite to flip",
 		Do: func(ctx context.Context, env *runner.Env) error {
 			original := ctxFetch(env, "originalPrimary")
-			waitCtx, cancel := context.WithTimeout(ctx, failoverObserveBudget)
+			deadline := time.Now().Add(failoverObserveBudget)
+			if ctxFetch(env, failoverBudgetKey) != "" {
+				// A budget counted from the fault, which already
+				// covers the time the inject step took.
+				budget, err := failoverBudget(env)
+				if err != nil {
+					return err
+				}
+				faultAt, err := time.Parse(time.RFC3339Nano, ctxFetch(env, faultInjectedAtKey))
+				if err != nil {
+					return fmt.Errorf("the fault's instant was not recorded: %w", err)
+				}
+				deadline = faultAt.Add(budget)
+			}
+			waitCtx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
 			_, err := env.Wait.UntilCR(waitCtx, env.Namespace,
 				fmt.Sprintf("activeSite changes from %s and is observed writable", original),
@@ -357,7 +390,11 @@ func s01MeasureFailover(st *s01State) runner.Step {
 					"site", newPrimary, "acknowledged", rotation.acknowledged(), "timedOut", rotation.TimedOut,
 					"durationMs", rotation.Duration.Milliseconds(), "boundMs", m.RotationBound.Milliseconds())
 			}
-			if err := m.check(failoverObserveBudget); err != nil {
+			budget, err := failoverBudget(env)
+			if err != nil {
+				return err
+			}
+			if err := m.check(budget); err != nil {
 				return err
 			}
 			s01CheckPromotionBinlogFile(ctx, env, newPrimary, rotation)

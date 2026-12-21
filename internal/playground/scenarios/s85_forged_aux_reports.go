@@ -255,11 +255,11 @@ func s85Open(st *s85State) runner.Step {
 		Phase: runner.PhaseInject,
 		Name:  "port-forward the operator's /active-site endpoint",
 		Do: func(ctx context.Context, env *runner.Env) error {
-			op, err := env.Kube.NewestLivePod(ctx, env.Namespace, pgmetrics.OperatorPodSelector)
+			op, err := env.Kube.NewestLivePod(ctx, env.OperatorNS(), pgmetrics.OperatorPodSelector)
 			if err != nil {
 				return fmt.Errorf("find operator pod: %w", err)
 			}
-			pf, err := env.Kube.PortForwardPod(ctx, env.Namespace, op, s85AuxPort)
+			pf, err := env.Kube.PortForwardPod(ctx, env.OperatorNS(), op, s85AuxPort)
 			if err != nil {
 				return fmt.Errorf("port-forward %s:%d: %w", op, s85AuxPort, err)
 			}

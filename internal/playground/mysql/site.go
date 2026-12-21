@@ -42,31 +42,46 @@ func (c *SiteClient) Close() error {
 	return firstErr
 }
 
-// Credentials carries the MySQL credentials we resolved out of the
-// mysql-credentials Secret.
+// Credentials carries the MySQL account the runner connects as.
 type Credentials struct {
 	RootUser     string
 	RootPassword string
 }
 
-// LoadCredentials decodes the playground's mysql-credentials secret.
-// The setup script writes the same secret on every fresh install, so
-// callers can cache the result for the duration of a runner run.
-func LoadCredentials(ctx context.Context, k *pgkube.Client, namespace string) (Credentials, error) {
+// LoadCredentials resolves the account the runner connects as: the
+// group's operator account, from the Secret spec.credentials.operatorSecretName
+// names (keys username and password). Every install has that account and
+// it holds every privilege (the operator's first-boot init grants it ALL
+// WITH GRANT OPTION), so the runner works against a production-shaped
+// install as well as the playground, whose operator Secret is
+// mysql-credentials with username root.
+func LoadCredentials(ctx context.Context, k *pgkube.Client, namespace, fg string) (Credentials, error) {
 	if namespace == "" {
 		namespace = pgkube.PlaygroundNamespace
 	}
-	secret, err := k.Kubernetes.CoreV1().Secrets(namespace).Get(ctx, "mysql-credentials", metav1.GetOptions{})
+	mfg, err := k.GetMFGNamed(ctx, namespace, fg)
 	if err != nil {
-		return Credentials{}, fmt.Errorf("get mysql-credentials: %w", err)
+		return Credentials{}, fmt.Errorf("get the group to find its operator Secret: %w", err)
 	}
-	root, err := decodeKey(secret, "MYSQL_ROOT_PASSWORD")
+	name := mfg.Spec.Credentials.OperatorSecretName
+	if name == "" {
+		return Credentials{}, fmt.Errorf("group %s/%s has no spec.credentials.operatorSecretName", namespace, mfg.Name)
+	}
+	secret, err := k.Kubernetes.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return Credentials{}, fmt.Errorf("get operator Secret %s: %w", name, err)
+	}
+	user, err := decodeKey(secret, "username")
+	if err != nil {
+		return Credentials{}, err
+	}
+	pass, err := decodeKey(secret, "password")
 	if err != nil {
 		return Credentials{}, err
 	}
 	return Credentials{
-		RootUser:     "root",
-		RootPassword: root,
+		RootUser:     user,
+		RootPassword: pass,
 	}, nil
 }
 
@@ -86,7 +101,7 @@ func decodeKey(secret *corev1.Secret, key string) (string, error) {
 		}
 		return strings.TrimSpace(string(raw)), nil
 	}
-	return "", fmt.Errorf("key %s not found in mysql-credentials secret", key)
+	return "", fmt.Errorf("key %s not found in Secret %s", key, secret.Name)
 }
 
 // Open builds a SiteClient for the named site by port-forwarding its
