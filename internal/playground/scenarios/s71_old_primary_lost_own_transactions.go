@@ -234,7 +234,7 @@ func s71ReturnWithoutOwnTail(st *s71State) runner.Step {
 			goneCtx, cancelGone := context.WithTimeout(ctx, 90*time.Second)
 			defer cancelGone()
 			for {
-				n, err := env.Kube.PodCount(goneCtx, env.Namespace, pgmetrics.OperatorPodSelector)
+				n, err := env.Kube.PodCount(goneCtx, env.OperatorNS(), pgmetrics.OperatorPodSelector)
 				if err == nil && n == 0 {
 					break
 				}

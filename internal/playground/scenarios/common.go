@@ -62,9 +62,25 @@ func AwaitFenceGatePodProofArmed(ctx context.Context, env *runner.Env, timeout t
 		return fmt.Errorf("fence gate precheck: no operator metrics scraper")
 	}
 	fg := pgmetrics.FenceGateGroupLabel(env.Namespace, env.FG)
+	// A release without the gate (v1.10.x and older, which the managed-cloud
+	// smoke test installs) fails over at detection time and never exports
+	// the gauge: waiting for it would fail the precheck.
+	mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+	if err != nil {
+		return fmt.Errorf("fence gate precheck: %w", err)
+	}
+	snap, err := env.Metrics.Scrape(ctx)
+	if err != nil {
+		return fmt.Errorf("fence gate precheck: scrape the operator: %w", err)
+	}
+	if operatorPredatesFenceGate(mfg, snap.FenceGateReadiness(fg)) {
+		env.Capture.Note("the operator predates the fence gate (no status.fenceGate, no " + pgmetrics.FenceGatePodProofArmedMetric +
+			"): it fails over at detection time, so there is no pod proof to wait for")
+		return nil
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	err := env.Wait.UntilMetric(waitCtx, env.Metrics,
+	err = env.Wait.UntilMetric(waitCtx, env.Metrics,
 		fmt.Sprintf("%s{fg=%q} = 1 (the fence gate's pod proof is armed)", pgmetrics.FenceGatePodProofArmedMetric, fg),
 		func(snap *pgmetrics.Snapshot) (bool, string) {
 			r := snap.FenceGateReadiness(fg)
@@ -76,6 +92,17 @@ func AwaitFenceGatePodProofArmed(ctx context.Context, env *runner.Env, timeout t
 			timeout, pgmetrics.FenceGateLegacyPrimaryMetric, err)
 	}
 	return nil
+}
+
+// operatorPredatesFenceGate reports whether the operator serving the group
+// has no fence gate at all: the group has no status.fenceGate and the
+// operator exports no armed gauge for it. A gated operator writes
+// status.fenceGate.lastPrimary as soon as it sees the healthy baseline's
+// unique primary, and the field survives its restarts, so a gated operator
+// that has not exported the gauge yet still has the status and is waited
+// for.
+func operatorPredatesFenceGate(mfg *v1beta1.MysqlFailoverGroup, r pgmetrics.FenceGateReadiness) bool {
+	return mfg.Status.FenceGate == nil && !r.Reported
 }
 
 // AssertDragonflyHealthyBaseline is the precheck for Dragonfly-specific

@@ -410,7 +410,7 @@ func (lc *s74LagController) Start() {
 	// from run.upgradeAt so v1.7.0 logs can never match.
 	targetImage := lc.run.targetImage
 	tailer := pglogs.New(pglogs.Source{
-		Namespace: lc.env.Namespace,
+		Namespace: lc.env.OperatorNS(),
 		Container: pacedOperatorContainer,
 		SinceTime: lc.run.upgradeAt,
 		Resolve: func(rctx context.Context) (string, error) {
@@ -534,7 +534,7 @@ func (lc *s74LagController) Snapshot() s74LagReport {
 }
 
 func s74ResolveUpgradedOperatorPod(ctx context.Context, env *runner.Env, targetImage string) (string, error) {
-	pods, err := env.Kube.Kubernetes.CoreV1().Pods(env.Namespace).List(ctx, metav1.ListOptions{
+	pods, err := env.Kube.Kubernetes.CoreV1().Pods(env.OperatorNS()).List(ctx, metav1.ListOptions{
 		LabelSelector: "app.kubernetes.io/name=bloodraven,app.kubernetes.io/instance=bloodraven",
 	})
 	if err != nil {

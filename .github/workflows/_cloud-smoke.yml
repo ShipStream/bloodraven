@@ -1,0 +1,367 @@
+# Reusable managed-cloud smoke test of a published release: one fresh
+# cluster per platform (EKS, EKS on Graviton, GKE, AKS, ROSA with hosted
+# control planes), the release installed the production way, the scenarios
+# of hack/cloud-smoke/lib.sh, then teardown.
+#
+# Called by:
+#   .github/workflows/release.yml (after every release is published, -rc too)
+#   .github/workflows/cloud-smoke.yml (manual re-run against a published version)
+#
+# Never runs on pull requests, pushes or schedules: it costs money and only
+# a published release has the images and chart it installs. The reaper
+# (cloud-smoke-reaper.yml) deletes anything a run leaves behind.
+#
+# Credentials come from GitHub OIDC (AWS, GCP, Azure) plus one secret for
+# ROSA, all in the `cloud-smoke` environment. A platform whose variables are
+# missing is skipped with a notice. hack/cloud-smoke/README.md lists them.
+name: Cloud smoke (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Published release to test, with or without the v (1.9.0, v1.9.0-rc.1)"
+        required: true
+        type: string
+      platforms:
+        description: "Comma-separated: eks, eks-arm64, gke, aks, openshift"
+        required: false
+        default: "eks,eks-arm64,gke,aks,openshift"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run per release at a time; never cancel one: a cancelled run would
+  # leave its clusters to the reaper.
+  group: cloud-smoke-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  EKSCTL_VERSION: v0.233.0
+  EKSCTL_SHA256: 0ee41167c9fd47b038ee9f35edda4cd5a653317d9580e819d8acd7ac101ef1fa
+  ROSA_VERSION: 1.2.68
+  ROSA_SHA256: 4de2140c94cb1528ae6d62728f66ad86f4bbc64267c814f796997fc6d8b60a85
+  OC_VERSION: 4.20.0
+  OC_SHA256: 84cc58e1abff5d9f7d07b2a1c07326b16d4df160a50a815961b89fc866705bc4
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    # The environment holds the variables, so the plan sees the same ones
+    # the platform jobs will.
+    environment: cloud-smoke
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      any: ${{ steps.plan.outputs.any }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - name: Choose platforms with credentials
+        id: plan
+        env:
+          VERSION: ${{ inputs.version }}
+          PLATFORMS: ${{ inputs.platforms }}
+          HAS_AWS: ${{ vars.CLOUD_SMOKE_AWS_ROLE_ARN != '' }}
+          HAS_GCP: ${{ vars.CLOUD_SMOKE_GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.CLOUD_SMOKE_GCP_SERVICE_ACCOUNT != '' && vars.CLOUD_SMOKE_GCP_PROJECT != '' }}
+          HAS_AZURE: ${{ vars.CLOUD_SMOKE_AZURE_CLIENT_ID != '' && vars.CLOUD_SMOKE_AZURE_TENANT_ID != '' && vars.CLOUD_SMOKE_AZURE_SUBSCRIPTION_ID != '' }}
+          HAS_ROSA: ${{ secrets.CLOUD_SMOKE_ROSA_TOKEN != '' && vars.CLOUD_SMOKE_ROSA_AWS_ROLE_ARN != '' && vars.CLOUD_SMOKE_ROSA_OIDC_CONFIG_ID != '' }}
+        run: |
+          set -euo pipefail
+          v="${VERSION#v}"
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::not a release version: $VERSION"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          mkdir -p skipped
+          include="[]"
+          for p in ${PLATFORMS//,/ }; do
+            case "$p" in
+              eks|eks-arm64) has="$HAS_AWS" cloud=aws timeout=150 need="CLOUD_SMOKE_AWS_ROLE_ARN" ;;
+              gke) has="$HAS_GCP" cloud=gcp timeout=120 need="CLOUD_SMOKE_GCP_WORKLOAD_IDENTITY_PROVIDER, CLOUD_SMOKE_GCP_SERVICE_ACCOUNT and CLOUD_SMOKE_GCP_PROJECT" ;;
+              aks) has="$HAS_AZURE" cloud=azure timeout=120 need="CLOUD_SMOKE_AZURE_CLIENT_ID, CLOUD_SMOKE_AZURE_TENANT_ID and CLOUD_SMOKE_AZURE_SUBSCRIPTION_ID" ;;
+              openshift) has="$HAS_ROSA" cloud=rosa timeout=210 need="the CLOUD_SMOKE_ROSA_TOKEN secret, CLOUD_SMOKE_ROSA_AWS_ROLE_ARN and CLOUD_SMOKE_ROSA_OIDC_CONFIG_ID" ;;
+              *) echo "::error::unknown platform $p (eks, eks-arm64, gke, aks, openshift)"; exit 1 ;;
+            esac
+            if [[ "$has" == "true" ]]; then
+              include="$(jq -c --arg p "$p" --arg c "$cloud" --argjson t "$timeout" '. + [{platform: $p, cloud: $c, timeout: $t}]' <<<"$include")"
+            else
+              note="not configured: set $need in the cloud-smoke environment"
+              echo "::notice title=Cloud smoke skipped on $p::$note (hack/cloud-smoke/README.md)"
+              mkdir -p "skipped/$p"
+              jq -n --arg p "$p" --arg n "$note" '{platform: $p, status: "skipped", note: $n}' > "skipped/$p/status.json"
+            fi
+          done
+          echo "matrix=$(jq -c '{include: .}' <<<"$include")" >> "$GITHUB_OUTPUT"
+          echo "any=$([[ "$include" != "[]" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Upload skipped platforms
+        uses: actions/upload-artifact@v7
+        with:
+          name: cloud-smoke-skipped
+          path: skipped/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  smoke:
+    name: Smoke ${{ matrix.platform }}
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    environment: cloud-smoke
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      BLOODRAVEN_VERSION: ${{ needs.plan.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      CLOUD_SMOKE_STATE_DIR: ${{ github.workspace }}/.cloud-smoke
+      CLOUD_SMOKE_RESULTS_DIR: ${{ github.workspace }}/.cloud-smoke/results
+      CLOUD_SMOKE_AWS_REGION: ${{ vars.CLOUD_SMOKE_AWS_REGION }}
+      CLOUD_SMOKE_AWS_BACKUP_BUCKET: ${{ vars.CLOUD_SMOKE_AWS_BACKUP_BUCKET }}
+      CLOUD_SMOKE_AWS_BACKUP_ROLE_ARN: ${{ vars.CLOUD_SMOKE_AWS_BACKUP_ROLE_ARN }}
+      CLOUD_SMOKE_GCP_PROJECT: ${{ vars.CLOUD_SMOKE_GCP_PROJECT }}
+      CLOUD_SMOKE_GCP_REGION: ${{ vars.CLOUD_SMOKE_GCP_REGION }}
+      CLOUD_SMOKE_AZURE_LOCATION: ${{ vars.CLOUD_SMOKE_AZURE_LOCATION }}
+      CLOUD_SMOKE_ROSA_OIDC_CONFIG_ID: ${{ vars.CLOUD_SMOKE_ROSA_OIDC_CONFIG_ID }}
+      CLOUD_SMOKE_ROSA_ACCOUNT_ROLES_PREFIX: ${{ vars.CLOUD_SMOKE_ROSA_ACCOUNT_ROLES_PREFIX }}
+      CLOUD_SMOKE_ROSA_TOKEN: ${{ matrix.cloud == 'rosa' && secrets.CLOUD_SMOKE_ROSA_TOKEN || '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Build playground-chaos
+        run: make build-playground-chaos
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+
+      - name: AWS credentials
+        if: matrix.cloud == 'aws' || matrix.cloud == 'rosa'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ matrix.cloud == 'rosa' && vars.CLOUD_SMOKE_ROSA_AWS_ROLE_ARN || vars.CLOUD_SMOKE_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.CLOUD_SMOKE_AWS_REGION || 'us-east-2' }}
+          # The whole job, teardown included, runs on this session; the
+          # role's MaxSessionDuration must allow it (iam/aws/README.md).
+          role-duration-seconds: 14400
+          role-session-name: cloud-smoke-${{ github.run_id }}-${{ matrix.platform }}
+
+      - name: Install eksctl
+        if: matrix.cloud == 'aws'
+        run: |
+          curl -fsSL -o /tmp/eksctl.tgz "https://github.com/eksctl-io/eksctl/releases/download/${EKSCTL_VERSION}/eksctl_Linux_amd64.tar.gz"
+          echo "${EKSCTL_SHA256}  /tmp/eksctl.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/eksctl.tgz -C /usr/local/bin eksctl
+          eksctl version
+
+      - name: Install rosa and oc
+        if: matrix.cloud == 'rosa'
+        run: |
+          curl -fsSL -o /tmp/rosa.tgz "https://github.com/openshift/rosa/releases/download/v${ROSA_VERSION}/rosa-linux.tar.gz"
+          echo "${ROSA_SHA256}  /tmp/rosa.tgz" | sha256sum -c -
+          curl -fsSL -o /tmp/oc.tgz "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/${OC_VERSION}/openshift-client-linux.tar.gz"
+          echo "${OC_SHA256}  /tmp/oc.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/rosa.tgz -C /usr/local/bin rosa
+          sudo tar -xzf /tmp/oc.tgz -C /usr/local/bin oc
+          rosa version
+          oc version --client
+
+      - name: Google Cloud credentials
+        if: matrix.cloud == 'gcp'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.CLOUD_SMOKE_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.CLOUD_SMOKE_GCP_SERVICE_ACCOUNT }}
+
+      - name: Install gcloud
+        if: matrix.cloud == 'gcp'
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.CLOUD_SMOKE_GCP_PROJECT }}
+          install_components: gke-gcloud-auth-plugin
+
+      - name: Azure credentials
+        if: matrix.cloud == 'azure'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.CLOUD_SMOKE_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.CLOUD_SMOKE_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.CLOUD_SMOKE_AZURE_SUBSCRIPTION_ID }}
+
+      - name: Create the cluster
+        id: up
+        run: hack/cloud-smoke/smoke.sh "$PLATFORM" up
+
+      - name: Install Bloodraven ${{ needs.plan.outputs.version }}
+        id: install
+        run: hack/cloud-smoke/smoke.sh "$PLATFORM" install
+
+      - name: Run the scenarios
+        id: test
+        run: hack/cloud-smoke/smoke.sh "$PLATFORM" test
+
+      - name: Collect diagnostics
+        if: failure() && steps.up.outcome == 'success'
+        run: hack/cloud-smoke/smoke.sh "$PLATFORM" collect
+        continue-on-error: true
+
+      - name: Record a failure before the scenarios
+        # The report shows a platform that never reached its scenarios too.
+        if: always() && steps.test.outcome != 'success' && steps.test.outcome != 'failure'
+        env:
+          UP: ${{ steps.up.outcome }}
+          INSTALL: ${{ steps.install.outcome }}
+        run: |
+          mkdir -p "$CLOUD_SMOKE_RESULTS_DIR"
+          jq -n --arg p "$PLATFORM" --arg n "cluster create: $UP, install: $INSTALL; see the job log" \
+            '{platform: $p, status: "fail", note: $n}' > "$CLOUD_SMOKE_RESULTS_DIR/status.json"
+
+      - name: Tear down
+        # Also on failure and cancellation; the teardown job below and the
+        # reaper are the next nets.
+        if: always()
+        run: hack/cloud-smoke/smoke.sh "$PLATFORM" down
+        timeout-minutes: 45
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cloud-smoke-${{ matrix.platform }}
+          path: ${{ env.CLOUD_SMOKE_RESULTS_DIR }}
+          retention-days: 30
+          if-no-files-found: ignore
+
+  # A second, independent teardown: it runs even when the smoke job was
+  # cancelled or timed out before its own teardown step. Deleting a cluster
+  # that is already gone is a no-op.
+  teardown:
+    name: Teardown ${{ matrix.platform }}
+    needs: [plan, smoke]
+    if: always() && needs.plan.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    environment: cloud-smoke
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      BLOODRAVEN_VERSION: ${{ needs.plan.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      CLOUD_SMOKE_AWS_REGION: ${{ vars.CLOUD_SMOKE_AWS_REGION }}
+      CLOUD_SMOKE_GCP_PROJECT: ${{ vars.CLOUD_SMOKE_GCP_PROJECT }}
+      CLOUD_SMOKE_ROSA_TOKEN: ${{ matrix.cloud == 'rosa' && secrets.CLOUD_SMOKE_ROSA_TOKEN || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: AWS credentials
+        if: matrix.cloud == 'aws' || matrix.cloud == 'rosa'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ matrix.cloud == 'rosa' && vars.CLOUD_SMOKE_ROSA_AWS_ROLE_ARN || vars.CLOUD_SMOKE_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.CLOUD_SMOKE_AWS_REGION || 'us-east-2' }}
+          role-session-name: cloud-smoke-teardown-${{ github.run_id }}-${{ matrix.platform }}
+      - name: Install eksctl
+        if: matrix.cloud == 'aws'
+        run: |
+          curl -fsSL -o /tmp/eksctl.tgz "https://github.com/eksctl-io/eksctl/releases/download/${EKSCTL_VERSION}/eksctl_Linux_amd64.tar.gz"
+          echo "${EKSCTL_SHA256}  /tmp/eksctl.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/eksctl.tgz -C /usr/local/bin eksctl
+      - name: Install rosa
+        if: matrix.cloud == 'rosa'
+        run: |
+          curl -fsSL -o /tmp/rosa.tgz "https://github.com/openshift/rosa/releases/download/v${ROSA_VERSION}/rosa-linux.tar.gz"
+          echo "${ROSA_SHA256}  /tmp/rosa.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/rosa.tgz -C /usr/local/bin rosa
+      - name: Google Cloud credentials
+        if: matrix.cloud == 'gcp'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.CLOUD_SMOKE_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.CLOUD_SMOKE_GCP_SERVICE_ACCOUNT }}
+      - name: Install gcloud
+        if: matrix.cloud == 'gcp'
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ vars.CLOUD_SMOKE_GCP_PROJECT }}
+      - name: Azure credentials
+        if: matrix.cloud == 'azure'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.CLOUD_SMOKE_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.CLOUD_SMOKE_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.CLOUD_SMOKE_AZURE_SUBSCRIPTION_ID }}
+      - name: Tear down (idempotent)
+        run: hack/cloud-smoke/smoke.sh "$PLATFORM" down
+
+  report:
+    name: Report
+    needs: [plan, smoke, teardown]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cloud-smoke-*
+          path: results
+        continue-on-error: true
+      - name: Summarize
+        id: summary
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SMOKE: ${{ needs.smoke.result }}
+          TEARDOWN: ${{ needs.teardown.result }}
+        run: |
+          mkdir -p results
+          {
+            echo "## Cloud smoke of Bloodraven $VERSION"
+            echo
+            python3 .github/scripts/cloud-smoke-report.py aggregate results "$RUN_URL"
+            if [[ "$TEARDOWN" == "failure" ]]; then
+              echo
+              echo "**Teardown failed.** The reaper (cloud-smoke-reaper.yml) deletes what is left within its TTL; check the teardown jobs."
+            fi
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          failed=false
+          [[ "$SMOKE" == "failure" || "$SMOKE" == "cancelled" || "$TEARDOWN" == "failure" ]] && failed=true
+          grep -q '\*\*FAIL\*\*' report.md && failed=true
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+      - name: Open or update the cloud-smoke issue
+        # The release is already published; a failure here is an alert to
+        # investigate (or yank), not a gate.
+        if: steps.summary.outputs.failed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          title="Cloud smoke failed for v$VERSION"
+          gh label create cloud-smoke --color B60205 --description "Managed-cloud smoke test of a release failed" 2>/dev/null || true
+          {
+            echo "The managed-cloud smoke test of [v$VERSION](${{ github.server_url }}/${{ github.repository }}/releases/tag/v$VERSION) failed. The release is published; decide whether to fix forward or yank."
+            echo
+            cat report.md
+          } > issue.md
+          number="$(gh issue list --repo "$GITHUB_REPOSITORY" --label cloud-smoke --state open --limit 100 --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")"
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body-file issue.md
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label cloud-smoke --body-file issue.md
+          fi

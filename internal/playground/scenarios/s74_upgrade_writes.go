@@ -754,7 +754,7 @@ func s74MissingIDs(expected []int, seen map[int]bool) []int {
 }
 
 func s74OperatorImage(ctx context.Context, env *runner.Env) (string, error) {
-	dep, err := env.Kube.GetDeployment(ctx, env.Namespace, pacedOperatorDeployment)
+	dep, err := env.Kube.GetDeployment(ctx, env.OperatorNS(), pacedOperatorDeployment)
 	if err != nil {
 		return "", err
 	}

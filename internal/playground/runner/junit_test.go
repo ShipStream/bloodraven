@@ -156,4 +156,3 @@ func TestWriteJUnitAllPassed(t *testing.T) {
 		}
 	}
 }
-
