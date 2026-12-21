@@ -2105,6 +2105,9 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 	// promotion lapses unobserved (operator_fence_hold.go): the operation
 	// that fenced it no longer ends it when it returns.
 	tm.recordPromotionHolds(now, target, fencedSource)
+	// Always wake the poll loop when authorityEpoch and promotionAwaitingPoll
+	// were updated, even if the local anti-flap record was out of order.
+	tm.wakePollAfterPromotion()
 	if !accepted {
 		tm.logger.Warn("ignored out-of-order local failover record",
 			"target", target, "lastFailover", now,
@@ -2117,7 +2120,6 @@ func (tm *TopologyManager) recordPromotion(ctx context.Context, now time.Time, t
 	}
 
 	tm.flushFailoverState(ctx, true)
-	tm.wakePollAfterPromotion()
 	return rec.Sequence
 }
 
@@ -2611,20 +2613,33 @@ func (tm *TopologyManager) wakePollAfterPromotion() {
 
 // pollOnPromotionWake runs an immediate poll while promotionAwaitingPoll is
 // set so status.sites[] and Service role labels reflect the new primary
-// without waiting for the next pollInterval tick. For emergency failovers
-// (handoffFencedSource == ""), sites already classified Unreachable are
-// skipped so a dead site's dial timeout does not stall publishing the new
-// primary. Returns whether a poll ran.
+// without waiting for the next pollInterval tick. Unreachable sites (such as
+// a dead old primary or an unrelated unreachable third site) are skipped so
+// dial timeouts do not stall publishing the new primary, while the awaited
+// promotion target itself is always probed regardless of probe backoff or
+// prior Unreachable state. Returns whether a poll ran.
 func (tm *TopologyManager) pollOnPromotionWake(ctx context.Context) bool {
 	tm.mu.RLock()
 	awaiting := tm.promotionAwaitingPoll
-	fenced := tm.handoffFencedSource
 	tm.mu.RUnlock()
 	if awaiting == "" {
 		return false
 	}
-	tm.pollWith(ctx, pollOptions{backoff: true, skipUnreachable: fenced == ""})
+	tm.pollWith(ctx, pollOptions{backoff: true, skipUnreachable: true, alwaysProbe: awaiting})
 	return true
+}
+
+// ServePromotionWakeForSim drains a pending promotionWake signal, if any, and
+// runs pollOnPromotionWake as TopologyManager.Run does. The deterministic
+// simulation drives Poll itself instead of Run and calls this at a fixed point
+// after each poll step. It reports whether a wake poll ran.
+func (tm *TopologyManager) ServePromotionWakeForSim(ctx context.Context) bool {
+	select {
+	case <-tm.promotionWake:
+		return tm.pollOnPromotionWake(ctx)
+	default:
+		return false
+	}
 }
 
 // siteProbeInterval returns how long to wait before probing a site again,
@@ -2684,6 +2699,10 @@ type pollOptions struct {
 	// used by an immediate post-promotion wake so dead sites do not delay
 	// observing the newly promoted primary.
 	skipUnreachable bool
+	// alwaysProbe names a site that must be probed on this poll even if it
+	// is in probe backoff or currently classified Unreachable (used by
+	// pollOnPromotionWake for promotionAwaitingPoll).
+	alwaysProbe string
 	// retryNow runs an armed cross-site retry whose guards are released
 	// without waiting for its time bound (crossSiteRetryNotBefore).
 	retryNow bool
@@ -2757,9 +2776,10 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 	results := make([]pollResult, len(tm.sites))
 	var wg sync.WaitGroup
 	for i := range tm.sites {
-		if next := tm.sites[i].nextProbe; (backoff && !next.IsZero() && probeStart.Before(next)) ||
+		mustProbe := opts.alwaysProbe != "" && tm.sites[i].name == opts.alwaysProbe
+		if !mustProbe && ((backoff && !tm.sites[i].nextProbe.IsZero() && probeStart.Before(tm.sites[i].nextProbe)) ||
 			tm.sites[i].name == opts.skipProbe ||
-			(opts.skipUnreachable && tm.sites[i].state == state.StateUnreachable) {
+			(opts.skipUnreachable && tm.sites[i].state == state.StateUnreachable)) {
 			results[i] = pollResult{deferred: true, err: errProbeDeferred}
 			continue
 		}
@@ -2853,6 +2873,8 @@ func (tm *TopologyManager) pollWith(ctx context.Context, opts pollOptions) {
 				continue
 			}
 			switch {
+			case results[i].deferred:
+				keep = true
 			case results[i].err != nil:
 				keep = newStates[i] != state.StateUnreachable
 			case !results[i].readOnly:

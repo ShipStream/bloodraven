@@ -348,9 +348,13 @@ type WorkloadRoutingSpec struct {
 	Enabled bool `json:"enabled"`
 
 	// Namespaces optionally restricts which namespaces are searched for
-	// opt-in workload pods. When omitted, all namespaces are searched.
+	// opt-in workload pods. When omitted or empty, all namespaces are
+	// searched. Each entry must be a valid DNS-1123 Kubernetes namespace name.
 	// +optional
 	// +kubebuilder:validation:MaxItems=256
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +listType=set
 	Namespaces []string `json:"namespaces,omitempty"`
 }

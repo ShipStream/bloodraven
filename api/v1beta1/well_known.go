@@ -486,15 +486,17 @@ const (
 	// Stability: Operator-owned read-only.
 	FailoverGroupLabel = "bloodraven.shipstream.io/failover-group"
 
-	// SiteLabel names the site. It is part of every Deployment and
-	// StatefulSet selector, which is immutable: a workload whose selector
-	// differs from the one the operator renders is refused
-	// (Degraded=True/WorkloadSelectorMismatch).
+	// SiteLabel names the site. On operator-managed objects it is part of
+	// every Deployment and StatefulSet selector, which is immutable: a
+	// workload whose selector differs from the one the operator renders is
+	// refused (Degraded=True/WorkloadSelectorMismatch). On opt-in
+	// application pods using spec.workloadRouting, the user or tenant Helm
+	// chart stamps SiteLabel to identify which site the pod runs in.
 	//
-	// On: managed objects and pods.
-	// Writer: operator.
+	// On: managed objects and pods; opt-in application pods when spec.workloadRouting is enabled.
+	// Writer: operator on managed objects (read-only there); user or tenant Helm chart on opt-in application pods.
 	// Value: the site name.
-	// Stability: Operator-owned read-only.
+	// Stability: Public.
 	SiteLabel = "bloodraven.shipstream.io/site"
 
 	// RoleLabel is the site's role, set on the live pods each health poll.

@@ -7211,8 +7211,12 @@ spec:
                   namespaces:
                     description: |-
                       Namespaces optionally restricts which namespaces are searched for
-                      opt-in workload pods. When omitted, all namespaces are searched.
+                      opt-in workload pods. When omitted or empty, all namespaces are
+                      searched. Each entry must be a valid DNS-1123 Kubernetes namespace name.
                     items:
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     maxItems: 256
                     type: array
@@ -17820,8 +17824,12 @@ spec:
                   namespaces:
                     description: |-
                       Namespaces optionally restricts which namespaces are searched for
-                      opt-in workload pods. When omitted, all namespaces are searched.
+                      opt-in workload pods. When omitted or empty, all namespaces are
+                      searched. Each entry must be a valid DNS-1123 Kubernetes namespace name.
                     items:
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     maxItems: 256
                     type: array

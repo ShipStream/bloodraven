@@ -187,6 +187,16 @@ func (r *trialRunner) serveFenceWake(ctx context.Context) {
 	}
 }
 
+// servePromotionWake runs the operator's post-promotion wake poll, as Run's
+// select would immediately after recordPromotion or checkPrimaryReassert.
+// Only the plain emergency harness drives it directly.
+func (r *trialRunner) servePromotionWake(ctx context.Context) {
+	if r.pl != nil || r.cluster.OperatorDead() || r.tm == nil {
+		return
+	}
+	r.tm.ServePromotionWakeForSim(ctx)
+}
+
 // ---------------------------------------------------------------------------
 // The sidecar's view of its own MySQL
 // ---------------------------------------------------------------------------

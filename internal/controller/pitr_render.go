@@ -635,6 +635,7 @@ func (r *MysqlFailoverGroupReconciler) logPITRRender(fg *v1beta1.MysqlFailoverGr
 // group, U27).
 func (r *MysqlFailoverGroupReconciler) forgetGroupMemos(nn types.NamespacedName) {
 	r.forgetScheduleRefusals(nn, "", nil)
+	r.forgetWorkloadRoutingMemo(nn)
 	prefix := nn.Namespace + "/" + nn.Name + "/"
 	r.pitrRenderLogMu.Lock()
 	defer r.pitrRenderLogMu.Unlock()

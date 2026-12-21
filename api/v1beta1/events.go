@@ -1776,3 +1776,13 @@ const (
 	// successful scan; retried every discovery interval.
 	EventListFailed = ReasonListFailed
 )
+
+// Events: Application workload routing. On: MysqlFailoverGroup.
+const (
+	// Best-effort syncing of `bloodraven.shipstream.io/workload-role` on
+	// opt-in Strategy 3 application pods failed for one or more pods or
+	// namespaces; the message carries the error. Database and Dragonfly
+	// reconciliation continue unaffected, and the operator retries on a
+	// bounded requeue.
+	EventWorkloadRoutingSyncFailed = "WorkloadRoutingSyncFailed"
+)
