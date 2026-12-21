@@ -295,11 +295,15 @@ func (e *Executor) cleanup(env *Env, s Scenario) error {
 		errs = append(errs, fmt.Errorf("post-cleanup reconverge: %w", err))
 	}
 	// Clear the in-progress marker last. Best-effort: append to errs
-	// rather than fail the whole cleanup, since a stuck marker only
-	// matters for the next run's preflight.
-	if err := e.K.ClearChaosMarkerNamed(cleanCtx, e.Cfg.Namespace, e.Cfg.FG); err != nil {
+	// rather than fail the whole cleanup. It gets a context of its own:
+	// a reconverge that never comes (a node the cloud reclaimed) spends
+	// all of cleanCtx, and a marker left behind makes every later
+	// scenario of the run refuse to start as an "abandoned" run.
+	clearCtx, cancelClear := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := e.K.ClearChaosMarkerNamed(clearCtx, e.Cfg.Namespace, e.Cfg.FG); err != nil {
 		errs = append(errs, fmt.Errorf("clear chaos marker: %w", err))
 	}
+	cancelClear()
 	return errors.Join(errs...)
 }
 
