@@ -9,6 +9,59 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
+  # The capability probe failing pages after 5 minutes; a standby replica
+  # exports no series and never fires.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_aux_auth_ready{pod="op-a"}'
+        values: '1x2 0x10 1x5'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BloodravenAuxAuthenticationUnavailable
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: BloodravenAuxAuthenticationUnavailable
+        exp_alerts:
+          - exp_labels: {severity: critical, pod: op-a}
+            exp_annotations:
+              summary: Bloodraven cannot authenticate sidecar reports
+              description: "The operator's capability probe has failed for 5 minutes: it cannot review the sidecars' projected aux tokens. Reports from tokens it has not cached do not count as fence evidence, so once the caches go cold an emergency failover that needs sidecar evidence waits until this resolves. Check the operator's create permission on tokenreviews, the API server and the operator log line \"aux authentication unavailable\" (check, reason)."
+              runbook_url: https://bloodraven.dev/docs/configuration/security-model#authenticated-sidecar-reports
+      - eval_time: 15m
+        alertname: BloodravenAuxAuthenticationUnavailable
+        exp_alerts: []
+
+  # An undiscoverable promotion session pages per site after 5 minutes,
+  # keeps firing across a leader change (the new leader exports the series
+  # at its first probe), and resolves once the site keeps the tag; a
+  # discoverable site never fires.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_promotion_session_discoverable{namespace="shop",group="orders",site="dc2",pod="op-a"}'
+        values: '1x2 0x8 stale'
+      - series: 'bloodraven_promotion_session_discoverable{namespace="shop",group="orders",site="dc2",pod="op-b"}'
+        values: '_x12 0x5 1x10'
+      - series: 'bloodraven_promotion_session_discoverable{namespace="shop",group="orders",site="dc1",pod="op-a"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: BloodravenPromotionSessionUndiscoverable
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: BloodravenPromotionSessionUndiscoverable
+        exp_alerts: &undiscoverable
+          - exp_labels: {severity: critical, namespace: shop, group: orders, site: dc2}
+            exp_annotations:
+              summary: Emergency failover to shop/orders site dc2 would be held
+              description: "The MySQL server of site dc2 keeps no connection attributes for the operator's emergency promotion session, so an emergency failover to it is held (FailoverPromotionSessionUndiscoverable) and never forced. Remove the spec.mysqlConf (or the site's mysqlConf) override of performance_schema or performance_schema_session_connect_attrs_size; the sites restart. Planned failovers are not affected."
+              runbook_url: https://bloodraven.dev/docs/operations/failover#emergency-promotion-needs-connection-attributes
+      - eval_time: 15m
+        alertname: BloodravenPromotionSessionUndiscoverable
+        exp_alerts: *undiscoverable
+      - eval_time: 25m
+        alertname: BloodravenPromotionSessionUndiscoverable
+        exp_alerts: []
+
   # A source left fenced pages per group after a minute, and keeps firing
   # across a leader change; it resolves once the source takes writes.
   - interval: 1m
@@ -148,3 +201,115 @@ tests:
       - eval_time: 20m
         alertname: BloodravenAutomaticFailoverHeld
         exp_alerts: *held
+
+  # A killed mysql shutdown on a series the operator created at zero fires
+  # per site, aggregated over triggers and outcomes; it resolves an hour
+  # after the last kill. Clean, error and unknown shutdowns never fire.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_mysql_shutdowns_total{namespace="shop",group="orders",site="dc1",trigger="pod_deleted",outcome="grace_expired",pod="op-a"}'
+        values: '0x5 1x90'
+      - series: 'bloodraven_mysql_shutdowns_total{namespace="shop",group="orders",site="dc1",trigger="container_restart",outcome="oom_killed",pod="op-a"}'
+        values: '0x6 1x90'
+      - series: 'bloodraven_mysql_shutdowns_total{namespace="shop",group="orders",site="dc2",trigger="pod_deleted",outcome="killed",pod="op-a"}'
+        values: '0x95'
+      - series: 'bloodraven_mysql_shutdowns_total{namespace="shop",group="orders",site="dc2",trigger="pod_deleted",outcome="clean",pod="op-a"}'
+        values: '0x5 1 2 3x90'
+      - series: 'bloodraven_mysql_shutdowns_total{namespace="shop",group="orders",site="dc2",trigger="pod_deleted",outcome="error",pod="op-a"}'
+        values: '0x5 1x90'
+      - series: 'bloodraven_mysql_shutdowns_total{namespace="shop",group="orders",site="dc2",trigger="pod_deleted",outcome="unknown",pod="op-a"}'
+        values: '_x5 1x90'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BloodravenMySQLShutdownNotClean
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: BloodravenMySQLShutdownNotClean
+        exp_alerts: &shutdownNotClean
+          - exp_labels: {severity: warning, namespace: shop, group: orders, site: dc1}
+            exp_annotations:
+              summary: mysqld of shop/orders site dc1 did not shut down cleanly
+              description: "A mysql container of site dc1 was killed before its shutdown finished, so its next start ran InnoDB crash recovery and loaded no buffer pool dump. Read the outcome label of bloodraven_mysql_shutdowns_total: grace_expired means the shutdown flush outlasted terminationGracePeriodSeconds (raise it, or the flush capacity); killed on a deleted primary is the sidecar's fencing kill (expected, it costs a crash recovery); oom_killed means memory."
+              runbook_url: https://bloodraven.dev/docs/operations/runbooks#mysql-shutdown-not-clean
+      - eval_time: 60m
+        alertname: BloodravenMySQLShutdownNotClean
+        exp_alerts: *shutdownNotClean
+      - eval_time: 80m
+        alertname: BloodravenMySQLShutdownNotClean
+        exp_alerts: []
+
+  # Counted before the first scrape of a new operator pod: the series is new
+  # and already 1, which increase() cannot see. It resolves an hour later.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_mysql_shutdowns_total{namespace="shop",group="orders",site="dc1",trigger="pod_deleted",outcome="grace_expired",pod="op-b"}'
+        values: '_x5 1x90'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BloodravenMySQLShutdownNotClean
+        exp_alerts: *shutdownNotClean
+      - eval_time: 70m
+        alertname: BloodravenMySQLShutdownNotClean
+        exp_alerts: []
+
+  # A counter reset (the operator process restarted under the same scrape
+  # labels) and an operator restart (the old pod's series goes away, the new
+  # pod creates its series at zero) are no kills: nothing fires.
+  - interval: 1m
+    input_series:
+      - series: 'bloodraven_mysql_shutdowns_total{namespace="shop",group="orders",site="dc1",trigger="pod_deleted",outcome="killed",pod="op-a"}'
+        values: '3x70 0x30'
+      - series: 'bloodraven_mysql_shutdowns_total{namespace="shop",group="orders",site="dc2",trigger="pod_deleted",outcome="killed",pod="op-a"}'
+        values: '2x70 stale'
+      - series: 'bloodraven_mysql_shutdowns_total{namespace="shop",group="orders",site="dc2",trigger="pod_deleted",outcome="killed",pod="op-c"}'
+        values: '_x71 0x30'
+      - series: 'bloodraven_ordered_update_preflushes_total{namespace="shop",group="orders",site="dc1",outcome="timeout",pod="op-a"}'
+        values: '3x70 0x30'
+      - series: 'bloodraven_ordered_update_preflushes_total{namespace="shop",group="orders",site="dc2",outcome="timeout",pod="op-c"}'
+        values: '_x71 0x30'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: BloodravenMySQLShutdownNotClean
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: BloodravenOrderedUpdatePreflushTimedOut
+        exp_alerts: []
+
+  # A pre-flush timeout fires per site for six hours; the other outcomes
+  # never do. The cold case is a timeout counted before the first scrape of
+  # a new operator pod.
+  - interval: 10m
+    input_series:
+      - series: 'bloodraven_ordered_update_preflushes_total{namespace="shop",group="orders",site="dc1",outcome="timeout",pod="op-a"}'
+        values: '0x2 1x60'
+      - series: 'bloodraven_ordered_update_preflushes_total{namespace="shop",group="orders",site="dc1",outcome="plateau",pod="op-a"}'
+        values: '0x2 4x60'
+      - series: 'bloodraven_ordered_update_preflushes_total{namespace="shop",group="orders",site="dc2",outcome="clean",pod="op-a"}'
+        values: '_x2 7x60'
+      - series: 'bloodraven_ordered_update_preflushes_total{namespace="shop",group="orders",site="dc2",outcome="skipped",pod="op-a"}'
+        values: '0x2 1x60'
+      - series: 'bloodraven_ordered_update_preflushes_total{namespace="shop",group="billing",site="dc1",outcome="timeout",pod="op-b"}'
+        values: '_x2 1x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BloodravenOrderedUpdatePreflushTimedOut
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: BloodravenOrderedUpdatePreflushTimedOut
+        exp_alerts: &preflushTimedOut
+          - exp_labels: {severity: warning, namespace: shop, group: orders, site: dc1}
+            exp_annotations:
+              summary: The planned pre-flush of shop/orders site dc1 timed out
+              description: "An ordered update's planned pre-flush of site dc1 hit its 120 second budget, so the pod's shutdown flushed the rest of the buffer pool while the site was down. Compare the flush rate (rate(bloodraven_mysql_buffer_pool_pages_flushed_total[5m])) with innodb_io_capacity_max, and tune innodb_io_capacity and innodb_io_capacity_max in spec.mysqlConf to what the storage sustains."
+              runbook_url: https://bloodraven.dev/docs/operations/runbooks#ordered-update-pre-flush-timed-out
+          - exp_labels: {severity: warning, namespace: shop, group: billing, site: dc1}
+            exp_annotations:
+              summary: The planned pre-flush of shop/billing site dc1 timed out
+              description: "An ordered update's planned pre-flush of site dc1 hit its 120 second budget, so the pod's shutdown flushed the rest of the buffer pool while the site was down. Compare the flush rate (rate(bloodraven_mysql_buffer_pool_pages_flushed_total[5m])) with innodb_io_capacity_max, and tune innodb_io_capacity and innodb_io_capacity_max in spec.mysqlConf to what the storage sustains."
+              runbook_url: https://bloodraven.dev/docs/operations/runbooks#ordered-update-pre-flush-timed-out
+      - eval_time: 5h
+        alertname: BloodravenOrderedUpdatePreflushTimedOut
+        exp_alerts: *preflushTimedOut
+      - eval_time: 7h
+        alertname: BloodravenOrderedUpdatePreflushTimedOut
+        exp_alerts: []

@@ -260,8 +260,22 @@ func buildPITRArchiveCheckJob(fg *v1beta1.MysqlFailoverGroup, entry *v1beta1.PIT
 	var (
 		volumes []corev1.Volume
 		mounts  []corev1.VolumeMount
+		object  *objectAccess
 	)
 	switch dest.Kind {
+	case pitrarchive.DestinationGCS, pitrarchive.DestinationAzureBlob:
+		access, _, err := objectAccessForProfile(profile)
+		if err != nil {
+			return nil, fmt.Errorf("check job: profile %q does not describe the destination %s: %w", profile.Name, dest, err)
+		}
+		access.Account = literalArtifactEnvValue(dest.Account)
+		access.Bucket = literalArtifactEnvValue(dest.Bucket)
+		access.EndpointURL = literalArtifactEnvValue(access.EndpointURL)
+		env = append(env, corev1.EnvVar{Name: "BLOODRAVEN_PITR_STORAGE_TYPE", Value: string(access.Type)})
+		env = append(env, access.pitrEnv()...)
+		volumes = append(volumes, access.pitrVolumes()...)
+		mounts = append(mounts, access.pitrMounts()...)
+		object = &access
 	case pitrarchive.DestinationS3:
 		s3 := profile.Storage.S3
 		if profile.Storage.Type != v1beta1.BackupStorageS3 || s3 == nil {
@@ -325,10 +339,10 @@ func buildPITRArchiveCheckJob(fg *v1beta1.MysqlFailoverGroup, entry *v1beta1.PIT
 		podSCSrc, containerSCSrc, pullSecrets = bspec.PodSecurityContext, bspec.ContainerSecurityContext, bspec.ImagePullSecrets
 		resources = effectiveBackupResources(&backupResourcesSource{Resources: bspec.Resources}, defaultRestoreResources())
 	}
-	podSC, containerSC := mergeSecurityContexts(podSCSrc, containerSCSrc)
+	podSC, containerSC := mergeSecurityContexts(fg.Spec.PlatformAssignsIDs(), podSCSrc, containerSCSrc)
 	deadline := pitrCheckJobActiveDeadlineSeconds
 	backoff := int32(0)
-	return &batchv1.Job{
+	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            pitrCheckJobName(fg.Name, entry.ID, candidate),
 			Namespace:       fg.Namespace,
@@ -362,7 +376,11 @@ func buildPITRArchiveCheckJob(fg *v1beta1.MysqlFailoverGroup, entry *v1beta1.PIT
 				},
 			},
 		},
-	}, nil
+	}
+	if object != nil {
+		object.applyIdentity(&job.Spec.Template)
+	}
+	return job, nil
 }
 
 // pitrCheckRetryGate holds, per group and binding, when a check Job that

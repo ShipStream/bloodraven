@@ -27,9 +27,10 @@ const (
 )
 
 var (
-	errOperatorImageUnset          = errors.New("operator image is not configured (SetOperatorImageDefaults); artifact cleanup runs it")
-	errCleanupCredentialsMissing   = errors.New("profile has no S3 credentialsSecretName for the artifact's storage")
-	errCleanupDestinationNotStored = errors.New("artifact has no recorded storage destination")
+	errOperatorImageUnset           = errors.New("operator image is not configured (SetOperatorImageDefaults); artifact cleanup runs it")
+	errCleanupCredentialsMissing    = errors.New("profile has no S3 credentialsSecretName for the artifact's storage")
+	errCleanupObjectIdentityMissing = errors.New("profile no longer supplies the GCS or Azure Blob identity for the artifact's storage")
+	errCleanupDestinationNotStored  = errors.New("artifact has no recorded storage destination")
 )
 
 // cleanupJobInputs bundles the resolved inputs needed to render the
@@ -110,6 +111,7 @@ func buildCleanupJob(in cleanupJobInputs) (*batchv1.Job, error) {
 	var (
 		volumes      []corev1.Volume
 		volumeMounts []corev1.VolumeMount
+		identity     *objectAccess
 	)
 	if in.Abandoned {
 		envVars = append(envVars,
@@ -154,6 +156,16 @@ func buildCleanupJob(in cleanupJobInputs) (*batchv1.Job, error) {
 			ReadOnly:  true,
 		})
 
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		access, _, err := objectAccessForArtifact(storage, profile)
+		if err != nil {
+			return nil, fmt.Errorf("cleanup job: %w: %v", errCleanupObjectIdentityMissing, err)
+		}
+		envVars = append(envVars, access.jobEnv()...)
+		volumes = append(volumes, access.jobVolumes()...)
+		volumeMounts = append(volumeMounts, access.jobMounts()...)
+		identity = &access
+
 	case v1beta1.BackupStoragePVC:
 		if storage.ClaimName == "" {
 			return nil, fmt.Errorf("cleanup job: %w: no claim", errCleanupDestinationNotStored)
@@ -196,7 +208,7 @@ func buildCleanupJob(in cleanupJobInputs) (*batchv1.Job, error) {
 		podSCSrc = bspec.PodSecurityContext
 		containerSCSrc = bspec.ContainerSecurityContext
 	}
-	podSC, containerSC := mergeSecurityContexts(podSCSrc, containerSCSrc)
+	podSC, containerSC := mergeSecurityContexts(fg.Spec.PlatformAssignsIDs(), podSCSrc, containerSCSrc)
 
 	activeDeadline := int64(600)
 	backoff := int32(2)
@@ -264,6 +276,9 @@ func buildCleanupJob(in cleanupJobInputs) (*batchv1.Job, error) {
 			},
 		},
 	}
+	if identity != nil {
+		identity.applyIdentity(&job.Spec.Template)
+	}
 	return job, nil
 }
 
@@ -317,6 +332,28 @@ func artifactStorageFromJob(job *batchv1.Job) (*v1beta1.BackupArtifactStorage, e
 		if storage.Region, err = value("AWS_REGION", false); err != nil {
 			return nil, err
 		}
+	case v1beta1.BackupStorageGCS:
+		var err error
+		if storage.Bucket, err = value("BLOODRAVEN_GCS_BUCKET", true); err != nil {
+			return nil, err
+		}
+		if storage.Bucket == "" {
+			return nil, fmt.Errorf("backup Job has an empty BLOODRAVEN_GCS_BUCKET")
+		}
+		if storage.EndpointURL, err = value("BLOODRAVEN_GCS_ENDPOINT_URL", false); err != nil {
+			return nil, err
+		}
+	case v1beta1.BackupStorageAzureBlob:
+		var err error
+		if storage.Bucket, err = value("BLOODRAVEN_AZURE_CONTAINER", true); err != nil {
+			return nil, err
+		}
+		if storage.Bucket == "" {
+			return nil, fmt.Errorf("backup Job has an empty BLOODRAVEN_AZURE_CONTAINER")
+		}
+		if storage.EndpointURL, err = value("BLOODRAVEN_AZURE_ENDPOINT_URL", false); err != nil {
+			return nil, err
+		}
 	case v1beta1.BackupStoragePVC:
 		for _, vol := range job.Spec.Template.Spec.Volumes {
 			if vol.Name == "backups" && vol.PersistentVolumeClaim != nil {
@@ -366,6 +403,10 @@ func artifactIdentityProblem(backup *v1beta1.MysqlBackup, storage *v1beta1.Backu
 	case v1beta1.BackupStorageS3:
 		if bucket, _, inBucket := backupmeta.SplitS3Location(location); inBucket && bucket != storage.Bucket {
 			return fmt.Sprintf("location bucket %q differs from the recorded bucket %q", bucket, storage.Bucket)
+		}
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		if _, _, err := objectArtifactLocation(storage); err != nil {
+			return err.Error()
 		}
 	case v1beta1.BackupStoragePVC:
 		if !strings.HasPrefix(location, backupPVCMountPath+"/") {
@@ -503,7 +544,7 @@ func recordedArtifactStorage(backup *v1beta1.MysqlBackup) (*v1beta1.BackupArtifa
 		return nil, fmt.Errorf("backup %q records no artifact destination (status.artifactStorage.location)", backup.Name)
 	}
 	switch storage.Type {
-	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC:
+	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC, v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
 		return storage, nil
 	default:
 		return nil, fmt.Errorf("backup %q records an unknown storage type %q", backup.Name, storage.Type)

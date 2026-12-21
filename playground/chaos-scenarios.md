@@ -137,7 +137,7 @@ Key playground config: `pollInterval=2s`, `failureThreshold=3` (~6s detection), 
 
 **Verify**: activeSite flips, new primary read_only=0, DNS updated, old primary auto-recovers as replica (IO=Yes, SQL=Yes). Counter data preserved.
 
-**Timing**: up to ~37s to failover complete (~6s detection; the relay drain waits at most 30s for received backlog to apply, and the promotion's binary log rotation at most 1s). Recovery adds ~5s after old primary pod respawns. Those are warm numbers: right after an operator start the fence gate cannot prove the lost primary's fence from its pods for about 55s (the cold window), so the automated run's precheck first waits up to 2 minutes for `bloodraven_fence_gate_pod_proof_armed{fg="<namespace>/<group>"}` to read 1 (`AwaitFenceGatePodProofArmed`), and its timeout is 2 minutes longer for that wait. A precheck that times out fails with the gauge's last reading, and names `bloodraven_fence_gate_legacy_primary` (1 keeps the pod proof off until every pod runs a sidecar with the operator lease).
+**Timing**: up to ~37s to failover complete (~6s detection; the relay drain waits at most 30s for received backlog to apply, and the promotion's binary log rotation at most 1s). Recovery adds ~5s after old primary pod respawns. Those are warm numbers: right after an operator start the fence gate cannot prove the lost primary's fence from its pods for about 55s (the cold window), so the automated run's precheck first waits up to 2 minutes for `bloodraven_fence_gate_pod_proof_armed{fg="<namespace>/<group>"}` to read 1 (`AwaitFenceGatePodProofArmed`), and its timeout is 2 minutes longer for that wait. A precheck that times out fails with the gauge's last reading, and names `bloodraven_fence_gate_legacy_primary` (1 keeps the pod proof off until every pod runs a sidecar with the operator lease). A release without the gate (v1.10.x and older, which the managed-cloud smoke test may install) fails over at detection time and exports no gauge; the precheck recognizes it by the group having no `status.fenceGate` and the operator exporting no gauge for it, notes that, and does not wait.
 
 **Caution — GTID divergence race**: When the old primary pod respawns, MySQL commits 1-3 internal transactions (system table updates, auto-increment counters) before the operator can fence it. This may create GTID divergence that blocks auto-recovery, requiring `reset-mysql.sh`. Whether divergence occurs is timing-dependent — it doesn't happen every time. If recovery logs "GTID divergence detected" instead of "no GTID divergence, auto-recovering", the scenario was affected.
 
@@ -910,6 +910,8 @@ Three of these (§32, §36, §38) exposed a real operator defect and shipped a m
 **Injection**: Resolve the ClusterRole bound to ServiceAccount `bloodraven-playground/bloodraven`; remove `patch`/`update` from only `mysqlfailovergroups/status` (siblings like `mysqlbackups/status` keep their verbs via rule-splitting); scale the active MySQL Deployment to 0.
 
 **Verify**: The peer becomes writable at the MySQL layer (direct probe, not the frozen CR); `bloodraven_failovers_total{target_site=<peer>}` increments; the operator logs a forbidden `update fg status` error. After RBAC restore: `status.activeSite`, `lastFailover.target`, and `lastFailover.promotionGtidExecuted` heal to the promoted site within 90s and Ready returns True; the old primary rejoins without `RecoveryBlocked`.
+
+**Variant `S32_DENY_MFG_PATCH=1`**: also removes `patch` and `update` on `mysqlfailovergroups` itself, so the emergency promotion's attempt marker cannot go to the group's annotation (nor the out-of-band failover record). The promotion must still complete with the marker in the group's attempt ConfigMap: the observe step also requires an `emergency promotion attempt recorded` line with `phase=prepared` and `store=configMap` in the operator log, and reads the group's attempt ConfigMap to find the prepared marker naming the promoted site there while the failover record cannot be made durable. After the RBAC restore and the status heal, the verify step requires that marker to leave the ConfigMap within 60s (the record is durable, so the marker is removed). Run it with `S32_DENY_MFG_PATCH=1 make chaos-run SCENARIO=32-mfg-status-write-denial-emergency-promotion`.
 
 **Timing**: 8-minute timeout; 90s status-heal budget after RBAC restore.
 
@@ -1800,6 +1802,7 @@ Before the archiver could decrypt, this stopped at the archiver's readiness: not
 - At the end every site Deployment of the three groups carries one `rendered-by` value and a new spec hash, on a new Ready pod, and every group passes the shared baseline.
 - Before the upgrade, objects in the namespace name their owner through `shipstream.io/v1alpha1`, at least one PVC among them; otherwise the scenario stops, because the check below would prove nothing.
 - After the upgrade no object in the namespace names its owner through `shipstream.io/v1alpha1` (#300): the upgraded operator rewrote the owner references v1.7.0 wrote, also on the objects it only creates (PVCs, finished Jobs, Secrets, Dragonfly StatefulSets, a group's `MysqlBackup` objects and their Jobs). Each object recorded before the upgrade that still exists is the same object (UID), with only the `apiVersion` of those references changed, and a PVC is among them. This runs before scenario 78, so it proves the operator's rewrite, not `migrate-storage`'s.
+- Every group then settles on authenticated sidecar reports, within 6 minutes: `status.fenceGate.sidecarTiming` settles (`settledSpecHash` set) with `legacyPossible: false`, `bloodraven_fence_gate_pod_proof_armed{fg}` is 1 and `bloodraven_fence_gate_legacy_primary{fg}` 0, `bloodraven_fence_gate_unauthenticated_pods` is 0 for the group, and `bloodraven_aux_auth_ready` is 1. Rolling every pod is not enough: an upgrade whose new sidecars never authenticate would leave every emergency failover on the unproven legacy path.
 - The job then runs `01-clean-primary-kill`: one failover works on the upgraded build.
 
 **Application writes and lagging-follower handoff (#303, #202)**: Before running the upgrade command, scenario 74 starts a client pod using the upgrade fixture’s tenant account and waits for an acknowledged insert through `mysql-playground-primary`. Each attempt opens a new MySQL connection, uses a fresh run UUID and sequence as its key, and pauses 0.5 seconds after completion. The pod logs the start, result and error for each attempt independently of MySQL. A timeout or lost response is ambiguous and that ID is never retried.
@@ -1974,6 +1977,30 @@ Every run skipped REPLTAKEOVER. The picker's log line showed the tagged set pars
 - The operator pod and container are the same before and after.
 
 **Cleanup**: Deletes the fixture ConfigMap in the foreground, which removes the group and its claims. A run whose process has no record of the fixture deletes every labelled one, so a killed run's group does not linger.
+
+### 80. Node Drain of the Primary {#80-node-drain-of-the-primary}
+**Category**: Infrastructure maintenance (managed-cloud smoke) | **Risk**: Medium | **Automated**: `80-node-drain-primary-failover` (full profile, cloud smoke)
+
+**Hypothesis**: Draining the node that runs the primary, as a node-pool upgrade or `kubectl drain --ignore-daemonsets --delete-emptydir-data --force` does, leaves the primary's pod Pending when that node is the only schedulable node of the site's zone (its volume is zonal and its pod is pinned to the zone). The group fails over to the peer like scenario 01, under the same write load and RTO budget. The operator's own pod may be on the drained node; the failover then also waits for its replacement.
+
+**Precheck**: as scenario 01's (the shared baseline, then the fence gate's pod proof armed where the release has the gate), and the primary's node is the one schedulable node labelled with the site's `topology.kubernetes.io/zone` (with a second node the outcome would depend on timing; the precheck fails and names the nodes).
+
+**Injection**: the write load and probe of scenario 01, then cordon the node (stamped with `playground.bloodraven.shipstream.io/cordoned-by-chaos`) and evict every pod on it except DaemonSet pods and static-pod mirrors through the Eviction API, retrying while a PodDisruptionBudget refuses, and wait until they are gone (3-minute bound). The site must have no running pod afterwards.
+
+**Verify**: as scenario 01: `activeSite` flips to the peer with exactly one writable site, `bloodraven_failovers_total{target_site=<peer>}` increments, `failover complete` is logged, and the new primary acknowledges its first write within the failover budget of the drain's start. When the drain also evicted the operator, the scenario waits for its replacement to be Available and the budget runs from then: scenario 01's budget for a release without the fence gate, the gate's cold-start bound (about 93s with the defaults, as in scenario 05) for one with it. The time the operator was gone and the budget are recorded as a measurement.
+
+**Cleanup**: the revert uncordons the node (only a node the scenario cordoned; the global recover uncordons any node carrying the annotation), then as scenario 01: wait for the old primary to rejoin as a replica, reclone it if the load left it diverged, drop the schema.
+
+### 81. Backup Verification Against the Install's Object Store {#81-backup-verification-against-the-installs-object-store}
+**Category**: Backup (managed-cloud smoke) | **Risk**: Low | **Automated**: `81-backup-verification-object-store` (full profile, cloud smoke)
+
+**Hypothesis**: A `MysqlBackup` of the install's object-store profile (S3 on EKS and ROSA; GCS or Azure Blob where a release supports them) succeeds with its artifact in that store, a pinned `MysqlBackupVerification` restores it and finds the marker rows, and deleting the backup removes the artifact. Unlike scenario 30 it brings no store of its own and does not patch the group: the profile is part of the install.
+
+**Precheck**: the profile named by `BLOODRAVEN_CHAOS_BACKUP_PROFILE` (default `object-store`) exists and is not a PVC profile, and a replica replicates. Without the profile the scenario is **skipped**, with `BLOODRAVEN_CHAOS_BACKUP_SKIP_REASON` when the install gave one ("GCS backup storage is not yet supported by Bloodraven X"). The playground has no such profile, so the full profile reports it skipped.
+
+**Verify**: the backup reaches `Succeeded` with `artifactStorage.type` equal to the profile's storage type and a location that names the backup; the verification reaches `Succeeded` pinned to that backup (name and UID) with the sanity check `Passed` at 2 rows and `Verified=True`.
+
+**Cleanup**: delete the verification, then the backup, waiting for the operator's artifact-cleanup Job (a store the operator can write but not delete from fails here); drop the marker schema.
 
 ### 83. A Claim on a Read-Only Site's Node {#83-claim-on-read-only-node}
 **Category**: Playground storage (#294) | **Risk**: Low | **Automated**: `83-claim-on-read-only-node` (smoke and release profiles)

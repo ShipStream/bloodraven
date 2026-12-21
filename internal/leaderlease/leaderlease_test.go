@@ -273,3 +273,47 @@ func TestRunnableNameNamesControllers(t *testing.T) {
 		t.Fatalf("names: %v", pending)
 	}
 }
+
+// TestHeldSinceFollowsHolderWrites: HeldSince is the start of this
+// process's last holder write. Acquire and renewals move it, a release and
+// another holder's record do not, and a failed write leaves it alone. The
+// emergency promotion's leadership check rests on it.
+func TestHeldSinceFollowsHolderWrites(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	inner := &fakeLock{}
+	lock := &Lock{
+		id: "lease", namespace: "ns", inner: inner,
+		quiescent: func() (bool, []string) { return true, nil },
+		logger:    slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)),
+		now:       func() time.Time { return now },
+	}
+	ctx := context.Background()
+	if got := lock.HeldSince(); !got.IsZero() {
+		t.Fatalf("HeldSince before any write = %v, want zero", got)
+	}
+	if err := lock.Create(ctx, resourcelock.LeaderElectionRecord{HolderIdentity: "me"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := lock.HeldSince(); !got.Equal(now) {
+		t.Fatalf("HeldSince after acquire = %v, want %v", got, now)
+	}
+	now = now.Add(800 * time.Millisecond)
+	renewed := now
+	if err := lock.Update(ctx, resourcelock.LeaderElectionRecord{HolderIdentity: "me"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := lock.HeldSince(); !got.Equal(renewed) {
+		t.Fatalf("HeldSince after renewal = %v, want %v", got, renewed)
+	}
+	// Another holder's record and the release (no holder) are not ours.
+	now = now.Add(time.Second)
+	if err := lock.Update(ctx, resourcelock.LeaderElectionRecord{HolderIdentity: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Update(ctx, resourcelock.LeaderElectionRecord{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := lock.HeldSince(); !got.Equal(renewed) {
+		t.Fatalf("HeldSince after a release and another holder's write = %v, want %v", got, renewed)
+	}
+}

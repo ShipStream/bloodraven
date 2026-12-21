@@ -315,7 +315,7 @@ func (m *daemonFakeMySQL) IsSuperReadOnly(context.Context) (bool, error) {
 	defer m.mu.Unlock()
 	return m.readOnly, nil
 }
-func (m *daemonFakeMySQL) SetSuperReadOnly(context.Context) error {
+func (m *daemonFakeMySQL) rawSet(context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.readOnly = true

@@ -345,20 +345,32 @@ func TestKeyringReadSurvivesATornFile(t *testing.T) {
 	if err := os.WriteFile(path, whole[:len(whole)/2], 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readKeyringKey(path, key.ID); err == nil {
+	// A keyring that stays torn: one retry, then the error.
+	calls := 0
+	if _, err := readKeyringKeyRetrying(path, key.ID, func() { calls++ }); err == nil {
 		t.Fatal("half a keyring file holds a key")
 	}
-	done := make(chan error, 1)
-	go func() {
-		time.Sleep(keyringRetryDelay / 5)
-		done <- os.WriteFile(path, whole, 0o600)
-	}()
-	got, err := readKeyringKey(path, key.ID)
-	if werr := <-done; werr != nil {
-		t.Fatal(werr)
+	if calls != 1 {
+		t.Fatalf("a torn keyring was waited on %d times, want 1", calls)
 	}
+	// mysqld finishes the write while the reader waits: the retry reads
+	// the whole file. The wait writes it synchronously, so the test does
+	// not race the clock.
+	if err := os.WriteFile(path, whole[:len(whole)/2], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls = 0
+	got, err := readKeyringKeyRetrying(path, key.ID, func() {
+		calls++
+		if werr := os.WriteFile(path, whole, 0o600); werr != nil {
+			t.Error(werr)
+		}
+	})
 	if err != nil || !bytes.Equal(got, key.Master[:]) {
 		t.Fatalf("the key after the file was completed: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("the reader waited %d times for the completed file, want 1", calls)
 	}
 	// Two entries under the id (another user's): the one that is a key.
 	dup := `{"version":"1.0","elements":[{"user":"app","data_id":"` + key.ID + `","data_type":"SECRET","data":"00"},` +

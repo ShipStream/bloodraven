@@ -103,6 +103,9 @@ func (r *trialRunner) splitBrainResolvable(truth []SiteTruth) bool {
 
 // checkPoll runs the per-poll invariants.
 func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Event) {
+	// The emergency promotion attempt invariants (emergency_attempt.go;
+	// ClearWithoutDurableMarker is checked as each clear is sent).
+	r.checkAttemptInvariants(p)
 	for _, e := range events {
 		// Fault-injection events are INPUT shape, not observed behavior:
 		// folding them into the signature multiplies the signature space by
@@ -168,13 +171,14 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 			r.promotionRuns = append(r.promotionRuns, pr.runID)
 		}
 		physical = tmEvents(events)
-		if target, _ := promotionTarget(physical, effectiveOutcome); target != "" {
+		// An unread clear is armed by armUnreadAttempts.
+		if target, _ := promotionTarget(physical, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) {
 			r.notePromotionPoll(p)
 			r.promotionActors = append(r.promotionActors, ActorTM)
 			r.promotionRuns = append(r.promotionRuns, "")
 			r.armPromotion(target, r.pollStartAt)
 		}
-	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" {
+	} else if target, _ := promotionTarget(events, effectiveOutcome); target != "" && !r.answerUnread(target, p) && r.promotionSessionLanded(target, p) { // an unread clear: armUnreadAttempts
 		r.notePromotionPoll(p)
 		// The operator stamped the promotion during this poll, so at or
 		// after the poll's start (a slow binary log rotation may have
@@ -183,6 +187,8 @@ func (r *trialRunner) checkPoll(p int, st controller.StatusResponse, events []Ev
 		// the record.
 		r.armPromotion(target, r.pollStartAt)
 	}
+
+	r.armUnreadAttempts() // the promotions whose clear's answer went unread
 
 	// Promotion detection for physical writable/fencing invariants includes
 	// a grant that applied immediately before the operator died.
@@ -491,6 +497,17 @@ func (r *trialRunner) checkConvergedPeers(p SiteTruth, byName map[string]SiteTru
 		if r.reportedBlocked(name, t, p, final) {
 			continue
 		}
+		if r.tm != nil && r.tm.AttemptAwaitsRecloneForSim(name) && r.attemptDivergedInTruth(name, t) {
+			// The site is the candidate of an emergency promotion attempt
+			// that only its data leaves open (its set diverged from the
+			// watermark after a restart on older data): the operator holds
+			// it for an administrator's reclone and reports that hold. The
+			// operator's verdict alone excuses nothing: a resolution that
+			// called an intact candidate diverged would hold it forever
+			// (TestAttemptDivergedInTruth), so the harness's own truth must
+			// agree.
+			continue
+		}
 		if g, ok := r.lastGrantPoll[p.Name]; ok && endPoll-g < convergeSettlePolls {
 			// The final primary got its writes too late for the old
 			// primary's recovery (a reclone, the recovery's 30s
@@ -508,6 +525,44 @@ func (r *trialRunner) checkConvergedPeers(p SiteTruth, byName map[string]SiteTru
 		})
 	}
 	return out
+}
+
+// attemptDivergedInTruth reports whether the harness's own truth agrees
+// that site's emergency promotion attempt is open only by its data: a
+// prepared marker names site under the server_uuid it runs now with a
+// known watermark, a restart on older data (OpRegressSite, which keeps the
+// server_uuid) hit the site in or after the poll that marker was first
+// sent, and the site's executed set does not contain the watermark.
+func (r *trialRunner) attemptDivergedInTruth(site string, t SiteTruth) bool {
+	if r.attempts == nil {
+		return false
+	}
+	have, err := mysql.ParseGTIDSet(t.Executed.String())
+	if err != nil {
+		return false
+	}
+	regressed, ok := r.regressPolls[site]
+	regressedSince := func(poll int) bool { return ok && regressed >= poll }
+	for _, kind := range []controller.AttemptStoreKind{controller.AttemptStoreAnnotation, controller.AttemptStoreConfigMap} {
+		for _, a := range r.attempts.decode(kind) {
+			if a.Phase != controller.AttemptPhasePrepared || a.Candidate.Site != site ||
+				a.Candidate.ServerUUID != t.ServerUUID || !a.WatermarkKnown || a.WatermarkRef != "" {
+				continue
+			}
+			sent, ok := r.attempts.preparedPoll[a.ID]
+			if !ok || !regressedSince(sent) {
+				continue
+			}
+			want, err := mysql.ParseGTIDSet(a.Watermark)
+			if err != nil {
+				continue
+			}
+			if !have.Contains(want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reportedBlocked reports whether the operator's final persisted status
@@ -812,7 +867,7 @@ func (r *trialRunner) notePromotionPoll(p int) {
 func (r *trialRunner) armPromotion(target string, at time.Time) {
 	r.promotionArms++
 	r.currentTarget = target
-	r.lastPromotionAt = at
+	r.lastPromotionAt, r.lastPromotionTarget = at, target
 	r.statusDroppedPromotion = false
 	r.replacedBeforeRecord = false
 	r.promotionRestarts = len(r.restartPolls)

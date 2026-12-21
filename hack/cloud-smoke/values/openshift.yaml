@@ -1,0 +1,4 @@
+# Helm values overlay for OpenShift (ROSA HCP). OpenShift's default
+# restricted-v2 SCC assigns each pod a uid and fsGroup from the namespace's
+# range and rejects the chart's default 65532 IDs.
+idAssignment: Platform

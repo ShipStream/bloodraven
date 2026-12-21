@@ -134,57 +134,67 @@ podman_save() {
   podman save --multi-image-archive -o "$TARFILE" "${IMAGES[@]}"
 }
 
-if command -v k3d >/dev/null 2>&1 && k3d cluster list 2>/dev/null | grep -q .; then
-  # Prefer the cluster kubectl is currently pointing at. Without this,
-  # multiple coexisting k3d clusters cause images to be imported into
-  # whichever cluster JSON parsing returned first — usually not the one
-  # being targeted.
-  K3D_CTX=$(kubectl config current-context 2>/dev/null || echo "")
-  if [[ "$K3D_CTX" == k3d-* ]]; then
-    K3D_CLUSTER="${K3D_CTX#k3d-}"
-  else
-    K3D_CLUSTER=$(k3d cluster list -o json 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['name'])" 2>/dev/null || echo "")
-  fi
-  if [[ -n "$K3D_CLUSTER" ]]; then
-    info "Loading ${#IMAGES[@]} image(s) into k3d cluster '$K3D_CLUSTER'..."
-    # tools-node import loads the freshly built image tarball into each
-    # node's containerd. Avoid k3d's auto mode here: it can short-circuit
-    # when an image with the same tag already exists, leaving the cluster
-    # running stale code while reporting success. Direct mode also
-    # replaces node images, but it can hang on Docker socket stream
-    # failures in this playground environment.
-    if [[ "$RUNTIME" == "podman" ]]; then
-      podman_save
-      k3d image import --mode tools-node "$TARFILE" -c "$K3D_CLUSTER"
-    else
-      k3d image import --mode tools-node "${IMAGES[@]}" -c "$K3D_CLUSTER"
-    fi
-    ok "Images loaded (k3d)"
-  fi
-elif command -v minikube >/dev/null 2>&1 && minikube status >/dev/null 2>&1; then
-  info "Minikube detected — images should already be in minikube's docker."
-elif command -v kind >/dev/null 2>&1 && kind get clusters 2>/dev/null | grep -q .; then
-  # Prefer the cluster kubectl is currently pointing at (kind contexts are
-  # named "kind-<cluster>"), as for k3d above: on a host with several kind
-  # clusters the first one listed is usually someone else's.
-  KIND_CTX=$(kubectl config current-context 2>/dev/null || echo "")
-  if [[ "$KIND_CTX" == kind-* ]] && kind get clusters 2>/dev/null | grep -qx "${KIND_CTX#kind-}"; then
-    KIND_CLUSTER="${KIND_CTX#kind-}"
-  else
-    KIND_CLUSTER=$(kind get clusters 2>/dev/null | head -1)
-  fi
-  info "Loading ${#IMAGES[@]} image(s) into kind cluster '$KIND_CLUSTER'..."
+load_k3d() {
+  info "Loading ${#IMAGES[@]} image(s) into k3d cluster '$1'..."
+  # tools-node import loads the freshly built image tarball into each
+  # node's containerd. Avoid k3d's auto mode here: it can short-circuit
+  # when an image with the same tag already exists, leaving the cluster
+  # running stale code while reporting success. Direct mode also
+  # replaces node images, but it can hang on Docker socket stream
+  # failures in this playground environment.
   if [[ "$RUNTIME" == "podman" ]]; then
     podman_save
-    kind load image-archive "$TARFILE" --name "$KIND_CLUSTER"
+    k3d image import --mode tools-node "$TARFILE" -c "$1"
+  else
+    k3d image import --mode tools-node "${IMAGES[@]}" -c "$1"
+  fi
+  ok "Images loaded (k3d)"
+}
+
+load_kind() {
+  info "Loading ${#IMAGES[@]} image(s) into kind cluster '$1'..."
+  if [[ "$RUNTIME" == "podman" ]]; then
+    podman_save
+    kind load image-archive "$TARFILE" --name "$1"
   else
     for img in "${IMAGES[@]}"; do
-      kind load docker-image "$img" --name "$KIND_CLUSTER"
+      kind load docker-image "$img" --name "$1"
     done
   fi
   ok "Images loaded (kind)"
+}
+
+# The current kubectl context decides where images go, as in setup.sh
+# (k3d contexts are named "k3d-<cluster>", kind contexts "kind-<cluster>"),
+# so a host with several clusters, of one tool or of both, never loads
+# images into a cluster other than the one whose deployments restart
+# below. Only a context that names neither falls back to the one cluster
+# an installed tool lists; `k3d cluster list` prints a header even with no
+# clusters, so the listings are counted without it.
+CURRENT_CTX=$(kubectl config current-context 2>/dev/null || echo "")
+if [[ "$CURRENT_CTX" == k3d-* ]]; then
+  K3D_CLUSTER="${CURRENT_CTX#k3d-}"
+  if ! k3d cluster list --no-headers 2>/dev/null | awk '{print $1}' | grep -qx "$K3D_CLUSTER"; then
+    fail "kubectl context '$CURRENT_CTX' names k3d cluster '$K3D_CLUSTER', which k3d does not list"
+  fi
+  load_k3d "$K3D_CLUSTER"
+elif [[ "$CURRENT_CTX" == kind-* ]]; then
+  KIND_CLUSTER="${CURRENT_CTX#kind-}"
+  if ! kind get clusters 2>/dev/null | grep -qx "$KIND_CLUSTER"; then
+    fail "kubectl context '$CURRENT_CTX' names kind cluster '$KIND_CLUSTER', which kind does not list"
+  fi
+  load_kind "$KIND_CLUSTER"
+elif [[ "$CURRENT_CTX" == minikube* ]]; then
+  if ! command -v minikube >/dev/null 2>&1 || ! minikube status >/dev/null 2>&1; then
+    fail "kubectl context '$CURRENT_CTX' is a minikube context, but minikube is not running"
+  fi
+  info "Minikube detected — images should already be in minikube's docker."
+elif command -v k3d >/dev/null 2>&1 && [[ "$(k3d cluster list --no-headers 2>/dev/null | wc -l)" -eq 1 ]]; then
+  load_k3d "$(k3d cluster list --no-headers 2>/dev/null | awk 'NR==1 {print $1}')"
+elif command -v kind >/dev/null 2>&1 && [[ "$(kind get clusters 2>/dev/null | wc -l)" -eq 1 ]]; then
+  load_kind "$(kind get clusters 2>/dev/null)"
 else
-  fail "Could not auto-detect cluster tool (k3d/kind/minikube)."
+  fail "Could not tell which cluster the context '$CURRENT_CTX' belongs to (k3d/kind/minikube)."
 fi
 
 # ── Restart deployments ────────────────────────────────────────────────

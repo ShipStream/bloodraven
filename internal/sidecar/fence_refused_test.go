@@ -9,12 +9,14 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	internalmysql "github.com/shipstream/bloodraven/internal/mysql"
 )
 
 const refusedSpareMsg = "SELF-FENCING: mysqld refuses connections (booting or stopping); not killing it, fencing again when it answers"
 
 // refusedDial is the error the MySQL driver returns when nothing listens on
-// 127.0.0.1:3306, as LiveMysql.SetSuperReadOnly wraps it
+// 127.0.0.1:3306, as LiveMysql.FenceSuperReadOnly wraps it
 // (TestLiveMysqlRefusedFenceWriteIsRecognized pins the real shape).
 func refusedDial() error {
 	return fmt.Errorf("set super_read_only: %w", &net.OpError{
@@ -160,7 +162,7 @@ func TestLiveMysqlRefusedFenceWriteIsRecognized(t *testing.T) {
 			defer func() { _ = m.db.Close() }()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			err = m.SetSuperReadOnly(ctx)
+			_, err = m.FenceSuperReadOnly(ctx, internalmysql.FenceRequired)
 			if err == nil {
 				t.Fatal("the fence write to a closed port succeeded")
 			}

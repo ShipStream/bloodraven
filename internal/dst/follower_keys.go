@@ -289,7 +289,12 @@ func (c *Cluster) UnfenceFollower(site string) {
 // client gave up. Must hold c.mu (Tick).
 func (c *Cluster) endRotationsLocked() {
 	for _, s := range c.sites {
+		if !s.crashed && s.keyRotating && c.poll < s.rotationHeldUntil {
+			// OpSidecarRotation's rotation runs on (sidecar_rotation.go).
+			continue
+		}
 		s.keyRotating = false
+		s.rotationHeldUntil = 0
 	}
 }
 
@@ -380,7 +385,13 @@ func (r *trialRunner) checkFollowerKeys(p int) {
 		r.fk.unfenced = make(map[string]int)
 	}
 	for _, site := range r.trial.SiteNames {
-		if !slices.Contains(due, site) {
+		r.cluster.mu.Lock()
+		rotating := r.cluster.byName[site].keyRotating
+		r.cluster.mu.Unlock()
+		if !slices.Contains(due, site) || rotating {
+			// A follower that runs a rotation cannot be fenced until it
+			// ends (FenceReadOnlyFollower defers, as the sidecar's fence
+			// does); the count starts when it has.
 			r.fk.unfenced[site] = 0
 			continue
 		}

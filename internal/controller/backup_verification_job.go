@@ -250,7 +250,25 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 	// Job mounts them. PVC-hosted backups need the backup PVC mounted
 	// read-only so mysqlsh util.loadDump() can read the on-disk dump.
 	awsCredsSecret := ""
+	var (
+		objectSource *objectAccess
+		objectPrefix string
+		identity     podIdentity
+	)
 	switch storage.Type {
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		// mysqlsh cannot read these stores: the dump is downloaded to
+		// staging by the decrypt-download step below, in plaintext mode
+		// unless the backup is encrypted.
+		profile := in.Profile
+		access, key, err := objectAccessForArtifact(storage, &profile)
+		if err != nil {
+			return nil, fmt.Errorf("verification job: backup %q: %w", backup.Name, err)
+		}
+		objectSource, objectPrefix = &access, key
+		if err := identity.need(objectSource, fmt.Sprintf("the dump of backup %q", backup.Name)); err != nil {
+			return nil, fmt.Errorf("verification job: %w", err)
+		}
 	case v1beta1.BackupStorageS3:
 		if in.Profile.Storage.S3 == nil {
 			return nil, fmt.Errorf("verification job: backup %q is on S3 but profile %q has no s3 config",
@@ -316,6 +334,9 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 	if pitrFrags.InitContainer != nil {
 		initContainers = append(initContainers, *pitrFrags.InitContainer)
 	}
+	if err := identity.need(pitrFrags.ObjectIdentity, "the PITR archive"); err != nil {
+		return nil, fmt.Errorf("verification job: %w", err)
+	}
 
 	// -------- Decryption wiring -------------------------------------
 	//
@@ -327,9 +348,9 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 	// Never fall back to the profile's live encryption.passphraseSecretKeyRef:
 	// it may hold other bytes since the backup ran, and an encrypted
 	// backup that recorded no key is refused (PITRBackupDumpKeyMissing).
-	if dumpKey != nil {
+	if dumpKey != nil || objectSource != nil {
 		if operatorImageFromEnv == "" {
-			return nil, fmt.Errorf("verification job: operator image is not configured (SetOperatorImageDefaults); required for encrypted verification")
+			return nil, fmt.Errorf("verification job: operator image is not configured (SetOperatorImageDefaults); required for encrypted, GCS or Azure Blob verification")
 		}
 
 		const decryptDir = "/restore-decrypted"
@@ -339,35 +360,49 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 			Name:         "restore-decrypted",
 			VolumeSource: corev1.VolumeSource{EmptyDir: stagingEmptyDirSource(fg.Spec.Backup)},
 		})
-		passRef := *dumpKey
-		volumes = append(volumes, corev1.Volume{
-			Name: "backup-passphrase",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName:  passRef.Name,
-					DefaultMode: ptr32(0o400),
-					Items: []corev1.KeyToPath{
-						{
-							Key:  passRef.PassphraseSecretKeyOrDefault(),
-							Path: backupPassphraseFileName,
-						},
-					},
-				},
-			},
-		})
-
 		decEnv := []corev1.EnvVar{
 			{Name: "BLOODRAVEN_TARGET_DIR", Value: decryptDir},
 			{Name: "BLOODRAVEN_STORAGE_TYPE", Value: string(storage.Type)},
-			{Name: "BLOODRAVEN_BACKUP_PASSPHRASE_FILE", Value: backupPassphraseMountPath + "/" + backupPassphraseFileName},
 		}
 		decMounts := []corev1.VolumeMount{
 			{Name: "restore-decrypted", MountPath: decryptDir},
-			{Name: "backup-passphrase", MountPath: backupPassphraseMountPath, ReadOnly: true},
-			{Name: "tmp", MountPath: tmpMountPath},
 		}
+		if dumpKey != nil {
+			passRef := *dumpKey
+			volumes = append(volumes, corev1.Volume{
+				Name: "backup-passphrase",
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName:  passRef.Name,
+						DefaultMode: ptr32(0o400),
+						Items: []corev1.KeyToPath{
+							{
+								Key:  passRef.PassphraseSecretKeyOrDefault(),
+								Path: backupPassphraseFileName,
+							},
+						},
+					},
+				},
+			})
+			decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_BACKUP_PASSPHRASE_FILE", Value: backupPassphraseMountPath + "/" + backupPassphraseFileName})
+			decMounts = append(decMounts, corev1.VolumeMount{Name: "backup-passphrase", MountPath: backupPassphraseMountPath, ReadOnly: true})
+		} else {
+			decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_UPLOAD_PLAINTEXT", Value: "1"})
+		}
+		decMounts = append(decMounts, corev1.VolumeMount{Name: "tmp", MountPath: tmpMountPath})
 
 		switch storage.Type {
+		case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+			decEnv = append(decEnv, corev1.EnvVar{Name: "BLOODRAVEN_SOURCE_PREFIX", Value: literalArtifactEnvValue(objectPrefix)})
+			decEnv = append(decEnv, objectSource.jobEnv()...)
+			volumes = append(volumes, objectSource.jobVolumes()...)
+			decMounts = append(decMounts, objectSource.jobMounts()...)
+			for i, e := range env {
+				if e.Name == "BLOODRAVEN_INPUT_URL" {
+					env[i].Value = decryptDir
+					break
+				}
+			}
 		case v1beta1.BackupStorageS3:
 			_, prefix := splitS3Location(storage.Location)
 			decEnv = append(decEnv,
@@ -456,7 +491,7 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 			Name: "restore-decrypted", MountPath: decryptDir, ReadOnly: true,
 		})
 
-		_, initSC := mergeSecurityContexts(nil, nil)
+		_, initSC := mergeSecurityContexts(false, nil, nil)
 		// Use spec.backup.resources when set; otherwise the helper
 		// returns the 100m/128Mi default so the init container clears
 		// LimitRange admission.
@@ -492,7 +527,7 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 		userPod = fg.Spec.Backup.PodSecurityContext
 		userCont = fg.Spec.Backup.ContainerSecurityContext
 	}
-	podSC, containerSC := mergeSecurityContexts(userPod, userCont)
+	podSC, containerSC := mergeSecurityContexts(fg.Spec.PlatformAssignsIDs(), userPod, userCont)
 
 	sourceSnapshot, err := encodeVerificationSource(verificationBackupSnapshot(backup))
 	if err != nil {
@@ -545,6 +580,7 @@ func buildVerificationJob(in verificationJobInputs) (*batchv1.Job, error) {
 			},
 		},
 	}
+	identity.apply(&job.Spec.Template)
 	setTerminationMessageLimit(&job.Spec.Template.Spec)
 	return job, nil
 }

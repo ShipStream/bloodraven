@@ -150,6 +150,15 @@ echo "Spec generation:     ${SPEC_GENERATION:-unavailable} (applied by the topol
 if [[ "$SPEC_GENERATION" =~ ^[0-9]+$ && "${OBSERVED_GENERATION:-0}" =~ ^[0-9]+$ && "${OBSERVED_GENERATION:-0}" -lt "$SPEC_GENERATION" ]]; then
     echo "  The topology manager has not applied the latest spec yet; Ready, Degraded, Bootstrapping and Updating describe generation ${OBSERVED_GENERATION:-<none>}. Re-run in a few seconds; a gap that stays usually means no topology manager runs for this group (playbook 24)."
 fi
+# Who picks the pods' uid, gid and fsGroup. OpenShift's restricted-v2 SCC
+# refuses the fixed IDs that Operator renders (playbook 57).
+ID_ASSIGNMENT=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.spec.idAssignment}' 2>/dev/null || true)
+echo "ID assignment:       ${ID_ASSIGNMENT:-Operator (unset)}"
+SCC_REFUSALS=$(kubectl get events -n "$NAMESPACE" --field-selector reason=FailedCreate -o jsonpath='{range .items[*]}{.involvedObject.kind}{"/"}{.involvedObject.name}{": "}{.message}{"\n"}{end}' 2>/dev/null | grep 'security context constraint' | tail -n 5 || true)
+if [[ -n "$SCC_REFUSALS" ]]; then
+    echo "Pods refused by SecurityContextConstraints in $NAMESPACE (playbook 57; idAssignment: Platform leaves the IDs to the platform):"
+    printf '%s\n' "$SCC_REFUSALS" | sed 's/^/  /'
+fi
 SITE_STORAGE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{range .status.storage.sites[*]}{.name}{" "}{.phase}{" desired="}{.desiredSize}{" requested="}{.requestedSize}{" capacity="}{.capacity}{" "}{.message}{"\n"}{end}' 2>/dev/null || true)
 if [[ -n "$SITE_STORAGE" ]]; then
     printf 'Site storage:\n%s\n' "$SITE_STORAGE"
@@ -461,7 +470,7 @@ fi
 FG_METRICS=""
 for op in $(kubectl get pods -A -l app.kubernetes.io/name=bloodraven -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{" "}{end}' 2>/dev/null || true); do
     FG_METRICS+=$(kubectl get --raw "/api/v1/namespaces/${op%%/*}/pods/${op#*/}:8080/proxy/metrics" 2>/dev/null \
-        | grep -E "^bloodraven_fence_gate_[a-z_]+\{[^}]*fg=\"$NAMESPACE/$MFG_NAME\"" || true)
+        | grep -E "^bloodraven_fence_gate_[a-z_]+\{[^}]*fg=\"$NAMESPACE/$MFG_NAME\"|^bloodraven_promotion_session_discoverable\{group=\"$MFG_NAME\",namespace=\"$NAMESPACE\"," || true)
     FG_METRICS+=$'\n'
 done
 if [[ -n "${FG_METRICS//[[:space:]]/}" ]]; then
@@ -471,12 +480,18 @@ if [[ -n "${FG_METRICS//[[:space:]]/}" ]]; then
         echo "  Pod proof not armed: the operator started or changed leader within about a minute (the gate is cold for ~55s), or no witness sidecar"
         echo "  is heard. A failover now waits for the lease bound or for a witness. Check the other sites' sidecars (sidecar-probe.sh ... ping)."
     fi
+    FG_UNDISCOVERABLE=$(grep -E '^bloodraven_promotion_session_discoverable\{[^}]*\} 0$' <<<"$FG_METRICS" | sed -E 's/.*site="([^"]*)".*/\1/' | sort -u | tr '\n' ' ' || true)
+    if [[ -n "${FG_UNDISCOVERABLE// /}" ]]; then
+        echo "  🔴 Emergency promotion held on site(s): ${FG_UNDISCOVERABLE% }. The server keeps no connection attributes for the promotion's"
+        echo "     session (performance_schema off, or performance_schema_session_connect_attrs_size too small), so no emergency failover"
+        echo "     promotes there. Remove that spec.mysqlConf override (the sites restart). See playbook 66."
+    fi
 else
     echo "Fence gate metrics: unavailable (operator /metrics not reachable through the API server's pod proxy, or no leader has set them)"
 fi
 FG_EVENTS=$(kubectl get events -n "$NAMESPACE" --field-selector "involvedObject.name=$MFG_NAME" --sort-by=.lastTimestamp \
     -o 'custom-columns=LAST:.lastTimestamp,TYPE:.type,REASON:.reason,COUNT:.count,MESSAGE:.message' --no-headers 2>/dev/null \
-    | grep -E 'FailoverAwaitingOldPrimaryFence|FailoverBlockedOldPrimaryFenceFailed|FailoverLegacyOldPrimaryUnproven|SidecarFenceTimingRecordFailed' | tail -n 5 || true)
+    | grep -E 'FailoverAwaitingOldPrimaryFence|FailoverBlockedOldPrimaryFenceFailed|FailoverLegacyOldPrimaryUnproven|SidecarFenceTimingRecordFailed|PromotionSessionUndiscoverable' | tail -n 5 || true)
 if [[ -n "$FG_EVENTS" ]]; then
     echo "Fence gate Events (latest 5; playbook 62):"
     printf '%s\n' "$FG_EVENTS" | awk '{ print "  " substr($0, 1, 400) }'
@@ -515,6 +530,50 @@ if [[ -n "$FG_GRANT_SITE" ]]; then
             echo "Accounts holding SUPER or CONNECTION_ADMIN: could not be read on $FG_GRANT_POD"
         fi
     fi
+fi
+# Restart cost (playbook "Measuring restart cost"): per MySQL pod, the mysql
+# container's restarts and last termination, the live InnoDB flush settings
+# and the dirty pages a shutdown would flush. Read-only.
+RC_PODS=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/name=mysql,app.kubernetes.io/instance=$MFG_NAME" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.labels.bloodraven\.shipstream\.io/site}{"\n"}{end}' 2>/dev/null || true)
+if [[ -n "${RC_PODS//[[:space:]]/}" ]]; then
+    RC_UPDATE_PHASE=$(kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.updatePhase}' 2>/dev/null || true)
+    RC_SQL="SELECT @@innodb_max_dirty_pages_pct, @@innodb_max_dirty_pages_pct_lwm, @@innodb_io_capacity, @@innodb_io_capacity_max, (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_buffer_pool_pages_dirty'), (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Innodb_buffer_pool_pages_total')"
+    echo "Restart cost (mysql restarts, last exit, InnoDB flush settings; playbook \"Measuring restart cost\"):"
+    while read -r RC_POD RC_SITE <&3; do
+        [[ -z "$RC_POD" ]] && continue
+        RC_LAST=$(kubectl get pod "$RC_POD" -n "$NAMESPACE" \
+            -o jsonpath='{range .status.containerStatuses[?(@.name=="mysql")]}restarts={.restartCount} lastExit={.lastState.terminated.exitCode} reason={.lastState.terminated.reason} finishedAt={.lastState.terminated.finishedAt}{end}' 2>/dev/null || true)
+        echo "  $RC_POD (site ${RC_SITE:-?}): ${RC_LAST:-mysql container status not reported}"
+        if [[ "$RC_LAST" == *"lastExit=137 "* ]]; then
+            echo "    🟠 mysql last exited 137 (SIGKILL): its shutdown did not finish, so it started with crash recovery and a cold buffer pool."
+            echo "       OOMKilled is memory; otherwise the grace period expired, the sidecar fenced a deleted primary, or it was killed by hand."
+        fi
+        RC_CONTAINER=""
+        for c in $(kubectl get pod "$RC_POD" -n "$NAMESPACE" -o jsonpath='{.spec.containers[*].name}' 2>/dev/null || true); do
+            if [[ "$c" == "mysql" ]]; then RC_CONTAINER="$c"; break; fi
+            if [[ -z "$RC_CONTAINER" && "$c" == *mysql* ]]; then RC_CONTAINER="$c"; fi
+        done
+        RC_VALUES=""
+        if [[ -n "$RC_CONTAINER" ]]; then
+            RC_VALUES=$(kubectl exec -n "$NAMESPACE" "$RC_POD" -c "$RC_CONTAINER" -- \
+                sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-}" exec mysql -uroot -N -B -e "$1"' sh "$RC_SQL" 2>/dev/null || true)
+        fi
+        read -r RC_PCT RC_LWM RC_IOC RC_IOCMAX RC_DIRTY RC_TOTAL <<<"$RC_VALUES" || true
+        if [[ -z "${RC_PCT:-}" || -z "${RC_TOTAL:-}" ]]; then
+            echo "    InnoDB flush settings: could not be read"
+            continue
+        fi
+        echo "    innodb_max_dirty_pages_pct=$RC_PCT lwm=$RC_LWM innodb_io_capacity=$RC_IOC innodb_io_capacity_max=$RC_IOCMAX dirty pages=$RC_DIRTY of $RC_TOTAL"
+        if awk -v v="$RC_PCT" 'BEGIN { exit !(v + 0 == 0) }'; then
+            if [[ -z "$RC_UPDATE_PHASE" ]]; then
+                echo "    🟠 innodb_max_dirty_pages_pct is 0 and no ordered update runs: left by an interrupted pre-flush or set by hand."
+                echo "       Restore it through spec.mysqlConf (or SET GLOBAL to the configured value, with approval), or wait for the next restart."
+            else
+                echo "    innodb_max_dirty_pages_pct is 0 during an ordered update ($RC_UPDATE_PHASE): a planned pre-flush lowers it for at most 120s."
+            fi
+        fi
+    done 3<<<"$RC_PODS"
 fi
 echo ""
 

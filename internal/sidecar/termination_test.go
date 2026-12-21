@@ -35,8 +35,8 @@ func (r *fenceRig) terminated() bool {
 func TestTermination(t *testing.T) {
 	timedOut := fmt.Errorf("query read_only: %w", context.DeadlineExceeded)
 	refused := fmt.Errorf("dial: %w", syscall.ECONNREFUSED)
-	ack := &ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol, AckTerminated: testPod}
-	noAck := &ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol}
+	ack := &ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol, Accepted: true, AckTerminated: testPod}
+	noAck := &ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol, Accepted: true}
 	legacy := &ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocolLease}
 	cases := []struct {
 		name      string
@@ -220,8 +220,8 @@ func TestTerminationRepeatsTheReportUntilAcknowledged(t *testing.T) {
 			rig.fm.BeginTermination()
 			procs.set() // mysqld exits with the pod
 			rig.db.down = true
-			noAck := &ActiveSiteAnswer{ActiveSite: "", Protocol: FenceProtocol}
-			ack := &ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, AckTerminated: testPod}
+			noAck := &ActiveSiteAnswer{ActiveSite: "", Protocol: FenceProtocol, Accepted: true}
+			ack := &ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, Accepted: true, AckTerminated: testPod}
 			var doneAt time.Duration
 			for i := 0; i < 40 && !rig.terminated(); i++ {
 				since := rig.clk.Now().Sub(start)
@@ -274,7 +274,7 @@ func TestTerminationAckNeedsMySQLDStillGone(t *testing.T) {
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()
 	rig.fm.BeginTermination()
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol, Accepted: true})
 
 	procs.set() // mysqld exits
 	rig.watch()
@@ -282,7 +282,7 @@ func TestTerminationAckNeedsMySQLDStillGone(t *testing.T) {
 		t.Fatalf("report %+v, want absent", r)
 	}
 	procs.set(MySQLDProcess{PID: 300, StartTime: 9}) // a mysqld runs again
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol, AckTerminated: testPod})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol, Accepted: true, AckTerminated: testPod})
 	rig.watch()
 	if rig.terminated() {
 		t.Fatal("an acknowledgement ended the termination while a mysqld runs")
@@ -308,7 +308,7 @@ func TestTerminationSidecarOnlyRestart(t *testing.T) {
 	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true})
 	rig.tick()
 	rig.fm.BeginTermination()
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocol, AckTerminated: testPod})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocol, Accepted: true, AckTerminated: testPod})
 	for i := 1; i <= 40 && !rig.terminated(); i++ {
 		rig.watch()
 		if i%5 == 0 {
@@ -385,7 +385,7 @@ func TestRunDaemonLingersUntilTheOperatorAcknowledges(t *testing.T) {
 	allowAck := false
 	var terminatingReports int
 	operator := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		answer := ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocol}
+		answer := ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocol, Accepted: true}
 		if rep, ok := ParseSidecarReport(r.URL.Query()); ok && rep.Terminating && isGone(rep.Fence.State) {
 			mu.Lock()
 			terminatingReports++
@@ -567,11 +567,11 @@ func TestTerminationReportEchoesTheDemotionToken(t *testing.T) {
 	rig.fm.BeginTermination()
 	procs.set() // mysqld exits with the pod
 	rig.db.down = true
-	rig.setOperator(&ActiveSiteAnswer{Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Protocol: FenceProtocol, Accepted: true})
 	for range 3 {
 		rig.watch()
 	}
-	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, Accepted: true})
 	rig.watch() // its answer brings the publication
 	rig.watch() // this report answers it
 	reports := rig.reports(t)[before:]

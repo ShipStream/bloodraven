@@ -77,7 +77,7 @@ func (p *procTable) KillMySQLD() (int, error) {
 }
 
 func demoteIad(token string) *ActiveSiteAnswer {
-	return &ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: token}}, Protocol: FenceProtocol}
+	return &ActiveSiteAnswer{Demotes: []Demotion{{Site: "iad", Token: token}}, Protocol: FenceProtocol, Accepted: true}
 }
 
 // watch advances the clock by a second and runs one round of the operator
@@ -511,13 +511,13 @@ func TestADemotionLessAnswerSentBeforeLearningCannotClearIt(t *testing.T) {
 // learned must not clear it, or the demoted site's sidecar would count this
 // peer as attesting an operator outage again.
 func TestAnOlderAnswerCannotClearAnotherSitesDemotion(t *testing.T) {
-	pdx := ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t9"}}, Protocol: FenceProtocol}
+	pdx := ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t9"}}, Protocol: FenceProtocol, Accepted: true}
 	for _, tc := range []struct {
 		name  string
 		stale ActiveSiteAnswer
 	}{
-		{"demotion-less", ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocol}},
-		{"demoting another site", ActiveSiteAnswer{Demotes: []Demotion{{Site: "dfw", Token: "t1"}}, Protocol: FenceProtocol}},
+		{"demotion-less", ActiveSiteAnswer{ActiveSite: "iad", Protocol: FenceProtocol, Accepted: true}},
+		{"demoting another site", ActiveSiteAnswer{Demotes: []Demotion{{Site: "dfw", Token: "t1"}}, Protocol: FenceProtocol, Accepted: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := newFenceRig(t)
@@ -534,7 +534,7 @@ func TestAnOlderAnswerCannotClearAnotherSitesDemotion(t *testing.T) {
 			}
 			// A new publication, and an answer sent after the demotion was
 			// learned, are applied.
-			if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t10"}}, Protocol: FenceProtocol}, rig.clk.Now(), false) {
+			if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t10"}}, Protocol: FenceProtocol, Accepted: true}, rig.clk.Now(), false) {
 				t.Fatal("a new publication of pdx was not applied")
 			}
 			if !rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), tc.stale, rig.clk.Now(), false) {
@@ -566,7 +566,7 @@ func TestTickInFlightKeepsAnotherSitesDemotionRelayed(t *testing.T) {
 		fm.Check(context.Background())
 	}()
 	<-op.received
-	op.set(ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t9"}}, Protocol: FenceProtocol})
+	op.set(ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t9"}}, Protocol: FenceProtocol, Accepted: true})
 	fm.OperatorWatchCheck(context.Background())
 	close(op.gate)
 	<-done
@@ -588,6 +588,7 @@ func TestSafetyNetDoesNotClearAfterADemotionArrived(t *testing.T) {
 	// The tick's answer named this site active; the watch then applied a
 	// demotion.
 	rig.fm.operatorAnswered, rig.fm.operatorActiveSite, rig.fm.operatorDemotes = true, "iad", nil
+	rig.fm.operatorAccepted = true
 	rig.fm.applyOperatorAnswer(rig.fm.nextViewSeq(), *demoteIad("t1"), rig.clk.Now(), true)
 	rig.fm.resolveSafetyNet(context.Background(), true)
 	if rig.db.clears != 0 || !rig.db.superReadOnly {
@@ -610,7 +611,7 @@ func TestOperatorWatchRelaysADemotionOfAnotherSite(t *testing.T) {
 	rig.fm.noteProbeFailed(errors.New("refused"))
 	rig.fm.noteOperatorProtocol(0, FenceProtocol) // its startup request was answered
 
-	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t9"}}, Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{Demotes: []Demotion{{Site: "pdx", Token: "t9"}}, Protocol: FenceProtocol, Accepted: true})
 	rig.watch()
 	ping := rig.fm.PeerPing()
 	if ping.View == nil || !isDemotion(ping.View.Demotes, "pdx", "t9") {
@@ -658,7 +659,7 @@ func TestReportTokenOnlyAfterLearningTheDemotion(t *testing.T) {
 	rig.fm.noteFenceState(FenceStateFenced, rig.fm.proofStart()) // fenced long before any demotion
 	rig.tick()
 
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demotes: []Demotion{{Site: "iad", Token: "t1"}}, Protocol: FenceProtocol, Accepted: true})
 	rig.clk.Advance(time.Second)
 	rig.fm.checkActiveSite(context.Background()) // learn it
 	if got := rig.fm.Report().DemoteToken; got != "" {
@@ -677,7 +678,7 @@ func TestReportTokenOnlyAfterLearningTheDemotion(t *testing.T) {
 	rig.db.down = false
 
 	// A new publication needs a new confirmation.
-	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demotes: []Demotion{{Site: "iad", Token: "t2"}}, Protocol: FenceProtocol})
+	rig.setOperator(&ActiveSiteAnswer{ActiveSite: "pdx", Demotes: []Demotion{{Site: "iad", Token: "t2"}}, Protocol: FenceProtocol, Accepted: true})
 	rig.clk.Advance(time.Second)
 	rig.fm.checkActiveSite(context.Background())
 	if got := rig.fm.Report().DemoteToken; got != "" {
@@ -746,7 +747,7 @@ func (m *fenceCounter) IsSuperReadOnly(context.Context) (bool, error) {
 	return m.superReadOnly, nil
 }
 
-func (m *fenceCounter) SetSuperReadOnly(context.Context) error {
+func (m *fenceCounter) rawSet(context.Context) error {
 	m.mu.Lock()
 	m.readOnly, m.superReadOnly = true, true
 	m.mu.Unlock()
@@ -1074,7 +1075,7 @@ func TestKillExceptionHoldsOnlyUnderItsPublication(t *testing.T) {
 	}
 }
 
-// hookMysql runs onSet inside SetSuperReadOnly, before it returns: the
+// hookMysql runs onSet inside its fence write, before it returns: the
 // write's answer is delayed while the operator withdraws the demotion and
 // publishes a new one.
 type hookMysql struct {
@@ -1090,11 +1091,11 @@ func (m *hookMysql) IsSuperReadOnly(ctx context.Context) (bool, error) {
 	return m.netMysql.IsSuperReadOnly(ctx)
 }
 
-func (m *hookMysql) SetSuperReadOnly(ctx context.Context) error {
+func (m *hookMysql) rawSet(ctx context.Context) error {
 	if m.onSet != nil {
 		m.onSet()
 	}
-	return m.netMysql.SetSuperReadOnly(ctx)
+	return m.netMysql.rawSet(ctx)
 }
 
 // hookKiller runs onKill inside the kill.
@@ -1212,7 +1213,7 @@ func TestOperatorWatchFollowsTheOperatorsProtocol(t *testing.T) {
 // The startup request's answer tells the monitor the operator's protocol
 // before its first tick.
 func TestStartupAnswerSeedsTheOperatorProtocol(t *testing.T) {
-	op := fakeOperatorAnswer(ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol})
+	op := fakeOperatorAnswer(ActiveSiteAnswer{ActiveSite: "pdx", Protocol: FenceProtocol, Accepted: true})
 	defer op.Close()
 	cfg := safetyNetConfig(op.Listener.Addr().String(), "iad")
 	srv := NewServer(&mockMysqlQuerier{connectable: true}, ":0", testLogger())

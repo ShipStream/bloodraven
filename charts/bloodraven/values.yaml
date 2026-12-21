@@ -58,6 +58,14 @@ podAnnotations: {}
 # -- Pod-level labels (merged with standard labels)
 podLabels: {}
 
+# -- Who chooses the operator pod's uid, gid and fsGroup. Operator renders
+# podSecurityContext as it is. Platform leaves out its runAsUser, runAsGroup
+# and fsGroup so the platform assigns them: set it on OpenShift, whose
+# restricted-v2 SCC rejects a pod that asks for 65532. This covers the
+# operator's own pod only; set spec.idAssignment: Platform on each
+# MysqlFailoverGroup for the pods the operator creates.
+idAssignment: Operator
+
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532
@@ -179,6 +187,24 @@ metrics:
     # -- Additional labels for the ServiceMonitor (e.g. release: prometheus)
     labels: {}
 
+  # Scrape each managed MySQL pod's sidecar, which serves buffer pool,
+  # flush and InnoDB flush-setting series (bloodraven_mysql_*) plus its
+  # keyring and request counters on its own port, sidecar-metrics (9180).
+  # Prometheus must be allowed to select pods in the MySQL namespaces, and
+  # a default-deny NetworkPolicy there must allow TCP 9180 from it (see
+  # examples/networkpolicy.yaml).
+  sidecarPodMonitor:
+    # -- Create a PodMonitor that scrapes every managed MySQL pod's sidecar on port sidecar-metrics (9180)
+    enabled: false
+    # -- Namespaces to select MySQL pods in; empty selects any namespace
+    namespaces: []
+    # -- Scrape interval
+    interval: 30s
+    # -- Scrape timeout
+    scrapeTimeout: 10s
+    # -- Additional labels for the PodMonitor (e.g. release: prometheus)
+    labels: {}
+
 # Grafana dashboards.
 #
 # When enabled, the chart renders one ConfigMap per JSON file in
@@ -236,16 +262,31 @@ auxiliary:
     # Its certificate SAN must cover the auxiliary Service FQDN and its issuer
     # must be trusted by every encrypted group's spec.tls Secret ca.crt.
     existingSecret: ""
+  networkPolicy:
+    # -- Restrict ingress to the auxiliary endpoint (pod port 8082) to the
+    # managed MySQL pods of every namespace (their sidecars' /active-site
+    # reports and /pitr-cutoff) plus additionalIngress. Metrics (8080) and
+    # probes (8081) stay open, and so does the escrow TLS port unless
+    # deployAPI.networkPolicy governs it. Needs a CNI that enforces
+    # NetworkPolicy.
+    enabled: false
+    # -- Additional ingress rules for the auxiliary policy: dashboards,
+    # bloodraven-doctor, and other consumers of /status and /ws/status.
+    # Rules are additive; an unrestricted rule undoes the policy.
+    additionalIngress: []
   service:
     # -- Create a Service for the auxiliary HTTP/WebSocket endpoint.
-    # This endpoint exposes /status, /active-site, /pitr-cutoff, and
-    # /ws/status. It currently has NO authentication or authorization
-    # (see AUDIT H2); anything on the pod network can read failover-group
-    # state for arbitrary namespaces and open unbounded WebSockets.
+    # This endpoint exposes /active-site, /status, /pitr-cutoff, and
+    # /ws/status. Sidecar reports to /active-site are authenticated with
+    # each pod's projected ServiceAccount token (audience bloodraven-aux),
+    # so a report from anything else carries no weight in a failover; every
+    # caller still gets the answer. /status, /ws/status and /pitr-cutoff
+    # are unauthenticated reads: anything on the pod network can read
+    # failover-group state for arbitrary namespaces (see AUDIT H2).
     # The sidecar self-fencing monitor and PITR retention sweeper need this
     # endpoint unless every MysqlFailoverGroup sets spec.sidecar.operatorEndpoint
-    # to a reachable alternative. Pair with a NetworkPolicy that limits ingress
-    # to sidecars, dashboards, and observability namespaces that require it.
+    # to a reachable alternative. auxiliary.networkPolicy limits ingress to
+    # the managed MySQL pods and the consumers you list.
     enabled: true
     # -- Stable auxiliary Service name. The operator passes this Service FQDN
     # to sidecars as BLOODRAVEN_ADDRESS by default; changing it requires a

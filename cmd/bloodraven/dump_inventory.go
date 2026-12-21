@@ -114,9 +114,9 @@ func inventoryFromDumpMetadata(location string, dumpJSON, doneJSON []byte, windo
 	return out
 }
 
-// stagedDumpInventory is the inventory of an encrypted Job, read from the
+// stagedDumpInventory is the inventory of a staged Job, read from the
 // staging directory after the upload: no store is involved, so nothing here
-// can hold the Job open. digests is what this run of encryptAndUpload
+// can hold the Job open. digests is what this run of the uploader
 // uploaded (plaintext sha256 by relative path). Both metadata files must be
 // in it, and the bytes parsed must hash to the digest uploaded, so the
 // inventory describes exactly the objects this attempt wrote and never a

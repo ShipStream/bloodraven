@@ -14,7 +14,7 @@ import (
 // pitrDumpSource is where a PITR restore's or verification's dump lives and
 // what the dump-meta init container must find in its stamp (§4.2).
 type pitrDumpSource struct {
-	// StorageType is S3 or PVC.
+	// StorageType is S3, PVC, GCS or AzureBlob.
 	StorageType v1beta1.BackupStorageType
 	// Prefix is the dump location relative to the store: the S3 key prefix
 	// (no bucket, no trailing slash) or the path relative to the claim's
@@ -23,6 +23,9 @@ type pitrDumpSource struct {
 
 	S3Bucket, S3EndpointURL, S3Region, AWSCredsSecret string
 	PVCClaim                                          string
+	// Object is the access to a GCS or Azure Blob dump (its recorded
+	// destination, rendered literally, and the profile's identity).
+	Object *objectAccess
 
 	// Recorded marks S3Bucket, S3EndpointURL and S3Region as the resolved
 	// values a MysqlBackup recorded: they are rendered literally, so
@@ -76,6 +79,13 @@ func pitrDumpSourceForBackup(backup *v1beta1.MysqlBackup, profile *v1beta1.Backu
 		src.S3Bucket, src.S3EndpointURL, src.S3Region = storage.Bucket, storage.EndpointURL, storage.Region
 		src.AWSCredsSecret = profile.Storage.S3.CredentialsSecretName
 		src.Prefix = strings.Trim(prefix, "/")
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		access, key, err := objectAccessForArtifact(storage, profile)
+		if err != nil {
+			return src, fmt.Errorf("backup %q: %w", backup.Name, err)
+		}
+		src.Object = &access
+		src.Prefix = key
 	case v1beta1.BackupStoragePVC:
 		src.PVCClaim = storage.ClaimName
 		// The location is the in-pod path the backup Job wrote under
@@ -147,6 +157,14 @@ func buildDumpMetaInitContainer(fg *v1beta1.MysqlFailoverGroup, src pitrDumpSour
 			mounts = append(mounts, corev1.VolumeMount{Name: "pitr-dump-aws-creds", MountPath: backupAWSCredsMountPath, ReadOnly: true})
 			env = append(env, corev1.EnvVar{Name: "BLOODRAVEN_AWS_CREDS_DIR", Value: backupAWSCredsMountPath})
 		}
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		if src.Object == nil || src.Object.Bucket == "" {
+			return corev1.Container{}, nil, fmt.Errorf("point-in-time replay: the dump's %s location is unknown", src.StorageType)
+		}
+		env = append(env, src.Object.jobEnv()...)
+		vols, ms := src.Object.namedJobCreds("pitr-dump-object-creds")
+		volumes = append(volumes, vols...)
+		mounts = append(mounts, ms...)
 	case v1beta1.BackupStoragePVC:
 		if src.PVCClaim == "" {
 			return corev1.Container{}, nil, fmt.Errorf("point-in-time replay: the dump's claim is unknown")
@@ -185,7 +203,7 @@ func buildDumpMetaInitContainer(fg *v1beta1.MysqlFailoverGroup, src pitrDumpSour
 		env = append(env, corev1.EnvVar{Name: "BLOODRAVEN_DUMP_EXPECTED_GTID_EXECUTED", Value: src.ExpectedGtidExecuted})
 	}
 
-	_, sc := mergeSecurityContexts(nil, nil)
+	_, sc := mergeSecurityContexts(false, nil, nil)
 	var resourcesSrc *backupResourcesSource
 	if fg.Spec.Backup != nil {
 		resourcesSrc = &backupResourcesSource{Resources: fg.Spec.Backup.Resources}

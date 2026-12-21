@@ -32,6 +32,12 @@ type daemonOptions struct {
 	// terminate begins the sidecar's termination when it is closed (the
 	// first SIGTERM); nil never does.
 	terminate <-chan struct{}
+	// metricsListener, when set, is the listener the /metrics server uses
+	// instead of binding cfg.MetricsAddr.
+	metricsListener net.Listener
+	// metricsDB, when set, is what the MySQL status sampler queries
+	// instead of a pool opened from cfg.MysqlDSN.
+	metricsDB statusSampleDB
 }
 
 // RunDaemon wires and runs the sidecar's services until ctx is cancelled,
@@ -146,6 +152,12 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 		fm.WithKiller(opts.killer)
 	}
 	srv.SetFencing(fm)
+	if keyringAgent != nil {
+		// The sidecar's own master key rotations (the bootstrap, the
+		// legacy rotate request) wait while a fence is owed, and report
+		// themselves to the monitor.
+		keyringAgent.WithFenceState(fm)
+	}
 
 	// Run the HTTP server, fencing monitor, and the optional archiver
 	// and keyring agent concurrently. The HTTP server failing cancels
@@ -173,17 +185,7 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 	// Run the startup safety net (it also seeds the topology cache). It
 	// is bounded, so a hung mysqld cannot hold startup here. If it could
 	// not settle, the monitor finishes it once MySQL answers.
-	if !srv.RunSafetyNet(ctx, cfg) {
-		if srv.SafetyNetConnRefused() {
-			fm.ArmSafetyNetBooting()
-		} else {
-			fm.ArmSafetyNet()
-		}
-	}
-
-	// The lease runs from here for the monitor and its watchdog alike;
-	// the watchdog must not start against an unseeded lease.
-	fm.SeedStartupGrace(time.Now())
+	handOffSafetyNet(srv, fm, srv.RunSafetyNet(ctx, cfg))
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
@@ -218,8 +220,79 @@ func runDaemon(ctx context.Context, cfg *Config, mysql daemonMySQL, logger *slog
 		}()
 	}
 
+	if cfg.MetricsAddr != "" {
+		startSidecarMetrics(ctx, &wg, cfg, logger, opts)
+	}
+
 	wg.Wait()
 	return nil
+}
+
+// startSidecarMetrics starts the /metrics server on cfg.MetricsAddr and the
+// MySQL status sampler that feeds it, both until ctx ends. Neither can
+// stop the sidecar: a sampler pool that cannot be opened leaves the
+// registry without MySQL series, and a listener that cannot bind is only
+// logged (runSidecarMetrics).
+func startSidecarMetrics(ctx context.Context, wg *sync.WaitGroup, cfg *Config, logger *slog.Logger, opts daemonOptions) {
+	db := opts.metricsDB
+	if db == nil {
+		opened, err := openMySQLStatusDB(cfg.MysqlDSN)
+		if err != nil {
+			logger.Error("sidecar metrics: mysql status sampler not started", "addr", cfg.MetricsAddr, "error", err)
+		} else {
+			db = opened
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-ctx.Done()
+				_ = opened.Close()
+			}()
+		}
+	}
+	var sampler *mysqlStatusSampler
+	if db != nil {
+		sampler = newMySQLStatusSampler(db, cfg.FailoverGroup, cfg.MySite, logger)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sampler.Run(ctx)
+		}()
+	}
+	reg := newSidecarRegistry(sampler)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runSidecarMetrics(ctx, cfg.MetricsAddr, opts.metricsListener, reg, logger)
+	}()
+}
+
+// handOffSafetyNet hands the startup safety net's outcome to the fencing
+// monitor and seeds its lease, before the monitor and its watchdog start
+// (the watchdog must not start against an unseeded lease). settled is
+// RunSafetyNet's result.
+func handOffSafetyNet(srv *Server, fm *FencingMonitor, settled bool) {
+	if !settled {
+		deferred, out := srv.SafetyNetDeferred()
+		switch {
+		case deferred:
+			fm.ArmSafetyNetDeferred(out)
+		case srv.SafetyNetReadOnly():
+			// Read read_only=ON, fence not raised: pending, no kill.
+			fm.ArmSafetyNetReadOnly()
+		case srv.SafetyNetConnRefused():
+			fm.ArmSafetyNetBooting()
+		default:
+			fm.ArmSafetyNet()
+		}
+	}
+	if srv.StartupGraceWithheld() {
+		// The startup fence did not land on a server that may be
+		// writable: the lease grace would keep it unfenced past the lease
+		// the operator counts, so the lease runs from the startup answer
+		// (FencingMonitor.NoteStartupAnswer), or is due at once.
+		fm.WithholdStartupGrace()
+	}
+	fm.SeedStartupGrace(fm.clock.Now())
 }
 
 // retentionClientFromEnv returns the operator-driven retention wiring,

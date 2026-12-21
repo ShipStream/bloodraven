@@ -45,7 +45,12 @@ import (
 const (
 	ProgramNameOperator = "bloodraven-operator"
 	ProgramNameSidecar  = "bloodraven-sidecar"
-	programNameAttr     = "program_name"
+	// ProgramNamePromotion marks the operator's emergency promotion
+	// sessions (Checker.PinPromotionSession): a demoted or self-fencing
+	// site's sidecar ends them before it reports its fence
+	// (EndPromotionSessions, promotion_sessions.go).
+	ProgramNamePromotion = "bloodraven-operator-promotion"
+	programNameAttr      = "program_name"
 )
 
 // Drain completion reasons (DrainPass.Reason).
@@ -143,7 +148,7 @@ func drainExempt(s ProcessSession) bool {
 		return true
 	}
 	switch s.ProgramName {
-	case ProgramNameOperator, ProgramNameSidecar:
+	case ProgramNameOperator, ProgramNameSidecar, ProgramNamePromotion:
 		return true
 	}
 	return false

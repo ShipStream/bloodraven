@@ -27,7 +27,7 @@ func validateVerificationBackupRef(ref *v1beta1.VerificationBackupRef) error {
 	if ref == nil || ref.Name == "" || ref.UID == "" || ref.ArtifactStorage == nil || ref.ArtifactStorage.Location == "" {
 		return fmt.Errorf("verification source requires a pinned name, UID and artifact location")
 	}
-	if t := ref.ArtifactStorage.Type; t != v1beta1.BackupStorageS3 && t != v1beta1.BackupStoragePVC {
+	if t := ref.ArtifactStorage.Type; t != v1beta1.BackupStorageS3 && t != v1beta1.BackupStoragePVC && !nativeObjectStore(t) {
 		return fmt.Errorf("verification source has unknown storage type %q", t)
 	}
 	return nil
@@ -105,6 +105,14 @@ func verificationJobReadsBackup(job *batchv1.Job, ref *v1beta1.VerificationBacku
 		case v1beta1.BackupStoragePVC:
 			prefix := strings.TrimSuffix(strings.TrimPrefix(storage.Location, backupPVCMountPath+"/"), "/")
 			return env["BLOODRAVEN_SOURCE_PREFIX"] == prefix
+		case v1beta1.BackupStorageGCS:
+			_, key, err := objectArtifactLocation(storage)
+			return err == nil && env["BLOODRAVEN_SOURCE_PREFIX"] == strings.Trim(key, "/") &&
+				env["BLOODRAVEN_GCS_BUCKET"] == storage.Bucket && env["BLOODRAVEN_GCS_ENDPOINT_URL"] == storage.EndpointURL
+		case v1beta1.BackupStorageAzureBlob:
+			account, key, err := objectArtifactLocation(storage)
+			return err == nil && env["BLOODRAVEN_SOURCE_PREFIX"] == strings.Trim(key, "/") && env["BLOODRAVEN_AZURE_ACCOUNT"] == account &&
+				env["BLOODRAVEN_AZURE_CONTAINER"] == storage.Bucket && env["BLOODRAVEN_AZURE_ENDPOINT_URL"] == storage.EndpointURL
 		}
 	}
 	for _, container := range job.Spec.Template.Spec.Containers {

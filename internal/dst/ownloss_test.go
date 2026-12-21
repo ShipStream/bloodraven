@@ -25,6 +25,13 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 		kept := tr.Ops[:0:0]
 		var regressAt, bootAt = -1, -1
 		for _, op := range tr.Ops {
+			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
+				// Authentication faults: a stream of its own, drawn later
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
+				// faults: a later stream of their own
+				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
+				continue
+			}
 			switch op.Kind {
 			case OpRegressSite:
 				regress++
@@ -44,7 +51,7 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 				}
 				continue
 			case OpFailedClone, OpSilentWitness, OpSilentWitnessHeal, OpTerminatePod, OpGhostPod, OpBootReplacement,
-				OpRotateKeyring, OpUnfenceFollower, OpBreakPinnedSession:
+				OpRotateKeyring, OpUnfenceFollower, OpBreakPinnedSession, OpSidecarRotation, OpSidecarRotationHeal:
 				// Drawn from a stream of their own, after the regress
 				// faults existed
 				// (TestGenerateTrial_OwnLossEvidenceFaultsOnlyAdd,
@@ -57,7 +64,7 @@ func TestGenerateTrial_OwnLossFaultsOnlyAdd(t *testing.T) {
 			t.Fatalf("seed %d: regress at p%d, boot at p%d", seed, regressAt, bootAt)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeOwnLossFaults {
 		t.Fatalf("the regress faults changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeOwnLossFaults)
@@ -179,6 +186,52 @@ func TestModel_PromotedWithoutOwnTransactions(t *testing.T) {
 			t.Fatal("a promotion without evidence was judged")
 		}
 	})
+	// DST seed 79265: a read_only clear the server evaluated while no
+	// holder answered installs later, after the holder is back. The grant
+	// was decided when the server evaluated it, on what the operator could
+	// know then (the KILL that followed cannot stop it): it is judged then.
+	t.Run("quiet: an evaluated clear installs after the holder answers again", func(t *testing.T) {
+		c, _, _ := lossyRejoin(t)
+		c.Crash("beta")
+		alpha := c.NewChecker("alpha").(*simChecker)
+		if !c.holdClear(alpha, 1, EvSetRO, 0, 0, true) {
+			t.Fatal("the clear was not held")
+		}
+		c.Recover("beta", true, false)
+		c.releaseHeldClear("alpha")
+		if c.NewChecker("alpha").(*simChecker).s.readOnly {
+			t.Fatal("setup: the evaluated clear did not install")
+		}
+		if fired(c) {
+			t.Fatal("an evaluated clear was judged on what the holder answered after the server evaluated it")
+		}
+	})
+	t.Run("fires: an evaluated clear the holder answered before", func(t *testing.T) {
+		c, _, _ := lossyRejoin(t)
+		c.RogueFence("beta")
+		alpha := c.NewChecker("alpha").(*simChecker)
+		if !c.holdClear(alpha, 1, EvSetRO, 0, 0, true) {
+			t.Fatal("the clear was not held")
+		}
+		c.Crash("beta")
+		c.releaseHeldClear("alpha")
+		if !fired(c) {
+			t.Fatal("no violation for a clear evaluated beside a readable holder")
+		}
+	})
+	t.Run("fires: a held clear the server had not evaluated", func(t *testing.T) {
+		c, _, _ := lossyRejoin(t)
+		c.Crash("beta")
+		alpha := c.NewChecker("alpha").(*simChecker)
+		if !c.holdClear(alpha, 1, EvSetRO, 0, 0, false) {
+			t.Fatal("the clear was not held")
+		}
+		c.Recover("beta", true, false)
+		c.releaseHeldClear("alpha")
+		if !fired(c) {
+			t.Fatal("no violation for a clear the server ran beside a readable holder")
+		}
+	})
 	t.Run("quiet: the site was writable already", func(t *testing.T) {
 		c, _, _ := lossyRejoin(t)
 		c.RogueFence("beta")
@@ -278,18 +331,21 @@ func TestModel_RegressSite(t *testing.T) {
 	}
 }
 
-// Over twice the quick range the regress fault reaches the operator's
-// whole answer: sites reported as lacking their own transactions, reclones
-// the operator requested and the model applied, and no trial in which such
-// a site was made writable beside a readable holder (TestDST_Quick fails
-// on that too; here it is counted). The trials whose sidecars hold no
-// operator lease run the fence gate's legacy path (D5), which promotes
-// only at the old primary's lease deadline: a regressed primary is back
-// before it, so those trials rarely fail over and reclone, and the range
-// is twice the quick one to keep the count of reclones.
+// Over twice the quick range the regress fault reaches the operator's whole
+// answer: sites reported as lacking their own transactions, reclones the
+// operator requested and the model applied, and no trial in which such a
+// site was made writable beside a readable holder (TestDST_Quick fails on
+// that too; here it is counted). The trials whose sidecars hold no operator
+// lease run the fence gate's legacy path, which promotes only at the old
+// primary's lease deadline: a regressed primary is back before it, so
+// those trials rarely fail over and reclone, and the range is over twice
+// the quick one to keep the count of reclones. A clear held past every
+// lease bound (attemptFaults) keeps its group without a primary, and so
+// without a reclone, for most of its trial: the range grew from 800 to
+// 1,000 seeds when it took seed 484's reclone.
 func TestSweep_RegressedSitesAreRecloned(t *testing.T) {
 	applied, reclones, reported := 0, 0, 0
-	for seed := uint64(1); seed <= 800; seed++ {
+	for seed := uint64(1); seed <= 1000; seed++ {
 		tr := GenerateTrial(seed)
 		hasRegress := false
 		for _, op := range tr.Ops {
@@ -325,7 +381,7 @@ func TestSweep_RegressedSitesAreRecloned(t *testing.T) {
 		}
 	}
 	if applied < 20 {
-		t.Fatalf("regresses that lost own transactions: %d over 800 seeds, want at least 20", applied)
+		t.Fatalf("regresses that lost own transactions: %d over 1,000 seeds, want at least 20", applied)
 	}
 	if reclones < 10 {
 		t.Fatalf("reclones applied: %d (of %d regresses that lost own transactions), want at least 10", reclones, applied)

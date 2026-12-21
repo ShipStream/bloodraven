@@ -50,7 +50,7 @@ func (c *activeSiteCapture) route(activeSite string) routingRoute {
 		c.mu.Lock()
 		c.queries = append(c.queries, r.URL.Query())
 		c.mu.Unlock()
-		return jsonResponse(http.StatusOK, ActiveSiteAnswer{ActiveSite: activeSite, Protocol: FenceProtocol})(r)
+		return jsonResponse(http.StatusOK, ActiveSiteAnswer{ActiveSite: activeSite, Protocol: FenceProtocol, Accepted: true})(r)
 	}}
 }
 

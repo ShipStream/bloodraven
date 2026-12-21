@@ -156,7 +156,8 @@ func (tm *TopologyManager) beginAutoPromotionOf(target string) (began, rotationB
 func (tm *TopologyManager) orderedUpdateClaimRefusedLocked(epoch uint64, active string) bool {
 	return tm.retired || tm.awaitingPrimaryObservation || tm.authorityEpoch != epoch || tm.activeSiteLocked() != active ||
 		tm.deploymentChanging > 0 || tm.promotionUnobservedLocked() || tm.topologyFrozen ||
-		tm.plannedClaimHeldLocked() || !bootstrapIdlePhase(tm.bootstrapPhase) || tm.predecessorUpdateInFlight
+		tm.plannedClaimHeldLocked() || !bootstrapIdlePhase(tm.bootstrapPhase) || tm.predecessorUpdateInFlight ||
+		tm.attemptHoldLocked() != ""
 }
 
 // claimOrderedUpdate claims the MySQL mutation window for an ordered update
@@ -186,6 +187,15 @@ func (tm *TopologyManager) claimOrderedUpdate(ctx context.Context, epoch uint64,
 // bootstrapClaimRefusedLocked returns why a bootstrap may not start now, or
 // "". Must hold tm.mu.
 func (tm *TopologyManager) bootstrapClaimRefusedLocked() string {
+	return tm.bootstrapClaimRefusedForLocked("")
+}
+
+// bootstrapClaimRefusedForLocked is bootstrapClaimRefusedLocked for a
+// clone into recloneExit ("" none), an administrator's reclone of the
+// candidate of the supersedable attempts that alone hold the group
+// (attemptRecloneExitLocked): their hold does not refuse it. Must hold
+// tm.mu.
+func (tm *TopologyManager) bootstrapClaimRefusedForLocked(recloneExit string) string {
 	switch {
 	case tm.retired:
 		return "the topology manager is stopping"
@@ -199,8 +209,34 @@ func (tm *TopologyManager) bootstrapClaimRefusedLocked() string {
 		return "an ordered update is in progress"
 	case tm.deploymentChanging > 0:
 		return "a promotion is in flight"
+	case tm.recloneExitRoll != "":
+		// Its wait for the rolled pod fences the recipient (fencedSiteReady),
+		// which a clone must not have lowered super_read_only on.
+		return "the clone recipient's keyring roll is in progress"
 	}
-	return ""
+	// A clone could replace the data of a site an unresolved emergency
+	// promotion may have made writable, or of the site its resolution
+	// reads (emergency_attempt.go). An administrator's reclone of the
+	// candidate of attempts only its data leaves open is the remedy for
+	// them, and replaces that data on purpose.
+	if recloneExit != "" && tm.attemptRecloneExitLocked(recloneExit) {
+		return ""
+	}
+	return tm.attemptHoldLocked()
+}
+
+// recloneExitForLocked returns recipient when a reclone of it for the pending
+// request request is an administrator's request (owner "") that the
+// supersedable attempts holding the group admit (attemptRecloneExitLocked),
+// "" otherwise. Must hold tm.mu.
+func (tm *TopologyManager) recloneExitForLocked(recipient string, request uint64) string {
+	if request == 0 || tm.reclonePendingSite != recipient || tm.recloneRequestSeq != request || tm.reclonePendingOwner != "" {
+		return ""
+	}
+	if !tm.attemptRecloneExitLocked(recipient) {
+		return ""
+	}
+	return recipient
 }
 
 // plannedClaimBlockerLocked says why the held planned-failover claim
@@ -245,7 +281,11 @@ func (tm *TopologyManager) claimBootstrap(recipient, source string, request uint
 	if tm.bootstrapAdmissionRefusedLocked(recipient) {
 		return "", bootstrapRefusedRestoreHold
 	}
-	if why := tm.bootstrapClaimRefusedLocked(); why != "" {
+	exit := ""
+	if source == "reclone" {
+		exit = tm.recloneExitForLocked(recipient, request)
+	}
+	if why := tm.bootstrapClaimRefusedForLocked(exit); why != "" {
 		return "", why
 	}
 	if source == "reclone" {

@@ -176,8 +176,19 @@ func (t SiteTruth) ownsLiveStream(u string) bool {
 // doing, or its boot): nothing is granted by that. Must be called with
 // c.mu held, before the grant is applied.
 func (c *Cluster) checkOwnHistoryAtGrantLocked(s *siteData, wasWritable bool) {
+	if detail := c.ownHistoryViolationLocked(s, wasWritable); detail != "" {
+		c.violate("PromotedWithoutOwnTransactions", detail)
+	}
+}
+
+// ownHistoryViolationLocked is checkOwnHistoryAtGrantLocked's judgement
+// without the report: the violation's detail, "" when the grant is sound.
+// A clear the server evaluated and installs later is judged when it was
+// evaluated (holdClear): what the operator could know then decided it.
+// Must be called with c.mu held.
+func (c *Cluster) ownHistoryViolationLocked(s *siteData, wasWritable bool) string {
 	if wasWritable {
-		return
+		return ""
 	}
 	for _, o := range c.sites {
 		if o == s || o.crashed || c.opLinkDown[o.name] {
@@ -190,13 +201,12 @@ func (c *Cluster) checkOwnHistoryAtGrantLocked(s *siteData, wasWritable bool) {
 		}
 		for u, n := range o.executed {
 			if ownsStream(s, u) && !supersededByClone(s, u) && n > s.executed[u] {
-				c.violate("PromotedWithoutOwnTransactions",
-					fmt.Sprintf("%s made writable with %s:%d although %s holds %s:1-%d: the site lacks transactions it issued itself and can never receive them",
-						s.name, u, s.executed[u], o.name, u, n))
-				return
+				return fmt.Sprintf("%s made writable with %s:%d although %s holds %s:1-%d: the site lacks transactions it issued itself and can never receive them",
+					s.name, u, s.executed[u], o.name, u, n)
 			}
 		}
 	}
+	return ""
 }
 
 // ownLossFaultStream salts the PRNG stream of the regress faults.

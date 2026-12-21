@@ -27,6 +27,14 @@ type Server struct {
 	keyring              *KeyringAgent
 	fencing              *FencingMonitor
 	safetyNetConnRefused bool
+	// safetyNetFence is the outcome of the last RunSafetyNet's initial
+	// fence, and safetyNetFenceRan whether that fence ran (it does not
+	// without the identity it needs).
+	safetyNetFence    mysql.FenceOutcome
+	safetyNetFenceRan bool
+	// startupClient is the startup safety net's operator client when no
+	// monitor was attached yet: /status reports its acceptance record.
+	startupClient atomic.Pointer[operatorClient]
 }
 
 // NewServer creates a new sidecar HTTP server.
@@ -210,9 +218,34 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status.SelfFenced = s.fencing != nil && s.fencing.IsFenced()
+	status.RotationInFlight = s.fencing != nil && s.fencing.RotationInFlight()
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(status)
+	json.NewEncoder(w).Encode(sidecarStatusResponse{StatusInfo: status, OperatorReport: s.operatorReport()})
+}
+
+// sidecarStatusResponse is the /status body: MySQL's status and what the
+// operator last said about this sidecar's reports.
+type sidecarStatusResponse struct {
+	*StatusInfo
+	// OperatorReport is whether the operator accepted this sidecar's
+	// latest /active-site report, why not, and since when; absent before
+	// the first answer of an operator that authenticates reports.
+	OperatorReport *OperatorReportStatus `json:"operatorReport,omitempty"`
+}
+
+// operatorReport is the fencing monitor's, or the startup client's before
+// the monitor is attached.
+func (s *Server) operatorReport() *OperatorReportStatus {
+	if s.fencing != nil {
+		if r := s.fencing.OperatorReport(); r != nil {
+			return r
+		}
+	}
+	if c := s.startupClient.Load(); c != nil {
+		return c.reportStatus()
+	}
+	return nil
 }
 
 // handlePeerPing answers a peer's liveness check. With a fencing monitor
@@ -340,8 +373,49 @@ func (s *Server) SafetyNetConnRefused() bool {
 	return s.safetyNetConnRefused
 }
 
+// SafetyNetDeferred reports whether the last RunSafetyNet did not fence
+// because the server reads read_only=ON and runs a master key rotation,
+// and that fence's outcome. The caller arms the monitor's deferred safety
+// net with it (FencingMonitor.ArmSafetyNetDeferred).
+func (s *Server) SafetyNetDeferred() (bool, mysql.FenceOutcome) {
+	return s.safetyNetFence.Kind == mysql.FenceDeferredRotation, s.safetyNetFence
+}
+
+// SafetyNetReadOnly reports whether the last RunSafetyNet's fence did not
+// land on a server it read read_only=ON (and not deferred behind a listed
+// rotation, SafetyNetDeferred): the rotations could not be listed, so the
+// precautionary fence sent nothing, or a write it sent failed. Such a
+// server takes no application writes, so the caller arms the monitor's
+// deferred safety net without a kill (FencingMonitor.ArmSafetyNetReadOnly).
+func (s *Server) SafetyNetReadOnly() bool {
+	out := s.safetyNetFence
+	return s.safetyNetFenceRan && out.Probed && out.ReadOnly && !out.Fenced() && out.Kind != mysql.FenceDeferredRotation
+}
+
+// StartupGraceWithheld reports whether the last RunSafetyNet could not
+// confirm its fence and could not exclude that the server is writable: it
+// read read_only=OFF, or did not read the flags at all, other than by a
+// refused connection (a booting mysqld, which boots read_only=ON). The
+// monitor must then grant no startup lease grace
+// (FencingMonitor.WithholdStartupGrace): the grace is safe only on a
+// server that is fenced or read-only. A server read read_only=ON (a
+// rotation deferring the fence, or one whose rotations could not be
+// listed) keeps the grace. The lease then runs from the startup answer
+// when it renewed it (FencingMonitor.NoteStartupAnswer).
+func (s *Server) StartupGraceWithheld() bool {
+	out := s.safetyNetFence
+	switch {
+	case !s.safetyNetFenceRan, out.Fenced():
+		return false
+	case out.Probed:
+		return !out.ReadOnly
+	}
+	return !s.safetyNetConnRefused
+}
+
 func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	s.safetyNetConnRefused = false
+	s.safetyNetFence, s.safetyNetFenceRan = mysql.FenceOutcome{}, false
 	if cfg.MySite == "" || cfg.PodNamespace == "" || cfg.FailoverGroup == "" || cfg.BloodravenAddress == "" {
 		s.logger.Info("safety net skipped: required identity not configured",
 			"site", cfg.MySite, "namespace", cfg.PodNamespace,
@@ -350,24 +424,39 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 	}
 
 	// Fence immediately — prevent any writes until we confirm our role.
+	// Precautionary: a read-only server that runs a master key rotation
+	// gets no write, which would wait behind the rotation and stall the
+	// replica's applier; the monitor's deferred safety net raises the
+	// fence once the rotation ends. A writable server always gets the
+	// write, bounded by the server's 2s lock wait.
 	fenceCtx, cancelFence := context.WithTimeout(ctx, SafetyNetMySQLTimeout)
-	err := s.mysql.SetSuperReadOnly(fenceCtx)
+	out, err := s.mysql.FenceSuperReadOnly(fenceCtx, mysql.FencePrecautionary)
 	cancelFence()
-	fenced := err == nil
-	if fenced {
+	s.safetyNetFence, s.safetyNetFenceRan = out, true
+	fenced := out.Fenced()
+	switch {
+	case fenced:
 		s.logger.Info("safety net: set super_read_only=ON as precaution on startup")
-	} else {
+	case out.Kind == mysql.FenceDeferredRotation:
+		s.logger.Info("safety net: master key rotation running; super_read_only deferred",
+			"site", cfg.MySite, "sessions", out.RotationSessions)
+	default:
 		s.safetyNetConnRefused = errors.Is(err, syscall.ECONNREFUSED)
 		s.logger.Warn("safety net: could not set initial super_read_only; the fencing monitor will retry",
-			"error", err, "timeout", SafetyNetMySQLTimeout)
+			"error", err, "timeout", SafetyNetMySQLTimeout, "outcome", string(out.Kind), "readOnly", startupReadOnly(out))
 	}
 
+	sent := s.now()
 	answer, err := s.queryActiveSite(ctx, cfg)
 	activeSite := answer.ActiveSite
 	if err == nil && s.fencing != nil {
 		// The operator watch runs only for an operator that speaks protocol
 		// 3; this answer tells it before the monitor's first tick does.
 		s.fencing.noteOperatorProtocol(0, answer.Protocol)
+		// The answer renews the lease as the monitor's would, from the
+		// request's send: without a startup grace (an unconfirmed fence on
+		// a server that may be writable) a confirmed primary keeps it.
+		s.fencing.NoteStartupAnswer(answer, sent)
 	}
 
 	// Seed the shared topology cache with the operator's answer, fenced or
@@ -381,7 +470,10 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 			ActivePod:  answer.ActivePod,
 			Demotes:    answer.Demotes,
 			Protocol:   answer.Protocol,
-			ObservedAt: time.Now(),
+			ObservedAt: s.now(),
+			// A relay of an unaccepted answer that names no pod renews no
+			// lease (relayRenewsLease).
+			Unaccounted: !answer.ReportAccepted(),
 		})
 	}
 
@@ -420,6 +512,16 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 		return true
 	}
 
+	// The operator recorded nothing from a report it did not accept, so it
+	// does not account for a clear this answer would start (its safety-net
+	// clear bound): an unaccepted answer never clears the fence. A lone
+	// primary left fenced is lifted by the operator's re-assert.
+	if !answer.ReportAccepted() {
+		s.logger.Info("safety net: the operator did not accept this sidecar's report; staying fenced",
+			"site", cfg.MySite, "reason", answer.RejectReason)
+		return true
+	}
+
 	// We are the active site — clear the fence so the primary can accept writes.
 	s.logger.Info("safety net: this is the active site, clearing super_read_only", "site", cfg.MySite)
 	clearCtx, cancelClear := context.WithTimeout(ctx, SafetyNetMySQLTimeout)
@@ -432,6 +534,28 @@ func (s *Server) RunSafetyNet(ctx context.Context, cfg *Config) (settled bool) {
 		s.fencing.ObserveWritable()
 	}
 	return true
+}
+
+// now is the fencing monitor's clock when one is attached, so what the
+// startup safety net records for the monitor (the lease's renewal, the
+// view's observation) is on the clock the monitor compares it with.
+func (s *Server) now() time.Time {
+	if s.fencing != nil {
+		return s.fencing.clock.Now()
+	}
+	return time.Now()
+}
+
+// startupReadOnly is the read_only the startup fence read: "ON", "OFF",
+// or "unknown" when its probe failed.
+func startupReadOnly(out mysql.FenceOutcome) string {
+	switch {
+	case !out.Probed:
+		return "unknown"
+	case out.ReadOnly:
+		return "ON"
+	}
+	return "OFF"
 }
 
 // startupTiming is the fence timing the startup request reports: the
@@ -455,6 +579,25 @@ func (s *Server) startupTiming(cfg *Config) FenceTiming {
 // when an answer it served can no longer start a clear.
 const StartupRequestTimeout = 2 * time.Second
 
+// startupOperatorClient is the operator client of the startup request: one
+// with its own transport that shares the fencing monitor's token file and
+// acceptance record, or one of its own without a monitor. Never
+// http.DefaultClient: the request carries the aux token, which must not
+// follow a redirect.
+func (s *Server) startupOperatorClient() *operatorClient {
+	if s.fencing != nil {
+		return s.fencing.opClient.withOwnTransport()
+	}
+	if c := s.startupClient.Load(); c != nil {
+		return c
+	}
+	c := newOperatorClient(nil, auxTokenFile(), s.logger, nil)
+	if !s.startupClient.CompareAndSwap(nil, c) {
+		return s.startupClient.Load()
+	}
+	return c
+}
+
 func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAnswer, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, StartupRequestTimeout)
 	defer cancel()
@@ -469,7 +612,8 @@ func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAn
 		return ActiveSiteAnswer{}, fmt.Errorf("create request: %w", err)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	client := s.startupOperatorClient()
+	resp, err := client.do(req)
 	if err != nil {
 		return ActiveSiteAnswer{}, fmt.Errorf("request operator: %w", err)
 	}
@@ -481,6 +625,7 @@ func (s *Server) queryActiveSite(ctx context.Context, cfg *Config) (ActiveSiteAn
 		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 			return ActiveSiteAnswer{}, fmt.Errorf("decode response: %w", err)
 		}
+		client.noteAnswer(result, cfg.BloodravenAddress)
 		return result, nil
 	case http.StatusServiceUnavailable:
 		return ActiveSiteAnswer{}, fmt.Errorf("operator not ready (503)")

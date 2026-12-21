@@ -211,11 +211,11 @@ func s78VerifyStartupCheck(ctx context.Context, env *runner.Env) error {
 	// The check ran when the operator pod started, before this scenario
 	// (the log tailers only hold lines from its start on): read the pod's
 	// log from its beginning. The check is among its first lines.
-	pod, err := env.Kube.FindPodWithLabel(ctx, env.Namespace, pgmetrics.OperatorPodSelector)
+	pod, err := env.Kube.FindPodWithLabel(ctx, env.OperatorNS(), pgmetrics.OperatorPodSelector)
 	if err != nil {
 		return fmt.Errorf("find the operator pod: %w", err)
 	}
-	raw, err := env.Kube.Kubernetes.CoreV1().Pods(env.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{}).DoRaw(ctx)
+	raw, err := env.Kube.Kubernetes.CoreV1().Pods(env.OperatorNS()).GetLogs(pod.Name, &corev1.PodLogOptions{}).DoRaw(ctx)
 	if err != nil {
 		return fmt.Errorf("read the log of %s: %w", pod.Name, err)
 	}

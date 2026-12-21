@@ -29,7 +29,8 @@ func TestEncryptUploadCompletionSentinel(t *testing.T) {
 	doneJSON := []byte(`{"end":"2026-11-04 20:01:30"}`)
 	const passphrase = "test-encryption-passphrase"
 	for _, tc := range []struct {
-		name string
+		name            string
+		plaintextUpload bool
 		// staleDone leaves @.done.json out of the staging directory and
 		// puts an earlier attempt's ciphertext at its key in the
 		// destination (review P1-2).
@@ -38,6 +39,7 @@ func TestEncryptUploadCompletionSentinel(t *testing.T) {
 		wantReason string
 	}{
 		{name: "staged metadata", wantState: backupmeta.InventoryComplete},
+		{name: "plaintext staged metadata", plaintextUpload: true, wantState: backupmeta.InventoryComplete},
 		{name: "a done marker only an earlier attempt left at the prefix", staleDone: true,
 			wantState: backupmeta.InventoryUnknown, wantReason: "this upload held no @.done.json"},
 	} {
@@ -68,8 +70,12 @@ func TestEncryptUploadCompletionSentinel(t *testing.T) {
 				"BLOODRAVEN_TEST_ENCRYPT_SENTINEL=1", "BLOODRAVEN_BACKUP_NAME=encoding-test",
 				"BLOODRAVEN_SOURCE_DIR="+src, "BLOODRAVEN_STORAGE_TYPE=PVC",
 				"BLOODRAVEN_PVC_MOUNT_PATH="+mount, "BLOODRAVEN_OUTPUT_URL="+location,
-				"BLOODRAVEN_BACKUP_PASSPHRASE_FILE="+passphraseFile, "BLOODRAVEN_ENCRYPTION_ALGORITHM=AES-256-GCM",
 			)
+			if tc.plaintextUpload {
+				cmd.Env = append(cmd.Env, uploadPlaintextEnv+"=1", "BLOODRAVEN_BACKUP_PASSPHRASE_FILE=")
+			} else {
+				cmd.Env = append(cmd.Env, "BLOODRAVEN_BACKUP_PASSPHRASE_FILE="+passphraseFile, "BLOODRAVEN_ENCRYPTION_ALGORITHM=AES-256-GCM")
+			}
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("encrypt-upload subprocess: %v: %s", err, out)
@@ -80,7 +86,14 @@ func TestEncryptUploadCompletionSentinel(t *testing.T) {
 				if !ok {
 					continue
 				}
-				if got.Location != location || got.GtidExecuted != meta.GTIDExecuted || got.BinlogFile != meta.BinlogFile || got.BinlogPos != 42 || !got.Encrypted || got.EncryptionAlgorithm != "AES-256-GCM" || got.SizeBytes != plaintext || got.Files != len(staged)-1 || got.CiphertextBytes <= plaintext {
+				if got.Location != location || got.GtidExecuted != meta.GTIDExecuted || got.BinlogFile != meta.BinlogFile || got.BinlogPos != 42 || got.SizeBytes != plaintext {
+					t.Fatalf("producer corrupted metadata: %+v", got)
+				}
+				if tc.plaintextUpload {
+					if got.Encrypted || got.EncryptionAlgorithm != "" || got.CiphertextBytes != 0 {
+						t.Fatalf("plaintext producer reported encryption: %+v", got)
+					}
+				} else if !got.Encrypted || got.EncryptionAlgorithm != "AES-256-GCM" || got.Files != len(staged)-1 || got.CiphertextBytes <= plaintext {
 					t.Fatalf("encrypted producer corrupted metadata: %+v", got)
 				}
 				if _, err := os.Stat(filepath.Join(location, "chunk.json")); err != nil {
@@ -101,7 +114,7 @@ func TestEncryptUploadCompletionSentinel(t *testing.T) {
 				}
 				return
 			}
-			t.Fatalf("encrypted producer emitted no valid completion sentinel: %s", out)
+			t.Fatalf("producer emitted no valid completion sentinel: %s", out)
 		})
 	}
 }

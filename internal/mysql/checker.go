@@ -105,6 +105,11 @@ type checker struct {
 	// pinned session or a mutation needs.
 	sampleOnce sync.Once
 	sampleDB   *sql.DB
+	// promotion dials the emergency promotion's own connections
+	// (PinPromotionSession): the primary pool's DSN with
+	// program_name=bloodraven-operator-promotion. nil for a checker over
+	// pools the caller opened.
+	promotion driver.Connector
 }
 
 // statusNetTimeout is the hard driver-level dial/read/write deadline applied to
@@ -158,7 +163,13 @@ func NewChecker(dsn string) (Checker, error) {
 		cloneDB.Close()
 		return nil, err
 	}
-	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot}, nil
+	promotion, err := promotionConnector(dsn)
+	if err != nil {
+		db.Close()
+		cloneDB.Close()
+		return nil, err
+	}
+	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot, promotion: promotion}, nil
 }
 
 // NewCheckerFromPools returns a Checker over pools the caller opened, such as
@@ -169,6 +180,16 @@ func NewChecker(dsn string) (Checker, error) {
 // oneShot dials the connections FlushBinaryLogs uses, one per call.
 func NewCheckerFromPools(db, cloneDB *sql.DB, oneShot driver.Connector) Checker {
 	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot}
+}
+
+// NewCheckerWithPromotion is NewCheckerFromPools with the connector of the
+// emergency promotion's own connections (PinPromotionSession), which a
+// production checker tags program_name=ProgramNamePromotion. Without one
+// the checker pins its promotions from the pool, whose sessions carry the
+// operator's tag, and an emergency promotion on them is refused
+// (PromotionTagVerifier).
+func NewCheckerWithPromotion(db, cloneDB *sql.DB, oneShot, promotion driver.Connector) Checker {
+	return &checker{db: db, cloneDB: cloneDB, oneShot: oneShot, promotion: promotion}
 }
 
 // oneShotConnector returns the connector for single-statement connections.
@@ -486,9 +507,20 @@ func (m *checker) ReadIdentitySample(ctx context.Context) (GTIDSnapshot, error) 
 
 // GTIDSnapshot is one server's identity and executed GTID set, read
 // together.
+//
+// ConnectionID, BootTime and Hostname are filled only by
+// PromotionSnapshotReader.ReadPromotionSnapshot (promotion_identity.go):
+// the session the statement ran on (CONNECTION_ID()), the server's start
+// in Unix seconds (UNIX_TIMESTAMP() - Uptime, 0 when performance_schema
+// cannot be read), @@hostname and the server's clock at the statement
+// (ServerTimeMicros, Unix microseconds). Every other read leaves them zero.
 type GTIDSnapshot struct {
-	ServerUUID   string
-	GtidExecuted string
+	ServerUUID       string
+	GtidExecuted     string
+	ConnectionID     uint64
+	BootTime         int64
+	Hostname         string
+	ServerTimeMicros int64
 }
 
 func (m *checker) Promote(ctx context.Context) error {

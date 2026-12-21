@@ -377,6 +377,11 @@ func (tm *TopologyManager) plannedClaimRefusalLocked(req PlannedClaimRequest) (d
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitPredecessorBusy, "a replaced topology manager's ordered update is still running"), "", true
 	case tm.deploymentChanging > 0 || tm.promotionUnobservedLocked():
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitPromotionInFlight, "a promotion is in flight or not yet observed"), "", true
+	case tm.attemptHoldLocked() != "":
+		// An emergency promotion whose outcome is unproven may have made
+		// its candidate writable (emergency_attempt.go): the planned
+		// failover waits for its resolution, and is retried after it.
+		return claimDecisionWait(v1beta1.PlannedFailoverWaitPromotionInFlight, "%s", tm.attemptHoldLocked()), "", true
 	case tm.deploymentUpdateRunning:
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitUpdateInFlight, "an ordered update holds the sites"), "", true
 	case tm.topologyFrozen:

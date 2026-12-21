@@ -958,6 +958,7 @@ func TestPF_SourceLeftFencedIsNamedAndReasserted(t *testing.T) {
 				tm.sites[0].mysql = &identityMockMySQL{mockMySQL: site0, before: tc.uuid}
 			}
 			setWedgedTopology(tm, "")
+			fenceReassertPeers(tm, "dc1")
 			tm.mu.Lock()
 			tm.lastActiveSite, tm.lastActiveSiteNamed = "dc1", false // observed only, as restored
 			tm.promotionGtidExecuted = opsUUIDA + ":1-10"

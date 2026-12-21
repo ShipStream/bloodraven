@@ -364,10 +364,23 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 		if err != nil {
 			return err
 		}
+		// The client decodes the object the API server admitted into cur:
+		// the record is durable only when that object holds it as written.
+		// A mutating admission policy that strips or rewrites it makes the
+		// write fail, so the caller keeps the record dirty and every
+		// emergency attempt marker it would cover.
+		if got := ownedFailoverAnnotations(cur.GetAnnotations()); !maps.Equal(got, encoded) {
+			return fmt.Errorf("%w: %s holds %v, not the %v written", errFailoverRecordNotAdmitted, s.nn, got, encoded)
+		}
 		return unstored
 	}
 	return fmt.Errorf("out-of-band failover record kept conflicting: %w", lastErr)
 }
+
+// errFailoverRecordNotAdmitted says the API server accepted a failover
+// record write but the object it admitted does not hold the record as
+// written: the record is not durable there.
+var errFailoverRecordNotAdmitted = errors.New("the API server admitted the write without the failover record as written")
 
 // ownedFailoverAnnotations is the subset of annotations the out-of-band
 // record owns.

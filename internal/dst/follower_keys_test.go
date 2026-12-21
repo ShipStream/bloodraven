@@ -22,6 +22,13 @@ func TestGenerateTrial_FollowerKeyFaultsOnlyAdd(t *testing.T) {
 		tr := GenerateTrial(seed)
 		kept := tr.Ops[:0:0]
 		for _, op := range tr.Ops {
+			if isAuxAuthOp(op) || isAttemptFaultOp(op) {
+				// Authentication faults: a stream of its own, drawn later
+				// (TestGenerateTrial_AuxAuthFaultsOnlyAdd). Attempt marker
+				// faults: a later stream of their own
+				// (TestGenerateTrial_AttemptFaultsOnlyAdd).
+				continue
+			}
 			switch op.Kind {
 			case OpRotateKeyring:
 				rotations++
@@ -35,15 +42,16 @@ func TestGenerateTrial_FollowerKeyFaultsOnlyAdd(t *testing.T) {
 					t.Fatalf("seed %d: unfence outside its shape: %s", seed, op)
 				}
 				continue
-			case OpBreakPinnedSession:
+			case OpBreakPinnedSession, OpSidecarRotation, OpSidecarRotationHeal:
 				// Drawn from a stream of their own, after the follower
-				// key ops existed (TestGenerateTrial_SessionFaultsOnlyAdd).
+				// key ops existed (TestGenerateTrial_SessionFaultsOnlyAdd,
+				// TestGenerateTrial_SidecarRotationFaultsOnlyAdd).
 				continue
 			}
 			kept = append(kept, op)
 		}
 		tr.Ops = kept
-		fmt.Fprint(h, tr.String())
+		fmt.Fprint(h, unextended(tr).String())
 	}
 	if got := fmt.Sprintf("%x", h.Sum(nil)); got != scheduleGoldenBeforeFollowerKeyFaults {
 		t.Fatalf("the follower key ops changed the rest of the schedule: hash %s, want %s", got, scheduleGoldenBeforeFollowerKeyFaults)

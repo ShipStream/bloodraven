@@ -164,10 +164,14 @@ func (g *mutationGate) tryAdmit(key string, ttl time.Duration, publish func()) e
 // so a poll still carrying pre-promotion observations cannot act on them.
 // Must hold tm.mu.
 func (tm *TopologyManager) followerMutationSuppressedLocked() bool {
+	// An emergency promotion attempt whose outcome is unproven holds every
+	// follower mutation (emergency_attempt.go): its candidate may be the
+	// newest writer, so no follower is repointed, recovered or has its
+	// fence lifted until the resolution says which site is.
 	return tm.retired || tm.promotedSite != "" || tm.topologyFrozen || tm.plannedClaimHeldLocked() ||
 		!bootstrapIdlePhase(tm.bootstrapPhase) ||
 		tm.deploymentUpdateRunning || tm.deploymentChanging > 0 || tm.deploymentAwaitingObservation ||
-		tm.predecessorUpdateInFlight
+		tm.predecessorUpdateInFlight || tm.attemptHoldLocked() != ""
 }
 
 func (tm *TopologyManager) followerMutationSuppressed() bool {

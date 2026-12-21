@@ -51,7 +51,14 @@ spec:
       {{- end }}
       serviceAccountName: {{ include "bloodraven.serviceAccountName" . }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- $podSecurityContext := .Values.podSecurityContext }}
+        {{- if eq (include "bloodraven.idAssignment" .) "Platform" }}
+        # idAssignment: Platform. The platform assigns the IDs (OpenShift's
+        # restricted-v2 SCC rejects a pod that asks for any outside the
+        # namespace's range).
+        {{- $podSecurityContext = omit ($podSecurityContext | default dict) "runAsUser" "runAsGroup" "fsGroup" }}
+        {{- end }}
+        {{- toYaml $podSecurityContext | nindent 8 }}
       # The operator waits up to 10s for its leader-only work to stop, then
       # releases the leader lease (a request bounded at 10s) and exits. The
       # rest is margin, so the kubelet does not kill it mid-release.
@@ -69,6 +76,10 @@ spec:
             # A missing key is what `helm upgrade --reuse-values` from a
             # release before v1.8.0 renders with.
             - --crd-check={{ .Values.crdCheck | default "enforce" }}
+            # The authentication capability probe reviews this pod's own
+            # aux-audience token (the aux-probe-token volume): a failure
+            # alerts before a failover needs a fresh review of a sidecar's.
+            - --aux-probe-token-file=/var/run/secrets/bloodraven/aux-probe/token
             - --mysqldatabase-max-concurrent-reconciles={{ include "bloodraven.mysqlDatabaseMaxConcurrentReconciles" . }}
             {{- /* mysqlDatabase.snapshotMemoryBudget: a byte quantity; empty
             or missing (values of a release before it) leaves the operator's
@@ -233,6 +244,9 @@ spec:
               mountPath: /etc/bloodraven/escrow-tls
               readOnly: true
             {{- end }}
+            - name: aux-probe-token
+              mountPath: /var/run/secrets/bloodraven/aux-probe
+              readOnly: true
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -248,6 +262,15 @@ spec:
           secret:
             secretName: {{ required "auxiliary.escrowTLS.existingSecret is required when escrow TLS is enabled" .Values.auxiliary.escrowTLS.existingSecret }}
         {{- end }}
+        # The operator's own token of the sidecars' aux audience, for the
+        # authentication capability probe's canary TokenReview.
+        - name: aux-probe-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: bloodraven-aux
+                  expirationSeconds: 3600
+                  path: token
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

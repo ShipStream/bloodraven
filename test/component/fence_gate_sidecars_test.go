@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shipstream/bloodraven/internal/controller"
+	"github.com/shipstream/bloodraven/internal/mysql"
 	"github.com/shipstream/bloodraven/internal/sidecar"
 )
 
@@ -65,7 +67,11 @@ func (m *fakeMySQLD) IsSuperReadOnly(context.Context) (bool, error) {
 	return m.superReadOnly, nil
 }
 
-func (m *fakeMySQLD) SetSuperReadOnly(context.Context) error {
+func (m *fakeMySQLD) FenceSuperReadOnly(ctx context.Context, mode mysql.FenceMode) (mysql.FenceOutcome, error) {
+	return mysql.RunFence(ctx, sidecarFenceSession{readOnly: m.IsReadOnly, superReadOnly: m.IsSuperReadOnly, raise: m.raiseSuperReadOnly}, mode)
+}
+
+func (m *fakeMySQLD) raiseSuperReadOnly(context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.state(); err != nil {
@@ -165,7 +171,30 @@ type sidecarGate struct {
 
 func newSidecarGate(t *testing.T) *sidecarGate {
 	t.Helper()
-	g := &sidecarGate{testHarness: newFenceGateHarnessPods(t, "mysql-lion-dc1-a", "mysql-lion-dc2-a", true), acks: make(map[string]int)}
+	return newSidecarGateNamed(t, "mysql-lion-dc1-a", "mysql-lion-dc2-a", nil)
+}
+
+// gateAuth is how the operator's handler authenticates the sidecars'
+// reports in a sidecarGate: every report is accepted unless down, and
+// every request carries the API's listing of the two pods.
+type gateAuth struct {
+	mu   sync.Mutex
+	down bool
+}
+
+func (a *gateAuth) setDown(down bool) {
+	a.mu.Lock()
+	a.down = down
+	a.mu.Unlock()
+}
+
+// newSidecarGateNamed is newSidecarGate with the two pods' names; with
+// auth, requests reach the gate as the operator's verifier hands them on
+// (AnswerActiveSiteFrom) instead of in process.
+func newSidecarGateNamed(t *testing.T, dc1Pod, dc2Pod string, auth *gateAuth) *sidecarGate {
+	t.Helper()
+	g := &sidecarGate{testHarness: newFenceGateHarnessPods(t, dc1Pod, dc2Pod, true), acks: make(map[string]int)}
+	listed := []controller.ListedPod{{Name: dc1Pod, Site: "dc1"}, {Name: dc2Pod, Site: "dc2"}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	mux.HandleFunc("/active-site", func(w http.ResponseWriter, r *http.Request) {
@@ -174,7 +203,21 @@ func newSidecarGate(t *testing.T) *sidecarGate {
 		if rep, ok := sidecar.ParseSidecarReport(q); ok {
 			report = &rep
 		}
-		answer := g.tm.SidecarActiveSite(report)
+		var answer sidecar.ActiveSiteAnswer
+		if auth == nil {
+			answer = g.tm.SidecarActiveSite(report)
+		} else {
+			auth.mu.Lock()
+			req := controller.AuxRequest{Accepted: report != nil && !auth.down, Listed: listed, Arrival: g.clock.Now()}
+			auth.mu.Unlock()
+			switch {
+			case report == nil:
+				req.Reason = sidecar.RejectNoReport
+			case !req.Accepted:
+				req.Reason = sidecar.RejectUnverifiable
+			}
+			answer, _ = g.tm.AnswerActiveSiteFrom(report, req)
+		}
 		answer.Namespace, answer.Group = q.Get("namespace"), q.Get("group")
 		if answer.AckTerminated != "" {
 			g.mu.Lock()
@@ -186,8 +229,8 @@ func newSidecarGate(t *testing.T) *sidecarGate {
 	})
 	g.srv = httptest.NewServer(mux)
 	t.Cleanup(g.srv.Close)
-	g.dc1 = g.newPod(t, "dc1", "mysql-lion-dc1-a", false)
-	g.dc2 = g.newPod(t, "dc2", "mysql-lion-dc2-a", true)
+	g.dc1 = g.newPod(t, "dc1", dc1Pod, false)
+	g.dc2 = g.newPod(t, "dc2", dc2Pod, true)
 	// The sidecars learn the topology.
 	for i := 0; i < 3; i++ {
 		g.checkAll()

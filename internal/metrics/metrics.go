@@ -766,10 +766,14 @@ func DeleteReplicationGauges(namespace, group, site string) {
 }
 
 // DeleteSiteGauges removes every site-scoped gauge series for a site
-// (state, lag, replication threads). Used when a site or group goes away.
+// (state, lag, replication threads, promotion session discoverability)
+// and its restart-cost series (DeleteRestartCostSite). Used when a site or
+// group goes away, and when its topology manager stops.
 func DeleteSiteGauges(namespace, group, site string) {
 	DeleteSiteState(namespace, group, site)
 	DeleteReplicationGauges(namespace, group, site)
+	PromotionSessionDiscoverable.DeletePartialMatch(SiteIdentity(namespace, group, site))
+	DeleteRestartCostSite(namespace, group, site)
 }
 
 // DeleteFenceGateGauges drops the fence gate gauges of group fg
@@ -785,6 +789,7 @@ func DeleteFenceGateGauges(fg string) {
 func DeleteFenceGateGroup(fg string) {
 	DeleteFenceGateGauges(fg)
 	FenceGateLegacyPromotionsTotal.DeletePartialMatch(prometheus.Labels{"fg": fg})
+	deleteAuxAuthFenceGateGroup(fg)
 }
 
 // DeleteKeyringSiteMetrics removes every gauge series for a site that is
@@ -803,6 +808,7 @@ func DeleteKeyringSiteMetrics(namespace, group, site string) {
 // Register registers all metrics with the given registerer.
 func Register(reg prometheus.Registerer) {
 	registerFollowerKeyMetrics(reg)
+	registerAuxAuthMetrics(reg)
 	reg.MustRegister(PollLatency, StateTransitions, TaintOperations, WSClientCount, DNSFlipCount, FailoversTotal, FailoverCatchUpRefusalsTotal,
 		PlannedFailoversTotal, PlannedFailoverDurationSeconds, PlannedFailoverLagWaitSeconds,
 		PlannedFailoverOutcomesTotal, PlannedFailoverAdmissionWaitSeconds, PlannedFailoverWritePauseSeconds,
@@ -834,6 +840,8 @@ func Register(reg prometheus.Registerer) {
 		MysqlDatabaseVerificationsTotal, MysqlDatabaseUnverified, MysqlDatabaseSnapshotDurationSeconds,
 		MysqlDatabaseSnapshotRows, MysqlDatabasePeerWakesDeferredTotal)
 	registerSnapshotBudgetMetrics(reg)
+	registerFailoverAttemptMetrics(reg)
+	registerRestartCostMetrics(reg)
 }
 
 // SetAutomaticFailoverHeld records a standing hold on the group.

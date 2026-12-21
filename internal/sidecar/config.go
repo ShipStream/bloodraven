@@ -31,6 +31,13 @@ type Config struct {
 	// ListenAddr is the HTTP listen address (default ":8080").
 	ListenAddr string
 
+	// MetricsAddr is the listen address of the sidecar's /metrics server
+	// (METRICS_ADDR; the operator's pod template sets ":9180", the
+	// container port sidecar-metrics). Empty opens no listener, so a
+	// newer sidecar under a pod template that declares no such port opens
+	// nothing undeclared.
+	MetricsAddr string
+
 	// PeerAddresses lists every peer sidecar address this sidecar
 	// should monitor for liveness (one per non-self site). Empty in a
 	// one-site configuration — the self-fencing monitor then relies
@@ -98,7 +105,8 @@ type PITRConfig struct {
 	// 60s.
 	PollInterval time.Duration
 
-	// StorageType selects the archive backend: "S3" or "PVC".
+	// StorageType selects the archive backend: "S3", "PVC", "GCS" or
+	// "AzureBlob".
 	StorageType string
 
 	// ManifestPrefix is the logical prefix (S3 prefix or PVC subpath)
@@ -118,6 +126,12 @@ type PITRConfig struct {
 
 	// PVC is populated when StorageType is "PVC".
 	PVC *PITRPVCConfig
+
+	// GCS is populated when StorageType is "GCS".
+	GCS *PITRGCSConfig
+
+	// Azure is populated when StorageType is "AzureBlob".
+	Azure *PITRAzureConfig
 
 	// PassphraseFile, when non-empty, turns on client-side envelope
 	// encryption (AES-256-GCM + HKDF-SHA256) for every archived
@@ -252,6 +266,34 @@ func (id ArchiveIdentity) checkStorage(cfg *PITRConfig) error {
 		if endpoint != d.Endpoint {
 			return fmt.Errorf("archive identity: destination %s has endpoint %q, the store uses %q", d, d.Endpoint, endpoint)
 		}
+	case "GCS":
+		if d.Kind != pitrarchive.DestinationGCS || cfg.GCS == nil || d.Bucket != cfg.GCS.Bucket {
+			return fmt.Errorf("archive identity: destination %s does not name the configured GCS bucket", d)
+		}
+		endpoint := pitrarchive.GoogleEndpoint
+		if cfg.GCS.EndpointURL != "" {
+			var err error
+			if endpoint, err = pitrarchive.NormalizeEndpoint(cfg.GCS.EndpointURL); err != nil {
+				return fmt.Errorf("archive identity: %w", err)
+			}
+		}
+		if endpoint != d.Endpoint {
+			return fmt.Errorf("archive identity: destination %s has endpoint %q, the store uses %q", d, d.Endpoint, endpoint)
+		}
+	case "AzureBlob":
+		if d.Kind != pitrarchive.DestinationAzureBlob || cfg.Azure == nil || d.Account != cfg.Azure.Account || d.Bucket != cfg.Azure.Container {
+			return fmt.Errorf("archive identity: destination %s does not name the configured Azure storage account and container", d)
+		}
+		endpoint := pitrarchive.AzureEndpoint
+		if cfg.Azure.EndpointURL != "" {
+			var err error
+			if endpoint, err = pitrarchive.NormalizeEndpoint(cfg.Azure.EndpointURL); err != nil {
+				return fmt.Errorf("archive identity: %w", err)
+			}
+		}
+		if endpoint != d.Endpoint {
+			return fmt.Errorf("archive identity: destination %s has endpoint %q, the store uses %q", d, d.Endpoint, endpoint)
+		}
 	case "PVC":
 		if d.Kind != pitrarchive.DestinationPVC {
 			return fmt.Errorf("archive identity: destination %s is not a PVC destination", d)
@@ -286,6 +328,37 @@ type PITRS3Config struct {
 	// without a region keeps working there. The sidecar leaves it empty
 	// and keeps the SDK's behaviour.
 	DefaultRegion string
+}
+
+// PITRGCSConfig is the Google Cloud Storage archiver config.
+type PITRGCSConfig struct {
+	Bucket string
+	// EndpointURL overrides the JSON API endpoint (a Private Service
+	// Connect endpoint, an emulator). Empty uses the public endpoint.
+	EndpointURL string
+	// CredsDir is a directory holding GCSCredentialsFileName, a service
+	// account key mounted from a Secret. When empty the client uses
+	// Application Default Credentials: on GKE, Workload Identity for the
+	// pod's ServiceAccount.
+	CredsDir string
+	// WithoutAuthentication sends unauthenticated requests. For tests
+	// against an emulator only; nothing in production sets it.
+	WithoutAuthentication bool
+}
+
+// PITRAzureConfig is the Azure Blob Storage archiver config.
+type PITRAzureConfig struct {
+	Account   string
+	Container string
+	// EndpointURL overrides the blob service URL (a sovereign cloud, a
+	// private endpoint, an emulator). Empty uses
+	// https://<Account>.blob.core.windows.net.
+	EndpointURL string
+	// CredsDir is a directory holding AzureStorageKeyFileName or
+	// AzureStorageSASTokenFileName, mounted from a Secret. When empty the
+	// client uses DefaultAzureCredential: Azure Workload Identity for the
+	// pod's ServiceAccount, or a managed identity.
+	CredsDir string
 }
 
 // PITRPVCConfig is the local-disk archiver config.
@@ -428,6 +501,7 @@ func ConfigFromEnv() (*Config, error) {
 		MysqlDSN:          dsn,
 		PodName:           podName,
 		ListenAddr:        listenAddr,
+		MetricsAddr:       strings.TrimSpace(os.Getenv("METRICS_ADDR")),
 		PeerAddresses:     peerAddresses,
 		BloodravenAddress: bloodravenAddress,
 		LeaseTimeout:      leaseTimeout,
@@ -535,8 +609,27 @@ func pitrConfigFromEnv() (*PITRConfig, error) {
 		if cfg.PVC.MountPath == "" {
 			return nil, fmt.Errorf("BLOODRAVEN_PITR_ENABLED=1 with STORAGE_TYPE=PVC but BLOODRAVEN_PITR_PVC_MOUNT_PATH is empty")
 		}
+	case "GCS":
+		cfg.GCS = &PITRGCSConfig{
+			Bucket:      os.Getenv("BLOODRAVEN_PITR_GCS_BUCKET"),
+			EndpointURL: os.Getenv("BLOODRAVEN_PITR_GCS_ENDPOINT_URL"),
+			CredsDir:    os.Getenv("BLOODRAVEN_PITR_GCS_CREDS_DIR"),
+		}
+		if cfg.GCS.Bucket == "" {
+			return nil, fmt.Errorf("BLOODRAVEN_PITR_ENABLED=1 with STORAGE_TYPE=GCS but BLOODRAVEN_PITR_GCS_BUCKET is empty")
+		}
+	case "AzureBlob":
+		cfg.Azure = &PITRAzureConfig{
+			Account:     os.Getenv("BLOODRAVEN_PITR_AZURE_ACCOUNT"),
+			Container:   os.Getenv("BLOODRAVEN_PITR_AZURE_CONTAINER"),
+			EndpointURL: os.Getenv("BLOODRAVEN_PITR_AZURE_ENDPOINT_URL"),
+			CredsDir:    os.Getenv("BLOODRAVEN_PITR_AZURE_CREDS_DIR"),
+		}
+		if cfg.Azure.Account == "" || cfg.Azure.Container == "" {
+			return nil, fmt.Errorf("BLOODRAVEN_PITR_ENABLED=1 with STORAGE_TYPE=AzureBlob but BLOODRAVEN_PITR_AZURE_ACCOUNT or BLOODRAVEN_PITR_AZURE_CONTAINER is empty")
+		}
 	default:
-		return nil, fmt.Errorf("BLOODRAVEN_PITR_ENABLED=1 but STORAGE_TYPE=%q; must be S3 or PVC", storageType)
+		return nil, fmt.Errorf("BLOODRAVEN_PITR_ENABLED=1 but STORAGE_TYPE=%q; must be S3, PVC, GCS or AzureBlob", storageType)
 	}
 
 	// Encryption passphrase path. Optional: when unset the archiver

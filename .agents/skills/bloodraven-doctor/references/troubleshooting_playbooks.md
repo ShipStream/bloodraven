@@ -2047,6 +2047,31 @@ A clone recipient needs a writable keyring, so the clone gate unseals it, which 
 2. For the socket error, upgrade the operator, or until then set `spec.backup.image` to an image without a `[client]` socket in its option files (Oracle's `community-server` image on amd64 nodes).
 3. Then retry: `kubectl bloodraven backup <group> -n <ns>` for a backup; a new `MysqlBackupVerification` for a verification; follow the restore runbook for a restore.
 
+## 57. Pods are not created on OpenShift (`unable to validate against any security context constraint`)
+
+### Symptoms
+- A site Deployment, a Dragonfly StatefulSet, or a backup, restore, verification, cleanup or `pitr-archive-check` Job has no pod. Its ReplicaSet, StatefulSet or Job has `FailedCreate` Events with `unable to validate against any security context constraint`; the `restricted-v2` part names `runAsUser` `999` or `27` (`must be in the ranges`) or the fsGroup `27`.
+- The group then reports the site unreachable, or the backup never leaves `Running`/`Pending`.
+- The operator's own Deployment shows the same with `65532`.
+
+### Cause
+OpenShift's default `restricted-v2` SCC assigns each pod a uid and fsGroup from the namespace's range and refuses a pod that asks for any other. With `spec.idAssignment` unset or `Operator` the operator asks for fixed IDs: uid/gid 999 for the sidecar, and uid/gid/fsGroup 27 for Jobs. The chart asks for 65532 for the operator unless its `idAssignment` value is `Platform`.
+
+### Diagnostic steps
+1. Confirm the platform: `kubectl api-resources --api-group=security.openshift.io` lists `securitycontextconstraints`.
+2. The group's mode: `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.idAssignment}{"\n"}'` (empty means `Operator`).
+3. The refusal: `kubectl get events -n <ns> --field-selector reason=FailedCreate -o custom-columns=OBJECT:.involvedObject.name,MESSAGE:.message`.
+4. IDs that the user set: `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.podSecurityContext}{"\n"}{.spec.containerSecurityContext}{"\n"}{.spec.backup.podSecurityContext}{"\n"}'`. Any uid or fsGroup there must be in the namespace's range (`kubectl get ns <ns> -o jsonpath='{.metadata.annotations.openshift\.io/sa\.scc\.uid-range}'`).
+
+### Safe remediation
+- Operator pod: set the chart value `idAssignment: Platform` (`helm upgrade --reuse-values --set idAssignment=Platform`).
+- A group that has not stored data yet: set `spec.idAssignment: Platform` (JSON patch: `kubectl patch mfg <group> -n <ns> --type json -p '[{"op":"add","path":"/spec/idAssignment","value":"Platform"}]'`). Remove pinned IDs outside the namespace's range from the security context fields of step 4.
+- A group that already holds data under another uid (it ran under `anyuid`, for example): switching the mode rolls its MySQL pods onto a uid that does not own the data directory. Restore a backup into a new group created with `spec.idAssignment: Platform` instead (see the OpenShift section of the production install guide).
+
+### What NOT to do
+- Do not grant `anyuid` or `privileged` to the namespace's ServiceAccounts to get the pods admitted. It widens what every pod in the namespace may do, and a later move to `restricted-v2` leaves data owned by a uid the platform will not assign.
+- Do not edit the rendered Deployments or Jobs: the operator writes them back.
+
 ## 58. An encrypted site does not come back after losing its data PVC
 
 ### Symptoms
@@ -2265,7 +2290,7 @@ Every emergency failover waits for the fence gate, whether or not the operator's
 4. For `blocked`: the failing pod's sidecar logs (`SELF-FENCING FAILED: could not kill mysqld`, with the error). Check `shareProcessNamespace: true` and that the `sidecar` and `mysql` containers run as the same uid (`kubectl get pod <pod> -o jsonpath='{.spec.shareProcessNamespace} {.spec.containers[*].securityContext}'`). For a pod listed in `unresolvedFenceFailures` that no longer exists, confirm where it ran: `kubectl get pod <pod>` (gone?), its node (`NotReady`, deleted, or powered off as confirmed by the infrastructure).
 5. An ERROR `two pods of one site answered writable`: check both pods; only the active pod may be writable. It is logged only while the earlier pod's latest read is still writable, so a replacement after the old pod was fenced does not log it.
 6. An INFO `emergency failover deferred: …candidate's site…`: list the candidate's site's pods (`kubectl get pods -l bloodraven.shipstream.io/site=<candidate>`). `otherPods` names pods without a standing fence proof: usually an old pod beside its replacement, or a pod on a lost node. A pod that is gone (`NotFound`) stops counting once it leaves the fence window; a running one needs its sidecar to report a fence or its graceful shutdown. `armedAt` empty means no witness vouches yet (as in step 2).
-7. A WARN `pod identity unavailable: MySQL @@hostname may be truncated`: `len(group) + len(site)` exceeds 39; that site's failovers always take the lease bound. Not an incident; a naming limit.
+7. A WARN `pod identity unavailable: MySQL @@hostname may be truncated`: the site's hostname names no listed pod, so its failovers take the lease bound and its answers name no active pod. Look for a pod with a name over 63 characters carrying the site's labels (the Deployment never creates one) and check that the operator can list the group's pods. Long group or site names alone do not cause it.
 8. After an operator outage with every site read-only: look for `re-asserting fenced promoted primary` (`authority=lastPrimary`, `podCheck=samePod`; `podCheck=ghostFree` or, while `legacyPossible` is true, `sameSite` with an empty `pod` for a site whose hostname may be truncated) or INFO `primary re-assert deferred: ...` (another pod of the site may still be writable, or unheard pods may still hold a lease). The re-assert needs every peer reachable and read-only and holding nothing the last primary lacks. Legacy sidecars that still poll elsewhere in the group do not stop the `samePod` re-assert.
 9. A re-asserted primary that its own sidecar fenced again right away: the sidecar's logs around the lift. A sidecar that had proven its fence asks the operator again before it treats a writable read as a lift to undo, so a re-fence means the operator still demoted the site, named another pod, or did not answer (check `operatorReachable`). From just before the lift the operator's answers already name the re-asserted site, so a sidecar that restarted while it was fenced does not fence the lift with its safety net. A lift that was undone is re-asserted again after 10s, at most twice per `failoverCooldown` (INFO `primary re-assert: its last lift was undone; re-asserting again before the cooldown`); after that the next re-assert waits the cooldown.
 10. A maintenance handoff or planned failover in progress: INFO `operator fence hold: …` names the held source. Its sidecars show it in `demotes` (`sidecar-probe.sh ... ping`); that is the operator's own hold, not an emergency failover. Once the promotion is recorded the answers name its target while it is pending (until a poll observes it; at most 30s, or `2×pollInterval+10s` when longer), never the source from a read made before the promotion; the recorded promotion keeps the source held until a poll observes another site active (`operator fence hold ended`, `reason` `another site is the active site`), or lapses it at the first poll after that window when the target was never observed (`the promotion that held it lapsed before a poll observed it`). A spec edit during the handoff hands the promotion to the successor (INFO `took over a promotion a retired topology manager recorded`). If `operator fence hold ended` never follows after the operation ended, check whether the handoff's `read_only=OFF` was unconfirmed (`ordered update: handoff promotion returned an error …`), its release was left fenced beside another writable site (step 12), or the planned run ended in an automation hold; the hold ends once the topology settles or the automation hold is acknowledged. With a `pollInterval` longer than a pod's replacement time, the source's replacement pod may boot while the hold stands: its sidecar logs WARN `SELF-FENCING: mysqld refuses connections (booting or stopping); not killing it, fencing again when it answers` and fences `mysqld` once it answers; it no longer kills the booting `mysqld`.
@@ -2299,9 +2324,50 @@ Every emergency failover waits for the fence gate, whether or not the operator's
 - Do not restart or kill the old primary's sidecar: it is the agent that fences it.
 - Do not force-delete a pod on a partitioned or unreachable node: a force delete gives no shutdown report, so the gate waits the full lease (or stays blocked when that pod reported `failed`), and the pod's `mysqld` may keep serving its clients meanwhile.
 - Do not remove an `unresolvedFenceFailures` entry before confirming that pod's `mysqld` is not running.
-- Do not query the operator's `/active-site` by hand (`curl`) during an incident: an anonymous request looks like a v1.10.0 sidecar, so it turns the pod proof off for a fence window (a failover in the next minute or so waits for the lease bound, about 30s, instead of detection). Repeated anonymous requests at a sidecar's cadence from a pod of the group (a script in a pod, say) also set `status.fenceGate.sidecarTiming.legacyPossible` again, and failovers then take the labelled legacy path. Read the group's status or a sidecar's `/status` instead.
+- Do not remove the `bloodraven-aux-token` projection from the group's pods or the operator's `create tokenreviews` grant to quiet rejected reports: without the projection the group takes the legacy path, without the grant no report is accepted (playbook 63). A `curl` of `/active-site` by hand is harmless now: without the pod's token it carries no weight.
 - Do not force-delete a witness pod (any pod of a site other than the old primary's) whose node may still run it: the gate takes a pod the API no longer has for stopped (residual 4).
 - Do not grant `SUPER` or `CONNECTION_ADMIN` to application users: `read_only`, which a restarted `mysqld` boots with, does not stop them.
+
+## 63. Sidecar reports not authenticated
+
+The operator counts a sidecar's `/active-site` report as fence evidence only when the report carries the sidecar's projected ServiceAccount token (audience `bloodraven-aux`, mounted at `/var/run/secrets/bloodraven/aux/token` in the sidecar container only), a TokenReview accepts the token, and the token's pod is the pod, site and group the report names. Reports without it are answered (the sidecar still learns the active site) but prove nothing: the old primary's fence then needs the lease bound (about 30s) instead of its pod's own report, and the sidecar's safety net does not lift its fence on an unaccepted answer.
+
+**Signals**
+- Warning `SidecarReportsUnauthenticated` on the group (hourly per pod), `bloodraven_fence_gate_unauthenticated_pods` > 0.
+- Sidecar WARN `operator did not accept this sidecar's report` (`reason`, `operator`), or `aux token unreadable; reporting to the operator without it`; its `/status` `operatorReport` shows `accepted: false` and the reason.
+- Operator WARN `aux report rejected` (`namespace`, `group`, `site`, `pod`, `reason`), at most once per 10 minutes per pod and reason; `bloodraven_aux_auth_total{result="rejected"}` by `reason`.
+- Operator ERROR `aux authentication unavailable` (`check`, `reason`), `bloodraven_aux_auth_ready` 0, Warning `AuxAuthenticationUnavailable`: the operator cannot review any token. `check=slow` means its canary review worked but took longer than 1s in two rounds in a row: fresh reviews of sidecar tokens time out, so treat it like an outage and look at the API server's latency.
+- Operator WARN `aux authentication canary slow`, `bloodraven_aux_auth_canary_slow` 1 while `bloodraven_aux_auth_ready` stays 1: one slow round, a blip. Nothing to do unless it repeats.
+- `bloodraven_aux_token_cache_entries{cache="bound"}` near 4096: the fleet has more pod tokens than the cache holds, and those pods' reports each cost a TokenReview, so a TokenReview fault hits them at once. Tokens of pods outside the managed groups never count there (they go to `cache="unbound"`, which evicts its oldest).
+- Warning `SidecarPodIPSignalUnavailable`, `bloodraven_aux_pod_ip_signal_available` 0: requests arrive through SNAT, a mesh or a proxy.
+
+**Diagnose**
+```bash
+# Each pod's view of the operator's verdict.
+./scripts/sidecar-probe.sh -n <ns> <group> status
+# Why the operator rejected them.
+kubectl -n <operator-ns> logs deploy/bloodraven | grep 'aux report rejected' | tail
+# Whether the operator can review tokens at all.
+kubectl auth can-i create tokenreviews.authentication.k8s.io --as=system:serviceaccount:<operator-ns>:<operator-sa>
+kubectl -n <operator-ns> logs deploy/bloodraven | grep 'aux authentication' | tail
+```
+
+**By reason**
+- `no-token`, `malformed`: the sidecar sent no usable token. Check that the pod has the `bloodraven-aux-token` projected volume and that the sidecar container mounts it (a pod of a template from before authenticated reports sets `legacyPossible` instead; let its rollout finish). A proxy or mesh in `spec.sidecar.operatorEndpoint` that strips the `Authorization` header does the same: exempt the operator's port 8082 from it.
+- `wrong-audience`, `invalid`: the token is not one the cluster issued for `bloodraven-aux` (a hand-made token, a token of another cluster, or the API server's service account issuer changed). Restart the pod only after checking the issuer. An `invalid` with a `reviewError` in the operator's `aux report rejected` line carries the TokenReview's own error: a bad signature, an expired or invalidated token is a credential problem; an authenticator that could not finish (a webhook timeout, a lookup error) is transient, is not cached, and the next request is reviewed again.
+- `pod-mismatch`, `site-mismatch`: a valid token of another pod or site. Either something replays tokens (treat as a security incident: find the client in the operator's `aux report rejected` lines) or a proxy merges requests. Never "fix" it by relabelling pods.
+- `pod-mismatch` from a pod whose `bloodraven.shipstream.io/failover-group-uid` label is not the group's current `metadata.uid` (`kubectl -n <ns> get pods -l bloodraven.shipstream.io/failover-group=<group> -L bloodraven.shipstream.io/failover-group-uid` against `kubectl -n <ns> get mfg <group> -o jsonpath='{.metadata.uid}'`): a pod of an earlier incarnation of a group deleted and recreated under the same name, still terminating. Expected; it ends when the old pod is gone. The new group's pods carry the new UID. Never copy the new UID onto the old pod: its token would then prove for the new group.
+- `unverifiable`: the TokenReview failed, timed out (1s), or the pod is not listed yet. Transient right after a pod starts; persistent together with `aux authentication unavailable` means the operator lost the `create tokenreviews` grant (restore the chart's ClusterRole) or cannot reach the API server.
+- `rate-limited`: more requests than the review budget. Each listed pod has its own allowance for tokens whose claims name it by UID, so a pod's own sidecar is rate-limited only by a client that names its pod UID (it read the group's pods from the API): find the client in the `aux report rejected` lines. Otherwise look for a flood from outside the group.
+
+**Effects to expect**
+- With warm caches (tokens reviewed within the last hour) an authentication outage changes nothing.
+- During a group-wide outage with cold caches, every emergency failover that needs sidecar evidence waits until authentication works: the gate's wait reason names `no accepted report from its sidecar`. Restoring authentication lets the next report prove, within a poll.
+- With `SidecarPodIPSignalUnavailable`, the same outage puts the group on the labelled legacy path (`deadline` ~30s) instead.
+
+**Do not**
+- Do not remove the aux token projection or the `tokenreviews` grant to silence the Warnings.
+- Do not hand-clear a sidecar's fence because its reports are rejected: it stays fenced on purpose until the operator accepts a report naming its pod as active.
 
 ## PITR binlog seal waiting or failed
 
@@ -2331,7 +2397,7 @@ Common causes of a wait: no healthy primary; the operator's topology manager not
 
 ### Safe remediation
 - **No healthy primary**: restore it (the rotation target cannot be promoted meanwhile). The rotation proceeds on the first poll with one healthy primary.
-- **Rotation running in MySQL**: wait. It cannot be killed (a `KILL` does not stop it), and the operator sends no fence write while it runs, because one would wait behind it for the global read lock and stall the applier. Size `spec.encryptionAtRest.keyring.escrowTimeout` above the expected rotation time if the site keeps turning `Failed` (it still completes).
+- **Rotation running in MySQL**: wait. It cannot be killed (a `KILL` does not stop it), and neither the operator nor the replica's sidecar sends a fence write to a `read_only=ON` server while it runs, because one would wait behind it for the global read lock and stall the applier; the sidecar fences on its first attempt after the rotation ends. A server that reads `read_only=OFF` is always fenced: its sidecar's write gives up after 2s behind the rotation and the sidecar restarts `mysqld` (playbook 65). Size `spec.encryptionAtRest.keyring.escrowTimeout` above the expected rotation time if the site keeps turning `Failed` (it still completes).
 - **Repeated failures**: fix what the error names (privileges of the operator account, a site the operator does not observe as a reachable read-only replica). The operator retries on its own.
 - **`Escrowed`, waiting for the request to be cleared**: the operator removes the `rotate-keyring` annotation itself; if a patch keeps failing, look for an admission webhook or RBAC rejecting metadata patches of the group. Removing the annotation by hand is safe only when it still names this site and the site is `Escrowed`.
 - **After an operator restart mid-rotation**: nothing; the new process checks the server first and does not rotate again when the new key exists, and its fence audit raises a fence a lift left down.
@@ -2344,3 +2410,185 @@ Common causes of a wait: no healthy primary; the operator's topology manager not
 - Never roll the operator back to a release before #393 while any site has `unsealReason: Rotation` or any group carries a `bloodraven.shipstream.io/rotate-keyring` annotation (a deferred request is admitted by the outgoing operator as soon as its blocker ends): let each rotation reach `Sealed`, or remove the annotation of a request whose site is still `Sealed` (an admission being written at that moment is withdrawn with it), then rerun the check after the next reconcile: a site it now lists with `unsealReason: Rotation` was admitted first and must reach `Sealed`. The check is in "Rolling the operator back to a release before #393" in the encryption-at-rest docs.
 - Do not remove the `rotate-keyring` annotation of a site that is still `Unsealed` or `Failed` with `unsealReason: Rotation`: the rotation stays admitted (the site stays promotion-blocked) whatever the annotation says.
 - Do not patch `status.encryptionAtRest` (`rotationBaseline` included).
+
+## 64. Emergency promotion attempt unresolved or its store unavailable
+
+### Symptoms
+
+- Warning `FailoverAttemptUnresolved` on the group, operator WARN `emergency promotion attempt unresolved` (`attempt`, `candidate`, `reason`), `bloodraven_failover_attempt_unresolved` 1. Often after ERROR `promotion succeeded but writable confirmation failed; DNS not flipped` with `recorded=false` and an `attempt` id, or after an operator restart or leader change during a failover.
+- Warning `FailoverAttemptDiverged` / ERROR `emergency promotion attempt unresolved` with `gtidExecuted` and `watermark`.
+- Warning `FailoverAttemptStoreUnavailable`, ERROR `emergency promotion held: attempt marker not durable` (`attempt`, `phase`, `annotationError`, `configMapError`): the group lost its primary and the operator does not fail over. Or the leader's probe: ERROR `emergency promotion attempt store unavailable` (`namespace`, `annotation`, `configMap`), `bloodraven_failover_attempt_store_ready{store=…}` 0.
+- ERROR `emergency promotion held: leadership not provably valid` (`heldSince`): the operator could not prove it still leads when it was about to clear; a new leader decides.
+- WARN `emergency promotion attempt markers unreadable; topology decisions held until they are read` (`error`), `bloodraven_failover_attempt_unresolved` 1 with no attempt named: a new leader or a restarted operator could not read the markers (neither store answered). Until a later poll reads them (`emergency promotion attempt markers read`) every marker is unknown: no recovery, DNS steering, bootstrap, re-assert lift or cross-site action runs (`cross-site action deferred: the emergency promotion attempt markers could not be read`).
+- INFO `emergency failover deferred: an unresolved emergency promotion attempt's clears may still apply` (`candidate`, `until`): a failover to another site waits at most about 3s for an earlier attempt's clears to expire (normal, see Cause).
+- A failover to another site waits on the candidate's fence with `pod <pod> is the candidate of an unresolved emergency promotion attempt, and its sidecar has not reported a fence confirmed after it ended the promotion sessions` (in the gate's wait reason): the candidate's sidecar has not reported `promoEnded=1` yet (an old sidecar never does; the gate then waits for the lease bound). A candidate proven by a time bound (its lease, no pod heard, the legacy deadline) also waits `until <time> for its sidecar to end the attempt's sessions`: the attempt's deadline plus about 51s with the default timings (normal; the sidecar, cut off from the operator, ends them when its lease runs out and whenever it reads `super_read_only` OFF). A wait reason `… whose session the operator found still listed after its KILL: only its sidecar's proof that it ended the promotion sessions, or mysqld stopped, proves it fenced` has no time bound: the operator's resolution read the attempt's connection alive, so the failover waits for the candidate's sidecar to report `promoEnded=1` or `mysqld` stopped, or for a resolution that reads the connection gone; a proof the gate had already latched by a time bound is dropped then (WARN `emergency failover: the attempt candidate's session is listed after KILL; its latched fence proof is dropped`). A listing error after the `KILL` counts as listed, and an unreachable candidate keeps the listed state. If it stands, check that the candidate's sidecar runs and reaches the operator (see **Session outlives the KILL** below).
+- Sidecar WARN `fencing: ended the operator's promotion sessions before the fence` (`sessions`, `attributesUnavailable`): normal on a demoted candidate; ERROR `fencing: the operator's promotion sessions could not be ended; the fence is not confirmed` followed by `SELF-FENCING: the operator's promotion sessions outlived the fence budget; killing mysqld`: a promotion session did not end within the fence budget and the sidecar killed `mysqld` (see Cause).
+
+### Cause
+
+No emergency promotion clears a candidate's `super_read_only`/`read_only` until an attempt marker naming it is durable: in the group's annotation `bloodraven.shipstream.io/emergency-promotion-attempt`, or, when that write fails, in the group's `<group>-emergency-attempt-<hash>` ConfigMap. A promotion whose clear or confirmation answer was lost leaves its marker; every poll (of this or any later operator process) resolves markers before it decides anything else:
+
+- the candidate is writable, or holds transactions past the marker's watermark: the promotion landed and is recorded at the attempt's time (`outcome=landed`);
+- read-only at exactly the watermark: it did not land (`notLanded`; a `super_read_only` the clear removed is set again first, and the outcome is written as phase `retired` to every store that holds the `prepared` marker or may before anything is released; the `retired` marker is a tombstone without the watermark, session or members, smaller than the `prepared` one, so a store at its size limit still takes it; a store that holds only the `intent` marker needs none; the `retired` copy is removed last), and the failover decision runs again;
+- another `server_uuid` (a clone): `superseded`; already recorded or older than a later failover: `stale` (a recorded marker stays while no durable copy of the record holds its watermark: WARN `emergency promotion attempt: the failover record lacks the attempt's watermark; restored from the marker`; the operator writes the record again with it, and an admission policy that strips `bloodraven.shipstream.io/promotion-gtid-executed` from the group keeps the marker until it is fixed; the attempt counts as recorded meanwhile, so the kept marker holds no failover, re-assert or recovery decision, unless its watermark cannot be read, which keeps it unresolved);
+- the promotion's connection is still listed on the same boot: it is ended with `KILL` first, and the attempt stays unresolved while it is listed (a clear the server already evaluated installs before the session ends); still listed after the `KILL` past the sidecars' fence budget (5s), the candidate is demoted (WARN `emergency promotion attempt: demoting the candidate; its session outlived KILL`), so its sidecar ends the session or kills `mysqld`, and the next poll reads the restarted server;
+- unreachable, unidentifiable, or a connection that outlives the `KILL`: unresolved; a read-only set that neither equals nor contains the watermark: diverged.
+
+While an attempt is unresolved its candidate is a possible writer: the re-assert lifts no other site and never the candidate itself, old-primary recovery, DNS steering, bootstrap, auto-clone, reclones, follower mutations and planned failovers or maintenance handoffs (`PromotionInFlight`) wait, the candidate stays in the fence gate's demotions and is not named `activePod`, the split-brain rule keeps the candidate, the anti-flap cooldown counts from the attempt, and a failover to another site must fence and prove the candidate fenced first.
+
+The clears themselves are guarded: each is sent as `SET GLOBAL … = IF(<server time> < <deadline>, 0, @@global.…)`, with a deadline 2s after the clock reading of the operator's leadership check. A clear that reaches the server after the deadline changes nothing. A clear the server evaluated before the deadline still installs its value afterwards when its thread stalls in between (MySQL evaluates every assignment of a `SET`, then installs them): the deadline does not bound that. So the promotion runs on a connection of its own tagged `program_name=bloodraven-operator-promotion`, and a sidecar that fences (its site is demoted, or it fences itself) first `KILL`s every such session, and every session whose running statement is a guarded clear (by its text, for a server that keeps no connection attributes), and waits until none is listed; its report then carries `promoEnded=1`, which the fence gate requires of a pod of an unresolved attempt's candidate (or a report that its `mysqld` stopped). A session that does not end within the fence budget gets `mysqld` killed. A failover to another site also waits until the deadline plus 1s has passed on the operator's clock (`emergency failover deferred: an unresolved emergency promotion attempt's clears may still apply`), which assumes the candidate's clock does not step back by more than that 1s slack.
+
+### Diagnose (read-only)
+
+1. Read the marker(s), without changing them:
+   `kubectl get mfg <group> -n <ns> -o jsonpath='{.metadata.annotations.bloodraven\.shipstream\.io/emergency-promotion-attempt}'` and
+   `kubectl get configmap -n <ns> -l bloodraven.shipstream.io/resource=emergency-attempt -o yaml`. Each marker names `candidate.site`, `candidate.serverUUID`, `candidate.connID`, `phase`, `attemptAt` and the `watermark` (or `watermarkRef`).
+2. The candidate: is its pod running and its `mysqld` answering? `kubectl get pods -o wide -l bloodraven.shipstream.io/site=<candidate>`, then `./.agents/skills/bloodraven-doctor/scripts/sidecar-probe.sh -n <ns> <group> ping` and read the lines of the pods it marks `(site <candidate>)`.
+3. The operator log for the attempt id: `emergency promotion attempt recorded` (which store, which phase), `… unresolved` (`reason`), `… ending the attempt's session`, `… demoting the candidate; its session outlived KILL`.
+4. Diverged: `gtid-audit.sh` between the candidate and the other sites.
+5. Store unavailable: `kubectl auth can-i patch mysqlfailovergroups.shipstream.io -n <group-ns> --as=system:serviceaccount:<operator-ns>:<operator-sa>`, and `get`/`create`/`update`/`delete` on `configmaps`; then admission webhooks, quotas or policies that reject the operator's writes (the `annotationError`/`configMapError` text says which).
+
+### Fix (each change needs approval)
+
+- **Candidate unreachable**: restore it (its node, pod, network path). The next poll resolves the attempt by itself. If the candidate's data is gone for good, give the site an empty volume (delete its PVC and pod): the server it starts runs under a new `server_uuid`, and the next poll resolves the attempt as `superseded` before anything else (a reclone request cannot run while the candidate is unreachable; there is nothing to clone into).
+- **Session outlives the KILL**: no action. A statement that stays listed is still running on the server (a clear it evaluated installs before it ends, and the resolution then records the attempt as landed). Past 5s the operator demotes the candidate itself (`emergency promotion attempt: demoting the candidate; its session outlived KILL`): its sidecar ends the session or kills `mysqld` (`SELF-FENCING: the operator's promotion sessions outlived the fence budget; killing mysqld`), and the next boot resolves the attempt. Do not restart `mysqld` by hand before that. If the demotion stands and nothing restarts, the candidate's sidecar is not running or not talking to the operator (`sidecar-probe.sh … ping`, the sidecar's logs): fix that; a restart of the candidate's `mysqld` then needs approval like any change. Until one of those happens a failover to another site (three sites or more) waits too: no time bound proves the candidate fenced while its connection is listed. The demotion stays while another site is the only writable one.
+- **Candidate's sidecar killed `mysqld`** (`SELF-FENCING: the operator's promotion sessions outlived the fence budget; killing mysqld`): expected when a promotion session was stuck while its site was demoted or its sidecar had lost the operator (also on a read-only replica: an end that cannot list or end the sessions within 3s kills `mysqld`); `mysqld` restarts read-only and the next poll resolves the attempt. If it repeats, look for what holds the server's global-variable lock (a stuck `SET GLOBAL`, a plugin) in `performance_schema.threads`.
+- **Diverged** (or a GTID set or watermark that does not parse): the attempt does not resolve by itself, and while it holds, nothing replicates into the candidate, no follower is repointed and no reclone but the one below runs. The candidate's session is ended and it is read-only, so the old primary is no longer kept demoted for it: the re-assert lifts it once the candidate answers read-only holding nothing the old primary lacks (a candidate that holds more keeps the group without a writable site: WARN `primary re-assert refused: peer has transactions the target lacks`). Audit the sets (`gtid-audit.sh`) and decide with a human which is authoritative. To keep the old primary's data (the usual decision), reclone the candidate: `kubectl bloodraven reclone -n <ns> <group> <candidate>`, with `--cold` when the plugin says the site has no recorded divergent GTID (it writes `bloodraven.shipstream.io/reclone-site`). That administrator's reclone of the candidate is the one remedy the attempt's hold admits: it runs although no site is writable, from the site the re-assert lifts afterwards (the recorded failover target, else the last active site or `status.fenceGate.lastPrimary`; when that site is the candidate itself, the peer that holds every transaction the other peers hold and the recorded promotion watermark, and the re-assert then lifts the recloned candidate), operator WARN `reclone of the emergency promotion attempt's candidate admitted: it discards the candidate's data and supersedes the attempt` (`site`, `donor`). The donor is read-only; only this reclone clones from a read-only donor (INFO `cloning from a read-only donor: the reclone that supersedes an emergency promotion attempt`). With encryption at rest under `OrderedUpdate` the operator first rolls the candidate alone onto its writable keyring, which the ordered update cannot do while the attempt holds the group (WARN `reclone of the emergency promotion attempt's candidate: rolling it onto the writable keyring; the ordered update cannot while the attempt holds the group`; WARN `reclone of the emergency promotion attempt's candidate: keyring roll did not complete` says in `error` why a roll stopped, and it is retried); do not roll the Deployment by hand. While the clone runs the polls leave the attempt as it is and do not fence the candidate (DEBUG `emergency promotion attempt: not resolved while a bootstrap clones its candidate`): an unchanged `emergency promotion attempt unresolved` state during the clone is expected. The clone gives the candidate a new `server_uuid`, the next poll resolves the attempt as `superseded`, and the candidate replicates from the primary again (the re-assert lifts the old primary first if it is still demoted). It discards every transaction only the candidate holds: export what must be kept first. When an older attempt to another site waits behind the diverged one (`emergency promotion attempt unresolved` reason `... but the newer emergency promotion attempt <id> is unresolved ...` with the older candidate writable or past its watermark), the same reclone of the diverged candidate is admitted with that older candidate as donor (`donor` in the WARN), once it answers and is fenced (the resolution raises `super_read_only` on it); after the clone the diverged attempt ends as `superseded` and the older one is recorded, so its candidate becomes the authority. Do not reclone the older candidate instead: that is refused, and it would discard the landed transactions. A restore queue's or the operator's own reclone, and every other remedy, stay held. ERROR `reclone of the emergency promotion attempt's candidate deferred: no donor` (`site`, `error`) says why no donor qualifies (none recorded, or it is unreachable); restore that site first. Keeping the candidate's data instead has no operator action: escalate.
+- **Stores unavailable**: restore the operator's ClusterRole from the chart (it grants `get` and `patch` on `mysqlfailovergroups` and the ConfigMap verbs), or remove what blocks the writes, including a mutating admission policy that strips or rewrites the marker annotation or the ConfigMap's data (the operator counts such a write as failed). A `<group>-emergency-attempt-<hash>` ConfigMap with a `deletionTimestamp` waits for a finalizer someone else added: the operator writes no marker to it (`configMapError` says `the emergency attempt ConfigMap is being deleted`) until the finalizer's owner removes it; the operator empties the ConfigMap before it deletes it, so such a finalizer holds no marker. The held failover runs on the next poll; a marker that landed late is reused.
+- **Markers unreadable**: restore the operator's `get` on `mysqlfailovergroups` and ConfigMaps (the same RBAC as the stores); the next poll reads them and the hold ends. `bloodraven_failover_attempt_restore_ready` 0 warns of this before a restart or leader change needs the reads.
+- **Leadership not provably valid**: check the operator's leader Lease renewals (API server latency, the operator's CPU throttling). The next leader decides; nothing was cleared.
+
+### What NOT to do
+
+- Do not edit or delete the attempt annotation or ConfigMap by hand: an attempt removed while it is unresolved lets the operator lift the old primary beside a candidate that may have taken writes. A diverged attempt ends through the reclone of its candidate (Fix).
+- Do not make the old primary writable by hand while an attempt is unresolved, and do not hand-`SET` `read_only=OFF` on the candidate: the resolution records a promotion that landed, and it fences one that did not.
+- Do not restart the operator to "clear" the attempt: the marker is durable, and a new leader resolves it the same way.
+- Do not kill sessions named `bloodraven-operator-promotion` by hand on a site that is not being demoted: it is a promotion in progress. Its own sidecar ends them when the site must fence.
+
+## 65. A sidecar's fence deferred, or mysqld restarted, behind a master key rotation
+
+### Symptoms
+- Sidecar WARN `SELF-FENCING: deferred behind a master key rotation on a read-only server` (fields `reason`, `sessions`), or INFO `safety net: master key rotation running; super_read_only deferred` (field `sessions`), once per rotation.
+- The site's sidecar `/status` reports `rotation_in_flight: true` (only while the fence deferred behind the rotation is still owed: it turns false once the fence lands, the operator restores or confirms the site, or the fence is no longer required); its fence state reported to the operator is `readOnly`, not `fenced`.
+- Or, on a site that was writable: ERROR `SELF-FENCING: watchdog super_read_only write failed; killing mysqld` with `error` naming `1205` (`Lock wait timeout exceeded`), then `SELF-FENCED: killed mysqld; it restarts read-only`. The startup line `safety net: could not set initial super_read_only; the fencing monitor will retry` may carry `outcome=timedOutBehindRotation`.
+- Sidecar INFO `keyring: master key rotation held while a fence is owed` (fields `rotation`, `reason`).
+
+### Cause
+`ALTER INSTANCE ROTATE INNODB MASTER KEY` re-wraps every encrypted tablespace key and cannot be killed. A `SET GLOBAL super_read_only=ON` sent while it runs waits for the global read lock, and every statement that needs the lock (the replica's applier included) queues behind the waiting `SET` until the rotation ends. The sidecar therefore reads the flags and the running rotations before it writes (its account holds `PROCESS`, as the operator's account does):
+- a `read_only=ON` server that rotates gets no write: it takes no application writes, so nothing is at risk, and the fence is written once the rotation ends (the safety net stays armed; the watchdog tries the fence rules' fence again each second while their reason stands, demotion or not). If the rotation listing itself fails (a statement timeout on a busy server), a `read_only=OFF` server still gets the write; a `read_only=ON` one gets it only from the watchdog, never from the safety net. A sidecar that starts on such a server keeps its safety net pending and arms no kill: `mysqld` is restarted only if it turns writable or the site is demoted and the fence then does not land;
+- a `read_only=OFF` server always gets the write, with a 2s `lock_wait_timeout`. Behind a rotation it gives up with 1205, and the watchdog kills `mysqld`, which restarts `read_only=ON`: a rotation never keeps a writable server unfenced past the fence budget. This is data-safe (InnoDB recovers; the rotation's stored key stays in the keyring), but the site restarts.
+
+The sidecar also holds its own rotations (the InnoDB master key bootstrap, the legacy requested rotation) while it owes a fence (`reason`: `selfFenced`, `safetyNetPending`, `demoted`, or a fence rule), so it never starts one that a fence it owes would then wait behind.
+
+### Diagnostic steps
+1. On the site: `SELECT ID, TIME, STATE, INFO FROM information_schema.PROCESSLIST WHERE REGEXP_LIKE(INFO, 'ROTATE[[:space:]]+INNODB[[:space:]]+MASTER[[:space:]]+KEY', 'i');` and `SELECT @@read_only, @@super_read_only;`. The `sessions` in the log are these IDs.
+2. `SELECT COUNT(*) FROM performance_schema.processlist WHERE STATE = 'Waiting for global read lock';` should be `0`. A waiter means a fence write from something other than this release's sidecar or operator (a hand-run `SET GLOBAL`, an older sidecar).
+3. `./.agents/skills/bloodraven-doctor/scripts/sidecar-probe.sh -n <ns> <group> status` for `rotation_in_flight` and `self_fenced`.
+4. Who started the rotation: an operator rotation carries `/* bloodraven:follower-key-rotation */` (see "A replica's keyring rotation waits or fails"); any other is by hand or by a sidecar of an older release.
+
+### Safe remediation
+- **Deferred on a read-only replica**: wait for the rotation. The fence follows within a second of its end; the operator's fence audit also raises it. Nothing to do.
+- **mysqld restarted on a writable site**: the restart is the fence. Let the operator finish its failover or re-assert; the restarted server boots `read_only=ON` and the safety net fences it. Then find out why a rotation ran on a server that had to be fenced (step 4).
+- **Rotation held**: it starts by itself once the fence is no longer owed (the operator names the site active again, the safety net settles). If the site is self-fenced, only the operator restores it.
+
+### What NOT to do
+- Never run `SET GLOBAL super_read_only=ON` by hand on a server that runs a rotation: it stalls the applier (and every writer) until the rotation ends.
+- Never run `ALTER INSTANCE ROTATE INNODB MASTER KEY` by hand on a primary or a demoted site; never lower `read_only` on a rotating replica.
+- Do not `KILL` the rotating session: it stays listed until the rotation completes.
+
+## 66. Emergency promotion held: the promotion session is not discoverable
+
+### Symptoms
+
+- Warning `FailoverPromotionSessionUndiscoverable` on the group, operator WARN `emergency promotion held: promotion session not discoverable` (`attempt`, `candidate`, `reason`, `programName`, `error`), repeated every poll: the primary is lost and the operator does not promote `candidate`. The candidate is untouched: still read-only and still replicating.
+- When another candidate holds every transaction the held one holds (an equal or larger executed GTID set), the poll after a definite refusal (any `reason` but `readFailed`) promotes that one instead: WARN `failover picker: passing over a candidate whose promotion session is not discoverable` (`site`, `reason`, `alternative`, `gtid`, `alternativeGtid`). The held one stays a replica; fix its settings all the same. The repeated hold above means no such candidate exists: promoting any other site would lose transactions only the held one has.
+- Ahead of any failover: `bloodraven_promotion_session_discoverable{namespace,group,site}` 0, WARN `promotion session not discoverable` (`site`, `reason`, `performanceSchema`, `connectAttrsSize`, `connectAttrsNeeded`, `connectAttrsLost`) and Warning `PromotionSessionUndiscoverable` when the answer changed; triage.sh section 2b prints `Emergency promotion held on site(s): …`.
+
+### Cause
+
+An emergency promotion clears the candidate's `super_read_only` and `read_only` on a session of its own tagged `program_name=bloodraven-operator-promotion`. A guarded clear the server evaluated before its deadline can install after it, so the candidate's sidecar ends every such session before it reports a fence (`promoEnded=1`). It finds a session that is running a clear by its statement text, but a session between two statements only by its tag. A server that keeps no connection attributes for the session lists it untagged, so the operator refuses to promote on it: right after it pins and identifies the session, before the intent marker's wait and `STOP REPLICA`, it reads the session's own `program_name` from `performance_schema.session_connect_attrs`.
+
+`reason`:
+
+- `performanceSchemaOff`: `performance_schema=OFF` (its tables answer empty, not an error);
+- `connectAttrsSizeTooSmall`: `performance_schema_session_connect_attrs_size` is 0, or smaller than the promotion's attributes (`connectAttrsNeeded`; the server truncates a session's attributes from the end, and the tag is last); `connectAttrsLost` above 0 is the server's count of truncated sessions;
+- `tagMissing`: no tag for a reason the settings do not tell;
+- `tagMismatch`: the session carries another tag (`programName`; the operator's own `bloodraven-operator` means a session pinned from its pool, an operator build without the promotion connector);
+- `performanceSchemaUnreadable`: the operator's account cannot read `performance_schema.session_connect_attrs` (no table, no privilege);
+- `readFailed`: the read itself failed (a broken connection; `error`). Transient: the next poll retries.
+
+Planned failovers and maintenance handoffs do not use the promotion's tag and are not affected.
+
+### Diagnose (read-only)
+
+1. Which override: `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.mysqlConf}{"\n"}{range .spec.sites[*]}{.name}{" "}{.mysqlConf}{"\n"}{end}'` and look for `performance_schema` / `performance-schema` or `performance_schema_session_connect_attrs_size` (either spelling, `loose-` prefixed too).
+2. What the server runs with, on the site's pod: `kubectl exec -n <ns> <pod> -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -e "SELECT @@performance_schema, @@performance_schema_session_connect_attrs_size"'` (the single quotes keep the password inside the container). `0` for the first, or `0` (or a value under `connectAttrsNeeded` from the operator's WARN) for the second, is the cause.
+3. `reason=performanceSchemaUnreadable`: check the operator account's grants on `performance_schema` (`SHOW GRANTS FOR 'operator'@'%'` on the primary).
+
+### Fix (each change needs approval)
+
+- Remove the override from `spec.mysqlConf` or the site's `mysqlConf`. Both settings are read at `mysqld` start: the change rolls the affected sites through the ordered update (with `Recreate`, both sites restart at once). The gauge returns to 1 within a minute of the site answering, and a held failover promotes on the next poll after the candidate's restart.
+- If the primary is down now and the candidate is the only site left, the rollout restarts the candidate read-only; it promotes once it answers with the tag. Plan the change for the shortest outage: the group has no writer until then.
+- `performanceSchemaUnreadable`: restore the operator account's `SELECT` on `performance_schema` (it is created with `ALL PRIVILEGES`; something revoked it).
+
+### What NOT to do
+
+- Do not make the candidate writable by hand (`SET GLOBAL read_only=OFF`) to get around the hold: the fence gate granted nothing, and the old primary may still be writable.
+- Do not restart the operator to clear the hold: the next process checks the same session the same way.
+- Do not set `performance_schema=OFF` (or shrink the attributes buffer) to save memory on a `primary-candidate` site: it disables automatic emergency failover to that site.
+
+## Measuring restart cost
+
+### Symptoms
+
+- `BloodravenMySQLShutdownNotClean`, or operator WARN `mysql container did not shut down cleanly` (`trigger`, `outcome`, `exitCode`, `reason`, `duration`): a mysql container was killed before its shutdown finished.
+- `BloodravenOrderedUpdatePreflushTimedOut`, or operator INFO `ordered update: pre-flush ended` with `outcome=timeout`: a planned pre-flush ran out of its 120 s budget.
+- An ordered update, a node drain or a pod delete takes minutes per site; a restarted site takes long to become `Ready`, or is slow for a while after.
+- `triage.sh` prints `🟠 innodb_max_dirty_pages_pct is 0 and no ordered update runs`, or `🟠 mysql last exited 137 (SIGKILL)`.
+- The question itself: "how long would a restart of this site take?", "why did the update take so long?", "what should terminationGracePeriodSeconds be?".
+
+### Cause
+
+A clean mysqld shutdown (`innodb_fast_shutdown=1`, the default) writes every modified buffer pool page to disk before it exits, as fast as the storage allows, and then dumps the buffer pool's page list so the next start warms up quickly. The time that takes is the dirty bytes divided by the flush rate. If the pod's `terminationGracePeriodSeconds` ends first, kubelet kills mysqld: the next start runs InnoDB crash recovery and loads no dump. Committed transactions are recovered either way; the cost is time.
+
+What bounds it:
+
+- **Planned restarts (ordered updates).** Before an ordered update replaces a site's pod (a direct follower, and the old active after the handoff), it pre-flushes the site on one pinned session while the site is fenced and still serves reads: it lowers `innodb_max_dirty_pages_pct_lwm` and `innodb_max_dirty_pages_pct` to 0 and raises `innodb_io_capacity` to the live `innodb_io_capacity_max`, polls the dirty bytes every second, and stops when they are under 64 MiB or the rest would flush in 10 s (`clean`), stop falling while the cleaners keep flushing at least twice what they fall by (`plateau`, a replicating follower that writes pages again as fast as they are flushed; a slow but steady drain is not a plateau and runs on), the 120 s budget ends (`timeout`, which includes a drain too slow to finish) or the update ends (`aborted`, for example the primary was lost; the pod is then not replaced). It then restores the three settings to what `spec.mysqlConf` configures, and those it does not set to the server's own default (`SET GLOBAL … = DEFAULT`; the defaults differ between MySQL versions), before it writes the Deployment. A restore on a connection the driver closed runs again on a new connection to the same server (`server_uuid` checked). After the pre-flush, the write waits for the primary watch to find the primary writable, and the update checks again that the pods on the new template are Ready and the follower is still a fenced direct replica. A site under 64 MiB is not changed. The handoff's write pause is unchanged; the old active stays out of service up to 120 s longer.
+- **Unplanned restarts** (a pod deleted by hand, an eviction, a node drain, a container restart) get no pre-flush: only the grace period bounds the shutdown. The mysql container's preStop only fences (`super_read_only=ON`, time-bounded); it does not flush or wait.
+- **A deleted writable primary** is killed by its own sidecar about 5 seconds after its probe fails (its listener closes when the shutdown starts). That kill is what makes the failover take about 6 seconds, and it always ends in crash recovery: `outcome=killed`, `trigger=pod_deleted`. It is expected.
+- **Node shutdown and preemption** are bounded by the kubelet's `shutdownGracePeriod` or the provider's notice, not by the pod's grace period.
+
+Groups created before the default became 600 store `terminationGracePeriodSeconds: 60` and keep it until the field is set.
+
+### Diagnose (read-only)
+
+1. The operator's view (leader only; a new leader starts from what it observes):
+   - `sum by (namespace, group, site, trigger, outcome) (increase(bloodraven_mysql_shutdowns_total[1d]))`: how shutdowns ended. `unknown` is a pod that went away while mysqld was running (force delete, lost node).
+   - `histogram_quantile(0.9, sum by (le, namespace, group, site) (rate(bloodraven_mysql_shutdown_duration_seconds_bucket[7d])))`: delete request to mysql exit, preStop included, against `terminationGracePeriodSeconds`.
+   - `bloodraven_mysql_start_to_ready_seconds`: mysql start to the pod's next `Ready`. Healthy is tens of seconds; minutes after a killed shutdown is crash recovery.
+   - `bloodraven_ordered_update_preflushes_total` by `outcome`, and the log line `ordered update: pre-flush ended` (`dirtyBytesStart`, `dirtyBytesEnd`, `pagesPerSecond`, `reason`).
+2. The sidecar's view (port `sidecar-metrics`, 9180; needs the chart's `metrics.sidecarPodMonitor` or another scrape):
+   - `bloodraven_mysql_buffer_pool_dirty_bytes` and `_dirty_pages` against `bloodraven_mysql_buffer_pool_pages`: what a shutdown would flush now.
+   - `rate(bloodraven_mysql_buffer_pool_pages_flushed_total[5m])` (pages of 16 KiB) against `bloodraven_mysql_innodb_io_capacity_max`.
+   - `bloodraven_mysql_innodb_max_dirty_pages_pct`, `_lwm`, `bloodraven_mysql_innodb_io_capacity`: the live settings.
+   - No series from a site: the sidecar image is pinned to an older release, the PodMonitor is not selected, or a NetworkPolicy blocks 9180.
+3. Without metrics, `triage.sh` prints per pod the mysql container's `restartCount` and `lastState.terminated` (`reason`, `exitCode`, `finishedAt`), the live settings, and dirty pages against the pool. The same by hand: `kubectl exec -n <ns> <pod> -c mysql -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -e "SELECT @@innodb_max_dirty_pages_pct, @@innodb_io_capacity, @@innodb_io_capacity_max, @@innodb_buffer_pool_size; SHOW GLOBAL STATUS LIKE \"Innodb_buffer_pool_%dirty\""'` (the single quotes keep the password inside the container).
+4. The group's grace period: `kubectl get mfg <group> -n <ns> -o jsonpath='{.spec.terminationGracePeriodSeconds}'`.
+
+What healthy looks like: pre-flushes end `clean` (or `plateau` on a busy follower), shutdown durations well under the grace period, no `grace_expired`, start-to-ready in the tens of seconds, and `innodb_max_dirty_pages_pct` at its configured value outside updates.
+
+### Fix (each change needs approval)
+
+- **Size the grace period.** `terminationGracePeriodSeconds ≥ worst dirty bytes ÷ measured shutdown flush rate + 60 s`, where the worst dirty bytes are `innodb_buffer_pool_size × innodb_max_dirty_pages_pct / 100` and the shutdown flush rate is measured, never assumed: the dirty bytes just before a shutdown (`bloodraven_mysql_buffer_pool_dirty_bytes`) divided by its duration (`bloodraven_mysql_shutdown_duration_seconds`), taken on the site's own storage under the I/O contention it sees in production (other pods on the node, backups). `innodb_io_capacity_max` is a ceiling, not a throughput the storage guarantees, so do not size from it: a client NVMe measured about 120 MiB/s uncontended and less than half that under contention. It is a maximum, not a delay: mysqld exits as soon as the flush ends; the cost of a large value is that a hung mysqld is killed later. Setting the field rolls every site of the group; set it together with other changes that roll.
+- **Tune the flush capacity.** Raise `innodb_io_capacity` and `innodb_io_capacity_max` through `spec.mysqlConf` to what the storage sustains. The operator deliberately leaves the server defaults alone (they differ between MySQL versions; read the live values, `bloodraven_mysql_innodb_io_capacity` and `_max`): the right value depends on the storage. A pre-flush that ends `timeout` with `pagesPerSecond` near `innodb_io_capacity_max` is limited by the setting. The change rolls every site.
+- **Lower the steady-state dirty volume.** A lower `innodb_max_dirty_pages_pct` in `spec.mysqlConf` keeps fewer dirty pages at all times. It costs more write I/O in normal operation, and it is the only lever for node shutdowns and preemptions, which no pre-flush precedes.
+- **`innodb_max_dirty_pages_pct` left at 0.** An operator that stopped in the middle of a pre-flush, or a restore that failed (WARN `ordered update: could not restore a site's dirty page settings after its pre-flush`), leaves it at 0 until the site's next restart. The site flushes harder than it needs to and is otherwise correct. Wait for the next restart, or `SET GLOBAL` the configured values on that site, and `SET GLOBAL <variable> = DEFAULT` for one `spec.mysqlConf` does not set (never `SET PERSIST`, never a hard-coded default: they differ between MySQL versions).
+- **`killed` on a primary.** To restart a primary without its crash recovery, move the primary first with a planned failover, or let an ordered update replace it (it hands off, then pre-flushes the old active).
+- **`oom_killed`.** Raise the mysql container's memory limit or lower `innodb_buffer_pool_size`.
+
+### What NOT to do
+
+- Never set `innodb_fast_shutdown=2`: it skips the flush, so every start runs crash recovery, which is what this playbook avoids.
+- Never delete a MySQL pod with `--grace-period=0` (or `--force`) to make a restart faster: it forces crash recovery, and for a primary it skips the fence.
+- Never raise the sidecar's `terminationLingerCap` or `terminatingKillAfter`, or edit the mysql container's preStop: the kill of a deleted primary is what keeps its failover fast.
+- Never `SET GLOBAL` any of these settings without approval, and never `SET PERSIST` them: a persisted value outlives `spec.mysqlConf`.

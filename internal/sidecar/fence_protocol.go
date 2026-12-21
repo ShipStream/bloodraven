@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/shipstream/bloodraven/internal/auxreason"
 )
 
 // FenceProtocol is the version of the fencing protocol between sidecars and
@@ -52,7 +54,13 @@ import (
 //     (issue #394);
 //   - every report carries the fence timing the sidecar runs with
 //     (SidecarReport.LeaseTimeoutMs, CheckIntervalMs and PeerCount), so the
-//     operator's gate uses the timing a pod actually runs, not the spec's.
+//     operator's gate uses the timing a pod actually runs, not the spec's;
+//   - a report of a confirmed fence says whether the sidecar ended every
+//     emergency promotion session of its server before it
+//     (SidecarReport.PromotionSessionsEnded, query key promoEnded): a
+//     guarded clear the server evaluated in time installs after its
+//     deadline unless its session ended first, so the operator counts the
+//     fence of an unresolved promotion attempt's candidate only with it.
 //
 // Versions 2 and 3 were never released before these additions, so they
 // change the version 3 wire without a new version.
@@ -133,6 +141,18 @@ func (t FenceTiming) AttestationTTL() time.Duration {
 // super_read_only write and the kill.
 func (t FenceTiming) FenceBudget() time.Duration {
 	return watchdogInterval + watchdogFenceTimeout + time.Second
+}
+
+// PromotionSessionEndBound is how long after the last moment an emergency
+// promotion's clear can be evaluated (its deadline) a running sidecar that
+// must fence and cannot reach the operator has ended that promotion's
+// sessions, or fenced what one of them installed: within one monitor tick
+// it reads the fence down (the super_read_only clear installed) and ends
+// the sessions within a fence budget, and a read_only clear that installed
+// before that is read writable within one more tick and fenced within one
+// more budget (promotion_sessions.go). Two ticks are AttestationTTL.
+func (t FenceTiming) PromotionSessionEndBound() time.Duration {
+	return t.AttestationTTL() + 2*t.FenceBudget()
 }
 
 // FenceState is what a sidecar knows of its own MySQL's fence.
@@ -244,6 +264,89 @@ type ActiveSiteAnswer struct {
 	// recorded while serving this request (protocol 3). The sidecar of that
 	// pod may stop lingering.
 	AckTerminated string `json:"ackTerminated,omitempty"`
+	// Accepted: the request's report was authenticated (a projected
+	// ServiceAccount token of audience AuxAudience, reviewed by the API
+	// server), bound to the pod it names, and recorded as fence evidence.
+	// An answer without it is still the operator's view, and the fence
+	// rules apply to it as to any other, but the operator recorded nothing
+	// from the request: the sidecar clears no fence through a safety net on
+	// it, and renews its lease from it only when it names this pod.
+	Accepted bool `json:"accepted,omitempty"`
+	// RejectReason says why the report was not accepted (one of the
+	// Reject* values); empty when it was.
+	RejectReason string `json:"rejectReason,omitempty"`
+}
+
+// ReportAccepted reports whether the operator recorded the report this
+// answer replies to. An operator before fence protocol 3 (a v1.10.0
+// release after a rollback) authenticates nothing and accounts for no
+// report, so its answers keep the rules they always had.
+func (a ActiveSiteAnswer) ReportAccepted() bool {
+	return a.Accepted || a.Protocol < FenceProtocolPodEvidence
+}
+
+// Authentication of sidecar reports on /active-site. Each sidecar container
+// mounts a projected ServiceAccount token of audience AuxAudience and sends
+// it as a bearer token on every request to the operator, never to a peer.
+// The operator reviews it (TokenReview), binds it to the pod the report
+// names, and records only an accepted report as fence evidence.
+const (
+	// AuxAudience is the audience of the projected token.
+	AuxAudience = "bloodraven-aux"
+	// AuxTokenVolumeName is the projected volume of the token in a MySQL
+	// pod; the operator's legacy evidence looks for it on the sidecar
+	// container.
+	AuxTokenVolumeName = "bloodraven-aux-token"
+	// AuxTokenMountPath is where the sidecar container mounts it.
+	AuxTokenMountPath = "/var/run/secrets/bloodraven/aux"
+	// AuxTokenFileEnv names the token file; DefaultAuxTokenFile when unset.
+	AuxTokenFileEnv     = "BLOODRAVEN_AUX_TOKEN_FILE"
+	DefaultAuxTokenFile = AuxTokenMountPath + "/token"
+	// AuxTokenExpirationSeconds is the token's requested lifetime: the
+	// kubelet refreshes it at 80%.
+	AuxTokenExpirationSeconds = 3600
+	// MaxAuxTokenBytes bounds a token the sidecar sends and the operator
+	// reads.
+	MaxAuxTokenBytes = 16 << 10
+)
+
+// Why the operator did not accept a report (ActiveSiteAnswer.RejectReason):
+// a bounded set, the values of internal/auxreason's catalog. Metric labels
+// are spelled with auxreason.Label, never with these.
+const (
+	// RejectNoReport: the request carried no report (a sidecar before
+	// protocol 2, or a request by hand).
+	RejectNoReport = string(auxreason.NoReport)
+	// RejectNoToken: no bearer token.
+	RejectNoToken = string(auxreason.NoToken)
+	// RejectMalformed: the token is not a JWT of the aux audience that has
+	// not expired, or the Authorization header is malformed.
+	RejectMalformed = string(auxreason.Malformed)
+	// RejectInvalid: the API server did not authenticate the token, or its
+	// identity is not a pod's ServiceAccount.
+	RejectInvalid = string(auxreason.Invalid)
+	// RejectWrongAudience: the API server authenticated the token for
+	// another audience.
+	RejectWrongAudience = string(auxreason.WrongAudience)
+	// RejectPodMismatch: the token belongs to another pod than the report
+	// names, or to a pod that is not the group's (UID, labels, owner,
+	// ServiceAccount, projection).
+	RejectPodMismatch = string(auxreason.PodMismatch)
+	// RejectSiteMismatch: the token's pod belongs to another site than the
+	// report names.
+	RejectSiteMismatch = string(auxreason.SiteMismatch)
+	// RejectUnverifiable: the review failed (API error, timeout, the 1s
+	// bound): nothing is known about the token, and nothing is cached.
+	RejectUnverifiable = string(auxreason.Unverifiable)
+	// RejectRateLimited: the review was not attempted, its rate lane was
+	// exhausted.
+	RejectRateLimited = string(auxreason.RateLimited)
+)
+
+// RejectReasons lists every RejectReason value.
+var RejectReasons = []string{
+	RejectNoReport, RejectNoToken, RejectMalformed, RejectInvalid, RejectWrongAudience,
+	RejectPodMismatch, RejectSiteMismatch, RejectUnverifiable, RejectRateLimited,
 }
 
 // DemotionOf returns the token of site's membership in the answer's
@@ -304,6 +407,16 @@ type SidecarReport struct {
 	// grant that rests on its own fence of the site. Absent means false:
 	// an older parser ignores the key.
 	SafetyNetPending bool
+	// PromotionSessionsEnded is set with DemoteToken when the echoed proof
+	// was confirmed by an operation that began after the sidecar ended
+	// every operator promotion session of its server (program_name
+	// bloodraven-operator-promotion) under the same demotion, or when
+	// mysqld is gone (killed or absent): no guarded clear of an earlier
+	// emergency promotion can land after it (promotion_sessions.go). Query
+	// key "promoEnded"; absent means false, and an older parser ignores
+	// it. The operator's gate needs it for a member that is the candidate
+	// of an unresolved emergency promotion attempt.
+	PromotionSessionsEnded bool
 }
 
 // Caps on the fence timing a report carries: the CRD's bounds on
@@ -333,6 +446,7 @@ const (
 	queryCheckMs    = "checkMs"
 	queryPeers      = "peers"
 	querySafetyNet  = "safetyNet"
+	queryPromoEnded = "promoEnded"
 )
 
 // ActiveSiteQuery encodes the /active-site request parameters.
@@ -377,6 +491,9 @@ func ActiveSiteQuery(namespace, group string, r *SidecarReport) url.Values {
 	}
 	if r.SafetyNetPending {
 		q.Set(querySafetyNet, "1")
+	}
+	if r.PromotionSessionsEnded {
+		q.Set(queryPromoEnded, "1")
 	}
 	return q
 }
@@ -454,6 +571,9 @@ func ParseSidecarReport(q url.Values) (SidecarReport, bool) {
 		return SidecarReport{}, false
 	}
 	if r.SafetyNetPending, ok = parseFlag(q.Get(querySafetyNet)); !ok {
+		return SidecarReport{}, false
+	}
+	if r.PromotionSessionsEnded, ok = parseFlag(q.Get(queryPromoEnded)); !ok {
 		return SidecarReport{}, false
 	}
 	if r.LeaseTimeoutMs, ok = parseCappedCount(q.Get(queryLeaseMs), maxReportedLease.Milliseconds()); !ok {
