@@ -16,6 +16,7 @@
 #   CLOUD_SMOKE_STORAGE_CLASS   StorageClass for the MySQL volumes (default:
 #                               the cluster's default class)
 #   CLOUD_SMOKE_HELM_VALUES     extra values files, colon-separated
+#   CLOUD_SMOKE_ID_ASSIGNMENT   spec.idAssignment for the smoke group (e.g. Platform on OpenShift)
 #   CLOUD_SMOKE_STATE_DIR       where the platform script left
 #                               backup-profile.json / backup-skip-reason
 #   CLOUD_SMOKE_DRY_RUN=1       print the commands instead
@@ -168,6 +169,12 @@ run_apply() {
   kubectl apply -f -
 }
 
+# id_assignment_block prints spec.idAssignment when set (OpenShift needs Platform).
+id_assignment_block() {
+  [[ -n "${CLOUD_SMOKE_ID_ASSIGNMENT:-}" ]] || return 0
+  printf '  idAssignment: %s\n' "$CLOUD_SMOKE_ID_ASSIGNMENT"
+}
+
 # backup_block prints the group's spec.backup from what the platform script
 # left: backup-profile.json is one BackupProfile.storage object. Without it
 # the group has no profile and scenario 81 is skipped.
@@ -239,8 +246,9 @@ spec:
       zone: $ZONE_reader
       storage: {storageClassName: $sc, size: 10Gi}
       resources: *res
-$(backup_block)
 EOF
+  id_assignment_block
+  backup_block
 }
 
 create_group() {

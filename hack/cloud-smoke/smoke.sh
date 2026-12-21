@@ -46,6 +46,13 @@ cmd_up() { platform up; }
 cmd_install() {
   platform backup
   storage_class_env
+  if [[ "$PLATFORM" == "openshift" ]]; then
+    # OpenShift's default restricted-v2 SCC rejects fixed UIDs/fsGroups; set
+    # idAssignment: Platform for both the operator chart and the smoke group.
+    CLOUD_SMOKE_HELM_VALUES="$CLOUD_SMOKE_DIR/values/openshift.yaml${CLOUD_SMOKE_HELM_VALUES:+:$CLOUD_SMOKE_HELM_VALUES}"
+    CLOUD_SMOKE_ID_ASSIGNMENT="${CLOUD_SMOKE_ID_ASSIGNMENT:-Platform}"
+    export CLOUD_SMOKE_HELM_VALUES CLOUD_SMOKE_ID_ASSIGNMENT
+  fi
   "$CLOUD_SMOKE_DIR/install.sh"
 }
 
