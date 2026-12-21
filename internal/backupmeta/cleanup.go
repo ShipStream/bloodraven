@@ -107,3 +107,19 @@ func SplitGCSLocation(location string) (bucket, key string, ok bool) {
 	}
 	return bucket, key, true
 }
+
+// SplitAzureLocation splits an Azure Blob status.artifactStorage.location,
+// azblob://<account>/<container>/<key>/, into its parts. ok is false for
+// any other form.
+func SplitAzureLocation(location string) (account, container, key string, ok bool) {
+	rest, ok := strings.CutPrefix(location, "azblob://")
+	if !ok {
+		return "", "", "", false
+	}
+	account, rest, _ = strings.Cut(rest, "/")
+	container, key, _ = strings.Cut(rest, "/")
+	if account == "" || container == "" {
+		return "", "", "", false
+	}
+	return account, container, key, true
+}

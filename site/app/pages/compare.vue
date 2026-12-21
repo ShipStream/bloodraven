@@ -453,7 +453,7 @@ const sections: Section[] = [
         'g|XtraBackup or mysqldump',
       ] },
       { label: 'Storage targets', cells: [
-        'p|S3 and S3-compatible, GCS, PVC',
+        'g|S3 and S3-compatible, GCS, Azure Blob, PVC',
         'g|PVC, OCI, S3, Azure',
         'g|S3, GCS, Azure, PVC',
         'g|S3, GCS, Azure',

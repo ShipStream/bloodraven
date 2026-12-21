@@ -840,8 +840,8 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if err := r.reconcileS3CredentialsCondition(ctx, &fg); err != nil {
 		return ctrl.Result{}, fmt.Errorf("check S3 credentials secrets: %w", err)
 	}
-	if err := r.reconcileGCSCredentialsCondition(ctx, &fg); err != nil {
-		return ctrl.Result{}, fmt.Errorf("check GCS credentials secrets: %w", err)
+	if err := r.reconcileObjectStoreCredentialsConditions(ctx, &fg); err != nil {
+		return ctrl.Result{}, fmt.Errorf("check object store credentials secrets: %w", err)
 	}
 	if err := r.reconcilePITRMySQLConfCondition(ctx, &fg); err != nil {
 		return ctrl.Result{}, fmt.Errorf("report refused PITR mysqlConf: %w", err)
@@ -937,10 +937,10 @@ func (r *MysqlFailoverGroupReconciler) SetupWithManager(mgr ctrl.Manager) error 
 }
 
 // secretToFailoverGroup maps a Secret change to the MysqlFailoverGroups that reference it
-// (via spec.credentials.*, spec.tls.secretName, a backup passphrase, or an S3 or GCS
-// credentialsSecretName), triggering reconciliation on credential or cert rotation and
-// refreshing S3CredentialsReady and GCSCredentialsReady when such a Secret is created,
-// fixed or deleted.
+// (via spec.credentials.*, spec.tls.secretName, a backup passphrase, or an S3, GCS or
+// Azure Blob credentialsSecretName), triggering reconciliation on credential or cert
+// rotation and refreshing S3CredentialsReady, GCSCredentialsReady and
+// AzureBlobCredentialsReady when such a Secret is created, fixed or deleted.
 func (r *MysqlFailoverGroupReconciler) secretToFailoverGroup(ctx context.Context, obj client.Object) []ctrl.Request {
 	var fgList v1beta1.MysqlFailoverGroupList
 	if err := r.List(ctx, &fgList, client.InNamespace(obj.GetNamespace())); err != nil {
@@ -962,9 +962,9 @@ func (r *MysqlFailoverGroupReconciler) secretToFailoverGroup(ctx context.Context
 
 // groupReferencesSecret reports whether fg reads the Secret name: the
 // credential and passphrase Secrets, the TLS Secret, and the storage
-// credentials Secrets its S3CredentialsReady and GCSCredentialsReady
-// checks read (the same reference lists, so the watch cannot drift from
-// the checks).
+// credentials Secrets its S3CredentialsReady, GCSCredentialsReady and
+// AzureBlobCredentialsReady checks read (the same reference lists, so the
+// watch cannot drift from the checks).
 func groupReferencesSecret(fg *v1beta1.MysqlFailoverGroup, name string) bool {
 	if fg.Spec.TLS != nil && fg.Spec.TLS.SecretName == name {
 		return true
@@ -972,7 +972,10 @@ func groupReferencesSecret(fg *v1beta1.MysqlFailoverGroup, name string) bool {
 	if slices.Contains(fg.Spec.AllReferencedSecretNames(), name) {
 		return true
 	}
-	for _, ref := range append(s3CredentialRefs(fg), gcsCredentialRefs(fg)...) {
+	refs := s3CredentialRefs(fg)
+	refs = append(refs, objectCredentialRefs(fg, v1beta1.BackupStorageGCS)...)
+	refs = append(refs, objectCredentialRefs(fg, v1beta1.BackupStorageAzureBlob)...)
+	for _, ref := range refs {
 		if ref.secret == name {
 			return true
 		}
@@ -2223,11 +2226,12 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		}
 		deploy.Spec.Template.Spec.TerminationGracePeriodSeconds = &grace
 		deploy.Spec.Template.Spec.AutomountServiceAccountToken = mysqlPodAutomountToken(fg)
-		// The archiver of a GCS archive without a credentials Secret gets
-		// Workload Identity credentials for the pod's ServiceAccount. The
-		// name is part of the PITR render, and so of the spec hash.
-		if pitr.inputs.Enabled && pitr.inputs.ServiceAccountName != "" {
-			deploy.Spec.Template.Spec.ServiceAccountName = pitr.inputs.ServiceAccountName
+		// The archiver of a GCS or Azure Blob archive without a credentials
+		// Secret gets workload identity credentials for the pod's
+		// ServiceAccount; an Azure pod also needs the webhook's label. Both
+		// follow from the PITR render, and so from the spec hash.
+		if pitr.inputs.Enabled {
+			applyPITRPodIdentity(&deploy.Spec.Template, pitr.inputs)
 		}
 		// A pod template change replaces the pod (every path writes here:
 		// the ordered update, Recreate and a storage restart). With an

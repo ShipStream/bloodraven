@@ -260,21 +260,22 @@ func buildPITRArchiveCheckJob(fg *v1beta1.MysqlFailoverGroup, entry *v1beta1.PIT
 	var (
 		volumes []corev1.Volume
 		mounts  []corev1.VolumeMount
-		gcs     *gcsAccess
+		object  *objectAccess
 	)
 	switch dest.Kind {
-	case pitrarchive.DestinationGCS:
-		if profile.Storage.Type != v1beta1.BackupStorageGCS || profile.Storage.GCS == nil {
-			return nil, fmt.Errorf("check job: profile %q does not describe the GCS destination %s", profile.Name, dest)
+	case pitrarchive.DestinationGCS, pitrarchive.DestinationAzureBlob:
+		access, _, err := objectAccessForProfile(profile)
+		if err != nil {
+			return nil, fmt.Errorf("check job: profile %q does not describe the destination %s: %w", profile.Name, dest, err)
 		}
-		access, _ := gcsAccessForProfile(profile)
+		access.Account = literalArtifactEnvValue(dest.Account)
 		access.Bucket = literalArtifactEnvValue(dest.Bucket)
 		access.EndpointURL = literalArtifactEnvValue(access.EndpointURL)
-		env = append(env, corev1.EnvVar{Name: "BLOODRAVEN_PITR_STORAGE_TYPE", Value: string(v1beta1.BackupStorageGCS)})
+		env = append(env, corev1.EnvVar{Name: "BLOODRAVEN_PITR_STORAGE_TYPE", Value: string(access.Type)})
 		env = append(env, access.pitrEnv()...)
 		volumes = append(volumes, access.pitrVolumes()...)
 		mounts = append(mounts, access.pitrMounts()...)
-		gcs = &access
+		object = &access
 	case pitrarchive.DestinationS3:
 		s3 := profile.Storage.S3
 		if profile.Storage.Type != v1beta1.BackupStorageS3 || s3 == nil {
@@ -376,8 +377,8 @@ func buildPITRArchiveCheckJob(fg *v1beta1.MysqlFailoverGroup, entry *v1beta1.PIT
 			},
 		},
 	}
-	if gcs != nil {
-		gcs.applyIdentity(&job.Spec.Template.Spec)
+	if object != nil {
+		object.applyIdentity(&job.Spec.Template)
 	}
 	return job, nil
 }

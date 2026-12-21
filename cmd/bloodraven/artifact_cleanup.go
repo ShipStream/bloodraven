@@ -38,7 +38,7 @@ type cleanupStore interface {
 // artifactCleanupRequest is the env contract of `bloodraven artifact-cleanup`:
 //
 //	BLOODRAVEN_BACKUP_NAME           MysqlBackup name; must be the location's last segment
-//	BLOODRAVEN_STORAGE_TYPE          S3 | PVC | GCS
+//	BLOODRAVEN_STORAGE_TYPE          S3 | PVC | GCS | AzureBlob
 //	BLOODRAVEN_OUTPUT_URL            MysqlBackup.status.artifactStorage.location
 //	BLOODRAVEN_S3_BUCKET             bucket from status.artifactStorage (S3)
 //	BLOODRAVEN_S3_ENDPOINT_OVERRIDE  endpoint from status.artifactStorage (S3, optional)
@@ -48,6 +48,11 @@ type cleanupStore interface {
 //	BLOODRAVEN_GCS_ENDPOINT_URL      endpoint from status.artifactStorage (GCS, optional)
 //	BLOODRAVEN_GCS_CREDS_DIR         the mounted gcs.credentialsSecretName Secret (GCS, optional:
 //	                                 without it the pod's Workload Identity is used)
+//	BLOODRAVEN_AZURE_ACCOUNT         storage account from the location (Azure Blob)
+//	BLOODRAVEN_AZURE_CONTAINER       container from status.artifactStorage (Azure Blob)
+//	BLOODRAVEN_AZURE_ENDPOINT_URL    endpoint from status.artifactStorage (Azure Blob, optional)
+//	BLOODRAVEN_AZURE_CREDS_DIR       the mounted azureBlob.credentialsSecretName Secret (Azure Blob,
+//	                                 optional: without it the pod's Workload Identity is used)
 //	BLOODRAVEN_PVC_MOUNT_PATH        mount of the claim from status.artifactStorage (PVC)
 //
 // A backup that never succeeded is cleaned up in abandoned mode
@@ -58,6 +63,7 @@ type cleanupStore interface {
 // (BLOODRAVEN_BACKUP_PASSPHRASE_FILE).
 type artifactCleanupRequest struct {
 	Name, StorageType, Location     string
+	Account                         string // Azure Blob storage account
 	Bucket, Endpoint, Region, Creds string
 	MountPath                       string
 	Mode, UID, PassphraseFile       string
@@ -67,6 +73,20 @@ type artifactCleanupRequest struct {
 const cleanupModeAbandoned = "abandoned"
 
 func artifactCleanupRequestFromEnv(getenv func(string) string) artifactCleanupRequest {
+	if strings.TrimSpace(getenv("BLOODRAVEN_STORAGE_TYPE")) == "AzureBlob" {
+		return artifactCleanupRequest{
+			Name:           getenv("BLOODRAVEN_BACKUP_NAME"),
+			StorageType:    "AzureBlob",
+			Location:       getenv("BLOODRAVEN_OUTPUT_URL"),
+			Account:        getenv("BLOODRAVEN_AZURE_ACCOUNT"),
+			Bucket:         getenv("BLOODRAVEN_AZURE_CONTAINER"),
+			Endpoint:       getenv("BLOODRAVEN_AZURE_ENDPOINT_URL"),
+			Creds:          getenv("BLOODRAVEN_AZURE_CREDS_DIR"),
+			Mode:           strings.TrimSpace(getenv("BLOODRAVEN_CLEANUP_MODE")),
+			UID:            getenv("BLOODRAVEN_BACKUP_UID"),
+			PassphraseFile: getenv("BLOODRAVEN_BACKUP_PASSPHRASE_FILE"),
+		}
+	}
 	if strings.TrimSpace(getenv("BLOODRAVEN_STORAGE_TYPE")) == "GCS" {
 		return artifactCleanupRequest{
 			Name:           getenv("BLOODRAVEN_BACKUP_NAME"),
@@ -124,7 +144,7 @@ func transient(format string, args ...any) *cleanupError {
 // the main container of the MysqlBackup finalizer's cleanup Job. It deletes
 // exactly one backup artifact: every object under the recorded location
 // ("<prefix>/ns_<namespace>/<name>/", or "<prefix>/<name>/" for a backup
-// from before the namespace directory) in S3 or GCS, or that tree under the mount
+// from before the namespace directory) in S3, GCS or Azure Blob, or that tree under the mount
 // on a PVC.
 //
 // Exit codes: 0 done (including nothing found), 64 refused or misconfigured,
@@ -191,7 +211,7 @@ func runCleanupRequest(ctx context.Context, req artifactCleanupRequest, newStore
 		return 0, rejected("unknown BLOODRAVEN_CLEANUP_MODE %q", req.Mode)
 	}
 	switch req.StorageType {
-	case "S3", "GCS":
+	case "S3", "GCS", "AzureBlob":
 		prefix, cfg, cerr := objectCleanupTarget(req)
 		if cerr != nil {
 			return 0, cerr
@@ -271,7 +291,7 @@ func runAbandonedCleanup(ctx context.Context, req artifactCleanupRequest, newSto
 		passphrase = p
 	}
 	switch req.StorageType {
-	case "S3", "GCS":
+	case "S3", "GCS", "AzureBlob":
 		prefix, cfg, cerr := objectCleanupTarget(req)
 		if cerr != nil {
 			return 0, cerr
@@ -397,6 +417,15 @@ func abandonedStampOwned(raw []byte, found bool, passphrase []byte, uid, key str
 // the key prefix that holds exactly the artifact and the store config that
 // reaches it.
 func objectCleanupTarget(req artifactCleanupRequest) (string, *sidecar.PITRConfig, *cleanupError) {
+	if req.StorageType == "AzureBlob" {
+		prefix, cerr := cleanupAzurePrefix(req.Location, req.Account, req.Bucket, req.Name)
+		if cerr != nil {
+			return "", nil, cerr
+		}
+		return prefix, &sidecar.PITRConfig{StorageType: "AzureBlob", Azure: &sidecar.PITRAzureConfig{
+			Account: req.Account, Container: req.Bucket, EndpointURL: req.Endpoint, CredsDir: req.Creds,
+		}}, nil
+	}
 	if req.StorageType == "GCS" {
 		prefix, cerr := cleanupGCSPrefix(req.Location, req.Bucket, req.Name)
 		if cerr != nil {
@@ -437,6 +466,29 @@ func cleanupGCSPrefix(location, bucket, name string) (string, *cleanupError) {
 	key = strings.TrimRight(key, "/")
 	if err := checkArtifactSegments(key, name); err != nil {
 		return "", rejected("GCS location %q: %v", location, err)
+	}
+	return key + "/", nil
+}
+
+// cleanupAzurePrefix is cleanupS3Prefix for an Azure Blob location, which is
+// always azblob://<account>/<container>/<prefix>/.
+func cleanupAzurePrefix(location, account, container, name string) (string, *cleanupError) {
+	if account == "" || container == "" {
+		return "", rejected("Azure Blob cleanup requires a storage account and a container")
+	}
+	locAccount, locContainer, key, ok := backupmeta.SplitAzureLocation(location)
+	if !ok {
+		return "", rejected("Azure Blob location %q is not azblob://<account>/<container>/<key>/", location)
+	}
+	if locAccount != account || locContainer != container {
+		return "", rejected("refusing cross-container delete: location %s/%s, artifact %s/%s", locAccount, locContainer, account, container)
+	}
+	if strings.HasPrefix(key, "/") {
+		return "", rejected("Azure Blob location %q has an absolute key", location)
+	}
+	key = strings.TrimRight(key, "/")
+	if err := checkArtifactSegments(key, name); err != nil {
+		return "", rejected("Azure Blob location %q: %v", location, err)
 	}
 	return key + "/", nil
 }
@@ -496,7 +548,7 @@ func checkArtifactSegments(key, name string) error {
 	return nil
 }
 
-// pagedLister is implemented by the S3 and GCS stores: it hands over one
+// pagedLister is implemented by the object stores: it hands over one
 // list page at a time, so a prefix with millions of objects is
 // deleted without first holding every key in memory.
 type pagedLister interface {

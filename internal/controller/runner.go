@@ -4943,6 +4943,7 @@ var reconcilerOwnedConditions = []string{
 	v1beta1.ConditionEncryptionAtRestReady,
 	v1beta1.ConditionS3CredentialsReady,
 	v1beta1.ConditionGCSCredentialsReady,
+	v1beta1.ConditionAzureBlobCredentialsReady,
 	v1beta1.ConditionPITRMysqlConfAccepted,
 	v1beta1.ConditionPITRArchiveBindingReady,
 	v1beta1.ConditionAutomaticFailoverHeld,

@@ -87,7 +87,7 @@ func TestE5_EmptyBackupRefRejected(t *testing.T) {
 		BackupRef: &v1beta1.LocalMysqlBackupRef{Name: "nightly"},
 		PVC:       &v1beta1.InitFromBackupPVCSource{ClaimName: "seed"},
 	}}
-	if err := k8sClient.Create(ctx, fg); !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), "exactly one of backupRef, s3, pvc, or gcs must be set") {
+	if err := k8sClient.Create(ctx, fg); !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), "exactly one of backupRef, s3, pvc, gcs, or azureBlob must be set") {
 		t.Fatalf("two restore sources: want the one-of refusal, got %v", err)
 	}
 	fg = newTestFG(ns)
