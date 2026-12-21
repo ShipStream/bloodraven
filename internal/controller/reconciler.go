@@ -884,6 +884,8 @@ func (r *MysqlFailoverGroupReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		Watches(&v1beta1.MysqlBackupVerification{}, handler.EnqueueRequestsFromMapFunc(r.mapVerificationToGroup)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapPITRKeySnapshotToGroup),
 			builder.WithPredicates(pitrKeySnapshotPredicate())).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapWorkloadPodToGroup),
+			builder.WithPredicates(workloadPodPredicate())).
 		Complete(r)
 }
 
@@ -2768,7 +2770,7 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 		}
 	}
 
-	return nil
+	return r.syncWorkloadPodLabels(ctx, fg)
 }
 
 // ComputeSpecHash returns a short hash of the spec fields that should trigger a deployment update.

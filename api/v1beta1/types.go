@@ -329,6 +329,30 @@ type MysqlFailoverGroupSpec struct {
 	// +kubebuilder:validation:MaxLength=4096
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`
 	License string `json:"license,omitempty"`
+
+	// WorkloadRouting configures opt-in active-site role labeling on
+	// warm-standby application pods (Strategy 3) so shared cross-site
+	// application Services follow the active writable site without failing
+	// standby Deployment readiness probes.
+	// +optional
+	WorkloadRouting *WorkloadRoutingSpec `json:"workloadRouting,omitempty"`
+}
+
+// WorkloadRoutingSpec configures opt-in active-site role labeling on
+// warm-standby application pods.
+type WorkloadRoutingSpec struct {
+	// Enabled turns on active-site pod label syncing for opt-in application
+	// pods carrying bloodraven.shipstream.io/workload-group,
+	// bloodraven.shipstream.io/workload-group-namespace, and
+	// bloodraven.shipstream.io/site.
+	Enabled bool `json:"enabled"`
+
+	// Namespaces optionally restricts which namespaces are searched for
+	// opt-in workload pods. When omitted, all namespaces are searched.
+	// +optional
+	// +kubebuilder:validation:MaxItems=256
+	// +listType=set
+	Namespaces []string `json:"namespaces,omitempty"`
 }
 
 // MysqlConfValue is one my.cnf option value: a single line of at most 1024

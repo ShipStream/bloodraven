@@ -537,6 +537,53 @@ const (
 	DragonflyTrafficLabel = "bloodraven.shipstream.io/dragonfly-traffic"
 )
 
+// Keys: Application workload routing.
+//
+// Opt-in labels for Strategy 3 warm-standby application pods when
+// spec.workloadRouting.enabled is true on a MysqlFailoverGroup. Application
+// Deployments stamp WorkloadGroupLabel, WorkloadGroupNamespaceLabel, and
+// SiteLabel on their pod templates; Bloodraven maintains WorkloadRoleLabel on
+// live pods so shared application Services select only the active writable
+// site without failing standby Deployment readiness probes.
+const (
+	// WorkloadGroupLabel names the MysqlFailoverGroup an opt-in application
+	// pod follows when spec.workloadRouting.enabled is true.
+	//
+	// On: opt-in application pods.
+	// Writer: user or tenant Helm chart; the operator reads it.
+	// Value: MysqlFailoverGroup metadata.name.
+	// Stability: Public.
+	WorkloadGroupLabel = "bloodraven.shipstream.io/workload-group"
+
+	// WorkloadGroupNamespaceLabel names the namespace of the
+	// MysqlFailoverGroup an opt-in application pod follows when
+	// spec.workloadRouting.enabled is true.
+	//
+	// On: opt-in application pods.
+	// Writer: user or tenant Helm chart; the operator reads it.
+	// Value: MysqlFailoverGroup metadata.namespace.
+	// Stability: Public.
+	WorkloadGroupNamespaceLabel = "bloodraven.shipstream.io/workload-group-namespace"
+
+	// WorkloadRoleLabel is the operator-maintained serving role on opt-in
+	// warm-standby application pods when spec.workloadRouting.enabled is
+	// true. Shared cross-site application Services select on "active" so
+	// ingress proxies route to the writable site while standby Deployments
+	// stay Ready for rolling updates.
+	//
+	// On: opt-in application pods.
+	// Writer: operator; shared application Services select on it.
+	// Value: `active` or `standby`.
+	// Stability: Operator-owned read-only.
+	WorkloadRoleLabel = "bloodraven.shipstream.io/workload-role"
+)
+
+// Values of WorkloadRoleLabel.
+const (
+	WorkloadRoleActive  = "active"
+	WorkloadRoleStandby = "standby"
+)
+
 // Keys: Managed-object bookkeeping.
 const (
 	// KeyringVersionLabel is the escrow version on a site's keyring escrow
