@@ -55,16 +55,16 @@ func resolveActivePITRProfile(fg *v1beta1.MysqlFailoverGroup) (*v1beta1.BackupPr
 	}
 	name := fg.Spec.Backup.PITR.ProfileName
 	if name == "" {
-		return nil, pitrarchive.Destination{}, "spec.backup.pitr.profileName is empty; set it to an existing S3 or PVC profile"
+		return nil, pitrarchive.Destination{}, "spec.backup.pitr.profileName is empty; set it to an existing S3, PVC, GCS or Azure Blob profile"
 	}
 	profile := findProfile(fg, name)
 	if profile == nil {
-		return nil, pitrarchive.Destination{}, fmt.Sprintf("spec.backup.pitr.profileName %q names no entry in spec.backup.profiles; set it to an existing S3 or PVC profile", name)
+		return nil, pitrarchive.Destination{}, fmt.Sprintf("spec.backup.pitr.profileName %q names no entry in spec.backup.profiles; set it to an existing S3, PVC, GCS or Azure Blob profile", name)
 	}
 	switch profile.Storage.Type {
-	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC:
+	case v1beta1.BackupStorageS3, v1beta1.BackupStoragePVC, v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
 	default:
-		return nil, pitrarchive.Destination{}, fmt.Sprintf("profile %q (spec.backup.pitr.profileName) has storage type %q; PITR archives only to S3 or PVC storage", name, profile.Storage.Type)
+		return nil, pitrarchive.Destination{}, fmt.Sprintf("profile %q (spec.backup.pitr.profileName) has storage type %q; PITR archives only to S3, PVC, GCS or Azure Blob storage", name, profile.Storage.Type)
 	}
 	dest, err := pitrprofile.DestinationFor(fg, profile)
 	if err != nil {
@@ -76,8 +76,9 @@ func resolveActivePITRProfile(fg *v1beta1.MysqlFailoverGroup) (*v1beta1.BackupPr
 // pitrProfileRender is profile's render at dest without an encryption
 // identity or archive ID: the location fields (from the normalized
 // destination, plus the raw PVC subPath), and the access fields (S3
-// region, raw endpointURL, credentials Secret, and the group's archive poll
-// interval). It never carries a profile name (K7).
+// region, raw endpointURL, credentials Secret, the GCS Workload Identity
+// ServiceAccount, and the group's archive poll interval). It never carries
+// a profile name (K7).
 func pitrProfileRender(fg *v1beta1.MysqlFailoverGroup, profile *v1beta1.BackupProfile, dest pitrarchive.Destination) pitrRenderInputs {
 	in := pitrRenderInputs{
 		SchemaVersion: pitrRenderSchemaVersion,
@@ -98,6 +99,16 @@ func pitrProfileRender(fg *v1beta1.MysqlFailoverGroup, profile *v1beta1.BackupPr
 		in.Claim = dest.Claim
 		if pvc := profile.Storage.PVC; pvc != nil {
 			in.SubPath = pvc.SubPath
+		}
+	case pitrarchive.DestinationGCS, pitrarchive.DestinationAzureBlob:
+		// The Azure storage account is part of the destination.
+		in.Bucket = dest.Bucket
+		if a, _, err := objectAccessForProfile(profile); err == nil {
+			in.EndpointURL = a.EndpointURL
+			in.CredentialsSecret = a.CredentialsSecret
+			if a.workloadIdentity() {
+				in.ServiceAccountName = a.ServiceAccountName
+			}
 		}
 	}
 	if fg.Spec.Backup != nil && fg.Spec.Backup.PITR != nil && fg.Spec.Backup.PITR.ArchivePollInterval != nil {
@@ -120,6 +131,7 @@ func (p pitrRenderInputs) withAccess(src pitrRenderInputs) pitrRenderInputs {
 	p.EndpointURL = src.EndpointURL
 	p.CredentialsSecret = src.CredentialsSecret
 	p.PollInterval = src.PollInterval
+	p.ServiceAccountName = src.ServiceAccountName
 	return p
 }
 

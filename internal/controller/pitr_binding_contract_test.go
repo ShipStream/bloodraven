@@ -363,8 +363,9 @@ func TestPITRRenderCanonical(t *testing.T) {
 	if err := json.Unmarshal([]byte(c), &m); err != nil {
 		t.Fatal(err)
 	}
-	if len(m) != reflect.TypeOf(pitrRenderInputs{}).NumField() {
-		t.Fatalf("canonical has %d keys, struct has %d fields", len(m), reflect.TypeOf(pitrRenderInputs{}).NumField())
+	// Every field but the optional ones, which a render without them omits.
+	if want := reflect.TypeOf(pitrRenderInputs{}).NumField() - len(pitrRenderOptionalKeys); len(m) != want {
+		t.Fatalf("canonical has %d keys, want %d (struct fields less the optional keys)", len(m), want)
 	}
 	var keys []string
 	dec := json.NewDecoder(strings.NewReader(c))
@@ -876,5 +877,55 @@ func TestPITRBindingWatchMaps(t *testing.T) {
 	delete(noGroup.Labels, v1beta1.FailoverGroupLabel)
 	if r.mapPITRKeySnapshotToGroup(context.Background(), noGroup) != nil {
 		t.Fatal("a snapshot without a group label must not map")
+	}
+}
+
+// TestPITRRenderGCSServiceAccount: a GCS render carries the Workload
+// Identity ServiceAccount as the one optional key; a render without one is
+// byte-for-byte what it was before the key existed (so the spec hash of
+// every existing group is unchanged), and an annotation that spells the
+// key empty, or names one for another backend, is refused.
+func TestPITRRenderGCSServiceAccount(t *testing.T) {
+	d, err := pitrarchive.NewGCSDestination("orders-backups", "prod", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := pitrRenderInputs{
+		SchemaVersion: pitrRenderSchemaVersion, Enabled: true,
+		Destination: d.String(), ArchiveID: pitrarchive.CreateArchiveID(pbcUID, d),
+		StorageType: string(v1beta1.BackupStorageGCS), Bucket: d.Bucket, KeyPrefix: d.KeyPrefix,
+		EncryptionMode: string(v1beta1.EncryptionModeNone), KeySecretName: "",
+		ServiceAccountName: "mysql-backup",
+	}
+	c := r.Canonical()
+	if !strings.Contains(c, `"serviceAccountName":"mysql-backup"`) {
+		t.Fatalf("canonical %s does not carry the ServiceAccount", c)
+	}
+	back, err := parsePITRRender(c)
+	if err != nil || back != r {
+		t.Fatalf("parsePITRRender(%s) = %+v, %v; want the render back", c, back, err)
+	}
+	if got := r.Identity().ServiceAccountName; got != "" {
+		t.Fatalf("Identity kept the access field serviceAccountName %q", got)
+	}
+
+	without := r
+	without.ServiceAccountName = ""
+	if strings.Contains(without.Canonical(), "serviceAccountName") {
+		t.Fatalf("a render without a ServiceAccount writes the key: %s", without.Canonical())
+	}
+	if _, err := parsePITRRender(strings.Replace(c, `"serviceAccountName":"mysql-backup"`, `"serviceAccountName":""`, 1)); err == nil {
+		t.Fatal("an empty serviceAccountName key was accepted")
+	}
+
+	s3 := pbcRender(t)
+	s3.ServiceAccountName = "x"
+	if err := s3.validate(); err == nil {
+		t.Fatal("an S3 render with a serviceAccountName validated")
+	}
+	both := r
+	both.CredentialsSecret = "gcs-key"
+	if err := both.validate(); err == nil {
+		t.Fatal("a GCS render with both a credentials Secret and a ServiceAccount validated")
 	}
 }

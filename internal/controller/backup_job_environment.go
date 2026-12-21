@@ -72,14 +72,24 @@ func backupJobDestination(job *batchv1.Job) (v1beta1.BackupStorageType, string, 
 	storage := v1beta1.BackupStorageType(env["BLOODRAVEN_STORAGE_TYPE"].value)
 	encrypted, _ := backupJobEncryptionChoice(job)
 	required := []string{"BLOODRAVEN_STORAGE_TYPE", "BLOODRAVEN_OUTPUT_URL"}
-	if encrypted && storage == v1beta1.BackupStorageS3 {
+	bucket := func() string { return env["BLOODRAVEN_S3_BUCKET"].value }
+	switch {
+	case encrypted && storage == v1beta1.BackupStorageS3:
 		required = append(required, "BLOODRAVEN_S3_BUCKET")
+	case storage == v1beta1.BackupStorageGCS:
+		required = append(required, "BLOODRAVEN_GCS_BUCKET")
+		bucket = func() string { return env["BLOODRAVEN_GCS_BUCKET"].value }
+	case storage == v1beta1.BackupStorageAzureBlob:
+		required = append(required, "BLOODRAVEN_AZURE_ACCOUNT", "BLOODRAVEN_AZURE_CONTAINER")
+		bucket = func() string {
+			return env["BLOODRAVEN_AZURE_ACCOUNT"].value + "/" + env["BLOODRAVEN_AZURE_CONTAINER"].value
+		}
 	}
 	for _, name := range required {
 		if !env[name].known {
 			return storage, "", fmt.Errorf("backup Job %s depends on unavailable runtime environment", name)
 		}
 	}
-	location, err := backupmeta.DisplayLocation(string(storage), env["BLOODRAVEN_S3_BUCKET"].value, env["BLOODRAVEN_OUTPUT_URL"].value, encrypted)
+	location, err := backupmeta.DisplayLocation(string(storage), bucket(), env["BLOODRAVEN_OUTPUT_URL"].value, encrypted)
 	return storage, location, err
 }

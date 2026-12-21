@@ -1347,6 +1347,25 @@ const (
 	// `initFromBackup.source.s3` Secret is checked only until the
 	// bootstrap restore succeeds; after that it can be deleted.
 	EventS3CredentialsIncomplete = "S3CredentialsIncomplete"
+	// A `credentialsSecretName` a GCS backup profile names is missing, or
+	// its `credentials.json` is empty or not a service account key (a
+	// user's credentials or an external account configuration are refused);
+	// the message names each Secret.
+	// `GCSCredentialsReady` is `False`, and that profile's backup, restore,
+	// verification and cleanup Jobs fail (and its PITR archiver, when it
+	// holds the archive, stops archiving) because a Secret is never
+	// replaced by Workload Identity. Add the service account key to the
+	// Secret, or remove `credentialsSecretName` to use Workload Identity.
+	EventGCSCredentialsIncomplete = "GCSCredentialsIncomplete"
+	// A `credentialsSecretName` an Azure Blob backup profile or restore
+	// source names is missing, or has neither or both of a non-empty
+	// `AZURE_STORAGE_KEY` and `AZURE_STORAGE_SAS_TOKEN`; the message names
+	// each Secret. `AzureBlobCredentialsReady` is `False`, and that
+	// profile's Jobs fail (and its PITR archiver, when it holds the
+	// archive, stops archiving) because a Secret is never replaced by
+	// Workload Identity. Keep exactly one of the two keys, or remove
+	// `credentialsSecretName` to use Workload Identity.
+	EventAzureBlobCredentialsIncomplete = "AzureBlobCredentialsIncomplete"
 	// A Secret named in `spec.imagePullSecrets` or
 	// `spec.backup.imagePullSecrets` is missing from the group's namespace,
 	// or its type is neither `kubernetes.io/dockerconfigjson` nor

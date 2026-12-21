@@ -88,6 +88,16 @@ var goldenDestinations = []struct {
 		"s3://b/a%3Fb%23c%25d/e/binlogs?endpoint=http%3A%2F%2Fh%3A9000%2Fpath"},
 	{"s3 utf-8", func() (Destination, error) { return NewS3Destination("b", "ünï", "") },
 		"s3://b/%C3%BCn%C3%AF/binlogs?endpoint=aws"},
+	{"gcs google no prefix", func() (Destination, error) { return NewGCSDestination("backups", "", "") },
+		"gs://backups/binlogs?endpoint=google"},
+	{"gcs emulator endpoint, messy prefix", func() (Destination, error) {
+		return NewGCSDestination("my-bucket", "/team a//prod/", "HTTP://Fake-GCS:4443/storage/v1/")
+	}, "gs://my-bucket/team%20a/prod/binlogs?endpoint=http%3A%2F%2Ffake-gcs%3A4443%2Fstorage%2Fv1"},
+	{"azure public no prefix", func() (Destination, error) { return NewAzureBlobDestination("ordersbackups", "mysql", "", "") },
+		"azblob://ordersbackups/mysql/binlogs?endpoint=azure"},
+	{"azure emulator endpoint", func() (Destination, error) {
+		return NewAzureBlobDestination("devstoreaccount1", "lion", "/prod/", "http://127.0.0.1:10000/devstoreaccount1/")
+	}, "azblob://devstoreaccount1/lion/prod/binlogs?endpoint=http%3A%2F%2F127.0.0.1%3A10000%2Fdevstoreaccount1"},
 }
 
 func TestDestinationStringGolden(t *testing.T) {
@@ -129,6 +139,14 @@ func TestDestinationStringInjective(t *testing.T) {
 		func() (Destination, error) { return NewPVCDestination("ns", "c", "x") },
 		func() (Destination, error) { return NewPVCDestination("ns", "c-x", "") },
 		func() (Destination, error) { return NewPVCDestination("ns-c", "x", "") },
+		func() (Destination, error) { return NewGCSDestination("a", "x", "") },
+		func() (Destination, error) { return NewGCSDestination("a", "x", "https://h") },
+		func() (Destination, error) { return NewGCSDestination("a", "x", "https://google") },
+		func() (Destination, error) { return NewAzureBlobDestination("acct", "a", "x", "") },
+		func() (Destination, error) { return NewAzureBlobDestination("acct2", "a", "x", "") },
+		func() (Destination, error) {
+			return NewAzureBlobDestination("acct", "a", "x", "https://acct.blob.core.windows.net")
+		},
 	}
 	seen := map[string]int{}
 	for i, f := range mk {
@@ -167,7 +185,14 @@ func TestParseDestinationRefusesNonCanonical(t *testing.T) {
 		"pvc://ns/c/x",                                  // prefix does not end in binlogs
 		"pvc://ns/c/../binlogs",                         // dot-dot
 		"pvc://ns/c/binlogs?endpoint=aws",               // pvc with query
-		"s3://" + strings.Repeat("b", 64) + "/binlogs?endpoint=aws", // bucket bound
+		"s3://" + strings.Repeat("b", 64) + "/binlogs?endpoint=aws",         // bucket bound
+		"gs://b/binlogs?endpoint=aws",                                       // aws is no gcs endpoint
+		"s3://b/binlogs?endpoint=google",                                    // google is no s3 endpoint
+		"gs://b/binlogs?endpoint=",                                          // empty endpoint
+		"gs://" + strings.Repeat("b", 64) + "/binlogs?endpoint=google",      // bucket bound
+		"azblob://acct/binlogs?endpoint=azure",                              // no container
+		"azblob://acct/c/binlogs?endpoint=google",                           // google is no azure endpoint
+		"azblob://" + strings.Repeat("a", 25) + "/c/binlogs?endpoint=azure", // account bound
 	} {
 		if d, err := ParseDestination(s); err == nil {
 			t.Errorf("ParseDestination(%q) = %+v, want error", s, d)
@@ -227,7 +252,17 @@ func TestMaxDestinationLenWorstCase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []Destination{s3, pvc} {
+	gcs, err := NewGCSDestination(pct(MaxBucketLen), pct(MaxKeyPrefixLen),
+		"https://h/"+strings.Repeat("!", MaxEndpointURLLen-len("https://h/")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	az, err := NewAzureBlobDestination(strings.Repeat("a", MaxAzureAccountLen), strings.Repeat("c", MaxBucketLen), pct(MaxKeyPrefixLen),
+		"https://h/"+strings.Repeat("!", MaxEndpointURLLen-len("https://h/")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []Destination{s3, pvc, gcs, az} {
 		n := len(d.String())
 		if n > 3300 || n > MaxDestinationLen {
 			t.Errorf("%s destination worst case is %d bytes, want <= 3300 (MaxDestinationLen %d)", d.Kind, n, MaxDestinationLen)

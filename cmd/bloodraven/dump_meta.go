@@ -36,10 +36,12 @@ import (
 // beside buildRestorePITRFragmentsFor in pitr.go):
 //
 //	BLOODRAVEN_DUMP_META_OUTPUT_DIR        where dump.json goes (/pitr-dump-meta)
-//	BLOODRAVEN_STORAGE_TYPE                S3 or PVC
+//	BLOODRAVEN_STORAGE_TYPE                S3, PVC, GCS or AzureBlob
 //	BLOODRAVEN_SOURCE_PREFIX               the dump location relative to the store
 //	BLOODRAVEN_S3_BUCKET, BLOODRAVEN_S3_ENDPOINT_OVERRIDE, AWS_REGION, BLOODRAVEN_AWS_CREDS_DIR   (S3)
 //	BLOODRAVEN_PVC_MOUNT_PATH              (PVC)
+//	BLOODRAVEN_GCS_BUCKET, BLOODRAVEN_GCS_ENDPOINT_URL, BLOODRAVEN_GCS_CREDS_DIR   (GCS)
+//	BLOODRAVEN_AZURE_ACCOUNT, BLOODRAVEN_AZURE_CONTAINER, BLOODRAVEN_AZURE_ENDPOINT_URL, BLOODRAVEN_AZURE_CREDS_DIR   (Azure Blob)
 //	BLOODRAVEN_BACKUP_PASSPHRASE_FILE      set iff the dump is encrypted
 //	BLOODRAVEN_DUMP_EXPECTED_BACKUP_UID    backupRef: the MysqlBackup's UID
 //	BLOODRAVEN_DUMP_EXPECTED_SOURCE_UID    backupRef: status.failoverGroupUID, when set

@@ -194,6 +194,16 @@ func buildPITRSidecarFragments(fg *v1beta1.MysqlFailoverGroup, in pitrRenderInpu
 			})
 		}
 
+	case pitrarchive.DestinationGCS, pitrarchive.DestinationAzureBlob:
+		access := objectAccess{Type: v1beta1.BackupStorageGCS, Bucket: literalArtifactEnvValue(dest.Bucket),
+			EndpointURL: literalArtifactEnvValue(in.EndpointURL), CredentialsSecret: in.CredentialsSecret}
+		if dest.Kind == pitrarchive.DestinationAzureBlob {
+			access.Type, access.Account = v1beta1.BackupStorageAzureBlob, literalArtifactEnvValue(dest.Account)
+		}
+		out.SidecarEnv = append(out.SidecarEnv, access.pitrEnv()...)
+		out.PodVolumes = append(out.PodVolumes, access.sidecarVolumes()...)
+		out.SidecarVolumeMounts = append(out.SidecarVolumeMounts, access.pitrMounts()...)
+
 	case pitrarchive.DestinationPVC:
 		out.PodVolumes = append(out.PodVolumes, corev1.Volume{
 			Name: "pitr-archive",
@@ -486,6 +496,9 @@ type restorePITRFragments struct {
 	// container mounts ("" for a plaintext archive). Callers label the Job
 	// with it (v1beta1.PITRKeySecretLabel, Δ18) and a verification holds it (K9).
 	KeySecretName string
+	// ObjectIdentity is the GCS or Azure Blob access of the init container,
+	// for the pod's ServiceAccount (podIdentity); nil for other storage.
+	ObjectIdentity *objectAccess
 }
 
 // buildRestorePITRFragments wires up the restore-side PITR handoff
@@ -710,6 +723,19 @@ func buildRestorePITRFragmentsFor(fg *v1beta1.MysqlFailoverGroup, req *pitrRepla
 			})
 		}
 
+	case v1beta1.BackupStorageGCS, v1beta1.BackupStorageAzureBlob:
+		access, _, err := objectAccessForProfile(profile)
+		if err != nil {
+			return out, fmt.Errorf("pitr %w", err)
+		}
+		access.Account = literalArtifactEnvValue(dest.Account)
+		access.Bucket = literalArtifactEnvValue(dest.Bucket)
+		access.EndpointURL = literalArtifactEnvValue(access.EndpointURL)
+		initEnv = append(initEnv, access.pitrEnv()...)
+		volumes = append(volumes, access.pitrVolumes()...)
+		initMounts = append(initMounts, access.pitrMounts()...)
+		out.ObjectIdentity = &access
+
 	case v1beta1.BackupStoragePVC:
 		if profile.Storage.PVC == nil {
 			return out, fmt.Errorf("pitr profile %q type=PVC but storage.pvc nil", profile.Name)
@@ -810,10 +836,11 @@ func buildRestorePITRFragmentsFor(fg *v1beta1.MysqlFailoverGroup, req *pitrRepla
 	}, requestEnv...)
 
 	return restorePITRFragments{
-		MainEnv:       mainEnv,
-		MainMounts:    []corev1.VolumeMount{mainMount},
-		InitContainer: &init,
-		PodVolumes:    volumes,
-		KeySecretName: keySecret,
+		MainEnv:        mainEnv,
+		MainMounts:     []corev1.VolumeMount{mainMount},
+		InitContainer:  &init,
+		PodVolumes:     volumes,
+		KeySecretName:  keySecret,
+		ObjectIdentity: out.ObjectIdentity,
 	}, nil
 }

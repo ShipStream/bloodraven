@@ -115,6 +115,19 @@ const (
 	// spec.initFromBackup.source.s3 Secret counts only until the bootstrap
 	// restore succeeds: nothing reads it after that.
 	ConditionS3CredentialsReady = "S3CredentialsReady"
+	// ConditionGCSCredentialsReady reports whether every GCS
+	// credentialsSecretName the group references holds, in
+	// credentials.json, a service account key the Jobs and the archiver
+	// accept (not a user's credentials or an external account
+	// configuration). A Job or archiver with such a Secret never falls back
+	// to Workload Identity, so a missing or wrong key would otherwise
+	// surface only when the next Job fails. Re-evaluated when such a Secret
+	// changes. Present only while a GCS profile names a credentials Secret.
+	ConditionGCSCredentialsReady = "GCSCredentialsReady"
+	// ConditionAzureBlobCredentialsReady is ConditionGCSCredentialsReady
+	// for Azure Blob: every credentialsSecretName holds exactly one of a
+	// non-empty AZURE_STORAGE_KEY and AZURE_STORAGE_SAS_TOKEN.
+	ConditionAzureBlobCredentialsReady = "AzureBlobCredentialsReady"
 	// ConditionUpdating is True while an ordered update runs, with the
 	// update phase as its reason, and True/OrderedUpdateStalled while it is
 	// stopped on a site whose pod is not Ready; otherwise
