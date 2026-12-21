@@ -328,38 +328,36 @@ func rolloutHandBuilt(groups []RolloutGroup, healAt int, ops ...Op) Trial {
 	}
 }
 
-// TestRollout_OperatorRestartDuringRecreateRollNeedsAHuman is the inherent
-// class of the rollout trials (README "Paced rollouts"), written out so
-// that it does not move with the generator: a Recreate roll restarts the
-// primary, the operator restarts before the group's status names an active
-// site again, and the next process finds two read-only sites and no
-// authority on record. The model's pods are away for no time at all, so it
-// takes a second release one step after the first to restart the primary
-// under the new process; in a cluster the restart alone does it.
-//
-// The group is left for a human and the fleet waits behind it; neither is
-// a violation. Without the second restart the same schedule converges.
-func TestRollout_OperatorRestartDuringRecreateRollNeedsAHuman(t *testing.T) {
+// TestRollout_OperatorRestartDuringRecreateRollReassertsThePrimary was
+// the inherent class of the rollout trials (README "Paced rollouts"),
+// written out so that it does not move with the generator: a Recreate roll
+// restarts the primary, the operator restarts before the group's status
+// names an active site again, and the next process finds two read-only
+// sites. It used to find no authority on record and leave the group for a
+// human, with the fleet waiting behind it. Since #391 the status keeps the
+// last unique primary (status.fenceGate.lastPrimary), which NoPrimary never
+// clears, and the new process re-asserts it: both groups complete. The
+// model's pods are away for no time at all, so it takes a second release
+// one step after the first to restart the primary under the new process;
+// in a cluster the restart alone does it. Its component pin is
+// TestOperatorRestartDuringRecreateRollReassertsThePrimary (test/component).
+func TestRollout_OperatorRestartDuringRecreateRollReassertsThePrimary(t *testing.T) {
 	groups := []RolloutGroup{
 		{Name: "ant", Sites: rolloutSiteNames[:2], Recreate: true},
 		{Name: "bee", Sites: rolloutSiteNames[:2]},
 	}
-	wedged := RunTrial(rolloutHandBuilt(groups, 20,
-		Op{At: 4, Kind: OpRelease},
-		Op{At: 5, Kind: OpRelease, N: 1},
-	), true, nil)
-	if wedged.Failed() {
-		t.Fatalf("violations: %v\n%s", wedged.Violations, strings.Join(wedged.Rollout.Log, "\n"))
-	}
-	if !reflect.DeepEqual(wedged.Rollout.NeedsHuman, []string{"ant"}) || wedged.Rollout.Completed != 0 {
-		t.Fatalf("NeedsHuman = %v, completed = %d; want ant left for a human and bee waiting behind it\n%s",
-			wedged.Rollout.NeedsHuman, wedged.Rollout.Completed, strings.Join(wedged.Rollout.Log, "\n"))
-	}
-
-	healed := RunTrial(rolloutHandBuilt(groups, 20, Op{At: 4, Kind: OpRelease}), true, nil)
-	if healed.Failed() || len(healed.Rollout.NeedsHuman) > 0 || healed.Rollout.Completed != 2 {
-		t.Fatalf("without the second restart: violations %v, NeedsHuman %v, completed %d\n%s",
-			healed.Violations, healed.Rollout.NeedsHuman, healed.Rollout.Completed, strings.Join(healed.Rollout.Log, "\n"))
+	for _, tc := range []struct {
+		name string
+		ops  []Op
+	}{
+		{"restart during the roll", []Op{{At: 4, Kind: OpRelease}, {At: 5, Kind: OpRelease, N: 1}}},
+		{"no restart", []Op{{At: 4, Kind: OpRelease}}},
+	} {
+		r := RunTrial(rolloutHandBuilt(groups, 20, tc.ops...), true, nil)
+		if r.Failed() || len(r.Rollout.NeedsHuman) > 0 || r.Rollout.Completed != 2 {
+			t.Fatalf("%s: violations %v, NeedsHuman %v, completed %d; want both groups rolled and nothing left for a human\n%s",
+				tc.name, r.Violations, r.Rollout.NeedsHuman, r.Rollout.Completed, strings.Join(r.Rollout.Log, "\n"))
+		}
 	}
 }
 

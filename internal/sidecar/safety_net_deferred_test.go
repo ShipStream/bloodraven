@@ -16,7 +16,9 @@ import (
 // call fails, as a hung or restarting mysqld does once the caller's
 // timeout fires), and records the writes the monitor issues.
 type netMysql struct {
-	down          bool
+	down bool
+	// downErr is what a down mysqld's calls return; nil means errMysqlDown.
+	downErr       error
 	readOnly      bool
 	superReadOnly bool
 	setErr        error
@@ -24,28 +26,46 @@ type netMysql struct {
 	sets          int
 	clears        int
 	kills         int
+	// rotations are the master key rotations the fence's probe lists.
+	rotations []uint64
+	// rotationsErr fails the fence probe's rotation listing after the
+	// flags were read (FenceState.RotationsErr).
+	rotationsErr error
+	// sroErr fails every read of super_read_only alone (IsSuperReadOnly),
+	// while read_only still answers.
+	sroErr error
 }
 
 var errMysqlDown = errors.New("context deadline exceeded (mysqld not answering)")
 
+func (m *netMysql) downError() error {
+	if m.downErr != nil {
+		return m.downErr
+	}
+	return errMysqlDown
+}
+
 func (m *netMysql) IsReadOnly(context.Context) (bool, error) {
 	if m.down {
-		return false, errMysqlDown
+		return false, m.downError()
 	}
 	return m.readOnly, nil
 }
 
 func (m *netMysql) IsSuperReadOnly(context.Context) (bool, error) {
 	if m.down {
-		return false, errMysqlDown
+		return false, m.downError()
+	}
+	if m.sroErr != nil {
+		return false, m.sroErr
 	}
 	return m.superReadOnly, nil
 }
 
-func (m *netMysql) SetSuperReadOnly(context.Context) error {
+func (m *netMysql) rawSet(context.Context) error {
 	m.sets++
 	if m.down {
-		return errMysqlDown
+		return m.downError()
 	}
 	if m.setErr != nil {
 		return m.setErr
@@ -57,7 +77,7 @@ func (m *netMysql) SetSuperReadOnly(context.Context) error {
 func (m *netMysql) ClearSuperReadOnly(context.Context) error {
 	m.clears++
 	if m.down {
-		return errMysqlDown
+		return m.downError()
 	}
 	if m.clearErr != nil {
 		return m.clearErr
@@ -73,8 +93,10 @@ func (m *netMysql) KillConnections(context.Context) (int, error) {
 
 // safetyNetRoutes answers /healthz and /peer/* as reachable, and
 // /active-site with activeSite, or as unreachable when activeSite is nil.
-// Operator and peer stay reachable throughout, so the lease rule never
-// fires and only the safety net (or rule #1) can fence.
+// The peer stays reachable throughout and, while the operator is
+// unreachable, reports that it cannot reach the operator either (an
+// operator outage), so the lease rule never fires and only the safety net
+// (or rule #1) can fence.
 func safetyNetRoutes(activeSite *string) []routingRoute {
 	active := func(r *http.Request) (*http.Response, error) {
 		if activeSite == nil {
@@ -82,10 +104,13 @@ func safetyNetRoutes(activeSite *string) []routingRoute {
 		}
 		return jsonResponse(http.StatusOK, map[string]string{"activeSite": *activeSite})(r)
 	}
+	ping := func(r *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: activeSite != nil})(r)
+	}
 	return []routingRoute{
 		{"/active-site", active},
 		{"/healthz", jsonResponse(http.StatusOK, nil)},
-		{"/peer/ping", jsonResponse(http.StatusOK, nil)},
+		{"/peer/ping", ping},
 		{"/peer/active-site", jsonResponse(http.StatusNoContent, nil)},
 	}
 }

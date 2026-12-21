@@ -192,6 +192,15 @@ type PITRSpec struct {
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('5s') && duration(self) <= duration('1h')",message="archivePollInterval must be between 5s and 1h"
 	// +optional
 	ArchivePollInterval *metav1.Duration `json:"archivePollInterval,omitempty"`
+
+	// MaxBinlogAge optionally rotates a writable primary's active binlog
+	// once its opening event is at least this old. Omit to disable periodic
+	// rotation. Rotation does not guarantee archive or restore coverage.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1m') && duration(self) <= duration('168h')",message="maxBinlogAge must be between 1m and 168h"
+	// +optional
+	MaxBinlogAge *metav1.Duration `json:"maxBinlogAge,omitempty"`
 }
 
 // PITRStatus is the observed summary of continuous binlog archival for
@@ -1323,11 +1332,29 @@ type RestoreOfflineFenceStatus struct {
 	// +optional
 	PriorOfflineMode *bool `json:"priorOfflineMode,omitempty"`
 
+	// PriorEventScheduler is the runtime event_scheduler before fencing.
+	// +kubebuilder:validation:Enum=ON;OFF;DISABLED
+	// +optional
+	PriorEventScheduler string `json:"priorEventScheduler,omitempty"`
+
 	// SessionsEvicted is true once the operator verified that no client
 	// session from before the fence remains on Site. Destructive work
 	// starts only after that.
 	// +optional
 	SessionsEvicted bool `json:"sessionsEvicted,omitempty"`
+}
+
+// RestoreDamageStatus identifies the potentially damaged primary and the
+// full-instance run currently responsible for it.
+type RestoreDamageStatus struct {
+	// OriginRunID is the run whose loader first required the damage fence.
+	OriginRunID string `json:"originRunID"`
+	// RunID is the owning run, which may be a later repair attempt.
+	RunID string `json:"runID"`
+	// Site is the target primary that must remain fenced.
+	Site string `json:"site"`
+	// Since is when the original loader was authorized to start.
+	Since metav1.Time `json:"since"`
 }
 
 // RestoreScopeType is what an in-place restore restores.

@@ -23,6 +23,9 @@ import (
 // --- Mock MySQL ---
 
 type mockMySQL struct {
+	// hostname is the pod the mock's identity probe names (@@hostname);
+	// "" when the mock cannot identify its server.
+	hostname                 string
 	mu                       sync.Mutex
 	readOnly                 bool
 	err                      error
@@ -69,6 +72,7 @@ type mockMySQL struct {
 	checkReadOnlyCalls       int
 	replicaStatusCalls       int
 	// restore offline_mode fence (mysql.RestoreFencer)
+	eventScheduler    string
 	offlineMode       bool
 	offlineModeSets   []bool
 	noConnectionAdmin bool
@@ -140,6 +144,24 @@ func (m *mockMySQL) SetOfflineMode(_ context.Context, on bool) error {
 	return nil
 }
 
+func (m *mockMySQL) GetEventScheduler(context.Context) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.eventScheduler == "" {
+		return "OFF", nil
+	}
+	return m.eventScheduler, nil
+}
+
+func (m *mockMySQL) SetEventScheduler(_ context.Context, state string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.eventScheduler = state
+	return nil
+}
+
+func (m *mockMySQL) DrainEventWorkers(context.Context) (int, error) { return 0, nil }
+
 func (m *mockMySQL) EvictSessions(_ context.Context, keepUsers []string) (int, []string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -188,6 +210,19 @@ func (m *mockMySQL) CheckSuperReadOnly(_ context.Context) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.superReadOnly, m.err
+}
+
+// ProbeIdentity is the identity probe of a mock that has a hostname; one
+// without reports that it cannot identify its server, so the poll keeps
+// its CheckReadOnly probe.
+func (m *mockMySQL) ProbeIdentity(_ context.Context) (mysql.IdentityProbe, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.hostname == "" {
+		return mysql.IdentityProbe{}, mysql.ErrSessionUnsupported
+	}
+	m.checkReadOnlyCalls++
+	return mysql.IdentityProbe{ReadOnly: m.readOnly || m.superReadOnly, SuperReadOnly: m.superReadOnly, Hostname: m.hostname}, m.err
 }
 
 func TestReadOnlyRoleSafety(t *testing.T) {
@@ -2324,6 +2359,27 @@ func setWedgedTopology(tm *TopologyManager, target string) {
 	tm.sites[1].state = state.StateReadOnly
 	tm.lastFailoverTarget = target
 	tm.mu.Unlock()
+	if target != "" {
+		fenceReassertPeers(tm, target)
+	}
+}
+
+// fenceReassertPeers gives every read-only mock but target's
+// super_read_only=1, as a replica the operator or its sidecar fenced reads:
+// the re-assert proves a peer read-only only with both flags.
+func fenceReassertPeers(tm *TopologyManager, target string) {
+	for i := range tm.sites {
+		if tm.sites[i].name == target {
+			continue
+		}
+		if m, ok := tm.sites[i].mysql.(*mockMySQL); ok {
+			m.mu.Lock()
+			if m.readOnly {
+				m.superReadOnly = true
+			}
+			m.mu.Unlock()
+		}
+	}
 }
 
 func TestPrimaryReassert_RestoresFencedPromotedTarget(t *testing.T) {
@@ -2410,6 +2466,7 @@ func TestPrimaryReassert_LastActiveSiteWithoutFailoverHistory(t *testing.T) {
 	site1 := &mockMySQL{readOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10"}
 	tm, _, _ := newTestTopologyManager(site0, site1)
 	setWedgedTopology(tm, "")
+	fenceReassertPeers(tm, "dc1")
 	tm.mu.Lock()
 	tm.lastActiveSite = "dc1"
 	tm.mu.Unlock()
@@ -2422,23 +2479,36 @@ func TestPrimaryReassert_LastActiveSiteWithoutFailoverHistory(t *testing.T) {
 	}
 }
 
-// TestPrimaryReassert_ObservedSiteNotLiftedFromFence: a last active site the
-// operator only observed is lifted from the boot read_only, never from a
-// fence. Without failover history a self-fenced primary stays fenced.
-func TestPrimaryReassert_ObservedSiteNotLiftedFromFence(t *testing.T) {
-	site0 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10"}
-	site1 := &mockMySQL{readOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10"}
+// TestPrimaryReassert_ObservedSiteLiftedFromFence: R3 (#391). A site the
+// operator only observed as the unique primary (restored from status after
+// an operator outage) is re-asserted from a fence too, when the pod is the
+// last primary's: its sidecar fenced it on a lease that ran out while the
+// operator was away, and nothing else can make the group writable again.
+// The negatives (a peer live-writable, debounce-writable, ahead or
+// unreachable; a rotation; a pending reclone) are each tested below and in
+// TestInvariant_NeverAutoUnfenceSelfFencedPrimary.
+func TestPrimaryReassert_ObservedSiteLiftedFromFence(t *testing.T) {
+	site0 := &mockMySQL{readOnly: true, superReadOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10", hostname: "mysql-dc1-a"}
+	site1 := &mockMySQL{readOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10", hostname: "mysql-dc2-a"}
 	tm, _, _ := newTestTopologyManager(site0, site1)
 	setWedgedTopology(tm, "")
+	fenceReassertPeers(tm, "dc1")
 	tm.mu.Lock()
 	tm.lastActiveSite = "dc1"
+	tm.lastPrimarySite, tm.lastPrimaryPod = "dc1", "mysql-dc1-a"
 	tm.mu.Unlock()
 
-	if tm.checkPrimaryReassert(context.Background()) {
-		t.Fatal("re-assert must not lift a fence on a site the operator only observed")
+	if !tm.checkPrimaryReassert(context.Background()) {
+		t.Fatal("the fenced observed primary was not re-asserted")
 	}
-	if ro, _ := site0.CheckReadOnly(context.Background()); !ro {
-		t.Error("fenced site made writable")
+	if ro, _ := site0.CheckReadOnly(context.Background()); ro {
+		t.Error("the observed primary stayed fenced")
+	}
+	tm.mu.RLock()
+	pod := tm.sites[0].writablePod
+	tm.mu.RUnlock()
+	if pod != "mysql-dc1-a" {
+		t.Errorf("writablePod %q, want the re-asserted pod (ActivePod)", pod)
 	}
 }
 
@@ -2450,6 +2520,7 @@ func TestPrimaryReassert_NamedSiteLiftedFromFence(t *testing.T) {
 	site1 := &mockMySQL{readOnly: true, gtidExecuted: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:1-10"}
 	tm, _, _ := newTestTopologyManager(site0, site1)
 	setWedgedTopology(tm, "")
+	fenceReassertPeers(tm, "dc1")
 	tm.mu.Lock()
 	tm.lastActiveSite, tm.lastActiveSiteNamed = "dc1", true
 	tm.mu.Unlock()
@@ -3435,7 +3506,7 @@ func TestDeferredFailoverRetriedAfterUpdateGuardReleased(t *testing.T) {
 func TestCrossSiteRetryNotArmedWithoutSuppression(t *testing.T) {
 	tm, _, _ := newTestTopologyManager(&mockMySQL{readOnly: false}, &mockMySQL{readOnly: true})
 	pollN(tm, 3)
-	if tm.crossSiteRetryReady() {
+	if tm.crossSiteRetryReady(false) {
 		t.Fatal("retry armed without any suppressed decision")
 	}
 }
@@ -3553,4 +3624,14 @@ func TestEnsurePartialRevokesCoversEverySite(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), tm.sites[1].name) {
 		t.Fatalf("EnsurePartialRevokes error = %v, want it to name site %q", err, tm.sites[1].name)
 	}
+}
+
+// The promotion's pinned session reaches the wrappers' overrides, as the
+// pooled calls do.
+func (m *failingPromoteMySQL) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(m), nil
+}
+
+func (m *stuckReadOnlyMySQL) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(m), nil
 }

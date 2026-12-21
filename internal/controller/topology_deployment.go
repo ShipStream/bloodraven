@@ -53,7 +53,7 @@ func (tm *TopologyManager) beginDeploymentTopologyChange() bool {
 func (tm *TopologyManager) beginDeploymentTopologyChangeLocked() bool {
 	// A replaced manager's ordered update may still be fencing, promoting
 	// or rolling back on these sites.
-	if tm.deploymentUpdateRunning || tm.deploymentChanging > 0 || tm.predecessorUpdateInFlight {
+	if tm.awaitingPrimaryObservation || tm.topologyFrozen || tm.deploymentUpdateRunning || tm.deploymentChanging > 0 || tm.predecessorUpdateInFlight {
 		return false
 	}
 	tm.authorityEpoch++

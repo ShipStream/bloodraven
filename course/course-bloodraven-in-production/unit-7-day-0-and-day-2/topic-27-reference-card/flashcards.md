@@ -15,9 +15,9 @@
 
 ---
 
-**Front:** The five condition reasons
+**Front:** The topology condition reasons and `Degraded` overlays
 
-**Back:** `Healthy`, `SiteUnhealthy`, `SplitBrain`, `NoPrimary`, `TotalLoss`. There is no `Failover` reason — a rule matching one never fires.
+**Back:** Five steady-state topology reasons from `EvalCrossSite` (`Healthy`, `SiteUnhealthy`, `SplitBrain`, `NoPrimary`, `TotalLoss`) plus `Initializing` (`Ready=Unknown`, `Degraded=Unknown`). `Degraded` overlays: replication (`ReplicationLagging`, `ReplicationBroken`, `ReplicationError`, `ReplicationSourceMismatch`), safety/lifecycle (`BootstrapFailed`, `RestoreReclonePending`, `DivergentTransactions`, `OwnTransactionsLost`, refusals), and `PlannedWritePause` (`Degraded=False`). There is no `Failover` reason on `Degraded` — a rule matching one never fires.
 
 ---
 

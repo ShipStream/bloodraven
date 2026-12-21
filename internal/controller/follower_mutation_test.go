@@ -357,13 +357,13 @@ func TestRotationRefusedWhileRetiringManagerUpdateClaimed(t *testing.T) {
 	}
 	settleAuthority(replacement)
 	retireForTest(t, r, nn, replacement)
-	if ok, why := r.ReserveKeyringRotation(nn, "pdx"); ok || why != rotationRefusedManagerRestarting {
+	if ok, why := r.ReserveKeyringRotation(nn, "", "pdx"); ok || why != rotationRefusedManagerRestarting {
 		t.Fatalf("rotation beside a retiring manager's claimed update = %v, %q; want refused", ok, why)
 	}
 	old.mu.Lock()
 	old.deploymentUpdateRunning = false
 	old.mu.Unlock()
-	if ok, why := r.ReserveKeyringRotation(nn, "pdx"); !ok {
+	if ok, why := r.ReserveKeyringRotation(nn, "", "pdx"); !ok {
 		t.Fatalf("rotation still refused once the retiring update is out: %s", why)
 	}
 }

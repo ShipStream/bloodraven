@@ -480,14 +480,12 @@ func TestBuildEncryptionFragments_UnsealedSeeded(t *testing.T) {
 		t.Error("keyring-init must mount the seed so it can copy the previous keyring in")
 	}
 
-	var rotate bool
+	// The operator rotates a replica itself (issue #393): a rotation
+	// unseal no longer asks the sidecar to.
 	for _, e := range frags.SidecarEnv {
-		if e.Name == "BLOODRAVEN_KEYRING_ROTATE" && e.Value == "1" {
-			rotate = true
+		if e.Name == "BLOODRAVEN_KEYRING_ROTATE" {
+			t.Errorf("rotation unseal renders %s=%q; the sidecar must not be asked to rotate", e.Name, e.Value)
 		}
-	}
-	if !rotate {
-		t.Error("rotation unseal must arm the sidecar's rotation step")
 	}
 }
 

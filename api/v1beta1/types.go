@@ -191,10 +191,13 @@ type MysqlFailoverGroupSpec struct {
 	// +optional
 	UpdateStrategy UpdateStrategy `json:"updateStrategy,omitempty"`
 
-	// TerminationGracePeriodSeconds is the grace period for MySQL container shutdown. Default: 60
+	// TerminationGracePeriodSeconds is the grace period for MySQL container shutdown.
+	// Default: 600 (groups created while the default was 60 store 60 and keep it
+	// until the field is set). It is a maximum, not a delay: mysqld exits as soon as its
+	// shutdown flush ends; the cost is that a hung mysqld is killed later.
 	// A change rolls every site: an ordered update under OrderedUpdate, every
 	// site at once under Recreate.
-	// +kubebuilder:default=60
+	// +kubebuilder:default=600
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	TerminationGracePeriodSeconds *int64 `json:"terminationGracePeriodSeconds,omitempty"`
@@ -834,6 +837,10 @@ type CredentialsSpec struct {
 
 // MysqlFailoverGroupStatus defines the observed state of MysqlFailoverGroup.
 type MysqlFailoverGroupStatus struct {
+	// BinlogSeal holds the durable on-demand PITR seal receipt and rotation throttle.
+	// +optional
+	BinlogSeal *BinlogSealStatus `json:"binlogSeal,omitempty"`
+
 	// ObservedGeneration is the .metadata.generation the topology manager
 	// has applied: the generation its configuration was built from, or the
 	// newest generation an unchanged configuration was resynchronised
@@ -850,7 +857,9 @@ type MysqlFailoverGroupStatus struct {
 
 	// ActiveSite is the name of the site currently acting as primary (writable).
 	// Durable: the topology manager restores it after a restart, before it
-	// has observed the sites.
+	// has observed the sites. If status is lost while failover history remains,
+	// the UID-scoped awaiting-primary-observation annotation holds automatic
+	// promotion until a unique writable primary candidate is observed.
 	// +optional
 	ActiveSite string `json:"activeSite,omitempty"`
 
@@ -872,6 +881,26 @@ type MysqlFailoverGroupStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// TopologyProblems attributes every cause behind the Degraded,
+	// RecoveryPending and Bootstrapping conditions to the site it belongs
+	// to, or to the whole group, including causes a higher-ranked reason
+	// hides in a condition. The topology manager writes it in the same
+	// status write as those conditions and binds it to them with a digest.
+	// Absent until the first status write of an operator that writes it.
+	// The conditions stay the human summary and keep their ranking.
+	// +optional
+	TopologyProblems *TopologyProblemsStatus `json:"topologyProblems,omitempty"`
+
+	// BootstrapFailure is the clone (fresh-deploy bootstrap, reclone or
+	// auto-clone) that failed last, while its failure stands: its target
+	// has neither replicated nor been the writable primary since, and no
+	// later clone has started. Absent otherwise.
+	// Durable: a restarted operator restores the failure from it, so
+	// Degraded and Bootstrapping keep reporting BootstrapFailed for the
+	// same target.
+	// +optional
+	BootstrapFailure *BootstrapFailureStatus `json:"bootstrapFailure,omitempty"`
 
 	// LastFailover is the record of the most recent failover: when it was
 	// recorded, the site it promoted and that site's GTID set at promotion.
@@ -932,6 +961,13 @@ type MysqlFailoverGroupStatus struct {
 	// operator re-applies the fence and restores the prior value from it.
 	// +optional
 	RestoreOfflineFence *RestoreOfflineFenceStatus `json:"restoreOfflineFence,omitempty"`
+
+	// RestoreDamage keeps the primary fenced after a full-instance loader may
+	// have changed its dataset. It survives retries, spec edits and failures.
+	// Durable: keep this record with the offline fence and held peer queue
+	// across backups and CR migrations so automation cannot resume prematurely.
+	// +optional
+	RestoreDamage *RestoreDamageStatus `json:"restoreDamage,omitempty"`
 
 	// BackupSchedules is a per-schedule rollup of the most recent backup
 	// activity for each entry in spec.backup.schedules.
@@ -1009,6 +1045,144 @@ type MysqlFailoverGroupStatus struct {
 	// observation.
 	// +optional
 	Storage *StorageStatus `json:"storage,omitempty"`
+
+	// FenceGate is the operator's durable record for the emergency
+	// failover's fence gate and the primary re-assert: the last unique
+	// writable primary pod, the longest fence timing a sidecar of the group
+	// may still run, and the pods whose sidecar reported a fence failure.
+	// Durable: losing lastPrimary leaves a self-fenced primary for a human
+	// after an operator outage; losing sidecarTiming lets a restarted
+	// operator wait a shorter lease than a running sidecar holds; losing a
+	// fence failure lets a failover promote past a writable old primary.
+	// +optional
+	FenceGate *FenceGateStatus `json:"fenceGate,omitempty"`
+}
+
+// FenceGateStatus is status.fenceGate. Each field has one writer: the
+// topology status merge writes lastPrimary and unresolvedFenceFailures, the
+// group reconciler writes sidecarTiming.
+type FenceGateStatus struct {
+	// LastPrimary is the last pod the operator saw as the group's unique
+	// writable primary. NoPrimary never clears it. Written by the topology
+	// merge.
+	// +optional
+	LastPrimary *LastPrimaryPod `json:"lastPrimary,omitempty"`
+
+	// SidecarTiming is the longest fence timing, and the narrowest peer
+	// set, a sidecar of the group may still run. Written by the group
+	// reconciler only: raised before it writes a sidecar template that
+	// changes them and when a pod reports a longer timing, and lowered to
+	// the spec once every pod runs the current template and reported fence
+	// protocol 3 itself.
+	// +optional
+	SidecarTiming *SidecarFenceTimingRecord `json:"sidecarTiming,omitempty"`
+
+	// UnresolvedFenceFailures are pods whose sidecar reported that it could
+	// neither set super_read_only nor kill mysqld, with no later proof of
+	// the same pod. Each blocks every emergency promotion past its site.
+	// Written by the topology merge; cleared by a later proof of the pod, or
+	// by an administrator who confirmed the pod's mysqld is gone. At most 32
+	// are recorded; the operator keeps blocking on any it could not record.
+	// +optional
+	// +kubebuilder:validation:MaxItems=32
+	UnresolvedFenceFailures []PodFenceFailure `json:"unresolvedFenceFailures,omitempty"`
+}
+
+// LastPrimaryPod is the last pod the operator saw as the group's unique
+// writable primary.
+type LastPrimaryPod struct {
+	// Site is the primary's site.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Site string `json:"site"`
+
+	// Pod is the primary's pod (its MySQL @@hostname). Empty when the
+	// hostname did not name one pod.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	Pod string `json:"pod,omitempty"`
+
+	// ObservedAt is when the operator last saw that pod writable as the
+	// unique primary.
+	// +required
+	ObservedAt metav1.Time `json:"observedAt"`
+}
+
+// SidecarFenceTimingRecord is the fence timing ceiling: the longest lease
+// and peer check interval, and the most peers, any sidecar of the group
+// may still run with, and the sites every such sidecar pings.
+type SidecarFenceTimingRecord struct {
+	// LeaseTimeout is the longest operator lease a sidecar may run with.
+	// +required
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s') && duration(self) <= duration('10m')",message="fenceGate.sidecarTiming.leaseTimeout must be between 0s and 10m"
+	LeaseTimeout metav1.Duration `json:"leaseTimeout"`
+
+	// PeerCheckInterval is the longest peer check interval a sidecar may
+	// run with.
+	// +required
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s') && duration(self) <= duration('1m')",message="fenceGate.sidecarTiming.peerCheckInterval must be between 0s and 1m"
+	PeerCheckInterval metav1.Duration `json:"peerCheckInterval"`
+
+	// Peers is the most peer sidecars a sidecar may ping.
+	// +required
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=15
+	Peers int32 `json:"peers"`
+
+	// WitnessSites are the sites every sidecar template that may still run
+	// pings. Only their sidecars can vouch that an old primary's lease is
+	// no longer extended by a peer's attestation.
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	WitnessSites []string `json:"witnessSites,omitempty"`
+
+	// LegacyPossible is true while a pod of the group may still run a
+	// sidecar without the operator lease (v1.10.0 or older). While it is
+	// true the lease rule and the unheard-pod bound never prove an old
+	// primary fenced: an emergency failover past it is promoted on the
+	// labelled legacy path, on its pods' own evidence (early) or at the
+	// legacy deadline (unproven). Set when the record is initialised and
+	// again on positive evidence of such a sidecar; cleared only when the
+	// record is lowered to the spec.
+	// +optional
+	LegacyPossible bool `json:"legacyPossible,omitempty"`
+
+	// SettledSpecHash is the spec hash every pod of the group ran (each
+	// site's, combined in site order) when the record was last lowered to
+	// the spec. Empty while a rollout that changes the timing runs, and
+	// after LegacyPossible was set again.
+	// +optional
+	SettledSpecHash string `json:"settledSpecHash,omitempty"`
+
+	// UpdatedAt is when the record last changed.
+	// +required
+	UpdatedAt metav1.Time `json:"updatedAt"`
+}
+
+// PodFenceFailure is a pod whose sidecar reported that it could neither
+// set super_read_only nor kill mysqld.
+type PodFenceFailure struct {
+	// Site is the pod's site.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Site string `json:"site"`
+
+	// Pod is the pod's name.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Pod string `json:"pod"`
+
+	// ReportedAt is when the failure was last reported, rounded up to the
+	// minute.
+	// +required
+	ReportedAt metav1.Time `json:"reportedAt"`
 }
 
 // SiteStatus describes the observed state of a single site.
@@ -1166,6 +1340,111 @@ type SiteStatus struct {
 	// SourceConvergenceState.
 	// +optional
 	SourceConvergenceReason SourceConvergenceReason `json:"sourceConvergenceReason,omitempty"`
+}
+
+// TopologyProblemsVersion is the layout of status.topologyProblems this
+// operator writes: what its digest covers. A consumer that finds another
+// version treats the attribution as unknown.
+const TopologyProblemsVersion int32 = 1
+
+// MaxTopologyProblems bounds status.topologyProblems.items.
+const MaxTopologyProblems = 200
+
+// TopologyProblemsStatus is status.topologyProblems.
+type TopologyProblemsStatus struct {
+	// Version is the layout of this block and of what Digest covers.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	Version int32 `json:"version"`
+
+	// ObservedGeneration is the .metadata.generation the topology manager
+	// had applied when it wrote the block: the observedGeneration of the
+	// conditions it attributes.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Digest is a SHA-256 over this block's items and the status fields
+	// they describe: activeSite, topologyGeneration, status.sites,
+	// status.bootstrapFailure and the Ready, Degraded, RecoveryPending and
+	// Bootstrapping conditions (type, status, reason, message and
+	// observedGeneration). A write that changes any of those without
+	// writing this block (an operator from before it, the bootstrap-only
+	// condition write) leaves a digest that no longer matches, and the
+	// attribution is then unknown.
+	// +required
+	// +kubebuilder:validation:MaxLength=71
+	Digest string `json:"digest"`
+
+	// Truncated says that more causes stood than items holds: the
+	// attribution is incomplete.
+	// +optional
+	Truncated bool `json:"truncated,omitempty"`
+
+	// Items lists every cause, sorted by condition, site and reason. An
+	// empty list with a matching digest says that nothing stands.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=200
+	Items []TopologyProblem `json:"items,omitempty"`
+}
+
+// TopologyProblem is one cause behind a topology condition.
+type TopologyProblem struct {
+	// Condition is the condition the cause belongs to: Degraded,
+	// RecoveryPending or Bootstrapping.
+	// +required
+	// +kubebuilder:validation:Enum=Degraded;RecoveryPending;Bootstrapping
+	Condition string `json:"condition"`
+
+	// Reason is the reason the condition carries when this cause is the
+	// highest-ranked one.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Reason string `json:"reason"`
+
+	// Site is the site the cause belongs to. Empty for a cause of the
+	// whole group (a topology alert, a refusal, a fence that protects the
+	// primary, a clone that failed before it chose a target).
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	Site string `json:"site,omitempty"`
+}
+
+// BootstrapFailureStatus is status.bootstrapFailure.
+type BootstrapFailureStatus struct {
+	// Site is the clone's target. Empty when the clone failed before it
+	// chose one.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	Site string `json:"site,omitempty"`
+
+	// Source is what started the clone: fresh-deploy, reclone or
+	// auto-clone.
+	// +optional
+	// +kubebuilder:validation:MaxLength=32
+	Source string `json:"source,omitempty"`
+
+	// Message is the clone's error, at most 1024 bytes.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Message string `json:"message,omitempty"`
+
+	// FailedAt is when the clone failed.
+	// +optional
+	FailedAt *metav1.Time `json:"failedAt,omitempty"`
+
+	// ServerUUID is the target's server_uuid as the failed attempt last
+	// knew it: the one a clone the attempt installed gave the target, when
+	// the attempt failed after the clone. A failed clone keeps the
+	// target's; a site that later reports another one was cloned or
+	// rebuilt since, and the failure no longer stands. Empty when the
+	// attempt could not know it; such a failure ends only when the target
+	// replicates, becomes the primary, or a new clone starts.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	ServerUUID string `json:"serverUUID,omitempty"`
 }
 
 // SiteProbeAnswer is what a site answered a probe.

@@ -369,6 +369,10 @@ func (r *MysqlFailoverGroupReconciler) reconcileRestoreReclones(ctx context.Cont
 		return r.settleArmedRestoreReclones(ctx, fg)
 	}
 
+	if fg.Status.RestoreDamage != nil {
+		return 0, nil
+	}
+
 	known := make([]string, 0, len(q.Pending))
 	for _, site := range q.Pending {
 		if specDeclaresSite(fg, site) {
@@ -676,7 +680,7 @@ func (r *MysqlFailoverGroupReconciler) settleArmedRestoreReclones(ctx context.Co
 	// was never recorded still counts.
 	executed := rip == nil || rip.JobName != "" || rip.JobCreating
 	unchanged := false
-	if executed {
+	if executed && fg.Status.RestoreDamage == nil {
 		var wait time.Duration
 		unchanged, wait = r.restorePrimaryUnchanged(ctx, fg)
 		if wait > 0 {
@@ -720,6 +724,12 @@ func (r *MysqlFailoverGroupReconciler) settleArmedRestoreReclones(ctx context.Co
 		older := ""
 		if len(earlier) > 0 {
 			older = fmt.Sprintf(" %s still hold data from before the earlier restore (confirm=%s).", strings.Join(earlier, ", "), sup.ConfirmToken)
+		}
+		if fg.Status.RestoreDamage != nil {
+			r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreReclonesHeld,
+				"%s The peers %s keep their pre-restore data with their replication receivers stopped.",
+				restoreDamageMessage(fg.Status.RestoreDamage), strings.Join(pending, ", "))
+			return 0, nil
 		}
 		r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventRestoreReclonesHeld,
 			"the in-place restore (confirm=%s) ran on the primary and did not succeed, so the primary may hold dropped or half-loaded data. "+

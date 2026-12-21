@@ -41,6 +41,12 @@ type identityMockMySQL struct {
 	afterReads int
 }
 
+// PinSession routes pinned sessions (the primary re-assert's) through the
+// mock's identity reads.
+func (m *identityMockMySQL) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(m), nil
+}
+
 func (m *identityMockMySQL) ReadGTIDSnapshot(context.Context) (mysql.GTIDSnapshot, error) {
 	m.mockMySQL.mu.Lock()
 	cloned := m.mockMySQL.cloneCalls > 0
@@ -191,9 +197,12 @@ func TestRunBootstrap_CloneServerUUIDNotVerified(t *testing.T) {
 		wantAfterReads int
 	}{
 		{
+			// No verdict, but the installed identity is still read: a
+			// failure later in the attempt records it (#366).
 			name:      "identity unreadable before the clone",
 			mutate:    func(f *cloneIdentityFixture) { f.replica.beforeErr = errors.New("connection refused") },
 			wantLevel: "INFO", wantWhy: "before the clone is unknown",
+			wantAfterReads: 1,
 		},
 		{
 			name:      "identity unreadable after the clone",

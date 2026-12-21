@@ -323,6 +323,8 @@ def decide(group: dict, now: datetime) -> dict:
         "sites": [{"name": o.name, "role": o.role, "state": o.state} for o in observations],
     }
     report.update(action)
+    # bloodraven:allow-legacy-tokens:start
+    # brdecide's flat CLI report schema (distinct from CR status.lastFailover.target).
     report.update(
         {
             "lastFailover": format_rfc3339(last_failover),
@@ -331,6 +333,7 @@ def decide(group: dict, now: datetime) -> dict:
             "cooldown": cooldown,
         }
     )
+    # bloodraven:allow-legacy-tokens:end
     report.update(gate)
     return report
 

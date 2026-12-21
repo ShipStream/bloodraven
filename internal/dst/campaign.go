@@ -42,6 +42,10 @@ type CampaignConfig struct {
 	// Rollout runs the paced-rollout trials (GenerateRolloutTrial) and
 	// shrinks over their ops. It takes precedence over Planned.
 	Rollout bool
+	// RestoreGuard runs the restore-guard crash-table trials
+	// (GenerateRestoreGuardTrial) and shrinks over their ops. It takes
+	// precedence over Rollout and Planned.
+	RestoreGuard bool
 }
 
 // Failure is one distinct failure fingerprint with a shrunk reproduction.
@@ -103,6 +107,9 @@ func fingerprint(violations []Violation) string {
 			(v.Invariant == "AntiFlapStateLost" || v.Invariant == "CooldownViolated" || v.Invariant == "WedgedNoPrimary") {
 			key = v.Invariant + "(replacement)"
 		}
+		if v.Invariant == "WedgedNoPrimary" && strings.Contains(v.Detail, noHistoryWedgeMarker) {
+			key = "WedgedNoPrimary(noHistory)"
+		}
 		if v.Invariant == "DualWritableUnresolved" && strings.Contains(v.Detail, confirmedClaimMarker) {
 			key = "DualWritableUnresolved(confirmedClaim)"
 		}
@@ -124,6 +131,16 @@ func fingerprint(violations []Violation) string {
 			key = "OutcomeDishonest(rolledBackAfterClear)"
 		case v.Invariant == "OutcomeDishonest" && strings.Contains(v.Detail, rolledBackFencedSourceMarker):
 			key = "OutcomeDishonest(rolledBackFencedSource)"
+		}
+		// TwoWritersAtGrant is classed by the known shape at the grant
+		// (grants.go), so a sweep tells the shapes the operator's fixes
+		// close apart from the rest.
+		if v.Invariant == "TwoWritersAtGrant" {
+			for _, shape := range []string{grantShapeLegacyPossible, grantShapeRestartNoHistory} {
+				if strings.Contains(v.Detail, grantShapeMarker(shape)) {
+					key = "TwoWritersAtGrant(" + shape + ")"
+				}
+			}
 		}
 		set[key] = struct{}{}
 	}
@@ -224,7 +241,9 @@ func RunCampaign(cfg CampaignConfig, progress func(string)) CampaignResult {
 	res.Signatures = len(signatures)
 	for _, fp := range failureOrder {
 		f := failures[fp]
-		if cfg.ShrinkFailures {
+		// A stalled trial is not shrunk: every attempt that still stalls
+		// waits out the stall guard's bound.
+		if cfg.ShrinkFailures && fp != stalledInvariant {
 			progress("shrinking " + fp + " (seed " + fmt.Sprint(f.FirstSeed) + ")")
 			f.Repro, f.ReproViolations = ShrinkTrial(cfg.generate()(f.FirstSeed), fp)
 		} else {
@@ -239,6 +258,9 @@ func RunCampaign(cfg CampaignConfig, progress func(string)) CampaignResult {
 
 // generate is the campaign's trial generator.
 func (cfg CampaignConfig) generate() func(uint64) Trial {
+	if cfg.RestoreGuard {
+		return GenerateRestoreGuardTrial
+	}
 	if cfg.Rollout {
 		return GenerateRolloutTrial
 	}
@@ -284,6 +306,9 @@ func ShrinkTrial(trial Trial, wantFingerprint string) (Trial, []Violation) {
 	if trial.Rollout.Enabled {
 		trial.Rollout.Skip = make([]bool, len(trial.Rollout.Ops))
 	}
+	if trial.RestoreGuard.Enabled {
+		trial.RestoreGuard.Skip = make([]bool, len(trial.RestoreGuard.Ops))
+	}
 
 	still := func(t Trial) ([]Violation, bool) {
 		r := RunTrial(t, false, nil)
@@ -301,7 +326,7 @@ func ShrinkTrial(trial Trial, wantFingerprint string) (Trial, []Violation) {
 	// pass removes none.
 	for changed := true; changed; {
 		changed = false
-		for _, mask := range [][]bool{trial.Skip, trial.Actors.Skip, trial.Rollout.Skip} {
+		for _, mask := range [][]bool{trial.Skip, trial.Actors.Skip, trial.Rollout.Skip, trial.RestoreGuard.Skip} {
 			for i := range mask {
 				if mask[i] {
 					continue

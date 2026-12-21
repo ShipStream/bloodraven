@@ -127,6 +127,34 @@ func (s *simServer) servedReadOnlyBefore(gtidExecuted string) (pitrplan.Set, boo
 	return found, ok
 }
 
+// sidecarInstance is the sidecar process now probing this server.
+func (s *simServer) sidecarInstance() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.instance
+}
+
+// servedCount is how many role probes this server has answered: a mark
+// for servedSince.
+func (s *simServer) servedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.served)
+}
+
+// servedSince reports whether a probe answered at or after mark satisfies
+// pred.
+func (s *simServer) servedSince(mark int, pred func(servedProbe) bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.served[min(mark, len(s.served)):] {
+		if pred(p) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *simServer) HistoryIntegrityViolation(context.Context) (pitrarchive.HistoryViolation, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -533,6 +561,15 @@ func (w *writerArchive) waitRecords(site string, n int) {
 func (w *writerArchive) waitDemoted(a *sidecar.BinlogArchiver) {
 	w.t.Helper()
 	w.eventually("demotion observed", func() bool { return a.Snapshot(context.Background()).PromotionRecordedAt.IsZero() })
+}
+
+// waitServed waits until srv answered, at or after mark, a role probe that
+// satisfies pred. An archiver feeds its probes one at a time in the order
+// they read (the probe slot), so every state the server changes to after
+// this returns is fed after that answer.
+func (w *writerArchive) waitServed(srv *simServer, mark int, what string, pred func(servedProbe) bool) {
+	w.t.Helper()
+	w.eventually(what, func() bool { return srv.servedSince(mark, pred) })
 }
 
 func (w *writerArchive) descriptor() *pitrarchive.Descriptor {
@@ -1018,14 +1055,24 @@ func TestArchiveWritersRecloneRecordsReset(t *testing.T) {
 	srvA := newSimServer(t, writerUUIDA, 101, false)
 	srvB := newSimServer(t, writerUUIDB, 102, true)
 	id := w.identity(writerGroup, w.dest)
-	a := w.start("a", srvA, w.store, id)
+	w.start("a", srvA, w.store, id)
 	w.start("b", srvB, w.store, id)
 	w.waitRecords("a", 1)
 	srvA.apply(txns(writerUUIDA, 101, 1, 10, writerClock)...)
 	srvB.apply(txns(writerUUIDA, 101, 1, 8, writerClock)...)
 
+	// The reset is the change from the last observation a's archiver fed
+	// (A:1-10) to the reclone's (A:1-8). Wait until a's archiver probed
+	// A read-only at A:1-10: a status that no longer shows the promotion
+	// record is also what it shows before the record is published, and an
+	// archiver that had not fed A:1-10 before the reclone would see the
+	// reclone as growth from an older set and record no reset.
+	mark := srvA.servedCount()
 	srvA.setReadOnly(true)
-	w.waitDemoted(a)
+	current, demotedAt := srvA.sidecarInstance(), gtidSet(t, writerUUIDA+":1-10")
+	w.waitServed(srvA, mark, "a read-only A:1-10 probe", func(p servedProbe) bool {
+		return p.instance == current && p.readOnly && p.gtidExecuted == demotedAt
+	})
 	srvB.setReadOnly(false)
 	w.waitRecords("b", 1)
 	if got := resetRecordsOf(w.manifest("a")); len(got) != 0 {

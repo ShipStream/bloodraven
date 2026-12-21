@@ -34,10 +34,14 @@ type PlannedFailoverSpec struct {
 
 	// DrainTimeout bounds the time the source primary has to shed
 	// active application connections after super_read_only=ON is set.
-	// During this window the reconciler repeatedly calls
-	// KillAppConnections; if any connections remain after the timeout
-	// the state machine proceeds anyway so a stuck client cannot block
-	// a planned switchover indefinitely. Default: 30s. Bounds: 1s to 10m.
+	// During this window the run drains the cohort of application
+	// sessions its first drain pass found on the fenced source: each
+	// pass kills the cohort sessions still connected, and the drain ends
+	// once none remains. Sessions that connect later, Bloodraven's own
+	// and server threads are not in the cohort. If cohort sessions remain
+	// after the timeout the state machine proceeds anyway so a stuck
+	// client cannot block a planned switchover indefinitely. Default: 30s.
+	// Bounds: 1s to 10m.
 	// +kubebuilder:default="30s"
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:MaxLength=64
@@ -506,10 +510,19 @@ type PlannedFailoverFenceRecord struct {
 
 // PlannedFailoverDrainRecord records the source connection drain.
 type PlannedFailoverDrainRecord struct {
+	// StartTime is when the drain began. A record that has one keeps it
+	// across operator restarts; the drainTimeout budget runs from it.
 	// +required
 	StartTime metav1.Time `json:"startTime"`
+	// CompletionTime is when the drain ended, cleanly or at its budget.
 	// +optional
 	CompletionTime *metav1.Time `json:"completionTime,omitempty"`
+	// RemainingConnections is how many sessions of the drain's cohort (the
+	// application sessions its first pass found on the fenced source) were
+	// still connected when it ended; sessions that connected later are not
+	// counted. 0 means every cohort session is gone, or the source
+	// restarted. Unset when the last pass could not tell (unknown, never
+	// 0). An operator restart takes a new cohort.
 	// +optional
 	RemainingConnections *int32 `json:"remainingConnections,omitempty"`
 }
@@ -691,6 +704,14 @@ type DragonflyTakeoverRecord struct {
 	// when the target gave none.
 	// +optional
 	TargetOffset *int64 `json:"targetOffset,omitempty"`
+	// PromotionBaseline is the Dragonfly promotion record
+	// (status.dragonfly.lastPromotion*) when the takeover was intended.
+	// Another record there, for a successful promotion to another site
+	// than the run's target, means Dragonfly has moved since the takeover.
+	// Absent on a record an operator release from before the field wrote;
+	// that record compares lastPromotionTime with completionTime instead.
+	// +optional
+	PromotionBaseline *DragonflyPromotionRef `json:"promotionBaseline,omitempty"`
 }
 
 // PlannedFailoverDragonflyStatus records the Dragonfly side of a planned

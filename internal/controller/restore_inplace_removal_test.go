@@ -85,6 +85,7 @@ func completeJob(t *testing.T, r *MysqlFailoverGroupReconciler, job *batchv1.Job
 	if err := r.Get(context.Background(), types.NamespacedName{Name: job.Name, Namespace: job.Namespace}, &fresh); err != nil {
 		t.Fatal(err)
 	}
+	fresh.Status.Succeeded = 1
 	fresh.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
 	if err := r.Status().Update(context.Background(), &fresh); err != nil {
 		t.Fatal(err)

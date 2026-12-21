@@ -336,6 +336,13 @@ func (tm *TopologyManager) auditFollower(ctx context.Context, epoch uint64, acti
 			reportLoss()
 			return lossChanged, false
 		}
+		if tm.ownLoss[follower.name] == nil {
+			if rec.detectedBy == divergenceDetectedByAudit {
+				tm.noteDivergenceResolvedLocked(follower.name)
+			} else {
+				tm.noteOldPrimaryRecoveredLocked(follower.name)
+			}
+		}
 		delete(tm.recovery, follower.name)
 		tm.mu.Unlock()
 		reportLoss()
@@ -359,6 +366,10 @@ func (tm *TopologyManager) auditFollower(ctx context.Context, epoch uint64, acti
 		detectedBy = rec.detectedBy
 	}
 	sameProvenance := wasBlocked && rec.detectedBy == detectedBy && rec.comparedTo == active.name
+	reportChanged := !wasBlocked ||
+		(rec.divergentGtid != "" && rec.divergentGtid != set) ||
+		rec.divergentCount != count ||
+		(rec.comparedTo != "" && active.name != "" && rec.comparedTo != active.name)
 	if rec == nil {
 		rec = &siteRecovery{}
 		tm.recovery[follower.name] = rec
@@ -368,6 +379,9 @@ func (tm *TopologyManager) auditFollower(ctx context.Context, epoch uint64, acti
 	rec.divergentCount = count
 	rec.detectedBy = detectedBy
 	rec.comparedTo = active.name
+	if reportChanged {
+		tm.noteDivergenceDetectedLocked(follower.name, set, count, detectedBy, active.name)
+	}
 	tm.mu.Unlock()
 	reportLoss()
 

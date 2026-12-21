@@ -11,6 +11,7 @@ import (
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/controller"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -204,11 +205,56 @@ func TestDeploymentAdmitDuringNonActiveRecoveryPersists(t *testing.T) {
 	if !stored.Spec.AdmitsDuringNonActiveRecovery() || stored.Status.Sites[1].LastProbeAnswer != v1beta1.SiteProbeAnswerReadOnly {
 		t.Fatalf("spec.deployment = %+v after the round trip, want admitDuringNonActiveRecovery: true", stored.Spec.Deployment)
 	}
+	// Without the operator's attribution (status.topologyProblems) the
+	// policy waives nothing.
+	if reason, waived := m.AdmissionReason(stored); reason != v1beta1.ReasonSiteUnhealthy || waived != nil {
+		t.Fatalf("AdmissionReason without an attribution = %q %+v, want %s", reason, waived, v1beta1.ReasonSiteUnhealthy)
+	}
+	// The topology manager's status write for the new generation attributes
+	// the problem; its digest must survive the API server's round trip
+	// (second-precision times, defaulting, pruning).
+	apimeta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{Type: v1beta1.ConditionDegraded, Status: metav1.ConditionTrue,
+		Reason: v1beta1.ReasonSiteUnhealthy, Message: "dc2 unreachable while dc1 is primary", ObservedGeneration: stored.Generation})
+	seen := metav1.NewTime(time.Date(2026, 9, 9, 11, 59, 59, 123456789, time.UTC))
+	stored.Status.Sites[1].LastSeenTime = &seen
+	controller.StampTopologyProblemsForTest(stored, v1beta1.TopologyProblem{Condition: v1beta1.ConditionDegraded, Reason: v1beta1.ReasonSiteUnhealthy, Site: "dc2"})
+	if err := k8sClient.Status().Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(fg), stored); err != nil {
+		t.Fatal(err)
+	}
+	if b := stored.Status.TopologyProblems; b == nil || len(b.Items) != 1 || b.Items[0].Site != "dc2" || b.Digest == "" {
+		t.Fatalf("status.topologyProblems after the round trip = %+v", b)
+	}
 	reason, waived := m.AdmissionReason(stored)
 	if reason != "" || len(waived) != 1 || waived[0].Site != "dc2" || waived[0].Reason != v1beta1.UnstableReasonSiteNotReady {
 		t.Fatalf("AdmissionReason = %q %+v, want stable with dc2 waived", reason, waived)
 	}
 	if _, err := m.Grant(ctx, fg, "migration", "op1", "tenant", ns, "deployer", 30); err != nil {
 		t.Fatalf("grant with the policy: %v", err)
+	}
+
+	// A rollback: an operator from before status.topologyProblems patches
+	// the conditions and leaves the block it does not know in place. The
+	// block no longer describes the status, so nothing is waived until
+	// the current operator writes it again.
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(fg), stored); err != nil {
+		t.Fatal(err)
+	}
+	older := stored.DeepCopy()
+	apimeta.SetStatusCondition(&older.Status.Conditions, metav1.Condition{Type: v1beta1.ConditionDegraded, Status: metav1.ConditionTrue,
+		Reason: v1beta1.ReasonSiteUnhealthy, Message: "dc2 unreachable while dc1 is primary (written by an older operator)", ObservedGeneration: stored.Generation})
+	if err := k8sClient.Status().Patch(ctx, older, client.MergeFrom(stored)); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(fg), stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.TopologyProblems == nil {
+		t.Fatal("setup: the patch removed status.topologyProblems")
+	}
+	if reason, waived := m.AdmissionReason(stored); reason != v1beta1.ReasonSiteUnhealthy || waived != nil {
+		t.Fatalf("AdmissionReason after an older writer changed the conditions = %q %+v, want %s and nothing waived", reason, waived, v1beta1.ReasonSiteUnhealthy)
 	}
 }

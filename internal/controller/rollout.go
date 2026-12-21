@@ -276,9 +276,17 @@ func (r *MysqlFailoverGroupReconciler) deploymentTemplateWouldChange(ctx context
 	if err := mutate(); err != nil {
 		return true
 	}
-	candidate := deploy.DeepCopy()
+	return r.templateWriteChanges(ctx, live, deploy)
+}
+
+// templateWriteChanges reports whether writing next over live would change
+// its pod template, by a server-side dry run of the write (so API
+// defaulting does not read as a difference). A dry run that fails reads
+// as a change.
+func (r *MysqlFailoverGroupReconciler) templateWriteChanges(ctx context.Context, live, next *appsv1.Deployment) bool {
+	candidate := next.DeepCopy()
 	if err := r.Update(ctx, candidate, client.DryRunAll); err != nil {
-		log.FromContext(ctx).V(1).Info("paced rollout: dry run of a deployment write failed; treating the template as changed",
+		log.FromContext(ctx).V(1).Info("dry run of a deployment write failed; treating the template as changed",
 			"deployment", live.Name, "error", err)
 		return true
 	}

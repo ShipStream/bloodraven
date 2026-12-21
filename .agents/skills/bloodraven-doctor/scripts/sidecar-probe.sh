@@ -10,8 +10,10 @@ MFG_NAME=""
 ENDPOINT="status" # fencing is the shipped alias for /status (self_fenced)
 
 usage() {
-    echo "Usage: $0 [-n <namespace>] [<mysql-failover-group>] [status|keyring|fencing|health|livez|peer|archiver]"
+    echo "Usage: $0 [-n <namespace>] [<mysql-failover-group>] [status|keyring|fencing|health|livez|peer|ping|archiver]"
     echo "Probes sidecar HTTP endpoints on Bloodraven MySQL pods."
+    echo "  peer    the relayed operator view (/peer/active-site): active site, active pod and any demotion"
+    echo "  ping    /peer/ping: whether the sidecar reaches the operator, its relayed view and its fence state"
     echo "  health  readiness: MySQL accepts a connection within 2s (503 when not)"
     echo "  livez   liveness: process up and fencing loop making progress (never touches MySQL)"
     exit 0
@@ -26,7 +28,7 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             usage
             ;;
-        status|keyring|fencing|health|livez|peer|archiver)
+        status|keyring|fencing|health|livez|peer|ping|archiver)
             ENDPOINT="$1"
             shift
             ;;
@@ -71,6 +73,9 @@ case "$ENDPOINT" in
     peer)
         TARGET_PATH="/peer/active-site"
         ;;
+    ping)
+        TARGET_PATH="/peer/ping"
+        ;;
     archiver)
         TARGET_PATH="/archiver/status"
         ;;
@@ -84,7 +89,9 @@ echo "🔍 Probing Sidecar Endpoint: $TARGET_PATH"
 echo "Group: $MFG_NAME | Namespace: $NAMESPACE"
 echo "======================================================================="
 
-PODS=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
+# Each pod as <name>@<site>, so the output names the site of every pod
+# (playbook 64 reads the emergency promotion attempt's candidate from it).
+PODS=$(kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" -o jsonpath='{range .items[*]}{.metadata.name}{"@"}{.metadata.labels.bloodraven\.shipstream\.io/site}{" "}{end}' 2>/dev/null || true)
 
 if [[ -z "$PODS" ]]; then
     echo "❌ No pods found for instance '$MFG_NAME'."
@@ -146,6 +153,36 @@ summarize_keyring_coverage() {
         end' 2>/dev/null || true
 }
 
+# The /keyring/status innodbMasterKey verdict: whether MySQL has an InnoDB
+# master key it can keep using once the keyring is sealed (issue #175), and
+# serverUUID, the server it was computed for. Absent with
+# innodbMasterKeyReported true when the sidecar cannot tell right now
+# (MySQL not answering or restarting, evidence too old, a keyring changed
+# since it was sampled, an unreadable keyring file):
+# "unknown". Absent without the flag when the sidecar predates the field:
+# "not-reported". Neither is false.
+summarize_keyring_master_key() {
+    command -v jq >/dev/null 2>&1 || return 0
+    local body
+    body=$(printf '%s\n' "$1" | sed '/^(HTTP [0-9]*)$/d')
+    printf '%s\n' "$body" | jq -r '
+        if type != "object" then empty
+        elif .enabled != true then empty
+        else "   innodbMasterKey: "
+            + (if has("innodbMasterKey") then (.innodbMasterKey | tostring)
+               elif .innodbMasterKeyReported == true then "unknown"
+               else "not-reported" end)
+            + " serverUUID=" + (.serverUUID // "not-reported")
+            + (if .innodbMasterKey == false then
+                (if (.component.readOnly // false) then
+                    " (sealed without a usable InnoDB master key: the first encrypted DDL fails here; see playbook 3, \"Sealed site without an InnoDB master key\")"
+                 else
+                    " (not sealed until it has one: the sidecar creates it on the primary, the operator on a replica)"
+                 end)
+               else "" end)
+        end' 2>/dev/null || true
+}
+
 # The /archiver/status tail block says what the last scan decided about the
 # sealed binlogs the site still has to archive: Drained, Pending or Blocked
 # (with a reason). A read-only site archives only the tail of its last
@@ -198,9 +235,66 @@ summarize_archiver_divergence() {
         end' 2>/dev/null || true
 }
 
-for pod in $PODS; do
+# The /status operatorReport: whether the operator accepted this sidecar's
+# latest /active-site report (authenticated with its projected aux token and
+# bound to its pod), the reason when not, and since when. Only accepted
+# reports count as fence evidence, and a sidecar whose reports are not
+# accepted does not lift its own fence on the operator's word. Absent means
+# no answer yet from an operator that authenticates reports (or a sidecar
+# that predates the field): "not reported", never accepted.
+summarize_operator_report() {
+    command -v jq >/dev/null 2>&1 || return 0
+    local body
+    body=$(printf '%s\n' "$1" | sed '/^(HTTP [0-9]*)$/d')
+    printf '%s\n' "$body" | jq -r '
+        if type != "object" then empty
+        elif (.operatorReport | type) != "object" then "   operatorReport: not reported (no answer yet from an operator that authenticates reports, or the sidecar predates it)"
+        elif .operatorReport.accepted == true then "   operatorReport: accepted since " + (.operatorReport.since // "?")
+        else "   operatorReport: not accepted (" + (.operatorReport.rejectReason // "unknown") + ") since " + (.operatorReport.since // "?")
+            + ": its fence evidence does not count and its safety net stays fenced, playbook 63"
+        end' 2>/dev/null || true
+}
+
+# The operator view a sidecar holds (/peer/active-site, or the "view" of
+# /peer/ping): the active site, the pod of it the operator names active
+# (activePod; "" or absent is "any pod of the site", the operator did not
+# name one) and the published demotion set. A pod of the active site that
+# is not the active pod is fenced by its sidecar (activePodMismatch); a
+# pod of a demoted site is fenced too. An answer of 204 (no view) or a
+# body that is not JSON prints nothing here.
+summarize_peer_view() {
+    command -v jq >/dev/null 2>&1 || return 0
+    local body pod="$2" mode="$3" group="$4"
+    body=$(printf '%s\n' "$1" | sed '/^(HTTP [0-9]*)$/d')
+    printf '%s\n' "$body" | jq -r --arg pod "$pod" --arg mode "$mode" --arg group "$group" '
+        (if $mode == "ping" then (if type == "object" then .view else null end) else . end) as $v
+        | if ($v | type) != "object" then
+            (if $mode == "ping" and type == "object" then "   view: none (this sidecar holds no operator view)" else empty end)
+          else
+            ($v.activeSite // "") as $site | ($v.activePod // "") as $ap
+            | [($v.demotes // [])[] | .site] as $dem
+            | "   view: activeSite=" + (if $site == "" then "(none)" else $site end)
+              + " activePod=" + (if $ap == "" then "(any pod of the site)" else $ap end)
+              + " demotes=" + (if ($dem | length) == 0 then "(none)" else ($dem | join(",")) end)
+              + (if $v.protocol then " protocol=" + ($v.protocol | tostring) else " protocol=(none: an operator before fence protocol 3)" end)
+              + (if $ap != "" and $pod != "" then
+                   (if $ap == $pod then "\n   this pod is the active pod"
+                    elif ($pod | startswith("mysql-" + $group + "-" + $site + "-")) then "\n   this pod is on the active site but is not the active pod: its sidecar keeps it fenced (activePodMismatch)"
+                    else "" end)
+                 else "" end)
+          end' 2>/dev/null || true
+}
+
+for entry in $PODS; do
+    pod="${entry%%@*}"
+    site=""
+    [[ "$entry" == *@* ]] && site="${entry#*@}"
     echo ""
-    echo "📍 Pod: $pod"
+    if [[ -n "$site" ]]; then
+        echo "📍 Pod: $pod (site $site)"
+    else
+        echo "📍 Pod: $pod"
+    fi
 
     CANDIDATES=$(find_candidate_containers "$pod" "$NAMESPACE")
     RESULT=""
@@ -226,8 +320,15 @@ for pod in $PODS; do
     if [[ -n "$RESULT" ]]; then
         echo "   (queried via container: $SUCCESSFUL_CONTAINER)"
         echo "$RESULT"
+        if [[ "$ENDPOINT" == "status" || "$ENDPOINT" == "fencing" ]]; then
+            summarize_operator_report "$RESULT"
+        fi
         if [[ "$ENDPOINT" == "keyring" ]]; then
             summarize_keyring_coverage "$RESULT"
+            summarize_keyring_master_key "$RESULT"
+        fi
+        if [[ "$ENDPOINT" == "peer" || "$ENDPOINT" == "ping" ]]; then
+            summarize_peer_view "$RESULT" "$pod" "$ENDPOINT" "$MFG_NAME"
         fi
         if [[ "$ENDPOINT" == "archiver" ]]; then
             summarize_archiver_tail "$RESULT"

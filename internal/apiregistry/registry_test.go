@@ -43,6 +43,9 @@ var trustedSources = []trustedSource{
 var catalogPackages = []string{
 	modulePath + "/internal/pitrarchive.",
 	modulePath + "/internal/state.",
+	// The /active-site report reasons the sidecar labels its metric with
+	// (TestAuxReasonCatalogMatchesAPI).
+	modulePath + "/internal/auxreason.",
 }
 
 var (

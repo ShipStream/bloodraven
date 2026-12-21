@@ -39,9 +39,10 @@ const (
 // preferred over a promotion whose record silently loses the race.
 const failoverStateWriteTimeout = 10 * time.Second
 
-// maxPromotionGtidAnnotationBytes bounds the out-of-band watermark. A GTID
-// set this large means thousands of intervals; such a watermark is left
-// out of the annotation and the status copy is the only durable one.
+// maxPromotionGtidAnnotationBytes bounds the out-of-band watermark the
+// annotation carries inline. A GTID set this large means thousands of
+// intervals; such a watermark is stored in a ConfigMap of its own and the
+// annotations name it (failover_watermark_store.go).
 const maxPromotionGtidAnnotationBytes = 64 << 10
 
 // FailoverRecord is the anti-flap state that must survive an operator
@@ -156,13 +157,11 @@ func mergeFailoverRecord(stored, incoming FailoverRecord, tie failoverTie) Failo
 	return out
 }
 
-// encodableWatermark is the watermark the annotation can carry: "" when it
-// exceeds maxPromotionGtidAnnotationBytes.
-func (r FailoverRecord) encodableWatermark() string {
-	if len(r.PromotionGtidExecuted) > maxPromotionGtidAnnotationBytes {
-		return ""
-	}
-	return r.PromotionGtidExecuted
+// inlineWatermark reports whether the record's watermark fits the
+// annotation inline (maxPromotionGtidAnnotationBytes); a larger one is
+// stored in the watermark ConfigMap and named by reference.
+func (r FailoverRecord) inlineWatermark() bool {
+	return len(r.PromotionGtidExecuted) <= maxPromotionGtidAnnotationBytes
 }
 
 // failoverStampFutureDated reports whether a stored lastFailover is more
@@ -190,6 +189,14 @@ type annotationFailoverStateRecorder struct {
 	reader client.Reader
 	nn     types.NamespacedName
 	clock  clock.Clock // the writer's clock for the future-dated check
+	// uid is the incarnation of the group the recorder writes for; ""
+	// writes to whatever object has the name (the offline tools, which
+	// have no manager to belong to). A manager's recorder is bound: its
+	// record is one incarnation's history, and a group created again under
+	// the same name must never receive it.
+	uid types.UID
+	// watermarks holds a watermark too large for the annotation.
+	watermarks *failoverWatermarkStore
 }
 
 // failoverStateConflictRetries bounds the conditioned write's retries on a
@@ -211,10 +218,24 @@ func NewAnnotationFailoverStateRecorder(c client.Client, reader client.Reader, n
 // the manager looks future-dated and is written over by an older one.
 func NewAnnotationFailoverStateRecorderWithClock(c client.Client, reader client.Reader, nn types.NamespacedName,
 	clk clock.Clock) FailoverStateRecorder {
+	return NewAnnotationFailoverStateRecorderFor(c, reader, nn, "", clk)
+}
+
+// NewAnnotationFailoverStateRecorderFor is the recorder of one incarnation
+// of the group: the object named nn with UID uid. Every attempt of a write
+// reads the group and refuses (errFailoverGroupReplaced) when the object it
+// read has another UID, before it stores a watermark or patches anything,
+// so the record of a deleted group is never written to a group created
+// again under its name. The topology manager's recorder is made with this
+// (the runner passes the UID of the object the manager was started for);
+// uid "" binds nothing.
+func NewAnnotationFailoverStateRecorderFor(c client.Client, reader client.Reader, nn types.NamespacedName, uid types.UID,
+	clk clock.Clock) FailoverStateRecorder {
 	if reader == nil {
 		reader = c
 	}
-	return &annotationFailoverStateRecorder{client: c, reader: reader, nn: nn, clock: clk}
+	return &annotationFailoverStateRecorder{client: c, reader: reader, nn: nn, clock: clk, uid: uid,
+		watermarks: newFailoverWatermarkStore(c, reader)}
 }
 
 // RecordFailoverState writes the record's annotations as a read-compare-
@@ -229,6 +250,32 @@ func NewAnnotationFailoverStateRecorderWithClock(c client.Client, reader client.
 // alone. A record without a number keeps the stored sequence annotation: its
 // binding no longer names the record, but its number still counts toward
 // the next promotion's (FailoverSequenceFloor).
+//
+// A watermark too large for the annotation is written to the watermark
+// ConfigMap first, and the patch then names it by digest
+// (PromotionGtidExecutedRefAnnotation), so a reference always names an
+// object that was written. The stored record is compared with the
+// watermark its own reference names. The ConfigMap a replaced reference
+// named is left alone: nothing here deletes a watermark object, because a
+// later write may name it again without writing it (see
+// failover_watermark_store.go); the garbage collector removes them with
+// the group.
+//
+// A recorder bound to an incarnation (NewAnnotationFailoverStateRecorderFor)
+// checks the UID of every read, the retries after a conflict included: a
+// conflict is exactly what a group deleted and created again between the
+// read and the patch produces, and the next read would return the new
+// object.
+//
+// A watermark that cannot be stored there, because the ConfigMap cannot
+// hold it either (errFailoverWatermarkTooLarge) or because another object
+// has its name (errFailoverWatermarkConflict), does not hold the record
+// back: its time, target and number are written, with the reference, and
+// the error is returned. The reference then names a set no object holds.
+// That is deliberate: a restart that does not find the watermark in the
+// status copy either must know that one exists and hold promotion
+// (promotionWatermarkUnavailable), not take the record to have none and
+// judge candidates by an older event's.
 //
 // The zero record deletes the owned annotations unconditionally (an
 // intentional clear, see ClearFailoverState).
@@ -248,9 +295,19 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 		if err := s.reader.Get(ctx, s.nn, &cur); err != nil {
 			return err
 		}
+		if s.uid != "" && cur.UID != s.uid {
+			return fmt.Errorf("%w: %s has UID %s, the record is of UID %s", errFailoverGroupReplaced, s.nn, cur.UID, s.uid)
+		}
 		var encoded map[string]string
+		var unstored error // the watermark has no object; the reference is written all the same
 		if !clearing {
-			stored, err := FailoverRecordFromAnnotations(cur.GetAnnotations())
+			view, err := s.watermarks.Resolve(ctx, &cur)
+			if err != nil && !errors.Is(err, errFailoverWatermarkUnavailable) {
+				// Not knowing the stored watermark, the merge could drop it.
+				return err
+			}
+			unresolved := err != nil
+			stored, err := FailoverRecordFromAnnotations(view.GetAnnotations())
 			if err != nil || failoverStampFutureDated(stored.LastFailover, s.clock.Now()) {
 				stored = FailoverRecord{}
 			}
@@ -258,8 +315,23 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 			if write == stored {
 				return nil
 			}
+			if !write.inlineWatermark() {
+				switch _, err := s.watermarks.Put(ctx, &cur, write); {
+				case errors.Is(err, errFailoverWatermarkTooLarge), errors.Is(err, errFailoverWatermarkConflict):
+					unstored = err
+				case err != nil:
+					return err
+				}
+			}
 			if encoded, err = FailoverRecordAnnotations(write); err != nil {
 				return err
+			}
+			if unresolved && write.PromotionGtidExecuted == "" && !stored.IsZero() && stored.sameEvent(write) {
+				// The stored event has a watermark this write does not know
+				// and cannot read. Its reference stays: without it a reader
+				// would take the event to have none and fall back to an
+				// older event's.
+				encoded[v1beta1.PromotionGtidExecutedRefAnnotation] = cur.GetAnnotations()[v1beta1.PromotionGtidExecutedRefAnnotation]
 			}
 			if raw, ok := cur.GetAnnotations()[v1beta1.FailoverSequenceAnnotation]; ok && write.Sequence == 0 {
 				if _, _, err := parseFailoverSequenceAnnotation(raw); err == nil {
@@ -267,8 +339,9 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 				}
 			}
 			if maps.Equal(encoded, ownedFailoverAnnotations(cur.GetAnnotations())) {
-				// The difference is a watermark too large to encode.
-				return nil
+				// The difference is a watermark the annotations name by
+				// reference.
+				return unstored
 			}
 		}
 		base := cur.DeepCopy()
@@ -284,13 +357,30 @@ func (s *annotationFailoverStateRecorder) RecordFailoverState(ctx context.Contex
 		}
 		cur.SetAnnotations(ann)
 		err := s.client.Patch(ctx, &cur, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
-		if !apierrors.IsConflict(err) {
+		if apierrors.IsConflict(err) {
+			lastErr = err
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		lastErr = err
+		// The client decodes the object the API server admitted into cur:
+		// the record is durable only when that object holds it as written.
+		// A mutating admission policy that strips or rewrites it makes the
+		// write fail, so the caller keeps the record dirty and every
+		// emergency attempt marker it would cover.
+		if got := ownedFailoverAnnotations(cur.GetAnnotations()); !maps.Equal(got, encoded) {
+			return fmt.Errorf("%w: %s holds %v, not the %v written", errFailoverRecordNotAdmitted, s.nn, got, encoded)
+		}
+		return unstored
 	}
 	return fmt.Errorf("out-of-band failover record kept conflicting: %w", lastErr)
 }
+
+// errFailoverRecordNotAdmitted says the API server accepted a failover
+// record write but the object it admitted does not hold the record as
+// written: the record is not durable there.
+var errFailoverRecordNotAdmitted = errors.New("the API server admitted the write without the failover record as written")
 
 // ownedFailoverAnnotations is the subset of annotations the out-of-band
 // record owns.
@@ -318,9 +408,16 @@ func FailoverRecordAnnotations(rec FailoverRecord) (map[string]string, error) {
 		v1beta1.LastFailoverAnnotation:       failoverStampFormat(rec.LastFailover),
 		v1beta1.LastFailoverTargetAnnotation: rec.LastFailoverTarget,
 	}
-	if w := rec.encodableWatermark(); w != "" {
-		out[v1beta1.PromotionGtidExecutedAnnotation] = w
+	switch {
+	case rec.PromotionGtidExecuted == "":
+	case rec.inlineWatermark():
+		out[v1beta1.PromotionGtidExecutedAnnotation] = rec.PromotionGtidExecuted
 		out[v1beta1.PromotionGtidExecutedForAnnotation] = failoverWatermarkBinding(rec.LastFailover, rec.LastFailoverTarget)
+	default:
+		// Named by reference: the caller stores the set in the watermark
+		// ConfigMap before it writes these annotations
+		// (failoverWatermarkStore.Put).
+		out[v1beta1.PromotionGtidExecutedRefAnnotation] = newFailoverWatermarkRef(rec).String()
 	}
 	if rec.Sequence > 0 {
 		out[v1beta1.FailoverSequenceAnnotation] = strconv.FormatInt(rec.Sequence, 10) + " " +
@@ -336,6 +433,7 @@ var failoverRecordAnnotationKeys = []string{
 	v1beta1.LastFailoverTargetAnnotation,
 	v1beta1.PromotionGtidExecutedAnnotation,
 	v1beta1.PromotionGtidExecutedForAnnotation,
+	v1beta1.PromotionGtidExecutedRefAnnotation,
 	v1beta1.FailoverSequenceAnnotation,
 }
 
@@ -357,7 +455,9 @@ func parseFailoverSequenceAnnotation(raw string) (int64, string, error) {
 // ClearFailoverState deletes the out-of-band anti-flap annotations. Callers
 // that intentionally clear status.lastFailover (its time and target) must
 // call this while the operator is stopped, otherwise the running manager
-// can immediately repopulate either durable copy.
+// can immediately repopulate either durable copy. A watermark ConfigMap
+// the cleared reference named stays, like every other: the garbage
+// collector removes it with the group.
 func ClearFailoverState(ctx context.Context, c client.Client, nn types.NamespacedName) error {
 	return NewAnnotationFailoverStateRecorder(c, c, nn).RecordFailoverState(ctx, FailoverRecord{})
 }
@@ -372,6 +472,12 @@ func failoverStampFormat(t time.Time) string {
 // failover group's annotations. A missing timestamp yields the zero time
 // (no history); an unparseable one is an error, because silently treating
 // corrupt state as "no history" is what resets the cooldown.
+//
+// A watermark the annotations name by reference
+// (PromotionGtidExecutedRefAnnotation) is not part of the result: pass the
+// group through failoverWatermarkStore.Resolve first where the watermark
+// matters, and treat a reference that does not resolve as a watermark that
+// exists and is unknown, never as none.
 //
 // Parsing accepts RFC3339Nano defensively, but normalizes it to the same
 // second precision as the write path and metav1.Time status copy.

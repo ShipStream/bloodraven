@@ -250,6 +250,37 @@ var (
 		Help: "Total number of times the operator restored writability on the promoted primary after finding it fenced with no writable site remaining.",
 	}, []string{"site"})
 
+	// FenceGatePodProofArmed is 1 while the emergency failover gate could
+	// prove the active site's fence from its pods' evidence at detection
+	// time: a witness sidecar vouches that no pod of the active site the
+	// operator never heard can still hold a lease, and no legacy sidecar
+	// is possible. 0 right after an operator start (until about 55s with
+	// the default timing), with no witness sidecar, or while a sidecar
+	// without the operator lease may run. A failover while it is 0 waits
+	// for the lease bound instead.
+	FenceGatePodProofArmed = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "bloodraven_fence_gate_pod_proof_armed",
+		Help: "1 while an emergency failover could prove the active site's fence from its pods' evidence at detection time (a witness sidecar bounds the pods the operator never heard); 0 otherwise.",
+	}, []string{"fg"})
+
+	// FenceGateLegacyPrimary is 1 while a pod of the group may still run a
+	// sidecar without the operator lease (v1.10.0 or older):
+	// status.fenceGate.sidecarTiming.legacyPossible. An emergency failover
+	// then promotes at the legacy deadline, labelled unproven.
+	FenceGateLegacyPrimary = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "bloodraven_fence_gate_legacy_primary",
+		Help: "1 while a pod of the group may still run a sidecar without the operator lease (v1.10.0 or older); an emergency failover then promotes without a lease proof.",
+	}, []string{"fg"})
+
+	// FenceGateLegacyPromotionsTotal counts emergency promotions past an
+	// old primary whose sidecar may predate the operator lease, by path:
+	// early (every heard pod proved its fence) or deadline (promoted at the
+	// lease deadline, unproven).
+	FenceGateLegacyPromotionsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bloodraven_fence_gate_legacy_promotions_total",
+		Help: "Total emergency promotions past an old primary whose sidecar may predate the operator lease, by path (early or deadline).",
+	}, []string{"fg", "path"})
+
 	ReplicationLag = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "bloodraven_replication_lag_seconds",
 		Help: "Replication lag in seconds on a follower site. -1 if lag is NULL (not replicating). role is spec.sites[].role in kebab-case (primary-candidate, disaster-recovery, or read-only).",
@@ -588,6 +619,25 @@ var KeyringPromotionsBlockedTotal = prometheus.NewCounterVec(prometheus.CounterO
 	Help: "Promotion decisions that skipped or refused a site mid-keyring-rotation.",
 }, []string{"namespace", "group", "site", "outcome"})
 
+// KeyringInnoDBMasterKeyCreationsTotal counts the InnoDB master keys the
+// operator created on read-only followers whose keyring held none, so
+// they can be sealed (issue #175). outcome is success (the key was
+// created) or failure (the attempt failed and is retried). A creation is
+// not a rotation: KeyringRotationsTotal does not count it.
+var KeyringInnoDBMasterKeyCreationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "bloodraven_keyring_innodb_master_key_creations_total",
+	Help: "InnoDB master keys the operator created on read-only followers before sealing them, by outcome.",
+}, []string{"namespace", "group", "site", "outcome"})
+
+// KeyringInnoDBMasterKeyMissing is 1 for a sealed site whose MySQL has no
+// usable InnoDB master key: the sealed keyring cannot store one, so the
+// first encrypted DDL fails there (ERROR 3185 on a primary, a stopped
+// applier with error 1533 on a replica). 0 otherwise.
+var KeyringInnoDBMasterKeyMissing = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "bloodraven_keyring_innodb_master_key_missing",
+	Help: "1 when a sealed site has no usable InnoDB master key, 0 otherwise.",
+}, []string{"namespace", "group", "site"})
+
 // EncryptionCoverageGaps counts observed coverage shortfalls per site:
 // user tablespaces still reporting ENCRYPTION='N'. Non-zero on a cluster
 // adopted from unencrypted data whose tables were never rebuilt.
@@ -630,6 +680,72 @@ var UpdateAvailable = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Help: "1 when a newer Bloodraven release exists; latest_version names it. Absent when current or when usage reporting is off.",
 }, []string{"latest_version"})
 
+// Tenant failover sweep (MysqlDatabase verification). Labels are the
+// group's namespace and name; no tenant name is a label, so the series
+// count is bounded by the number of groups.
+var (
+	// MysqlDatabaseVerificationsTotal counts tenant verification outcomes:
+	// verified (read-only, nothing drifted), drift (repaired by a full
+	// apply), inconclusive (re-applied because the state could not be
+	// judged), wait (the primary could not be read yet) and error.
+	MysqlDatabaseVerificationsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bloodraven_mysqldatabase_verifications_total",
+		Help: "Tenant verifications after a primary change by result: verified, drift, inconclusive, wait or error.",
+	}, []string{"namespace", "group", "result"})
+
+	// MysqlDatabaseUnverified is the number of tenants this operator
+	// process has seen with a receipt for an older primary and not yet
+	// verified or repaired on the current one. It is this leader's view.
+	MysqlDatabaseUnverified = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "bloodraven_mysqldatabase_unverified",
+		Help: "Tenants seen with a stale verification receipt and not yet verified on the group's current primary (this operator process's view).",
+	}, []string{"namespace", "group"})
+
+	// MysqlDatabaseSnapshotDurationSeconds is the duration of each group
+	// snapshot read, successful or not.
+	MysqlDatabaseSnapshotDurationSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "bloodraven_mysqldatabase_snapshot_duration_seconds",
+		Help:    "Duration of tenant verification snapshot reads per group.",
+		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 45},
+	}, []string{"namespace", "group"})
+
+	// MysqlDatabaseSnapshotRows is the size of the group's last
+	// successful snapshot by kind: schemas, accounts and privileges
+	// (retained) and scanned (SCHEMA_PRIVILEGES rows read).
+	MysqlDatabaseSnapshotRows = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "bloodraven_mysqldatabase_snapshot_rows",
+		Help: "Rows of the last tenant verification snapshot per group by kind: schemas, accounts, privileges (retained) and scanned.",
+	}, []string{"namespace", "group", "kind"})
+
+	// MysqlDatabasePeerWakesDeferredTotal counts peer-originated wakes of a
+	// tenant that were deferred to its retry deadline because its last
+	// reconcile ended Failed or Pending for a non-arbitration reason.
+	MysqlDatabasePeerWakesDeferredTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "bloodraven_mysqldatabase_peer_wakes_deferred_total",
+		Help: "Peer-originated MysqlDatabase wakes deferred to the tenant's retry deadline.",
+	}, []string{"namespace", "group"})
+)
+
+// SetMysqlDatabaseSnapshotRows records the size of a group's snapshot.
+func SetMysqlDatabaseSnapshotRows(namespace, group string, schemas, accounts, privileges, scanned int) {
+	MysqlDatabaseSnapshotRows.WithLabelValues(namespace, group, "schemas").Set(float64(schemas))
+	MysqlDatabaseSnapshotRows.WithLabelValues(namespace, group, "accounts").Set(float64(accounts))
+	MysqlDatabaseSnapshotRows.WithLabelValues(namespace, group, "privileges").Set(float64(privileges))
+	MysqlDatabaseSnapshotRows.WithLabelValues(namespace, group, "scanned").Set(float64(scanned))
+}
+
+// DeleteMysqlDatabaseGroup removes the tenant-sweep series of a group
+// that is gone.
+func DeleteMysqlDatabaseGroup(namespace, group string) {
+	labels := prometheus.Labels{"namespace": namespace, "group": group}
+	MysqlDatabaseVerificationsTotal.DeletePartialMatch(labels)
+	MysqlDatabaseUnverified.DeletePartialMatch(labels)
+	MysqlDatabaseSnapshotDurationSeconds.DeletePartialMatch(labels)
+	MysqlDatabaseSnapshotRows.DeletePartialMatch(labels)
+	MysqlDatabasePeerWakesDeferredTotal.DeletePartialMatch(labels)
+	MysqlDatabaseSnapshotBudgetRefusalsTotal.DeletePartialMatch(labels)
+}
+
 // SiteIdentity is the shared identity of a site-scoped gauge series.
 // Extra labels (role, state, thread) are not included so callers can
 // DeletePartialMatch without knowing the last emitted role.
@@ -650,10 +766,30 @@ func DeleteReplicationGauges(namespace, group, site string) {
 }
 
 // DeleteSiteGauges removes every site-scoped gauge series for a site
-// (state, lag, replication threads). Used when a site or group goes away.
+// (state, lag, replication threads, promotion session discoverability)
+// and its restart-cost series (DeleteRestartCostSite). Used when a site or
+// group goes away, and when its topology manager stops.
 func DeleteSiteGauges(namespace, group, site string) {
 	DeleteSiteState(namespace, group, site)
 	DeleteReplicationGauges(namespace, group, site)
+	PromotionSessionDiscoverable.DeletePartialMatch(SiteIdentity(namespace, group, site))
+	DeleteRestartCostSite(namespace, group, site)
+}
+
+// DeleteFenceGateGauges drops the fence gate gauges of group fg
+// ("namespace/name"): a replaced manager's, which its successor sets again
+// on its first poll, or a deleted group's.
+func DeleteFenceGateGauges(fg string) {
+	FenceGatePodProofArmed.DeleteLabelValues(fg)
+	FenceGateLegacyPrimary.DeleteLabelValues(fg)
+}
+
+// DeleteFenceGateGroup drops every fence gate series of a deleted group
+// fg ("namespace/name"), its legacy promotions counter included.
+func DeleteFenceGateGroup(fg string) {
+	DeleteFenceGateGauges(fg)
+	FenceGateLegacyPromotionsTotal.DeletePartialMatch(prometheus.Labels{"fg": fg})
+	deleteAuxAuthFenceGateGroup(fg)
 }
 
 // DeleteKeyringSiteMetrics removes every gauge series for a site that is
@@ -662,12 +798,17 @@ func DeleteKeyringSiteMetrics(namespace, group, site string) {
 	labels := prometheus.Labels{"namespace": namespace, "group": group, "site": site}
 	KeyringPhase.DeletePartialMatch(labels)
 	KeyringEscrowVersion.DeletePartialMatch(labels)
+	KeyringInnoDBMasterKeyMissing.DeletePartialMatch(labels)
+	KeyringInnoDBMasterKeyCreationsTotal.DeletePartialMatch(labels)
+	deleteFollowerKeySiteMetrics(labels)
 	EncryptionCoverageGaps.DeletePartialMatch(labels)
 	EncryptionCoverageFlag.DeletePartialMatch(labels)
 }
 
 // Register registers all metrics with the given registerer.
 func Register(reg prometheus.Registerer) {
+	registerFollowerKeyMetrics(reg)
+	registerAuxAuthMetrics(reg)
 	reg.MustRegister(PollLatency, StateTransitions, TaintOperations, WSClientCount, DNSFlipCount, FailoversTotal, FailoverCatchUpRefusalsTotal,
 		PlannedFailoversTotal, PlannedFailoverDurationSeconds, PlannedFailoverLagWaitSeconds,
 		PlannedFailoverOutcomesTotal, PlannedFailoverAdmissionWaitSeconds, PlannedFailoverWritePauseSeconds,
@@ -676,6 +817,7 @@ func Register(reg prometheus.Registerer) {
 		DeployLeasesActive, DeployLeaseGrantsTotal, DeployLeaseExpirationsTotal,
 		DeployLeaseRevocationsTotal, DeployLeaseAgeSeconds, PlannedFailoversDeferredTotal,
 		SplitBrainAutoResolveTotal, PrimaryReassertTotal,
+		FenceGatePodProofArmed, FenceGateLegacyPrimary, FenceGateLegacyPromotionsTotal,
 		ReplicationLag, ReplicationRunning, ReplicationSourceState, SiteState, DivergentTransactions, OwnTransactionsLost, RecloneOperations,
 		RestoreReclonePending,
 		BackupRunsTotal, BackupDurationSeconds,
@@ -690,11 +832,16 @@ func Register(reg prometheus.Registerer) {
 		BackupEncryptBytesTotal, BackupEncryptFailuresTotal, BackupArtifactCleanupFailuresTotal,
 		DragonflySiteUp, DragonflyPromotionsTotal, DragonflyManagerPanicsTotal,
 		KeyringPhase, KeyringEscrowVersion, KeyringEscrowPushesTotal, KeyringRotationsTotal,
-		KeyringPromotionsBlockedTotal,
+		KeyringPromotionsBlockedTotal, KeyringInnoDBMasterKeyCreationsTotal, KeyringInnoDBMasterKeyMissing,
 		EncryptionCoverageGaps, EncryptionCoverageFlag,
 		LicenseInfo, LicenseUpdatesExpiry, UpdateAvailable,
 		RolloutGroups, RolloutGroupPhase, RolloutAdmissionsTotal, RolloutDeferralsTotal,
-		RolloutStallsTotal, RolloutCompletionsTotal, RolloutRecordNotStored)
+		RolloutStallsTotal, RolloutCompletionsTotal, RolloutRecordNotStored,
+		MysqlDatabaseVerificationsTotal, MysqlDatabaseUnverified, MysqlDatabaseSnapshotDurationSeconds,
+		MysqlDatabaseSnapshotRows, MysqlDatabasePeerWakesDeferredTotal)
+	registerSnapshotBudgetMetrics(reg)
+	registerFailoverAttemptMetrics(reg)
+	registerRestartCostMetrics(reg)
 }
 
 // SetAutomaticFailoverHeld records a standing hold on the group.

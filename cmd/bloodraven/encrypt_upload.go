@@ -67,6 +67,7 @@ import (
 //
 //	BLOODRAVEN_DUMP_COMPLETE v=2 location=<url> sizeBytes=<int> size=<human> \
 //	                         gtidExecuted=... binlogFile=... binlogPos=...
+//	BLOODRAVEN_DUMP_SCHEMAS v=2 location=<url> state=Complete|Truncated|Unknown ...
 //
 // Exit codes:
 //
@@ -169,15 +170,15 @@ func runEncryptUpload(args []string) {
 	}
 
 	if plaintext {
-		files, total, err := uploadPlaintext(ctx, store, keyPrefix, srcDir, logger)
+		digests, total, err := uploadPlaintext(ctx, store, keyPrefix, srcDir, logger)
 		if err != nil {
 			logger.Error("upload", "error", err)
 			os.Exit(2)
 		}
-		finishUploadedBackup(ctx, logger, stamped, meta, backupmeta.DumpComplete{
+		finishUploadedBackup(ctx, logger, stamped, meta, stagedDumpInventory(srcDir, digests, locationDisplay), backupmeta.DumpComplete{
 			Location: locationDisplay, SizeBytes: total, Size: humanBytes(total),
 			GtidExecuted: meta.GTIDExecuted, BinlogFile: meta.BinlogFile, BinlogPos: meta.BinlogPos,
-			Files: files,
+			Files: len(digests),
 		})
 		return
 	}
@@ -219,7 +220,7 @@ func runEncryptUpload(args []string) {
 		os.Exit(2)
 	}
 
-	finishUploadedBackup(ctx, logger, stamped, meta, backupmeta.DumpComplete{
+	finishUploadedBackup(ctx, logger, stamped, meta, stagedDumpInventory(srcDir, digests, locationDisplay), backupmeta.DumpComplete{
 		Location: locationDisplay, SizeBytes: totalPlaintext, Size: humanBytes(totalPlaintext),
 		GtidExecuted: meta.GTIDExecuted, BinlogFile: meta.BinlogFile, BinlogPos: meta.BinlogPos,
 		CiphertextBytes: totalCiphertext, Files: files, Encrypted: true, EncryptionAlgorithm: algorithm,
@@ -229,8 +230,11 @@ func runEncryptUpload(args []string) {
 // finishUploadedBackup ends an upload Job: the upload is its final step,
 // so only now has the dump finished, and serverClock.end, which the dump
 // captured on the source right after mysqlsh succeeded, goes into the
-// stamp (D-8, D-52). Then the completion sentinel is printed.
-func finishUploadedBackup(ctx context.Context, logger *slog.Logger, stamped bool, meta dumpMeta, done backupmeta.DumpComplete) {
+// stamp (D-8, D-52). Both upload modes build the inventory from this
+// attempt's staged files and digests before finishing the stamp (#373).
+// Keep the completion and inventory sentinels adjacent.
+func finishUploadedBackup(ctx context.Context, logger *slog.Logger, stamped bool, meta dumpMeta, inv backupmeta.DumpSchemas, done backupmeta.DumpComplete) {
+	logger.Info("dump schema inventory", "state", string(inv.State), "count", inv.Count, "listed", len(inv.Schemas), "reason", inv.Reason)
 	if stamped {
 		stamp, err := finishBackupStampFromEnv(ctx, meta.ServerClockEnd)
 		if err != nil {
@@ -241,6 +245,7 @@ func finishUploadedBackup(ctx context.Context, logger *slog.Logger, stamped bool
 		logger.Info("backup stamp finished", "serverClockStart", stamp.ServerClock.Start.String(), "serverClockEnd", stamp.ServerClock.End.String())
 	}
 	printlnf("%s", backupmeta.FormatDumpComplete(done))
+	printlnf("%s", backupmeta.FormatDumpSchemas(inv))
 }
 
 // uploadPlaintextEnv selects the plaintext upload (encrypt-upload) and
@@ -254,12 +259,12 @@ const uploadPlaintextEnv = "BLOODRAVEN_UPLOAD_PLAINTEXT"
 const uploadManifestFileName = "BLOODRAVEN_UPLOAD.json"
 
 // uploadPlaintext uploads every staged file of srcDir verbatim under
-// keyPrefix, then the upload manifest. It returns the file count and the
+// keyPrefix, then the upload manifest. It returns the file digests and the
 // bytes uploaded.
-func uploadPlaintext(ctx context.Context, store sidecar.ArchiveStore, keyPrefix, srcDir string, logger *slog.Logger) (int, int64, error) {
+func uploadPlaintext(ctx context.Context, store sidecar.ArchiveStore, keyPrefix, srcDir string, logger *slog.Logger) (map[string]string, int64, error) {
 	relFiles, err := stagedDumpFiles(srcDir)
 	if err != nil {
-		return 0, 0, err
+		return nil, 0, err
 	}
 	printlnf("BLOODRAVEN_UPLOAD_START src=%s files=%d", srcDir, len(relFiles))
 	digests := make(map[string]string, len(relFiles))
@@ -268,17 +273,17 @@ func uploadPlaintext(ctx context.Context, store sidecar.ArchiveStore, keyPrefix,
 		srcPath := filepath.Join(srcDir, filepath.FromSlash(rel))
 		sha, err := sha256File(srcPath)
 		if err != nil {
-			return 0, 0, err
+			return nil, 0, err
 		}
 		info, err := os.Stat(srcPath)
 		if err != nil {
-			return 0, 0, err
+			return nil, 0, err
 		}
 		fileStart := time.Now()
 		if err := util.RetryWithBackoff(ctx, nil, 2, 500*time.Millisecond, func() error {
 			return store.PutFile(ctx, path.Join(keyPrefix, rel), srcPath)
 		}); err != nil {
-			return 0, 0, fmt.Errorf("upload %s: %w", rel, err)
+			return nil, 0, fmt.Errorf("upload %s: %w", rel, err)
 		}
 		// The staging volume is read-only to this container, so the file
 		// cannot change under the upload; the digest above is the bytes
@@ -294,12 +299,12 @@ func uploadPlaintext(ctx context.Context, store sidecar.ArchiveStore, keyPrefix,
 		Files:     digests,
 	}, "", "  ")
 	if err != nil {
-		return 0, 0, err
+		return nil, 0, err
 	}
 	if err := store.Put(ctx, path.Join(keyPrefix, uploadManifestFileName), newBytesReader(manifest), int64(len(manifest))); err != nil {
-		return 0, 0, fmt.Errorf("upload manifest: %w", err)
+		return nil, 0, fmt.Errorf("upload manifest: %w", err)
 	}
-	return len(relFiles), total, nil
+	return digests, total, nil
 }
 
 // encryptUploadStoreConfig is the store config for encrypt-upload, which

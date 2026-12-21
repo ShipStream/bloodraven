@@ -315,7 +315,7 @@ func (m *daemonFakeMySQL) IsSuperReadOnly(context.Context) (bool, error) {
 	defer m.mu.Unlock()
 	return m.readOnly, nil
 }
-func (m *daemonFakeMySQL) SetSuperReadOnly(context.Context) error {
+func (m *daemonFakeMySQL) rawSet(context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.readOnly = true
@@ -330,6 +330,9 @@ func (m *daemonFakeMySQL) EncryptionCoverage(context.Context) (*KeyringCoverage,
 }
 func (m *daemonFakeMySQL) KeyringComponentStatus(context.Context) (*KeyringComponentStatus, error) {
 	return &KeyringComponentStatus{}, nil
+}
+func (m *daemonFakeMySQL) MasterKeyIdentity(context.Context) (masterKeyIdentity, error) {
+	return masterKeyIdentity{}, nil
 }
 
 func daemonGet(t *testing.T, base, path string) (int, []byte) {

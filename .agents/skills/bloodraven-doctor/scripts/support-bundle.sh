@@ -107,7 +107,7 @@ kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o yam
 kubectl get pods,pvc,endpoints,services -n "$NAMESPACE" -l "app.kubernetes.io/instance=$MFG_NAME" -o wide > "$OUTPUT_DIR/resources.txt" 2>/dev/null || true
 
 # Project backup status and original main-container destinations without Secrets.
-kubectl get mysqlbackups -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME" -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,PHASE:.status.phase,ATTEMPT:.status.attempt,LAUNCH_ATTEMPT:.metadata.annotations.bloodraven\.shipstream\.io/backup-attempt,RETRY_OF:.metadata.labels.bloodraven\.shipstream\.io/backup-retry-of,ROOT:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root,ROOT_UID:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root-uid,JOB:.status.jobName,LOCATION:.status.artifactStorage.location,FG_UID:.status.failoverGroupUID,PITR_ARCHIVE_ID:.status.pitrArchiveID,METADATA:.status.conditions[?(@.type=="MetadataComplete")].status,REASON:.status.conditions[?(@.type=="MetadataComplete")].reason' > "$OUTPUT_DIR/backup-status.txt" 2>/dev/null || true
+kubectl get mysqlbackups -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME" -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,PHASE:.status.phase,ATTEMPT:.status.attempt,LAUNCH_ATTEMPT:.metadata.annotations.bloodraven\.shipstream\.io/backup-attempt,RETRY_OF:.metadata.labels.bloodraven\.shipstream\.io/backup-retry-of,ROOT:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root,ROOT_UID:.metadata.annotations.bloodraven\.shipstream\.io/backup-retry-root-uid,JOB:.status.jobName,LOCATION:.status.artifactStorage.location,FG_UID:.status.failoverGroupUID,PITR_ARCHIVE_ID:.status.pitrArchiveID,METADATA:.status.conditions[?(@.type=="MetadataComplete")].status,REASON:.status.conditions[?(@.type=="MetadataComplete")].reason,INVENTORY:.status.dump.inventory,SCHEMAS:.status.dump.schemaCount' > "$OUTPUT_DIR/backup-status.txt" 2>/dev/null || true
 kubectl get jobs -n "$NAMESPACE" -l "bloodraven.shipstream.io/failover-group=$MFG_NAME,bloodraven.shipstream.io/resource=backup" -o 'custom-columns=NAME:.metadata.name,OWNER_UID:.metadata.ownerReferences[*].uid,SUCCEEDED:.status.succeeded,CONTAINERS:.spec.template.spec.containers[*].name,STORAGE:.spec.template.spec.containers[*].env[?(@.name=="BLOODRAVEN_STORAGE_TYPE")].value,OUTPUT:.spec.template.spec.containers[*].env[?(@.name=="BLOODRAVEN_OUTPUT_URL")].value,BUCKET:.spec.template.spec.containers[*].env[?(@.name=="BLOODRAVEN_S3_BUCKET")].value' > "$OUTPUT_DIR/backup-jobs.txt" 2>/dev/null || true
 
 # Artifact cleanup of deleted backups: recorded destination, condition and pod verdicts.
@@ -219,6 +219,24 @@ OPERATOR_NS=$(kubectl get pods -A -l app.kubernetes.io/name=bloodraven -o jsonpa
 if [[ -n "$OPERATOR_POD" ]]; then
     kubectl logs -n "$OPERATOR_NS" "$OPERATOR_POD" --tail=500 > "$OUTPUT_DIR/operator.log" 2>/dev/null || true
     kubectl get networkpolicies -n "$OPERATOR_NS" -o yaml > "$OUTPUT_DIR/operator-networkpolicies.yaml" 2>/dev/null || true
+fi
+
+# 4b. The emergency failover's fence gate: status.fenceGate (lastPrimary,
+# sidecarTiming with legacyPossible, unresolvedFenceFailures) and the
+# operator's fence gate gauges and counter for this group, read from each
+# operator pod's /metrics through the API server's pod proxy (read-only;
+# only the leader sets them).
+if [[ -z "$STANDBY_ONLY" ]]; then
+    {
+        echo "status.fenceGate:"
+        kubectl get mysqlfailovergroups.shipstream.io "$MFG_NAME" -n "$NAMESPACE" -o jsonpath='{.status.fenceGate}' 2>/dev/null || echo "(unreadable)"
+        echo ""
+        echo "operator fence gate and promotion session metrics (fg=$NAMESPACE/$MFG_NAME):"
+        for op in $(kubectl get pods -A -l app.kubernetes.io/name=bloodraven -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{" "}{end}' 2>/dev/null || true); do
+            kubectl get --raw "/api/v1/namespaces/${op%%/*}/pods/${op#*/}:8080/proxy/metrics" 2>/dev/null \
+                | grep -E "^bloodraven_fence_gate_[a-z_]+\{[^}]*fg=\"$NAMESPACE/$MFG_NAME\"|^bloodraven_promotion_session_discoverable\{group=\"$MFG_NAME\",namespace=\"$NAMESPACE\"," | sed "s|^|$op |" || true
+        done
+    } > "$OUTPUT_DIR/fence-gate.txt" 2>/dev/null || true
 fi
 
 # 5. Capture logs for ALL containers in each MySQL pod dynamically

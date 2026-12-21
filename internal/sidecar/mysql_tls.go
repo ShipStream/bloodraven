@@ -135,3 +135,14 @@ func withMySQLTLSConfig(dsn, name string) (string, error) {
 	cfg.TLSConfig = name
 	return cfg.FormatDSN(), nil
 }
+
+// tagSidecarConnections sets the connection attribute
+// program_name=bloodraven-sidecar on every connection the sidecar opens
+// with cfg, replacing any program_name the DSN carried. The operator's
+// post-fence drain (mysql.DrainAppSessions) leaves sessions with this tag
+// alone, so it neither kills the sidecar's pool nor waits for it. It is
+// set here in code, not through the DSN the pod template carries, so
+// adding it changes no template and rolls no pod.
+func tagSidecarConnections(cfg *mysqldriver.Config) {
+	cfg.ConnectionAttributes = internalmysql.WithProgramName(cfg.ConnectionAttributes, internalmysql.ProgramNameSidecar)
+}

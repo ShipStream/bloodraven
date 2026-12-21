@@ -174,3 +174,53 @@ func TestFencingInvariant_FencesExactlyOnce(t *testing.T) {
 		t.Error("SAFETY VIOLATION: SetSuperReadOnly called more than once")
 	}
 }
+
+// INVARIANT: a pod of the active site that the operator does not name
+// (a replacement, or the old pod of a replaced primary) is never made or
+// kept writable by the sidecar while the operator names another pod: the
+// startup and deferred safety nets do not clear its fence, neither the
+// operator's answer nor a peer's relay renews its lease, and a writable
+// one fences at once (#394 item 4b).
+func TestSafetyInvariant_ReplacementNotLiftedWhileAnotherPodNamed(t *testing.T) {
+	named := *activePodIs("iad", otherIadPod)
+
+	// Startup: fenced first, and the answer naming the other pod does not
+	// clear it.
+	if cleared, _ := runStartupSafetyNet(t, named, testPod); cleared {
+		t.Fatal("SAFETY VIOLATION: the startup safety net lifted a pod the operator does not name")
+	}
+
+	// Deferred safety net, over many ticks, with the operator and a peer
+	// relay both naming the other pod.
+	rig := newPodRig(t)
+	rig.db.readOnly, rig.db.superReadOnly = true, true
+	rig.fm.WithSafetyNet(rig.db).ArmSafetyNet()
+	rig.setOperator(&named)
+	age := int64(100)
+	rig.setPeer(&PeerPing{Protocol: FenceProtocol, Site: "pdx", OperatorReachable: true, View: &TopologySnapshot{
+		ActiveSite: "iad", ActivePod: otherIadPod, Protocol: FenceProtocol, ObservedAt: time.Unix(0, 0), AgeMs: &age,
+	}})
+	start := rig.leaseRenewedAt()
+	for i := range 12 {
+		if i == 6 {
+			rig.setOperator(nil) // only the relay names the other pod now
+		}
+		rig.tick()
+		rig.fm.WatchdogCheck(context.Background())
+		if rig.db.clears != 0 || !rig.db.superReadOnly {
+			t.Fatalf("SAFETY VIOLATION: tick %d lifted a pod the operator does not name", i)
+		}
+	}
+	if !rig.leaseRenewedAt().Equal(start) {
+		t.Fatal("SAFETY VIOLATION: the lease of a pod the operator does not name was renewed")
+	}
+
+	// Made writable by hand: fenced again on the next tick.
+	rig.db.readOnly, rig.db.superReadOnly = false, false
+	rig.setOperator(&named)
+	rig.tick() // MySQL turned writable: the monitor drops the views from before
+	rig.tick()
+	if !rig.db.superReadOnly {
+		t.Fatal("SAFETY VIOLATION: a writable pod the operator does not name stayed writable")
+	}
+}

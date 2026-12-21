@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -174,15 +175,23 @@ func TestMFGStatusFieldsToClear(t *testing.T) {
 	if !slices.Contains(wipe, "storage") || slices.Contains(normalize, "storage") {
 		t.Fatal("only a wipe removes the claims described by storage status")
 	}
-	if len(wipe) != len(normalize)+3 {
-		t.Fatalf("normalization fields %v must be the wipe fields %v minus encryptionAtRest, pitrArchiveBindings and storage", normalize, wipe)
+	for _, field := range []string{"restoreDamage", "restoreOfflineFence", "restoreReclones"} {
+		if !slices.Contains(wipe, field) || slices.Contains(normalize, field) {
+			t.Fatalf("only a wipe clears %s, which protects the stored MySQL dataset", field)
+		}
+	}
+	if slices.Contains(wipe, "binlogSeal") || slices.Contains(normalize, "binlogSeal") {
+		t.Fatal("keep the seal receipt so a retained annotation cannot replay after a reset")
+	}
+	if len(wipe) != len(normalize)+6 {
+		t.Fatalf("unexpected difference between wipe fields %v and normalization fields %v", wipe, normalize)
 	}
 
 	// Every top-level status field the failover and planned-failover
 	// engines write must be cleared by both passes: a leftover
 	// plannedFailoverHold is hydrated as an automation hold on the fresh
 	// cluster (O-m2).
-	for _, f := range []string{"activeSite", "sites", "conditions", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"} {
+	for _, f := range []string{"activeSite", "sites", "conditions", "topologyProblems", "bootstrapFailure", "lastFailover", "plannedFailover", "plannedFailoverHold", "updatePhase", "dragonfly"} {
 		if !slices.Contains(wipe, f) || !slices.Contains(normalize, f) {
 			t.Errorf("status field %q must be cleared by both passes (wipe %v, normalize %v)", f, wipe, normalize)
 		}
@@ -195,32 +204,82 @@ func TestMFGStatusFieldsToClear(t *testing.T) {
 		"observedGeneration":  "the spec generation the operator applied, not failover state; it never moves backwards",
 		"restore":             "backup/restore history, not failover state",
 		"restoreInPlace":      "backup/restore history, not failover state",
-		"restoreReclones":     "backup/restore history, not failover state",
-		"restoreOfflineFence": "backup/restore history, not failover state",
 		"backupSchedules":     "backup scheduling state",
 		"lastBackupTime":      "backup scheduling state",
 		"pitr":                "backup/PITR state",
+		"binlogSeal":          "historical receipt and request watermark for the retained annotation",
 		"storage":             "cleared on wipe because the claim UIDs and capacities describe the removed volumes",
 		"encryptionAtRest":    "cleared by the wipe pass only (asserted above)",
 		"pitrArchiveBindings": "cleared by the wipe pass only (asserted above)",
 		"rollout":             "the paced-rollout record of the group's workloads, which the reset keeps; the pacer re-derives it every pass",
+		// fenceGate is split: its fields are classified below.
+		"fenceGate":               "split: its pod records are cleared, its timing record is kept",
+		"fenceGate/sidecarTiming": "the reconciler's record of the sidecar templates the reset leaves running; dropping it re-initialises it with legacyPossible set",
 	}
-	statusType := reflect.TypeOf(v1beta1.MysqlFailoverGroupStatus{})
 	all := map[string]bool{}
-	for i := 0; i < statusType.NumField(); i++ {
-		name, _, _ := strings.Cut(statusType.Field(i).Tag.Get("json"), ",")
-		if name == "" || name == "-" {
-			continue
-		}
-		all[name] = true
-		if _, ok := kept[name]; !ok && !slices.Contains(wipe, name) {
-			t.Errorf("status field %q is neither cleared by the reset nor listed as kept", name)
+	classify := func(prefix string, typ reflect.Type) {
+		for i := 0; i < typ.NumField(); i++ {
+			name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+			if name == "" || name == "-" {
+				continue
+			}
+			name = prefix + name
+			all[name] = true
+			if _, ok := kept[name]; !ok && !slices.Contains(wipe, name) {
+				t.Errorf("status field %q is neither cleared by the reset nor listed as kept", name)
+			}
 		}
 	}
+	classify("", reflect.TypeOf(v1beta1.MysqlFailoverGroupStatus{}))
+	classify("fenceGate/", reflect.TypeOf(v1beta1.FenceGateStatus{}))
 	for _, f := range wipe {
 		if !all[f] {
 			t.Errorf("reset clears %q, which is not a MysqlFailoverGroup status field", f)
 		}
+	}
+
+	// The fence gate's pod records describe pods both passes delete; its
+	// timing record describes the templates both passes keep.
+	for _, f := range []string{"fenceGate/lastPrimary", "fenceGate/unresolvedFenceFailures"} {
+		if !slices.Contains(wipe, f) || !slices.Contains(normalize, f) {
+			t.Errorf("status field %q must be cleared by both passes (wipe %v, normalize %v)", f, wipe, normalize)
+		}
+	}
+	for _, f := range []string{"fenceGate", "fenceGate/sidecarTiming"} {
+		if slices.Contains(wipe, f) || slices.Contains(normalize, f) {
+			t.Errorf("status field %q must survive both passes: the reconciler owns the timing record", f)
+		}
+	}
+}
+
+func TestStatusRemoveOps(t *testing.T) {
+	status := map[string]any{
+		"activeSite": "dc1",
+		"fenceGate": map[string]any{
+			"lastPrimary":   map[string]any{"site": "dc1", "pod": "mysql-a"},
+			"sidecarTiming": map[string]any{"peers": 1},
+		},
+		"updatePhase": "",
+	}
+	got := statusRemoveOps(status, []string{
+		"activeSite", "lastFailover", "updatePhase",
+		"fenceGate/lastPrimary", "fenceGate/unresolvedFenceFailures",
+		"sites/lastPrimary", // a path through a field that is absent
+		"activeSite/x",      // a path through a field that is not an object
+	})
+	var paths []string
+	for _, op := range got {
+		if op.Op != "remove" {
+			t.Errorf("op %+v is not a remove", op)
+		}
+		paths = append(paths, op.Path)
+	}
+	want := []string{"/status/activeSite", "/status/updatePhase", "/status/fenceGate/lastPrimary"}
+	if !reflect.DeepEqual(paths, want) {
+		t.Fatalf("remove paths = %v, want %v (only fields present, sidecarTiming untouched)", paths, want)
+	}
+	if ops := statusRemoveOps(map[string]any{}, mfgStatusFieldsToClear(false)); len(ops) != 0 {
+		t.Fatalf("an empty status needs no patch, got %v", ops)
 	}
 }
 
@@ -281,6 +340,9 @@ func TestClearMFGFailoverStatusKeepsEncryptionAtRest(t *testing.T) {
 	if got.Annotations["unrelated"] != "kept" {
 		t.Fatalf("reset removed an unrelated annotation: %v", got.Annotations)
 	}
+	if got.Status.RestoreDamage == nil || got.Annotations[v1beta1.AwaitingPrimaryObservationAnnotation] == "" {
+		t.Fatal("live normalization removed dataset protection")
+	}
 
 	if err := r.clearMFGStatus(ctx, nil); err != nil {
 		t.Fatalf("clearMFGStatus: %v", err)
@@ -291,6 +353,9 @@ func TestClearMFGFailoverStatusKeepsEncryptionAtRest(t *testing.T) {
 	}
 	if got.Status.EncryptionAtRest != nil {
 		t.Fatalf("wipe pass kept encryptionAtRest = %+v", got.Status.EncryptionAtRest)
+	}
+	if got.Status.RestoreDamage != nil || got.Annotations[v1beta1.AwaitingPrimaryObservationAnnotation] != "" {
+		t.Fatal("wipe kept protection for the removed dataset")
 	}
 }
 
@@ -305,8 +370,9 @@ func newStatusResetter(t *testing.T) (*resetter, *v1beta1.MysqlFailoverGroup) {
 		ObjectMeta: metav1.ObjectMeta{Name: "orders", Namespace: "playground", Annotations: map[string]string{
 			// A Deferred request keeps its annotation; reset must drop it
 			// with the status block it belongs to.
-			v1beta1.PlannedFailoverAnnotation:         "pdx",
-			v1beta1.PlannedFailoverTerminalAnnotation: `{"schemaVersion":1,"runID":"r1","outcome":"Succeeded"}`,
+			v1beta1.PlannedFailoverAnnotation:            "pdx",
+			v1beta1.PlannedFailoverTerminalAnnotation:    `{"schemaVersion":1,"runID":"r1","outcome":"Succeeded"}`,
+			v1beta1.AwaitingPrimaryObservationAnnotation: "held",
 			"unrelated": "kept",
 		}},
 		Status: v1beta1.MysqlFailoverGroupStatus{
@@ -316,6 +382,7 @@ func newStatusResetter(t *testing.T) (*resetter, *v1beta1.MysqlFailoverGroup) {
 				PromotionGtidExecuted: "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5",
 			},
 			PlannedFailover: &v1beta1.PlannedFailoverStatus{Phase: v1beta1.PlannedFailoverPhaseSucceeded},
+			RestoreDamage:   &v1beta1.RestoreDamageStatus{Site: "iad", RunID: "restore", OriginRunID: "restore", Since: failedOver},
 			EncryptionAtRest: &v1beta1.EncryptionAtRestStatus{
 				ObservedGeneration: 3,
 				Sites: []v1beta1.SiteEncryptionStatus{
@@ -453,5 +520,45 @@ func TestResetToleratesLocalPathHelperBeforeTakingAnythingDown(t *testing.T) {
 	phases := r.resetPhases()
 	if phases[0].name != "make local-path helper pod tolerate taints" {
 		t.Fatalf("first reset phase = %q, want the local-path helper change before anything is scaled down or deleted", phases[0].name)
+	}
+}
+
+func TestRetryResetStartupFence(t *testing.T) {
+	fenced := &mysqldriver.MySQLError{Number: 1290, Message: "The MySQL server is running with the --super-read-only option so it cannot execute this statement"}
+	otherOption := &mysqldriver.MySQLError{Number: 1290, Message: "The MySQL server is running with the --secure-file-priv option"}
+	denied := &mysqldriver.MySQLError{Number: 1045, Message: "Access denied"}
+	for _, tc := range []struct {
+		name          string
+		first, second error
+		cancel        bool
+		calls         int
+		want          error
+	}{
+		{"success", nil, nil, false, 1, nil},
+		{"startup fence", fenced, nil, false, 2, nil},
+		{"persistent fence", fenced, fenced, false, 2, fenced},
+		{"retry failed", fenced, denied, false, 2, denied},
+		{"other option", otherOption, nil, false, 1, otherOption},
+		{"other error", denied, nil, false, 1, denied},
+		{"cancelled", fenced, nil, true, 1, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			err := retryResetStartupFence(ctx, func() error {
+				calls++
+				if calls == 1 {
+					if tc.cancel {
+						cancel()
+					}
+					return tc.first
+				}
+				return tc.second
+			})
+			if calls != tc.calls || !errors.Is(err, tc.want) {
+				t.Fatalf("calls=%d err=%v, want %d and %v", calls, err, tc.calls, tc.want)
+			}
+		})
 	}
 }

@@ -22,12 +22,13 @@ import (
 	"github.com/shipstream/bloodraven/internal/platform"
 )
 
-// spec.deployment.admitDuringNonActiveRecovery (#323) re-derives which site
-// a condition belongs to from the order the runner writes the conditions
-// in. These cases drive the real topology manager and the runner's status
-// write through the three headline scenarios and check the lease manager's
-// admission with the policy off and on, so a change to the condition
-// layering fails here and not only in hand-built status fixtures.
+// spec.deployment.admitDuringNonActiveRecovery (#323) waives a non-active
+// site's recovery on the runner's attribution of every cause
+// (status.topologyProblems, #366). These cases drive the real topology
+// manager and the runner's status write through the headline scenarios and
+// check the attribution written and the lease manager's admission with the
+// policy off and on, so a change to the condition writers fails here and
+// not only in hand-built status fixtures.
 
 const (
 	admissionDC1UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -48,6 +49,7 @@ type admissionHarness struct {
 	c        client.Client
 	nn       client.ObjectKey
 	leases   *controller.DeploymentLeaseManager
+	runner   *controller.TopologyManagerRunner
 	clock    *clock.FakeClock
 	dc1, dc2 *mockMySQL
 }
@@ -85,7 +87,7 @@ func newAdmissionHarness(t *testing.T) *admissionHarness {
 	}
 	leases := controller.NewDeploymentLeaseManager(c, c, nil)
 	leases.SetGroupRefusals(runner)
-	return &admissionHarness{t: t, tm: tm, c: c, nn: nn, leases: leases, clock: clk, dc1: dc1, dc2: dc2}
+	return &admissionHarness{t: t, tm: tm, c: c, nn: nn, leases: leases, runner: runner, clock: clk, dc1: dc1, dc2: dc2}
 }
 
 func (h *admissionHarness) poll(n int) {
@@ -136,12 +138,55 @@ func (h *admissionHarness) requireWaived(wantOff string, want []controller.NonAc
 	}
 }
 
+// requireProblems checks the attribution the runner wrote: complete and
+// current, with exactly want.
+func (h *admissionHarness) requireProblems(want ...v1beta1.TopologyProblem) {
+	h.t.Helper()
+	var fg v1beta1.MysqlFailoverGroup
+	if err := h.c.Get(context.Background(), h.nn, &fg); err != nil {
+		h.t.Fatal(err)
+	}
+	b := fg.Status.TopologyProblems
+	if b == nil || b.Truncated || b.Digest == "" {
+		h.t.Fatalf("status.topologyProblems = %+v, want a complete attribution", b)
+	}
+	if !reflect.DeepEqual(b.Items, want) {
+		h.t.Fatalf("status.topologyProblems.items = %+v, want %+v", b.Items, want)
+	}
+}
+
 func TestDeploymentAdmission_DeadReplica(t *testing.T) {
+	h := newAdmissionHarness(t)
+	h.requireStableBaseline()
+	h.requireProblems()
+	h.dc2.setError(errDown)
+	h.poll(4)
+	h.requireProblems(v1beta1.TopologyProblem{Condition: v1beta1.ConditionDegraded, Reason: v1beta1.ReasonSiteUnhealthy, Site: "dc2"})
+	h.requireWaived(v1beta1.ReasonSiteUnhealthy, []controller.NonActiveSiteRecovery{{Site: "dc2", Reason: v1beta1.UnstableReasonSiteNotReady}})
+}
+
+// A cause of the whole group beside a waivable one (here a refusal) is
+// attributed to the group, next to the site's own cause, and the waiver
+// refuses.
+func TestDeploymentAdmission_GroupCauseRefusesTheWaiver(t *testing.T) {
 	h := newAdmissionHarness(t)
 	h.requireStableBaseline()
 	h.dc2.setError(errDown)
 	h.poll(4)
-	h.requireWaived(v1beta1.ReasonSiteUnhealthy, []controller.NonActiveSiteRecovery{{Site: "dc2", Reason: v1beta1.UnstableReasonSiteNotReady}})
+	var fg v1beta1.MysqlFailoverGroup
+	if err := h.c.Get(context.Background(), h.nn, &fg); err != nil {
+		t.Fatal(err)
+	}
+	h.runner.SetGroupRefusal(&fg, "annotation/example", v1beta1.ReasonMetadataVersionUnsupported, "unreadable payload")
+	h.tm.RequestStatusRefresh()
+	h.poll(1)
+	h.requireProblems(
+		v1beta1.TopologyProblem{Condition: v1beta1.ConditionDegraded, Reason: v1beta1.ReasonMetadataVersionUnsupported},
+		v1beta1.TopologyProblem{Condition: v1beta1.ConditionDegraded, Reason: v1beta1.ReasonSiteUnhealthy, Site: "dc2"},
+	)
+	if _, on, waived := h.admission(); on == "" || waived != nil {
+		t.Fatalf("policy on: %q %v, want refused", on, waived)
+	}
 }
 
 func TestDeploymentAdmission_BrokenReplication(t *testing.T) {
@@ -154,6 +199,11 @@ func TestDeploymentAdmission_BrokenReplication(t *testing.T) {
 	// The operator's restart of the channel keeps failing.
 	h.dc2.failNextCalls("StartReplica", 1000)
 	h.poll(3)
+	h.requireProblems(
+		v1beta1.TopologyProblem{Condition: v1beta1.ConditionDegraded, Reason: v1beta1.ReasonReplicationBroken, Site: "dc2"},
+		v1beta1.TopologyProblem{Condition: v1beta1.ConditionDegraded, Reason: v1beta1.ReasonReplicationError, Site: "dc2"},
+		v1beta1.TopologyProblem{Condition: v1beta1.ConditionDegraded, Reason: v1beta1.ReasonReplicationSourceMismatch, Site: "dc2"},
+	)
 	h.requireWaived(v1beta1.ReasonReplicationError, []controller.NonActiveSiteRecovery{{Site: "dc2", Reason: v1beta1.UnstableReasonSourceConvergencePending}})
 }
 

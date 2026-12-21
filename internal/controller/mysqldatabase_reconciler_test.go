@@ -96,13 +96,9 @@ func mdbTestOwnerSecret() *corev1.Secret {
 func newMdbReconciler(t *testing.T, objs ...client.Object) (*MysqlDatabaseReconciler, client.Client, *record.FakeRecorder) {
 	t.Helper()
 	scheme := testScheme()
-	c := fake.NewClientBuilder().
+	c := withMysqlDatabaseIndexes(fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{}).
-		WithIndex(&v1beta1.MysqlDatabase{}, mdbSecretNamesIndex, mdbSecretNames).
-		WithIndex(&v1beta1.MysqlDatabase{}, mdbFailoverGroupRefIndex, func(o client.Object) []string {
-			return []string{o.(*v1beta1.MysqlDatabase).Spec.FailoverGroupRef.Name}
-		}).
+		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{})).
 		WithObjects(objs...).
 		Build()
 	rec := record.NewFakeRecorder(20)
@@ -199,7 +195,10 @@ func TestMysqlDatabasePendingPaths(t *testing.T) {
 			objects: func() []client.Object {
 				fg := mdbTestGroup()
 				fg.Status.PlannedFailover = &v1beta1.PlannedFailoverStatus{Phase: v1beta1.PlannedFailoverPhaseDraining}
-				return []client.Object{mdbTestCR(), fg, mdbTestOwnerSecret()}
+				// The planned fence gates SQL after the skip, so the
+				// reserved-name check (which reads the operator Secret)
+				// runs first.
+				return []client.Object{mdbTestCR(), fg, mdbTestOwnerSecret(), mdbTestOperatorSecret()}
 			},
 			wantReason: "PlannedFailoverInProgress",
 		},
@@ -343,6 +342,7 @@ func TestMysqlDatabaseSkipsWhenNothingChanged(t *testing.T) {
 	}
 	latest := getMdb(t, c)
 	latest.Status.LastAppliedHash = hash
+	latest.Status.VerifiedEpoch = computeTenantAuthority(&storedFG, time.Now()).epoch
 	if err := c.Status().Update(context.Background(), latest); err != nil {
 		t.Fatalf("set lastAppliedHash: %v", err)
 	}
@@ -356,33 +356,40 @@ func TestMysqlDatabaseSkipsWhenNothingChanged(t *testing.T) {
 	}
 }
 
-// TestMysqlDatabaseFailoverInvalidatesTheSkip proves the group watch is not
-// decorative: when the active site moves, the skip check must not swallow
-// the re-apply. Detected here by the tripwire dialer firing.
-func TestMysqlDatabaseFailoverInvalidatesTheSkip(t *testing.T) {
+// TestMysqlDatabaseFailoverInvalidatesTheReceipt proves the group watch is
+// not decorative: when the active site moves, a Ready tenant with
+// unchanged inputs is not skipped but verified against the new primary.
+// Its receipt names the old primary's epoch, so the reconcile reads the
+// new primary (the tripwire dialer fires) and, the primary being
+// unreachable, waits without writing anything: the tenant stays Ready.
+func TestMysqlDatabaseFailoverInvalidatesTheReceipt(t *testing.T) {
 	mdb := mdbTestCR()
 	mdb.Status = v1beta1.MysqlDatabaseStatus{
 		Phase:              v1beta1.MysqlDatabasePhaseReady,
 		ObservedGeneration: mdb.Generation,
 		ActiveSite:         "dc1",
+		DatabaseCreated:    true,
+		OwnerUser:          "acme_app",
+		AppliedGrants:      []string{"acme_app"},
 	}
 
 	fg := mdbTestGroup()
 	fg.Status.ActiveSite = "dc2" // failover happened
+	fg.Status.TopologyGeneration = 2
+	fg.Status.Sites = []v1beta1.SiteStatus{
+		{Name: "dc1", State: v1beta1.SiteStateReadOnly, ServerUUID: "uuid-dc1"},
+		{Name: "dc2", State: v1beta1.SiteStateWritable, ServerUUID: "uuid-dc2"},
+	}
 
 	scheme := testScheme()
-	c := fake.NewClientBuilder().
+	c := withMysqlDatabaseIndexes(fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{}).
+		WithStatusSubresource(&v1beta1.MysqlDatabase{}, &v1beta1.MysqlFailoverGroup{})).
 		WithObjects(mdb, fg, mdbTestOwnerSecret(), mdbTestOperatorSecret()).
 		Build()
 
-	// The stale hash must be computed from the STORED objects — the fake
-	// client assigns the Secret's resourceVersion on create, and the
-	// Secret's revision is part of the hash. Hashing in-memory fixtures
-	// with empty revisions would produce a hash that differs for the wrong
-	// reason, letting the test pass even if the active site fell out of
-	// the hash inputs — the exact regression this test guards.
+	// Hash the STORED objects: the fake client assigns the Secret's
+	// resourceVersion on create, and the Secret's revision is an input.
 	var storedSecret corev1.Secret
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: mdbTestNamespace, Name: mdbTestOwnerSecret().Name}, &storedSecret); err != nil {
 		t.Fatalf("get stored owner secret: %v", err)
@@ -391,17 +398,20 @@ func TestMysqlDatabaseFailoverInvalidatesTheSkip(t *testing.T) {
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: mdbTestNamespace, Name: "main"}, &storedFG); err != nil {
 		t.Fatalf("get stored failover group: %v", err)
 	}
-	staleFG := storedFG.DeepCopy()
-	staleFG.Status.ActiveSite = "dc1" // the site the CR last applied on
-	staleHash, err := computeDatabaseHash(getMdb(t, c), &storedSecret, nil, staleFG)
+	hash, err := computeDatabaseHash(getMdb(t, c), &storedSecret, nil, &storedFG)
 	if err != nil {
 		t.Fatalf("computeDatabaseHash() error = %v", err)
 	}
+	staleFG := storedFG.DeepCopy()
+	staleFG.Status.ActiveSite = "dc1" // the site the CR last applied on
+	staleFG.Status.TopologyGeneration = 1
 	latest := getMdb(t, c)
-	latest.Status.LastAppliedHash = staleHash
+	latest.Status.LastAppliedHash = hash
+	latest.Status.VerifiedEpoch = computeTenantAuthority(staleFG, time.Now()).epoch
 	if err := c.Status().Update(context.Background(), latest); err != nil {
-		t.Fatalf("set lastAppliedHash: %v", err)
+		t.Fatalf("set receipt: %v", err)
 	}
+	before := getMdb(t, c)
 
 	dialed := false
 	r := &MysqlDatabaseReconciler{
@@ -417,20 +427,19 @@ func TestMysqlDatabaseFailoverInvalidatesTheSkip(t *testing.T) {
 		},
 	}
 
-	if _, err := r.Reconcile(context.Background(), mdbRequest()); err != nil {
+	res, err := r.Reconcile(context.Background(), mdbRequest())
+	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
 	if !dialed {
-		t.Fatal("reconciler skipped the re-apply after a failover; the active site must be part of the hash")
+		t.Fatal("reconciler skipped the verification after a failover; the receipt must name the primary incarnation")
 	}
-
-	// A dial failure is transient, not a broken tenant.
-	got := getMdb(t, c)
-	if got.Status.Phase != v1beta1.MysqlDatabasePhasePending {
-		t.Fatalf("phase = %q, want Pending after an unreachable primary", got.Status.Phase)
+	if res.RequeueAfter < tenantVerifyWaitMin || res.RequeueAfter > tenantVerifyWaitMin+tenantVerifyWaitJitter {
+		t.Fatalf("Reconcile() = %+v, want a verification wait", res)
 	}
-	if cond := readyCondition(got); cond == nil || cond.Reason != "PrimaryUnavailable" {
-		t.Fatalf("Ready condition = %+v, want reason PrimaryUnavailable", cond)
+	// An unreachable new primary is a wait: no status write, still Ready.
+	if got := getMdb(t, c); got.ResourceVersion != before.ResourceVersion || got.Status.Phase != v1beta1.MysqlDatabasePhaseReady {
+		t.Fatalf("a verification wait wrote status: phase %s", got.Status.Phase)
 	}
 }
 
@@ -570,37 +579,6 @@ func TestMysqlDatabaseAddsFinalizerOnFirstReconcile(t *testing.T) {
 	}
 }
 
-// TestGroupActiveSiteChangedPredicate keeps a busy MysqlFailoverGroup's
-// heartbeat status writes from fanning out to every tenant CR, while still
-// firing on the transitions that matter.
-func TestGroupActiveSiteChangedPredicate(t *testing.T) {
-	p := groupActiveSiteChangedPredicate()
-
-	base := mdbTestGroup()
-
-	unchanged := base.DeepCopy()
-	unchanged.Status.SetLastFailover(unchanged.Status.LastFailoverTime(), "dc2", unchanged.Status.PromotionGtidExecuted()) // unrelated status churn
-	if p.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: unchanged}) {
-		t.Fatal("predicate fired on unrelated group status churn")
-	}
-
-	movedPrimary := base.DeepCopy()
-	movedPrimary.Status.ActiveSite = "dc2"
-	if !p.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: movedPrimary}) {
-		t.Fatal("predicate did not fire when the active site moved")
-	}
-
-	fenced := base.DeepCopy()
-	fenced.Spec.RestoreInPlace = &v1beta1.RestoreInPlaceSpec{}
-	fenced.Status.RestoreInPlace = &v1beta1.RestoreInPlaceStatus{Phase: v1beta1.RestoreInPlaceRestoring}
-	if !p.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: fenced}) {
-		t.Fatal("predicate did not fire when the group became fenced")
-	}
-	if !p.Update(event.UpdateEvent{ObjectOld: fenced, ObjectNew: base}) {
-		t.Fatal("predicate did not fire when the group left the fenced state")
-	}
-}
-
 // TestMysqlDatabaseChangedPredicate: the reconciler's own status writes must
 // not wake it, or a failure whose status differs between attempts retries at
 // once instead of after the Pending/Failed requeue interval. Spec edits,
@@ -671,52 +649,6 @@ func TestMysqlDatabaseChangedPredicate(t *testing.T) {
 	}
 }
 
-// TestMysqlDatabasePeerPredicate: a peer's recorded usernames decide its
-// siblings' arbitration whatever their ranks, so a status write that records
-// or releases one must wake them; its phase, message and condition churn and
-// its resyncs must not fan out to the group.
-func TestMysqlDatabasePeerPredicate(t *testing.T) {
-	p := mysqlDatabasePeerPredicate()
-	base := mdbTestCR(func(m *v1beta1.MysqlDatabase) {
-		m.ResourceVersion = "1"
-		m.Status.OwnerUser = "acme_app"
-		m.Status.AppliedUsers = []v1beta1.MysqlDatabaseUserState{ledgerState("support", "acme_support", "")}
-	})
-
-	cases := []struct {
-		name   string
-		mutate func(*v1beta1.MysqlDatabase)
-		want   bool
-	}{
-		{"resync", func(m *v1beta1.MysqlDatabase) { m.ResourceVersion = "1" }, false},
-		{"phase and message", func(m *v1beta1.MysqlDatabase) {
-			m.Status.Phase = v1beta1.MysqlDatabasePhaseFailed
-			m.Status.Message = "MySQL error"
-		}, false},
-		{"spec edit", func(m *v1beta1.MysqlDatabase) { m.Generation++ }, true},
-		{"owner rotation stamped", func(m *v1beta1.MysqlDatabase) { m.Status.PendingOwnerUser = "acme_app_v2" }, true},
-		{"owner first recorded", func(m *v1beta1.MysqlDatabase) { m.Status.OwnerUser = "acme_app_v2" }, true},
-		{"ledger rotation stamped", func(m *v1beta1.MysqlDatabase) {
-			m.Status.AppliedUsers = []v1beta1.MysqlDatabaseUserState{ledgerState("support", "acme_support", "acme_support_v2")}
-		}, true},
-		{"ledger entry released", func(m *v1beta1.MysqlDatabase) { m.Status.AppliedUsers = nil }, true},
-		{"same names, hosts changed", func(m *v1beta1.MysqlDatabase) { m.Status.OwnerHosts = []string{"10.0.0.1"} }, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			next := base.DeepCopy()
-			next.ResourceVersion = "2"
-			tc.mutate(next)
-			if got := p.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: next}); got != tc.want {
-				t.Fatalf("Update() = %v, want %v", got, tc.want)
-			}
-		})
-	}
-	if !p.Create(event.CreateEvent{Object: base}) || !p.Delete(event.DeleteEvent{Object: base}) {
-		t.Fatal("a peer appearing or leaving must wake its siblings")
-	}
-}
-
 func TestMysqlDatabaseWatchMapping(t *testing.T) {
 	other := mdbTestCR(func(m *v1beta1.MysqlDatabase) {
 		m.Name = "tenant-other"
@@ -730,6 +662,11 @@ func TestMysqlDatabaseWatchMapping(t *testing.T) {
 	got := r.mapGroupToDatabases(ctx, mdbTestGroup())
 	if len(got) != 1 || got[0].Name != "tenant-acme" {
 		t.Fatalf("mapGroupToDatabases() = %v, want just tenant-acme", got)
+	}
+
+	groupSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "mysql-operator", Namespace: mdbTestNamespace}}
+	if got := r.mapSecretToDatabases(ctx, groupSecret); len(got) != 1 || got[0].Name != "tenant-acme" {
+		t.Fatalf("group credential mapped to %v, want just tenant-acme", got)
 	}
 
 	got = r.mapSecretToDatabases(ctx, mdbTestOwnerSecret())

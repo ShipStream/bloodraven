@@ -23,13 +23,19 @@ const (
 	// YieldBeforePublish is before the grant's publish, outside tm.mu: the
 	// publish takes the lock after the yield, and a yield with tm.mu held
 	// would panic the scheduler's lock discipline.
-	YieldBeforePublish = controller.YieldBeforePublishForSim
-	YieldAfterPublish  = controller.YieldAfterPublishForSim // after the grant's publish
-	YieldBeforeStmt    = controller.YieldBeforeStmtForSim   // + ":<site>:<statement>"
-	YieldAfterStmt     = controller.YieldAfterStmtForSim    // + ":<site>:<statement>"
-	YieldGateProbe     = controller.YieldGateProbeForSim    // after the pre-write gate's probe
-	YieldConfirmProbe  = controller.YieldConfirmProbeForSim // after the confirm path's peer probe
+	YieldBeforePublish    = controller.YieldBeforePublishForSim
+	YieldAfterPublish     = controller.YieldAfterPublishForSim     // after the grant's publish
+	YieldBeforeStmt       = controller.YieldBeforeStmtForSim       // + ":<site>:<statement>"
+	YieldAfterStmt        = controller.YieldAfterStmtForSim        // + ":<site>:<statement>"
+	YieldGateProbe        = controller.YieldGateProbeForSim        // after the pre-write gate's probe
+	YieldConfirmProbe     = controller.YieldConfirmProbeForSim     // after the confirm path's peer probe
+	YieldPromotionClaimed = controller.YieldPromotionClaimedForSim // after beginAutoPromotionOf, before promotion statements
+	YieldPromotionMid     = controller.YieldPromotionMidForSim     // inside promote/re-assert, before clearing read_only
+	YieldFollowerMutation = controller.YieldFollowerMutationForSim // inside an admitted follower-mutation section
+	YieldHandoffFenced    = controller.YieldHandoffFencedForSim    // inside ExecuteHandoff, after fencing source
+	YieldHandoffPromoting = controller.YieldHandoffPromotingForSim // inside ExecuteHandoff, before promoteVerified
 
+	YieldUpdateApply = "upd.apply"    // ordered update ApplyUpdate hook
 	YieldStmtIssued  = "stmt.issued"  // slow statement, between issue and apply
 	YieldStmtApplied = "stmt.applied" // slow statement, between apply and ack
 
@@ -96,6 +102,10 @@ type yieldScheduler struct {
 	stack []string
 
 	depth int
+
+	// suspended is set while the harness joins the goroutine of an actor
+	// it stopped (suspend): every yield is then a no-op.
+	suspended bool
 
 	// yields counts yields per class; steps counts, per class, the yields
 	// at which at least one other actor stepped.
@@ -188,8 +198,29 @@ func (s *yieldScheduler) assertNoLocks(point string) {
 	}
 }
 
+// suspend makes every yield a no-op until the returned function is called.
+//
+// The harness stops an update actor by releasing its goroutine and waiting
+// for it to return (updateActor.shutdown). The goroutine then unwinds on
+// its own, outside the lockstep, while the harness goroutine is blocked
+// joining it, so a yield it reaches must not run the scheduler: the
+// scheduler would run on that goroutine and could step the actor being
+// joined, whose stepOnce sends on a channel only that same goroutine
+// receives. That deadlocked the planned DST seeds 552 and 677 of
+// origin/main. Nor may it step any other actor: they belong to the
+// process being stopped, or to the harness, which is not running. The
+// observers do not see these yields either.
+func (s *yieldScheduler) suspend() (resume func()) {
+	was := s.suspended
+	s.suspended = true
+	return func() { s.suspended = was }
+}
+
 // Yield is controller.SimHooks.Yield and Cluster's slow-statement hook.
 func (s *yieldScheduler) Yield(point string) {
+	if s.suspended {
+		return
+	}
 	s.assertNoLocks(point)
 	s.switchFrom()
 	class := yieldClass(point)

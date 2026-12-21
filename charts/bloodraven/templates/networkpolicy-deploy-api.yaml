@@ -16,15 +16,20 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Preserve metrics, kubelet probes, and auxiliary self-fencing/PITR/status.
-    # These are pod ports, independent of Service port overrides.
+    # Preserve metrics and kubelet probes, and the auxiliary endpoint
+    # (self-fencing, PITR, status) unless auxiliary.networkPolicy restricts
+    # it (networkpolicy-auxiliary.yaml): NetworkPolicies are additive, so an
+    # open 8082 here would undo that policy. These are pod ports,
+    # independent of Service port overrides.
     - ports:
         - protocol: TCP
           port: 8080
         - protocol: TCP
           port: 8081
+        {{- if not (dig "networkPolicy" "enabled" false .Values.auxiliary) }}
         - protocol: TCP
           port: 8082
+        {{- end }}
     - from:
         # Both selectors must match the same source, not two alternative peers.
         - namespaceSelector:

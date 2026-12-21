@@ -188,12 +188,15 @@ func PacedRolloutAuxGroups(namespace, zone string) ([]*v1beta1.MysqlFailoverGrou
 }
 
 // pacedCreateAuxGroups creates the auxiliary groups in zone.
-func pacedCreateAuxGroups(ctx context.Context, env *runner.Env, zone string) error {
+func pacedCreateAuxGroups(ctx context.Context, env *runner.Env, zone string, leaseOverride time.Duration) error {
 	groups, err := PacedRolloutAuxGroups(env.Namespace, zone)
 	if err != nil {
 		return err
 	}
 	for _, fg := range groups {
+		if leaseOverride > 0 {
+			fg.Spec.Sidecar.LeaseTimeout = &metav1.Duration{Duration: leaseOverride}
+		}
 		if err := env.Kube.Controller.Create(ctx, fg); err != nil {
 			return fmt.Errorf("create auxiliary group %s: %w", fg.Name, err)
 		}
@@ -528,7 +531,7 @@ func pacedRecordOriginalEnv(stored string, c *corev1.Container, names []string) 
 // pacedOperatorSidecarDefault reads the operator's default sidecar image
 // and whether pacing is on.
 func pacedOperatorSidecarDefault(ctx context.Context, env *runner.Env) (image string, pacing bool, err error) {
-	dep, err := env.Kube.GetDeployment(ctx, env.Namespace, pacedOperatorDeployment)
+	dep, err := env.Kube.GetDeployment(ctx, env.OperatorNS(), pacedOperatorDeployment)
 	if err != nil {
 		return "", false, err
 	}
@@ -560,7 +563,7 @@ func pacedSetOperatorEnv(ctx context.Context, env *runner.Env, set map[string]st
 		values[name] = &v
 	}
 	sort.Strings(names)
-	deployments := env.Kube.Kubernetes.AppsV1().Deployments(env.Namespace)
+	deployments := env.Kube.Kubernetes.AppsV1().Deployments(env.OperatorNS())
 	err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
 		dep, err := deployments.Get(ctx, pacedOperatorDeployment, metav1.GetOptions{})
 		if err != nil {
@@ -592,7 +595,7 @@ func pacedSetOperatorEnv(ctx context.Context, env *runner.Env, set map[string]st
 // replaced, from the annotation, and removes the annotation. It reports
 // whether there was anything to restore.
 func pacedRestoreOperatorEnv(ctx context.Context, env *runner.Env) (bool, error) {
-	deployments := env.Kube.Kubernetes.AppsV1().Deployments(env.Namespace)
+	deployments := env.Kube.Kubernetes.AppsV1().Deployments(env.OperatorNS())
 	restored := false
 	err := k8sretry.RetryOnConflict(k8sretry.DefaultRetry, func() error {
 		dep, err := deployments.Get(ctx, pacedOperatorDeployment, metav1.GetOptions{})
@@ -648,7 +651,7 @@ func pacedWaitOperatorRolledOut(ctx context.Context, env *runner.Env) error {
 	defer cancel()
 	var last string
 	for {
-		dep, err := env.Kube.GetDeployment(waitCtx, env.Namespace, pacedOperatorDeployment)
+		dep, err := env.Kube.GetDeployment(waitCtx, env.OperatorNS(), pacedOperatorDeployment)
 		if err == nil && pacedDeploymentRolledOut(dep) {
 			return nil
 		}
@@ -730,10 +733,11 @@ type pacedWorkload struct {
 // the group, so a record that does not admit the group proves that no
 // paced roll had touched the pods listed.
 type pacedGroupSample struct {
-	Group      string
-	ActiveSite string
-	Ready      bool
-	Rollout    *v1beta1.RolloutStatus
+	StatusObservedAt time.Time
+	Group            string
+	ActiveSite       string
+	Ready            bool
+	Rollout          *v1beta1.RolloutStatus
 	// Pods and Workloads are by site name.
 	Pods      map[string][]pacedPod
 	Workloads map[string]pacedWorkload
@@ -795,6 +799,7 @@ func pacedReadGroup(ctx context.Context, k *pgkube.Client, namespace, group stri
 	if err != nil {
 		return out, err
 	}
+	out.StatusObservedAt = time.Now()
 	out.ActiveSite = fg.Status.ActiveSite
 	out.Ready = pgkube.ReadyCondition(fg) == "True"
 	out.Rollout = fg.Status.Rollout.DeepCopy()
@@ -1179,7 +1184,7 @@ func pacedDumpForensics(ctx context.Context, env *runner.Env, groups []string, s
 	if err := env.Capture.WriteFile("paced-rollout-timeline.txt", []byte(timeline)); err != nil {
 		env.Logger.Warn("write paced-rollout-timeline.txt failed", "err", err)
 	}
-	if dep, err := env.Kube.GetDeployment(ctx, env.Namespace, pacedOperatorDeployment); err == nil {
+	if dep, err := env.Kube.GetDeployment(ctx, env.OperatorNS(), pacedOperatorDeployment); err == nil {
 		dep.ManagedFields = nil
 		if body, err := sigsyaml.Marshal(dep); err == nil {
 			_ = env.Capture.WriteFile("operator-deployment.yaml", body)
@@ -1189,7 +1194,7 @@ func pacedDumpForensics(ctx context.Context, env *runner.Env, groups []string, s
 	// tail follows a pod that is gone. Keep the log of the one that runs.
 	if pods, err := operatorPodNames(ctx, env); err == nil {
 		for _, pod := range pods {
-			if body, err := env.Kube.PodLogTailLines(ctx, env.Namespace, pod, pacedOperatorContainer, 4000); err == nil {
+			if body, err := env.Kube.PodLogTailLines(ctx, env.OperatorNS(), pod, pacedOperatorContainer, 4000); err == nil {
 				_ = env.Capture.WriteFile("operator-current-"+pod+".log", body)
 			}
 		}

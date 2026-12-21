@@ -109,10 +109,11 @@ func TestPlaintextUploadDownloadRoundTrip(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	store, _ := testPVCStore(t)
 	src := stageDump(t)
-	files, total, err := uploadPlaintext(ctx, store, "prod/lion-1", src, logger)
+	digests, total, err := uploadPlaintext(ctx, store, "prod/lion-1", src, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
+	files := len(digests)
 	if files != 4 || total == 0 {
 		t.Fatalf("uploaded %d files, %d bytes; want the 4 dump files", files, total)
 	}

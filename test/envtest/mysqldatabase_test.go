@@ -48,7 +48,9 @@ func newMysqlDatabaseCR(namespace, name string) *v1beta1.MysqlDatabase {
 func newMysqlDatabaseReconciler(t *testing.T) *controller.MysqlDatabaseReconciler {
 	t.Helper()
 	return &controller.MysqlDatabaseReconciler{
-		Client:   k8sClient,
+		// Arbitration reads through cache indexes; the API server serves
+		// no custom field selectors, so the direct client filters them.
+		Client:   newDirectIndexClient(t),
 		Scheme:   scheme,
 		Recorder: record.NewFakeRecorder(50),
 		OpenDB: func(user, password, addr, tlsConfigName string) (*sql.DB, error) {
@@ -868,4 +870,28 @@ func TestMysqlDatabase_StatusWritesDoNotWakeTheReconciler(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForDial(2, "after an annotation change", true)
+	waitForStatus(3)
+
+	// A group Secret can reserve an existing tenant name without any edit
+	// to the tenant or its own Secret. The watch must beat the retry timer.
+	var secret corev1.Secret
+	if err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "mysql-operator"}, &secret); err != nil {
+		t.Fatal(err)
+	}
+	secret.Data["username"] = []byte("acme_app")
+	if err := k8sClient.Update(ctx, &secret); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Unix(0, firstDialAt.Load()).Add(minPendingRetry - 500*time.Millisecond)
+	for time.Now().Before(deadline) {
+		var current v1beta1.MysqlDatabase
+		if err := k8sClient.Get(ctx, nn, &current); err != nil {
+			t.Fatal(err)
+		}
+		if c := mysqlDatabaseReadyCondition(&current); c != nil && c.Reason == v1beta1.ReasonOwnerUserReserved {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("group Secret change did not flag the reserved owner before the retry timer")
 }

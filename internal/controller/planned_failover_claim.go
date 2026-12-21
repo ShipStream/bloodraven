@@ -100,10 +100,17 @@ func (s *PlannedClaimSlot) generation() uint64 {
 	return s.releaseGen
 }
 
+// ClaimReleaseCallerEngine identifies the planned-failover engine as the
+// caller that released (or converted to a hold) a claim. Recorded on
+// ClaimReleaseNote so tests and the simulator observe caller identity
+// directly instead of inferring it from scheduler order (K177).
+const ClaimReleaseCallerEngine = "pf"
+
 // ClaimReleaseNote records one release (or conversion to a hold).
 type ClaimReleaseNote struct {
-	RunID string
-	Why   ClaimReleaseReason
+	RunID  string
+	Why    ClaimReleaseReason
+	Caller string
 }
 
 type plannedClaimMode int
@@ -251,6 +258,10 @@ func (s *PlannedClaimSlot) update(runID string, fn func(*plannedClaim)) bool {
 // hold record is left), and a Run claim by neither; a zombie release
 // applies to a Run claim only.
 func (s *PlannedClaimSlot) release(runID string, why ClaimReleaseReason) bool {
+	return s.releaseBy(runID, why, "")
+}
+
+func (s *PlannedClaimSlot) releaseBy(runID string, why ClaimReleaseReason, caller string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.held == nil || s.held.runID != runID {
@@ -262,7 +273,7 @@ func (s *PlannedClaimSlot) release(runID string, why ClaimReleaseReason) bool {
 	s.held = nil
 	s.releaseGen++
 	s.recent[s.releaseGen%uint64(len(s.recent))] = releasedRun{gen: s.releaseGen, runID: runID}
-	s.noteLocked(ClaimReleaseNote{RunID: runID, Why: why})
+	s.noteLocked(ClaimReleaseNote{RunID: runID, Why: why, Caller: caller})
 	return true
 }
 
@@ -273,6 +284,10 @@ func (s *PlannedClaimSlot) release(runID string, why ClaimReleaseReason) bool {
 // standing hold is re-asserted on every pass and must not grow the release
 // notes or repeat the log line.
 func (s *PlannedClaimSlot) toHold(runID string) bool {
+	return s.toHoldBy(runID, "")
+}
+
+func (s *PlannedClaimSlot) toHoldBy(runID string, caller string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
@@ -286,7 +301,7 @@ func (s *PlannedClaimSlot) toHold(runID string) bool {
 		s.held.mode = claimModeHold
 		s.held.provisional, s.held.needsReprove = false, false
 	}
-	s.noteLocked(ClaimReleaseNote{RunID: runID, Why: ReleaseToHold})
+	s.noteLocked(ClaimReleaseNote{RunID: runID, Why: ReleaseToHold, Caller: caller})
 	return true
 }
 
@@ -362,6 +377,11 @@ func (tm *TopologyManager) plannedClaimRefusalLocked(req PlannedClaimRequest) (d
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitPredecessorBusy, "a replaced topology manager's ordered update is still running"), "", true
 	case tm.deploymentChanging > 0 || tm.promotionUnobservedLocked():
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitPromotionInFlight, "a promotion is in flight or not yet observed"), "", true
+	case tm.attemptHoldLocked() != "":
+		// An emergency promotion whose outcome is unproven may have made
+		// its candidate writable (emergency_attempt.go): the planned
+		// failover waits for its resolution, and is retried after it.
+		return claimDecisionWait(v1beta1.PlannedFailoverWaitPromotionInFlight, "%s", tm.attemptHoldLocked()), "", true
 	case tm.deploymentUpdateRunning:
 		return claimDecisionWait(v1beta1.PlannedFailoverWaitUpdateInFlight, "an ordered update holds the sites"), "", true
 	case tm.topologyFrozen:
@@ -619,6 +639,11 @@ func CarryRetiredFailoverRecord(tm, old *TopologyManager) bool {
 type RetiredFailoverRecord struct {
 	FailoverRecord
 	Local bool
+	// WatermarkUnavailable is why the record's promotion watermark is
+	// unknown (TopologyManager.promotionWatermarkUnavailable), "" when it
+	// is known or the record has none: the manager that takes the record
+	// takes the hold with it.
+	WatermarkUnavailable string
 }
 
 // KeepNewerRetiredFailover replaces *stash with rec when rec is newer by the
@@ -632,6 +657,9 @@ func KeepNewerRetiredFailover(stash **RetiredFailoverRecord, rec RetiredFailover
 	}
 	cur := **stash
 	cur.FailoverRecord = mergeFailoverRecord(cur.FailoverRecord, rec.FailoverRecord, tieKeepsStored)
+	if cur.PromotionGtidExecuted != "" {
+		cur.WatermarkUnavailable = ""
+	}
 	*stash = &cur
 }
 
@@ -643,7 +671,11 @@ func (tm *TopologyManager) retiredFailoverRecord() (RetiredFailoverRecord, bool)
 	if tm.lastFailover.IsZero() || tm.lastFailoverTarget == "" {
 		return RetiredFailoverRecord{}, false
 	}
-	return RetiredFailoverRecord{FailoverRecord: tm.inMemoryFailoverRecordLocked(), Local: tm.lastFailoverLocal}, true
+	rec := RetiredFailoverRecord{FailoverRecord: tm.inMemoryFailoverRecordLocked(), Local: tm.lastFailoverLocal}
+	if rec.PromotionGtidExecuted == "" && tm.promotionWatermarkEvent.sameEvent(rec.FailoverRecord) {
+		rec.WatermarkUnavailable = tm.promotionWatermarkUnavailable
+	}
+	return rec, true
 }
 
 // failoverRecordSnapshot is tm's in-memory failover record.
@@ -692,6 +724,7 @@ func (tm *TopologyManager) carryFailoverRecord(rec RetiredFailoverRecord) bool {
 		return false
 	}
 	tm.lastFailover, tm.lastFailoverTarget = rec.LastFailover, rec.LastFailoverTarget
+	tm.lastFailoverNameOnly = false
 	tm.lastFailoverSequence = rec.Sequence
 	tm.lastFailoverLocal = rec.Local
 	tm.cooldownAnchor = time.Time{}
@@ -699,6 +732,16 @@ func (tm *TopologyManager) carryFailoverRecord(rec RetiredFailoverRecord) bool {
 	if rec.PromotionGtidExecuted != "" {
 		tm.promotionGtidExecuted = rec.PromotionGtidExecuted
 		tm.groupHasData = true
+		// A newer record with its own watermark replaces the one that
+		// could not be read.
+		tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = "", FailoverRecord{}
+	} else if rec.WatermarkUnavailable != "" {
+		// The retired manager did not know this record's watermark either:
+		// the watermark this manager restored is another event's, and must
+		// not stand in for it.
+		tm.promotionGtidExecuted = ""
+		tm.groupHasData = true
+		tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = rec.WatermarkUnavailable, rec.FailoverRecord
 	}
 	tm.deploymentAuthorityLocked(rec.LastFailoverTarget)
 	desired := rec.FailoverRecord
@@ -760,10 +803,14 @@ func (tm *TopologyManager) applyPlannedPromotionLocked(confirmedAt time.Time, ta
 		tm.lastFailoverSequence = seq
 	}
 	tm.lastFailover, tm.lastFailoverTarget = run.LastFailover, target
+	tm.lastFailoverNameOnly = false
 	tm.nameActiveSiteLocked(target, true)
 	if watermark != "" {
 		tm.promotionGtidExecuted = watermark
 		tm.groupHasData = true
+		// The run's own watermark: either the same event's, now known, or
+		// a newer event's.
+		tm.promotionWatermarkUnavailable, tm.promotionWatermarkEvent = "", FailoverRecord{}
 	}
 	return true
 }
@@ -909,6 +956,9 @@ func (r *TopologyManagerRunner) restorePlannedFailoverState(tm *TopologyManager,
 	if failoverRecordedAfterRun(tm.inMemoryFailoverRecordLocked(), src) {
 		return
 	}
+	if tm.plannedNamingSupersededLocked(src.RunID, src.SourceSite, src.TargetSite, plannedRunStartTime(src)) {
+		return
+	}
 	tm.nameFencedSourceLocked(src.RunID, src.SourceSite, src.Fence.SourceServerUUID, plannedFenceGtidString(src))
 }
 
@@ -1016,6 +1066,35 @@ func (tm *TopologyManager) reassertNamedSourceCheck(target, serverUUID string, i
 func (tm *TopologyManager) nameActiveSiteLocked(site string, named bool) {
 	tm.lastActiveSite, tm.lastActiveSiteNamed = site, named
 	tm.plannedFencedSource = plannedFencedSource{}
+}
+
+// plannedNamingSupersededLocked reports whether a run that left its source
+// fenced must not name it for the re-assert, and logs why: after the run
+// started, the operator observed another site, neither the run's source
+// nor its target, as the group's unique writable primary
+// (lastPrimarySite, lastPrimaryAt; compared to the second, as status
+// stores both times). The run was admitted with the source as the only
+// writable primary, so that site was made writable around the run (an
+// external write the run found as ForeignWritable, say) and the topology
+// manager took it as the primary: fenced or repointed the source, and
+// replicated to it. The authority is that site's from then on. Named, the
+// source would take it back: the re-assert would target it, at every
+// manager start, after the observed primary was lost, and refuse it for
+// lacking what that primary wrote, or (legacy sidecars, whose pods it
+// never lifts but the last primary's) for its pod; the group would stay
+// without a writable site (a DST finding of the #394 work). A run start
+// that is not known names the source as before. Callers hold tm.mu.
+func (tm *TopologyManager) plannedNamingSupersededLocked(runID, source, target string, runStart time.Time) bool {
+	primary := tm.lastPrimarySite
+	if primary == "" || primary == source || primary == target || runStart.IsZero() || tm.lastPrimaryAt.IsZero() {
+		return false
+	}
+	if !tm.lastPrimaryAt.UTC().Truncate(time.Second).After(runStart.UTC().Truncate(time.Second)) {
+		return false
+	}
+	tm.logger.Info("planned failover: fenced source not named for re-assert: the operator observed another primary since the run started",
+		"runId", runID, "site", source, "primary", primary)
+	return true
 }
 
 // nameFencedSourceLocked names source for the re-assert on behalf of run

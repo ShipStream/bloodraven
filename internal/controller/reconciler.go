@@ -35,10 +35,13 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
@@ -64,7 +67,32 @@ const (
 	// v8: the mysql container starts through mysqlLauncher in every group
 	// (issue #265). A pod rendered before it has no launcher, so a clone
 	// there keeps the recipient's server_uuid.
-	deploymentPodRenderVersion = "deployment-pod-render-v8-mysql-launcher"
+	//
+	// v9: the pod's containers share one process namespace and the sidecar
+	// runs as mysqld's user in every group, so the sidecar can kill a hung
+	// mysqld it must fence (issue #318).
+	//
+	// v10: the sidecar container mounts a projected ServiceAccount token of
+	// audience bloodraven-aux (auxTokenVolume), which authenticates its
+	// /active-site reports to the operator. A pod without it cannot send an
+	// accepted report and counts as a possible legacy sidecar
+	// (legacyEvidence clause a), so every group rolls once, pinned sidecar
+	// images included. The same render labels every pod with its group's
+	// metadata.uid (v1beta1.FailoverGroupUIDLabel): the report verifier
+	// binds a token only to a pod of the incarnation it answers for, so a
+	// pod of a group deleted and recreated under the same name never proves
+	// for the new one while it terminates. Both arrive in one render, so a
+	// pod that mounts the token carries the label, and the release rolls
+	// each group once for both.
+	//
+	// v11: the mysql container's preStop fence is time-bounded (timeout,
+	// connect and lock-wait bounds; mysqlPreStopScript) and the container
+	// gets a TCP startup probe, so liveness does not kill a long crash
+	// recovery; the sidecar declares port 9180 (sidecar-metrics) and gets
+	// METRICS_ADDR; a nil terminationGracePeriodSeconds renders as 600. It
+	// ships in the same release as v10, so a cluster on the previous
+	// release goes v9 -> v11 and rolls each group once for both.
+	deploymentPodRenderVersion = "deployment-pod-render-v11-restart-cost"
 
 	// sidecarLivenessPath is the sidecar's liveness probe target. It must
 	// not depend on MySQL: the sidecar fences MySQL when MySQL misbehaves,
@@ -86,6 +114,19 @@ const (
 
 	mysqlPort   = 3306
 	sidecarPort = 8080
+	// sidecarMetricsPort is the sidecar's own /metrics listener
+	// (METRICS_ADDR), apart from sidecarPort so a NetworkPolicy can let
+	// Prometheus in without opening /status, /keyring/status and /peer/*.
+	// A group whose extra containers declare it renders without the
+	// listener (sidecarMetricsPortOwner).
+	sidecarMetricsPort = 9180
+
+	// DefaultMaxConcurrentReconciles is the default worker concurrency for
+	// MysqlFailoverGroupReconciler. Distinct MysqlFailoverGroup keys reconcile
+	// concurrently so one group's planned-failover pass or slow API call does
+	// not stall other groups; controller-runtime's workqueue still serializes
+	// reconciles for the same NamespacedName.
+	DefaultMaxConcurrentReconciles = 4
 )
 
 func defaultOperatorEndpoint(fg *v1beta1.MysqlFailoverGroup) string {
@@ -118,8 +159,13 @@ type MysqlFailoverGroupReconciler struct {
 	// that case.
 	APIReader client.Reader
 
+	// MaxConcurrentReconciles overrides DefaultMaxConcurrentReconciles when
+	// positive. Configure before SetupWithManager.
+	MaxConcurrentReconciles int
+
 	// rolloutWaitTimeout overrides how long ReconcileSiteDeployment waits
-	// for a site's rollout (default 5 minutes). Tests shorten it.
+	// for a site's rollout (default rolloutWaitFor: 5 minutes plus the
+	// outgoing pod's grace period). Tests shorten it.
 	rolloutWaitTimeout time.Duration
 
 	// RolloutPacing holds release-driven pod changes until the group is
@@ -184,6 +230,10 @@ type MysqlFailoverGroupReconciler struct {
 	// every retry.
 	dragonflyUpgradeDeferMu   sync.Mutex
 	dragonflyUpgradeDeferNote map[types.NamespacedName]string
+	// dragonflyUpgradeAmbiguityNote is the same for an in-flight upgrade
+	// held on an ambiguous failover record
+	// (noteDragonflyUpgradeAmbiguity). Guarded by dragonflyUpgradeDeferMu.
+	dragonflyUpgradeAmbiguityNote map[types.NamespacedName]string
 
 	// Logger is the operational slog stream. Nil is treated as discard
 	// so existing tests that construct the reconciler without a logger
@@ -253,6 +303,11 @@ type MysqlFailoverGroupReconciler struct {
 	// Event was last emitted with, per group schedule.
 	scheduleRefusedMu sync.Mutex
 	scheduleRefused   map[string]string
+
+	// auxEvents rate-limits the standing authentication Warnings of every
+	// group (aux_auth_signals.go); built on first use.
+	auxEvents     *auxEventLimiter
+	auxEventsOnce sync.Once
 }
 
 type dragonflyRolloutKey struct {
@@ -299,6 +354,8 @@ type dragonflyRolloutState struct {
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=shipstream.io,resources=mysqlbackups,verbs=get;list;watch;create;update;patch;delete
+// TokenReviews authenticate the deployment API's clients and the sidecars'
+// /active-site reports (projected tokens of audience bloodraven-aux).
 // +kubebuilder:rbac:groups=authentication.k8s.io,resources=tokenreviews,verbs=create
 // The class of a site's data claim is read (uncached, by name) to check
 // allowVolumeExpansion before the claim's request is raised (#302).
@@ -349,6 +406,10 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 			}
 		}
 		return ctrl.Result{}, nil
+	}
+
+	if err := r.recoverRestoreDamage(ctx, &fg); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	_, holdClaimed := r.plannedTopologyFacade().HeldHoldClaim(req.NamespacedName)
@@ -418,6 +479,7 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	r.warnOnSidecarVersionSkew(ctx, &fg)
+	r.warnOnSidecarMetricsPortTaken(ctx, &fg)
 	r.warnOnImagePullSecrets(ctx, &fg)
 
 	// The runner's drift check only reads the digest key, so it must exist
@@ -515,6 +577,10 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// by the per-site loops below, so it is dropped here.
 	r.pruneRemovedSiteSelectorRefusals(&fg)
 
+	// The fence gate's timing ceiling, before any sidecar template is
+	// written.
+	ceilingRequeue := r.maintainSidecarTiming(ctx, &fg)
+
 	// Reconcile per-site resources
 	storageSites := make([]v1beta1.SiteStorageStatus, 0, len(fg.Spec.Sites))
 	var storageRequeue, keyringRollRequeue time.Duration
@@ -562,6 +628,10 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 					// Refused, not retried: the next reconcile checks again
 					// without writing.
 					r.noteWorkloadSelector(&fg, "Deployment", deployName, mismatch)
+				} else if stderrors.Is(err, errSidecarTimingRecordFailed) {
+					// Logged and evented; the template is written once the
+					// ceiling is recorded.
+					keyringRollRequeue = minPositiveDuration(keyringRollRequeue, 10*time.Second)
 				} else if stderrors.Is(err, errRolloutHeld) {
 					// The site keeps its pods until the pacer admits the
 					// group; its status write wakes this reconcile.
@@ -680,6 +750,11 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if inPlaceRequeue, err := r.reconcileInPlaceRestore(ctx, &fg); err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconcile in-place restore: %w", err)
 	} else if inPlaceRequeue > 0 {
+		if fg.Status.RestoreDamage != nil {
+			if err := r.reconcileBackupSchedules(ctx, &fg); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		// A restore in Preflight waits for a planned failover already in
 		// flight, and for a held claim or automation hold
 		// (inPlacePreflight). Keep driving the engine on this pass (its
@@ -800,6 +875,8 @@ func (r *MysqlFailoverGroupReconciler) Reconcile(ctx context.Context, req ctrl.R
 	// A site mid-keyring-lifecycle is waiting on a pod roll or on the
 	// sidecar's escrow push, neither of which enqueues the CR.
 	deferredRequeue = minPositiveDuration(deferredRequeue, encryptionRequeueAfter)
+	// A timing ceiling that waits only on the fence gate's evidence.
+	deferredRequeue = minPositiveDuration(deferredRequeue, ceilingRequeue)
 	if deferredRequeue > 0 {
 		return ctrl.Result{RequeueAfter: deferredRequeue}, nil
 	}
@@ -824,9 +901,22 @@ func (r *MysqlFailoverGroupReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
 	}
+	maxConcurrent := r.MaxConcurrentReconciles
+	if maxConcurrent <= 0 {
+		maxConcurrent = DefaultMaxConcurrentReconciles
+	}
 	InitPlannedFailoverMetrics()
+	// The aux signal sweeper evaluates the fence gate's signals of quiet
+	// groups between reconciles, and enqueues a group whose timing record
+	// needs a write.
+	sweeps := make(chan event.GenericEvent, 64)
+	if err := mgr.Add(&auxSignalSweeper{r: r, enqueue: sweeps}); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
+		WatchesRawSource(source.Channel(sweeps, &handler.EnqueueRequestForObject{})).
 		For(&v1beta1.MysqlFailoverGroup{}).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.Service{}).
@@ -1594,7 +1684,10 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 	specHash := ComputeSpecHash(fg, site, secretContentDigest(digestKey, secretInputs), pitr.inputs)
 	pitrCanonical := pitr.inputs.Canonical()
 
-	mutate := func() error {
+	// render renders into deploy. write is false for the paced rollout's
+	// dry run (deploymentTemplateWouldChange), which must not change
+	// anything outside deploy.
+	render := func(write bool) error {
 		// The selector is immutable: a live Deployment with another one
 		// is refused, not updated (workload_selector.go).
 		if mismatch := deploymentSelectorMismatch(deploy, fg, site.Name); mismatch != nil {
@@ -1652,6 +1745,12 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// otherwise every status change triggers a Deployment rollout.
 		podLabels[v1beta1.RoleLabel] = "replica"
 		podLabels[v1beta1.HealthyLabel] = v1beta1.LabelValueFalse
+		// The incarnation the pod belongs to: the report verifier binds a
+		// sidecar's token only to a pod labelled with the UID of the group
+		// it answers for (auxauth.Verifier.bind). Not a selector key: the
+		// selector is immutable, so a new key there would refuse every
+		// existing Deployment (workload_selector.go).
+		podLabels[v1beta1.FailoverGroupUIDLabel] = string(fg.UID)
 
 		configMapName := desiredSiteConfigMapName(fg, site, pitr.inputs)
 
@@ -1721,6 +1820,22 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 				InitialDelaySeconds: 5,
 				PeriodSeconds:       5,
 			},
+			// Liveness and readiness run only once this succeeds. Without
+			// it liveness kills a mysqld that has not listened after about
+			// a minute, and a start that takes longer (crash recovery
+			// after a killed shutdown, discovering tens of thousands of
+			// tablespaces, a large keyring init) becomes a crash loop. A
+			// start that hangs before listening is restarted after 10
+			// minutes instead.
+			StartupProbe: &corev1.Probe{
+				ProbeHandler: corev1.ProbeHandler{
+					TCPSocket: &corev1.TCPSocketAction{
+						Port: intstr.FromInt32(mysqlPort),
+					},
+				},
+				PeriodSeconds:    10,
+				FailureThreshold: 60,
+			},
 			// Container-level security context is applied verbatim from
 			// spec.containerSecurityContext (opt-in; nil-by-default to
 			// preserve backward-compat with existing clusters). The
@@ -1744,6 +1859,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
 			}},
 			{Name: "LISTEN_ADDR", Value: fmt.Sprintf(":%d", sidecarPort)},
+			{Name: "METRICS_ADDR", Value: fmt.Sprintf(":%d", sidecarMetricsPort)},
 			{Name: "PEER_ADDRESSES", Value: peerAddresses},
 			{Name: "BLOODRAVEN_ADDRESS", Value: operatorEndpoint},
 			{Name: "MY_SITE", Value: site.Name},
@@ -1764,18 +1880,9 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 			}},
 		}
 		mysqlContainer.Lifecycle = &corev1.Lifecycle{
+			// A bounded fence only; see mysqlPreStopScript.
 			PreStop: &corev1.LifecycleHandler{
-				Exec: &corev1.ExecAction{
-					// MYSQL_PWD keeps the password off argv so it
-					// doesn't show up in /proc/<pid>/cmdline where
-					// anything sharing the pod PID namespace could
-					// read it. `mysql --help` explicitly warns
-					// against the -p"$..." argv form (AUDIT M1).
-					Command: []string{
-						"sh", "-c",
-						`MYSQL_PWD="$(cat /etc/mysql/creds/operator/password)" mysql -u "$(cat /etc/mysql/creds/operator/username)" -e 'SET GLOBAL super_read_only=ON' 2>/dev/null || true`,
-					},
-				},
+				Exec: &corev1.ExecAction{Command: mysqlPreStopCommand()},
 			},
 		}
 		mysqlContainer.VolumeMounts = append(mysqlContainer.VolumeMounts,
@@ -1832,34 +1939,66 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// while the group still reports only Degraded.
 		sidecarEnv = append(sidecarEnv, mysqlTLSSidecarEnv(fg, site)...)
 		sidecarVolumeMounts = append(sidecarVolumeMounts, pitrFrags.SidecarVolumeMounts...)
+		// The aux token authenticates the sidecar's /active-site reports
+		// (sidecar.AuxAudience). It is mounted into the sidecar container
+		// only: extra containers get no mount, and automount of the
+		// ServiceAccount token keeps its own rule (mysqlPodAutomountToken).
+		sidecarVolumeMounts = append(sidecarVolumeMounts, corev1.VolumeMount{
+			Name: sidecar.AuxTokenVolumeName, MountPath: sidecar.AuxTokenMountPath, ReadOnly: true,
+		})
+		sidecarEnv = append(sidecarEnv, corev1.EnvVar{Name: sidecar.AuxTokenFileEnv, Value: sidecar.DefaultAuxTokenFile})
 		sidecarSecurityContext := fg.Spec.ContainerSecurityContext.DeepCopy()
-		// The keyring file is mode 0600 owned by mysqld's uid so it is
-		// not world-readable inside the pod; the escrow agent has to run
-		// as that same uid to read it. Same defaulting rule as PITR:
-		// only fill in what the user left unset.
-		if pitr.inputs.Enabled || fg.Spec.EncryptionEnabled() {
-			if sidecarSecurityContext == nil {
-				sidecarSecurityContext = &corev1.SecurityContext{}
-			}
-			if sidecarSecurityContext.RunAsUser == nil {
+		// The sidecar runs as mysqld's user: kill(2) of mysqld, which the
+		// fencing monitor needs when a fence does not land on a hung
+		// mysqld (issue #318), is allowed between processes of one uid.
+		// The keyring file is also mode 0600 owned by mysqld's uid, and
+		// PITR reads the binary logs. Only what the user left unset is
+		// filled in; a uid set in spec.containerSecurityContext applies to
+		// both containers.
+		if sidecarSecurityContext == nil {
+			sidecarSecurityContext = &corev1.SecurityContext{}
+		}
+		if sidecarSecurityContext.RunAsUser == nil {
+			if fg.Spec.PodSecurityContext != nil && fg.Spec.PodSecurityContext.RunAsUser != nil {
+				uid := *fg.Spec.PodSecurityContext.RunAsUser
+				sidecarSecurityContext.RunAsUser = &uid
+			} else {
 				uid := mysqlDataUID
 				sidecarSecurityContext.RunAsUser = &uid
 			}
-			if sidecarSecurityContext.RunAsGroup == nil {
+		}
+		if sidecarSecurityContext.RunAsGroup == nil {
+			if fg.Spec.PodSecurityContext != nil && fg.Spec.PodSecurityContext.RunAsGroup != nil {
+				gid := *fg.Spec.PodSecurityContext.RunAsGroup
+				sidecarSecurityContext.RunAsGroup = &gid
+			} else {
 				gid := mysqlDataGID
 				sidecarSecurityContext.RunAsGroup = &gid
 			}
 		}
-		sidecarContainer := corev1.Container{
-			Name:  sidecarContainerName,
-			Image: sidecarImage,
-			Ports: []corev1.ContainerPort{
-				{
-					Name:          "sidecar",
-					ContainerPort: sidecarPort,
-					Protocol:      corev1.ProtocolTCP,
-				},
+		sidecarPorts := []corev1.ContainerPort{
+			{
+				Name:          "sidecar",
+				ContainerPort: sidecarPort,
+				Protocol:      corev1.ProtocolTCP,
 			},
+			{
+				Name:          "sidecar-metrics",
+				ContainerPort: sidecarMetricsPort,
+				Protocol:      corev1.ProtocolTCP,
+			},
+		}
+		if sidecarMetricsPortOwner(fg) != "" {
+			// An extra container declares the port: the containers share
+			// the pod's network, so the sidecar opens no metrics listener
+			// and declares no port (warnOnSidecarMetricsPortTaken).
+			sidecarPorts = sidecarPorts[:1]
+			sidecarEnv = slices.DeleteFunc(sidecarEnv, func(e corev1.EnvVar) bool { return e.Name == "METRICS_ADDR" })
+		}
+		sidecarContainer := corev1.Container{
+			Name:         sidecarContainerName,
+			Image:        sidecarImage,
+			Ports:        sidecarPorts,
 			Env:          sidecarEnv,
 			VolumeMounts: sidecarVolumeMounts,
 			Resources:    fg.Spec.Sidecar.Resources,
@@ -1935,6 +2074,7 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 					},
 				},
 			},
+			auxTokenVolume(),
 		}
 
 		if fg.Spec.TLS != nil {
@@ -2056,6 +2196,9 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 				Containers:       append(containers, fg.Spec.ExtraContainers...),
 				Volumes:          volumes,
 				ImagePullSecrets: mysqlPodImagePullSecrets(fg),
+				// The sidecar kills a hung mysqld it must fence, which needs
+				// it to see mysqld's process (issue #318).
+				ShareProcessNamespace: boolPtr(true),
 				// Pod-level security context is applied verbatim from
 				// spec.podSecurityContext (opt-in; nil-by-default to
 				// preserve backward-compat with existing clusters whose
@@ -2067,9 +2210,14 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 				SecurityContext: fg.Spec.PodSecurityContext.DeepCopy(),
 			},
 		}
+		// Always set: a nil spec value (the API server defaults it, so
+		// only an object that bypassed admission) renders the CRD
+		// default, not Kubernetes' 30 seconds.
+		grace := defaultTerminationGracePeriodSeconds
 		if fg.Spec.TerminationGracePeriodSeconds != nil {
-			deploy.Spec.Template.Spec.TerminationGracePeriodSeconds = fg.Spec.TerminationGracePeriodSeconds
+			grace = *fg.Spec.TerminationGracePeriodSeconds
 		}
+		deploy.Spec.Template.Spec.TerminationGracePeriodSeconds = &grace
 		deploy.Spec.Template.Spec.AutomountServiceAccountToken = mysqlPodAutomountToken(fg)
 		// The archiver of a GCS archive without a credentials Secret gets
 		// Workload Identity credentials for the pod's ServiceAccount. The
@@ -2081,20 +2229,114 @@ func (r *MysqlFailoverGroupReconciler) renderSiteDeployment(ctx context.Context,
 		// the ordered update, Recreate and a storage restart). With an
 		// unsealed keyring the new pod starts from the escrow the status
 		// records, so it must hold every key the running pod's does.
-		if running != nil && !equality.Semantic.DeepEqual(running.Spec.Template, deploy.Spec.Template) {
-			if err := r.keyringRollRefusal(ctx, fg, site.Name, running, siteEscrowSecretName(fg, site.Name)); err != nil {
+		if running != nil {
+			if err := r.guardSiteRoll(ctx, fg, site.Name, running, deploy, write); err != nil {
 				return err
 			}
 		}
-		return nil
+		// The paced rollout's dry run writes nothing, the ceiling included.
+		if !write {
+			return nil
+		}
+		// A sidecar whose lease, check interval or peers change is not
+		// written until the fence timing ceiling covers both templates
+		// (sidecar_timing_ceiling.go). This runs on every real write, of a
+		// new Deployment and of an existing one, after the keyring guard
+		// allowed it.
+		return r.raiseSidecarTimingForTemplate(ctx, fg, site.Name, running, deploy)
 	}
+	mutate := func() error { return render(true) }
 	// A Deployment another operator release rendered is written only once
 	// the group is admitted to the paced rollout (rollout.go).
-	if done, err := r.gateDeploymentRollout(ctx, fg, site, deploy, mutate, specHash, pitrCanonical, pitr, storageRestart); err != nil || done {
+	if done, err := r.gateDeploymentRollout(ctx, fg, site, deploy, func() error { return render(false) }, specHash, pitrCanonical, pitr, storageRestart); err != nil || done {
 		return err
 	}
 	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, deploy, mutate)
 	return err
+}
+
+// guardSiteRoll decides whether writing next over running, site's
+// Deployment as it is, may go ahead (keyringRollRefusal), and, for a real
+// write (write) that replaces the pod, keeps the operator's follower key
+// creation from storing a key in the running keyring between that decision
+// and the write.
+//
+// The guard runs first, on any template difference. Only when it allows a
+// write that replaces the pod is the site's key creation withdrawn and
+// drained, and the guard run again, since a key created before the drain
+// changed the running keyring. The write replaces the pod when the
+// operator's own inputs change (podReplacingWrite). A template comparison
+// alone cannot tell: API-server defaulting makes the live template differ
+// from every render, so it would call every Recreate pass a roll. When
+// only the template differs and the site has a key creation requested or
+// in flight, a server-side dry run of the write, which defaults it,
+// decides (templateWriteChanges); a site without one costs no API call. A
+// refused roll, a no-op write and the paced rollout's dry run withdraw
+// nothing. The encryption reconciler requests the site again once its
+// Deployment is ready on the new template.
+func (r *MysqlFailoverGroupReconciler) guardSiteRoll(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, site string,
+	running, next *appsv1.Deployment, write bool) error {
+	replacing := podReplacingWrite(running, next)
+	if !replacing && equality.Semantic.DeepEqual(running.Spec.Template, next.Spec.Template) {
+		return nil
+	}
+	seed := siteEscrowSecretName(fg, site)
+	if err := r.keyringRollRefusal(ctx, fg, site, running, seed); err != nil {
+		return err
+	}
+	if !write || !fg.Spec.EncryptionEnabled() || !deploymentRendersUnsealedKeyring(running) || r.Runner == nil {
+		return nil
+	}
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	if !replacing && (!r.Runner.FollowerKeyActive(nn, site) || !r.templateWriteChanges(ctx, running, next)) {
+		return nil
+	}
+	wctx, cancel := context.WithTimeout(ctx, followerMasterKeyWithdrawTimeout)
+	err := r.Runner.WithdrawFollowerKey(wctx, nn, site, r.siteMysqldGoneProbe(running))
+	cancel()
+	if err != nil {
+		return &KeyringRollRefusedError{Site: site, Reason: err.Error()}
+	}
+	return r.keyringRollRefusal(ctx, fg, site, running, seed)
+}
+
+// podReplacingWrite reports whether writing next over running replaces
+// the site's pod, judged by the inputs the operator owns: the pod
+// template's spec hash and storage-restart token, the Deployment's PITR
+// render, and the keyring volumes. The template as a whole is not
+// compared: the API server defaults fields the render leaves unset.
+func podReplacingWrite(running, next *appsv1.Deployment) bool {
+	rt, nt := running.Spec.Template.Annotations, next.Spec.Template.Annotations
+	for _, k := range []string{v1beta1.SpecHashAnnotation, v1beta1.StorageRestartAnnotation} {
+		if rt[k] != nt[k] {
+			return true
+		}
+	}
+	if running.Annotations[v1beta1.PITRRenderAnnotation] != next.Annotations[v1beta1.PITRRenderAnnotation] {
+		return true
+	}
+	return keyringVolumeRendering(&running.Spec.Template.Spec) != keyringVolumeRendering(&next.Spec.Template.Spec)
+}
+
+// keyringVolumeRendering summarizes a pod's keyring and keyring-seed
+// volumes: their kind and the escrow Secret each names.
+func keyringVolumeRendering(spec *corev1.PodSpec) string {
+	var out []string
+	for _, v := range spec.Volumes {
+		if v.Name != keyringVolumeName && v.Name != keyringSeedVolumeName {
+			continue
+		}
+		switch {
+		case v.Secret != nil:
+			out = append(out, v.Name+"=secret:"+v.Secret.SecretName)
+		case v.EmptyDir != nil:
+			out = append(out, v.Name+"=emptyDir")
+		default:
+			out = append(out, v.Name+"=other")
+		}
+	}
+	slices.Sort(out)
+	return strings.Join(out, ",")
 }
 
 // mysqlPodImagePullSecrets returns spec.imagePullSecrets as a site's pod
@@ -2112,11 +2354,73 @@ func mysqlPodImagePullSecrets(fg *v1beta1.MysqlFailoverGroup) []corev1.LocalObje
 	return out
 }
 
+// auxTokenVolume is the projected ServiceAccount token the sidecar
+// authenticates its /active-site reports with: audience bloodraven-aux,
+// one hour (the kubelet refreshes it at 80%). Its mode is left to the
+// kubelet: 0644, or 0600 owned by the pod's user when every container
+// runs as one, which the sidecar (mysqld's user) can read either way.
+func auxTokenVolume() corev1.Volume {
+	expiration := int64(sidecar.AuxTokenExpirationSeconds)
+	return corev1.Volume{
+		Name: sidecar.AuxTokenVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				Sources: []corev1.VolumeProjection{{
+					ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+						Audience:          sidecar.AuxAudience,
+						ExpirationSeconds: &expiration,
+						Path:              "token",
+					},
+				}},
+			},
+		},
+	}
+}
+
+// sidecarMetricsPortOwner returns the name of the first container of
+// spec.extraContainers or spec.extraInitContainers (a native sidecar keeps
+// running) that declares TCP port sidecarMetricsPort, or "". The pod's
+// containers share one network namespace, so the sidecar must then not
+// listen there: the user's container would fail to bind if the sidecar
+// started first.
+func sidecarMetricsPortOwner(fg *v1beta1.MysqlFailoverGroup) string {
+	for _, list := range [][]corev1.Container{fg.Spec.ExtraContainers, fg.Spec.ExtraInitContainers} {
+		for _, c := range list {
+			for _, p := range c.Ports {
+				if p.ContainerPort == sidecarMetricsPort && (p.Protocol == "" || p.Protocol == corev1.ProtocolTCP) {
+					return c.Name
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// warnOnSidecarMetricsPortTaken emits a SidecarMetricsDisabled Warning
+// event, once per reconcile, while an extra container declares the
+// sidecar's metrics port and the group's sidecars render without their
+// metrics listener.
+func (r *MysqlFailoverGroupReconciler) warnOnSidecarMetricsPortTaken(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) {
+	owner := sidecarMetricsPortOwner(fg)
+	if owner == "" {
+		return
+	}
+	log.FromContext(ctx).Info("sidecar metrics listener disabled: an extra container declares its port",
+		"container", owner, "port", sidecarMetricsPort)
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(fg, corev1.EventTypeWarning, v1beta1.EventSidecarMetricsDisabled,
+		"container %s declares TCP port %d, the sidecar's metrics port: the sidecars of this group do not serve their metrics. "+
+			"Move that container's listener to another port to serve them.", owner, sidecarMetricsPort)
+}
+
 // mysqlPodAutomountToken keeps the namespace's default ServiceAccount
 // token out of MySQL pods: neither mysqld nor the sidecar talks to the
-// Kubernetes API. User-supplied extra containers may (a log shipper
-// enriching with pod metadata), so pods that carry any keep the
-// Kubernetes default.
+// Kubernetes API (the sidecar's aux token, auxTokenVolume, is a projected
+// token of another audience that only the operator accepts). User-supplied
+// extra containers may (a log shipper enriching with pod metadata), so pods
+// that carry any keep the Kubernetes default.
 func mysqlPodAutomountToken(fg *v1beta1.MysqlFailoverGroup) *bool {
 	if len(fg.Spec.ExtraContainers) > 0 || len(fg.Spec.ExtraInitContainers) > 0 {
 		return nil
@@ -2506,7 +2810,7 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 	// maintenance-mode handles the affected schema.
 	if inPlaceRestoreFencesPrimaryService(fg) {
 		for i := range sites {
-			if sites[i].role == "primary" {
+			if sites[i].role == "primary" || (fg.Status.RestoreDamage != nil && sites[i].spec.Name == fg.Status.RestoreDamage.Site) {
 				sites[i].role = "fenced"
 			}
 		}
@@ -2577,7 +2881,7 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 		} else if si.status.State == v1beta1.SiteStateWritable || si.status.State == v1beta1.SiteStateReadOnly {
 			healthy = v1beta1.LabelValueTrue
 		}
-		if restoreWithheld {
+		if restoreWithheld || fg.Status.RestoreDamage != nil {
 			healthy = v1beta1.LabelValueFalse
 		}
 		// A peer the in-place restore has not recloned yet still serves
@@ -2645,6 +2949,11 @@ func (r *MysqlFailoverGroupReconciler) syncPodLabels(ctx context.Context, fg *v1
 func ComputeSpecHash(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec, secretDigest string, pitr pitrRenderInputs) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "deploymentPodRenderVersion=%s\n", deploymentPodRenderVersion)
+	// The pod template's FailoverGroupUIDLabel. A group recreated under
+	// its name may find (and adopt) the old incarnation's Deployment
+	// before the garbage collector removes it; only a moved hash makes the
+	// ordered updater write the new label, so its pods can authenticate.
+	fmt.Fprintf(h, "groupUID=%s\n", fg.UID)
 	fmt.Fprintf(h, "image=%s\n", fg.Spec.Image)
 	// The server ID is rendered into --server-id and server-id.cnf. It
 	// cannot change in place, but a site removed and re-added under its
@@ -2731,10 +3040,19 @@ func ComputeSpecHash(fg *v1beta1.MysqlFailoverGroup, site v1beta1.SiteSpec, secr
 }
 
 const (
+	// hashNeutralTerminationGracePeriodSeconds is the grace period the spec
+	// hash leaves out. Frozen: it was the CRD default until the release
+	// that raised the default to 600 (deploymentPodRenderVersion v11), and
+	// every group created before then stores it, so changing it would move
+	// their hash. It is not the default (defaultTerminationGracePeriodSeconds).
+	hashNeutralTerminationGracePeriodSeconds int64 = 60
+	// defaultTerminationGracePeriodSeconds is the CRD default, and what
+	// the render uses for a nil spec value.
+	defaultTerminationGracePeriodSeconds int64 = 600
+
 	// The CRD defaults of the pod template inputs below.
-	defaultTerminationGracePeriodSeconds int64 = 60
-	defaultSidecarLeaseTimeout                 = 20 * time.Second
-	defaultSidecarPeerCheckInterval            = 5 * time.Second
+	defaultSidecarLeaseTimeout      = 20 * time.Second
+	defaultSidecarPeerCheckInterval = 5 * time.Second
 )
 
 // writeOptionalPodTemplateInputs hashes the pod template inputs that enter
@@ -2761,7 +3079,7 @@ func writeOptionalPodTemplateInputs(h io.Writer, fg *v1beta1.MysqlFailoverGroup,
 	}
 	writeSortedMap("podLabels", userPodLabels(fg, site.Name))
 	writeSortedMap("podAnnotations", userPodAnnotations(fg))
-	if g := fg.Spec.TerminationGracePeriodSeconds; g != nil && *g != defaultTerminationGracePeriodSeconds {
+	if g := fg.Spec.TerminationGracePeriodSeconds; g != nil && *g != hashNeutralTerminationGracePeriodSeconds {
 		fmt.Fprintf(h, "terminationGracePeriodSeconds=%d\n", *g)
 	}
 	// Containers are user-supplied structs with maps (resource lists) and
@@ -2802,7 +3120,7 @@ func userPodLabels(fg *v1beta1.MysqlFailoverGroup, siteName string) map[string]s
 	operator := commonLabels(fg.Name, siteName)
 	out := make(map[string]string, len(fg.Spec.PodLabels))
 	for k, v := range fg.Spec.PodLabels {
-		if _, ok := operator[k]; ok || k == v1beta1.RoleLabel || k == v1beta1.HealthyLabel {
+		if _, ok := operator[k]; ok || k == v1beta1.RoleLabel || k == v1beta1.HealthyLabel || k == v1beta1.FailoverGroupUIDLabel {
 			continue
 		}
 		out[k] = v
@@ -2898,6 +3216,7 @@ func CRConfigToTopologyConfig(fg *v1beta1.MysqlFailoverGroup) (TopologyConfig, e
 		}
 	}
 
+	ceiling, witnesses, legacy := fenceCeilingFromStatus(fg)
 	return TopologyConfig{
 		Namespace:              fg.Namespace,
 		Name:                   fg.Name,
@@ -2911,7 +3230,30 @@ func CRConfigToTopologyConfig(fg *v1beta1.MysqlFailoverGroup) (TopologyConfig, e
 		ReadOnlyMaxLagSeconds:  fg.Spec.EffectiveReadOnlyMaxLagSeconds(),
 		SitePriorities:         sitePriorities,
 		DragonflyEnabled:       dragonflyEnabled(fg),
+		SidecarFence:           sidecarFenceTiming(fg),
+		SidecarFenceCeiling:    ceiling,
+		WitnessSites:           witnesses,
+		LegacyPossible:         legacy,
 	}, nil
+}
+
+// sidecarFenceTiming is the fence timing the group's sidecars run with:
+// the rendered lease timeout and peer check interval, clamped as the
+// sidecar clamps them, and one peer per other site.
+func sidecarFenceTiming(fg *v1beta1.MysqlFailoverGroup) sidecar.FenceTiming {
+	lease := defaultSidecarLeaseTimeout
+	if fg.Spec.Sidecar.LeaseTimeout != nil {
+		lease = fg.Spec.Sidecar.LeaseTimeout.Duration
+	}
+	interval := defaultSidecarPeerCheckInterval
+	if fg.Spec.Sidecar.PeerCheckInterval != nil {
+		interval = fg.Spec.Sidecar.PeerCheckInterval.Duration
+	}
+	peers := len(fg.Spec.Sites) - 1
+	if peers < 0 {
+		peers = 0
+	}
+	return sidecar.NewFenceTiming(lease, interval, peers)
 }
 
 func (r *MysqlFailoverGroupReconciler) cleanupLegacyConfigMap(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pitr pitrRenderInputs) error {
@@ -3057,19 +3399,76 @@ func taintNodeSelectorString(selector map[string]string) string {
 // "update standby → failover → update old active" sequence actually runs in
 // order; without the rollout wait, both sites' pods end up rolling in parallel
 // and the cluster briefly has no reachable MySQL.
+//
+// The wait is rolloutStartAllowance plus the grace period of the pod being
+// replaced, read from the live Deployment before the write: a rollout
+// includes the old pod's whole termination, up to its grace period, plus
+// the new pod's start. The update's primary watch still ends the wait when
+// the primary is lost.
 func (r *MysqlFailoverGroupReconciler) ReconcileSiteDeployment(ctx context.Context, fgName types.NamespacedName, siteName string) error {
-	if err := r.applySiteDeployment(ctx, fgName, siteName); err != nil {
-		return err
-	}
 	deployName := types.NamespacedName{Namespace: fgName.Namespace, Name: resourceName(fgName.Name, siteName)}
 	timeout := r.rolloutWaitTimeout
 	if timeout <= 0 {
-		timeout = 5 * time.Minute
+		outgoing, err := r.outgoingTerminationGracePeriod(ctx, deployName)
+		if err != nil {
+			return fmt.Errorf("read the grace period of site %s's running pods: %w", siteName, err)
+		}
+		timeout = rolloutWaitFor(outgoing)
+	}
+	if err := r.applySiteDeployment(ctx, fgName, siteName); err != nil {
+		return err
 	}
 	if err := r.waitForDeploymentRollout(ctx, deployName, timeout); err != nil {
 		return &RolloutIncompleteError{Site: siteName, Err: err}
 	}
 	return nil
+}
+
+const (
+	// rolloutStartAllowance is the part of a site's rollout wait that does
+	// not depend on the outgoing pod's grace period: scheduling, image
+	// pull, mysqld's start and the pod's readiness.
+	rolloutStartAllowance = 5 * time.Minute
+	// maxOutgoingGracePeriod caps the grace period the rollout wait
+	// allows for, so a huge value does not hold an update for days.
+	maxOutgoingGracePeriod = time.Hour
+	// kubernetesDefaultGracePeriod is what a pod template without
+	// terminationGracePeriodSeconds gets.
+	kubernetesDefaultGracePeriod = 30 * time.Second
+)
+
+// rolloutWaitFor is how long ReconcileSiteDeployment waits for a rollout
+// that replaces a pod with the outgoing grace period.
+func rolloutWaitFor(outgoing time.Duration) time.Duration {
+	return rolloutStartAllowance + min(max(outgoing, 0), maxOutgoingGracePeriod)
+}
+
+// outgoingTerminationGracePeriod is the grace period of the pods deployName
+// runs now, read uncached: 0 when the Deployment does not exist (nothing
+// terminates), Kubernetes' 30 seconds when its template sets none.
+func (r *MysqlFailoverGroupReconciler) outgoingTerminationGracePeriod(ctx context.Context, deployName types.NamespacedName) (time.Duration, error) {
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	var live appsv1.Deployment
+	if err := reader.Get(ctx, deployName, &live); err != nil {
+		if errors.IsNotFound(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	g := live.Spec.Template.Spec.TerminationGracePeriodSeconds
+	if g == nil {
+		return kubernetesDefaultGracePeriod, nil
+	}
+	if *g <= 0 {
+		return 0, nil
+	}
+	if *g >= int64(maxOutgoingGracePeriod/time.Second) {
+		return maxOutgoingGracePeriod, nil
+	}
+	return time.Duration(*g) * time.Second, nil
 }
 
 // applySiteDeployment renders and applies one site's ConfigMap and

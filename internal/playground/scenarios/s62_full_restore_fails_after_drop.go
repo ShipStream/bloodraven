@@ -10,7 +10,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
-	pgkube "github.com/shipstream/bloodraven/internal/playground/kube"
 	pgmysql "github.com/shipstream/bloodraven/internal/playground/mysql"
 	"github.com/shipstream/bloodraven/internal/playground/runner"
 )
@@ -40,7 +39,7 @@ const (
 // Job drops the schemas and then fails to load,
 // and requires: the restore Failed after the DROP step, the reclone queue is
 // Held, every peer's replication receiver is stopped (and stays stopped
-// across a two-minute window with the topology unfrozen), and every peer
+// across a two-minute window while the primary stays fenced), and every peer
 // still holds both marker rows.
 func scenario62FullRestoreFailsAfterDrop() runner.Scenario {
 	return runner.Scenario{
@@ -315,6 +314,9 @@ func s62VerifyPeersIntactAndHeld() runner.Step {
 			}
 			deadline := time.Now().Add(2 * time.Minute)
 			for {
+				if err := s62CheckPrimaryFence(ctx, env, active); err != nil {
+					return err
+				}
 				for _, peer := range peers {
 					if err := s62CheckPeer(ctx, env, peer); err != nil {
 						return err
@@ -333,6 +335,28 @@ func s62VerifyPeersIntactAndHeld() runner.Step {
 			return nil
 		},
 	}
+}
+
+func s62CheckPrimaryFence(ctx context.Context, env *runner.Env, active string) error {
+	mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+	if err != nil {
+		return err
+	}
+	if d := mfg.Status.RestoreDamage; d == nil || d.Site != active {
+		return fmt.Errorf("missing damage record for %s", active)
+	}
+	c, err := pgmysql.Open(ctx, env.Kube, env.Namespace, env.FG, active, env.Creds)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if offline, err := c.ScalarInt(ctx, "SELECT @@GLOBAL.offline_mode"); err != nil || offline != 1 {
+		return fmt.Errorf("%s offline_mode=%d, want ON: %v", active, offline, err)
+	}
+	if scheduler, err := c.ScalarString(ctx, "SELECT @@GLOBAL.event_scheduler"); err != nil || (scheduler != "OFF" && scheduler != "DISABLED") {
+		return fmt.Errorf("%s event_scheduler=%s, want OFF or DISABLED: %v", active, scheduler, err)
+	}
+	return nil
 }
 
 func s62CheckPeer(ctx context.Context, env *runner.Env, peer string) error {
@@ -362,6 +386,7 @@ func s62CheckPeer(ctx context.Context, env *runner.Env, peer string) error {
 
 func s62Cleanup(ctx context.Context, env *runner.Env) error {
 	var errs []error
+	keepBackup := false
 	if err := removeRestoreInPlaceSpec(ctx, env); err != nil {
 		errs = append(errs, fmt.Errorf("remove restoreInPlace spec: %w", err))
 	}
@@ -379,18 +404,17 @@ func s62Cleanup(ctx context.Context, env *runner.Env) error {
 		if serr := clearRetainedInPlaceRestoreJobs(ctx, env, "s62-cleanup-restore-job", sites...); serr != nil {
 			errs = append(errs, serr)
 		}
-		// The primary is damaged and the peers are held; the next run-all
-		// scenario starts from a reset (ResetBeforeRunAll). Release the hold
-		// so a single run leaves a replicating group behind.
-		if mfg.Status.RestoreReclones != nil {
-			if perr := env.Kube.PatchMFGStatusNamed(ctx, env.Namespace, env.FG,
-				[]pgkube.JSONPatchOp{{Op: "remove", Path: "/status/restoreReclones"}}); perr != nil {
-				errs = append(errs, fmt.Errorf("remove status.restoreReclones: %w", perr))
+		if mfg.Status.RestoreDamage != nil && ctxFetch(env, "s62Confirm") != "" {
+			if err := s62RepairPrimary(ctx, env); err != nil {
+				errs = append(errs, fmt.Errorf("repair the damaged playground group: %w", err))
+				keepBackup = true
 			}
 		}
 	}
-	if err := deleteBackupCRs(ctx, env, ctxFetch(env, "backupName"), ""); err != nil {
-		errs = append(errs, err)
+	if !keepBackup {
+		if err := deleteBackupCRs(ctx, env, ctxFetch(env, "backupName"), ""); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if err := restoreOriginalBackupSpec(ctx, env); err != nil {
 		errs = append(errs, err)
@@ -399,4 +423,37 @@ func s62Cleanup(ctx context.Context, env *runner.Env) error {
 		return fmt.Errorf("s62 cleanup: %w", errors.Join(errs...))
 	}
 	return nil
+}
+
+func s62RepairPrimary(ctx context.Context, env *runner.Env) error {
+	if err := env.Chaos.ScaleRustFSToOne(ctx); err != nil {
+		return err
+	}
+	confirm := newConfirmToken(time.Now(), 6*time.Minute)
+	if _, err := patchRestoreInPlace(ctx, env, v1beta1.RestoreInPlaceSpec{
+		Confirm: confirm,
+		Source:  v1beta1.RestoreSource{BackupRef: &v1beta1.LocalMysqlBackupRef{Name: ctxFetch(env, "backupName")}},
+	}); err != nil {
+		return err
+	}
+	if _, err := env.Wait.UntilCR(ctx, env.Namespace, "repair restore succeeded", func(mfg *v1beta1.MysqlFailoverGroup) (bool, string, error) {
+		run := mfg.Status.RestoreInPlace
+		if run == nil || (run.RunConfirm != confirm && run.ConfirmTokenUsed != confirm) {
+			return false, "waiting for the repair request to be observed", nil
+		}
+		if run.Phase == v1beta1.RestoreInPlaceFailed {
+			return false, run.Message, fmt.Errorf("repair failed: %s", run.Message)
+		}
+		return run.Phase == v1beta1.RestoreInPlaceSucceeded, run.Message, nil
+	}); err != nil {
+		return err
+	}
+	if err := removeRestoreInPlaceSpec(ctx, env); err != nil {
+		return err
+	}
+	_, err := env.Wait.UntilCR(ctx, env.Namespace, "damaged primary repaired and peers recloned", func(mfg *v1beta1.MysqlFailoverGroup) (bool, string, error) {
+		return mfg.Status.RestoreDamage == nil && mfg.Status.RestoreOfflineFence == nil && mfg.Status.RestoreReclones == nil,
+			"waiting for fence release and peer reclones", nil
+	})
+	return err
 }

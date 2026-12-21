@@ -11,6 +11,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1beta1 "github.com/shipstream/bloodraven/api/v1beta1"
 	"github.com/shipstream/bloodraven/internal/clock"
@@ -967,23 +968,43 @@ func TestFailoverSequence_ForeignHigherNumber(t *testing.T) {
 func TestFailoverSequence_DragonflyUpgradeSupersede(t *testing.T) {
 	start := time.Now().Add(-time.Minute).Truncate(time.Second)
 	seq := func(n int64) *int64 { return &n }
+	// baseline: the record the run started with is the one in status
+	// (same), another one with the same number (other), or not recorded
+	// (a run from before failoverBaseline).
+	const (
+		noBaseline = iota
+		sameBaseline
+		otherBaseline
+	)
 	for _, tc := range []struct {
 		name       string
 		startSeq   *int64
 		failedAt   time.Time
 		recSeq     int64
+		baseline   int
 		superseded bool
 	}{
-		{"numbered above the start, stamped before it (slow clock)", seq(4), start.Add(-time.Minute), 5, true},
-		{"numbered at the start, stamped after it (fast clock)", seq(4), start.Add(time.Minute), 4, false},
-		{"no sequence at the start: by time, after", nil, start.Add(10 * time.Second), 5, true},
-		{"no sequence at the start: by time, before", nil, start.Add(-time.Minute), 5, false},
-		{"an unnumbered record: by time", seq(4), start.Add(-time.Minute), 0, false},
+		{"numbered above the start, stamped before it (slow clock)", seq(4), start.Add(-time.Minute), 5, sameBaseline, true},
+		{"numbered at the start, the record the run started with, stamped after it (fast clock)", seq(4), start.Add(time.Minute), 4, sameBaseline, false},
+		{"numbered at the start, no baseline, stamped after it: by time", seq(4), start.Add(time.Minute), 4, noBaseline, true},
+		{"numbered at the start, no baseline, stamped before it: by time", seq(4), start.Add(-time.Minute), 4, noBaseline, false},
+		{"numbered below the start", seq(4), start.Add(time.Minute), 3, otherBaseline, false},
+		{"no sequence at the start: by time, after", nil, start.Add(10 * time.Second), 5, noBaseline, true},
+		{"no sequence at the start: by time, before", nil, start.Add(-time.Minute), 5, noBaseline, false},
+		{"an unnumbered record: by time", seq(4), start.Add(-time.Minute), 0, sameBaseline, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fg := upgradeDuringEmergency(v1beta1.DragonflyUpgradePhaseSavingSnapshot, start, tc.failedAt)
 			fg.Status.SetLastFailoverSequence(tc.recSeq)
 			fg.Status.Dragonfly.Upgrade.FailoverSequence = tc.startSeq
+			switch tc.baseline {
+			case sameBaseline:
+				at := metav1.NewTime(tc.failedAt)
+				fg.Status.Dragonfly.Upgrade.FailoverBaseline = &v1beta1.FailoverRecordRef{Time: &at, Target: "dc2", Sequence: tc.recSeq}
+			case otherBaseline:
+				at := metav1.NewTime(start.Add(-time.Hour))
+				fg.Status.Dragonfly.Upgrade.FailoverBaseline = &v1beta1.FailoverRecordRef{Time: &at, Target: "dc1", Sequence: 4}
+			}
 			r, c := newReconciler(fg)
 			r.Runner = &TopologyManagerRunner{logger: testLogger(), managers: make(map[types.NamespacedName]*managedTopology)}
 			r.dragonflyConnector = func(context.Context, string, string) (DragonflyConnection, error) { return &fakeDragonflyConn{}, nil }
@@ -1006,4 +1027,461 @@ func TestFailoverSequence_DragonflyUpgradeSupersede(t *testing.T) {
 			t.Fatalf("floor = %d from a finished run", floor)
 		}
 	})
+}
+
+// TestFailoverSequence_EqualNumberConflict: two operator processes that
+// each missed the other's record give two promotions the same number. The
+// copies then order them by their stamps, that is by two clocks: a lost
+// leader whose clock runs fast and whose write lands late takes both
+// copies back from the leader's newer promotion. The leader settles it by
+// renumbering its own record above, so every reader and the next restart
+// agree on it whatever the stamps say.
+func TestFailoverSequence_EqualNumberConflict(t *testing.T) {
+	base := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	s := newSequenceTestCluster(t, newTestFG())
+
+	// Leader A (clock three minutes fast) fails over to dc2 and loses its
+	// lease before either write lands: B never sees the record.
+	lost := FailoverRecord{LastFailover: base.Add(3 * time.Minute), LastFailoverTarget: "dc2", PromotionGtidExecuted: opsUUIDA + ":1-10", Sequence: 1}
+	lostWriter := NewAnnotationFailoverStateRecorderWithClock(s.c, s.c, s.nn, clock.NewFakeClock(base.Add(3*time.Minute)))
+
+	// Leader B restores nothing and hands back to dc1: also number 1.
+	b := s.lead(base.Add(time.Minute))
+	bRunner := s.runner
+	b.recordPromotion(ctx, b.clock.Now(), "dc1", opsUUIDA+":1-20", "dc2")
+	s.persist(b)
+	if st, oob := s.copies(); st.Sequence != 1 || st.LastFailoverTarget != "dc1" || oob != st {
+		t.Fatalf("after B: status %+v, annotations %+v", st, oob)
+	}
+
+	// A's write lands late. Same number, later stamp: it wins the copy.
+	if err := lostWriter.RecordFailoverState(ctx, lost); err != nil {
+		t.Fatal(err)
+	}
+	if _, oob := s.copies(); oob.LastFailoverTarget != "dc2" {
+		t.Fatalf("setup: the late write did not take the annotation copy: %+v", oob)
+	}
+	// B's own retry cannot win it back: its record is the older by stamp.
+	b.flushFailoverState(ctx, true)
+	if _, oob := s.copies(); oob.LastFailoverTarget != "dc2" {
+		t.Fatalf("setup: B's flush overwrote a record the order puts above its own: %+v", oob)
+	}
+
+	// The leader's next poll finds it, with no status change to prompt it
+	// and from an uncached read, and renumbers its record above.
+	reads := 0
+	b.readDurableGroup = func(context.Context) (*v1beta1.MysqlFailoverGroup, error) {
+		reads++
+		return s.group(), nil
+	}
+	if !b.checkForeignFailover(ctx, false) {
+		t.Fatal("the leader did not settle an equal-number conflict the copies order against it")
+	}
+	if b.checkForeignFailover(ctx, false); reads != 1 {
+		t.Fatalf("%d reads: the poll's check is not paced", reads)
+	}
+	b.flushFailoverState(ctx, true)
+	s.runner = bRunner
+	s.persist(b)
+	want := FailoverRecord{LastFailover: base.Add(time.Minute), LastFailoverTarget: "dc1", PromotionGtidExecuted: opsUUIDA + ":1-20", Sequence: 2}
+	if st, oob := s.copies(); st != want || oob != want {
+		t.Fatalf("after the renumbering: status %+v, annotations %+v; want %+v in both", st, oob, want)
+	}
+	if b.renumberAboveForeignFailover(s.group()) {
+		t.Fatal("renumbered again with nothing left to settle")
+	}
+	// A's write arriving once more loses to the higher number, and a
+	// restart restores the leader's record.
+	if err := lostWriter.RecordFailoverState(ctx, lost); err != nil {
+		t.Fatal(err)
+	}
+	c := s.lead(base.Add(2 * time.Minute))
+	if got, _ := c.FailoverRecordForSim(); got.LastFailoverTarget != "dc1" || got.Sequence != 2 {
+		t.Fatalf("the next leader restored %+v, want dc1 #2", got)
+	}
+}
+
+// TestFailoverSequence_ConflictNotRenumbered: what the leader leaves alone.
+// A durable record without a number (a number cannot outrank it), an older
+// durable record, its own record, a record the manager only restored, and
+// the one tie of its own making: a planned failover that names a target it
+// could not confirm beside the record's time and number. And what it does
+// not leave alone: another event with the same number, stamped later or in
+// the very same second.
+func TestFailoverSequence_ConflictNotRenumbered(t *testing.T) {
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	durable := func(rec FailoverRecord) *v1beta1.MysqlFailoverGroup {
+		fg := newTestFG()
+		ann, err := FailoverRecordAnnotations(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fg.Annotations = ann
+		return fg
+	}
+	local := func() *TopologyManager {
+		tm, _, _ := newTestTopologyManager(&mockMySQL{}, &mockMySQL{readOnly: true})
+		tm.clock = clock.NewFakeClock(now.Add(time.Minute))
+		tm.SetLastFailoverSequence(0, 4)
+		tm.recordFailover(context.Background(), now, "dc2", "")
+		if got, _ := tm.FailoverRecordForSim(); got.Sequence != 5 {
+			t.Fatalf("setup: record %+v", got)
+		}
+		return tm
+	}
+	for _, tc := range []struct {
+		name string
+		rec  FailoverRecord
+	}{
+		{"unnumbered and stamped later", FailoverRecord{LastFailover: now.Add(30 * time.Second), LastFailoverTarget: "dc1"}},
+		{"numbered below", FailoverRecord{LastFailover: now.Add(30 * time.Second), LastFailoverTarget: "dc1", Sequence: 4}},
+		{"the same event", FailoverRecord{LastFailover: now, LastFailoverTarget: "dc2", Sequence: 5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := local()
+			if tm.renumberAboveForeignFailover(durable(tc.rec)) {
+				t.Fatal("renumbered")
+			}
+			if got, _ := tm.FailoverRecordForSim(); got.Sequence != 5 {
+				t.Fatalf("record = %+v, want #5", got)
+			}
+		})
+	}
+	t.Run("same number, later stamp: renumbered", func(t *testing.T) {
+		tm := local()
+		if !tm.renumberAboveForeignFailover(durable(FailoverRecord{LastFailover: now.Add(30 * time.Second), LastFailoverTarget: "dc1", Sequence: 5})) {
+			t.Fatal("not renumbered")
+		}
+		if got, _ := tm.FailoverRecordForSim(); got.Sequence != 6 || got.LastFailoverTarget != "dc2" {
+			t.Fatalf("record = %+v, want dc2 #6", got)
+		}
+	})
+	// Review P1 "equal MySQL sequence collisions": the same number in the
+	// same second for another target is a tie no reader breaks the same
+	// way (a reader takes the status copy, the annotation writer whichever
+	// wrote last). Only a higher number settles it, whichever copy the
+	// other process's write reached.
+	for _, copyName := range []string{"annotations", "status"} {
+		t.Run("same number, same second, other target, in the "+copyName+": renumbered", func(t *testing.T) {
+			tm := local()
+			other := FailoverRecord{LastFailover: now, LastFailoverTarget: "dc1", Sequence: 5}
+			mine := FailoverRecord{LastFailover: now, LastFailoverTarget: "dc2", Sequence: 5}
+			var fg *v1beta1.MysqlFailoverGroup
+			at := metav1.NewTime(now)
+			if copyName == "annotations" {
+				// Status holds the manager's record, so the record the two
+				// copies select together is still the manager's.
+				fg = durable(other)
+				fg.Status.SetLastFailover(&at, mine.LastFailoverTarget, "")
+				fg.Status.SetLastFailoverSequence(5)
+				if eff, _, _ := EffectiveFailoverRecord(fg, now); !eff.sameEvent(mine) {
+					t.Fatalf("setup: effective record %+v", eff)
+				}
+			} else {
+				fg = durable(mine)
+				fg.Status.SetLastFailover(&at, other.LastFailoverTarget, "")
+				fg.Status.SetLastFailoverSequence(5)
+			}
+			if !tm.renumberAboveForeignFailover(fg) {
+				t.Fatal("a same-second collision of equal numbers was left to the tie rules")
+			}
+			if got, _ := tm.FailoverRecordForSim(); got.Sequence != 6 || got.LastFailoverTarget != "dc2" {
+				t.Fatalf("record = %+v, want dc2 #6", got)
+			}
+		})
+	}
+	t.Run("a target named without a promotion is the manager's own tie", func(t *testing.T) {
+		tm := local()
+		tm.namePlannedTargetUnconfirmed("dc1")
+		// The copies still hold the record with its previous target.
+		if tm.renumberAboveForeignFailover(durable(FailoverRecord{LastFailover: now, LastFailoverTarget: "dc2", Sequence: 5})) {
+			t.Fatal("a name-only target was renumbered as if the durable record were another process's")
+		}
+		// A promotion recorded afterwards is an ordinary record again.
+		tm.recordPromotion(context.Background(), now.Add(time.Minute), "dc2", "", "")
+		if tm.lastFailoverNameOnly {
+			t.Fatal("the name-only mark outlived the record it was set for")
+		}
+	})
+	t.Run("a restored record is left alone", func(t *testing.T) {
+		tm, _, _ := newTestTopologyManager(&mockMySQL{}, &mockMySQL{readOnly: true})
+		tm.clock = clock.NewFakeClock(now.Add(time.Minute))
+		tm.SetLastFailover(now)
+		tm.SetLastFailoverTarget("dc2")
+		tm.SetLastFailoverSequence(5, 5)
+		if tm.renumberAboveForeignFailover(durable(FailoverRecord{LastFailover: now.Add(30 * time.Second), LastFailoverTarget: "dc1", Sequence: 5})) {
+			t.Fatal("a restored record was renumbered over a record that may be newer")
+		}
+	})
+}
+
+// TestDragonflyPromotionSequence: every Dragonfly promotion record takes
+// the stored number plus one in a conditioned write, so two records never
+// share a number, and "recorded after" is decided without the clocks of
+// the processes that stamped them.
+func TestDragonflyPromotionSequence(t *testing.T) {
+	ctx := context.Background()
+	fg := newTestFG()
+	c := fake.NewClientBuilder().WithScheme(testScheme()).WithStatusSubresource(&v1beta1.MysqlFailoverGroup{}).WithObjects(fg).Build()
+	nn := types.NamespacedName{Namespace: fg.Namespace, Name: fg.Name}
+	t0 := metav1.NewTime(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+
+	first, err := stampDragonflyPromotionStatus(ctx, c, c, nn, "dc2", t0, true)
+	if err != nil || first.Sequence != 1 {
+		t.Fatalf("first stamp = %+v, %v", first, err)
+	}
+	// A second process stamps with a clock that runs behind: the earlier
+	// stamp, the higher number.
+	behind := metav1.NewTime(t0.Add(-2 * time.Minute))
+	second, err := stampDragonflyPromotionStatus(ctx, c, c, nn, "dc1", behind, false)
+	if err != nil || second.Sequence != 2 {
+		t.Fatalf("second stamp = %+v, %v", second, err)
+	}
+	df := getFGByKey(t, c, nn).Status.Dragonfly
+	if df.LastPromotionSequence != 2 || df.LastPromotionTarget != "dc1" || df.ActiveSite != "dc2" {
+		t.Fatalf("status.dragonfly = %+v", df)
+	}
+	if !dragonflyPromotedSince(df, &first, t0.Time) {
+		t.Fatal("a record numbered above the baseline, stamped before it, was not counted as later")
+	}
+	if dragonflyPromotedSince(df, &second, time.Time{}) {
+		t.Fatal("the baseline's own record counted as later")
+	}
+
+	// A write that loses the race is retried on the stored number.
+	raced := false
+	racing := interceptor.NewClient(c, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, cl client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if !raced {
+				raced = true
+				if _, err := stampDragonflyPromotionStatus(ctx, c, c, nn, "dc2", t0, true); err != nil {
+					return err
+				}
+			}
+			return cl.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	fourth, err := stampDragonflyPromotionStatus(ctx, racing, racing, nn, "dc1", t0, true)
+	if err != nil || fourth.Sequence != 4 {
+		t.Fatalf("a stamp that raced another = %+v, %v; want number 4 after a retry", fourth, err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		cur   v1beta1.DragonflyPromotionRef
+		base  *v1beta1.DragonflyPromotionRef
+		since time.Time
+		want  bool
+	}{
+		{"no baseline: stamped after", v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2"}, nil, t0.Add(-time.Second), true},
+		{"no baseline: stamped before", v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2"}, nil, t0.Add(time.Minute), false},
+		{"unnumbered both: same record", v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2"},
+			&v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2"}, time.Time{}, false},
+		{"unnumbered both: another stamp", v1beta1.DragonflyPromotionRef{Time: &behind, Target: "dc2"},
+			&v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2"}, time.Time{}, true},
+		{"baseline of no record", v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2", Sequence: 1}, &v1beta1.DragonflyPromotionRef{}, time.Time{}, true},
+		{"numbered after an unnumbered baseline", v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2", Sequence: 1},
+			&v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2"}, time.Time{}, true},
+		{"number dropped by an older operator, same record", v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2"},
+			&v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2", Sequence: 7}, time.Time{}, false},
+		{"older operator stamped over a numbered baseline", v1beta1.DragonflyPromotionRef{Time: &behind, Target: "dc1"},
+			&v1beta1.DragonflyPromotionRef{Time: &t0, Target: "dc2", Sequence: 7}, time.Time{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &v1beta1.DragonflyStatus{LastPromotionTime: tc.cur.Time, LastPromotionTarget: tc.cur.Target, LastPromotionSequence: tc.cur.Sequence}
+			if got := dragonflyPromotedSince(st, tc.base, tc.since); got != tc.want {
+				t.Fatalf("dragonflyPromotedSince = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSupersededPromotionRequest_Skew: a queued Dragonfly follow-up is
+// ordered against the group's records by their numbers. A record another
+// process stamped with a fast clock no longer drops the request for the
+// leader's later failover, and one stamped with a slow clock no longer
+// lets a stale request through.
+func TestSupersededPromotionRequest_Skew(t *testing.T) {
+	issued := time.Now().Truncate(time.Second)
+	mt := func(d time.Duration) *metav1.Time { m := metav1.NewTime(issued.Add(d)); return &m }
+	group := func(target string, at *metav1.Time, seq int64) *v1beta1.MysqlFailoverGroup {
+		fg := newTestFG()
+		fg.Status.SetLastFailover(at, target, "")
+		fg.Status.SetLastFailoverSequence(seq)
+		return fg
+	}
+	req := func(seq int64, base *v1beta1.DragonflyPromotionRef) *dragonflyPromotionRequest {
+		return &dragonflyPromotionRequest{target: "dc2", oldSource: "dc1", issued: issued, failoverSequence: seq, promotionBaseline: base}
+	}
+	for _, tc := range []struct {
+		name string
+		fg   *v1beta1.MysqlFailoverGroup
+		req  *dragonflyPromotionRequest
+		want bool
+	}{
+		{"an earlier failover elsewhere, stamped later by a fast clock", group("dc1", mt(3*time.Minute), 4), req(5, nil), false},
+		{"a later failover elsewhere, stamped earlier by a slow clock", group("dc1", mt(-3*time.Minute), 6), req(5, nil), true},
+		{"the request's own record", group("dc2", mt(0), 5), req(5, nil), false},
+		{"unnumbered record: by time, after", group("dc1", mt(time.Second), 0), req(5, nil), true},
+		{"unnumbered record: by time, before", group("dc1", mt(-time.Minute), 0), req(5, nil), false},
+		{"unnumbered request: by time, after", group("dc1", mt(time.Second), 6), req(0, nil), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := supersededPromotionRequest(tc.fg, tc.req) != ""; got != tc.want {
+				t.Fatalf("superseded = %t (%q), want %t", got, supersededPromotionRequest(tc.fg, tc.req), tc.want)
+			}
+		})
+	}
+
+	t.Run("a later failover only in the annotations", func(t *testing.T) {
+		fg := group("dc2", mt(0), 5)
+		ann, err := FailoverRecordAnnotations(FailoverRecord{LastFailover: issued.Add(-time.Minute), LastFailoverTarget: "dc1", Sequence: 6})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fg.Annotations = ann
+		if supersededPromotionRequest(fg, req(5, nil)) == "" {
+			t.Fatal("a later failover whose status write has not landed did not supersede the request")
+		}
+	})
+
+	planned := func(claimedAt *metav1.Time, baseline int64) *v1beta1.MysqlFailoverGroup {
+		fg := group("dc2", mt(0), 5)
+		fg.Status.PlannedFailover = &v1beta1.PlannedFailoverStatus{RunID: "run-1", TargetSite: "dc1", ClaimTime: claimedAt}
+		if baseline >= 0 {
+			fg.Status.PlannedFailover.ClaimBaseline = &v1beta1.FailoverRecordRef{Sequence: baseline}
+		}
+		return fg
+	}
+	for _, tc := range []struct {
+		name string
+		fg   *v1beta1.MysqlFailoverGroup
+		want bool
+	}{
+		{"a run claimed before the request, stamped later by a fast clock", planned(mt(3*time.Minute), 4), false},
+		{"a run claimed with the request's record in force, stamped earlier", planned(mt(-3*time.Minute), 5), true},
+		{"a run without a numbered baseline: by time, after", planned(mt(time.Second), -1), true},
+		{"a run without a numbered baseline: by time, before", planned(mt(-time.Minute), -1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := supersededPromotionRequest(tc.fg, req(5, nil)) != ""; got != tc.want {
+				t.Fatalf("superseded = %t, want %t", got, tc.want)
+			}
+		})
+	}
+
+	dragonfly := func(at *metav1.Time, seq int64) *v1beta1.MysqlFailoverGroup {
+		fg := group("dc1", mt(-time.Hour), 3)
+		fg.Status.ActiveSite = "dc1"
+		fg.Status.Dragonfly = &v1beta1.DragonflyStatus{ActiveSite: "dc1", LastPromotionTarget: "dc1", LastPromotionTime: at, LastPromotionSequence: seq}
+		return fg
+	}
+	seen := &v1beta1.DragonflyPromotionRef{Sequence: 8, Time: mt(3 * time.Minute), Target: "dc1"}
+	for _, tc := range []struct {
+		name string
+		fg   *v1beta1.MysqlFailoverGroup
+		base *v1beta1.DragonflyPromotionRef
+		want bool
+	}{
+		{"the promotion the request was made against, stamped by a fast clock", dragonfly(mt(3*time.Minute), 8), seen, false},
+		{"a promotion recorded since, stamped by a slow clock", dragonfly(mt(-3*time.Minute), 9), seen, true},
+		{"no baseline: by time, after", dragonfly(mt(time.Second), 9), nil, true},
+		{"no baseline: by time, before", dragonfly(mt(-time.Minute), 9), nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := supersededPromotionRequest(tc.fg, req(5, tc.base)) != ""; got != tc.want {
+				t.Fatalf("superseded = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDragonflySupersession_Baselines: a snapshot upgrade and a planned
+// takeover each record the Dragonfly promotion record they started from,
+// and are superseded by any other record that moved the master, whatever
+// the stamps of the record and of their own start say. A run or a takeover
+// an older operator recorded keeps the time rule.
+func TestDragonflySupersession_Baselines(t *testing.T) {
+	start := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	mt := func(d time.Duration) *metav1.Time { m := metav1.NewTime(start.Add(d)); return &m }
+	for _, tc := range []struct {
+		name string
+		base *v1beta1.DragonflyPromotionRef
+		at   *metav1.Time
+		seq  int64
+		want bool
+	}{
+		{"another record, stamped before the start (slow clock)", &v1beta1.DragonflyPromotionRef{Sequence: 3, Time: mt(-time.Hour), Target: "dc1"}, mt(-time.Minute), 4, true},
+		{"the baseline's record, stamped after the start (fast clock)", &v1beta1.DragonflyPromotionRef{Sequence: 4, Time: mt(time.Minute), Target: "dc2"}, mt(time.Minute), 4, false},
+		{"no baseline: by time, after", nil, mt(time.Second), 4, true},
+		{"no baseline: by time, before", nil, mt(-time.Minute), 4, false},
+	} {
+		t.Run("upgrade/"+tc.name, func(t *testing.T) {
+			fg := newTestFG()
+			fg.Status.Dragonfly = &v1beta1.DragonflyStatus{ActiveSite: "dc2", LastPromotionTarget: "dc2", LastPromotionTime: tc.at, LastPromotionSequence: tc.seq}
+			cur := &v1beta1.DragonflyUpgradeStatus{ActiveSite: "dc1", StartTime: mt(0), PromotionBaseline: tc.base}
+			if got := dragonflyUpgradeSuperseded(fg, cur) != ""; got != tc.want {
+				t.Fatalf("superseded = %t, want %t", got, tc.want)
+			}
+		})
+		t.Run("takeover/"+tc.name, func(t *testing.T) {
+			fg := newTestFG()
+			fg.Status.Dragonfly = &v1beta1.DragonflyStatus{ActiveSite: "dc2", LastPromotionTarget: "dc2", LastPromotionTime: tc.at, LastPromotionSequence: tc.seq}
+			fg.Status.PlannedFailover = &v1beta1.PlannedFailoverStatus{RunID: "run-1", SourceSite: "dc2", TargetSite: "dc1",
+				Phase: v1beta1.PlannedFailoverPhasePromoting,
+				Dragonfly: &v1beta1.PlannedFailoverDragonflyStatus{Takeover: &v1beta1.DragonflyTakeoverRecord{
+					State: v1beta1.DragonflyTakeoverSucceeded, IntentTime: *mt(-time.Second), CompletionTime: mt(0), PromotionBaseline: tc.base}}}
+			if got := plannedTakeoverMasterSite(fg) == ""; got != tc.want {
+				t.Fatalf("takeover superseded = %t, want %t", got, tc.want)
+			}
+		})
+	}
+	// The run's own stamp, to its own target, never supersedes it.
+	fg := newTestFG()
+	fg.Status.Dragonfly = &v1beta1.DragonflyStatus{ActiveSite: "dc1", LastPromotionTarget: "dc1", LastPromotionTime: mt(time.Second), LastPromotionSequence: 9}
+	fg.Status.PlannedFailover = &v1beta1.PlannedFailoverStatus{RunID: "run-1", SourceSite: "dc2", TargetSite: "dc1",
+		Phase: v1beta1.PlannedFailoverPhasePromoting,
+		Dragonfly: &v1beta1.PlannedFailoverDragonflyStatus{Takeover: &v1beta1.DragonflyTakeoverRecord{
+			State: v1beta1.DragonflyTakeoverSucceeded, IntentTime: *mt(-time.Second), CompletionTime: mt(0),
+			PromotionBaseline: &v1beta1.DragonflyPromotionRef{Sequence: 8, Time: mt(-time.Hour), Target: "dc2"}}}}
+	if plannedTakeoverMasterSite(fg) != "dc1" {
+		t.Fatal("the run's own promotion record superseded its takeover")
+	}
+}
+
+// TestFailoverSequence_SameSitePromotion: a promotion that lands on the
+// site the previous one named (a re-assert after a write pause, a planned
+// failover back within one leader change) is a record of its own: it
+// takes the next number, and both copies and the next restart take its
+// watermark, also when the leader that records it stamps it before the
+// previous one. status.topologyGeneration cannot order these two records
+// (it may not move at all), and by time alone the copies would have kept
+// the first record with its older, weaker watermark.
+func TestFailoverSequence_SameSitePromotion(t *testing.T) {
+	base := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	s := newSequenceTestCluster(t, newTestFG())
+
+	a := s.lead(base.Add(3 * time.Minute)) // clock three minutes fast
+	a.recordFailover(ctx, a.clock.Now(), "dc2", opsUUIDA+":1-10")
+	s.persist(a)
+	generation := s.group().Status.TopologyGeneration
+
+	b := s.lead(base.Add(time.Minute))
+	stamp := b.clock.Now()
+	b.recordFailover(ctx, stamp, "dc2", opsUUIDA+":1-10,"+opsUUIDB+":1-5")
+	s.persist(b)
+	want := FailoverRecord{LastFailover: stamp.UTC().Truncate(time.Second), LastFailoverTarget: "dc2",
+		PromotionGtidExecuted: opsUUIDA + ":1-10," + opsUUIDB + ":1-5", Sequence: 2}
+	if st, oob := s.copies(); st != want || oob != want {
+		t.Fatalf("after the same-site promotion: status %+v, annotations %+v; want %+v in both", st, oob, want)
+	}
+	if got := s.group().Status.TopologyGeneration; got < generation {
+		t.Fatalf("topologyGeneration went from %d to %d", generation, got)
+	}
+	c := s.lead(base.Add(2 * time.Minute))
+	if got, _ := c.FailoverRecordForSim(); got.Sequence != 2 || c.promotionGtidExecuted != want.PromotionGtidExecuted {
+		t.Fatalf("restart restored #%d with watermark %q, want #2 with the second promotion's", got.Sequence, c.promotionGtidExecuted)
+	}
 }

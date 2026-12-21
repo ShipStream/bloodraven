@@ -452,6 +452,7 @@ type encNativeServer struct {
 	dataDir    string
 	keyringDir string
 	live       *LiveMysql
+	dsn        string
 }
 
 // startEncNativeServer runs mysql:9.7 as the test's own user, so the binlog
@@ -518,7 +519,8 @@ func startEncNativeServer(t *testing.T, docker string, binlogEncryption bool) *e
 			continue
 		}
 		addr := strings.TrimSpace(strings.SplitN(string(port), "\n", 2)[0])
-		live, err := NewLiveMysqlFromDSN(fmt.Sprintf("root:%s@tcp(%s)/", encNativeRootPassword, addr))
+		srv.dsn = fmt.Sprintf("root:%s@tcp(%s)/", encNativeRootPassword, addr)
+		live, err := NewLiveMysqlFromDSN(srv.dsn)
 		if err != nil {
 			t.Fatal(err)
 		}

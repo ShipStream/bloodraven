@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -96,19 +97,52 @@ func waitSiteWritable(ctx context.Context, env *runner.Env, site string, timeout
 // --- SOURCE_DELAY helpers (scenario 35) ------------------------------------
 
 // setSourceDelay applies CHANGE REPLICATION SOURCE TO SOURCE_DELAY=<seconds>
-// on a replica while keeping both IO and SQL threads running, so the
+// on a replica and leaves both IO and SQL threads running, so the
 // operator's replicaStatusHealthy check stays true (STOP REPLICA SQL_THREAD
-// would trip auto-recovery). Idempotent.
+// held for longer would trip auto-recovery). Idempotent.
+//
+// SOURCE_DELAY can only change with the SQL thread stopped, and the
+// operator restarts a direct replica it finds stopped (source convergence's
+// restartDirectReplica, product behaviour since July 2026). A topology poll
+// that lands between STOP REPLICA and the CHANGE starts the threads again,
+// and the CHANGE fails with ERROR 3085 (CI run 49599352337, scenario 63).
+// That is the operator doing its job, so the stop and the change are
+// retried as a unit; any other error, or a 3085 that persists, fails.
 func setSourceDelay(ctx context.Context, c *pgmysql.SiteClient, seconds int) error {
-	stmts := []string{
-		"STOP REPLICA",
-		fmt.Sprintf("CHANGE REPLICATION SOURCE TO SOURCE_DELAY = %d", seconds),
-		"START REPLICA",
-	}
-	for _, stmt := range stmts {
-		if _, err := c.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("apply source_delay stmt %q: %w", stmt, err)
+	return applySourceDelay(ctx, c.Exec, seconds)
+}
+
+// sourceDelayAttempts bounds the stop-and-change retries: a poll lands in
+// the window at most once per poll interval, so a few attempts are enough,
+// and a 3085 that keeps coming back is something else.
+const sourceDelayAttempts = 5
+
+// mysqlErrReplicaSQLThreadRunning is ER_REPLICA_SQL_THREAD_MUST_STOP.
+const mysqlErrReplicaSQLThreadRunning = 3085
+
+type sqlExecFunc func(ctx context.Context, query string, args ...any) (int64, error)
+
+func applySourceDelay(ctx context.Context, exec sqlExecFunc, seconds int) error {
+	change := fmt.Sprintf("CHANGE REPLICATION SOURCE TO SOURCE_DELAY = %d", seconds)
+	var err error
+	for attempt := 1; attempt <= sourceDelayAttempts; attempt++ {
+		if _, err = exec(ctx, "STOP REPLICA"); err != nil {
+			return fmt.Errorf("apply source_delay stmt %q: %w", "STOP REPLICA", err)
 		}
+		_, err = exec(ctx, change)
+		if err == nil {
+			break
+		}
+		var myErr *mysqldriver.MySQLError
+		if !errors.As(err, &myErr) || myErr.Number != mysqlErrReplicaSQLThreadRunning {
+			return fmt.Errorf("apply source_delay stmt %q: %w", change, err)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("apply source_delay stmt %q: replication kept restarting after %d attempts: %w", change, sourceDelayAttempts, err)
+	}
+	if _, err := exec(ctx, "START REPLICA"); err != nil {
+		return fmt.Errorf("apply source_delay stmt %q: %w", "START REPLICA", err)
 	}
 	return nil
 }

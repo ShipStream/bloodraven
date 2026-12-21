@@ -510,3 +510,14 @@ func TestRunnerEmitsCatchUpRefusalEventOncePerRefusal(t *testing.T) {
 		t.Fatalf("events after the next refusal = %q, want one more", events)
 	}
 }
+
+// The pinned sessions the failover opens reach the wrappers' overrides, as
+// the pooled calls do: a test wrapper models the server, and the pinned
+// session must reach the same model.
+func (d *diesAfterFence) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(d), nil
+}
+
+func (f failingFence) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(f), nil
+}

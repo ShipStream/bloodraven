@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -689,6 +690,201 @@ func TestReconcile_TerminationGracePeriod(t *testing.T) {
 		t.Errorf("expected PreStop command to set super_read_only, got: %s", cmd)
 	}
 }
+
+// reconciledDC1Deployment reconciles fg and returns dc1's Deployment.
+func reconciledDC1Deployment(t *testing.T, fg *v1beta1.MysqlFailoverGroup) appsv1.Deployment {
+	t.Helper()
+	r, c := newReconciler(fg)
+	nn := types.NamespacedName{Name: fg.Name, Namespace: fg.Namespace}
+	for range 2 {
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn}); err != nil {
+			t.Fatalf("reconcile failed: %v", err)
+		}
+	}
+	var deploy appsv1.Deployment
+	if err := c.Get(context.Background(), types.NamespacedName{Name: "mysql-lion-dc1", Namespace: "shared-lion"}, &deploy); err != nil {
+		t.Fatalf("deployment not found: %v", err)
+	}
+	return deploy
+}
+
+// A group whose spec has no grace period (only an object that bypassed
+// the API server's defaulting) renders the CRD default, not Kubernetes'
+// 30 seconds.
+func TestReconcile_TerminationGracePeriodDefault(t *testing.T) {
+	fg := newTestFG()
+	fg.Spec.TerminationGracePeriodSeconds = nil
+	deploy := reconciledDC1Deployment(t, fg)
+	if g := deploy.Spec.Template.Spec.TerminationGracePeriodSeconds; g == nil || *g != 600 {
+		t.Fatalf("TerminationGracePeriodSeconds = %v, want 600", g)
+	}
+}
+
+// The mysql container gets a TCP startup probe that allows mysqld 10
+// minutes to listen, and keeps its liveness and readiness probes.
+func TestReconcile_MySQLStartupProbe(t *testing.T) {
+	deploy := reconciledDC1Deployment(t, newTestFG())
+	var mysqlC *corev1.Container
+	for i := range deploy.Spec.Template.Spec.Containers {
+		if deploy.Spec.Template.Spec.Containers[i].Name == mysqlContainerName {
+			mysqlC = &deploy.Spec.Template.Spec.Containers[i]
+		}
+	}
+	if mysqlC == nil {
+		t.Fatal("no mysql container")
+	}
+	p := mysqlC.StartupProbe
+	if p == nil || p.TCPSocket == nil || p.TCPSocket.Port.IntValue() != mysqlPort || p.PeriodSeconds != 10 || p.FailureThreshold != 60 {
+		t.Fatalf("startup probe = %+v, want TCP %d every 10s, 60 failures", p, mysqlPort)
+	}
+	if l := mysqlC.LivenessProbe; l == nil || l.TCPSocket == nil || l.InitialDelaySeconds != 30 || l.PeriodSeconds != 10 {
+		t.Fatalf("liveness probe changed: %+v", l)
+	}
+	if r := mysqlC.ReadinessProbe; r == nil || r.TCPSocket == nil || r.InitialDelaySeconds != 5 || r.PeriodSeconds != 5 {
+		t.Fatalf("readiness probe changed: %+v", r)
+	}
+}
+
+// The sidecar declares its metrics port and is told to listen on it.
+func TestReconcile_SidecarMetricsPort(t *testing.T) {
+	deploy := reconciledDC1Deployment(t, newTestFG())
+	var side *corev1.Container
+	for i := range deploy.Spec.Template.Spec.Containers {
+		if deploy.Spec.Template.Spec.Containers[i].Name == sidecarContainerName {
+			side = &deploy.Spec.Template.Spec.Containers[i]
+		}
+	}
+	if side == nil {
+		t.Fatal("no sidecar container")
+	}
+	found := false
+	for _, p := range side.Ports {
+		if p.Name == "sidecar-metrics" {
+			found = p.ContainerPort == 9180 && p.Protocol == corev1.ProtocolTCP
+		}
+	}
+	if !found {
+		t.Fatalf("sidecar ports = %+v, want sidecar-metrics TCP 9180", side.Ports)
+	}
+	env := ""
+	for _, e := range side.Env {
+		if e.Name == "METRICS_ADDR" {
+			env = e.Value
+		}
+	}
+	if env != ":9180" {
+		t.Fatalf("METRICS_ADDR = %q, want :9180", env)
+	}
+}
+
+// V4: an extra container (or init container, a native sidecar keeps
+// running) that declares TCP 9180 shares the pod's network with the
+// sidecar: the sidecar renders without its metrics listener and the group
+// gets a Warning event. Any other declaration leaves the render as it is.
+func TestReconcile_SidecarMetricsPortTakenByAnExtraContainer(t *testing.T) {
+	exporter := func(port int32, proto corev1.Protocol) corev1.Container {
+		return corev1.Container{Name: "exporter", Image: "exporter:1", Ports: []corev1.ContainerPort{{Name: "metrics", ContainerPort: port, Protocol: proto}}}
+	}
+	for _, tc := range []struct {
+		name          string
+		extra, init   []corev1.Container
+		wantDisabled  bool
+		wantContainer string
+	}{
+		{name: "extra container on 9180", extra: []corev1.Container{exporter(9180, corev1.ProtocolTCP)}, wantDisabled: true, wantContainer: "exporter"},
+		{name: "extra container on 9180, protocol unset", extra: []corev1.Container{exporter(9180, "")}, wantDisabled: true, wantContainer: "exporter"},
+		{name: "native sidecar init container on 9180", init: []corev1.Container{exporter(9180, corev1.ProtocolTCP)}, wantDisabled: true, wantContainer: "exporter"},
+		{name: "extra container on 9180 UDP", extra: []corev1.Container{exporter(9180, corev1.ProtocolUDP)}},
+		{name: "extra container on another port", extra: []corev1.Container{exporter(9104, corev1.ProtocolTCP)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fg := newTestFG()
+			fg.Spec.ExtraContainers, fg.Spec.ExtraInitContainers = tc.extra, tc.init
+			r, c := newReconciler(fg)
+			nn := types.NamespacedName{Name: fg.Name, Namespace: fg.Namespace}
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: nn}); err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+			var deploy appsv1.Deployment
+			if err := c.Get(context.Background(), types.NamespacedName{Name: "mysql-lion-dc1", Namespace: "shared-lion"}, &deploy); err != nil {
+				t.Fatalf("deployment not found: %v", err)
+			}
+			var side *corev1.Container
+			for i := range deploy.Spec.Template.Spec.Containers {
+				if deploy.Spec.Template.Spec.Containers[i].Name == sidecarContainerName {
+					side = &deploy.Spec.Template.Spec.Containers[i]
+				}
+			}
+			if side == nil {
+				t.Fatal("no sidecar container")
+			}
+			hasPort := slices.ContainsFunc(side.Ports, func(p corev1.ContainerPort) bool { return p.Name == "sidecar-metrics" })
+			hasEnv := slices.ContainsFunc(side.Env, func(e corev1.EnvVar) bool { return e.Name == "METRICS_ADDR" })
+			if hasPort == tc.wantDisabled || hasEnv == tc.wantDisabled {
+				t.Fatalf("sidecar-metrics port %t, METRICS_ADDR %t; want both %t", hasPort, hasEnv, !tc.wantDisabled)
+			}
+			if !slices.ContainsFunc(side.Ports, func(p corev1.ContainerPort) bool { return p.Name == "sidecar" && p.ContainerPort == sidecarPort }) {
+				t.Fatalf("sidecar ports = %+v, want the sidecar port kept", side.Ports)
+			}
+			var warned []string
+			for {
+				select {
+				case e := <-r.Recorder.(*record.FakeRecorder).Events:
+					if strings.HasPrefix(e, "Warning "+v1beta1.EventSidecarMetricsDisabled+" ") {
+						warned = append(warned, e)
+					}
+					continue
+				default:
+				}
+				break
+			}
+			if tc.wantDisabled != (len(warned) == 1) {
+				t.Fatalf("SidecarMetricsDisabled events = %q, want one: %t", warned, tc.wantDisabled)
+			}
+			if tc.wantDisabled && !strings.Contains(warned[0], "container "+tc.wantContainer+" declares TCP port 9180") {
+				t.Fatalf("event %q does not name the container", warned[0])
+			}
+		})
+	}
+}
+
+// The rollout wait allows for the grace period of the pod being replaced,
+// read from the live Deployment.
+func TestReconcileSiteDeployment_RolloutWaitFollowsTheOutgoingGrace(t *testing.T) {
+	nn := types.NamespacedName{Namespace: "shared-lion", Name: "mysql-lion-dc1"}
+	for _, tc := range []struct {
+		name  string
+		grace *int64
+		none  bool
+		want  time.Duration
+	}{
+		{name: "no Deployment yet", none: true, want: 5 * time.Minute},
+		{name: "template without a grace period", want: 5*time.Minute + 30*time.Second},
+		{name: "60s", grace: ptrInt64(60), want: 6 * time.Minute},
+		{name: "600s", grace: ptrInt64(600), want: 15 * time.Minute},
+		{name: "clamped", grace: ptrInt64(1_000_000), want: 65 * time.Minute},
+		{name: "zero", grace: ptrInt64(0), want: 5 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var objs []client.Object
+			if !tc.none {
+				d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: nn.Namespace, Name: nn.Name}}
+				d.Spec.Template.Spec.TerminationGracePeriodSeconds = tc.grace
+				objs = append(objs, d)
+			}
+			r, _ := newReconciler(objs...)
+			outgoing, err := r.outgoingTerminationGracePeriod(context.Background(), nn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := rolloutWaitFor(outgoing); got != tc.want {
+				t.Fatalf("rollout wait = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func ptrInt64(v int64) *int64 { return &v }
 
 func TestGenerateMyCnf(t *testing.T) {
 	fg := newTestFG()

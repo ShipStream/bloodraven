@@ -161,20 +161,66 @@ func observeClusterReconvergence() runner.Step {
 	}
 }
 
+// autoRecoveryVerifyWindow is how long verifyAutoRecoveryLog waits for the
+// recovery line once the cluster has reconverged. Reconvergence can be
+// observed while old-primary recovery is still in its post-fence
+// connection drain (the drain runs before RecoveryInProgress is
+// written), so the window covers the drain's whole budget, the polls
+// around it, and a margin: a drain that hits its timeout is slow, not a
+// failure of this scenario. #392 made the drain end once the sessions
+// from before the fence are gone, a few seconds; the budget is the bound.
+func autoRecoveryVerifyWindow(mfg *v1beta1.MysqlFailoverGroup) time.Duration {
+	drain, poll := 30*time.Second, 2*time.Second
+	if mfg != nil && mfg.Spec.ConnectionDrainTimeout != nil {
+		drain = mfg.Spec.ConnectionDrainTimeout.Duration
+	}
+	if mfg != nil && mfg.Spec.PollInterval != nil {
+		poll = mfg.Spec.PollInterval.Duration
+	}
+	return drain + 3*poll + 10*time.Second
+}
+
+// autoRecoveryLogMsg is the operator's line for an old primary that
+// rejoins as a replica with no divergence (log-schema contract).
+const autoRecoveryLogMsg = "no GTID divergence, auto-recovering old primary as replica"
+
+// verifyAutoRecoveryLog waits for the recovery line of the site that
+// reconverged read-only: the original primary in the usual ordering, the
+// peer after an auto-fail-back (see the scenario's doc), so a line about
+// another site never satisfies it.
 func verifyAutoRecoveryLog() runner.Step {
 	return runner.Step{
 		Phase: runner.PhaseVerify,
 		Name:  `"no GTID divergence, auto-recovering" log line emitted`,
 		Do: func(ctx context.Context, env *runner.Env) error {
+			mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+			if err != nil {
+				return err
+			}
+			var recovered []string
+			for _, s := range mfg.Status.Sites {
+				if s.State == v1beta1.SiteStateReadOnly {
+					recovered = append(recovered, s.Name)
+				}
+			}
+			if len(recovered) == 0 {
+				return fmt.Errorf("no read-only site after reconvergence (original primary %q)", ctxFetch(env, "originalPrimary"))
+			}
+			sort.Strings(recovered)
+			env.Capture.Note(fmt.Sprintf("expecting the recovery line for %v (original primary %s)", recovered, ctxFetch(env, "originalPrimary")))
+			preds := make([]pglogs.Predicate, 0, len(recovered))
+			for _, site := range recovered {
+				preds = append(preds, pglogs.Structured(autoRecoveryLogMsg, map[string]string{"site": site}))
+			}
 			tail, err := env.Logs("operator")
 			if err != nil {
 				return err
 			}
-			waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			waitCtx, cancel := context.WithTimeout(ctx, autoRecoveryVerifyWindow(mfg))
 			defer cancel()
 			_, err = env.Wait.UntilLog(waitCtx, tail, env.StartTime,
-				`"no GTID divergence, auto-recovering" log msg`,
-				pglogs.Substring(`no GTID divergence, auto-recovering`),
+				fmt.Sprintf("%q log msg for site %v", autoRecoveryLogMsg, recovered),
+				pglogs.Or(preds...),
 			)
 			return err
 		},

@@ -1,0 +1,57 @@
+{
+    "dumper": "mysqlsh Ver 26.10.0 for Linux on x86_64 - for MySQL 26.10.0 (MySQL Community Server (GPL))",
+    "version": "2.0.1",
+    "origin": "dumpInstance",
+    "options": {
+        "consistent": true,
+        "excludeSchemas": [
+            "skipme"
+        ]
+    },
+    "schemas": [
+        "we ird",
+        "a1"
+    ],
+    "basenames": {
+        "we ird": "we%20ird",
+        "a1": "a1"
+    },
+    "users": [
+        "'healthchecker'@'localhost'",
+        "'root'@'%'",
+        "'root'@'localhost'"
+    ],
+    "hasMaskedTableDdl": false,
+    "maybeHasMaskedTableData": false,
+    "defaultCharacterSet": "utf8mb4",
+    "tzUtc": true,
+    "bytesPerChunk": 64000000,
+    "user": "root",
+    "hostname": "dump-host",
+    "gtidExecutedInconsistent": false,
+    "consistent": true,
+    "targetVersion": "26.10.0",
+    "hasLibraryDdl": false,
+    "estimatedRowCount": 0,
+    "estimatedDataSize": 0,
+    "source": {
+        "binlog": {
+            "file": "binlog.000002",
+            "position": 1730,
+            "gtidExecuted": "a123246d-f693-11f1-8f87-5e5761526584:1-7"
+        },
+        "topology": {
+            "canonicalAddress": "9e5ec234a80c:3306"
+        }
+    },
+    "server": "dump-host",
+    "serverVersion": "9.7.4",
+    "binlogFile": "binlog.000002",
+    "binlogPosition": 1730,
+    "gtidExecuted": "a123246d-f693-11f1-8f87-5e5761526584:1-7",
+    "partialRevokes": false,
+    "compatibilityOptions": [],
+    "capabilities": [],
+    "checksum": false,
+    "begin": "2026-12-13 01:22:30"
+}

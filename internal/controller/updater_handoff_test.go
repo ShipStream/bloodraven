@@ -264,6 +264,9 @@ func TestExecuteTargets_HandoffRefusesWhenSourceFenceFails(t *testing.T) {
 }
 
 // Without the fenced GTID set there is nothing to prove catch-up against.
+// The abort's release cannot read the set either, so it cannot tell that
+// the source still holds what it held: it leaves the source fenced (V23),
+// for the primary re-assert to decide.
 func TestExecuteTargets_HandoffRefusesWhenFencedGTIDReadFails(t *testing.T) {
 	src := &testutil.FakeMySQL{ReadOnlyVal: false}
 	source := &fencedGTIDSource{FakeMySQL: src,
@@ -272,10 +275,11 @@ func TestExecuteTargets_HandoffRefusesWhenFencedGTIDReadFails(t *testing.T) {
 
 	run := runHandoff(t, source, candidate.Checker())
 
-	assertHandoffAborted(t, run, src, candidate, true)
+	assertHandoffAbortedLeftFenced(t, run, src, candidate)
 }
 
-// A malformed fenced GTID set cannot prove containment either.
+// A malformed fenced GTID set cannot prove containment either, nor what
+// the source holds at the release.
 func TestExecuteTargets_HandoffRefusesUnparseableFencedGTID(t *testing.T) {
 	src := &testutil.FakeMySQL{ReadOnlyVal: false}
 	source := &fencedGTIDSource{FakeMySQL: src,
@@ -284,7 +288,33 @@ func TestExecuteTargets_HandoffRefusesUnparseableFencedGTID(t *testing.T) {
 
 	run := runHandoff(t, source, candidate.Checker())
 
-	assertHandoffAborted(t, run, src, candidate, true)
+	assertHandoffAbortedLeftFenced(t, run, src, candidate)
+}
+
+// assertHandoffAbortedLeftFenced is assertHandoffAborted for an abort whose
+// release could not read the source's GTID set: the source stays fenced
+// and the error says the unfence failed.
+func assertHandoffAbortedLeftFenced(t *testing.T, run handoffRun, source *testutil.FakeMySQL, candidate *testutil.FakeReplica) {
+	t.Helper()
+	if run.err == nil {
+		t.Fatal("ExecuteTargets() = nil error, want the handoff refused")
+	}
+	if got := candidatePromotionStatements(candidate.Statements()); len(got) != 0 {
+		t.Errorf("candidate received promotion statements %v before the catch-up gate passed", got)
+	}
+	if run.promoted != "" {
+		t.Errorf("authority callback ran for %q", run.promoted)
+	}
+	calls := roleCalls(source.GetCalls())
+	if !slices.Contains(calls, "SetSuperReadOnly(ON)") {
+		t.Fatalf("source never fenced: role calls %v", calls)
+	}
+	if slices.Contains(calls, "SetSuperReadOnly(OFF)") || slices.Contains(calls, "SetReadOnly(OFF)") {
+		t.Errorf("source unfenced without its GTID set compared: role calls %v", calls)
+	}
+	if !strings.Contains(run.err.Error(), "source unfence failed") {
+		t.Errorf("error %v does not say the unfence failed", run.err)
+	}
 }
 
 // An applier error means the candidate will not catch up; the handoff stops
@@ -574,10 +604,7 @@ func TestExecuteTargets_HandoffEndsWhenSourceLost(t *testing.T) {
 			opts := HandoffOptions{PreFenceCatchUp: 3 * time.Second, CatchUp: 3 * time.Second, PollInterval: time.Millisecond}
 
 			start := time.Now()
-			run := runHandoffWith(t, struct {
-				*unansweringSource
-				gtidReader
-			}{source, gtids}, candidate.Checker(), opts, 20*time.Millisecond)
+			run := runHandoffWith(t, &unansweringGTIDSource{source, gtids}, candidate.Checker(), opts, 20*time.Millisecond)
 			elapsed := time.Since(start)
 
 			if !errors.Is(run.err, errActivePrimaryLost) {
@@ -785,8 +812,14 @@ func TestExecuteTargets_HandoffAbortsOnExtrasAfterStopReplica(t *testing.T) {
 	}
 }
 
-// Extras seen only after RESET REPLICA ALL: the channel is gone, so the
-// abort re-creates it towards the source before restarting replication.
+// Extras seen only after RESET REPLICA ALL: the channel is gone, and the
+// candidate now holds a transaction the source lacks, so the abort does
+// not re-create it toward the source (a replica pointed at a source that
+// lacks its transactions is divergent with no error to show it: the wider
+// planned DST sweep's RepointDivergent). The candidate is left without a
+// channel for recovery, which compares the sites before it configures one;
+// the source, which the candidate does not answer writable beside, gets
+// its writes back.
 func TestExecuteTargets_HandoffAbortsOnExtrasAfterReset(t *testing.T) {
 	src := &testutil.FakeMySQL{ReadOnlyVal: false, GtidExecutedVal: handoffUUID + ":1-100"}
 	replica := handoffCandidate(handoffUUID + ":1-100")
@@ -808,9 +841,12 @@ func TestExecuteTargets_HandoffAbortsOnExtrasAfterReset(t *testing.T) {
 	if !strings.Contains(run.err.Error(), "after RESET REPLICA ALL") {
 		t.Errorf("error = %v, want the post-RESET proof named", run.err)
 	}
-	st := replica.State()
-	if !st.Configured || st.SourceHost != "primary-internal" || !st.IORunning || !st.SQLRunning {
-		t.Errorf("channel not re-created: configured=%v source=%q io=%v sql=%v", st.Configured, st.SourceHost, st.IORunning, st.SQLRunning)
+	if !strings.Contains(run.err.Error(), "could not be restored") || !strings.Contains(run.err.Error(), "the source lacks 1 transactions the candidate holds") {
+		t.Errorf("error = %v, want the channel's restore refused for the transaction the source lacks", run.err)
+	}
+	if st := replica.State(); st.Configured || st.IORunning || st.SQLRunning {
+		t.Errorf("channel re-created toward a source that lacks the candidate's transaction: configured=%v source=%q io=%v sql=%v",
+			st.Configured, st.SourceHost, st.IORunning, st.SQLRunning)
 	}
 	assertCandidateNotWritable(t, replica)
 	assertSourceUnfenced(t, src)
@@ -895,4 +931,29 @@ func TestExecuteHandoff_PreFencePhaseSharesOneBudget(t *testing.T) {
 	if slices.Contains(src.GetCalls(), "SetSuperReadOnly(ON)") {
 		t.Error("source fenced")
 	}
+}
+
+// The handoff's pinned source session reaches the wrappers' overrides, as
+// the pooled calls do.
+func (s *fencedGTIDSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}
+
+func (s *unansweringSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}
+
+func (s blockingKillSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
+}
+
+// unansweringGTIDSource is an unansweringSource whose GTID reads come from
+// another model; its pinned session reaches both.
+type unansweringGTIDSource struct {
+	*unansweringSource
+	gtidReader
+}
+
+func (s *unansweringGTIDSource) PinSession(context.Context) (mysql.Session, error) {
+	return mysql.CheckerSession(s), nil
 }

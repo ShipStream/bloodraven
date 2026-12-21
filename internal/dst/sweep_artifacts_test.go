@@ -2,6 +2,7 @@ package dst
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -92,10 +93,16 @@ func TestStatusWriteInFlightAcrossAPromotionIsNotADrop(t *testing.T) {
 }
 
 // TestCheckPoll_FenceAfterPromote: the fence of another site belongs before
-// the writable grant. A fence the promotion already attempted before the
-// grant (failed: the old primary did not answer) and retries after it is in
+// the writable grant, when that site was possibly writable at the grant on
+// model truth. A fence the promotion already attempted before the grant
+// (failed: the old primary did not answer) and retries after it is in
 // order, and so is fencing a site an external writer made writable after
-// the grant. A site first fenced after the grant is still out of order.
+// the grant. A site that was fenced when the grant landed (its sidecar
+// fenced it in an earlier poll, nobody unfenced it since) owes nothing: a
+// later fence of it is old-primary recovery's defensive fence (seed 619);
+// so does one that booted read_only=ON (residual R1). A site first fenced
+// after the grant that was writable at it is still out of order, and so is
+// any such fence of a grant the model has no record of.
 func TestCheckPoll_FenceAfterPromote(t *testing.T) {
 	fence := func(seq int, outcome string) Event {
 		return Event{Seq: seq, Site: "beta", Kind: EvSetSuperRO, Detail: "on=true", Outcome: outcome}
@@ -105,24 +112,147 @@ func TestCheckPoll_FenceAfterPromote(t *testing.T) {
 		{Seq: 4, Site: "alpha", Kind: EvSetRO, Detail: "on=false"},
 	}
 	rogue := func(seq int) Event { return Event{Seq: seq, Site: "beta", Kind: EvRogueWritable} }
+	writable := SiteTruth{Name: "beta"}
+	bootReadOnly := SiteTruth{Name: "beta", ReadOnly: true}
+	fenced := SiteTruth{Name: "beta", ReadOnly: true, SuperReadOnly: true}
+	down := SiteTruth{Name: "beta", Crashed: true}
 	cases := []struct {
 		name   string
 		events []Event
-		want   int
+		// beta is beta's truth at alpha's grant; nil: no grant recorded.
+		beta *SiteTruth
+		want int
 	}{
-		{"fencedOnlyAfterTheGrant", append([]Event{}, append(promotion, fence(5, ""))...), 1},
-		{"retryOfAnAttemptBeforeTheGrant", append([]Event{fence(1, "unreachable")}, append(promotion, fence(5, "unreachable"))...), 0},
-		{"externalWriterAfterTheGrant", append([]Event{}, append(promotion, rogue(5), fence(6, ""))...), 0},
-		{"externalWriterBeforeTheGrant", append([]Event{rogue(1)}, append(promotion, fence(5, ""))...), 1},
+		{"fencedOnlyAfterTheGrant", append([]Event{}, append(promotion, fence(5, ""))...), &writable, 1},
+		// read_only=ON without super_read_only takes no application
+		// write (residual R1): recovery's fence after the grant is in
+		// order (seed 34506 of the #394 work's saturation).
+		{"bootReadOnlyFencedOnlyAfterTheGrant", append([]Event{}, append(promotion, fence(5, ""))...), &bootReadOnly, 0},
+		{"retryOfAnAttemptBeforeTheGrant", append([]Event{fence(1, "unreachable")}, append(promotion, fence(5, "unreachable"))...), &writable, 0},
+		{"externalWriterAfterTheGrant", append([]Event{}, append(promotion, rogue(5), fence(6, ""))...), &bootReadOnly, 0},
+		{"externalWriterBeforeTheGrant", append([]Event{rogue(1)}, append(promotion, fence(5, ""))...), &writable, 1},
+		// Seed 619: fenced by its sidecar in an earlier poll and not
+		// unfenced since, so the grant ran past no writer.
+		{"fencedInAnEarlierPollNotUnfenced", append([]Event{}, append(promotion, fence(5, ""), fence(7, ""))...), &fenced, 0},
+		{"downAtTheGrant", append([]Event{}, append(promotion, fence(5, "unreachable"))...), &down, 0},
+		{"noGrantRecorded", append([]Event{}, append(promotion, fence(5, ""))...), nil, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := handRunner(t, false)
+			if tc.beta != nil {
+				r.cluster.pollGrants = []GrantRecord{{Seq: 4, Site: "alpha", Kind: EvSetRO, Others: []SiteTruth{*tc.beta}}}
+			}
 			r.checkPoll(9, r.tm.Status(), tc.events)
 			if got := violationsNamed(r.violations, "FenceAfterPromote"); len(got) != tc.want {
 				t.Fatalf("FenceAfterPromote %d, want %d: %v", len(got), tc.want, r.violations)
 			}
 		})
+	}
+}
+
+// TestCheckGrant_TwoWritersOnTruth: a grant that lands while another site,
+// or an old pod of any site, is writable on model truth is two writers;
+// fenced, boot-read-only and down sites are not writers. Only a grant
+// labelled legacy (the operator's documented D5 path) is exempt.
+func TestCheckGrant_TwoWritersOnTruth(t *testing.T) {
+	writable := SiteTruth{Name: "beta"}
+	fenced := SiteTruth{Name: "beta", ReadOnly: true, SuperReadOnly: true}
+	bootReadOnly := SiteTruth{Name: "beta", ReadOnly: true}
+	down := SiteTruth{Name: "beta", Crashed: true}
+	cases := []struct {
+		name  string
+		grant GrantRecord
+		want  int
+	}{
+		{"otherSiteWritable", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}}, 1},
+		{"otherSiteFenced", GrantRecord{Site: "alpha", Others: []SiteTruth{fenced}}, 0},
+		{"otherSiteBootReadOnly", GrantRecord{Site: "alpha", Others: []SiteTruth{bootReadOnly}}, 0},
+		{"otherSiteDown", GrantRecord{Site: "alpha", Others: []SiteTruth{down}}, 0},
+		{"ghostOfAnotherSite", GrantRecord{Site: "alpha", Others: []SiteTruth{down}, Ghosts: []string{"beta"}}, 1},
+		{"ghostOfTheGrantedSite", GrantRecord{Site: "alpha", Others: []SiteTruth{fenced}, Ghosts: []string{"alpha"}}, 1},
+		{"legacyPathExempt", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, Path: grantPathLegacy,
+			Legacy: map[string]string{"beta": "deadline"}}, 0},
+		{"legacyPathExemptsItsOldPod", GrantRecord{Site: "alpha", Others: []SiteTruth{down}, Ghosts: []string{"beta"},
+			Path: grantPathLegacy, Legacy: map[string]string{"beta": "early"}}, 0},
+		{"legacyPathPastAnotherSite", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, Path: grantPathLegacy,
+			Legacy: map[string]string{"gamma": "deadline"}}, 1},
+		{"otherPathNotExempt", GrantRecord{Site: "alpha", Others: []SiteTruth{writable}, Path: "early",
+			Legacy: map[string]string{"beta": "early"}}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &trialRunner{}
+			r.checkGrants(9, []GrantRecord{tc.grant})
+			if got := violationsNamed(r.violations, "TwoWritersAtGrant"); len(got) != tc.want {
+				t.Fatalf("TwoWritersAtGrant %d, want %d: %v", len(got), tc.want, r.violations)
+			}
+		})
+	}
+}
+
+// TestGrantRecord_CapturesTruthAtTheGrant: the model records a grant with
+// the other sites' truth before it applies, and only for a site that was
+// not writable already. The operator's legacy promotion line labels the
+// grant on its candidate (and only the old primary it names is exempt); a
+// line with no such grant is a violation of its own.
+func TestGrantRecord_CapturesTruthAtTheGrant(t *testing.T) {
+	r := handRunner(t, false)
+	notes := &legacyGrantNotes{}
+	r.legacyNotes = notes
+	logger := slog.New(&legacyGrantTap{inner: slog.DiscardHandler, notes: notes}).With("fg", "sim/sim")
+	r.cluster.BeginPoll(1)
+	alpha := r.cluster.NewChecker("alpha")
+	beta := r.cluster.NewChecker("beta")
+	// alpha is writable already: clearing read_only grants nothing.
+	if err := alpha.SetReadOnly(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if g := r.cluster.PollGrants(); len(g) != 0 {
+		t.Fatalf("a statement on a writable site was recorded as a grant: %+v", g)
+	}
+	if err := beta.SetReadOnly(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	logger.Warn(legacyGrantMsg, "oldPrimary", "alpha", "candidate", "beta", "path", "deadline")
+	grants := r.labelLegacyGrants(1, r.cluster.PollGrants())
+	if len(grants) != 1 {
+		t.Fatalf("grants %+v, want one", grants)
+	}
+	g := grants[0]
+	events := r.cluster.PollEvents()
+	if last := events[len(events)-1]; g.Site != "beta" || g.Seq != last.Seq || last.Kind != EvSetRO {
+		t.Fatalf("grant %+v does not name its event %v", g, last)
+	}
+	if len(g.Others) != 1 || g.Others[0].Name != "alpha" || !g.Others[0].Writable() {
+		t.Fatalf("grant truth %+v, want alpha writable", g.Others)
+	}
+	if g.Path != grantPathLegacy || g.Legacy["alpha"] != "deadline" || g.At.IsZero() {
+		t.Fatalf("the operator's line did not label the grant: %+v", g)
+	}
+	if c := r.cluster.PollGrants()[0]; c.Path != grantPathLegacy || c.Legacy["alpha"] != "deadline" {
+		t.Fatalf("the recorded grant was not labelled: %+v", c)
+	}
+	r.checkGrants(1, grants)
+	if v := violationsNamed(r.violations, "TwoWritersAtGrant"); len(v) != 0 {
+		t.Fatalf("a legacy-labelled grant was judged: %v", v)
+	}
+	r.cluster.BeginPoll(2)
+	if err := beta.SetSuperReadOnly(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := beta.SetReadOnly(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	r.checkGrants(2, r.labelLegacyGrants(2, r.cluster.PollGrants()))
+	if v := violationsNamed(r.violations, "TwoWritersAtGrant"); len(v) != 1 {
+		t.Fatalf("TwoWritersAtGrant %v, want one", v)
+	}
+	r.cluster.BeginPoll(3)
+	logger.Warn(legacyGrantMsg, "oldPrimary", "alpha", "candidate", "beta", "path", "early")
+	r.labelLegacyGrants(3, r.cluster.PollGrants())
+	if v := violationsNamed(r.violations, "LegacyLabelWithoutGrant"); len(v) != 1 {
+		t.Fatalf("LegacyLabelWithoutGrant %v, want one", v)
 	}
 }
 
@@ -1585,4 +1715,50 @@ func TestOutcomeFindings_AreClassesOfTheirOwn(t *testing.T) {
 			t.Fatalf("fingerprint %s: %v", fp, f.mon.violations)
 		}
 	})
+}
+
+// TestCheckGrant_HumanLiftOfADemotedSite: a writer that an external write
+// (a human's SUPER read_only=0) lifted after the operator published its
+// demotion overrides the operator and is not judged; one lifted before the
+// demotion, one the operator granted writes after the lift (its period is
+// the operator's then: no external start at the grant), and one whose
+// demotion was published again after the lift, are. Everything is ordered
+// by event sequence against the grant (seq 20), not by poll.
+func TestCheckGrant_HumanLiftOfADemotedSite(t *testing.T) {
+	writable := SiteTruth{Name: "beta"}
+	rogue := func(seq int) map[string]WritableStart {
+		return map[string]WritableStart{"beta": {Seq: seq, Poll: 5, External: true, Kind: EvRogueWritable}}
+	}
+	for _, tc := range []struct {
+		name      string
+		demotions []int // seqs
+		external  map[string]WritableStart
+		want      int
+	}{
+		{name: "liftedAfterTheDemotion", demotions: []int{10}, external: rogue(12), want: 0},
+		{name: "liftedRightAfterTheDemotion", demotions: []int{12}, external: rogue(12), want: 0},
+		{name: "liftedBeforeTheDemotion", demotions: []int{13}, external: rogue(12), want: 1},
+		{name: "demotedAgainAfterTheLift", demotions: []int{10, 15}, external: rogue(12), want: 1},
+		{name: "demotedAgainOnlyAfterTheGrant", demotions: []int{10, 25}, external: rogue(12), want: 0},
+		{name: "neverDemoted", external: rogue(12), want: 1},
+		{name: "grantedByTheOperatorSince", demotions: []int{10}, want: 1},
+		{name: "aWritableBootIsNoLift", demotions: []int{10},
+			external: map[string]WritableStart{"beta": {Seq: 12, Poll: 5, External: true, Kind: EvRecoverSite}}, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &trialRunner{}
+			for _, d := range tc.demotions {
+				r.noteDemoted("beta", 5, d)
+			}
+			// The operator heard beta writable after its lift (seq 14),
+			// so only overriddenDemotion can excuse it, not
+			// unseenExternalWriter.
+			g := GrantRecord{Poll: 9, Seq: 20, Site: "alpha", Others: []SiteTruth{writable}, External: tc.external,
+				Evidence: map[string]int{"beta": 14}}
+			r.checkGrants(9, []GrantRecord{g})
+			if got := violationsNamed(r.violations, "TwoWritersAtGrant"); len(got) != tc.want {
+				t.Fatalf("TwoWritersAtGrant %d, want %d: %v", len(got), tc.want, r.violations)
+			}
+		})
+	}
 }

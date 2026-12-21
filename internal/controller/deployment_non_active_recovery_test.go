@@ -6,9 +6,11 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -58,6 +60,35 @@ func setCond(fg *v1beta1.MysqlFailoverGroup, typ string, status metav1.Condition
 	setCondition(&fg.Status.Conditions, metav1.Condition{Type: typ, Status: status, Reason: reason})
 }
 
+// addProblem records a cause in fg's status.topologyProblems as the runner
+// attributes it (site "" for the whole group). attribute stamps the digest
+// once the fixture is complete.
+func addProblem(fg *v1beta1.MysqlFailoverGroup, condition, reason, site string) {
+	if fg.Status.TopologyProblems == nil {
+		fg.Status.TopologyProblems = &v1beta1.TopologyProblemsStatus{}
+	}
+	fg.Status.TopologyProblems.Items = append(fg.Status.TopologyProblems.Items,
+		v1beta1.TopologyProblem{Condition: condition, Reason: reason, Site: site})
+}
+
+// attribute stamps fg's status.topologyProblems as the runner's status
+// write does: the causes recorded with addProblem (none when it recorded
+// nothing: a complete, empty attribution), at fg's generation, which the
+// same write stamps on the conditions it describes, with the digest over
+// the status as it stands.
+func attribute(fg *v1beta1.MysqlFailoverGroup) {
+	var items []v1beta1.TopologyProblem
+	if b := fg.Status.TopologyProblems; b != nil {
+		items = b.Items
+	}
+	for i := range fg.Status.Conditions {
+		if slices.Contains(topologyProblemsDigestConditions, fg.Status.Conditions[i].Type) {
+			fg.Status.Conditions[i].ObservedGeneration = fg.Generation
+		}
+	}
+	stampTopologyProblems(fg, items, fg.Generation)
+}
+
 func nonActiveSite(fg *v1beta1.MysqlFailoverGroup, name string) *v1beta1.SiteStatus {
 	for i := range fg.Status.Sites {
 		if fg.Status.Sites[i].Name == name {
@@ -75,6 +106,8 @@ func brokenReplica(fg *v1beta1.MysqlFailoverGroup, site string) {
 	s.SourceConvergenceState, s.SourceConvergenceReason = v1beta1.SourceConvergencePending, v1beta1.SourceReasonMutationFailed
 	setCond(fg, v1beta1.ConditionDegraded, metav1.ConditionTrue, v1beta1.ReasonReplicationBroken)
 	setCond(fg, v1beta1.ConditionReady, metav1.ConditionFalse, v1beta1.ReasonReplicationUnhealthy)
+	addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationBroken, site)
+	addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationSourceMismatch, site)
 }
 
 // divergentOldPrimary makes site a returning old primary that holds
@@ -87,6 +120,9 @@ func divergentOldPrimary(fg *v1beta1.MysqlFailoverGroup, site string) {
 	setCond(fg, v1beta1.ConditionDegraded, metav1.ConditionTrue, v1beta1.ReasonDivergentTransactions)
 	setCond(fg, v1beta1.ConditionRecoveryPending, metav1.ConditionTrue, v1beta1.ReasonDivergentTransactions)
 	setCond(fg, v1beta1.ConditionReady, metav1.ConditionFalse, v1beta1.ReasonReplicationUnhealthy)
+	addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonDivergentTransactions, site)
+	addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationSourceMismatch, site)
+	addProblem(fg, v1beta1.ConditionRecoveryPending, v1beta1.ReasonDivergentTransactions, site)
 }
 
 // unreachableReplica makes site unreachable while iad stays primary.
@@ -94,6 +130,7 @@ func unreachableReplica(fg *v1beta1.MysqlFailoverGroup, site string) {
 	s := nonActiveSite(fg, site)
 	s.State, s.Replication = v1beta1.SiteStateUnreachable, v1beta1.SiteReplicationUnknown
 	setCond(fg, v1beta1.ConditionDegraded, metav1.ConditionTrue, v1beta1.ReasonSiteUnhealthy)
+	addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonSiteUnhealthy, site)
 }
 
 // TestDeploymentAdmissionNonActiveRecoveryMatrix pins the
@@ -117,6 +154,11 @@ func TestDeploymentAdmissionNonActiveRecoveryMatrix(t *testing.T) {
 		off    string
 		on     string
 		waived []NonActiveSiteRecovery
+		// unattributed leaves status.topologyProblems as change left it
+		// (absent unless it set one); afterAttribution changes the status
+		// after the digest was stamped.
+		unattributed     bool
+		afterAttribution func(*v1beta1.MysqlFailoverGroup)
 	}{
 		{name: "healthy", change: func(*v1beta1.MysqlFailoverGroup) {}},
 
@@ -136,6 +178,7 @@ func TestDeploymentAdmissionNonActiveRecoveryMatrix(t *testing.T) {
 			brokenReplica(fg, "pdx")
 			nonActiveSite(fg, "pdx").ReplicationError = "Error 1062 executing row event"
 			setCond(fg, v1beta1.ConditionDegraded, metav1.ConditionTrue, v1beta1.ReasonReplicationError)
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationError, "pdx")
 		}, off: v1beta1.ReasonReplicationError, waived: []NonActiveSiteRecovery{{"pdx", v1beta1.UnstableReasonSourceConvergencePending}}},
 		{name: "replica status unreadable", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			s := nonActiveSite(fg, "pdx")
@@ -143,6 +186,7 @@ func TestDeploymentAdmissionNonActiveRecoveryMatrix(t *testing.T) {
 			s.SourceConvergenceState, s.SourceConvergenceReason = v1beta1.SourceConvergencePending, v1beta1.SourceReasonProbeFailed
 			setCond(fg, v1beta1.ConditionDegraded, metav1.ConditionTrue, v1beta1.ReasonReplicationSourceMismatch)
 			setCond(fg, v1beta1.ConditionReady, metav1.ConditionFalse, v1beta1.ReasonReplicationUnhealthy)
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationSourceMismatch, "pdx")
 		}, off: v1beta1.ReasonReplicationSourceMismatch, waived: []NonActiveSiteRecovery{{"pdx", v1beta1.UnstableReasonSourceConvergencePending}}},
 		{name: "replica holding transactions the primary lacks", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			s := nonActiveSite(fg, "pdx")
@@ -152,6 +196,9 @@ func TestDeploymentAdmissionNonActiveRecoveryMatrix(t *testing.T) {
 			setCond(fg, v1beta1.ConditionDegraded, metav1.ConditionTrue, v1beta1.ReasonDivergentTransactions)
 			setCond(fg, v1beta1.ConditionRecoveryPending, metav1.ConditionTrue, v1beta1.ReasonDivergentTransactions)
 			setCond(fg, v1beta1.ConditionReady, metav1.ConditionFalse, v1beta1.ReasonReplicationUnhealthy)
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonDivergentTransactions, "pdx")
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationSourceMismatch, "pdx")
+			addProblem(fg, v1beta1.ConditionRecoveryPending, v1beta1.ReasonDivergentTransactions, "pdx")
 		}, off: v1beta1.UnstableReasonNotReady, waived: []NonActiveSiteRecovery{{"pdx", v1beta1.UnstableReasonSourceConvergenceBlocked}}},
 		{name: "own transactions lost", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			s := nonActiveSite(fg, "pdx")
@@ -160,12 +207,17 @@ func TestDeploymentAdmissionNonActiveRecoveryMatrix(t *testing.T) {
 			setCond(fg, v1beta1.ConditionDegraded, metav1.ConditionTrue, v1beta1.ReasonOwnTransactionsLost)
 			setCond(fg, v1beta1.ConditionRecoveryPending, metav1.ConditionTrue, v1beta1.ReasonOwnTransactionsLost)
 			setCond(fg, v1beta1.ConditionReady, metav1.ConditionFalse, v1beta1.ReasonReplicationUnhealthy)
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonOwnTransactionsLost, "pdx")
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationSourceMismatch, "pdx")
+			addProblem(fg, v1beta1.ConditionRecoveryPending, v1beta1.ReasonOwnTransactionsLost, "pdx")
 		}, off: v1beta1.ReasonOwnTransactionsLost, waived: []NonActiveSiteRecovery{{"pdx", string(v1beta1.UnstableReasonRecloneRequired)}}},
 		{name: "old primary being reattached", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			s := nonActiveSite(fg, "pdx")
 			s.Replication, s.RecoveryState, s.SourceConvergenceState, s.SourceConvergenceReason = v1beta1.SiteReplicationUnknown, v1beta1.RecoveryStateInProgress, "", ""
 			setCond(fg, v1beta1.ConditionRecoveryPending, metav1.ConditionTrue, v1beta1.ReasonRecoveryInProgress)
 			setCond(fg, v1beta1.ConditionReady, metav1.ConditionFalse, v1beta1.ReasonReplicationUnhealthy)
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationSourceMismatch, "pdx")
+			addProblem(fg, v1beta1.ConditionRecoveryPending, v1beta1.ReasonRecoveryInProgress, "pdx")
 		}, off: v1beta1.ReasonRecoveryInProgress, waived: []NonActiveSiteRecovery{{"pdx", string(v1beta1.UnstableReasonRecoveryInProgress)}}},
 		{name: "two non-active sites", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			divergentOldPrimary(fg, "pdx")
@@ -232,10 +284,12 @@ func TestDeploymentAdmissionNonActiveRecoveryMatrix(t *testing.T) {
 		{name: "topology alert", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			unreachableReplica(fg, "pdx")
 			setCond(fg, v1beta1.ConditionDegraded, metav1.ConditionTrue, v1beta1.ReasonSplitBrain)
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonSplitBrain, "")
 		}, off: v1beta1.ReasonSplitBrain, on: v1beta1.ReasonSplitBrain},
 		{name: "workload refused", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			unreachableReplica(fg, "pdx")
 			setCond(fg, v1beta1.ConditionDegraded, metav1.ConditionTrue, v1beta1.ReasonWorkloadSelectorMismatch)
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonWorkloadSelectorMismatch, "")
 		}, off: v1beta1.ReasonWorkloadSelectorMismatch, on: v1beta1.ReasonWorkloadSelectorMismatch},
 		{name: "own transactions lost on the active site", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			unreachableReplica(fg, "pdx")
@@ -292,6 +346,10 @@ func TestDeploymentAdmissionNonActiveRecoveryMatrix(t *testing.T) {
 			dr.RecoveryState, dr.DivergenceDetectedBy, dr.DivergentGtid = v1beta1.RecoveryStateBlocked, v1beta1.DivergenceDetectorReplicaAudit, pdxUUID+":46"
 			setCond(fg, v1beta1.ConditionRecoveryPending, metav1.ConditionTrue, v1beta1.ReasonDivergentTransactions)
 			setCond(fg, v1beta1.ConditionReady, metav1.ConditionFalse, v1beta1.ReasonReplicationUnhealthy)
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationSourceMismatch, "pdx")
+			addProblem(fg, v1beta1.ConditionRecoveryPending, v1beta1.ReasonRecoveryInProgress, "pdx")
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonDivergentTransactions, "dr")
+			addProblem(fg, v1beta1.ConditionRecoveryPending, v1beta1.ReasonDivergentTransactions, "dr")
 		}, off: string(v1beta1.UnstableReasonRecoveryInProgress), waived: []NonActiveSiteRecovery{{"pdx", string(v1beta1.UnstableReasonRecoveryInProgress)}}},
 		{name: "audit block and an attributed own loss on one site", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			s := nonActiveSite(fg, "pdx")
@@ -387,8 +445,178 @@ func TestDeploymentAdmissionNonActiveRecoveryMatrix(t *testing.T) {
 		}, off: v1beta1.ReasonReplicationError, on: v1beta1.ReasonReplicationError},
 		{name: "failed clone reported before Degraded shows it", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			brokenReplica(fg, "pdx")
+		}, afterAttribution: func(fg *v1beta1.MysqlFailoverGroup) {
+			// The bootstrap-only write changes Bootstrapping, and not the
+			// attribution: its digest no longer matches.
 			setCond(fg, v1beta1.ConditionBootstrapping, metav1.ConditionFalse, v1beta1.ReasonBootstrapFailed)
-		}, off: v1beta1.ReasonReplicationBroken, on: v1beta1.ReasonBootstrapFailed},
+			fg.Status.BootstrapFailure = &v1beta1.BootstrapFailureStatus{Site: "pdx", Source: "auto-clone"}
+		}, off: v1beta1.ReasonReplicationBroken, on: v1beta1.ReasonReplicationBroken},
+		{name: "failed clone into a non-active site, attributed", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			brokenReplica(fg, "pdx")
+			setCond(fg, v1beta1.ConditionDegraded, metav1.ConditionTrue, v1beta1.ReasonBootstrapFailed)
+			setCond(fg, v1beta1.ConditionBootstrapping, metav1.ConditionFalse, v1beta1.ReasonBootstrapFailed)
+			fg.Status.BootstrapFailure = &v1beta1.BootstrapFailureStatus{Site: "pdx", Source: "auto-clone", ServerUUID: pdxUUID}
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonBootstrapFailed, "pdx")
+			addProblem(fg, v1beta1.ConditionBootstrapping, v1beta1.ReasonBootstrapFailed, "pdx")
+		}, off: v1beta1.ReasonBootstrapFailed, on: v1beta1.ReasonBootstrapFailed},
+		{name: "failed clone hidden behind a split brain", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// A cross-site alert outranks BootstrapFailed in Degraded;
+			// the attribution still lists it.
+			unreachableReplica(fg, "pdx")
+			setCond(fg, v1beta1.ConditionBootstrapping, metav1.ConditionFalse, v1beta1.ReasonBootstrapFailed)
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonBootstrapFailed, "pdx")
+			addProblem(fg, v1beta1.ConditionBootstrapping, v1beta1.ReasonBootstrapFailed, "pdx")
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "resolved failed clone beside an unreachable replica", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// Bootstrapping keeps the last clone's outcome after its
+			// target replicated again; the attribution lists no cause.
+			setCond(fg, v1beta1.ConditionBootstrapping, metav1.ConditionFalse, v1beta1.ReasonBootstrapFailed)
+			unreachableReplica(fg, "pdx")
+		}, off: v1beta1.ReasonSiteUnhealthy, waived: []NonActiveSiteRecovery{{"pdx", v1beta1.UnstableReasonSiteNotReady}}},
+
+		// #366: the attribution must be current, complete and admit every
+		// cause it lists.
+		{name: "attribution absent (an operator from before it)", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+			fg.Status.TopologyProblems = nil
+		}, unattributed: true, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "attribution stale after an older operator rewrote a site", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+		}, afterAttribution: func(fg *v1beta1.MysqlFailoverGroup) {
+			c := nonActiveSite(fg, "dr")
+			c.State = v1beta1.SiteStateUnreachable
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "attribution stale after a message-only change", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+		}, afterAttribution: func(fg *v1beta1.MysqlFailoverGroup) {
+			setCondition(&fg.Status.Conditions, metav1.Condition{Type: v1beta1.ConditionDegraded, Status: metav1.ConditionTrue,
+				Reason: v1beta1.ReasonSiteUnhealthy, Message: "dr unreachable while iad is primary"})
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "attribution truncated", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+		}, afterAttribution: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Status.TopologyProblems.Truncated = true
+			fg.Status.TopologyProblems.Digest = topologyProblemsDigest(&fg.Status)
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "attribution of an unknown layout", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+		}, afterAttribution: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Status.TopologyProblems.Version = v1beta1.TopologyProblemsVersion + 1
+			fg.Status.TopologyProblems.Digest = topologyProblemsDigest(&fg.Status)
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "attribution older than the spec", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+		}, afterAttribution: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Generation++
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "attribution newer than the object", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// A read that lags the write (an older object from a cache)
+			// is not the object the attribution describes.
+			fg.Generation = 3
+			unreachableReplica(fg, "pdx")
+		}, afterAttribution: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Generation--
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "a described condition from another generation", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Generation = 3
+			unreachableReplica(fg, "pdx")
+		}, afterAttribution: func(fg *v1beta1.MysqlFailoverGroup) {
+			// Digest recomputed: only the generation check can refuse.
+			apimeta.FindStatusCondition(fg.Status.Conditions, v1beta1.ConditionDegraded).ObservedGeneration = 2
+			fg.Status.TopologyProblems.Digest = topologyProblemsDigest(&fg.Status)
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "attribution that does not name the condition's reason", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+			fg.Status.TopologyProblems.Items = nil
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "global blocker hidden behind a waivable replica reason", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// Degraded shows pdx's broken channel; the attribution also
+			// lists a cause of the whole group that the per-site states
+			// do not show.
+			brokenReplica(fg, "pdx")
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonCrossSiteAlert, "")
+		}, off: v1beta1.ReasonReplicationBroken, on: v1beta1.ReasonReplicationBroken},
+		{name: "refusal hidden behind a divergence", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			divergentOldPrimary(fg, "pdx")
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonMetadataVersionUnsupported, "")
+		}, off: v1beta1.ReasonDivergentTransactions, on: v1beta1.ReasonDivergentTransactions},
+		{name: "cause on the active site hidden behind a waivable reason", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// A leftover channel on the primary reports an error; the
+			// condition shows pdx's.
+			brokenReplica(fg, "pdx")
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationError, "iad")
+		}, off: v1beta1.ReasonReplicationBroken, on: v1beta1.ReasonReplicationBroken},
+		{name: "two simultaneous site problems, both waivable", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			brokenReplica(fg, "pdx")
+			unreachableReplica(fg, "dr")
+		}, off: v1beta1.ReasonSiteUnhealthy, waived: []NonActiveSiteRecovery{{"pdx", v1beta1.UnstableReasonSourceConvergencePending}, {"dr", v1beta1.UnstableReasonSiteNotReady}}},
+		{name: "two simultaneous site problems, one on a replicating follower", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// dr replicates (its threads run) with an error: not a
+			// candidate, so its cause refuses the waiver.
+			unreachableReplica(fg, "pdx")
+			nonActiveSite(fg, "dr").ReplicationError = "error reconnecting to source"
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationError, "dr")
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "lag on a follower beside a waived site", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+			nonActiveSite(fg, "dr").Replication = v1beta1.SiteReplicationLagging
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonReplicationLagging, "dr")
+		}, off: v1beta1.ReasonSiteUnhealthy, waived: []NonActiveSiteRecovery{{"pdx", v1beta1.UnstableReasonSiteNotReady}}},
+		{name: "clone attempt without an outcome into the site", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+			fg.Annotations = map[string]string{v1beta1.CloneServerUUIDAnnotation: `{"pdx":{"serverUUID":"` + pdxUUID + `"}}`}
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "unreadable record of clone attempts", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+			fg.Annotations = map[string]string{v1beta1.CloneServerUUIDAnnotation: `{`}
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "null record of clone attempts", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// Decodes to no map at all: malformed, not empty.
+			unreachableReplica(fg, "pdx")
+			fg.Annotations = map[string]string{v1beta1.CloneServerUUIDAnnotation: `null`}
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "array record of clone attempts", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+			fg.Annotations = map[string]string{v1beta1.CloneServerUUIDAnnotation: `["pdx"]`}
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "clone attempt recorded without a server_uuid", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// The operator's store ignores such an entry; the waiver
+			// still treats the site as cloning.
+			unreachableReplica(fg, "pdx")
+			fg.Annotations = map[string]string{v1beta1.CloneServerUUIDAnnotation: `{"pdx":null}`}
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "empty record of clone attempts", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			unreachableReplica(fg, "pdx")
+			fg.Annotations = map[string]string{v1beta1.CloneServerUUIDAnnotation: `{}`}
+		}, off: v1beta1.ReasonSiteUnhealthy, waived: []NonActiveSiteRecovery{{"pdx", v1beta1.UnstableReasonSiteNotReady}}},
+		{name: "clone attempt into another site", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// The record names dr, which is not waived and replicates.
+			unreachableReplica(fg, "pdx")
+			fg.Annotations = map[string]string{v1beta1.CloneServerUUIDAnnotation: `{"dr":{"serverUUID":"` + pdxUUID + `"}}`}
+		}, off: v1beta1.ReasonSiteUnhealthy, waived: []NonActiveSiteRecovery{{"pdx", v1beta1.UnstableReasonSiteNotReady}}},
+		{name: "active site changed since the attribution", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// The attribution was written with iad active; a write that
+			// did not refresh it names another site (the digest covers
+			// activeSite).
+			unreachableReplica(fg, "pdx")
+		}, afterAttribution: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Status.ActiveSite = "dr"
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
+		{name: "queued peer released after the attribution", change: func(fg *v1beta1.MysqlFailoverGroup) {
+			// The attribution was computed with dr queued, so dr's
+			// replication error was not listed; dr then left the queue
+			// with its threads running and the error reported. dr's error
+			// must not stay hidden while pdx is waived: the digest covers
+			// the queue (TestTopologyProblems_DigestCoversTheRestoreRecloneQueue
+			// pins that alone), and the listed RestoreReclonePending refuses
+			// the waiver as well.
+			unreachableReplica(fg, "pdx")
+			fg.Status.RestoreReclones = &v1beta1.RestoreReclonesStatus{ConfirmToken: "t", Phase: v1beta1.RestoreReclonesDraining, Pending: []string{"dr"}}
+			nonActiveSite(fg, "dr").ReplicationError = "Error 1062 executing row event"
+			addProblem(fg, v1beta1.ConditionDegraded, v1beta1.ReasonRestoreReclonePending, "dr")
+		}, afterAttribution: func(fg *v1beta1.MysqlFailoverGroup) {
+			fg.Status.RestoreReclones.Pending = nil
+		}, off: v1beta1.ReasonSiteUnhealthy, on: v1beta1.ReasonSiteUnhealthy},
 		{name: "unreachable peer queued for its post-restore reclone", change: func(fg *v1beta1.MysqlFailoverGroup) {
 			// The runner keeps SiteUnhealthy over RestoreReclonePending,
 			// and the peer carries no RestorePeerHold: only the queue
@@ -403,6 +631,12 @@ func TestDeploymentAdmissionNonActiveRecoveryMatrix(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fg := nonActiveRecoveryGroup()
 			tc.change(fg)
+			if !tc.unattributed {
+				attribute(fg)
+			}
+			if tc.afterAttribution != nil {
+				tc.afterAttribution(fg)
+			}
 			off, offWaived := deploymentStability(fg, false)
 			if off != tc.off || offWaived != nil {
 				t.Errorf("policy off: %q %v, want %q and nothing waived", off, offWaived, tc.off)
@@ -439,6 +673,12 @@ func TestDeploymentAdmissionPolicyGrantsAndKeepsPacerStrict(t *testing.T) {
 	if err := m.client.Update(context.Background(), fg); err != nil {
 		t.Fatal(err)
 	}
+	// The topology manager's next status write attributes the problem for
+	// the generation that enabled the policy.
+	attribute(fg)
+	if err := m.client.Status().Update(context.Background(), fg); err != nil {
+		t.Fatal(err)
+	}
 	want := []NonActiveSiteRecovery{{"pdx", v1beta1.UnstableReasonSiteNotReady}}
 	if reason, waived := m.AdmissionReason(fg); reason != "" || !reflect.DeepEqual(waived, want) {
 		t.Fatalf("policy on: AdmissionReason = %q %v, want stable with %v", reason, waived, want)
@@ -461,6 +701,7 @@ func TestDeploymentAdmissionPolicyKeepsManagerGates(t *testing.T) {
 		fg := nonActiveRecoveryGroup()
 		fg.Spec.Deployment = &v1beta1.DeploymentAPISpec{AdmitDuringNonActiveRecovery: true}
 		divergentOldPrimary(fg, "pdx")
+		attribute(fg)
 		return fg
 	}
 	m := NewDeploymentLeaseManager(nil, nil, nil)
@@ -541,6 +782,12 @@ func TestGroupSnapshotDecidesAdmissionAfterLeaseReads(t *testing.T) {
 	}
 	fg.Spec.Deployment = &v1beta1.DeploymentAPISpec{AdmitDuringNonActiveRecovery: true}
 	if err := m.client.Update(context.Background(), fg); err != nil {
+		t.Fatal(err)
+	}
+	// The topology manager's next status write attributes the problem for
+	// the generation that enabled the policy.
+	attribute(fg)
+	if err := m.client.Status().Update(context.Background(), fg); err != nil {
 		t.Fatal(err)
 	}
 	runner := NewTopologyManagerRunner(nil, nil, nil, record.NewFakeRecorder(8), slog.Default())

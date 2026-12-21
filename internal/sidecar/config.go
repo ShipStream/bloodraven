@@ -31,6 +31,13 @@ type Config struct {
 	// ListenAddr is the HTTP listen address (default ":8080").
 	ListenAddr string
 
+	// MetricsAddr is the listen address of the sidecar's /metrics server
+	// (METRICS_ADDR; the operator's pod template sets ":9180", the
+	// container port sidecar-metrics). Empty opens no listener, so a
+	// newer sidecar under a pod template that declares no such port opens
+	// nothing undeclared.
+	MetricsAddr string
+
 	// PeerAddresses lists every peer sidecar address this sidecar
 	// should monitor for liveness (one per non-self site). Empty in a
 	// one-site configuration — the self-fencing monitor then relies
@@ -397,7 +404,7 @@ func ConfigFromEnv() (*Config, error) {
 
 	podName := os.Getenv("MY_POD_NAME")
 	if podName == "" {
-		podName = "unknown"
+		podName = unknownPodName
 	}
 
 	listenAddr := os.Getenv("LISTEN_ADDR")
@@ -461,6 +468,7 @@ func ConfigFromEnv() (*Config, error) {
 		MysqlDSN:          dsn,
 		PodName:           podName,
 		ListenAddr:        listenAddr,
+		MetricsAddr:       strings.TrimSpace(os.Getenv("METRICS_ADDR")),
 		PeerAddresses:     peerAddresses,
 		BloodravenAddress: bloodravenAddress,
 		LeaseTimeout:      leaseTimeout,
@@ -474,10 +482,27 @@ func ConfigFromEnv() (*Config, error) {
 }
 
 func normalizeFenceDurations(leaseTimeout, peerCheckInterval time.Duration) (time.Duration, time.Duration) {
-	if peerCheckInterval < minPeerCheckInterval {
+	lease, interval := ClampFenceDurations(leaseTimeout, peerCheckInterval)
+	if interval != peerCheckInterval {
 		slog.Warn("clamping unsafe sidecar peer check interval",
 			"configured", peerCheckInterval.String(),
 			"minimum", minPeerCheckInterval.String())
+	}
+	if lease != leaseTimeout {
+		slog.Warn("clamping unsafe sidecar lease timeout",
+			"configured", leaseTimeout.String(),
+			"minimum", lease.String(),
+			"peerCheckInterval", interval.String())
+	}
+	return lease, interval
+}
+
+// ClampFenceDurations applies the sidecar's minimums to a configured lease
+// timeout and peer check interval and returns the values the sidecar runs
+// with. The operator calls it to derive the same timing for its emergency
+// failover gate (FenceTiming).
+func ClampFenceDurations(leaseTimeout, peerCheckInterval time.Duration) (time.Duration, time.Duration) {
+	if peerCheckInterval < minPeerCheckInterval {
 		peerCheckInterval = minPeerCheckInterval
 	}
 	minLease := minLeaseTimeout
@@ -485,10 +510,6 @@ func normalizeFenceDurations(leaseTimeout, peerCheckInterval time.Duration) (tim
 		minLease = ratioMin
 	}
 	if leaseTimeout < minLease {
-		slog.Warn("clamping unsafe sidecar lease timeout",
-			"configured", leaseTimeout.String(),
-			"minimum", minLease.String(),
-			"peerCheckInterval", peerCheckInterval.String())
 		leaseTimeout = minLease
 	}
 	return leaseTimeout, peerCheckInterval

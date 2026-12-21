@@ -1326,18 +1326,16 @@ func TestExecuteTargetsAbortsOldActiveWaitWhenNewPrimaryIsLost(t *testing.T) {
 	}
 }
 
-// cancelOnCallChecker cancels the context during its first CheckReadOnly
-// call and then does not answer until the loss window has passed, like a
-// primary probe racing a shutdown.
+// cancelOnCallChecker simulates a driver that stays blocked during shutdown.
 type cancelOnCallChecker struct {
 	*testutil.FakeMySQL
-	cancel context.CancelFunc
-	hold   time.Duration
+	cancel  context.CancelFunc
+	release <-chan struct{}
 }
 
 func (c *cancelOnCallChecker) CheckReadOnly(context.Context) (bool, error) {
 	c.cancel()
-	time.Sleep(c.hold)
+	<-c.release
 	return false, errors.New("dial tcp: connection refused")
 }
 
@@ -1345,11 +1343,11 @@ func TestWaitForReplicaReadyWatchingReportsCancellationNotPrimaryLoss(t *testing
 	logger := testutil.TestLogger()
 	uc := NewUpdateController(NewFailoverController(logger), logger)
 	uc.tickInterval = time.Millisecond
-	uc.primaryLossWindow = 10 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// The cancellation lands on a probe that outlives the loss window.
-	primary := &cancelOnCallChecker{FakeMySQL: &testutil.FakeMySQL{}, cancel: cancel, hold: 30 * time.Millisecond}
+	releaseProbe := make(chan struct{})
+	defer close(releaseProbe)
+	primary := &cancelOnCallChecker{FakeMySQL: &testutil.FakeMySQL{}, cancel: cancel, release: releaseProbe}
 	follower := &testutil.FakeMySQL{ReadOnlyVal: true, ReplicaStatusVal: &mysql.ReplicaStatus{SourceHost: "primary-internal"}}
 	err := uc.waitForReplicaReadyWatching(ctx, follower, "primary-internal", primary, 5*time.Second)
 	if !errors.Is(err, context.Canceled) || errors.Is(err, errActivePrimaryLost) {

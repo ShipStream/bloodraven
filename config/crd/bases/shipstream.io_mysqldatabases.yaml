@@ -40,6 +40,10 @@ spec:
       name: Policy
       priority: 1
       type: string
+    - jsonPath: .status.databaseCreatedTime
+      name: Schema Created
+      priority: 1
+      type: date
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -575,10 +579,10 @@ spec:
             properties:
               activeSite:
                 description: |-
-                  ActiveSite is the site whose MySQL received the most recent
-                  successful apply. Grants replicate, but a MysqlDatabase must not be
-                  considered Ready against a stale primary, so this is stamped
-                  alongside the hash and re-applied when the group flips.
+                  ActiveSite is the site whose primary the applied state was last
+                  applied or verified on. Grants replicate, but a MysqlDatabase must
+                  not be considered Ready against a stale primary, so this is stamped
+                  with verifiedEpoch when the tenant is applied or verified there.
                 type: string
               appliedGrants:
                 description: |-
@@ -741,13 +745,38 @@ spec:
                   something else created under the same name.
                   Durable: a lost record makes deletion leave the database behind.
                 type: boolean
+              databaseCreatedTime:
+                description: |-
+                  DatabaseCreatedTime is a time by which the schema MySQL currently
+                  holds existed on the primary. It is observed, not proven authorship:
+                  an apply that verified the schema absent ran CREATE DATABASE IF NOT
+                  EXISTS, and the time is the operator's clock once that statement
+                  returned success, rounded up to the next whole second. If another
+                  client created the schema between the check and the statement, the
+                  statement still succeeds, and the time is still one by which the
+                  schema existed. It describes the current schema, not the first one
+                  this CR created: re-applies that find the schema in place (after a
+                  spec change, an owner Secret change or a failover) keep it, an
+                  apply that finds the schema missing removes it, and the apply that
+                  re-creates the schema sets a new one. Absent means unknown: a
+                  schema created by a release without the field, one whose CREATE
+                  DATABASE outcome was ambiguous (the connection broke), or one not
+                  yet created. It is the operator's clock, which a backup's
+                  status.startTime does not share, and a dump can be taken from a
+                  replica that lags the primary, so comparing the two is a heuristic
+                  and proves nothing about a backup's content: status.dump.schemas
+                  of the backup, where its inventory is Complete, is the answer.
+                format: date-time
+                type: string
               lastAppliedHash:
                 description: |-
                   LastAppliedHash fingerprints the inputs of the most recent
-                  successful apply — spec, the owner Secret's revision, the active
-                  site, and the group's identity. When it matches, reconciliation
-                  issues zero MySQL statements; this is what keeps a tenant-dense
-                  cluster from hammering the primary.
+                  successful apply — spec, the owner and users[] Secrets' revisions,
+                  and the group's identity. When it matches and verifiedEpoch is the
+                  current primary's, reconciliation issues zero MySQL statements; this
+                  is what keeps a tenant-dense cluster from hammering the primary.
+                  Which primary the state was applied on is verifiedEpoch's job, not
+                  this hash's.
 
                   The Secret contributes its UID and resourceVersion, never a digest
                   of its bytes: status is caller-readable, and a content digest would
@@ -828,6 +857,24 @@ spec:
                 - Failed
                 - Deleting
                 type: string
+              verifiedEpoch:
+                description: |-
+                  VerifiedEpoch is an opaque identity of the primary incarnation the
+                  applied state was last applied or verified on: it changes with every
+                  promotion, reclone, restore and recreated group. A Ready tenant whose
+                  verifiedEpoch is not the group's current one is verified against the
+                  new primary (read-only when nothing drifted) and repaired when it
+                  drifted. It is not credential material and not GTID history. Empty
+                  on a tenant last applied by an operator without the field, or
+                  applied while the group's primary was not yet settled.
+                maxLength: 64
+                type: string
+              verifiedTime:
+                description: |-
+                  VerifiedTime is when the tenant was last applied or verified on the
+                  primary named by verifiedEpoch.
+                format: date-time
+                type: string
             type: object
         required:
         - spec
@@ -856,6 +903,10 @@ spec:
       name: Policy
       priority: 1
       type: string
+    - jsonPath: .status.databaseCreatedTime
+      name: Schema Created
+      priority: 1
+      type: date
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -1393,10 +1444,10 @@ spec:
             properties:
               activeSite:
                 description: |-
-                  ActiveSite is the site whose MySQL received the most recent
-                  successful apply. Grants replicate, but a MysqlDatabase must not be
-                  considered Ready against a stale primary, so this is stamped
-                  alongside the hash and re-applied when the group flips.
+                  ActiveSite is the site whose primary the applied state was last
+                  applied or verified on. Grants replicate, but a MysqlDatabase must
+                  not be considered Ready against a stale primary, so this is stamped
+                  with verifiedEpoch when the tenant is applied or verified there.
                 type: string
               appliedGrants:
                 description: |-
@@ -1559,13 +1610,38 @@ spec:
                   something else created under the same name.
                   Durable: a lost record makes deletion leave the database behind.
                 type: boolean
+              databaseCreatedTime:
+                description: |-
+                  DatabaseCreatedTime is a time by which the schema MySQL currently
+                  holds existed on the primary. It is observed, not proven authorship:
+                  an apply that verified the schema absent ran CREATE DATABASE IF NOT
+                  EXISTS, and the time is the operator's clock once that statement
+                  returned success, rounded up to the next whole second. If another
+                  client created the schema between the check and the statement, the
+                  statement still succeeds, and the time is still one by which the
+                  schema existed. It describes the current schema, not the first one
+                  this CR created: re-applies that find the schema in place (after a
+                  spec change, an owner Secret change or a failover) keep it, an
+                  apply that finds the schema missing removes it, and the apply that
+                  re-creates the schema sets a new one. Absent means unknown: a
+                  schema created by a release without the field, one whose CREATE
+                  DATABASE outcome was ambiguous (the connection broke), or one not
+                  yet created. It is the operator's clock, which a backup's
+                  status.startTime does not share, and a dump can be taken from a
+                  replica that lags the primary, so comparing the two is a heuristic
+                  and proves nothing about a backup's content: status.dump.schemas
+                  of the backup, where its inventory is Complete, is the answer.
+                format: date-time
+                type: string
               lastAppliedHash:
                 description: |-
                   LastAppliedHash fingerprints the inputs of the most recent
-                  successful apply — spec, the owner Secret's revision, the active
-                  site, and the group's identity. When it matches, reconciliation
-                  issues zero MySQL statements; this is what keeps a tenant-dense
-                  cluster from hammering the primary.
+                  successful apply — spec, the owner and users[] Secrets' revisions,
+                  and the group's identity. When it matches and verifiedEpoch is the
+                  current primary's, reconciliation issues zero MySQL statements; this
+                  is what keeps a tenant-dense cluster from hammering the primary.
+                  Which primary the state was applied on is verifiedEpoch's job, not
+                  this hash's.
 
                   The Secret contributes its UID and resourceVersion, never a digest
                   of its bytes: status is caller-readable, and a content digest would
@@ -1645,6 +1721,24 @@ spec:
                 - Ready
                 - Failed
                 - Deleting
+                type: string
+              verifiedEpoch:
+                description: |-
+                  VerifiedEpoch is an opaque identity of the primary incarnation the
+                  applied state was last applied or verified on: it changes with every
+                  promotion, reclone, restore and recreated group. A Ready tenant whose
+                  verifiedEpoch is not the group's current one is verified against the
+                  new primary (read-only when nothing drifted) and repaired when it
+                  drifted. It is not credential material and not GTID history. Empty
+                  on a tenant last applied by an operator without the field, or
+                  applied while the group's primary was not yet settled.
+                maxLength: 64
+                type: string
+              verifiedTime:
+                description: |-
+                  VerifiedTime is when the tenant was last applied or verified on the
+                  primary named by verifiedEpoch.
+                format: date-time
                 type: string
             type: object
         required:

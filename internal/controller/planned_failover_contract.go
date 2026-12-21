@@ -38,6 +38,9 @@ type PlannedRunRef struct {
 	RunID  string
 	Source string
 	Target string
+	// Start is when the run started (plannedRunStartTime); zero when not
+	// known.
+	Start time.Time
 }
 
 // FailoverRecordRef is {lastFailover, lastFailoverTarget} at second

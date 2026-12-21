@@ -45,6 +45,10 @@ import (
 //     Jobs, through the installed binary) or encrypt-upload (encrypted Jobs,
 //     after the upload) adds serverClock.end, read on the dumped server once
 //     the dump finished. Every other field must stay byte-identical.
+//     With --inventory (plaintext Jobs that report a schema inventory,
+//     issue #373) the dump's @.json and @.done.json are read beside this
+//     step and the inventory sentinel is printed last. That read is never
+//     waited for on a remote store and cannot change the step's outcome.
 //
 // The stamp is BRV1-encrypted with the dump's passphrase when the dump is
 // encrypted. Its key is derived from the dump location (the profile prefix,
@@ -87,11 +91,17 @@ func runBackupStamp(args []string) {
 	fs := flag.NewFlagSet("backup-stamp", flag.ContinueOnError)
 	endFlag := fs.String("end", "", "add serverClock.end (µs RFC3339 UTC) to an existing stamp")
 	checkFlag := fs.Bool("check", false, "require the dump location to still hold this backup's unfinished stamp, and write nothing")
+	inventoryFlag := fs.Bool("inventory", false, "with --end: also print the dump's schema inventory sentinel as the last line, read beside the end step and never waited for")
+	dumpBeganFlag := fs.String("dump-began", "", "with --inventory: when this attempt started its dump (µs RFC3339 UTC, the pod's clock)")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
 	if *checkFlag && *endFlag != "" {
 		fmt.Fprintln(os.Stderr, "backup-stamp: --check and --end are exclusive")
+		os.Exit(2)
+	}
+	if *inventoryFlag && *endFlag == "" {
+		fmt.Fprintln(os.Stderr, "backup-stamp: --inventory needs --end")
 		os.Exit(2)
 	}
 
@@ -154,11 +164,24 @@ func runBackupStamp(args []string) {
 		if err != nil {
 			fail("parse serverClock.end", err)
 		}
-		stamp, err := finishBackupStamp(ctx, store, key, template, end)
+		// The schema inventory (issue #373) is read beside the end step,
+		// which is required anyway, and reported only once that step
+		// succeeded. Nothing about it can fail or delay the backup.
+		var request *dumpInventoryRequest
+		if *inventoryFlag {
+			request = &dumpInventoryRequest{location: os.Getenv("BLOODRAVEN_OUTPUT_URL"), began: *dumpBeganFlag, local: cfg.PVC != nil}
+		}
+		stamp, inv, err := finishBackupStampWithInventory(ctx, store, key, template, end, request)
 		if err != nil {
 			fail("finish backup stamp", err)
 		}
 		logger.Info("backup stamp finished", "serverClockStart", stamp.ServerClock.Start.String(), "serverClockEnd", stamp.ServerClock.End.String())
+		if inv != nil {
+			logger.Info("dump schema inventory", "state", string(inv.State), "count", inv.Count, "listed", len(inv.Schemas), "reason", inv.Reason)
+			// The last line: dump.py prints it right after its
+			// completion sentinel.
+			fmt.Println(backupmeta.FormatDumpSchemas(*inv))
+		}
 		return
 	}
 
@@ -185,6 +208,54 @@ func runBackupStamp(args []string) {
 	}
 	logger.Info("backup stamp written", "reused", reused, "serverID", stamp.ServerID,
 		"pitrArchiveID", stamp.PITRArchiveID, "serverClockStart", stamp.ServerClock.Start.String())
+}
+
+// dumpInventoryRequest asks the end step for the schema inventory of a
+// plaintext Job's dump.
+type dumpInventoryRequest struct {
+	// location is the dump location as the completion sentinel reports it.
+	location string
+	// began is --dump-began: when this attempt started its dump.
+	began string
+	// local is set for a dump on a mounted volume.
+	local bool
+}
+
+// finishBackupStampWithInventory runs the end step and, when asked, reads
+// the dump's schema inventory beside it. The inventory is nil without a
+// request and whenever the end step failed; otherwise it is the inventory
+// or the reason it is Unknown. The inventory read cannot change the end
+// step's outcome or how long it takes on a remote store: it is abandoned
+// if it has not finished when the stamp is finished. A dump on a mounted
+// volume (local) is given a short bounded wait before the end step.
+func finishBackupStampWithInventory(ctx context.Context, store sidecar.ArchiveStore, key string, template backupmeta.Stamp, end backupmeta.MicroTime, request *dumpInventoryRequest) (backupmeta.Stamp, *backupmeta.DumpSchemas, error) {
+	var pending *pendingDumpInventory
+	if request != nil {
+		pending = startPlaintextDumpInventory(ctx, store, key, *request)
+	}
+	stamp, err := finishBackupStamp(ctx, store, key, template, end)
+	if pending == nil || err != nil {
+		if pending != nil {
+			pending.cancel()
+		}
+		return stamp, nil, err
+	}
+	inv := pending.harvest()
+	return stamp, &inv, nil
+}
+
+func startPlaintextDumpInventory(ctx context.Context, store sidecar.ArchiveStore, key string, request dumpInventoryRequest) *pendingDumpInventory {
+	at, err := backupmeta.ParseMicroTime(request.began)
+	if err != nil {
+		p := &pendingDumpInventory{location: request.location, result: make(chan backupmeta.DumpSchemas, 1), cancel: func() {}}
+		p.result <- backupmeta.UnknownDumpSchemas(request.location, fmt.Sprintf("--dump-began: %v; the dump's metadata cannot be tied to this attempt", err))
+		return p
+	}
+	p := startDumpInventory(ctx, store, strings.TrimSuffix(key, backupmeta.StampSuffix), request.location, at.Time)
+	if request.local {
+		p.settle(localInventoryWait)
+	}
+	return p
 }
 
 // checkDumpServerID refuses a dump source whose server_id is not the one

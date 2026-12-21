@@ -86,8 +86,9 @@ func (tm *TopologyManager) setKeyringRotationBlockedLocked(sorted []string) {
 // handoff re-checks eligibility live, so a rotation and a handoff onto the
 // same standby can never both be admitted), while a promotion is claimed,
 // in flight or not yet observed (the promotion claims decide the other side
-// under the same lock), and unless this manager currently observes a
-// unique writable primary other than site with site read-only, and while a
+// under the same lock), unless this manager currently observes a unique
+// writable primary other than site with site read-only, while a reclone,
+// an old-primary recovery or own-loss handling owns the site, and while a
 // planned failover is in flight:
 // status.activeSite, which rotationAllowed reads, lags a promotion and an
 // operator restart. Once granted, the site is promotion-blocked at once,
@@ -120,6 +121,13 @@ func (tm *TopologyManager) ReserveKeyringRotation(site string) (bool, string) {
 		// cannot rule out that the target is the real primary: status
 		// may still name the old one.
 		return false, rotationRefusedAuthorityUnsettled
+	case tm.followerMasterKeyOwnedElsewhereLocked(site):
+		// A reclone queued or running, an old-primary recovery, or
+		// own-loss handling owns the site: a rotation admitted now and a
+		// clone of the same site would each wait for the other (clone
+		// admission refuses a rotating site). The rotation waits instead;
+		// once admitted, a reclone queued later waits for it.
+		return false, rotationRefusedSiteOwned
 	}
 	tm.addKeyringRotationReservationsLocked([]string{site})
 	return true, ""
@@ -265,13 +273,17 @@ func (r *TopologyManagerRunner) SetKeyringRotationBlocked(nn types.NamespacedNam
 // unreachable or the object changing under every fence; the first
 // settlement that gets through ends the hold.
 
-// ReserveKeyringRotation admits a rotation for nn's site. The group's
-// running manager decides (see TopologyManager.ReserveKeyringRotation).
-// It is refused, for the caller to retry, while no manager runs (one about
-// to start could not be asked) and while a retiring manager still has an
-// ordered update in flight: that update's handoff re-checked eligibility on
-// the old manager, which a reservation recorded now would never reach.
-func (r *TopologyManagerRunner) ReserveKeyringRotation(nn types.NamespacedName, site string) (bool, string) {
+// ReserveKeyringRotation admits a rotation for nn's site, for the CR
+// incarnation uid. The group's running manager decides (see
+// TopologyManager.ReserveKeyringRotation). It is refused, for the caller
+// to retry, while no manager runs (one about to start could not be
+// asked), while the running manager belongs to another incarnation of the
+// CR (the group was deleted and created again under the same name, and
+// one of the two views is stale; the runner's next sync settles which
+// manager runs), and while a retiring manager still has an ordered update
+// in flight: that update's handoff re-checked eligibility on the old
+// manager, which a reservation recorded now would never reach.
+func (r *TopologyManagerRunner) ReserveKeyringRotation(nn types.NamespacedName, uid types.UID, site string) (bool, string) {
 	if r == nil {
 		return true, ""
 	}
@@ -289,11 +301,18 @@ func (r *TopologyManagerRunner) ReserveKeyringRotation(nn types.NamespacedName, 
 	if mt == nil {
 		return false, rotationRefusedNoManager
 	}
+	if !sameIncarnation(mt.uid, uid) {
+		return false, rotationRefusedOtherIncarnation
+	}
 	if ok, why := mt.tm.ReserveKeyringRotation(site); !ok {
 		return false, why
 	}
+	if set := r.rotationReservations[nn]; !sameIncarnation(set.uid, mt.uid) {
+		// Another incarnation's reservations: that object is gone.
+		delete(r.rotationReservations, nn)
+	}
 	if pending := r.pendingKeyringRotationReservations(nn); !slices.Contains(pending, site) {
-		r.setPendingKeyringRotationReservations(nn, append(pending, site))
+		r.storeKeyringRotationReservations(nn, mt.uid, append(pending, site))
 	}
 	return true, ""
 }
@@ -311,6 +330,8 @@ const (
 	rotationRefusedAuthorityUnsettled = "the operator has not yet observed a unique writable primary with this site read-only; retrying"
 	rotationRefusedManagerRestarting  = "the topology manager is restarting with an ordered update or promotion still in flight; retrying"
 	rotationRefusedNoManager          = "no topology manager is running for the group yet; retrying"
+	rotationRefusedSiteOwned          = "a reclone, old-primary recovery or own-loss handling owns this site; retrying"
+	rotationRefusedOtherIncarnation   = "the running topology manager belongs to an earlier or later object of the same name; retrying"
 )
 
 // PendingKeyringRotationReservations returns nn's reservations.
@@ -324,39 +345,70 @@ func (r *TopologyManagerRunner) PendingKeyringRotationReservations(nn types.Name
 }
 
 // PublishKeyringRotationBlocked pushes an authoritative rotation-blocked
-// set (see TopologyManager.PublishKeyringRotationBlocked) and drops nn's
-// reservations it does not carry.
-func (r *TopologyManagerRunner) PublishKeyringRotationBlocked(nn types.NamespacedName, sites []string) {
+// set of the CR incarnation uid (see
+// TopologyManager.PublishKeyringRotationBlocked) and drops nn's
+// reservations it does not carry. A set read from another incarnation than
+// the one whose manager runs, or whose reservations are held, changes
+// nothing: it is not authoritative for them, and the group's own passes
+// publish again.
+func (r *TopologyManagerRunner) PublishKeyringRotationBlocked(nn types.NamespacedName, uid types.UID, sites []string) {
 	if r == nil {
 		return
 	}
 	r.reservationMu.Lock()
 	defer r.reservationMu.Unlock()
+	mt := r.registered(nn)
+	if mt != nil && !sameIncarnation(mt.uid, uid) {
+		return
+	}
+	if set, ok := r.rotationReservations[nn]; ok && !sameIncarnation(set.uid, uid) {
+		if mt == nil {
+			// No manager runs; the held set is another incarnation's.
+			return
+		}
+		// The running manager is uid's: the held set belongs to an
+		// object that is gone (registerManagerWith drops it too).
+		delete(r.rotationReservations, nn)
+	}
 	r.setPendingKeyringRotationReservations(nn, slices.DeleteFunc(r.pendingKeyringRotationReservations(nn), func(s string) bool {
 		return !slices.Contains(sites, s)
 	}))
-	if mt := r.registered(nn); mt != nil {
+	if mt != nil {
 		mt.tm.PublishKeyringRotationBlocked(sites)
 	}
+}
+
+// rotationReservationSet is a group's rotation reservations and the CR
+// incarnation (UID) whose manager admitted them. A manager of another
+// incarnation never receives them (registerManagerWith drops them).
+type rotationReservationSet struct {
+	uid   types.UID
+	sites []string
 }
 
 // pendingKeyringRotationReservations returns nn's reservations. Caller
 // holds reservationMu.
 func (r *TopologyManagerRunner) pendingKeyringRotationReservations(nn types.NamespacedName) []string {
-	return append([]string(nil), r.rotationReservations[nn]...)
+	return append([]string(nil), r.rotationReservations[nn].sites...)
 }
 
-// setPendingKeyringRotationReservations stores nn's reservations. Caller
-// holds reservationMu.
+// setPendingKeyringRotationReservations stores nn's reservations, keeping
+// the incarnation they belong to. Caller holds reservationMu.
 func (r *TopologyManagerRunner) setPendingKeyringRotationReservations(nn types.NamespacedName, sites []string) {
+	r.storeKeyringRotationReservations(nn, r.rotationReservations[nn].uid, sites)
+}
+
+// storeKeyringRotationReservations stores nn's reservations for the
+// incarnation uid. Caller holds reservationMu.
+func (r *TopologyManagerRunner) storeKeyringRotationReservations(nn types.NamespacedName, uid types.UID, sites []string) {
 	if len(sites) == 0 {
 		delete(r.rotationReservations, nn)
 		return
 	}
 	if r.rotationReservations == nil {
-		r.rotationReservations = make(map[types.NamespacedName][]string)
+		r.rotationReservations = make(map[types.NamespacedName]rotationReservationSet)
 	}
-	r.rotationReservations[nn] = sites
+	r.rotationReservations[nn] = rotationReservationSet{uid: uid, sites: sites}
 }
 
 func (r *TopologyManagerRunner) registered(nn types.NamespacedName) *managedTopology {

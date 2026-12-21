@@ -76,10 +76,6 @@ const (
 	// plannedFailoverMarkerRetryInterval paces the retries of a marked
 	// run's terminal status record.
 	plannedFailoverMarkerRetryInterval = 10 * time.Second
-	// plannedFailoverWatermarkAnnotationLimit is the out-of-band watermark's
-	// size guard: a run whose fenced set is larger has no durable watermark
-	// outside status, so the stall release is not available to it.
-	plannedFailoverWatermarkAnnotationLimit = 64 * 1024
 
 	// Pass wall-time bounds (§2.4 step 8), measured from before the pass's
 	// uncached load: the load and every phase step share one budget.
@@ -154,6 +150,13 @@ type PlannedFailoverEngine struct {
 	// (emitPITRArchiveReissueRisk), which fires only when the two differ.
 	activeSitePersisted func(committed *v1beta1.MysqlFailoverGroup, from string)
 
+	// resolveWatermark returns fg (an uncached read) with the promotion
+	// watermark its out-of-band record names by reference read from its
+	// ConfigMap, uncached, and placed inline (ResolveFailoverWatermark);
+	// fg unchanged, with an error, when it cannot be. nil: a watermark
+	// only a reference names is never counted as durable.
+	resolveWatermark func(ctx context.Context, fg *v1beta1.MysqlFailoverGroup) (*v1beta1.MysqlFailoverGroup, error)
+
 	// runIDSource mints run IDs; nil is uuid.NewUUID. The simulator sets
 	// a deterministic one (SetRunIDSourceForSim).
 	runIDSource func() string
@@ -216,6 +219,9 @@ type plannedRunMemo struct {
 
 	sourceLossSince time.Time
 	targetLossSince time.Time
+	// drainSeenAt is this process's first Draining pass of the run, the
+	// drain budget's start when the record has none (plannedDrainStart).
+	drainSeenAt time.Time
 	// targetIdentityLossSince times failed pinned identity reads before
 	// Promoting on its own: the pooled lag probe that reaches the target
 	// resets targetLossSince every pass, so sharing it would never let a
@@ -535,7 +541,7 @@ func plannedLegacyBlock(pf *v1beta1.PlannedFailoverStatus) bool {
 }
 
 func plannedRunRef(nn types.NamespacedName, pf *v1beta1.PlannedFailoverStatus) PlannedRunRef {
-	return PlannedRunRef{Group: nn, RunID: pf.RunID, Source: pf.SourceSite, Target: pf.TargetSite}
+	return PlannedRunRef{Group: nn, RunID: pf.RunID, Source: pf.SourceSite, Target: pf.TargetSite, Start: plannedRunStartTime(pf)}
 }
 
 func plannedFenceSet(pf *v1beta1.PlannedFailoverStatus) string {
@@ -1039,6 +1045,8 @@ func plannedAdmissionWaitReason(fg *v1beta1.MysqlFailoverGroup, err error) (v1be
 		switch le.Reason {
 		case v1beta1.UnstableReasonTopologyPersistencePending:
 			return v1beta1.PlannedFailoverWaitAuthorityUnsettled, "the last topology change is not yet persisted"
+		case v1beta1.ReasonRestoreDamagedPrimary:
+			return v1beta1.PlannedFailoverWaitRestoreInFlight, "a damaged-primary restore fence holds the sites"
 		case v1beta1.UnstableReasonConcurrentOperation:
 			if inPlaceRestoreInFlight(fg) {
 				return v1beta1.PlannedFailoverWaitRestoreInFlight, "an in-place restore holds the sites"
@@ -2174,6 +2182,22 @@ func plannedGtidHint(gtid string) string {
 	return "gtid " + truncateGtidHint(gtid)
 }
 
+// plannedDrainStart is when the run's drain budget started: the recorded
+// Drain.StartTime, which the transition into Draining writes and which
+// survives an operator restart. A record without one (no Drain record, or a
+// zero start) is an unknown start, not an infinitely old one: the budget
+// then runs from this process's first drain pass of the run, so neither
+// does the drain end at once nor does it never end.
+func plannedDrainStart(pf *v1beta1.PlannedFailoverStatus, m *plannedRunMemo, now time.Time) time.Time {
+	if pf.Drain != nil && !pf.Drain.StartTime.IsZero() {
+		return pf.Drain.StartTime.Time
+	}
+	if m.drainSeenAt.IsZero() {
+		m.drainSeenAt = now
+	}
+	return m.drainSeenAt
+}
+
 // drainingStep kills application connections on the fenced source until it
 // is idle or drainTimeout passes.
 func (e *PlannedFailoverEngine) drainingStep(ctx context.Context, fg *v1beta1.MysqlFailoverGroup, pf *v1beta1.PlannedFailoverStatus,
@@ -2198,10 +2222,7 @@ func (e *PlannedFailoverEngine) drainingStep(ctx context.Context, fg *v1beta1.My
 	if e.lossWindow(&m.sourceLossSince, reachable) {
 		return e.toRollingBack(ctx, fg, pf, v1beta1.PlannedFailoverReasonSourceLost)
 	}
-	start := e.clk.Now()
-	if pf.Drain != nil {
-		start = pf.Drain.StartTime.Time
-	}
+	start := plannedDrainStart(pf, m, e.clk.Now())
 	elapsed := e.clk.Now().Sub(start)
 	budget := elapsed >= plannedSettings(pf).DrainTimeout.Duration
 	if !(err == nil && remaining == 0) && !budget {
@@ -2220,9 +2241,14 @@ func (e *PlannedFailoverEngine) drainingStep(ctx context.Context, fg *v1beta1.My
 	out, werr := e.advance(ctx, fg, pf, func(next *v1beta1.PlannedFailoverStatus) {
 		next.Phase = v1beta1.PlannedFailoverPhaseWaitingForLag
 		if next.Drain == nil {
-			next.Drain = &v1beta1.PlannedFailoverDrainRecord{StartTime: now}
+			next.Drain = &v1beta1.PlannedFailoverDrainRecord{}
 		} else {
 			next.Drain = next.Drain.DeepCopy()
+		}
+		if next.Drain.StartTime.IsZero() {
+			// The recorded start is preserved; only a record without one
+			// gets the start this process measured the budget from.
+			next.Drain.StartTime = metav1.NewTime(start)
 		}
 		next.Drain.CompletionTime = &now
 		next.Drain.RemainingConnections = nil
@@ -3424,6 +3450,62 @@ func (e *PlannedFailoverEngine) releaseZombie(ctx context.Context, nn types.Name
 
 // ---------- status stall (§6.4) ----------
 
+// SetFailoverWatermarkResolver gives the engine the read of a promotion
+// watermark that the out-of-band record names by reference: resolve
+// returns its argument with the watermark placed inline, read uncached
+// (ResolveFailoverWatermark). Call before the first Step.
+func (e *PlannedFailoverEngine) SetFailoverWatermarkResolver(resolve func(context.Context, *v1beta1.MysqlFailoverGroup) (*v1beta1.MysqlFailoverGroup, error)) {
+	e.resolveWatermark = resolve
+}
+
+// stallReleaseProven reports whether a Succeeded run may be ended by the
+// terminal marker on base, the uncached read the marker's conditioned write
+// is about to be based on. The marker retires the live block, which until
+// then is itself a record of the promotion and its fenced set (a restart
+// re-derives the confirmation from a Promoting block and records it again),
+// so it is written only on evidence that a restart finds the watermark
+// elsewhere:
+//
+//   - base's failover record is the run's own, and a copy of that event
+//     holds the fenced set itself: status beside the same event, the
+//     annotation inline, or the watermark ConfigMap as read now, uncached,
+//     and proved against the reference (runRecordDurable). A reference
+//     whose digest matches is not that evidence: it may name an object
+//     that was never written or has been deleted.
+//   - or, for a run whose Publishing record is in status, base's failover
+//     record is a later failover (failoverRecordedAfterRun): the run was
+//     released, another promotion replaced its record, and that record's
+//     watermark, not the run's, is what a restart needs.
+//
+// It is asked again for every base: the read before the first attempt and
+// the one after each conflict, because the write that conflicted may be
+// the one that replaced the record or the reference.
+func (e *PlannedFailoverEngine) stallReleaseProven(ctx context.Context, base *v1beta1.MysqlFailoverGroup, cur *v1beta1.PlannedFailoverStatus,
+	confirmedAt time.Time) bool {
+	if base == nil {
+		return false
+	}
+	now := e.clk.Now()
+	if cur.Phase == v1beta1.PlannedFailoverPhasePublishing {
+		if confirmedAt.IsZero() && cur.Promotion != nil && cur.Promotion.ConfirmationTime != nil {
+			confirmedAt = cur.Promotion.ConfirmationTime.Time
+		}
+		// Without the run's confirmation time its own record cannot be told
+		// from a later one, so nothing is concluded from "later".
+		if rec, _, err := EffectiveFailoverRecord(base, now); !confirmedAt.IsZero() && (err == nil || !rec.IsZero()) &&
+			failoverRecordedAfterRun(rec, cur) && !rec.sameEvent(FailoverRecord{LastFailover: confirmedAt, LastFailoverTarget: cur.TargetSite}) {
+			return true
+		}
+	}
+	view := base
+	if e.resolveWatermark != nil {
+		if resolved, err := e.resolveWatermark(ctx, base); err == nil && resolved != nil {
+			view = resolved
+		}
+	}
+	return runRecordDurable(view, cur, confirmedAt, now)
+}
+
 // maybeStallFinish ends the run with a terminal marker once its status
 // writes have failed for plannedFailoverStatusStallDeadline from the
 // durable stall-since time. done=false: keep retrying the status write.
@@ -3452,7 +3534,10 @@ func (e *PlannedFailoverEngine) maybeStallFinish(ctx context.Context, fg *v1beta
 	if m.stallSince.IsZero() || e.clk.Now().Sub(m.stallSince) < deadline || fresh == nil {
 		return 0, false
 	}
-	if len(plannedFenceSet(pf)) > plannedFailoverWatermarkAnnotationLimit {
+	if !failoverWatermarkStorable(plannedFenceSet(pf)) {
+		// The out-of-band record cannot carry this watermark: neither the
+		// annotation (64 KiB) nor the watermark ConfigMap holds it, so the
+		// run has no durable watermark outside status.
 		if m.oversizedLogged {
 			return 0, false
 		}
@@ -3475,24 +3560,29 @@ func (e *PlannedFailoverEngine) maybeStallFinish(ctx context.Context, fg *v1beta
 			end.confirmedAt = p.Promotion.ConfirmationTime.Time
 		}
 	}
-	if end.outcome == v1beta1.PlannedFailoverOutcomeSucceeded && cur.Phase != v1beta1.PlannedFailoverPhasePublishing {
-		// A confirmed run whose Publishing record never committed is ended
-		// by the marker only once its failover record, watermark included,
-		// is durable outside this process (the out-of-band annotation or
-		// the status copy, read back uncached): the marker ends the run, and
-		// a restart restores the watermark only from a durable record.
-		// Until then the live Promoting block is the record: a restart
-		// re-derives the confirmation from it (§7.1 Writable) and records
-		// it again, so status writes simply keep retrying.
+	// A confirmed run is ended by the marker only on evidence that its
+	// failover record, watermark included, is durable outside this process
+	// and outside the block the marker retires (stallReleaseProven): the
+	// marker ends the run, and a restart restores the watermark only from
+	// a durable record. Until then the live block is the record: a restart
+	// re-derives the confirmation from a Promoting block (§7.1 Writable)
+	// and records it again, so status writes simply keep retrying. The
+	// evidence is read for the very object each marker attempt is
+	// conditioned on, the retries after a conflict included.
+	succeeded := end.outcome == v1beta1.PlannedFailoverOutcomeSucceeded
+	notProven := func(check *v1beta1.MysqlFailoverGroup) (time.Duration, bool) {
+		e.noteWatermarkMismatch(ctx, check, cur)
+		if !m.recordWaitLogged {
+			m.recordWaitLogged = true
+			log.FromContext(ctx).Info("planned failover: status stalled, but the promotion's failover record is not durable yet; retrying",
+				"fg", nn.String(), "runId", cur.RunID)
+		}
+		return 0, false
+	}
+	if succeeded {
 		check := e.reload(sctx, fresh)
-		if check == nil || !runRecordDurable(check, cur, end.confirmedAt, e.clk.Now()) {
-			e.noteWatermarkMismatch(ctx, check, cur)
-			if !m.recordWaitLogged {
-				m.recordWaitLogged = true
-				log.FromContext(ctx).Info("planned failover: status stalled, but the promotion's failover record is not durable yet; retrying",
-					"fg", nn.String(), "runId", cur.RunID)
-			}
-			return 0, false
+		if !e.stallReleaseProven(sctx, check, cur, end.confirmedAt) {
+			return notProven(check)
 		}
 		fresh = check
 	}
@@ -3510,6 +3600,10 @@ func (e *PlannedFailoverEngine) maybeStallFinish(ctx context.Context, fg *v1beta
 		}
 		if base = e.reload(sctx, base); base == nil {
 			return plannedRequeueBackoff, true
+		}
+		if succeeded && !e.stallReleaseProven(sctx, base, cur, end.confirmedAt) {
+			m.attemptedMarker = nil
+			return notProven(base)
 		}
 	}
 	if out != WriteCommitted {

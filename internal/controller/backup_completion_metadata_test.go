@@ -244,7 +244,7 @@ func TestMysqlBackupReconciler_CompletionFallbackUsesJob(t *testing.T) {
 					case "expired-outage":
 						http.Error(w, "logs permanently lost", 500)
 					case "oversize-logs":
-						_, _ = fmt.Fprintln(w, strings.Repeat("x", 70*1024))
+						_, _ = fmt.Fprintln(w, strings.Repeat("x", 300*1024))
 					case "interrupted-stream":
 						w.Header().Set("Content-Length", "4096")
 						_, _ = fmt.Fprintln(w, backupmeta.FormatDumpComplete(backupmeta.DumpComplete{Location: location, SizeBytes: 999}))

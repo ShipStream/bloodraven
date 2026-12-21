@@ -19,7 +19,8 @@ Pull requests run jobs for the areas they touch: Go jobs for Go-related source a
 | `changes` | Classifies changed paths and selects the affected jobs |
 | `lint` | Runs `golangci-lint`, source-built with the repo's Go toolchain through `go install` (pinned in `Makefile`); binary cached by OS, architecture, Go version, and linter version |
 | `build` | Compiles `cmd/bloodraven` and `cmd/sidecar` |
-| `test-unit` | `make test-unit` — unit tests under `./internal/...`, `./cmd/...` and `./charts/...` (installs a pinned Helm for the chart render tests) |
+| `test-unit` | `make test-unit` — unit tests under `./internal/...` (excluding `internal/dst`), `./cmd/...` and `./charts/...` (installs a pinned Helm for the chart render tests) |
+| `test-dst` | `make test-dst-quick` — deterministic simulation tests under `./internal/dst` with `-race` |
 | `test-component` | `make test-component` — component tests under `./test/component/` |
 | `test-envtest` | `make test-envtest` — controller tests using envtest (real API server); setup-envtest and the 1.37.x assets are cached weekly from main |
 | `generate-check` | Runs `make generate && make manifests` and fails if files are stale |
@@ -93,6 +94,7 @@ Steps:
 4. **Cosign image signing** — Keyless OIDC signing via Sigstore (no secrets required).
 5. **Helm chart** — Updates `Chart.yaml` `version`/`appVersion` from the tag, packages the chart, then publishes it to both GitHub Pages and GHCR OCI. The chart is not signed; only the images are.
 6. **Publish release** — After Docker and Helm jobs both succeed, the draft release is published. If either fails, the release remains in draft state.
+7. **Post-release checks** — After publishing, and unable to block it: `e2e-full` (the release E2E profile on kind) and `cloud-smoke` (the published chart and images on EKS, EKS Graviton, GKE, AKS and ROSA; see below). Both run for prereleases too.
 
 Release output locations:
 
@@ -156,7 +158,7 @@ The reusable workflow (`_e2e.yml`) creates a kind cluster with Calico CNI and de
 Two more targeted jobs cover paced rollouts (#244), on the same triggers:
 
 - `paced-rollout` runs `73-paced-rollout-bad-build-halt` on the normal playground. The scenario is also in the release profile; this job is what runs it on a labelled PR, where the profile job is smoke.
-- `upgrade` is the upgrade E2E. `_e2e.yml` takes `upgrade-from: "1.7.0"` and then installs the published v1.7.0 chart and images with `./playground/upgrade-e2e.sh install` instead of the build under test, on a kind cluster with a fourth worker (`kind-config: .github/kind/e2e-upgrade.yaml`). `74-upgrade-paced-rollout` creates two more groups, upgrades to the build (its CRDs first, then `helm upgrade --reuse-values` with the operator and sidecar images set to the build) and checks that every MySQL pod rolls, one group at a time. The install also creates one object of every kind through `shipstream.io/v1alpha1`; `78-upgrade-storage-migration` then runs `kubectl bloodraven migrate-storage` and requires `storedVersions == [v1beta1]` with every object intact; `01-clean-primary-kill` then runs one failover on the upgraded, migrated cluster. The chart and the images are public, so the job needs no registry login.
+- `upgrade` is the upgrade E2E. `_e2e.yml` takes `upgrade-from: "1.7.0"` and then installs the published v1.7.0 chart and images with `./playground/upgrade-e2e.sh install` instead of the build under test, on a kind cluster with a fourth worker (`kind-config: .github/kind/e2e-upgrade.yaml`). `74-upgrade-paced-rollout` creates two more groups, upgrades to the build (its CRDs first, then `helm upgrade --reuse-values` with the operator and sidecar images set to the build) and checks that every MySQL pod rolls, one group at a time. Scenario 74 also writes continuously from a client pod through the playground primary Service while holding the promotable standby behind with two-stage `SOURCE_DELAY` (`45s` to prove pre-fence refusal without fencing, then `10s` to prove post-fence GTID catch-up from a measured lag window). It verifies each acknowledged ID on the final writer and every caught-up replica, exact GTID equality with zero errant GTIDs, and identical run-ID sets across all sites. The `e2e-upgrade-client-writes` artifact is uploaded on success and on failure when the report is available. It includes the client journal, errors, longest interval between acknowledgements, handoff samples, lag-at-fence measurements, per-site GTID convergence, source chart and candidate commit and images. Advance the baseline through `upgrade-from` in `e2e.yml` and review the scenario's assumptions about the source workloads. The upgrade job also runs on PRs labeled `e2e`. The install also creates one object of every kind through `shipstream.io/v1alpha1`; `78-upgrade-storage-migration` then runs `kubectl bloodraven migrate-storage` and requires `storedVersions == [v1beta1]` with every object intact; `01-clean-primary-kill` then runs one failover on the upgraded, migrated cluster. The chart and the images are public, so the job needs no registry login.
 
 The reusable image producer (`_e2e-images.yml`) builds the five playground images once per workflow run (and tags the sidecar a second time, `bloodraven-sidecar:playground-next`, which scenario 73 uses as a new release's default sidecar image) and shares an `e2e-images` artifact retained for seven days. Both E2E jobs and all three release E2E jobs load that artifact. If it is unavailable or cannot be loaded, each consumer warns and rebuilds locally with `make e2e-images`; callers that omit `images-artifact` also build locally.
 
@@ -165,7 +167,7 @@ Profiles:
 |---|---|---|
 | `smoke` | 4 (~5 min) | PR label gate, release gates (amd64 and arm64), fast feedback |
 | `release` | 28, one job | Nightly and post-release |
-| `full` | All registered except quarantined (63), four shard jobs | Full regression (manual dispatch only) |
+| `full` | All registered except quarantined, four shard jobs | Full regression (manual dispatch only) |
 
 **Full profile shards.** One job cannot finish the full profile inside its timeout (#236), so `e2e.yml` runs it in a job of its own, `e2e-full`: a matrix of four jobs named `e2e-full (N) / Real-cluster E2E (full N/4)`. The `e2e` job (smoke, release) is skipped for `profile=full`. Each creates its own kind cluster and runs `playground-chaos run-all --profile=full --shard=N/4`. The runner assigns the scenarios (`runner.SelectShard`): the parts are disjoint, their union is the profile, and they are balanced by each scenario's `Timeout` plus a reset allowance (the runner keeps no measured durations). `./bin/playground-chaos list --profile=full --shard=N/4` prints a part. Go tests pin the layout: `TestProfileShardsCoverProfile` (no scenario can fall out of every shard) and `TestFullProfileShardsFitCIJob` (each shard's budget fits the 300-minute job timeout; when it fails, add a shard to the matrix list and raise `shards` in `e2e.yml`). A failed shard fails the run; the other shards still finish (`fail-fast: false`). Artifacts are per shard: `e2e-full-shard-N-of-4-junit`, `-forensics`, `-kind-logs`, `-setup-logs`.
 
@@ -193,6 +195,27 @@ Every external image the playground and the smoke scenarios pull publishes an ar
 In `_e2e.yml`, a non-amd64 `arch` appends to the job name (`Real-cluster E2E (smoke, arm64)`), the artifact names (`e2e-smoke-arm64-junit`, `-forensics`, `-kind-logs`, `-setup-logs`) and the concurrency group, so the amd64 and arm64 smoke gates of one release neither cancel nor overwrite each other. With the default `arch: amd64` every name is what it was before.
 
 **Permissions:** `contents: read` (default)
+
+---
+
+### `cloud-smoke.yml` / `_cloud-smoke.yml` / `cloud-smoke-reaper.yml` — Managed-Cloud Smoke
+
+**Triggers:** `_cloud-smoke.yml` is called by `release.yml` after every published release (`-rc` included) and by `cloud-smoke.yml`, a manual dispatch with `version` (a published release) and `platforms` (comma-separated `eks`, `eks-arm64`, `gke`, `aks`, `openshift`). Never on pull requests, pushes or a schedule. `cloud-smoke-reaper.yml` is scheduled every 6 hours and can be dispatched (dry run by default when dispatched).
+
+**Permissions:** `contents: read`; `id-token: write` for the cloud OIDC logins; `issues: write` for the report job.
+
+Jobs of `_cloud-smoke.yml`:
+
+| Job | Description |
+|---|---|
+| `plan` | Picks the requested platforms whose credentials are configured; each missing one gets a notice and a "skipped" row in the report |
+| `smoke` | One job per platform: create a cluster, install the release the production way (`hack/cloud-smoke/install.sh`), run the scenarios, collect diagnostics on failure, tear down (`if: always()`), upload `cloud-smoke-<platform>` (JUnit, forensics, facts, diagnostics) |
+| `teardown` | Tears each platform down again, also when the smoke job was cancelled or timed out; a no-op when nothing is left |
+| `report` | Job summary table per platform (Kubernetes version, node arch, passed/failed/skipped, durations); on any failure opens, or comments on, the issue `Cloud smoke failed for v<version>` labelled `cloud-smoke` |
+
+A failure does not block or roll back the release. The reaper deletes only resources tagged `owner=bloodraven-ci` whose names start with `br-smoke-` and whose `created-at` tag is older than their `ttl-hours` tag (6 h).
+
+Credentials live in the `cloud-smoke` environment: OIDC roles for AWS, GCP and Azure, and one secret, `CLOUD_SMOKE_ROSA_TOKEN`, for ROSA. The variable list, least-privilege policies (`hack/cloud-smoke/iam/`), cost per run and how to run one platform from a workstation are in [`hack/cloud-smoke/README.md`](../../hack/cloud-smoke/README.md).
 
 ---
 
@@ -225,4 +248,5 @@ Weekly automated dependency updates for:
 | Name | Required by | Description |
 |---|---|---|
 | `GITHUB_TOKEN` | All workflows | Automatically provided by GitHub Actions |
+| `CLOUD_SMOKE_*` variables, secret `CLOUD_SMOKE_ROSA_TOKEN` | `_cloud-smoke.yml`, `cloud-smoke-reaper.yml` | In the `cloud-smoke` environment; optional per platform (see `hack/cloud-smoke/README.md`) |
 Cosign signing uses keyless OIDC and relies only on `id-token: write` permission.

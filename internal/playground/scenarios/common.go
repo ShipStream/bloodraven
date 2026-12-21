@@ -14,6 +14,7 @@ import (
 	brcontroller "github.com/shipstream/bloodraven/internal/controller"
 	pgkube "github.com/shipstream/bloodraven/internal/playground/kube"
 	pglogs "github.com/shipstream/bloodraven/internal/playground/logs"
+	pgmetrics "github.com/shipstream/bloodraven/internal/playground/metrics"
 	"github.com/shipstream/bloodraven/internal/playground/runner"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,6 +29,80 @@ import (
 // error, never with a 4-min hang on `ready=false`.
 func AssertHealthyBaseline(ctx context.Context, env *runner.Env) error {
 	return CheckBaseline(ctx, env.Kube, env.Namespace, env.FG)
+}
+
+// fenceGateArmedWait is how long a warm-RTO precheck waits for the fence
+// gate's pod proof to arm: an operator that just started (the previous
+// scenario restarted it) is cold for about a minute (plans/final.md §7:
+// S+55s with the default timing).
+const fenceGateArmedWait = 2 * time.Minute
+
+// AssertWarmFenceGate is the precheck of a scenario that measures a warm
+// failover time (s01, s57, s58): the healthy baseline, then the fence gate
+// armed (AwaitFenceGatePodProofArmed).
+func AssertWarmFenceGate(ctx context.Context, env *runner.Env) error {
+	if err := AssertHealthyBaseline(ctx, env); err != nil {
+		return err
+	}
+	return AwaitFenceGatePodProofArmed(ctx, env, fenceGateArmedWait)
+}
+
+// AwaitFenceGatePodProofArmed waits up to timeout for the operator's fence
+// gate to be able to prove a lost primary's fence from its pods at
+// detection time (bloodraven_fence_gate_pod_proof_armed{fg} = 1). Until
+// it is, an emergency failover waits for the lease bound instead: about a
+// minute after an operator start (the cold window), and always while a
+// sidecar without the operator lease may run
+// (bloodraven_fence_gate_legacy_primary = 1). A scenario whose failover
+// budget assumes the warm gate calls it in its precheck, so a cold
+// operator left by the previous scenario delays the scenario instead of
+// failing its budget.
+func AwaitFenceGatePodProofArmed(ctx context.Context, env *runner.Env, timeout time.Duration) error {
+	if env.Metrics == nil {
+		return fmt.Errorf("fence gate precheck: no operator metrics scraper")
+	}
+	fg := pgmetrics.FenceGateGroupLabel(env.Namespace, env.FG)
+	// A release without the gate (v1.10.x and older, which the managed-cloud
+	// smoke test installs) fails over at detection time and never exports
+	// the gauge: waiting for it would fail the precheck.
+	mfg, err := env.Kube.GetMFGNamed(ctx, env.Namespace, env.FG)
+	if err != nil {
+		return fmt.Errorf("fence gate precheck: %w", err)
+	}
+	snap, err := env.Metrics.Scrape(ctx)
+	if err != nil {
+		return fmt.Errorf("fence gate precheck: scrape the operator: %w", err)
+	}
+	if operatorPredatesFenceGate(mfg, snap.FenceGateReadiness(fg)) {
+		env.Capture.Note("the operator predates the fence gate (no status.fenceGate, no " + pgmetrics.FenceGatePodProofArmedMetric +
+			"): it fails over at detection time, so there is no pod proof to wait for")
+		return nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err = env.Wait.UntilMetric(waitCtx, env.Metrics,
+		fmt.Sprintf("%s{fg=%q} = 1 (the fence gate's pod proof is armed)", pgmetrics.FenceGatePodProofArmedMetric, fg),
+		func(snap *pgmetrics.Snapshot) (bool, string) {
+			r := snap.FenceGateReadiness(fg)
+			return r.Armed, r.String()
+		})
+	if err != nil {
+		return fmt.Errorf("baseline unhealthy: the fence gate's pod proof did not arm within %s, so an emergency failover would wait for the lease bound "+
+			"(a cold operator arms about a minute after it starts; %s=1 keeps it off until every pod runs a sidecar with the operator lease): %w",
+			timeout, pgmetrics.FenceGateLegacyPrimaryMetric, err)
+	}
+	return nil
+}
+
+// operatorPredatesFenceGate reports whether the operator serving the group
+// has no fence gate at all: the group has no status.fenceGate and the
+// operator exports no armed gauge for it. A gated operator writes
+// status.fenceGate.lastPrimary as soon as it sees the healthy baseline's
+// unique primary, and the field survives its restarts, so a gated operator
+// that has not exported the gauge yet still has the status and is waited
+// for.
+func operatorPredatesFenceGate(mfg *v1beta1.MysqlFailoverGroup, r pgmetrics.FenceGateReadiness) bool {
+	return mfg.Status.FenceGate == nil && !r.Reported
 }
 
 // AssertDragonflyHealthyBaseline is the precheck for Dragonfly-specific

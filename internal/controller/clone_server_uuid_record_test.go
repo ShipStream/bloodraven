@@ -670,11 +670,15 @@ func TestCloneHold_ReleasedByTheNextManager(t *testing.T) {
 }
 
 // A bootstrap whose clone never began, or failed, releases the hold when
-// it ends, as before: nothing is staged for a restart.
+// it ends, as before: nothing is staged for a restart. A failed clone's
+// record stays until the failure is stored as status.bootstrapFailure
+// (the next look of the poll loop), so it is never the only evidence lost.
 func TestCloneHold_ReleasedWhenNoCloneIsStaged(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		break_ func(f *cloneIdentityFixture)
+		// failed: the clone's Failed row is newer than the record.
+		failed bool
 	}{
 		{name: "CLONE refused before it began", break_: func(f *cloneIdentityFixture) {
 			f.replica.mockMySQL.cloneErr = errors.New("clone instance: Error 1045 (28000): Access denied")
@@ -683,7 +687,7 @@ func TestCloneHold_ReleasedWhenNoCloneIsStaged(t *testing.T) {
 		{name: "clone failed on the recipient", break_: func(f *cloneIdentityFixture) {
 			f.replica.mockMySQL.cloneErr = errors.New("clone instance: invalid connection")
 			f.replica.mockMySQL.cloneStatusVal = &mysql.CloneStatus{State: mysql.CloneStateFailed, ErrorNo: 1317, ErrorMessage: "Query execution was interrupted", BeginTime: "t1"}
-		}},
+		}, failed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, store, gate := holdFixture(t, cloneTestUUID0, cloneTestUUID0)
@@ -697,8 +701,24 @@ func TestCloneHold_ReleasedWhenNoCloneIsStaged(t *testing.T) {
 			if n := gate.notifyCalls.Load(); n != 1 {
 				t.Fatalf("NotifyCloneComplete calls = %d, want the hold released at the end of the bootstrap", n)
 			}
+			if _, ok := store.get("dc2"); ok != tc.failed || len(f.reported) != 0 {
+				t.Fatalf("record kept = %v, reported = %v, want kept = %v and no verdict", ok, f.reported, tc.failed)
+			}
+			// The poll loop's next look stores the failure, then drops
+			// the record; the hold is not released twice.
+			f.tm.cloneIdentity.mu.Lock()
+			f.tm.cloneIdentity.nextLook = time.Time{}
+			f.tm.cloneIdentity.mu.Unlock()
+			f.tm.settlePendingCloneIdentities(context.Background())
+			f.tm.releaseCloneHold(context.Background())
 			if _, ok := store.get("dc2"); ok || len(f.reported) != 0 {
-				t.Fatalf("record kept = %v, reported = %v, want the record dropped with no verdict", ok, f.reported)
+				t.Fatalf("after the poll's look: record kept = %v, reported = %v", ok, f.reported)
+			}
+			if n := gate.notifyCalls.Load(); n != 1 {
+				t.Fatalf("NotifyCloneComplete calls = %d after the poll's look, want 1", n)
+			}
+			if rec := f.tm.BootstrapFailure(); rec == nil || rec.Site != "dc2" {
+				t.Fatalf("bootstrapFailure = %+v, want the failed bootstrap of dc2", rec)
 			}
 		})
 	}
